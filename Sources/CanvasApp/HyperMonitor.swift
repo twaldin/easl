@@ -1,7 +1,7 @@
 import AppKit
 import CanvasCore
 
-/// App-wide Hyper (⌃⌥⇧⌘, Caps Lock via Karabiner) handling, installed ahead of every tile so
+/// App-wide Hyper (⌃⌥⇧⌘, Caps Lock via Karabiner, Superkey, or Hyperkey) handling, installed ahead of every tile so
 /// native ⌘-click keeps working inside terminals, browsers, and code:
 ///  - Hyper-click stages a mention of whatever is under the cursor (element-level where the tile
 ///    supports it); on a group's title or empty interior, the whole group
@@ -17,6 +17,11 @@ final class HyperMonitor {
     private var press: (canvas: CanvasView, press: GroupMention.Press, focus: NSResponder?)?
     /// Where Hyper is being held, so an async hover answer from a tile can redraw the outline.
     private var hoverContext: (canvas: CanvasView, point: NSPoint)?
+    /// Hyper as the last flagsChanged left it. Remappers that synthesize Hyper from an event tap
+    /// (Superkey, Hyperkey) stamp it on key events and clicks but not on mouse moves, so a move
+    /// can't clear the outline by its own flags. Cleared when the app resigns active, where the
+    /// release may never arrive.
+    private var hyperHeld = false
 
     init(canvasFor: @escaping (NSWindow?) -> CanvasView?) {
         self.canvasFor = canvasFor
@@ -35,6 +40,9 @@ final class HyperMonitor {
                 self.hover(context.canvas, at: context.point, active: true)
             }
         }
+        NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.hyperHeld = false }
+        }
     }
 
     static func isHyper(_ flags: NSEvent.ModifierFlags) -> Bool {
@@ -42,11 +50,15 @@ final class HyperMonitor {
     }
 
     private func handle(_ event: NSEvent) -> NSEvent? {
-        guard let canvas = canvasFor(event.window) else { return event }
         let hyper = Self.isHyper(event.modifierFlags)
+        if event.type == .flagsChanged { hyperHeld = hyper }
+        guard let canvas = canvasFor(event.window) else { return event }
         switch event.type {
-        case .flagsChanged, .mouseMoved:
+        case .flagsChanged:
             updateHover(canvas, event: event, active: hyper)
+            return event
+        case .mouseMoved:
+            updateHover(canvas, event: event, active: hyper || hyperHeld)
             return event
         case .leftMouseDown where hyper:
             let focus = event.window?.firstResponder
