@@ -17,12 +17,23 @@ private enum HyperHover {
         }
     }
 
-    private static func post(_ event: NSEvent) {
-        NSApp.postEvent(event, atStart: false)
+    /// Dispatches the app's queued events until it is idle, dropping pointer moves and modifier
+    /// changes the test didn't synthesize: on a CI runner the real pointer and modifiers (a move
+    /// under the window, the modifier sync when the app activates) would move or clear the
+    /// outline under test. A dequeued event's timestamp can differ from the posted one by rounding.
+    private static func pump(_ synthesized: NSEvent? = nil) {
         while let queued = NSApp.nextEvent(matching: .any, until: Date(timeIntervalSinceNow: 0.02),
                                            inMode: .default, dequeue: true) {
+            let input = queued.type == .flagsChanged || queued.type == .mouseMoved
+            let ours = synthesized.map { queued.type == $0.type && abs(queued.timestamp - $0.timestamp) < 0.001 } ?? false
+            if input && !ours { continue }
             NSApp.sendEvent(queued)
         }
+    }
+
+    private static func post(_ event: NSEvent) {
+        NSApp.postEvent(event, atStart: false)
+        pump(event)
     }
 
     static func main() async throws {
@@ -55,6 +66,7 @@ private enum HyperHover {
                                               y: CanvasDocumentView.origin.y - 76))
         canvas.reflectScrolledClipView(canvas.contentView)
         window.displayIfNeeded()
+        pump()
         // The app delegate owns its monitor; its event handler only holds it weakly.
         let monitor = HyperMonitor { $0 === window ? canvas : nil }
         monitor.install()
@@ -62,6 +74,7 @@ private enum HyperHover {
 
         let tile = canvas.tiles[object.id]!
         func point(_ x: CGFloat, _ y: CGFloat) -> NSPoint { tile.content.convert(NSPoint(x: x, y: y), to: nil) }
+        try require(canvas.tile(atWindowPoint: point(50, 80))?.0 === tile, "Setup: the Hyper point must land on the tile")
         func flags(_ flags: NSEvent.ModifierFlags, at location: NSPoint) {
             DevInput.pointer = location
             post(NSEvent.keyEvent(with: .flagsChanged, location: location, modifierFlags: flags,
