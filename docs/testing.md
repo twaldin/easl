@@ -519,6 +519,13 @@ receipts. CuaDriver targeted phaseless wheel input remains the real-HID proof. A
 END-marker WindowServer capture checks that native chrome, including
 the toolbar and tray, does not cover its colored border. The runner also checks that the tile frame and WebKit viewport
 stay unchanged. The runner never builds the app or touches the installed app's boards.
+
+In the claimed `agent-gui` guest, add `--window-wheel` to run just the nested-scroller
+regression. It uses the authorized CuaDriver foreground route, so a synthetic line wheel
+enters through WindowServer rather than DevInput. A downward tick moves the nested page
+without panning; a new outward tick at its limit pans the board. This is not a physical
+mouse test.
+
 The fixture hides page scrollbars and waits for native overlay scrollers to fade.
 
 Run this manual regression on an isolated macOS GUI test machine with Python 3, an installed
