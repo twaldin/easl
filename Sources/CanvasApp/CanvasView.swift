@@ -1984,7 +1984,9 @@ final class CanvasView: NSScrollView {
         let fraction = (1 / limit - 1 / before.zoom) / (1 / after.zoom - 1 / before.zoom)
         let origin = NSPoint(x: before.origin.x + (after.origin.x - before.origin.x) * fraction,
                              y: before.origin.y + (after.origin.y - before.origin.y) * fraction)
-        apply(Layout.Jump(zoom: limit, origin: origin))
+        magnification = limit
+        contentView.setBoundsOrigin(origin)
+        reflectScrolledClipView(contentView)
     }
 
     /// Moves the content by `delta` screen points (positive y: down): a wheel notch, a middle-button
@@ -2020,7 +2022,8 @@ final class CanvasView: NSScrollView {
 
     /// ⌘= / ⌘-: the next browser-like zoom level (`Layout.zoomStep`).
     func zoomStep(in zoomIn: Bool) {
-        zoom(to: Layout.zoomStep(from: magnification, in: zoomIn, limits: minMagnification...maxMagnification))
+        let next = Layout.zoomStep(from: magnification, in: zoomIn, limits: minMagnification...maxMagnification)
+        if next != magnification { zoom(to: next) }
     }
 
     /// The part of the viewport clear of the toolbar and tray, in canvas coordinates: where new

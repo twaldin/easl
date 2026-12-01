@@ -506,6 +506,7 @@ enum DevInput {
             hit.magnify(with: event)
             if let clip, let anchor, let scroll = view as? NSScrollView {
                 let drift = clip.convert(at, from: nil)
+                guard drift != anchor else { return }
                 clip.scroll(to: NSPoint(x: clip.bounds.minX + anchor.x - drift.x, y: clip.bounds.minY + anchor.y - drift.y))
                 scroll.reflectScrolledClipView(clip)
             }

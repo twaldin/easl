@@ -45,7 +45,7 @@ jobs:
         run: |
           work=$(mktemp -d /tmp/easl-zoom.XXXXXX)
           export EASL_DEV_HOME="$work/home" EASL_DEV_APP="$work/fixture.app"
-          trap 'scripts/dev.sh stop; rm -rf "$work"' EXIT
+          trap 'status=$?; if [ "$status" -ne 0 ] && [ -f "$EASL_DEV_HOME/app.log" ]; then tail -80 "$EASL_DEV_HOME/app.log"; fi; scripts/dev.sh stop; rm -rf "$work"; exit "$status"' EXIT
           mkdir -p "$EASL_DEV_HOME" "$work/board"
           printf '%s\n' '{"dismissed":true}' > "$EASL_DEV_HOME/get-started.json"
           EASL_BUNDLE_APP="$EASL_DEV_APP" scripts/bundle.sh
