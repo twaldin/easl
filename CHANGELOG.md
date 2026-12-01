@@ -5,6 +5,7 @@ Each version's section is its GitHub release's notes.
 ## 0.3.11 (unreleased)
 
 - Watched and agent-driven browser tiles keep painting when the drawing app's window is on another Space.
+- Holding Hyper from an event-tap remapper (Superkey, Hyperkey) keeps the hover outline under the pointer as the mouse moves, instead of only until the first move.
 
 ## 0.3.10
 
