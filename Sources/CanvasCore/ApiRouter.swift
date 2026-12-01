@@ -2080,14 +2080,17 @@ public final class ApiRouter {
             if let lines, lines.start < 1 || lines.end < lines.start {
                 throw Failure("invalid_params", "lines are 1-based with start ≤ end, not \(lines.start)-\(lines.end)")
             }
+            if let value = p["rendered"], value.bool == nil { throw Failure("invalid_params", "rendered must be a boolean") }
             let path = raw.hasPrefix("/") ? raw : board.root.appendingPathComponent(raw).path
             guard TerminalReferences.isFile(path) else { throw Failure("not_found", "no file at \(raw)") }
             let caller = caller(p)
             // A terminal on a host opens what it names as its own ⌘-click would: as code, never rendered from the Mac.
-            let hosted = board.isRemote || caller.flatMap { registry.board(containing: $0)?.objects[$0] }.flatMap(HostedTerminal.host(of:)) != nil
+            // A caller named but not a terminal on an open board (its board closed) may be on a host too, so it counts as one.
+            let hosted = board.isRemote || p["caller"]?.string != nil
+                && (caller.flatMap { registry.board(containing: $0)?.objects[$0] }.map { HostedTerminal.host(of: $0) != nil } ?? true)
             if p["rendered"]?.bool == true, board.referenceVideo(path: path, lines: lines, hosted: hosted) == nil,
                board.referencePage(path: path, lines: lines, newTile: false, hosted: hosted) == nil {
-                throw Failure("refused", "\(raw) would show as code: only a video inside the board, or a page or PDF inside it or a temp directory, opens rendered, and never for a terminal on a host")
+                throw Failure("refused", "\(raw) would show as code: only a video inside the board, or a page or PDF inside it or a temp directory, opens rendered, and never for a terminal on a host or one whose board isn't open")
             }
             let source = caller.flatMap { board.objects[$0] == nil ? nil : $0 }
             let shown = board.openReference(path: path, lines: lines, beside: source, hosted: hosted, caller: caller).shown
