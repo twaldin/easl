@@ -194,10 +194,11 @@ public enum TerminalReferences {
         return ranked[0].1 < ranked[1].1 ? ranked[0].0 : nil
     }
 
-    /// True for an existing regular file (or a symlink to one).
+    /// True for an existing regular file (or a symlink to one): not a directory, a named pipe, a
+    /// socket or a device, whose read could wait forever.
     public static func isFile(_ path: String) -> Bool {
-        var directory: ObjCBool = false
-        return FileManager.default.fileExists(atPath: path, isDirectory: &directory) && !directory.boolValue
+        var info = stat()
+        return stat(path, &info) == 0 && info.st_mode & S_IFMT == S_IFREG
     }
 }
 
@@ -476,7 +477,9 @@ extension Board {
         let directories = resolvedRoot.path == home.path ? tempDirectories : [resolvedRoot.path] + tempDirectories
         guard let resolved = LocalImage.confined(file, directories: directories),
               !file.pathComponents.contains("node_modules"),
-              !resolved.pathComponents.contains("node_modules") else { return nil }
+              !resolved.pathComponents.contains("node_modules"),
+              // A name that says PDF never runs a page: `report.pdf` linked to a `.html` opens as code.
+              file.pathExtension.lowercased() != "pdf" || resolved.pathExtension.lowercased() == "pdf" else { return nil }
         return resolved
     }
 
@@ -496,7 +499,7 @@ extension Board {
     @discardableResult
     public func openVideo(_ path: String, near source: ObjectID?, caller: ObjectID?, newTile: Bool = false) -> (object: CanvasObject, existing: Bool) {
         let here = source.flatMap { objects[$0]?.frame }
-        let shown = newTile ? [] : objects.values.filter { $0.type == .video && $0.props["path"]?.string == path }
+        let shown = newTile ? [] : objects.values.filter { $0.type == .video && $0.props["path"]?.string.map(relativePath) == path }
         if let reused = shown.min(by: { (here.map($0.frame.centerDistance) ?? 0, $0.id) < (here.map($1.frame.centerDistance) ?? 0, $1.id) }) {
             return (reused, true)
         }
@@ -509,19 +512,20 @@ extension Board {
     /// its code (`openCode`). A tile already showing the file is the answer anywhere on the board
     /// (`existing`: the canvas goes to it), also when a page has since moved to an anchor or a
     /// query of its own (the reference names neither); else the tile opens beside `tile`
-    /// (`openVideo`, `openLink`), credited to it; a new code tile is the user's, or `caller`'s
-    /// (the agent that opened it). Without a `tile` it opens in view.
+    /// (`openVideo`, `openLink`), credited to it; a new code tile is the user's. A tile an agent
+    /// opened (`view.open_file`) is `caller`'s, also when `tile` is nil or on another board.
+    /// Without a `tile` it opens in view.
     @discardableResult
     public func openReference(path: String, lines: LineRange?, beside tile: ObjectID?, newTile: Bool = false, hosted: Bool = false,
                               caller: ObjectID? = nil, tempDirectories: [String] = FollowFilter.tempDirectories) -> ReferenceOpened {
         if let video = referenceVideo(path: path, lines: lines, hosted: hosted) {
-            let opened = openVideo(video, near: tile, caller: tile, newTile: newTile)
+            let opened = openVideo(video, near: tile, caller: caller ?? tile, newTile: newTile)
             return .video(opened.object.id, existing: opened.existing)
         }
         guard let page = referencePage(path: path, lines: lines, newTile: newTile, hosted: hosted, tempDirectories: tempDirectories) else {
             return .code(openCode(path: path, lines: lines, beside: tile, newTile: newTile, caller: caller))
         }
-        let opened = openLink(page, near: tile, caller: tile, matchingFilePath: true)
+        let opened = openLink(page, near: tile, caller: caller ?? tile, matchingFilePath: true)
         return .page(opened.object.id, url: page, existing: opened.existing)
     }
 }

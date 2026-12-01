@@ -351,6 +351,33 @@ struct TerminalBoardTests {
         #expect(url == pdf.resolvingSymlinksInPath() && board.objects[tile]?.props["url"]?.string == url.absoluteString)
     }
 
+    @Test func aPDFNamedReferenceRendersOnlyWhenItResolvesToAPDF() throws {
+        let board = makeBoard()
+        let terminal = board.create(type: .terminal, props: .object([:]))
+        defer { try? FileManager.default.removeItem(at: root) }
+        let page = root.appendingPathComponent("page.html"), pdf = root.appendingPathComponent("real.pdf")
+        try "<script>document.title = 'ran'</script>".write(to: page, atomically: true, encoding: .utf8)
+        try Data("%PDF-1.4".utf8).write(to: pdf)
+        let disguised = root.appendingPathComponent("report.pdf"), alias = root.appendingPathComponent("alias.pdf")
+        try FileManager.default.createSymbolicLink(at: disguised, withDestinationURL: page)
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: pdf)
+        guard case .code = board.openReference(path: disguised.path, lines: nil, beside: terminal.id, tempDirectories: [])
+        else { Issue.record("a .pdf linked to a page rendered the page"); return }
+        guard case let .page(_, url, _) = board.openReference(path: alias.path, lines: nil, beside: terminal.id, tempDirectories: [])
+        else { Issue.record("a .pdf linked to a PDF: not a page"); return }
+        #expect(url == pdf.resolvingSymlinksInPath())
+    }
+
+    @Test func aVideoTileStoredWithAnAbsolutePathIsFound() throws {
+        let board = makeBoard()
+        let terminal = board.create(type: .terminal, props: .object([:]))
+        defer { try? FileManager.default.removeItem(at: root) }
+        let clip = root.appendingPathComponent("demo.mp4")
+        try Data().write(to: clip)
+        let tile = board.create(type: .video, props: .object(["path": .string(clip.path)]))
+        #expect(board.openReference(path: clip.path, lines: nil, beside: terminal.id) == .video(tile.id, existing: true))
+    }
+
     @Test func openingWithoutATileLandsInViewWithoutAPreview() throws {
         let board = makeBoard()
         defer { try? FileManager.default.removeItem(at: root) }

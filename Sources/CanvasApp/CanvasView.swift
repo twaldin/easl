@@ -2353,7 +2353,10 @@ final class CanvasView: NSScrollView {
         }
     }
 
+    /// A tile a link or file opened, new or already open; a browser tile already showing a local
+    /// file reloads when the file changed since it loaded, as after a ⌘-click (`onOpenedPage`).
     func showOpenedLink(_ id: ObjectID, openedFrom source: ObjectID?) {
+        (tiles[id]?.content as? BrowserTile)?.reloadIfFileChanged()
         reveal(id, openedFrom: source.flatMap(docFrame) ?? .null)
         setSelection([id])
     }

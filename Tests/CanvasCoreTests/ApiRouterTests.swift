@@ -1056,7 +1056,46 @@ final class ApiRouterTests {
         #expect(try await open(["path": "notes.md", "rendered": .bool(true)])["error"]?["code"] == .string("refused"))
         #expect(try await open(["path": "missing.mp4"])["error"]?["code"] == .string("not_found"))
         #expect(try await open(["path": "."])["error"]?["code"] == .string("not_found"), "a directory")
+        #expect(mkfifo(root.appendingPathComponent("feed.md").path, 0o600) == 0)
+        #expect(try await open(["path": "feed.md"])["error"]?["code"] == .string("not_found"), "a named pipe, whose read would wait")
+        for (start, end) in [(0, 0), (8, 3)] {
+            let lines: JSONValue = .object(["start": .number(Double(start)), "end": .number(Double(end))])
+            #expect(try await open(["path": "notes.md", "lines": lines])["error"]?["code"] == .string("invalid_params"), "\(start)-\(end)")
+        }
         #expect(board.objects.count == before, "refusals open nothing")
+    }
+
+    @Test func aTerminalOnAHostOpensFilesAsCodeNotTheMacsRenderedCopy() async throws {
+        let hosted = board.create(type: .terminal, props: .object(["cwd": .string("/home/me"), "host": .string("devbox")])).id
+        let client = try connect()
+        let root = dir.appendingPathComponent("root")
+        try Data().write(to: root.appendingPathComponent("demo.mp4"))
+        try Data("%PDF-1.4".utf8).write(to: root.appendingPathComponent("report.pdf"))
+        for name in ["demo.mp4", "report.pdf"] {
+            let params: [String: JSONValue] = ["path": .string(name), "caller": .string(hosted)]
+            let before = board.objects.count
+            let rendered = try await call(client, "view.open_file", params.merging(["rendered": .bool(true)]) { $1 })
+            #expect(rendered["error"]?["code"] == .string("refused") && board.objects.count == before, "\(name): \(rendered)")
+            let plain = try await call(client, "view.open_file", params)
+            let id = try #require(plain["result"]?["object"]?["id"]?.string, "\(plain)")
+            #expect(board.objects[id]?.type == .code, "\(name)")
+        }
+    }
+
+    @Test func aFileOpenedOnAnotherBoardIsCreditedToTheAgent() async throws {
+        let agent = terminal()
+        let otherRoot = dir.appendingPathComponent("other")
+        try FileManager.default.createDirectory(at: otherRoot, withIntermediateDirectories: true)
+        let other = try await registry.open(root: otherRoot)
+        try Data().write(to: otherRoot.appendingPathComponent("demo.mp4"))
+        try Data("%PDF-1.4".utf8).write(to: otherRoot.appendingPathComponent("report.pdf"))
+        try "a\n".write(to: otherRoot.appendingPathComponent("notes.md"), atomically: true, encoding: .utf8)
+        let client = try connect()
+        for (name, type) in [("demo.mp4", ObjectType.video), ("report.pdf", .browser), ("notes.md", .code)] {
+            let reply = try await call(client, "view.open_file", ["board": .string(other.id), "caller": .string(agent), "path": .string(name)])
+            let id = try #require(reply["result"]?["object"]?["id"]?.string, "\(reply)")
+            #expect(other.objects[id]?.type == type && other.objects[id]?.createdBy == .agent(tile: agent), "\(name)")
+        }
     }
 }
 

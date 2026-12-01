@@ -2077,15 +2077,20 @@ public final class ApiRouter {
             let board = try board(p)
             let raw = try string(p, "path")
             let lines = try p["lines"].map { try $0.decode(LineRange.self) }
+            if let lines, lines.start < 1 || lines.end < lines.start {
+                throw Failure("invalid_params", "lines are 1-based with start ≤ end, not \(lines.start)-\(lines.end)")
+            }
             let path = raw.hasPrefix("/") ? raw : board.root.appendingPathComponent(raw).path
             guard TerminalReferences.isFile(path) else { throw Failure("not_found", "no file at \(raw)") }
-            if p["rendered"]?.bool == true, board.referenceVideo(path: path, lines: lines, hosted: board.isRemote) == nil,
-               board.referencePage(path: path, lines: lines, newTile: false, hosted: board.isRemote) == nil {
-                throw Failure("refused", "\(raw) would show as code: only a video inside the board, or a page or PDF inside it or a temp directory, opens rendered")
-            }
             let caller = caller(p)
+            // A terminal on a host opens what it names as its own ⌘-click would: as code, never rendered from the Mac.
+            let hosted = board.isRemote || caller.flatMap { registry.board(containing: $0)?.objects[$0] }.flatMap(HostedTerminal.host(of:)) != nil
+            if p["rendered"]?.bool == true, board.referenceVideo(path: path, lines: lines, hosted: hosted) == nil,
+               board.referencePage(path: path, lines: lines, newTile: false, hosted: hosted) == nil {
+                throw Failure("refused", "\(raw) would show as code: only a video inside the board, or a page or PDF inside it or a temp directory, opens rendered, and never for a terminal on a host")
+            }
             let source = caller.flatMap { board.objects[$0] == nil ? nil : $0 }
-            let shown = board.openReference(path: path, lines: lines, beside: source, hosted: board.isRemote, caller: source).shown
+            let shown = board.openReference(path: path, lines: lines, beside: source, hosted: hosted, caller: caller).shown
             showOpenedLink?(board, shown.id, source)
             guard let object = board.objects[shown.id] else { throw Failure("internal", "the tile showing \(raw) is gone") }
             return .object(["object": JSONValue(board.reported(object)), "existing": .bool(shown.existing)])
