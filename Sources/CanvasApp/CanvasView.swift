@@ -1971,6 +1971,22 @@ final class CanvasView: NSScrollView {
         }
     }
 
+    override func magnify(with event: NSEvent) {
+        let limit = maxMagnification
+        guard limit == Self.jumpMaxZoom else { return super.magnify(with: event) }
+        let before = currentJump
+        if before.zoom == limit, event.phase == .changed, event.magnification > 0 { return }
+
+        super.magnify(with: event)
+        let after = currentJump
+        guard after.zoom > limit else { return }
+        // Keep AppKit's in-range motion and remove only the part past the cap around its anchor.
+        let fraction = (1 / limit - 1 / before.zoom) / (1 / after.zoom - 1 / before.zoom)
+        let origin = NSPoint(x: before.origin.x + (after.origin.x - before.origin.x) * fraction,
+                             y: before.origin.y + (after.origin.y - before.origin.y) * fraction)
+        apply(Layout.Jump(zoom: limit, origin: origin))
+    }
+
     /// Moves the content by `delta` screen points (positive y: down): a wheel notch, a middle-button
     /// drag step (`CanvasWindow`).
     func pan(by delta: CGSize) {

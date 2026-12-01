@@ -42,21 +42,28 @@ def main():
     home = Path(os.environ['EASL_DEV_HOME'])
     log = home / 'app.log'
 
-    def zoom_in():
+    def burst(kind, count, *args):
         with log.open('rb') as stream:
             stream.seek(0, os.SEEK_END)
-            dev('input', 'shortcut', '=', '--mods', 'cmd', '--repeat', '9')
-            wait_for(stream.readline, lambda line: b'DevInput: burst of 9 shortcut took' in line)
+            dev('input', kind, *args, '--repeat', str(count))
+            receipt = f'DevInput: burst of {count} {kind} took'.encode()
+            wait_for(stream.readline, lambda line: receipt in line)
         return viewport(home)
 
     before = wait_for(lambda: viewport(home), lambda view: view and view['zoom'] == 1 and view['rect']['w'] > 0)
-    after = zoom_in()
+    after = burst('shortcut', 9, '=', '--mods', 'cmd')
     assert after == before, f'Without the option, zoom in moved the board: {before} -> {after}'
     print(f'PASS never set, nine Command-= presses: {after}')
 
+    rect = before['rect']
+    point = (str(rect['w'] * 0.75), str(rect['h'] / 2))
+    after = burst('magnify', 40, *point, '0.25')
+    assert after == before, f'Without the option, pinch in moved the board: {before} -> {after}'
+    print(f'PASS never set, forty pinch-in steps: {after}')
+
     toggle = ('input', 'mainmenu', 'View/Allow Board Zoom Past 100%')
     dev(*toggle)
-    after = zoom_in()
+    after = burst('shortcut', 9, '=', '--mods', 'cmd')
     assert after['zoom'] == 4, f'With the option on, zoom in stopped at {after}'
     print(f'PASS enabled, nine Command-= presses: {after}')
     dev(*toggle)
