@@ -82,7 +82,7 @@ public enum CanvasBasics {
         ]),
         Section(title: "Zoom", items: [
             Item(term: "⌘9 · ⌘0", text: "fit everything · actual size (100%, or the selection at 100%)."),
-            Item(term: "⌘= · ⌘-", text: "zoom in and out, 10% to 100%. Zoomed far out, tiles become cards (a picture, tinted by the agent's state); zoom in to use them."),
+            Item(term: "⌘= · ⌘-", text: "zoom the board in and out, 10% to 100% by default. View › Allow Board Zoom Past 100% raises the limit to 400% and is off by default. Zoomed far out, tiles become cards; zoom in to use them."),
             Item(term: "⌃⌘= · ⌃⌘- · ⌃⌘0", text: "zoom the content of the selected tile (or the one you're typing in) in, out, or back to 100% (Object › Content Zoom), in place: the tile keeps its size and its text reflows (a terminal gets fewer, bigger columns). A tile shows its zoom by its ✕: click the % for 100%, hover for − and +. Drag a corner to resize a tile; ⌥-drag keeps its proportions."),
         ]),
         Section(title: "Keyboard defaults", items: [

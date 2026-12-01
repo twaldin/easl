@@ -110,7 +110,7 @@ final class CanvasDocumentView: NSView {
     }
 }
 
-/// Pinch and keyboard zoom go to 400%; automatic jumps (fit, Go to, present) stop at 100%.
+/// The board's zoom limit is a local preference. Fit jumps never zoom in past actual size.
 /// Below `liveThreshold` tiles become cards and release resources.
 /// The viewport only moves on user input, never in response to agents.
 @MainActor
@@ -128,6 +128,13 @@ final class CanvasView: NSScrollView {
         get { UserDefaults.standard.bool(forKey: lassoDefaultsKey) }
         set { UserDefaults.standard.set(newValue, forKey: lassoDefaultsKey) }
     }
+
+    static var allowBoardZoomPast100: Bool {
+        get { UserDefaults.standard.bool(forKey: "canvas.allowBoardZoomPast100") }
+        set { UserDefaults.standard.set(newValue, forKey: "canvas.allowBoardZoomPast100") }
+    }
+
+    private static var boardZoomLimit: CGFloat { allowBoardZoomPast100 ? 4 : jumpMaxZoom }
 
     let board: Board
     let document = CanvasDocumentView(frame: NSRect(x: 0, y: 0, width: CanvasDocumentView.extent, height: CanvasDocumentView.extent))
@@ -249,7 +256,7 @@ final class CanvasView: NSScrollView {
         autohidesScrollers = true
         allowsMagnification = true
         minMagnification = 0.1
-        maxMagnification = 4.0
+        maxMagnification = Self.boardZoomLimit
         drawsBackground = false
         addSubview(grid, positioned: .below, relativeTo: contentView)
         addSubview(attention)
@@ -1943,7 +1950,7 @@ final class CanvasView: NSScrollView {
 
     /// Shows a viewport `viewport` reported earlier (Navigate Back/Forward).
     func show(_ viewport: Viewport) {
-        apply(Layout.Jump(zoom: viewport.zoom, origin: CGPoint(x: viewport.rect.x + CanvasDocumentView.origin.x, y: viewport.rect.y + CanvasDocumentView.origin.y)))
+        apply(Layout.Jump(zoom: min(viewport.zoom, maxMagnification), origin: CGPoint(x: viewport.rect.x + CanvasDocumentView.origin.x, y: viewport.rect.y + CanvasDocumentView.origin.y)))
     }
 
     /// Scrolling that reaches the canvas (`CanvasWheel`): a wheel notch pans a useful distance,
@@ -1986,6 +1993,13 @@ final class CanvasView: NSScrollView {
         let visible = documentVisibleRect
         setMagnification(min(maxMagnification, max(minMagnification, scale)), centeredAt: NSPoint(x: visible.midX, y: visible.midY))
         scheduleLiveness()
+    }
+
+    func updateBoardZoomLimit() {
+        let limit = Self.boardZoomLimit
+        guard maxMagnification != limit else { return }
+        if magnification > limit { zoom(to: limit) }
+        maxMagnification = limit
     }
 
     /// ⌘= / ⌘-: the next browser-like zoom level (`Layout.zoomStep`).

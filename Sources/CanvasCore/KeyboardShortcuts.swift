@@ -170,6 +170,7 @@ public struct ShortcutAction: Equatable, Sendable {
         .init("zoomIn", "Zoom In", "View", "="),
         .init("zoomOut", "Zoom Out", "View", "-"),
         .init("zoomToFit", "Zoom to Fit", "View", "9"),
+        .init("toggleBoardZoomPast100", "Allow Board Zoom Past 100%", "View"),
         .init("increaseChromeText", "Increase Chrome Text Size", "View", "=", [.option, .command]),
         .init("decreaseChromeText", "Decrease Chrome Text Size", "View", "-", [.option, .command]),
         .init("resetChromeText", "Reset Chrome Text Size", "View", "0", [.option, .command]),

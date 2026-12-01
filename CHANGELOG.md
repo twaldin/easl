@@ -5,6 +5,7 @@ Each version's section is its GitHub release's notes.
 ## 0.3.11 (unreleased)
 
 - Watched and agent-driven browser tiles keep painting when the drawing app's window is on another Space.
+- **Allow Board Zoom Past 100%** in the View menu raises the manual zoom limit to 400%. It is off by default. Turn it off to bring all open boards back to 100% or less. Zoom to Fit, Go to, walkthrough steps, and mention reveals still zoom in only as far as 100%.
 
 ## 0.3.10
 
@@ -27,10 +28,6 @@ easl 0.3.10 makes boards with many question tiles zoom faster and reduces previe
 ## 0.3.9
 
 easl 0.3.9 keeps omp seats in easl tiles working after Anthropic's native compaction, with the app unchanged from 0.3.8 apart from the bundled omp extension. Hosts such as deckbox, where `scripts/offload-setup.sh` installs a separate extension copy, need the new `messages.ts` too.
-
-### Changes
-
-- **The board zooms in to 400%.** Pinch, ⌘-scroll and ⌘= went no further than 100%, so seeing a tile bigger meant changing its content zoom. They now go to 400% (⌘= steps 110, 125, 150, 175, 200, 300, 400%). Zoom to Fit, Go to, walkthrough steps and mention reveals still zoom in only as far as 100%.
 
 ### Fixed
 
