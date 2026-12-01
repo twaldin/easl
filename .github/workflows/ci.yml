@@ -41,6 +41,8 @@ jobs:
         run: python3 Tests/InitialRouting/run.py --bin-path "$(swift build --build-system native --show-bin-path)"
       - name: Native Move Escape regression
         run: python3 Tests/MoveEscape/run.py --bin-path "$(swift build --build-system native --show-bin-path)"
+      - name: Native Hyper hover regression
+        run: python3 Tests/HyperHover/run.py --bin-path "$(swift build --build-system native --show-bin-path)"
       - name: Native board zoom limit regression
         run: |
           work=$(mktemp -d /tmp/easl-zoom.XXXXXX)

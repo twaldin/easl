@@ -5,6 +5,7 @@ Each version's section is its GitHub release's notes.
 ## 0.3.11 (unreleased)
 
 - Watched and agent-driven browser tiles keep painting when the drawing app's window is on another Space.
+- Holding Hyper from an event-tap remapper (Superkey, Hyperkey) keeps the hover outline under the pointer as the mouse moves, instead of only until the first move.
 - **Allow Board Zoom Past 100%** in the View menu raises the manual zoom limit to 400%. It is off by default. Turn it off to bring all open boards back to 100% or less. Zoom to Fit, Go to, walkthrough steps, and mention reveals still zoom in only as far as 100%.
 
 ## 0.3.10
