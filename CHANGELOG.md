@@ -9,6 +9,7 @@ Each version's section is its GitHub release's notes.
 - File › New Video Tile… picks a video in the board's folder. Files dropped from Finder onto a local board open where they land: videos in video tiles, pages and PDFs in browser tiles, images in image tiles, and anything else as code.
 - Agents open files the way a ⌘-click does with `easl open <path[:N[-M]]>` (new `view.open_file` method). In a terminal tile, `open report.pdf` and `open demo.mp4` do the same; files the board would show as code still go to the system's `open`. easld answers `view.open_file` with `unsupported`.
 - Holding Hyper from an event-tap remapper (Superkey, Hyperkey) keeps the hover outline under the pointer as the mouse moves, instead of only until the first move.
+- **Allow Board Zoom Past 100%** in the View menu raises the manual zoom limit to 400%. It is off by default. Turn it off to bring all open boards back to 100% or less. Zoom to Fit, Go to, walkthrough steps, and mention reveals still zoom in only as far as 100%.
 
 ## 0.3.10
 

@@ -83,9 +83,9 @@ Point the user at Help › easl Basics (⌥⌘/) for the same text in the app.
 
 ## Zoom and keys
 
-- ⌘9 fits everything (or the largest cluster); ⌘0 is 100% (the selection at 100%); ⌘= and ⌘- step 10–100%.
+- ⌘9 fits everything (or the largest cluster); ⌘0 is 100% (the selection at 100%). ⌘= and ⌘- step through 10–100% by default. View › Allow Board Zoom Past 100% raises the limit to 400% and is off by default.
   Below about 30% (terminals 15%) tiles show as cards; zooming in brings them back live.
-- **Bigger text**: board zoom stops at 100%, so the user zooms a tile's content instead, in place: ⌃⌘= / ⌃⌘- step the selected tile (else the one with the keyboard) through 25–500% and ⌃⌘0 puts it back at 100% (Object › Content Zoom, also in its right-click menu). The tile keeps its size and its content reflows (a terminal gets fewer, bigger columns).
+- **Bigger text in one tile**: ⌃⌘= / ⌃⌘- step the selected tile's content (else the one with the keyboard) through 25–500% and ⌃⌘0 puts it back at 100% (Object › Content Zoom, also in its right-click menu). The tile keeps its size and its content reflows (a terminal gets fewer, bigger columns).
   The title bar shows `−  150%  +` left of the ✕: the % whenever it isn't 100% (a click resets it), − and + on hover or selection. Corner drag resizes; ⌥-drag resizes keeping proportions. A zoomed-in tile stays live further out.
 - ⌘P Go to (tiles, files, `@symbols`, and while typing a note's headings; `core.py:120` opens at a line; ⌘P again selects the query, Esc closes; an agent's terminal is framed with its follow tile when both fit); ⌘T new terminal; ⌘W close the selection (a terminal asks first; Close is ⌘⌫); ⌘G group; ⌘F find in a code tile; ⌥⌘-arrows step (see Reading a board).
 - Right-click empty board for New Terminal Here, New Note Here and New Browser Here; File › New … puts them in the view. File › New Video Tile… picks a video in the board's folder. Files dropped from Finder open where they land, as a ⌘-click would show them (images in image tiles).

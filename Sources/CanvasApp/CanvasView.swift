@@ -116,7 +116,8 @@ final class CanvasDocumentView: NSView {
     }
 }
 
-/// Zoom is capped at 100%; below `liveThreshold` tiles become cards and release resources.
+/// The board's zoom limit is a local preference. Fit jumps never zoom in past actual size.
+/// Below `liveThreshold` tiles become cards and release resources.
 /// The viewport only moves on user input, never in response to agents.
 @MainActor
 final class CanvasView: NSScrollView {
@@ -133,6 +134,13 @@ final class CanvasView: NSScrollView {
         get { UserDefaults.standard.bool(forKey: lassoDefaultsKey) }
         set { UserDefaults.standard.set(newValue, forKey: lassoDefaultsKey) }
     }
+
+    static var allowBoardZoomPast100: Bool {
+        get { UserDefaults.standard.bool(forKey: "canvas.allowBoardZoomPast100") }
+        set { UserDefaults.standard.set(newValue, forKey: "canvas.allowBoardZoomPast100") }
+    }
+
+    private static var boardZoomLimit: CGFloat { allowBoardZoomPast100 ? 4 : jumpMaxZoom }
 
     let board: Board
     let document = CanvasDocumentView(frame: NSRect(x: 0, y: 0, width: CanvasDocumentView.extent, height: CanvasDocumentView.extent))
@@ -255,7 +263,7 @@ final class CanvasView: NSScrollView {
         autohidesScrollers = true
         allowsMagnification = true
         minMagnification = 0.1
-        maxMagnification = 1.0
+        maxMagnification = Self.boardZoomLimit
         drawsBackground = false
         addSubview(grid, positioned: .below, relativeTo: contentView)
         addSubview(attention)
@@ -1979,7 +1987,7 @@ final class CanvasView: NSScrollView {
 
     /// Shows a viewport `viewport` reported earlier (Navigate Back/Forward).
     func show(_ viewport: Viewport) {
-        apply(Layout.Jump(zoom: viewport.zoom, origin: CGPoint(x: viewport.rect.x + CanvasDocumentView.origin.x, y: viewport.rect.y + CanvasDocumentView.origin.y)))
+        apply(Layout.Jump(zoom: min(viewport.zoom, maxMagnification), origin: CGPoint(x: viewport.rect.x + CanvasDocumentView.origin.x, y: viewport.rect.y + CanvasDocumentView.origin.y)))
     }
 
     /// Scrolling that reaches the canvas (`CanvasWheel`): a wheel notch pans a useful distance,
@@ -1998,6 +2006,24 @@ final class CanvasView: NSScrollView {
             let point = event.window == nil ? window?.convertPoint(fromScreen: event.locationInWindow) ?? event.locationInWindow : event.locationInWindow
             zoom(by: factor, around: contentView.convert(point, from: nil))
         }
+    }
+
+    override func magnify(with event: NSEvent) {
+        let limit = maxMagnification
+        guard limit == Self.jumpMaxZoom else { return super.magnify(with: event) }
+        let before = currentJump
+        if before.zoom == limit, event.phase == .changed, event.magnification > 0 { return }
+
+        super.magnify(with: event)
+        let after = currentJump
+        guard after.zoom > limit else { return }
+        // Keep AppKit's in-range motion and remove only the part past the cap around its anchor.
+        let fraction = (1 / limit - 1 / before.zoom) / (1 / after.zoom - 1 / before.zoom)
+        let origin = NSPoint(x: before.origin.x + (after.origin.x - before.origin.x) * fraction,
+                             y: before.origin.y + (after.origin.y - before.origin.y) * fraction)
+        magnification = limit
+        contentView.setBoundsOrigin(origin)
+        reflectScrolledClipView(contentView)
     }
 
     /// Moves the content by `delta` screen points (positive y: down): a wheel notch, a middle-button
@@ -2024,9 +2050,17 @@ final class CanvasView: NSScrollView {
         scheduleLiveness()
     }
 
+    func updateBoardZoomLimit() {
+        let limit = Self.boardZoomLimit
+        guard maxMagnification != limit else { return }
+        if magnification > limit { zoom(to: limit) }
+        maxMagnification = limit
+    }
+
     /// ⌘= / ⌘-: the next browser-like zoom level (`Layout.zoomStep`).
     func zoomStep(in zoomIn: Bool) {
-        zoom(to: Layout.zoomStep(from: magnification, in: zoomIn, limits: minMagnification...maxMagnification))
+        let next = Layout.zoomStep(from: magnification, in: zoomIn, limits: minMagnification...maxMagnification)
+        if next != magnification { zoom(to: next) }
     }
 
     /// The part of the viewport clear of the toolbar and tray, in canvas coordinates: where new
@@ -2066,12 +2100,14 @@ final class CanvasView: NSScrollView {
     static let jumpPadding: CGFloat = 20
     /// Below this, a target too tall to read when fitted whole fits its width instead.
     static let readableZoom: CGFloat = 0.5
+    /// The most a jump (fit, Go to, present, reveal) zooms in; only the user zooms past it.
+    static let jumpMaxZoom: CGFloat = 1
 
     /// Zooms (at most to 100%) so a document rect fills the viewport clear of the chrome,
     /// centered. `readable`: a tall target fits its width and shows its top instead of shrinking
     /// below `readableZoom` (objects; not Zoom to Fit, which must show everything).
     func fit(_ rect: NSRect, readable: Bool = false) {
-        apply(Layout.fit(rect, in: clearArea, padding: Self.fitPadding, zoom: minMagnification...maxMagnification,
+        apply(Layout.fit(rect, in: clearArea, padding: Self.fitPadding, zoom: minMagnification...Self.jumpMaxZoom,
                          readable: readable ? Self.readableZoom : nil))
     }
 
@@ -2232,7 +2268,7 @@ final class CanvasView: NSScrollView {
         let from = viewport
         navigationDepth += 1
         apply(Layout.revealMention(rect, readable: readable, from: currentJump, clear: clearArea, padding: Self.jumpPadding / magnification,
-                                   zoom: minMagnification...maxMagnification))
+                                   zoom: minMagnification...Self.jumpMaxZoom))
         setSelection(Set(reveal.objects))
         navigationDepth -= 1
         guard let tile else {
@@ -2366,7 +2402,7 @@ final class CanvasView: NSScrollView {
     /// when larger than the view (`Layout.present`). A walkthrough's `stop` is fitted like Go to
     /// when the view is zoomed out below readable (`Layout.presentStop`).
     func present(_ id: ObjectID, stop: Bool = false) {
-        let padding = Self.jumpPadding / magnification, limits = minMagnification...maxMagnification
+        let padding = Self.jumpPadding / magnification, limits = minMagnification...Self.jumpMaxZoom
         guard let rect = landing(id, padding: padding) else { return }
         apply(stop ? Layout.presentStop(rect, from: currentJump, clear: clearArea, padding: padding, fitPadding: Self.fitPadding, zoom: limits, readable: Self.readableZoom)
                    : Layout.present(rect, from: currentJump, clear: clearArea, padding: padding, zoom: limits, readable: Self.readableZoom))

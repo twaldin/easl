@@ -235,7 +235,7 @@ public enum Layout {
     /// `readable`: the mention is a part of a tile (a line, a block) that only a live tile can
     /// scroll to and flash, so below that zoom `rect` is fitted at `readable`…the most instead,
     /// like Go to; at or above it the zoom stays and a tile too big to show whole shows its top
-    /// left (the part is revealed inside it next). The zoom never goes past `limits` (100%).
+    /// left (the part is revealed inside it next). A reveal never increases zoom past `limits`.
     public static func revealMention(_ rect: CGRect, readable: CGFloat?, from jump: Jump, clear: CGRect, padding: CGFloat, zoom limits: ClosedRange<CGFloat>) -> Jump {
         if let readable, jump.zoom < readable {
             return fit(rect, in: clear, padding: padding, zoom: min(readable, limits.upperBound)...limits.upperBound)

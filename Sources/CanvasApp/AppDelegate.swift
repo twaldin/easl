@@ -572,6 +572,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let board = controller.board
         let newWindow = controllers[board.id] == nil
         if let window = controller.window { cancelHeldManualClose(window) }
+        controller.canvas.updateBoardZoomLimit()
         controller.isBoardOpen = true
         controller.window?.isExcludedFromWindowsMenu = false
         controllers[board.id] = controller
@@ -1379,6 +1380,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func registerRemoteWindow(_ controller: CanvasWindowController, key: String, as use: RemoteWindow) {
+        controller.canvas.updateBoardZoomLimit()
         remoteControllers[key] = controller
         controller.canvas.scheduleOpeningView()
         controller.onNextNeedsYou = { [weak self] from in self?.goToNextNeedsYou(from: from) }
@@ -1665,6 +1667,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func toggleGetStarted(_ sender: Any?) { keyController?.toggleGetStarted(sender) }
     @objc func toggleCanvasChrome(_ sender: Any?) { keyController?.toggleCanvasChrome(sender) }
     @objc func toggleLassoSelection(_ sender: Any?) { keyController?.toggleLassoSelection(sender) }
+    @objc func toggleBoardZoomPast100(_ sender: Any?) {
+        CanvasView.allowBoardZoomPast100.toggle()
+        for controller in controllers.values { controller.canvas.updateBoardZoomLimit() }
+        for controller in remoteControllers.values { controller.canvas.updateBoardZoomLimit() }
+    }
     @objc func exitGroup(_ sender: Any?) { keyController?.exitGroup(sender) }
     @objc func togglePerformanceHUD(_ sender: Any?) { MetricsHUD.shared.toggle() }
     @objc func undoCanvas(_ sender: Any?) { keyController?.undoCanvas(sender) }
@@ -1954,6 +1961,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             item("Zoom In", #selector(zoomIn(_:))),
             item("Zoom Out", #selector(zoomOut(_:))),
             item("Zoom to Fit", #selector(zoomToFit(_:))),
+            item("Allow Board Zoom Past 100%", #selector(toggleBoardZoomPast100(_:))),
             .separator(),
             item("Increase Chrome Text Size", #selector(increaseChromeText(_:))),
             item("Decrease Chrome Text Size", #selector(decreaseChromeText(_:))),
@@ -1993,6 +2001,9 @@ extension AppDelegate: NSMenuItemValidation {
     /// Menu items that don't apply now are disabled (the board window decides).
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         switch item.action {
+        case #selector(toggleBoardZoomPast100(_:)):
+            item.state = CanvasView.allowBoardZoomPast100 ? .on : .off
+            return true
         case #selector(increaseChromeText(_:)): return localRestore == nil && ChromeText.canStep(bigger: true)
         case #selector(decreaseChromeText(_:)): return localRestore == nil && ChromeText.canStep(bigger: false)
         case #selector(resetChromeText(_:)): return localRestore == nil && ChromeText.scale != ChromeTextScale.normal
