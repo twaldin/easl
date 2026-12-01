@@ -4,7 +4,8 @@ import CanvasCore
 @testable import CanvasApp
 
 /// Hyper from an event-tap remapper (Superkey, Hyperkey): flagsChanged carries ⌃⌥⇧⌘, but mouse
-/// moves carry no modifiers. The hover outline must follow the pointer until Hyper is released.
+/// moves carry no modifiers. The hover outline must follow the pointer until Hyper is released,
+/// and a key-down or click without Hyper proves a release the app missed.
 @main
 @MainActor
 private enum HyperHover {
@@ -17,23 +18,32 @@ private enum HyperHover {
         }
     }
 
+    /// Marks the test's own flagsChanged (key code) and mouse events (event number).
+    private static let tag = 0x4859
+
+    private static func isOurs(_ event: NSEvent) -> Bool {
+        switch event.type {
+        case .flagsChanged: event.keyCode == UInt16(tag)
+        case .mouseMoved: event.eventNumber == tag
+        default: false
+        }
+    }
+
     /// Dispatches the app's queued events until it is idle, dropping pointer moves and modifier
-    /// changes the test didn't synthesize: on a CI runner the real pointer and modifiers (a move
-    /// under the window, the modifier sync when the app activates) would move or clear the
-    /// outline under test. A dequeued event's timestamp can differ from the posted one by rounding.
-    private static func pump(_ synthesized: NSEvent? = nil) {
+    /// changes the test didn't post: on a CI runner the real pointer and modifiers (a move under
+    /// the window, the modifier sync when the app activates) would move or clear the outline under test.
+    private static func pump() {
         while let queued = NSApp.nextEvent(matching: .any, until: Date(timeIntervalSinceNow: 0.02),
                                            inMode: .default, dequeue: true) {
-            let input = queued.type == .flagsChanged || queued.type == .mouseMoved
-            let ours = synthesized.map { queued.type == $0.type && abs(queued.timestamp - $0.timestamp) < 0.001 } ?? false
-            if input && !ours { continue }
+            if (queued.type == .flagsChanged || queued.type == .mouseMoved) && !isOurs(queued) { continue }
             NSApp.sendEvent(queued)
         }
     }
 
-    private static func post(_ event: NSEvent) {
-        NSApp.postEvent(event, atStart: false)
-        pump(event)
+    /// Queues every event before pumping, so a mouse-down's tracking loop finds its mouse-up.
+    private static func post(_ events: NSEvent...) {
+        for event in events { NSApp.postEvent(event, atStart: false) }
+        pump()
     }
 
     static func main() async throws {
@@ -48,6 +58,7 @@ private enum HyperHover {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let board = Board(id: "hyper-hover-\(scenario)", root: root)
         let object = board.create(type: .terminal, props: .object([:]), frame: Frame(x: -420, y: 65, w: 500, h: 250))
+        let other = board.create(type: .terminal, props: .object([:]), frame: Frame(x: 150, y: 65, w: 220, h: 250))
         let canvas = CanvasView(board: board, viewport: nil)
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 650),
                               styleMask: [.titled], backing: .buffered, defer: false)
@@ -72,28 +83,36 @@ private enum HyperHover {
         monitor.install()
         defer { withExtendedLifetime(monitor) {} }
 
-        let tile = canvas.tiles[object.id]!
-        func point(_ x: CGFloat, _ y: CGFloat) -> NSPoint { tile.content.convert(NSPoint(x: x, y: y), to: nil) }
+        let tile = canvas.tiles[object.id]!, otherTile = canvas.tiles[other.id]!
+        func point(_ x: CGFloat, _ y: CGFloat, on tile: TileFrameView = tile) -> NSPoint {
+            tile.content.convert(NSPoint(x: x, y: y), to: nil)
+        }
         try require(canvas.tile(atWindowPoint: point(50, 80))?.0 === tile, "Setup: the Hyper point must land on the tile")
+        try require(canvas.tile(atWindowPoint: point(50, 80, on: otherTile))?.0 === otherTile, "Setup: the second point must land on the second tile")
+        func event(_ type: NSEvent.EventType, at location: NSPoint) -> NSEvent {
+            NSEvent.mouseEvent(with: type, location: location, modifierFlags: [],
+                               timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                               context: nil, eventNumber: tag, clickCount: type == .mouseMoved ? 0 : 1,
+                               pressure: type == .leftMouseDown ? 1 : 0)!
+        }
         func flags(_ flags: NSEvent.ModifierFlags, at location: NSPoint) {
             DevInput.pointer = location
             post(NSEvent.keyEvent(with: .flagsChanged, location: location, modifierFlags: flags,
                                   timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
-                                  context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: 0)!)
+                                  context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false,
+                                  keyCode: UInt16(tag))!)
         }
-        func move(to location: NSPoint) {
-            post(NSEvent.mouseEvent(with: .mouseMoved, location: location, modifierFlags: [],
-                                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
-                                    context: nil, eventNumber: 0, clickCount: 0, pressure: 0)!)
-        }
+        func move(to location: NSPoint) { post(event(.mouseMoved, at: location)) }
 
         flags(HyperMonitor.hyper, at: point(50, 80))
-        try require(canvas.overlay.outline != nil, "Holding Hyper over a tile must outline it")
-        move(to: point(120, 140))
-        try require(canvas.overlay.outline != nil, "A mouse move without Hyper flags must keep the outline while Hyper is held")
+        let first = canvas.overlay.outline
+        try require(first != nil, "Holding Hyper over a tile must outline it")
+        move(to: point(50, 80, on: otherTile))
+        try require(canvas.overlay.outline != nil && canvas.overlay.outline != first,
+                    "A mouse move without Hyper flags must move the outline to the tile under the pointer while Hyper is held")
         switch scenario {
         case "release":
-            flags([], at: point(120, 140))
+            flags([], at: point(50, 80, on: otherTile))
             try require(canvas.overlay.outline == nil, "Releasing Hyper must clear the outline")
             move(to: point(60, 90))
             try require(canvas.overlay.outline == nil, "A move after Hyper's release must not outline")
@@ -101,6 +120,21 @@ private enum HyperHover {
             NotificationCenter.default.post(name: NSApplication.didResignActiveNotification, object: app)
             move(to: point(60, 90))
             try require(canvas.overlay.outline == nil, "A move after the app resigns active must not keep a stale Hyper outline")
+        case "key":
+            // F13: a key without Hyper that neither the canvas nor a terminal acts on.
+            post(NSEvent.keyEvent(with: .keyDown, location: point(50, 80, on: otherTile), modifierFlags: [],
+                                  timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                                  context: nil, characters: "\u{F710}", charactersIgnoringModifiers: "\u{F710}",
+                                  isARepeat: false, keyCode: 105)!)
+            try require(canvas.overlay.outline == nil, "A key without Hyper must clear an outline whose release was missed")
+            move(to: point(60, 90))
+            try require(canvas.overlay.outline == nil, "A move after a key without Hyper must not outline")
+        case "click":
+            let location = point(50, 80, on: otherTile)
+            post(event(.leftMouseDown, at: location), event(.leftMouseUp, at: location))
+            try require(canvas.overlay.outline == nil, "A click without Hyper must clear an outline whose release was missed")
+            move(to: point(60, 90))
+            try require(canvas.overlay.outline == nil, "A move after a click without Hyper must not outline")
         default:
             fatalError("unknown scenario \(scenario)")
         }

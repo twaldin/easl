@@ -55,7 +55,7 @@ def main():
                            XDG_CONFIG_HOME=temporary, EASL_NO_ACTIVATE="1")
         environment.pop("EASL_ROOT", None)
         try:
-            for scenario in ("release", "resign"):
+            for scenario in ("release", "resign", "key", "click"):
                 result = subprocess.run([str(executable), scenario], cwd=root, env=environment,
                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=30)
                 print(result.stdout, end="", flush=True)
