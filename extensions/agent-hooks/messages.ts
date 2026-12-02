@@ -298,11 +298,11 @@ export const renderCard: MessageRenderer<CardDetails> = (message, { expanded }, 
       if (drawn?.width === width) return drawn.lines;
       // One column of padding each side, as omp's card.
       const inner = Math.max(1, width - 2);
-      const glyph = theme.styledSymbol("tool.irc", "accent");
-      const title = notice ? from : `IRC ${theme.nav.back} ${from}`;
+      const glyph = theme.fg("accent", theme.symbols.symbol("tool.irc"));
+      const title = notice ? from : `IRC ${theme.symbols.symbol("nav.back")} ${from}`;
       const room = inner - Bun.stringWidth(glyph) - 1;
       const meta = Bun.stringWidth(title) + 1 + Bun.stringWidth(age) <= room ? ` ${theme.fg("dim", age)}` : "";
-      const quote = `  ${theme.fg("dim", theme.md.quoteBorder)} `;
+      const quote = `  ${theme.fg("dim", theme.symbols.symbol("md.quoteBorder"))} `;
       const columns = Math.min(CARD_ROW_COLUMNS, inner - Bun.stringWidth(quote));
       const shown = expanded ? CARD_ROWS.unfolded : CARD_ROWS.folded;
       const hidden = rows.length - shown;

@@ -1912,11 +1912,9 @@ final class CanvasWindow: NSWindow {
             deliveringContentWheel = true
             defer { deliveringContentWheel = false }
             if let webView = responder as? WKWebView {
-                guard let cg = event.cgEvent?.copy() else { return }
                 let point = PageWheelHandoff.point(root.convert(target.point, to: nil),
                     first: target.pageFallback?.first == PageWheelID(event), in: webView)
-                cg.location = CGPoint(x: point.x, y: (NSScreen.screens.first?.frame.height ?? 0) - point.y)
-                guard let pinned = NSEvent(cgEvent: cg) else { return }
+                guard let pinned = PageWheelHandoff.pinned(event, at: point) else { return }
                 SurfaceEventQueue.adopt(pinned)
                 responder.scrollWheel(with: pinned)
             } else {

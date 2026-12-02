@@ -11,14 +11,17 @@ import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "RemoteClosedBoard"))
-from native import DRIVER, capture, end_session
+from native import DRIVER, SESSION, capture, end_session
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--app", required=True, type=Path, help="A prebuilt easl.app; this runner never builds the app.")
     parser.add_argument("--out", type=Path, help="Keep the native capture, capture receipts, and app log in this directory.")
+    parser.add_argument("--window-wheel", action="store_true", help="Check a WindowServer line wheel on a nested scroller and its edge.")
     args = parser.parse_args()
+    if args.window_wheel and os.environ.get("EASL_GUI_GUEST") != "agent-gui":
+        parser.error("--window-wheel activates the scratch app; run only in the claimed agent-gui guest.")
     root = Path(__file__).resolve().parents[2]
     app = args.app.resolve(strict=True)
     if not Path(DRIVER).is_file():
@@ -28,12 +31,14 @@ def main():
     with tempfile.TemporaryDirectory(prefix="easl-browser-scroll-", dir="/tmp") as temporary:
         home = Path(temporary)
         pixels = home / "pixels"
-        subprocess.run(["xcrun", "swiftc", str(Path(__file__).with_name("Pixels.swift")),
-                        "-framework", "AppKit", "-o", str(pixels)], check=True)
+        if not args.window_wheel:
+            subprocess.run(["xcrun", "swiftc", str(Path(__file__).with_name("Pixels.swift")),
+                            "-framework", "AppKit", "-o", str(pixels)], check=True)
         board_root = home / "board"
         board_root.mkdir()
         page = board_root / "scroll.html"
-        page.write_text("""<!doctype html><meta charset="utf-8"><title>Scrolling regression</title>
+        if not args.window_wheel:
+            page.write_text("""<!doctype html><meta charset="utf-8"><title>Scrolling regression</title>
 <style>html,body{margin:0}main{position:relative;width:3600px;height:9000px;
 background:repeating-linear-gradient(#fff 0 199px,#ddd 200px)}
 html{scrollbar-width:none}::-webkit-scrollbar{display:none}
@@ -41,6 +46,11 @@ html{scrollbar-width:none}::-webkit-scrollbar{display:none}
 border:4px solid #f0f;box-sizing:border-box}
 #start{top:0;left:0}#end{bottom:0;right:0}</style>
 <main><div id="start">START</div><div id="end">END</div></main>""")
+        else:
+            page.write_text("""<!doctype html><meta charset="utf-8"><title>Nested wheel target</title>
+<style>body{margin:0}#nested{position:absolute;right:6%;top:22%;width:40%;height:60%;overflow:auto}
+article{height:2500px;background:repeating-linear-gradient(#368 0 100px,#cde 100px 200px)}</style>
+<div id="nested"><article>Nested wheel target</article></div>""")
         environment = dict(os.environ, EASL_DEV_HOME=str(home), EASL_DEV_APP=str(app),
                            XDG_CONFIG_HOME=str(home), EASL_DEV_FRAME="100 100 800 600")
 
@@ -73,6 +83,8 @@ border:4px solid #f0f;box-sizing:border-box}
             visible = viewport["rect"]
             frame = {"x": visible["x"] + 20, "y": visible["y"] + 80,
                      "w": visible["w"] * 2, "h": visible["h"] * 3}
+            if args.window_wheel:
+                frame = {"x": visible["x"] + 110, "y": visible["y"] + 95, "w": 480, "h": 350}
             tile = call("object.create", {"board": board, "type": "browser", "frame": frame,
                                           "props": {"url": page.as_uri(), "title": "Scrolling regression"}})["object"]
             surface = tile["id"]
@@ -95,6 +107,53 @@ border:4px solid #f0f;box-sizing:border-box}
                 time.sleep(0.05)
             else:
                 raise RuntimeError("The native scroll fixture did not report its selected window")
+            if args.window_wheel:
+                def get_page(expression):
+                    return call("browser.eval", {"surface_id": surface, "script": expression}, browser=True)["value"]
+
+                def board_pose():
+                    return call("view.get", {"board": board})["viewport"]
+
+                def offset():
+                    return get_page("document.getElementById('nested').scrollTop")
+
+                point = get_page("""(() => {
+const target = document.getElementById('nested');
+const r = target.getBoundingClientRect(), x = r.x + r.width/2, y = r.y + r.height/2;
+return {x,y,hit:target.contains(document.elementFromPoint(x,y)),room:target.scrollHeight-target.clientHeight};
+})()""")
+                assert point["hit"] and point["room"] > 200, point
+                viewport = board_pose()
+                rect, zoom = viewport["rect"], viewport["zoom"]
+                x = (frame["x"] - rect["x"] + point["x"]) * zoom
+                y = (frame["y"] - rect["y"] + frame["h"] - page_viewport["height"] + point["y"]) * zoom
+                destination = args.out or home
+                receipt = capture(home, window, destination / "window-wheel-before.png")
+
+                def scroll(direction):
+                    scale = receipt["screenshot_scale"]
+                    result = subprocess.check_output([DRIVER, "call", "scroll", json.dumps({
+                        "pid": receipt["pid"], "window_id": window, "session": SESSION,
+                        "x": round(x * scale), "y": round((y + selected["contentTop"]) * scale),
+                        "direction": direction, "by": "line", "amount": 1, "delivery_mode": "foreground",
+                    })], text=True, timeout=15)
+                    assert json.loads(result)["route"] == "global_input", result
+                    time.sleep(0.6)
+
+                start = offset()
+                scroll("down")
+                moved, after = offset(), board_pose()
+                capture(home, window, destination / "window-wheel-content.png")
+                assert moved > start and after == viewport, (start, moved, viewport, after)
+                scroll("up")
+                assert offset() == start == 0 and board_pose() == viewport
+                scroll("up")
+                edge = board_pose()
+                assert offset() == 0 and edge["rect"]["y"] < viewport["rect"]["y"], (viewport, edge)
+                capture(home, window, destination / "window-wheel-edge.png")
+                print(f"PASS WindowServer line wheel: nested y {start} → {moved} at fixed board origin; "
+                      f"fresh outward tick panned board y {viewport['rect']['y']} → {edge['rect']['y']}")
+                return
 
             print("Input: synthetic DevInput AppKit replay, not physical HID or momentum", flush=True)
 
