@@ -500,8 +500,11 @@ extension Board {
     @discardableResult
     public func openVideo(_ path: String, near source: ObjectID?, caller: ObjectID?, newTile: Bool = false) -> (object: CanvasObject, existing: Bool) {
         let here = source.flatMap { objects[$0]?.frame }
-        let wanted = newTile ? nil : playedFile(path)
-        let shown = objects.values.filter { $0.type == .video && wanted != nil && $0.props["path"]?.string.flatMap(playedFile) == wanted }
+        var areas: BoardAreas?
+        let wanted = newTile ? nil : playedFile(path, areas: &areas)
+        let shown = wanted == nil ? [] : objects.values.filter {
+            $0.type == .video && $0.props["path"]?.string.flatMap { playedFile($0, areas: &areas) } == wanted
+        }
         if let reused = shown.min(by: { (here.map($0.frame.centerDistance) ?? 0, $0.id) < (here.map($1.frame.centerDistance) ?? 0, $1.id) }) {
             return (reused, true)
         }
@@ -509,9 +512,10 @@ extension Board {
         return (create(type: .video, props: .object(["path": .string(path)]), frame: place(width: size.w, height: size.h, near: source), caller: caller), false)
     }
 
-    /// The file a video tile with `props.path` `path` plays (the `boardAsset` policy it reads through), nil when refused.
-    private func playedFile(_ path: String) -> String? {
-        try? HostLocalFile(HostFileRequest(source: .directory(root.path), policy: .boardAsset(path), bytes: false)).path
+    /// The file a video tile with `props.path` `path` plays (the `boardAsset` policy it reads
+    /// through), nil when refused. `areas` carries the worktree scan from one call to the next.
+    private func playedFile(_ path: String, areas: inout BoardAreas?) -> String? {
+        try? HostLocalFile(HostFileRequest(source: .directory(root.path), policy: .boardAsset(path), bytes: false), areas: &areas).path
     }
 
     /// A file the user ⌘-clicked in terminal `tile`, or an agent opened (`view.open_file`): a
