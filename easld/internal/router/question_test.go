@@ -88,6 +88,42 @@ func TestAQuestionIsCreatedOpenAskedByItsCallerAndSizedByItsProps(t *testing.T) 
 	}
 }
 
+func TestPostingAQuestionWarnsOnlyForRefusedImagePaths(t *testing.T) {
+	f := newFixture(t)
+	root := f.board.Root()
+	outside := filepath.Join(filepath.Dir(root), "outside.PNG")
+	if err := os.WriteFile(outside, []byte("outside"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "inside.png"), []byte("inside"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "escape.png")); err != nil {
+		t.Fatal(err)
+	}
+	created := f.result("object.create", map[string]any{"type": "question", "props": questionProps(map[string]any{
+		"context": []any{
+			map[string]any{"path": "inside.png"},
+			map[string]any{"path": "missing.png"},
+			map[string]any{"path": "../outside.PNG"},
+			map[string]any{"path": "escape.png"},
+			map[string]any{"path": "../outside.PNG", "lines": map[string]any{"start": 1.0, "end": 2.0}},
+			map[string]any{"path": "../outside.txt"},
+			map[string]any{"url": "https://example.com/outside.png"},
+		},
+	})})
+	warnings, _ := created["warnings"].([]any)
+	if len(warnings) != 2 {
+		t.Fatalf("expected warnings for the outside path and symlink, got %v", warnings)
+	}
+	for i, path := range []string{"../outside.PNG", "escape.png"} {
+		warning := warnings[i].(string)
+		if !strings.Contains(warning, path) || !strings.Contains(warning, "refused") || !strings.Contains(warning, "copy") {
+			t.Errorf("expected remedy for %s, got %q", path, warning)
+		}
+	}
+}
+
 func TestAQuestionCreateIsRefusedWithTheRulesMessage(t *testing.T) {
 	f := newFixture(t)
 	for want, props := range map[string]map[string]any{
@@ -405,11 +441,11 @@ func TestAWorktreeAgentsContextPathsMeanItsOwnCheckout(t *testing.T) {
 	ask := func(context []any, caller string) map[string]any {
 		return f.result("object.create", map[string]any{"type": "question", "board": b.ID(), "caller": caller, "props": map[string]any{
 			"question": "Review this change?", "options": []any{map[string]any{"id": "a", "label": "Yes"}}, "context": context,
-		}})["object"].(map[string]any)
+		}})
 	}
 	lines := func(start, end float64) map[string]any { return map[string]any{"start": start, "end": end} }
 
-	asked := ask([]any{map[string]any{"path": "src/a.ts", "lines": lines(3, 5)}, map[string]any{"path": "/etc/hosts"}, map[string]any{"url": "https://example.com"}}, agent)
+	asked := ask([]any{map[string]any{"path": "src/a.ts", "lines": lines(3, 5)}, map[string]any{"path": "/etc/hosts"}, map[string]any{"url": "https://example.com"}}, agent)["object"].(map[string]any)
 	want := []any{map[string]any{"path": filepath.Join(worktree, "src", "a.ts"), "lines": lines(3, 5)}, map[string]any{"path": "/etc/hosts"}, map[string]any{"url": "https://example.com"}}
 	if got := propsOf(asked)["context"]; !model.Equal(got, want) {
 		t.Errorf("create: %v, want %v", got, want)
@@ -420,8 +456,21 @@ func TestAWorktreeAgentsContextPathsMeanItsOwnCheckout(t *testing.T) {
 		t.Errorf("update: %v", got)
 	}
 	// From the board's own checkout a relative path stays board-relative.
-	if got := propsOf(ask([]any{map[string]any{"path": "src/a.ts"}}, home))["context"]; !model.Equal(got, []any{map[string]any{"path": "src/a.ts"}}) {
+	if got := propsOf(ask([]any{map[string]any{"path": "src/a.ts"}}, home)["object"].(map[string]any))["context"]; !model.Equal(got, []any{map[string]any{"path": "src/a.ts"}}) {
 		t.Errorf("from the board's checkout: %v", got)
+	}
+
+	image := filepath.Join("src", "chart.png")
+	copyPath := filepath.Join(b.Root(), image)
+	if err := os.WriteFile(copyPath, []byte("in the board root"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	warnings, _ := ask([]any{map[string]any{"path": image}}, agent)["warnings"].([]any)
+	if len(warnings) != 1 || !strings.Contains(warnings[0].(string), "absolute path") {
+		t.Errorf("the relative path points into the worktree, want a warning with the remedy, got %v", warnings)
+	}
+	if warnings := ask([]any{map[string]any{"path": copyPath}}, agent)["warnings"]; warnings != nil {
+		t.Errorf("the absolute path points inside the board root, got warnings %v", warnings)
 	}
 
 	f.result("object.update", map[string]any{"id": asked["id"], "props": map[string]any{"status": "answered", "answer": map[string]any{"option": "a"}}})

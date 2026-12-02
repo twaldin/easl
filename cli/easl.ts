@@ -864,14 +864,19 @@ async function ask(args: string[]): Promise<number> {
     } else {
       const params: Record<string, unknown> = { type: "question", props };
       if (last("board")) params.board = last("board");
+      const post = async () => {
+        const created = await client.call("object.create", params, ["board", "caller"]) as { object: QuestionObject; warnings?: string[] };
+        for (const warning of created.warnings ?? []) console.error(`warning: ${warning}`);
+        return created;
+      };
       if (!flags.has("wait")) {
-        show(await client.call("object.create", params, ["board", "caller"]));
+        show(await post());
         return 0;
       }
       // Subscribed before the create, to the board it lands on when that is known, else to every board: no update can be missed.
       const events = await openEvents(client.socketPath, last("board") ?? client.boardId);
       try {
-        const created = (await client.call("object.create", params, ["board", "caller"])) as { object: QuestionObject };
+        const created = await post();
         return await awaitQuestion(created.object.id, events);
       } finally {
         events.close();

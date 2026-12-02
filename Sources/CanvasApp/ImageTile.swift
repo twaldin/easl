@@ -250,7 +250,7 @@ final class ImageTile: NSView, TileContent {
 
     private static func hostFailure(_ error: HostFileError, path: String) -> String {
         switch error {
-        case .refused: "image path refused by host: \(path)"
+        case .refused: "Image path refused by host.\nIf the image is outside the board root, copy it into that folder on the host and use the copy's absolute path."
         case .notFound: "image not found on host: \(path)"
         case .tooLarge(let limit): "image too large on host (limit \(limit) bytes): \(path)"
         case .unreadable: "not a readable image on host: \(path)"
@@ -424,15 +424,19 @@ final class ImageTile: NSView, TileContent {
             image.drawUpright(in: rect)
         }
         if loaded, let failure {
-            let text = NSAttributedString(string: failure, attributes: [.font: NSFont.systemFont(ofSize: 12), .foregroundColor: picture == nil ? NSColor.secondaryLabelColor : NSColor.systemOrange])
+            let style = NSMutableParagraphStyle()
+            style.alignment = picture == nil ? .center : .left
+            let text = NSAttributedString(string: failure, attributes: [.font: NSFont.systemFont(ofSize: 12), .foregroundColor: picture == nil ? NSColor.secondaryLabelColor : NSColor.systemOrange, .paragraphStyle: style])
             if picture != nil {
                 let area = CGRect(x: 8, y: 8, width: max(0, bounds.width - 16), height: 40)
                 NSColor.textBackgroundColor.withAlphaComponent(0.9).setFill()
                 area.fill()
                 text.draw(with: area.insetBy(dx: 6, dy: 4), options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
             } else {
-                let size = text.size()
-                text.draw(at: CGPoint(x: max(8, (bounds.width - size.width) / 2), y: max(8, (pictureArea(bounds.size).height - size.height) / 2)))
+                let area = pictureArea(bounds.size).insetBy(dx: 8, dy: 8)
+                let height = ceil(text.boundingRect(with: area.size, options: .usesLineFragmentOrigin).height)
+                let rect = CGRect(x: area.minX, y: max(area.minY, area.midY - height / 2), width: area.width, height: min(height, area.height))
+                text.draw(with: rect, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
             }
         }
         guard let caption else { return }

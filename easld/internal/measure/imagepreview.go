@@ -83,6 +83,12 @@ func imageStamp(st unix.Stat_t) string {
 	return fmt.Sprintf("%d:%d:%d:%d:%d", st.Dev, st.Ino, st.Size, st.Mtim.Sec*1_000_000_000+st.Mtim.Nsec, st.Ctim.Sec*1_000_000_000+st.Ctim.Nsec)
 }
 
+// BoardImagePathRefused checks path authorization without opening or reading the image.
+func BoardImagePathRefused(root, input string) bool {
+	_, err := boardImagePath(root, input)
+	return err != nil
+}
+
 func boardImagePath(root, input string) (string, error) {
 	refused := func() (string, error) { return "", &SourceError{Kind: "refused"} }
 	if input == "" || strings.ContainsRune(input, 0) || strings.HasPrefix(input, "~") {

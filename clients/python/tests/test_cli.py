@@ -498,6 +498,19 @@ class CliAskTest(unittest.TestCase):
         )
         self.assertEqual(json.loads(result.stdout), {"object": question()})
 
+    def test_posting_prints_host_warnings_to_stderr_even_when_waiting(self) -> None:
+        warning = "../outside.png: image path refused by host"
+        posted = {"object": question(), "warnings": [warning]}
+        self.app.replies["object.create"] = posted
+        result = self.run_cli("Ship it?", "--context", "../outside.png")
+        self.assertEqual((result.returncode, result.stderr), (0, f"warning: {warning}\n"))
+        self.assertEqual(json.loads(result.stdout), posted)
+
+        self.app.pushes["object.create"] = [event("object.updated", question("answered", answer=ANSWER))]
+        waited = self.ask_and_wait("--context", "../outside.png")
+        self.assertEqual((waited.returncode, waited.stderr), (0, f"warning: {warning}\n"))
+        self.assertEqual(json.loads(waited.stdout)["option"], "b")
+
     def test_a_question_without_options_asks_for_a_note_and_a_bare_asker_has_no_host(self) -> None:
         result = self.run_cli("Name?", "--asker", "cos")
         self.assertEqual(result.returncode, 0, result.stderr)

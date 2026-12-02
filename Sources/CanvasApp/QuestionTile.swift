@@ -198,8 +198,7 @@ final class QuestionTile: NSView, TileContent, NSTextViewDelegate {
         return view as? CanvasView
     }
 
-    /// Context links, and the web links in the question's text, open beside the tile: code with
-    /// `Board.openForNavigation`, web pages with `Board.openLink`; an object is gone to where it is.
+    /// Context files and web links open beside the question or show the tile already displaying them.
     private func open(_ context: QuestionSpec.Context) {
         switch context {
         case .object(let id):
@@ -212,6 +211,10 @@ final class QuestionTile: NSView, TileContent, NSTextViewDelegate {
             } else {
                 ExternalOpen.open(url, because: "question \(object.id) context")
             }
+        case .path(let path, nil) where LocalImage.extensions.contains((path as NSString).pathExtension.lowercased()):
+            let image = board.objects.values.first { $0.type == .image && $0.props["path"]?.string == path }
+                ?? board.create(type: .image, props: .object(["path": .string(path)]), near: object.id)
+            onGoTo?(image.id)
         case .path(let path, let lines):
             let opened = board.openForNavigation(CodeAim(path: board.boardPath(path, linkRoot: board.root), range: lines), from: object.id)
             onOpenedCode?(opened.id, opened.existing)
