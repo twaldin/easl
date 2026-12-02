@@ -2,6 +2,10 @@
 
 Each version's section is its GitHub release's notes.
 
+## 0.3.12
+
+- Mouse-wheel gestures over browser tiles scroll the page before panning the board, including nested scrollers such as Google Docs on local and remote boards.
+
 ## 0.3.11
 
 - Watched and agent-driven browser tiles keep painting when the drawing app's window is on another Space.
