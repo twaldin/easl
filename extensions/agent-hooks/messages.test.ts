@@ -1,6 +1,5 @@
 // bun test extensions/agent-hooks — how an integration hands out-of-band messages to its agent.
 import { expect, test } from "bun:test";
-import type { Theme } from "@oh-my-pi/pi-coding-agent";
 import type { AgentMessage } from "../../clients/ts/src/index";
 import { acceptHeld, card, deliveryCards, forOmp, GUIDANCE, guided, noticeIds, submissionNotice, peerAddress, plan, recordedIds, renderCard, WakeBudget } from "./messages";
 
@@ -124,13 +123,18 @@ test("a non-native compaction summary does not move compacted-away guidance", ()
   expect(guided([summary], new Set(["gone"]), "g").map((m) => ("customType" in m ? m.customType : m.role))).toEqual([GUIDANCE, "compactionSummary"]);
 });
 
+const cardSymbols: Record<string, string> = { "tool.irc": "💬", "nav.back": "←", "md.quoteBorder": "│" };
+const cardTheme = {
+  fg: (_: string, text: string) => text,
+  symbols: { symbol: (key: string) => cardSymbols[key] ?? "" },
+} as unknown as Parameters<typeof renderCard>[2];
+
 test("a card draws as omp's IRC card: the sender, its age, the text quoted, three lines until unfolded", () => {
-  const theme = { fg: (_: string, text: string) => text, styledSymbol: () => "💬", nav: { back: "←" }, md: { quoteBorder: "│" } } as unknown as Theme;
   const sent = { role: "custom" as const, ...card([message({ tile: "obj_l", name: "lead", address: "lead@canvas", board: "brd_c" }, "one\n\ntwo\nthree\nfour\nfive")]), timestamp: Date.now() - 120_000 };
-  expect(renderCard(sent, { expanded: false }, theme)?.render(80)).toEqual([" 💬 IRC ← lead@canvas 2m ago ", "   │ one ", "   │ two ", "   │ three ", "   │ … +2 more lines "]);
-  expect(renderCard(sent, { expanded: true }, theme)?.render(80)).toHaveLength(6);
+  expect(renderCard(sent, { expanded: false }, cardTheme)?.render(80)).toEqual([" 💬 IRC ← lead@canvas 2m ago ", "   │ one ", "   │ two ", "   │ three ", "   │ … +2 more lines "]);
+  expect(renderCard(sent, { expanded: true }, cardTheme)?.render(80)).toHaveLength(6);
   // Narrow: every row fits.
-  for (const row of renderCard(sent, { expanded: false }, theme)?.render(12) ?? []) expect(Bun.stringWidth(row)).toBeLessThanOrEqual(12);
+  for (const row of renderCard(sent, { expanded: false }, cardTheme)?.render(12) ?? []) expect(Bun.stringWidth(row)).toBeLessThanOrEqual(12);
 });
 
 test("now steers a working agent and starts a turn when idle; next-turn never joins a running turn", () => {
@@ -184,13 +188,12 @@ test("a submission notice is not merged into a user or agent card", () => {
 });
 
 test("a submission notice draws native IDs, not a page title or payload", () => {
-  const theme = { fg: (_: string, text: string) => text, styledSymbol: () => "💬", nav: { back: "←" }, md: { quoteBorder: "│" } } as unknown as Theme;
   const sent = {
     role: "custom" as const,
     ...submissionNotice(noticeIds({ ...message({ html: "obj_p", name: "HOSTILE", board: "brd_c" }, "HOSTILE"), id: "msg_12345678", attribution: "html", kind: "html-submission-notice", mayStartTurn: true })!),
     timestamp: Date.now(),
   };
-  const lines = renderCard(sent, { expanded: false }, theme)?.render(120) ?? [];
+  const lines = renderCard(sent, { expanded: false }, cardTheme)?.render(120) ?? [];
   expect(lines[0]).toContain("HTML submission obj_p");
   expect(lines.join("\n")).not.toContain("IRC");
   expect(lines.join("\n")).not.toMatch(/[<>`\u2028\u2029]/);
