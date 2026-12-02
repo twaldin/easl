@@ -2,6 +2,7 @@ package router
 
 import (
 	"errors"
+	"fmt"
 	"math"
 	"path/filepath"
 	"sort"
@@ -15,6 +16,7 @@ import (
 	"github.com/twaldin/easl/easld/internal/measure"
 	"github.com/twaldin/easl/easld/internal/mention"
 	"github.com/twaldin/easl/easld/internal/model"
+	"github.com/twaldin/easl/easld/internal/question"
 	"github.com/twaldin/easl/easld/internal/route"
 	"github.com/twaldin/easl/easld/internal/store"
 )
@@ -137,6 +139,55 @@ func (r *Router) writeObject(method string, p map[string]any, from Conn) (any, e
 		result["created"] = method == "object.create"
 	}
 	return withApproximate(result, size), nil
+}
+
+type questionImageCheck struct {
+	requestID any
+	result    map[string]any
+	root      string
+	paths     []string
+}
+
+func (r *Router) questionImages(id any, result map[string]any) (questionImageCheck, bool) {
+	o := asMap(result["object"])
+	if o["type"] != string(model.Question) {
+		return questionImageCheck{}, false
+	}
+	var paths []string
+	for _, context := range question.Read(asMap(o["props"])).Context {
+		if context.Kind != "path" || context.Lines != nil {
+			continue
+		}
+		ext := filepath.Ext(context.Value)
+		if ext == filepath.Base(context.Value) {
+			continue
+		}
+		switch strings.ToLower(ext) {
+		case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".heic", ".heif", ".tif", ".tiff", ".bmp", ".svg", ".pdf":
+			paths = append(paths, context.Value)
+		}
+	}
+	if len(paths) == 0 {
+		return questionImageCheck{}, false
+	}
+	b, ok := r.reg.Containing(o["id"].(string))
+	if !ok {
+		return questionImageCheck{}, false
+	}
+	return questionImageCheck{requestID: id, result: result, root: b.Root(), paths: paths}, true
+}
+
+func (check questionImageCheck) reply() any {
+	warnings, _ := check.result["warnings"].([]any)
+	for _, path := range check.paths {
+		if measure.BoardImagePathRefused(check.root, path) {
+			warnings = append(warnings, fmt.Sprintf("%q: image path refused by host. If the image is outside the board root, copy it into that folder on the host and use its board-relative path.", path))
+		}
+	}
+	if len(warnings) > 0 {
+		check.result["warnings"] = warnings
+	}
+	return okReply(check.requestID, check.result)
 }
 
 // withApproximate adds `approximate: true` to a write's result when its fit rests on the glyph

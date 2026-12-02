@@ -88,6 +88,42 @@ func TestAQuestionIsCreatedOpenAskedByItsCallerAndSizedByItsProps(t *testing.T) 
 	}
 }
 
+func TestPostingAQuestionWarnsOnlyForRefusedImagePaths(t *testing.T) {
+	f := newFixture(t)
+	root := f.board.Root()
+	outside := filepath.Join(filepath.Dir(root), "outside.PNG")
+	if err := os.WriteFile(outside, []byte("outside"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "inside.png"), []byte("inside"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "escape.png")); err != nil {
+		t.Fatal(err)
+	}
+	created := f.result("object.create", map[string]any{"type": "question", "props": questionProps(map[string]any{
+		"context": []any{
+			map[string]any{"path": "inside.png"},
+			map[string]any{"path": "missing.png"},
+			map[string]any{"path": "../outside.PNG"},
+			map[string]any{"path": "escape.png"},
+			map[string]any{"path": "../outside.PNG", "lines": map[string]any{"start": 1.0, "end": 2.0}},
+			map[string]any{"path": "../outside.txt"},
+			map[string]any{"url": "https://example.com/outside.png"},
+		},
+	})})
+	warnings, _ := created["warnings"].([]any)
+	if len(warnings) != 2 {
+		t.Fatalf("expected warnings for the outside path and symlink, got %v", warnings)
+	}
+	for i, path := range []string{"../outside.PNG", "escape.png"} {
+		warning := warnings[i].(string)
+		if !strings.Contains(warning, path) || !strings.Contains(warning, "refused") || !strings.Contains(warning, "copy") {
+			t.Errorf("expected remedy for %s, got %q", path, warning)
+		}
+	}
+}
+
 func TestAQuestionCreateIsRefusedWithTheRulesMessage(t *testing.T) {
 	f := newFixture(t)
 	for want, props := range map[string]map[string]any{
