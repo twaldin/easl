@@ -78,7 +78,7 @@ All existing shortcuts are unchanged. **New** marks a default added with Keyboar
 | Window | Minimize | ⌘M |
 | Help | easl Basics | ⌥⌘/ |
 
-Other listed actions start unbound and can be recorded in Settings. This includes exports without an existing shortcut, Enter Group, Follow Files, Clear Mentions, Allow Board Zoom Past 100%, Clear Attention Markers, Lasso Selection, Exit Group, Performance HUD, and Get Started. **View ▸ Allow Board Zoom Past 100%** is off by default. Dynamic menus such as browser extensions, mention targets, and content zoom presets are not individual bindable actions.
+Other listed actions start unbound and can be recorded in Settings. This includes exports without an existing shortcut, Enter Group, Follow Files, Clear Mentions, Allow Board Zoom Past 100%, Allow Diagonal Board Scrolling, Clear Attention Markers, Lasso Selection, Exit Group, Performance HUD, and Get Started. **View ▸ Allow Board Zoom Past 100%** and **View ▸ Allow Diagonal Board Scrolling** are off by default. Dynamic menus such as browser extensions, mention targets, and content zoom presets are not individual bindable actions.
 
 **New Board Tab…** opens the same folder picker as **Open Board…** and the tab bar's + button. A board is a directory, so choosing an existing board brings it forward instead of making a duplicate. Diagram and question tiles have no manual creation menu. Agents create diagrams through the API and questions through `easl ask`.
 

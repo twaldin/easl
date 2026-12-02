@@ -140,6 +140,13 @@ final class CanvasView: NSScrollView {
         set { UserDefaults.standard.set(newValue, forKey: "canvas.allowBoardZoomPast100") }
     }
 
+    /// A trackpad pans the board along both axes at once instead of AppKit's dominant axis
+    /// (`usesPredominantAxisScrolling`). View menu, persisted, off by default.
+    static var allowDiagonalBoardScrolling: Bool {
+        get { UserDefaults.standard.bool(forKey: "canvas.allowDiagonalBoardScrolling") }
+        set { UserDefaults.standard.set(newValue, forKey: "canvas.allowDiagonalBoardScrolling") }
+    }
+
     private static var boardZoomLimit: CGFloat { allowBoardZoomPast100 ? 4 : jumpMaxZoom }
 
     let board: Board
@@ -264,6 +271,7 @@ final class CanvasView: NSScrollView {
         allowsMagnification = true
         minMagnification = 0.1
         maxMagnification = Self.boardZoomLimit
+        usesPredominantAxisScrolling = !Self.allowDiagonalBoardScrolling
         drawsBackground = false
         addSubview(grid, positioned: .below, relativeTo: contentView)
         addSubview(attention)
@@ -2055,6 +2063,10 @@ final class CanvasView: NSScrollView {
         guard maxMagnification != limit else { return }
         if magnification > limit { zoom(to: limit) }
         maxMagnification = limit
+    }
+
+    func updateDiagonalBoardScrolling() {
+        usesPredominantAxisScrolling = !Self.allowDiagonalBoardScrolling
     }
 
     /// ⌘= / ⌘-: the next browser-like zoom level (`Layout.zoomStep`).

@@ -699,11 +699,13 @@ python3 Tests/RemoteClosedBoard/run.py --checkout "$PWD" --viewer-home "$EASL_DE
   --root "$FIXTURE" --fixture-directory "$FIXTURE" --out "$FIXTURE/proof"
 ```
 
-### Board zoom limit
+### Board zoom limit and diagonal scrolling
 
-In a claimed Mac GUI guest, start `scripts/dev.sh` with a fresh `EASL_DEV_HOME` and an empty scratch board. Seed `{"dismissed":true}` in the home's `get-started.json` before launch so the board takes the shortcuts. Run `python3 Tests/BoardZoom/run.py` with that same home. CI runs the same test.
+In a claimed Mac GUI guest, start `scripts/dev.sh` with a fresh `EASL_DEV_HOME` and an empty scratch board. Seed `{"dismissed":true}` in the home's `get-started.json` before launch so the board takes the shortcuts. Run `python3 Tests/BoardZoom/run.py`, then `python3 Tests/BoardDiagonalScroll/run.py`, with that same home. CI runs the same tests.
 
-The test drives ⌘=, a pinch gesture, and **View ▸ Allow Board Zoom Past 100%** through input replay and reads `view.get`. The option is off by default. With it unset, nine key presses or forty pinch steps from 100% leave the viewport unchanged. With it on, the keys reach 400%. Turning it back off returns the viewport to 100% without another zoom gesture.
+The zoom test drives ⌘=, a pinch gesture, and **View ▸ Allow Board Zoom Past 100%** through input replay and reads `view.get`. The option is off by default. With it unset, nine key presses or forty pinch steps from 100% leave the viewport unchanged. With it on, the keys reach 400%. Turning it back off returns the viewport to 100% without another zoom gesture.
+
+The diagonal test replays a phased trackpad gesture over empty board, 20 steps of 20 points sideways and 10 down, and reads `view.get` once the board has stopped moving, about half a second after the last step. With **View ▸ Allow Diagonal Board Scrolling** unset, the viewport moves only sideways. With it on, it moves along both axes, about 2:1. Turned off again, it moves only sideways.
 
 ### Composer token editing
 

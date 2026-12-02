@@ -1672,6 +1672,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         for controller in controllers.values { controller.canvas.updateBoardZoomLimit() }
         for controller in remoteControllers.values { controller.canvas.updateBoardZoomLimit() }
     }
+    @objc func toggleDiagonalBoardScrolling(_ sender: Any?) {
+        CanvasView.allowDiagonalBoardScrolling.toggle()
+        for controller in controllers.values { controller.canvas.updateDiagonalBoardScrolling() }
+        for controller in remoteControllers.values { controller.canvas.updateDiagonalBoardScrolling() }
+    }
     @objc func exitGroup(_ sender: Any?) { keyController?.exitGroup(sender) }
     @objc func togglePerformanceHUD(_ sender: Any?) { MetricsHUD.shared.toggle() }
     @objc func undoCanvas(_ sender: Any?) { keyController?.undoCanvas(sender) }
@@ -1962,6 +1967,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             item("Zoom Out", #selector(zoomOut(_:))),
             item("Zoom to Fit", #selector(zoomToFit(_:))),
             item("Allow Board Zoom Past 100%", #selector(toggleBoardZoomPast100(_:))),
+            item("Allow Diagonal Board Scrolling", #selector(toggleDiagonalBoardScrolling(_:))),
             .separator(),
             item("Increase Chrome Text Size", #selector(increaseChromeText(_:))),
             item("Decrease Chrome Text Size", #selector(decreaseChromeText(_:))),
@@ -2003,6 +2009,9 @@ extension AppDelegate: NSMenuItemValidation {
         switch item.action {
         case #selector(toggleBoardZoomPast100(_:)):
             item.state = CanvasView.allowBoardZoomPast100 ? .on : .off
+            return true
+        case #selector(toggleDiagonalBoardScrolling(_:)):
+            item.state = CanvasView.allowDiagonalBoardScrolling ? .on : .off
             return true
         case #selector(increaseChromeText(_:)): return localRestore == nil && ChromeText.canStep(bigger: true)
         case #selector(decreaseChromeText(_:)): return localRestore == nil && ChromeText.canStep(bigger: false)

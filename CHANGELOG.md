@@ -2,6 +2,10 @@
 
 Each version's section is its GitHub release's notes.
 
+## 0.3.13 (unreleased)
+
+- **Allow Diagonal Board Scrolling** in the View menu lets a trackpad pan the board diagonally instead of along one direction at a time. It is off by default and applies to all open boards. Scrolling inside tiles is unchanged.
+
 ## 0.3.12
 
 - Mouse-wheel gestures over browser tiles scroll the page before panning the board, including nested scrollers such as Google Docs on local and remote boards.
