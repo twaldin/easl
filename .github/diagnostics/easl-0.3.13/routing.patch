@@ -1,0 +1,21 @@
+--- a/Tests/CanvasCoreTests/RoutingTests.swift
++++ b/Tests/CanvasCoreTests/RoutingTests.swift
+@@ -178,9 +178,16 @@
+ 
+     @Test func routingIsDeterministic() async throws {
+         let objects = try atlas()
+-        let first = await route(geometry(objects))
+-        let again = await route(geometry(objects.reversed()))
++        let original = geometry(objects)
++        let first = await route(original)
++        let reversed = geometry(objects.reversed())
++        let again = await route(reversed)
+         #expect(first.paths == again.paths && first.labels == again.labels)
++        if first.labels != again.labels,
++           let id = Set(first.labels.keys).union(again.labels.keys).sorted().first(where: { first.labels[$0] != again.labels[$0] }) {
++            let line = "ROUTE_MISMATCH uptime_ns=\(DispatchTime.now().uptimeNanoseconds) id=\(id) paths_match=\(first.paths == again.paths) first_size=\(String(describing: original.labelSizes[id])) again_size=\(String(describing: reversed.labelSizes[id])) first_label=\(String(describing: first.labels[id])) again_label=\(String(describing: again.labels[id]))\n"
++            FileHandle.standardError.write(Data(line.utf8))
++        }
+     }
+ 
+     @Test func theAtlasBoardRoutesWithoutSharedRunsArrowsThroughTilesOrCoveredLabels() async throws {

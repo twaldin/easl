@@ -1,0 +1,109 @@
+name: easl 0.3.13 diagnostic
+
+on:
+  push:
+    branches: [lane/easl-release-ci-actions-diagnostic-1]
+
+permissions:
+  contents: read
+
+jobs:
+  probes:
+    if: github.repository == 'twaldin/easl' && github.event.created && github.run_attempt == 1
+    runs-on: xcode-27
+    timeout-minutes: 40
+    env:
+      SOURCE_SHA: 2d14220a609e809ddb5dad424fafe7fdbf12fec6
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout diagnostic workflow commit
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          path: diagnostic
+          persist-credentials: false
+      - name: Checkout exact release source
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          path: source
+          persist-credentials: false
+      - name: Verify source and Xcode pins
+        id: pin
+        timeout-minutes: 3
+        working-directory: source
+        run: |
+          EVIDENCE="$RUNNER_TEMP/easl-diagnostic"
+          EASL_POLL_TEST_TMP="$RUNNER_TEMP/easl-poll"
+          mkdir -p "$EVIDENCE" "$EASL_POLL_TEST_TMP"
+          {
+            echo "EVIDENCE=$EVIDENCE"
+            echo "EASL_POLL_TEST_TMP=$EASL_POLL_TEST_TMP"
+            echo "CORE=$RUNNER_TEMP/easl-core"
+            echo "DIAG=$GITHUB_WORKSPACE/diagnostic/.github/diagnostics/easl-0.3.13"
+          } >> "$GITHUB_ENV"
+          {
+            test "$(git -C ../diagnostic rev-parse HEAD)" = "$GITHUB_SHA"
+            test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+            test "$(git rev-parse HEAD^{tree})" = acc8204efb8f439088ed45451598cddb7b2a6429
+            test -z "$(git status --porcelain)"
+            printf 'workflow_sha=%s source_sha=%s source_tree=%s\n' "$GITHUB_SHA" "$SOURCE_SHA" "$(git rev-parse HEAD^{tree})"
+            scripts/select-ci-swift.sh
+            uname -m
+            sysctl -n hw.ncpu
+          } 2>&1 | tee "$EVIDENCE/source-and-runner.log"
+      - name: Build only the instrumented test executable
+        id: core
+        timeout-minutes: 11
+        working-directory: source
+        run: |
+          git worktree add --detach "$CORE" "$SOURCE_SHA"
+          cd "$CORE"
+          git apply "$DIAG/routing.patch" "$DIAG/poll.patch"
+          git diff --binary > "$EVIDENCE/core-scratch.diff"
+          python3 "$DIAG/probe.py" "$EVIDENCE/core-build" 600 \
+            swift build --build-system native -j 2 --only-use-versions-from-resolved-file --product CanvasCoreTests
+      - name: Routing determinism, one test
+        if: ${{ !cancelled() && steps.core.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          cd "$CORE"
+          python3 "$DIAG/probe.py" "$EVIDENCE/routing" 75 \
+            .build/debug/CanvasCoreTests --no-parallel --filter RoutingTests.routingIsDeterministic
+      - name: Legacy inbox long poll, one test
+        if: ${{ !cancelled() && steps.core.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          cd "$CORE"
+          python3 "$DIAG/probe.py" "$EVIDENCE/legacy-poll" 75 \
+            .build/debug/CanvasCoreTests --no-parallel --filter AgentMessageTests.aLegacyLongPollSkipsPagesWithoutBlockingAnOptedInPoll
+      - name: Build native link inputs without running Easl
+        id: native
+        if: ${{ !cancelled() && steps.pin.outcome == 'success' }}
+        timeout-minutes: 13
+        working-directory: source
+        run: |
+          python3 "$DIAG/probe.py" "$EVIDENCE/native-build" 720 \
+            swift build --build-system native -c release -j 2 --only-use-versions-from-resolved-file --product Easl -Xswiftc -enable-testing
+      - name: Link scroll harness and run only --list
+        if: ${{ !cancelled() && steps.native.outcome == 'success' }}
+        timeout-minutes: 6
+        working-directory: source
+        run: |
+          git apply "$DIAG/scroll.patch"
+          git diff --binary > "$EVIDENCE/scroll-scratch.diff"
+          PYTHONPATH="$DIAG" python3 Tests/TileScrolling/run.py \
+            --bin-path "$(swift build --build-system native -c release --show-bin-path)" \
+            --output "$EVIDENCE/scroll" --list
+      - name: Preserve probe receipts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: easl-0.3.13-diagnostic
+          path: |
+            ${{ runner.temp }}/easl-diagnostic/
+            !${{ runner.temp }}/easl-diagnostic/scroll/SelectionTyping
+          if-no-files-found: error
+          retention-days: 7
