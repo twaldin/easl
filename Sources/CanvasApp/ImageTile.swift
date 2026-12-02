@@ -250,7 +250,7 @@ final class ImageTile: NSView, TileContent {
 
     private static func hostFailure(_ error: HostFileError, path: String) -> String {
         switch error {
-        case .refused: "Image path refused by host.\nIf the image is outside the board root, copy it into that folder on the host and use its board-relative path."
+        case .refused: "Image path refused by host.\nIf the image is outside the board root, copy it into that folder on the host and use the copy's absolute path."
         case .notFound: "image not found on host: \(path)"
         case .tooLarge(let limit): "image too large on host (limit \(limit) bytes): \(path)"
         case .unreadable: "not a readable image on host: \(path)"

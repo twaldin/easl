@@ -181,7 +181,7 @@ func (check questionImageCheck) reply() any {
 	warnings, _ := check.result["warnings"].([]any)
 	for _, path := range check.paths {
 		if measure.BoardImagePathRefused(check.root, path) {
-			warnings = append(warnings, fmt.Sprintf("%q: image path refused by host. If the image is outside the board root, copy it into that folder on the host and use its board-relative path.", path))
+			warnings = append(warnings, fmt.Sprintf("%q: image path refused by host. If the image is outside the board root, copy it into that folder on the host and use the copy's absolute path.", path))
 		}
 	}
 	if len(warnings) > 0 {
