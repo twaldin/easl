@@ -142,6 +142,37 @@ func TestBatchEarlierRequestWinsAndLayoutHolds(t *testing.T) {
 	}
 }
 
+func TestBatchKeepsLayoutPositionOfNestedGroupMembers(t *testing.T) {
+	f := newFixture(t)
+	blocker := frameAt(f.result("object.create", note(0, map[string]any{"markdown": "blocker"})))
+	batch := f.result("object.batch", map[string]any{"ops": []any{
+		map[string]any{"method": "object.create", "params": note(5000, map[string]any{"markdown": "member"})},
+		map[string]any{"method": "object.create", "params": map[string]any{"type": "group", "props": map[string]any{"members": []any{"$0"}}}},
+		map[string]any{"method": "object.create", "params": map[string]any{"type": "group", "props": map[string]any{"members": []any{"$1"}}}},
+		map[string]any{"method": "layout.translate", "params": map[string]any{"ids": []any{"$2"}, "dx": -5000.0, "dy": 0.0}},
+	}})
+	results := batch["results"].([]any)
+	member := results[0].(map[string]any)
+	if got := f.board.Objects()[idOf(member)].Frame; got != blocker || member["placement"] != nil {
+		t.Fatalf("layout's member frame = %v, want %v without relocation; create result %#v", got, blocker, member)
+	}
+}
+
+func TestBatchOriginlessRefitDoesNotHideAnEarlierPlacementOverlap(t *testing.T) {
+	f := newFixture(t)
+	blocker := frameAt(f.result("object.create", note(0, map[string]any{"markdown": "blocker"})))
+	batch := f.result("object.batch", map[string]any{"ops": []any{
+		map[string]any{"method": "object.create", "params": note(50, map[string]any{"markdown": "refit me"})},
+		map[string]any{"method": "object.update", "params": map[string]any{"id": "$0", "size": "fit"}},
+	}})
+	results := batch["results"].([]any)
+	created := results[0].(map[string]any)
+	got := f.board.Objects()[idOf(created)].Frame
+	if created["placement"] != "moved" || got.Intersects(blocker) || frameAt(created) != got {
+		t.Fatalf("create should report its relocated fitted frame: result %v, stored %v, blocker %v", created, got, blocker)
+	}
+}
+
 func TestBatchRelocatesForNewOverlapButKeepsPreExistingPair(t *testing.T) {
 	f := newFixture(t)
 	x, y := 100.0, 200.0

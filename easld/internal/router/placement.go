@@ -8,8 +8,7 @@ import (
 	"github.com/twaldin/easl/easld/internal/route"
 )
 
-// geomOp is the last geometry-producing batch op for an object. hold means a layout command
-// or a refit-without-origin chose the frame; that position stays.
+// geomOp is the last placement decision for an object. A layout command holds the frame it chose.
 type geomOp struct {
 	index         int
 	hold          bool
@@ -166,25 +165,18 @@ func frameHits(frame model.Frame, blocked []model.Frame) bool {
 	return false
 }
 
-// geomOf records a create, including a frameless or size-only one, or an update that writes a
-// frame. A size:fit without an origin holds: RefitFrame already chose.
-func geomOf(method string, p map[string]any) (record, hold bool) {
+// An originless refit doesn't replace the op that put the tile there.
+func recordsPlacement(method string, p map[string]any) bool {
+	if method == "object.create" {
+		return true
+	}
+	if method != "object.update" || p["frame"] == nil {
+		return false
+	}
 	frame := asMap(p["frame"])
 	_, hasX := frame["x"].(float64)
 	_, hasY := frame["y"].(float64)
-	switch method {
-	case "object.create":
-		return true, false
-	case "object.update":
-		if p["size"] == "fit" && !hasX && !hasY {
-			return true, true
-		}
-		if p["frame"] == nil {
-			return false, false
-		}
-		return true, false
-	}
-	return false, false
+	return p["size"] != "fit" || hasX || hasY
 }
 
 func pairKey(a, b string) string {
@@ -196,7 +188,7 @@ func pairKey(a, b string) string {
 
 // settleOverlaps moves batch objects whose final frames created overlap pairs that were not
 // on the board before the batch. Later ops are considered first, so an earlier request keeps
-// its spot. Layout and refit-without-origin are left as written.
+// its spot. Layout commands are left as written.
 func (r *Router) settleOverlaps(b *board.Board, results []map[string]any, last map[string]geomOp, pre map[string]model.Object) error {
 	prePairs := map[string]bool{}
 	for _, pair := range route.Overlaps(pre, nil) {

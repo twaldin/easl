@@ -7,6 +7,7 @@ import (
 
 	"github.com/twaldin/easl/easld/internal/board"
 	"github.com/twaldin/easl/easld/internal/model"
+	"github.com/twaldin/easl/easld/internal/route"
 )
 
 var batchMethods = []string{"layout.grid", "layout.place", "layout.stack", "layout.translate", "object.create", "object.delete", "object.update", "object.upsert"}
@@ -356,12 +357,17 @@ func (r *Router) batch(p map[string]any, from Conn) (any, error) {
 				if frames, ok := result["frames"].(map[string]any); ok {
 					for id := range frames {
 						last[id] = geomOp{index: index, hold: true}
+						if b.Objects()[id].Type == model.Group {
+							for _, member := range route.LeafMembers(id, b.Objects()) {
+								last[member] = geomOp{index: index, hold: true}
+							}
+						}
 					}
 				}
-				if record, hold := geomOf(method, params); record {
+				if recordsPlacement(method, params) {
 					if id, ok := asMap(result["object"])["id"].(string); ok {
 						allow, _ := overlapAllow(params)
-						last[id] = geomOp{index, hold, allow, r.callerOf(params), stringOf(params["group"])}
+						last[id] = geomOp{index: index, allow: allow, caller: r.callerOf(params), group: stringOf(params["group"])}
 					}
 				}
 				return nil
