@@ -5,13 +5,8 @@ Use a stat card for one measured value, its delta, and its target. Add a trend c
 ## Pick the producer before the card
 
 1. Name the measurement source, unit, sample timestamp, producer, and refresh trigger. Preserve the producer's timestamp, including when it is old.
-2. On a tstack board, configure `stats` in the seat's `state/board.json` and use its existing header cards. Do not duplicate them in another dashboard.
-3. For a standalone region, claim `region/<work>/manifest`. Put the stat note on the left and its chart on the right. Keep the source link and timestamp visible.
-4. Run `layout.check` after initial placement, then hand layout ownership to `user`. Later updates omit `frame`, `size`, and layout helpers.
-
-The tstack engine reads configured JSON files only. `stats` entries use `name`, a seat-relative `file` with no `..`, and optional `stale_after`. The project producer, not the renderer, writes each file. There are no stat plugins, command runners, or network adapters in the engine. An external producer can obtain data elsewhere and publish the JSON file. Its credentials and scheduling remain outside the board.
-
-A stat file requires finite numeric `value` and UTC ISO-8601 `at` with an explicit `Z` or `+00:00` offset. Optional fields are `unit`, `label`, `target`, numeric `series`, and `good: "up"` or `"down"`. The engine derives delta from the last two `series` points and uses the latest 60 points for its sparkline. Missing, unreadable, and stale cards stay visibly marked. See [tstack's stat schema](https://github.com/twaldin/tstack/blob/main/docs/reference.md#project-config).
+2. Claim `region/<work>/manifest`. Put the stat note on the left and its chart on the right. Keep the source link and timestamp visible.
+3. Run `layout.check` after initial placement, then hand layout ownership to `user`. Later updates omit `frame`, `size`, and layout helpers.
 
 ## Keep the region current
 
@@ -25,7 +20,9 @@ When measurement stops, remove your stat and chart tiles, group, manifest, and g
 
 ## Worked example: publish a producer's measurement
 
-Prerequisites: Python with `easl_sdk`, an already running scratch easld selected by `EASL_SOCKET`, and `EASL_BOARD_ID`. Set `STAT_FILE` to a real host-local stat JSON file in the schema above with at least three series points, and `STAT_PRODUCER` to its actual producing job or script name. Set `STAT_REFRESH` to its real publication cadence and stale threshold. This is a standalone region, not an addition to `tstack/*`. It publishes one source read; it does not install a watcher.
+Prerequisites: Python with `easl_sdk`, an already running scratch easld selected by `EASL_SOCKET`, and `EASL_BOARD_ID`. Set `STAT_FILE` to a host-local JSON file with numeric `value`, the producer's UTC ISO-8601 `at`, and `series` with at least three numeric observations in order. Optional fields used below are `label`, `unit`, `target`, and `good`.
+
+Set `STAT_PRODUCER` to the actual producing job or script name and `STAT_REFRESH` to its real publication cadence and stale threshold. This is a standalone region, not an addition to `tstack/*`. It publishes one source read; it does not install a watcher.
 Set `EASL_BOARD_ROOT` to the writable board root on the easld host. The owned chart asset must stay under it for remote viewers; remove it when the region retires. This is a retained image source, not a `view.render` scratch output.
 
 ```python
