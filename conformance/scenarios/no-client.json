@@ -62,7 +62,7 @@
     { "call": "layout.check", "params": { "ids": ["{{a.object.id}}"] }, "note": "the caption lies on the note it runs over: the finding rests on the chip's size from the glyph table" },
     {
       "call": "object.create",
-      "params": { "board": "{{board}}", "type": "browser", "props": { "url": "https://example.org/" }, "frame": { "x": 500, "y": 100, "w": 600, "h": 400 } },
+      "params": { "board": "{{board}}", "type": "browser", "props": { "url": "https://example.org/" }, "frame": { "x": 500, "y": 100, "w": 600, "h": 400 }, "overlap": "allow" },
       "save": "web2"
     },
     { "call": "layout.check", "params": { "ids": ["{{web2.object.id}}"] }, "note": "two browser tiles overlap: no finding rests on a measured size, so nothing is approximate" }

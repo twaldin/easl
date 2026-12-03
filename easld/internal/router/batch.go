@@ -210,6 +210,9 @@ func (r *Router) batch(p map[string]any, from Conn) (any, error) {
 				return err
 			}
 			params = x
+			if _, err := overlapAllow(params); err != nil {
+				return err
+			}
 			resolvedOps[index] = map[string]any{"method": method, "params": params}
 			if method == "object.update" {
 				if id, ok := params["id"].(string); ok {
@@ -275,8 +278,13 @@ func (r *Router) batch(p map[string]any, from Conn) (any, error) {
 			}
 		}
 	}
+	pre := map[string]model.Object{}
+	for id, o := range b.Objects() {
+		pre[id] = o.Clone()
+	}
 	var results []map[string]any
 	err = b.Atomically(func() error {
+		last := map[string]geomOp{}
 		for index, op := range resolvedOps {
 			method := op["method"].(string)
 			err := func() error {
@@ -345,13 +353,24 @@ func (r *Router) batch(p map[string]any, from Conn) (any, error) {
 					result["created"] = method == "object.create"
 				}
 				results = append(results, result)
+				if frames, ok := result["frames"].(map[string]any); ok {
+					for id := range frames {
+						last[id] = geomOp{index: index, hold: true}
+					}
+				}
+				if record, hold := geomOf(method, params); record {
+					if id, ok := asMap(result["object"])["id"].(string); ok {
+						allow, _ := overlapAllow(params)
+						last[id] = geomOp{index, hold, allow, r.callerOf(params), stringOf(params["group"])}
+					}
+				}
 				return nil
 			}()
 			if err != nil {
 				return labelled(err, index, names[index])
 			}
 		}
-		return nil
+		return r.settleOverlaps(b, results, last, pre)
 	})
 	if err != nil {
 		return nil, err

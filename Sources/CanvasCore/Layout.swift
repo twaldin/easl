@@ -445,6 +445,30 @@ extension Layout {
         }
         return nil
     }
+
+    /// The frame of `frame`'s size nearest it, by the distance between origins (ties: the
+    /// smaller y, then x), that intersects none of `blockers`: `frame` itself when it intersects
+    /// none. Origins keep `frame`'s own x or y or rest against a blocker's edge.
+    static func nearestFree(_ frame: Frame, clearOf blockers: [Frame]) -> Frame {
+        var xs: Set<Double> = [frame.x], ys: Set<Double> = [frame.y]
+        for blocker in blockers {
+            let left = blocker.x - frame.w, top = blocker.y - frame.h
+            xs.insert(left + frame.w > blocker.x ? left.nextDown : left)
+            xs.insert(blocker.maxX)
+            ys.insert(top + frame.h > blocker.y ? top.nextDown : top)
+            ys.insert(blocker.maxY)
+        }
+        var best: (slot: Frame, cost: (Double, Double, Double))?
+        for x in xs {
+            for y in ys {
+                let cost = (hypot(x - frame.x, y - frame.y), y, x)
+                if let best, !(cost < best.cost) { continue }
+                let slot = Frame(x: x, y: y, w: frame.w, h: frame.h)
+                if !blockers.contains(where: { $0.intersects(slot) }) { best = (slot, cost) }
+            }
+        }
+        return best?.slot ?? frame
+    }
 }
 
 /// ⌥⌘-arrow moves between tiles, reversible: the opposite arrow right after a move goes back to

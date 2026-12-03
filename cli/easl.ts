@@ -74,6 +74,7 @@ const ASK_FORMS = [
 ];
 const ASK_HELP = [
   "`easl ask` puts a question tile on the board for the user. --option repeats (split at the first =, then the first :); with none, the answer is a note.",
+  'Use --x X --y Y for a preferred position (automatic size), or --frame \'{"x":X,"y":Y,"w":W,"h":H}\'. Use --overlap allow to keep a position that overlaps another tile.',
   "--correct names the right option: the closed tile shows ✓ or ✗ and the right option's why, and the answer says whether the pick was right. --confidence adds a confidence slider to the tile; the answer then carries 0–1 (or none, when the user skips it).",
   "--context points at what the question is about: an object id, a URL (https://…, mailto:…), or a path with :line or :start-end.",
   "--asker defaults to the asking terminal tile; outside a tile, to <user>@<short hostname>. --expires takes 45s, 30m, 2h, 1d or an ISO 8601 date-time.",
@@ -136,12 +137,12 @@ function setPath(target: Record<string, unknown>, path: string, value: unknown):
 }
 
 /** The `--json` value: inline JSON, `@file` (relative to the cwd), or `@-` (or `-`) for stdin. */
-function jsonParams(value: string): Record<string, unknown> {
+function jsonParams(value: string, flag = "--json"): Record<string, unknown> {
   let text = value;
-  let source = "--json";
+  let source = flag;
   if (value.startsWith("@") || value === "-") {
     const path = value === "-" ? "-" : value.slice(1);
-    source = `--json ${value}`;
+    source = `${flag} ${value}`;
     try {
       text = path === "-" ? readFileSync(0, "utf8") : readFileSync(resolve(path), "utf8");
     } catch (error) {
@@ -575,7 +576,7 @@ if (argv[0] === "metrics") {
 
 /** The flags of each `easl ask` form: [those that take a value (repeating one adds), bare ones]. */
 const ASK_FLAGS = {
-  create: [["json", "option", "recommend", "correct", "context", "asker", "expires", "board"], ["wait", "keep", "confidence"]],
+  create: [["json", "option", "recommend", "correct", "context", "asker", "expires", "board", "x", "y", "frame", "overlap"], ["wait", "keep", "confidence"]],
   list: [["board"], ["open"]],
   get: [[], []],
   cancel: [[], []],
@@ -864,6 +865,17 @@ async function ask(args: string[]): Promise<number> {
     } else {
       const params: Record<string, unknown> = { type: "question", props };
       if (last("board")) params.board = last("board");
+      const frame = last("frame"), x = last("x"), y = last("y"), overlap = last("overlap");
+      if (x !== undefined || y !== undefined) {
+        if (frame !== undefined || !x?.trim() || !y?.trim() || !Number.isFinite(Number(x)) || !Number.isFinite(Number(y))) {
+          throw new CanvasError("invalid_params", "give finite --x and --y together, without --frame");
+        }
+        params.frame = { x: Number(x), y: Number(y) };
+        params.size = "fit";
+      } else if (frame !== undefined) {
+        params.frame = jsonParams(frame, "--frame");
+      }
+      if (overlap !== undefined) params.overlap = overlap;
       if (!flags.has("wait")) {
         show(await client.call("object.create", params, ["board", "caller"]));
         return 0;
