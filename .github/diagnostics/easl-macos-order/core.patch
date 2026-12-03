@@ -1,0 +1,116 @@
+diff --git a/Sources/CanvasCore/ApiRouter.swift b/Sources/CanvasCore/ApiRouter.swift
+index 0268a64..eac6b05 100644
+--- a/Sources/CanvasCore/ApiRouter.swift
++++ b/Sources/CanvasCore/ApiRouter.swift
+@@ -1196,16 +1196,27 @@ public final class ApiRouter {
+         }
+         if delivered { messagesDelivered(to: tile, on: board, started: p["started"]?.bool == true) }
+         let offered = offer(tile, on: board, to: connection, protocolVersion: protocolVersion, wakeOnly: wakeOnly)
++        if !wakeOnly, id.string == "legacy", !offered.isEmpty || waitMs == 0 {
++            FileHandle.standardError.write(Data("POLL_TRACE ns=\(DispatchTime.now().uptimeNanoseconds) event=immediate_legacy_reply tile=\(tile) offered=\(offered.count)\n".utf8))
++        }
+         guard offered.isEmpty, waitMs > 0 else { return Self.ok(id, await inboxResult(offered, to: tile, on: board, connection: connection, wakeOnly: wakeOnly)) }
+         let waiter = InboxWaiter(id: id, connection: connection, tile: tile, protocolVersion: protocolVersion, wakeOnly: wakeOnly)
+         inboxWaiters.append(waiter)
+-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(waitMs)) { [weak self] in
++        let registered = DispatchTime.now()
++        let deadline = registered + .milliseconds(waitMs)
++        DispatchQueue.main.asyncAfter(deadline: deadline) { [weak self] in
+             MainActor.assumeIsolated {
+                 guard let self, let index = self.inboxWaiters.firstIndex(where: { $0.token == waiter.token }) else { return }
+                 self.inboxWaiters.remove(at: index)
++                if !waiter.wakeOnly, let id = waiter.id.string, id == "legacy" || id == "modern" {
++                    FileHandle.standardError.write(Data("POLL_TRACE ns=\(DispatchTime.now().uptimeNanoseconds) event=expire tile=\(tile) id=\(id) deadline_ns=\(deadline.uptimeNanoseconds)\n".utf8))
++                }
+                 waiter.connection.send(Self.ok(waiter.id, .object(["messages": .array([])])))
+             }
+         }
++        if !wakeOnly, let id = id.string, id == "legacy" || id == "modern" {
++            FileHandle.standardError.write(Data("POLL_TRACE ns=\(registered.uptimeNanoseconds) event=registered tile=\(tile) id=\(id) wait_ms=\(waitMs) deadline_ns=\(deadline.uptimeNanoseconds)\n".utf8))
++        }
+         return nil
+     }
+ 
+@@ -1279,6 +1290,9 @@ public final class ApiRouter {
+             inboxWaiters.remove(at: index)
+             Task { @MainActor in
+                 let result = await inboxResult(offered, to: tile, on: board, connection: waiter.connection, wakeOnly: waiter.wakeOnly)
++                if !waiter.wakeOnly, let id = waiter.id.string, id == "legacy" || id == "modern" {
++                    FileHandle.standardError.write(Data("POLL_TRACE ns=\(DispatchTime.now().uptimeNanoseconds) event=delivery_reply tile=\(tile) id=\(id) attribution=\(result["messages"]?.array?.first?["attribution"]?.string ?? "none")\n".utf8))
++                }
+                 waiter.connection.send(Self.ok(waiter.id, result))
+             }
+         }
+diff --git a/Tests/CanvasCoreTests/AgentMessageTests.swift b/Tests/CanvasCoreTests/AgentMessageTests.swift
+index 1051061..768c63b 100644
+--- a/Tests/CanvasCoreTests/AgentMessageTests.swift
++++ b/Tests/CanvasCoreTests/AgentMessageTests.swift
+@@ -39,6 +39,9 @@ final class AgentMessageTests {
+ 
+     func call(_ client: LineClient, _ method: String, _ params: [String: JSONValue]) async throws -> JSONValue {
+         let request: JSONValue = .object(["id": .string(method), "method": .string(method), "params": .object(params)])
++        if method == "agent.prompt", params["text"] == "ordinary-wakes-legacy" {
++            FileHandle.standardError.write(Data("POLL_TRACE ns=\(DispatchTime.now().uptimeNanoseconds) event=prompt_send tile=\(params["target"]?.string ?? "none") id=agent.prompt\n".utf8))
++        }
+         client.send(String(decoding: try JSONEncoder().encode(request), as: UTF8.self))
+         return try await client.next()
+     }
+@@ -581,20 +584,29 @@ final class AgentMessageTests {
+         try board.reportLifecycle(tile: host, kind: "omp", state: .idle, message: nil, seq: 1, source: "canvas-omp", protocol: 3)
+         let page = board.create(type: .html, props: .object(["html": "<p>poll</p>"]), caller: host)
+         let legacy = try connect(), modern = try connect()
++        func pollNext(_ client: LineClient, _ stream: String, _ stage: String) async throws -> JSONValue {
++            let raw = try await client.nextText()
++            FileHandle.standardError.write(Data("POLL_TRACE ns=\(DispatchTime.now().uptimeNanoseconds) event=\(stream)_receive tile=\(host) stage=\(stage) raw=\(raw)\n".utf8))
++            return try JSONDecoder().decode(JSONValue.self, from: Data(raw.utf8))
++        }
+         legacy.send(#"{"id":"legacy","method":"agent.inbox","params":{"tile":"\#(host)","waitMs":5000}}"#)
++        FileHandle.standardError.write(Data("POLL_TRACE ns=\(DispatchTime.now().uptimeNanoseconds) event=legacy_ping_send tile=\(host) id=ready\n".utf8))
+         legacy.send(#"{"id":"ready","method":"system.ping","params":{}}"#)
+-        #expect(try await legacy.next()["id"] == "ready")
++        #expect(try await pollNext(legacy, "legacy", "handshake")["id"] == "ready")
+         modern.send(#"{"id":"modern","method":"agent.inbox","params":{"tile":"\#(host)","protocol":2,"waitMs":5000}}"#)
+         modern.send(#"{"id":"ready","method":"system.ping","params":{}}"#)
+-        #expect(try await modern.next()["id"] == "ready")
++        #expect(try await pollNext(modern, "modern", "handshake")["id"] == "ready")
++        FileHandle.standardError.write(Data("POLL_TRACE ns=\(DispatchTime.now().uptimeNanoseconds) event=html_send tile=\(host)\n".utf8))
+         let queued = try await HtmlChannel.handle(.send(payload: .string("page-only")), tile: page.id, board: board)
+-        let modernReply = try await modern.next()
++        let modernReply = try await pollNext(modern, "modern", "after_page")
+         #expect(modernReply["id"] == "modern")
+         #expect(modernReply["result"]?["messages"]?.array?.map { $0["id"] } == [queued["message"]])
++        FileHandle.standardError.write(Data("POLL_TRACE ns=\(DispatchTime.now().uptimeNanoseconds) event=legacy_ping_send tile=\(host) id=still-waiting\n".utf8))
+         legacy.send(#"{"id":"still-waiting","method":"system.ping","params":{}}"#)
+-        #expect(try await legacy.next()["id"] == "still-waiting")
+-        _ = try await call(try connect(), "agent.prompt", ["target": .string(host), "text": "ordinary-wakes-legacy"])
+-        let legacyReply = try await legacy.next()
++        #expect(try await pollNext(legacy, "legacy", "first_after_page")["id"] == "still-waiting")
++        let promptReply = try await call(try connect(), "agent.prompt", ["target": .string(host), "text": "ordinary-wakes-legacy"])
++        FileHandle.standardError.write(Data("POLL_TRACE ns=\(DispatchTime.now().uptimeNanoseconds) event=prompt_receive tile=\(host) id=\(promptReply["id"]?.string ?? "none") delivery=\(promptReply["result"]?["delivery"]?.string ?? "none")\n".utf8))
++        let legacyReply = try await pollNext(legacy, "legacy", "second_after_page")
+         #expect(legacyReply["id"] == "legacy")
+         #expect(legacyReply["result"]?["messages"]?.array?.count == 1)
+         #expect(legacyReply["result"]?["messages"]?.array?.first?["text"] == "ordinary-wakes-legacy")
+diff --git a/Tests/CanvasCoreTests/RoutingTests.swift b/Tests/CanvasCoreTests/RoutingTests.swift
+index 35c0e27..67c9c17 100644
+--- a/Tests/CanvasCoreTests/RoutingTests.swift
++++ b/Tests/CanvasCoreTests/RoutingTests.swift
+@@ -178,9 +178,16 @@ final class RoutingTests {
+ 
+     @Test func routingIsDeterministic() async throws {
+         let objects = try atlas()
+-        let first = await route(geometry(objects))
+-        let again = await route(geometry(objects.reversed()))
++        let original = geometry(objects)
++        let first = await route(original)
++        let reversed = geometry(objects.reversed())
++        let again = await route(reversed)
+         #expect(first.paths == again.paths && first.labels == again.labels)
++        if first.labels != again.labels,
++           let id = Set(first.labels.keys).union(again.labels.keys).sorted().first(where: { first.labels[$0] != again.labels[$0] }) {
++            let line = "ROUTE_MISMATCH uptime_ns=\(DispatchTime.now().uptimeNanoseconds) id=\(id) paths_match=\(first.paths == again.paths) first_size=\(String(describing: original.labelSizes[id])) again_size=\(String(describing: reversed.labelSizes[id])) first_label=\(String(describing: first.labels[id])) again_label=\(String(describing: again.labels[id]))\n"
++            FileHandle.standardError.write(Data(line.utf8))
++        }
+     }
+ 
+     @Test func theAtlasBoardRoutesWithoutSharedRunsArrowsThroughTilesOrCoveredLabels() async throws {

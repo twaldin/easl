@@ -1,0 +1,198 @@
+name: easl 0.3.13 macOS order diagnostic
+
+on:
+  push:
+    branches: [lane/easl-release-ci-macos-order-1]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    if: github.repository == 'twaldin/easl' && github.event_name == 'push' && github.ref == 'refs/heads/lane/easl-release-ci-macos-order-1' && github.event.created && github.run_attempt == 1
+    runs-on: xcode-27
+    steps:
+      - name: Checkout diagnostic workflow commit
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify trigger and stage approved patches
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, os
+          with open(os.environ['GITHUB_EVENT_PATH']) as f:
+              event = json.load(f)
+          assert event['ref'] == 'refs/heads/lane/easl-release-ci-macos-order-1'
+          assert event['created'] and not event['deleted'] and event['before'] == '0' * 40
+          assert event['after'] == os.environ['GITHUB_SHA']
+          assert event['repository']['full_name'] == 'twaldin/easl'
+          assert os.environ['GITHUB_EVENT_NAME'] == 'push' and os.environ['GITHUB_RUN_ATTEMPT'] == '1'
+          print(f"event=push ref={event['ref']} created=true attempt=1 workflow_sha={event['after']}")
+          PY
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain)"
+          mkdir "$RUNNER_TEMP/macos-order-source"
+          cp .github/diagnostics/easl-macos-order/{core,native}.patch "$RUNNER_TEMP/macos-order-source/"
+      - name: Checkout exact release source
+        uses: actions/checkout@v5
+        with:
+          ref: 2d14220a609e809ddb5dad424fafe7fdbf12fec6
+          persist-credentials: false
+      - name: Verify release source and apply approved patches
+        id: source
+        shell: bash
+        run: |
+          evidence="$RUNNER_TEMP/macos-order-source"
+          test "$(git rev-parse HEAD)" = 2d14220a609e809ddb5dad424fafe7fdbf12fec6
+          test "$(git rev-parse HEAD^{tree})" = acc8204efb8f439088ed45451598cddb7b2a6429
+          test -z "$(git status --porcelain)"
+          printf 'workflow_sha=%s source_sha=%s source_tree=%s\n' "$GITHUB_SHA" "$(git rev-parse HEAD)" "$(git rev-parse HEAD^{tree})" | tee "$evidence/source.txt"
+          cd "$evidence"
+          printf '%s\n' '98582f6e36e828bffa7f693c7b0cbab7acb83adf83367df2d6ce0776b8290cf2  core.patch' '8635268f03aef9ac97f42ac0322c3487343b95448b0ed57a06010a20801f37ea  native.patch' | shasum -a 256 --check
+          cd "$GITHUB_WORKSPACE"
+          git apply --index --whitespace=error "$evidence/core.patch" "$evidence/native.patch"
+          git diff --exit-code
+          test "$(git write-tree)" = f7c4fcc96907ef7bd24c24cacb866de6119d4bd0
+          git diff --cached --binary --no-ext-diff > "$evidence/before-core.diff"
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.3'
+      - name: Select Swift 6.4
+        run: scripts/select-ci-swift.sh
+      - name: Build
+        run: swift build -j 2
+      - name: Test
+        env:
+          EASL_CI_TIMING_REPORT_ONLY: "1"
+        run: |
+          swift --version
+          bun --version
+          cores=$(sysctl -n hw.ncpu)
+          width=$((cores * 4))
+          printf 'hw.ncpu: %s\nCore parallelization width: %s\n' "$cores" "$width"
+          swift run -j 2 CanvasCoreTests --experimental-maximum-parallelization-width "$width"
+      - name: Restore uninstrumented Swift sources before native steps
+        id: restore-core
+        if: ${{ !cancelled() && steps.source.outcome == 'success' }}
+        shell: bash
+        run: |
+          evidence="$RUNNER_TEMP/macos-order-source"
+          git apply --index --reverse --whitespace=error "$evidence/core.patch"
+          git diff --exit-code
+          test "$(git write-tree)" = d3ed3c26b7bd2d03484692e56205e84dc8d9dbc4
+          git diff --cached --binary --no-ext-diff > "$evidence/before-native.diff"
+      - name: Native composer editing regression
+        run: |
+          swift build --build-system native -j 2 --product Easl
+          python3 Tests/ComposerInput/run.py --bin-path "$(swift build --build-system native --show-bin-path)"
+      - name: Native composer delivery regression
+        run: python3 Tests/ComposerDelivery/run.py --bin-path "$(swift build --build-system native --show-bin-path)"
+      - name: Native terminal activity regression
+        run: python3 Tests/TerminalEcho/run.py --bin-path "$(swift build --build-system native --show-bin-path)"
+      - name: Native terminal submission regression
+        run: python3 Tests/TerminalSubmission/run.py --bin-path "$(swift build --build-system native --show-bin-path)"
+      - name: Native initial arrow routing regression
+        run: python3 Tests/InitialRouting/run.py --bin-path "$(swift build --build-system native --show-bin-path)"
+      - name: Native Move Escape regression
+        run: python3 Tests/MoveEscape/run.py --bin-path "$(swift build --build-system native --show-bin-path)"
+      - name: Native Hyper hover regression
+        run: python3 Tests/HyperHover/run.py --bin-path "$(swift build --build-system native --show-bin-path)"
+      - name: Native board zoom limit regression
+        run: |
+          work=$(mktemp -d /tmp/easl-zoom.XXXXXX)
+          export EASL_DEV_HOME="$work/home" EASL_DEV_APP="$work/fixture.app"
+          trap 'status=$?; if [ "$status" -ne 0 ] && [ -f "$EASL_DEV_HOME/app.log" ]; then tail -80 "$EASL_DEV_HOME/app.log"; fi; scripts/dev.sh stop; rm -rf "$work"; exit "$status"' EXIT
+          mkdir -p "$EASL_DEV_HOME" "$work/board"
+          printf '%s\n' '{"dismissed":true}' > "$EASL_DEV_HOME/get-started.json"
+          EASL_BUNDLE_APP="$EASL_DEV_APP" scripts/bundle.sh
+          scripts/dev.sh start "$work/board"
+          python3 Tests/BoardZoom/run.py
+      - name: Native browser initial admission regression
+        run: python3 Tests/BrowserInitialAdmission/run.py --bin-path "$(swift build --build-system native --show-bin-path)"
+      - name: Native remote browser wheel negotiation regression
+        run: python3 Tests/BrowserInitialAdmission/run.py --bin-path "$(swift build --build-system native --show-bin-path)" --case remote-wheel
+      - name: Native clear browsing data regression
+        run: python3 Tests/ClearBrowsingData/run.py --bin-path "$(swift build --build-system native --show-bin-path)"
+      - name: Native browser wait navigation regression
+        run: python3 Tests/BrowserWait/run.py --bin-path "$(swift build --build-system native --show-bin-path)"
+      - name: Native cold browser first-command regression
+        run: python3 Tests/BrowserColdCommands/run.py --bin-path "$(swift build --build-system native --show-bin-path)"
+      - name: Native held cold browser response regression
+        run: python3 Tests/BrowserColdResponse/run.py --bin-path "$(swift build --build-system native --show-bin-path)"
+      - name: Native HTML tile keyboard regression
+        id: html-keyboard
+        run: python3 Tests/HtmlKeyboard/run.py --bin-path "$(swift build --build-system native --show-bin-path)" --artifacts "${{ runner.temp }}/html-export-artifacts"
+      - name: Preserve HTML export evidence
+        if: always() && steps.html-keyboard.outcome != 'skipped'
+        uses: actions/upload-artifact@v4
+        with:
+          name: html-export-diagnostics
+          path: ${{ runner.temp }}/html-export-artifacts
+          if-no-files-found: error
+      - name: Native terminal rekey focus regression
+        run: python3 Tests/TerminalRekey/run.py --bin-path "$(swift build --build-system native --show-bin-path)"
+      - name: Native HTML page send trust regression
+        run: python3 Tests/HtmlSend/run.py --bin-path "$(swift build --build-system native --show-bin-path)"
+      - name: Native HTML and note object navigation regression
+        run: python3 Tests/HtmlGoTo/run.py --bin-path "$(swift build --build-system native --show-bin-path)"
+      - name: Native muted video regression
+        run: python3 Tests/VideoPlayback/run.py --bin-path "$(swift build --build-system native --show-bin-path)"
+      - name: Native note Mermaid regression
+        run: python3 Tests/NoteMermaid/run.py --bin-path "$(swift build --build-system native --show-bin-path)"
+      - name: Native note Mermaid prose churn regression
+        run: |
+          swift build --build-system native -c release -j 2 --product Easl -Xswiftc -enable-testing
+          python3 Tests/NoteMermaidChurn/run.py --bin-path "$(swift build --build-system native -c release --show-bin-path)" --ci-timing-report-only
+      - name: Install zmx for native keyboard regressions
+        id: install-zmx
+        if: ${{ !cancelled() && steps.restore-core.outcome == 'success' }}
+        env:
+          ZMX_VERSION: 0.8.1
+        run: |
+          case "$(uname -m)" in
+            arm64) platform=aarch64; ZMX_SHA256=1d86b1c9fba47fa707a6f0e976b20510b07c1c26d0ed010b9414b2a2c5e6beef ;;
+            x86_64) platform=x86_64; ZMX_SHA256=3208578ad91d8a62077772dc8a1369a92033d9e84169bac673ef8542b6ff9707 ;;
+            *) exit 1 ;;
+          esac
+          archive="zmx-${ZMX_VERSION}-macos-${platform}.tar.gz"
+          curl -fL --max-time 120 -o "$RUNNER_TEMP/$archive" "https://github.com/neurosnap/zmx/releases/download/v${ZMX_VERSION}/$archive"
+          printf '%s  %s\n' "$ZMX_SHA256" "$RUNNER_TEMP/$archive" | shasum -a 256 --check
+          mkdir -p "$RUNNER_TEMP/native-zmx"
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/native-zmx"
+          echo "$RUNNER_TEMP/native-zmx" >> "$GITHUB_PATH"
+      - name: Build native selection and typing regression
+        id: selection-typing-build
+        if: ${{ !cancelled() && steps.install-zmx.outcome == 'success' }}
+        run: swift build --build-system native -c release -j 2 --product Easl -Xswiftc -enable-testing
+      - name: Native selection and typing regression
+        id: selection-typing
+        if: ${{ !cancelled() && steps.selection-typing-build.outcome == 'success' }}
+        run: python3 Tests/SelectionTyping/run.py --bin-path "$(swift build --build-system native -c release --show-bin-path)" --output "${{ runner.temp }}/selection-typing"
+      - name: Preserve selection and typing evidence
+        if: always() && steps.selection-typing.outcome != 'skipped'
+        uses: actions/upload-artifact@v4
+        with:
+          name: selection-typing
+          path: ${{ runner.temp }}/selection-typing
+          if-no-files-found: error
+      - name: Native tile scroll ownership regression
+        id: tile-scrolling
+        if: ${{ !cancelled() && steps.selection-typing-build.outcome == 'success' }}
+        run: python3 Tests/TileScrolling/run.py --bin-path "$(swift build --build-system native -c release --show-bin-path)" --output "${{ runner.temp }}/tile-scrolling"
+      - name: Preserve tile scroll ownership evidence
+        if: always() && steps.tile-scrolling.outcome != 'skipped'
+        uses: actions/upload-artifact@v4
+        with:
+          name: tile-scrolling
+          path: ${{ runner.temp }}/tile-scrolling
+          if-no-files-found: error
+      - name: Preserve source and patch evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-order-source
+          path: ${{ runner.temp }}/macos-order-source
+          if-no-files-found: error
+          retention-days: 7

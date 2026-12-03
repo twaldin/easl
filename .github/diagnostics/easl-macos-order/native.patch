@@ -1,0 +1,122 @@
+diff --git a/Tests/SelectionTyping/run.py b/Tests/SelectionTyping/run.py
+index 852b6b0..122b648 100755
+--- a/Tests/SelectionTyping/run.py
++++ b/Tests/SelectionTyping/run.py
+@@ -12,15 +12,34 @@ import tempfile
+ import time
+ 
+ 
+-def capture(command, directory, *, cwd, env=None, timeout=120):
++def capture(command, directory, *, cwd, env=None, timeout=120, sample_near_timeout=False):
+     directory.mkdir(parents=True, exist_ok=True)
+     (directory / "command.json").write_text(json.dumps(command, indent=2) + "\n")
+     started = time.monotonic()
+     with (directory / "stdout.log").open("w") as stdout, (directory / "stderr.log").open("w") as stderr:
+         process = None
++        sampler = None
+         try:
+             process = subprocess.Popen(command, cwd=cwd, env=env, stdout=stdout, stderr=stderr)
+             (directory / "process.json").write_text(json.dumps({"pid": process.pid, "command": command}, indent=2) + "\n")
++            if sample_near_timeout:
++                deadline = time.monotonic() + timeout
++                try:
++                    process.wait(timeout=max(0, deadline - 8 - time.monotonic()))
++                except subprocess.TimeoutExpired:
++                    try:
++                        with (directory / "sample.log").open("w") as log:
++                            started_sample = time.monotonic()
++                            log.write(f"pid={process.pid} wait=process.wait target={command[1]} "
++                                      f"sample_start={started_sample:.6f} deadline={deadline:.6f}\n")
++                            log.flush()
++                            if deadline - started_sample > 3:
++                                sampler = subprocess.Popen(
++                                    ["/usr/bin/sample", str(process.pid), "3", "-file", str(directory / "sample.txt")],
++                                    stdout=log, stderr=subprocess.STDOUT)
++                    except OSError as error:
++                        print(f"Could not sample {process.pid}: {error}", flush=True)
++                timeout = max(0, deadline - time.monotonic())
+             verdict = {"returncode": process.wait(timeout=timeout), "timed_out": False}
+         except subprocess.TimeoutExpired:
+             process.kill()
+@@ -38,6 +57,11 @@ def capture(command, directory, *, cwd, env=None, timeout=120):
+         except OSError as error:
+             stderr.write(str(error) + "\n")
+             verdict = {"returncode": None, "timed_out": False, "error": str(error)}
++        finally:
++            if sampler is not None:
++                if sampler.poll() is None:
++                    sampler.kill()
++                sampler.wait()
+     verdict["duration_seconds"] = time.monotonic() - started
+     (directory / "result.json").write_text(json.dumps(verdict, indent=2) + "\n")
+     return verdict
+@@ -146,7 +170,7 @@ def main():
+                 "HOME", "EASL_HOME", "CFFIXED_USER_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_COUNT",
+                 "XDG_CONFIG_HOME", "EASL_RESOURCES", "EASL_NO_ACTIVATE", "EASL_DEV_INPUT", "SHELL", "ZMX_DIR", "TMPDIR")}, indent=2) + "\n")
+             try:
+-                verdict = capture([str(executable), case["name"]], directory, cwd=root, env=environment, timeout=90)
++                verdict = capture([str(executable), case["name"]], directory, cwd=root, env=environment, timeout=90, sample_near_timeout=True)
+             finally:
+                 sessions = pathlib.Path(temporary) / "sessions.json"
+                 if sessions.exists():
+diff --git a/Tests/TileScrolling/run.py b/Tests/TileScrolling/run.py
+index 709f4b5..ce7245c 100644
+--- a/Tests/TileScrolling/run.py
++++ b/Tests/TileScrolling/run.py
+@@ -12,15 +12,34 @@ import tempfile
+ import time
+ 
+ 
+-def capture(command, directory, *, cwd, env=None, timeout=120):
++def capture(command, directory, *, cwd, env=None, timeout=120, sample_near_timeout=False):
+     directory.mkdir(parents=True, exist_ok=True)
+     (directory / "command.json").write_text(json.dumps(command, indent=2) + "\n")
+     started = time.monotonic()
+     with (directory / "stdout.log").open("w") as stdout, (directory / "stderr.log").open("w") as stderr:
+         process = None
++        sampler = None
+         try:
+             process = subprocess.Popen(command, cwd=cwd, env=env, stdout=stdout, stderr=stderr)
+             (directory / "process.json").write_text(json.dumps({"pid": process.pid, "command": command}, indent=2) + "\n")
++            if sample_near_timeout:
++                deadline = time.monotonic() + timeout
++                try:
++                    process.wait(timeout=max(0, deadline - 8 - time.monotonic()))
++                except subprocess.TimeoutExpired:
++                    try:
++                        with (directory / "sample.log").open("w") as log:
++                            started_sample = time.monotonic()
++                            log.write(f"pid={process.pid} wait=process.wait target={command[1]} "
++                                      f"sample_start={started_sample:.6f} deadline={deadline:.6f}\n")
++                            log.flush()
++                            if deadline - started_sample > 3:
++                                sampler = subprocess.Popen(
++                                    ["/usr/bin/sample", str(process.pid), "3", "-file", str(directory / "sample.txt")],
++                                    stdout=log, stderr=subprocess.STDOUT)
++                    except OSError as error:
++                        print(f"Could not sample {process.pid}: {error}", flush=True)
++                timeout = max(0, deadline - time.monotonic())
+             verdict = {"returncode": process.wait(timeout=timeout), "timed_out": False}
+         except subprocess.TimeoutExpired:
+             process.kill()
+@@ -38,6 +57,11 @@ def capture(command, directory, *, cwd, env=None, timeout=120):
+         except OSError as error:
+             stderr.write(str(error) + "\n")
+             verdict = {"returncode": None, "timed_out": False, "error": str(error)}
++        finally:
++            if sampler is not None:
++                if sampler.poll() is None:
++                    sampler.kill()
++                sampler.wait()
+     verdict["duration_seconds"] = time.monotonic() - started
+     (directory / "result.json").write_text(json.dumps(verdict, indent=2) + "\n")
+     return verdict
+@@ -112,7 +136,7 @@ def main():
+     compiled = capture(command, output / "link", cwd=root)
+     if compiled["returncode"] != 0:
+         raise SystemExit(f"Harness link failed: {compiled}; see {output / 'link'}")
+-    listing = capture([str(executable), "--list"], output / "list", cwd=root)
++    listing = capture([str(executable), "--list"], output / "list", cwd=root, sample_near_timeout=True)
+     if listing["returncode"] != 0:
+         raise SystemExit(f"Harness listing failed: {listing}; see {output / 'list/stderr.log'}")
+     (output / "executable.json").write_text(json.dumps({
