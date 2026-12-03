@@ -6,7 +6,7 @@ Use a stat card for one measured value, its delta, and its target. Add a trend c
 
 1. Name the measurement source, unit, sample timestamp, producer, and refresh trigger. Preserve the producer's timestamp, including when it is old.
 2. Claim `region/<work>/manifest`. Put the stat note on the left and its chart on the right. Keep the source link and timestamp visible.
-3. Run `layout.check` after initial placement, then hand layout ownership to `user`. Later updates omit `frame`, `size`, and layout helpers.
+3. Run `layout.check` after initial placement. Resolve any overlaps and recheck before handing layout ownership to `user`. Later updates omit `frame`, `size`, and layout helpers.
 
 ## Keep the region current
 
