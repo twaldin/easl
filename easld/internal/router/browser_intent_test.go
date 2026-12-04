@@ -104,7 +104,9 @@ func TestBrowserURLIntentBatchOrderingAndRollback(t *testing.T) {
 	f := newFixture(t)
 	home := &scriptedClient{router: f.router}
 	attachDrawing(f, home, "mch_home", "home", true, "browser.call")
-	observer := idOf(f.result("object.create", map[string]any{"type": "terminal", "props": map[string]any{}, "frame": browserFrame()}))
+	aside := browserFrame()
+	aside["x"] = 4000.0
+	observer := idOf(f.result("object.create", map[string]any{"type": "terminal", "props": map[string]any{}, "frame": aside}))
 	events := &conn{}
 	f.on(events, "events.subscribe", map[string]any{"board": f.board.ID(), "events": []any{"object.created", "object.updated"}})
 	beforeRevision := f.board.Revision()

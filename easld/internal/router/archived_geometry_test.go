@@ -22,6 +22,7 @@ func TestArchivedQuestionDoesNotOverlapANoteInAnyCheckScope(t *testing.T) {
 	q := closedGeometryQuestion(f, model.Frame{W: 460, H: 148})
 	n := idOf(f.result("object.create", map[string]any{
 		"type": "note", "props": map[string]any{"markdown": "note"}, "frame": (model.Frame{X: 100, Y: 40, W: 200, H: 100}).JSON(),
+		"overlap": "allow",
 	}))
 	if got := f.result("layout.check", map[string]any{})["overlaps"].([]any); len(got) != 1 {
 		t.Fatalf("visible question overlap = %v", got)
@@ -59,7 +60,9 @@ func TestArchivedQuestionHasNoSpatialGraphEdgesInEitherDirection(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			f := newFixture(t)
 			q := closedGeometryQuestion(f, frame)
-			n := idOf(f.result("object.create", note(0, map[string]any{"markdown": "note"})))
+			overlapping := note(0, map[string]any{"markdown": "note"})
+			overlapping["overlap"] = "allow"
+			n := idOf(f.result("object.create", overlapping))
 			before := f.result("object.get", map[string]any{"id": q, "as": "graph"})["graph"].(map[string]any)
 			if edges := before[name].([]any); len(edges) != 1 || edges[0] != n {
 				t.Fatalf("visible %s = %v", name, before)
@@ -101,7 +104,9 @@ func TestAutomaticPlacementReusesArchivedQuestionSpace(t *testing.T) {
 func TestUnknownArchiveAndHiddenPropsDoNotHideNotes(t *testing.T) {
 	f := newFixture(t)
 	f.result("object.create", note(0, map[string]any{"markdown": "one", "archived": true, "hidden": true}))
-	f.result("object.create", note(50, map[string]any{"markdown": "two"}))
+	overlapping := note(50, map[string]any{"markdown": "two"})
+	overlapping["overlap"] = "allow"
+	f.result("object.create", overlapping)
 	if got := f.result("layout.check", map[string]any{})["overlaps"].([]any); len(got) != 1 {
 		t.Fatalf("unknown props hid visible note geometry: %v", got)
 	}

@@ -511,7 +511,8 @@ public final class ApiRouter {
                 // A keyed tile is its own: a create that gives a key never takes over another.
                 if method == "object.create", Board.key(params["props"] ?? .null) == nil, let reused = try reusableChanges(params) {
                     let size = try await fitSize("object.update", reused)
-                    let result = try dispatch("object.update", try fitted("object.update", reused, size: size)).merging(.object(["reused": .bool(true)]))
+                    let result = try dispatch("object.update", try fitted("object.update", reused, size: size), avoidingOverlap: choosesFrame("object.update", reused, upsert: false))
+                        .merging(.object(["reused": .bool(true)]))
                     return Self.ok(id, size == nil ? result : withOverlaps(result))
                 }
                 if method == "object.create", let result = try await createFittedDiagram(params) {
@@ -522,7 +523,7 @@ public final class ApiRouter {
                 // covers objects it didn't says so, as a refit does.
                 let covered = method == "object.update" && size == nil && params["frame"] != nil
                     ? params["id"]?.string.flatMap { id in (try? board(forObject: id)).map { Set($0.overlaps(of: id)) } } : nil
-                var result = try dispatch(method, try fitted(method, params, size: size))
+                var result = try dispatch(method, try fitted(method, params, size: size), avoidingOverlap: choosesFrame(method, params, upsert: upsert))
                 if size != nil || covered != nil { result = withOverlaps(result, beyond: covered ?? []) }
                 return Self.ok(id, upsert ? result.merging(.object(["created": .bool(method == "object.create")])) : result)
             default: break
@@ -634,6 +635,9 @@ public final class ApiRouter {
         guard let spec = ApiParams.methods[method], let given = params.object else { return }
         let unknown = given.keys.filter { !spec.accepted.contains($0) }.sorted()
         let missing = spec.required.filter { given[$0] == nil || given[$0] == .null }
+        if spec.accepted.contains("overlap"), let overlap = given["overlap"], overlap != .string("allow") {
+            throw Failure("invalid_params", "overlap must be \"allow\" (keep the frame given even where it overlaps)")
+        }
         guard !unknown.isEmpty || !missing.isEmpty else { return }
         var problems: [String] = []
         if !unknown.isEmpty { problems.append("unknown param\(unknown.count == 1 ? "" : "s") \(unknown.joined(separator: ", "))") }
@@ -1743,13 +1747,13 @@ public final class ApiRouter {
 
     /// The synchronous part of a method, on the main actor: timed as `api.main.<method>` (what a
     /// long main-thread stretch names, `Metrics`).
-    func dispatch(_ method: String, _ p: JSONValue) throws -> JSONValue {
+    func dispatch(_ method: String, _ p: JSONValue, avoidingOverlap: Bool = false) throws -> JSONValue {
         try Metrics.shared.span("api", "api.main.\(method)", detail: p["id"]?.string ?? "") {
-            try ApiActivity.shared.dispatch { try dispatchMethod(method, p) }
+            try ApiActivity.shared.dispatch { try dispatchMethod(method, p, avoidingOverlap: avoidingOverlap) }
         }
     }
 
-    private func dispatchMethod(_ method: String, _ p: JSONValue) throws -> JSONValue {
+    private func dispatchMethod(_ method: String, _ p: JSONValue, avoidingOverlap: Bool) throws -> JSONValue {
         switch method {
         case "system.ping":
             return .object(["version": .number(Double(Self.schemaVersion)), "app": .string("easl")])
@@ -1888,12 +1892,15 @@ public final class ApiRouter {
             if type == .browser, let problem = board.browserPropsProblem(props) { throw Failure("invalid_params", problem) }
             if type == .question { props = try board.questionToCreate(props, caller: caller(p)) }
             let expires: ObjectExpiry? = if case .set(let value) = expiry { value } else { nil }
+            let placed = avoidingOverlap ? frame.flatMap {
+                clearFrame($0, type: type, on: board, group: group, caller: caller(p))
+            } : nil
             let object = try board.asViewerEdit(edit) {
                 try board.joiningGroup(group, caller: caller(p)) {
-                    board.create(type: type, props: props, frame: frame, parent: p["parent"]?.string, caller: caller(p), expires: expires, near: group)
+                    board.create(type: type, props: props, frame: placed ?? frame, parent: p["parent"]?.string, caller: caller(p), expires: expires, near: group)
                 }
             }
-            return Self.withWarnings(["object": JSONValue(board.reported(object))], type.unknownPropWarnings(props))
+            return writeResult(object, on: board, moved: placed != nil, warnings: type.unknownPropWarnings(props))
 
         case "object.update":
             let id = try string(p, "id")
@@ -1925,12 +1932,19 @@ public final class ApiRouter {
             }
             if try board.object(id).type == .browser, let problem = board.browserPropsProblem(props) { throw Failure("invalid_params", problem) }
             (props, frame) = try board.questionUpdate(id, props: props, frame: frame, caller: caller(p))
+            let current = try board.object(id)
+            let hidden = current.type == .question && (props?["archived"] ?? current.props["archived"])?.bool == true
+            let placed: Frame? = avoidingOverlap && !hidden ? frame.flatMap { requested in
+                guard requested != current.frame else { return nil }
+                return clearFrame(requested, type: current.type, on: board, id: id, group: group, caller: caller(p),
+                                  before: Set(board.overlaps(of: id)))
+            } : nil
             let object = try board.asViewerEdit(edit) {
                 try board.joiningGroup(group, caller: caller(p)) {
-                    try board.update(id, rev: p["rev"]?.int, frame: frame, z: z, props: props, caller: caller(p), expires: expiry)
+                    try board.update(id, rev: p["rev"]?.int, frame: placed ?? frame, z: z, props: props, caller: caller(p), expires: expiry)
                 }
             }
-            return Self.withWarnings(["object": JSONValue(board.reported(object))], object.type.unknownPropWarnings(p["props"]))
+            return writeResult(object, on: board, moved: placed != nil, warnings: object.type.unknownPropWarnings(p["props"]))
 
         case "object.delete":
             let id = try string(p, "id")
@@ -2351,7 +2365,7 @@ public final class ApiRouter {
         if !given.isEmpty { update["props"] = .object(given) }
         if let frame = p["frame"] { update["frame"] = frame }
         if let size = p["size"] { update["size"] = size }
-        for key in ["viewer", "step", "expires", "expiresIn", "group"] { update[key] = p[key] }
+        for key in ["viewer", "step", "expires", "expiresIn", "group", "overlap"] { update[key] = p[key] }
         return .object(update)
     }
 
@@ -2502,7 +2516,9 @@ public final class ApiRouter {
     /// language server's first answer in a project takes a while), then fitted to the graph as
     /// the tile sizes itself to its first graph: the app's write, not an undo step of its own.
     /// The result adds `diagram`, `object.reload`'s summary; a graph still computing when the wait
-    /// ends leaves the tile at the default size, with a warning. Nil for any other create.
+    /// ends leaves the tile at the default size, with a warning. An explicit frame is checked at
+    /// its default size and again once fitted, unless the user moved it meanwhile.
+    /// Nil for any other create.
     private func createFittedDiagram(_ p: JSONValue) async throws -> JSONValue? {
         guard p["type"]?.string == ObjectType.diagram.rawValue, p["size"]?.string == "fit", DiagramGraph.stored(in: p["props"]) == nil,
               refreshDiagram != nil || DiagramSpec(p["props"] ?? .null).kind == .graph, var params = p.object else { return nil }
@@ -2514,9 +2530,11 @@ public final class ApiRouter {
         } else {
             params.removeValue(forKey: "frame")
         }
-        var result = try dispatch("object.create", .object(params)).object ?? [:]
+        let explicit = choosesFrame("object.create", p, upsert: false)
+        var result = try dispatch("object.create", .object(params), avoidingOverlap: explicit).object ?? [:]
         guard let id = result["object"]?["id"]?.string else { return .object(result) }
         let board = try board(forObject: id)
+        let left = board.objects[id]?.frame
         let callerGraph = DiagramSpec(p["props"] ?? .null).kind == .graph
         let summary = callerGraph
             ? DiagramRefresh.summary(id, graph: DiagramGraph.stored(in: board.objects[id]?.props), computed: true)
@@ -2528,7 +2546,11 @@ public final class ApiRouter {
             // Where it is now: the user may have moved it while it computed.
             if let current = board.objects[id]?.frame {
                 let frame = try origin == nil ? board.refitFrame(id, to: size) : Frame(x: current.x, y: current.y, w: size.width, h: size.height)
-                try board.update(id, frame: frame, actor: .system)
+                let placed = if explicit, current.x == left?.x, current.y == left?.y {
+                    clearFrame(frame, type: .diagram, on: board, id: id, caller: caller(p), before: Set(board.overlaps(of: id)))
+                } else { nil as Frame? }
+                try board.update(id, frame: placed ?? frame, actor: .system)
+                if placed != nil { result["placement"] = .string("moved") }
             }
         } else if !callerGraph {
             warning = "the graph is still being computed (the language server hasn't answered within \((Double(diagramTimeoutMs) / 1000).formatted()) s): "
@@ -2593,6 +2615,54 @@ public final class ApiRouter {
         return Set(covered).isSubset(of: before) ? result : result.merging(.object(["overlaps": .array(covered.map(JSONValue.string))]))
     }
 
+    /// Whether an update sets where the object is: a `frame`, but not a refit (`size: "fit"`
+    /// without an origin, which grows clear of what it didn't cover: `Board.refitFrame`).
+    static func setsFrame(_ p: JSONValue) -> Bool {
+        guard let frame = p["frame"] else { return false }
+        return p["size"] == nil || frame["x"]?.number != nil || frame["y"]?.number != nil
+    }
+
+    /// Single-call placement protects explicit creates, upserts and agent updates, not remote
+    /// window gestures or deliberate overlaps.
+    func choosesFrame(_ method: String, _ p: JSONValue, upsert: Bool) -> Bool {
+        guard p["overlap"] == nil, p["viewer"] == nil else { return false }
+        if method == "object.create" { return p["frame"]?["x"]?.number != nil && p["frame"]?["y"]?.number != nil }
+        return Self.setsFrame(p) && (upsert || caller(p) != nil)
+    }
+
+    private func writeResult(_ object: CanvasObject, on board: Board, moved: Bool, warnings: [String]) -> JSONValue {
+        var result = ["object": JSONValue(board.reported(object))]
+        if moved { result["placement"] = .string("moved") }
+        return Self.withWarnings(result, warnings)
+    }
+
+    /// Existing overlap pairs do not trigger a move. Once moved, the tile clears all obstacles.
+    private func clearFrame(_ frame: Frame, type: ObjectType, on board: Board, id: ObjectID? = nil,
+                            group: ObjectID? = nil, caller: ObjectID?, before: Set<ObjectID> = []) -> Frame? {
+        guard type != .group, type != .arrow, type != .shape else { return nil }
+        var exempt = Set(id.map { board.groups(containing: $0) } ?? [])
+        if let group {
+            exempt.insert(group)
+            exempt.formUnion(board.groups(containing: group))
+        }
+        if let caller {
+            var pending = exempt.compactMap { board.objects[$0]?.createdBy == .agent(tile: caller) ? $0 : nil }
+            var visited: Set<ObjectID> = []
+            while let group = pending.popLast() {
+                guard visited.insert(group).inserted else { continue }
+                let members = GroupSpec(board.objects[group]?.props ?? .null)?.members ?? []
+                exempt.formUnion(members)
+                pending.append(contentsOf: members.filter { board.objects[$0]?.type == .group && !visited.contains($0) })
+            }
+        }
+        let obstacles = board.objects.values.lazy.filter {
+            $0.id != id && !exempt.contains($0.id) && BoardGeometry.countsForOverlaps($0)
+        }
+        guard obstacles.contains(where: { !before.contains($0.id) && frame.intersects($0.frame) }) else { return nil }
+        let clear = Layout.nearestFree(frame, clearOf: Array(obstacles.map(\.frame)))
+        return clear == frame ? nil : clear
+    }
+
     /// A `frame` param: all of x, y, w, h, or, onto `base` (an update's current frame), any of
     /// them, the rest kept.
     static func frame(_ value: JSONValue, onto base: Frame?) throws -> Frame {
@@ -2620,6 +2690,9 @@ public final class ApiRouter {
     /// Sizes are measured before anything changes, so nothing else interleaves with the writes.
     /// An upsert becomes its create or update then too, from the board and the ops before it
     /// (`KeyPlan`); if its key's holder is another by the time it applies, the batch fails.
+    /// Once every op has applied, a tile the batch created or gave a frame that overlaps what it
+    /// didn't before moves to the nearest free spot (`settle`), unless a later layout op placed it
+    /// or its op says `overlap: "allow"`.
     private func batch(_ p: JSONValue) async throws -> JSONValue {
         guard var ops = p["ops"]?.array, !ops.isEmpty else { throw Failure("invalid_params", "ops must be a non-empty array") }
         let now = Date()
@@ -2684,6 +2757,21 @@ public final class ApiRouter {
             default: break
             }
         }
+        // Overlaps are judged on what the whole batch leaves (`settle`), against what the objects
+        // it updates overlapped before it: where they were (`start`) and what they covered.
+        var start: [ObjectID: Frame] = [:]
+        for op in ops where op["method"] == .string("object.update") {
+            if let id = op["params"]?["id"]?.string, let object = board.objects[id] { start[id] = object.frame }
+        }
+        var before: [ObjectID: Set<ObjectID>] = [:]
+        if !start.isEmpty {
+            for pair in BoardGeometry(objects: board.objects, labelSizes: [:]).overlaps(scope: Set(start.keys)) {
+                for (a, b) in [(pair[0], pair[1]), (pair[1], pair[0])] where start[a] != nil { before[a, default: []].insert(b) }
+            }
+        }
+        // The op that last placed each object (a create, an update's frame) and its caller; none
+        // once a layout op or `overlap: "allow"` put it where it is.
+        var placedBy: [ObjectID: (op: Int, caller: ObjectID?)] = [:]
         var results: [JSONValue] = []
         try board.atomically {
             for (index, op) in ops.enumerated() {
@@ -2704,9 +2792,26 @@ public final class ApiRouter {
                     }
                     let result = try dispatch(method, try fitted(method, params, size: sizes[index]))
                     results.append(upserts[index] == nil ? result : result.merging(.object(["created": .bool(method == "object.create")])))
+                    if let id = result["object"]?["id"]?.string, method == "object.create" || Self.setsFrame(params) {
+                        if params["overlap"] == nil { placedBy[id] = (index, caller(params)) } else { placedBy[id] = nil }
+                    } else if let frames = result["frames"]?.object {
+                        for id in frames.keys {
+                            placedBy[id] = nil
+                            for member in BoardGeometry.leafMembers(of: id, in: board.objects) { placedBy[member] = nil }
+                        }
+                    }
                 } catch {
                     throw Self.labelled(error, op: index, names[index])
                 }
+            }
+            // Latest op first, so an earlier one keeps the spot it asked for. An object the batch
+            // left where it was isn't moved for what came onto it.
+            for (id, placer) in placedBy.sorted(by: { $0.value.op > $1.value.op }) where board.objects[id]?.frame != start[id] {
+                guard let object = board.objects[id], !object.isHidden,
+                      let clear = clearFrame(object.frame, type: object.type, on: board, id: id, caller: placer.caller,
+                                             before: before[id] ?? []) else { continue }
+                let moved = try board.update(id, frame: clear, caller: placer.caller)
+                results[placer.op] = results[placer.op].merging(.object(["object": JSONValue(board.reported(moved)), "placement": .string("moved")]))
             }
         }
         // Fitted objects report what they cover once the whole batch has laid them out.

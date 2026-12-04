@@ -446,6 +446,183 @@ final class ApiRouterTests {
         #expect(away["result"]?["overlaps"] == nil)
     }
 
+    /// An explicit frame never lands on another tile by accident: a create, an upsert (either
+    /// branch) and an agent's move go to the nearest free spot and say so. `overlap: "allow"`
+    /// keeps the frame; a move without a caller or from a remote window is the user's own.
+    @Test func explicitFramesMoveOffOtherTilesUnlessAllowed() async throws {
+        let agent = board.create(type: .terminal, props: .object(["cwd": .string(dir.path)]), frame: Frame(x: -5000, y: 0, w: 800, h: 500)).id
+        _ = board.create(type: .note, props: .object(["markdown": "held"]), frame: Frame(x: 0, y: 0, w: 300, h: 200.5))
+        let client = try connect()
+        func box(_ x: Double, _ y: Double) -> JSONValue { .object(["x": .number(x), "y": .number(y), "w": 300, "h": 200]) }
+        func frame(_ reply: JSONValue) throws -> Frame? { try reply["result"]?["object"]?["frame"]?.decode(Frame.self) }
+
+        let revision = board.revision
+        let created = try await call(client, "object.create", ["type": "note", "props": .object(["markdown": "a"]), "frame": box(100, 50)])
+        let id = try #require(created["result"]?["object"]?["id"]?.string, "\(created)")
+        let placed = try board.object(id)
+        #expect(created["result"]?["placement"] == "moved")
+        #expect(placed.frame == Frame(x: 100, y: 200.5, w: 300, h: 200), "the nearest free spot: just below the held note")
+        #expect(board.revision == revision + 1 && placed.rev == 1, "the first write is at the free frame")
+        #expect(try frame(created) == placed.frame)
+        #expect(created["result"]?["object"]?["rev"] == .number(Double(placed.rev)))
+        let allowed = try await call(client, "object.create", ["type": "note", "props": .object(["markdown": "b"]), "frame": box(100, 50), "overlap": "allow"])
+        #expect(allowed["result"]?["placement"] == nil)
+        #expect(try frame(allowed) == Frame(x: 100, y: 50, w: 300, h: 200))
+        let count = board.objects.count
+        for invalid in ["deny", .bool(true), .null] as [JSONValue] {
+            let refused = try await call(client, "object.create", ["type": "note", "props": .object(["markdown": "c"]), "frame": box(100, 50), "overlap": invalid])
+            #expect(refused["error"]?["code"] == "invalid_params", "\(invalid)")
+        }
+        #expect(board.objects.count == count)
+
+        _ = board.create(type: .note, props: .object(["markdown": "held"]), frame: Frame(x: 3000, y: 0, w: 300, h: 200))
+        _ = board.create(type: .note, props: .object(["markdown": "lower"]), frame: Frame(x: 3000, y: 600, w: 300, h: 200))
+        let mover = board.create(type: .note, props: .object(["markdown": "mover"]), frame: Frame(x: 5000, y: 0, w: 300, h: 200)).id
+        let moved = try await call(client, "object.update", ["id": .string(mover), "frame": .object(["x": 3100, "y": 50]), "caller": .string(agent)])
+        #expect(moved["result"]?["placement"] == "moved")
+        #expect(try board.object(mover).frame == Frame(x: 3100, y: 200, w: 300, h: 200))
+        let anonymous = try await call(client, "object.update", ["id": .string(mover), "frame": .object(["x": 3100, "y": 50])])
+        #expect(anonymous["result"]?["placement"] == nil)
+        #expect(try board.object(mover).frame == Frame(x: 3100, y: 50, w: 300, h: 200))
+        let dragged = try await call(client, "object.update", ["id": .string(mover), "frame": .object(["x": 3100, "y": 650]), "caller": .string(agent),
+                                                               "viewer": "vw_0123456789ABCDEFGH", "step": 1])
+        #expect(dragged["result"]?["placement"] == nil)
+        #expect(try board.object(mover).frame == Frame(x: 3100, y: 650, w: 300, h: 200), "a remote window's drag is the user's")
+        let opted = try await call(client, "object.update", ["id": .string(mover), "frame": .object(["x": 3000, "y": 0]), "caller": .string(agent), "overlap": "allow"])
+        #expect(opted["result"]?["placement"] == nil)
+        #expect(try board.object(mover).frame == Frame(x: 3000, y: 0, w: 300, h: 200))
+
+        let spot = try await call(client, "object.upsert", ["key": "spot", "type": "note", "props": .object(["markdown": "s"]), "frame": box(8000, 0)])
+        #expect(spot["result"]?["created"] == .bool(true))
+        #expect(spot["result"]?["placement"] == nil)
+        _ = board.create(type: .note, props: .object(["markdown": "under"]), frame: Frame(x: 8000, y: 400, w: 300, h: 200))
+        let respot = try await call(client, "object.upsert", ["key": "spot", "type": "note", "props": .object(["markdown": "s"]), "frame": .object(["x": 8000, "y": 300])])
+        #expect(respot["result"]?["created"] == .bool(false))
+        #expect(respot["result"]?["placement"] == "moved")
+        #expect(try frame(respot) == Frame(x: 8000, y: 200, w: 300, h: 200))
+    }
+
+    /// The caller's own group may stack its tiles on each other (its layout is the point); a
+    /// group someone else made doesn't let a tile land on that group's tiles.
+    @Test func aCallersOwnGroupMayOverlapItsTilesButAnothersMayNot() async throws {
+        let agent = board.create(type: .terminal, props: .object(["cwd": .string(dir.path)]), frame: Frame(x: -5000, y: 0, w: 800, h: 500)).id
+        let mine = board.create(type: .note, props: .object(["markdown": "mine"]), frame: Frame(x: 0, y: 0, w: 300, h: 200), caller: agent)
+        let lane = board.create(type: .group, props: .object(["members": .array([.string(mine.id)])]), caller: agent)
+        let theirs = board.create(type: .note, props: .object(["markdown": "theirs"]), frame: Frame(x: 3000, y: 0, w: 300, h: 200))
+        let region = board.create(type: .group, props: .object(["members": .array([.string(theirs.id)])]))
+        let client = try connect()
+        func add(to group: CanvasObject, at x: Double) async throws -> JSONValue {
+            try await call(client, "object.create", ["type": "note", "props": .object(["markdown": "n"]), "group": .string(group.id), "caller": .string(agent),
+                                                     "frame": .object(["x": .number(x), "y": 50, "w": 300, "h": 200])])
+        }
+        let stacked = try await add(to: lane, at: 100)
+        #expect(stacked["result"]?["placement"] == nil)
+        #expect(try stacked["result"]?["object"]?["frame"]?.decode(Frame.self) == Frame(x: 100, y: 50, w: 300, h: 200))
+        let joined = try await add(to: region, at: 3100)
+        #expect(joined["result"]?["placement"] == "moved")
+        #expect(try joined["result"]?["object"]?["frame"]?.decode(Frame.self) == Frame(x: 3100, y: 200, w: 300, h: 200))
+    }
+
+    /// Placing without a frame keeps clear of tiles, filled shapes and text, beside a terminal
+    /// boxed in on every side and through a burst of tiles, a terminal and an ask; an archived
+    /// ask, which isn't drawn, doesn't block.
+    @Test func aBurstBesideASurroundedTerminalLandsClearOfEverything() async throws {
+        let agent = board.create(type: .terminal, props: .object(["cwd": .string(dir.path)]), frame: Frame(x: 0, y: 0, w: 1000, h: 620)).id
+        _ = board.create(type: .shape, props: .object(["kind": "rect", "fill": "solid"]), frame: Frame(x: 1024, y: -400, w: 400, h: 1420))
+        _ = board.create(type: .note, props: .object(["markdown": "left"]), frame: Frame(x: -424, y: -400, w: 400, h: 1420))
+        _ = board.create(type: .html, props: .object(["html": "<p>below</p>"]), frame: Frame(x: 0, y: 644, w: 1000, h: 400))
+        let archived = board.create(type: .question, props: .object(["question": "Old?", "status": "answered", "archived": .bool(true)]),
+                                    frame: Frame(x: 0, y: -530, w: 640, h: 506))
+        let client = try connect()
+        let options: JSONValue = .array([.object(["id": "now", "label": "Now"]), .object(["id": "later", "label": "Later"])])
+        let burst: [[String: JSONValue]] = [
+            ["type": "html", "props": .object(["html": "<p>1</p>"])],
+            ["type": "terminal", "props": .object(["cwd": .string(dir.path)])],
+            ["type": "question", "props": .object(["question": "Ship?", "options": options])],
+            ["type": "html", "props": .object(["html": "<p>2</p>"])],
+            ["type": "code", "props": .object(["path": "a.swift"])],
+        ]
+        var ids: [ObjectID] = []
+        for params in burst {
+            let reply = try await call(client, "object.create", params.merging(["caller": .string(agent)]) { $1 })
+            ids.append(try #require(reply["result"]?["object"]?["id"]?.string, "\(reply)"))
+        }
+        #expect(try board.object(ids[0]).frame == archived.frame, "above the terminal, where only the archived ask lies, not on the filled shape right of it")
+        for id in ids {
+            #expect(board.overlaps(of: id).isEmpty, "\(id) landed on \(board.overlaps(of: id))")
+        }
+    }
+
+    /// A batch is judged on what it leaves: what it placed that overlaps what it didn't before
+    /// moves to the nearest free spot, the later of two ops on the same spot first. An overlap
+    /// that was there before, or one opted into, stays; the moves undo with the batch.
+    @Test func aBatchMovesOnlyTheOverlapsItAdds() async throws {
+        let a = board.create(type: .note, props: .object(["markdown": "a"]), frame: Frame(x: 0, y: 0, w: 300, h: 200))
+        _ = board.create(type: .note, props: .object(["markdown": "b"]), frame: Frame(x: 200, y: 100, w: 300, h: 200))
+        _ = board.create(type: .note, props: .object(["markdown": "c"]), frame: Frame(x: 1000, y: 0, w: 300, h: 200))
+        let revision = board.revision
+        func create(_ x: Double, allow: Bool = false) -> JSONValue {
+            var params: [String: JSONValue] = ["type": "note", "props": .object(["markdown": "n"]), "frame": .object(["x": .number(x), "y": 0, "w": 300, "h": 200])]
+            if allow { params["overlap"] = "allow" }
+            return .object(["method": "object.create", "params": .object(params)])
+        }
+        let client = try connect()
+        let reply = try await call(client, "object.batch", ["ops": .array([
+            .object(["method": "object.update", "params": .object(["id": .string(a.id), "frame": .object(["x": 10])])]),
+            create(1000), create(2000), create(2000), create(1000, allow: true),
+        ])])
+        let results = try #require(reply["result"]?["results"]?.array, "\(reply)")
+        #expect(results.map { $0["placement"] } == [nil, .string("moved"), nil, .string("moved"), nil] as [JSONValue?])
+        let expected = [Frame(x: 10, y: 0, w: 300, h: 200), Frame(x: 1000, y: -200, w: 300, h: 200), Frame(x: 2000, y: 0, w: 300, h: 200),
+                        Frame(x: 2000, y: -200, w: 300, h: 200), Frame(x: 1000, y: 0, w: 300, h: 200)]
+        for (result, frame) in zip(results, expected) {
+            let object = try board.object(try #require(result["object"]?["id"]?.string))
+            #expect(object.frame == frame)
+            #expect(try result["object"]?["frame"]?.decode(Frame.self) == frame)
+            #expect(result["object"]?["rev"] == .number(Double(object.rev)))
+        }
+        #expect(board.revision == revision + 1)
+        #expect(board.undo())
+        #expect(board.objects.count == 3)
+        #expect(board.objects[a.id]?.frame == a.frame)
+    }
+
+    /// tstack's Home migration, one batch: Home takes the old header's place while the terminal
+    /// beside it moves over and the kept answer drops below. Its ops overlap on the way, its
+    /// final layout doesn't, so nothing is moved.
+    @Test func theHomeMigrationBatchMovesNothing() async throws {
+        let terminal = board.create(type: .terminal, props: .object(["cwd": .string(dir.path)]), frame: Frame(x: 680, y: 200, w: 930, h: 870))
+        let header = board.create(type: .html, props: .object(["html": "<p>needs</p>"]), frame: Frame(x: 100, y: 200, w: 560, h: 200))
+        let todo = board.create(type: .html, props: .object(["html": "<p>todo</p>"]), frame: Frame(x: 100, y: 680, w: 560, h: 200))
+        let now = board.create(type: .html, props: .object(["html": "<p>now</p>"]), frame: Frame(x: 1680, y: 200, w: 640, h: 506))
+        let note = board.create(type: .note, props: .object(["markdown": "show"]), frame: Frame(x: 9000, y: 9000, w: 280, h: 266))
+        let group = board.create(type: .group, props: .object(["members": .array([.string(note.id), .string(now.id)])]))
+        let kept = board.create(type: .question, props: .object(["question": "Kept choice", "status": "answered", "keep": .bool(true)]),
+                                frame: Frame(x: 100, y: 420, w: 560, h: 240))
+        func op(_ method: String, _ params: [String: JSONValue]) -> JSONValue { .object(["method": .string(method), "params": .object(params)]) }
+        let client = try connect()
+        let reply = try await call(client, "object.batch", ["board": .string(board.id), "ops": .array([
+            op("object.delete", ["id": .string(header.id)]),
+            op("object.delete", ["id": .string(now.id)]),
+            op("object.delete", ["id": .string(todo.id)]),
+            op("object.upsert", ["key": "tstack/home", "type": "html", "props": .object(["html": "<p>home</p>"]),
+                                 "frame": .object(["x": 100, "y": 200, "w": 620, "h": 820])]),
+            op("object.update", ["id": .string(terminal.id), "frame": .object(["x": 740, "y": 200])]),
+            op("object.delete", ["id": .string(group.id)]),
+            op("object.update", ["id": .string(kept.id), "frame": .object(["x": 100, "y": 1040, "w": 620])]),
+        ])])
+        let results = try #require(reply["result"]?["results"]?.array, "\(reply)")
+        #expect(results.allSatisfy { $0["placement"] == nil })
+        let home = try #require(results[3]["object"]?["id"]?.string)
+        #expect(try board.object(home).frame == Frame(x: 100, y: 200, w: 620, h: 820), "at the old header's place")
+        #expect(try board.object(terminal.id).frame == Frame(x: 740, y: 200, w: 930, h: 870))
+        #expect(try board.object(kept.id).frame == Frame(x: 100, y: 1040, w: 620, h: 240))
+        #expect(Set(board.objects.keys) == [terminal.id, note.id, kept.id, home])
+        for id in [home, terminal.id, kept.id] {
+            #expect(board.overlaps(of: id).isEmpty)
+        }
+    }
+
     @Test func aZoomUpdateNeverChangesTheFrame() async throws {
         let tile = board.create(type: .terminal, props: .object(["cwd": "/"]), frame: Frame(x: 0, y: 0, w: 1000, h: 620))
         let below = board.create(type: .note, props: .object(["markdown": "b"]), frame: Frame(x: 0, y: 660, w: 400, h: 300))
