@@ -1589,6 +1589,8 @@ export type ObjectCreateParams = {
   /** the type's props: TerminalProps, BrowserProps, CodeProps, NoteProps, HtmlProps, ChangesProps, ImageProps, VideoProps, DiagramProps, QuestionProps, ShapeProps, ArrowProps, or GroupProps (`easl methods <Name>` lists one). `scale` is invalid_params (a tile's content zoom is `zoom`, a text shape's font `textSize`) */
   props: Record<string, unknown>;
   frame?: Frame | FitFrame | SizeFrame;
+  /** keep the requested frame even if it overlaps. Otherwise an overlapping tile is moved to the nearest free spot. Groups, arrows, drawings and tiles within a group owned by the caller may overlap deliberately. */
+  overlap?: "allow";
   /** measure the frame's size from the content; `frame` then only needs x, y (and w to wrap a note, text, or an html page, or to cap a code tile's width) */
   size?: "fit";
   parent?: Id;
@@ -1607,6 +1609,8 @@ export type ObjectCreateParams = {
 };
 export type ObjectCreateResult = {
   object: CanvasObject;
+  /** overlap changed the requested position; object.frame is the actual frame */
+  placement?: "moved";
   /** a changes tile: the caller's existing tile for the same root, base, and paths came back (updated) instead of a new one */
   reused?: true;
   /** present when `props` has keys this type doesn't define (typos like `colour`): each names the key and the type's props. The props are kept anyway */
@@ -1623,6 +1627,8 @@ export type ObjectUpdateParams = {
   id: Id;
   rev?: number;
   frame?: FramePatch;
+  /** keep the requested frame even if it overlaps. Otherwise an agent's explicit frame change that creates a new overlap is moved to the nearest free spot. User drags are not adjusted. */
+  overlap?: "allow";
   /** stacking order, back to front; objects with larger values draw above objects with smaller values */
   z?: number;
   /** measure the frame's size from the content */
@@ -1641,9 +1647,11 @@ export type ObjectUpdateParams = {
 };
 export type ObjectUpdateResult = {
   object: CanvasObject;
+  /** as object.create's */
+  placement?: "moved";
   /** present when `props` has keys this type doesn't define (typos like `colour`): each names the key and the type's props. The props are kept anyway */
   warnings?: string[];
-  /** present when a `size: fit` refit covers others, or a `frame` given outright (e.g. a browser tile widened to a desktop viewport) makes the object cover one it didn't before (by layout.check's overlap rule; in a batch, only fits, once the whole batch is laid out): the ids of everything it covers. Grow away from neighbours or move it (layout.place) rather than leave the user's tiles buried */
+  /** present when a `size: fit` refit covers others, or a frame change still covers a tile it didn't before (by layout.check's overlap rule; in a batch, only fits, once the whole batch is laid out): the ids of the tiles it covers */
   overlaps?: Id[];
   /** as object.create's */
   approximate?: true;
@@ -1657,6 +1665,8 @@ export type ObjectUpsertParams = {
   props: Record<string, unknown>;
   /** as for object.create; on an update, as object.update's (any of x, y, w, h). Omit it to leave where the object is (a region the user moved stays moved) */
   frame?: Frame | FitFrame | SizeFrame;
+  /** as object.create's and object.update's */
+  overlap?: "allow";
   /** as for object.create and object.update */
   size?: "fit";
   /** Add the created or existing object to this group's members once, in the same revision and undo step. Must name a group on this board; an earlier batch group may be $n. New objects without frame are placed beside it; existing objects keep their position. */
@@ -1671,6 +1681,8 @@ export type ObjectUpsertResult = {
   object: CanvasObject;
   /** true: nothing held the key, so the object is new */
   created: boolean;
+  /** as object.create's */
+  placement?: "moved";
   /** as object.create's */
   warnings?: string[];
   /** as object.create's */
@@ -2542,7 +2554,7 @@ export interface CanvasApi {
     measure(params: ObjectMeasureParams): Promise<ObjectMeasureResult>;
     /** Load a browser tile's page again, as its reload button does (the same address, Back history untouched; a failed load is retried): any browser tile, including one the user or `object.create` made. Waits until the page has loaded or `timeoutMs` passes, so an `easl get <tile> --since <cursor>` right after reads the new page's log (`reloaded: true`). The page changes that follow are credited to `caller` in `board.history`. A calls diagram tile is computed again from the code (its nodes re-resolved by symbol; gone ones badged stale), waiting up to `timeoutMs` (default 60000: a language server's first answers in a project take a while); the result counts nodes and names the stale ones, and `object.get` has the graph (`props.graph`). A kind graph diagram reads only `props.knowledge` and reload is a no-op success. Only browser and diagram tiles reload: code, note and changes tiles follow their files by themselves. */
     reload(params: ObjectReloadParams): Promise<ObjectReloadResult>;
-    /** Apply several changes atomically: one board revision and one undo step, and if any op fails nothing changes (the error names the op). Ops are object.create/update/upsert/delete and layout.place/stack/translate/grid with their usual params; the string "$n" anywhere in an op's params stands for the id op n created (or, an upsert, created or updated) (e.g. an arrow from "$0" to "$1", a group with members ["$0", "$1"], a grid cell {"id": "$2", "row": 0, "col": 1}). */
+    /** Apply several changes atomically: one board revision and one undo step, and if any op fails nothing changes (the error names the op). Ops are object.create/update/upsert/delete and layout.place/stack/translate/grid with their usual params; the string "$n" anywhere in an op's params stands for the id op n created (or, an upsert, created or updated) (e.g. an arrow from "$0" to "$1", a group with members ["$0", "$1"], a grid cell {"id": "$2", "row": 0, "col": 1}). New overlaps on created or frame-updated tiles are checked only after all ops, and an adjusted op returns the actual frame and `placement: "moved"`. Use `overlap: "allow"` on the op that sets an intentional overlap. */
     batch(params: ObjectBatchParams): Promise<ObjectBatchResult>;
   };
   layout: {

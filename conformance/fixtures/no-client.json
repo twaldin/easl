@@ -880,6 +880,7 @@
           "x": 500,
           "y": 100
         },
+        "overlap": "allow",
         "props": {
           "url": "https://example.org/"
         },

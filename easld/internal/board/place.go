@@ -187,12 +187,13 @@ func (c slotCost) less(o slotCost) bool {
 }
 
 // freeSlot is Board.freeSlot: beside anchor (nearest by gap, then side in order) or replacing it
-// (nearest by origin), clear of visible tiles and positive-area groups by PlacementGap.
+// (nearest by origin), clear of accidental overlaps by PlacementGap. Solid shapes block; archived
+// questions, arrows, and unfilled drawings do not.
 func (b *Board) freeSlot(w, h float64, anchor model.Frame, beside bool, minimum *Size, order []side, ignoring map[string]bool, within *float64) (model.Frame, bool) {
 	gap := PlacementGap
 	var blocked []model.Frame
 	for _, o := range b.objects {
-		if o.Hidden() || o.Type == model.Arrow || o.Type == model.Shape || ignoring[o.ID] || (o.Type == model.Group && (o.Frame.W <= 0 || o.Frame.H <= 0)) {
+		if ignoring[o.ID] || !route.CountsForOverlaps(o) {
 			continue
 		}
 		blocked = append(blocked, model.Frame{X: o.Frame.X - gap, Y: o.Frame.Y - gap, W: o.Frame.W + 2*gap, H: o.Frame.H + 2*gap})
@@ -301,4 +302,149 @@ func (b *Board) freeSlot(w, h float64, anchor model.Frame, beside bool, minimum 
 		}
 	}
 	return best, found
+}
+
+// ClearOrigin keeps ideal's size and returns the nearest origin that misses every blocked
+// frame. Distance is geometric; ties break by smaller Y, then X. No gap and no viewport:
+// those belong to automatic placement.
+func ClearOrigin(ideal model.Frame, blocked []model.Frame) model.Frame {
+	if !frameHits(ideal, blocked) {
+		return ideal
+	}
+	xs := map[float64]bool{ideal.X: true}
+	ys := map[float64]bool{ideal.Y: true}
+	for _, o := range blocked {
+		xs[o.MaxX()] = true
+		xs[clearedEdge(o.X, ideal.W)] = true
+		ys[o.MaxY()] = true
+		ys[clearedEdge(o.Y, ideal.H)] = true
+	}
+	best := ideal
+	bestD := math.Inf(1)
+	found := false
+	for x := range xs {
+		for y := range ys {
+			slot := model.Frame{X: x, Y: y, W: ideal.W, H: ideal.H}
+			if frameHits(slot, blocked) {
+				continue
+			}
+			d := math.Hypot(x-ideal.X, y-ideal.Y)
+			if !found || d < bestD || (d == bestD && (y < best.Y || (y == best.Y && x < best.X))) {
+				best, bestD, found = slot, d, true
+			}
+		}
+	}
+	if !found {
+		return ideal
+	}
+	return best
+}
+
+func frameHits(frame model.Frame, blocked []model.Frame) bool {
+	for _, o := range blocked {
+		if frame.Intersects(o) {
+			return true
+		}
+	}
+	return false
+}
+
+// PlacementIgnore is ids an explicit frame may cover: itself, groups that contain it (or the
+// group it is joining), and tiles in a group the caller owns, directly or through nested membership.
+func (b *Board) PlacementIgnore(subject, caller, group string) map[string]bool {
+	ignoring := map[string]bool{}
+	if subject != "" {
+		ignoring[subject] = true
+	}
+	consider := map[string]bool{}
+	if group != "" {
+		consider[group] = true
+		ignoring[group] = true
+	}
+	for _, g := range b.objects {
+		if g.Type != model.Group {
+			continue
+		}
+		if (subject != "" && memberOf(g.ID, subject, b.objects)) || (group != "" && memberOf(g.ID, group, b.objects)) {
+			consider[g.ID] = true
+			ignoring[g.ID] = true
+		}
+	}
+	if caller == "" {
+		return ignoring
+	}
+	for id := range consider {
+		g, ok := b.objects[id]
+		if !ok || g.Type != model.Group || g.CreatedBy.Kind != "agent" || g.CreatedBy.Tile != caller {
+			continue
+		}
+		ignoring[id] = true
+		ignoreOwnedMembers(id, b.objects, ignoring)
+	}
+	return ignoring
+}
+
+// clearedEdge is the origin just outside an obstacle. Subtraction can round back inside.
+func clearedEdge(edge, size float64) float64 {
+	left := edge - size
+	if left+size > edge {
+		return math.Nextafter(left, math.Inf(-1))
+	}
+	return left
+}
+
+// BlockingFrames are accidental-overlap obstacles, excluding ignoring. keep drops pre-existing
+// partners for the trigger only; a move that runs is clear of every blocker.
+func (b *Board) BlockingFrames(ignoring, keep map[string]bool) []model.Frame {
+	var blocked []model.Frame
+	for _, o := range b.objects {
+		if ignoring[o.ID] || keep[o.ID] || !route.CountsForOverlaps(o) {
+			continue
+		}
+		blocked = append(blocked, o.Frame)
+	}
+	return blocked
+}
+
+func memberOf(group, id string, objects map[string]model.Object) bool {
+	seen := map[string]bool{}
+	var walk func(string) bool
+	walk = func(gid string) bool {
+		if seen[gid] {
+			return false
+		}
+		seen[gid] = true
+		g, ok := objects[gid]
+		if !ok || g.Type != model.Group {
+			return false
+		}
+		for _, m := range groupMembers(g) {
+			if m == id || walk(m) {
+				return true
+			}
+		}
+		return false
+	}
+	return walk(group)
+}
+
+// ignoreOwnedMembers drops sibling tiles and nested group frames inside an agent-owned group.
+func ignoreOwnedMembers(group string, objects map[string]model.Object, ignoring map[string]bool) {
+	seen := map[string]bool{}
+	var walk func(string)
+	walk = func(gid string) {
+		if seen[gid] {
+			return
+		}
+		seen[gid] = true
+		g, ok := objects[gid]
+		if !ok || g.Type != model.Group {
+			return
+		}
+		for _, m := range groupMembers(g) {
+			ignoring[m] = true
+			walk(m)
+		}
+	}
+	walk(group)
 }
