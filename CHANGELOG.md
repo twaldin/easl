@@ -2,6 +2,12 @@
 
 Each version's section is its GitHub release's notes.
 
+## 0.3.13
+
+- easl messages display as IRC cards again in omp 19.4.1.
+- Tile placements requested by agents move to the nearest free spot when they would introduce an overlap. Use `overlap: "allow"` to overlap intentionally. User drags and explicit layout commands are unchanged.
+- The bundled live stats and orchestration playbooks drop obsolete Home board guidance.
+
 ## 0.3.12
 
 - Mouse-wheel gestures over browser tiles scroll the page before panning the board, including nested scrollers such as Google Docs on local and remote boards.
