@@ -83,6 +83,7 @@ class SelectionTypingRunnerTests(unittest.TestCase):
                         patch.object(runner.platform, "system", return_value="Darwin"), \
                         patch.object(runner.subprocess, "check_output", side_effect=["fixture-swiftc", "/fixture-sdk"]), \
                         patch.object(runner.subprocess, "Popen", side_effect=popen), \
+                        patch.object(runner, "sample_timeout", return_value={"status": "sampler-failed"}), \
                         patch.dict(os.environ, {"HOME": str(root)}), \
                         contextlib.redirect_stdout(io.StringIO()), \
                         self.assertRaises(SystemExit) as raised:
@@ -92,6 +93,8 @@ class SelectionTypingRunnerTests(unittest.TestCase):
                 self.assertEqual(len(message.splitlines()), 1)
                 results = json.loads((output / "results.json").read_text())
                 self.assertEqual([result["name"] for result in results], [case["name"] for case in cases[:stopped_after]])
+                self.assertEqual([result["name"] for result in results if "timeout_sample" in result],
+                                 [cases[outcomes.index("timeout")]["name"]])
                 self.assertTrue(all(not home.exists() for home in homes))
                 for case, outcome, result in zip(cases, outcomes, results):
                     directory = output / case["name"]

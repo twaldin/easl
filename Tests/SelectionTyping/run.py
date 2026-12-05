@@ -12,7 +12,30 @@ import tempfile
 import time
 
 
-def capture(command, directory, *, cwd, env=None, timeout=120):
+SAMPLE = "/usr/bin/sample"
+
+
+def sample_timeout(process, directory):
+    receipt = {"pid": process.pid}
+    if process.poll() is not None:
+        return {**receipt, "status": "child-exited"}
+    # No other waiter owns this child, so its PID cannot be reused before sampling ends.
+    started = time.monotonic()
+    try:
+        with (directory / "sample.log").open("wb") as log:
+            result = subprocess.run([SAMPLE, str(process.pid), "1", "1", "-file", str(directory / "sample.txt")],
+                                    stdout=log, stderr=subprocess.STDOUT, timeout=5)
+        receipt.update(status="sampled" if result.returncode == 0 else "sampler-failed",
+                       returncode=result.returncode)
+    except subprocess.TimeoutExpired:
+        receipt["status"] = "sampler-timed-out"
+    except OSError as error:
+        receipt.update(status="sampler-unavailable", error=str(error))
+    receipt["duration_seconds"] = time.monotonic() - started
+    return receipt
+
+
+def capture(command, directory, *, cwd, env=None, timeout=120, sample_on_timeout=False):
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "command.json").write_text(json.dumps(command, indent=2) + "\n")
     started = time.monotonic()
@@ -23,9 +46,13 @@ def capture(command, directory, *, cwd, env=None, timeout=120):
             (directory / "process.json").write_text(json.dumps({"pid": process.pid, "command": command}, indent=2) + "\n")
             verdict = {"returncode": process.wait(timeout=timeout), "timed_out": False}
         except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait()
             verdict = {"returncode": None, "timed_out": True}
+            try:
+                if sample_on_timeout:
+                    verdict["timeout_sample"] = sample_timeout(process, directory)
+            finally:
+                process.kill()
+                process.wait()
         except KeyboardInterrupt:
             if process is not None:
                 process.terminate()
@@ -124,6 +151,7 @@ def main():
         return
     results = []
     timeout_streak = []
+    sample_next_timeout = True
     for case in cases:
         directory = output / case["name"]
         with tempfile.TemporaryDirectory(prefix="easl-selection-", dir="/tmp") as temporary:
@@ -146,7 +174,10 @@ def main():
                 "HOME", "EASL_HOME", "CFFIXED_USER_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_COUNT",
                 "XDG_CONFIG_HOME", "EASL_RESOURCES", "EASL_NO_ACTIVATE", "EASL_DEV_INPUT", "SHELL", "ZMX_DIR", "TMPDIR")}, indent=2) + "\n")
             try:
-                verdict = capture([str(executable), case["name"]], directory, cwd=root, env=environment, timeout=90)
+                verdict = capture([str(executable), case["name"]], directory, cwd=root, env=environment, timeout=90,
+                                  sample_on_timeout=sample_next_timeout)
+                if verdict["timed_out"]:
+                    sample_next_timeout = False
             finally:
                 sessions = pathlib.Path(temporary) / "sessions.json"
                 if sessions.exists():
