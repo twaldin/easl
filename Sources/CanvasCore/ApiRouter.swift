@@ -2700,7 +2700,13 @@ public final class ApiRouter {
         case deleted
     }
 
-    private static func preflightTerminalExpiry(_ ops: [JSONValue], names: [String], targets: [Int: ObjectID], board: Board) throws {
+    private static func preflightTerminalExpiry(_ ops: [JSONValue], names: [String], board: Board) throws {
+        var targets: [Int: ObjectID] = [:]
+        func target(_ params: JSONValue) -> ObjectID? {
+            guard let id = params["id"]?.string else { return nil }
+            if let ref = reference(id) { return targets[ref] }
+            return id
+        }
         var terminals: [ObjectID: BatchTerminalExpiry] = [:]
         for (index, op) in ops.enumerated() {
             let params = op["params"] ?? .object([:])
@@ -2711,18 +2717,22 @@ public final class ApiRouter {
                     let patch = try ObjectExpiryPatch(params)
                     try checkTerminalExpiry(patch, type: .terminal, allowed: params["allowTerminalExpiry"]?.bool == true)
                     let deadline: ObjectExpiry? = if case .set(let value) = patch { value } else { nil }
-                    terminals["$\(index)"] = .live(deadline)
+                    let id = "$\(index)"
+                    targets[index] = id
+                    terminals[id] = .live(deadline)
                 case "object.update":
-                    guard params["expires"] != nil, let id = targets[index] else { continue }
+                    guard let id = target(params) else { continue }
                     let state: BatchTerminalExpiry? = terminals[id] ?? board.objects[id].flatMap {
                         $0.type == .terminal ? .live($0.expires) : nil
                     }
                     guard case .live(let current)? = state else { continue }
+                    targets[index] = id
+                    guard params["expires"] != nil else { continue }
                     let patch = try ObjectExpiryPatch(params)
                     try checkTerminalExpiry(patch, type: .terminal, current: current, allowed: params["allowTerminalExpiry"]?.bool == true)
                     if case .set(let deadline) = patch { terminals[id] = .live(deadline) }
                 case "object.delete":
-                    if let id = params["id"]?.string { terminals[id] = .deleted }
+                    if let id = target(params), terminals[id] != nil || board.objects[id]?.type == .terminal { terminals[id] = .deleted }
                 default: break
                 }
             } catch {
@@ -2753,10 +2763,11 @@ public final class ApiRouter {
         var pending: [Int: JSONValue] = [:]
         var sizes: [CGSize?] = []
         var plan = KeyPlan()
-        // A target is an existing id or "$n" for the object created by op n.
-        // An upsert holder of "$n" for its own index means nothing holds the key yet.
+        // Per upsert: its key and what holds it when the op applies (an id, "$m" for what op m
+        // creates, "$n" for itself: nothing, it creates). An upsert that updates is that object for
+        // "$n" in later ops (`updating`), so they are measured against it.
         var upserts: [Int: (key: String, holder: String)] = [:]
-        var targets: [Int: ObjectID] = [:]
+        var updating: [Int: String] = [:]
         let names = ops.map { $0["method"]?.string ?? "" }
         for (index, op) in ops.enumerated() {
             var method = names[index]
@@ -2769,7 +2780,7 @@ public final class ApiRouter {
                 if op["params"]?["viewer"] != nil || op["params"]?["step"] != nil {
                     throw Failure("invalid_params", "viewer and step mark a remote window's own edit: they aren't taken inside object.batch")
                 }
-                var raw = prepared(method, Self.replacingReferences(op["params"] ?? .object([:])) { n, _ in targets[n].map(JSONValue.string) })
+                var raw = prepared(method, Self.replacingReferences(op["params"] ?? .object([:])) { n, _ in updating[n].map(JSONValue.string) })
                 if raw["expiresIn"] != nil, case .set(let expiry) = try ObjectExpiryPatch(raw, now: now) {
                     var fields = raw.object ?? [:]
                     fields["expiresIn"] = nil
@@ -2781,6 +2792,7 @@ public final class ApiRouter {
                     (method, raw) = try upserted(raw, plan: plan)
                     let holder = raw["id"]?.string ?? "$\(index)"
                     upserts[index] = (key, holder)
+                    if method == "object.update" { updating[index] = holder }
                 }
                 params = try await anchored(method, try await referenced(method, try inCallersCheckout(method, raw, pending: pending), pending: pending), pending: pending)
                 ops[index] = .object(["method": .string(method), "params": params])
@@ -2791,12 +2803,9 @@ public final class ApiRouter {
             switch method {
             case "object.create":
                 pending[index] = params
-                targets[index] = "$\(index)"
                 if let key = params["props"].flatMap(Board.key), let type = params["type"]?.string.flatMap(ObjectType.init) { plan.given[key] = ("$\(index)", type) }
             case "object.update":
-                guard let id = params["id"]?.string else { break }
-                if let ref = Self.reference(id) { targets[index] = targets[ref] } else { targets[index] = id }
-                guard let value = params["props"]?["key"] else { break }
+                guard let id = params["id"]?.string, let value = params["props"]?["key"] else { break }
                 let type = Self.reference(id).flatMap { pending[$0]?["type"]?.string }.flatMap(ObjectType.init) ?? board.objects[id]?.type
                 plan.drop(id)
                 if let key = value.string, !key.isEmpty, let type { plan.given[key] = (id, type) }
@@ -2807,7 +2816,7 @@ public final class ApiRouter {
         }
         try available(board)
         // Rollback itself publishes changes, so reject guarded deadlines before the first write.
-        try Self.preflightTerminalExpiry(ops, names: names, targets: targets, board: board)
+        try Self.preflightTerminalExpiry(ops, names: names, board: board)
         // Overlaps are judged on what the whole batch leaves (`settle`), against what the objects
         // it updates overlapped before it: where they were (`start`) and what they covered.
         var start: [ObjectID: Frame] = [:]

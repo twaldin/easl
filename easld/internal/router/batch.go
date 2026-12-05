@@ -135,7 +135,7 @@ func (r *Router) batch(p map[string]any, from Conn) (any, error) {
 	var sizes []*fit
 	plan := keyPlan{given: map[string]plannedHolder{}}
 	upserts := map[int]upsertPlan{}
-	targets := map[int]string{}
+	updating := map[int]string{}
 	names := make([]string, len(ops))
 	var state *batchState
 	for i, op := range ops {
@@ -171,7 +171,7 @@ func (r *Router) batch(p map[string]any, from Conn) (any, error) {
 				}
 			}
 			replaced, _ := replacingReferences(opParams, func(n int, _ string) (any, bool, error) {
-				if id, ok := targets[n]; ok {
+				if id, ok := updating[n]; ok {
 					return id, true, nil
 				}
 				return nil, false, nil
@@ -196,6 +196,9 @@ func (r *Router) batch(p map[string]any, from Conn) (any, error) {
 					holder = "$" + itoa(index)
 				}
 				upserts[index] = upsertPlan{key, holder}
+				if method == "object.update" {
+					updating[index] = holder
+				}
 			}
 			x, err := r.inCallersCheckout(method, raw, pending)
 			if err != nil {
@@ -235,18 +238,14 @@ func (r *Router) batch(p map[string]any, from Conn) (any, error) {
 		method = resolvedOps[index]["method"].(string)
 		switch method {
 		case "object.create":
-			targets[index] = "$" + itoa(index)
 			pending[index] = params
 			if key, ok := board.Key(asMap(params["props"])); ok {
 				if typ, ok := model.ParseObjectType(stringOf(params["type"])); ok {
-					plan.given[key] = plannedHolder{targets[index], typ}
+					plan.given[key] = plannedHolder{"$" + itoa(index), typ}
 				}
 			}
 		case "object.update":
 			id, ok := params["id"].(string)
-			if ok {
-				targets[index] = id
-			}
 			if state != nil {
 				if n, isRef := reference(id); isRef {
 					if created, exists := pending[n]; exists {
@@ -440,6 +439,7 @@ func checkBatchTerminalExpiry(b *board.Board, ops []map[string]any, names []stri
 		exists bool
 		expiry *time.Time
 	}
+	targets := map[int]string{}
 	terminals := map[string]terminalState{}
 	for index, op := range ops {
 		p := asMap(op["params"])
@@ -452,8 +452,12 @@ func checkBatchTerminalExpiry(b *board.Board, ops []map[string]any, names []stri
 			}
 			id = "$" + itoa(index)
 			current.exists = true
+			targets[index] = id
 		case "object.update", "object.delete":
 			id = stringOf(p["id"])
+			if ref, ok := reference(id); ok {
+				id = targets[ref]
+			}
 			var planned bool
 			if current, planned = terminals[id]; !planned {
 				o := b.Objects()[id]
@@ -466,6 +470,7 @@ func checkBatchTerminalExpiry(b *board.Board, ops []map[string]any, names []stri
 				terminals[id] = terminalState{}
 				continue
 			}
+			targets[index] = id
 			if _, ok := p["expires"]; !ok {
 				continue
 			}

@@ -573,6 +573,18 @@ final class ObjectExpiryTests {
         #expect(try board.object(created).expires == nil)
     }
 
+    @Test func aFitCannotUseStaleContentFromAnUpdateAlias() async throws {
+        let revision = board.revision
+        let reply = try await call("object.batch", ["ops": .array([
+            batchOp("object.create", ["type": "note", "props": .object(["markdown": "short"])]),
+            batchOp("object.update", ["id": "$0", "props": .object(["markdown": .string(String(repeating: "paragraph\n\n", count: 100))])]),
+            batchOp("object.update", ["id": "$1", "size": "fit"]),
+        ])])
+        expectInvalidParams(reply, "op 2 (object.update): $1 must name an earlier create op")
+        #expect(board.revision == revision)
+        #expect(board.objects.isEmpty)
+    }
+
     @Test func upsertAndFailedBatchPreserveExpiryAndRevision() async throws {
         let params: [String: JSONValue] = ["board": .string(board.id), "key": "scratch", "type": "note", "props": .object(["markdown": "initial"]), "expiresIn": "1h"]
         let first = try await call("object.upsert", params)
