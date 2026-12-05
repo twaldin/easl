@@ -4,7 +4,7 @@ Each version's section is its GitHub release's notes.
 
 ## 0.3.13 (unreleased)
 
-- `easl open` and the `open` shim run by a terminal whose board has since closed open files as code, the way a terminal on an SSH host does, instead of this Mac's rendered copy. `view.open_file` answers a `rendered` value that isn't true or false with `invalid_params`.
+- `view.open_file` on an open board, called by a terminal whose own board has since closed, opens files as code, the way a terminal on an SSH host does, and refuses `rendered: true`. A request naming the closed board is still `not_found`. `view.open_file` answers a `rendered` value that isn't true or false with `invalid_params`.
 - Opening a video that a tile already plays reuses that tile even when its path is stored as a `file:` URL.
 
 ## 0.3.12

@@ -1267,6 +1267,8 @@ final class ApiRouterTests {
                 #expect(board.objects[id]?.type == .code, "\(caller) \(name)")
             }
         }
+        let stale = try await call(client, "view.open_file", ["path": "report.pdf", "caller": .string(orphan), "board": .string(closed.id)])
+        #expect(stale["error"]?["code"] == .string("not_found"), "an explicit closed board is not redirected: \(stale)")
     }
 
     @Test func aFileOpenedOnAnotherBoardIsCreditedToTheAgent() async throws {
