@@ -6,7 +6,7 @@ package api
 const SchemaVersion = 2
 
 // SchemaHash is the first 16 hex digits of the SHA-256 of the schema file this build was generated from (client.attach `schema`).
-const SchemaHash = "b42af9fb9370253b"
+const SchemaHash = "0f54e697c6aa061e"
 
 // Error codes of a failed response's `error.code`, with what each means.
 const (

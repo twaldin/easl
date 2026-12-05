@@ -9,6 +9,14 @@ struct HostLocalFile: Sendable {
     let metadataLimit: Bool
 
     init(_ request: HostFileRequest) throws {
+        var areas: BoardAreas?
+        try self.init(request, areas: &areas)
+    }
+
+    /// `areas`: the root's worktree areas, which a `boardAsset` outside the root is checked
+    /// against. Built the first time one needs them and left set, so a caller resolving many
+    /// paths against one root scans its worktrees once.
+    init(_ request: HostFileRequest, areas: inout BoardAreas?) throws {
         try request.range?.validate()
         let rootURL: URL
         switch request.source {
@@ -50,7 +58,9 @@ struct HostLocalFile: Sendable {
             let requested = Board.hostPath(inputPath, under: root)
             let candidate: String
             if case .boardAsset = request.policy, !BoardAreas.Area.inside(root, requested) {
-                guard let allowed = BoardAreas(boardRoot: URL(fileURLWithPath: root)).resolve(live: requested) else {
+                let live = areas ?? BoardAreas(boardRoot: URL(fileURLWithPath: root))
+                areas = live
+                guard let allowed = live.resolve(live: requested) else {
                     throw HostFileError.refused
                 }
                 candidate = allowed

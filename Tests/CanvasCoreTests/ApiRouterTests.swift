@@ -1235,6 +1235,9 @@ final class ApiRouterTests {
         #expect(try await open(["path": "."])["error"]?["code"] == .string("not_found"), "a directory")
         #expect(mkfifo(root.appendingPathComponent("feed.md").path, 0o600) == 0)
         #expect(try await open(["path": "feed.md"])["error"]?["code"] == .string("not_found"), "a named pipe, whose read would wait")
+        #expect(try await open(["path": .string(dir.appendingPathComponent("s").path)])["error"]?["code"] == .string("not_found"), "a socket")
+        #expect(try await open(["path": "/dev/null"])["error"]?["code"] == .string("not_found"), "a device")
+        #expect(try await open(["path": "report.pdf", "rendered": "true"])["error"]?["code"] == .string("invalid_params"), "rendered is a boolean")
         for (start, end) in [(0, 0), (8, 3)] {
             let lines: JSONValue = .object(["start": .number(Double(start)), "end": .number(Double(end))])
             #expect(try await open(["path": "notes.md", "lines": lines])["error"]?["code"] == .string("invalid_params"), "\(start)-\(end)")
@@ -1242,21 +1245,30 @@ final class ApiRouterTests {
         #expect(board.objects.count == before, "refusals open nothing")
     }
 
-    @Test func aTerminalOnAHostOpensFilesAsCodeNotTheMacsRenderedCopy() async throws {
+    @Test func aCallerOnAHostOrOnNoOpenBoardOpensFilesAsCodeNotTheMacsRenderedCopy() async throws {
         let hosted = board.create(type: .terminal, props: .object(["cwd": .string("/home/me"), "host": .string("devbox")])).id
+        let closedRoot = dir.appendingPathComponent("closed")
+        try FileManager.default.createDirectory(at: closedRoot, withIntermediateDirectories: true)
+        let closed = try await registry.open(root: closedRoot)
+        let orphan = closed.create(type: .terminal, props: .object(["cwd": .string(dir.path)])).id
+        try await registry.close(closed.id)
         let client = try connect()
         let root = dir.appendingPathComponent("root")
         try Data().write(to: root.appendingPathComponent("demo.mp4"))
         try Data("%PDF-1.4".utf8).write(to: root.appendingPathComponent("report.pdf"))
-        for name in ["demo.mp4", "report.pdf"] {
-            let params: [String: JSONValue] = ["path": .string(name), "caller": .string(hosted)]
-            let before = board.objects.count
-            let rendered = try await call(client, "view.open_file", params.merging(["rendered": .bool(true)]) { $1 })
-            #expect(rendered["error"]?["code"] == .string("refused") && board.objects.count == before, "\(name): \(rendered)")
-            let plain = try await call(client, "view.open_file", params)
-            let id = try #require(plain["result"]?["object"]?["id"]?.string, "\(plain)")
-            #expect(board.objects[id]?.type == .code, "\(name)")
+        for caller in [hosted, orphan] {
+            for name in ["demo.mp4", "report.pdf"] {
+                let params: [String: JSONValue] = ["path": .string(name), "caller": .string(caller)]
+                let before = board.objects.count
+                let rendered = try await call(client, "view.open_file", params.merging(["rendered": .bool(true)]) { $1 })
+                #expect(rendered["error"]?["code"] == .string("refused") && board.objects.count == before, "\(caller) \(name): \(rendered)")
+                let plain = try await call(client, "view.open_file", params)
+                let id = try #require(plain["result"]?["object"]?["id"]?.string, "\(plain)")
+                #expect(board.objects[id]?.type == .code, "\(caller) \(name)")
+            }
         }
+        let stale = try await call(client, "view.open_file", ["path": "report.pdf", "caller": .string(orphan), "board": .string(closed.id)])
+        #expect(stale["error"]?["code"] == .string("not_found"), "an explicit closed board is not redirected: \(stale)")
     }
 
     @Test func aFileOpenedOnAnotherBoardIsCreditedToTheAgent() async throws {

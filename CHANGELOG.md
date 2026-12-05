@@ -2,6 +2,11 @@
 
 Each version's section is its GitHub release's notes.
 
+## 0.3.13 (unreleased)
+
+- `view.open_file` on an open board, called by a terminal whose own board has since closed, opens files as code, the way a terminal on an SSH host does, and refuses `rendered: true`. A request naming the closed board is still `not_found`. `view.open_file` answers a `rendered` value that isn't true or false with `invalid_params`.
+- Opening a video that a tile already plays reuses that tile even when its path is stored as a `file:` URL.
+
 ## 0.3.12
 
 - Mouse-wheel gestures over browser tiles scroll the page before panning the board, including nested scrollers such as Google Docs on local and remote boards.

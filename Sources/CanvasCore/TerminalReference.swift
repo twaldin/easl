@@ -494,17 +494,28 @@ extension Board {
     }
 
     /// The video at `path` (stored as `referenceVideo` gives it) in a video tile beside `source`,
-    /// credited to `caller`: the nearest tile already playing that path (`existing`), unless
-    /// `newTile`, else a new one at the default size.
+    /// credited to `caller`: the nearest tile already playing that file (`existing`), however its
+    /// `props.path` spells it (board-relative, absolute, a `file:` URL), unless `newTile`, else a
+    /// new one at the default size.
     @discardableResult
     public func openVideo(_ path: String, near source: ObjectID?, caller: ObjectID?, newTile: Bool = false) -> (object: CanvasObject, existing: Bool) {
         let here = source.flatMap { objects[$0]?.frame }
-        let shown = newTile ? [] : objects.values.filter { $0.type == .video && $0.props["path"]?.string.map(relativePath) == path }
+        var areas: BoardAreas?
+        let wanted = newTile ? nil : playedFile(path, areas: &areas)
+        let shown = wanted == nil ? [] : objects.values.filter {
+            $0.type == .video && $0.props["path"]?.string.flatMap { playedFile($0, areas: &areas) } == wanted
+        }
         if let reused = shown.min(by: { (here.map($0.frame.centerDistance) ?? 0, $0.id) < (here.map($1.frame.centerDistance) ?? 0, $1.id) }) {
             return (reused, true)
         }
         let size = Self.defaultSize(.video)
         return (create(type: .video, props: .object(["path": .string(path)]), frame: place(width: size.w, height: size.h, near: source), caller: caller), false)
+    }
+
+    /// The file a video tile with `props.path` `path` plays (the `boardAsset` policy it reads
+    /// through), nil when refused. `areas` carries the worktree scan from one call to the next.
+    private func playedFile(_ path: String, areas: inout BoardAreas?) -> String? {
+        try? HostLocalFile(HostFileRequest(source: .directory(root.path), policy: .boardAsset(path), bytes: false), areas: &areas).path
     }
 
     /// A file the user ⌘-clicked in terminal `tile`, or an agent opened (`view.open_file`): a
