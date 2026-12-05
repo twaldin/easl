@@ -43,7 +43,7 @@ jobs:
         run: python3 Tests/MoveEscape/run.py --bin-path "$(swift build --build-system native --show-bin-path)"
       - name: Native Hyper hover regression
         run: python3 Tests/HyperHover/run.py --bin-path "$(swift build --build-system native --show-bin-path)"
-      - name: Native board zoom limit regression
+      - name: Native board zoom limit and diagonal scrolling regression
         run: |
           work=$(mktemp -d /tmp/easl-zoom.XXXXXX)
           export EASL_DEV_HOME="$work/home" EASL_DEV_APP="$work/fixture.app"
@@ -53,6 +53,7 @@ jobs:
           EASL_BUNDLE_APP="$EASL_DEV_APP" scripts/bundle.sh
           scripts/dev.sh start "$work/board"
           python3 Tests/BoardZoom/run.py
+          python3 Tests/BoardDiagonalScroll/run.py
       - name: Native browser initial admission regression
         run: python3 Tests/BrowserInitialAdmission/run.py --bin-path "$(swift build --build-system native --show-bin-path)"
       - name: Native remote browser wheel negotiation regression
