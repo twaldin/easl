@@ -1254,14 +1254,14 @@ private enum SelectionTyping {
         }
     }
 
+    static func listScenarios() {
+        do {
+            FileHandle.standardOutput.write(try JSONEncoder().encode(scenarios))
+            FileHandle.standardOutput.write(Data("\n".utf8))
+        } catch { fatalError("cannot encode scenario registry: \(error)") }
+    }
+
     static func main() async {
-        if CommandLine.arguments.dropFirst().first == "--list" {
-            do {
-                FileHandle.standardOutput.write(try JSONEncoder().encode(scenarios))
-                FileHandle.standardOutput.write(Data("\n".utf8))
-                return
-            } catch { fatalError("cannot encode scenario registry: \(error)") }
-        }
         guard let home = ProcessInfo.processInfo.environment["EASL_HOME"],
               let name = CommandLine.arguments.dropFirst().first,
               scenarios.contains(where: { $0.name == name }) else {
@@ -1297,6 +1297,10 @@ private enum SelectionTyping {
 @MainActor
 @_cdecl("SelectionTypingMain")
 func selectionTypingMain(_ argc: Int32, _ argv: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>) -> Int32 {
+    if CommandLine.arguments.dropFirst().first == "--list" {
+        SelectionTyping.listScenarios()
+        return 0
+    }
     let app = CanvasApplication.shared
     Task { @MainActor in
         await SelectionTyping.main()
