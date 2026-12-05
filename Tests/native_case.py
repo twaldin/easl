@@ -41,6 +41,8 @@ def capture(command, directory, *, cwd, env=None, timeout=120, sample_on_timeout
             try:
                 if sample_on_timeout:
                     verdict["timeout_sample"] = sample_timeout(process, directory)
+            except KeyboardInterrupt:
+                verdict["interrupted"] = True
             finally:
                 process.kill()
                 process.wait()

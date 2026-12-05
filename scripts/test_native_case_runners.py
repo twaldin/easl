@@ -151,6 +151,30 @@ class NativeCaseRunnerTests(unittest.TestCase):
                 os.waitpid(pid, os.WNOHANG)
             self.assertFalse((directory / "sample.txt").exists())
 
+    def test_interrupt_during_sampling_keeps_timeout_receipt_and_reaps_child(self):
+        def interrupt_sampling(child, _):
+            self.addCleanup(child.wait)
+            self.addCleanup(child.kill)
+            raise KeyboardInterrupt
+
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            with patch.object(native_case, "sample_timeout", side_effect=interrupt_sampling) as sample:
+                try:
+                    verdict = native_case.capture([sys.executable, "-c", "import signal; signal.pause()"],
+                                                  directory, cwd=directory, timeout=0.1, sample_on_timeout=True)
+                except KeyboardInterrupt:
+                    self.fail("sampling interrupt escaped capture without a verdict")
+            self.assertTrue(verdict["timed_out"])
+            self.assertTrue(verdict["interrupted"])
+            self.assertIsNone(verdict["returncode"])
+            self.assertEqual(json.loads((directory / "result.json").read_text()), verdict)
+            pid = json.loads((directory / "process.json").read_text())["pid"]
+            sample.assert_called_once()
+            self.assertEqual(sample.call_args.args[0].pid, pid)
+            with self.assertRaises(ChildProcessError):
+                os.waitpid(pid, os.WNOHANG)
+
 
 if __name__ == "__main__":
     unittest.main()
