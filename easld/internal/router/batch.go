@@ -107,7 +107,7 @@ func (s *batchState) advance(method string, p map[string]any, size *fit, index i
 }
 
 // batch is object.batch: every op applies or none does, as one board revision.
-// Fits measure sequential planned state; `$n` names what op n created or upserted.
+// Fits measure sequential planned state; `$n` names the object returned by op n.
 func (r *Router) batch(p map[string]any, from Conn) (any, error) {
 	ops, ok := p["ops"].([]any)
 	if !ok || len(ops) == 0 {
@@ -135,7 +135,7 @@ func (r *Router) batch(p map[string]any, from Conn) (any, error) {
 	var sizes []*fit
 	plan := keyPlan{given: map[string]plannedHolder{}}
 	upserts := map[int]upsertPlan{}
-	updating := map[int]string{}
+	targets := map[int]string{}
 	names := make([]string, len(ops))
 	var state *batchState
 	for i, op := range ops {
@@ -171,7 +171,7 @@ func (r *Router) batch(p map[string]any, from Conn) (any, error) {
 				}
 			}
 			replaced, _ := replacingReferences(opParams, func(n int, _ string) (any, bool, error) {
-				if id, ok := updating[n]; ok {
+				if id, ok := targets[n]; ok {
 					return id, true, nil
 				}
 				return nil, false, nil
@@ -196,9 +196,6 @@ func (r *Router) batch(p map[string]any, from Conn) (any, error) {
 					holder = "$" + itoa(index)
 				}
 				upserts[index] = upsertPlan{key, holder}
-				if method == "object.update" {
-					updating[index] = holder
-				}
 			}
 			x, err := r.inCallersCheckout(method, raw, pending)
 			if err != nil {
@@ -238,14 +235,18 @@ func (r *Router) batch(p map[string]any, from Conn) (any, error) {
 		method = resolvedOps[index]["method"].(string)
 		switch method {
 		case "object.create":
+			targets[index] = "$" + itoa(index)
 			pending[index] = params
 			if key, ok := board.Key(asMap(params["props"])); ok {
 				if typ, ok := model.ParseObjectType(stringOf(params["type"])); ok {
-					plan.given[key] = plannedHolder{"$" + itoa(index), typ}
+					plan.given[key] = plannedHolder{targets[index], typ}
 				}
 			}
 		case "object.update":
 			id, ok := params["id"].(string)
+			if ok {
+				targets[index] = id
+			}
 			if state != nil {
 				if n, isRef := reference(id); isRef {
 					if created, exists := pending[n]; exists {
@@ -278,6 +279,10 @@ func (r *Router) batch(p map[string]any, from Conn) (any, error) {
 				plan.drop(id)
 			}
 		}
+	}
+	// A rollback publishes the attempted writes. Reject unsafe expiry changes before it can.
+	if err := checkBatchTerminalExpiry(b, resolvedOps, names); err != nil {
+		return nil, err
 	}
 	pre := map[string]model.Object{}
 	for id, o := range b.Objects() {
@@ -428,6 +433,58 @@ func (r *Router) batch(p map[string]any, from Conn) (any, error) {
 		r.reanchorCode(asMap(res["object"])["id"])
 	}
 	return map[string]any{"results": list, "revision": revision}, nil
+}
+
+func checkBatchTerminalExpiry(b *board.Board, ops []map[string]any, names []string) error {
+	type terminalState struct {
+		exists bool
+		expiry *time.Time
+	}
+	terminals := map[string]terminalState{}
+	for index, op := range ops {
+		p := asMap(op["params"])
+		var id string
+		var current terminalState
+		switch op["method"] {
+		case "object.create":
+			if p["type"] != string(model.Terminal) {
+				continue
+			}
+			id = "$" + itoa(index)
+			current.exists = true
+		case "object.update", "object.delete":
+			id = stringOf(p["id"])
+			var planned bool
+			if current, planned = terminals[id]; !planned {
+				o := b.Objects()[id]
+				current = terminalState{o.Type == model.Terminal, o.Expires}
+			}
+			if !current.exists {
+				continue
+			}
+			if op["method"] == "object.delete" {
+				terminals[id] = terminalState{}
+				continue
+			}
+			if _, ok := p["expires"]; !ok {
+				continue
+			}
+		default:
+			continue
+		}
+		expiry, err := expiryOf(p)
+		if err == nil {
+			err = checkTerminalExpiry(model.Terminal, current.expiry, expiry, boolParam(p, "allowTerminalExpiry"))
+		}
+		if err != nil {
+			return labelled(err, index, names[index])
+		}
+		if len(expiry) > 0 {
+			current.expiry = expiry[0].At
+		}
+		terminals[id] = current
+	}
+	return nil
 }
 
 // labelled names the op a failure came from, with the code it would have had on its own.

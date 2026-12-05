@@ -231,6 +231,9 @@ func (r *Router) create(p map[string]any, from Conn) (any, error) {
 	if !ok {
 		return nil, invalid("unknown object type")
 	}
+	if err := checkTerminalExpiry(typ, nil, expiry, boolParam(p, "allowTerminalExpiry")); err != nil {
+		return nil, err
+	}
 	props, ok := p["props"].(map[string]any)
 	if !ok {
 		return nil, invalid("props must be an object")
@@ -352,6 +355,9 @@ func (r *Router) update(p map[string]any) (any, error) {
 	}
 	current, err := b.Object(id)
 	if err != nil {
+		return nil, err
+	}
+	if err := checkTerminalExpiry(current.Type, current.Expires, expiry, boolParam(p, "allowTerminalExpiry")); err != nil {
 		return nil, err
 	}
 	group, err := requestedGroup(b, p)

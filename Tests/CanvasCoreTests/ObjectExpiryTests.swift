@@ -160,6 +160,101 @@ final class ObjectExpiryTests {
         #expect(try board.object(absolute.id) == absolute)
     }
 
+    private let terminalExpiryError = "setting or changing a terminal deletion deadline requires allowTerminalExpiry: true"
+
+    private func expectInvalidParams(_ reply: JSONValue, _ message: String, sourceLocation: SourceLocation = #_sourceLocation) {
+        #expect(reply["error"]?["code"] == "invalid_params", sourceLocation: sourceLocation)
+        #expect(reply["error"]?["message"]?.string == message, sourceLocation: sourceLocation)
+    }
+
+    @Test func terminalExpiryCreateAndUpdateRequireExplicitConsent() async throws {
+        let terminal: [String: JSONValue] = ["type": "terminal", "props": .object(["name": "scratch"])]
+        let absolute: JSONValue = "2099-01-02T01:04:05.25Z"
+        let revision = board.revision
+        expectInvalidParams(try await call("object.create", terminal.merging(["expires": absolute]) { $1 }), terminalExpiryError)
+        expectInvalidParams(try await call("object.create", terminal.merging(["expiresIn": "1h", "allowTerminalExpiry": .bool(false)]) { $1 }), terminalExpiryError)
+        #expect(board.revision == revision)
+        #expect(board.objects.isEmpty)
+
+        let created = try await call("object.create", terminal.merging(["expires": absolute, "allowTerminalExpiry": .bool(true)]) { $1 })
+        let id = try #require(created["result"]?["object"]?["id"]?.string)
+        #expect(created["result"]?["object"]?["expires"] == absolute)
+        let before = try board.object(id)
+        expectInvalidParams(try await call("object.update", ["id": .string(id), "expiresIn": "1h"]), terminalExpiryError)
+        expectInvalidParams(try await call("object.update", ["id": .string(id), "expires": "2099-01-03T01:04:05Z", "allowTerminalExpiry": .bool(false)]), terminalExpiryError)
+        #expect(try board.object(id) == before)
+
+        let equivalent = try await call("object.update", ["id": .string(id), "expires": "2099-01-02T03:04:05.250+02:00", "allowTerminalExpiry": .bool(false)])
+        #expect(equivalent["result"]?["object"]?["expires"] == absolute)
+        let omitted = try await call("object.update", ["id": .string(id), "props": .object(["name": "renamed"])])
+        #expect(omitted["result"]?["object"]?["props"]?["name"] == "renamed")
+        #expect(omitted["result"]?["object"]?["expires"] == absolute)
+
+        let start = Date()
+        let moved = try await call("object.update", ["id": .string(id), "expiresIn": "1h", "allowTerminalExpiry": .bool(true)])
+        #expect(moved["ok"] == .bool(true))
+        let deadline = try #require(board.objects[id]?.expires?.date)
+        #expect(deadline >= start.addingTimeInterval(3600))
+        #expect(deadline <= Date().addingTimeInterval(3600))
+        let cleared = try await call("object.update", ["id": .string(id), "expires": .null])
+        #expect(cleared["ok"] == .bool(true))
+        #expect(try board.object(id).expires == nil)
+    }
+
+    @Test func terminalExpiryConsentMustBeABooleanEvenWithoutADeadline() async throws {
+        let note = try await create()
+        let revision = board.revision
+        let invalidFlags: [JSONValue] = [.null, .number(1), "true", .array([]), .object([:])]
+        for invalid in invalidFlags {
+            let update: [String: JSONValue] = ["id": .string(note.id), "allowTerminalExpiry": invalid]
+            expectInvalidParams(try await call("object.update", update), "allowTerminalExpiry must be a boolean")
+        }
+        let invalidCreate: [String: JSONValue] = ["type": "note", "props": .object([:]), "allowTerminalExpiry": .null]
+        expectInvalidParams(try await call("object.create", invalidCreate), "allowTerminalExpiry must be a boolean")
+        expectInvalidParams(try await call("object.upsert", invalidCreate.merging(["key": "bad"]) { $1 }), "allowTerminalExpiry must be a boolean")
+        expectInvalidParams(try await call("object.batch", ["ops": .array([
+            batchOp("object.update", ["id": .string(note.id), "props": .object(["markdown": "must not change"])]),
+            batchOp("object.update", ["id": "$0", "allowTerminalExpiry": "$0"]),
+        ])]), "op 1 (object.update): allowTerminalExpiry must be a boolean")
+        #expect(board.revision == revision)
+        #expect(try board.object(note.id) == note)
+    }
+
+    @Test func terminalExpiryUpsertGuardsBothBranches() async throws {
+        let createParams: [String: JSONValue] = ["type": "terminal", "key": "scratch", "props": .object([:]), "expiresIn": "1h"]
+        expectInvalidParams(try await call("object.upsert", createParams), terminalExpiryError)
+        let created = try await call("object.upsert", createParams.merging(["allowTerminalExpiry": .bool(true)]) { $1 })
+        #expect(created["result"]?["created"] == .bool(true))
+        let id = try #require(created["result"]?["object"]?["id"]?.string)
+        let original = try board.object(id)
+        var updateParams = createParams
+        updateParams["expiresIn"] = nil
+        updateParams["expires"] = "2099-01-02T01:04:05Z"
+        expectInvalidParams(try await call("object.upsert", updateParams), terminalExpiryError)
+        #expect(try board.object(id) == original)
+        let updated = try await call("object.upsert", updateParams.merging(["allowTerminalExpiry": .bool(true)]) { $1 })
+        #expect(updated["result"]?["created"] == .bool(false))
+        #expect(updated["result"]?["object"]?["id"]?.string == id)
+        #expect(updated["result"]?["object"]?["expires"] == updateParams["expires"])
+    }
+
+    @Test func optedInTerminalDeadlineUsesOrdinaryDeletion() async throws {
+        var ended: [ObjectID] = []
+        var deleted: [ObjectID] = []
+        registry.onTerminalsEnded = { _, objects in ended += objects.map(\.id) }
+        registry.onEvent = { _, event in
+            if case .objectDeleted(let id) = event { deleted.append(id) }
+        }
+        let reply = try await call("object.create", [
+            "type": "terminal", "props": .object(["name": "disposable"]), "expiresIn": "0s", "allowTerminalExpiry": .bool(true),
+        ])
+        let id = try #require(reply["result"]?["object"]?["id"]?.string)
+        _ = board.expireObjects()
+        #expect(board.objects[id] == nil)
+        #expect(ended == [id])
+        #expect(deleted == [id])
+    }
+
     @Test func restartRetainsDeadlineAndReopenDeletesOverdueObjectsSynchronously() async throws {
         let root = board.root
         let deadline = ObjectExpiry(Date().addingTimeInterval(100))
@@ -419,6 +514,63 @@ final class ObjectExpiryTests {
         #expect(ids.count == 5)
         #expect(ids.allSatisfy { board.objects[$0]?.expires?.date == deadline })
         #expect(Set(results.compactMap { $0["object"]?["expires"]?.string }).count == 1)
+    }
+
+    private func batchOp(_ method: String, _ params: [String: JSONValue]) -> JSONValue {
+        .object(["method": .string(method), "params": .object(params)])
+    }
+
+    @Test func terminalExpiryBatchRejectsBeforeHistoryOrEventsChange() async throws {
+        let deadline = "2099-01-02T01:04:05Z"
+        let existing = board.create(type: .terminal, props: .object(["key": "existing"]),
+                                    expires: ObjectExpiry(try #require(ObjectExpiry.parse(deadline))))
+        let cursor = board.activity.query(since: nil, limit: 100).cursor
+        let revision = board.revision
+        var events: [String] = []
+        registry.onEvent = { _, event in events.append(event.name) }
+        let prefix = batchOp("object.create", ["type": "note", "props": .object(["markdown": "must not land", "key": "prefix"])])
+        let held = batchOp("object.upsert", [
+            "type": "terminal", "key": "existing", "props": .object(["name": "must not land"]), "allowTerminalExpiry": .bool(true),
+            "expires": .string(deadline),
+        ])
+        let cleared = batchOp("object.update", ["id": "$1", "expires": .null])
+        let rejected = try await call("object.batch", ["ops": .array([
+            prefix, held, cleared, batchOp("object.update", ["id": "$2", "expires": .string(deadline)]),
+        ])])
+        expectInvalidParams(rejected, "op 3 (object.update): \(terminalExpiryError)")
+        let rejectedCreate = try await call("object.batch", ["ops": .array([
+            prefix, batchOp("object.upsert", ["key": "new", "type": "terminal", "props": .object([:]), "expiresIn": "1h"]),
+        ])])
+        expectInvalidParams(rejectedCreate, "op 1 (object.upsert): \(terminalExpiryError)")
+        #expect(board.revision == revision)
+        #expect(board.objects == [existing.id: existing])
+        #expect(events.isEmpty)
+        let history = try await call("board.history", ["since": .number(Double(cursor))])
+        #expect(history["result"]?["entries"] == .array([]))
+    }
+
+    @Test func terminalExpiryBatchComparesEachWriteToThePreviousDeadline() async throws {
+        let reply = try await call("object.batch", ["ops": .array([
+            batchOp("object.upsert", ["type": "terminal", "key": "new", "props": .object([:]), "expiresIn": "1h", "allowTerminalExpiry": .bool(true)]),
+            batchOp("object.upsert", ["type": "terminal", "key": "new", "props": .object([:]), "expiresIn": "1h"]),
+            batchOp("object.update", ["id": "$1", "expiresIn": "2h", "allowTerminalExpiry": .bool(true)]),
+            batchOp("object.update", ["id": "$2", "expiresIn": "2h", "allowTerminalExpiry": .bool(false)]),
+            batchOp("object.update", ["id": "$3", "expires": .null]),
+        ])])
+        let results = try #require(reply["result"]?["results"]?.array, "\(reply)")
+        try #require(results.count == 5)
+        let created = try #require(results[0]["object"]?["id"]?.string)
+        #expect(results.map { $0["object"]?["id"]?.string } == Array(repeating: created, count: 5))
+        #expect(results[0]["created"] == .bool(true))
+        #expect(results[1]["created"] == .bool(false))
+        let before = try #require(results[0]["object"]?["expires"]?.string)
+        let after = try #require(results[2]["object"]?["expires"]?.string)
+        #expect(results[1]["object"]?["expires"]?.string == before)
+        #expect(results[3]["object"]?["expires"]?.string == after)
+        let beforeDate = try #require(ObjectExpiry.parse(before))
+        let afterDate = try #require(ObjectExpiry.parse(after))
+        #expect(afterDate.timeIntervalSince(beforeDate) == 3600)
+        #expect(try board.object(created).expires == nil)
     }
 
     @Test func upsertAndFailedBatchPreserveExpiryAndRevision() async throws {

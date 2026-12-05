@@ -425,6 +425,7 @@ Use a remote row's host `board` id for `view.get` through this app's socket to i
 `expires` is an RFC3339 timestamp with timezone, or `null` to remove the deletion deadline.
 `expiresIn` is a finite nonnegative duration using `s`, `m`, `h` or `d`, including fractions, resolved once by the host.
 On update or upsert, omission preserves an existing deadline. Sending `expiresIn` again renews it.
+To add or change a terminal's deletion deadline, pass `--allowTerminalExpiry` on the CLI or `allowTerminalExpiry: true` in the API call or individual batch operation. Omission, the same deadline, and `expires: null` need no opt-in. If an older host rejects the flag, do not retry without it.
 The returned object has an absolute `expires` when scheduled, and no `expires` field when no deletion is scheduled.
 Do not put these fields inside `props`. Pick answer, task evidence or standing state as described in the core.
 
@@ -443,7 +444,7 @@ An exited shell is different from a completed `zmx run` task. Inspect reasons, k
 Use a region's member keys to remove its own young task tiles too. Staleness is not permission to delete foreign content.
 
 Question `props.expiresAt` is an answer timeout. `easl ask --expires` writes that timeout, not the object's deletion deadline.
-Immediately after an ask, use `object.update` with the returned id and a top-level lifetime.
+When you post without `--wait`, extract the question ID with `jq -er '.object.id'`. Do not use the first `obj_` token: it can be the asking terminal. Set the question's deletion deadline with `object.update --id "$question_id" --expires <deadline>`.
 Question archival hides a closed tile but keeps its answer queryable with `easl ask get`.
 
 ## Operational guardrails

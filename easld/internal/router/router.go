@@ -403,6 +403,11 @@ func checkParams(method string, raw any) error {
 	for _, a := range spec.Accepted {
 		accepted[a] = true
 	}
+	if value, present := given["allowTerminalExpiry"]; present && accepted["allowTerminalExpiry"] {
+		if _, ok := value.(bool); !ok {
+			return invalid("allowTerminalExpiry must be a boolean")
+		}
+	}
 	var unknown []string
 	for k := range given {
 		if !accepted[k] {
