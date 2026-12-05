@@ -573,6 +573,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let newWindow = controllers[board.id] == nil
         if let window = controller.window { cancelHeldManualClose(window) }
         controller.canvas.updateBoardZoomLimit()
+        controller.canvas.updateDiagonalBoardScrolling()
         controller.isBoardOpen = true
         controller.window?.isExcludedFromWindowsMenu = false
         controllers[board.id] = controller
@@ -1381,6 +1382,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func registerRemoteWindow(_ controller: CanvasWindowController, key: String, as use: RemoteWindow) {
         controller.canvas.updateBoardZoomLimit()
+        controller.canvas.updateDiagonalBoardScrolling()
         remoteControllers[key] = controller
         controller.canvas.scheduleOpeningView()
         controller.onNextNeedsYou = { [weak self] from in self?.goToNextNeedsYou(from: from) }
