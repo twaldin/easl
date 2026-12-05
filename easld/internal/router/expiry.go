@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/twaldin/easl/easld/internal/board"
+	"github.com/twaldin/easl/easld/internal/model"
 )
 
 var cleanupDuration = regexp.MustCompile(`^[0-9]+(?:\.[0-9]+)?[smhd]$`)
@@ -95,4 +96,13 @@ func expiryOf(p map[string]any) ([]board.Expiry, error) {
 		return nil, err
 	}
 	return []board.Expiry{{At: &at}}, nil
+}
+
+func checkTerminalExpiry(typ model.ObjectType, current *time.Time, expiry []board.Expiry, allowed bool) error {
+	if typ == model.Terminal && !allowed && len(expiry) > 0 {
+		if next := expiry[0].At; next != nil && (current == nil || !next.Equal(*current)) {
+			return invalid("setting or changing a terminal deletion deadline requires allowTerminalExpiry: true")
+		}
+	}
+	return nil
 }

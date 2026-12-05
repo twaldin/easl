@@ -230,6 +230,246 @@ func TestObjectExpiryBatchUpsertAndUpdateCarryAbsoluteDeadlines(t *testing.T) {
 	}
 }
 
+const terminalExpiryOptInError = "setting or changing a terminal deletion deadline requires allowTerminalExpiry: true"
+
+func expectTerminalExpiryRejection(t *testing.T, reply map[string]any, want string) {
+	t.Helper()
+	if code, message := errorOf(reply); code != "invalid_params" || message != want {
+		t.Fatalf("got %v, want invalid_params: %s", reply, want)
+	}
+}
+
+func TestTerminalExpiryRequiresOptInForCreateAndUpdate(t *testing.T) {
+	f := newFixture(t)
+	cleanupExpiryFixture(t, f)
+	const deadline = "2099-01-01T00:00:00Z"
+	absolute := terminal(map[string]any{"key": "disposable"})
+	absolute["expires"] = deadline
+	expectTerminalExpiryRejection(t, f.call("object.create", absolute), terminalExpiryOptInError)
+	relative := terminal(map[string]any{})
+	relative["expiresIn"] = "1h"
+	relative["allowTerminalExpiry"] = false
+	expectTerminalExpiryRejection(t, f.call("object.create", relative), terminalExpiryOptInError)
+	if got := f.result("object.find", map[string]any{"type": "terminal"})["objects"].([]any); len(got) != 0 {
+		t.Fatalf("rejected creates left terminals: %v", got)
+	}
+
+	absolute["allowTerminalExpiry"] = true
+	created := f.result("object.create", absolute)
+	id := idOf(created)
+	if got := asMap(created["object"])["expires"]; got != deadline {
+		t.Fatalf("absolute deadline = %v", got)
+	}
+	expectTerminalExpiryRejection(t, f.call("object.update", map[string]any{"id": id, "expires": "2099-02-01T00:00:00Z"}), terminalExpiryOptInError)
+	expectTerminalExpiryRejection(t, f.call("object.update", map[string]any{"id": id, "expiresIn": "1h", "allowTerminalExpiry": false}), terminalExpiryOptInError)
+	if got := asMap(f.result("object.get", map[string]any{"id": id})["object"]); got["rev"] != 1.0 || got["expires"] != deadline {
+		t.Fatalf("rejected updates changed the terminal: %v", got)
+	}
+	for _, patch := range []map[string]any{
+		{"id": id, "expires": "2098-12-31T19:00:00-05:00", "allowTerminalExpiry": false},
+		{"id": id, "props": map[string]any{"title": "preserved"}},
+	} {
+		if got := asMap(f.result("object.update", patch)["object"])["expires"]; got != deadline {
+			t.Fatalf("update %v changed the deadline to %v", patch, got)
+		}
+	}
+	before := time.Now()
+	updated := asMap(f.result("object.update", map[string]any{"id": id, "expiresIn": "1h", "allowTerminalExpiry": true})["object"])
+	at, err := time.Parse(time.RFC3339Nano, stringOf(updated["expires"]))
+	if err != nil || at.Before(before.Add(time.Hour)) || at.After(time.Now().Add(time.Hour)) {
+		t.Fatalf("relative deadline = %v", updated["expires"])
+	}
+	if got := asMap(f.result("object.update", map[string]any{"id": id, "expires": nil})["object"])["expires"]; got != nil {
+		t.Fatalf("clear left deadline %v", got)
+	}
+	f.result("object.delete", map[string]any{"id": id})
+	if got := f.found("disposable"); got != "" {
+		t.Fatalf("explicit delete left terminal %s", got)
+	}
+}
+
+func TestTerminalExpiryFlagMustBeABooleanEvenWithoutAnExpiry(t *testing.T) {
+	f := newFixture(t)
+	cleanupExpiryFixture(t, f)
+	id := idOf(f.result("object.create", note(0, map[string]any{"markdown": "keep", "key": "note"})))
+	for _, value := range []any{nil, 1.0, "true", "$0", []any{}, map[string]any{}} {
+		create := note(1000, map[string]any{"markdown": "never created"})
+		create["allowTerminalExpiry"] = value
+		update := map[string]any{"id": id, "allowTerminalExpiry": value}
+		upsert := map[string]any{"key": "note", "type": "note", "props": map[string]any{}, "allowTerminalExpiry": value}
+		const message = "allowTerminalExpiry must be a boolean"
+		expectTerminalExpiryRejection(t, f.call("object.create", create), message)
+		expectTerminalExpiryRejection(t, f.call("object.update", update), message)
+		expectTerminalExpiryRejection(t, f.call("object.upsert", upsert), message)
+		update["id"] = "$0"
+		expectTerminalExpiryRejection(t, f.call("object.batch", map[string]any{"ops": []any{
+			fitOp("object.update", map[string]any{"id": id}),
+			fitOp("object.update", update),
+		}}), "op 1 (object.update): "+message)
+	}
+	if got := asMap(f.result("object.get", map[string]any{"id": id})["object"])["rev"]; got != 1.0 {
+		t.Fatalf("rejected flag values changed the note to rev %v", got)
+	}
+}
+
+func TestTerminalExpiryChecksBothUpsertBranches(t *testing.T) {
+	f := newFixture(t)
+	cleanupExpiryFixture(t, f)
+	const first = "2099-01-01T00:00:00Z"
+	const second = "2099-02-01T00:00:00Z"
+	p := terminal(map[string]any{})
+	p["key"] = "terminal"
+	p["expires"] = first
+	expectTerminalExpiryRejection(t, f.call("object.upsert", p), terminalExpiryOptInError)
+	p["allowTerminalExpiry"] = true
+	created := f.result("object.upsert", p)
+	if created["created"] != true || asMap(created["object"])["expires"] != first {
+		t.Fatalf("opted-in upsert create = %v", created)
+	}
+	p["expires"] = second
+	p["allowTerminalExpiry"] = false
+	expectTerminalExpiryRejection(t, f.call("object.upsert", p), terminalExpiryOptInError)
+	p["allowTerminalExpiry"] = true
+	updated := f.result("object.upsert", p)
+	if updated["created"] != false || idOf(updated) != idOf(created) || asMap(updated["object"])["expires"] != second {
+		t.Fatalf("opted-in upsert update = %v", updated)
+	}
+}
+
+func TestTerminalExpiryBatchRejectsBeforePublishingAnyWrite(t *testing.T) {
+	f := newFixture(t)
+	cleanupExpiryFixture(t, f)
+	const deadline = "2099-01-01T00:00:00Z"
+	create := terminal(map[string]any{"key": "existing"})
+	create["expires"] = deadline
+	create["allowTerminalExpiry"] = true
+	id := idOf(f.result("object.create", create))
+	temporary := terminal(map[string]any{})
+	temporary["expires"] = deadline
+	temporary["allowTerminalExpiry"] = true
+
+	listener := &conn{}
+	f.on(listener, "events.subscribe", map[string]any{})
+	boardBefore := f.result("board.get", map[string]any{})
+	historyBefore := f.result("board.history", map[string]any{})
+	eventsBefore := listener.messages()
+	for _, tc := range []struct {
+		name, errorAt string
+		ops           []any
+	}{
+		{"existing terminal", "op 1 (object.update)", []any{
+			fitOp("object.create", note(1000, map[string]any{"markdown": "unpublished", "key": "prefix"})),
+			fitOp("object.update", map[string]any{"id": id, "expiresIn": "1h"}),
+		}},
+		{"update result aliases a prior create", "op 2 (object.update)", []any{
+			fitOp("object.create", temporary),
+			fitOp("object.update", map[string]any{"id": "$+0", "expires": deadline}),
+			fitOp("object.update", map[string]any{"id": "$1", "expiresIn": "1h"}),
+		}},
+		{"update result aliases a cleared existing target", "op 1 (object.update)", []any{
+			fitOp("object.update", map[string]any{"id": id, "expires": nil}),
+			fitOp("object.update", map[string]any{"id": "$0", "expires": deadline}),
+		}},
+		{"upsert updates after an opted-in deadline change", "op 1 (object.upsert)", []any{
+			fitOp("object.update", map[string]any{"id": id, "expiresIn": "1h", "allowTerminalExpiry": true}),
+			fitOp("object.upsert", map[string]any{"key": "existing", "type": "terminal", "props": map[string]any{}, "expires": deadline}),
+		}},
+		{"upsert creates", "op 1 (object.upsert)", []any{
+			fitOp("object.update", map[string]any{"id": id, "expires": nil}),
+			fitOp("object.upsert", map[string]any{"key": "new", "type": "terminal", "props": map[string]any{}, "expires": deadline}),
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			expectTerminalExpiryRejection(t, f.call("object.batch", map[string]any{"ops": tc.ops}), tc.errorAt+": "+terminalExpiryOptInError)
+			if got := f.result("board.get", map[string]any{}); !reflect.DeepEqual(got, boardBefore) {
+				t.Fatalf("rejected batch changed the board: %v", got)
+			}
+			if got := f.result("board.history", map[string]any{}); !reflect.DeepEqual(got, historyBefore) {
+				t.Fatalf("rejected batch changed history: %v", got)
+			}
+			if got := listener.messages(); !reflect.DeepEqual(got, eventsBefore) {
+				t.Fatalf("rejected batch published events: %v", got[len(eventsBefore):])
+			}
+			if got := f.found("prefix"); got != "" {
+				t.Fatalf("rejected batch left a key pointing to %s", got)
+			}
+		})
+	}
+}
+
+func TestTerminalExpiryBatchAcceptsOrderedChangesWithConsent(t *testing.T) {
+	f := newFixture(t)
+	cleanupExpiryFixture(t, f)
+	const first = "2099-01-01T00:00:00Z"
+	const second = "2099-02-01T00:00:00Z"
+	create := terminal(map[string]any{})
+	create["key"], create["expires"], create["allowTerminalExpiry"] = "terminal", first, true
+	results := f.result("object.batch", map[string]any{"ops": []any{
+		fitOp("object.upsert", create),
+		fitOp("object.update", map[string]any{"id": "$0", "expires": second, "allowTerminalExpiry": true}),
+		fitOp("object.update", map[string]any{"id": "$1", "expires": "2099-01-31T19:00:00-05:00"}),
+		fitOp("object.upsert", map[string]any{"key": "terminal", "type": "terminal", "props": map[string]any{}, "expires": nil}),
+	}})["results"].([]any)
+	id := idOf(asMap(results[0]))
+	for i, want := range []any{first, second, second, nil} {
+		o := asMap(asMap(results[i])["object"])
+		if o["id"] != id || o["expires"] != want {
+			t.Fatalf("op %d returned %v, want ID %s and deadline %v", i, o, id, want)
+		}
+	}
+}
+
+func TestTerminalExpiryBatchReadsCurrentDeadlineAfterMeasuring(t *testing.T) {
+	f := newFixture(t)
+	cleanupExpiryFixture(t, f)
+	const deadline = "2099-01-01T00:00:00Z"
+	p := terminal(map[string]any{})
+	p["expires"], p["allowTerminalExpiry"] = deadline, true
+	id := idOf(f.result("object.create", p))
+	app := &wrappingHTMLClient{router: f.router, during: func() {
+		f.result("object.update", map[string]any{"id": id, "expires": nil})
+	}}
+	attachApp(f, app, nil)
+	reply := f.call("object.batch", map[string]any{"ops": []any{
+		fitOp("object.create", map[string]any{"type": "html", "size": "fit", "props": htmlProps("unpublished")}),
+		fitOp("object.update", map[string]any{"id": id, "expires": deadline}),
+	}})
+	expectTerminalExpiryRejection(t, reply, "op 1 (object.update): "+terminalExpiryOptInError)
+	if got := f.result("object.find", map[string]any{"type": "html"})["objects"].([]any); len(got) != 0 {
+		t.Fatalf("rejected fitted batch created HTML: %v", got)
+	}
+	if got := asMap(f.result("object.get", map[string]any{"id": id})["object"]); got["expires"] != nil || got["rev"] != 2.0 {
+		t.Fatalf("batch overwrote the deadline clear during measurement: %v", got)
+	}
+}
+
+func TestTerminalExpiryWithOptInDeletesTheTerminal(t *testing.T) {
+	f := newFixture(t)
+	cleanupExpiryFixture(t, f)
+	deleted := make(chan string, 1)
+	f.router.reg.Mu.Lock()
+	f.router.reg.Hook = func(_ *board.Board, event model.Event) {
+		if event.Name == board.EventObjectDeleted {
+			deleted <- asMap(event.Data)["id"].(string)
+		}
+	}
+	f.router.reg.Mu.Unlock()
+	p := terminal(map[string]any{})
+	p["expiresIn"], p["allowTerminalExpiry"] = "0s", true
+	id := idOf(f.result("object.create", p))
+	select {
+	case got := <-deleted:
+		if got != id {
+			t.Fatalf("deleted %s, want %s", got, id)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("opted-in terminal did not expire")
+	}
+	if code, _ := errorOf(f.call("object.get", map[string]any{"id": id})); code != "not_found" {
+		t.Fatalf("expired terminal still exists, code %s", code)
+	}
+}
+
 func TestCleanupDurationAcceptsFractionalSecondsMinutesHoursAndDays(t *testing.T) {
 	for _, tc := range []struct {
 		value string

@@ -107,7 +107,7 @@ func (s *batchState) advance(method string, p map[string]any, size *fit, index i
 }
 
 // batch is object.batch: every op applies or none does, as one board revision.
-// Fits measure sequential planned state; `$n` names what op n created or upserted.
+// Fits measure sequential planned state; `$n` names the object returned by op n.
 func (r *Router) batch(p map[string]any, from Conn) (any, error) {
 	ops, ok := p["ops"].([]any)
 	if !ok || len(ops) == 0 {
@@ -279,6 +279,10 @@ func (r *Router) batch(p map[string]any, from Conn) (any, error) {
 			}
 		}
 	}
+	// A rollback publishes the attempted writes. Reject unsafe expiry changes before it can.
+	if err := checkBatchTerminalExpiry(b, resolvedOps, names); err != nil {
+		return nil, err
+	}
 	pre := map[string]model.Object{}
 	for id, o := range b.Objects() {
 		pre[id] = o.Clone()
@@ -428,6 +432,64 @@ func (r *Router) batch(p map[string]any, from Conn) (any, error) {
 		r.reanchorCode(asMap(res["object"])["id"])
 	}
 	return map[string]any{"results": list, "revision": revision}, nil
+}
+
+func checkBatchTerminalExpiry(b *board.Board, ops []map[string]any, names []string) error {
+	type terminalState struct {
+		exists bool
+		expiry *time.Time
+	}
+	targets := map[int]string{}
+	terminals := map[string]terminalState{}
+	for index, op := range ops {
+		p := asMap(op["params"])
+		var id string
+		var current terminalState
+		switch op["method"] {
+		case "object.create":
+			if p["type"] != string(model.Terminal) {
+				continue
+			}
+			id = "$" + itoa(index)
+			current.exists = true
+			targets[index] = id
+		case "object.update", "object.delete":
+			id = stringOf(p["id"])
+			if ref, ok := reference(id); ok {
+				id = targets[ref]
+			}
+			var planned bool
+			if current, planned = terminals[id]; !planned {
+				o := b.Objects()[id]
+				current = terminalState{o.Type == model.Terminal, o.Expires}
+			}
+			if !current.exists {
+				continue
+			}
+			if op["method"] == "object.delete" {
+				terminals[id] = terminalState{}
+				continue
+			}
+			targets[index] = id
+			if _, ok := p["expires"]; !ok {
+				continue
+			}
+		default:
+			continue
+		}
+		expiry, err := expiryOf(p)
+		if err == nil {
+			err = checkTerminalExpiry(model.Terminal, current.expiry, expiry, boolParam(p, "allowTerminalExpiry"))
+		}
+		if err != nil {
+			return labelled(err, index, names[index])
+		}
+		if len(expiry) > 0 {
+			current.expiry = expiry[0].At
+		}
+		terminals[id] = current
+	}
+	return nil
 }
 
 // labelled names the op a failure came from, with the code it would have had on its own.
