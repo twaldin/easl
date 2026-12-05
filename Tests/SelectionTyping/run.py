@@ -8,66 +8,11 @@ import pathlib
 import platform
 import shlex
 import subprocess
+import sys
 import tempfile
-import time
 
-
-SAMPLE = "/usr/bin/sample"
-
-
-def sample_timeout(process, directory):
-    receipt = {"pid": process.pid}
-    if process.poll() is not None:
-        return {**receipt, "status": "child-exited"}
-    # No other waiter owns this child, so its PID cannot be reused before sampling ends.
-    started = time.monotonic()
-    try:
-        with (directory / "sample.log").open("wb") as log:
-            result = subprocess.run([SAMPLE, str(process.pid), "1", "1", "-file", str(directory / "sample.txt")],
-                                    stdout=log, stderr=subprocess.STDOUT, timeout=5)
-        receipt.update(status="sampled" if result.returncode == 0 else "sampler-failed",
-                       returncode=result.returncode)
-    except subprocess.TimeoutExpired:
-        receipt["status"] = "sampler-timed-out"
-    except OSError as error:
-        receipt.update(status="sampler-unavailable", error=str(error))
-    receipt["duration_seconds"] = time.monotonic() - started
-    return receipt
-
-
-def capture(command, directory, *, cwd, env=None, timeout=120, sample_on_timeout=False):
-    directory.mkdir(parents=True, exist_ok=True)
-    (directory / "command.json").write_text(json.dumps(command, indent=2) + "\n")
-    started = time.monotonic()
-    with (directory / "stdout.log").open("w") as stdout, (directory / "stderr.log").open("w") as stderr:
-        process = None
-        try:
-            process = subprocess.Popen(command, cwd=cwd, env=env, stdout=stdout, stderr=stderr)
-            (directory / "process.json").write_text(json.dumps({"pid": process.pid, "command": command}, indent=2) + "\n")
-            verdict = {"returncode": process.wait(timeout=timeout), "timed_out": False}
-        except subprocess.TimeoutExpired:
-            verdict = {"returncode": None, "timed_out": True}
-            try:
-                if sample_on_timeout:
-                    verdict["timeout_sample"] = sample_timeout(process, directory)
-            finally:
-                process.kill()
-                process.wait()
-        except KeyboardInterrupt:
-            if process is not None:
-                process.terminate()
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
-            verdict = {"returncode": None, "timed_out": False, "interrupted": True}
-        except OSError as error:
-            stderr.write(str(error) + "\n")
-            verdict = {"returncode": None, "timed_out": False, "error": str(error)}
-    verdict["duration_seconds"] = time.monotonic() - started
-    (directory / "result.json").write_text(json.dumps(verdict, indent=2) + "\n")
-    return verdict
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+from native_case import CaseTimeouts, capture
 
 
 def main():
@@ -150,8 +95,7 @@ def main():
             print(f"{case['name']}\t{case['baseline']}")
         return
     results = []
-    timeout_streak = []
-    sample_next_timeout = True
+    timeouts = CaseTimeouts()
     for case in cases:
         directory = output / case["name"]
         with tempfile.TemporaryDirectory(prefix="easl-selection-", dir="/tmp") as temporary:
@@ -175,9 +119,7 @@ def main():
                 "XDG_CONFIG_HOME", "EASL_RESOURCES", "EASL_NO_ACTIVATE", "EASL_DEV_INPUT", "SHELL", "ZMX_DIR", "TMPDIR")}, indent=2) + "\n")
             try:
                 verdict = capture([str(executable), case["name"]], directory, cwd=root, env=environment, timeout=90,
-                                  sample_on_timeout=sample_next_timeout)
-                if verdict["timed_out"]:
-                    sample_next_timeout = False
+                                  sample_on_timeout=timeouts.sample_next)
             finally:
                 sessions = pathlib.Path(temporary) / "sessions.json"
                 if sessions.exists():
@@ -197,16 +139,7 @@ def main():
                 print(stdout + stderr, end="", flush=True)
             if verdict.get("interrupted"):
                 raise SystemExit("Selection/typing interrupted; partial records retained.")
-            if verdict["timed_out"]:
-                timeout_streak.append(case["name"])
-            else:
-                timeout_streak.clear()
-            if len(timeout_streak) == 3:
-                (output / "aborted.json").write_text(json.dumps({
-                    "first_timed_out_case": timeout_streak[0],
-                    "not_run_cases": cases[len(results):],
-                }, indent=2) + "\n")
-                raise SystemExit(f"Selection/typing runner hung at {timeout_streak[0]}: 3 consecutive case timeouts; remaining cases not run.")
+            timeouts.check(results, cases, output, "Selection/typing")
     if not all(result["passed"] for result in results):
         raise SystemExit("Selection/typing failures: " + ", ".join(result["name"] for result in results if not result["passed"]))
 
