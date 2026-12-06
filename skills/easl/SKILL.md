@@ -58,7 +58,7 @@ One owner retains both axes through pointer crossings, content edges and momentu
 Pages handling their own wheel input keep it. Typing terminals without scrollback keep the program's wheel behavior.
 Space-drag pans anywhere only with board keys. While typing, Space types normally. Middle-drag pans anywhere.
 With a mouse, ⌘-scroll zooms around the pointer and ⇧-scroll uses the horizontal direction. Board zoom stops at 100% unless the user turns on View › Allow Board Zoom Past 100%, which is off by default and raises the limit to 400%.
-A direct trackpad pan of the board follows one axis at a time unless the user turns on View › Allow Diagonal Board Scrolling, which is off by default. A tile's edge handoff already moves both axes.
+When the board owns a trackpad gesture from the start, it follows the main axis unless the user turns on View › Allow Diagonal Board Scrolling, which is off by default and doesn't change scrolling inside tiles. A wheel gesture handed back by a browser or HTML page can already pan on both axes.
 Leave the user's content zoom alone. Resize a tile to show more, not to shrink text into it.
 See [the user's legend](references/ui.md) for every key, selection exception and Linux or Windows keyboard mapping.
 
