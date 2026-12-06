@@ -316,8 +316,8 @@ def frame(window, receipt, name, check, started):
 def status(log, stats):
     lines = log.read_text(errors="replace").splitlines()
     loads = [line for line in lines if line.startswith("board.get loaded ")]
-    failures = [line for line in lines if line.startswith("board.get failed:")]
-    stats.update(board_get_loaded=len(loads), board_get_failed=len(failures))
+    failures = [line for line in lines if line.startswith(("board.get failed:", "board stream failed:"))]
+    stats.update(board_get_loaded=len(loads), read_failures=len(failures))
     return loads, failures
 
 
@@ -817,19 +817,25 @@ def prove_live(box, display, viewer, easld, endpoint, daemon, manifest, receipt)
         stale_right = receipt["frames"]["36-live-daemon-disconnected"]["stale_ink_right"]
         require(stale_right >= closed_right + 45, "disconnect status lacks the visible retry hint")
         count = len(requests())
+        saved = box.home / "boards" / f"{board}.json"
+        require(json.loads(saved.read_text())["revision"] == deleted["revision"],
+                "pre-crash board revision was not saved")
+        require(seed(box.home, Path(root)) == board, "restored fixture changed the board ID")
         with box.daemon("easld-restart", easld, endpoint):
             require(rpc(endpoint, "system.ping") == {"version": 2, "app": "easl"}, "restarted host is not v2")
             rpc(endpoint, "board.get", board=board, error="not_found")
             rpc(endpoint, "board.open", root=str(other_root), select=True)
             require(rpc(endpoint, "board.open", root=root) == dict(board=board, root=root, objects=len(deleted["objects"])),
                     "writer did not reopen the exact board after restart")
-            require(rpc(endpoint, "board.get", board=board) == deleted, "same home did not preserve pre-crash board")
+            restored = rpc(endpoint, "board.get", board=board)
+            require(restored == manifest, "restarted daemon did not load the older fixture")
             require(rpc(endpoint, "board.get")["board"] == other, "restarted host has no competing default board")
             note = rpc(endpoint, "object.create", board=board, type="note", frame=at(offline),
                        props={"markdown": "Created while viewer disconnected"})["object"]
             box.identities[note["id"]] = "<offline-note>"
             require(note["type"] == "note" and note["frame"] == at(offline), "wrong v2 offline note result")
-            latest = sample("while_disconnected", deleted, note)
+            latest = sample("while_disconnected", restored, note)
+            require(latest["revision"] < deleted["revision"], "retry fixture did not reset the revision")
             quiet("no automatic retry after daemon restart", count)
             show("37-live-stale-after-daemon-restart", deleted, disconnect_label, gaps=(offline,), zoom=.5)
             started = time.monotonic()
@@ -876,9 +882,10 @@ def prove_live(box, display, viewer, easld, endpoint, daemon, manifest, receipt)
                     same_window_after_retry=True, unclean_daemon_exit=True)
         loads, failures = status(log, stats)
         loaded_revisions = [int(re.search(r" revision=(\d+) ", line)[1]) for line in loads]
-        require(loaded_revisions == sorted(loaded_revisions) and loaded_revisions[-1] == latest["revision"],
-                "viewer diagnostics regressed the board revision")
-        require(len(failures) == 1 and re.search(r"no reply received|connection reset", failures[0], re.I),
+        require(loaded_revisions[:-1] == sorted(loaded_revisions[:-1]) and
+                loaded_revisions[-2:] == [deleted["revision"], latest["revision"]],
+                "viewer did not advance within the first connection and rebaseline on retry")
+        require(len(failures) == 1 and re.search(r"unexpected end of file|connection reset", failures[0], re.I),
                 f"expected only the scratch disconnect diagnostic: {failures}")
         stats["disconnect_diagnostic"] = box.normalize(failures[0])
         live["loaded_revisions"] = loaded_revisions

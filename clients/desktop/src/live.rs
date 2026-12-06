@@ -51,13 +51,13 @@ pub async fn follow_board(
         let stream = before_deadline(Instant::now() + RPC_TIMEOUT, "open board socket", async {
             let metadata = smol::fs::symlink_metadata(socket)
                 .await
-                .map_err(io_error("inspect board.get socket"))?;
+                .map_err(io_error("inspect board socket"))?;
             if !metadata.file_type().is_socket() || metadata.permissions().mode() & 0o077 != 0 {
                 return Err(TransportError::InvalidSocket);
             }
             UnixStream::connect(socket)
                 .await
-                .map_err(io_error("connect to board.get socket"))
+                .map_err(io_error("connect to board socket"))
         })
         .await?;
         let mut wire = Wire {
@@ -192,6 +192,11 @@ impl Wire {
             .read_until(b'\n', &mut self.line)
             .await
             .map_err(io_error("read board stream"))?;
+        if self.line.is_empty() {
+            return Err(io_error("read board stream")(
+                io::ErrorKind::UnexpectedEof.into(),
+            ));
+        }
         check_line(&self.line)?;
         let envelope: Envelope<'_> = parse_object(&self.line).map_err(TransportError::Json)?;
         let Some(event) = envelope.event else {

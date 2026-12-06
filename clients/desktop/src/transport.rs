@@ -63,7 +63,7 @@ impl fmt::Display for TransportError {
             Self::Io { action, source } => write!(f, "{action}: {source}"),
             Self::Json(source) => write!(f, "invalid board.get JSON: {source}"),
             Self::InvalidSocket => {
-                f.write_str("board.get requires an absolute, private Unix socket path")
+                f.write_str("live board requires an absolute, private Unix socket path")
             }
             Self::UnsupportedSocket => f.write_str(
                 "local Unix sockets are unsupported on this platform; use a captured reply",
@@ -78,7 +78,9 @@ impl fmt::Display for TransportError {
             Self::WrongBoard { expected, received } => {
                 write!(f, "requested board {expected:?}, got {received:?}")
             }
-            Self::Server { code, message } => write!(f, "board.get failed ({code}): {message}"),
+            Self::Server { code, message } => {
+                write!(f, "host rejected request ({code}): {message}")
+            }
         }
     }
 }

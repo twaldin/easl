@@ -14,7 +14,7 @@ From `clients/desktop`, build with Rust 1.100.0:
 cargo build --locked --release -j 4
 ```
 
-On Linux or macOS, supply an absolute path to a private Unix socket and the ID of a board already open on that host. The viewer never looks up a socket or board in your environment.
+On Linux or macOS, supply an absolute path to a private Unix socket and the ID of a board already open on that host. Connect to the host that owns the board, not to an app that displays it in a remote tab. The viewer never looks up a socket or board in your environment.
 
 ```sh
 ./target/release/easl-desktop --socket /absolute/private/easl.sock --board brd_EXAMPLE
@@ -22,7 +22,7 @@ On Linux or macOS, supply an absolute path to a private Unix socket and the ID o
 
 The window fits the snapshot on open. Press Home to fit it again. Fit can zoom below 10% for wide boards. Click to select a preview, or press Escape to clear selection. Scroll, hold Space and drag, or use the arrow keys to pan. Hold Ctrl (Command on macOS) while scrolling to zoom around the pointer. Press `1`, `2`, `3`, or `4` for 10%, 25%, 50%, or 100%, or `q` to close the window. Shape and arrow outlines show only their bounds and do not intercept clicks. Selection never takes keyboard input away from the canvas.
 
-Live updates and retry keep your pan and zoom. Selection follows the object ID and clears if the object is deleted or archived.
+Live updates and retry keep your pan and zoom. Retry uses the host's current revision, even if the board file was restored from an older copy. Selection follows the object ID and clears if the object is deleted or archived.
 
 The Linux build enables GPUI's X11 and Wayland backends. The macOS build uses font-kit and runtime Metal shaders. On Windows, build with the native MSVC tools and Windows SDK, including `fxc.exe` on `PATH`. Windows uses GPUI's native renderer but has no live socket transport in this viewer. To inspect a snapshot from an existing host on Windows, capture its `board.get` response as one newline-terminated API v2 reply to request ID `easl-viewer-board`, then pass the file with `--reply FILE --board BOARD_ID`. This reads a saved response only. A live Windows connection would need an explicit transport to the existing Unix host, such as the existing SSH and Unix-socket relay protocol. This viewer does not launch that relay or implement Windows-local hosting.
 

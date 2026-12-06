@@ -41,7 +41,7 @@ enum Availability {
     Closed,
     Unavailable(String),
     Disconnected(String),
-    CaptureFailed(String),
+    Failed(String),
 }
 
 impl Availability {
@@ -62,7 +62,7 @@ impl Availability {
             Self::Unavailable(_) => ("Board unavailable · R: Retry", STALE),
             Self::Disconnected(_) if scene.is_none() => ("Disconnected · R: Retry", STALE),
             Self::Disconnected(_) => ("Stale: disconnected · R: Retry", STALE),
-            Self::CaptureFailed(_) => ("No board loaded", STALE),
+            Self::Failed(_) => ("No board loaded", STALE),
         }
     }
 }
@@ -241,7 +241,7 @@ impl Viewer {
                         viewer.install(scene, viewport(window));
                         Availability::Captured
                     }
-                    Err(error) => Availability::CaptureFailed(error),
+                    Err(error) => Availability::Failed(error),
                 };
                 cx.notify();
             });
@@ -255,9 +255,14 @@ impl Viewer {
         self.availability = Availability::Connecting;
         let (send, receive) = smol::channel::bounded(1);
         let worker = cx.background_executor().spawn(async move {
-            follow_board(&socket, &board, send)
-                .await
-                .map_err(Self::read_error)
+            follow_board(&socket, &board, send).await.map_err(|err| {
+                eprintln!("board stream failed: {err}");
+                if matches!(err, TransportError::UnsupportedSocket) {
+                    Availability::Failed(err.to_string())
+                } else {
+                    Availability::Disconnected(err.to_string())
+                }
+            })
         });
         self.updates = Some(cx.spawn_in(window, async move |this, cx| {
             while let Ok(update) = receive.recv().await {
@@ -285,9 +290,9 @@ impl Viewer {
                     return;
                 }
             }
-            if let Err(error) = worker.await {
+            if let Err(availability) = worker.await {
                 let _ = this.update_in(cx, |viewer, _, cx| {
-                    viewer.availability = Availability::Disconnected(error);
+                    viewer.availability = availability;
                     cx.notify();
                 });
             }
@@ -359,9 +364,7 @@ impl Viewer {
             let notice = match &self.availability {
                 Availability::Unavailable(err)
                 | Availability::Disconnected(err)
-                | Availability::CaptureFailed(err) => {
-                    message("Could not read board", err, 0x36262c)
-                }
+                | Availability::Failed(err) => message("Could not read board", err, 0x36262c),
                 Availability::Closed => {
                     message("Host closed board", "Waiting for it to reopen", 0x212631)
                 }
