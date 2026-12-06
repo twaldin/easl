@@ -1,5 +1,5 @@
 use crate::osr::{Engine, HEIGHT, WIDTH};
-use cef::{ImplBrowserHost, KeyEvent, KeyEventType, MouseButtonType, MouseEvent};
+use cef::{BrowserHost, ImplBrowserHost, KeyEvent, KeyEventType, MouseButtonType, MouseEvent};
 use gpui::{
     App, Bounds, Context, Corners, Div, FocusHandle, MouseButton, Pixels, Point, RenderImage,
     Window, WindowBounds, WindowOptions, canvas, div, prelude::*, px, rgb, size,
@@ -140,7 +140,8 @@ struct Scene {
     focus: FocusHandle,
     browser_pressed: Option<TileTransform>,
     frames: [Option<Arc<RenderImage>>; 2],
-    engine: Rc<RefCell<Engine>>,
+    // CEF pumps Win32 input. Event handlers must not borrow the engine.
+    browser: Option<BrowserHost>,
 }
 
 impl Scene {
@@ -162,7 +163,7 @@ impl Scene {
             return;
         }
         window.blur(cx);
-        if let Some(host) = self.engine.borrow().browser() {
+        if let Some(host) = &self.browser {
             if self.browser_pressed.take().is_some() {
                 host.send_capture_lost_event();
             }
@@ -174,6 +175,7 @@ impl Scene {
         self.pose = next;
         println!("POSE {}", next.name());
         if next == Pose::Detached {
+            self.browser = None;
             for frame in &mut self.frames {
                 if let Some(frame) = frame.take() {
                     window.drop_image(frame).expect("evict CEF image");
@@ -186,7 +188,7 @@ impl Scene {
 
     fn release(&mut self, point: Point<Pixels>) {
         if let Some(transform) = self.browser_pressed.take()
-            && let Some(host) = self.engine.borrow().browser()
+            && let Some(host) = &self.browser
         {
             host.send_mouse_click_event(Some(&transform.mouse(point)), MouseButtonType::LEFT, 1, 1);
         }
@@ -306,8 +308,7 @@ impl Render for Scene {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
-                        let engine = this.engine.borrow();
-                        let host = engine.browser();
+                        let host = this.browser.as_ref();
                         match this.hit(event.position) {
                             Hit::Browser => {
                                 if let Some(host) = host {
@@ -351,7 +352,7 @@ impl Render for Scene {
                 )
                 .on_scroll_wheel(cx.listener(|this, event: &gpui::ScrollWheelEvent, _, _| {
                     if matches!(this.hit(event.position), Hit::Browser)
-                        && let Some(host) = this.engine.borrow().browser()
+                        && let Some(host) = &this.browser
                     {
                         let delta = event.delta.pixel_delta(px(36.));
                         host.send_mouse_wheel_event(
@@ -364,7 +365,7 @@ impl Render for Scene {
                 .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, _| {
                     if this.pose.live()
                         && let Some(text) = &event.keystroke.key_char
-                        && let Some(host) = this.engine.borrow().browser()
+                        && let Some(host) = &this.browser
                     {
                         for character in text.encode_utf16() {
                             host.send_key_event(Some(&KeyEvent {
@@ -406,7 +407,7 @@ pub(super) fn run(engine: Engine) -> i32 {
                         focus: cx.focus_handle(),
                         browser_pressed: None,
                         frames: [None, None],
-                        engine: for_window.clone(),
+                        browser: None,
                     })
                 },
             )
@@ -436,6 +437,12 @@ pub(super) fn run(engine: Engine) -> i32 {
                 if frames.iter().any(Option::is_some)
                     && win
                         .update(cx, |view, window, cx| {
+                            if view.pose == Pose::Detached {
+                                return;
+                            }
+                            if view.browser.is_none() && frames[0].is_some() {
+                                view.browser = for_window.borrow().browser().cloned();
+                            }
                             for (i, frame) in frames.into_iter().enumerate() {
                                 if let Some(frame) = frame {
                                     if let Some(old) = view.frames[i].replace(frame.image) {

@@ -187,7 +187,9 @@ function Drive-Pose($pose, [int]$index, [double]$previousScroll) {
     Invoke-Action "$name-type" { Assert-Foreground; [WinProbe]::TypeSpike() } @("^WEB typed n=$index trusted=true\r?$") 1 @(
         (Page-Point $pose 178 67 (Marker-Color $index))
     ) -Marker | Out-Null
-    Invoke-Action "$name-covered" { Mouse $cover.X $cover.Y } @('^NATIVE_CARD_CLICK\r?$') 1 @($cover, $pointerMarker) -Stable | Out-Null
+    Invoke-Action "$name-covered" { Mouse $cover.X $cover.Y } @('^NATIVE_CARD_CLICK\r?$') 1 @(
+        $cover, $pointerMarker, (Page-Point $pose 226 92 '1c766a')
+    ) -Stable | Out-Null
     ++$pointer
     Invoke-Action "$name-exposed" { Mouse $exposed.X $exposed.Y } @(
         "^WEB pointer n=$pointer x=$($pose.CornerX) y=$($pose.CornerY) trusted=true\r?$"
@@ -202,7 +204,7 @@ function Drive-Pose($pose, [int]$index, [double]$previousScroll) {
     return $scroll
 }
 
-function Get-SceneProcesses([int]$rendererId) {
+function Get-SceneProcesses([int]$rendererId, [switch]$strict) {
     $filter = "Name = '$exeName' OR ProcessId = $rendererId"
     $rows = @(Get-CimInstance Win32_Process -Filter $filter)
     $parents = @{}
@@ -226,16 +228,18 @@ function Get-SceneProcesses([int]$rendererId) {
             if (!$row.ExecutablePath) { throw "Cannot exclude same-basename PID $id: Win32_Process path and broker relation unavailable" }
             continue
         }
-        if (!$row.CommandLine) { throw "Win32_Process command line unavailable for owned PID $id" }
+        if ($strict -and !$row.CommandLine) { throw "Win32_Process command line unavailable for owned PID $id" }
         if ($row.CommandLine -match '(?:^|[\s"])--no-sandbox(?=$|[\s"=])') { throw "Owned PID $id has a --no-sandbox switch" }
-        $isRenderer = $row.CommandLine -match '(?:^|[\s"])--type="?renderer(?=$|[\s"])'
-        [pscustomobject]@{ Id = $id; Parent = [int]$row.ParentProcessId; Relation = $relation; IsRenderer = $isRenderer }
+        $typeMatch = [regex]::Match(($row.CommandLine ?? ''), '(?:^|[\s"])--type="?([\w-]+)(?=$|[\s"])')
+        $type = if (!$row.CommandLine) { 'unavailable' } elseif ($typeMatch.Success) { $typeMatch.Groups[1].Value } else { 'broker' }
+        [pscustomobject]@{ Id = $id; Parent = [int]$row.ParentProcessId; Relation = $relation; Type = $type }
     }
 }
 
 function Record-Processes([string]$stage, [array]$owned) {
     foreach ($item in $owned) {
-        Record "PROCESS stage=$stage pid=$($item.Id) parent_pid=$($item.Parent) relation=$($item.Relation) renderer=$($item.IsRenderer) no_sandbox=false"
+        $switchStatus = if ($item.Type -eq 'unavailable') { 'unavailable' } else { 'false' }
+        Record "PROCESS stage=$stage pid=$($item.Id) parent_pid=$($item.Parent) relation=$($item.Relation) type=$($item.Type) no_sandbox_switch=$switchStatus"
     }
 }
 
@@ -284,12 +288,12 @@ try {
     $readResult = if ($readError -eq 0) { 'allowed/non-discriminating' } else { 'denied' }
     Record "PASS broker read/write allowed; renderer_pid=$rendererId restricted=1 integrity=0x0 read_open_win32=$readError ($readResult) write_open_win32=5"
     Await-Log '^FIXTURE_RENDERER_POLICY pid=\d+ restricted=1 integrity=0x(?:0|1000) read_open_win32=[05] write_open_win32=5\r?$' 15 | Out-Null
-    $owned = @(Get-SceneProcesses $rendererId)
+    $owned = @(Get-SceneProcesses $rendererId -Strict)
     Record-Processes 'attached' $owned
-    if (!($owned | Where-Object { $_.Id -eq $process.Id -and $_.Relation -eq 'staged-exe' -and !$_.IsRenderer })) {
+    if (!($owned | Where-Object { $_.Id -eq $process.Id -and $_.Relation -eq 'staged-exe' -and $_.Type -eq 'broker' })) {
         throw 'Cannot bind the broker receipt to the staged executable in Win32_Process'
     }
-    if (!($owned | Where-Object { $_.Id -eq $rendererId -and $_.IsRenderer })) {
+    if (!($owned | Where-Object { $_.Id -eq $rendererId -and $_.Type -eq 'renderer' })) {
         throw 'Cannot bind the policy receipt PID to an owned Win32_Process renderer'
     }
     Await-Log '^WEB raf-ready\r?$' 12 | Out-Null
@@ -368,7 +372,7 @@ try {
     Record-Processes 'after-broker-exit' $owned
     if ($owned.Count) { throw "$($owned.Count) processes for the uniquely staged bootstrap remained after clean exit" }
     if ($children.Count) { throw "$($children.Count) CEF children remained after detach while GPUI was still live (none after broker exit)" }
-    Record 'PASS sandboxed CEF scene: bootstrap_exit=0 owned_children_after_exit=0'
+    Record 'PASS renderer-sandboxed CEF scene: bootstrap_exit=0 owned_children_after_exit=0'
 } catch {
     Record "FAIL: $_"
     if ($process -and !$process.HasExited) {
