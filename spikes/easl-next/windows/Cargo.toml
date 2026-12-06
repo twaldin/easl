@@ -18,4 +18,4 @@ gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "d62d34e7
 image = { version = "0.25", default-features = false, optional = true }
 smallvec = { version = "1", optional = true }
 windows-sys = { version = "0.61", features = ["Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }
-wry = { version = "=0.58.2", default-features = false }
+wry = { version = "=0.58.2", default-features = false, features = ["os-webview"] }

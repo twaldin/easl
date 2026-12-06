@@ -2,8 +2,7 @@ param([ValidateSet('Preflight','Scenes')] [string]$Stage, [string]$Out, [string]
 $ErrorActionPreference = 'Stop'
 New-Item -ItemType Directory -Force $Out | Out-Null
 $Out = (Resolve-Path $Out).Path
-Add-Type -AssemblyName System.Drawing.Common
-Add-Type -Path "$PSScriptRoot/WinProbe.cs" -ReferencedAssemblies System.Runtime,System.Runtime.InteropServices,System.Drawing.Common,System.Drawing.Primitives,System.ComponentModel.Primitives
+Add-Type -Path "$PSScriptRoot/WinProbe.cs"
 
 if ($Stage -eq 'Preflight') {
     & {
@@ -19,6 +18,7 @@ if ($Stage -eq 'Preflight') {
     return
 }
 
+Add-Type -AssemblyName System.Drawing.Common
 [void][WinProbe]::SetProcessDpiAwarenessContext([IntPtr](-4))
 $exe = (Resolve-Path $Exe).Path
 $env:RUST_LOG = 'gpui_windows=info'
@@ -45,12 +45,21 @@ function Click([int]$x, [int]$y, [int]$wheel = 0) {
 
 function Frame {
     if ([WinProbe]::GetForegroundWindow() -ne $hwnd) { throw 'Desktop capture unavailable: spike is not foreground' }
-    $frame = [WinProbe]::Capture($hwnd, [int](614 * $dpi), [int](424 * $dpi))
-    if ((Pixel $frame 10 75) -ne 'ffce35') {
-        $frame.Dispose()
-        throw 'Desktop capture unavailable or GPUI did not present: missing GPUI client sentinel'
-    }
-    return $frame
+    $origin = [WinProbe]::ScreenPoint($hwnd, 0, 0)
+    $bounds = [WinProbe+Rect]::new()
+    if (![WinProbe]::GetClientRect($hwnd, [ref]$bounds)) { throw 'GetClientRect failed' }
+    $width = [Math]::Min([int](614 * $dpi), $bounds.Right)
+    $height = [Math]::Min([int](424 * $dpi), $bounds.Bottom)
+    $frame = [Drawing.Bitmap]::new($width, $height)
+    try {
+        $graphics = [Drawing.Graphics]::FromImage($frame)
+        try { $graphics.CopyFromScreen($origin.X, $origin.Y, 0, 0, $frame.Size) }
+        finally { $graphics.Dispose() }
+        if ((Pixel $frame 10 75) -ne 'ffce35') {
+            throw 'Desktop capture unavailable or GPUI did not present: missing GPUI client sentinel'
+        }
+        return $frame
+    } catch { $frame.Dispose(); throw }
 }
 
 function Pixel($frame, [int]$x, [int]$y) {
