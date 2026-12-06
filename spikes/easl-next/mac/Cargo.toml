@@ -1,0 +1,16 @@
+[package]
+name = "easl-next-mac-spike"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+gpui = { git = "https://github.com/zed-industries/zed", rev = "d62d34e7670e83f6972ce583a54530bab66e8d9e", default-features = false }
+gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "d62d34e7670e83f6972ce583a54530bab66e8d9e", default-features = false, features = ["font-kit", "runtime_shaders"] }
+image = { version = "0.25.1", default-features = false }
+raw-window-handle = "0.6"
+
+[build-dependencies]
+cc = "1"

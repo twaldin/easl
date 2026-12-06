@@ -1,0 +1,54 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>easl mac synthetic tile</title>
+<style>
+  body { margin: 0; height: 1250px; color: #102a43; background: #c1eff0; font: 18px system-ui }
+  button, input { position: absolute; box-sizing: border-box; font: inherit }
+  #count { left: 55px; top: 30px; width: 112px; height: 54px }
+  #under { left: 192px; top: 30px; width: 130px; height: 54px }
+  #text { left: 55px; top: 101px; width: 240px; height: 46px }
+  #ticker { position: absolute; left: 55px; top: 166px; font-variant-numeric: tabular-nums }
+  #dot { position: absolute; left: 55px; top: 218px; width: 28px; height: 28px; border-radius: 50%; background: #0573ce; animation: travel 1.1s alternate infinite linear }
+  #scroll { position: absolute; top: 275px; left: 0; right: 0; height: 950px; padding: 16px; background: repeating-linear-gradient(#74d9b8 0 80px, #97dfdb 80px 160px) }
+  @keyframes travel { to { transform: translateX(341px) } }
+</style>
+<button id="count">Count 0</button><button id="under">Under 0</button>
+<input id="text" aria-label="Text" placeholder="Type here">
+<div id="ticker"></div><div id="dot"></div><div id="scroll">Scroll marker A</div>
+<script>
+  const emit = (kind, data = {}) => window.webkit.messageHandlers.spike.postMessage({kind, ...data});
+  for (const id of ['count', 'under']) {
+    const button = document.getElementById(id);
+    let n = 0;
+    button.addEventListener('click', event => {
+      button.textContent = `${id === 'count' ? 'Count' : 'Under'} ${++n}`;
+      emit(id, {n, trusted: event.isTrusted, x: event.clientX, y: event.clientY});
+    });
+  }
+  document.querySelector('input').addEventListener('input', event =>
+    emit('text', {value: event.target.value, trusted: event.isTrusted, composing: event.isComposing}));
+  for (const kind of ['compositionstart', 'compositionupdate', 'compositionend']) {
+    document.querySelector('input').addEventListener(kind, event => emit(kind, {data: event.data}));
+  }
+  addEventListener('scroll', event => emit('scroll', {y: scrollY, trusted: event.isTrusted}), {passive: true});
+  let generation = 0, frame = 0;
+  function tick() {
+    ticker.textContent = `rAF ${++frame}`;
+    requestAnimationFrame(tick);
+  }
+  requestAnimationFrame(tick);
+  window.sampleFrames = (stage, n) => {
+    const ticket = ++generation;
+    let prior;
+    const intervals = [];
+    function sample(now) {
+      if (ticket !== generation) return;
+      if (prior !== undefined) intervals.push(now - prior);
+      prior = now;
+      if (intervals.length < n) requestAnimationFrame(sample);
+      else emit('raf', {stage, intervals});
+    }
+    requestAnimationFrame(sample);
+  };
+  emit('ready', {width: innerWidth, height: innerHeight, dpr: devicePixelRatio});
+</script>
