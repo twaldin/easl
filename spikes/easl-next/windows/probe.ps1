@@ -101,7 +101,7 @@ function Drive {
         Start-Sleep -Milliseconds 50
     } while ($clock.Elapsed.TotalSeconds -lt 8)
     if ($hwnd -eq [IntPtr]::Zero) { throw 'No visible top-level HWND' }
-    [void][WinProbe]::SetForegroundWindow($hwnd)
+    if (![WinProbe]::Activate($hwnd)) { throw 'Desktop input unavailable: could not activate visible spike HWND' }
     Start-Sleep -Milliseconds 500
     SaveFrame '100-a'
     if ($mode -in @('hwnd', 'cef')) {

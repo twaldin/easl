@@ -10,6 +10,9 @@ public static class WinProbe {
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr hwnd, out Rect rect);
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int w, int h, uint flags);
+    [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point point);
+    [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
     [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr hwnd, ref Point p);
     [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] static extern void mouse_event(uint flags, uint dx, uint dy, int data, UIntPtr extra);
@@ -48,6 +51,23 @@ public static class WinProbe {
         Point p = new Point { X = x, Y = y };
         if (!ClientToScreen(hwnd, ref p)) throw new InvalidOperationException("ClientToScreen failed");
         return p;
+    }
+
+    public static bool Activate(IntPtr hwnd) {
+        if (GetForegroundWindow() == hwnd || SetForegroundWindow(hwnd)) return true;
+        const uint NoMoveSizeActivate = 0x13;
+        if (!SetWindowPos(hwnd, (IntPtr)(-1), 0, 0, 0, 0, NoMoveSizeActivate)) return false;
+        try {
+            Point p = ScreenPoint(hwnd, 10, 10);
+            if (GetAncestor(WindowFromPoint(p), 2) != hwnd) return false;
+            Mouse(hwnd, 10, 10, 0);
+            for (int i = 0; i < 20 && GetForegroundWindow() != hwnd; i++) {
+                System.Threading.Thread.Sleep(25);
+            }
+            return GetForegroundWindow() == hwnd;
+        } finally {
+            SetWindowPos(hwnd, (IntPtr)(-2), 0, 0, 0, 0, NoMoveSizeActivate);
+        }
     }
 
     public static void Mouse(IntPtr hwnd, int x, int y, int wheel) {

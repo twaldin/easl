@@ -76,6 +76,8 @@ jobs:
           Get-FileHash $dll.FullName | Format-List | Out-String | Tee-Object -FilePath "$env:RUNNER_TEMP/easl-proof/cef-runtime.txt"
           $exe = Join-Path $runtime 'easl-windows-spike.exe'
           Copy-Item ./target/release/easl-windows-spike.exe $exe
+          dumpbin /dependents $exe | Tee-Object -FilePath "$env:RUNNER_TEMP/easl-proof/cef-runtime.txt" -Append
+          dumpbin /dependents $dll.FullName | Tee-Object -FilePath "$env:RUNNER_TEMP/easl-proof/cef-runtime.txt" -Append
           ./probe.ps1 -Stage Scenes -Out "$env:RUNNER_TEMP/easl-proof" -Exe $exe -Cef
       - uses: actions/upload-artifact@v4
         if: always()
