@@ -59,11 +59,11 @@ def save_json(path, value):
     path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
-def seed(home, root):
+def seed(home, root, cards=CARDS):
     board = "brd_" + hashlib.sha256(os.fsencode(root)).hexdigest()[:20]
     boards = home / "boards"
-    boards.mkdir()
-    objects = [dict(o, createdAt=STAMP, updatedAt=STAMP, createdBy={"kind": "user"}) for o in CARDS]
+    boards.mkdir(exist_ok=True)
+    objects = [dict(o, createdAt=STAMP, updatedAt=STAMP, createdBy={"kind": "user"}) for o in cards]
     save_json(boards / f"{board}.json", dict(format=3, id=board, root=str(root),
                                             revision=REVISION, objects=objects))
     return board
@@ -342,6 +342,64 @@ def prove_canvas(window, receipt, started):
     window.quit()
 
 
+def prove_wide_fit(box, display, viewer, endpoint, receipt):
+    root = box.scratch / "wide"
+    root.mkdir()
+    cards = [
+        card("obj_upper", "note", (-15000, -9000, 1200, 1200), 1, 1, markdown="Upper left"),
+        card("obj_lower", "note", (13800, 7800, 1200, 1200), 2, 1, markdown="Lower right"),
+    ]
+    board = seed(box.home, root, cards)
+    require(rpc(endpoint, "board.open", root=str(root)) ==
+            dict(board=board, root=str(root), objects=2), "wide board did not open")
+    manifest = rpc(endpoint, "board.get", board=board)
+    require(fields(manifest) == fields(dict(board=board, root=str(root), revision=REVISION, objects=cards)),
+            "wide board manifest differs from fixture")
+    stats = receipt["viewers"]["wide"] = {"expected_failures": 0}
+    started = time.monotonic()
+    with box.child("wide", viewer, "--socket", endpoint, "--board", board, env=display) as (proc, log):
+        window = Window(box, display, proc)
+        scale = (window.width - 48) / 30000
+        require(0 < scale < .1 and 18000 * scale <= window.canvas_height - 48, "wide test geometry")
+        center_x, center_y = window.width / 2, window.canvas_height / 2
+        left = (round(center_x - 14400 * scale), round(center_y - 8400 * scale))
+        right = (round(center_x + 14400 * scale), round(center_y + 8400 * scale))
+
+        def pixels(samples, zoom):
+            def check(image):
+                for (x, y), color in samples:
+                    rgb = image.getpixel((x, y))
+                    require(match(rgb, color), f"wide fit at {(x, y)}: got {rgb}, expected {color}")
+                return dict(zoom=zoom, samples=samples)
+            return check
+
+        fitted = [(left, "body"), (right, "body"), ((12, left[1]), "background")]
+        frame(window, receipt, "19-wide-open", pixels(fitted, scale), started)
+        started = time.monotonic()
+        window.xdo("mousemove", "--window", window.id, *left, "keydown", "Control_L",
+                   "click", 5, "keyup", "Control_L")
+        window.drag((480, 308), (480, 352))
+        moved = [((x, y + 44), "body") for x, y in (left, right)] + [(left, "background")]
+        frame(window, receipt, "20-wide-wheel-out-then-pan", pixels(moved, scale), started)
+        started = time.monotonic()
+        window.xdo("key", "Home")
+        frame(window, receipt, "21-wide-home", pixels(fitted, scale), started)
+        started = time.monotonic()
+        window.xdo("mousemove", "--window", window.id, *left, "keydown", "Control_L",
+                   "click", 4, "keyup", "Control_L")
+        zoomed = [(left, "body"), ((left[0] + 25, left[1]), "body"),
+                  ((left[0] + 47, left[1]), "background"), (right, "background")]
+        frame(window, receipt, "22-wide-wheel-in", pixels(zoomed, scale * 2), started)
+        window.quit()
+        loads, failures = status(log, stats)
+        require(len(loads) == 1 and not failures and
+                f"board={board} revision={REVISION} objects=2 " in loads[0], "wide snapshot identity")
+    receipt["wide_fit"] = dict(revision=REVISION, board_units=[30000, 18000],
+                               canvas_pixels=[window.width, window.canvas_height], scale=scale,
+                               unchanged=rpc(endpoint, "board.get", board=board) == manifest)
+    require(receipt["wide_fit"]["unchanged"], "viewer changed the wide board")
+
+
 def prove_failures(box, display, viewer, endpoint, board, receipt):
     malformed = box.scratch / "malformed.json"
     malformed.write_text('{"ok":true,"result":\n', encoding="utf-8")
@@ -430,6 +488,7 @@ def prove(box, viewer, easld, receipt):
         receipt["api"].update(after_board_get_ms=elapsed(start), unchanged=after == manifest)
         require(after == manifest, "viewer changed the board")
         require(not any((box.home / "zmx").glob("*")), "daemon created terminal session files")
+        prove_wide_fit(box, display, viewer, endpoint, receipt)
 
 
 def main():

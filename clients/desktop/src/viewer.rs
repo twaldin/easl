@@ -6,7 +6,6 @@ use gpui::{
 };
 use std::{path::Path, time::Instant};
 
-const ZOOMS: [f64; 4] = [0.10, 0.25, 0.50, 1.0];
 const FOOTER: f64 = 44.;
 const BOARD: u32 = 0x15181e;
 const GROUP: u32 = 0x1e2229;
@@ -237,22 +236,15 @@ impl Viewer {
                 ]
             },
         );
-        let limit = ((viewport.w - 48.) / (right - left)).min((viewport.h - 48.) / (bottom - top));
-        let scale = ZOOMS
-            .iter()
-            .rev()
-            .copied()
-            .find(|zoom| *zoom <= limit)
-            .unwrap_or(ZOOMS[0]);
-        let anchor = center(viewport);
-        self.camera.zoom_to(scale, anchor);
-        let at = center(self.camera.screen_frame(Frame {
-            x: left,
-            y: top,
-            w: right - left,
-            h: bottom - top,
-        }));
-        self.camera.pan([anchor[0] - at[0], anchor[1] - at[1]]);
+        self.camera.fit(
+            Frame {
+                x: left,
+                y: top,
+                w: right - left,
+                h: bottom - top,
+            },
+            viewport,
+        );
     }
 
     fn draw_board(&self, viewport: Frame) -> (Div, String) {
@@ -299,12 +291,20 @@ impl Viewer {
         } else {
             ""
         };
+        let percent = zoom * 100.;
+        let (limit, decimals) = if percent < 0.1 {
+            ("<", 1)
+        } else if zoom < Camera::ZOOM_PRESETS[0] {
+            ("", 2)
+        } else {
+            ("", 0)
+        };
+        let percent = percent.max(0.1);
         let mut status = format!(
-            "{}   ·   Read only{}   ·   Rev {}   ·   {:.0}%   ·   {} of {} in view",
+            "{}   ·   Read only{}   ·   Rev {}   ·   {limit}{percent:.decimals$}%   ·   {} of {} in view",
             short_line(title),
             closed,
             board.revision,
-            zoom * 100.,
             in_view,
             board.objects.len()
         );
@@ -354,7 +354,7 @@ impl Render for Viewer {
                 match event.keystroke.key.as_str() {
                     "space" => viewer.space_down = true,
                     key @ ("1" | "2" | "3" | "4") => {
-                        viewer.camera.zoom_to(ZOOMS[usize::from(key.as_bytes()[0] - b'1')], center(viewport));
+                        viewer.camera.zoom_to(Camera::ZOOM_PRESETS[usize::from(key.as_bytes()[0] - b'1')], center(viewport));
                     }
                     "home" => viewer.fit_board(viewport),
                     "left" => viewer.camera.pan([64., 0.]),
@@ -430,10 +430,15 @@ impl Render for Viewer {
                     return;
                 }
                 let current = viewer.camera.zoom();
+                let presets = Camera::ZOOM_PRESETS;
                 let next = if viewer.zoom_scroll > 0. {
-                    ZOOMS.iter().copied().find(|zoom| *zoom > current)
+                    if current < presets[0] {
+                        Some((current * 2.).min(presets[0]))
+                    } else {
+                        presets.into_iter().find(|zoom| *zoom > current)
+                    }
                 } else {
-                    ZOOMS.iter().rev().copied().find(|zoom| *zoom < current)
+                    presets.into_iter().rev().find(|zoom| *zoom < current)
                 };
                 viewer.zoom_scroll %= ZOOM_SCROLL_STEP;
                 if let Some(next) = next {

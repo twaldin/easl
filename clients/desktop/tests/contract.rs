@@ -348,7 +348,7 @@ fn camera_keeps_its_anchor_and_culls_using_screen_pixels() {
     viewport.h = 0.0;
     assert!(!card.intersects(viewport));
 
-    camera.zoom_to(0.01, anchor);
+    camera.zoom_to(0.1, anchor);
     assert_eq!(camera.zoom(), 0.1);
     assert_eq!(camera.world(anchor), [50.0, 100.0]);
     camera.zoom_to(10.0, anchor);
@@ -356,4 +356,53 @@ fn camera_keeps_its_anchor_and_culls_using_screen_pixels() {
     assert_eq!(camera.world(anchor), [50.0, 100.0]);
     camera.zoom_to(f64::NAN, anchor);
     assert_eq!(camera.zoom(), 1.0);
+}
+
+#[test]
+fn fit_shows_distant_corners_below_the_smallest_preset() {
+    let bounds = Frame {
+        x: -15_000.,
+        y: -9_000.,
+        w: 30_000.,
+        h: 18_000.,
+    };
+    let viewport = Frame {
+        x: 0.,
+        y: 0.,
+        w: 960.,
+        h: 616.,
+    };
+    let mut camera = Camera::default();
+    camera.pan([500., -1200.]);
+    camera.fit(bounds, viewport);
+
+    assert_eq!(camera.zoom(), 912. / 30_000.);
+    let fitted = camera.screen_frame(bounds);
+    assert!((fitted.x - 24.).abs() < 1e-9);
+    assert!((fitted.x + fitted.w - 936.).abs() < 1e-9);
+    assert!(fitted.y >= 24. && fitted.y + fitted.h <= 592.);
+    let anchor = [48., 64.];
+    let held = camera.world(anchor);
+    camera.zoom_to(camera.zoom() * 2., anchor);
+    assert_eq!(camera.zoom(), 2. * 912. / 30_000.);
+    for (before, after) in held.into_iter().zip(camera.world(anchor)) {
+        assert!((before - after).abs() < 1e-9);
+    }
+    for invalid in [0., -1., f64::INFINITY] {
+        camera.zoom_to(invalid, anchor);
+        assert_eq!(camera.zoom(), 2. * 912. / 30_000.);
+    }
+
+    camera.fit(
+        bounds,
+        Frame {
+            w: 40.,
+            h: 32.,
+            ..viewport
+        },
+    );
+    let tiny = camera.screen_frame(bounds);
+    assert!(tiny.w >= 19. && tiny.w <= 40. && tiny.h > 0. && tiny.h <= 32.);
+    assert!((tiny.x + tiny.w / 2. - 20.).abs() < 1e-9);
+    assert!((tiny.y + tiny.h / 2. - 16.).abs() < 1e-9);
 }

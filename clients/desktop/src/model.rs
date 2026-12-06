@@ -336,18 +336,40 @@ impl Default for Camera {
 }
 
 impl Camera {
+    pub const ZOOM_PRESETS: [f64; 4] = [0.10, 0.25, 0.50, 1.0];
+
     pub fn zoom(&self) -> f64 {
         self.scale
     }
 
     pub fn zoom_to(&mut self, scale: f64, anchor: [f64; 2]) {
-        let scale = scale.clamp(0.1, 1.0);
-        if scale.is_nan() || scale == self.scale {
+        if !scale.is_finite() || scale <= 0.0 {
+            return;
+        }
+        let scale = scale.min(1.0);
+        if scale == self.scale {
             return;
         }
         let [x, y] = self.world(anchor);
         self.scale = scale;
         self.offset = [anchor[0] - x * scale, anchor[1] - y * scale];
+    }
+
+    pub fn fit(&mut self, bounds: Frame, viewport: Frame) {
+        if viewport.w <= 0.0 || viewport.h <= 0.0 {
+            return;
+        }
+        let inner = |extent: f64| extent - 48.0_f64.min(extent / 2.0);
+        let limit = (inner(viewport.w) / bounds.w).min(inner(viewport.h) / bounds.h);
+        self.scale = Self::ZOOM_PRESETS
+            .into_iter()
+            .rev()
+            .find(|&scale| scale <= limit)
+            .unwrap_or(limit);
+        self.offset = [
+            viewport.x + viewport.w / 2.0 - (bounds.x + bounds.w / 2.0) * self.scale,
+            viewport.y + viewport.h / 2.0 - (bounds.y + bounds.h / 2.0) * self.scale,
+        ];
     }
 
     pub fn pan(&mut self, [x, y]: [f64; 2]) {
