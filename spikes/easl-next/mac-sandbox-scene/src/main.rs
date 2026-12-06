@@ -27,6 +27,7 @@ unsafe extern "C" {
     fn scene_unwatch() -> bool;
     fn scene_attach(view: *mut c_void, header: Rect, board: Rect, footer: Rect, radius: f32) -> u32;
     fn scene_owner(window: u32) -> bool;
+    fn scene_redraw();
     fn scene_drive(kind: u32, x: f64, y: f64, value: i32, keycode: u16);
     fn scene_stop();
 }
@@ -217,7 +218,8 @@ impl Scene {
 }
 
 impl Render for Scene {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        window.request_animation_frame();
         let p = self.pose;
         let mut tile = p.within_board(PAGE).rounded(px(TILE_R * p.scale));
         let mut board = BOARD.div().bg(rgb(0x253550)).overflow_hidden();
@@ -288,6 +290,7 @@ impl Journey {
                     }
                     self.stamp = Some(stamp);
                     cx.notify();
+                    unsafe { scene_redraw() };
                 }
                 Ok(())
             })??;
@@ -328,6 +331,7 @@ impl Journey {
             cx.notify();
             Ok(())
         })??;
+        unsafe { scene_redraw() };
         eprintln!("GPUI_POSE stage={} x={} y={} scale={} live={}", pose.name, pose.x, pose.y, pose.scale, pose.live);
         self.settle(cx, 200).await
     }

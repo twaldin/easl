@@ -89,9 +89,10 @@ uint32_t scene_attach(void *raw, SceneRect header, SceneRect board, SceneRect fo
     [CATransaction commit];
     CGPathRelease(path);
     window.title = @"Easl Mac Sandbox Scene";
-    fprintf(stderr, "GPUI_METAL pid=%d window_id=%ld layer=CAMetalLayer device=%s registry_id=%llu clip=layer-mask view_points=%gx%g active=%d key=%d\n",
+    fprintf(stderr, "GPUI_METAL pid=%d window_id=%ld layer=CAMetalLayer device=%s registry_id=%llu clip=layer-mask view_points=%gx%g active=%d key=%d visible=%d occlusion_visible=%d\n",
         getpid(), (long)own_number, device.name.UTF8String, (unsigned long long)device.registryID,
-        view.bounds.size.width, view.bounds.size.height, NSApp.isActive, window.isKeyWindow);
+        view.bounds.size.width, view.bounds.size.height, NSApp.isActive, window.isKeyWindow,
+        window.isVisible, !!(window.occlusionState & NSWindowOcclusionStateVisible));
     return (uint32_t)own_number;
 }
 
@@ -102,6 +103,12 @@ bool scene_owner(uint32_t number) {
     NSDictionary *item = windows.firstObject;
     return windows.count == 1 && [item[(__bridge NSString *)kCGWindowOwnerPID] intValue] == getpid()
         && [item[(__bridge NSString *)kCGWindowNumber] unsignedIntValue] == number;
+}
+
+void scene_redraw(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (scene_guard()) own_view.needsDisplay = YES;
+    });
 }
 
 static NSEvent *wheel_event(NSPoint local, int32_t delta) {
