@@ -5,6 +5,7 @@ use gpui::{
     App, Bounds, Context, Div, MouseButton, Window, WindowBounds, WindowOptions, div, prelude::*,
     px, rgb, size,
 };
+use raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle, WindowHandle};
 use std::{cell::Cell, rc::Rc, time::Instant};
 use windows_sys::Win32::Graphics::Gdi::{
     CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, RGN_AND, SetWindowRgn,
@@ -15,6 +16,14 @@ const LEFT: f32 = 28.;
 const TOP: f32 = 82.;
 const RIGHT: f32 = 600.;
 const BOTTOM: f32 = 414.;
+
+struct ParentWindow(RawWindowHandle);
+
+impl HasWindowHandle for ParentWindow {
+    fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
+        Ok(unsafe { WindowHandle::borrow_raw(self.0) })
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Camera {
@@ -36,7 +45,6 @@ struct Scene {
     camera: Camera,
     browser: Option<WebView>,
     canvas: bool,
-    input_at: Rc<Cell<Option<Instant>>>,
     #[cfg(feature = "cef-osr")]
     osr: OsrTile,
 }
@@ -265,7 +273,6 @@ pub fn run() {
                         },
                         browser: None,
                         canvas: mode == "canvas",
-                        input_at: Rc::new(Cell::new(None)),
                         #[cfg(feature = "cef-osr")]
                         osr: OsrTile {
                             focus: _cx.focus_handle(),
@@ -278,46 +285,65 @@ pub fn run() {
             .expect("GPUI open_window");
         cx.on_window_closed(|cx, _| cx.quit()).detach();
         cx.activate(true);
-        win.update(cx, |scene, window, _| {
-            println!(
-                "GPUI_WINDOW mode={mode} scale={} gpu={:?}",
-                window.scale_factor(),
-                window.gpu_specs()
-            );
-            if mode != "hwnd" {
-                return;
-            }
-            let input_at = scene.input_at.clone();
-            match WebViewBuilder::new()
-                .with_incognito(true)
-                .with_html(include_str!("../page.html"))
-                .with_ipc_handler(move |request| {
-                    let message = request.body();
-                    if message == "wheel" {
-                        input_at.set(Some(Instant::now()));
-                    } else if message == "scrolled"
-                        && let Some(at) = input_at.take()
-                    {
-                        println!(
-                            "WEB_WHEEL_IPC_TO_SCROLL_IPC_US {}",
-                            at.elapsed().as_micros()
-                        );
-                    }
-                    println!("WEB {message}");
-                })
-                .build_as_child(window)
-            {
-                Ok(web) => {
-                    scene.browser = Some(web);
-                    if let Err(error) = scene.apply_browser(window.scale_factor()) {
-                        eprintln!("ERROR initial HWND layout: {error:#}");
-                    }
-                    println!("WEBVIEW2_WINDOWED_CONTROLLER");
+        let parent = win
+            .update(cx, |_, window, _| {
+                println!(
+                    "GPUI_WINDOW mode={mode} scale={} gpu={:?}",
+                    window.scale_factor(),
+                    window.gpu_specs()
+                );
+                if mode == "hwnd" {
+                    Some(ParentWindow(
+                        window.window_handle().expect("Win32 handle").as_raw(),
+                    ))
+                } else {
+                    None
                 }
-                Err(error) => eprintln!("ERROR WebView2 controller: {error:#}"),
-            }
-        })
-        .expect("update GPUI window");
+            })
+            .expect("update GPUI window");
+        if let Some(parent) = parent {
+            cx.spawn(async move |cx| {
+                let input_at = Cell::new(None::<Instant>);
+                // Wry pumps Win32 messages during creation, so no GPUI App borrow can span it.
+                let web = WebViewBuilder::new()
+                    .with_incognito(true)
+                    .with_focused(false)
+                    .with_bounds(Rect {
+                        position: LogicalPosition::new(54., 112.).into(),
+                        size: LogicalSize::new(400., 266.).into(),
+                    })
+                    .with_html(include_str!("../page.html"))
+                    .with_ipc_handler(move |request| {
+                        let message = request.body();
+                        if message == "wheel" {
+                            input_at.set(Some(Instant::now()));
+                        } else if message == "scrolled"
+                            && let Some(at) = input_at.take()
+                        {
+                            println!(
+                                "WEB_WHEEL_IPC_TO_SCROLL_IPC_US {}",
+                                at.elapsed().as_micros()
+                            );
+                        }
+                        println!("WEB {message}");
+                    })
+                    .build_as_child(&parent);
+                match web {
+                    Ok(web) => {
+                        win.update(cx, |scene, window, _| {
+                            scene.browser = Some(web);
+                            if let Err(error) = scene.apply_browser(window.scale_factor()) {
+                                eprintln!("ERROR initial HWND layout: {error:#}");
+                            }
+                            println!("WEBVIEW2_WINDOWED_CONTROLLER");
+                        })
+                        .expect("attach child to GPUI window");
+                    }
+                    Err(error) => eprintln!("ERROR WebView2 controller: {error:#}"),
+                }
+            })
+            .detach();
+        }
         #[cfg(feature = "cef-osr")]
         if cef_mode {
             let osr = osr_for_window;

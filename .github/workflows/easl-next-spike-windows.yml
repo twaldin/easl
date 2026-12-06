@@ -64,9 +64,19 @@ jobs:
       - name: Build and drive live CEF software OSR
         if: ${{ !cancelled() && steps.build-gpui.outcome == 'success' }}
         run: |
+          $env:CEF_PATH = "$env:RUNNER_TEMP/easl-cef-runtime"
           cargo build --release --locked --target-dir target -j 4 --features cef-osr
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          ./probe.ps1 -Stage Scenes -Out "$env:RUNNER_TEMP/easl-proof" -Exe ./target/release/easl-windows-spike.exe -Cef
+          $dll = Get-ChildItem $env:CEF_PATH -Recurse -File -Filter libcef.dll | Select-Object -First 1
+          if (!$dll) { throw 'CEF SDK extraction did not supply libcef.dll' }
+          $runtime = $dll.Directory.FullName
+          foreach ($file in @('icudtl.dat', 'resources.pak', 'locales/en-US.pak')) {
+            if (!(Test-Path (Join-Path $runtime $file))) { throw "CEF runtime missing $file" }
+          }
+          Get-FileHash $dll.FullName | Format-List | Out-String | Tee-Object -FilePath "$env:RUNNER_TEMP/easl-proof/cef-runtime.txt"
+          $exe = Join-Path $runtime 'easl-windows-spike.exe'
+          Copy-Item ./target/release/easl-windows-spike.exe $exe
+          ./probe.ps1 -Stage Scenes -Out "$env:RUNNER_TEMP/easl-proof" -Exe $exe -Cef
       - uses: actions/upload-artifact@v4
         if: always()
         with:

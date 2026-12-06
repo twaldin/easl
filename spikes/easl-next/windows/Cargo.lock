@@ -1418,6 +1418,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "image",
+ "raw-window-handle",
  "smallvec",
  "windows-sys 0.61.2",
  "wry",
