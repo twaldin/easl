@@ -27,6 +27,23 @@ extension ApiRouterTests {
         #expect(object.props == .object(["path": "clip.mp4", "poster": "poster.png", "loop": .bool(true), "muted": .bool(false), "autoplay": .bool(false), "startTime": .number(2.5), "title": "Edited", "key": "demo"]))
     }
 
+    @Test func aWorktreeVideoIsReusedAmongTilesThatPlayOtherWorktreeFiles() async throws {
+        _ = try await TempRepo.run(["init", "-q", "-b", "main"], in: board.root)
+        _ = try await TempRepo.run(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "seed"], in: board.root)
+        let checkout = dir.appendingPathComponent("feature")
+        _ = try await TempRepo.run(["worktree", "add", "-q", "-b", "video-feature", checkout.path], in: board.root)
+        let clip = checkout.appendingPathComponent("clip.mp4"), other = checkout.appendingPathComponent("other.mp4")
+        try VideoHeader.movie(width: 640, height: 360).write(to: clip)
+        try VideoHeader.movie(width: 640, height: 360).write(to: other)
+        let terminal = board.create(type: .terminal, props: .object([:]))
+        board.create(type: .video, props: .object(["path": .string(other.path)]))
+        board.create(type: .video, props: .object(["path": .string(dir.appendingPathComponent("outside.mp4").path)]))
+        let tile = board.create(type: .video, props: .object(["path": .string(clip.absoluteString)]))
+        let opened = board.openVideo(clip.path, near: terminal.id, caller: nil)
+        #expect(opened.existing && opened.object.id == tile.id, "the file: URL tile, among a worktree tile for another file and a refused one")
+        #expect(board.openVideo(other.absoluteString, near: terminal.id, caller: nil).existing)
+    }
+
     @Test func worktreeVideoCreateAndReaimReadOriginalFileURIs() async throws {
         _ = try await TempRepo.run(["init", "-q", "-b", "main"], in: board.root)
         _ = try await TempRepo.run(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "seed"], in: board.root)
