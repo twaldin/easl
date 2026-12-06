@@ -1,6 +1,5 @@
 mod viewer;
 
-use easl_desktop::{BoardSnapshot, read_board, read_reply};
 use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 use std::{ffi::OsString, path::PathBuf, process::ExitCode};
 
@@ -33,14 +32,6 @@ impl Launch {
             source: source?,
             board: board?,
         })
-    }
-
-    fn read(self) -> Result<BoardSnapshot, String> {
-        match self.source {
-            Source::Socket(path) => read_board(&path, &self.board),
-            Source::Reply(path) => read_reply(&path, &self.board),
-        }
-        .map_err(|err| err.to_string())
     }
 }
 

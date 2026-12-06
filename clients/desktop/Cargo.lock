@@ -1143,6 +1143,7 @@ dependencies = [
  "gpui_platform",
  "serde",
  "serde_json",
+ "smol",
 ]
 
 [[package]]

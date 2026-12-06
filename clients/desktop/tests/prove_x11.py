@@ -14,6 +14,7 @@ import signal
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 
 from PIL import Image, ImageChops
@@ -30,6 +31,8 @@ COLORS = {
     "selected": (0xa4, 0xc9, 0xff),
     "error": (0x36, 0x26, 0x2c),
     "drawing": (0x6b, 0x73, 0x80),
+    "ink": (0xf0, 0xf2, 0xf6),
+    "stale": (0xff, 0xc6, 0x8b),
 }
 
 
@@ -69,7 +72,7 @@ def seed(home, root, cards=CARDS):
     return board
 
 
-def rpc(path, method, **params):
+def rpc(path, method, *, error=None, **params):
     with socket.socket(socket.AF_UNIX) as client:
         client.settimeout(4)
         client.connect(str(path))
@@ -78,7 +81,11 @@ def rpc(path, method, **params):
             line = wire.readline(1 << 20)
     require(line.endswith(b"\n"), f"{method}: missing complete NDJSON reply")
     reply = json.loads(line)
-    require(reply.get("id") == method and reply.get("ok") is True, f"{method}: {reply}")
+    require(reply.get("id") == method, f"{method}: wrong reply ID")
+    if error is not None:
+        require(reply.get("ok") is False and reply["error"]["code"] == error, f"{method}: {reply}")
+        return
+    require(reply.get("ok") is True, f"{method}: {reply}")
     return reply["result"]
 
 
@@ -117,11 +124,13 @@ class Sandbox:
             path.mkdir(mode=0o700)
         self.env = dict(PATH=os.defpath, HOME=str(self.home), TMPDIR=str(scratch), LANG="C.UTF-8",
                         TZ="UTC", XDG_RUNTIME_DIR=str(runtime))
-        self.board = None
+        self.identities = {}
 
     def normalize(self, text):
         text = text.replace(str(self.scratch), "<scratch>")
-        return text.replace(self.board, "<board>") if self.board else text
+        for identity, label in self.identities.items():
+            text = text.replace(identity, label)
+        return text
 
     @contextmanager
     def child(self, name, *command, env=None, **options):
@@ -146,6 +155,16 @@ class Sandbox:
     def run(self, *command, env=None, **options):
         return subprocess.run(command, cwd=self.cwd, env=self.env if env is None else env,
                               capture_output=True, timeout=4, **options)
+
+    @contextmanager
+    def daemon(self, name, easld, endpoint):
+        with self.child(name, easld, "--home", self.home, "--socket", endpoint,
+                        "--own-terminals=false", "--zmx", self.home / "disabled-zmx") as (proc, log):
+            def serving():
+                require(endpoint.is_socket() and "easld: serving " in log.read_text(), "daemon socket not ready")
+
+            until("daemon startup", proc, serving)
+            yield proc
 
     def x11(self, stack):
         server_auth, client_auth = (self.scratch / name for name in ("server.auth", "client.auth"))
@@ -409,7 +428,7 @@ def prove_failures(box, display, viewer, endpoint, board, receipt):
     public_socket.chmod(0o660)
     cases = [
         ("15-invalid-socket", "--socket", box.scratch / "missing.sock", board, r"connect|no such file"),
-        ("16-unavailable-board", "--socket", endpoint, MISSING_BOARD, r"not_found|brd_00000000000000000000"),
+        ("16-unavailable-board", "--socket", endpoint, MISSING_BOARD, r"not_found"),
         ("17-malformed-reply", "--reply", malformed, board, r"invalid board.get JSON"),
         ("18-nonprivate-socket", "--socket", public_socket, board, r"requires an absolute, private Unix socket"),
     ]
@@ -441,19 +460,461 @@ def prove_failures(box, display, viewer, endpoint, board, receipt):
         cards.append(crop)
 
 
+class LiveWire:
+    """Forward the viewer's NDJSON unchanged, except for one gated reply and labeled negative events."""
+
+    def __init__(self, path, upstream):
+        self.path, self.upstream = path, upstream
+        self.lock = threading.Lock()
+        self.stop = threading.Event()
+        self.trace = []
+        self.connection = 0
+        self.client = None
+        self.armed = False
+        self.held = None
+        self.failure = None
+
+    def __enter__(self):
+        self.listener = socket.socket(socket.AF_UNIX)
+        self.listener.bind(str(self.path))
+        self.path.chmod(0o600)
+        self.listener.listen()
+        self.listener.settimeout(0.1)
+        self.thread = threading.Thread(target=self.serve)
+        self.thread.start()
+        return self
+
+    def __exit__(self, exc_type, _exc, _traceback):
+        self.stop.set()
+        self.thread.join(timeout=4)
+        self.listener.close()
+        if exc_type is None:
+            require(not self.thread.is_alive(), "private forwarder did not stop")
+            self.records()
+
+    def serve(self):
+        try:
+            while not self.stop.is_set():
+                try:
+                    client, _ = self.listener.accept()
+                except socket.timeout:
+                    continue
+                with client, socket.socket(socket.AF_UNIX) as upstream:
+                    with self.lock:
+                        self.connection += 1
+                        self.trace.append((self.connection, "connect", {}))
+                    upstream.settimeout(1)
+                    upstream.connect(str(self.upstream))
+                    client.settimeout(1)
+                    with self.lock:
+                        self.client = client
+                    self.relay(client, upstream)
+                    with self.lock:
+                        self.client = None
+        except (OSError, ValueError, AssertionError, KeyError) as error:
+            with self.lock:
+                self.failure = error
+
+    def relay(self, client, upstream):
+        buffers = {client: bytearray(), upstream: bytearray()}
+        pending = {}
+        while not self.stop.is_set():
+            for source in select.select([upstream, client], [], [], 0.08)[0]:
+                chunk = source.recv(65536)
+                if not chunk:
+                    return
+                buf = buffers[source]
+                buf.extend(chunk)
+                while (end := buf.find(b"\n")) != -1:
+                    line = bytes(buf[:end + 1])
+                    del buf[:end + 1]
+                    payload = json.loads(line)
+                    with self.lock:
+                        if source is client:
+                            pending[payload["id"]] = payload["method"]
+                            self.trace.append((self.connection, "request", payload))
+                            upstream.sendall(line)
+                        elif "event" in payload:
+                            client.sendall(line)
+                            self.trace.append((self.connection, "event", payload))
+                        else:
+                            method = pending.pop(payload["id"])
+                            if self.armed and method == "board.get":
+                                self.armed = False
+                                self.held = (line, payload)
+                                self.trace.append((self.connection, "held", payload))
+                            else:
+                                client.sendall(line)
+                                self.trace.append((self.connection, "reply", payload))
+
+    def records(self):
+        with self.lock:
+            require(self.failure is None, f"private forwarder: {self.failure}")
+            return self.trace[:]
+
+    def gate_next_snapshot(self):
+        with self.lock:
+            require(not self.armed and self.held is None, "snapshot gate already in use")
+            self.armed = True
+
+    def release(self):
+        with self.lock:
+            require(self.held is not None, "no actual host reply to release")
+            line, payload = self.held
+            self.client.sendall(line)
+            self.trace.append((self.connection, "reply", payload))
+            self.held = None
+
+    def inject_negative(self, label, event):
+        with self.lock:
+            self.client.sendall(json.dumps(event).encode() + b"\n")
+            self.trace.append((self.connection, "negative", label))
+
+
+def footer(window, image, expected):
+    status_line = image.crop((8, window.canvas_height, window.width - 8, window.canvas_height + 23))
+    stale_ink = normal_ink = stale_right = 0
+    for index, rgb in enumerate(status_line.getdata()):
+        if match(rgb, "stale"):
+            stale_ink += 1
+            stale_right = max(stale_right, index % status_line.width)
+        elif match(rgb, "ink"):
+            normal_ink += 1
+    if expected.startswith("Stale:"):
+        require(stale_ink >= 4, f"{expected}: no stale status ink in footer")
+    else:
+        require(normal_ink >= 4 and stale_ink == 0, f"{expected}: wrong footer ink")
+    return dict(expected_status=expected, normal_ink_pixels=normal_ink, stale_ink_pixels=stale_ink,
+                stale_ink_right=stale_right)
+
+
+def prove_live(box, display, viewer, easld, endpoint, daemon, manifest, receipt):
+    board, root = manifest["board"], manifest["root"]
+    proxy = box.scratch / "viewer.sock"
+    stats = receipt["viewers"]["live"] = {}
+    live = receipt["live"] = {"revisions": {"initial": manifest["revision"]}}
+    events = {"object.created", "object.updated", "object.deleted", "board.closed", "board.opened"}
+    x, width, height = 756, 156, 112
+    original, intermediate, final, offline = 120, 250, 402, 294
+    disconnect_label = "Stale: disconnected · R: Retry"
+
+    def at(y):
+        return dict(x=x, y=y, w=width, h=height)
+
+    def sample(stage, previous, tile=None, absent=None):
+        current = rpc(endpoint, "board.get", board=board)
+        require(current["board"] == board and current["root"] == root and current["revision"] > previous["revision"],
+                f"{stage}: explicit board did not advance")
+        objects = {row["id"]: row for row in current["objects"]}
+        if tile is not None:
+            row = objects[tile["id"]]
+            require(all(row[key] == tile[key] for key in ("type", "frame", "rev")) and
+                    row["props"].get("archived") == tile["props"].get("archived"), f"{stage}: v2 result differs from board.get")
+        if absent is not None:
+            require(absent not in objects, f"{stage}: deleted object present in board.get")
+        live["revisions"][stage] = current["revision"]
+        return current
+
+    started = time.monotonic()
+    with LiveWire(proxy, endpoint) as wire, box.child(
+        "live", viewer, "--socket", proxy, "--board", board, env=display,
+    ) as (proc, log):
+        window = Window(box, display, proc)
+
+        def show(name, current, status_label="Live", tile_y=None, selected=False, gaps=(),
+                 pan=(-64, 0), zoom=1, screen_pan=(0, 0)):
+            def check(image):
+                offset_x, offset_y = 68 + pan[0], 22 + pan[1]
+                points = [((220, 260), "body"), ((736, 420), "background")]
+                if zoom == 1:
+                    points.extend([((727, 420), "group"), ((728, 420), "background")])
+                points.extend(((x + width // 2, y + height // 2), "background") for y in gaps)
+                if tile_y is not None:
+                    mid_x, mid_y = x + width // 2, tile_y + height // 2
+                    step = 1 if zoom == 1 else 4
+                    border = "selected" if selected else "body"
+                    points.extend([
+                        ((x - step, mid_y), "background"), ((x + step - 1, mid_y), border),
+                        ((mid_x, mid_y), "body"), ((x + width - step, mid_y), border),
+                        ((x + width + step - 1, mid_y), "background"),
+                        ((mid_x, tile_y + height + step - 1), "background"),
+                    ])
+                    outline = 0
+                    if zoom == 1:
+                        edge = range(x + 12, x + width - 12)
+                        outline = max(sum(match(image.getpixel((px + offset_x, py + offset_y)), "selected") for px in edge)
+                                      for py in range(tile_y, tile_y + 4))
+                        require(outline >= len(edge) * .8 if selected else outline == 0,
+                                f"stable-ID selection outline: {outline}/{len(edge)} edge pixels")
+                else:
+                    outline = 0
+                samples = []
+                for (px, py), color in points:
+                    point = (round(480 + (px + offset_x - 480) * zoom) + screen_pan[0],
+                             round(308 + (py + offset_y - 308) * zoom) + screen_pan[1])
+                    rgb = image.getpixel(point)
+                    require(match(rgb, color), f"live canvas at {point}: got {rgb}, wanted {color}")
+                    samples.append(dict(at=point, rgb=rgb, expected=color))
+                revision = current["revision"]
+                require(re.search(rf"^board.get loaded board={board} revision={revision} objects={len(current['objects'])} "
+                                  r"elapsed_ms=\d+(?:\.\d+)?$", log.read_text(), re.M),
+                        f"no viewer load diagnostic for revision {revision}")
+                return dict(**footer(window, image, status_label), revision=revision, pan=pan, zoom=zoom,
+                            screen_pan=screen_pan, samples=samples, selected_edge_pixels=outline)
+
+            return frame(window, receipt, name, check, started)
+
+        def requests(records=None):
+            return [row for row in (wire.records() if records is None else records) if row[1] == "request"]
+
+        def quiet(label, expected=None):
+            before = len(requests()) if expected is None else expected
+            time.sleep(0.55)
+            require(len(requests()) == before, f"{label}: unexpected viewer traffic")
+
+        def click_tile(y):
+            window.xdo("mousemove", "--window", window.id, x + 4 + width // 2, y + 22 + height // 2, "click", 1)
+
+        show("23-live-start", manifest, pan=(0, 0), gaps=(original,))
+        quiet("idle live board", 2)
+        started = time.monotonic()
+        window.xdo("key", "Right")
+        show("24-live-key-pan", manifest, gaps=(original,))
+
+        started = time.monotonic()
+        tile = rpc(endpoint, "object.create", board=board, type="question", frame=at(original), props={
+            "question": "Live replay question", "asker": {"name": "Replay"},
+            "options": [{"id": "a", "label": "Yes"}, {"id": "b", "label": "No"}], "keep": True,
+        })["object"]
+        tile_id = tile["id"]
+        box.identities[tile_id] = "<question>"
+        require(tile["type"] == "question" and tile["frame"] == at(original) and tile["props"]["status"] == "open",
+                "wrong v2 question creation result")
+        created = sample("create", manifest, tile)
+        show("25-live-created", created, tile_y=original, gaps=(final,))
+        started = time.monotonic()
+        click_tile(original)
+        show("26-live-selected", created, tile_y=original, selected=True)
+
+        def move(tile, y):
+            moved = rpc(endpoint, "object.update", id=tile_id, rev=tile["rev"], frame={"y": y})["object"]
+            require(moved["id"] == tile_id and moved["frame"] == at(y) and moved["rev"] > tile["rev"],
+                    "move failed to preserve object identity, advance rev, or set position")
+            return moved
+
+        started = time.monotonic()
+        race_start = len(wire.records())
+        wire.gate_next_snapshot()
+        tile = move(tile, intermediate)
+        head = sample("held_move", created, tile)
+
+        def held():
+            replies = [payload for _, kind, payload in wire.records()[race_start:] if kind == "held"]
+            require(len(replies) == 1 and replies[0]["result"]["revision"] == head["revision"],
+                    "gate did not intercept the real intermediate board.get reply")
+
+        until("live sampled reply", proc, held, timeout=3)
+        for y in (290, 330, 365, final):
+            tile = move(tile, y)
+        moved = sample("final_move", head, tile)
+
+        def final_event():
+            overlap = [payload for _, kind, payload in wire.records()[race_start:] if kind == "event"]
+            require(len(overlap) == 5 and all(event["event"] == "object.updated" and
+                    event["board"] == board and event["data"]["id"] == tile_id for event in overlap) and
+                    overlap[-1]["data"]["rev"] == tile["rev"], "actual move burst did not reach the viewer before stale reply")
+            require(len(requests(wire.records()[race_start:])) == 1, "more than one in-flight board.get")
+
+        until("live move events delivered", proc, final_event, timeout=2)
+        race_reads = len(requests())
+        wire.release()
+        show("27-live-race-caught-up-selected", moved, tile_y=final, selected=True, gaps=(original, intermediate))
+        quiet("coalesced burst", race_reads + 1)
+        raced = wire.records()[race_start:]
+        live["gated_burst"] = dict(host_events=5, reads=len(requests(raced)), sampled_revisions=[
+            payload["result"]["revision"] for _, kind, payload in raced if kind == "reply"
+        ], last_event_before_stale_reply=True)
+        require(live["gated_burst"]["sampled_revisions"] == [head["revision"], moved["revision"]],
+                "burst did not pull the intermediate and final host revisions")
+
+        started = time.monotonic()
+        window.xdo("type", "--clearmodifiers", "--delay", 4, "silent test")
+        show("28-live-typing-read-only", moved, tile_y=final, selected=True)
+        require(rpc(endpoint, "board.get", board=board) == moved, "typing changed a tile or board revision")
+        live["typing_unchanged"] = True
+
+        started = time.monotonic()
+        archived_tile = rpc(endpoint, "object.update", id=tile_id, rev=tile["rev"], frame=at(final),
+                            props={"status": "cancelled", "archived": True})["object"]
+        require(archived_tile["id"] == tile_id and archived_tile["rev"] > tile["rev"] and
+                archived_tile["props"]["status"] == "cancelled" and archived_tile["props"]["archived"] is True,
+                "wrong v2 archive result")
+        archived = sample("archive", moved, archived_tile)
+        show("29-live-archive-hidden", archived, gaps=(final,))
+        started = time.monotonic()
+        tile = rpc(endpoint, "object.update", id=tile_id, rev=archived_tile["rev"], props={"archived": False})["object"]
+        require(tile["id"] == tile_id and tile["frame"] == at(final) and tile["props"]["archived"] is False,
+                "unarchiving did not bring back the exact tile")
+        visible = sample("unarchive", archived, tile)
+        show("30-live-unarchive-selection-cleared", visible, tile_y=final)
+        started = time.monotonic()
+        click_tile(final)
+        show("31-live-reselected", visible, tile_y=final, selected=True)
+        started = time.monotonic()
+        require(rpc(endpoint, "object.delete", id=tile_id) == {}, "wrong v2 delete result")
+        rpc(endpoint, "object.get", id=tile_id, error="not_found")
+        deleted = sample("delete", visible, absent=tile_id)
+        last_live = show("32-live-deleted", deleted, gaps=(final,))
+        window.xdo("type", "--clearmodifiers", "--delay", 4, "no target")
+        require(rpc(endpoint, "board.get", board=board) == deleted, "typing after deletion changed another tile")
+
+        count = len(requests())
+        other_root = box.scratch / "elsewhere"
+        other_root.mkdir()
+        other_board = rpc(endpoint, "board.open", root=str(other_root), select=True)
+        other = other_board["board"]
+        box.identities[other] = "<other-board>"
+        require(other != board and other_board["root"] == str(other_root), "writer did not open another real board")
+        other_tile = rpc(endpoint, "object.create", board=other, type="note", frame=at(final),
+                         props={"markdown": "Other board, never followed"})["object"]
+        box.identities[other_tile["id"]] = "<other-note>"
+        require(rpc(endpoint, "board.get", board=other)["objects"][0]["id"] == other_tile["id"],
+                "writer did not mutate the other real board")
+        wire.inject_negative("wrong-board object event", dict(event="object.created", board=other, data=other_tile))
+        wire.inject_negative("unknown event on selected board", dict(event="proof.unknown", board=board, data={}))
+        quiet("activity on other board and injected negatives", count)
+        started = time.monotonic()
+        unaffected = show("33-live-negatives-ignored", deleted, gaps=(final,))
+        require(ImageChops.difference(last_live, unaffected).getbbox() is None, "unrelated activity changed the viewer")
+
+        started = time.monotonic()
+        window.xdo("key", "3")
+        last_live = show("33b-live-zoom-before-close", deleted, gaps=(final,), zoom=.5)
+
+        started = time.monotonic()
+        require(rpc(endpoint, "board.close", board=board) == dict(board=board, root=root, kept=[], ended=[]),
+                "wrong v2 board.close result")
+        rpc(endpoint, "board.get", board=board, error="not_found")
+        closed = show("34-live-board-closed", deleted, "Stale: board closed", gaps=(final,), zoom=.5)
+        started = time.monotonic()
+        require(rpc(endpoint, "board.open", root=root) == dict(board=board, root=root, objects=len(deleted["objects"])),
+                "writer did not reopen the exact board")
+        reopened = show("35-live-board-reopened", deleted, gaps=(final,), zoom=.5)
+        require(ImageChops.difference(last_live, reopened).getbbox() is None, "reopen changed stable canvas/footer")
+        quiet("idle after reopen")
+        require(sum(kind == "connect" for _, kind, _ in wire.records()) == 1, "reopen replaced the original subscription")
+
+        started = time.monotonic()
+        daemon.kill()
+        require(daemon.wait(timeout=4) == -signal.SIGKILL, "scratch easld did not exit uncleanly")
+        stale = show("36-live-daemon-disconnected", deleted, disconnect_label, gaps=(final,), zoom=.5)
+        canvas_box = (0, 0, window.width, window.canvas_height)
+        for prior in (closed, stale):
+            require(ImageChops.difference(last_live.crop(canvas_box), prior.crop(canvas_box)).getbbox() is None,
+                    "stale status did not keep the last canvas")
+        # The status row grows by the retry suffix; no OCR or font-specific glyph matching.
+        closed_right = receipt["frames"]["34-live-board-closed"]["stale_ink_right"]
+        stale_right = receipt["frames"]["36-live-daemon-disconnected"]["stale_ink_right"]
+        require(stale_right >= closed_right + 45, "disconnect status lacks the visible retry hint")
+        count = len(requests())
+        with box.daemon("easld-restart", easld, endpoint):
+            require(rpc(endpoint, "system.ping") == {"version": 2, "app": "easl"}, "restarted host is not v2")
+            rpc(endpoint, "board.get", board=board, error="not_found")
+            rpc(endpoint, "board.open", root=str(other_root), select=True)
+            require(rpc(endpoint, "board.open", root=root) == dict(board=board, root=root, objects=len(deleted["objects"])),
+                    "writer did not reopen the exact board after restart")
+            require(rpc(endpoint, "board.get", board=board) == deleted, "same home did not preserve pre-crash board")
+            require(rpc(endpoint, "board.get")["board"] == other, "restarted host has no competing default board")
+            note = rpc(endpoint, "object.create", board=board, type="note", frame=at(offline),
+                       props={"markdown": "Created while viewer disconnected"})["object"]
+            box.identities[note["id"]] = "<offline-note>"
+            require(note["type"] == "note" and note["frame"] == at(offline), "wrong v2 offline note result")
+            latest = sample("while_disconnected", deleted, note)
+            quiet("no automatic retry after daemon restart", count)
+            show("37-live-stale-after-daemon-restart", deleted, disconnect_label, gaps=(offline,), zoom=.5)
+            started = time.monotonic()
+            window.xdo("key", "r")
+            show("38-live-manual-retry", latest, tile_y=offline, zoom=.5)
+            quiet("idle after explicit retry", count + 2)
+            started = time.monotonic()
+            window.xdo("key", "Down")
+            show("39-live-retry-kept-keyboard", latest, tile_y=offline, zoom=.5, screen_pan=(0, -64))
+            window.quit()
+            require(rpc(endpoint, "board.get", board=board) == latest, "viewer wrote to board after retry")
+
+        records = wire.records()
+        by_connection = {}
+        for connection, _, request in requests(records):
+            method, params = request["method"], request["params"]
+            require(method in {"events.subscribe", "board.get"} and params["board"] == board,
+                    f"viewer sent an unauthorized or non-explicit request: {request}")
+            if method == "events.subscribe":
+                require(set(params) == {"board", "events"} and len(params["events"]) == len(events) and
+                        set(params["events"]) == events, "viewer did not subscribe to exactly the live board events")
+            else:
+                require(params == {"board": board}, "board.get did not name only the exact board")
+            by_connection.setdefault(connection, []).append(method)
+        require(by_connection == {1: ["events.subscribe"] + ["board.get"] * 8, 2: ["events.subscribe", "board.get"]} and
+                sum(kind == "connect" for _, kind, _ in records) == 2,
+                f"unexpected traffic across original stream and manual retry: {by_connection}")
+        for connection in by_connection:
+            opening = [(kind, payload) for link, kind, payload in records if link == connection][:4]
+            require([kind for kind, _ in opening] == ["connect", "request", "reply", "request"] and
+                    opening[2][1]["id"] == opening[1][1]["id"] and opening[2][1]["ok"] is True,
+                    "viewer did not wait for the real subscription ACK before snapshot")
+        host_events = [(connection, payload) for connection, kind, payload in records if kind == "event"]
+        require(all(connection == 1 and payload["board"] == board for connection, payload in host_events),
+                "host subscription delivered unrelated or unexpected events")
+        require([payload["event"] for _, payload in host_events] == [
+            "object.created", *(["object.updated"] * 7), "object.deleted", "board.closed", "board.opened",
+        ], "missing or unexpected genuine host object/lifecycle events")
+        live.update(requests_by_connection=by_connection,
+                    genuine_host_events=[payload["event"] for _, payload in host_events],
+                    injected_negative_events=[label for _, kind, label in records if kind == "negative"],
+                    idle_observation_ms=550, requests_during_idle=0, unrelated_board_unchanged_view=True,
+                    reopened_on_same_subscription=True, competing_default_on_retry=True,
+                    same_window_after_retry=True, unclean_daemon_exit=True)
+        loads, failures = status(log, stats)
+        loaded_revisions = [int(re.search(r" revision=(\d+) ", line)[1]) for line in loads]
+        require(loaded_revisions == sorted(loaded_revisions) and loaded_revisions[-1] == latest["revision"],
+                "viewer diagnostics regressed the board revision")
+        require(len(failures) == 1 and re.search(r"no reply received|connection reset", failures[0], re.I),
+                f"expected only the scratch disconnect diagnostic: {failures}")
+        stats["disconnect_diagnostic"] = box.normalize(failures[0])
+        live["loaded_revisions"] = loaded_revisions
+
+
+def prove_capture(box, display, viewer, endpoint, manifest, receipt):
+    require(not endpoint.exists(), "offline capture must not have a running daemon")
+    captured = box.scratch / "valid.ndjson"
+    captured.write_text(json.dumps(dict(id="easl-viewer-board", ok=True, result=manifest)) + "\n", encoding="utf-8")
+    stats = receipt["viewers"]["capture"] = {"expected_failures": 0}
+    started = time.monotonic()
+    with box.child("capture", viewer, "--reply", captured, "--board", manifest["board"], env=display) as (proc, log):
+        window = Window(box, display, proc)
+
+        def captured_scene(image):
+            return dict(**scene(1)(image), **footer(window, image, "Captured snapshot"))
+
+        shot = frame(window, receipt, "40-offline-captured", captured_scene, started)
+        footer_box = (0, window.canvas_height, window.width, window.height)
+        with Image.open(box.out / "23-live-start.png") as original:
+            require(ImageChops.difference(original.crop(footer_box), shot.crop(footer_box)).getbbox(),
+                    "offline capture did not show a distinct footer")
+        window.quit()
+        _, failures = status(log, stats)
+        require(not failures, f"valid offline capture failed: {failures}")
+    receipt["offline_capture"] = dict(daemon_absent=True, revision=manifest["revision"])
+
+
 def prove(box, viewer, easld, receipt):
     root = box.scratch / "board"
     root.mkdir()
     endpoint = box.scratch / "easl.sock"
-    board = box.board = seed(box.home, root)
+    board = seed(box.home, root)
+    box.identities[board] = "<board>"
     with ExitStack() as stack:
-        daemon, log = stack.enter_context(box.child("easld", easld, "--home", box.home, "--socket", endpoint,
-                                                     "--own-terminals=false", "--zmx", box.home / "disabled-zmx"))
-
-        def serving():
-            require(endpoint.is_socket() and "easld: serving " in log.read_text(), "daemon socket not ready")
-
-        until("daemon startup", daemon, serving)
+        daemon = stack.enter_context(box.daemon("easld", easld, endpoint))
         ping = rpc(endpoint, "system.ping")
         require(ping == {"version": 2, "app": "easl"}, f"expected easld API v2: {ping}")
         opened = rpc(endpoint, "board.open", root=str(root))
@@ -489,6 +950,9 @@ def prove(box, viewer, easld, receipt):
         require(after == manifest, "viewer changed the board")
         require(not any((box.home / "zmx").glob("*")), "daemon created terminal session files")
         prove_wide_fit(box, display, viewer, endpoint, receipt)
+        prove_live(box, display, viewer, easld, endpoint, daemon, manifest, receipt)
+        prove_capture(box, display, viewer, endpoint, manifest, receipt)
+        require(not any((box.home / "zmx").glob("*")), "live replay created terminal session files")
 
 
 def main():
