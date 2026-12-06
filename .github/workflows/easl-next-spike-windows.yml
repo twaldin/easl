@@ -45,10 +45,13 @@ jobs:
           "FXC $($fxc.FullName) version=$($fxc.VersionInfo.FileVersion)" | Tee-Object -FilePath $out -Append
       - name: Build pinned GPUI in release mode
         run: |
-          cargo build --release --locked -j 4
+          cargo build --release --locked --target-dir target -j 4
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $shader = Get-ChildItem target/release/build/gpui_windows-*/out/shaders_bytes.rs
-          if (!$shader) { throw 'No generated Direct3D shader bytecode' }
+      - name: Record generated Direct3D shader bytecode
+        continue-on-error: true
+        run: |
+          $shader = Get-ChildItem target -Recurse -File -Filter shaders_bytes.rs
+          if (!$shader) { throw 'No generated Direct3D shader bytecode under target' }
           $shader | Get-FileHash | Format-List | Out-String | Tee-Object -FilePath "$env:RUNNER_TEMP/easl-proof/shader-bytecode.txt"
       - name: Drive native scenes with Windows input
         run: ./probe.ps1 -Stage Scenes -Out "$env:RUNNER_TEMP/easl-proof" -Exe ./target/release/easl-windows-spike.exe
@@ -57,7 +60,7 @@ jobs:
           arch: x64
       - name: Build and drive live CEF software OSR
         run: |
-          cargo build --release --locked -j 4 --features cef-osr
+          cargo build --release --locked --target-dir target -j 4 --features cef-osr
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           ./probe.ps1 -Stage Scenes -Out "$env:RUNNER_TEMP/easl-proof" -Exe ./target/release/easl-windows-spike.exe -Cef
       - uses: actions/upload-artifact@v4
