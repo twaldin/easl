@@ -1,7 +1,8 @@
 param([Parameter(Mandatory)] [string]$Out)
 $ErrorActionPreference = 'Stop'
 $Out = (New-Item -ItemType Directory -Force $Out).FullName
-$scratch = (New-Item -ItemType Directory (Join-Path $env:RUNNER_TEMP "easl-sandbox-scene-$([guid]::NewGuid())")).FullName
+# MSVC's CEF wrapper object paths can exceed MAX_PATH with a long staging prefix.
+$scratch = (New-Item -ItemType Directory (Join-Path $env:RUNNER_TEMP "e-$([guid]::NewGuid().ToString('N').Substring(0, 12))")).FullName
 $previousCef = $env:CEF_PATH
 $previousTmp = $env:TMP
 $previousTemp = $env:TEMP
@@ -9,14 +10,13 @@ $previousTmpDir = $env:TMPDIR
 $exe = $null
 $forcedCleanup = $false
 try {
-    $target = 'x86_64-pc-windows-msvc'
-    $rust = "1.100.0-$target"
+    $rust = '1.100.0-x86_64-pc-windows-msvc'
     rustup toolchain install $rust --profile minimal 2>&1 | Tee-Object -FilePath "$Out/build.txt"
     if ($LASTEXITCODE) { throw "rustup exited $LASTEXITCODE" }
     rustc "+$rust" -vV | Tee-Object -FilePath "$Out/build.txt" -Append
     if ($LASTEXITCODE) { throw "rustc exited $LASTEXITCODE" }
     $env:CEF_PATH = Join-Path $scratch 'cef'
-    cargo "+$rust" build --manifest-path "$PSScriptRoot/Cargo.toml" -p easl-sandbox-scene --lib --release --locked --target $target --target-dir "$scratch/target" -j 4 2>&1 |
+    cargo "+$rust" build --manifest-path "$PSScriptRoot/Cargo.toml" -p easl-sandbox-scene --lib --release --locked --target-dir "$scratch/target" -j 4 2>&1 |
         Tee-Object -FilePath "$Out/build.txt" -Append
     if ($LASTEXITCODE) { throw "cargo exited $LASTEXITCODE" }
 
@@ -37,7 +37,7 @@ try {
     $exe = Join-Path $runtime 'easl-sandbox-scene.exe'
     $client = Join-Path $runtime 'easl-sandbox-scene.dll'
     Copy-Item -LiteralPath $bootstrap -Destination $exe
-    Copy-Item -LiteralPath "$scratch/target/$target/release/easl_sandbox_scene.dll" -Destination $client
+    Copy-Item -LiteralPath "$scratch/target/release/easl_sandbox_scene.dll" -Destination $client
 
     $images = @($exe, $client, (Join-Path $runtime 'chrome_elf.dll'), $libcef)
     $hashes = @{}
