@@ -1,5 +1,5 @@
 use crate::scene::Scene;
-use cef::{ImplBrowserHost, Range as CefRange};
+use cef::{ImplBrowserHost, KeyEvent, KeyEventType, Range as CefRange};
 use gpui::{Bounds, Context, EntityInputHandler, Pixels, Point, UTF16Selection, Window};
 use std::ops::Range;
 
@@ -19,7 +19,19 @@ impl EntityInputHandler for Scene {
         _: &mut Context<Self>,
     ) {
         if let Some((host, pose)) = self.focused_browser(window) {
-            host.ime_commit_text(Some(&text.into()), range.map(cef_range).as_ref(), 0);
+            if let Some(range) = range {
+                host.ime_commit_text(Some(&text.into()), Some(&cef_range(range)), 0);
+            } else {
+                for character in text.encode_utf16() {
+                    host.send_key_event(Some(&KeyEvent {
+                        type_: KeyEventType::CHAR,
+                        windows_key_code: i32::from(character),
+                        character,
+                        unmodified_character: character,
+                        ..Default::default()
+                    }));
+                }
+            }
             println!(
                 "GPUI_BROWSER_TEXT pose={pose} units={}",
                 text.encode_utf16().count()
