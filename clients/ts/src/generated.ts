@@ -1600,6 +1600,8 @@ export type ObjectCreateParams = {
   expires?: string | null;
   /** finite nonnegative duration (s, m, h, d; fractions allowed), resolved once by the host to absolute expires; mutually exclusive with expires */
   expiresIn?: string;
+  /** pass true to add or change a terminal's deletion deadline in this request; not needed to keep or clear it */
+  allowTerminalExpiry?: boolean;
   /** With step, record this remote window's edit for board.undo. Both fields are required together and forbidden inside object.batch. */
   viewer?: ViewerId;
   /** The viewer's gesture id; writes with the same id form one undo step. */
@@ -1639,6 +1641,8 @@ export type ObjectUpdateParams = {
   expires?: string | null;
   /** finite nonnegative duration (s, m, h, d; fractions allowed), resolved once by the host to absolute expires; mutually exclusive with expires */
   expiresIn?: string;
+  /** pass true to add or change a terminal's deletion deadline in this request; not needed to keep or clear it */
+  allowTerminalExpiry?: boolean;
   /** With step, record this remote window's edit for board.undo. Both fields are required together and forbidden inside object.batch. */
   viewer?: ViewerId;
   /** The viewer's gesture id; writes with the same id form one undo step. */
@@ -1675,6 +1679,8 @@ export type ObjectUpsertParams = {
   expires?: string | null;
   /** finite nonnegative duration (s, m, h, d; fractions allowed), resolved once by the host to absolute expires; mutually exclusive with expires */
   expiresIn?: string;
+  /** pass true to add or change a terminal's deletion deadline in this request; not needed to keep or clear it */
+  allowTerminalExpiry?: boolean;
   caller?: Id;
 };
 export type ObjectUpsertResult = {

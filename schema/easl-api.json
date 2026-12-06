@@ -1699,6 +1699,7 @@
           "group": { "$ref": "#/definitions/Id", "description": "Add the object to this group's members in the same revision and undo step. Must name a group on this board. Without frame, place beside the group. In object.batch, an earlier group can be named as $n. Membership is explicit, never inferred from position." },
           "expires": { "type": ["string", "null"], "format": "date-time", "description": "RFC3339 timestamp with timezone, or null to clear; mutually exclusive with expiresIn" },
           "expiresIn": { "type": "string", "pattern": "^[0-9]+(?:\\.[0-9]+)?[smhd]$", "description": "finite nonnegative duration (s, m, h, d; fractions allowed), resolved once by the host to absolute expires; mutually exclusive with expires" },
+          "allowTerminalExpiry": { "type": "boolean", "description": "pass true to add or change a terminal's deletion deadline in this request; not needed to keep or clear it" },
           "viewer": { "$ref": "#/definitions/ViewerId", "description": "With step, record this remote window's edit for board.undo. Both fields are required together and forbidden inside object.batch." },
           "step": { "type": "integer", "minimum": 1, "description": "The viewer's gesture id; writes with the same id form one undo step." },
           "caller": { "$ref": "#/definitions/Id", "description": "calling tile id; clients fill from EASL_TILE_ID" }
@@ -1722,6 +1723,7 @@
           "props": { "type": "object", "description": "the type's props: TerminalProps, BrowserProps, CodeProps, NoteProps, HtmlProps, ChangesProps, ImageProps, VideoProps, DiagramProps, QuestionProps, ShapeProps, ArrowProps, or GroupProps (`easl methods <Name>` lists one). `scale` is invalid_params (a tile's content zoom is `zoom`, a text shape's font `textSize`)" },
           "expires": { "type": ["string", "null"], "format": "date-time", "description": "RFC3339 timestamp with timezone, or null to clear; omission preserves the deadline; mutually exclusive with expiresIn" },
           "expiresIn": { "type": "string", "pattern": "^[0-9]+(?:\\.[0-9]+)?[smhd]$", "description": "finite nonnegative duration (s, m, h, d; fractions allowed), resolved once by the host to absolute expires; mutually exclusive with expires" },
+          "allowTerminalExpiry": { "type": "boolean", "description": "pass true to add or change a terminal's deletion deadline in this request; not needed to keep or clear it" },
           "viewer": { "$ref": "#/definitions/ViewerId", "description": "With step, record this remote window's edit for board.undo. Both fields are required together and forbidden inside object.batch." },
           "step": { "type": "integer", "minimum": 1, "description": "The viewer's gesture id; writes with the same id form one undo step." },
           "caller": { "$ref": "#/definitions/Id" }
@@ -1746,6 +1748,7 @@
           "group": { "$ref": "#/definitions/Id", "description": "Add the created or existing object to this group's members once, in the same revision and undo step. Must name a group on this board; an earlier batch group may be $n. New objects without frame are placed beside it; existing objects keep their position." },
           "expires": { "type": ["string", "null"], "format": "date-time", "description": "RFC3339 timestamp with timezone, or null to clear; omission preserves an existing deadline; mutually exclusive with expiresIn" },
           "expiresIn": { "type": "string", "pattern": "^[0-9]+(?:\\.[0-9]+)?[smhd]$", "description": "finite nonnegative duration (s, m, h, d; fractions allowed), resolved once by the host to absolute expires; mutually exclusive with expires" },
+          "allowTerminalExpiry": { "type": "boolean", "description": "pass true to add or change a terminal's deletion deadline in this request; not needed to keep or clear it" },
           "caller": { "$ref": "#/definitions/Id" }
         },
         "additionalProperties": false

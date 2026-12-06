@@ -638,6 +638,9 @@ public final class ApiRouter {
         if spec.accepted.contains("overlap"), let overlap = given["overlap"], overlap != .string("allow") {
             throw Failure("invalid_params", "overlap must be \"allow\" (keep the frame given even where it overlaps)")
         }
+        if spec.accepted.contains("allowTerminalExpiry"), let consent = given["allowTerminalExpiry"], consent.bool == nil {
+            throw Failure("invalid_params", "allowTerminalExpiry must be a boolean")
+        }
         guard !unknown.isEmpty || !missing.isEmpty else { return }
         var problems: [String] = []
         if !unknown.isEmpty { problems.append("unknown param\(unknown.count == 1 ? "" : "s") \(unknown.joined(separator: ", "))") }
@@ -1871,6 +1874,7 @@ public final class ApiRouter {
             guard var props = p["props"], props.object != nil else { throw Failure("invalid_params", "props must be an object") }
             try Self.checkProps(p)
             let expiry = try ObjectExpiryPatch(p)
+            try Self.checkTerminalExpiry(expiry, type: type, allowed: p["allowTerminalExpiry"]?.bool == true)
             let edit = try ViewerEdit(p)
             let group = try board.groupID(p["group"])
             // Just w and h: that size, placed as a create without a frame is (near the caller).
@@ -1933,6 +1937,7 @@ public final class ApiRouter {
             if try board.object(id).type == .browser, let problem = board.browserPropsProblem(props) { throw Failure("invalid_params", problem) }
             (props, frame) = try board.questionUpdate(id, props: props, frame: frame, caller: caller(p))
             let current = try board.object(id)
+            try Self.checkTerminalExpiry(expiry, type: current.type, current: current.expires, allowed: p["allowTerminalExpiry"]?.bool == true)
             let hidden = current.type == .question && (props?["archived"] ?? current.props["archived"])?.bool == true
             let placed: Frame? = avoidingOverlap && !hidden ? frame.flatMap { requested in
                 guard requested != current.frame else { return nil }
@@ -2687,6 +2692,58 @@ public final class ApiRouter {
         return Int(text.dropFirst())
     }
 
+    private static func checkTerminalExpiry(_ patch: ObjectExpiryPatch, type: ObjectType, current: ObjectExpiry? = nil, allowed: Bool) throws {
+        if type == .terminal, !allowed, case .set(let deadline?) = patch, deadline.date != current?.date {
+            throw Failure("invalid_params", "setting or changing a terminal deletion deadline requires allowTerminalExpiry: true")
+        }
+    }
+
+    private enum BatchTerminalExpiry {
+        case live(ObjectExpiry?)
+        case deleted
+    }
+
+    private static func preflightTerminalExpiry(_ ops: [JSONValue], names: [String], board: Board) throws {
+        var targets: [Int: ObjectID] = [:]
+        func target(_ params: JSONValue) -> ObjectID? {
+            guard let id = params["id"]?.string else { return nil }
+            if let ref = reference(id) { return targets[ref] }
+            return id
+        }
+        var terminals: [ObjectID: BatchTerminalExpiry] = [:]
+        for (index, op) in ops.enumerated() {
+            let params = op["params"] ?? .object([:])
+            do {
+                switch op["method"]?.string {
+                case "object.create":
+                    guard params["type"]?.string == ObjectType.terminal.rawValue else { continue }
+                    let patch = try ObjectExpiryPatch(params)
+                    try checkTerminalExpiry(patch, type: .terminal, allowed: params["allowTerminalExpiry"]?.bool == true)
+                    let deadline: ObjectExpiry? = if case .set(let value) = patch { value } else { nil }
+                    let id = "$\(index)"
+                    targets[index] = id
+                    terminals[id] = .live(deadline)
+                case "object.update":
+                    guard let id = target(params) else { continue }
+                    let state: BatchTerminalExpiry? = terminals[id] ?? board.objects[id].flatMap {
+                        $0.type == .terminal ? .live($0.expires) : nil
+                    }
+                    guard case .live(let current)? = state else { continue }
+                    targets[index] = id
+                    guard params["expires"] != nil else { continue }
+                    let patch = try ObjectExpiryPatch(params)
+                    try checkTerminalExpiry(patch, type: .terminal, current: current, allowed: params["allowTerminalExpiry"]?.bool == true)
+                    if case .set(let deadline) = patch { terminals[id] = .live(deadline) }
+                case "object.delete":
+                    if let id = target(params), terminals[id] != nil || board.objects[id]?.type == .terminal { terminals[id] = .deleted }
+                default: break
+                }
+            } catch {
+                throw labelled(error, op: index, names[index])
+            }
+        }
+    }
+
     static let batchMethods: Set<String> = ["object.create", "object.update", "object.upsert", "object.delete", "layout.place", "layout.stack", "layout.translate", "layout.grid"]
 
     /// `object.batch`: every op applies or none does, as one board revision and one undo step.
@@ -2760,6 +2817,9 @@ public final class ApiRouter {
             default: break
             }
         }
+        try available(board)
+        // Rollback itself publishes changes, so reject guarded deadlines before the first write.
+        try Self.preflightTerminalExpiry(ops, names: names, board: board)
         // Overlaps are judged on what the whole batch leaves (`settle`), against what the objects
         // it updates overlapped before it: where they were (`start`) and what they covered.
         var start: [ObjectID: Frame] = [:]
@@ -2853,7 +2913,7 @@ public final class ApiRouter {
         }
     }
 
-    /// Replaces every string `"$n"` in `value` with the id op n created (or an upsert updated).
+    /// Replaces every string `"$n"` in `value` with the id op n returned.
     private func resolve(_ value: JSONValue, results: [JSONValue], index: Int) throws -> JSONValue {
         try Self.replacingReferences(value) { n, text in
             guard n < index, let id = results[n]["object"]?["id"] else { throw Failure("invalid_params", "\(text) must name an earlier create or upsert op") }
