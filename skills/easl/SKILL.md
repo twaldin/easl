@@ -136,6 +136,8 @@ For easl itself, use this skill and [ui.md](references/ui.md); when the board is
 Detailed walkthrough instructions remain in [Explain code on the board](references/api.md#explain-code-on-the-board).
 
 Omit `frame` to place a new tile in free space near your terminal. Read its returned frame before placing related tiles.
+If a requested frame would create an overlap, create/upsert and agent moves return the nearest free frame with `placement: "moved"`. Use `overlap: "allow"` only for deliberate overlaps (`easl ask --overlap allow`).
+`object.batch` checks the final layout for new overlaps, not temporary overlaps between its operations.
 For deliberate layouts, use `size: "fit"`, `layout.place`, `layout.stack` or `layout.grid`.
 After any placement of more than one tile, run `layout.check` and fix the overlaps your tiles caused before pointing the user at them.
 `layout.check` does not flag stretching itself today. A clean check leaves the group-ownership rule as the only guard.

@@ -925,10 +925,11 @@ public final class Board {
     }
 
     /// The free slot nearest `ideal` (a frame of the object's size, e.g. at a click point). A slot
-    /// is free when it keeps `placementGap` from every object but drawings and arrows (other
-    /// agents' tiles and groups included). While the ideal spot (or the caller's tile) is on
-    /// screen, slots wholly inside the viewport (kept `placementGap` from its edges) win over
-    /// nearer ones outside it, and when none fits, slots partly in view win over ones wholly out
+    /// is free when it keeps `placementGap` from every object that can overlap others
+    /// (`BoardGeometry.countsForOverlaps`: tiles, groups, filled shapes and text, other agents'
+    /// included; not arrows, ink, outlines, or archived questions). While the ideal spot (or the
+    /// caller's tile) is on screen, slots wholly inside the viewport (kept `placementGap` from its
+    /// edges) win over nearer ones outside it, and when none fits, slots partly in view win over ones wholly out
     /// of it, those whose top edge (a tile's title bar) is in view first. Origins are whole points.
     public func place(_ ideal: Frame) -> Frame {
         freeSlot(width: ideal.w, height: ideal.h, anchor: ideal, beside: false, minimum: nil)!
@@ -993,8 +994,7 @@ public final class Board {
     private func freeSlot(width w: Double, height h: Double, anchor: Frame, beside: Bool, minimum: (w: Double, h: Double)?,
                           order: [Layout.Side] = [.right, .below, .left, .above], ignoring: Set<ObjectID> = [], within: Double? = nil) -> Frame? {
         let gap = Self.placementGap
-        let blocked = objects.values.filter { !$0.isHidden && $0.type != .arrow && $0.type != .shape && !ignoring.contains($0.id)
-            && ($0.type != .group || ($0.frame.w > 0 && $0.frame.h > 0)) }
+        let blocked = objects.values.filter { BoardGeometry.countsForOverlaps($0) && !ignoring.contains($0.id) }
             .map { Frame(x: $0.frame.x - gap, y: $0.frame.y - gap, w: $0.frame.w + 2 * gap, h: $0.frame.h + 2 * gap) }
         let screen = viewport().flatMap { view in
             view.intersects(anchor) && view.w > 2 * gap && view.h > 2 * gap ? Frame(x: view.x + gap, y: view.y + gap, w: view.w - 2 * gap, h: view.h - 2 * gap) : nil

@@ -7,6 +7,7 @@ import (
 
 	"github.com/twaldin/easl/easld/internal/board"
 	"github.com/twaldin/easl/easld/internal/model"
+	"github.com/twaldin/easl/easld/internal/route"
 )
 
 var batchMethods = []string{"layout.grid", "layout.place", "layout.stack", "layout.translate", "object.create", "object.delete", "object.update", "object.upsert"}
@@ -210,6 +211,9 @@ func (r *Router) batch(p map[string]any, from Conn) (any, error) {
 				return err
 			}
 			params = x
+			if _, err := overlapAllow(params); err != nil {
+				return err
+			}
 			resolvedOps[index] = map[string]any{"method": method, "params": params}
 			if method == "object.update" {
 				if id, ok := params["id"].(string); ok {
@@ -275,8 +279,13 @@ func (r *Router) batch(p map[string]any, from Conn) (any, error) {
 			}
 		}
 	}
+	pre := map[string]model.Object{}
+	for id, o := range b.Objects() {
+		pre[id] = o.Clone()
+	}
 	var results []map[string]any
 	err = b.Atomically(func() error {
+		last := map[string]geomOp{}
 		for index, op := range resolvedOps {
 			method := op["method"].(string)
 			err := func() error {
@@ -345,13 +354,29 @@ func (r *Router) batch(p map[string]any, from Conn) (any, error) {
 					result["created"] = method == "object.create"
 				}
 				results = append(results, result)
+				if frames, ok := result["frames"].(map[string]any); ok {
+					for id := range frames {
+						last[id] = geomOp{index: index, hold: true}
+						if b.Objects()[id].Type == model.Group {
+							for _, member := range route.LeafMembers(id, b.Objects()) {
+								last[member] = geomOp{index: index, hold: true}
+							}
+						}
+					}
+				}
+				if recordsPlacement(method, params) {
+					if id, ok := asMap(result["object"])["id"].(string); ok {
+						allow, _ := overlapAllow(params)
+						last[id] = geomOp{index: index, allow: allow, caller: r.callerOf(params), group: stringOf(params["group"])}
+					}
+				}
 				return nil
 			}()
 			if err != nil {
 				return labelled(err, index, names[index])
 			}
 		}
-		return nil
+		return r.settleOverlaps(b, results, last, pre)
 	})
 	if err != nil {
 		return nil, err

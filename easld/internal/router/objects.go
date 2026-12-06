@@ -93,12 +93,19 @@ func (r *Router) writeObject(method string, p map[string]any, from Conn) (any, e
 				if err != nil {
 					return nil, err
 				}
+				fitted, moved, err := r.separateIf("object.update", reused, fitted, false, size)
+				if err != nil {
+					return nil, err
+				}
 				res, err := r.dispatch("object.update", fitted, from)
 				if err != nil {
 					return nil, err
 				}
 				result := res.(map[string]any)
 				result["reused"] = true
+				if moved {
+					result["placement"] = "moved"
+				}
 				if size == nil {
 					return result, nil
 				}
@@ -125,11 +132,18 @@ func (r *Router) writeObject(method string, p map[string]any, from Conn) (any, e
 	if err != nil {
 		return nil, err
 	}
+	fitted, moved, err := r.separateIf(method, params, fitted, upsert, size)
+	if err != nil {
+		return nil, err
+	}
 	res, err := r.dispatch(method, fitted, from)
 	if err != nil {
 		return nil, err
 	}
 	result := res.(map[string]any)
+	if moved {
+		result["placement"] = "moved"
+	}
 	if size != nil || covered != nil {
 		result = r.withOverlaps(result, covered)
 	}
@@ -975,7 +989,7 @@ func (r *Router) reusableChanges(p map[string]any) (map[string]any, error) {
 	if s, ok := p["size"]; ok {
 		update["size"] = s
 	}
-	for _, k := range []string{"viewer", "step", "expires", "group"} {
+	for _, k := range []string{"viewer", "step", "expires", "group", "overlap"} {
 		if v, ok := p[k]; ok {
 			update[k] = v
 		}

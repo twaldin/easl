@@ -247,7 +247,7 @@ def main():
         def accessibility_close_control(prefix):
             show_code()
             obj = call("object.create", {"board": board, "type": "code", "props": {"path": "ax-control.swift"},
-                                         "frame": code["frame"]})["object"]
+                                         "frame": code["frame"], "overlap": "allow"})["object"]
             created.add(obj["id"])
             wait_for("The accessibility control tile did not reach the viewer", remote_state,
                      lambda value: obj["id"] in {item["id"] for item in value["objects"]})

@@ -2,9 +2,15 @@
 
 Each version's section is its GitHub release's notes.
 
-## 0.3.13 (unreleased)
+## 0.3.14 (unreleased)
 
 - **Allow Diagonal Board Scrolling** in the View menu lets a trackpad pan the board diagonally instead of along one direction at a time. It is off by default and applies to all open boards. Scrolling inside tiles is unchanged.
+
+## 0.3.13
+
+- easl messages display as IRC cards again in omp 19.4.1.
+- Tile placements requested by agents move to the nearest free spot when they would introduce an overlap. Use `overlap: "allow"` to overlap intentionally. User drags and explicit layout commands are unchanged.
+- The bundled live stats and orchestration playbooks drop obsolete Home board guidance.
 
 ## 0.3.12
 
