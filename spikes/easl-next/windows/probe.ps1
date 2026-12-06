@@ -29,8 +29,9 @@ $env:CEF_SPIKE_PROFILE = Join-Path $env:RUNNER_TEMP 'easl-spike-cef'
 function AwaitLine([string]$pattern, [int]$seconds = 4) {
     $clock = [Diagnostics.Stopwatch]::StartNew()
     do {
-        $lines = Get-Content -Raw $log -ErrorAction SilentlyContinue
-        if ($lines -match $pattern) { return $Matches }
+        $lines = (Get-Content -Raw -LiteralPath $log -ErrorAction SilentlyContinue) -join "`n"
+        $match = [regex]::Match($lines, $pattern)
+        if ($match.Success) { return $match }
         $process.Refresh()
         if ($process.HasExited) { throw "Process exited $($process.ExitCode) waiting for $pattern" }
         Start-Sleep -Milliseconds 35
@@ -87,11 +88,11 @@ function Memory {
 
 function Observe([string]$name, [scriptblock]$check) {
     try { & $check; "PASS $name" }
-    catch { "FAIL ${name}: $_" }
+    catch { "FAIL ${name}: $_`n$($_.ScriptStackTrace)" }
 }
 
 function Drive {
-    $dpi = [double](AwaitLine 'GPUI_WINDOW mode=\w+ scale=([\d.]+)' 18)[1]
+    $dpi = [double](AwaitLine 'GPUI_WINDOW mode=\w+ scale=([\d.]+)' 18).Groups[1].Value
     $hwnd = [IntPtr]::Zero
     $clock = [Diagnostics.Stopwatch]::StartNew()
     do {
@@ -140,7 +141,7 @@ function Drive {
             try { $color = Pixel $frame 310 256 }
             finally { $frame.Dispose() }
             Click 310 256
-            $owner = (AwaitLine 'NATIVE_CARD_CLICK|WEB overlap-pointer')[0]
+            $owner = (AwaitLine 'NATIVE_CARD_CLICK|WEB overlap-pointer').Value
             if ($color -ne 'd93e57' -or $owner -ne 'NATIVE_CARD_CLICK') {
                 throw "overlap pixel=$color (native=d93e57), click=$owner"
             }
@@ -160,7 +161,7 @@ function Drive {
     SaveFrame '10'
     if ($mode -eq 'hwnd') {
         Observe 'WebView2 applies 10% content zoom' {
-            $actual = [double](AwaitLine 'WEBVIEW2_SETTLED_ZOOM requested=10 factor=([\d.]+)')[1]
+            $actual = [double](AwaitLine 'WEBVIEW2_SETTLED_ZOOM requested=10 factor=([\d.]+)').Groups[1].Value
             if ([Math]::Abs($actual - 0.1) -gt 0.001) { throw "settled factor is $actual" }
         }
     } elseif ($mode -eq 'canvas') {
@@ -190,7 +191,7 @@ foreach ($route in $routes) {
     $log = "$Out/$route-events.txt"
     $process = Start-Process -PassThru -FilePath $exe -ArgumentList $mode -RedirectStandardOutput $log -RedirectStandardError "$Out/$route-errors.txt"
     try { Drive | Tee-Object -FilePath "$Out/$route-result.txt" -Append }
-    catch { "NOT VERIFIED: $_" | Tee-Object -FilePath "$Out/$route-result.txt" -Append }
+    catch { "NOT VERIFIED: $_`n$($_.ScriptStackTrace)" | Tee-Object -FilePath "$Out/$route-result.txt" -Append }
     finally {
         try { Memory } catch { "Memory sample failed: $_" | Tee-Object -FilePath "$Out/$route-result.txt" -Append }
         $process.Refresh()
