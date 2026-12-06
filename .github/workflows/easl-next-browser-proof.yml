@@ -1,0 +1,44 @@
+name: easl next Windows browser proof
+
+on:
+  push:
+    branches: [lane/easl-easl-next-browser-proof-1]
+    paths:
+      - .github/workflows/easl-next-browser-proof.yml
+      - spikes/easl-next/browser-proof/windows/**
+
+permissions:
+  contents: read
+
+jobs:
+  windows-sandbox:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: spikes/easl-next/browser-proof/windows
+    env:
+      CMAKE_BUILD_PARALLEL_LEVEL: 4
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Record hosted runner
+        run: |
+          $out = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/easl-windows-browser-receipt"
+          @(
+            "revision=$env:GITHUB_SHA"
+            "OS=$([Environment]::OSVersion) image=$env:ImageOS version=$env:ImageVersion"
+            "session=$([Diagnostics.Process]::GetCurrentProcess().SessionId) interactive=$([Environment]::UserInteractive)"
+          ) | Set-Content "$out/environment.txt"
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Package and exercise the CEF broker and renderer
+        run: ./probe.ps1 -Out "$env:RUNNER_TEMP/easl-windows-browser-receipt"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: easl-windows-browser-receipt
+          path: ${{ runner.temp }}/easl-windows-browser-receipt
+          retention-days: 7

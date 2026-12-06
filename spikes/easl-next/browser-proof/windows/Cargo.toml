@@ -1,0 +1,14 @@
+[package]
+name = "easl-cef-browser-proof"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[target.'cfg(windows)'.dependencies]
+cef = { version = "=158.0.0", default-features = false, features = ["sandbox"] }
+windows-sys = { version = "=0.61.2", features = ["Win32_Security", "Win32_System_LibraryLoader", "Win32_System_Threading"] }
