@@ -13,6 +13,9 @@ extension JSONValue: @retroactive ExpressibleByStringLiteral, @retroactive Expre
     public init(arrayLiteral elements: JSONValue...) { self = .array(elements) }
 }
 
+private func markStage(_ stage: StaticString) {
+    _ = Darwin.write(STDERR_FILENO, stage.utf8Start, stage.utf8CodeUnitCount)
+}
 
 @MainActor
 private enum SelectionTyping {
@@ -1254,14 +1257,14 @@ private enum SelectionTyping {
         }
     }
 
+    static func listScenarios() {
+        do {
+            FileHandle.standardOutput.write(try JSONEncoder().encode(scenarios))
+            FileHandle.standardOutput.write(Data("\n".utf8))
+        } catch { fatalError("cannot encode scenario registry: \(error)") }
+    }
+
     static func main() async {
-        if CommandLine.arguments.dropFirst().first == "--list" {
-            do {
-                FileHandle.standardOutput.write(try JSONEncoder().encode(scenarios))
-                FileHandle.standardOutput.write(Data("\n".utf8))
-                return
-            } catch { fatalError("cannot encode scenario registry: \(error)") }
-        }
         guard let home = ProcessInfo.processInfo.environment["EASL_HOME"],
               let name = CommandLine.arguments.dropFirst().first,
               scenarios.contains(where: { $0.name == name }) else {
@@ -1271,17 +1274,22 @@ private enum SelectionTyping {
         let app = NSApplication.shared
         _ = app.setActivationPolicy(.regular)
         app.finishLaunching()
+        markStage("NATIVE_STAGE app-finished-launching\n")
         var fixture: Fixture?
         var failure: Error?
         do {
             let f = try await Fixture(home: URL(fileURLWithPath: home), changes: false)
             fixture = f
+            markStage("NATIVE_STAGE case-dispatch\n")
             try await run(name, f)
         } catch { failure = error }
         if let fixture {
+            markStage("NATIVE_STAGE teardown-start\n")
             if failure != nil { print("FAILURE STATE \(fixture.diagnostic())") }
-            do { try await fixture.cleanup() }
-            catch {
+            do {
+                try await fixture.cleanup()
+                markStage("NATIVE_STAGE teardown-complete\n")
+            } catch {
                 FileHandle.standardError.write(Data("FAIL cleanup: \(error)\n".utf8))
                 if failure == nil { failure = error }
             }
@@ -1297,8 +1305,15 @@ private enum SelectionTyping {
 @MainActor
 @_cdecl("SelectionTypingMain")
 func selectionTypingMain(_ argc: Int32, _ argv: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>) -> Int32 {
+    if CommandLine.arguments.dropFirst().first == "--list" {
+        SelectionTyping.listScenarios()
+        return 0
+    }
+    markStage("NATIVE_STAGE c-entry\n")
     let app = CanvasApplication.shared
+    markStage("NATIVE_STAGE app-created\n")
     Task { @MainActor in
+        markStage("NATIVE_STAGE run-loop-task\n")
         await SelectionTyping.main()
         Darwin.exit(0)
     }
