@@ -1,0 +1,995 @@
+#!/usr/bin/env python3
+"""Replay the read-only viewer against a synthetic easld board in a private Xvfb."""
+
+import argparse
+from contextlib import ExitStack, contextmanager
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import select
+import signal
+import socket
+import subprocess
+import tempfile
+import threading
+import time
+
+from PIL import Image, ImageChops
+
+
+REVISION = 19
+STAMP = "2025-10-09T08:53:20Z"
+MISSING_BOARD = "brd_00000000000000000000"
+COLORS = {
+    "background": (0x15, 0x18, 0x1e),
+    "group": (0x1e, 0x22, 0x29),
+    "body": (0x30, 0x36, 0x41),
+    "header": (0x3d, 0x45, 0x53),
+    "selected": (0xa4, 0xc9, 0xff),
+    "error": (0x36, 0x26, 0x2c),
+    "drawing": (0x6b, 0x73, 0x80),
+    "ink": (0xf0, 0xf2, 0xf6),
+    "stale": (0xff, 0xc6, 0x8b),
+}
+
+
+def require(condition, message):
+    if not condition:
+        raise AssertionError(message)
+
+
+def card(id, object_type, frame, z, rev, **props):
+    return dict(id=id, type=object_type, frame=dict(zip("xywh", frame)), z=z, rev=rev, props=props)
+
+
+CARDS = [
+    card("obj_front", "question", (344, 248, 360, 220), 40, 8,
+         title="Top", question="Does the top tile win?", status="open", archived=False),
+    card("obj_group", "group", (96, 80, 632, 412), 900, 3,
+         title="Behind the tiles", members=["obj_back", "obj_front"], padding=24),
+    card("obj_archived", "question", (740, 150, 134, 120), 80, 9,
+         title="Archived question", question="This must stay hidden", status="cancelled", archived=True),
+    card("obj_outline", "shape", (410, 318, 240, 82), 80, 6, kind="rect"),
+    card("obj_back", "note", (120, 136, 390, 240), 4, 7,
+         title="Back note", markdown="A synthetic note for the native viewer proof."),
+]
+
+
+def save_json(path, value):
+    path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def seed(home, root, cards=CARDS):
+    board = "brd_" + hashlib.sha256(os.fsencode(root)).hexdigest()[:20]
+    boards = home / "boards"
+    boards.mkdir(exist_ok=True)
+    objects = [dict(o, createdAt=STAMP, updatedAt=STAMP, createdBy={"kind": "user"}) for o in cards]
+    save_json(boards / f"{board}.json", dict(format=3, id=board, root=str(root),
+                                            revision=REVISION, objects=objects))
+    return board
+
+
+def rpc(path, method, *, error=None, **params):
+    with socket.socket(socket.AF_UNIX) as client:
+        client.settimeout(4)
+        client.connect(str(path))
+        client.sendall(json.dumps(dict(id=method, method=method, params=params)).encode() + b"\n")
+        with client.makefile("rb") as wire:
+            line = wire.readline(1 << 20)
+    require(line.endswith(b"\n"), f"{method}: missing complete NDJSON reply")
+    reply = json.loads(line)
+    require(reply.get("id") == method, f"{method}: wrong reply ID")
+    if error is not None:
+        require(reply.get("ok") is False and reply["error"]["code"] == error, f"{method}: {reply}")
+        return
+    require(reply.get("ok") is True, f"{method}: {reply}")
+    return reply["result"]
+
+
+def fields(manifest):
+    objects = []
+    for row in manifest["objects"]:
+        o = {key: row[key] for key in ("id", "type", "frame", "rev", "z")}
+        o.update({key: row["props"][key] for key in ("archived", "members") if key in row["props"]})
+        objects.append(o)
+    return dict(board=manifest["board"], root=manifest["root"], revision=manifest["revision"],
+                objects=sorted(objects, key=lambda o: o["id"]))
+
+
+def elapsed(since):
+    return round((time.monotonic() - since) * 1000, 1)
+
+
+def until(label, proc, probe, timeout=10):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        require(proc.poll() is None, f"{label}: process exited with {proc.returncode}")
+        try:
+            return probe()
+        except AssertionError as error:
+            last = str(error)
+            time.sleep(0.08)
+    raise AssertionError(f"{label}: {last}")
+
+
+class Sandbox:
+    def __init__(self, scratch, out):
+        self.scratch, self.out = scratch, out
+        self.home, self.cwd = scratch / "home", scratch / "cwd"
+        runtime = scratch / "runtime"
+        for path in (self.home, self.cwd, runtime):
+            path.mkdir(mode=0o700)
+        self.env = dict(PATH=os.defpath, HOME=str(self.home), TMPDIR=str(scratch), LANG="C.UTF-8",
+                        TZ="UTC", XDG_RUNTIME_DIR=str(runtime))
+        self.identities = {}
+
+    def normalize(self, text):
+        text = text.replace(str(self.scratch), "<scratch>")
+        for identity, label in self.identities.items():
+            text = text.replace(identity, label)
+        return text
+
+    @contextmanager
+    def child(self, name, *command, env=None, **options):
+        log = self.scratch / f"{name}.log"
+        with log.open("wb") as stderr, subprocess.Popen(
+            command, cwd=self.cwd, env=self.env if env is None else env,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=stderr, start_new_session=True, **options,
+        ) as proc:
+            try:
+                yield proc, log
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=4)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
+                (self.out / log.name).write_text(self.normalize(log.read_text(errors="replace")),
+                                                 encoding="utf-8")
+
+    def run(self, *command, env=None, **options):
+        return subprocess.run(command, cwd=self.cwd, env=self.env if env is None else env,
+                              capture_output=True, timeout=4, **options)
+
+    @contextmanager
+    def daemon(self, name, easld, endpoint):
+        with self.child(name, easld, "--home", self.home, "--socket", endpoint,
+                        "--own-terminals=false", "--zmx", self.home / "disabled-zmx") as (proc, log):
+            def serving():
+                require(endpoint.is_socket() and "easld: serving " in log.read_text(), "daemon socket not ready")
+
+            until("daemon startup", proc, serving)
+            yield proc
+
+    def x11(self, stack):
+        server_auth, client_auth = (self.scratch / name for name in ("server.auth", "client.auth"))
+        cookie = os.urandom(16).hex()
+
+        def auth(path, display):
+            self.run("xauth", "-q", "-f", path, "source", "-", check=True,
+                     input=f"add {display} MIT-MAGIC-COOKIE-1 {cookie}\n".encode())
+
+        # Xvfb reads the cookie from its auth file; clients need a separate record keyed by its display.
+        auth(server_auth, ":0")
+        read_fd, write_fd = os.pipe()
+        with os.fdopen(read_fd, "rb") as ready:
+            try:
+                stack.enter_context(self.child("xvfb", "Xvfb", "-displayfd", str(write_fd),
+                                               "-screen", "0", "1280x880x24", "-dpi", "96", "-noreset",
+                                               "-nolisten", "tcp", "-auth", server_auth,
+                                               pass_fds=(write_fd,)))
+            finally:
+                os.close(write_fd)
+            require(select.select([ready], [], [], 8)[0], "Xvfb did not report a display")
+            number = ready.readline().strip().decode("ascii")
+        require(number.isdecimal(), "Xvfb closed without a display number")
+        display = f":{number}"
+        auth(client_auth, display)
+        unauthenticated = dict(self.env, DISPLAY=display, XAUTHORITY=str(self.scratch / "no.auth"))
+        probe = self.run("xdotool", "getdisplaygeometry", env=unauthenticated)
+        require(probe.returncode != 0, "Xvfb accepted an unauthenticated client")
+        icds = sorted(Path("/usr/share/vulkan/icd.d").glob("lvp_icd*.json"))
+        require(icds, "lavapipe ICD not found in /usr/share/vulkan/icd.d")
+        return dict(self.env, DISPLAY=display, XAUTHORITY=str(client_auth),
+                    VK_DRIVER_FILES=str(icds[0]), VK_ICD_FILENAMES=str(icds[0]), LP_NUM_THREADS="2")
+
+
+class Window:
+    def __init__(self, sandbox, env, process):
+        self.sandbox, self.env, self.process = sandbox, env, process
+
+        def find():
+            result = self.sandbox.run("xdotool", "search", "--onlyvisible", "--pid", str(process.pid), env=env)
+            windows = result.stdout.split()
+            require(result.returncode == 0 and len(windows) == 1,
+                    f"expected one visible viewer window, got {windows}")
+            return windows[0].decode("ascii")
+
+        self.id = until("native window", process, find)
+        geometry = self.xdo("getwindowgeometry", "--shell", self.id)
+        self.width, self.height = (int(re.search(rb"^" + k + rb"=(\d+)$", geometry, re.M)[1])
+                                   for k in (b"WIDTH", b"HEIGHT"))
+        require((self.width, self.height) == (960, 660), f"unexpected window size {self.width}x{self.height}")
+        self.canvas_height = self.height - 44
+        self.xdo("windowfocus", "--sync", self.id)
+
+    def xdo(self, *args):
+        return self.sandbox.run("xdotool", *map(str, args), env=self.env, check=True).stdout
+
+    def capture(self):
+        shot = self.sandbox.run(
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "x11grab", "-draw_mouse", "0",
+            "-window_id", self.id, "-video_size", f"{self.width}x{self.height}", "-framerate", "30",
+            "-i", self.env["DISPLAY"], "-frames:v", "1", "-threads", "1", "-pix_fmt", "rgb24",
+            "-f", "rawvideo", "pipe:1", env=self.env,
+        )
+        require(shot.returncode == 0, f"capture failed: {shot.stderr.decode(errors='replace').strip()}")
+        return Image.frombytes("RGB", (self.width, self.height), shot.stdout)
+
+    def drag(self, start, end):
+        self.xdo("mousemove", "--window", self.id, *start, "keydown", "space", "mousedown", 1,
+                 "mousemove", "--window", self.id, *end, "mouseup", 1, "keyup", "space")
+
+    def quit(self):
+        self.xdo("key", "q")
+        require(self.process.wait(timeout=5) == 0, "viewer did not quit cleanly on q")
+
+
+def match(rgb, color):
+    return max(abs(a - b) for a, b in zip(rgb, COLORS[color])) <= 4
+
+
+def bright_pixels(image, box):
+    return sum(min(rgb) >= 125 for rgb in image.crop(box).getdata())
+
+
+def scene(zoom, anchor=(0, 0), pan=(0, 0), selected=False):
+    def project(x, y):
+        return tuple(a + (v + o - a) * zoom + d for a, v, o, d in zip(anchor, (x, y), (68, 22), pan))
+
+    def check(image):
+        detail = zoom >= 0.5
+        samples = {
+            "back body": ((220, 260), "body"),
+            "front over back and group": ((465, 260), "header" if detail else "body"),
+            "front body": ((595, 365), "body"),
+            "exposed group": ((270, 405), "group"),
+            "archived question area": ((810, 190), "background"),
+            "empty canvas": ((820, 350), "background"),
+        }
+        if zoom == 1:
+            samples.update({
+                "outline over tile": ((410, 360), "drawing"),
+                "right edge inside": ((703, 358), "body"),
+                "right edge outside": ((704, 358), "group"),
+                "bottom edge inside": ((595, 467), "body"),
+                "bottom edge outside": ((595, 468), "group"),
+            })
+        readings = {}
+        for name, (world, color) in samples.items():
+            point = tuple(map(round, project(*world)))
+            rgb = image.getpixel(point)
+            require(match(rgb, color), f"{name} at {point}: got {rgb}, expected {color} {COLORS[color]}")
+            readings[name] = dict(at=point, rgb=rgb, expected=color)
+
+        left, top = project(344, 248)
+        right, bottom = project(704, 468)
+        x, y = math.ceil(left), math.ceil(top)
+        label_box = (x + 5, y + 4, math.floor(right) - 4,
+                     y + 22 if detail else math.floor(bottom) - 4)
+        ink = bright_pixels(image, label_box)
+        require(ink >= 8 if detail else ink == 0, f"{zoom:g}x: unexpected tile text ({ink} bright pixels)")
+        if zoom == 0.25:
+            corner = image.getpixel((math.floor(right) - 1, y))
+            require(match(corner, "group"), f"overview corner must show the group underneath, got {corner}")
+            for name, origin, width, should_select in (
+                ("front", (344, 248), 360, selected), ("back", (120, 136), 390, False),
+            ):
+                edge_x, edge_y = map(math.floor, project(*origin))
+                line = range(edge_x + 12, edge_x + round(width * zoom) - 12)
+                outline = max(sum(match(image.getpixel((px, py)), "selected") for px in line)
+                              for py in range(edge_y - 1, edge_y + 4))
+                require(outline >= len(line) * 0.8 if should_select else outline == 0,
+                        f"{name}: unexpected selection outline ({outline}/{len(line)} edge pixels)")
+        return dict(zoom=zoom, anchor=anchor, pan=pan, front_selected=selected,
+                    title_ink_pixels=ink, samples=readings)
+
+    return check
+
+
+def frame(window, receipt, name, check, started):
+    def probe():
+        image = window.capture()
+        return image, check(image)
+
+    image, observations = until(name, window.process, probe)
+    receipt["frames"][name] = dict(first_verified_capture_ms=elapsed(started), **observations)
+    image.save(window.sandbox.out / f"{name}.png")
+    return image
+
+
+def status(log, stats):
+    lines = log.read_text(errors="replace").splitlines()
+    loads = [line for line in lines if line.startswith("board.get loaded ")]
+    failures = [line for line in lines if line.startswith(("board.get failed:", "board stream failed:"))]
+    stats.update(board_get_loaded=len(loads), read_failures=len(failures))
+    return loads, failures
+
+
+def prove_canvas(window, receipt, started):
+    def act(name, check, *args):
+        start = time.monotonic()
+        window.xdo(*args)
+        frame(window, receipt, name, check, start)
+
+    def pan(name, check, start, end):
+        before = time.monotonic()
+        window.drag(start, end)
+        frame(window, receipt, name, check, before)
+
+    frame(window, receipt, "01-initial-100", scene(1), started)
+    center = (window.width / 2, window.canvas_height / 2)
+    for name, key, zoom in (("02-10", "1", .1), ("03-25", "2", .25), ("04-50", "3", .5), ("05-100", "4", 1)):
+        act(name, scene(zoom, center), "key", key)
+    act("06-select-through-shape", scene(.25, center, selected=True), "key", "2", "mousemove", "--window",
+        window.id, round(center[0] + (465 + 68 - center[0]) * .25),
+        round(center[1] + (350 + 22 - center[1]) * .25), "click", 1)
+    act("07-clear-selection", scene(.25, center), "key", "Escape")
+    act("08-restore-100", scene(1, center), "key", "4")
+    pointer = (156, 520)
+    act("09-modified-scroll-off-center", scene(.5, pointer), "mousemove", "--window", window.id, *pointer,
+        "keydown", "Control_L", "click", 5, "keyup", "Control_L")
+    act("10-modified-scroll-return", scene(1, pointer), "keydown", "Control_L", "click", 4, "keyup", "Control_L")
+    act("10b-scroll-pans", scene(1, pan=(0, -48)), "click", 5)
+    act("10c-fit-after-scroll", scene(1), "key", "Home")
+    pan("11-pan-exact-offset", scene(1, pan=(-72, 41)), (900, 520), (828, 561))
+
+    def culled(image):
+        lo_hi = image.crop((4, 4, window.width - 4, window.canvas_height - 4)).getextrema()
+        require(all(match(rgb, "background") for rgb in zip(*lo_hi)),
+                f"panned canvas is not all backdrop: channel ranges {lo_hi}")
+        return dict(pan=(-875, 41), canvas_rgb_ranges=lo_hi)
+
+    pan("12-pan-all-culled", culled, (900, 550), (97, 550))
+    pan("13-pan-back-to-offset", scene(1, pan=(-72, 41)), (97, 550), (900, 550))
+    act("14-fit-after-drag", scene(1), "key", "Home")
+    window.quit()
+
+
+def prove_wide_fit(box, display, viewer, endpoint, receipt):
+    root = box.scratch / "wide"
+    root.mkdir()
+    cards = [
+        card("obj_upper", "note", (-15000, -9000, 1200, 1200), 1, 1, markdown="Upper left"),
+        card("obj_lower", "note", (13800, 7800, 1200, 1200), 2, 1, markdown="Lower right"),
+    ]
+    board = seed(box.home, root, cards)
+    require(rpc(endpoint, "board.open", root=str(root)) ==
+            dict(board=board, root=str(root), objects=2), "wide board did not open")
+    manifest = rpc(endpoint, "board.get", board=board)
+    require(fields(manifest) == fields(dict(board=board, root=str(root), revision=REVISION, objects=cards)),
+            "wide board manifest differs from fixture")
+    stats = receipt["viewers"]["wide"] = {"expected_failures": 0}
+    started = time.monotonic()
+    with box.child("wide", viewer, "--socket", endpoint, "--board", board, env=display) as (proc, log):
+        window = Window(box, display, proc)
+        scale = (window.width - 48) / 30000
+        require(0 < scale < .1 and 18000 * scale <= window.canvas_height - 48, "wide test geometry")
+        center_x, center_y = window.width / 2, window.canvas_height / 2
+        left = (round(center_x - 14400 * scale), round(center_y - 8400 * scale))
+        right = (round(center_x + 14400 * scale), round(center_y + 8400 * scale))
+
+        def pixels(samples, zoom):
+            def check(image):
+                for (x, y), color in samples:
+                    rgb = image.getpixel((x, y))
+                    require(match(rgb, color), f"wide fit at {(x, y)}: got {rgb}, expected {color}")
+                return dict(zoom=zoom, samples=samples)
+            return check
+
+        fitted = [(left, "body"), (right, "body"), ((12, left[1]), "background")]
+        frame(window, receipt, "19-wide-open", pixels(fitted, scale), started)
+        started = time.monotonic()
+        window.xdo("mousemove", "--window", window.id, *left, "keydown", "Control_L",
+                   "click", 5, "keyup", "Control_L")
+        window.drag((480, 308), (480, 352))
+        moved = [((x, y + 44), "body") for x, y in (left, right)] + [(left, "background")]
+        frame(window, receipt, "20-wide-wheel-out-then-pan", pixels(moved, scale), started)
+        started = time.monotonic()
+        window.xdo("key", "Home")
+        frame(window, receipt, "21-wide-home", pixels(fitted, scale), started)
+        started = time.monotonic()
+        window.xdo("mousemove", "--window", window.id, *left, "keydown", "Control_L",
+                   "click", 4, "keyup", "Control_L")
+        zoomed = [(left, "body"), ((left[0] + 25, left[1]), "body"),
+                  ((left[0] + 47, left[1]), "background"), (right, "background")]
+        frame(window, receipt, "22-wide-wheel-in", pixels(zoomed, scale * 2), started)
+        window.quit()
+        loads, failures = status(log, stats)
+        require(len(loads) == 1 and not failures and
+                f"board={board} revision={REVISION} objects=2 " in loads[0], "wide snapshot identity")
+    receipt["wide_fit"] = dict(revision=REVISION, board_units=[30000, 18000],
+                               canvas_pixels=[window.width, window.canvas_height], scale=scale,
+                               unchanged=rpc(endpoint, "board.get", board=board) == manifest)
+    require(receipt["wide_fit"]["unchanged"], "viewer changed the wide board")
+
+
+def prove_failures(box, display, viewer, endpoint, board, receipt):
+    malformed = box.scratch / "malformed.json"
+    malformed.write_text('{"ok":true,"result":\n', encoding="utf-8")
+    public_socket = box.scratch / "public.sock"
+    with socket.socket(socket.AF_UNIX) as stream:
+        stream.bind(str(public_socket))
+    public_socket.chmod(0o660)
+    cases = [
+        ("15-invalid-socket", "--socket", box.scratch / "missing.sock", board, r"connect|no such file"),
+        ("16-unavailable-board", "--socket", endpoint, MISSING_BOARD, r"not_found"),
+        ("17-malformed-reply", "--reply", malformed, board, r"invalid board.get JSON"),
+        ("18-nonprivate-socket", "--socket", public_socket, board, r"requires an absolute, private Unix socket"),
+    ]
+
+    def failure_card(image):
+        rgb = image.getpixel((40, 34))
+        require(match(rgb, "error"), f"expected native failure card, got {rgb}")
+        ink = bright_pixels(image, (39, 62, 600, 116))
+        require(ink >= 12, "failure card has no visible error detail")
+        return dict(card_rgb=rgb, card_ink_pixels=ink)
+
+    cards = []
+    for name, flag, source, identity, error in cases:
+        stats = receipt["viewers"][name] = {"expected_failures": 1}
+        start = time.monotonic()
+        with box.child(name, viewer, flag, source, "--board", identity, env=display) as (proc, log):
+            try:
+                window = Window(box, display, proc)
+                shot = frame(window, receipt, name, failure_card, start)
+                window.quit()
+            finally:
+                loads, failures = status(log, stats)
+            require(not loads and len(failures) == 1 and re.search(error, failures[0], re.I),
+                    f"{name}: wrong error diagnostic: {loads + failures}")
+            stats["diagnostic"] = box.normalize(failures[0])
+        crop = shot.crop((39, 62, 600, 116))
+        require(all(ImageChops.difference(crop, prior).getbbox() for prior in cards),
+                f"{name}: failure card did not show a distinct message")
+        cards.append(crop)
+
+
+class LiveWire:
+    """Forward the viewer's NDJSON unchanged, except for one gated reply and labeled negative events."""
+
+    def __init__(self, path, upstream):
+        self.path, self.upstream = path, upstream
+        self.lock = threading.Lock()
+        self.stop = threading.Event()
+        self.trace = []
+        self.connection = 0
+        self.client = None
+        self.armed = False
+        self.held = None
+        self.failure = None
+
+    def __enter__(self):
+        self.listener = socket.socket(socket.AF_UNIX)
+        self.listener.bind(str(self.path))
+        self.path.chmod(0o600)
+        self.listener.listen()
+        self.listener.settimeout(0.1)
+        self.thread = threading.Thread(target=self.serve)
+        self.thread.start()
+        return self
+
+    def __exit__(self, exc_type, _exc, _traceback):
+        self.stop.set()
+        self.thread.join(timeout=4)
+        self.listener.close()
+        if exc_type is None:
+            require(not self.thread.is_alive(), "private forwarder did not stop")
+            self.records()
+
+    def serve(self):
+        try:
+            while not self.stop.is_set():
+                try:
+                    client, _ = self.listener.accept()
+                except socket.timeout:
+                    continue
+                with client, socket.socket(socket.AF_UNIX) as upstream:
+                    with self.lock:
+                        self.connection += 1
+                        self.trace.append((self.connection, "connect", {}))
+                    upstream.settimeout(1)
+                    upstream.connect(str(self.upstream))
+                    client.settimeout(1)
+                    with self.lock:
+                        self.client = client
+                    self.relay(client, upstream)
+                    with self.lock:
+                        self.client = None
+        except (OSError, ValueError, AssertionError, KeyError) as error:
+            with self.lock:
+                self.failure = error
+
+    def relay(self, client, upstream):
+        buffers = {client: bytearray(), upstream: bytearray()}
+        pending = {}
+        while not self.stop.is_set():
+            for source in select.select([upstream, client], [], [], 0.08)[0]:
+                chunk = source.recv(65536)
+                if not chunk:
+                    return
+                buf = buffers[source]
+                buf.extend(chunk)
+                while (end := buf.find(b"\n")) != -1:
+                    line = bytes(buf[:end + 1])
+                    del buf[:end + 1]
+                    payload = json.loads(line)
+                    with self.lock:
+                        if source is client:
+                            pending[payload["id"]] = payload["method"]
+                            self.trace.append((self.connection, "request", payload))
+                            upstream.sendall(line)
+                        elif "event" in payload:
+                            client.sendall(line)
+                            self.trace.append((self.connection, "event", payload))
+                        else:
+                            method = pending.pop(payload["id"])
+                            if self.armed and method == "board.get":
+                                self.armed = False
+                                self.held = (line, payload)
+                                self.trace.append((self.connection, "held", payload))
+                            else:
+                                client.sendall(line)
+                                self.trace.append((self.connection, "reply", payload))
+
+    def records(self):
+        with self.lock:
+            require(self.failure is None, f"private forwarder: {self.failure}")
+            return self.trace[:]
+
+    def gate_next_snapshot(self):
+        with self.lock:
+            require(not self.armed and self.held is None, "snapshot gate already in use")
+            self.armed = True
+
+    def release(self):
+        with self.lock:
+            require(self.held is not None, "no actual host reply to release")
+            line, payload = self.held
+            self.client.sendall(line)
+            self.trace.append((self.connection, "reply", payload))
+            self.held = None
+
+    def inject_negative(self, label, event):
+        with self.lock:
+            self.client.sendall(json.dumps(event).encode() + b"\n")
+            self.trace.append((self.connection, "negative", label))
+
+
+def footer(window, image, stale=False):
+    status_line = image.crop((8, window.canvas_height, window.width - 8, window.canvas_height + 23))
+    stale_ink = normal_ink = 0
+    for rgb in status_line.getdata():
+        if match(rgb, "stale"):
+            stale_ink += 1
+        elif match(rgb, "ink"):
+            normal_ink += 1
+    if stale:
+        require(stale_ink >= 4, "no stale status ink in footer")
+    else:
+        require(normal_ink >= 4 and stale_ink == 0, "wrong footer ink for a current view")
+    return dict(expected_stale=stale, normal_ink_pixels=normal_ink,
+                stale_ink_pixels=stale_ink)
+
+
+def prove_live(box, display, viewer, easld, endpoint, daemon, manifest, receipt):
+    board, root = manifest["board"], manifest["root"]
+    proxy = box.scratch / "viewer.sock"
+    stats = receipt["viewers"]["live"] = {}
+    live = receipt["live"] = {"revisions": {"initial": manifest["revision"]}}
+    events = {"object.created", "object.updated", "object.deleted", "board.closed", "board.opened"}
+    x, width, height = 756, 156, 112
+    original, intermediate, final, offline = 120, 250, 402, 294
+
+    def at(y):
+        return dict(x=x, y=y, w=width, h=height)
+
+    def sample(stage, previous, tile=None, absent=None):
+        current = rpc(endpoint, "board.get", board=board)
+        require(current["board"] == board and current["root"] == root and current["revision"] > previous["revision"],
+                f"{stage}: explicit board did not advance")
+        objects = {row["id"]: row for row in current["objects"]}
+        if tile is not None:
+            row = objects[tile["id"]]
+            require(all(row[key] == tile[key] for key in ("type", "frame", "rev")) and
+                    row["props"].get("archived") == tile["props"].get("archived"), f"{stage}: v2 result differs from board.get")
+        if absent is not None:
+            require(absent not in objects, f"{stage}: deleted object present in board.get")
+        live["revisions"][stage] = current["revision"]
+        return current
+
+    started = time.monotonic()
+    with LiveWire(proxy, endpoint) as wire, box.child(
+        "live", viewer, "--socket", proxy, "--board", board, env=display,
+    ) as (proc, log):
+        window = Window(box, display, proc)
+
+        def show(name, current, tile_y=None, selected=False, gaps=(), stale=False,
+                 pan=(-64, 0), zoom=1, screen_pan=(0, 0)):
+            def check(image):
+                offset_x, offset_y = 68 + pan[0], 22 + pan[1]
+                points = [((220, 260), "body"), ((736, 420), "background")]
+                if zoom == 1:
+                    points.extend([((727, 420), "group"), ((728, 420), "background")])
+                points.extend(((x + width // 2, y + height // 2), "background") for y in gaps)
+                if tile_y is not None:
+                    mid_x, mid_y = x + width // 2, tile_y + height // 2
+                    step = 1 if zoom == 1 else 4
+                    border = "selected" if selected else "body"
+                    points.extend([
+                        ((x - step, mid_y), "background"), ((x + step - 1, mid_y), border),
+                        ((mid_x, mid_y), "body"), ((x + width - step, mid_y), border),
+                        ((x + width + step - 1, mid_y), "background"),
+                        ((mid_x, tile_y + height + step - 1), "background"),
+                    ])
+                    outline = 0
+                    if zoom == 1:
+                        edge = range(x + 12, x + width - 12)
+                        outline = max(sum(match(image.getpixel((px + offset_x, py + offset_y)), "selected") for px in edge)
+                                      for py in range(tile_y, tile_y + 4))
+                        require(outline >= len(edge) * .8 if selected else outline == 0,
+                                f"stable-ID selection outline: {outline}/{len(edge)} edge pixels")
+                else:
+                    outline = 0
+                samples = []
+                for (px, py), color in points:
+                    point = (round(480 + (px + offset_x - 480) * zoom) + screen_pan[0],
+                             round(308 + (py + offset_y - 308) * zoom) + screen_pan[1])
+                    rgb = image.getpixel(point)
+                    require(match(rgb, color), f"live canvas at {point}: got {rgb}, wanted {color}")
+                    samples.append(dict(at=point, rgb=rgb, expected=color))
+                revision = current["revision"]
+                require(re.search(rf"^board.get loaded board={board} revision={revision} objects={len(current['objects'])} "
+                                  r"elapsed_ms=\d+(?:\.\d+)?$", log.read_text(), re.M),
+                        f"no viewer load diagnostic for revision {revision}")
+                return dict(**footer(window, image, stale), revision=revision, pan=pan, zoom=zoom,
+                            screen_pan=screen_pan, samples=samples, selected_edge_pixels=outline)
+
+            return frame(window, receipt, name, check, started)
+
+        def requests(records=None):
+            return [row for row in (wire.records() if records is None else records) if row[1] == "request"]
+
+        def quiet(label, expected=None):
+            before = len(requests()) if expected is None else expected
+            time.sleep(0.55)
+            require(len(requests()) == before, f"{label}: unexpected viewer traffic")
+
+        def click_tile(y):
+            window.xdo("mousemove", "--window", window.id, x + 4 + width // 2, y + 22 + height // 2, "click", 1)
+
+        show("23-live-start", manifest, pan=(0, 0), gaps=(original,))
+        quiet("idle live board", 2)
+        started = time.monotonic()
+        window.xdo("key", "Right")
+        show("24-live-key-pan", manifest, gaps=(original,))
+
+        started = time.monotonic()
+        tile = rpc(endpoint, "object.create", board=board, type="question", frame=at(original), props={
+            "question": "Live replay question", "asker": {"name": "Replay"},
+            "options": [{"id": "a", "label": "Yes"}, {"id": "b", "label": "No"}], "keep": True,
+        })["object"]
+        tile_id = tile["id"]
+        box.identities[tile_id] = "<question>"
+        require(tile["type"] == "question" and tile["frame"] == at(original) and tile["props"]["status"] == "open",
+                "wrong v2 question creation result")
+        created = sample("create", manifest, tile)
+        show("25-live-created", created, tile_y=original, gaps=(final,))
+        started = time.monotonic()
+        click_tile(original)
+        show("26-live-selected", created, tile_y=original, selected=True)
+
+        def move(tile, y):
+            moved = rpc(endpoint, "object.update", id=tile_id, rev=tile["rev"], frame={"y": y})["object"]
+            require(moved["id"] == tile_id and moved["frame"] == at(y) and moved["rev"] > tile["rev"],
+                    "move failed to preserve object identity, advance rev, or set position")
+            return moved
+
+        started = time.monotonic()
+        race_start = len(wire.records())
+        wire.gate_next_snapshot()
+        tile = move(tile, intermediate)
+        head = sample("held_move", created, tile)
+
+        def held():
+            replies = [payload for _, kind, payload in wire.records()[race_start:] if kind == "held"]
+            require(len(replies) == 1 and replies[0]["result"]["revision"] == head["revision"],
+                    "gate did not intercept the real intermediate board.get reply")
+
+        until("live sampled reply", proc, held, timeout=3)
+        for y in (290, 330, 365, final):
+            tile = move(tile, y)
+        moved = sample("final_move", head, tile)
+
+        def final_event():
+            overlap = [payload for _, kind, payload in wire.records()[race_start:] if kind == "event"]
+            require(len(overlap) == 5 and all(event["event"] == "object.updated" and
+                    event["board"] == board and event["data"]["id"] == tile_id for event in overlap) and
+                    overlap[-1]["data"]["rev"] == tile["rev"], "actual move burst did not reach the viewer before stale reply")
+            require(len(requests(wire.records()[race_start:])) == 1, "more than one in-flight board.get")
+
+        until("live move events delivered", proc, final_event, timeout=2)
+        race_reads = len(requests())
+        wire.release()
+        show("27-live-race-caught-up-selected", moved, tile_y=final, selected=True, gaps=(original, intermediate))
+        quiet("coalesced burst", race_reads + 1)
+        raced = wire.records()[race_start:]
+        live["gated_burst"] = dict(host_events=5, reads=len(requests(raced)), sampled_revisions=[
+            payload["result"]["revision"] for _, kind, payload in raced if kind == "reply"
+        ], last_event_before_stale_reply=True)
+        require(live["gated_burst"]["sampled_revisions"] == [head["revision"], moved["revision"]],
+                "burst did not pull the intermediate and final host revisions")
+
+        started = time.monotonic()
+        window.xdo("type", "--clearmodifiers", "--delay", 4, "silent test")
+        show("28-live-typing-read-only", moved, tile_y=final, selected=True)
+        require(rpc(endpoint, "board.get", board=board) == moved, "typing changed a tile or board revision")
+        live["typing_unchanged"] = True
+
+        started = time.monotonic()
+        archived_tile = rpc(endpoint, "object.update", id=tile_id, rev=tile["rev"], frame=at(final),
+                            props={"status": "cancelled", "archived": True})["object"]
+        require(archived_tile["id"] == tile_id and archived_tile["rev"] > tile["rev"] and
+                archived_tile["props"]["status"] == "cancelled" and archived_tile["props"]["archived"] is True,
+                "wrong v2 archive result")
+        archived = sample("archive", moved, archived_tile)
+        show("29-live-archive-hidden", archived, gaps=(final,))
+        started = time.monotonic()
+        tile = rpc(endpoint, "object.update", id=tile_id, rev=archived_tile["rev"], props={"archived": False})["object"]
+        require(tile["id"] == tile_id and tile["frame"] == at(final) and tile["props"]["archived"] is False,
+                "unarchiving did not bring back the exact tile")
+        visible = sample("unarchive", archived, tile)
+        show("30-live-unarchive-selection-cleared", visible, tile_y=final)
+        started = time.monotonic()
+        click_tile(final)
+        show("31-live-reselected", visible, tile_y=final, selected=True)
+        started = time.monotonic()
+        require(rpc(endpoint, "object.delete", id=tile_id) == {}, "wrong v2 delete result")
+        rpc(endpoint, "object.get", id=tile_id, error="not_found")
+        deleted = sample("delete", visible, absent=tile_id)
+        last_live = show("32-live-deleted", deleted, gaps=(final,))
+        window.xdo("type", "--clearmodifiers", "--delay", 4, "no target")
+        require(rpc(endpoint, "board.get", board=board) == deleted, "typing after deletion changed another tile")
+
+        count = len(requests())
+        other_root = box.scratch / "elsewhere"
+        other_root.mkdir()
+        other_board = rpc(endpoint, "board.open", root=str(other_root), select=True)
+        other = other_board["board"]
+        box.identities[other] = "<other-board>"
+        require(other != board and other_board["root"] == str(other_root), "writer did not open another real board")
+        other_tile = rpc(endpoint, "object.create", board=other, type="note", frame=at(final),
+                         props={"markdown": "Other board, never followed"})["object"]
+        box.identities[other_tile["id"]] = "<other-note>"
+        require(rpc(endpoint, "board.get", board=other)["objects"][0]["id"] == other_tile["id"],
+                "writer did not mutate the other real board")
+        wire.inject_negative("wrong-board object event", dict(event="object.created", board=other, data=other_tile))
+        wire.inject_negative("unknown event on selected board", dict(event="proof.unknown", board=board, data={}))
+        quiet("activity on other board and injected negatives", count)
+        started = time.monotonic()
+        unaffected = show("33-live-negatives-ignored", deleted, gaps=(final,))
+        require(ImageChops.difference(last_live, unaffected).getbbox() is None, "unrelated activity changed the viewer")
+
+        started = time.monotonic()
+        window.xdo("key", "3")
+        last_live = show("33b-live-zoom-before-close", deleted, gaps=(final,), zoom=.5)
+
+        started = time.monotonic()
+        require(rpc(endpoint, "board.close", board=board) == dict(board=board, root=root, kept=[], ended=[]),
+                "wrong v2 board.close result")
+        rpc(endpoint, "board.get", board=board, error="not_found")
+        closed = show("34-live-board-closed", deleted, stale=True, gaps=(final,), zoom=.5)
+        started = time.monotonic()
+        require(rpc(endpoint, "board.open", root=root) == dict(board=board, root=root, objects=len(deleted["objects"])),
+                "writer did not reopen the exact board")
+        reopened = show("35-live-board-reopened", deleted, gaps=(final,), zoom=.5)
+        require(ImageChops.difference(last_live, reopened).getbbox() is None, "reopen changed stable canvas/footer")
+        quiet("idle after reopen")
+        require(sum(kind == "connect" for _, kind, _ in wire.records()) == 1, "reopen replaced the original subscription")
+
+        started = time.monotonic()
+        daemon.kill()
+        require(daemon.wait(timeout=4) == -signal.SIGKILL, "scratch easld did not exit uncleanly")
+        stale = show("36-live-daemon-disconnected", deleted, stale=True, gaps=(final,), zoom=.5)
+        canvas_box = (0, 0, window.width, window.canvas_height)
+        for prior in (closed, stale):
+            require(ImageChops.difference(last_live.crop(canvas_box), prior.crop(canvas_box)).getbbox() is None,
+                    "stale status did not keep the last canvas")
+        footer_box = (0, window.canvas_height, window.width, window.height)
+        require(ImageChops.difference(closed.crop(footer_box), stale.crop(footer_box)).getbbox() is not None,
+                "close and disconnect show the same footer")
+        count = len(requests())
+        saved = box.home / "boards" / f"{board}.json"
+        require(json.loads(saved.read_text())["revision"] == deleted["revision"],
+                "pre-crash board revision was not saved")
+        require(seed(box.home, Path(root)) == board, "restored fixture changed the board ID")
+        with box.daemon("easld-restart", easld, endpoint):
+            require(rpc(endpoint, "system.ping") == {"version": 2, "app": "easl"}, "restarted host is not v2")
+            rpc(endpoint, "board.get", board=board, error="not_found")
+            rpc(endpoint, "board.open", root=str(other_root), select=True)
+            require(rpc(endpoint, "board.open", root=root) == dict(board=board, root=root, objects=len(deleted["objects"])),
+                    "writer did not reopen the exact board after restart")
+            restored = rpc(endpoint, "board.get", board=board)
+            require(restored == manifest, "restarted daemon did not load the older fixture")
+            require(rpc(endpoint, "board.get")["board"] == other, "restarted host has no competing default board")
+            note = rpc(endpoint, "object.create", board=board, type="note", frame=at(offline),
+                       props={"markdown": "Created while viewer disconnected"})["object"]
+            box.identities[note["id"]] = "<offline-note>"
+            require(note["type"] == "note" and note["frame"] == at(offline), "wrong v2 offline note result")
+            latest = sample("while_disconnected", restored, note)
+            require(latest["revision"] < deleted["revision"], "retry fixture did not reset the revision")
+            quiet("no automatic retry after daemon restart", count)
+            show("37-live-stale-after-daemon-restart", deleted, stale=True, gaps=(offline,), zoom=.5)
+            started = time.monotonic()
+            window.xdo("key", "r")
+            show("38-live-manual-retry", latest, tile_y=offline, zoom=.5)
+            quiet("idle after explicit retry", count + 2)
+            started = time.monotonic()
+            window.xdo("key", "Down")
+            show("39-live-retry-kept-keyboard", latest, tile_y=offline, zoom=.5, screen_pan=(0, -64))
+            window.quit()
+            require(rpc(endpoint, "board.get", board=board) == latest, "viewer wrote to board after retry")
+
+        records = wire.records()
+        by_connection = {}
+        for connection, _, request in requests(records):
+            method, params = request["method"], request["params"]
+            require(method in {"events.subscribe", "board.get"} and params["board"] == board,
+                    f"viewer sent an unauthorized or non-explicit request: {request}")
+            if method == "events.subscribe":
+                require(set(params) == {"board", "events"} and len(params["events"]) == len(events) and
+                        set(params["events"]) == events, "viewer did not subscribe to exactly the live board events")
+            else:
+                require(params == {"board": board}, "board.get did not name only the exact board")
+            by_connection.setdefault(connection, []).append(method)
+        require(by_connection == {1: ["events.subscribe"] + ["board.get"] * 8, 2: ["events.subscribe", "board.get"]} and
+                sum(kind == "connect" for _, kind, _ in records) == 2,
+                f"unexpected traffic across original stream and manual retry: {by_connection}")
+        for connection in by_connection:
+            opening = [(kind, payload) for link, kind, payload in records if link == connection][:4]
+            require([kind for kind, _ in opening] == ["connect", "request", "reply", "request"] and
+                    opening[2][1]["id"] == opening[1][1]["id"] and opening[2][1]["ok"] is True,
+                    "viewer did not wait for the real subscription ACK before snapshot")
+        host_events = [(connection, payload) for connection, kind, payload in records if kind == "event"]
+        require(all(connection == 1 and payload["board"] == board for connection, payload in host_events),
+                "host subscription delivered unrelated or unexpected events")
+        require([payload["event"] for _, payload in host_events] == [
+            "object.created", *(["object.updated"] * 7), "object.deleted", "board.closed", "board.opened",
+        ], "missing or unexpected genuine host object/lifecycle events")
+        live.update(requests_by_connection=by_connection,
+                    genuine_host_events=[payload["event"] for _, payload in host_events],
+                    injected_negative_events=[label for _, kind, label in records if kind == "negative"],
+                    idle_observation_ms=550, requests_during_idle=0, unrelated_board_unchanged_view=True,
+                    reopened_on_same_subscription=True, competing_default_on_retry=True,
+                    same_window_after_retry=True, unclean_daemon_exit=True)
+        loads, failures = status(log, stats)
+        loaded_revisions = [int(re.search(r" revision=(\d+) ", line)[1]) for line in loads]
+        require(loaded_revisions[:-1] == sorted(loaded_revisions[:-1]) and
+                loaded_revisions[-2:] == [deleted["revision"], latest["revision"]],
+                "viewer did not advance within the first connection and rebaseline on retry")
+        require(len(failures) == 1 and re.search(r"unexpected end of file|connection reset", failures[0], re.I),
+                f"expected only the scratch disconnect diagnostic: {failures}")
+        stats["disconnect_diagnostic"] = box.normalize(failures[0])
+        live["loaded_revisions"] = loaded_revisions
+
+
+def prove_capture(box, display, viewer, endpoint, manifest, receipt):
+    require(not endpoint.exists(), "offline capture must not have a running daemon")
+    captured = box.scratch / "valid.ndjson"
+    captured.write_text(json.dumps(dict(id="easl-viewer-board", ok=True, result=manifest)) + "\n", encoding="utf-8")
+    stats = receipt["viewers"]["capture"] = {"expected_failures": 0}
+    started = time.monotonic()
+    with box.child("capture", viewer, "--reply", captured, "--board", manifest["board"], env=display) as (proc, log):
+        window = Window(box, display, proc)
+
+        def captured_scene(image):
+            return dict(**scene(1)(image), **footer(window, image))
+
+        shot = frame(window, receipt, "40-offline-captured", captured_scene, started)
+        footer_box = (0, window.canvas_height, window.width, window.height)
+        with Image.open(box.out / "23-live-start.png") as original:
+            require(ImageChops.difference(original.crop(footer_box), shot.crop(footer_box)).getbbox(),
+                    "offline capture did not show a distinct footer")
+        window.quit()
+        _, failures = status(log, stats)
+        require(not failures, f"valid offline capture failed: {failures}")
+    receipt["offline_capture"] = dict(daemon_absent=True, revision=manifest["revision"])
+
+
+def prove(box, viewer, easld, receipt):
+    root = box.scratch / "board"
+    root.mkdir()
+    endpoint = box.scratch / "easl.sock"
+    board = seed(box.home, root)
+    box.identities[board] = "<board>"
+    with ExitStack() as stack:
+        daemon = stack.enter_context(box.daemon("easld", easld, endpoint))
+        ping = rpc(endpoint, "system.ping")
+        require(ping == {"version": 2, "app": "easl"}, f"expected easld API v2: {ping}")
+        opened = rpc(endpoint, "board.open", root=str(root))
+        require(opened == dict(board=board, root=str(root), objects=len(CARDS)), f"wrong board.open result: {opened}")
+        expected = fields(dict(board=board, root=str(root), revision=REVISION, objects=CARDS))
+        start = time.monotonic()
+        manifest = rpc(endpoint, "board.get", board=board)
+        board_get_ms = elapsed(start)
+        actual = fields(manifest)
+        receipt["api"] = dict(protocol=ping["version"], before_board_get_ms=board_get_ms,
+                              board_open=json.loads(box.normalize(json.dumps(opened))),
+                              expected=json.loads(box.normalize(json.dumps(expected))),
+                              actual=json.loads(box.normalize(json.dumps(actual))))
+        require(expected == actual, "board.get differs from the synthetic fixture; see receipt.json")
+        display = box.x11(stack)
+        receipt["isolation"] = {"private_x11_auth_required": True, "lavapipe": True, "owned_terminals": False}
+        stats = receipt["viewers"]["board"] = {"expected_failures": 0}
+        start = time.monotonic()
+        with box.child("viewer", viewer, "--socket", endpoint, "--board", board, env=display) as (proc, stderr):
+            try:
+                prove_canvas(Window(box, display, proc), receipt, start)
+            finally:
+                loads, failures = status(stderr, stats)
+            require(len(loads) == 1 and not failures, f"expected one successful viewer load: {loads + failures}")
+            load = re.fullmatch(rf"board.get loaded board={board} revision={REVISION} objects={len(CARDS)}"
+                                r" elapsed_ms=(\d+(?:\.\d+)?)", loads[0])
+            require(load, f"wrong viewer load diagnostic: {loads[0]}")
+            stats["viewer_board_get_ms"] = float(load[1])
+        prove_failures(box, display, viewer, endpoint, board, receipt)
+        start = time.monotonic()
+        after = rpc(endpoint, "board.get", board=board)
+        receipt["api"].update(after_board_get_ms=elapsed(start), unchanged=after == manifest)
+        require(after == manifest, "viewer changed the board")
+        require(not any((box.home / "zmx").glob("*")), "daemon created terminal session files")
+        prove_wide_fit(box, display, viewer, endpoint, receipt)
+        prove_live(box, display, viewer, easld, endpoint, daemon, manifest, receipt)
+        prove_capture(box, display, viewer, endpoint, manifest, receipt)
+        require(not any((box.home / "zmx").glob("*")), "live replay created terminal session files")
+
+
+def main():
+    def terminate(_signum, _frame):
+        raise KeyboardInterrupt("proof interrupted")
+
+    signal.signal(signal.SIGTERM, terminate)
+    parser = argparse.ArgumentParser(description=__doc__)
+    for flag in ("viewer", "easld", "out"):
+        parser.add_argument(f"--{flag}", type=Path, required=True)
+    args = parser.parse_args()
+    for flag in ("viewer", "easld", "out"):
+        if not getattr(args, flag).is_absolute():
+            parser.error(f"--{flag} must be an absolute path")
+    args.out.mkdir(mode=0o700)
+    receipt = {"ok": False, "frames": {}, "viewers": {}, "timing": {
+        "first_verified_capture_ms": "viewer launch or input dispatch to first matching X11 window capture; includes capture and retry overhead",
+        "viewer_board_get_ms": "viewer diagnostic for reading and decoding board.get",
+        "before_board_get_ms / after_board_get_ms": "independent Unix socket round trip to board.get",
+    }}
+    with tempfile.TemporaryDirectory(prefix="easl-viewer-proof-", dir="/tmp") as temp:
+        box = Sandbox(Path(temp), args.out)
+        try:
+            prove(box, args.viewer.resolve(strict=True), args.easld.resolve(strict=True), receipt)
+        except (AssertionError, OSError, ValueError, subprocess.SubprocessError, KeyboardInterrupt) as error:
+            receipt["failure"] = box.normalize(str(error))
+            raise SystemExit(receipt["failure"]) from None
+        else:
+            receipt["ok"] = True
+        finally:
+            save_json(args.out / "receipt.json", receipt)
+    print(f"PASS: native X11 screenshots and API receipt in {args.out}")
+
+
+if __name__ == "__main__":
+    main()

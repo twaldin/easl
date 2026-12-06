@@ -322,6 +322,23 @@ func TestHTMLManifestStateSummary(t *testing.T) {
 	}
 }
 
+func TestBoardGetArrowPropsDoNotAliasBoard(t *testing.T) {
+	f := newFixture(t)
+	id := idOf(f.result("object.create", map[string]any{"type": "arrow", "props": map[string]any{
+		"from": map[string]any{"point": []any{10.0, 20.0}},
+		"to":   map[string]any{"point": []any{210.0, 120.0}},
+	}}))
+	manifest := f.result("board.get", map[string]any{})["objects"].([]any)
+	from := propsOf(manifest[0].(map[string]any))["from"].(map[string]any)
+	from["point"].([]any)[0] = 1000.0
+
+	got := propsOf(f.object(id))["from"]
+	want := map[string]any{"point": []any{10.0, 20.0}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("editing the manifest reply moved the stored arrow endpoint: got %v, want %v", got, want)
+	}
+}
+
 func TestCreateAndUpsertJoinGroupAtomically(t *testing.T) {
 	f := newFixture(t)
 	anchor := idOf(f.result("object.create", map[string]any{"type": "shape", "props": map[string]any{"kind": "rect"},

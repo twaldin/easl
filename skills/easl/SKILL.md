@@ -80,7 +80,7 @@ An upsert that creates (`created: true`) has no deadline unless you pass one. Us
 CLI `--expires 2h` means deletion after two hours on object calls. Repeated relative expiry writes renew the deadline, so renew only with useful content.
 `easl ask --expires 2h` is different: it closes an unanswered question, not deletes its tile.
 Questions are task evidence, including their answers. Set deletion later than the answer timeout and the expected time to read and record the answer.
-Immediately set a convenience-created question's chosen deletion deadline with `object.update --id <id> --expires <RFC3339-deadline>`.
+Post without `--wait` and extract the question ID with `jq -er '.object.id'`. Use it in `object.update --id "$question_id" --expires <deadline>`. Other IDs in the reply can refer to the asking terminal.
 Prefer `object.create` with a lifetime for task questions and browsers, then `easl ask wait <id>` or attach the browser tool by id.
 Convenience creators such as `easl ask`, the browser tool and `easl browser open` can omit deletion lifetimes. Set your own new tile's deadline as soon as its id is available. Never start `ask --wait` before setting that deadline.
 Never pass CLI `--keep` or API `keep` unless the user asked to keep that question. Answered or cancelled questions archive themselves.
@@ -91,7 +91,7 @@ At task end, run `easl board.stale --older-than 7d --mine` and inspect reasons a
 `untouched` measures content age. Moving or resizing a tile does not make its content fresh.
 Delete your own task objects even when they are too young for this list. Use the manifest's member keys to find them.
 Do not delete foreign tiles, the user's live browser, or a terminal during cleanup. Deleting a terminal kills its session.
-Create terminals with `expires: null` and keep that expiry unless the user explicitly asks to end that session at a set time. A deletion deadline ends the session even without an explicit cleanup call.
+Create terminals with `expires: null`. Only when the user explicitly asks to end a session at a set time, add or change its deletion deadline with `allowTerminalExpiry: true` (`--allowTerminalExpiry` on the CLI).
 If the user retains evidence, update `expires` on every retained non-terminal object in Member keys, including arrows and shapes, the group and the manifest, to the agreed deadline (`null` for declared standing state).
 Then record the refresher and lifetime before hand-back; keep `Layout owner: user`. A manifest note alone does not change deletion.
 Exact expiry and stale rules: [Lifetimes and cleanup](references/api.md#lifetimes-and-cleanup).

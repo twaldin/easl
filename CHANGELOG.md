@@ -4,6 +4,8 @@ Each version's section is its GitHub release's notes.
 
 ## 0.3.14 (unreleased)
 
+- `view.open_file` on an open board, called by a terminal whose own board has since closed, opens files as code, the way a terminal on an SSH host does, and refuses `rendered: true`. A request naming the closed board is still `not_found`. `view.open_file` answers a `rendered` value that isn't true or false with `invalid_params`.
+- Opening a video that a tile already plays reuses that tile even when its path is stored as a `file:` URL.
 - **Allow Diagonal Board Scrolling** in the View menu lets a trackpad pan the board diagonally instead of along one direction at a time. It is off by default and applies to all open boards. Scrolling inside tiles is unchanged.
 
 ## 0.3.13
