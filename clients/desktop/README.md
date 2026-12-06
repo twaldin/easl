@@ -38,9 +38,37 @@ To check the exact availability labels used by the viewer, run `cargo test --loc
 
 On Linux, run the native check with the built viewer, an existing `easld` binary, Python with Pillow, Xvfb, xauth, xdotool, and FFmpeg with `x11grab`. Give the script a new output directory. It serves only a synthetic board in a private daemon home and renders it in a private X11 display. Do not supply a live socket or board file.
 
+The native check also needs Mesa's lavapipe Vulkan driver. The script looks for `lvp_icd*.json` in `/usr/share/vulkan/icd.d`.
+
 ```sh
 python3 tests/prove_x11.py \
   --viewer "${CARGO_TARGET_DIR:-$PWD/target}/release/easl-desktop" \
   --easld /absolute/path/to/easld \
   --out /absolute/path/to/new-evidence
 ```
+
+### Capture screens for comparison
+
+Use the same Linux dependencies and Python 3.11 or newer. Pass an explicit locked release build for each viewer you want to compare. Use the same `easld` build and a new output directory for each run:
+
+```sh
+python3 tests/prove_x11.py --capture-set \
+  --viewer /absolute/path/to/easl-desktop \
+  --easld /absolute/path/to/easld \
+  --out /absolute/path/to/new-capture-set
+```
+
+If the viewer needs a shared library outside the system search path, set `EASL_CAPTURE_VIEWER_LIB_DIR` to the absolute directory that contains it. The command sets the loader path for the viewer only. Pass the viewer binary itself, not a launcher script, so the manifest hashes the executable under test.
+
+The command captures the 960×660 viewer window in authenticated Xvfb at 96 DPI, with software rendering. It saves these PNGs in order:
+
+1. `01-fit.png`: The synthetic board fits the window.
+2. `02-detail.png`: The viewer zooms to 50% with tile text visible.
+3. `03-overview-selected.png`: The viewer zooms to 25% and selects the foreground tile.
+4. `04-live-panned.png`: The viewer returns to 100%, pans right, and displays the host's tile move.
+5. `05-disconnected-retry.png`: The daemon stops. The board stays visible and the footer offers retry.
+6. `06-live-after-retry.png`: Pressing R after a host edit recovers the current board at the same camera position.
+
+Use `manifest.json` to match the fixture, display settings, and checkpoints across variants. Compare PNG hashes for repeated runs of the same binaries on the same rendering and font stack, not across variants. The manifest records the workspace's Rust and GPUI pins and the supplied executable hashes. It does not attest how the executables were built.
+
+The command publishes `manifest.json` only after the whole journey passes. If the command fails, use a new output directory for the next run. Use the default replay above for the strict pixel and API checks.

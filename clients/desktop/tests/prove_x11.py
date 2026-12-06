@@ -21,6 +21,7 @@ from PIL import Image, ImageChops
 
 
 REVISION = 19
+DPI = 96
 STAMP = "2025-10-09T08:53:20Z"
 MISSING_BOARD = "brd_00000000000000000000"
 COLORS = {
@@ -62,12 +63,12 @@ def save_json(path, value):
     path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
-def seed(home, root, cards=CARDS):
+def seed(home, root, cards=CARDS, *, stored_root=None):
     board = "brd_" + hashlib.sha256(os.fsencode(root)).hexdigest()[:20]
     boards = home / "boards"
     boards.mkdir(exist_ok=True)
     objects = [dict(o, createdAt=STAMP, updatedAt=STAMP, createdBy={"kind": "user"}) for o in cards]
-    save_json(boards / f"{board}.json", dict(format=3, id=board, root=str(root),
+    save_json(boards / f"{board}.json", dict(format=3, id=board, root=stored_root or str(root),
                                             revision=REVISION, objects=objects))
     return board
 
@@ -149,8 +150,9 @@ class Sandbox:
                     except subprocess.TimeoutExpired:
                         proc.kill()
                         proc.wait()
-                (self.out / log.name).write_text(self.normalize(log.read_text(errors="replace")),
-                                                 encoding="utf-8")
+                if self.out is not None:
+                    (self.out / log.name).write_text(self.normalize(log.read_text(errors="replace")),
+                                                     encoding="utf-8")
 
     def run(self, *command, env=None, **options):
         return subprocess.run(command, cwd=self.cwd, env=self.env if env is None else env,
@@ -180,7 +182,7 @@ class Sandbox:
         with os.fdopen(read_fd, "rb") as ready:
             try:
                 stack.enter_context(self.child("xvfb", "Xvfb", "-displayfd", str(write_fd),
-                                               "-screen", "0", "1280x880x24", "-dpi", "96", "-noreset",
+                                               "-screen", "0", "1280x880x24", "-dpi", str(DPI), "-noreset",
                                                "-nolisten", "tcp", "-auth", server_auth,
                                                pass_fds=(write_fd,)))
             finally:
@@ -959,6 +961,175 @@ def prove(box, viewer, easld, receipt):
         require(not any((box.home / "zmx").glob("*")), "live replay created terminal session files")
 
 
+def sha256(path):
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def capture_set(box, viewer, easld, out):
+    import tomllib
+
+    desktop = Path(__file__).resolve().parents[1]
+    cargo = tomllib.loads((desktop / "Cargo.toml").read_text())
+    toolchain = tomllib.loads((desktop / "rust-toolchain.toml").read_text())
+    result = dict(schema_version=1, api_version=2, dpi=DPI, scale=1,
+                  backend="x11/xvfb/lavapipe", pins=dict(
+                      gpui=cargo["dependencies"]["gpui"]["rev"], rust=toolchain["toolchain"]["channel"]),
+                  executable_sha256={"easl-desktop": sha256(viewer), "easld": sha256(easld)}, screens=[])
+    root = box.scratch / "board"
+    root.mkdir()
+    endpoint = box.scratch / "easl.sock"
+    board = seed(box.home, root, stored_root=root.name)
+    box.identities[board] = "<board>"
+    fixture = json.loads((box.home / "boards" / f"{board}.json").read_text())
+    # The daemon derives its routing ID from the private directory; it is not fixture identity.
+    fixture["id"] = "viewer-capture-v1"
+    result["fixture"] = dict(id=fixture["id"], format=fixture["format"], root=fixture["root"],
+                             sha256=hashlib.sha256(json.dumps(fixture, sort_keys=True).encode()).hexdigest())
+    front_id = "obj_front"
+
+    def opened():
+        require(rpc(endpoint, "system.ping") == {"version": 2, "app": "easl"}, "expected easld API v2")
+        require(rpc(endpoint, "board.open", root=str(root)) == dict(board=board, root=str(root), objects=len(CARDS)),
+                "easld did not open the capture fixture")
+        return rpc(endpoint, "board.get", board=board)
+
+    def front(snapshot):
+        return next(o for o in snapshot["objects"] if o["id"] == front_id)
+
+    def move(snapshot, x, y):
+        row = front(snapshot)
+        updated = rpc(endpoint, "object.update", id=front_id, rev=row["rev"], frame=dict(x=x, y=y))["object"]
+        current = rpc(endpoint, "board.get", board=board)
+        require(current["revision"] > snapshot["revision"] and updated["rev"] > row["rev"] and
+                front(current) == updated and updated["frame"] == dict(row["frame"], x=x, y=y),
+                "host did not advance the fixture and move the foreground tile")
+        return current
+
+    with ExitStack() as stack:
+        display = dict(box.x11(stack), LIBGL_ALWAYS_SOFTWARE="1")
+        viewer_env = display
+        if library_dir := os.environ.get("EASL_CAPTURE_VIEWER_LIB_DIR"):
+            library_dir = Path(library_dir)
+            require(library_dir.is_absolute() and library_dir.is_dir(),
+                    "EASL_CAPTURE_VIEWER_LIB_DIR must name an absolute library directory")
+            viewer_env = dict(display, LD_LIBRARY_PATH=str(library_dir))
+        proxy = box.scratch / "viewer.sock"
+        wire = stack.enter_context(LiveWire(proxy, endpoint))
+        with box.daemon("easld", easld, endpoint):
+            initial = opened()
+            require(fields(initial) == fields(dict(board=board, root=str(root), revision=REVISION, objects=CARDS)),
+                    "easld did not load the expected format-3 board")
+            proc, log = stack.enter_context(box.child("viewer", viewer, "--socket", proxy, "--board", board,
+                                                      env=viewer_env))
+            window = Window(box, display, proc)
+            canvas = (0, 0, window.width, window.canvas_height)
+            badge = (0, window.canvas_height, 112, window.canvas_height + 23)
+            live_badge = None
+            back = next(o["frame"] for o in initial["objects"] if o["id"] == "obj_back")
+
+            def shot(name, snapshot, action, zoom=1, offset=(68, 22), selected=False, stale_from=None):
+                row = front(snapshot)
+                revision = snapshot["revision"]
+
+                def probe():
+                    image = window.capture()
+                    require(f"board.get loaded board={board} revision={revision} objects={len(CARDS)} " in log.read_text(),
+                            f"viewer did not load revision {revision}")
+                    tile = row["frame"]
+                    # Sample the two silhouettes and the foreground selection edge without naming any colors.
+                    def pixel(x, y):
+                        return image.getpixel((round(x * zoom + offset[0]), round(y * zoom + offset[1])))
+
+                    mid_y = tile["y"] + .75 * tile["h"]
+                    right = tile["x"] + tile["w"]
+                    bottom = tile["y"] + tile["h"]
+                    step = 1 / zoom
+                    require(pixel(back["x"] - 3 * step, back["y"] + back["h"] / 2) !=
+                            pixel(back["x"] + 3 * step, back["y"] + back["h"] / 2),
+                            "back tile is not at the expected camera checkpoint")
+                    body = pixel(right - 4 * step, mid_y)
+                    require(body != pixel(right + 3 * step, mid_y),
+                            "foreground tile is not at the expected horizontal camera checkpoint")
+                    require(pixel(right - 12 * step, bottom - 4 * step) == body !=
+                            pixel(right - 12 * step, bottom + 3 * step),
+                            "foreground tile is not at the expected vertical camera checkpoint")
+                    require((pixel(right - step, mid_y) != body) == selected,
+                            "foreground selection edge is in the wrong state")
+                    if live_badge is not None:
+                        changed = ImageChops.difference(image.crop(badge), live_badge).getbbox() is not None
+                        require(changed == (stale_from is not None), "viewer status did not reach the expected state")
+                    if stale_from is not None:
+                        require("board stream failed:" in log.read_text() and
+                                ImageChops.difference(image.crop(canvas), stale_from.crop(canvas)).getbbox() is None,
+                                "disconnect did not keep the displayed board")
+                    return image
+
+                image = until(name, proc, probe)
+                path = out / f"{name}.png"
+                image.save(path)
+                result["screens"].append(dict(id=name, file=path.name, width=image.width, height=image.height,
+                                              sha256=sha256(path), action=action, revision=revision,
+                                              camera=dict(zoom=zoom, offset_px=offset),
+                                              selected=front_id if selected else None,
+                                              status="disconnected" if stale_from is not None else "live",
+                                              foreground=dict(id=front_id, rev=row["rev"], frame=row["frame"])))
+                return image
+
+            live_badge = shot("01-fit", initial, "open live board and fit").crop(badge)
+            window.xdo("key", "3")
+            shot("02-detail", initial, "3: zoom to 50%", .5, (274, 165))
+            window.xdo("key", "2", "mousemove", "--window", window.id, 493, 324, "click", 1)
+            shot("03-overview-selected", initial, "2: zoom to 25%; click foreground", .25, (377, 236.5), selected=True)
+            window.xdo("key", "Escape", "4", "Right")
+            edited = move(initial, 430, 370)
+            panned = (4, 22)
+            live = shot("04-live-panned", edited, "Escape, 4, Right; host moves foreground", offset=panned)
+        shot("05-disconnected-retry", edited, "stop private daemon", offset=panned, stale_from=live)
+        with box.daemon("easld-restart", easld, endpoint):
+            restored = opened()
+            require(fields(restored) == fields(edited), "restarted host did not restore the live edit")
+            latest = move(restored, 560, 110)
+            require(sum(kind == "connect" for _, kind, _ in wire.records()) == 1, "viewer retried without R")
+            window.xdo("key", "r")
+            shot("06-live-after-retry", latest, "restart host; host moves foreground; R: retry", offset=panned)
+            window.quit()
+            require(rpc(endpoint, "board.get", board=board) == latest, "viewer changed the recovered board")
+
+        requests = []
+        for link, kind, payload in wire.records():
+            if kind == "request":
+                require(payload["params"]["board"] == board, "viewer request did not name the synthetic board")
+                requests.append((link, payload["method"]))
+        require(requests == [(1, "events.subscribe"), (1, "board.get"), (1, "board.get"),
+                             (2, "events.subscribe"), (2, "board.get")],
+                "expected only explicit read-only traffic on the original subscription and manual retry")
+        require(not any((box.home / "zmx").glob("*")), "capture created terminal session files")
+    require(result["executable_sha256"] == {"easl-desktop": sha256(viewer), "easld": sha256(easld)},
+            "a supplied executable changed during capture")
+    return result
+
+
+def run_capture_set(args):
+    with tempfile.TemporaryDirectory(prefix="easl-viewer-proof-", dir="/tmp") as temp:
+        box = Sandbox(Path(temp), None)
+        try:
+            viewer, easld = (path.resolve(strict=True) for path in (args.viewer, args.easld))
+            for path in (viewer, easld):
+                require(path.is_file() and os.access(path, os.X_OK), f"not an executable file: {path}")
+                with path.open("rb") as file:
+                    require(file.read(4) == b"\x7fELF", f"not a native Linux executable: {path}")
+            args.out.mkdir(mode=0o700)
+            result = capture_set(box, viewer, easld, args.out)
+            pending = args.out / ".manifest.json"
+            save_json(pending, result)
+            pending.replace(args.out / "manifest.json")
+        except (AssertionError, ImportError, KeyError, OSError, ValueError, subprocess.SubprocessError,
+                KeyboardInterrupt) as error:
+            raise SystemExit(box.normalize(str(error))) from None
+    print(f"PASS: native X11 capture set in {args.out}")
+
+
 def main():
     def terminate(_signum, _frame):
         raise KeyboardInterrupt("proof interrupted")
@@ -967,10 +1138,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for flag in ("viewer", "easld", "out"):
         parser.add_argument(f"--{flag}", type=Path, required=True)
+    parser.add_argument("--capture-set", action="store_true", help="capture six comparison screens instead of replaying")
     args = parser.parse_args()
     for flag in ("viewer", "easld", "out"):
         if not getattr(args, flag).is_absolute():
             parser.error(f"--{flag} must be an absolute path")
+    if args.capture_set:
+        run_capture_set(args)
+        return
     args.out.mkdir(mode=0o700)
     receipt = {"ok": False, "frames": {}, "viewers": {}, "timing": {
         "first_verified_capture_ms": "viewer launch or input dispatch to first matching X11 window capture; includes capture and retry overhead",
