@@ -1,0 +1,1 @@
+{"id":"easl-viewer-board","ok":true,"result":{"board":"brd_fixture","root":"/synthetic","revision":21,"objects":[{"id":"obj_note","type":"note","frame":{"x":20,"y":60,"w":300,"h":250},"z":1,"rev":1,"createdBy":{"kind":"user"},"createdAt":798085300.75,"updatedAt":798085300.75,"props":{"markdown":"offline preview"}}]}}
