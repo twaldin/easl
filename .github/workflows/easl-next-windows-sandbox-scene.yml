@@ -1,0 +1,58 @@
+name: easl next Windows sandbox scene
+
+on:
+  push:
+    branches: [lane/easl-easl-next-windows-sandbox-scene-1]
+    paths:
+      - .github/workflows/easl-next-windows-sandbox-scene.yml
+      - spikes/easl-next/windows-sandbox-scene/**
+
+permissions:
+  contents: read
+
+jobs:
+  windows-sandbox-scene:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    defaults:
+      run:
+        working-directory: spikes/easl-next/windows-sandbox-scene
+    env:
+      CARGO_BUILD_JOBS: 4
+      CMAKE_BUILD_PARALLEL_LEVEL: 4
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+      GPUI_DISABLE_DIRECT_COMPOSITION: 'false'
+      RUST_LOG: gpui_windows=info
+      RUST_BACKTRACE: '0'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Record hosted runner and select x64 FXC
+        run: |
+          $out = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/easl-windows-sandbox-scene-evidence"
+          @(
+            "revision=$env:GITHUB_SHA"
+            "OS=$([Environment]::OSVersion) image=$env:ImageOS version=$env:ImageVersion cores=$([Environment]::ProcessorCount)"
+            "session=$([Diagnostics.Process]::GetCurrentProcess().SessionId) interactive=$([Environment]::UserInteractive)"
+            "GPUI_DISABLE_DIRECT_COMPOSITION=$env:GPUI_DISABLE_DIRECT_COMPOSITION"
+          ) | Tee-Object -FilePath "$out/environment.txt"
+          # Match the x64 SDK shader compiler selection in GPUI proof 1709934b7a1067380afa9ecfefe0307f803a744b.
+          $kit = "${env:ProgramFiles(x86)}/Windows Kits/10/bin"
+          $fxc = Get-ChildItem "$kit/*/x64/fxc.exe" | Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
+          if (!$fxc) { throw 'No x64 fxc.exe in Windows SDK' }
+          "GPUI_FXC_PATH=$($fxc.FullName)" >> $env:GITHUB_ENV
+          "FXC $($fxc.FullName) version=$($fxc.VersionInfo.FileVersion)" | Tee-Object -FilePath "$out/environment.txt" -Append
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Package and drive sandboxed CEF and GPUI
+        run: ./probe.ps1 -Out "$env:RUNNER_TEMP/easl-windows-sandbox-scene-evidence"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        continue-on-error: true
+        with:
+          name: easl-windows-sandbox-scene-evidence
+          path: ${{ runner.temp }}/easl-windows-sandbox-scene-evidence
+          if-no-files-found: warn
+          retention-days: 7
