@@ -15,6 +15,8 @@ const HEADER: u32 = 0x3d4553;
 const INK: u32 = 0xf0f2f6;
 const MUTED: u32 = 0xc0c7d3;
 const ACCENT: u32 = 0xa4c9ff;
+const DRAWING: u32 = 0x6b7380;
+const ZOOM_SCROLL_STEP: f64 = 48.;
 
 pub(crate) struct Viewer {
     board: BoardState,
@@ -23,6 +25,7 @@ pub(crate) struct Viewer {
     keyboard: FocusHandle,
     space_down: bool,
     drag: Option<[f64; 2]>,
+    zoom_scroll: f64,
     _activation: Subscription,
 }
 
@@ -40,6 +43,7 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
             if !window.is_window_active() {
                 viewer.space_down = false;
                 viewer.drag = None;
+                viewer.zoom_scroll = 0.;
             }
         });
         let load = cx.background_executor().spawn(async move {
@@ -61,10 +65,11 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
                 }
             }
         });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let board = load.await;
-            let _ = this.update(cx, |viewer, cx| {
+            let _ = this.update_in(cx, |viewer, window, cx| {
                 viewer.board = board;
+                viewer.fit_board(viewport(window));
                 cx.notify();
             });
         })
@@ -76,6 +81,7 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
             keyboard,
             space_down: false,
             drag: None,
+            zoom_scroll: 0.,
             _activation: activation,
         }
     })
@@ -117,13 +123,22 @@ fn in_card(frame: Frame, group: bool, [x, y]: [f64; 2]) -> bool {
     dx * dx + dy * dy <= r * r
 }
 
+fn drawing(kind: &Kind) -> bool {
+    matches!(kind, Kind::Shape | Kind::Arrow)
+}
+
 fn card(object: &BoardObject, frame: Frame, zoom: f64, selected: bool) -> Div {
     let group = object.kind == Kind::Group;
     let corners = radius(frame, group);
-    let mut card = div()
-        .absolute()
-        .left(pixels(frame.x))
-        .top(pixels(frame.y))
+    let positioned = div().absolute().left(pixels(frame.x)).top(pixels(frame.y));
+    if drawing(&object.kind) {
+        return positioned
+            .w(pixels(frame.w.max(1.)))
+            .h(pixels(frame.h.max(1.)))
+            .border_1()
+            .border_color(rgb(DRAWING));
+    }
+    let mut card = positioned
         .w(pixels(frame.w))
         .h(pixels(frame.h))
         .rounded(pixels(corners))
@@ -190,6 +205,9 @@ impl Viewer {
             return None;
         };
         scene.objects.iter().rev().find(|object| {
+            if drawing(&object.kind) {
+                return false;
+            }
             let Some(frame) = object.drawable_frame() else {
                 return false;
             };
@@ -354,6 +372,11 @@ impl Render for Viewer {
                     viewer.space_down = false;
                 }
             }))
+            .on_modifiers_changed(cx.listener(|viewer, event: &gpui::ModifiersChangedEvent, _, cx| {
+                if !event.modifiers.secondary(cx) {
+                    viewer.zoom_scroll = 0.;
+                }
+            }))
             .on_mouse_down(MouseButton::Left, cx.listener(|viewer, event: &gpui::MouseDownEvent, window, cx| {
                 viewer.keyboard.focus(window, cx);
                 let position = xy(event.position);
@@ -381,16 +404,38 @@ impl Render for Viewer {
             }))
             .on_scroll(cx.listener(|viewer, event: &gpui::ScrollEvent, window, cx| {
                 let anchor = xy(event.position);
-                let dy = f64::from(event.delta.pixel_delta(px(16.)).y);
-                if dy == 0. || !viewport(window).contains(anchor) {
+                if !viewport(window).contains(anchor) {
+                    return;
+                }
+                let delta = xy(event.delta.pixel_delta(px(16.)));
+                if !event.modifiers.secondary(cx) {
+                    viewer.zoom_scroll = 0.;
+                    if delta != [0., 0.] {
+                        viewer.camera.pan(delta);
+                        cx.notify();
+                    }
+                    return;
+                }
+                use gpui::TouchPhase::*;
+                match event.touch_phase {
+                    Started => viewer.zoom_scroll = 0.,
+                    Cancelled | Ended => {
+                        viewer.zoom_scroll = 0.;
+                        return;
+                    }
+                    Moved => {}
+                }
+                viewer.zoom_scroll += delta[1];
+                if viewer.zoom_scroll.abs() < ZOOM_SCROLL_STEP {
                     return;
                 }
                 let current = viewer.camera.zoom();
-                let next = if dy > 0. {
+                let next = if viewer.zoom_scroll > 0. {
                     ZOOMS.iter().copied().find(|zoom| *zoom > current)
                 } else {
                     ZOOMS.iter().rev().copied().find(|zoom| *zoom < current)
                 };
+                viewer.zoom_scroll %= ZOOM_SCROLL_STEP;
                 if let Some(next) = next {
                     viewer.camera.zoom_to(next, anchor);
                     cx.notify();
@@ -410,7 +455,11 @@ impl Render for Viewer {
                             .truncate()
                             .text_size(px(11.))
                             .text_color(rgb(MUTED))
-                            .child("1–4 or wheel: Zoom   ·   Space + drag or arrows: Pan   ·   Home: Fit   ·   Esc: Clear selection"),
+                            .child(if cfg!(target_os = "macos") {
+                                "1–4 or ⌘ + scroll: Zoom   ·   Scroll or Space + drag: Pan   ·   Home: Fit   ·   Esc: Clear selection"
+                            } else {
+                                "1–4 or Ctrl + scroll: Zoom   ·   Scroll or Space + drag: Pan   ·   Home: Fit   ·   Esc: Clear selection"
+                            }),
                     ),
             )
     }

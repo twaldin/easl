@@ -56,7 +56,7 @@ impl BoardObject {
         if self.kind != Kind::Arrow && !self.ink {
             return None;
         }
-        // A line's placeholder needs area for culling and hit testing; keep its manifest frame intact.
+        // A line can have zero area on the wire. Give its outline room to paint.
         let mut frame = self.frame;
         if frame.w == 0.0 {
             frame.w = 1.0;

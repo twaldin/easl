@@ -29,6 +29,7 @@ COLORS = {
     "header": (0x3d, 0x45, 0x53),
     "selected": (0xa4, 0xc9, 0xff),
     "error": (0x36, 0x26, 0x2c),
+    "drawing": (0x6b, 0x73, 0x80),
 }
 
 
@@ -37,8 +38,8 @@ def require(condition, message):
         raise AssertionError(message)
 
 
-def card(id, kind, frame, z, rev, **props):
-    return dict(id=id, type=kind, frame=dict(zip("xywh", frame)), z=z, rev=rev, props=props)
+def card(id, object_type, frame, z, rev, **props):
+    return dict(id=id, type=object_type, frame=dict(zip("xywh", frame)), z=z, rev=rev, props=props)
 
 
 CARDS = [
@@ -48,6 +49,7 @@ CARDS = [
          title="Behind the tiles", members=["obj_back", "obj_front"], padding=24),
     card("obj_archived", "question", (740, 150, 134, 120), 80, 9,
          title="Archived question", question="This must stay hidden", status="cancelled", archived=True),
+    card("obj_outline", "shape", (410, 318, 240, 82), 80, 6, kind="rect"),
     card("obj_back", "note", (120, 136, 390, 240), 4, 7,
          title="Back note", markdown="A synthetic note for the native viewer proof."),
 ]
@@ -229,7 +231,7 @@ def bright_pixels(image, box):
 
 def scene(zoom, anchor=(0, 0), pan=(0, 0), selected=False):
     def project(x, y):
-        return tuple(a + (v - a) * zoom + d for a, v, d in zip(anchor, (x, y), pan))
+        return tuple(a + (v + o - a) * zoom + d for a, v, o, d in zip(anchor, (x, y), (68, 22), pan))
 
     def check(image):
         detail = zoom >= 0.5
@@ -243,6 +245,7 @@ def scene(zoom, anchor=(0, 0), pan=(0, 0), selected=False):
         }
         if zoom == 1:
             samples.update({
+                "outline over tile": ((410, 360), "drawing"),
                 "right edge inside": ((703, 358), "body"),
                 "right edge outside": ((704, 358), "group"),
                 "bottom edge inside": ((595, 467), "body"),
@@ -314,13 +317,17 @@ def prove_canvas(window, receipt, started):
     center = (window.width / 2, window.canvas_height / 2)
     for name, key, zoom in (("02-10", "1", .1), ("03-25", "2", .25), ("04-50", "3", .5), ("05-100", "4", 1)):
         act(name, scene(zoom, center), "key", key)
-    act("06-select-front-overview", scene(.25, center, selected=True), "key", "2", "mousemove", "--window",
-        window.id, round(center[0] + (465 - center[0]) * .25), round(center[1] + (270 - center[1]) * .25), "click", 1)
+    act("06-select-through-shape", scene(.25, center, selected=True), "key", "2", "mousemove", "--window",
+        window.id, round(center[0] + (465 + 68 - center[0]) * .25),
+        round(center[1] + (350 + 22 - center[1]) * .25), "click", 1)
     act("07-clear-selection", scene(.25, center), "key", "Escape")
     act("08-restore-100", scene(1, center), "key", "4")
     pointer = (156, 520)
-    act("09-wheel-down-off-center", scene(.5, pointer), "mousemove", "--window", window.id, *pointer, "click", 5)
-    act("10-wheel-up-off-center", scene(1, pointer), "click", 4)
+    act("09-modified-scroll-off-center", scene(.5, pointer), "mousemove", "--window", window.id, *pointer,
+        "keydown", "Control_L", "click", 5, "keyup", "Control_L")
+    act("10-modified-scroll-return", scene(1, pointer), "keydown", "Control_L", "click", 4, "keyup", "Control_L")
+    act("10b-scroll-pans", scene(1, pan=(0, -48)), "click", 5)
+    act("10c-fit-after-scroll", scene(1), "key", "Home")
     pan("11-pan-exact-offset", scene(1, pan=(-72, 41)), (900, 520), (828, 561))
 
     def culled(image):
@@ -331,17 +338,22 @@ def prove_canvas(window, receipt, started):
 
     pan("12-pan-all-culled", culled, (900, 550), (97, 550))
     pan("13-pan-back-to-offset", scene(1, pan=(-72, 41)), (97, 550), (900, 550))
-    pan("14-pan-back-to-origin", scene(1), (828, 561), (900, 520))
+    act("14-fit-after-drag", scene(1), "key", "Home")
     window.quit()
 
 
 def prove_failures(box, display, viewer, endpoint, board, receipt):
     malformed = box.scratch / "malformed.json"
     malformed.write_text('{"ok":true,"result":\n', encoding="utf-8")
+    public_socket = box.scratch / "public.sock"
+    with socket.socket(socket.AF_UNIX) as stream:
+        stream.bind(str(public_socket))
+    public_socket.chmod(0o660)
     cases = [
         ("15-invalid-socket", "--socket", box.scratch / "missing.sock", board, r"connect|no such file"),
         ("16-unavailable-board", "--socket", endpoint, MISSING_BOARD, r"not_found|brd_00000000000000000000"),
         ("17-malformed-reply", "--reply", malformed, board, r"invalid board.get JSON"),
+        ("18-nonprivate-socket", "--socket", public_socket, board, r"requires an absolute, private Unix socket"),
     ]
 
     def failure_card(image):
