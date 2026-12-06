@@ -1,8 +1,9 @@
 use crate::osr::{Engine, HEIGHT, WIDTH};
-use cef::{BrowserHost, ImplBrowserHost, KeyEvent, KeyEventType, MouseButtonType, MouseEvent};
+use cef::{BrowserHost, ImplBrowserHost, MouseButtonType, MouseEvent};
 use gpui::{
-    App, Bounds, Context, Corners, Div, FocusHandle, MouseButton, Pixels, Point, RenderImage,
-    Window, WindowBounds, WindowOptions, canvas, div, prelude::*, px, rgb, size,
+    App, Bounds, Context, Corners, Div, ElementInputHandler, Entity, FocusHandle, MouseButton,
+    Pixels, Point, RenderImage, Window, WindowBounds, WindowOptions, canvas, div, prelude::*, px,
+    rgb, size,
 };
 use std::{
     cell::RefCell,
@@ -135,7 +136,7 @@ enum Hit {
     Board,
 }
 
-struct Scene {
+pub(super) struct Scene {
     pose: Pose,
     focus: FocusHandle,
     browser_pressed: Option<TileTransform>,
@@ -145,6 +146,13 @@ struct Scene {
 }
 
 impl Scene {
+    pub(super) fn focused_browser(&self, window: &Window) -> Option<(&BrowserHost, &'static str)> {
+        if self.pose.live() && self.focus.is_focused(window) {
+            return self.browser.as_ref().map(|host| (host, self.pose.name()));
+        }
+        None
+    }
+
     fn hit(&self, point: Point<Pixels>) -> Hit {
         let (x, y) = self.pose.transform().local(point);
         if !BOARD.has(point.x.as_f32(), point.y.as_f32(), 0.) || !PAGE.has(x, y, RADIUS) {
@@ -195,12 +203,21 @@ impl Scene {
     }
 }
 
-fn with_frame(base: Div, radius: f32, image: Option<Arc<RenderImage>>, label: &'static str) -> Div {
+fn with_frame(
+    base: Div,
+    radius: f32,
+    image: Option<Arc<RenderImage>>,
+    label: &'static str,
+    input: Option<(FocusHandle, Entity<Scene>)>,
+) -> Div {
     let Some(image) = image else { return base };
     base.child(
         canvas(
             |_, _, _| {},
-            move |bounds, (), window, _| {
+            move |bounds, (), window, cx| {
+                if let Some((focus, view)) = input {
+                    window.handle_input(&focus, ElementInputHandler::new(bounds, view), cx);
+                }
                 let start = Instant::now();
                 window
                     .paint_image(bounds, bounds, Corners::all(px(radius)), image, 0, false)
@@ -216,7 +233,7 @@ fn with_frame(base: Div, radius: f32, image: Option<Arc<RenderImage>>, label: &'
 }
 
 impl Render for Scene {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut root = div()
             .size_full()
             .bg(rgb(0x182239))
@@ -273,7 +290,11 @@ impl Render for Scene {
             .overflow_hidden()
             .track_focus(&self.focus);
         if self.pose.live() {
-            tile = with_frame(tile, radius, self.frames[0].clone(), "browser");
+            // Both Win32 pumps dispatch WM_CHAR; only GPUI's pump handles its key-down hook.
+            let input = self
+                .focused_browser(window)
+                .map(|_| (self.focus.clone(), cx.entity()));
+            tile = with_frame(tile, radius, self.frames[0].clone(), "browser", input);
             viewport = viewport.child(tile).child(
                 tx.within_board(COVER)
                     .div()
@@ -300,6 +321,7 @@ impl Render for Scene {
                 RADIUS * fixture.scale,
                 self.frames[1].clone(),
                 "fixture",
+                None,
             ));
         }
 
@@ -308,6 +330,8 @@ impl Render for Scene {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                        window.prevent_default();
+                        let was_focused = this.focus.is_focused(window);
                         let host = this.browser.as_ref();
                         match this.hit(event.position) {
                             Hit::Browser => {
@@ -336,6 +360,9 @@ impl Render for Scene {
                                 }
                             }
                         }
+                        if was_focused != this.focus.is_focused(window) {
+                            cx.notify();
+                        }
                     }),
                 )
                 .on_mouse_up(
@@ -360,27 +387,6 @@ impl Render for Scene {
                             delta.x.as_f32() as i32,
                             delta.y.as_f32() as i32,
                         );
-                    }
-                }))
-                .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, _| {
-                    if this.pose.live()
-                        && let Some(text) = &event.keystroke.key_char
-                        && let Some(host) = &this.browser
-                    {
-                        println!(
-                            "GPUI_BROWSER_CHAR pose={} units={}",
-                            this.pose.name(),
-                            text.encode_utf16().count()
-                        );
-                        for character in text.encode_utf16() {
-                            host.send_key_event(Some(&KeyEvent {
-                                type_: KeyEventType::CHAR,
-                                windows_key_code: i32::from(character),
-                                character,
-                                unmodified_character: character,
-                                ..Default::default()
-                            }));
-                        }
                     }
                 })),
         )

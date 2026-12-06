@@ -2,6 +2,7 @@
 
 mod osr;
 mod scene;
+mod text_input;
 
 use cef::*;
 use std::{ffi::c_void, fs, io, path::PathBuf, ptr::null, rc::Rc};
