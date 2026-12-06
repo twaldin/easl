@@ -330,23 +330,8 @@ fn install(dir: &Path) -> io::Result<()> {
 #[derive(Deserialize, Serialize)]
 struct Snapshot {
     version: String,
-    activation: Activation,
+    token: Option<String>,
     bundle: Bundle,
-}
-
-#[derive(Deserialize, Serialize)]
-enum Activation {
-    Stock { ignored: Option<String> },
-    Published { token: String },
-}
-
-impl Activation {
-    fn marker(&self) -> Option<&str> {
-        match self {
-            Self::Stock { ignored } => ignored.as_deref(),
-            Self::Published { token } => Some(token),
-        }
-    }
 }
 
 pub struct Store {
@@ -363,7 +348,7 @@ impl Store {
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 let initial = Snapshot {
                     version: VERSION.into(),
-                    activation: Activation::Stock { ignored: None },
+                    token: None,
                     bundle: Bundle::stock()?,
                 };
                 Self::save(&dir, &initial)?;
@@ -377,37 +362,43 @@ impl Store {
             ));
         }
         active.bundle.validate()?;
-        let attempted = active.activation.marker().map(str::to_owned);
+        let attempted = Self::marker(&dir);
         let store = Self {
             dir,
             active,
             attempted,
         };
-        emit(json!({"event": "restored", "active": store.revision(), "contract": VERSION}));
+        store.record(json!({"event": "restored", "active": store.revision(), "contract": VERSION}));
         Ok(store)
     }
 
     pub fn revision(&self) -> &str {
-        match &self.active.activation {
-            Activation::Stock { .. } => "stock",
-            Activation::Published { token } => token,
-        }
+        self.active.token.as_deref().unwrap_or("stock")
     }
 
     pub fn bundle(&self) -> &Bundle {
         &self.active.bundle
     }
 
-    fn marker(&self) -> Option<String> {
-        let bytes = read_bounded(&self.dir.join("publish"), 65).ok()?;
+    fn marker(dir: &Path) -> Option<String> {
+        let bytes = read_bounded(&dir.join("publish"), 65).ok()?;
         let marker = std::str::from_utf8(&bytes).ok()?;
         let marker = marker.strip_suffix('\n').unwrap_or(marker);
         (!marker.is_empty()
+            && marker != "stock"
             && marker.len() <= 64
             && marker
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
         .then(|| marker.to_owned())
+    }
+
+    fn record(&self, event: serde_json::Value) {
+        let receipt = format!("{event}\n");
+        if let Err(err) = write_atomic(&self.dir, "status.json", receipt.as_bytes()) {
+            eprintln!("status.json: {err}");
+        }
+        print!("{receipt}");
     }
 
     fn candidate(&self) -> Result<Bundle> {
@@ -428,21 +419,19 @@ impl Store {
     }
 
     pub fn poll(&mut self) -> Option<String> {
-        let marker = self.marker()?;
+        let marker = Self::marker(&self.dir)?;
         if self.attempted.as_ref() == Some(&marker) {
             return None;
         }
         let candidate = self.candidate();
-        if self.marker().as_ref() != Some(&marker) {
+        if Self::marker(&self.dir).as_ref() != Some(&marker) {
             return None;
         }
         self.attempted = Some(marker.clone());
         let loaded = candidate.and_then(|bundle| {
             let next = Snapshot {
                 version: VERSION.into(),
-                activation: Activation::Published {
-                    token: marker.clone(),
-                },
+                token: Some(marker.clone()),
                 bundle,
             };
             Self::save(&self.dir, &next)?;
@@ -451,33 +440,27 @@ impl Store {
         });
         Some(match loaded {
             Ok(()) => {
-                emit(json!({"event": "applied", "token": marker}));
+                self.record(json!({"event": "applied", "token": marker, "active": marker}));
                 format!("Applied {marker}")
             }
             Err(err) => {
-                emit(
-                    json!({"event": "rejected", "token": marker, "active": self.revision(), "reason": err}),
-                );
+                self.record(json!({"event": "rejected", "token": marker, "active": self.revision(), "reason": err}));
                 format!("Rejected {marker}. Kept {}. {err}", self.revision())
             }
         })
     }
 
     pub fn reset(&mut self) -> Result<()> {
-        let ignored = self.marker();
+        let ignored = Self::marker(&self.dir);
         let next = Snapshot {
             version: VERSION.into(),
-            activation: Activation::Stock {
-                ignored: ignored.clone(),
-            },
+            token: None,
             bundle: Bundle::stock()?,
         };
         Self::save(&self.dir, &next)?;
-        self.attempted = ignored;
         self.active = next;
-        emit(
-            json!({"event": "reset", "active": "stock", "ignored": self.active.activation.marker()}),
-        );
+        self.record(json!({"event": "reset", "active": "stock", "ignored": ignored}));
+        self.attempted = ignored;
         Ok(())
     }
 }

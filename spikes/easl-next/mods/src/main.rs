@@ -23,10 +23,8 @@ struct Board {
 }
 
 impl Board {
-    fn new(mut store: Store, cx: &mut Context<Self>) -> Self {
-        let status = store
-            .poll()
-            .unwrap_or_else(|| format!("Loaded {}", store.revision()));
+    fn new(store: Store, cx: &mut Context<Self>) -> Self {
+        let status = format!("Loaded {}", store.revision());
         let theme = store.bundle().theme;
         let draft =
             cx.new(|cx| Draft::new(cx, rgb(theme.text.0).into(), rgb(theme.muted.0).into()));
