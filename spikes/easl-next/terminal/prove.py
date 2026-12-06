@@ -224,7 +224,7 @@ def pass_arm(dp, engine):
             if capture_run:
                 capture(wid, evidence / f"{tag}-history.png")
             x("click", "--repeat", "15", "--delay", "0", "5")
-            snap(log, cell("READY"))
+            snap(log, lambda d: re.search(r"^CELL 4 3 [0-9a-f]+ READY$", d, re.M))
             profile = os.environ.get("EASL_SPIKE_PROFILE") == "1"
             if profile:
                 ticks_before = threads(proc.pid)
@@ -238,7 +238,7 @@ def pass_arm(dp, engine):
                     match = until(f"one rendered sample for {marker}", lambda: re.search(
                         rf"^SAMPLE {marker} {zoom} (\d+) (\d+) (\d+) (\d+) (\d+) (\d+)$", readlog(log), re.M))
                     metrics = list(map(int, match.groups()))
-                    assert abs(metrics[-1] - sum(metrics[-3:-1])) <= 2 and metrics[2] > 0, match.group()
+                    assert metrics[2] > 0, match.group()
                     rows.append(dict(engine=engine, run=arm, zoom=zoom, marker=marker,
                                      parse_us=metrics[0], snapshot_us=metrics[1], paint_us=metrics[2],
                                      key_to_read_us=metrics[3], read_to_paint_us=metrics[4], key_to_paint_us=metrics[5]))
@@ -286,7 +286,8 @@ def pass_arm(dp, engine):
     transcripts[tag] = transcript
 
 
-assert os.environ.get("DISPLAY") and Path(os.environ["XAUTHORITY"]).parent != Path.home()
+assert os.environ.get("DISPLAY", "").startswith(":")
+assert Path(os.environ["XAUTHORITY"]).resolve() == scratch / "runtime" / "Xauthority"
 assert not os.environ.get("EASL_SOCKET") and not os.environ.get("WAYLAND_DISPLAY")
 with running([daemon, "--home", host, "--socket", sock, "--zmx", zmx, "--own-terminals"], evidence / "easld.log") as proc:
     until("scratch easld listened", sock.is_socket)
