@@ -335,32 +335,27 @@ func (r *Router) boardGet(p map[string]any) (any, error) {
 			return nil, invalid("viewer must be a remote window's id: vw_ and 8 to 64 letters, digits, _ or -")
 		}
 	}
-	snapshot := b.Snapshot().Objects
+	boardObjects := b.Objects()
+	count := len(boardObjects)
 	var regions []string
-	branch, hasBranch := optStr(p, "branch")
-	if hasBranch {
-		ids := b.ObjectsOfBranch(branch)
-		var kept []model.Object
-		for _, o := range snapshot {
-			if ids[o.ID] {
-				kept = append(kept, o)
-			}
-		}
-		snapshot = kept
+	var scope map[string]bool
+	if branch, ok := optStr(p, "branch"); ok {
+		scope = b.ObjectsOfBranch(branch)
+		count = len(scope)
 		regions = b.RegionsOfBranch(branch)
 	}
+	ordered := make([]model.Object, 0, count)
+	for id, o := range boardObjects {
+		if scope == nil || scope[id] {
+			ordered = append(ordered, o)
+		}
+	}
+	store.SortObjects(ordered)
 	objects := []any{}
-	for _, o := range b.Reported(snapshot) {
+	for _, o := range b.Reported(ordered) {
 		objects = append(objects, objectJSON(summarized(o)))
 	}
 	result := map[string]any{"board": b.ID(), "root": b.Root(), "revision": float64(b.Revision()), "objects": objects}
-	var scope map[string]bool
-	if hasBranch {
-		scope = map[string]bool{}
-		for _, o := range snapshot {
-			scope[o.ID] = true
-		}
-	}
 	if markers := b.AttentionMarkers(scope); len(markers) > 0 {
 		list := make([]any, len(markers))
 		for i, marker := range markers {
@@ -374,7 +369,7 @@ func (r *Router) boardGet(p map[string]any) (any, error) {
 	if b.Repo != nil && len(b.Repo.Merged) > 0 {
 		result["merged"] = b.Repo.Merged
 	}
-	if hasBranch {
+	if scope != nil {
 		list := []any{}
 		for _, id := range regions {
 			list = append(list, id)
