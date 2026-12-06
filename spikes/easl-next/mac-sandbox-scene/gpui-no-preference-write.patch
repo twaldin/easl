@@ -14,7 +14,7 @@ diff --git a/crates/gpui_macos/src/platform.rs b/crates/gpui_macos/src/platform.
                  did_finish_launching as extern "C-unwind" fn(_, Sel, *mut AnyObject),
 @@ -1341,20 +1337,3 @@
  }
- 
+-
 -extern "C-unwind" fn will_finish_launching(_this: &AnyObject, _: Sel, _: *mut AnyObject) {
 -    unsafe {
 -        let user_defaults: *mut AnyObject = msg_send![class!(NSUserDefaults), standardUserDefaults];
@@ -32,4 +32,5 @@ diff --git a/crates/gpui_macos/src/platform.rs b/crates/gpui_macos/src/platform.
 -    }
 -}
 -
++
  extern "C-unwind" fn did_finish_launching(this: &AnyObject, _: Sel, _: *mut AnyObject) {
