@@ -1,5 +1,8 @@
 param([Parameter(Mandatory)] [string]$Out)
 $ErrorActionPreference = 'Stop'
+$tokens = $parseErrors = $null
+[void][System.Management.Automation.Language.Parser]::ParseFile("$PSScriptRoot/drive.ps1", [ref]$tokens, [ref]$parseErrors)
+if ($parseErrors) { throw ($parseErrors -join "`n") }
 $Out = (New-Item -ItemType Directory -Force $Out).FullName
 # MSVC's CEF wrapper object paths can exceed MAX_PATH with a long staging prefix.
 $scratch = (New-Item -ItemType Directory (Join-Path $env:RUNNER_TEMP "e-$([guid]::NewGuid().ToString('N').Substring(0, 12))")).FullName

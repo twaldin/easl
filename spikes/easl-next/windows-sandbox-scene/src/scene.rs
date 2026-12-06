@@ -350,7 +350,7 @@ impl Render for Scene {
                         this.release(event.position)
                     }),
                 )
-                .on_scroll_wheel(cx.listener(|this, event: &gpui::ScrollWheelEvent, _, _| {
+                .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _, _| {
                     if matches!(this.hit(event.position), Hit::Browser)
                         && let Some(host) = &this.browser
                     {

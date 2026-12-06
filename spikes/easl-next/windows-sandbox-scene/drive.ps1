@@ -225,7 +225,7 @@ function Get-SceneProcesses([int]$rendererId, [switch]$strict) {
         }
         $relation = if ($samePath) { 'staged-exe' } elseif ($ancestor -eq $process.Id) { 'broker-parent-chain' } else { '' }
         if (!$relation) {
-            if (!$row.ExecutablePath) { throw "Cannot exclude same-basename PID $id: Win32_Process path and broker relation unavailable" }
+            if (!$row.ExecutablePath) { throw "Cannot exclude same-basename PID ${id}: Win32_Process path and broker relation unavailable" }
             continue
         }
         if ($strict -and !$row.CommandLine) { throw "Win32_Process command line unavailable for owned PID $id" }
