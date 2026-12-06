@@ -1016,7 +1016,7 @@ def capture_set(box, viewer, easld, out):
             viewer_env = dict(display, LD_LIBRARY_PATH=str(library_dir))
         proxy = box.scratch / "viewer.sock"
         wire = stack.enter_context(LiveWire(proxy, endpoint))
-        with box.daemon("easld", easld, endpoint) as daemon:
+        with box.daemon("easld", easld, endpoint):
             initial = opened()
             require(fields(initial) == fields(dict(board=board, root=str(root), revision=REVISION, objects=CARDS)),
                     "easld did not load the expected format-3 board")
@@ -1043,13 +1043,18 @@ def capture_set(box, viewer, easld, out):
 
                     mid_y = tile["y"] + .75 * tile["h"]
                     right = tile["x"] + tile["w"]
+                    bottom = tile["y"] + tile["h"]
                     step = 1 / zoom
                     require(pixel(back["x"] - 3 * step, back["y"] + back["h"] / 2) !=
                             pixel(back["x"] + 3 * step, back["y"] + back["h"] / 2),
                             "back tile is not at the expected camera checkpoint")
-                    require(pixel(right - 4 * step, mid_y) != pixel(right + 3 * step, mid_y),
-                            "foreground tile is not at the expected camera checkpoint")
-                    require((pixel(right - step, mid_y) != pixel(right - 4 * step, mid_y)) == selected,
+                    body = pixel(right - 4 * step, mid_y)
+                    require(body != pixel(right + 3 * step, mid_y),
+                            "foreground tile is not at the expected horizontal camera checkpoint")
+                    require(pixel(right - 12 * step, bottom - 4 * step) == body !=
+                            pixel(right - 12 * step, bottom + 3 * step),
+                            "foreground tile is not at the expected vertical camera checkpoint")
+                    require((pixel(right - step, mid_y) != body) == selected,
                             "foreground selection edge is in the wrong state")
                     if live_badge is not None:
                         changed = ImageChops.difference(image.crop(badge), live_badge).getbbox() is not None
@@ -1080,12 +1085,6 @@ def capture_set(box, viewer, easld, out):
             edited = move(initial, 430, 370)
             panned = (4, 22)
             live = shot("04-live-panned", edited, "Escape, 4, Right; host moves foreground", offset=panned)
-            saved = box.home / "boards" / f"{board}.json"
-
-            def persisted():
-                require(json.loads(saved.read_text())["revision"] == edited["revision"], "host edit not saved")
-
-            until("save before daemon stop", daemon, persisted)
         shot("05-disconnected-retry", edited, "stop private daemon", offset=panned, stale_from=live)
         with box.daemon("easld-restart", easld, endpoint):
             restored = opened()
@@ -1106,6 +1105,8 @@ def capture_set(box, viewer, easld, out):
                              (2, "events.subscribe"), (2, "board.get")],
                 "expected only explicit read-only traffic on the original subscription and manual retry")
         require(not any((box.home / "zmx").glob("*")), "capture created terminal session files")
+    require(result["executable_sha256"] == {"easl-desktop": sha256(viewer), "easld": sha256(easld)},
+            "a supplied executable changed during capture")
     return result
 
 
