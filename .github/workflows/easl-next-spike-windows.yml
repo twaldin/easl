@@ -52,6 +52,14 @@ jobs:
           $shader | Get-FileHash | Format-List | Out-String | Tee-Object -FilePath "$env:RUNNER_TEMP/easl-proof/shader-bytecode.txt"
       - name: Drive native scenes with Windows input
         run: ./probe.ps1 -Stage Scenes -Out "$env:RUNNER_TEMP/easl-proof" -Exe ./target/release/easl-windows-spike.exe
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Build and drive live CEF software OSR
+        run: |
+          cargo build --release --locked -j 4 --features cef-osr
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./probe.ps1 -Stage Scenes -Out "$env:RUNNER_TEMP/easl-proof" -Exe ./target/release/easl-windows-spike.exe -Cef
       - uses: actions/upload-artifact@v4
         if: always()
         with:

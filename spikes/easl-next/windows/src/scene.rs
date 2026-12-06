@@ -1,3 +1,6 @@
+#[cfg(feature = "cef-osr")]
+mod osr;
+
 use gpui::{
     App, Bounds, Context, Div, MouseButton, Window, WindowBounds, WindowOptions, div, prelude::*,
     px, rgb, size,
@@ -34,6 +37,15 @@ struct Scene {
     browser: Option<WebView>,
     canvas: bool,
     input_at: Rc<Cell<Option<Instant>>>,
+    #[cfg(feature = "cef-osr")]
+    osr: OsrTile,
+}
+
+#[cfg(feature = "cef-osr")]
+struct OsrTile {
+    focus: gpui::FocusHandle,
+    frame: Option<std::sync::Arc<gpui::RenderImage>>,
+    host: Option<cef::BrowserHost>,
 }
 
 fn rect(x: f32, y: f32, w: f32, h: f32) -> Div {
@@ -154,21 +166,33 @@ impl Render for Scene {
                 count += 1;
             }
         } else {
-            viewport = viewport
-                .child(
-                    rect(x - LEFT, y - TOP, 400. * s, 266. * s)
-                        .rounded(px(12. * s))
-                        .bg(rgb(0x1c766a)),
+            let tile = rect(x - LEFT, y - TOP, 400. * s, 266. * s)
+                .rounded(px(12. * s))
+                .bg(rgb(0x1c766a));
+            #[cfg(feature = "cef-osr")]
+            let tile = match &self.osr.host {
+                Some(host) => osr::tile(
+                    tile,
+                    self.osr.frame.clone(),
+                    host.clone(),
+                    &self.osr.focus,
+                    x,
+                    y,
+                    s,
                 )
-                .child(
-                    rect(x - LEFT + 225. * s, y - TOP + 92. * s, 114. * s, 90. * s)
-                        .id("cover")
-                        .rounded(px(12. * s))
-                        .bg(rgb(0xd93e57))
-                        .text_size(px(16. * s))
-                        .child("Native card")
-                        .on_mouse_down(MouseButton::Left, |_, _, _| println!("NATIVE_CARD_CLICK")),
-                );
+                .into_any_element(),
+                None => tile.into_any_element(),
+            };
+            viewport = viewport.child(tile).child(
+                rect(x - LEFT + 225. * s, y - TOP + 92. * s, 114. * s, 90. * s)
+                    .id("cover")
+                    .occlude()
+                    .rounded(px(12. * s))
+                    .bg(rgb(0xd93e57))
+                    .text_size(px(16. * s))
+                    .child("Native card")
+                    .on_mouse_down(MouseButton::Left, |_, _, _| println!("NATIVE_CARD_CLICK")),
+            );
         }
         root = root.child(viewport);
         if self.canvas {
@@ -190,11 +214,20 @@ impl Render for Scene {
 
 pub fn run() {
     let mode = std::env::args().nth(1).unwrap_or_else(|| "native".into());
-    assert!(matches!(mode.as_str(), "native" | "hwnd" | "canvas"));
+    let cef_mode = cfg!(feature = "cef-osr") && mode == "cef";
+    #[cfg(feature = "cef-osr")]
+    let osr = Rc::new(std::cell::RefCell::new(osr::Osr::default()));
+    #[cfg(feature = "cef-osr")]
+    if cef_mode || std::env::args().any(|arg| arg.starts_with("--type=")) {
+        osr.borrow().initialize();
+    }
+    assert!(cef_mode || matches!(mode.as_str(), "native" | "hwnd" | "canvas"));
     if mode == "hwnd" {
         println!("WEBVIEW2_RUNTIME {:?}", wry::webview_version());
     }
     env_logger::init();
+    #[cfg(feature = "cef-osr")]
+    let osr_for_window = osr.clone();
     gpui_platform::application().run(move |cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(640.), px(440.)), cx);
         let win = cx
@@ -208,7 +241,7 @@ pub fn run() {
                     ..Default::default()
                 },
                 |_, cx| {
-                    cx.new(|_| Scene {
+                    cx.new(|_cx| Scene {
                         camera: Camera {
                             zoom: 100,
                             pan: false,
@@ -216,6 +249,12 @@ pub fn run() {
                         browser: None,
                         canvas: mode == "canvas",
                         input_at: Rc::new(Cell::new(None)),
+                        #[cfg(feature = "cef-osr")]
+                        osr: OsrTile {
+                            focus: _cx.focus_handle(),
+                            frame: None,
+                            host: None,
+                        },
                     })
                 },
             )
@@ -261,5 +300,39 @@ pub fn run() {
             }
         })
         .expect("update GPUI window");
+        #[cfg(feature = "cef-osr")]
+        if cef_mode {
+            let osr = osr_for_window;
+            cx.spawn(async move |cx| {
+                loop {
+                    let mut session = osr.borrow_mut();
+                    let frame = session.pump();
+                    let host = session.host.clone();
+                    drop(session);
+                    if let Some(frame) = frame {
+                        if win
+                            .update(cx, |view, window, cx| {
+                                view.osr.host = host;
+                                if let Some(old) = view.osr.frame.replace(frame) {
+                                    window.drop_image(old).expect("evict previous CEF frame");
+                                }
+                                cx.notify();
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(12))
+                        .await;
+                }
+            })
+            .detach();
+        }
     });
+    #[cfg(feature = "cef-osr")]
+    if cef_mode {
+        osr.borrow_mut().shutdown();
+    }
 }

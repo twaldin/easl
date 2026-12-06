@@ -19,7 +19,10 @@
 <p>Scroll inside the tile.</p>
 <p style="position: absolute; top: 800px">End of synthetic page.</p>
 <script>
-  const send = message => window.ipc.postMessage(message);
+  const send = message => {
+    if (window.ipc) window.ipc.postMessage(message);
+    else document.title = 'Easl signal ' + message;
+  };
   const count = document.querySelector('#count');
   let ticks = 0;
   setInterval(() => { count.textContent = ++ticks; }, 250);

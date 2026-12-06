@@ -1,4 +1,4 @@
-param([ValidateSet('Preflight','Scenes')] [string]$Stage, [string]$Out, [string]$Exe)
+param([ValidateSet('Preflight','Scenes')] [string]$Stage, [string]$Out, [string]$Exe, [switch]$Cef)
 $ErrorActionPreference = 'Stop'
 New-Item -ItemType Directory -Force $Out | Out-Null
 $Out = (Resolve-Path $Out).Path
@@ -24,6 +24,7 @@ $exe = (Resolve-Path $Exe).Path
 $env:RUST_LOG = 'gpui_windows=info'
 $env:RUST_BACKTRACE = '0'
 $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $env:RUNNER_TEMP 'easl-spike-webview2'
+$env:CEF_SPIKE_PROFILE = Join-Path $env:RUNNER_TEMP 'easl-spike-cef'
 
 function AwaitLine([string]$pattern, [int]$seconds = 4) {
     $clock = [Diagnostics.Stopwatch]::StartNew()
@@ -64,7 +65,7 @@ function SaveFrame([string]$name) {
 }
 
 function Memory {
-    $all = Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -eq $process.Id -or $_.Name -eq 'msedgewebview2.exe' }
+    $all = Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -eq $process.Id -or $_.Name -in @('msedgewebview2.exe','easl-windows-spike.exe') }
     $parents = @($process.Id)
     do {
         $children = @($all | Where-Object { $_.ParentProcessId -in $parents -and $_.ProcessId -notin $parents })
@@ -89,8 +90,8 @@ function Drive {
     [void][WinProbe]::SetForegroundWindow($hwnd)
     Start-Sleep -Milliseconds 500
     SaveFrame '100-a'
-    if ($mode -eq 'hwnd') {
-        AwaitLine 'WEBVIEW2_WINDOWED_CONTROLLER' 15 | Out-Null
+    if ($mode -in @('hwnd', 'cef')) {
+        AwaitLine 'WEBVIEW2_WINDOWED_CONTROLLER|CEF_WINDOWLESS_CONTROLLER' 15 | Out-Null
         AwaitLine 'WEB raf-ready' 15 | Out-Null
         $a = Frame
         Start-Sleep -Milliseconds 410
@@ -101,7 +102,7 @@ function Drive {
             $swatch = 350..429 | Where-Object { (Pixel $a $_ 130) -ne (Pixel $b $_ 130) }
             "moving-dot scanline changed pixels=$(@($swatch).Count)" | Write-Output
             if (-not $swatch) { throw 'Live page: no changed pixels on moving-dot scanline' }
-            "overlap pixel=$(Pixel $b 300 220) expected-native=d93e57; corner pixel=$(Pixel $b 54 112) expected-viewport=253550"
+            "overlap pixel=$(Pixel $b 310 256) expected-native=d93e57; corner pixel=$(Pixel $b 54 112) expected-viewport=253550"
         } finally { $a.Dispose(); $b.Dispose() }
         Click 95 151
         [WinProbe]::TypeSpike()
@@ -109,7 +110,7 @@ function Drive {
         Click 104 234 -480
         AwaitLine 'WEB scrolled' | Out-Null
         SaveFrame '100-input'
-        Click 300 220
+        Click 310 256
         try { AwaitLine 'NATIVE_CARD_CLICK|WEB overlap-pointer' | Out-Null }
         catch { "overlap click unacknowledged: $_" }
     } elseif ($mode -eq 'native') {
@@ -133,8 +134,9 @@ function Drive {
     "Scene sequence completed. Check overlap and clip evidence separately."
 }
 
-foreach ($route in @('gpui-dcomp','hwnd-dcomp','hwnd-swapchain','canvas-240')) {
-    $mode = switch -Wildcard ($route) { 'gpui-*' { 'native' }; 'hwnd-*' { 'hwnd' }; 'canvas-*' { 'canvas' } }
+$routes = if ($Cef) { @('cef-osr') } else { @('gpui-dcomp','hwnd-dcomp','hwnd-swapchain','canvas-240') }
+foreach ($route in $routes) {
+    $mode = switch -Wildcard ($route) { 'gpui-*' { 'native' }; 'hwnd-*' { 'hwnd' }; 'canvas-*' { 'canvas' }; 'cef-*' { 'cef' } }
     $env:GPUI_DISABLE_DIRECT_COMPOSITION = if ($route -eq 'hwnd-swapchain') { 'true' } else { 'false' }
     $log = "$Out/$route-events.txt"
     $process = Start-Process -PassThru -FilePath $exe -ArgumentList $mode -RedirectStandardOutput $log -RedirectStandardError "$Out/$route-errors.txt"
