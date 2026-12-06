@@ -368,7 +368,7 @@ struct TerminalBoardTests {
         #expect(url == pdf.resolvingSymlinksInPath())
     }
 
-    @Test func aVideoTileStoredWithAnAbsolutePathIsFound() throws {
+    @Test func aVideoTileStoredWithAnAbsolutePathOrAFileURLIsFound() throws {
         let board = makeBoard()
         let terminal = board.create(type: .terminal, props: .object([:]))
         defer { try? FileManager.default.removeItem(at: root) }
@@ -376,6 +376,11 @@ struct TerminalBoardTests {
         try Data().write(to: clip)
         let tile = board.create(type: .video, props: .object(["path": .string(clip.path)]))
         #expect(board.openReference(path: clip.path, lines: nil, beside: terminal.id) == .video(tile.id, existing: true))
+        let other = root.appendingPathComponent("other.mp4")
+        try Data().write(to: other)
+        let byURL = board.create(type: .video, props: .object(["path": .string(other.absoluteString)]))
+        #expect(board.openReference(path: other.path, lines: nil, beside: terminal.id) == .video(byURL.id, existing: true))
+        #expect(board.objects.values.filter { $0.type == .video }.count == 2, "no duplicate for either spelling")
     }
 
     @Test func openingWithoutATileLandsInViewWithoutAPreview() throws {
