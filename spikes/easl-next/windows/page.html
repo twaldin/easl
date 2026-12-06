@@ -1,19 +1,19 @@
 <!doctype html>
 <meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
 <title>Easl synthetic live tile</title>
 <style>
   * { box-sizing: border-box; }
   body { margin: 0; min-height: 1250px; color: white; background: #1c766a; font: 16px system-ui; }
   header { position: sticky; top: 0; height: 90px; padding: 12px; background: #1c766a; }
-  input { width: 140px; margin-top: 8px; }
+  input { position: absolute; left: 12px; top: 42px; width: 140px; height: 24px; }
   #track { position: absolute; width: 96px; top: 12px; right: 12px; }
   #dot { display: block; width: 18px; height: 18px; background: #ffe43b; animation: move 1s linear infinite alternate; }
   @keyframes move { to { transform: translateX(78px); } }
   p { padding-left: 14px; }
 </style>
-<header>Live browser tile <output id="count">0</output><br>
+<header>Live browser tile <output id="count">0</output>
   <input id="entry" aria-label="Type in this tile" placeholder="Type here">
-  <button id="button">Count</button>
   <div id="track"><i id="dot"></i></div>
 </header>
 <p>Scroll inside the tile.</p>
@@ -26,10 +26,11 @@
   const count = document.querySelector('#count');
   let ticks = 0;
   setInterval(() => { count.textContent = ++ticks; }, 250);
-  document.querySelector('#entry').addEventListener('input', e => {
+  const entry = document.querySelector('#entry');
+  entry.addEventListener('focus', () => send('focused'));
+  entry.addEventListener('input', e => {
     if (e.target.value === 'spike') send('typed-spike');
   });
-  document.querySelector('#button').addEventListener('click', () => send('button'));
   window.addEventListener('pointerdown', e => send(e.clientX > 225 && e.clientY > 92 ? 'overlap-pointer' : 'pointer'));
   window.addEventListener('wheel', () => send('wheel'), { passive: true });
   window.addEventListener('scroll', () => send('scrolled'), { passive: true });

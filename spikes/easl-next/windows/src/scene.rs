@@ -64,12 +64,10 @@ impl Scene {
         })?;
         let controller = web.controller();
         let mut hwnd = Default::default();
-        let mut actual_zoom = 0.;
         unsafe { controller.ParentWindow(&mut hwnd)? };
         let screen = |n: f32| (n * dpi).round() as i32;
         let zoom = web.zoom(s as f64);
-        unsafe { controller.ZoomFactor(&mut actual_zoom)? };
-        println!("WEBVIEW2_ZOOM requested={s} actual={actual_zoom} result={zoom:?}");
+        println!("WEBVIEW2_ZOOM_REQUEST factor={s} result={zoom:?}");
         let diameter = screen(24. * s).max(1);
         unsafe {
             let round =
@@ -130,6 +128,25 @@ impl Render for Scene {
                                 eprintln!("ERROR HWND layout: {error:#}");
                             }
                             println!("CAMERA zoom={} pan={}", this.camera.zoom, this.camera.pan);
+                            if let Some(web) = &this.browser {
+                                let controller = web.controller();
+                                let zoom = this.camera.zoom;
+                                cx.spawn(async move |_, cx| {
+                                    cx.background_executor()
+                                        .timer(std::time::Duration::from_millis(300))
+                                        .await;
+                                    let mut factor = 0.;
+                                    match unsafe { controller.ZoomFactor(&mut factor) } {
+                                        Ok(()) => println!(
+                                            "WEBVIEW2_SETTLED_ZOOM requested={zoom} factor={factor}"
+                                        ),
+                                        Err(error) => {
+                                            eprintln!("ERROR WebView2 ZoomFactor: {error:#}")
+                                        }
+                                    }
+                                })
+                                .detach();
+                            }
                             win.on_next_frame(move |_, _| {
                                 println!(
                                     "NATIVE_INPUT_TO_NEXT_FRAME_CALLBACK_US {}",
@@ -259,6 +276,7 @@ pub fn run() {
                 },
             )
             .expect("GPUI open_window");
+        cx.on_window_closed(|cx, _| cx.quit()).detach();
         cx.activate(true);
         win.update(cx, |scene, window, _| {
             println!(

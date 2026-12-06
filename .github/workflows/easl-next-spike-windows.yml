@@ -44,6 +44,7 @@ jobs:
           "GPUI_FXC_PATH=$($fxc.FullName)" >> $env:GITHUB_ENV
           "FXC $($fxc.FullName) version=$($fxc.VersionInfo.FileVersion)" | Tee-Object -FilePath $out -Append
       - name: Build pinned GPUI in release mode
+        id: build-gpui
         run: |
           cargo build --release --locked --target-dir target -j 4
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -54,11 +55,14 @@ jobs:
           if (!$shader) { throw 'No generated Direct3D shader bytecode under target' }
           $shader | Get-FileHash | Format-List | Out-String | Tee-Object -FilePath "$env:RUNNER_TEMP/easl-proof/shader-bytecode.txt"
       - name: Drive native scenes with Windows input
+        if: ${{ !cancelled() && steps.build-gpui.outcome == 'success' }}
         run: ./probe.ps1 -Stage Scenes -Out "$env:RUNNER_TEMP/easl-proof" -Exe ./target/release/easl-windows-spike.exe
       - uses: ilammy/msvc-dev-cmd@v1
+        if: ${{ !cancelled() && steps.build-gpui.outcome == 'success' }}
         with:
           arch: x64
       - name: Build and drive live CEF software OSR
+        if: ${{ !cancelled() && steps.build-gpui.outcome == 'success' }}
         run: |
           cargo build --release --locked --target-dir target -j 4 --features cef-osr
           if ($LASTEXITCODE) { exit $LASTEXITCODE }

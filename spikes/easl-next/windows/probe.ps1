@@ -85,6 +85,11 @@ function Memory {
         ConvertTo-Json -AsArray | Set-Content "$Out/$route-memory.json"
 }
 
+function Observe([string]$name, [scriptblock]$check) {
+    try { & $check; "PASS $name" }
+    catch { "FAIL ${name}: $_" }
+}
+
 function Drive {
     $dpi = [double](AwaitLine 'GPUI_WINDOW mode=\w+ scale=([\d.]+)' 18)[1]
     $hwnd = [IntPtr]::Zero
@@ -100,28 +105,47 @@ function Drive {
     Start-Sleep -Milliseconds 500
     SaveFrame '100-a'
     if ($mode -in @('hwnd', 'cef')) {
-        AwaitLine 'WEBVIEW2_WINDOWED_CONTROLLER|CEF_WINDOWLESS_CONTROLLER' 15 | Out-Null
-        AwaitLine 'WEB raf-ready' 15 | Out-Null
-        $a = Frame
-        Start-Sleep -Milliseconds 410
-        $b = Frame
-        try {
-            $a.Save("$Out/$route-live-a.png")
-            $b.Save("$Out/$route-live-b.png")
-            $swatch = 350..429 | Where-Object { (Pixel $a $_ 130) -ne (Pixel $b $_ 130) }
-            "moving-dot scanline changed pixels=$(@($swatch).Count)" | Write-Output
-            if (-not $swatch) { throw 'Live page: no changed pixels on moving-dot scanline' }
-            "overlap pixel=$(Pixel $b 310 256) expected-native=d93e57; corner pixel=$(Pixel $b 54 112) expected-viewport=253550"
-        } finally { $a.Dispose(); $b.Dispose() }
-        Click 95 151
-        [WinProbe]::TypeSpike()
-        AwaitLine 'WEB typed-spike' | Out-Null
-        Click 104 234 -480
-        AwaitLine 'WEB scrolled' | Out-Null
-        SaveFrame '100-input'
-        Click 310 256
-        try { AwaitLine 'NATIVE_CARD_CLICK|WEB overlap-pointer' | Out-Null }
-        catch { "overlap click unacknowledged: $_" }
+        Observe 'page animation and rounded corner' {
+            AwaitLine 'WEBVIEW2_WINDOWED_CONTROLLER|CEF_WINDOWLESS_CONTROLLER' 15 | Out-Null
+            AwaitLine 'WEB raf-ready' 15 | Out-Null
+            $a = Frame
+            Start-Sleep -Milliseconds 410
+            $b = Frame
+            try {
+                $a.Save("$Out/$route-live-a.png")
+                $b.Save("$Out/$route-live-b.png")
+                $dotA = @(331..440 | Where-Object { (Pixel $a $_ 130) -eq 'ffe43b' })
+                $dotB = @(331..440 | Where-Object { (Pixel $b $_ 130) -eq 'ffe43b' })
+                if (!$dotA.Count -or !$dotB.Count -or $dotA[0] -eq $dotB[0]) {
+                    throw "moving dot missing or unchanged: x0=$($dotA[0]) x1=$($dotB[0])"
+                }
+                "moving dot x0=$($dotA[0]) x1=$($dotB[0])"
+                $corner = Pixel $b 54 112
+                if ($corner -ne '253550') { throw "tile corner is $corner, expected viewport 253550" }
+            } finally { $a.Dispose(); $b.Dispose() }
+        }
+        Observe 'browser typing' {
+            Click 95 164
+            AwaitLine 'WEB focused' | Out-Null
+            [WinProbe]::TypeSpike()
+            AwaitLine 'WEB typed-spike' | Out-Null
+        }
+        Observe 'browser scrolling' {
+            Click 104 234 -480
+            AwaitLine 'WEB scrolled' | Out-Null
+            SaveFrame '100-input'
+        }
+        Observe 'native overlap paints and owns input' {
+            $frame = Frame
+            try { $color = Pixel $frame 310 256 }
+            finally { $frame.Dispose() }
+            Click 310 256
+            $owner = (AwaitLine 'NATIVE_CARD_CLICK|WEB overlap-pointer')[0]
+            if ($color -ne 'd93e57' -or $owner -ne 'NATIVE_CARD_CLICK') {
+                throw "overlap pixel=$color (native=d93e57), click=$owner"
+            }
+            "overlap pixel=$color click=$owner"
+        }
     } elseif ($mode -eq 'native') {
         Click 300 220
         AwaitLine 'NATIVE_CARD_CLICK' | Out-Null
@@ -134,16 +158,32 @@ function Drive {
     AwaitLine 'CAMERA zoom=10 pan=false' | Out-Null
     Start-Sleep -Milliseconds 350
     SaveFrame '10'
+    if ($mode -eq 'hwnd') {
+        Observe 'WebView2 applies 10% content zoom' {
+            $actual = [double](AwaitLine 'WEBVIEW2_SETTLED_ZOOM requested=10 factor=([\d.]+)')[1]
+            if ([Math]::Abs($actual - 0.1) -gt 0.001) { throw "settled factor is $actual" }
+        }
+    } elseif ($mode -eq 'canvas') {
+        AwaitLine 'CANVAS tiles=240 visible=240 zoom=10' | Out-Null
+        'PASS 240 visible unlabelled cards at overview'
+    }
     Click 48 34
     AwaitLine 'CAMERA zoom=100 pan=false' | Out-Null
     Click 318 34
     AwaitLine 'CAMERA zoom=100 pan=true' | Out-Null
     Start-Sleep -Milliseconds 350
-    SaveFrame 'pan'
-    "Scene sequence completed. Check overlap and clip evidence separately."
+    $panFrame = Frame
+    try {
+        $panFrame.Save("$Out/$route-pan.png")
+        $left = Pixel $panFrame 14 300
+        $bottom = Pixel $panFrame 100 417
+        if ($left -ne '182239' -or $bottom -ne '182239') { throw "Pan clip bled into board: left=$left bottom=$bottom" }
+        "PASS pan clip left=$left bottom=$bottom"
+    } finally { $panFrame.Dispose() }
+    "PASS 100%, 50%, 10% and panned camera captures"
 }
 
-$routes = if ($Cef) { @('cef-osr') } else { @('gpui-dcomp','hwnd-dcomp','hwnd-swapchain','canvas-240') }
+$routes = if ($Cef) { @('cef-osr') } else { @('canvas-240','gpui-dcomp','hwnd-dcomp','hwnd-swapchain') }
 foreach ($route in $routes) {
     $mode = switch -Wildcard ($route) { 'gpui-*' { 'native' }; 'hwnd-*' { 'hwnd' }; 'canvas-*' { 'canvas' }; 'cef-*' { 'cef' } }
     $env:GPUI_DISABLE_DIRECT_COMPOSITION = if ($route -eq 'hwnd-swapchain') { 'true' } else { 'false' }
@@ -156,7 +196,7 @@ foreach ($route in $routes) {
         $process.Refresh()
         if (!$process.HasExited) {
             [void]$process.CloseMainWindow()
-            if (!$process.WaitForExit(1500)) { Stop-Process -Id $process.Id }
+            if (!$process.WaitForExit(4000)) { Stop-Process -Id $process.Id }
         }
     }
 }
