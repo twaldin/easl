@@ -2,7 +2,7 @@
 
 This standalone Rust workspace opens an API v2 board in a native GPUI window. It shows host geometry and static previews, not running terminals or pages. The viewer does not attach a client, open a board on the host, write through the API, or save a board.
 
-Over a Unix socket, the viewer subscribes before reading the board. Object changes prompt a fresh snapshot of the same board. A closed board keeps its last view with a stale label and updates when the host reopens it. If the connection stops, the last view stays visible and says it is disconnected. Press `r` to retry the same socket and board. The viewer does not retry on its own.
+Over a Unix socket, the viewer subscribes before reading the board. Object changes prompt a fresh snapshot of the same board. A closed board keeps its last view with a stale label and updates when the host reopens it. If the host is still closing the board, the viewer rechecks once and keeps listening for edits on the same subscription. If the connection stops, the last view stays visible and says it is disconnected. Press `r` to retry the same socket and board when the viewer offers a retry. The viewer does not reconnect on its own.
 
 A malformed response or one over 32 MiB stops updates rather than displaying a partial board.
 
@@ -33,6 +33,8 @@ The Rust contract and stream tests do not need GPUI or a display:
 ```sh
 cargo test --locked --release -j 4 --no-default-features --test contract --test live_transport
 ```
+
+To check the exact availability labels used by the viewer, run `cargo test --locked --release -j 4 --bin easl-desktop`.
 
 On Linux, run the native check with the built viewer, an existing `easld` binary, Python with Pillow, Xvfb, xauth, xdotool, and FFmpeg with `x11grab`. Give the script a new output directory. It serves only a synthetic board in a private daemon home and renders it in a private X11 display. Do not supply a live socket or board file.
 

@@ -22,6 +22,7 @@ pub use live::follow_board;
 #[derive(Debug)]
 pub enum BoardUpdate {
     Sample(Scene),
+    Revalidated,
     Closed,
     Unavailable(TransportError),
 }

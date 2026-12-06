@@ -278,6 +278,7 @@ impl Viewer {
                                     Availability::Live
                                 }
                             }
+                            BoardUpdate::Revalidated => Availability::Live,
                             BoardUpdate::Closed => Availability::Closed,
                             BoardUpdate::Unavailable(err) => {
                                 Availability::Unavailable(err.to_string())
@@ -574,5 +575,34 @@ impl Render for Viewer {
                             }),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_scene_badges_distinguish_close_conflict_and_disconnect() {
+        let scene = Scene {
+            board: "brd_fixture".into(),
+            root: "/fixture".into(),
+            revision: 12,
+            closed: false,
+            objects: vec![],
+        };
+        for (state, text) in [
+            (Availability::Closed, "Stale: board closed"),
+            (
+                Availability::Unavailable("board is closing".into()),
+                "Stale: board unavailable · R: Retry",
+            ),
+            (
+                Availability::Disconnected("socket closed".into()),
+                "Stale: disconnected · R: Retry",
+            ),
+        ] {
+            assert_eq!(state.badge(Some(&scene)), (text, STALE));
+        }
     }
 }

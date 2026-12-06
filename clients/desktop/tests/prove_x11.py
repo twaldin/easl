@@ -571,21 +571,20 @@ class LiveWire:
             self.trace.append((self.connection, "negative", label))
 
 
-def footer(window, image, expected):
+def footer(window, image, stale=False):
     status_line = image.crop((8, window.canvas_height, window.width - 8, window.canvas_height + 23))
-    stale_ink = normal_ink = stale_right = 0
-    for index, rgb in enumerate(status_line.getdata()):
+    stale_ink = normal_ink = 0
+    for rgb in status_line.getdata():
         if match(rgb, "stale"):
             stale_ink += 1
-            stale_right = max(stale_right, index % status_line.width)
         elif match(rgb, "ink"):
             normal_ink += 1
-    if expected.startswith("Stale:"):
-        require(stale_ink >= 4, f"{expected}: no stale status ink in footer")
+    if stale:
+        require(stale_ink >= 4, "no stale status ink in footer")
     else:
-        require(normal_ink >= 4 and stale_ink == 0, f"{expected}: wrong footer ink")
-    return dict(expected_status=expected, normal_ink_pixels=normal_ink, stale_ink_pixels=stale_ink,
-                stale_ink_right=stale_right)
+        require(normal_ink >= 4 and stale_ink == 0, "wrong footer ink for a current view")
+    return dict(expected_stale=stale, normal_ink_pixels=normal_ink,
+                stale_ink_pixels=stale_ink)
 
 
 def prove_live(box, display, viewer, easld, endpoint, daemon, manifest, receipt):
@@ -596,7 +595,6 @@ def prove_live(box, display, viewer, easld, endpoint, daemon, manifest, receipt)
     events = {"object.created", "object.updated", "object.deleted", "board.closed", "board.opened"}
     x, width, height = 756, 156, 112
     original, intermediate, final, offline = 120, 250, 402, 294
-    disconnect_label = "Stale: disconnected · R: Retry"
 
     def at(y):
         return dict(x=x, y=y, w=width, h=height)
@@ -621,7 +619,7 @@ def prove_live(box, display, viewer, easld, endpoint, daemon, manifest, receipt)
     ) as (proc, log):
         window = Window(box, display, proc)
 
-        def show(name, current, status_label="Live", tile_y=None, selected=False, gaps=(),
+        def show(name, current, tile_y=None, selected=False, gaps=(), stale=False,
                  pan=(-64, 0), zoom=1, screen_pan=(0, 0)):
             def check(image):
                 offset_x, offset_y = 68 + pan[0], 22 + pan[1]
@@ -659,7 +657,7 @@ def prove_live(box, display, viewer, easld, endpoint, daemon, manifest, receipt)
                 require(re.search(rf"^board.get loaded board={board} revision={revision} objects={len(current['objects'])} "
                                   r"elapsed_ms=\d+(?:\.\d+)?$", log.read_text(), re.M),
                         f"no viewer load diagnostic for revision {revision}")
-                return dict(**footer(window, image, status_label), revision=revision, pan=pan, zoom=zoom,
+                return dict(**footer(window, image, stale), revision=revision, pan=pan, zoom=zoom,
                             screen_pan=screen_pan, samples=samples, selected_edge_pixels=outline)
 
             return frame(window, receipt, name, check, started)
@@ -795,7 +793,7 @@ def prove_live(box, display, viewer, easld, endpoint, daemon, manifest, receipt)
         require(rpc(endpoint, "board.close", board=board) == dict(board=board, root=root, kept=[], ended=[]),
                 "wrong v2 board.close result")
         rpc(endpoint, "board.get", board=board, error="not_found")
-        closed = show("34-live-board-closed", deleted, "Stale: board closed", gaps=(final,), zoom=.5)
+        closed = show("34-live-board-closed", deleted, stale=True, gaps=(final,), zoom=.5)
         started = time.monotonic()
         require(rpc(endpoint, "board.open", root=root) == dict(board=board, root=root, objects=len(deleted["objects"])),
                 "writer did not reopen the exact board")
@@ -807,15 +805,14 @@ def prove_live(box, display, viewer, easld, endpoint, daemon, manifest, receipt)
         started = time.monotonic()
         daemon.kill()
         require(daemon.wait(timeout=4) == -signal.SIGKILL, "scratch easld did not exit uncleanly")
-        stale = show("36-live-daemon-disconnected", deleted, disconnect_label, gaps=(final,), zoom=.5)
+        stale = show("36-live-daemon-disconnected", deleted, stale=True, gaps=(final,), zoom=.5)
         canvas_box = (0, 0, window.width, window.canvas_height)
         for prior in (closed, stale):
             require(ImageChops.difference(last_live.crop(canvas_box), prior.crop(canvas_box)).getbbox() is None,
                     "stale status did not keep the last canvas")
-        # The status row grows by the retry suffix; no OCR or font-specific glyph matching.
-        closed_right = receipt["frames"]["34-live-board-closed"]["stale_ink_right"]
-        stale_right = receipt["frames"]["36-live-daemon-disconnected"]["stale_ink_right"]
-        require(stale_right >= closed_right + 45, "disconnect status lacks the visible retry hint")
+        footer_box = (0, window.canvas_height, window.width, window.height)
+        require(ImageChops.difference(closed.crop(footer_box), stale.crop(footer_box)).getbbox() is not None,
+                "close and disconnect show the same footer")
         count = len(requests())
         saved = box.home / "boards" / f"{board}.json"
         require(json.loads(saved.read_text())["revision"] == deleted["revision"],
@@ -837,7 +834,7 @@ def prove_live(box, display, viewer, easld, endpoint, daemon, manifest, receipt)
             latest = sample("while_disconnected", restored, note)
             require(latest["revision"] < deleted["revision"], "retry fixture did not reset the revision")
             quiet("no automatic retry after daemon restart", count)
-            show("37-live-stale-after-daemon-restart", deleted, disconnect_label, gaps=(offline,), zoom=.5)
+            show("37-live-stale-after-daemon-restart", deleted, stale=True, gaps=(offline,), zoom=.5)
             started = time.monotonic()
             window.xdo("key", "r")
             show("38-live-manual-retry", latest, tile_y=offline, zoom=.5)
@@ -901,7 +898,7 @@ def prove_capture(box, display, viewer, endpoint, manifest, receipt):
         window = Window(box, display, proc)
 
         def captured_scene(image):
-            return dict(**scene(1)(image), **footer(window, image, "Captured snapshot"))
+            return dict(**scene(1)(image), **footer(window, image))
 
         shot = frame(window, receipt, "40-offline-captured", captured_scene, started)
         footer_box = (0, window.canvas_height, window.width, window.height)

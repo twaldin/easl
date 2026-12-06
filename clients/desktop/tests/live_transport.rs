@@ -111,6 +111,13 @@ impl Peer {
         .await;
     }
 
+    async fn reject_get(&mut self, code: &str) {
+        self.send(json!({"id": GET_ID, "ok": false, "error": {
+            "code": code, "message": "unavailable for now"
+        }}))
+        .await;
+    }
+
     async fn expect_quiet(&mut self) {
         future::or(
             async {
@@ -118,7 +125,7 @@ impl Peer {
                 panic!("unexpected request or disconnect: {bytes:?}");
             },
             async {
-                Timer::after(Duration::from_millis(40)).await;
+                Timer::after(Duration::from_millis(450)).await;
             },
         )
         .await;
@@ -153,6 +160,13 @@ async fn next_scene(updates: &Receiver<BoardUpdate>) -> Scene {
         BoardUpdate::Sample(scene) => scene,
         other => panic!("expected a sample, got {other:?}"),
     }
+}
+
+async fn expect_unavailable(updates: &Receiver<BoardUpdate>, expected: &str) {
+    assert!(matches!(
+        updates.recv().await.unwrap(),
+        BoardUpdate::Unavailable(TransportError::Server { code, .. }) if code == expected
+    ));
 }
 
 #[test]
@@ -233,29 +247,120 @@ fn lifecycle_supersedes_an_in_flight_reply_and_reopen_accepts_a_lower_revision()
 }
 
 #[test]
-fn missing_or_closing_board_waits_on_the_same_subscription() {
-    for expected in ["not_found", "conflict"] {
-        with_peer(|mut peer, updates, worker| async move {
-            peer.subscribe().await;
-            peer.expect_get().await;
-            peer.send(json!({"id": GET_ID, "ok": false, "error": {
-                "code": expected, "message": "unavailable for now"
-            }}))
-            .await;
-            assert!(matches!(
-                updates.recv().await.unwrap(),
-                BoardUpdate::Unavailable(TransportError::Server { code, .. }) if code == expected
-            ));
-            peer.event("object.created", BOARD).await;
-            peer.expect_quiet().await;
-            peer.event("board.opened", BOARD).await;
-            peer.expect_get().await;
-            peer.snapshot(BOARD, 3, false).await;
-            assert_eq!(next_scene(&updates).await.revision, 3);
-            drop(updates);
-            worker.await.unwrap();
-        });
-    }
+fn missing_board_ignores_edits_until_reopen() {
+    with_peer(|mut peer, updates, worker| async move {
+        peer.subscribe().await;
+        peer.expect_get().await;
+        peer.reject_get("not_found").await;
+        expect_unavailable(&updates, "not_found").await;
+        peer.event("object.created", BOARD).await;
+        peer.expect_quiet().await;
+        peer.event("board.opened", BOARD).await;
+        peer.expect_get().await;
+        peer.snapshot(BOARD, 3, false).await;
+        assert_eq!(next_scene(&updates).await.revision, 3);
+        drop(updates);
+        worker.await.unwrap();
+    });
+}
+
+#[test]
+fn failed_close_needs_no_open_event_and_does_not_poll() {
+    with_peer(|mut peer, updates, worker| async move {
+        peer.subscribe().await;
+        peer.expect_get().await;
+        peer.snapshot(BOARD, 50, false).await;
+        assert_eq!(next_scene(&updates).await.revision, 50);
+
+        peer.event("object.updated", BOARD).await;
+        peer.expect_get().await;
+        peer.reject_get("conflict").await;
+        expect_unavailable(&updates, "conflict").await;
+        peer.expect_get().await;
+        peer.reject_get("conflict").await;
+        peer.expect_quiet().await;
+
+        peer.event("object.updated", BOARD).await;
+        peer.expect_get().await;
+        peer.snapshot(BOARD, 51, false).await;
+        assert_eq!(next_scene(&updates).await.revision, 51);
+        peer.expect_quiet().await;
+        drop(updates);
+        worker.await.unwrap();
+    });
+}
+
+#[test]
+fn same_revision_revalidates_after_conflict_but_older_reply_does_not() {
+    with_peer(|mut peer, updates, worker| async move {
+        peer.subscribe().await;
+        peer.expect_get().await;
+        peer.snapshot(BOARD, 50, false).await;
+        assert_eq!(next_scene(&updates).await.revision, 50);
+
+        peer.event("object.updated", BOARD).await;
+        peer.expect_get().await;
+        peer.reject_get("conflict").await;
+        expect_unavailable(&updates, "conflict").await;
+        peer.expect_get().await;
+        peer.snapshot(BOARD, 49, false).await;
+        peer.expect_quiet().await;
+        assert!(updates.is_empty(), "an older snapshot cleared stale state");
+
+        peer.event("object.updated", BOARD).await;
+        peer.expect_get().await;
+        peer.snapshot(BOARD, 50, false).await;
+        assert!(matches!(
+            updates.recv().await.unwrap(),
+            BoardUpdate::Revalidated
+        ));
+
+        peer.event("object.updated", BOARD).await;
+        peer.expect_get().await;
+        peer.reject_get("conflict").await;
+        expect_unavailable(&updates, "conflict").await;
+        peer.expect_get().await;
+        peer.snapshot(BOARD, 50, false).await;
+        assert!(matches!(
+            updates.recv().await.unwrap(),
+            BoardUpdate::Revalidated
+        ));
+        peer.expect_quiet().await;
+        drop(updates);
+        worker.await.unwrap();
+    });
+}
+
+#[test]
+fn successful_close_wins_over_a_pending_conflict_recheck() {
+    with_peer(|mut peer, updates, worker| async move {
+        peer.subscribe().await;
+        peer.expect_get().await;
+        peer.snapshot(BOARD, 50, false).await;
+        assert_eq!(next_scene(&updates).await.revision, 50);
+
+        peer.event("object.updated", BOARD).await;
+        peer.expect_get().await;
+        peer.reject_get("conflict").await;
+        expect_unavailable(&updates, "conflict").await;
+        peer.expect_get().await;
+        peer.event("board.closed", BOARD).await;
+        assert!(matches!(updates.recv().await.unwrap(), BoardUpdate::Closed));
+        peer.snapshot(BOARD, 51, false).await;
+        peer.event("object.updated", BOARD).await;
+        peer.expect_quiet().await;
+        assert!(
+            updates.is_empty(),
+            "a pending reply revived the closed board"
+        );
+
+        peer.event("board.opened", BOARD).await;
+        peer.expect_get().await;
+        peer.snapshot(BOARD, 51, false).await;
+        assert_eq!(next_scene(&updates).await.revision, 51);
+        drop(updates);
+        worker.await.unwrap();
+    });
 }
 
 #[test]

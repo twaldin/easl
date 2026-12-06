@@ -23,6 +23,7 @@ use std::{
 const SUBSCRIBE_ID: &str = "easl-viewer-events";
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 const COALESCE: Duration = Duration::from_millis(40);
+const CONFLICT_RECHECK: Duration = Duration::from_millis(200);
 const EVENTS: &[&str] = &[
     "object.created",
     "object.updated",
@@ -273,6 +274,7 @@ enum Status {
     Tracking {
         revision: Option<u64>,
         refresh: Refresh,
+        conflicted: bool,
     },
 }
 
@@ -281,6 +283,7 @@ impl Status {
         Self::Tracking {
             revision: None,
             refresh: Refresh::Needed(Instant::now()),
+            conflicted: false,
         }
     }
 }
@@ -355,7 +358,12 @@ impl Follow<'_> {
             }
             Err(error) => return Err(error),
         };
-        let Status::Tracking { revision, refresh } = &mut self.status else {
+        let Status::Tracking {
+            revision,
+            refresh,
+            conflicted,
+        } = &mut self.status
+        else {
             return Ok(());
         };
         *refresh = match *refresh {
@@ -364,13 +372,18 @@ impl Follow<'_> {
             Refresh::Needed(_) | Refresh::Clean => return Ok(()),
         };
         let update = match result {
+            Ok(snapshot) if revision.is_some_and(|last| snapshot.revision < last) => return Ok(()),
+            Ok(snapshot) if !snapshot.closed && *revision == Some(snapshot.revision) => {
+                if !std::mem::take(conflicted) {
+                    return Ok(());
+                }
+                BoardUpdate::Revalidated
+            }
             Ok(snapshot) => {
                 if snapshot.closed {
                     self.status = Status::WaitingForOpen;
                 } else {
-                    if revision.is_some_and(|last| snapshot.revision <= last) {
-                        return Ok(());
-                    }
+                    *conflicted = false;
                     *revision = Some(snapshot.revision);
                 }
                 eprintln!(
@@ -383,7 +396,17 @@ impl Follow<'_> {
                 BoardUpdate::Sample(Scene::from_snapshot(snapshot))
             }
             Err((code, message)) => {
-                self.status = Status::WaitingForOpen;
+                if code == "not_found" {
+                    self.status = Status::WaitingForOpen;
+                } else {
+                    if std::mem::replace(conflicted, true) {
+                        return Ok(());
+                    }
+                    // A failed close emits no lifecycle event. Recheck once, then wait for an edit.
+                    if matches!(*refresh, Refresh::Clean) {
+                        *refresh = Refresh::Needed(Instant::now() + CONFLICT_RECHECK);
+                    }
+                }
                 eprintln!("board.get failed: board unavailable ({code})");
                 BoardUpdate::Unavailable(TransportError::Server { code, message })
             }
