@@ -38,6 +38,8 @@ To check the exact availability labels used by the viewer, run `cargo test --loc
 
 On Linux, run the native check with the built viewer, an existing `easld` binary, Python with Pillow, Xvfb, xauth, xdotool, and FFmpeg with `x11grab`. Give the script a new output directory. It serves only a synthetic board in a private daemon home and renders it in a private X11 display. Do not supply a live socket or board file.
 
+The native check also needs Mesa's lavapipe Vulkan driver. The script looks for `lvp_icd*.json` in `/usr/share/vulkan/icd.d`.
+
 ```sh
 python3 tests/prove_x11.py \
   --viewer "${CARGO_TARGET_DIR:-$PWD/target}/release/easl-desktop" \
