@@ -1,0 +1,39 @@
+# Easl read-only desktop viewer
+
+This standalone Rust workspace opens a single API v2 `board.get` snapshot in a native GPUI window. It shows host geometry and static previews, not running terminals or pages. The viewer does not attach, subscribe, open a board on the host, write through the API, or save a board. Reopen the viewer for a newer snapshot.
+A malformed response or one over 32 MiB opens an error view instead of a partial board.
+
+## Build and open
+
+From `clients/desktop`, build with Rust 1.100.0:
+
+```sh
+cargo build --locked --release -j 4
+```
+
+On Linux or macOS, supply an absolute path to a private Unix socket and the ID of a board already open on that host. The viewer never looks up a socket or board in your environment.
+
+```sh
+./target/release/easl-desktop --socket /absolute/private/easl.sock --board brd_EXAMPLE
+```
+
+Click to select a preview. Press Escape to clear selection. Hold Space and drag, or use the arrow keys, to pan. Scroll over the board to zoom around the pointer. Press `1`, `2`, `3`, or `4` for 10%, 25%, 50%, or 100%. Press Home to center and fit the board. Press `q` to close the window. Selection never takes keyboard input away from the canvas.
+
+The Linux build enables GPUI's X11 and Wayland backends. The macOS build uses font-kit and runtime Metal shaders. On Windows, build with the native MSVC tools and Windows SDK, including `fxc.exe` on `PATH`. Windows uses GPUI's native renderer but has no live socket transport in this viewer. To inspect a snapshot from an existing host on Windows, capture its `board.get` response as one newline-terminated API v2 reply to request ID `easl-viewer-board`, then pass the file with `--reply FILE --board BOARD_ID`. This reads a saved response only. A live Windows connection would need an explicit transport to the existing Unix host, such as the existing SSH and Unix-socket relay protocol. This viewer does not launch that relay or implement Windows-local hosting.
+
+## Verify in private
+
+The Rust contract test does not need GPUI or a display:
+
+```sh
+cargo test --locked --release -j 4 --no-default-features --test contract
+```
+
+On Linux, run the native check with the built viewer, an existing `easld` binary, Python with Pillow, Xvfb, xauth, xdotool, and FFmpeg with `x11grab`. Give the script a new output directory. It serves only a synthetic board in a private daemon home and renders it in a private X11 display. Do not supply a live socket or board file.
+
+```sh
+python3 tests/prove_x11.py \
+  --viewer "${CARGO_TARGET_DIR:-$PWD/target}/release/easl-desktop" \
+  --easld /absolute/path/to/easld \
+  --out /absolute/path/to/new-evidence
+```
