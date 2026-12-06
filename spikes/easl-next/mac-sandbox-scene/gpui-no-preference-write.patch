@@ -1,0 +1,35 @@
+diff --git a/crates/gpui_macos/src/platform.rs b/crates/gpui_macos/src/platform.rs
+--- a/crates/gpui_macos/src/platform.rs
++++ b/crates/gpui_macos/src/platform.rs
+@@ -78,10 +78,6 @@
+             let mut decl = ClassBuilder::new(c"GPUIApplicationDelegate", class!(NSResponder))
+                 .expect("failed to register GPUIApplicationDelegate");
+             decl.add_ivar::<*mut c_void>(MAC_PLATFORM_IVAR);
+-            decl.add_method(
+-                sel!(applicationWillFinishLaunching:),
+-                will_finish_launching as extern "C-unwind" fn(_, Sel, *mut AnyObject),
+-            );
+             decl.add_method(
+                 sel!(applicationDidFinishLaunching:),
+                 did_finish_launching as extern "C-unwind" fn(_, Sel, *mut AnyObject),
+@@ -1341,20 +1337,3 @@
+ }
+ 
+-extern "C-unwind" fn will_finish_launching(_this: &AnyObject, _: Sel, _: *mut AnyObject) {
+-    unsafe {
+-        let user_defaults: *mut AnyObject = msg_send![class!(NSUserDefaults), standardUserDefaults];
+-
+-        // The autofill heuristic controller causes slowdown and high CPU usage.
+-        // We don't know exactly why. This disables the full heuristic controller.
+-        //
+-        // Adapted from: https://github.com/ghostty-org/ghostty/pull/8625
+-        let name = ns_string("NSAutoFillHeuristicControllerEnabled");
+-        let existing_value: *mut AnyObject = msg_send![user_defaults, objectForKey: name];
+-        if existing_value.is_null() {
+-            let false_value: *mut AnyObject = msg_send![class!(NSNumber), numberWithBool: Bool::NO];
+-            let _: () = msg_send![user_defaults, setObject: false_value, forKey: name];
+-        }
+-    }
+-}
+-
+ extern "C-unwind" fn did_finish_launching(this: &AnyObject, _: Sel, _: *mut AnyObject) {
