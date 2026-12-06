@@ -17,14 +17,14 @@ function Record([string]$message) {
 }
 
 function Read-Events {
-    $text = [string](Get-Content -Raw -LiteralPath $eventsPath)
+    $text = (Get-Content -Raw -LiteralPath $eventsPath) -join ''
     return $text.Substring(0, $text.LastIndexOf("`n") + 1)
 }
 
-function Await-Log([string]$pattern, [int]$seconds = 8, [int]$after = 0) {
+function Await-Log([string]$pattern, [int]$seconds = 8) {
     $clock = [Diagnostics.Stopwatch]::StartNew()
     do {
-        $match = [regex]::Match((Read-Events).Substring($after), "(?m)$pattern")
+        $match = [regex]::Match((Read-Events), "(?m)$pattern")
         if ($match.Success) { return $match }
         if ($process.HasExited) { throw "Broker exited $($process.ExitCode) before $pattern" }
         Start-Sleep -Milliseconds 30
@@ -374,7 +374,7 @@ try {
     if ($children.Count) { throw "$($children.Count) CEF children remained after detach while GPUI was still live (none after broker exit)" }
     Record 'PASS renderer-sandboxed CEF scene: bootstrap_exit=0 owned_children_after_exit=0'
 } catch {
-    Record "FAIL: $_"
+    Record "FAIL: $_`n$($_.ScriptStackTrace)"
     if ($process -and !$process.HasExited) {
         try {
             if ($hwnd -ne [IntPtr]::Zero) { [WinProbe]::CloseWindow($hwnd) }
