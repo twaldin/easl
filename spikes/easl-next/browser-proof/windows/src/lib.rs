@@ -57,7 +57,7 @@ fn token_policy() -> io::Result<(i32, i32)> {
         }
         let sid = (*buffer.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
         let rid = *GetSidSubAuthority(sid, u32::from(*GetSidSubAuthorityCount(sid) - 1));
-        Ok((IsTokenRestricted(token), rid as i32))
+        Ok((i32::from(IsTokenRestricted(token) != 0), rid as i32))
     }
 }
 
@@ -97,11 +97,13 @@ wrap_render_process_handler! {
         ) {
             let Some(frame) = frame.filter(|frame| frame.is_main() != 0) else { return };
             let (restricted, integrity) = token_policy().unwrap_or((-1, -1));
-            let write_error = beside_bootstrap("broker-sentinel.txt")
-                .and_then(|path| OpenOptions::new().write(true).open(path))
-                .err().map_or(0, |error| error.raw_os_error().unwrap_or(-1));
+            let write_error = beside_bootstrap("broker-sentinel.txt").map_or(-1, |path| {
+                OpenOptions::new().write(true).open(path)
+                    .err().map_or(0, |error| error.raw_os_error().unwrap_or(-1))
+            });
             if let Some(mut message) = process_message_create(Some(&POLICY.into()))
                 && let Some(args) = message.argument_list()
+                && args.set_size(4) != 0
             {
                 for (i, value) in [std::process::id() as i32, restricted, integrity, write_error].into_iter().enumerate() {
                     args.set_int(i, value);
@@ -190,8 +192,8 @@ fn prove(probe: Rc<Probe>) -> i32 {
     println!("CPU_PAINT size={SIZE}x{SIZE} local_fixture_pixel={painted}");
     let policy = if let Some([pid, restricted, integrity, write_error]) = probe.renderer_policy.get() {
         println!("RENDERER_POLICY pid={pid} restricted={restricted} integrity=0x{integrity:x} write_open_win32={write_error}");
-        pid > 0 && pid as u32 != std::process::id() && restricted != 0
-            && restricted != -1 && (0..=LOW_INTEGRITY).contains(&integrity)
+        pid > 0 && pid as u32 != std::process::id() && restricted == 1
+            && (0..=LOW_INTEGRITY).contains(&integrity)
             && write_error == ERROR_ACCESS_DENIED as i32
     } else {
         eprintln!("FAIL renderer policy receipt missing");
@@ -223,7 +225,7 @@ unsafe extern "C" fn RunConsoleMain(
         return 1;
     }
     api_hash(sys::CEF_API_VERSION_LAST, 0);
-    let args = MainArgs { instance: unsafe { GetModuleHandleW(null()) }.cast() };
+    let args = MainArgs { instance: sys::HINSTANCE(unsafe { GetModuleHandleW(null()) }.cast()) };
     let probe = Rc::new(Probe::default());
     let mut app = BrowserApp::new(probe.clone());
     let code = execute_process(Some(&args), Some(&mut app), sandbox_info);
