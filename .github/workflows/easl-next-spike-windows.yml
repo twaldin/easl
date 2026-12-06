@@ -1,0 +1,60 @@
+name: easl next Windows spike
+
+on:
+  push:
+    branches: [lane/easl-easl-next-windows-1]
+    paths:
+      - .github/workflows/easl-next-spike-windows.yml
+      - spikes/easl-next/windows/**
+
+permissions:
+  contents: read
+
+jobs:
+  windows-spike:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    defaults:
+      run:
+        working-directory: spikes/easl-next/windows
+    env:
+      CARGO_BUILD_JOBS: 4
+      CMAKE_BUILD_PARALLEL_LEVEL: 4
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Probe Windows APIs and desktop
+        continue-on-error: true
+        run: ./probe.ps1 -Stage Preflight -Out "$env:RUNNER_TEMP/easl-proof"
+      - name: Select MSVC Rust and FXC
+        run: |
+          $out = "$env:RUNNER_TEMP/easl-proof/build-environment.txt"
+          "revision=$env:GITHUB_SHA" | Tee-Object -FilePath $out
+          rustup toolchain install 1.100.0-x86_64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE -eq 0) { $rust = '1.100.0-x86_64-pc-windows-msvc' }
+          else { $rust = 'stable-x86_64-pc-windows-msvc' }
+          "RUSTUP_TOOLCHAIN=$rust" >> $env:GITHUB_ENV
+          rustc "+$rust" -vV | Tee-Object -FilePath $out -Append
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $kit = "${env:ProgramFiles(x86)}/Windows Kits/10/bin"
+          $fxc = Get-ChildItem "$kit/*/x64/fxc.exe" | Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
+          if (!$fxc) { throw 'No x64 fxc.exe in Windows SDK' }
+          "GPUI_FXC_PATH=$($fxc.FullName)" >> $env:GITHUB_ENV
+          "FXC $($fxc.FullName) version=$($fxc.VersionInfo.FileVersion)" | Tee-Object -FilePath $out -Append
+      - name: Build pinned GPUI in release mode
+        run: |
+          cargo build --release --locked -j 4
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $shader = Get-ChildItem target/release/build/gpui_windows-*/out/shaders_bytes.rs
+          if (!$shader) { throw 'No generated Direct3D shader bytecode' }
+          $shader | Get-FileHash | Format-List | Out-String | Tee-Object -FilePath "$env:RUNNER_TEMP/easl-proof/shader-bytecode.txt"
+      - name: Drive native scenes with Windows input
+        run: ./probe.ps1 -Stage Scenes -Out "$env:RUNNER_TEMP/easl-proof" -Exe ./target/release/easl-windows-spike.exe
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: easl-windows-proof
+          path: ${{ runner.temp }}/easl-proof
+          retention-days: 30
