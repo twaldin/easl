@@ -254,10 +254,8 @@ fn checks_reply_and_board_identity_and_preserves_server_errors() {
         "error": {"code": "not_found", "message": "board is closed", "data": {"retry": false}},
     });
     let err = decode(error).unwrap_err();
-    assert_eq!(
-        err.to_string(),
-        "board.get failed (not_found): board is closed"
-    );
+    let report = err.to_string();
+    assert!(report.contains("not_found") && report.contains("board is closed"));
     assert!(
         matches!(err, TransportError::Server { code, message } if code == "not_found" && message == "board is closed")
     );

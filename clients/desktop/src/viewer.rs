@@ -1,10 +1,12 @@
-use crate::Launch;
-use easl_desktop::{BoardObject, Camera, Frame, Kind, Scene};
+use crate::{Launch, Source};
+use easl_desktop::{
+    BoardObject, BoardUpdate, Camera, Frame, Kind, Scene, TransportError, follow_board, read_reply,
+};
 use gpui::{
-    App, Context, Div, Entity, FocusHandle, MouseButton, Pixels, Point, Render, Subscription,
+    App, Context, Div, Entity, FocusHandle, MouseButton, Pixels, Point, Render, Subscription, Task,
     Window, div, prelude::*, px, rgb,
 };
-use std::{path::Path, time::Instant};
+use std::path::{Path, PathBuf};
 
 const FOOTER: f64 = 44.;
 const BOARD: u32 = 0x15181e;
@@ -15,10 +17,14 @@ const INK: u32 = 0xf0f2f6;
 const MUTED: u32 = 0xc0c7d3;
 const ACCENT: u32 = 0xa4c9ff;
 const DRAWING: u32 = 0x6b7380;
+const STALE: u32 = 0xffc68b;
 const ZOOM_SCROLL_STEP: f64 = 48.;
 
 pub(crate) struct Viewer {
-    board: BoardState,
+    scene: Option<Scene>,
+    availability: Availability,
+    live_source: Option<(PathBuf, String)>,
+    updates: Option<Task<()>>,
     camera: Camera,
     selection: Option<String>,
     keyboard: FocusHandle,
@@ -28,10 +34,37 @@ pub(crate) struct Viewer {
     _activation: Subscription,
 }
 
-enum BoardState {
-    Loading,
-    Ready(Scene),
+enum Availability {
+    Connecting,
+    Captured,
+    Live,
+    Closed,
+    Unavailable(String),
+    Disconnected(String),
     Failed(String),
+}
+
+impl Availability {
+    fn badge(&self, scene: Option<&Scene>) -> (&'static str, u32) {
+        match self {
+            Self::Connecting if scene.is_some() => ("Stale: reconnecting…", STALE),
+            Self::Connecting => ("Opening…", INK),
+            Self::Captured if scene.is_some_and(|scene| scene.closed) => {
+                ("Captured snapshot (host closed board)", INK)
+            }
+            Self::Captured => ("Captured snapshot", INK),
+            Self::Live => ("Live", INK),
+            Self::Closed if scene.is_none() => ("Board closed", STALE),
+            Self::Closed => ("Stale: board closed", STALE),
+            Self::Unavailable(_) if scene.is_some() => {
+                ("Stale: board unavailable · R: Retry", STALE)
+            }
+            Self::Unavailable(_) => ("Board unavailable · R: Retry", STALE),
+            Self::Disconnected(_) if scene.is_none() => ("Disconnected · R: Retry", STALE),
+            Self::Disconnected(_) => ("Stale: disconnected · R: Retry", STALE),
+            Self::Failed(_) => ("No board loaded", STALE),
+        }
+    }
 }
 
 pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<Viewer> {
@@ -45,36 +78,11 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
                 viewer.zoom_scroll = 0.;
             }
         });
-        let load = cx.background_executor().spawn(async move {
-            let start = Instant::now();
-            match launch.read() {
-                Ok(snapshot) => {
-                    eprintln!(
-                        "board.get loaded board={} revision={} objects={} elapsed_ms={:.3}",
-                        snapshot.board,
-                        snapshot.revision,
-                        snapshot.objects.len(),
-                        start.elapsed().as_secs_f64() * 1000.,
-                    );
-                    BoardState::Ready(Scene::from_snapshot(snapshot))
-                }
-                Err(err) => {
-                    eprintln!("board.get failed: {err}");
-                    BoardState::Failed(err)
-                }
-            }
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let board = load.await;
-            let _ = this.update_in(cx, |viewer, window, cx| {
-                viewer.board = board;
-                viewer.fit_board(viewport(window));
-                cx.notify();
-            });
-        })
-        .detach();
-        Viewer {
-            board: BoardState::Loading,
+        let mut viewer = Viewer {
+            scene: None,
+            availability: Availability::Connecting,
+            live_source: None,
+            updates: None,
             camera: Camera::default(),
             selection: None,
             keyboard,
@@ -82,7 +90,17 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
             drag: None,
             zoom_scroll: 0.,
             _activation: activation,
+        };
+        match launch.source {
+            Source::Socket(socket) => {
+                viewer.live_source = Some((socket, launch.board));
+                viewer.connect(window, cx);
+            }
+            Source::Reply(path) => {
+                viewer.updates = Some(Viewer::load_capture(path, launch.board, window, cx));
+            }
         }
+        viewer
     })
 }
 
@@ -199,10 +217,104 @@ fn short_line(text: &str) -> String {
 }
 
 impl Viewer {
-    fn object_at(&self, point: [f64; 2]) -> Option<&BoardObject> {
-        let BoardState::Ready(scene) = &self.board else {
-            return None;
+    fn read_error(err: TransportError) -> String {
+        eprintln!("board.get failed: {err}");
+        err.to_string()
+    }
+
+    fn load_capture(
+        path: PathBuf,
+        board: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        let load = cx.background_executor().spawn(async move {
+            read_reply(&path, &board)
+                .map(Scene::from_snapshot)
+                .map_err(Self::read_error)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = load.await;
+            let _ = this.update_in(cx, |viewer, window, cx| {
+                viewer.availability = match result {
+                    Ok(scene) => {
+                        viewer.install(scene, viewport(window));
+                        Availability::Captured
+                    }
+                    Err(error) => Availability::Failed(error),
+                };
+                cx.notify();
+            });
+        })
+    }
+
+    fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((socket, board)) = self.live_source.clone() else {
+            return;
         };
+        self.availability = Availability::Connecting;
+        let (send, receive) = smol::channel::bounded(1);
+        let worker = cx.background_executor().spawn(async move {
+            follow_board(&socket, &board, send).await.map_err(|err| {
+                eprintln!("board stream failed: {err}");
+                if matches!(err, TransportError::UnsupportedSocket) {
+                    Availability::Failed(err.to_string())
+                } else {
+                    Availability::Disconnected(err.to_string())
+                }
+            })
+        });
+        self.updates = Some(cx.spawn_in(window, async move |this, cx| {
+            while let Ok(update) = receive.recv().await {
+                if this
+                    .update_in(cx, |viewer, window, cx| {
+                        viewer.availability = match update {
+                            BoardUpdate::Sample(scene) => {
+                                let closed = scene.closed;
+                                viewer.install(scene, viewport(window));
+                                if closed {
+                                    Availability::Closed
+                                } else {
+                                    Availability::Live
+                                }
+                            }
+                            BoardUpdate::Revalidated => Availability::Live,
+                            BoardUpdate::Closed => Availability::Closed,
+                            BoardUpdate::Unavailable(err) => {
+                                Availability::Unavailable(err.to_string())
+                            }
+                        };
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            if let Err(availability) = worker.await {
+                let _ = this.update_in(cx, |viewer, _, cx| {
+                    viewer.availability = availability;
+                    cx.notify();
+                });
+            }
+        }));
+    }
+
+    fn install(&mut self, scene: Scene, viewport: Frame) {
+        if self
+            .selection
+            .as_ref()
+            .is_some_and(|selected| !scene.objects.iter().any(|object| &object.id == selected))
+        {
+            self.selection = None;
+        }
+        if self.scene.replace(scene).is_none() {
+            self.fit_board(viewport);
+        }
+    }
+
+    fn object_at(&self, point: [f64; 2]) -> Option<&BoardObject> {
+        let scene = self.scene.as_ref()?;
         scene.objects.iter().rev().find(|object| {
             if drawing(&object.kind) {
                 return false;
@@ -218,7 +330,7 @@ impl Viewer {
     }
 
     fn fit_board(&mut self, viewport: Frame) {
-        let BoardState::Ready(scene) = &self.board else {
+        let Some(scene) = &self.scene else {
             return;
         };
         let mut frames = scene.objects.iter().filter_map(BoardObject::drawable_frame);
@@ -247,22 +359,19 @@ impl Viewer {
         );
     }
 
-    fn draw_board(&self, viewport: Frame) -> (Div, String) {
+    fn draw_board(&self, viewport: Frame, label: &str) -> (Div, String) {
         let scene = div().relative().flex_1().overflow_hidden().bg(rgb(BOARD));
-        let board = match &self.board {
-            BoardState::Ready(board) => board,
-            BoardState::Loading => {
-                return (
-                    scene.child(message("Opening board…", "Reading its snapshot", 0x212631)),
-                    "Read only".into(),
-                );
-            }
-            BoardState::Failed(err) => {
-                return (
-                    scene.child(message("Could not read board", err, 0x36262c)),
-                    "Read only · No board loaded".into(),
-                );
-            }
+        let Some(board) = &self.scene else {
+            let notice = match &self.availability {
+                Availability::Unavailable(err)
+                | Availability::Disconnected(err)
+                | Availability::Failed(err) => message("Could not read board", err, 0x36262c),
+                Availability::Closed => {
+                    message("Host closed board", "Waiting for it to reopen", 0x212631)
+                }
+                _ => message("Opening board…", "Reading its snapshot", 0x212631),
+            };
+            return (scene.child(notice), format!("Read only   ·   {label}"));
         };
         let zoom = self.camera.zoom();
         let mut in_view = 0;
@@ -286,11 +395,6 @@ impl Viewer {
             .file_name()
             .and_then(|part| part.to_str())
             .unwrap_or(&board.board);
-        let closed = if board.closed {
-            " · Host closed board"
-        } else {
-            ""
-        };
         let percent = zoom * 100.;
         let (limit, decimals) = if percent < 0.1 {
             ("<", 1)
@@ -301,9 +405,9 @@ impl Viewer {
         };
         let percent = percent.max(0.1);
         let mut status = format!(
-            "{}   ·   Read only{}   ·   Rev {}   ·   {limit}{percent:.decimals$}%   ·   {} of {} in view",
+            "Read only   ·   {}   ·   {}   ·   Rev {}   ·   {limit}{percent:.decimals$}%   ·   {} of {} in view",
+            label,
             short_line(title),
-            closed,
             board.revision,
             in_view,
             board.objects.len()
@@ -341,7 +445,8 @@ fn message(title: &'static str, detail: &str, background: u32) -> Div {
 
 impl Render for Viewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (board, status) = self.draw_board(viewport(window));
+        let (label, status_color) = self.availability.badge(self.scene.as_ref());
+        let (board, status) = self.draw_board(viewport(window), label);
         div()
             .size_full()
             .flex()
@@ -362,6 +467,9 @@ impl Render for Viewer {
                     "up" => viewer.camera.pan([0., 64.]),
                     "down" => viewer.camera.pan([0., -64.]),
                     "escape" => viewer.selection = None,
+                    "r" if !event.is_held && matches!(viewer.availability, Availability::Disconnected(_) | Availability::Unavailable(_)) => {
+                        viewer.connect(window, cx);
+                    }
                     "q" => window.remove_window(),
                     _ => return,
                 }
@@ -454,7 +562,7 @@ impl Render for Viewer {
                     .bg(rgb(0x212631))
                     .px_3()
                     .pt_1()
-                    .child(div().truncate().text_size(px(13.)).child(status))
+                    .child(div().truncate().text_size(px(13.)).text_color(rgb(status_color)).child(status))
                     .child(
                         div()
                             .truncate()
@@ -467,5 +575,34 @@ impl Render for Viewer {
                             }),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_scene_badges_distinguish_close_conflict_and_disconnect() {
+        let scene = Scene {
+            board: "brd_fixture".into(),
+            root: "/fixture".into(),
+            revision: 12,
+            closed: false,
+            objects: vec![],
+        };
+        for (state, text) in [
+            (Availability::Closed, "Stale: board closed"),
+            (
+                Availability::Unavailable("board is closing".into()),
+                "Stale: board unavailable · R: Retry",
+            ),
+            (
+                Availability::Disconnected("socket closed".into()),
+                "Stale: disconnected · R: Retry",
+            ),
+        ] {
+            assert_eq!(state.badge(Some(&scene)), (text, STALE));
+        }
     }
 }
