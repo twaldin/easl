@@ -409,6 +409,7 @@ int main(int argc, char* argv[]) {
     settings.no_sandbox = false;
     settings.windowless_rendering_enabled = true;
     CefString(&settings.root_cache_path) = std::string(output) + "/cache";
+    CefString(&settings.log_file) = std::string(output) + "/cef.log";
     const CefRefPtr<Client> client = new Client(frame_fd);
     const CefRefPtr<App> app = new App(client, sentinel);
     if (!CefInitialize(CefMainArgs(argc, argv), settings, app, nullptr)) {

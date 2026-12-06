@@ -48,6 +48,7 @@ set -eu
 cd "$1"
 root=$(pwd -P)
 app="$root/EaslMacSandboxScene.app"
+broker="$root/EaslCefProof.app"
 exe="$app/Contents/MacOS/EaslMacSandboxScene"
 out="$root/evidence"
 mkdir "$out"
@@ -65,10 +66,11 @@ done
   uptime
   shasum -a 256 -c app.sha256
   codesign --verify --deep --strict --verbose=2 "$app"
+  codesign --verify --deep --strict --verbose=2 "$broker"
 } > "$out/environment.log" 2>&1
 printf 'easl synthetic renderer sandbox sentinel\n' > "$root/sentinel"
 EASL_GUI_GUEST=agent-gui EASL_SCENE_OUTPUT="$out" EASL_CEF_SENTINEL="$root/sentinel" \
-  EASL_CEF_BROKER="$app/Contents/Frameworks/EaslCefProof.app/Contents/MacOS/EaslCefProof" RUST_BACKTRACE=1 \
+  EASL_CEF_BROKER="$broker/Contents/MacOS/EaslCefProof" RUST_BACKTRACE=1 \
   /usr/bin/perl -e 'alarm shift; exec @ARGV or die $!;' 95 "$exe" > "$out/scene.log" 2>&1 &
 pid=$!
 printf 'owned_app_pid=%s\n' "$pid" >> "$out/environment.log"

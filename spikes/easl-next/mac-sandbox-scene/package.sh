@@ -4,7 +4,7 @@ h=$1
 src=$h/src
 name=EaslMacSandboxScene
 app="$h/$name.app"
-broker="$app/Contents/Frameworks/EaslCefProof.app"
+broker="$h/EaslCefProof.app"
 frameworks="$broker/Contents/Frameworks"
 framework="$frameworks/Chromium Embedded Framework.framework"
 mkdir -p "$app/Contents/MacOS" "$broker/Contents/MacOS" "$framework/Versions/A"
@@ -55,6 +55,7 @@ plist "$app" "$name" ''
 cp "$h/target/release/easl-mac-sandbox-scene" "$app/Contents/MacOS/$name"
 codesign --force --sign - "$app"
 codesign --verify --deep --strict --verbose=2 "$app"
+codesign --verify --deep --strict --verbose=2 "$broker"
 otool -L "$app/Contents/MacOS/$name" "$broker/Contents/MacOS/EaslCefProof" "$h/cef-helper"
-(cd "$h" && shasum -a 256 "$name.app/Contents/MacOS/$name" "$name.app/Contents/Frameworks/EaslCefProof.app/Contents/MacOS/EaslCefProof" > app.sha256)
-(cd "$h" && tar -cf app.tar "$name.app" app.sha256)
+(cd "$h" && shasum -a 256 "$name.app/Contents/MacOS/$name" "EaslCefProof.app/Contents/MacOS/EaslCefProof" > app.sha256)
+(cd "$h" && tar -cf app.tar "$name.app" EaslCefProof.app app.sha256)
