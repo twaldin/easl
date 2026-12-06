@@ -367,6 +367,11 @@ impl Render for Scene {
                         && let Some(text) = &event.keystroke.key_char
                         && let Some(host) = &this.browser
                     {
+                        println!(
+                            "GPUI_BROWSER_CHAR pose={} units={}",
+                            this.pose.name(),
+                            text.encode_utf16().count()
+                        );
                         for character in text.encode_utf16() {
                             host.send_key_event(Some(&KeyEvent {
                                 type_: KeyEventType::CHAR,

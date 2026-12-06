@@ -177,14 +177,14 @@ function Observe-Animation($pose) {
 
 function Drive-Pose($pose, [int]$index, [double]$previousScroll) {
     $name = $pose.Name
-    $focus = Page-Point $pose 100 52
+    $focus = Page-Point $pose $pose.FieldX 52
     $cover = Page-Point $pose 255 125 'd93e57'
     $exposed = Page-Point $pose $pose.CornerX $pose.CornerY
     $wheel = Page-Point $pose 100 170
     $pointer = 2 * $index - 1
     $pointerMarker = Page-Point $pose 178 47 (Marker-Color $pointer)
-    Invoke-Action "$name-focus" { Mouse $focus.X $focus.Y } @("^WEB pointer n=$pointer x=100 y=52 trusted=true\r?$") 1 @($pointerMarker) -Marker | Out-Null
-    Invoke-Action "$name-type" { Assert-Foreground; [WinProbe]::TypeSpike() } @("^WEB typed n=$index trusted=true\r?$") 1 @(
+    Invoke-Action "$name-focus" { Mouse $focus.X $focus.Y } @("^WEB pointer n=$pointer x=$($pose.FieldX) y=52 trusted=true\r?$") 1 @($pointerMarker) -Marker | Out-Null
+    Invoke-Action "$name-type" { Assert-Foreground; [WinProbe]::TypeSpike() } @("^WEB typed n=$index field=$($pose.Field) trusted=true\r?$") 1 @(
         (Page-Point $pose 178 67 (Marker-Color $index))
     ) -Marker | Out-Null
     Invoke-Action "$name-covered" { Mouse $cover.X $cover.Y } @('^NATIVE_CARD_CLICK\r?$') 1 @(
@@ -299,8 +299,8 @@ try {
     Await-Log '^WEB raf-ready\r?$' 12 | Out-Null
     Await-Log '^POSE full\r?$' | Out-Null
     $badge = '{0:x6}' -f ($rendererId -band 0xffffff)
-    $full = @{ Name = 'full'; X = 54; Y = 112; Scale = 1; CornerX = 226; CornerY = 93 }
-    $panned = @{ Name = 'panned'; X = -10; Y = 154; Scale = 0.5; CornerX = 228; CornerY = 94 }
+    $full = @{ Name = 'full'; X = 54; Y = 112; Scale = 1; CornerX = 226; CornerY = 93; Field = 'first'; FieldX = 100 }
+    $panned = @{ Name = 'panned'; X = -10; Y = 154; Scale = 0.5; CornerX = 228; CornerY = 94; Field = 'second'; FieldX = 254 }
     $small = @{ X = 54; Y = 112; Scale = 0.1 }
     $fullPixels = @(
         (Point 16 90 '182239'), (Point 54 112 '253550'),

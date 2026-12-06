@@ -6,7 +6,8 @@
   * { box-sizing: border-box; }
   body { margin: 0; min-height: 1500px; color: white; background: #1c766a; font: 16px system-ui; }
   header { position: sticky; top: 0; height: 90px; padding: 12px; background: #1c766a; }
-  input { position: absolute; left: 12px; top: 42px; width: 140px; height: 24px; }
+  input { position: absolute; left: 84px; top: 42px; width: 74px; height: 24px; }
+  #second { left: 218px; }
   #track { position: absolute; width: 96px; top: 12px; left: 292px; }
   #dot { display: block; width: 18px; height: 18px; background: #ffe43b; animation: move 1s linear infinite alternate; }
   @keyframes move { to { transform: translateX(78px); } }
@@ -18,7 +19,8 @@
   p { padding-left: 14px; }
 </style>
 <header>Live browser tile
-  <input id="entry" aria-label="Type in this tile" placeholder="Type here" autocomplete="off" spellcheck="false">
+  <input id="first" aria-label="First text field" placeholder="First" autocomplete="off" spellcheck="false">
+  <input id="second" aria-label="Second text field" placeholder="Second" autocomplete="off" spellcheck="false">
   <i class="marker" id="pid" title="Renderer PID color"></i>
   <i class="marker" id="pointer" title="Pointer receipt"></i>
   <i class="marker" id="typed" title="Typing receipt"></i>
@@ -34,10 +36,14 @@
     document.getElementById('pid').style.background = '#' + (window.proofRendererPid & 0xffffff).toString(16).padStart(6, '0');
   }
   let pointer = 0, typed = 0, wheel = 0, scrolled = 0;
-  document.getElementById('entry').addEventListener('input', e => {
-    if (e.target.value !== 'spike'.repeat(typed + 1)) return;
+  document.querySelector('header').addEventListener('input', e => {
+    const { id, value } = e.target;
+    if (value !== 'spike') {
+      send(`edit-progress field=${id} length=${value.length} prefix=${'spike'.startsWith(value)}`);
+      return;
+    }
     mark('typed', ++typed);
-    send(`typed n=${typed} trusted=${e.isTrusted}`);
+    send(`typed n=${typed} field=${id} trusted=${e.isTrusted}`);
   });
   window.addEventListener('pointerdown', e => {
     mark('pointer', ++pointer);
