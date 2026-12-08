@@ -3,7 +3,8 @@ package mention
 import "github.com/twaldin/easl/easld/internal/model"
 
 // Index is what a board keeps of its objects for a render's freeze to find without walking
-// them: every object's frame, each object's arrows (those with an end on it), the arrows with no
+// them: every object's frame but an arrow's (a shape neither encloses nor lies on an arrow;
+// arrows are found by their ends), each object's arrows (those with an end on it), the arrows with no
 // end on an object (loose) by their points, and the groups. A board keeps it as its objects
 // change (Add, Remove).
 type Index struct {
@@ -26,7 +27,9 @@ func NewIndex() Index {
 
 // Add indexes o, as it now is on the board.
 func (x *Index) Add(o model.Object) {
-	x.frames[o.ID] = o.Frame
+	if o.Type != model.Arrow {
+		x.frames[o.ID] = o.Frame
+	}
 	switch o.Type {
 	case model.Group:
 		x.groups[o.ID] = true

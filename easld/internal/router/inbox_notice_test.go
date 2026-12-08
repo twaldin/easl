@@ -3775,3 +3775,33 @@ func TestShapesCentredAlikeArePartedByTheirEdges(t *testing.T) {
 		t.Fatalf("the poll delivered %d", len(got))
 	}
 }
+
+// A shape mentioned on a board of 40,000 arrows between points, each starting on its right or
+// bottom edge: none can be its inner arrow, none is copied, and the poll holds the lock under
+// 20 ms.
+func TestArrowsOnAShapesFarEdgesAreNotCopied(t *testing.T) {
+	f := newFixture(t)
+	objects := []model.Object{
+		{ID: "obj_host", Type: model.Terminal, Frame: model.Frame{W: 600, H: 400}, Props: map[string]any{}},
+		{ID: "obj_shape", Type: model.Shape, Frame: model.Frame{X: 1000, Y: 1000, W: 400, H: 400}, Props: map[string]any{"kind": "rect"}},
+	}
+	for i := range 40_000 {
+		x, y := 1400.0, 1000+float64(i%400)
+		if i%2 == 1 {
+			x, y = 1000+float64(i%400), 1400
+		}
+		objects = append(objects, model.Object{ID: fmt.Sprintf("obj_r%05d", i), Type: model.Arrow, Frame: model.Frame{X: x, Y: y, W: 100, H: 100},
+			Props: map[string]any{"from": map[string]any{"point": []any{x, y}}, "to": map[string]any{"point": []any{x + 100, y + 100}}}})
+	}
+	id := bigBoard(f, "edges", objects)
+	f.result("agent.report", map[string]any{"tile": "obj_host", "kind": "omp", "state": "idle", "protocol": 1.0})
+	queueMentions(f, id, "obj_host", map[string]any{"kind": "object", "object": "obj_shape"})
+	stall, got := pollInbox(f, "obj_host")
+	t.Logf("the poll held the lock %v", stall)
+	if !raceDetector && stall >= 20*time.Millisecond {
+		t.Fatalf("the poll held the lock %v", stall)
+	}
+	if len(got) != 1 || strings.Contains(got[0]["context"].(string), "inner arrow") {
+		t.Fatalf("the poll delivered %.300v", got)
+	}
+}

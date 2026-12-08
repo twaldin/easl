@@ -849,10 +849,22 @@ func (t *frameTree) meetsExtent(e extent) bool {
 	return t.low.meetsExtent(e) || t.high.meetsExtent(e)
 }
 
-// contains: one of the tree's frames' extents holds the point, edges included (a superset of
-// rectContainsPoint).
+// contains: one of the tree's frames holds the point as the render takes it
+// (rectContainsPoint: its right and bottom edges, and any frame of no extent, hold none);
+// nodes are passed over by their extents, edges included.
 func (t *frameTree) contains(x, y float64) bool {
-	return t.meetsExtent(extent{x, y, x, y})
+	if !t.bounds.meets(extent{x, y, x, y}) {
+		return false
+	}
+	if t.low == nil {
+		for _, f := range t.frames {
+			if rectContainsPoint(f, x, y) {
+				return true
+			}
+		}
+		return false
+	}
+	return t.low.contains(x, y) || t.high.contains(x, y)
 }
 
 // frozenLabels is what Label reads of b for targets, as it is now: the objects they name.

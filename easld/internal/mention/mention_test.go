@@ -880,3 +880,28 @@ func TestAnArrowAtAnotherArrowsEndBringsItsOwnEnds(t *testing.T) {
 		t.Fatalf("took %d objects, %s among them: %v", len(got), arrows[2].ID, ok)
 	}
 }
+
+// Arrows between points, one starting on a shape's right edge, one on its bottom edge, one
+// inside it: only the one inside can be the shape's inner arrow, and freeze takes it alone
+// besides the shape (a shape drawn right to left holds no point, as the render takes it).
+func TestLooseArrowsOnAShapesFarEdgesAreLeftOut(t *testing.T) {
+	b := newBoard(t)
+	shape := b.create(model.Shape, map[string]any{"kind": "rect"}, frame(0, 0, 100, 100))
+	inverted := b.create(model.Shape, map[string]any{"kind": "rect"}, frame(400, 0, -100, 100))
+	loose := func(x, y float64) model.Object {
+		return b.create(model.Arrow, map[string]any{"from": map[string]any{"point": []any{x, y}}, "to": map[string]any{"point": []any{x + 500, y + 500}}}, frame(x, y, 500, 500))
+	}
+	loose(100, 50)
+	loose(50, 100)
+	loose(350, 50)
+	inside := loose(50, 50)
+	got := freeze(b, []map[string]any{{"kind": "object", "object": shape.ID}, {"kind": "object", "object": inverted.ID}}).objects
+	for id := range got {
+		if b.objects[id].Type == model.Arrow && id != inside.ID {
+			t.Fatalf("took arrow %s at %v", id, b.objects[id].Props["from"])
+		}
+	}
+	if _, ok := got[inside.ID]; !ok {
+		t.Fatal("left out the arrow inside the shape")
+	}
+}
