@@ -10,12 +10,13 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 )
 
 // GitError is why `RunGit` failed (GitRunner.swift GitError).
 type GitError struct {
-	// Kind: "launch", "failed", "outputTooLarge", "timedOut".
+	// Kind: "launch", "failed", "outputTooLarge", "timedOut", "cancelled".
 	Kind   string
 	Status int
 	Stderr string
@@ -44,14 +45,26 @@ var gitTimeout = 10 * time.Second
 // git's stderr; more than maxOutput bytes (0: no limit) or running past timeout (0: gitTimeout)
 // stop git.
 func RunGit(args []string, dir string, allowed []int, maxOutput int, timeout time.Duration) ([]byte, error) {
-	gitSlots <- struct{}{}
+	return RunGitContext(context.Background(), args, dir, allowed, maxOutput, timeout)
+}
+
+// RunGitContext is RunGit until parent ends: waiting for a git slot stops, and git and every
+// process it started (its process group) are killed ("cancelled").
+func RunGitContext(parent context.Context, args []string, dir string, allowed []int, maxOutput int, timeout time.Duration) ([]byte, error) {
+	select {
+	case gitSlots <- struct{}{}:
+	case <-parent.Done():
+		return nil, &GitError{Kind: "cancelled"}
+	}
 	defer func() { <-gitSlots }()
 	if timeout <= 0 {
 		timeout = gitTimeout
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-c", "core.quotepath=off", "--no-pager"}, args...)...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	// A process git started (a hook, ssh) may outlive it holding its output open; don't wait
 	// for that past the kill.
 	cmd.WaitDelay = time.Second
@@ -68,6 +81,9 @@ func RunGit(args []string, dir string, allowed []int, maxOutput int, timeout tim
 	}
 	if ctx.Err() == context.DeadlineExceeded {
 		return nil, &GitError{Kind: "timedOut"}
+	}
+	if parent.Err() != nil {
+		return nil, &GitError{Kind: "cancelled"}
 	}
 	status := 0
 	if err != nil {

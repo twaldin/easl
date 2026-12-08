@@ -1,6 +1,7 @@
 package mention
 
 import (
+	"context"
 	"regexp"
 	"sort"
 	"strconv"
@@ -58,7 +59,7 @@ func lineTitle(line string, b BoardView) string {
 	if len(line) <= inlineTitleBytes {
 		return PlainTextOfLine(line)
 	}
-	return read(b, readKey{kind: readTitle, path: line}, func() string { return PlainTextOfLine(line) })
+	return read(b, readKey{kind: readTitle, path: line}, func(context.Context) string { return PlainTextOfLine(line) })
 }
 
 func str(props map[string]any, key string) (string, bool) {

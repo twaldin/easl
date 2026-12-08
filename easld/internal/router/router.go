@@ -6,6 +6,7 @@
 package router
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -50,6 +51,8 @@ type Conn interface {
 	IsOpen() bool
 	// Done is closed when the connection closes.
 	Done() <-chan struct{}
+	// Context ends once the connection closes or its server begins closing.
+	Context() context.Context
 	// Go runs f on a goroutine of the connection's own, which its server waits for on close as
 	// it does for a request's; false, f not run, once the connection or server is closing.
 	Go(f func()) bool
@@ -71,6 +74,8 @@ type Router struct {
 	// hasn't acked yet; offered again once that poll's connection closes.
 	messageHolds map[messageHold]holder
 	pollSeq      uint64
+	// watched: the connections holding messages whose close releaseClosed waits for (watchHolds).
+	watched map[Conn]bool
 	// inboxWaiters are agent.inbox long polls waiting for a message to their terminal.
 	inboxWaiters []*inboxWaiter
 	// prepared are renderings made ahead, with their reads let go of the lock, that inboxResult
@@ -78,7 +83,7 @@ type Router struct {
 	// poll's own (readInbox). Nil otherwise.
 	prepared map[messageHold]preparedItem
 	// fetch makes a Reads' reads with the lock let go ((*mention.Reads).Fetch).
-	fetch func(reads *mention.Reads, done <-chan struct{})
+	fetch func(reads *mention.Reads, ctx context.Context)
 	// restarts: the terminals agent.restart is having a client kill and relaunch, each with
 	// the restart (a number from restartSeq) that holds it. Until it is done nothing reaches the
 	// terminal: agent.prompt is refused, agent.inbox offers nothing, another restart is refused.
@@ -121,7 +126,7 @@ type Router struct {
 // New is a router over reg; it observes every board's events (agent.wait), and measures the
 // text of reg's boards through its clients.
 func New(reg *board.Registry) *Router {
-	r := &Router{reg: reg, clients: clients.New(), pendingPrompts: map[string]time.Time{}, messageHolds: map[messageHold]holder{}, restarts: map[string]uint64{}, closing: map[string]*boardClose{}, typing: map[string]int{}, diagrams: map[string]*diagramJob{},
+	r := &Router{reg: reg, clients: clients.New(), pendingPrompts: map[string]time.Time{}, messageHolds: map[messageHold]holder{}, watched: map[Conn]bool{}, restarts: map[string]uint64{}, closing: map[string]*boardClose{}, typing: map[string]int{}, diagrams: map[string]*diagramJob{},
 		cmux: map[string]*cmuxSocket{}, adopted: map[string]int{},
 		FirstReportGrace: 15 * time.Second, PromptStartGrace: 60 * time.Second, fetch: (*mention.Reads).Fetch}
 	r.promptEpoch = newPromptEpoch()

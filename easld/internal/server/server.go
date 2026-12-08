@@ -7,6 +7,7 @@ package server
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -98,6 +99,9 @@ type Conn struct {
 	stopping bool
 	// serving is the server's count of request-handling goroutines (see Go).
 	serving *sync.WaitGroup
+	// ctx ends once the connection closes or its server begins closing (see Context).
+	ctx    context.Context
+	cancel context.CancelFunc
 
 	done    chan struct{} // closed once the connection is closed (see Done)
 	written chan struct{} // closed when the writer has finished and the socket is closed
@@ -164,6 +168,7 @@ type unanswered struct {
 
 func newConn(nc net.Conn, l limits) *Conn {
 	c := &Conn{nc: nc, limits: l, open: true, done: make(chan struct{}), written: make(chan struct{})}
+	c.ctx, c.cancel = context.WithCancel(context.Background())
 	c.wake = sync.NewCond(&c.mu)
 	c.inbox.ready = sync.NewCond(&c.inbox.mu)
 	c.inbox.room = sync.NewCond(&c.inbox.mu)
@@ -181,6 +186,10 @@ func (c *Conn) IsOpen() bool {
 // Done is closed when the connection closes (the peer left, it fell too far behind, or the
 // server closed), so holders of a Conn (event subscribers, waiters) can let go of it.
 func (c *Conn) Done() <-chan struct{} { return c.done }
+
+// Context ends once the connection closes or its server begins closing: work for the peer
+// (reads, subprocesses) stops then rather than hold up Close.
+func (c *Conn) Context() context.Context { return c.ctx }
 
 // Go runs f on a goroutine Close waits for as it waits for request handlers: the work a
 // deferred reply does once woken. false, f not run, once the connection is closed or the
@@ -299,6 +308,7 @@ func (c *Conn) close(hard bool) {
 	c.open = false
 	c.mu.Unlock()
 	if first {
+		c.cancel()
 		close(c.done)
 		if uc, ok := c.nc.(interface{ CloseRead() error }); ok {
 			uc.CloseRead()
@@ -473,6 +483,7 @@ func (c *Conn) stopReading() {
 	c.mu.Lock()
 	c.stopping = true
 	c.mu.Unlock()
+	c.cancel()
 	if uc, ok := c.nc.(interface{ CloseRead() error }); ok {
 		uc.CloseRead()
 	}

@@ -1,6 +1,7 @@
 package mention
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -304,17 +305,17 @@ func codeText(path string, side, commit *string, b BoardView) ([]string, string)
 	if commit != nil && (side == nil || *side != "new") {
 		k.commit, k.pinned = *commit, true
 	}
-	got := read(b, k, func() codeRead {
-		lines, failure := codeLines(k)
+	got := read(b, k, func(ctx context.Context) codeRead {
+		lines, failure := codeLines(ctx, k)
 		return codeRead{lines, failure}
 	})
 	return got.lines, got.failure
 }
 
-func codeLines(k readKey) ([]string, string) {
+func codeLines(ctx context.Context, k readKey) ([]string, string) {
 	file := absolutePath(k.path, k.root)
 	if k.pinned {
-		if text, ok := textAtCommit(file, k.commit); ok {
+		if text, ok := textAtCommit(ctx, file, k.commit); ok {
 			return measure.SideLines(text), ""
 		}
 		return nil, "    (" + k.path + " is not readable at " + measure.CharPrefix(k.commit, 7) + ")"
@@ -328,7 +329,7 @@ func codeLines(k readKey) ([]string, string) {
 
 // imageSize is an image file's natural size (measure.ImageNaturalSize), read through Reads.
 func imageSize(file string, b BoardView) imageRead {
-	return read(b, readKey{kind: readImage, path: file}, func() imageRead {
+	return read(b, readKey{kind: readImage, path: file}, func(context.Context) imageRead {
 		w, h, ok, _ := measure.ImageNaturalSize(file)
 		return imageRead{w, h, ok}
 	})
@@ -337,7 +338,7 @@ func imageSize(file string, b BoardView) imageRead {
 // liveRoot is measure.LiveRoot (git worktrees), read through Reads.
 func liveRoot(ref string, b BoardView) liveRead {
 	root := b.Root()
-	return read(b, readKey{kind: readLive, path: ref, root: root}, func() liveRead {
+	return read(b, readKey{kind: readLive, path: ref, root: root}, func(context.Context) liveRead {
 		path, ok := measure.LiveRoot(ref, root)
 		return liveRead{path, ok}
 	})
@@ -349,20 +350,20 @@ func pathLabel(path string, b BoardView) string {
 	if !strings.HasPrefix(path, "/") {
 		return path
 	}
-	return read(b, readKey{kind: readPathLabel, path: path}, func() string { return measure.PathLabel(path) })
+	return read(b, readKey{kind: readPathLabel, path: path}, func(context.Context) string { return measure.PathLabel(path) })
 }
 
 // read is fetch's value for k. Through Reading it reads nothing: it serves what the Reads
 // hold and notes what they lack (the zero T until then).
-func read[T any](b BoardView, k readKey, fetch func() T) T {
+func read[T any](b BoardView, k readKey, fetch func(context.Context) T) T {
 	v, ok := b.(reading)
 	if !ok {
-		return fetch()
+		return fetch(context.Background())
 	}
 	if got, have := v.reads.have[k]; have {
 		return got.(T)
 	}
-	v.reads.missing[k] = func() any { return fetch() }
+	v.reads.missing[k] = func(ctx context.Context) any { return fetch(ctx) }
 	var zero T
 	return zero
 }
@@ -374,7 +375,7 @@ func read[T any](b BoardView, k readKey, fetch func() T) T {
 // copies little.
 type Reads struct {
 	have    map[readKey]any
-	missing map[readKey]func() any
+	missing map[readKey]func(context.Context) any
 	budget  int
 	spent   int
 	over    bool
@@ -424,7 +425,7 @@ type liveRead struct {
 // NewReads is an empty Reads; budget, when positive, is the most bytes of code lines a render
 // through it takes.
 func NewReads(budget int) *Reads {
-	return &Reads{have: map[readKey]any{}, missing: map[readKey]func() any{}, budget: budget}
+	return &Reads{have: map[readKey]any{}, missing: map[readKey]func(context.Context) any{}, budget: budget}
 }
 
 // Complete: no render through Reading lacked a read since the last Fetch.
@@ -433,16 +434,14 @@ func (r *Reads) Complete() bool { return len(r.missing) == 0 }
 // Overflowed: the last render through Reading stopped at the budget.
 func (r *Reads) Overflowed() bool { return r.over }
 
-// Fetch makes the reads the renders lacked, until done closes (those left still lacking). It
-// touches no board.
-func (r *Reads) Fetch(done <-chan struct{}) {
+// Fetch makes the reads the renders lacked, until ctx ends (a git read it runs is killed, and
+// those left stay lacking). It touches no board.
+func (r *Reads) Fetch(ctx context.Context) {
 	for k, fetch := range r.missing {
-		select {
-		case <-done:
+		if ctx.Err() != nil {
 			return
-		default:
 		}
-		got := fetch()
+		got := fetch(ctx)
 		if code, ok := got.(codeRead); ok && r.budget > 0 {
 			for i, line := range code.lines {
 				code.lines[i] = line[:min(len(line), r.budget)]
@@ -464,7 +463,7 @@ func (r *Reads) LiveRoot(ref, root string) (path string, ok, have bool) {
 		live := got.(liveRead)
 		return live.path, live.ok, true
 	}
-	r.missing[k] = func() any {
+	r.missing[k] = func(context.Context) any {
 		path, ok := measure.LiveRoot(ref, root)
 		return liveRead{path, ok}
 	}
@@ -498,7 +497,7 @@ func charge(b BoardView, n int) bool {
 }
 
 // textAtCommit is GitDiffEngine.text(of:at:): file as of commit (`git cat-file blob`).
-func textAtCommit(file, commit string) (string, bool) {
+func textAtCommit(ctx context.Context, file, commit string) (string, bool) {
 	directory := filepath.Dir(measure.StandardPath(file))
 	for {
 		if info, err := os.Stat(directory); (err == nil && info.IsDir()) || directory == "/" {
@@ -506,7 +505,7 @@ func textAtCommit(file, commit string) (string, bool) {
 		}
 		directory = filepath.Dir(directory)
 	}
-	out, err := measure.RunGit([]string{"rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir", "--git-common-dir"}, directory, nil, 0, 0)
+	out, err := measure.RunGitContext(ctx, []string{"rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir", "--git-common-dir"}, directory, nil, 0, 0)
 	if err != nil {
 		return "", false
 	}
@@ -520,7 +519,7 @@ func textAtCommit(file, commit string) (string, bool) {
 	if strings.HasPrefix(real, toplevel) {
 		relative = real[len(toplevel):]
 	}
-	data, err := measure.RunGit([]string{"cat-file", "blob", "--end-of-options", commit + ":" + relative}, lines[0], nil, 4<<20, 0)
+	data, err := measure.RunGitContext(ctx, []string{"cat-file", "blob", "--end-of-options", commit + ":" + relative}, lines[0], nil, 4<<20, 0)
 	if err != nil {
 		return "", false
 	}
@@ -538,7 +537,7 @@ func noteScan[T any](b BoardView, k readKey, markdown string, scan func(string) 
 	if got, have := v.reads.have[k]; have && got.(noteRead).markdown == markdown {
 		return got.(noteRead).value.(T)
 	}
-	v.reads.missing[k] = func() any { return noteRead{markdown, scan(markdown)} }
+	v.reads.missing[k] = func(context.Context) any { return noteRead{markdown, scan(markdown)} }
 	var zero T
 	return zero
 }

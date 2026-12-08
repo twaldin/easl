@@ -1,6 +1,7 @@
 package router
 
 import (
+	"context"
 	"math"
 	"reflect"
 	"strings"
@@ -42,9 +43,10 @@ func (c *wrappingHTMLClient) Send(value any) bool {
 	return true
 }
 
-func (c *wrappingHTMLClient) IsOpen() bool          { return true }
-func (c *wrappingHTMLClient) Done() <-chan struct{} { return nil }
-func (c *wrappingHTMLClient) Go(f func()) bool      { go f(); return true }
+func (c *wrappingHTMLClient) IsOpen() bool             { return true }
+func (c *wrappingHTMLClient) Done() <-chan struct{}    { return nil }
+func (c *wrappingHTMLClient) Go(f func()) bool         { go f(); return true }
+func (c *wrappingHTMLClient) Context() context.Context { return context.Background() }
 
 func fitOp(method string, params map[string]any) map[string]any {
 	return map[string]any{"method": method, "params": params}

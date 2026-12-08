@@ -1,9 +1,12 @@
 package router
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -143,7 +146,7 @@ func (r *Router) queueMessage(text string, terminal model.Object, b *board.Board
 			return nil, fail(api.CodeUnavailable, "the files %s's mentions name kept changing while easl read them, so nothing was queued; send again", terminal.ID)
 		}
 		r.reg.Mu.Unlock()
-		r.fetch(reads, nil)
+		r.fetch(reads, context.Background())
 		r.reg.Mu.Lock()
 		if b.Revision() != revision {
 			revision = b.Revision()
@@ -305,11 +308,6 @@ func (r *Router) inbox(id any, p map[string]any, c Conn) (any, error) {
 	if hasNoticeAck && (!wakeOnly || protocol < board.PageNoticeProtocol) {
 		return nil, invalid("noticeAck requires wakeOnly: true and protocol ≥ %d", board.PageNoticeProtocol)
 	}
-	for hold, h := range r.messageHolds {
-		if !h.conn.IsOpen() {
-			delete(r.messageHolds, hold)
-		}
-	}
 	delivered := false
 	if ack := strings_(p["ack"]); len(ack) > 0 {
 		delivered = len(b.AckMessages(ack, tile, false)) > 0
@@ -333,6 +331,7 @@ func (r *Router) inbox(id any, p map[string]any, c Conn) (any, error) {
 	if delivered {
 		r.messagesDelivered(tile, b, boolParam(p, "started"))
 	}
+	r.releaseClosed()
 	h := r.newHolder(c)
 	offered := r.offer(tile, b, h, protocol, wakeOnly)
 	if len(offered) > 0 || waitMs == 0 {
@@ -375,8 +374,46 @@ func (r *Router) offer(tile string, b *board.Board, h holder, protocol int, wake
 		}
 		free = append(free, m)
 		r.messageHolds[holdOf(tile, m, wakeOnly)] = h
+		r.watchHolds(h.conn)
 	}
 	return free
+}
+
+// releaseClosed: what polls on connections now closed held goes to the polls waiting for it,
+// oldest first, ahead of any poll still to come.
+func (r *Router) releaseClosed() {
+	var tiles []string
+	for hold, h := range r.messageHolds {
+		if !h.conn.IsOpen() {
+			delete(r.messageHolds, hold)
+			if !slices.Contains(tiles, hold.tile) {
+				tiles = append(tiles, hold.tile)
+			}
+		}
+	}
+	slices.Sort(tiles)
+	for _, tile := range tiles {
+		if b, err := r.boardForObject(tile); err == nil {
+			r.serveInbox(tile, b)
+		}
+	}
+}
+
+// watchHolds: once c closes, what it holds is released (releaseClosed) then and there, not
+// only when another poll comes.
+func (r *Router) watchHolds(c Conn) {
+	done := c.Done()
+	if done == nil || r.watched[c] {
+		return
+	}
+	r.watched[c] = true
+	go func() {
+		<-done
+		r.reg.Mu.Lock()
+		defer r.reg.Mu.Unlock()
+		delete(r.watched, c)
+		r.releaseClosed()
+	}()
 }
 
 // pendingFor is tile's queue as a poll with protocol and wakeOnly reads it: its ordinary
@@ -404,11 +441,12 @@ func (r *Router) readInbox(messages []board.Message, tile string, b *board.Board
 	reads := mention.NewReads(board.InboxBytes)
 	prepared := map[messageHold]preparedItem{}
 	revision := b.Revision()
+	ctx := h.conn.Context()
 	for changes := 0; ; {
-		if !h.conn.IsOpen() {
+		if !h.conn.IsOpen() || ctx.Err() != nil {
 			r.letGo(messages, tile, h, wakeOnly)
 			r.serveInbox(tile, b)
-			return nil, fail(api.CodeUnavailable, "the connection closed")
+			return nil, fail(api.CodeUnavailable, "the connection closed or easld is closing")
 		}
 		if err := r.deliverable(tile, b); err != nil {
 			r.letGo(messages, tile, h, wakeOnly)
@@ -438,7 +476,7 @@ func (r *Router) readInbox(messages []board.Message, tile string, b *board.Board
 			return result, nil
 		}
 		r.reg.Mu.Unlock()
-		r.fetch(reads, h.conn.Done())
+		r.fetch(reads, ctx)
 		r.reg.Mu.Lock()
 		messages = r.stillHeld(messages, tile, b, h, protocol, wakeOnly)
 	}
@@ -539,13 +577,25 @@ func (r *Router) inboxResult(messages []board.Message, tile string, b *board.Boa
 	size := len(`{"messages":[]}`)
 	for i, m := range messages {
 		p, ok := r.prepared[holdOf(tile, m, wakeOnly)]
-		if !ok {
+		switch {
+		case !ok:
 			if wakeOnly && m.HTML != "" {
 				p.item = b.HTMLNotice(m)
 			} else {
 				p.item = b.InboxMessage(m, tile, boards)
 			}
 			p.bytes, p.fits = renderedBytes(p.item)
+		case !wakeOnly || m.HTML == "":
+			// Rendered ahead: its sender's name and address are taken as they are now, as a
+			// sender on another board may have gone, or another taken its name, meanwhile.
+			if from := b.InboxFrom(m, boards); !reflect.DeepEqual(from, p.item["from"]) {
+				item := maps.Clone(p.item)
+				item["from"] = from
+				fits := false
+				p.item = item
+				p.bytes, fits = renderedBytes(item)
+				p.fits = p.fits && fits
+			}
 		}
 		if !p.fits {
 			r.dropUnfit(m, tile, b, wakeOnly)
@@ -667,6 +717,8 @@ func (r *Router) answerWoken(w *inboxWaiter, h holder, messages []board.Message)
 	var result any
 	if err == nil {
 		result, err = r.readInbox(r.stillHeld(messages, w.tile, b, h, w.protocol, w.wakeOnly), w.tile, b, h, w.protocol, w.wakeOnly)
+	} else {
+		r.letGo(messages, w.tile, h, w.wakeOnly)
 	}
 	if err != nil {
 		w.conn.Send(errorReply(w.id, asFailure(err)))

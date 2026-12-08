@@ -1,6 +1,7 @@
 package router
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -21,6 +22,22 @@ type conn struct {
 	closed bool
 	done   chan struct{}
 	work   sync.WaitGroup
+	ctx    context.Context
+	cancel context.CancelFunc
+	// before runs on each of c's own goroutines (Go) ahead of its work.
+	before func()
+}
+
+func (c *conn) Context() context.Context {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.ctx == nil {
+		c.ctx, c.cancel = context.WithCancel(context.Background())
+		if c.closed {
+			c.cancel()
+		}
+	}
+	return c.ctx
 }
 
 func (c *conn) Go(f func()) bool {
@@ -30,8 +47,12 @@ func (c *conn) Go(f func()) bool {
 		return false
 	}
 	c.work.Add(1)
+	before := c.before
 	go func() {
 		defer c.work.Done()
+		if before != nil {
+			before()
+		}
 		f()
 	}()
 	return true
@@ -72,6 +93,9 @@ func (c *conn) close() {
 	if !c.closed {
 		c.closed = true
 		close(c.done)
+		if c.cancel != nil {
+			c.cancel()
+		}
 	}
 }
 
