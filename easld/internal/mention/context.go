@@ -212,7 +212,7 @@ func terminalName(id string, b BoardView, caller string) string {
 	if !ok {
 		return ""
 	}
-	return " \"" + clip(Title(o), 60) + "\""
+	return " \"" + clip(title(o, b), 60) + "\""
 }
 
 // provenance is MentionContext.provenance: where a code mention's lines come from.
@@ -387,6 +387,7 @@ const (
 	readImage
 	readLive
 	readPathLabel
+	readTitle
 )
 
 type readKey struct {
@@ -547,7 +548,7 @@ func noteItemLines(item NoteItem, id string, index int, edited string, b BoardVi
 	if len(current.Headings) > 0 {
 		path = " · in " + strings.Join(current.Headings, " › ")
 	}
-	lines := []string{fmt.Sprintf("[%d] note %s \"%s\" · %s, markdown %s%s%s", index, id, clip(Title(note), 60), current.Noun(), where, path, edited)}
+	lines := []string{fmt.Sprintf("[%d] note %s \"%s\" · %s, markdown %s%s%s", index, id, clip(title(note, b), 60), current.Noun(), where, path, edited)}
 	switch {
 	case !isFound:
 		lines = append(lines, "    (no longer in the note; as it read when mentioned:)")
@@ -567,7 +568,7 @@ func noteItemLines(item NoteItem, id string, index int, edited string, b BoardVi
 func consoleLines(entry PageLogEntry, id, url string, index int, edited string, b BoardView) []string {
 	tile := ""
 	if o, ok := b.Objects()[id]; ok {
-		tile = " \"" + clip(Title(o), 60) + "\""
+		tile = " \"" + clip(title(o, b), 60) + "\""
 	}
 	when := ""
 	if c := entry.ClockTime(); c != nil {
@@ -793,7 +794,7 @@ func host(object model.Object, b BoardView) (model.Object, model.Frame, bool, bo
 // are arrows said elsewhere.
 func describe(object model.Object, b BoardView, caller string, omitting map[string]bool) string {
 	parts := []string{string(object.Type) + " " + object.ID}
-	title := Title(object)
+	title := title(object, b)
 	if title != "" {
 		if object.Type == model.Shape {
 			parts = append(parts, "\""+strings.ReplaceAll(title, "\n", "\\n")+"\"")
@@ -1043,7 +1044,7 @@ func arrowLine(arrow model.Object, spec arrowSpec, b BoardView) string {
 		name := ""
 		if e.isObject {
 			if o, ok := b.Objects()[e.object]; ok {
-				name = Title(o)
+				name = title(o, b)
 			}
 		}
 		if name == "" {
@@ -1090,7 +1091,7 @@ func memberDetail(object model.Object, indent string, b BoardView) (string, []st
 			return "", nil
 		}
 		source := measure.NoteLines(markdown)
-		titled := len(source) > 0 && lineTitle(source[0]) == Title(object)
+		titled := len(source) > 0 && lineTitle(source[0], b) == title(object, b)
 		if titled {
 			source = source[1:]
 		}
@@ -1103,7 +1104,7 @@ func memberDetail(object model.Object, indent string, b BoardView) (string, []st
 		return "", noteLines(strings.Join(body, "\n"), object.ID, groupExcerptLines, groupExcerptLines*groupLineChars, indent+"  ")
 	case model.Browser:
 		u, ok := nonEmpty(object.Props, "url")
-		if !ok || u == Title(object) {
+		if !ok || u == title(object, b) {
 			return "", nil
 		}
 		return " · " + u, nil

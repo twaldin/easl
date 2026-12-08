@@ -49,7 +49,7 @@ func promptDelivery(delivery string) map[string]any {
 	return map[string]any{"delivery": delivery}
 }
 
-func (r *Router) prompt(p map[string]any) (any, error) {
+func (r *Router) prompt(p map[string]any, blankFrom bool) (any, error) {
 	reconcile := false
 	if value, present := p["reconcile"]; present {
 		var ok bool
@@ -65,7 +65,7 @@ func (r *Router) prompt(p map[string]any) (any, error) {
 		if err := checkParams("agent.prompt", p); err != nil {
 			return nil, err
 		}
-		return r.executePrompt(p)
+		return r.executePrompt(p, blankFrom)
 	}
 	submission, ok := p["submission"].(map[string]any)
 	if !ok || len(submission) != 3 {
@@ -134,7 +134,7 @@ func (r *Router) prompt(p map[string]any) (any, error) {
 	}
 	var result any
 	if err = checkParams("agent.prompt", p); err == nil {
-		result, err = r.executePrompt(p)
+		result, err = r.executePrompt(p, blankFrom)
 	}
 	if err == nil {
 		if _, bad := nonFinite(result); bad {

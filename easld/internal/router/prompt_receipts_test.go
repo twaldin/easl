@@ -303,3 +303,26 @@ func TestPromptReceiptsCapacityNeverMakesAnUnrecordedCancellationClaim(t *testin
 		t.Fatalf("full registry original: %s", code)
 	}
 }
+
+// A blank sender label is refused in the prompt's turn: the submission's receipt records the
+// refusal, and the same id with a real label sends nothing.
+func TestPromptReceiptsRecordABlankSenderRefusal(t *testing.T) {
+	f := newFixture(t)
+	tile := f.agentTerminal("", map[string]any{"name": "worker"})
+	f.result("agent.report", map[string]any{"tile": tile, "kind": "omp", "state": "idle", "protocol": 1.0})
+	params := receiptParams(f, tile, "sub_blanksender01")
+	delete(params, "composer")
+	params["from"] = " "
+	if code, _ := errorOf(receiptRequest(f, params)); code != api.CodeInvalidParams {
+		t.Fatalf("blank sender: %s", code)
+	}
+	reconciled := receiptResult(t, receiptRequest(f, receiptReconcile(params)))
+	if reconciled["delivery"] != "not-delivered" || asMap(reconciled["error"])["code"] != api.CodeInvalidParams {
+		t.Fatalf("reconciled: %v", reconciled)
+	}
+	retry := maps.Clone(params)
+	retry["from"] = "script"
+	if code, _ := errorOf(receiptRequest(f, retry)); code != api.CodeInvalidParams || len(f.board.Messages(tile)) != 0 {
+		t.Fatalf("retry with a label: %s, queued %d", code, len(f.board.Messages(tile)))
+	}
+}

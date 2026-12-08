@@ -1324,9 +1324,9 @@ func TestOversizedPromptsAndPageSendsStallNothing(t *testing.T) {
 	}
 }
 
-// A note mention with one 6 MiB line, under a heading or as an untitled note's title, counts
-// that line's characters only up to the excerpt's or the title's budget: the prompt queues, the
-// lock held under 50 ms.
+// A note mention with one 6 MiB line, under a heading or as an untitled note's title, renders
+// with the lock held under 50 ms: the excerpt counts characters only up to its budget, and the
+// title's markdown parses outside the lock. The prompt queues.
 func TestANoteWithAHugeLineStallsNothing(t *testing.T) {
 	for name, markdown := range map[string]string{"headed": "# t\n" + strings.Repeat("é", 3<<20), "untitled": strings.Repeat("é", 3<<20)} {
 		t.Run(name, func(t *testing.T) {
@@ -1349,9 +1349,22 @@ func TestANoteWithAHugeLineStallsNothing(t *testing.T) {
 	}
 }
 
-// A blank sender label is refused before the lock, however long it is, whether the prompt would
-// be typed or queued.
-func TestABlankSenderLabelIsRefusedBeforeTheLock(t *testing.T) {
+// An untitled note's title is its whole first line's markdown as plain text, however long.
+func TestALongUntitledNoteTitleIsItsWholeMarkdown(t *testing.T) {
+	f := newFixture(t)
+	host := f.namedTerminal("", "")
+	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
+	note := idOf(f.result("object.create", note(900, map[string]any{"markdown": "[Runbook](https://example.com/" + strings.Repeat("a", 4300) + ")\nbody"})))
+	reply := f.result("agent.prompt", map[string]any{"target": host, "text": "see", "from": "script", "mentions": []any{map[string]any{"object": note}}})
+	mentions, _ := reply["mentions"].([]any)
+	if len(mentions) != 1 || asMap(mentions[0])["label"] != "note Runbook" {
+		t.Fatalf("mentions %v", mentions)
+	}
+}
+
+// A blank sender label is told before the lock, however long it is, and refused whether the
+// prompt would be typed or queued.
+func TestABlankSenderLabelIsToldBeforeTheLock(t *testing.T) {
 	f := newFixture(t)
 	typed := f.namedTerminal("", "")
 	queued := f.namedTerminal("", "")

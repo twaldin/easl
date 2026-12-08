@@ -696,27 +696,21 @@ func (r *Router) finalAnswer(terminal model.Object, b *board.Board, p map[string
 	return result, nil
 }
 
-const senderLabelRefusal = `from is a sender label such as "machine-watch"`
-
-// blankSender refuses agent.prompt with a blank sender label (`from`) before the registry's lock
-// is taken: telling a label blank can scan all of it, and a label can be megabytes. A reconcile
-// asks only what became of a submission and is left to answer that.
-func blankSender(req any) (any, bool) {
+// blankSender: agent.prompt's sender label (`from`) is a blank string. It is told before the
+// registry's lock is taken, since telling a label blank can scan all of it and a label can be
+// megabytes; executePrompt refuses it in its turn, so a submission's receipt records that.
+func blankSender(req any) bool {
 	m, _ := req.(map[string]any)
 	if m["method"] != "agent.prompt" {
-		return nil, false
+		return false
 	}
 	p, _ := m["params"].(map[string]any)
-	if reconcile, _ := p["reconcile"].(bool); reconcile {
-		return nil, false
-	}
-	if s, ok := p["from"].(string); ok && measure.TrimWS(s) == "" {
-		return errorReply(m["id"], asFailure(invalid(senderLabelRefusal))), true
-	}
-	return nil, false
+	s, ok := p["from"].(string)
+	return ok && measure.TrimWS(s) == ""
 }
 
-func (r *Router) executePrompt(p map[string]any) (any, error) {
+// executePrompt is agent.prompt; blankFrom is blankSender's verdict on p.
+func (r *Router) executePrompt(p map[string]any, blankFrom bool) (any, error) {
 	if err := checkComposer(p); err != nil {
 		return nil, err
 	}
@@ -745,9 +739,8 @@ func (r *Router) executePrompt(p map[string]any) (any, error) {
 	label := ""
 	if value, present := p["from"]; present && value != nil {
 		s, ok := value.(string)
-		// A blank one was refused before the lock (blankSender): scanning a label can take long.
-		if !ok {
-			return nil, invalid(senderLabelRefusal)
+		if !ok || blankFrom {
+			return nil, invalid(`from is a sender label such as "machine-watch"`)
 		}
 		label = s
 	}

@@ -5,7 +5,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/twaldin/easl/easld/internal/measure"
 	"github.com/twaldin/easl/easld/internal/model"
@@ -33,21 +32,33 @@ func clip(text string, limit int) string {
 	return flat
 }
 
-// titleSourceBytes bounds the line a note's title is read from: a title shows clipped, and the
-// markdown of a megabyte line would take that long to parse under the registry's lock.
-const titleSourceBytes = 4096
-
-// lineTitle is an untitled note's first line as its title (PlainTextOfLine), read from at most
-// its first titleSourceBytes (cut at a character's start).
-func lineTitle(line string) string {
-	if len(line) > titleSourceBytes {
-		end := titleSourceBytes
-		for end > 0 && !utf8.RuneStart(line[end]) {
-			end--
-		}
-		line = line[:end]
+// title is Title, with an untitled note's first line parsed through Reads when it is long
+// (lineTitle).
+func title(o model.Object, b BoardView) string {
+	if o.Type != model.Note {
+		return Title(o)
 	}
-	return PlainTextOfLine(line)
+	if s, ok := nonEmpty(o.Props, "title"); ok {
+		return s
+	}
+	if markdown, ok := str(o.Props, "markdown"); ok {
+		if lines := measure.SplitLFOmittingEmpty(markdown); len(lines) > 0 {
+			return lineTitle(lines[0], b)
+		}
+	}
+	return ""
+}
+
+// inlineTitleBytes is the longest note line whose markdown a title parses where it is asked
+// for; a longer one parses through Reads, outside the registry's lock.
+const inlineTitleBytes = 4096
+
+// lineTitle is a note line as a title, PlainTextOfLine of the whole line.
+func lineTitle(line string, b BoardView) string {
+	if len(line) <= inlineTitleBytes {
+		return PlainTextOfLine(line)
+	}
+	return read(b, readKey{kind: readTitle, path: line}, func() string { return PlainTextOfLine(line) })
 }
 
 func str(props map[string]any, key string) (string, bool) {
@@ -107,7 +118,7 @@ func Title(o model.Object) string {
 		}
 		if markdown, ok := str(p, "markdown"); ok {
 			if lines := measure.SplitLFOmittingEmpty(markdown); len(lines) > 0 {
-				return lineTitle(lines[0])
+				return PlainTextOfLine(lines[0])
 			}
 		}
 		return ""
@@ -279,7 +290,7 @@ func label(t Target, b BoardView) string {
 			parts = append(parts, "pixel "+itoa(t.Point.X)+","+itoa(t.Point.Y))
 		}
 		if tile, ok := objects[t.Object]; ok {
-			parts = append(parts, clip(Title(tile), 24))
+			parts = append(parts, clip(title(tile, b), 24))
 		}
 		parts = append(parts, t.Selector)
 		return strings.Join(parts, " · ")
@@ -316,7 +327,7 @@ func label(t Target, b BoardView) string {
 	case "note":
 		note := t.Object
 		if tile, ok := objects[t.Object]; ok {
-			note = clip(Title(tile), 14)
+			note = clip(title(tile, b), 14)
 		}
 		summary := t.Item.Summary()
 		if summary == "" {
@@ -328,7 +339,7 @@ func label(t Target, b BoardView) string {
 		if !ok {
 			return t.Object
 		}
-		name := Title(object)
+		name := title(object, b)
 		if object.Type == model.Code {
 			name = pathLabel(name, b)
 		}

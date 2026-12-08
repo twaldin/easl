@@ -162,10 +162,7 @@ func (r *Router) HandleConn(req any, c Conn) any {
 	if reply, ok := r.surfaceCall(req, c); ok {
 		return reply
 	}
-	if reply, ok := blankSender(req); ok {
-		return reply
-	}
-	reply, before, after := r.locked(req, c)
+	reply, before, after := r.locked(req, c, blankSender(req))
 	if after != before {
 		r.waitSessions(after)
 	}
@@ -183,15 +180,16 @@ func (r *Router) HandleConn(req any, c Conn) any {
 }
 
 // locked handles req under the registry's lock, with the session jobs queued before and after.
-func (r *Router) locked(req any, c Conn) (reply any, before, after uint64) {
+// blankFrom is blankSender's verdict, made before the lock.
+func (r *Router) locked(req any, c Conn, blankFrom bool) (reply any, before, after uint64) {
 	r.reg.Mu.Lock()
 	defer r.reg.Mu.Unlock()
 	before = r.queuedSessions()
-	reply = r.handle(req, c)
+	reply = r.handle(req, c, blankFrom)
 	return reply, before, r.queuedSessions()
 }
 
-func (r *Router) handle(req any, c Conn) any {
+func (r *Router) handle(req any, c Conn, blankFrom bool) any {
 	m, _ := req.(map[string]any)
 	id := m["id"]
 	method, ok := m["method"].(string)
@@ -202,7 +200,7 @@ func (r *Router) handle(req any, c Conn) any {
 	if !present || params == nil {
 		params = map[string]any{}
 	}
-	result, err := r.call(id, method, params, c)
+	result, err := r.call(id, method, params, c, blankFrom)
 	if err != nil {
 		return errorReply(id, asFailure(err))
 	}
@@ -270,14 +268,14 @@ func nonFinite(v any) (swiftjson.NonFinite, bool) {
 	return swiftjson.NonFinite{}, false
 }
 
-func (r *Router) call(id any, method string, raw any, c Conn) (any, error) {
+func (r *Router) call(id any, method string, raw any, c Conn, blankFrom bool) (any, error) {
 	if method == "client.attach" {
 		// A newer client may send params this server doesn't know: they are ignored.
 		raw = known(method, raw)
 	}
 	if method == "agent.prompt" {
 		p, _ := raw.(map[string]any)
-		return r.prompt(p)
+		return r.prompt(p, blankFrom)
 	}
 	if err := checkParams(method, raw); err != nil {
 		return nil, err
