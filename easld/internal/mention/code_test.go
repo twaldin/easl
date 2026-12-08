@@ -83,6 +83,15 @@ func TestCodeScanMatchesFullText(t *testing.T) {
 	}
 }
 
+func TestCodeScanKeepsOuterWindow(t *testing.T) {
+	text := strings.Repeat("\n", 19) + "end of outer window"
+	windows := mergeCodeWindows([]codeWindow{{10, 20}, {12, 14}})
+	got, ok := scanCode(t.Context(), strings.NewReader(text), windows, 4096)
+	if !ok || got.line(20).text != "end of outer window" {
+		t.Fatalf("scan ok=%v, line 20=%q, want the end of the outer window", ok, got.line(20).text)
+	}
+}
+
 func TestCodeScanCancellationDiscardsPartialExcerpt(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -153,6 +162,23 @@ func TestCodeScanAllocationIsBounded(t *testing.T) {
 	if measured.N == 0 || measured.AllocedBytesPerOp() >= 2<<20 {
 		t.Fatalf("16 MiB scan: got %s, want successful scan with <2 MiB allocated per operation", measured.MemString())
 	}
+}
+
+func TestCodeMentionsScanFileOnce(t *testing.T) {
+	b := newBoard(t)
+	writeFile(t, b.root, "source.txt", "first\n"+strings.Repeat("\n", 28)+"last\n")
+	batch := make(codeBatch)
+	plan := func(line, index int) func() Resolved {
+		m := model.Mention{Target: map[string]any{
+			"kind": "code", "path": "source.txt", "object": "obj", "lines": lines(line, line),
+		}}
+		return planMention(m, index, b, "", batch)
+	}
+	first, last := plan(1, 1), plan(30, 2)
+
+	contains(t, first().Summary, "  > 1    first")
+	writeFile(t, b.root, "source.txt", "replacement\n")
+	contains(t, last().Summary, "  > 30   last")
 }
 
 func TestCodeMentionsShareWindowsAcrossPromptAndGroup(t *testing.T) {

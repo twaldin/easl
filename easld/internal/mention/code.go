@@ -23,8 +23,9 @@ type codeLine struct {
 type codeBatch map[readKey]*codeFile
 
 type codeFile struct {
-	windows []codeWindow
-	result  *codeRead
+	windows   []codeWindow
+	result    *codeRead
+	remaining int
 }
 
 func (b codeBatch) add(k readKey, window codeWindow) *codeFile {
@@ -33,6 +34,7 @@ func (b codeBatch) add(k readKey, window codeWindow) *codeFile {
 		file = &codeFile{}
 		b[k] = file
 	}
+	file.remaining++
 	if !k.pinned {
 		file.windows = append(file.windows, window)
 	}
@@ -40,11 +42,22 @@ func (b codeBatch) add(k readKey, window codeWindow) *codeFile {
 }
 
 func (f *codeFile) read(ctx context.Context, k readKey, budget int) codeRead {
-	if f.result == nil {
-		out := codeLines(ctx, k, f.windows, budget)
-		f.result = &out
+	if f.result != nil {
+		return *f.result
 	}
-	return *f.result
+	out := codeLines(ctx, k, f.windows, budget)
+	if f.remaining > 1 {
+		cached := out
+		f.result = &cached
+	}
+	return out
+}
+
+func (f *codeFile) release() {
+	f.remaining--
+	if f.remaining == 0 {
+		f.result = nil
+	}
 }
 
 // codeLines follows Swift MentionContext.codeText: use the pinned blob when named, otherwise

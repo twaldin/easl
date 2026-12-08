@@ -375,6 +375,10 @@ func planCodeExcerpt(path string, side, commit *string, r *model.LineRange, limi
 	source := batch.add(k, window)
 	k.line, k.end = window.first, window.last
 	return func(indent string) []string {
+		// A deferred fetch still needs the shared scan after this render returns.
+		if v, ok := b.(reading); !ok || v.reads.direct != nil {
+			defer source.release()
+		}
 		got := read(b, k, func(ctx context.Context) codeRead { return source.read(ctx, k, budget) })
 		return codeExcerpt(got, r, limit, indent, b)
 	}
@@ -478,7 +482,7 @@ type noteRead struct {
 
 type codeRead struct {
 	count   int
-	lines   []string        // pinned text, in full
+	lines   []string         // pinned text, in full
 	window  map[int]codeLine // live text, only at requested line numbers
 	failure string
 }
