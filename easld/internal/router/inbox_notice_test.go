@@ -3197,3 +3197,138 @@ func TestAPollSizesWhatItBuiltBeforeReadingFurther(t *testing.T) {
 		t.Fatalf("the poll delivered %v", got)
 	}
 }
+
+// A message mentioning a 180 KiB question from a sender on another board titled 100 KiB, too
+// long with its title, then one whose mention reads a file: the sender retitled `latest` while
+// that file is read, the poll delivers both, the first under its new title.
+func TestASenderRetitledShorterDeliversWhatItsTitleHeldBack(t *testing.T) {
+	f := newFixture(t)
+	host := f.namedTerminal("", "")
+	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
+	asked := f.ask(nil)["id"].(string)
+	other, _ := f.openBoard("other")
+	sender := f.namedTerminal("", other)
+	f.result("agent.prompt", map[string]any{"target": host, "text": "first", "caller": sender,
+		"mentions": []any{map[string]any{"object": asked}}})
+	promptWithCode(f, host, "second.go")
+	f.result("object.update", map[string]any{"id": asked, "props": map[string]any{"options": []any{
+		map[string]any{"id": "a", "label": "Yes", "why": strings.Repeat("w", 180<<10)},
+	}}})
+	f.result("object.update", map[string]any{"id": sender, "props": map[string]any{"title": strings.Repeat("t", 100<<10)}})
+	var fetches atomic.Int32
+	f.router.fetch = func(reads *mention.Reads, ctx context.Context) {
+		if fetches.Add(1) == 2 {
+			f.result("object.update", map[string]any{"id": sender, "props": map[string]any{"title": "latest"}})
+		}
+		reads.Fetch(ctx)
+	}
+	_, got := pollInbox(f, host)
+	if len(got) != 2 || got[0]["text"] != "first" || got[0]["from"].(map[string]any)["name"] != "latest" || got[1]["text"] != "see second.go" {
+		t.Fatalf("the poll delivered %.300v", got)
+	}
+}
+
+// queueSelection queues a message to tile from a script mentioning text selected in terminal.
+func queueSelection(f *fixture, tile, terminal, text string) {
+	f.t.Helper()
+	f.router.reg.Mu.Lock()
+	err := f.board.QueueMessage(board.NewMessage("see the selection", "", "script", "now", []model.Mention{
+		{ID: model.NewID("men"), Target: map[string]any{"kind": "terminal", "object": terminal, "text": text}, Label: "Selection", StagedAt: time.Now()},
+	}), tile)
+	f.router.reg.Mu.Unlock()
+	if err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// Three messages mentioning terminal selections of 80,000 short rows each: a poll delivers the
+// first, holding the lock under 20 ms, the rows split and trimmed with it let go.
+func TestLongTerminalSelectionsAreRenderedWithTheLockLetGo(t *testing.T) {
+	f := newFixture(t)
+	host := f.namedTerminal("", "")
+	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
+	for range 3 {
+		queueSelection(f, host, host, strings.Repeat("r\n", 80_000))
+	}
+	stall, got := pollInbox(f, host)
+	t.Logf("the poll held the lock %v", stall)
+	if !raceDetector && stall >= 20*time.Millisecond {
+		t.Fatalf("the poll held the lock %v", stall)
+	}
+	if len(got) != 1 || !strings.Contains(got[0]["context"].(string), "selected text") {
+		t.Fatalf("the poll delivered %.300v", got)
+	}
+}
+
+// Three messages mentioning a text shape grown to 8 MiB once they are queued: the poll holds
+// the lock under 20 ms.
+func TestAMentionedShapePastABatchIsRenderedWithTheLockLetGo(t *testing.T) {
+	f := newFixture(t)
+	host := f.namedTerminal("", "")
+	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
+	shape := idOf(f.result("object.create", map[string]any{"type": "shape", "props": map[string]any{"kind": "text", "text": "small"},
+		"frame": map[string]any{"x": 900.0, "y": 0.0, "w": 200.0, "h": 100.0}}))
+	for i := range 3 {
+		f.result("agent.prompt", map[string]any{"target": host, "text": fmt.Sprintf("see %d", i), "from": "script",
+			"mentions": []any{map[string]any{"object": shape}}})
+	}
+	f.result("object.update", map[string]any{"id": shape, "props": map[string]any{"text": strings.Repeat("s\n", 4<<20)}})
+	stall, _ := pollInbox(f, host)
+	t.Logf("the poll held the lock %v", stall)
+	if !raceDetector && stall >= 20*time.Millisecond {
+		t.Fatalf("the poll held the lock %v", stall)
+	}
+}
+
+// Eight messages mentioning a question whose asker's host grows to 16 MiB once they are
+// queued: the poll drops all eight holding the lock under 20 ms.
+func TestAMentionedQuestionsAskerHostPastABatchIsDroppedUnbuilt(t *testing.T) {
+	f := newFixture(t)
+	host := f.namedTerminal("", "")
+	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
+	asked := f.ask(nil)["id"].(string)
+	for i := range 8 {
+		f.result("agent.prompt", map[string]any{"target": host, "text": fmt.Sprintf("see %d", i), "from": "script",
+			"mentions": []any{map[string]any{"object": asked}}})
+	}
+	f.result("object.update", map[string]any{"id": asked, "props": map[string]any{"asker": map[string]any{"name": "cos", "host": strings.Repeat("h", 16<<20)}}})
+	stall, got := pollInbox(f, host)
+	t.Logf("the poll held the lock %v", stall)
+	if !raceDetector && stall >= 20*time.Millisecond {
+		t.Fatalf("the poll held the lock %v", stall)
+	}
+	if len(got) != 0 || len(f.board.Messages(host)) != 0 {
+		t.Fatalf("delivered %d, %d still queued", len(got), len(f.board.Messages(host)))
+	}
+}
+
+// A peer as long-named as its sender replaced (deleted, another made under a name as long)
+// every time the lock is let go stops a prompt and a poll after maxReadChanges passes, past
+// the one that learns the sender's name before its address turns on its peers.
+func TestAPeerReplacedOnEveryReadStopsAtTheRetryLimit(t *testing.T) {
+	f := newFixture(t)
+	host := f.namedTerminal("", "")
+	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
+	other, _ := f.openBoard("other")
+	long := strings.Repeat("p", 100<<10)
+	sender := f.namedTerminal(long+"a", other)
+	peer := f.namedTerminal(long+"b", other)
+	f.result("agent.prompt", map[string]any{"target": host, "text": "queued", "caller": sender})
+	var replacements atomic.Int32
+	f.router.fetch = func(reads *mention.Reads, ctx context.Context) {
+		if n := replacements.Add(1); n <= 20 {
+			f.result("object.delete", map[string]any{"id": peer})
+			peer = f.namedTerminal(long+string(rune('b'+n)), other)
+		}
+		reads.Fetch(ctx)
+	}
+	f.call("agent.prompt", map[string]any{"target": host, "text": "hi", "caller": sender})
+	if n := replacements.Load(); n > maxReadChanges+2 {
+		t.Fatalf("the prompt let the lock go %d times", n)
+	}
+	replacements.Store(0)
+	pollInbox(f, host)
+	if n := replacements.Load(); n > maxReadChanges+2 {
+		t.Fatalf("the poll let the lock go %d times", n)
+	}
+}

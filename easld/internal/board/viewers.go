@@ -555,6 +555,8 @@ func (b *Board) applyInverse(plan inversePlan) error {
 }
 
 func (b *Board) recreate(o model.Object) {
+	// A copy: restore writes its props, which a board as it was (mention.Context) may share.
+	o = o.Clone()
 	intentActor := o.CreatedBy
 	if o.UpdatedBy != nil {
 		intentActor = *o.UpdatedBy

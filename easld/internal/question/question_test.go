@@ -432,3 +432,56 @@ func TestArchiveAtFollowsTheLastWriteUnlessKeptOrOpen(t *testing.T) {
 		t.Errorf("out of range delay %v", got)
 	}
 }
+
+// MentionBytes never counts more than MentionLines writes, and counts each string it writes
+// from props: grown to 64 KiB, that string is counted whole.
+func TestMentionBytesCountsEveryStringWritten(t *testing.T) {
+	long := strings.Repeat("x", 64<<10)
+	answered := func() map[string]any {
+		return with(map[string]any{"status": "answered", "asker": obj("name", "cos", "host", "mini", "tile", "obj_term"),
+			"context": list(obj("url", "https://x")),
+			"answer":  obj("option", "a", "note", "go", "by", obj("kind", "agent", "tile", "obj_t2"), "at", "2026-10-05T17:01:02Z")})
+	}
+	set := func(path ...any) func(map[string]any) {
+		return func(p map[string]any) {
+			var at any = p
+			for _, step := range path[:len(path)-1] {
+				switch step := step.(type) {
+				case string:
+					at = at.(map[string]any)[step]
+				case int:
+					at = at.([]any)[step]
+				}
+			}
+			at.(map[string]any)[path[len(path)-1].(string)] = long
+		}
+	}
+	for name, c := range map[string]struct {
+		props func() map[string]any
+		grow  func(map[string]any)
+	}{
+		"question":     {answered, set("question")},
+		"asker name":   {answered, set("asker", "name")},
+		"asker host":   {answered, set("asker", "host")},
+		"asker tile":   {answered, set("asker", "tile")},
+		"option id":    {answered, func(p map[string]any) { p["options"] = list(option(long, "Yes")) }},
+		"option label": {answered, set("options", 0, "label")},
+		"option why":   {answered, set("options", 1, "why")},
+		"context":      {answered, func(p map[string]any) { p["context"] = list(obj("url", long)) }},
+		"answer pick":  {answered, set("answer", "option")},
+		"answer note":  {answered, set("answer", "note")},
+		"answer at":    {answered, set("answer", "at")},
+		"answered by":  {answered, set("answer", "by", "tile")},
+		"expiry":       {func() map[string]any { return with(nil) }, set("expiresAt")},
+	} {
+		p := c.props()
+		c.grow(p)
+		written := 0
+		for _, line := range MentionLines(p) {
+			written += len(line)
+		}
+		if n := MentionBytes(p); n < len(long) || n > written {
+			t.Errorf("%s: counted %d of %d written", name, n, written)
+		}
+	}
+}

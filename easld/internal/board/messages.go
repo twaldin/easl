@@ -685,8 +685,9 @@ func (b *Board) InboxMessage(m Message, terminal string, boards []*Board, sender
 	return b.InboxMessageReading(m, terminal, boards, nil, senders)
 }
 
-// InboxMessageReading is InboxMessage with its code mentions read through reads, when given
-// (mention.Reading): no file or git read runs, so a caller can make them with its lock let go.
+// InboxMessageReading is InboxMessage with its mentions rendered through reads, when given
+// (mention.Context): nothing of them is resolved or read here, so a caller renders them with its
+// lock let go, and takes the render while the board stays at its revision.
 func (b *Board) InboxMessageReading(m Message, terminal string, boards []*Board, reads *mention.Reads, senders *Senders) map[string]any {
 	s := b.senderOf(m, boards, senders)
 	if s.tooLong || s.unclassified {
@@ -704,7 +705,12 @@ func (b *Board) InboxMessageReading(m Message, terminal string, boards []*Board,
 	}
 	if len(m.Mentions) > 0 {
 		result["mentions"] = mentionsJSON(m.Mentions)
-		_, result["context"] = b.handoffBlock(m.Mentions, m.From, s.name, s.hasName, "", terminal, 1, reads)
+		if reads == nil {
+			_, result["context"] = b.handoffBlock(m.Mentions, m.From, s.name, s.hasName, "", terminal, 1)
+		} else {
+			body := mention.Context(m.Mentions, mention.Reading(b, reads), terminal, m.ID, b.revision)
+			result["context"] = mention.Wrap(b, m.From, messageHeader(m.From, s.name, s.hasName), body)
+		}
 	}
 	return result
 }
@@ -723,7 +729,7 @@ type Senders struct {
 	used      map[stringKey]bool
 	unlearnt  map[stringKey]fact
 	seen      map[string]nameTitle
-	seenPeers map[string]stringKey
+	seenPeers map[string]peers
 	// encodeRoom: how many more bytes of messages it encodes (Encoded).
 	encodeRoom int
 }
@@ -732,7 +738,7 @@ type Senders struct {
 func NewSenders(labels *Labels) *Senders {
 	return &Senders{labels: labels, budget: lockBudget, bySender: map[string]sender{},
 		used: map[stringKey]bool{}, unlearnt: map[stringKey]fact{}, seen: map[string]nameTitle{},
-		seenPeers: map[string]stringKey{}, encodeRoom: encodeBudget}
+		seenPeers: map[string]peers{}, encodeRoom: encodeBudget}
 }
 
 type sender struct {

@@ -810,13 +810,23 @@ func MentionLines(props map[string]any) []string {
 }
 
 // MentionBytes is how many bytes of text MentionLines writes for props at least, counted
-// without writing them: the question, its options, its context, who asked and its answer's
-// note, each written whole.
+// without writing them: every string it writes from props, each written whole, under the
+// conditions it writes it on.
 func MentionBytes(props map[string]any) int {
 	spec := Read(props)
 	n := len(spec.Question)
-	if spec.Asker != nil && spec.Asker.Name != nil {
-		n += len(*spec.Asker.Name)
+	if spec.Asker != nil {
+		for _, s := range []*string{spec.Asker.Name, spec.Asker.Tile} {
+			if s != nil {
+				n += len(*s)
+			}
+		}
+		if spec.Asker.Name != nil && spec.Asker.Host != nil {
+			n += len(*spec.Asker.Host)
+		}
+	}
+	if expires, ok := props["expiresAt"].(string); ok && spec.Status == Open {
+		n += len(expires)
 	}
 	for _, option := range spec.Options {
 		n += len(option.ID) + len(option.Label)
@@ -827,8 +837,23 @@ func MentionBytes(props map[string]any) int {
 	for _, c := range spec.Context {
 		n += len(c.Value)
 	}
-	if spec.Status == Answered && spec.Answer != nil && spec.Answer.Note != nil && trimmed(*spec.Answer.Note) != "" {
-		n += len(*spec.Answer.Note)
+	if spec.Status != Answered || spec.Answer == nil {
+		return n
+	}
+	answer := spec.Answer
+	if answer.Option != nil {
+		n += len(*answer.Option)
+	}
+	if answer.Note != nil && trimmed(*answer.Note) != "" {
+		n += len(*answer.Note)
+	}
+	if stored, ok := props["answer"].(map[string]any); ok {
+		if at, ok := stored["at"].(string); ok {
+			n += len(at)
+		}
+	}
+	if answer.By != nil && answer.By.Kind == "agent" {
+		n += len(answer.By.Tile)
 	}
 	return n
 }

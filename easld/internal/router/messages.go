@@ -111,6 +111,9 @@ func (r *Router) queueMessage(ctx context.Context, text string, terminal model.O
 	reads := mention.NewReads(board.InboxBytes)
 	revision := b.Revision()
 	labels := board.NewLabels()
+	// messageID: the message keeps one id however many times it is built, its mentions' render
+	// made with the lock let go (mention.Context) taken by the next.
+	messageID := id
 	for changes, learnt := 0, 0; ; {
 		senders := board.NewSenders(labels)
 		targets := make([]map[string]any, len(mentions))
@@ -127,9 +130,10 @@ func (r *Router) queueMessage(ctx context.Context, text string, terminal model.O
 				return nil, err
 			}
 			message := board.NewMessage(text, sender, label, when, attached)
-			if id != "" {
-				message.ID = id
+			if messageID == "" {
+				messageID = message.ID
 			}
+			message.ID = messageID
 			boards := r.reg.SortedBoards()
 			if !b.SenderUnclassified(message, boards, senders) {
 				if b.SenderTooLong(message, boards, senders) {

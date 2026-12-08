@@ -2,6 +2,7 @@ package board
 
 import (
 	"crypto/sha256"
+	"maps"
 	"unicode/utf8"
 	"unsafe"
 
@@ -18,11 +19,15 @@ import (
 // longer met.
 type Labels struct {
 	known map[stringKey]fact
-	// observed: each sender's name and title, and each peer's name its address turned on, as
-	// the last Learn found them.
+	// observed: each sender's name and title as the last Learn found them; observedPeers: for
+	// each terminal whose address was worked out, the names of the terminals on its board as
+	// long as its own (peers, by id), its address turning on them, as the last Learn found them.
 	observed      map[string]nameTitle
-	observedPeers map[string]stringKey
+	observedPeers map[string]peers
 }
+
+// peers are the names of the terminals an address turns on, by terminal id.
+type peers map[string]stringKey
 
 // nameTitle is a sender's name and title, by their keys.
 type nameTitle struct{ name, title stringKey }
@@ -45,7 +50,7 @@ func keyOf(s string) stringKey { return stringKey{unsafe.StringData(s), len(s)} 
 
 // NewLabels is a call's empty Labels.
 func NewLabels() *Labels {
-	return &Labels{known: map[stringKey]fact{}, observed: map[string]nameTitle{}, observedPeers: map[string]stringKey{}}
+	return &Labels{known: map[stringKey]fact{}, observed: map[string]nameTitle{}, observedPeers: map[string]peers{}}
 }
 
 // lockBudget is how many bytes of senders' names and titles one Senders, one lock hold, reads:
@@ -83,24 +88,24 @@ func (labels *Labels) Learn(senders *Senders) {
 	for sender, seen := range senders.seen {
 		labels.observed[sender] = seen
 	}
-	for peer, seen := range senders.seenPeers {
-		labels.observedPeers[peer] = seen
+	for terminal, seen := range senders.seenPeers {
+		labels.observedPeers[terminal] = seen
 	}
 }
 
 // Unlearnt: senders met a name or title it could not read under the lock (Learn learns it).
 func (senders *Senders) Unlearnt() bool { return len(senders.unlearnt) > 0 }
 
-// Renamed: a sender senders met, or a peer its address turned on, has another name or title
-// than a Learn found it with.
+// Renamed: a sender senders met has another name or title than a Learn found it with, or the
+// peers an address turned on do: one renamed, gone, or another come (a peer replaced is both).
 func (senders *Senders) Renamed() bool {
 	for sender, seen := range senders.seen {
 		if observed, ok := senders.labels.observed[sender]; ok && observed != seen {
 			return true
 		}
 	}
-	for peer, seen := range senders.seenPeers {
-		if observed, ok := senders.labels.observedPeers[peer]; ok && observed != seen {
+	for terminal, seen := range senders.seenPeers {
+		if observed, ok := senders.labels.observedPeers[terminal]; ok && !maps.Equal(observed, seen) {
 			return true
 		}
 	}
@@ -213,18 +218,22 @@ func (senders *Senders) label(terminal model.Object) (label string, known bool) 
 	return "Terminal", true
 }
 
-// nameShared is b.nameShared through senders; known false: it turns on names Learn learns.
+// nameShared is b.nameShared through senders; known false: it turns on names Learn learns. It
+// notes every peer it turns on, the terminals named as long as name, before comparing any.
 func (senders *Senders) nameShared(b *Board, terminal model.Object, name string) (shared, known bool) {
+	seen := peers{}
+	for _, o := range b.objects {
+		if other, named := peerName(o, terminal, name); named {
+			seen[o.ID] = keyOf(other)
+		}
+	}
+	senders.seenPeers[terminal.ID] = seen
 	known = true
 	for _, o := range b.objects {
-		if o.Type != model.Terminal || o.ID == terminal.ID {
-			continue
-		}
-		other, named := AgentName(o)
+		other, named := peerName(o, terminal, name)
 		if !named {
 			continue
 		}
-		senders.seenPeers[o.ID] = keyOf(other)
 		equal, k := senders.equal(name, other)
 		if k && equal {
 			return true, true
@@ -232,4 +241,14 @@ func (senders *Senders) nameShared(b *Board, terminal model.Object, name string)
 		known = known && k
 	}
 	return false, known
+}
+
+// peerName is o's name when o is a terminal other than terminal named as long as name, the
+// only ones name can equal.
+func peerName(o, terminal model.Object, name string) (string, bool) {
+	if o.Type != model.Terminal || o.ID == terminal.ID {
+		return "", false
+	}
+	other, named := AgentName(o)
+	return other, named && len(other) == len(name)
 }

@@ -3,6 +3,7 @@ package mention
 import (
 	"context"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -161,10 +162,23 @@ func Render(resolved []Resolved, b BoardView, targets []map[string]any, from, he
 	if len(resolved) == 0 {
 		return ""
 	}
-	out := []string{BlockOpen(b, from)}
-	if header != "" {
-		out = append(out, header)
+	return Wrap(b, from, header, body(resolved, b, targets))
+}
+
+// Wrap is Render's block on b around its body: the opening line, from (""for none) naming
+// whose, and header, when not "".
+func Wrap(b BoardView, from, header, body string) string {
+	open := BlockOpen(b, from)
+	if header == "" {
+		return open + "\n" + body
 	}
+	return open + "\n" + header + "\n" + body
+}
+
+// body is Render's block past its opening line and header: the resolved mentions and how to
+// read more. Through Reading, a body past the budget overflows and is not built.
+func body(resolved []Resolved, b BoardView, targets []map[string]any) string {
+	out := make([]string, 0, len(resolved)+3)
 	for _, r := range resolved {
 		out = append(out, r.Summary)
 	}
@@ -375,7 +389,9 @@ func read[T any](b BoardView, k readKey, fetch func(context.Context) T) T {
 	if got, have := v.reads.have[k]; have {
 		return got.(T)
 	}
-	v.reads.missing[k] = func(ctx context.Context) any { return fetch(ctx) }
+	if got, made := v.reads.lack(k, func(ctx context.Context) any { return fetch(ctx) }); made {
+		return got.(T)
+	}
 	var zero T
 	return zero
 }
@@ -391,6 +407,11 @@ type Reads struct {
 	budget  int
 	spent   int
 	over    bool
+	// direct: a Context render with the lock let go makes each read it lacks at once.
+	direct context.Context
+	// frozen is the last board Context took as it was (freeze), at frozenAt.
+	frozen   *frozen
+	frozenAt int
 }
 
 type readKind int
@@ -404,6 +425,7 @@ const (
 	readNoteLines
 	readNoteBody
 	readNoteItem
+	readContext
 )
 
 type readKey struct {
@@ -453,15 +475,29 @@ func (r *Reads) Fetch(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		got := fetch(ctx)
-		if code, ok := got.(codeRead); ok && r.budget > 0 {
-			for i, line := range code.lines {
-				code.lines[i] = line[:min(len(line), r.budget)]
-			}
-		}
-		r.have[k] = got
+		r.keep(k, fetch(ctx))
 		delete(r.missing, k)
 	}
+}
+
+// keep is got, made for k, as r holds it: no code line longer than its budget.
+func (r *Reads) keep(k readKey, got any) any {
+	if code, ok := got.(codeRead); ok && r.budget > 0 {
+		for i, line := range code.lines {
+			code.lines[i] = line[:min(len(line), r.budget)]
+		}
+	}
+	r.have[k] = got
+	return got
+}
+
+// lack notes fetch as the read k lacks, or, direct, makes it now (made).
+func (r *Reads) lack(k readKey, fetch func(context.Context) any) (got any, made bool) {
+	if r.direct != nil {
+		return r.keep(k, fetch(r.direct)), true
+	}
+	r.missing[k] = fetch
+	return nil, false
 }
 
 // LiveRoot is measure.LiveRoot through r (have false until a Fetch made it); a nil r reads now.
@@ -471,15 +507,18 @@ func (r *Reads) LiveRoot(ref, root string) (path string, ok, have bool) {
 		return path, ok, true
 	}
 	k := readKey{kind: readLive, path: ref, root: root}
-	if got, have := r.have[k]; have {
-		live := got.(liveRead)
-		return live.path, live.ok, true
+	got, have := r.have[k]
+	if !have {
+		got, have = r.lack(k, func(context.Context) any {
+			path, ok := measure.LiveRoot(ref, root)
+			return liveRead{path, ok}
+		})
 	}
-	r.missing[k] = func(context.Context) any {
-		path, ok := measure.LiveRoot(ref, root)
-		return liveRead{path, ok}
+	if !have {
+		return "", false, false
 	}
-	return "", false, false
+	live := got.(liveRead)
+	return live.path, live.ok, true
 }
 
 type reading struct {
@@ -491,6 +530,71 @@ type reading struct {
 func Reading(b BoardView, reads *Reads) BoardView {
 	reads.ResetBudget()
 	return reading{b, reads}
+}
+
+// Context is the body of the mention block on b of a message's mentions to caller (numbered
+// from 1): Render's lines past its opening line and header (Wrap puts them around it). Through
+// Reading nothing of it is resolved, split, scanned or built under the lock: the render notes
+// it lacking, and a Fetch renders it with the lock let go from b as it is now (frozen), the
+// reads it lacks made at once; a render after takes it while b stays at revision, Overflowed
+// once the body passes the budget. message names the message, its mentions the same while it
+// keeps its id.
+func Context(mentions []model.Mention, b BoardView, caller, message string, revision int) string {
+	v, ok := b.(reading)
+	if !ok {
+		return contextBody(mentions, b, caller)
+	}
+	k := readKey{kind: readContext, path: message, root: b.Root(), commit: b.ID() + "\x00" + caller, line: revision}
+	if got, have := v.reads.have[k]; have {
+		c := got.(contextRead)
+		v.reads.over = v.reads.over || c.over
+		return c.body
+	}
+	if _, noted := v.reads.missing[k]; !noted {
+		reads, at := v.reads, v.reads.freeze(v.BoardView, revision)
+		reads.missing[k] = func(ctx context.Context) any {
+			own := &Reads{have: reads.have, budget: reads.budget, direct: ctx}
+			body := contextBody(mentions, reading{at, own}, caller)
+			return contextRead{body, own.over}
+		}
+	}
+	return ""
+}
+
+// contextRead is a Context render's body, "" when it overflowed.
+type contextRead struct {
+	body string
+	over bool
+}
+
+func contextBody(mentions []model.Mention, b BoardView, caller string) string {
+	resolved := make([]Resolved, len(mentions))
+	targets := make([]map[string]any, len(mentions))
+	for i, m := range mentions {
+		resolved[i] = Resolve(m, i+1, b, caller)
+		targets[i] = m.Target
+	}
+	return body(resolved, b, targets)
+}
+
+// frozen is a board as it was: its objects map a copy, each object's props shared, as a board
+// replaces an object's props whole (a copy written) and never writes them in place.
+type frozen struct {
+	id, root string
+	objects  map[string]model.Object
+}
+
+func (f *frozen) ID() string                       { return f.id }
+func (f *frozen) Root() string                     { return f.root }
+func (f *frozen) Objects() map[string]model.Object { return f.objects }
+
+// freeze is b as it is now, at revision: the one taken last while b stays there.
+func (r *Reads) freeze(b BoardView, revision int) *frozen {
+	if f := r.frozen; f != nil && r.frozenAt == revision && f.id == b.ID() && f.root == b.Root() {
+		return f
+	}
+	r.frozen, r.frozenAt = &frozen{b.ID(), b.Root(), maps.Clone(b.Objects())}, revision
+	return r.frozen
 }
 
 // ResetBudget starts a render afresh: nothing spent, not Overflowed.
@@ -569,7 +673,9 @@ func noteScan[T any](b BoardView, k readKey, markdown string, scan func(string) 
 	if got, have := v.reads.have[k]; have && got.(noteRead).markdown == markdown {
 		return got.(noteRead).value.(T)
 	}
-	v.reads.missing[k] = func(context.Context) any { return noteRead{markdown, scan(markdown)} }
+	if got, made := v.reads.lack(k, func(context.Context) any { return noteRead{markdown, scan(markdown)} }); made {
+		return got.(noteRead).value.(T)
+	}
 	var zero T
 	return zero
 }
