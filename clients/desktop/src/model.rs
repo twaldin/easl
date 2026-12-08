@@ -3,7 +3,12 @@ use serde::{
     de::{self, DeserializeOwned, MapAccess, Visitor, value::MapAccessDeserializer},
 };
 use serde_json::{Map, Value, value::RawValue};
-use std::{cmp::Ordering, fmt, marker::PhantomData};
+use std::{
+    cmp::Ordering,
+    collections::{HashMap, HashSet},
+    fmt,
+    marker::PhantomData,
+};
 
 #[derive(Debug, Deserialize)]
 pub struct BoardSnapshot {
@@ -437,6 +442,13 @@ pub struct Scene {
     pub objects: Vec<BoardObject>,
     /// Open asks in reading order, including ones with nothing to draw.
     pub asks: Vec<Ask>,
+    context_targets: HashMap<String, ContextTarget>,
+}
+
+#[derive(Debug)]
+struct ContextTarget {
+    title: Option<String>,
+    frame: Option<Frame>,
 }
 
 /// An open question waiting on the user, identified by `(board, id)`.
@@ -531,6 +543,11 @@ impl AskContext {
 }
 
 impl Scene {
+    pub fn ask_context_target(&self, id: &str) -> Option<(&str, Option<Frame>)> {
+        let (id, target) = self.context_targets.get_key_value(id)?;
+        Some((target.title.as_deref().unwrap_or(id), target.frame))
+    }
+
     pub fn from_snapshot(snapshot: BoardSnapshot) -> Self {
         let BoardSnapshot {
             board,
@@ -577,7 +594,37 @@ impl Scene {
                     expires_at: waiting.expires_at,
                 }
             })
+            .collect::<Vec<_>>();
+        let context_ids: HashSet<_> = asks
+            .iter()
+            .flat_map(|ask| &ask.context)
+            .filter_map(|item| match item {
+                AskContext::Object(id) => Some(id.as_str()),
+                AskContext::Text(_) => None,
+            })
             .collect();
+        let context_targets = if context_ids.is_empty() {
+            HashMap::new()
+        } else {
+            objects
+                .iter()
+                .filter(|object| context_ids.contains(object.id.as_str()))
+                .map(|object| {
+                    let frame = if object.archived {
+                        None
+                    } else {
+                        object.drawable_frame()
+                    };
+                    (
+                        object.id.clone(),
+                        ContextTarget {
+                            title: object.title.clone(),
+                            frame,
+                        },
+                    )
+                })
+                .collect()
+        };
         objects.retain(|object| !object.archived && object.drawable_frame().is_some());
         objects.sort_unstable_by(
             |a, b| match (a.kind == Kind::Group, b.kind == Kind::Group) {
@@ -595,6 +642,7 @@ impl Scene {
             closed,
             objects,
             asks,
+            context_targets,
         }
     }
 }

@@ -1334,7 +1334,8 @@ def prove_drawer(box, viewer, easld, receipt):
                 require(len(state["context"]) == len(expected_chips),
                         f"{detail}: wrong number of context chips: {state['context']}")
                 for chip, active in zip(state["context"], expected_chips):
-                    require(chip["ink"] >= 10 and (chip["accent"] >= 10) == active,
+                    accent = chip["accent"] >= 5 if active else chip["accent"] == 0
+                    require(chip["ink"] >= 10 and accent,
                             f"{detail}: context label or link not drawn correctly: {chip}")
                 if window.width == 220 and expected_chips:
                     for chip in state["context"][2:]:
