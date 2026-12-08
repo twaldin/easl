@@ -260,7 +260,7 @@ func (b *Board) resolveHandoffs(caller string, index int) ([]mention.Resolved, [
 				group = append(group, h.Mention)
 			}
 		}
-		part, block := b.handoffBlock(group, s.from, first.FromName, first.HasName, s.header, caller, index+len(resolved))
+		part, block := b.handoffBlock(group, s.from, first.FromName, first.HasName, s.header, caller, index+len(resolved), nil)
 		resolved = append(resolved, part...)
 		blocks = append(blocks, block)
 	}
@@ -269,12 +269,17 @@ func (b *Board) resolveHandoffs(caller string, index int) ([]mention.Resolved, [
 
 // handoffBlock is one sender's mentions for caller, resolved now and numbered from index, under
 // the block header naming that sender (or header, a board's own; "" for none): what a drain
-// gives a hand-off and agent.inbox a message.
-func (b *Board) handoffBlock(mentions []model.Mention, sender, fromName string, hasName bool, header, caller string, index int) ([]mention.Resolved, string) {
+// gives a hand-off and agent.inbox a message. With reads its code mentions read nothing
+// (mention.Reading).
+func (b *Board) handoffBlock(mentions []model.Mention, sender, fromName string, hasName bool, header, caller string, index int, reads *mention.Reads) ([]mention.Resolved, string) {
+	var view mention.BoardView = b
+	if reads != nil {
+		view = mention.Reading(b, reads)
+	}
 	part := make([]mention.Resolved, 0, len(mentions))
 	targets := make([]map[string]any, len(mentions))
 	for i, m := range mentions {
-		part = append(part, mention.Resolve(m, index+len(part), b, caller))
+		part = append(part, mention.Resolve(m, index+len(part), view, caller))
 		targets[i] = m.Target
 	}
 	if header == "" {
@@ -287,7 +292,7 @@ func (b *Board) handoffBlock(mentions []model.Mention, sender, fromName string, 
 			header = "Attached by terminal " + sender + name + " to its prompt to you (agent.prompt):"
 		}
 	}
-	return part, mention.Render(part, b, targets, sender, header)
+	return part, mention.Render(part, view, targets, sender, header)
 }
 
 func (b *Board) commitHandoffs(ids []string) {

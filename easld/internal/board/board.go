@@ -108,6 +108,11 @@ type Board struct {
 	// exitedAgents are terminals whose message integration died without its release
 	// (MessageIntegrationDied), until an agent reports there again or the tile is released.
 	exitedAgents map[string]bool
+	// agentSessions number each terminal's agent sessions (AgentSession).
+	agentSessions map[string]int
+	// droppedNotices are the terminals whose pending gesture notices a deletion in the open step
+	// removed, handed on when it closes (flushDroppedNotices).
+	droppedNotices map[string]bool
 	// bouncing are messages bounced in the open step, handed on when it closes (flushBounces).
 	bouncing []Bounce
 	// createdTerminals and removedTerminals are the terminals created and deleted in the open
@@ -160,6 +165,9 @@ type Board struct {
 	// were): a failed batch reverts both, so it reports neither (Board.onTerminalsEnded, plus the
 	// created). The registry's router starts and ends the sessions of those easld owns.
 	OnTerminals func(created, ended []model.Object)
+	// OnNoticesDropped receives, once the outermost step closes, the terminals whose pending
+	// gesture notices it deleted with their page (the registry's router rechecks their waits).
+	OnNoticesDropped func(terminals []string)
 	// OnChange is called after any persisted change (the store debounces saves).
 	OnChange func()
 	// Viewport is the canvas rect a window shows; easld has none (nil), so placement ignores it.
@@ -191,7 +199,7 @@ func New(id, root string) *Board {
 		finalAnswers:    map[string]string{}, turnErrors: map[string]string{}, changedAt: map[string]int{},
 		keyHolders: map[string]map[string]bool{}, seenSinceWorking: map[string]bool{}, lifecycleSeq: map[string]int{},
 		aliases: map[string]string{}, messages: map[string][]Message{}, htmlMessages: map[string][]Message{}, htmlSendRate: map[string][]time.Time{},
-		pendingApprovals: map[string][]approval{}, relaunchedAgents: map[string]bool{}, restartingAgents: map[string]bool{}, exitedAgents: map[string]bool{}, revHighWater: map[string]int{}, history: newHistory(),
+		pendingApprovals: map[string][]approval{}, relaunchedAgents: map[string]bool{}, restartingAgents: map[string]bool{}, exitedAgents: map[string]bool{}, agentSessions: map[string]int{}, droppedNotices: map[string]bool{}, revHighWater: map[string]int{}, history: newHistory(),
 		Activity: NewActivityLog(DefaultActivityCapacity, nil), replayActor: UserActor, cascades: map[string]cascade{}, cascadeRev: -1,
 		workingDirectories: map[string]string{}, promptTarget: store.PromptTargetState{FocusOrder: []string{}}, viewers: map[string]*viewerHistory{},
 		defaultQuestionArchiveAfter: question.DefaultArchiveAfter,
@@ -994,6 +1002,7 @@ func (b *Board) endStep() {
 	b.flushBounces()
 	b.flushComposerNotices()
 	b.flushTerminals()
+	b.flushDroppedNotices()
 }
 
 // flushTerminals hands OnTerminals, once no step is open, the terminals created since that are
@@ -1038,6 +1047,7 @@ func (b *Board) Atomically(body func() error) error {
 	mark := b.history.mark()
 	handed, queued, named := maps.Clone(b.handoffs), maps.Clone(b.messages), maps.Clone(b.aliases)
 	pages, rates := maps.Clone(b.htmlMessages), maps.Clone(b.htmlSendRate)
+	exited, dropped := maps.Clone(b.exitedAgents), maps.Clone(b.droppedNotices)
 	prompts, notices := cloneComposerPrompts(b.composerPrompts), cloneComposerNotices(b.composerNotices)
 	defer func() {
 		b.endStep()
@@ -1051,6 +1061,7 @@ func (b *Board) Atomically(body func() error) error {
 		b.replayVerb, b.replayActor = "", UserActor
 		b.handoffs, b.messages, b.aliases = handed, queued, named
 		b.htmlMessages, b.htmlSendRate = pages, rates
+		b.exitedAgents, b.droppedNotices = exited, dropped
 		b.composerPrompts, b.composerNotices = prompts, notices
 		b.scheduleComposerExpiry()
 		return err

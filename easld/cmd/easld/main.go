@@ -166,7 +166,7 @@ func run(args []string, stderr io.Writer) int {
 					r.SweepOrphans()
 					orphans.Reset(orphanGrace)
 				case <-composer.C:
-					r.SweepShellExits()
+					r.SweepComposerExits()
 				}
 			}
 		}()

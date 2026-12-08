@@ -122,6 +122,7 @@ func New(reg *board.Registry) *Router {
 		r.observeSurfaces(b, e)
 	}
 	reg.Bounced = func(b *board.Board, bounce board.Bounce) { r.bounce(b, bounce, "") }
+	reg.NoticesDropped = r.noticesDropped
 	reg.Terminals = r.terminals
 	reg.Opened = r.opened
 	reg.Texts = r.clients

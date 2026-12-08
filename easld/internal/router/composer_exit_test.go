@@ -71,8 +71,8 @@ func TestComposerExitReturnsOnlyTheOwnedShellQueueOnce(t *testing.T) {
 			return 0, true
 		}
 	}
-	f.router.sweepShellExits(observe)
-	f.router.sweepShellExits(observe)
+	f.router.sweepComposerExits(observe)
+	f.router.sweepComposerExits(observe)
 	want := []map[string]any{{"event": board.EventComposerReturned, "terminal": tiles["exited"], "viewer": testViewer, "ids": []any{"men_exited"}}}
 	if !reflect.DeepEqual(*events, want) {
 		t.Fatalf("returned events %v, want %v", *events, want)
@@ -97,7 +97,7 @@ func TestComposerExitObservationCannotReturnAReplacementQueue(t *testing.T) {
 			f.result("agent.report", map[string]any{"tile": tile, "kind": "omp", "state": "working"})
 			queueExitMention(f, tile, "men_old", "old prompt")
 			events := composerEvents(f)
-			f.router.sweepShellExits(func(int) (int, bool) {
+			f.router.sweepComposerExits(func(int) (int, bool) {
 				if replaceAgent {
 					f.result("agent.report_session", map[string]any{"tile": tile, "kind": "omp", "sessionId": "replacement"})
 				}

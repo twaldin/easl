@@ -416,6 +416,7 @@ func (r *Router) wait(id any, p map[string]any, c Conn) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	r.noteIntegrationGone(b, terminal.ID)
 	w := &waiter{id: id, conn: c, tile: terminal.ID, until: until, firstReportDeadline: time.Now().Add(r.FirstReportGrace), finished: make(chan struct{})}
 	if reply := r.reply(w, b, false); reply != nil {
 		c.Send(reply)
@@ -525,14 +526,6 @@ func (r *Router) observe(b *board.Board, e model.Event) {
 	case board.EventObjectDeleted:
 		tile, _ = data["id"].(string)
 		delete(r.pendingPrompts, tile)
-		// A deleted page takes its gesture notices along, which can end a wait on its creator:
-		// each other wait on this board looks again once the step that deleted it is over (the
-		// timer takes the registry's lock), so a failed batch that puts the page back ends none.
-		for _, w := range r.waiters {
-			if _, on := b.Objects()[w.tile]; on && w.tile != tile {
-				r.after(w, 0, func() { r.recheck(w) })
-			}
-		}
 	default:
 		return
 	}
@@ -730,6 +723,10 @@ func (r *Router) executePrompt(p map[string]any) (any, error) {
 	if _, restarting := r.restarts[terminal.ID]; restarting {
 		return nil, restartingFailure(terminal.ID)
 	}
+	// A message integration killed since it last reported is found here, before anything is
+	// queued for it or typed into the shell it left behind.
+	r.noteIntegrationGone(b, terminal.ID)
+	terminal = b.Objects()[terminal.ID]
 	if b.AgentExited(terminal.ID) {
 		return nil, agentExited(terminal)
 	}

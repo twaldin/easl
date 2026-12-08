@@ -295,13 +295,29 @@ func absolutePath(path, root string) string {
 
 // codeText is MentionContext.codeText: the file a code mention reads (its lines), at commit
 // when the mention names one (old side or pinned), else the working tree; else why not.
+// Through Reading it reads nothing: it serves what the Reads hold and notes what they lack.
 func codeText(path string, side, commit *string, b BoardView) ([]string, string) {
-	file := absolutePath(path, b.Root())
+	k := readKey{path: path, root: b.Root()}
 	if commit != nil && (side == nil || *side != "new") {
-		if text, ok := textAtCommit(file, *commit); ok {
+		k.commit, k.pinned = *commit, true
+	}
+	if v, ok := b.(reading); ok {
+		got, have := v.reads.have[k]
+		if !have {
+			v.reads.missing[k] = true
+		}
+		return got.lines, got.failure
+	}
+	return readCode(k)
+}
+
+func readCode(k readKey) ([]string, string) {
+	file := absolutePath(k.path, k.root)
+	if k.pinned {
+		if text, ok := textAtCommit(file, k.commit); ok {
 			return measure.SideLines(text), ""
 		}
-		return nil, "    (" + path + " is not readable at " + measure.CharPrefix(*commit, 7) + ")"
+		return nil, "    (" + k.path + " is not readable at " + measure.CharPrefix(k.commit, 7) + ")"
 	}
 	data, err := os.ReadFile(file)
 	if err != nil || !utf8.Valid(data) {
@@ -309,6 +325,48 @@ func codeText(path string, side, commit *string, b BoardView) ([]string, string)
 	}
 	return measure.SideLines(string(data)), ""
 }
+
+// Reads are code mention reads (files, git objects) made ahead, outside a lock, for a render
+// under it through Reading: render, Fetch what it lacked with the lock let go, render again
+// until Complete.
+type Reads struct {
+	have    map[readKey]codeRead
+	missing map[readKey]bool
+}
+
+type readKey struct {
+	path, root, commit string
+	pinned             bool
+}
+
+type codeRead struct {
+	lines   []string
+	failure string
+}
+
+func NewReads() *Reads {
+	return &Reads{have: map[readKey]codeRead{}, missing: map[readKey]bool{}}
+}
+
+// Complete: no render through Reading lacked a read since the last Fetch.
+func (r *Reads) Complete() bool { return len(r.missing) == 0 }
+
+// Fetch makes the reads the renders lacked. It touches no board.
+func (r *Reads) Fetch() {
+	for k := range r.missing {
+		lines, failure := readCode(k)
+		r.have[k] = codeRead{lines, failure}
+	}
+	clear(r.missing)
+}
+
+type reading struct {
+	BoardView
+	reads *Reads
+}
+
+// Reading is b with its code mentions read through reads (codeText).
+func Reading(b BoardView, reads *Reads) BoardView { return reading{b, reads} }
 
 // textAtCommit is GitDiffEngine.text(of:at:): file as of commit (`git cat-file blob`).
 func textAtCommit(file, commit string) (string, bool) {

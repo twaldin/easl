@@ -552,11 +552,11 @@ func (b *Board) AckMessages(ids []string, terminal string, pageData bool) []Mess
 }
 
 // endAgentSession: the agent session in terminal ended (released, or another agent or another
-// session of it took the tile), and the messages still queued for it bounce; its page messages
-// are dropped, since a bounce would notify a script as the user. (The app also numbers
-// sessions, Board.agentSession, for the terminal read its agent.prompt awaits; easld queues
-// under the registry's lock with nothing awaited.)
+// session of it took the tile), so its generation moves on (AgentSession) and the messages still
+// queued for it bounce; its page messages are dropped, since a bounce would notify a script as
+// the user.
 func (b *Board) endAgentSession(terminal string) {
+	b.agentSessions[terminal]++
 	_, pages := b.htmlMessages[terminal]
 	delete(b.htmlMessages, terminal)
 	waiting, ok := b.messages[terminal]
@@ -578,8 +578,9 @@ func (b *Board) endAgentSession(terminal string) {
 func (b *Board) EndAgentSession(terminal string) { b.endAgentSession(terminal) }
 
 // forgetMessages: a deleted terminal's undelivered messages bounce once the step that deleted it
-// closes with it still gone; page messages to it, or from a deleted page, are dropped; a deleted
-// object leaves the messages that mentioned it, without that mention.
+// closes with it still gone; page messages to it, or from a deleted page, are dropped (a dropped
+// pending notice is reported once the step closes: flushDroppedNotices); a deleted object leaves
+// the messages that mentioned it, without that mention.
 func (b *Board) forgetMessages(removed model.Object) {
 	if waiting, ok := b.messages[removed.ID]; ok {
 		delete(b.messages, removed.ID)
@@ -590,9 +591,19 @@ func (b *Board) forgetMessages(removed model.Object) {
 	delete(b.exitedAgents, removed.ID)
 	delete(b.htmlMessages, removed.ID)
 	for terminal, waiting := range b.htmlMessages {
-		if left := slices.DeleteFunc(slices.Clone(waiting), func(m Message) bool { return m.HTML == removed.ID }); len(left) == 0 {
+		var left []Message
+		for _, m := range waiting {
+			if m.HTML != removed.ID {
+				left = append(left, m)
+			} else if m.MayStartTurn != nil && *m.MayStartTurn && !m.NoticeAcknowledged {
+				b.droppedNotices[terminal] = true
+			}
+		}
+		switch {
+		case len(left) == len(waiting):
+		case len(left) == 0:
 			delete(b.htmlMessages, terminal)
-		} else {
+		default:
 			b.htmlMessages[terminal] = left
 		}
 	}
@@ -609,6 +620,24 @@ func (b *Board) forgetMessages(removed model.Object) {
 			kept[i] = m
 		}
 		b.messages[terminal] = kept
+	}
+}
+
+// AgentSession is the generation of the agent session in terminal: it moves on each time that
+// session ends (endAgentSession), so a message prepared while it does is never queued for
+// whatever runs there next.
+func (b *Board) AgentSession(terminal string) int { return b.agentSessions[terminal] }
+
+// flushDroppedNotices hands OnNoticesDropped, once no step is open, the terminals whose pending
+// gesture notices a deletion removed; a failed batch put them back, so it reports none.
+func (b *Board) flushDroppedNotices() {
+	if b.history.isOpen() || len(b.droppedNotices) == 0 {
+		return
+	}
+	terminals := slices.Sorted(maps.Keys(b.droppedNotices))
+	clear(b.droppedNotices)
+	if b.OnNoticesDropped != nil {
+		b.OnNoticesDropped(terminals)
 	}
 }
 
@@ -634,6 +663,12 @@ func (b *Board) flushBounces() {
 // `delivered`): the sender's name and address as they are now (boards are the open boards),
 // and its mentions resolved now into the hand-off block a drain gives (handoffBlock).
 func (b *Board) InboxMessage(m Message, terminal string, boards []*Board) map[string]any {
+	return b.InboxMessageReading(m, terminal, boards, nil)
+}
+
+// InboxMessageReading is InboxMessage with its code mentions read through reads, when given
+// (mention.Reading): no file or git read runs, so a caller can make them with its lock let go.
+func (b *Board) InboxMessageReading(m Message, terminal string, boards []*Board, reads *mention.Reads) map[string]any {
 	from := map[string]any{}
 	senderName, hasName := "", false
 	if m.HTML != "" {
@@ -679,7 +714,7 @@ func (b *Board) InboxMessage(m Message, terminal string, boards []*Board) map[st
 	}
 	if len(m.Mentions) > 0 {
 		result["mentions"] = mentionsJSON(m.Mentions)
-		_, result["context"] = b.handoffBlock(m.Mentions, m.From, senderName, hasName, "", terminal, 1)
+		_, result["context"] = b.handoffBlock(m.Mentions, m.From, senderName, hasName, "", terminal, 1, reads)
 	}
 	return result
 }

@@ -236,15 +236,13 @@ func ownedTerminals(b *board.Board) []model.Object {
 	return out
 }
 
-// SweepShellExits acts on owned terminals confirmed back at their shell prompt: undrained
-// composer mentions return, and a message integration that never released its terminal
-// (killed or crashed) is ended (Board.MessageIntegrationDied). A foreground state that cannot
-// be read is no proof of either. Native calls run outside the registry lock.
-func (r *Router) SweepShellExits() {
-	r.sweepShellExits(session.ForegroundState)
+// SweepComposerExits returns undrained composer mentions when an owned terminal
+// is back at its shell prompt. Native calls run outside the registry lock.
+func (r *Router) SweepComposerExits() {
+	r.sweepComposerExits(session.ForegroundState)
 }
 
-func (r *Router) sweepShellExits(foreground func(int) (int, bool)) {
+func (r *Router) sweepComposerExits(foreground func(int) (int, bool)) {
 	if r.Owns == nil || r.Sessions == nil {
 		return
 	}
@@ -252,29 +250,24 @@ func (r *Router) sweepShellExits(foreground func(int) (int, bool)) {
 		board    *board.Board
 		terminal model.Object
 		token    string
-		composer bool
 		merged   []string
 	}
 	r.reg.Mu.Lock()
-	var candidates []pending
+	var pendingQueues []pending
 	for _, b := range r.reg.SortedBoards() {
-		queues := b.ComposerQueues()
-		for tile, terminal := range b.Objects() {
-			token, composer := queues[tile]
-			if terminal.Type != model.Terminal || !composer && !board.TakesMessages(terminal) {
-				continue
-			}
-			if board.TerminalHost(terminal) != "" || r.typing[tile] > 0 || b.AwaitsRelaunchedAgent(tile) {
+		for tile, token := range b.ComposerQueues() {
+			terminal, ok := b.Objects()[tile]
+			if !ok || board.TerminalHost(terminal) != "" || r.typing[tile] > 0 || b.AwaitsRelaunchedAgent(tile) {
 				continue
 			}
 			if _, restarting := r.restarts[tile]; restarting {
 				continue
 			}
-			candidates = append(candidates, pending{b, terminal, token, composer, mergedInto(b)})
+			pendingQueues = append(pendingQueues, pending{b, terminal, token, mergedInto(b)})
 		}
 	}
 	r.reg.Mu.Unlock()
-	if len(candidates) == 0 {
+	if len(pendingQueues) == 0 {
 		return
 	}
 	list, err := r.Sessions.List()
@@ -285,7 +278,7 @@ func (r *Router) sweepShellExits(foreground func(int) (int, bool)) {
 	for _, s := range list {
 		sessions[s.Tile] = s
 	}
-	for _, p := range candidates {
+	for _, p := range pendingQueues {
 		tile := p.terminal.ID
 		s, listed := sessions[tile]
 		if !listed || s.Unreachable || s.PID <= 0 || !s.Carries(r.Owns.Labels(p.board.ID(), tile), p.merged...) {
@@ -302,11 +295,8 @@ func (r *Router) sweepShellExits(foreground func(int) (int, bool)) {
 			_, restarting := r.restarts[tile]
 			if exists && current.Rev == p.terminal.Rev && current.CreatedAt.Equal(p.terminal.CreatedAt) &&
 				model.Equal(current.Props["agent"], p.terminal.Props["agent"]) &&
-				r.typing[tile] == 0 && !restarting && !b.AwaitsRelaunchedAgent(tile) {
-				if p.composer && b.HasComposerQueue(tile, p.token) {
-					b.DropComposerPrompts(tile)
-				}
-				b.MessageIntegrationDied(tile)
+				b.HasComposerQueue(tile, p.token) && r.typing[tile] == 0 && !restarting && !b.AwaitsRelaunchedAgent(tile) {
+				b.DropComposerPrompts(tile)
 			}
 		}
 		r.reg.Mu.Unlock()

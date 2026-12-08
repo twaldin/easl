@@ -4,11 +4,13 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/twaldin/easl/easld/internal/api"
 	"github.com/twaldin/easl/easld/internal/board"
+	"github.com/twaldin/easl/easld/internal/mention"
 	"github.com/twaldin/easl/easld/internal/model"
 	"github.com/twaldin/easl/easld/internal/swiftjson"
 )
@@ -57,18 +59,15 @@ func holdOf(tile string, m board.Message, wakeOnly bool) messageHold {
 // queueMessage is an out-of-band agent.prompt: queued for terminal, whose integration takes it
 // with agent.inbox; nothing is typed, so none of typing's refusals apply. From a terminal
 // (caller, honoured when it is a terminal on an open board) the message is the agent's; with a
-// label (`from`) or none, the user's. It is queued under the registry's lock with nothing
-// awaited, so always for the agent session the call resolved (ApiRouter.swift reads the
-// terminal first and checks Board.agentSession again). With an id (`message`) already queued
-// for the terminal it answers with that message and queues nothing: a sender whose call timed
-// out sends the same id again.
+// label (`from`) or none, the user's. It is refused when its rendering cannot fit an inbox batch
+// alone. Rendering reads its code mentions' files and git objects with the registry's lock let
+// go (mention.Reads); the lock taken again, the recipient is checked again as ApiRouter.swift
+// does: still there, not restarting or exited, taking messages, in the same agent session. With
+// an id (`message`) already queued for the terminal it answers with that message and queues
+// nothing: a sender whose call timed out sends the same id again.
 func (r *Router) queueMessage(text string, terminal model.Object, b *board.Board, mentions []any, caller, label, when, id string) (any, error) {
-	if id != "" {
-		for _, queued := range b.Messages(terminal.ID) {
-			if queued.ID == id {
-				return r.messageResult(queued, terminal, b, true), nil
-			}
-		}
+	if queued, ok := queuedMessage(b, terminal.ID, id); ok {
+		return r.messageResult(queued, terminal, b, true), nil
 	}
 	targets := make([]map[string]any, len(mentions))
 	for i, m := range mentions {
@@ -78,28 +77,102 @@ func (r *Router) queueMessage(text string, terminal model.Object, b *board.Board
 		}
 		targets[i] = target
 	}
-	attached, err := b.MessageMentions(targets)
-	if err != nil {
-		return nil, err
-	}
-	sender := ""
-	if caller != "" {
-		if owner, ok := r.reg.Containing(caller); ok && owner.Objects()[caller].Type == model.Terminal {
-			sender = caller
+	session := b.AgentSession(terminal.ID)
+	reads := mention.NewReads()
+	for round := 0; ; round++ {
+		attached, err := b.MessageMentions(targets)
+		if err != nil {
+			return nil, err
+		}
+		sender := ""
+		if caller != "" {
+			if owner, ok := r.reg.Containing(caller); ok && owner.Objects()[caller].Type == model.Terminal {
+				sender = caller
+			}
+		}
+		message := board.NewMessage(text, sender, label, when, attached)
+		if id != "" {
+			message.ID = id
+		}
+		item := b.InboxMessageReading(message, terminal.ID, r.reg.SortedBoards(), reads)
+		if reads.Complete() {
+			if _, fits := renderedBytes(item); !fits {
+				return nil, invalid("%s; nothing was queued", board.InboxBytesReason)
+			}
+			if err := b.QueueMessage(message, terminal.ID); err != nil {
+				return nil, err
+			}
+			r.serveInbox(terminal.ID, b)
+			return r.messageResult(message, terminal, b, false), nil
+		}
+		if round == 3 {
+			return nil, fail(api.CodeUnavailable, "the files %s's mentions name kept changing while easl read them, so nothing was queued; send again", terminal.ID)
+		}
+		r.reg.Mu.Unlock()
+		reads.Fetch()
+		r.reg.Mu.Lock()
+		if current, open := r.reg.Board(b.ID()); !open || current != b {
+			return nil, fail(api.CodeNotFound, "board %s was closed", b.ID())
+		}
+		current, ok := b.Objects()[terminal.ID]
+		if !ok {
+			return nil, fail(api.CodeNotFound, "terminal %s was closed", terminal.ID)
+		}
+		terminal = current
+		if queued, ok := queuedMessage(b, terminal.ID, id); ok {
+			return r.messageResult(queued, terminal, b, true), nil
+		}
+		if _, restarting := r.restarts[terminal.ID]; restarting {
+			return nil, restartingFailure(terminal.ID)
+		}
+		r.noteIntegrationGone(b, terminal.ID)
+		if b.AgentExited(terminal.ID) {
+			return nil, agentExited(terminal)
+		}
+		if !board.TakesMessages(terminal) || b.AgentSession(terminal.ID) != session {
+			return nil, fail(api.CodeUnavailable, "%s's agent session ended while the message was being sent (its agent was released, exited, "+
+				"or another session took the terminal), so nothing was queued; agent.list shows what runs there now", terminal.ID)
 		}
 	}
-	message := board.NewMessage(text, sender, label, when, attached)
+}
+
+// queuedMessage is the message with the sender's own id (agent.prompt `message`) already
+// queued for terminal.
+func queuedMessage(b *board.Board, terminal, id string) (board.Message, bool) {
 	if id != "" {
-		message.ID = id
+		for _, queued := range b.Messages(terminal) {
+			if queued.ID == id {
+				return queued, true
+			}
+		}
 	}
-	if _, fits := renderedBytes(b.InboxMessage(message, terminal.ID, r.reg.SortedBoards())); !fits {
-		return nil, invalid("%s; nothing was queued", board.InboxBytesReason)
+	return board.Message{}, false
+}
+
+// noteIntegrationGone: the message integration in terminal tile reported a pid on this machine
+// (agent.report `pid`) that no longer runs, so it died without its release; it is ended
+// (Board.MessageIntegrationDied). A pid that runs, none reported, or a hosted terminal's proves
+// nothing. A signal-0 probe: no process starts, and nothing runs while terminals idle.
+func (r *Router) noteIntegrationGone(b *board.Board, tile string) {
+	terminal, ok := b.Objects()[tile]
+	if !ok || !board.TakesMessages(terminal) || board.TerminalHost(terminal) != "" {
+		return
 	}
-	if err := b.QueueMessage(message, terminal.ID); err != nil {
-		return nil, err
+	pid, reported := board.TruncInt(asMap(terminal.Props["agent"])["pid"])
+	if !reported || pid < 1 || pid > math.MaxInt32 || processLives(pid) {
+		return
 	}
-	r.serveInbox(terminal.ID, b)
-	return r.messageResult(message, terminal, b, false), nil
+	b.MessageIntegrationDied(tile)
+}
+
+// noticesDropped: a committed deletion took pending gesture notices for terminals along, which
+// can end a wait on them.
+func (r *Router) noticesDropped(b *board.Board, terminals []string) {
+	for _, w := range append([]*waiter(nil), r.waiters...) {
+		if slices.Contains(terminals, w.tile) {
+			r.recheck(w)
+		}
+	}
 }
 
 // messageResult is agent.prompt's result for message, queued for terminal: now, or by an
@@ -414,6 +487,7 @@ func (r *Router) htmlSend(payload any, page string, b *board.Board, mayStartTurn
 	if object.CreatedBy.Kind != "agent" {
 		return nil, fail(api.CodeUnavailable, "this tile was made by the user, so canvasKit.send has no agent terminal to send to")
 	}
+	r.noteIntegrationGone(b, creator)
 	terminal, ok := b.Objects()[creator]
 	switch {
 	case !ok:

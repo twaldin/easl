@@ -4,16 +4,17 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/twaldin/easl/easld/internal/api"
 	"github.com/twaldin/easl/easld/internal/board"
 	"github.com/twaldin/easl/easld/internal/model"
-	"github.com/twaldin/easl/easld/internal/session"
 )
 
 // pageHost is a terminal whose integration reported protocol, and an HTML tile it created.
@@ -767,58 +768,202 @@ func TestABounceThatCannotFitGoesToHistory(t *testing.T) {
 	}
 }
 
-// An owned terminal confirmed back at its shell prompt has no integration to take what is sent:
-// its protocol goes, its page data is dropped, and page sends, prompts and waits say it exited
-// until an agent reports there again. A running foreground or an unreadable one changes nothing.
-func TestAConfirmedShellPromptEndsADeadMessageIntegration(t *testing.T) {
-	f, state := owning(t)
+// deadPID is the pid of a process that ran and was reaped.
+func deadPID(t *testing.T) float64 {
+	t.Helper()
+	cmd := exec.Command("true")
+	if err := cmd.Run(); err != nil {
+		t.Fatal(err)
+	}
+	return float64(cmd.ProcessState.Pid())
+}
+
+// A message integration whose reported pid no longer runs died without its release: found at
+// the next page send, prompt or wait, its protocol goes, its page data is dropped, and those
+// calls say it exited until an agent reports there again. A live pid changes nothing.
+func TestAnIntegrationWhosePidIsGoneIsEndedOnDemand(t *testing.T) {
+	f := newFixture(t)
 	host := f.agentTerminal("", map[string]any{"name": "worker"})
-	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 3.0, "final": "Last answer."})
+	report := func(pid float64) {
+		f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 3.0, "final": "Last answer.", "pid": pid})
+	}
+	report(float64(os.Getpid()))
 	page := idOf(f.result("object.create", map[string]any{"type": "html", "props": map[string]any{"html": "<p>x</p>"}, "caller": host,
 		"frame": map[string]any{"x": 700.0, "y": 0.0, "w": 400.0, "h": 300.0}}))
 	f.sent(page, "queued before the crash", false)
-	labels := f.router.Owns.Labels(f.board.ID(), host)
-	line := fmt.Sprintf("pid=100\nlabels=canvas.home=%s canvas.board=%s canvas.tile=%s\n", labels[session.HomeLabel], labels["canvas.board"], host)
-	if err := os.WriteFile(filepath.Join(state, session.Prefix+host), []byte(line), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	for _, observed := range []struct {
-		pid   int
-		known bool
-	}{{700, true}, {0, false}} {
-		f.router.sweepShellExits(func(int) (int, bool) { return observed.pid, observed.known })
-		if f.board.AgentExited(host) || len(f.board.HTMLMessages(host)) != 1 || !board.TakesPageMessages(f.board.Objects()[host]) {
-			t.Fatalf("foreground %v ended a live integration", observed)
-		}
+	if f.board.AgentExited(host) || len(f.board.HTMLMessages(host)) != 1 {
+		t.Fatal("a live pid ended the integration")
 	}
 
-	f.router.sweepShellExits(func(int) (int, bool) { return 0, true })
+	report(deadPID(t))
+	if _, err := f.send(page, "nobody listens", true); err == nil || !strings.Contains(err.Error(), "exited") {
+		t.Fatalf("a page send to a dead integration: %v", err)
+	}
 	terminal := f.board.Objects()[host]
 	if !f.board.AgentExited(host) || len(f.board.HTMLMessages(host)) != 0 || board.TakesMessages(terminal) || board.LifecycleState(terminal) != "idle" {
 		t.Fatalf("exited %v, pages %d, agent %v, lifecycle %v", f.board.AgentExited(host), len(f.board.HTMLMessages(host)), terminal.Props["agent"], terminal.Props["lifecycle"])
 	}
-	if _, err := f.send(page, "nobody listens", true); err == nil || !strings.Contains(err.Error(), "exited") {
-		t.Fatalf("a page send to an exited integration: %v", err)
-	}
 	if code, message := errorOf(f.call("agent.prompt", map[string]any{"target": host, "text": "hello", "from": "script"})); code != "unavailable" || !strings.Contains(message, "exited") {
 		t.Fatalf("a prompt to an exited integration: %s %s", code, message)
 	}
-	waiter := &conn{}
-	f.on(waiter, "agent.wait", map[string]any{"target": host})
-	if got := waiter.messages(); len(got) != 1 {
-		t.Fatalf("a wait on an exited integration got %d replies", len(got))
-	} else if code, message := errorOf(got[0]); code != "unavailable" || !strings.Contains(message, "exited") {
+	if code, message := waitOn(f, host); code != "unavailable" || !strings.Contains(message, "exited") {
 		t.Fatalf("a wait on an exited integration: %s %s", code, message)
 	}
 	if final := f.result("agent.read", map[string]any{"target": host, "final": true}); final["text"] != "Last answer." {
 		t.Fatalf("the last answer went with the integration: %v", final)
 	}
 
-	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 3.0})
+	report(float64(os.Getpid()))
 	if f.board.AgentExited(host) {
 		t.Fatal("a new report left the terminal exited")
 	}
 	f.sent(page, "a new integration takes it", true)
+}
+
+// waitOn is agent.wait's immediate reply for tile ("" code when it waits or succeeds).
+func waitOn(f *fixture, tile string) (string, string) {
+	f.t.Helper()
+	waiter := &conn{}
+	defer waiter.close()
+	f.on(waiter, "agent.wait", map[string]any{"target": tile})
+	got := waiter.messages()
+	if len(got) == 0 {
+		return "", ""
+	}
+	return errorOf(got[0])
+}
+
+// A failed batch that deleted an exited terminal puts back its exited mark with it.
+func TestAFailedBatchKeepsATerminalExited(t *testing.T) {
+	f := newFixture(t)
+	host := f.agentTerminal("", map[string]any{"name": "worker"})
+	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 3.0, "pid": deadPID(t)})
+	if code, _ := waitOn(f, host); code != "unavailable" {
+		t.Fatalf("the dead integration was not found: %s", code)
+	}
+	failed := f.call("object.batch", map[string]any{"board": f.board.ID(), "ops": []any{
+		map[string]any{"method": "object.delete", "params": map[string]any{"id": host}},
+		map[string]any{"method": "object.update", "params": map[string]any{"id": "obj_missing", "props": map[string]any{"x": 1.0}}},
+	}})
+	if code, _ := errorOf(failed); code == "" {
+		t.Fatalf("the batch applied: %v", failed)
+	}
+	if code, message := waitOn(f, host); !f.board.AgentExited(host) || code != "unavailable" || !strings.Contains(message, "exited") {
+		t.Fatalf("after the failed batch: exited %v, wait %s %s", f.board.AgentExited(host), code, message)
+	}
+}
+
+// With nothing outstanding, a message-capable owned terminal costs the shell sweep nothing: no
+// zmx list and no foreground read.
+func TestAnIdleMessageTerminalStartsNoProcessOnSweeps(t *testing.T) {
+	f, _ := owning(t)
+	host := f.agentTerminal("", map[string]any{"name": "worker"})
+	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 3.0, "pid": float64(os.Getpid())})
+	calls := filepath.Join(t.TempDir(), "calls")
+	wrapper := filepath.Join(t.TempDir(), "zmx")
+	script := "#!/bin/sh\necho \"$1\" >> " + calls + "\nexec " + f.router.Sessions.Zmx + " \"$@\"\n"
+	if err := os.WriteFile(wrapper, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f.router.Sessions.Zmx = wrapper
+	foreground := 0
+	for range 4 {
+		f.router.sweepComposerExits(func(int) (int, bool) { foreground++; return 0, true })
+	}
+	logged, _ := os.ReadFile(calls)
+	if foreground != 0 || len(logged) != 0 {
+		t.Fatalf("idle sweeps: %d foreground reads, zmx calls %q", foreground, logged)
+	}
+}
+
+// Deleting objects that drop no pending notice schedules nothing on a waiting agent.wait.
+func TestUnrelatedDeletesLeaveAWaitAlone(t *testing.T) {
+	f := newFixture(t)
+	host, page := f.pageHost(3, map[string]any{"html": "<p>x</p>"})
+	f.sent(page, "pending", true)
+	waiting := &conn{}
+	defer waiting.close()
+	f.on(waiting, "agent.wait", map[string]any{"target": host})
+	timers := func() int {
+		f.router.reg.Mu.Lock()
+		defer f.router.reg.Mu.Unlock()
+		if len(f.router.waiters) != 1 {
+			t.Fatalf("waiters: %d", len(f.router.waiters))
+		}
+		return len(f.router.waiters[0].timers)
+	}
+	before := timers()
+	for i := range 4 {
+		f.result("object.delete", map[string]any{"id": idOf(f.result("object.create", note(float64(i)*300, map[string]any{"markdown": "x"})))})
+	}
+	if after := timers(); after != before || len(waiting.messages()) != 0 {
+		t.Fatalf("timers %d → %d, replies %v", before, after, waiting.messages())
+	}
+}
+
+// A prompt's code mentions are read with the registry's lock let go: other calls run meanwhile.
+// The lock taken again, a recipient whose session ended meanwhile gets nothing; one still there
+// gets the message with the file's text.
+func TestPromptMentionsAreReadOutsideTheRegistryLock(t *testing.T) {
+	for _, release := range []bool{false, true} {
+		t.Run(fmt.Sprint(release), func(t *testing.T) {
+			f := newFixture(t)
+			host := f.namedTerminal("", "")
+			f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
+			path := filepath.Join(f.board.Root(), "slow.go")
+			if err := os.WriteFile(path, []byte("package slow\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			code := idOf(f.result("object.create", map[string]any{"type": "code", "props": map[string]any{"path": "slow.go"},
+				"frame": map[string]any{"x": 900.0, "y": 0.0, "w": 400.0, "h": 200.0}}))
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			if err := syscall.Mkfifo(path, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan map[string]any, 1)
+			go func() {
+				done <- f.router.HandleConn(map[string]any{"id": "p", "method": "agent.prompt", "params": map[string]any{
+					"target": host, "text": "see this", "from": "script", "mentions": []any{map[string]any{"object": code, "lines": map[string]any{"start": 1.0, "end": 1.0}}},
+				}}, &conn{}).(map[string]any)
+			}()
+			writer, err := os.OpenFile(path, os.O_WRONLY, 0) // returns once the prompt opened the file to read
+			if err != nil {
+				t.Fatal(err)
+			}
+			meanwhile := make(chan map[string]any, 1)
+			go func() {
+				params := map[string]any{"id": host}
+				method := "object.get"
+				if release {
+					method, params = "agent.release", map[string]any{"tile": host, "kind": "omp"}
+				}
+				meanwhile <- f.router.HandleConn(map[string]any{"id": "m", "method": method, "params": params}, &conn{}).(map[string]any)
+			}()
+			select {
+			case reply := <-meanwhile:
+				if reply["ok"] != true {
+					t.Fatalf("the call meanwhile: %v", reply)
+				}
+			case <-time.After(2 * time.Second):
+				writer.Close()
+				t.Fatal("a call waited on the prompt's file read: the registry lock was held")
+			}
+			writer.WriteString("package slow // read meanwhile\n")
+			writer.Close()
+			reply := <-done
+			if release {
+				if code, message := errorOf(reply); code != "unavailable" || !strings.Contains(message, "session ended") || len(f.board.Messages(host)) != 0 {
+					t.Fatalf("a released recipient: %s %s, queued %d", code, message, len(f.board.Messages(host)))
+				}
+				return
+			}
+			if reply["ok"] != true || len(f.board.Messages(host)) != 1 {
+				t.Fatalf("prompt %v, queued %d", reply, len(f.board.Messages(host)))
+			}
+		})
+	}
 }
 
 // A stored row with an empty page origin is malformed: never read as an ordinary message.
