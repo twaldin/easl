@@ -218,12 +218,6 @@ impl Props<'_> {
         fn text(object: &Map<String, Value>, key: &str) -> Option<String> {
             object.get(key)?.as_str().map(str::to_owned)
         }
-        #[derive(Deserialize)]
-        struct Choice {
-            id: String,
-            label: String,
-            why: Option<String>,
-        }
 
         let status: Option<String> = parse(self.status);
         match kind {
@@ -241,13 +235,18 @@ impl Props<'_> {
                     None => name,
                 });
                 let recommended: Option<String> = parse(self.recommended);
-                let options = parse::<Vec<Choice>>(self.options)
+                // As in easld, an option without a string id and label is skipped, not its siblings.
+                let options = parse::<Vec<Value>>(self.options)
                     .unwrap_or_default()
-                    .into_iter()
-                    .map(|Choice { id, label, why }| AskOption {
-                        recommended: recommended.as_ref() == Some(&id),
-                        label,
-                        why,
+                    .iter()
+                    .filter_map(|option| {
+                        let option = option.as_object()?;
+                        let id = option.get("id")?.as_str()?;
+                        Some(AskOption {
+                            label: text(option, "label")?,
+                            why: text(option, "why"),
+                            recommended: recommended.as_deref() == Some(id),
+                        })
                     })
                     .collect();
                 let waiting = Waiting {

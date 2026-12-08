@@ -348,21 +348,36 @@ fn projects_ask_options_recommendation_and_expiry_from_board_get() {
     let props = plain["props"].as_object_mut().unwrap();
     props.remove("recommended");
     props.remove("expiresAt");
+    // As easld reads options: an entry without a string id and label is skipped, not its siblings.
+    let mut mixed = asked.clone();
+    mixed["id"] = json!("obj_mixed");
+    mixed["frame"]["y"] = json!(800);
+    mixed["props"]["options"] = json!([
+        {"id": "now"},
+        7,
+        null,
+        {"label": "No id"},
+        {"id": 1, "label": "Numeric id"},
+        {"id": "x", "label": 5},
+        {"id": "later", "label": "After #28", "why": 3},
+        {"id": "now", "label": "Ship now", "why": "the fix is small", "extra": true},
+    ]);
+    mixed["props"]["recommended"] = json!("later");
     let mut malformed = asked.clone();
     malformed["id"] = json!("obj_malformed");
-    malformed["frame"]["y"] = json!(800);
-    malformed["props"]["options"] = json!([{"id": "now"}]);
+    malformed["frame"]["y"] = json!(1200);
+    malformed["props"]["options"] = json!({"id": "now", "label": "Ship now"});
     malformed["props"]["recommended"] = json!(["now"]);
     malformed["props"]["expiresAt"] = json!(1);
-    let scene = Scene::from_snapshot(decode(reply(vec![malformed, plain, asked])).unwrap());
+    let scene = Scene::from_snapshot(decode(reply(vec![malformed, mixed, plain, asked])).unwrap());
 
     let option = |label: &str, why: Option<&str>, recommended: bool| AskOption {
         label: label.into(),
         why: why.map(Into::into),
         recommended,
     };
-    let [asked, plain, malformed] = &scene.asks[..] else {
-        panic!("expected three open asks: {:?}", scene.asks);
+    let [asked, plain, mixed, malformed] = &scene.asks[..] else {
+        panic!("expected four open asks: {:?}", scene.asks);
     };
     assert_eq!(asked.asker.as_deref(), Some("cos@mini"));
     assert_eq!(
@@ -375,6 +390,13 @@ fn projects_ask_options_recommendation_and_expiry_from_board_get() {
     assert_eq!(asked.expires_at.as_deref(), Some("2999-01-01T00:00:00Z"));
     assert!(plain.options.iter().all(|option| !option.recommended));
     assert_eq!((plain.options.len(), &plain.expires_at), (2, &None));
+    assert_eq!(
+        mixed.options,
+        [
+            option("After #28", None, true),
+            option("Ship now", Some("the fix is small"), false),
+        ]
+    );
     assert_eq!((malformed.options.len(), &malformed.expires_at), (0, &None));
 }
 

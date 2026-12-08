@@ -1154,10 +1154,6 @@ DRAWER_DETAIL = {
 }
 
 
-def accent_ink(image, box):
-    return sum(match(rgb, "selected") for rgb in image.crop(box).getdata())
-
-
 def drawer_state(window, image):
     """The open drawer's rows, top to bottom as drawn, and the highlighted row's options; None when closed."""
     width, bottom = window.width, window.canvas_height
@@ -1182,7 +1178,8 @@ def drawer_state(window, image):
     focused = [index for index, (_, _, kind) in enumerate(rows) if kind == "focus"]
     require(len(focused) == 1, f"expected one highlighted row, got {focused} in {rows}")
     top, end, _ = rows[focused[0]]
-    require(bright_pixels(image, (left + 21, top + 4, width - 22, top + 24)) >= 10, "highlighted question has no text")
+    question = (left + 21, top + 4, width - 22, top + 24)
+    require(bright_pixels(image, question) >= 10, "highlighted question has no text")
     boxes, run = [], None
     for y in range(top, end):
         inside = match(image.getpixel((left + 25, y)), "panel")
@@ -1193,16 +1190,29 @@ def drawer_state(window, image):
                 boxes.append((run, y))
             run = None
     options = []
+    x0, x1 = left + 26, width - 26
     for y0, y1 in boxes:
         mid = (y0 + y1) // 2
         outlined = [match(image.getpixel((x, mid)), "selected") for x in (left + 21, width - 22)]
         require(outlined[0] == outlined[1], f"option at y={y0} is only partly outlined")
-        inner = (left + 26, y0 + 3, width - 26, y1 - 3)
-        options.append(dict(top=y0, height=y1 - y0, recommended=outlined[0], text_ink=bright_pixels(image, inner),
-                            badge_ink=accent_ink(image, inner)))
+        # The option's text lines: its label (with any Recommended badge to the right), then its reason.
+        lines, start = [], None
+        for y in range(y0 + 2, y1 - 1):
+            inked = y < y1 - 2 and any(not match(image.getpixel((x, y)), "panel") for x in range(x0, x1))
+            if inked and start is None:
+                start = y
+            elif not inked and start is not None:
+                lines.append([start, y])
+                start = None
+        label = lines[0] if lines else [y0, y0]
+        badge = [x for y in range(*label) for x in range(x0, x1) if match(image.getpixel((x, y)), "selected")]
+        badge_x = min(badge, default=x1)
+        options.append(dict(top=y0, bottom=y1, recommended=outlined[0], lines=lines, badge_x=badge_x,
+                            badge_ink=len(badge), label_ink=bright_pixels(image, (x0, label[0], badge_x - 4, label[1])),
+                            why_ink=bright_pixels(image, (x0, lines[1][0], x1, lines[1][1])) if len(lines) > 1 else 0))
     after = (left + 21, (boxes[-1][1] if boxes else top + 40) + 2, width - 22, end - 4)
-    return dict(rows=[[top, end] for top, end, _ in rows], focused=focused[0], options=options,
-                expiry_ink=bright_pixels(image, after) if after[1] < after[3] else 0,
+    return dict(rows=[[top, end] for top, end, _ in rows], focused=focused[0], question=list(question),
+                options=options, expiry_ink=bright_pixels(image, after) if after[1] < after[3] else 0,
                 selected=[index for index, (top, end, _) in enumerate(rows)
                           if match(image.getpixel((left + 12, (top + end) // 2)), "selected")])
 
@@ -1249,14 +1259,19 @@ def prove_drawer(box, viewer, easld, receipt):
             require(ImageChops.difference(window.capture(), shots[name]).getbbox() is None,
                     f"{name}: the view kept changing after its checkpoint")
 
-        def closed(image, tiles=True):
+        def closed(image, same_canvas_as=None):
             require(drawer_state(window, image) is None, "drawer is open")
-            board_area = image.crop((0, 0, window.width, window.canvas_height))
-            drawn = sum(count for count, rgb in board_area.getcolors(1 << 20) if match(rgb, "body"))
-            require(drawn >= 1000 or not tiles, "board tiles are not drawn")
-            return dict(drawer=False, tile_pixels=drawn)
+            board_area = (0, 0, window.width, window.canvas_height)
+            colors = image.crop(board_area).getcolors(1 << 20)
+            drawn = {name: sum(count for count, rgb in colors if match(rgb, name)) for name in ("background", "body")}
+            require(drawn["background"] * 3 >= window.width * window.canvas_height and drawn["body"] >= 1000,
+                    f"board canvas is not drawn: {drawn}")
+            if same_canvas_as is not None:
+                require(ImageChops.difference(image.crop(board_area), shots[same_canvas_as].crop(board_area)).getbbox()
+                        is None, f"canvas changed since {same_canvas_as}")
+            return dict(drawer=False, canvas_pixels=drawn)
 
-        def drawer(row, detail, selected=(), last=False, same_canvas_as=None, outline=None):
+        def drawer(row, detail, selected=(), last=False, same_canvas_as=None, outline=None, other_ask_than=None):
             options, expiry = DRAWER_DETAIL[detail]
 
             def check(image):
@@ -1274,9 +1289,15 @@ def prove_drawer(box, viewer, easld, receipt):
                 for drawn, (recommended, why) in zip(seen, options):
                     badge = drawn["badge_ink"] >= 10 if recommended else drawn["badge_ink"] == 0
                     require(drawn["recommended"] == recommended and badge, f"{detail}: recommendation drawn wrong: {drawn}")
-                    require(drawn["text_ink"] >= 10 and (drawn["height"] >= 38) == why,
-                            f"{detail}: option label or why drawn wrong: {drawn}")
+                    require(drawn["label_ink"] >= 10, f"{detail}: option label not drawn: {drawn}")
+                    require(len(drawn["lines"]) == 1 + why and (drawn["why_ink"] >= 10) == why,
+                            f"{detail}: option reason drawn wrong: {drawn}")
                 require((state["expiry_ink"] >= 10) == expiry, f"{detail}: expiry drawn wrong: {state}")
+                if other_ask_than is not None:
+                    before = shots[other_ask_than]
+                    require(ImageChops.difference(image.crop(state["question"]),
+                                                  before.crop(drawer_state(window, before)["question"])).getbbox(),
+                            f"highlighted question did not change since {other_ask_than}")
                 crop = canvas_box()
                 if same_canvas_as is not None:
                     require(ImageChops.difference(image.crop(crop), shots[same_canvas_as].crop(crop)).getbbox() is None,
@@ -1313,11 +1334,12 @@ def prove_drawer(box, viewer, easld, receipt):
         step("02-closed-25", zoomed, "2")
         # Chords are not shortcuts: none of them may open the drawer, select, move the camera or quit.
         step("03-chords-ignored-h-opens", drawer(0, "obj_ship", same_canvas_as="02-closed-25"),
-             "ctrl+h", "ctrl+n", "alt+n", "super+q", "ctrl+q", "alt+Home", "ctrl+1", "alt+Right", "h")
+             "ctrl+h", "ctrl+n", "alt+n", "super+q", "ctrl+q", "alt+Home", "ctrl+1", "alt+Right",
+             "shift+h", "shift+q", "shift+Home", "shift+3", "shift+Right", "shift+Down", "h")
         settled("03-chords-ignored-h-opens")
         step("04-up-wraps-scrolls", drawer(None, "later", last=True), "Up")
         host_cancels("obj_later_6")
-        step("05-live-removal-last-clamps", drawer(None, "later", last=True))
+        step("05-live-removal-last-clamps", drawer(None, "later", last=True, other_ask_than="04-up-wraps-scrolls"))
         step("06-down-wraps-top", drawer(0, "obj_ship"), "Down")
         step("07-down", drawer(1, "obj_badge"), "Down")
         step("08-down", drawer(2, "obj_archive"), "Down")
@@ -1325,10 +1347,12 @@ def prove_drawer(box, viewer, easld, receipt):
         step("10-enter-selects", drawer(1, "obj_badge", selected=[1], outline=115), "Return")
         step("11-n-next", drawer(2, "obj_archive", selected=[2], outline=115), "n")
         step("12-shift-n-previous", drawer(1, "obj_badge", selected=[1], outline=115), "shift+n")
-        step("13-chords-ignored-down", drawer(2, "obj_archive", selected=[1], same_canvas_as="12-shift-n-previous"),
-             "ctrl+n", "alt+n", "ctrl+shift+n", "alt+Down", "ctrl+j", "super+k", "ctrl+Return", "alt+h",
-             "ctrl+Escape", "super+q", "Down")
-        settled("13-chords-ignored-down")
+        # Down moves off the selected ask, so a chord that selects, moves, closes or quits shows.
+        step("13-down-chords-ignored", drawer(2, "obj_archive", selected=[1], same_canvas_as="12-shift-n-previous"),
+             "Down", "ctrl+n", "alt+n", "ctrl+shift+n", "alt+Down", "ctrl+j", "super+k", "ctrl+Return", "alt+h",
+             "ctrl+Escape", "super+q", "shift+Down", "shift+j", "shift+Return", "shift+h", "shift+Escape",
+             "shift+q", "shift+Home", "shift+3")
+        settled("13-down-chords-ignored")
         host_cancels("obj_archive")
         step("14-live-removal-same-row", drawer(2, "obj_merge", selected=[1]))
         last = host_cancels("obj_ship")
@@ -1339,9 +1363,9 @@ def prove_drawer(box, viewer, easld, receipt):
         window.width = int(re.search(rb"^WIDTH=(\d+)$", geometry, re.M)[1])
         require(window.width == 220, f"viewer window did not narrow to 220 px: {window.width}")
         step("16-narrow-220", drawer(1, "obj_merge", selected=[0]))
-        step("17-h-closes", lambda image: closed(image, tiles=False), "h")
+        step("17-h-closes", closed, "h")
         step("18-h-reopens-on-selection", drawer(0, "obj_badge", selected=[0]), "h")
-        step("19-escape-closes", lambda image: closed(image, tiles=False), "Escape")
+        step("19-escape-closes", lambda image: closed(image, same_canvas_as="17-h-closes"), "Escape")
         window.quit()
 
         requests = [payload for _, kind, payload in wire.records() if kind == "request"]

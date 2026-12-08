@@ -175,15 +175,17 @@ fn select_ask(ask: &Ask, selection: &mut Option<String>, camera: &mut Camera, vi
 }
 
 /// The viewer's shortcuts are bare keys, and Shift only reverses `n`: a chord such as Ctrl+N,
-/// Alt+R or Cmd+Q is not one of them.
+/// Alt+R, Cmd+Q or Shift+Q is not one of them.
 fn shortcut(keystroke: &gpui::Keystroke) -> Option<&str> {
     let gpui::Modifiers {
         control,
         alt,
+        shift,
         platform,
         ..
     } = keystroke.modifiers;
-    (!control && !alt && !platform).then_some(keystroke.key.as_str())
+    let key = keystroke.key.as_str();
+    (!control && !alt && !platform && (!shift || key == "n")).then_some(key)
 }
 
 fn pixels(value: f64) -> Pixels {
@@ -975,11 +977,13 @@ mod tests {
     }
 
     #[test]
-    fn shortcuts_ignore_ctrl_alt_and_cmd_chords_but_keep_shift_n() {
+    fn shortcuts_ignore_modifier_chords_but_keep_shift_n() {
         use gpui::Keystroke;
         for chord in [
             "ctrl-n",
             "ctrl-shift-n",
+            "alt-shift-n",
+            "cmd-shift-n",
             "alt-h",
             "cmd-q",
             "super-r",
@@ -991,6 +995,20 @@ mod tests {
             "cmd-up",
             "ctrl-down",
             "alt-escape",
+            "shift-q",
+            "shift-h",
+            "shift-r",
+            "shift-j",
+            "shift-k",
+            "shift-1",
+            "shift-home",
+            "shift-enter",
+            "shift-up",
+            "shift-down",
+            "shift-left",
+            "shift-escape",
+            "shift-space",
+            "Q",
         ] {
             assert_eq!(shortcut(&Keystroke::parse(chord).unwrap()), None, "{chord}");
         }
@@ -999,9 +1017,11 @@ mod tests {
         ] {
             assert_eq!(shortcut(&Keystroke::parse(key).unwrap()), Some(key));
         }
-        let previous = Keystroke::parse("shift-n").unwrap();
-        assert_eq!(shortcut(&previous), Some("n"));
-        assert!(previous.modifiers.shift);
+        for previous in ["shift-n", "N"] {
+            let previous = Keystroke::parse(previous).unwrap();
+            assert_eq!(shortcut(&previous), Some("n"));
+            assert!(previous.modifiers.shift);
+        }
         // macOS reports arrow keys with Fn held.
         assert_eq!(
             shortcut(&Keystroke::parse("fn-down").unwrap()),

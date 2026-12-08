@@ -20,7 +20,7 @@ On Linux or macOS, supply an absolute path to a private Unix socket and the ID o
 ./target/release/easl-desktop --socket /absolute/private/easl.sock --board brd_EXAMPLE
 ```
 
-The window fits the snapshot on open. Press Home to fit it again. Fit can zoom below 10% for wide boards. Click to select a preview, or press Escape to clear selection. Scroll, hold Space and drag, or use the arrow keys to pan. Hold Ctrl (Command on macOS) while scrolling to zoom around the pointer. Press `1`, `2`, `3`, or `4` for 10%, 25%, 50%, or 100%, or `q` to close the window. Shape and arrow outlines show only their bounds and do not intercept clicks. Selection never takes keyboard input away from the canvas. Keyboard shortcuts are plain keys: the viewer ignores them while Ctrl, Alt, or Command (Super on Linux) is held.
+The window fits the snapshot on open. Press Home to fit it again. Fit can zoom below 10% for wide boards. Click to select a preview, or press Escape to clear selection. Scroll, hold Space and drag, or use the arrow keys to pan. Hold Ctrl (Command on macOS) while scrolling to zoom around the pointer. Press `1`, `2`, `3`, or `4` for 10%, 25%, 50%, or 100%, or `q` to close the window. Shape and arrow outlines show only their bounds and do not intercept clicks. Selection never takes keyboard input away from the canvas. Keyboard shortcuts are plain keys: the viewer ignores them while Ctrl, Alt, Shift, or Command (Super on Linux) is held. The one exception is Shift+`n`, described below.
 
 Live updates and retry keep your pan and zoom. Retry uses the host's current revision, even if the board file was restored from an older copy. Selection follows the object ID and clears if the object is deleted or archived.
 
@@ -51,7 +51,7 @@ python3 tests/prove_x11.py \
   --out /absolute/path/to/new-evidence
 ```
 
-To replay the Needs you drawer instead, add `--drawer`. The journey opens the drawer with `h`, checks each highlighted ask's options and recommendation, moves with ↑/↓, Enter, `n`, and Shift+`n`, and checks that Ctrl, Alt, and Super chords do nothing. The host then cancels asks while the drawer is open, and the viewer narrows to 220 px. The command fails if the viewer sends anything other than `events.subscribe` and `board.get`. It uses software rendering and `EASL_CAPTURE_VIEWER_LIB_DIR` as described below.
+To replay the Needs you drawer instead, add `--drawer`. The journey opens the drawer with `h`, checks each highlighted ask's options and recommendation, moves with ↑/↓, Enter, `n`, and Shift+`n`, and checks that Ctrl, Alt, Shift, and Super chords do nothing. The host then cancels asks while the drawer is open, and the viewer narrows to 220 px. The command fails if the viewer sends anything other than `events.subscribe` and `board.get`. It uses software rendering and `EASL_CAPTURE_VIEWER_LIB_DIR` as described below.
 
 ### Capture screens for comparison
 
