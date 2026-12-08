@@ -720,9 +720,10 @@ type Senders struct {
 	bySender map[string]sender
 	// used: the strings whose facts it read; unlearnt: what Learn is to learn of others; seen:
 	// each sender's name and title as met.
-	used     map[stringKey]bool
-	unlearnt map[stringKey]fact
-	seen     map[string]nameTitle
+	used      map[stringKey]bool
+	unlearnt  map[stringKey]fact
+	seen      map[string]nameTitle
+	seenPeers map[string]stringKey
 	// encodeRoom: how many more bytes of messages it encodes (Encoded).
 	encodeRoom int
 }
@@ -730,7 +731,8 @@ type Senders struct {
 // NewSenders is an empty Senders for one lock hold of the call labels serves.
 func NewSenders(labels *Labels) *Senders {
 	return &Senders{labels: labels, budget: lockBudget, bySender: map[string]sender{},
-		used: map[stringKey]bool{}, unlearnt: map[stringKey]fact{}, seen: map[string]nameTitle{}, encodeRoom: encodeBudget}
+		used: map[stringKey]bool{}, unlearnt: map[stringKey]fact{}, seen: map[string]nameTitle{},
+		seenPeers: map[string]stringKey{}, encodeRoom: encodeBudget}
 }
 
 type sender struct {

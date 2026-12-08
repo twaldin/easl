@@ -18,8 +18,10 @@ import (
 // longer met.
 type Labels struct {
 	known map[stringKey]fact
-	// observed: each sender's name and title as the last Learn found them.
-	observed map[string]nameTitle
+	// observed: each sender's name and title, and each peer's name its address turned on, as
+	// the last Learn found them.
+	observed      map[string]nameTitle
+	observedPeers map[string]stringKey
 }
 
 // nameTitle is a sender's name and title, by their keys.
@@ -43,7 +45,7 @@ func keyOf(s string) stringKey { return stringKey{unsafe.StringData(s), len(s)} 
 
 // NewLabels is a call's empty Labels.
 func NewLabels() *Labels {
-	return &Labels{known: map[stringKey]fact{}, observed: map[string]nameTitle{}}
+	return &Labels{known: map[stringKey]fact{}, observed: map[string]nameTitle{}, observedPeers: map[string]stringKey{}}
 }
 
 // lockBudget is how many bytes of senders' names and titles one Senders, one lock hold, reads:
@@ -81,15 +83,24 @@ func (labels *Labels) Learn(senders *Senders) {
 	for sender, seen := range senders.seen {
 		labels.observed[sender] = seen
 	}
+	for peer, seen := range senders.seenPeers {
+		labels.observedPeers[peer] = seen
+	}
 }
 
 // Unlearnt: senders met a name or title it could not read under the lock (Learn learns it).
 func (senders *Senders) Unlearnt() bool { return len(senders.unlearnt) > 0 }
 
-// Renamed: a sender senders met has another name or title than a Learn found it with.
+// Renamed: a sender senders met, or a peer its address turned on, has another name or title
+// than a Learn found it with.
 func (senders *Senders) Renamed() bool {
 	for sender, seen := range senders.seen {
 		if observed, ok := senders.labels.observed[sender]; ok && observed != seen {
+			return true
+		}
+	}
+	for peer, seen := range senders.seenPeers {
+		if observed, ok := senders.labels.observedPeers[peer]; ok && observed != seen {
 			return true
 		}
 	}
@@ -213,6 +224,7 @@ func (senders *Senders) nameShared(b *Board, terminal model.Object, name string)
 		if !named {
 			continue
 		}
+		senders.seenPeers[o.ID] = keyOf(other)
 		equal, k := senders.equal(name, other)
 		if k && equal {
 			return true, true

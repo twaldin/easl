@@ -3080,3 +3080,120 @@ func TestABranchCodeMentionsWorktreeIsReadOutsideTheRegistryLock(t *testing.T) {
 		t.Fatalf("prompt %v, queued %d", reply, len(f.board.Messages(host)))
 	}
 }
+
+// Three messages mentioning a question whose option explanation grows to 32 MiB once they are
+// queued: the poll drops all three without building their mention blocks, holding the lock
+// under 20 ms.
+func TestAMentionedQuestionPastABatchIsDroppedUnbuilt(t *testing.T) {
+	f := newFixture(t)
+	host := f.namedTerminal("", "")
+	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
+	asked := f.ask(nil)["id"].(string)
+	for i := range 3 {
+		f.result("agent.prompt", map[string]any{"target": host, "text": fmt.Sprintf("see %d", i), "from": "script",
+			"mentions": []any{map[string]any{"object": asked}}})
+	}
+	f.result("object.update", map[string]any{"id": asked, "props": map[string]any{"options": []any{
+		map[string]any{"id": "a", "label": "Yes", "why": strings.Repeat("w", 32<<20)},
+		map[string]any{"id": "b", "label": "No"},
+	}}})
+	stall, got := pollInbox(f, host)
+	t.Logf("the poll held the lock %v", stall)
+	if !raceDetector && stall >= 20*time.Millisecond {
+		t.Fatalf("the poll held the lock %v", stall)
+	}
+	if len(got) != 0 || len(f.board.Messages(host)) != 0 {
+		t.Fatalf("delivered %d, %d still queued", len(got), len(f.board.Messages(host)))
+	}
+}
+
+// A peer whose 100 KiB name, as long as its sender's, changes every time the lock is let go to
+// learn it stops a poll after maxReadChanges passes, as a renamed sender does, past the one
+// that learns the sender's name before its address turns on the peer's.
+func TestAPeerRenamedOnEveryReadStopsAtTheRetryLimit(t *testing.T) {
+	f := newFixture(t)
+	host := f.namedTerminal("", "")
+	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
+	other, _ := f.openBoard("other")
+	long := strings.Repeat("p", 100<<10)
+	sender := f.namedTerminal(long+"a", other)
+	peer := f.namedTerminal(long+"b", other)
+	f.result("agent.prompt", map[string]any{"target": host, "text": "hello", "caller": sender})
+	var renames atomic.Int32
+	f.router.fetch = func(reads *mention.Reads, ctx context.Context) {
+		if n := renames.Add(1); n <= 20 {
+			f.result("object.update", map[string]any{"id": peer, "props": map[string]any{"name": long + string(rune('b'+n))}})
+		}
+		reads.Fetch(ctx)
+	}
+	pollInbox(f, host)
+	if n := renames.Load(); n > maxReadChanges+2 {
+		t.Fatalf("the poll let the lock go %d times", n)
+	}
+}
+
+// escapedPastABatch queues two 245 KiB texts to tile from a sender on another board, then
+// titles it so their escaping takes them past a batch: sized, each takes half of what one lock
+// hold encodes.
+func escapedPastABatch(f *fixture, tile string) {
+	f.t.Helper()
+	other, _ := f.openBoard("other")
+	sender := f.namedTerminal("", other)
+	for i := range 2 {
+		f.result("agent.prompt", map[string]any{"target": tile, "caller": sender,
+			"text": fmt.Sprintf("%02d", i) + strings.Repeat("é☃x", 245<<10/6) + strings.Repeat("\x01", 1500)})
+	}
+	f.result("object.update", map[string]any{"id": sender, "props": map[string]any{"title": strings.Repeat("y", 2<<10)}})
+}
+
+// A holder hangs up holding two messages escaped past a batch and a valid one while it sizes
+// them: the waiting poll they go to runs out of room to encode before the valid one, and sizes
+// it with the lock let go rather than answer with nothing.
+func TestAWaitingPollPastItsEncodingBudgetSizesTheRest(t *testing.T) {
+	f := newFixture(t)
+	host := f.namedTerminal("", "")
+	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
+	escapedPastABatch(f, host)
+	f.result("agent.prompt", map[string]any{"target": host, "text": "valid", "from": "script"})
+	entered, release := holdReads(f)
+	defer release()
+	holder := &conn{}
+	go f.on(holder, "agent.inbox", map[string]any{"tile": host})
+	waitFor(t, entered, "the holder's sizing")
+	waiting := &conn{}
+	defer waiting.close()
+	if got := f.on(waiting, "agent.inbox", map[string]any{"tile": host, "waitMs": 5000.0}); got != nil {
+		t.Fatalf("a poll did not wait: %v", got)
+	}
+	holder.close()
+	if got := messagesOf(t, replied(t, waiting, "the waiting poll")); len(got) != 1 || got[0]["text"] != "valid" {
+		t.Fatalf("the waiting poll took %v", got)
+	}
+}
+
+// Past its encoding budget at a plain message, a poll sizes it with the lock let go before it
+// reads the file a message after it mentions: the first pass with the lock let go reads
+// nothing.
+func TestAPollSizesWhatItBuiltBeforeReadingFurther(t *testing.T) {
+	f := newFixture(t)
+	host := f.namedTerminal("", "")
+	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
+	escapedPastABatch(f, host)
+	f.result("agent.prompt", map[string]any{"target": host, "text": "three", "from": "script"})
+	promptWithCode(f, host, "four.go")
+	var passes atomic.Int32
+	var firstRead atomic.Bool
+	f.router.fetch = func(reads *mention.Reads, ctx context.Context) {
+		if passes.Add(1) == 1 {
+			firstRead.Store(!reads.Complete())
+		}
+		reads.Fetch(ctx)
+	}
+	_, got := pollInbox(f, host)
+	if firstRead.Load() {
+		t.Fatal("the first pass with the lock let go read a file past what was waiting to be sized")
+	}
+	if len(got) != 2 || got[0]["text"] != "three" || got[1]["text"] != "see four.go" {
+		t.Fatalf("the poll delivered %v", got)
+	}
+}

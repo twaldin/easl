@@ -808,3 +808,27 @@ func MentionLines(props map[string]any) []string {
 	}
 	return lines
 }
+
+// MentionBytes is how many bytes of text MentionLines writes for props at least, counted
+// without writing them: the question, its options, its context, who asked and its answer's
+// note, each written whole.
+func MentionBytes(props map[string]any) int {
+	spec := Read(props)
+	n := len(spec.Question)
+	if spec.Asker != nil && spec.Asker.Name != nil {
+		n += len(*spec.Asker.Name)
+	}
+	for _, option := range spec.Options {
+		n += len(option.ID) + len(option.Label)
+		if option.Why != nil {
+			n += len(*option.Why)
+		}
+	}
+	for _, c := range spec.Context {
+		n += len(c.Value)
+	}
+	if spec.Status == Answered && spec.Answer != nil && spec.Answer.Note != nil && trimmed(*spec.Answer.Note) != "" {
+		n += len(*spec.Answer.Note)
+	}
+	return n
+}

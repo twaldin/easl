@@ -136,7 +136,7 @@ func Resolve(m model.Mention, index int, b BoardView, caller string) Resolved {
 		if markdown, ok := str(object.Props, "markdown"); ok && object.Type == model.Note {
 			lines = append(lines, noteLines(markdown, t.Object, maxNoteLines, maxNoteCharacters, "    ", b)...)
 		}
-		if object.Type == model.Question {
+		if object.Type == model.Question && !past(b, question.MentionBytes(object.Props)) {
 			lines = append(lines, question.MentionLines(object.Props)...)
 		}
 		// A terminal's screen and the page elements under a shape are the app's to read.
@@ -147,7 +147,11 @@ func Resolve(m model.Mention, index int, b BoardView, caller string) Resolved {
 			rev = "@rev" + itoa(o.Rev)
 		}
 	}
-	return Resolved{ID: m.ID, Ref: "canvas:" + m.ID + rev, Label: m.Label, Summary: strings.Join(lines, "\n")}
+	summary := ""
+	if !past(b, linesBytes(lines)) {
+		summary = strings.Join(lines, "\n")
+	}
+	return Resolved{ID: m.ID, Ref: "canvas:" + m.ID + rev, Label: m.Label, Summary: summary}
 }
 
 // Render is MentionContext.render: the `<canvas-mentions>` block around resolved mentions.
@@ -189,6 +193,9 @@ func Render(resolved []Resolved, b BoardView, targets []map[string]any, from, he
 		out = append(out, "Read more of a terminal: easl agent.read --target <id> (--block -1: its last command's output, -2 the one before)")
 	}
 	out = append(out, "</canvas-mentions>")
+	if past(b, linesBytes(out)) {
+		return ""
+	}
 	return strings.Join(out, "\n")
 }
 
@@ -488,6 +495,26 @@ func Reading(b BoardView, reads *Reads) BoardView {
 
 // ResetBudget starts a render afresh: nothing spent, not Overflowed.
 func (r *Reads) ResetBudget() { r.spent, r.over = 0, false }
+
+// past: n bytes a render through b writes are past its budget, so it overflowed and they are
+// not written: what passes an inbox batch is never built.
+func past(b BoardView, n int) bool {
+	v, ok := b.(reading)
+	if !ok || v.reads.budget <= 0 || n <= v.reads.budget {
+		return false
+	}
+	v.reads.over = true
+	return true
+}
+
+// linesBytes is how many bytes lines take joined by line breaks.
+func linesBytes(lines []string) int {
+	n := len(lines)
+	for _, l := range lines {
+		n += len(l)
+	}
+	return n
+}
 
 // charge takes n bytes of a render's code lines from b's budget; false, the render overflowed,
 // once they pass it.

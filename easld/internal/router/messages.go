@@ -496,7 +496,7 @@ func (r *Router) readInbox(messages []board.Message, tile string, b *board.Board
 				messages, released = messages[:rendered], true
 			}
 			r.prepared = prepared
-			result, rest := r.inboxResult(messages, tile, b, h, wakeOnly, senders)
+			result, rest, _ := r.inboxResult(messages, tile, b, h, wakeOnly, senders, false)
 			r.prepared = nil
 			if released || rest {
 				r.serveInboxKnowing(tile, b, labels)
@@ -544,9 +544,10 @@ func (r *Router) deliverable(tile string, b *board.Board) error {
 
 // prepareBatch renders into prepared, through reads, the messages it lacks, in order, each
 // against a budget of its own, until the batch they make would end (complete) or a message
-// lacks reads, its size unknown until they are made, or its sender's label turns on a long
-// string not classified (in senders.Unclassified): those after it are neither rendered nor
-// read. rendered is how many messages lead the batch rendered.
+// lacks reads, its size unknown until they are made, waits to be sized with the lock let go
+// (one rendered before it does), or its sender's label turns on a long string not classified
+// (in senders.Unclassified): those after it are neither rendered nor read. rendered is how many
+// messages lead the batch rendered.
 func (r *Router) prepareBatch(messages []board.Message, tile string, b *board.Board, wakeOnly bool, reads *mention.Reads, senders *board.Senders, prepared map[messageHold]preparedItem) (complete bool, rendered int) {
 	boards := r.reg.SortedBoards()
 	size, count := len(`{"messages":[]}`), 0
@@ -557,8 +558,8 @@ func (r *Router) prepareBatch(messages []board.Message, tile string, b *board.Bo
 			b.SenderUnclassified(rest, boards, senders)
 		}
 	}
-	// unsized: the first message whose item waits to be sized with the lock let go. Those after
-	// it are built (not sized), for that one pass to size them all; the batch they make waits.
+	// unsized: the first message whose item waits to be sized with the lock let go. The batch
+	// waits for it, and no message after it not rendered yet is built or read meanwhile.
 	unsized := -1
 	stop := func(i int) (bool, int) {
 		meetRest(i + 1)
@@ -573,6 +574,9 @@ func (r *Router) prepareBatch(messages []board.Message, tile string, b *board.Bo
 		}
 		hold := holdOf(tile, m, wakeOnly)
 		p, ok := prepared[hold]
+		if !ok && unsized >= 0 {
+			return stop(i)
+		}
 		if !ok {
 			reads.ResetBudget()
 			switch {
@@ -588,13 +592,9 @@ func (r *Router) prepareBatch(messages []board.Message, tile string, b *board.Bo
 			}
 			if p.item != nil {
 				p.overflowed = reads.Overflowed()
-				if unsized >= 0 {
-					p.unsized = true
-				} else {
-					sized := false
-					p.bytes, p.fits, sized = sizeWithin(p.item, senders)
-					p.unsized, p.fits = !sized, p.fits && !p.overflowed
-				}
+				sized := false
+				p.bytes, p.fits, sized = sizeWithin(p.item, senders)
+				p.unsized, p.fits = !sized, p.fits && !p.overflowed
 			}
 			prepared[hold] = p
 		}
@@ -648,8 +648,10 @@ func (r *Router) letGo(messages []board.Message, tile string, h holder, wakeOnly
 // before it outgrows board.InboxBytes, or at a message whose mentions read files and that was
 // not rendered ahead (those reads are never made under the lock), and h lets go of the rest
 // (released), free for the next poll; a message that cannot fit even alone is dropped with one
-// bounded outcome (dropUnfit), and the batch goes on.
-func (r *Router) inboxResult(messages []board.Message, tile string, b *board.Board, h holder, wakeOnly bool, senders *board.Senders) (result map[string]any, released bool) {
+// bounded outcome (dropUnfit), and the batch goes on. At a message it has no room left to
+// encode (sizeWithin), it lets go of the rest, or, deferOnBudget, keeps them all held and
+// answers nothing (deferred), for readInbox to size them with the lock let go.
+func (r *Router) inboxResult(messages []board.Message, tile string, b *board.Board, h holder, wakeOnly bool, senders *board.Senders, deferOnBudget bool) (result map[string]any, released, deferred bool) {
 	boards := r.reg.SortedBoards()
 	rendered := make([]any, 0, len(messages))
 	size := len(`{"messages":[]}`)
@@ -659,7 +661,7 @@ func (r *Router) inboxResult(messages []board.Message, tile string, b *board.Boa
 			// Its sender's label or address turns on names or titles not read under the lock:
 			// a poll learns them with the lock let go.
 			r.letGo(messages[i:], tile, h, wakeOnly)
-			return map[string]any{"messages": rendered}, true
+			return map[string]any{"messages": rendered}, true, false
 		}
 		p, ok := r.prepared[hold]
 		if ok && p.item == nil && !b.MessageUnfit(m, boards, senders) {
@@ -671,7 +673,7 @@ func (r *Router) inboxResult(messages []board.Message, tile string, b *board.Boa
 		switch {
 		case !ok && r.needsReads(m, tile, wakeOnly, b, boards, senders):
 			r.letGo(messages[i:], tile, h, wakeOnly)
-			return map[string]any{"messages": rendered}, true
+			return map[string]any{"messages": rendered}, true, false
 		case !ok:
 			switch {
 			case wakeOnly && m.HTML != "":
@@ -683,12 +685,17 @@ func (r *Router) inboxResult(messages []board.Message, tile string, b *board.Boa
 			if p.item != nil {
 				sized := false
 				if p.bytes, p.fits, sized = sizeWithin(p.item, senders); !sized {
+					if deferOnBudget {
+						return nil, false, true
+					}
 					r.letGo(messages[i:], tile, h, wakeOnly)
-					return map[string]any{"messages": rendered}, true
+					return map[string]any{"messages": rendered}, true, false
 				}
 			}
 		case p.item == nil:
 			// Rendered ahead as unfit for its sender, unfit still: dropped.
+		case p.overflowed:
+			// Its mentions' context passed a batch: no sender makes it fit, and it is dropped.
 		case !wakeOnly || m.HTML == "":
 			// Rendered ahead: its sender is taken as it is now, as a sender on another board may
 			// have gone, been renamed, or another taken its name, meanwhile.
@@ -699,8 +706,11 @@ func (r *Router) inboxResult(messages []board.Message, tile string, b *board.Boa
 			case changed:
 				fits, sized := false, false
 				if p.bytes, fits, sized = sizeWithin(item, senders); !sized {
+					if deferOnBudget {
+						return nil, false, true
+					}
 					r.letGo(messages[i:], tile, h, wakeOnly)
-					return map[string]any{"messages": rendered}, true
+					return map[string]any{"messages": rendered}, true, false
 				}
 				p.item, p.fits = item, fits && !p.overflowed
 			}
@@ -720,7 +730,7 @@ func (r *Router) inboxResult(messages []board.Message, tile string, b *board.Boa
 		size += p.bytes
 		rendered = append(rendered, p.item)
 	}
-	return map[string]any{"messages": rendered}, released
+	return map[string]any{"messages": rendered}, released, false
 }
 
 // needsReads: rendering m reads files, git objects or long titles (its mentions), unless it was
@@ -841,7 +851,15 @@ func (r *Router) serveInboxKnowing(tile string, b *board.Board, labels *board.La
 			}
 			continue
 		}
-		result, _ := r.inboxResult(offered, tile, b, h, w.wakeOnly, senders)
+		result, _, deferred := r.inboxResult(offered, tile, b, h, w.wakeOnly, senders, true)
+		if deferred {
+			// More to size than this lock hold encodes: answered by readInbox, as one that
+			// reads.
+			if !w.conn.Go(func() { r.answerWoken(w, h, offered) }) {
+				r.letGo(offered, tile, h, w.wakeOnly)
+			}
+			continue
+		}
 		w.conn.Send(okReply(w.id, result))
 		i = 0
 	}
