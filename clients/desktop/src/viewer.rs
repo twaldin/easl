@@ -9,6 +9,7 @@ use gpui::{
 use std::path::{Path, PathBuf};
 
 const FOOTER: f64 = 44.;
+const DRAWER: f64 = 300.;
 const BOARD: u32 = 0x15181e;
 const GROUP: u32 = 0x1e2229;
 const TILE: u32 = 0x303641;
@@ -27,6 +28,7 @@ pub(crate) struct Viewer {
     updates: Option<Task<()>>,
     camera: Camera,
     selection: Option<String>,
+    drawer: bool,
     keyboard: FocusHandle,
     space_down: bool,
     drag: Option<[f64; 2]>,
@@ -85,6 +87,7 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
             updates: None,
             camera: Camera::default(),
             selection: None,
+            drawer: false,
             keyboard,
             space_down: false,
             drag: None,
@@ -108,13 +111,17 @@ fn xy(point: Point<Pixels>) -> [f64; 2] {
     [point.x.into(), point.y.into()]
 }
 
-fn viewport(window: &Window) -> Frame {
-    let size = window.viewport_size();
+/// The board's part of the window: above the footer and left of an open drawer.
+fn canvas(width: f64, height: f64, drawer: bool) -> Frame {
     Frame {
         x: 0.,
         y: 0.,
-        w: size.width.into(),
-        h: (f64::from(size.height) - FOOTER).max(0.),
+        w: if drawer {
+            (width - DRAWER).max(0.)
+        } else {
+            width
+        },
+        h: (height - FOOTER).max(0.),
     }
 }
 
@@ -238,7 +245,7 @@ impl Viewer {
             let _ = this.update_in(cx, |viewer, window, cx| {
                 viewer.availability = match result {
                     Ok(scene) => {
-                        viewer.install(scene, viewport(window));
+                        viewer.install(scene, viewer.viewport(window));
                         Availability::Captured
                     }
                     Err(error) => Availability::Failed(error),
@@ -271,7 +278,7 @@ impl Viewer {
                         viewer.availability = match update {
                             BoardUpdate::Sample(scene) => {
                                 let closed = scene.closed;
-                                viewer.install(scene, viewport(window));
+                                viewer.install(scene, viewer.viewport(window));
                                 if closed {
                                     Availability::Closed
                                 } else {
@@ -300,12 +307,16 @@ impl Viewer {
         }));
     }
 
+    fn viewport(&self, window: &Window) -> Frame {
+        let size = window.viewport_size();
+        canvas(size.width.into(), size.height.into(), self.drawer)
+    }
+
     fn install(&mut self, scene: Scene, viewport: Frame) {
-        if self
-            .selection
-            .as_ref()
-            .is_some_and(|selected| !scene.objects.iter().any(|object| &object.id == selected))
-        {
+        if self.selection.as_ref().is_some_and(|selected| {
+            !scene.objects.iter().any(|object| &object.id == selected)
+                && !scene.asks.iter().any(|ask| &ask.id == selected)
+        }) {
             self.selection = None;
         }
         if self.scene.replace(scene).is_none() {
@@ -423,6 +434,95 @@ impl Viewer {
         }
         (scene, status)
     }
+
+    fn needs_you(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let asks = self.scene.as_ref().map_or(&[][..], |scene| &scene.asks);
+        let rows = asks.iter().map(|ask| {
+            let (id, frame) = (ask.id.clone(), ask.frame);
+            let selected = self.selection.as_ref() == Some(&ask.id);
+            div()
+                .p_2()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(rgb(if selected { ACCENT } else { TILE }))
+                .bg(rgb(TILE))
+                .cursor_pointer()
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(13.))
+                        .child(short_line(&ask.question)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .text_size(px(11.))
+                        .text_color(rgb(MUTED))
+                        .children(
+                            ask.asker
+                                .as_deref()
+                                .map(|asker| div().truncate().child(short_line(asker))),
+                        )
+                        .children(ask.model.as_deref().map(|model| {
+                            div()
+                                .flex_none()
+                                .px_1()
+                                .rounded(px(4.))
+                                .bg(rgb(HEADER))
+                                .child(short_line(model))
+                        }))
+                        .when(frame.is_none(), |line| {
+                            line.child(div().flex_none().child("off-canvas"))
+                        }),
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |viewer, _, window, cx| {
+                        viewer.selection = Some(id.clone());
+                        if let Some(frame) = frame {
+                            let viewport = viewer.viewport(window);
+                            viewer.camera.center_on(frame, viewport);
+                        }
+                        cx.notify();
+                    }),
+                )
+        });
+        div()
+            .absolute()
+            .top_0()
+            .right_0()
+            .bottom_0()
+            .w(pixels(DRAWER))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .bg(rgb(0x212631))
+            .child(
+                div()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .child(format!("Needs you ({})", asks.len())),
+            )
+            .when(asks.is_empty(), |panel| {
+                panel.child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(rgb(MUTED))
+                        .child("Nothing needs you"),
+                )
+            })
+            .child(
+                div()
+                    .id("needs-you")
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .overflow_y_scroll()
+                    .children(rows),
+            )
+    }
 }
 
 fn message(title: &'static str, detail: &str, background: u32) -> Div {
@@ -446,7 +546,34 @@ fn message(title: &'static str, detail: &str, background: u32) -> Div {
 impl Render for Viewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (label, status_color) = self.availability.badge(self.scene.as_ref());
-        let (board, status) = self.draw_board(viewport(window), label);
+        let (mut board, status) = self.draw_board(self.viewport(window), label);
+        let mut status = div()
+            .truncate()
+            .text_size(px(13.))
+            .text_color(rgb(status_color))
+            .child(status);
+        let asks = self.scene.as_ref().map_or(0, |scene| scene.asks.len());
+        if self.drawer {
+            board = board.child(self.needs_you(cx));
+        }
+        // With no open asks and the drawer closed, the footer stays as it was.
+        if asks > 0 || self.drawer {
+            status = div().flex().gap_3().child(status.flex_1()).child(
+                div()
+                    .flex_none()
+                    .text_size(px(13.))
+                    .text_color(rgb(ACCENT))
+                    .cursor_pointer()
+                    .child(format!("Needs you ({asks})   ·   H"))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|viewer, _, _, cx| {
+                            viewer.drawer = !viewer.drawer;
+                            cx.notify();
+                        }),
+                    ),
+            );
+        }
         div()
             .size_full()
             .flex()
@@ -455,7 +582,7 @@ impl Render for Viewer {
             .text_color(rgb(INK))
             .track_focus(&self.keyboard)
             .on_key_down(cx.listener(|viewer, event: &gpui::KeyDownEvent, window, cx| {
-                let viewport = viewport(window);
+                let viewport = viewer.viewport(window);
                 match event.keystroke.key.as_str() {
                     "space" => viewer.space_down = true,
                     key @ ("1" | "2" | "3" | "4") => {
@@ -466,7 +593,9 @@ impl Render for Viewer {
                     "right" => viewer.camera.pan([-64., 0.]),
                     "up" => viewer.camera.pan([0., 64.]),
                     "down" => viewer.camera.pan([0., -64.]),
+                    "escape" if viewer.drawer => viewer.drawer = false,
                     "escape" => viewer.selection = None,
+                    "h" if !event.is_held => viewer.drawer = !viewer.drawer,
                     "r" if !event.is_held && matches!(viewer.availability, Availability::Disconnected(_) | Availability::Unavailable(_)) => {
                         viewer.connect(window, cx);
                     }
@@ -488,7 +617,7 @@ impl Render for Viewer {
             .on_mouse_down(MouseButton::Left, cx.listener(|viewer, event: &gpui::MouseDownEvent, window, cx| {
                 viewer.keyboard.focus(window, cx);
                 let position = xy(event.position);
-                if !viewport(window).contains(position) {
+                if !viewer.viewport(window).contains(position) {
                     return;
                 }
                 if viewer.space_down {
@@ -512,7 +641,7 @@ impl Render for Viewer {
             }))
             .on_scroll(cx.listener(|viewer, event: &gpui::ScrollEvent, window, cx| {
                 let anchor = xy(event.position);
-                if !viewport(window).contains(anchor) {
+                if !viewer.viewport(window).contains(anchor) {
                     return;
                 }
                 let delta = xy(event.delta.pixel_delta(px(16.)));
@@ -562,7 +691,7 @@ impl Render for Viewer {
                     .bg(rgb(0x212631))
                     .px_3()
                     .pt_1()
-                    .child(div().truncate().text_size(px(13.)).text_color(rgb(status_color)).child(status))
+                    .child(status)
                     .child(
                         div()
                             .truncate()
@@ -590,6 +719,7 @@ mod tests {
             revision: 12,
             closed: false,
             objects: vec![],
+            asks: vec![],
         };
         for (state, text) in [
             (Availability::Closed, "Stale: board closed"),
@@ -604,5 +734,31 @@ mod tests {
         ] {
             assert_eq!(state.badge(Some(&scene)), (text, STALE));
         }
+    }
+
+    #[test]
+    fn jumping_to_an_ask_centers_it_left_of_the_open_drawer() {
+        let ask = Frame {
+            x: 2000.,
+            y: -500.,
+            w: 460.,
+            h: 300.,
+        };
+        assert_eq!(canvas(960., 660., false).w, 960.);
+        let visible = canvas(960., 660., true);
+        assert_eq!(
+            visible,
+            Frame {
+                x: 0.,
+                y: 0.,
+                w: 660.,
+                h: 616.
+            }
+        );
+        let mut camera = Camera::default();
+        camera.zoom_to(0.25, [100., 100.]);
+        camera.center_on(ask, visible);
+        assert_eq!(camera.zoom(), 0.25);
+        assert_eq!(center(camera.screen_frame(ask)), [330., 308.]);
     }
 }

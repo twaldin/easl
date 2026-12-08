@@ -1,5 +1,5 @@
 use easl_desktop::{
-    BoardSnapshot, Camera, Frame, Kind, Scene, TransportError, decode_reply, read_reply,
+    Ask, BoardSnapshot, Camera, Frame, Kind, Scene, TransportError, decode_reply, read_reply,
 };
 use serde_json::{Value, json};
 use std::{
@@ -197,6 +197,170 @@ fn scene_matches_stack_order_and_preserves_host_frames_and_membership() {
             .drawable_frame()
             .unwrap()
             .contains([-20.0, 1.0])
+    );
+}
+
+fn ask(id: &str, y: f64, props: Value) -> Value {
+    let mut ask = object(id, "question", 1.0, props);
+    ask["frame"]["y"] = json!(y);
+    ask
+}
+
+fn at(y: f64) -> Option<Frame> {
+    Some(Frame {
+        x: -20.0,
+        y,
+        w: 100.0,
+        h: 80.0,
+    })
+}
+
+fn open(
+    id: &str,
+    question: &str,
+    asker: Option<&str>,
+    model: Option<&str>,
+    frame: Option<Frame>,
+) -> Ask {
+    Ask {
+        board: BOARD.into(),
+        id: id.into(),
+        question: question.into(),
+        asker: asker.map(Into::into),
+        model: model.map(Into::into),
+        frame,
+    }
+}
+
+#[test]
+fn projects_open_asks_before_the_scene_drops_what_it_cannot_draw() {
+    let same = "Ship it?";
+    let builder = object(
+        "obj_builder",
+        "terminal",
+        1.0,
+        json!({"title": "Builder", "agent": {"kind": "omp", "model": "anthropic/explicit"}}),
+    );
+    let bystander = object(
+        "obj_bystander",
+        "terminal",
+        2.0,
+        json!({"title": "Bystander", "agent": {"kind": "omp", "model": "openai/bystander"}}),
+    );
+    let note = object(
+        "obj_note",
+        "note",
+        3.0,
+        json!({"title": "Builder notes", "agent": {"model": "not/an/agent"}}),
+    );
+    let mut off_canvas = ask(
+        "obj_off_canvas",
+        10.0,
+        json!({"question": same, "status": "open", "asker": {"name": "cos", "host": "mini"}}),
+    );
+    off_canvas["frame"]["w"] = json!(0);
+    let drawn = ask(
+        "obj_drawn",
+        20.0,
+        json!({"question": same, "status": "open", "asker": {"tile": "obj_builder"}, "expiresAt": "2999-01-01T00:00:00Z"}),
+    );
+    let not_an_agent = ask(
+        "obj_note_ask",
+        30.0,
+        json!({"question": "Who asks?", "asker": {"tile": "obj_note"}}),
+    );
+    let legacy = ask("obj_legacy", 40.0, json!({"question": "Legacy?"}));
+    let answered = ask(
+        "obj_answered",
+        0.0,
+        json!({"question": same, "status": "answered", "answer": {"option": "a"}, "asker": {"tile": "obj_builder"}}),
+    );
+    let cancelled = ask(
+        "obj_cancelled",
+        0.0,
+        json!({"question": same, "status": "cancelled", "archived": true}),
+    );
+    let expired = ask(
+        "obj_expired",
+        0.0,
+        json!({"question": same, "status": "expired", "expiresAt": "2000-01-01T00:00:00Z"}),
+    );
+    let snapshot = decode(reply(vec![
+        legacy,
+        answered,
+        not_an_agent,
+        builder,
+        cancelled,
+        drawn,
+        bystander,
+        expired,
+        note,
+        off_canvas,
+    ]))
+    .unwrap();
+    let scene = Scene::from_snapshot(snapshot);
+
+    assert_eq!(
+        scene.asks,
+        [
+            open("obj_off_canvas", same, Some("cos@mini"), None, None),
+            open(
+                "obj_drawn",
+                same,
+                Some("Builder"),
+                Some("anthropic/explicit"),
+                at(20.0)
+            ),
+            open("obj_note_ask", "Who asks?", None, None, at(30.0)),
+            open("obj_legacy", "Legacy?", None, None, at(40.0)),
+        ]
+    );
+    let drawn: Vec<_> = scene.objects.iter().map(|item| item.id.as_str()).collect();
+    assert!(!drawn.contains(&"obj_off_canvas"));
+    assert!(drawn.contains(&"obj_answered") && !drawn.contains(&"obj_cancelled"));
+}
+
+#[test]
+fn malformed_home_metadata_is_left_out_without_failing_the_snapshot() {
+    let terminal = object(
+        "obj_term",
+        "terminal",
+        1.0,
+        json!({"name": "Builder", "agent": {"model": 42}}),
+    );
+    let untitled = object("obj_untitled", "terminal", 2.0, json!({"agent": "omp"}));
+    let note = object(
+        "obj_note",
+        "note",
+        3.0,
+        json!({"status": 5, "asker": 3, "agent": []}),
+    );
+    let a = ask(
+        "obj_a",
+        10.0,
+        json!({"question": "A", "status": 7, "expiresAt": {"at": 1}, "asker": {"tile": "obj_term", "name": ["cos"], "host": "mini"}}),
+    );
+    let b = ask(
+        "obj_b",
+        20.0,
+        json!({"question": "B", "status": "someday", "asker": "obj_term"}),
+    );
+    let c = ask(
+        "obj_c",
+        30.0,
+        json!({"question": "C", "asker": {"tile": "obj_untitled", "name": null}}),
+    );
+    let snapshot = decode(reply(vec![terminal, untitled, note, a, b, c])).unwrap();
+    let scene = Scene::from_snapshot(snapshot);
+
+    assert_eq!(scene.objects.len(), 6);
+    assert_eq!(
+        scene.asks,
+        [
+            open("obj_a", "A", Some("Builder"), None, at(10.0)),
+            open("obj_b", "B", None, None, at(20.0)),
+            open("obj_c", "C", None, None, at(30.0)),
+        ]
     );
 }
 

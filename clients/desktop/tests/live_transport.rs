@@ -13,7 +13,7 @@ use std::{
     fs,
     future::Future,
     os::unix::fs::{DirBuilderExt, PermissionsExt},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicU32, Ordering},
     time::Duration,
 };
@@ -137,21 +137,43 @@ fn with_peer<F>(
 ) where
     F: Future<Output = ()>,
 {
+    let (_dir, path, listener) = listen();
+    within_deadline(async {
+        let (peer, rx, worker) = follow(&listener, &path).await;
+        scenario(peer, rx, worker).await;
+    });
+}
+
+fn listen() -> (SocketDir, PathBuf, UnixListener) {
     let dir = SocketDir::private();
     let path = dir.0.join("peer.sock");
     let listener = UnixListener::bind(&path).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    (dir, path, listener)
+}
+
+async fn follow(
+    listener: &UnixListener,
+    path: &Path,
+) -> (
+    Peer,
+    Receiver<BoardUpdate>,
+    Task<Result<(), TransportError>>,
+) {
+    let (tx, rx) = smol::channel::bounded(4);
+    let path = path.to_owned();
+    let worker = smol::spawn(async move { follow_board(&path, BOARD, tx).await });
+    let (stream, _) = listener.accept().await.unwrap();
+    (Peer(BufReader::new(stream)), rx, worker)
+}
+
+fn within_deadline(scenario: impl Future<Output = ()>) {
     smol::block_on(future::or(
         async {
             Timer::after(Duration::from_secs(3)).await;
             panic!("live transport did not complete the scripted exchange");
         },
-        async {
-            let (tx, rx) = smol::channel::bounded(4);
-            let worker = smol::spawn(async move { follow_board(&path, BOARD, tx).await });
-            let (stream, _) = listener.accept().await.unwrap();
-            scenario(Peer(BufReader::new(stream)), rx, worker).await;
-        },
+        scenario,
     ));
 }
 
@@ -405,4 +427,62 @@ fn rejects_an_empty_board_instead_of_subscribing_to_every_board() {
         smol::block_on(follow_board(std::path::Path::new("/"), "", tx)),
         Err(TransportError::InvalidBoard)
     ));
+}
+
+#[test]
+fn each_sample_and_a_retry_rebuild_open_asks_without_extra_requests() {
+    fn ask(id: &str, status: &str) -> Value {
+        json!({"id": id, "type": "question", "frame": {"x": 0, "y": 0, "w": 0, "h": 0}, "z": 1,
+               "rev": 1, "props": {"question": "Same title?", "status": status}})
+    }
+    async fn sample(peer: &mut Peer, revision: u64, objects: [Value; 2]) {
+        peer.send(json!({"id": GET_ID, "ok": true, "result": {
+            "board": BOARD, "root": "/fixture", "revision": revision, "objects": objects
+        }}))
+        .await;
+    }
+    async fn open_asks(updates: &Receiver<BoardUpdate>) -> Vec<String> {
+        let scene = next_scene(updates).await;
+        scene.asks.into_iter().map(|ask| ask.id).collect()
+    }
+
+    let (_dir, path, listener) = listen();
+    within_deadline(async {
+        let (mut peer, updates, worker) = follow(&listener, &path).await;
+        peer.subscribe().await;
+        peer.expect_get().await;
+        sample(&mut peer, 5, [ask("obj_a", "open"), ask("obj_b", "open")]).await;
+        assert_eq!(open_asks(&updates).await, ["obj_a", "obj_b"]);
+        peer.event("object.updated", BOARD).await;
+        peer.expect_get().await;
+        sample(
+            &mut peer,
+            6,
+            [ask("obj_a", "answered"), ask("obj_b", "open")],
+        )
+        .await;
+        assert_eq!(open_asks(&updates).await, ["obj_b"]);
+        peer.expect_quiet().await;
+        drop(peer);
+        assert!(worker.await.is_err());
+        assert!(
+            updates.recv().await.is_err(),
+            "a disconnect must leave the last sample in place"
+        );
+
+        // R retries the same socket and board on a fresh subscription.
+        let (mut peer, updates, worker) = follow(&listener, &path).await;
+        peer.subscribe().await;
+        peer.expect_get().await;
+        sample(
+            &mut peer,
+            7,
+            [ask("obj_b", "expired"), ask("obj_c", "open")],
+        )
+        .await;
+        assert_eq!(open_asks(&updates).await, ["obj_c"]);
+        peer.expect_quiet().await;
+        drop(updates);
+        worker.await.unwrap();
+    });
 }
