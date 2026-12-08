@@ -15,6 +15,7 @@ import (
 	"github.com/twaldin/easl/easld/internal/mention"
 	"github.com/twaldin/easl/easld/internal/model"
 	"github.com/twaldin/easl/easld/internal/store"
+	"github.com/twaldin/easl/easld/internal/swiftjson"
 )
 
 // --- addresses (AgentAddress.swift) ---
@@ -470,7 +471,9 @@ func PromptLabel(terminal model.Object) string {
 }
 
 // QueueMessage queues m for terminal, after those already waiting. A page message cannot enter
-// this queue: an older reader would take it as a user script's.
+// this queue: an older reader would take it as a user script's. One whose text and sender name
+// alone cannot fit an inbox batch is refused (a bounce naming a huge address then goes to
+// history instead).
 func (b *Board) QueueMessage(m Message, terminal string) error {
 	if m.HTML != "" {
 		return InvalidParams("a page message is not a user or agent message")
@@ -481,6 +484,13 @@ func (b *Board) QueueMessage(m Message, terminal string) error {
 	}
 	if tile.Type != model.Terminal {
 		return InvalidParams("%s is not a terminal tile", terminal)
+	}
+	name := m.Label
+	if name == "" {
+		name = ScriptName
+	}
+	if batch, err := swiftjson.Encode(map[string]any{"messages": []any{map[string]any{"text": m.Text, "from": map[string]any{"name": name}}}}, false, true); err != nil || len(batch) > InboxBytes {
+		return InvalidParams("%s; nothing was queued", InboxBytesReason)
 	}
 	b.messages[terminal] = append(b.messages[terminal], m)
 	b.changed()

@@ -322,12 +322,21 @@ func (r *Router) dropUnfit(m board.Message, tile string, b *board.Board, wakeOnl
 	}
 	b.AckMessages([]string{m.ID}, tile, true)
 	b.Activity.Record(board.KindMessage, board.SystemActor, b.Revision(), tile, model.Terminal,
-		fmt.Sprintf("undelivered page message %s to %s: exceeded the %d-byte inbox batch limit; dropped", m.ID, tile, board.InboxBytes), "")
+		fmt.Sprintf("undelivered page message %s to %s: exceeded the %d-byte inbox batch limit; dropped", boundedID(m.ID), tile, board.InboxBytes), "")
 	for _, w := range append([]*waiter(nil), r.waiters...) {
 		if w.tile == tile {
 			r.recheck(w)
 		}
 	}
+}
+
+// boundedID is a stored message's id for an outcome: a board file's id is unbounded, so at most
+// 128 bytes of it.
+func boundedID(id string) string {
+	if len(id) > 128 {
+		return strings.ToValidUTF8(id[:128], "\uFFFD")
+	}
+	return id
 }
 
 // serveInbox: a message reached tile's queue (or agent.restart let it go again), and each open
@@ -445,12 +454,7 @@ func (r *Router) bounce(b *board.Board, bounce board.Bounce, reason string) {
 		delete(r.messageHolds, messageHold{bounce.Tile, m.ID, holdOrdinary})
 		var notice string
 		if reason != "" {
-			// A stored message's id is unbounded too: quote at most 128 bytes of it.
-			id := m.ID
-			if len(id) > 128 {
-				id = strings.ToValidUTF8(id[:128], "\uFFFD")
-			}
-			notice = "undelivered message " + id + " to " + bounce.Tile + ": " + reason
+			notice = "undelivered message " + boundedID(m.ID) + " to " + bounce.Tile + ": " + reason
 		} else {
 			notice = "undelivered to " + receiver + ": " + board.Gist(m)
 		}

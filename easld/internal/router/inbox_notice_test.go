@@ -740,3 +740,22 @@ func TestAFailedBatchPutsBackPageMessages(t *testing.T) {
 		}
 	}
 }
+
+// A session-end bounce whose notice cannot fit a batch (the receiver's address is huge) is
+// logged in board.history instead of queued on its sender.
+func TestABounceThatCannotFitGoesToHistory(t *testing.T) {
+	f := newFixture(t)
+	sender := f.namedTerminal("", "")
+	receiver := f.namedTerminal(strings.Repeat("n", board.InboxBytes), "")
+	for _, tile := range []string{sender, receiver} {
+		f.result("agent.report", map[string]any{"tile": tile, "kind": "omp", "state": "idle", "protocol": 1.0})
+	}
+	f.result("agent.prompt", map[string]any{"target": receiver, "text": "short", "caller": sender})
+	f.result("agent.release", map[string]any{"tile": receiver, "kind": "omp"})
+	if got := f.board.Messages(sender); len(got) != 0 {
+		t.Fatalf("an unfit bounce was queued on its sender: %d messages", len(got))
+	}
+	if got := f.bounced(); len(got) != 1 || !strings.HasSuffix(got[0], ": short (from "+board.Address(f.board.Objects()[sender], f.board, nil)+")") {
+		t.Fatalf("history: %d entries", len(got))
+	}
+}
