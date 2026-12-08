@@ -3,28 +3,40 @@ package mention
 import "github.com/twaldin/easl/easld/internal/model"
 
 // Index is what a board keeps of its objects for a render's freeze to find without walking
-// them: each object's arrows (those with an end on it), the arrows with no end on an object
-// (loose), and the groups. A board keeps it as its objects change (Add, Remove).
+// them: every object's frame, each object's arrows (those with an end on it), the arrows with no
+// end on an object (loose) by their points, and the groups. A board keeps it as its objects
+// change (Add, Remove).
 type Index struct {
+	frames   map[string]model.Frame
 	arrowsOn map[string]map[string]bool
-	loose    map[string]bool
+	loose    map[string]looseEnds
 	groups   map[string]bool
+}
+
+// looseEnds are the points a loose arrow's ends are at, each when it has one (pointEnd).
+type looseEnds struct {
+	fromX, fromY, toX, toY float64
+	from, to               bool
 }
 
 // NewIndex is an empty Index.
 func NewIndex() Index {
-	return Index{arrowsOn: map[string]map[string]bool{}, loose: map[string]bool{}, groups: map[string]bool{}}
+	return Index{frames: map[string]model.Frame{}, arrowsOn: map[string]map[string]bool{}, loose: map[string]looseEnds{}, groups: map[string]bool{}}
 }
 
 // Add indexes o, as it now is on the board.
 func (x *Index) Add(o model.Object) {
+	x.frames[o.ID] = o.Frame
 	switch o.Type {
 	case model.Group:
 		x.groups[o.ID] = true
 	case model.Arrow:
 		from, to := arrowEnds(o)
 		if from == "" && to == "" {
-			x.loose[o.ID] = true
+			var ends looseEnds
+			ends.fromX, ends.fromY, ends.from = pointEnd(o, "from")
+			ends.toX, ends.toY, ends.to = pointEnd(o, "to")
+			x.loose[o.ID] = ends
 		}
 		for _, end := range []string{from, to} {
 			if end == "" {
@@ -40,6 +52,7 @@ func (x *Index) Add(o model.Object) {
 
 // Remove forgets o, as Add indexed it.
 func (x *Index) Remove(o model.Object) {
+	delete(x.frames, o.ID)
 	delete(x.groups, o.ID)
 	delete(x.loose, o.ID)
 	if o.Type != model.Arrow {

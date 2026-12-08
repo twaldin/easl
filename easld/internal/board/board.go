@@ -267,8 +267,13 @@ func FromSnapshot(s *store.Snapshot) *Board {
 			}
 		}
 		MarkRestored(o)
+		if prev, repeated := b.objects[o.ID]; repeated {
+			// A record repeating an id replaces the one before it, in the indexes too.
+			b.indexed(&prev, &o)
+		} else {
+			b.indexed(nil, &o)
+		}
 		b.objects[o.ID] = o
-		b.indexed(nil, &o)
 		b.changedAt[o.ID] = s.Revision
 		if key, ok := Key(o.Props); ok {
 			b.holders(key)[o.ID] = true
@@ -282,7 +287,9 @@ func FromSnapshot(s *store.Snapshot) *Board {
 				continue
 			}
 			if f, ok := b.fittedFrame(g); ok && f != g.Frame {
+				was := g
 				g.Frame = f
+				b.indexed(&was, &g)
 				b.objects[id] = g
 				changed = true
 			}

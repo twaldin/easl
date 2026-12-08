@@ -603,3 +603,57 @@ func TestANewCodeTileWithoutAFrameWidensToItsFilesLongestLine(t *testing.T) {
 		}
 	}
 }
+
+// indexesMatch fails t unless b's indexes are what indexing its objects afresh makes.
+func indexesMatch(t *testing.T, b *Board, after string) {
+	t.Helper()
+	fresh := New(b.id, b.root)
+	for _, o := range b.objects {
+		fresh.indexed(nil, &o)
+	}
+	if !reflect.DeepEqual(b.mentionIndex, fresh.mentionIndex) || !reflect.DeepEqual(b.names, fresh.names) {
+		t.Fatalf("after %s the indexes are\n%+v\n%v\nnot\n%+v\n%v", after, b.mentionIndex, b.names, fresh.mentionIndex, fresh.names)
+	}
+}
+
+// The board's indexes follow its objects: created, moved, renamed, rebound, deleted, and loaded
+// from a file repeating an id and holding a group refit.
+func TestTheIndexesFollowTheObjects(t *testing.T) {
+	b := New("brd_index", t.TempDir())
+	lead := b.Create(model.Terminal, map[string]any{"name": "lead"}, frame(0, 0, 600, 400), "", "")
+	peer := b.Create(model.Terminal, map[string]any{"name": "peer"}, frame(700, 0, 600, 400), "", "")
+	shape := b.Create(model.Shape, map[string]any{"kind": "rect"}, frame(0, 500, 60, 60), "", "")
+	arrow := b.Create(model.Arrow, map[string]any{"from": map[string]any{"object": lead.ID}, "to": map[string]any{"object": shape.ID}}, nil, "", "")
+	loose := b.Create(model.Arrow, map[string]any{"from": map[string]any{"point": []any{1.0, 2.0}}, "to": map[string]any{"point": []any{3.0, 4.0}}}, nil, "", "")
+	group := b.Create(model.Group, map[string]any{"members": []any{shape.ID}}, nil, "", "")
+	indexesMatch(t, b, "creating")
+	for what, update := range map[string]func() (model.Object, error){
+		"moving": func() (model.Object, error) { return b.Update(shape.ID, nil, frame(10, 510, 60, 60), nil, nil, "", "") },
+		"renaming": func() (model.Object, error) {
+			return b.Update(peer.ID, nil, nil, nil, map[string]any{"name": "a longer name"}, "", "")
+		},
+		"rebinding": func() (model.Object, error) {
+			return b.Update(arrow.ID, nil, nil, nil, map[string]any{"to": map[string]any{"object": peer.ID}}, "", "")
+		},
+		"loosening": func() (model.Object, error) {
+			return b.Update(loose.ID, nil, nil, nil, map[string]any{"to": map[string]any{"point": []any{9.0, 9.0}}}, "", "")
+		},
+	} {
+		if _, err := update(); err != nil {
+			t.Fatal(err)
+		}
+		indexesMatch(t, b, what)
+	}
+	for _, id := range []string{lead.ID, group.ID, loose.ID} {
+		if err := b.Delete(id, ""); err != nil {
+			t.Fatal(err)
+		}
+		indexesMatch(t, b, "deleting "+id)
+	}
+	repeated := b.Snapshot()
+	again := peer
+	again.Props = map[string]any{"name": "x"}
+	repeated.Objects = append([]model.Object{again}, repeated.Objects...)
+	repeated.Objects = append(repeated.Objects, model.Object{ID: "obj_group", Type: model.Group, Frame: model.Frame{W: 1, H: 1}, Props: map[string]any{"members": []any{shape.ID}}})
+	indexesMatch(t, FromSnapshot(repeated), "loading")
+}

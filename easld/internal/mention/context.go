@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -634,28 +635,43 @@ func (f *frozen) Objects() map[string]model.Object { return f.objects }
 func freeze(b BoardView, targets []map[string]any) *frozen {
 	objects, index := b.Objects(), indexOf(b)
 	f := &frozen{id: b.ID(), root: b.Root(), objects: map[string]model.Object{}}
-	add := func(id string) (model.Object, bool) {
-		o, ok := objects[id]
-		if ok {
-			f.objects[id] = o
+	// add copies the object id names, an arrow with the objects its ends are on (its line names
+	// them).
+	var add func(id string) (model.Object, bool)
+	add = func(id string) (model.Object, bool) {
+		if o, ok := f.objects[id]; ok {
+			return o, true
 		}
-		return o, ok
+		o, ok := objects[id]
+		if !ok {
+			return o, false
+		}
+		f.objects[id] = o
+		if o.Type == model.Arrow {
+			from, to := arrowEnds(o)
+			add(from)
+			add(to)
+		}
+		return o, true
 	}
 	var described []model.Object
-	seen := map[string]bool{}
+	isDescribed, expanded := map[string]bool{}, map[string]bool{}
+	describe := func(o model.Object) {
+		if !isDescribed[o.ID] {
+			isDescribed[o.ID] = true
+			described = append(described, o)
+		}
+	}
 	var walk func(ids []string)
 	walk = func(ids []string) {
 		for _, id := range ids {
-			if seen[id] {
-				continue
-			}
-			seen[id] = true
 			o, ok := add(id)
 			if !ok {
 				continue
 			}
-			described = append(described, o)
-			if o.Type == model.Group {
+			describe(o)
+			if o.Type == model.Group && !expanded[id] {
+				expanded[id] = true
 				if members, ok := groupMembers(o.Props); ok {
 					walk(members)
 				}
@@ -673,9 +689,8 @@ func freeze(b BoardView, targets []map[string]any) *frozen {
 			groups = true
 			walk(t.Objects)
 		case "object":
-			if o, ok := add(t.Object); ok && !seen[o.ID] {
-				seen[o.ID] = true
-				described = append(described, o)
+			if o, ok := add(t.Object); ok {
+				describe(o)
 			}
 		default:
 			for _, id := range t.ObjectIDs() {
@@ -695,11 +710,7 @@ func freeze(b BoardView, targets []map[string]any) *frozen {
 	}
 	arrowsOn := func(id string) {
 		for arrow := range index.arrowsOn[id] {
-			if o, ok := add(arrow); ok {
-				from, to := arrowEnds(o)
-				add(from)
-				add(to)
-			}
+			add(arrow)
 		}
 	}
 	var shapes []model.Frame
@@ -712,53 +723,109 @@ func freeze(b BoardView, targets []map[string]any) *frozen {
 	if len(shapes) == 0 {
 		return f
 	}
-	for _, id := range meeting(objects, shapes) {
-		f.objects[id] = objects[id]
-		arrowsOn(id)
+	tree := newFrameTree(shapes)
+	for id, frame := range index.frames {
+		if tree.meets(frame) {
+			add(id)
+			arrowsOn(id)
+		}
 	}
-	for arrow := range index.loose {
-		o, ok := objects[arrow]
-		if !ok {
-			continue
-		}
-		spec, ok := parseArrow(o.Props)
-		if !ok {
-			continue
-		}
-		for _, shape := range shapes {
-			if rectContainsPoint(shape, spec.from.x, spec.from.y) || rectContainsPoint(shape, spec.to.x, spec.to.y) {
-				f.objects[arrow] = o
-				break
-			}
+	for arrow, ends := range index.loose {
+		if ends.from && tree.contains(ends.fromX, ends.fromY) || ends.to && tree.contains(ends.toX, ends.toY) {
+			add(arrow)
 		}
 	}
 	return f
 }
 
-// meeting are the objects whose frames meet any of frames (intersection), found in one walk of
-// objects: frames sorted by their left edges, each object tried only against those whose left
-// edge lies within the widest frame's width of its own span.
-func meeting(objects map[string]model.Object, frames []model.Frame) []string {
-	sorted := slices.Clone(frames)
-	slices.SortFunc(sorted, func(a, b model.Frame) int { return cmp.Compare(a.X, b.X) })
-	widest := 0.0
-	for _, frame := range sorted {
-		widest = max(widest, frame.MaxX()-frame.X)
-	}
-	var out []string
-	for id, o := range objects {
-		from, _ := slices.BinarySearchFunc(sorted, o.Frame.X-widest, func(f model.Frame, x float64) int { return cmp.Compare(f.X, x) })
-		for _, frame := range sorted[from:] {
-			if frame.X > o.Frame.MaxX() {
-				break
+// pointEnd is the point an arrow's end key is at, as parseBinding reads one: exactly two
+// numbers.
+func pointEnd(arrow model.Object, key string) (x, y float64, ok bool) {
+	e, _ := arrow.Props[key].(map[string]any)
+	list, _ := e["point"].([]any)
+	n := 0
+	for _, v := range list {
+		if f, isNumber := v.(float64); isNumber {
+			switch n {
+			case 0:
+				x = f
+			case 1:
+				y = f
 			}
-			if _, meets := intersection(o.Frame, frame); meets {
-				out = append(out, id)
-				break
-			}
+			n++
 		}
 	}
-	return out
+	return x, y, n == 2
+}
+
+// frameTree is a bounding-volume tree over frames: each node bounds its frames, split in two
+// along the longer side of their centers' spread, so a frame or point is tried against the
+// frames near it alone, however they lie.
+type frameTree struct {
+	minX, minY, maxX, maxY float64
+	frames                 []model.Frame // a leaf's
+	low, high              *frameTree
+}
+
+const frameTreeLeaf = 4
+
+func newFrameTree(frames []model.Frame) *frameTree {
+	t := &frameTree{minX: math.Inf(1), minY: math.Inf(1), maxX: math.Inf(-1), maxY: math.Inf(-1)}
+	for _, f := range frames {
+		t.minX, t.minY = min(t.minX, f.X), min(t.minY, f.Y)
+		t.maxX, t.maxY = max(t.maxX, f.MaxX()), max(t.maxY, f.MaxY())
+	}
+	if len(frames) <= frameTreeLeaf {
+		t.frames = frames
+		return t
+	}
+	sorted := slices.Clone(frames)
+	centre := func(f model.Frame) (float64, float64) { return f.X + f.W/2, f.Y + f.H/2 }
+	loX, loY, hiX, hiY := math.Inf(1), math.Inf(1), math.Inf(-1), math.Inf(-1)
+	for _, f := range sorted {
+		x, y := centre(f)
+		loX, loY, hiX, hiY = min(loX, x), min(loY, y), max(hiX, x), max(hiY, y)
+	}
+	if hiX-loX >= hiY-loY {
+		slices.SortFunc(sorted, func(a, b model.Frame) int { ax, _ := centre(a); bx, _ := centre(b); return cmp.Compare(ax, bx) })
+	} else {
+		slices.SortFunc(sorted, func(a, b model.Frame) int { _, ay := centre(a); _, by := centre(b); return cmp.Compare(ay, by) })
+	}
+	half := len(sorted) / 2
+	t.low, t.high = newFrameTree(sorted[:half]), newFrameTree(sorted[half:])
+	return t
+}
+
+// meets: frame meets one of the tree's frames (intersection).
+func (t *frameTree) meets(frame model.Frame) bool {
+	if max(t.minX, frame.X) > min(t.maxX, frame.MaxX()) || max(t.minY, frame.Y) > min(t.maxY, frame.MaxY()) {
+		return false
+	}
+	if t.low == nil {
+		for _, f := range t.frames {
+			if _, ok := intersection(frame, f); ok {
+				return true
+			}
+		}
+		return false
+	}
+	return t.low.meets(frame) || t.high.meets(frame)
+}
+
+// contains: one of the tree's frames holds the point (rectContainsPoint).
+func (t *frameTree) contains(x, y float64) bool {
+	if x < t.minX || x > t.maxX || y < t.minY || y > t.maxY {
+		return false
+	}
+	if t.low == nil {
+		for _, f := range t.frames {
+			if rectContainsPoint(f, x, y) {
+				return true
+			}
+		}
+		return false
+	}
+	return t.low.contains(x, y) || t.high.contains(x, y)
 }
 
 // frozenLabels is what Label reads of b for targets, as it is now: the objects they name.

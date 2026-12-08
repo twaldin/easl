@@ -1275,6 +1275,12 @@ func TestDeletingAPageEndsAWaitItsGestureNoticeHeld(t *testing.T) {
 // lockStall runs during while object.get of probe repeats on a connection of its own, and is
 // the longest one took: the longest stretch during held the registry's lock.
 func lockStall(f *fixture, probe string, during func()) time.Duration {
+	return pacedLockStall(f, probe, 0, during)
+}
+
+// pacedLockStall is lockStall with gap between probes, so that what they allocate stays small
+// beside what during does; a hold is found at most gap short.
+func pacedLockStall(f *fixture, probe string, gap time.Duration, during func()) time.Duration {
 	done := make(chan struct{})
 	go func() {
 		during()
@@ -1292,6 +1298,13 @@ func lockStall(f *fixture, probe string, during func()) time.Duration {
 		start := time.Now()
 		f.router.HandleConn(map[string]any{"id": "probe", "method": "object.get", "params": map[string]any{"id": probe}}, prober)
 		longest = max(longest, time.Since(start))
+		if gap > 0 {
+			select {
+			case <-done:
+				return longest
+			case <-time.After(gap):
+			}
+		}
 	}
 }
 
@@ -2026,7 +2039,7 @@ func renameWhilePolling(t *testing.T, named bool, props map[string]any, early bo
 	}
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
-	stall := lockStall(f, host, during)
+	stall := pacedLockStall(f, host, 200*time.Microsecond, during)
 	runtime.ReadMemStats(&after)
 	allocated := after.TotalAlloc - before.TotalAlloc
 	t.Logf("the poll held the lock %v and allocated %d KiB", stall, allocated>>10)
@@ -3335,7 +3348,7 @@ func TestAPeerReplacedOnEveryReadStopsAtTheRetryLimit(t *testing.T) {
 }
 
 // bigBoard opens a board named name holding objects, written as its board file first (made
-// one by one, they would take minutes), and is its id.
+// one by one, they would take minutes), and is its id; the garbage that leaves is collected.
 func bigBoard(f *fixture, name string, objects []model.Object) string {
 	f.t.Helper()
 	root := filepath.Join(f.t.TempDir(), name)
@@ -3354,7 +3367,10 @@ func bigBoard(f *fixture, name string, objects []model.Object) string {
 	if err := os.WriteFile(f.router.reg.Store.Path(id), data, 0o644); err != nil {
 		f.t.Fatal(err)
 	}
-	return f.result("board.open", map[string]any{"root": root})["board"].(string)
+	opened := f.result("board.open", map[string]any{"root": root})["board"].(string)
+	// The file's decoding leaves garbage a collection would make a poll's lock hold wait out.
+	runtime.GC()
+	return opened
 }
 
 // 32 senders on a board of 8,000 terminals whose names are all as long: the poll works out
@@ -3599,5 +3615,124 @@ func TestASenderNeverMeetsTerminalsNamedOtherLengths(t *testing.T) {
 	}
 	if len(got) != 1 || got[0]["from"].(map[string]any)["address"] != "L@many" {
 		t.Fatalf("the poll delivered %.300v", got)
+	}
+}
+
+// A group mention of an arrow between two titled shapes: the arrow's line names both its ends
+// by their titles.
+func TestAGroupsArrowNamesItsEnds(t *testing.T) {
+	f := newFixture(t)
+	host := f.namedTerminal("", "")
+	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
+	shape := func(x float64, text string) string {
+		return idOf(f.result("object.create", map[string]any{"type": "shape", "props": map[string]any{"kind": "rect", "text": text},
+			"frame": map[string]any{"x": x, "y": 600.0, "w": 60.0, "h": 60.0}}))
+	}
+	start, end := shape(900, "start title"), shape(1200, "end title")
+	arrow := idOf(f.result("object.create", map[string]any{"type": "arrow", "props": map[string]any{
+		"from": map[string]any{"object": start}, "to": map[string]any{"object": end}}}))
+	queueMentions(f, f.board.ID(), host, map[string]any{"kind": "group", "objects": []any{arrow}})
+	_, got := pollInbox(f, host)
+	want := start + ` "start title" → ` + end + ` "end title"`
+	if len(got) != 1 || !strings.Contains(got[0]["context"].(string), want) {
+		t.Fatalf("the poll delivered %.600v", got)
+	}
+}
+
+// A group mentioned as an object and among a group mention's members, in either order: the
+// member shape in it says what it lies over both times.
+func TestAGroupMentionedTwiceIsWalkedWhicheverComesFirst(t *testing.T) {
+	f := newFixture(t)
+	host := f.namedTerminal("", "")
+	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
+	page := idOf(f.result("object.create", map[string]any{"type": "html", "props": map[string]any{"html": "<p>hi</p>"},
+		"frame": map[string]any{"x": 900.0, "y": 0.0, "w": 400.0, "h": 300.0}}))
+	shape := idOf(f.result("object.create", map[string]any{"type": "shape", "props": map[string]any{"kind": "rect"},
+		"frame": map[string]any{"x": 930.0, "y": 60.0, "w": 60.0, "h": 60.0}}))
+	group := idOf(f.result("object.create", map[string]any{"type": "group", "props": map[string]any{"members": []any{shape}, "title": "Inner"}}))
+	asObject, asGroup := map[string]any{"kind": "object", "object": group}, map[string]any{"kind": "group", "objects": []any{group}}
+	queueMentions(f, f.board.ID(), host, asObject, asGroup)
+	queueMentions(f, f.board.ID(), host, asGroup, asObject)
+	_, got := pollInbox(f, host)
+	if len(got) != 2 {
+		t.Fatalf("the poll delivered %v", got)
+	}
+	for i, m := range got {
+		if context := m["context"].(string); strings.Count(context, "over html "+page) != 1 {
+			t.Fatalf("message %d's context:\n%s", i, context)
+		}
+	}
+}
+
+// A board file recording one terminal twice, first named "peer", then "sender": the board takes
+// the last, so the terminal named "peer" shares its name with no other and is addressed by it.
+func TestARepeatedRecordLeavesNoNameBehind(t *testing.T) {
+	f := newFixture(t)
+	host := f.namedTerminal("", "")
+	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
+	terminal := func(id, name string, x float64) model.Object {
+		return model.Object{ID: id, Type: model.Terminal, Frame: model.Frame{X: x, W: 600, H: 400}, Props: map[string]any{"name": name}}
+	}
+	bigBoard(f, "duprecord", []model.Object{terminal("obj_sender", "peer", 0), terminal("obj_sender", "sender", 0), terminal("obj_peer", "peer", 700)})
+	f.result("agent.prompt", map[string]any{"target": host, "text": "hello", "caller": "obj_peer"})
+	_, got := pollInbox(f, host)
+	if len(got) != 1 || got[0]["from"].(map[string]any)["address"] != "peer@duprecord" {
+		t.Fatalf("the poll delivered %.300v", got)
+	}
+}
+
+// One message mentioning 512 shapes apart in a column of 50,000 objects: the poll holds the
+// lock under 20 ms, each object tried only against the shapes near it.
+func TestShapesInAColumnAreFoundNearTheirObjects(t *testing.T) {
+	f := newFixture(t)
+	objects := make([]model.Object, 50_000)
+	for i := range objects {
+		objects[i] = model.Object{ID: fmt.Sprintf("obj_c%05d", i), Type: model.Shape,
+			Frame: model.Frame{Y: 1000 + float64(i)*100, W: 60, H: 60}, Props: map[string]any{"kind": "rect"}}
+	}
+	objects = append(objects, model.Object{ID: "obj_host", Type: model.Terminal, Frame: model.Frame{X: 1000, W: 600, H: 400}, Props: map[string]any{}})
+	id := bigBoard(f, "column", objects)
+	f.result("agent.report", map[string]any{"tile": "obj_host", "kind": "omp", "state": "idle", "protocol": 1.0})
+	targets := make([]map[string]any, 512)
+	for i := range targets {
+		targets[i] = map[string]any{"kind": "object", "object": objects[i*97].ID}
+	}
+	queueMentions(f, id, "obj_host", targets...)
+	stall, got := pollInbox(f, "obj_host")
+	t.Logf("the poll held the lock %v", stall)
+	if !raceDetector && stall >= 20*time.Millisecond {
+		t.Fatalf("the poll held the lock %v", stall)
+	}
+	if len(got) != 1 {
+		t.Fatalf("the poll delivered %d", len(got))
+	}
+}
+
+// One message mentioning 320 shapes on a board of 59,680 arrows between points elsewhere: the
+// poll holds the lock under 20 ms, each arrow's points tried only against the shapes near them.
+func TestPointArrowsAreFoundNearTheirShapes(t *testing.T) {
+	f := newFixture(t)
+	objects := []model.Object{{ID: "obj_host", Type: model.Terminal, Frame: model.Frame{W: 600, H: 400}, Props: map[string]any{}}}
+	targets := make([]map[string]any, 320)
+	for i := range targets {
+		id := fmt.Sprintf("obj_s%03d", i)
+		objects = append(objects, model.Object{ID: id, Type: model.Shape, Frame: model.Frame{X: float64(i) * 100, Y: 1000, W: 60, H: 60}, Props: map[string]any{"kind": "rect"}})
+		targets[i] = map[string]any{"kind": "object", "object": id}
+	}
+	for i := range 59_680 {
+		x, y := float64(i%320)*100+80, 2000+float64(i/320)*10
+		objects = append(objects, model.Object{ID: fmt.Sprintf("obj_r%05d", i), Type: model.Arrow, Frame: model.Frame{X: x, Y: y, W: 10, H: 5},
+			Props: map[string]any{"from": map[string]any{"point": []any{x, y}}, "to": map[string]any{"point": []any{x + 10, y + 5}}}})
+	}
+	id := bigBoard(f, "arrows", objects)
+	f.result("agent.report", map[string]any{"tile": "obj_host", "kind": "omp", "state": "idle", "protocol": 1.0})
+	queueMentions(f, id, "obj_host", targets...)
+	stall, got := pollInbox(f, "obj_host")
+	t.Logf("the poll held the lock %v", stall)
+	if !raceDetector && stall >= 20*time.Millisecond {
+		t.Fatalf("the poll held the lock %v", stall)
+	}
+	if len(got) != 1 {
+		t.Fatalf("the poll delivered %d", len(got))
 	}
 }
