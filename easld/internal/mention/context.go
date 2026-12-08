@@ -1090,7 +1090,7 @@ func memberDetail(object model.Object, indent string, b BoardView) (string, []st
 			return "", nil
 		}
 		source := measure.NoteLines(markdown)
-		titled := len(source) > 0 && PlainTextOfLine(source[0]) == Title(object)
+		titled := len(source) > 0 && lineTitle(source[0]) == Title(object)
 		if titled {
 			source = source[1:]
 		}

@@ -1324,23 +1324,52 @@ func TestOversizedPromptsAndPageSendsStallNothing(t *testing.T) {
 	}
 }
 
-// A note mention with one 6 MiB line counts that line's characters only up to the excerpt's
-// budget: the prompt queues, the lock held under 50 ms.
+// A note mention with one 6 MiB line, under a heading or as an untitled note's title, counts
+// that line's characters only up to the excerpt's or the title's budget: the prompt queues, the
+// lock held under 50 ms.
 func TestANoteWithAHugeLineStallsNothing(t *testing.T) {
-	f := newFixture(t)
-	host := f.namedTerminal("", "")
-	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
-	note := idOf(f.result("object.create", note(900, map[string]any{"markdown": "# t\n" + strings.Repeat("é", 3<<20)})))
-	var reply map[string]any
-	stall := lockStall(f, host, func() {
-		reply = f.call("agent.prompt", map[string]any{"target": host, "text": "see", "from": "script", "mentions": []any{map[string]any{"object": note}}})
-	})
-	if reply["ok"] != true || len(f.board.Messages(host)) != 1 {
-		t.Fatalf("prompt %v", reply)
+	for name, markdown := range map[string]string{"headed": "# t\n" + strings.Repeat("é", 3<<20), "untitled": strings.Repeat("é", 3<<20)} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			host := f.namedTerminal("", "")
+			f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
+			note := idOf(f.result("object.create", note(900, map[string]any{"markdown": markdown})))
+			var reply map[string]any
+			stall := lockStall(f, host, func() {
+				reply = f.call("agent.prompt", map[string]any{"target": host, "text": "see", "from": "script", "mentions": []any{map[string]any{"object": note}}})
+			})
+			if reply["ok"] != true || len(f.board.Messages(host)) != 1 {
+				t.Fatalf("prompt %v", reply)
+			}
+			t.Logf("longest lock wait: %v", stall)
+			if stalled(stall) {
+				t.Fatalf("the note mention held the lock %v", stall)
+			}
+		})
 	}
-	t.Logf("longest lock wait: %v", stall)
-	if stalled(stall) {
-		t.Fatalf("the note mention held the lock %v", stall)
+}
+
+// A blank sender label is refused before the lock, however long it is, whether the prompt would
+// be typed or queued.
+func TestABlankSenderLabelIsRefusedBeforeTheLock(t *testing.T) {
+	f := newFixture(t)
+	typed := f.namedTerminal("", "")
+	queued := f.namedTerminal("", "")
+	f.result("agent.report", map[string]any{"tile": queued, "kind": "omp", "state": "idle", "protocol": 1.0})
+	for _, n := range []int{board.InboxBytes, board.InboxBytes + 1, 16 << 20} {
+		for name, target := range map[string]string{"typed": typed, "queued": queued} {
+			var code, message string
+			stall := lockStall(f, queued, func() {
+				code, message = errorOf(f.call("agent.prompt", map[string]any{"target": target, "text": "x", "from": strings.Repeat(" ", n)}))
+			})
+			if code != "invalid_params" || !strings.Contains(message, "sender label") || len(f.board.Messages(queued)) != 0 {
+				t.Fatalf("%s, %d spaces: %s %s", name, n, code, message)
+			}
+			t.Logf("%s, %d spaces: longest lock wait %v", name, n, stall)
+			if stalled(stall) {
+				t.Fatalf("%s, %d spaces: refusing it held the lock %v", name, n, stall)
+			}
+		}
 	}
 }
 

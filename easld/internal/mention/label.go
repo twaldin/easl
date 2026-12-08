@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/twaldin/easl/easld/internal/measure"
 	"github.com/twaldin/easl/easld/internal/model"
@@ -20,13 +21,33 @@ type BoardView interface {
 
 func itoa(n int) string { return strconv.Itoa(n) }
 
-// clip is MentionContext.clip: text on one line, cut to limit Characters with an ellipsis.
+// clip is MentionContext.clip: text on one line, cut to limit Characters with an ellipsis. Only
+// its first limit+1 Characters are read: a LF becoming a space never joins Characters, so text
+// longer than that is longer than limit on one line too.
 func clip(text string, limit int) string {
-	flat := strings.ReplaceAll(text, "\n", " ")
-	if measure.CharCount(flat) > limit {
+	head := measure.CharPrefix(text, limit+1)
+	flat := strings.ReplaceAll(head, "\n", " ")
+	if len(head) < len(text) || measure.CharCount(flat) > limit {
 		return measure.CharPrefix(flat, limit-1) + "…"
 	}
 	return flat
+}
+
+// titleSourceBytes bounds the line a note's title is read from: a title shows clipped, and the
+// markdown of a megabyte line would take that long to parse under the registry's lock.
+const titleSourceBytes = 4096
+
+// lineTitle is an untitled note's first line as its title (PlainTextOfLine), read from at most
+// its first titleSourceBytes (cut at a character's start).
+func lineTitle(line string) string {
+	if len(line) > titleSourceBytes {
+		end := titleSourceBytes
+		for end > 0 && !utf8.RuneStart(line[end]) {
+			end--
+		}
+		line = line[:end]
+	}
+	return PlainTextOfLine(line)
 }
 
 func str(props map[string]any, key string) (string, bool) {
@@ -86,7 +107,7 @@ func Title(o model.Object) string {
 		}
 		if markdown, ok := str(p, "markdown"); ok {
 			if lines := measure.SplitLFOmittingEmpty(markdown); len(lines) > 0 {
-				return PlainTextOfLine(lines[0])
+				return lineTitle(lines[0])
 			}
 		}
 		return ""

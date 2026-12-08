@@ -696,6 +696,26 @@ func (r *Router) finalAnswer(terminal model.Object, b *board.Board, p map[string
 	return result, nil
 }
 
+const senderLabelRefusal = `from is a sender label such as "machine-watch"`
+
+// blankSender refuses agent.prompt with a blank sender label (`from`) before the registry's lock
+// is taken: telling a label blank can scan all of it, and a label can be megabytes. A reconcile
+// asks only what became of a submission and is left to answer that.
+func blankSender(req any) (any, bool) {
+	m, _ := req.(map[string]any)
+	if m["method"] != "agent.prompt" {
+		return nil, false
+	}
+	p, _ := m["params"].(map[string]any)
+	if reconcile, _ := p["reconcile"].(bool); reconcile {
+		return nil, false
+	}
+	if s, ok := p["from"].(string); ok && measure.TrimWS(s) == "" {
+		return errorReply(m["id"], asFailure(invalid(senderLabelRefusal))), true
+	}
+	return nil, false
+}
+
 func (r *Router) executePrompt(p map[string]any) (any, error) {
 	if err := checkComposer(p); err != nil {
 		return nil, err
@@ -725,10 +745,9 @@ func (r *Router) executePrompt(p map[string]any) (any, error) {
 	label := ""
 	if value, present := p["from"]; present && value != nil {
 		s, ok := value.(string)
-		// A label longer than a batch is not scanned: queueMessage refuses it by its length, and
-		// typed delivery carries no label.
-		if !ok || (len(s) <= board.InboxBytes && measure.TrimWS(s) == "") {
-			return nil, invalid("from is a sender label such as \"machine-watch\"")
+		// A blank one was refused before the lock (blankSender): scanning a label can take long.
+		if !ok {
+			return nil, invalid(senderLabelRefusal)
 		}
 		label = s
 	}

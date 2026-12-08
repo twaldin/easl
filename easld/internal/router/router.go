@@ -162,6 +162,9 @@ func (r *Router) HandleConn(req any, c Conn) any {
 	if reply, ok := r.surfaceCall(req, c); ok {
 		return reply
 	}
+	if reply, ok := blankSender(req); ok {
+		return reply
+	}
 	reply, before, after := r.locked(req, c)
 	if after != before {
 		r.waitSessions(after)
