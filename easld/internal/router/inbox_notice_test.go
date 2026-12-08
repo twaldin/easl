@@ -1858,35 +1858,84 @@ func TestAPollsGitReadEndsWithItsConnection(t *testing.T) {
 	}
 }
 
-// A prompt whose pinned mention's git read blocks ends with its connection (as with easld's
-// shutdown): git is killed and nothing is queued, then or later.
-func TestAPromptsGitReadEndsWithItsConnectionQueueingNothing(t *testing.T) {
+// A prompt whose pinned mention's git read blocks ends with easld's shutdown: git is killed
+// and nothing is queued, then or later.
+func TestAPromptsGitReadEndsWithShutdownQueueingNothing(t *testing.T) {
 	f := newFixture(t)
 	host := f.namedTerminal("", "")
 	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
 	code := pinnedCode(f)
 	opened := blockGit(f)
-	c := &conn{}
 	done := make(chan map[string]any, 1)
 	go func() {
 		done <- f.router.HandleConn(map[string]any{"id": "prompt", "method": "agent.prompt", "params": map[string]any{"target": host, "text": "pinned", "from": "script",
-			"mentions": []any{map[string]any{"object": code, "lines": map[string]any{"start": 1.0, "end": 1.0}}}}}, c).(map[string]any)
+			"mentions": []any{map[string]any{"object": code, "lines": map[string]any{"start": 1.0, "end": 1.0}}}}}, &conn{}).(map[string]any)
 	}()
 	opened()
-	c.close()
+	f.router.Shutdown()
 	select {
 	case reply := <-done:
 		if code, _ := errorOf(reply); code != api.CodeUnavailable {
 			t.Fatalf("the prompt: %v", reply)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("the prompt's git read outlived its connection")
+		t.Fatal("the prompt's git read outlived the shutdown")
 	}
 	f.router.reg.Mu.Lock()
 	queued := len(f.board.Messages(host))
 	f.router.reg.Mu.Unlock()
 	if queued != 0 {
 		t.Fatalf("%d messages queued", queued)
+	}
+}
+
+// A prompt that reads nothing, waiting for the lock when easld's shutdown begins, queues
+// nothing.
+func TestAPromptWaitingForTheLockAtShutdownQueuesNothing(t *testing.T) {
+	f := newFixture(t)
+	host := f.namedTerminal("", "")
+	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
+	done := make(chan map[string]any, 1)
+	f.router.reg.Mu.Lock()
+	go func() {
+		done <- f.router.HandleConn(map[string]any{"id": "prompt", "method": "agent.prompt", "params": map[string]any{"target": host, "text": "late", "from": "script"}}, &conn{}).(map[string]any)
+	}()
+	time.Sleep(50 * time.Millisecond) // the prompt waits for the lock
+	f.router.Shutdown()
+	f.router.reg.Mu.Unlock()
+	if code, _ := errorOf(<-done); code != api.CodeUnavailable {
+		t.Fatal("a prompt queued once shutdown began")
+	}
+	f.router.reg.Mu.Lock()
+	queued := len(f.board.Messages(host))
+	f.router.reg.Mu.Unlock()
+	if queued != 0 {
+		t.Fatalf("%d messages queued", queued)
+	}
+}
+
+// A sender whose name holds a line break, renamed while a poll reads, has its mention block's
+// header replaced whole at delivery: one header, naming it as it is then.
+func TestAMultilineSenderNamesHeaderIsReplacedWhole(t *testing.T) {
+	f := newFixture(t)
+	host := f.namedTerminal("", "")
+	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
+	other, _ := f.openBoard("other")
+	sender := f.namedTerminal("Build\nRelease", other)
+	small := idOf(f.result("object.create", note(900, map[string]any{"markdown": "hi"})))
+	f.result("agent.prompt", map[string]any{"target": host, "text": "see", "caller": sender, "mentions": []any{map[string]any{"object": small}}})
+	promptWithCode(f, host, "two.go")
+	c := &conn{}
+	defer c.close()
+	got := messagesOf(t, pollWhileReading(f, c, host, func() {
+		f.result("object.update", map[string]any{"id": sender, "props": map[string]any{"name": "Build\nShip"}})
+	}))
+	if len(got) != 2 {
+		t.Fatalf("the poll took %d messages", len(got))
+	}
+	context := got[0]["context"].(string)
+	if strings.Count(context, "to its prompt to you") != 1 || !strings.Contains(context, "\"Build\nShip\" to its prompt to you") || strings.Contains(context, "Release") {
+		t.Fatalf("context %s", context)
 	}
 }
 

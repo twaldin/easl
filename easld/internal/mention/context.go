@@ -157,11 +157,7 @@ func Render(resolved []Resolved, b BoardView, targets []map[string]any, from, he
 	if len(resolved) == 0 {
 		return ""
 	}
-	open := "<canvas-mentions board=\"" + b.ID() + "\" root=\"" + b.Root() + "\""
-	if from != "" {
-		open += " from=\"" + from + "\""
-	}
-	out := []string{open + ">"}
+	out := []string{BlockOpen(b, from)}
 	if header != "" {
 		out = append(out, header)
 	}
@@ -194,6 +190,15 @@ func Render(resolved []Resolved, b BoardView, targets []map[string]any, from, he
 	}
 	out = append(out, "</canvas-mentions>")
 	return strings.Join(out, "\n")
+}
+
+// BlockOpen is the opening line of Render's block on b, from (""for none) naming whose.
+func BlockOpen(b BoardView, from string) string {
+	open := "<canvas-mentions board=\"" + b.ID() + "\" root=\"" + b.Root() + "\""
+	if from != "" {
+		open += " from=\"" + from + "\""
+	}
+	return open + ">"
 }
 
 func terminalLines(lines []string) []string {

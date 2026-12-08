@@ -84,6 +84,10 @@ type Router struct {
 	prepared map[messageHold]preparedItem
 	// fetch makes a Reads' reads with the lock let go ((*mention.Reads).Fetch).
 	fetch func(reads *mention.Reads, ctx context.Context)
+	// stopping ends once easld begins shutting down (Shutdown): a prompt still reading its
+	// mentions or waiting for the lock then queues nothing.
+	stopping context.Context
+	stop     context.CancelFunc
 	// restarts: the terminals agent.restart is having a client kill and relaunch, each with
 	// the restart (a number from restartSeq) that holds it. Until it is done nothing reaches the
 	// terminal: agent.prompt is refused, agent.inbox offers nothing, another restart is refused.
@@ -130,6 +134,7 @@ func New(reg *board.Registry) *Router {
 		cmux: map[string]*cmuxSocket{}, adopted: map[string]int{},
 		FirstReportGrace: 15 * time.Second, PromptStartGrace: 60 * time.Second, fetch: (*mention.Reads).Fetch}
 	r.promptEpoch = newPromptEpoch()
+	r.stopping, r.stop = context.WithCancel(context.Background())
 	r.promptReceipts = make(map[string]*promptReceipt)
 	r.surfaces = surfaces.New(r.clients, r.surfaceEnds)
 	reg.Hook = func(b *board.Board, e model.Event) {
@@ -145,6 +150,10 @@ func New(reg *board.Registry) *Router {
 	r.clients.OnPresence(r.clientsChanged)
 	return r
 }
+
+// Shutdown: easld is closing. A prompt still reading its mentions, or waiting for the lock,
+// queues nothing from now on, so nothing changes the boards once the server has closed.
+func (r *Router) Shutdown() { r.stop() }
 
 // Clients is the attached clients.
 func (r *Router) Clients() *clients.Registry { return r.clients }
@@ -288,7 +297,7 @@ func (r *Router) call(id any, method string, raw any, c Conn, blankFrom bool) (a
 	}
 	if method == "agent.prompt" {
 		p, _ := raw.(map[string]any)
-		return r.prompt(c.Context(), p, blankFrom)
+		return r.prompt(r.stopping, p, blankFrom)
 	}
 	if err := checkParams(method, raw); err != nil {
 		return nil, err

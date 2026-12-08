@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -48,15 +49,22 @@ func RunGit(args []string, dir string, allowed []int, maxOutput int, timeout tim
 	return RunGitContext(context.Background(), args, dir, allowed, maxOutput, timeout)
 }
 
-// RunGitContext is RunGit until parent ends: waiting for a git slot stops, and git and every
-// process it started (its process group) are killed ("cancelled").
+// RunGitContext is RunGit until parent ends: a cancelled run starts no git, waiting for a git
+// slot stops, and git and every process it started (its process group) are killed
+// ("cancelled").
 func RunGitContext(parent context.Context, args []string, dir string, allowed []int, maxOutput int, timeout time.Duration) ([]byte, error) {
+	if parent.Err() != nil {
+		return nil, &GitError{Kind: "cancelled"}
+	}
 	select {
 	case gitSlots <- struct{}{}:
 	case <-parent.Done():
 		return nil, &GitError{Kind: "cancelled"}
 	}
 	defer func() { <-gitSlots }()
+	if parent.Err() != nil {
+		return nil, &GitError{Kind: "cancelled"}
+	}
 	if timeout <= 0 {
 		timeout = gitTimeout
 	}
@@ -64,33 +72,73 @@ func RunGitContext(parent context.Context, args []string, dir string, allowed []
 	defer cancel()
 	cmd := exec.Command("git", append([]string{"-c", "core.quotepath=off", "--no-pager"}, args...)...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	// A process git started (a hook, ssh) may outlive it holding its output open; don't wait
-	// for that past a second once git exits.
-	cmd.WaitDelay = time.Second
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0", "GIT_NO_LAZY_FETCH=1")
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		return nil, &GitError{Kind: "launch", Stderr: err.Error()}
+	}
+	defer outR.Close()
+	errR, errW, err := os.Pipe()
+	if err != nil {
+		outW.Close()
+		return nil, &GitError{Kind: "launch", Stderr: err.Error()}
+	}
+	defer errR.Close()
+	cmd.Stdout, cmd.Stderr = outW, errW
+	err = cmd.Start()
+	outW.Close()
+	errW.Close()
+	if err != nil {
+		return nil, &GitError{Kind: "launch", Stderr: err.Error()}
+	}
 	var stdout limitedBuffer
 	stdout.limit = maxOutput
 	var stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Start(); err != nil {
-		return nil, &GitError{Kind: "launch", Stderr: err.Error()}
-	}
-	// git and what it started run in a process group of their own: killed once ctx ends, even
-	// after git exited and only a helper holds its output open, and once git is done.
-	group := -cmd.Process.Pid
-	waited := make(chan struct{})
+	overflow, drained := make(chan struct{}), make(chan struct{})
 	go func() {
-		select {
-		case <-ctx.Done():
-			syscall.Kill(group, syscall.SIGKILL)
-		case <-waited:
+		defer close(drained)
+		stderrDone := make(chan struct{})
+		go func() {
+			defer close(stderrDone)
+			io.Copy(&stderr, errR)
+		}()
+		if io.Copy(&stdout, outR); stdout.over {
+			close(overflow)
 		}
+		<-stderrDone
 	}()
-	err := cmd.Wait()
-	close(waited)
-	syscall.Kill(group, syscall.SIGKILL)
+	// Until its output ends (git, and every helper holding it, done), ctx ends, or it outgrows
+	// maxOutput. Then git's process group is killed while git is not yet reaped (Wait is last),
+	// so the group id is still git's; a helper that left the group and keeps the output open is
+	// let go of after a second.
+	select {
+	case <-drained:
+	case <-ctx.Done():
+	case <-overflow:
+	}
+	select {
+	case <-drained:
+	default:
+		signalGroup(cmd.Process.Pid)
+		select {
+		case <-drained:
+		case <-time.After(time.Second):
+			outR.Close()
+			errR.Close()
+			<-drained
+		}
+	}
+	waited := make(chan error, 1)
+	go func() { waited <- cmd.Wait() }()
+	select {
+	case err = <-waited:
+	case <-ctx.Done():
+		// Its output closed, git itself still runs: it alone is killed (os.Process knows
+		// whether it was reaped meanwhile).
+		cmd.Process.Kill()
+		err = <-waited
+	}
 	if stdout.over {
 		return nil, &GitError{Kind: "outputTooLarge"}
 	}
@@ -101,7 +149,7 @@ func RunGitContext(parent context.Context, args []string, dir string, allowed []
 		return nil, &GitError{Kind: "cancelled"}
 	}
 	status := 0
-	if err != nil && !errors.Is(err, exec.ErrWaitDelay) {
+	if err != nil {
 		var exit *exec.ExitError
 		if !errors.As(err, &exit) {
 			return nil, &GitError{Kind: "launch", Stderr: err.Error()}
@@ -118,6 +166,10 @@ func RunGitContext(parent context.Context, args []string, dir string, allowed []
 	}
 	return nil, &GitError{Kind: "failed", Status: status, Stderr: strings.TrimSpace(stderr.String())}
 }
+
+// signalGroup kills the process group of git, pid, which must not be reaped yet: until it is,
+// the group id cannot name another group.
+var signalGroup = func(pid int) { syscall.Kill(-pid, syscall.SIGKILL) }
 
 type limitedBuffer struct {
 	buf   bytes.Buffer

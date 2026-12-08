@@ -132,6 +132,9 @@ func (r *Router) queueMessage(ctx context.Context, text string, terminal model.O
 				if reads.Overflowed() || !fits {
 					return nil, invalid("%s; nothing was queued", board.InboxBytesReason)
 				}
+				if ctx.Err() != nil {
+					return nil, errClosing
+				}
 				if err := b.QueueMessage(message, terminal.ID); err != nil {
 					return nil, err
 				}
@@ -148,7 +151,7 @@ func (r *Router) queueMessage(ctx context.Context, text string, terminal model.O
 		r.fetch(reads, ctx)
 		r.reg.Mu.Lock()
 		if ctx.Err() != nil {
-			return nil, fail(api.CodeUnavailable, "the prompt's connection closed or easld is closing while its mentions were read, so nothing was queued; send again")
+			return nil, errClosing
 		}
 		if b.Revision() != revision {
 			revision = b.Revision()
@@ -180,6 +183,9 @@ func (r *Router) queueMessage(ctx context.Context, text string, terminal model.O
 		}
 	}
 }
+
+// errClosing refuses a prompt easld's shutdown (Router.Shutdown) overtook before it queued.
+var errClosing = fail(api.CodeUnavailable, "easld is closing, so nothing was queued; send again once it is back")
 
 // queuedMessage is the message with the sender's own id (agent.prompt `message`) already
 // queued for terminal.

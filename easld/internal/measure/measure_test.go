@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -98,13 +99,76 @@ func TestACancelledGitKillsAHelperHoldingItsOutput(t *testing.T) {
 	gone(t, pid)
 }
 
-// A git run that ends while a helper it started holds its output open kills that helper.
-func TestAFinishedGitKillsAHelperHoldingItsOutput(t *testing.T) {
+// A git run whose helper keeps its output open after git exits is ended at its timeout,
+// helper and all.
+func TestAGitWhoseHelperHoldsItsOutputEndsAtItsTimeout(t *testing.T) {
 	helper := helperGit(t)
-	if _, err := RunGit([]string{"remote"}, t.TempDir(), nil, 0, 0); err != nil {
-		t.Fatal(err)
+	saved := gitTimeout
+	gitTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { gitTimeout = saved })
+	_, err := RunGit([]string{"remote"}, t.TempDir(), nil, 0, 0)
+	var failure *GitError
+	if !errors.As(err, &failure) || failure.Kind != "timedOut" {
+		t.Fatalf("got %v", err)
 	}
 	gone(t, helper())
+}
+
+// git's process group is signalled only while git is not yet reaped, so its id is still the
+// group's; nothing the run started outlives it.
+func TestGitsGroupIsSignalledBeforeGitIsReaped(t *testing.T) {
+	helper := helperGit(t)
+	saved := signalGroup
+	t.Cleanup(func() { signalGroup = saved })
+	var unreaped []bool
+	signalGroup = func(pid int) {
+		unreaped = append(unreaped, syscall.Kill(pid, 0) == nil)
+		saved(pid)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	before := runtime.NumGoroutine()
+	_, err := RunGitContext(ctx, []string{"remote"}, t.TempDir(), nil, 0, 0)
+	if after := runtime.NumGoroutine(); after > before {
+		t.Fatalf("%d goroutines outlived the run", after-before)
+	}
+	if err == nil {
+		t.Fatal("a run past its context succeeded")
+	}
+	if len(unreaped) != 1 || !unreaped[0] {
+		t.Fatalf("git's group signalled %v (true: git not yet reaped)", unreaped)
+	}
+	gone(t, helper())
+}
+
+// A run whose context already ended starts no git, whichever a free slot or the ended context
+// a select would take.
+func TestACancelledGitRunStartsNoGit(t *testing.T) {
+	bin := t.TempDir()
+	ran := filepath.Join(bin, "ran")
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte("#!/bin/sh\ntouch \""+ran+"\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	saved := signalGroup
+	t.Cleanup(func() { signalGroup = saved })
+	started := 0
+	signalGroup = func(pid int) {
+		started++
+		saved(pid)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for range 32 {
+		_, err := RunGitContext(ctx, []string{"remote"}, t.TempDir(), nil, 0, 0)
+		var failure *GitError
+		if !errors.As(err, &failure) || failure.Kind != "cancelled" {
+			t.Fatalf("got %v", err)
+		}
+	}
+	if _, err := os.Stat(ran); err == nil || started > 0 {
+		t.Fatalf("cancelled runs started git %d times", started)
+	}
 }
 
 func write(t *testing.T, root, path string, lines ...string) {

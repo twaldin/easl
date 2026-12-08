@@ -698,25 +698,22 @@ func (b *Board) InboxMessageReading(m Message, terminal string, boards []*Board,
 func (b *Board) RefreshSender(m Message, item map[string]any, boards []*Board) (map[string]any, bool) {
 	from, name, hasName := b.inboxSender(m, boards)
 	old, _ := item["from"].(map[string]any)
-	context, hasContext := item["context"].(string)
-	header, start, end := "", 0, 0
-	if hasContext {
-		header = messageHeader(m.From, name, hasName)
-		// The header is the block's second line, under its opening tag.
-		if open := strings.IndexByte(context, '\n'); open >= 0 {
-			if line := strings.IndexByte(context[open+1:], '\n'); line >= 0 {
-				start, end = open+1, open+1+line
-			}
-		}
-	}
-	headerChanged := end > start && context[start:end] != header
+	context, _ := item["context"].(string)
+	// The block's opening line and header, as rendered with the sender item names (a sender
+	// still found has a board), matched whole: a name may hold line breaks.
+	oldName, _ := old["name"].(string)
+	_, oldHasName := old["board"]
+	open := mention.BlockOpen(b, m.From) + "\n"
+	was := open + messageHeader(m.From, oldName, oldHasName)
+	now := open + messageHeader(m.From, name, hasName)
+	headerChanged := was != now && strings.HasPrefix(context, was)
 	if maps.Equal(from, old) && !headerChanged {
 		return item, false
 	}
 	fresh := maps.Clone(item)
 	fresh["from"] = from
 	if headerChanged {
-		fresh["context"] = context[:start] + header + context[end:]
+		fresh["context"] = now + context[len(was):]
 	}
 	return fresh, true
 }
