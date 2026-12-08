@@ -24,7 +24,9 @@ The window fits the snapshot on open. Press Home to fit it again. Fit can zoom b
 
 Live updates and retry keep your pan and zoom. Retry uses the host's current revision, even if the board file was restored from an older copy. Selection follows the object ID and clears if the object is deleted or archived.
 
-When questions on the board wait on you, the footer shows `Needs you (N) · H`. Press `h` or click it to open the Needs you drawer on the right, and press Escape to close it. The drawer lists each open ask in reading order with its question, its asker, and the model reported by the terminal the ask names as its asker. An ask with nothing to draw on the canvas is marked off-canvas. Click an ask to select it. If it is on the canvas, the view centers it beside the drawer at the current zoom. An ask leaves the list once the host answers, cancels, expires, or archives it. The list comes from the same snapshot as the canvas, so it stays while the view is stale and updates with the next live snapshot or retry.
+When questions on the board wait on you, the footer shows `Needs you (N) · H`. Press `h` or click it to open the drawer on the right, and press Escape to close it. The drawer lists each open ask in reading order with its question, asker, and the model reported by the asker's terminal. Use ↑/↓ or `k`/`j` to move the highlight, then press Enter to select that ask. You can also click a row. Press `n` or Shift+`n` to select the next or previous open ask without changing whether the drawer is open. Selecting an ask on the canvas centers it in the visible area at the current zoom. An `off-canvas` ask can be selected without moving the view.
+
+An ask leaves the drawer once the host answers, cancels, expires, or archives it. The highlight stays on the same ask across updates while that ask remains open. The list comes from the same snapshot as the canvas, so it stays while the view is stale and updates with the next live snapshot or retry.
 
 The Linux build enables GPUI's X11 and Wayland backends. The macOS build uses font-kit and runtime Metal shaders. On Windows, build with the native MSVC tools and Windows SDK, including `fxc.exe` on `PATH`. Windows uses GPUI's native renderer but has no live socket transport in this viewer. To inspect a snapshot from an existing host on Windows, capture its `board.get` response as one newline-terminated API v2 reply to request ID `easl-viewer-board`, then pass the file with `--reply FILE --board BOARD_ID`. This reads a saved response only. A live Windows connection would need an explicit transport to the existing Unix host, such as the existing SSH and Unix-socket relay protocol. This viewer does not launch that relay or implement Windows-local hosting.
 
@@ -36,7 +38,7 @@ The Rust contract and stream tests do not need GPUI or a display:
 cargo test --locked --release -j 4 --no-default-features --test contract --test live_transport
 ```
 
-To check the exact availability labels used by the viewer, run `cargo test --locked --release -j 4 --bin easl-desktop`.
+To check the viewer's labels, camera, and keyboard navigation, run `cargo test --locked --release -j 4 --bin easl-desktop`.
 
 On Linux, run the native check with the built viewer, an existing `easld` binary, Python with Pillow, Xvfb, xauth, xdotool, and FFmpeg with `x11grab`. Give the script a new output directory. It serves only a synthetic board in a private daemon home and renders it in a private X11 display. Do not supply a live socket or board file.
 
