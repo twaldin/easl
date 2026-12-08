@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/twaldin/easl/easld/internal/api"
 	"github.com/twaldin/easl/easld/internal/board"
 	"github.com/twaldin/easl/easld/internal/model"
 )
@@ -516,5 +517,114 @@ func TestStoredPageMessagesRestoreAsDataAndOnlyAStoredGestureWakes(t *testing.T)
 	}
 	if !reflect.DeepEqual(ids(got), []any{moved, absent, inert, authorized}) || !reflect.DeepEqual(may, []any{true, false, false, true}) {
 		t.Fatalf("data: %v", got)
+	}
+}
+
+// Unread page data holds off an unforced restart, also once its notice was acknowledged; a forced
+// restart drops it.
+func TestUnreadPageDataHoldsOffAnUnforcedRestart(t *testing.T) {
+	f := newFixture(t)
+	term := f.agentTerminal("", map[string]any{"name": "worker", "command": []any{"omp"}})
+	f.result("agent.report", map[string]any{"tile": term, "kind": "omp", "state": "idle", "protocol": 3.0, "draft": false})
+	page := idOf(f.result("object.create", map[string]any{"type": "html", "props": map[string]any{"html": "<p>x</p>"}, "caller": term,
+		"frame": map[string]any{"x": 700.0, "y": 0.0, "w": 400.0, "h": 300.0}}))
+	id := f.sent(page, "unread", true)
+	messagesOf(t, f.on(&conn{}, "agent.inbox", wake(term, map[string]any{"noticeAck": []any{id}})))
+	app := &scriptedClient{router: f.router, replies: []map[string]any{
+		{"ok": true, "result": map[string]any{"agent": map[string]any{"tile": term}, "command": []any{"omp"}}},
+	}}
+	attached := f.router.HandleConn(map[string]any{"id": "a", "method": "client.attach", "params": map[string]any{
+		"version": float64(api.SchemaVersion), "schema": api.SchemaHash, "serves": []any{"agent.restart"}, "boards": []any{f.board.ID()},
+	}}, app).(map[string]any)
+	if attached["ok"] != true {
+		t.Fatalf("client.attach: %v", attached)
+	}
+	code, message := errorOf(f.call("agent.restart", map[string]any{"target": "worker", "mode": "fresh"}))
+	if code != "conflict" || !strings.Contains(message, "has a page message queued") || len(app.asked) != 0 || len(f.board.HTMLMessages(term)) != 1 {
+		t.Fatalf("unforced: %s %q, asked %d, queued %d", code, message, len(app.asked), len(f.board.HTMLMessages(term)))
+	}
+	f.result("agent.restart", map[string]any{"target": "worker", "mode": "fresh", "force": true})
+	if len(f.board.HTMLMessages(term)) != 0 || len(f.bounced()) != 0 {
+		t.Fatalf("forced: queued %+v, bounced %v", f.board.HTMLMessages(term), f.bounced())
+	}
+}
+
+// An ordinary message sharing a page message's id is acked alone, and leaves both page holds.
+func TestAnOrdinaryAckLeavesASameIDPageMessageAndBothItsHolds(t *testing.T) {
+	for _, protocol := range []float64{1, 2, 3} {
+		f := newFixture(t)
+		host, page := f.pageHost(3, map[string]any{"html": "<p>retained submission</p>"})
+		id := f.sent(page, "retained data", true)
+		noticeOwner, dataOwner, ordinary, other := &conn{}, &conn{}, &conn{}, &conn{}
+		if got := messagesOf(t, f.on(noticeOwner, "agent.inbox", wake(host, nil))); !reflect.DeepEqual(ids(got), []any{id}) {
+			t.Fatalf("%v notice: %v", protocol, got)
+		}
+		if got := messagesOf(t, f.on(dataOwner, "agent.inbox", data(host, nil))); !reflect.DeepEqual(ids(got), []any{id}) {
+			t.Fatalf("%v data: %v", protocol, got)
+		}
+		if queued := f.result("agent.prompt", map[string]any{"target": host, "message": id, "text": "ordinary same-ID message"}); queued["message"] != id {
+			t.Fatalf("%v: %v", protocol, queued)
+		}
+		mode := map[string]any{"tile": host, "protocol": protocol, "wakeOnly": protocol != 1}
+		if got := messagesOf(t, f.on(ordinary, "agent.inbox", mode)); len(got) != 1 || got[0]["text"] != "ordinary same-ID message" {
+			t.Fatalf("%v ordinary: %v", protocol, got)
+		}
+		mode["ack"] = []any{id}
+		messagesOf(t, f.on(ordinary, "agent.inbox", mode))
+		if pages := f.board.HTMLMessages(host); len(f.board.Messages(host)) != 0 || len(pages) != 1 || pages[0].Text != `"retained data"` || pages[0].NoticeAcknowledged {
+			t.Fatalf("%v: ordinary %+v, pages %+v", protocol, f.board.Messages(host), pages)
+		}
+		if len(messagesOf(t, f.on(other, "agent.inbox", wake(host, nil)))) != 0 || len(messagesOf(t, f.on(other, "agent.inbox", data(host, nil)))) != 0 {
+			t.Fatalf("%v: an ordinary ack released a page hold", protocol)
+		}
+		messagesOf(t, f.on(noticeOwner, "agent.inbox", wake(host, map[string]any{"noticeAck": []any{id}})))
+		if len(messagesOf(t, f.on(other, "agent.inbox", data(host, nil)))) != 0 {
+			t.Fatalf("%v: a notice ack released the data hold", protocol)
+		}
+		messagesOf(t, f.on(dataOwner, "agent.inbox", data(host, map[string]any{"ack": []any{id}})))
+		if len(f.board.HTMLMessages(host)) != 0 {
+			t.Fatalf("%v: data ack left %+v", protocol, f.board.HTMLMessages(host))
+		}
+	}
+}
+
+// A batch stops before it outgrows the inbox byte limit; its holder lets go of the rest.
+func TestAnInboxBatchKeepsTheExcessFreeForTheNextPoll(t *testing.T) {
+	f := newFixture(t)
+	host, _ := f.pageHost(3, map[string]any{"html": "<p>x</p>"})
+	var sent []any
+	for range 5 {
+		page := idOf(f.result("object.create", map[string]any{"type": "html", "props": map[string]any{"html": "<p>big</p>"}, "caller": host,
+			"frame": map[string]any{"x": 700.0, "y": 0.0, "w": 400.0, "h": 300.0}}))
+		sent = append(sent, f.sent(page, strings.Repeat("x", 60_000), false))
+	}
+	holder, next := &conn{}, &conn{}
+	first := messagesOf(t, f.on(holder, "agent.inbox", data(host, nil)))
+	encoded, _ := json.Marshal(map[string]any{"messages": first})
+	if !reflect.DeepEqual(ids(first), sent[:4]) || len(encoded) > board.InboxBytes {
+		t.Fatalf("first batch: %d items, %d bytes", len(first), len(encoded))
+	}
+	if got := messagesOf(t, f.on(next, "agent.inbox", data(host, nil))); !reflect.DeepEqual(ids(got), sent[4:]) {
+		t.Fatalf("the excess stayed held: %v", ids(got))
+	}
+}
+
+// A failed batch that deleted a page or its terminal puts their page queue back.
+func TestAFailedBatchPutsBackPageMessages(t *testing.T) {
+	f := newFixture(t)
+	host, page := f.pageHost(3, map[string]any{"html": "<p>x</p>"})
+	f.sent(page, "kept", true)
+	queued := f.board.HTMLMessages(host)
+	for _, deleted := range []string{page, host} {
+		failed := f.call("object.batch", map[string]any{"board": f.board.ID(), "ops": []any{
+			map[string]any{"method": "object.delete", "params": map[string]any{"id": deleted}},
+			map[string]any{"method": "object.update", "params": map[string]any{"id": "obj_missing", "props": map[string]any{"x": 1.0}}},
+		}})
+		if code, _ := errorOf(failed); code == "" {
+			t.Fatalf("the batch applied: %v", failed)
+		}
+		if got := f.board.HTMLMessages(host); !reflect.DeepEqual(got, queued) {
+			t.Fatalf("deleting %s: queue %+v, want %+v", deleted, got, queued)
+		}
 	}
 }

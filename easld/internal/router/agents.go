@@ -1075,9 +1075,12 @@ func (r *Router) restartRefusal(b *board.Board, terminal model.Object, agent map
 		return fail(api.CodeConflict, "%s was just prompted and hasn't started that turn: restarting would lose the prompt. Wait for it (agent.wait), or force: true restarts anyway", terminal.ID)
 	}
 	// A message its integration hasn't taken yet: its turn hasn't started, as agent.wait counts it.
-	// A restart would bounce it (EndAgentSession).
+	// A restart would bounce an ordinary message (EndAgentSession) and drop a page message.
 	if len(b.Messages(terminal.ID)) > 0 {
 		return fail(api.CodeConflict, "%s has a message queued that its agent hasn't taken yet: restarting would bounce it. Wait for it (agent.wait), or force: true restarts anyway (the message bounces)", terminal.ID)
+	}
+	if len(b.HTMLMessages(terminal.ID)) > 0 {
+		return fail(api.CodeConflict, "%s has a page message queued that its agent hasn't taken yet: restarting would drop it. Read and ack it via agent.inbox with protocol: 2, or force: true restarts anyway", terminal.ID)
 	}
 	switch draft, reported := agent["draft"].(bool); {
 	case !reported:
