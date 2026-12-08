@@ -1,15 +1,16 @@
 import AppKit
 import CanvasCore
 
-/// App-wide Hyper (⌃⌥⇧⌘, Caps Lock via Karabiner, Superkey, or Hyperkey) handling, installed ahead of every tile so
-/// native ⌘-click keeps working inside terminals, browsers, and code:
+/// App-wide Hyper (⌃⌥⌘, with or without ⇧: Caps Lock via Karabiner, Superkey, or Hyperkey) handling,
+/// installed ahead of every tile so native ⌘-click keeps working inside terminals, browsers, and code:
 ///  - Hyper-click stages a mention of whatever is under the cursor (element-level where the tile
 ///    supports it); on a group's title or empty interior, the whole group
 ///  - Hyper-drag on empty canvas (or a group's empty interior) stages the enclosed tiles as one group mention
 ///  - holding Hyper outlines what would be mentioned
 @MainActor
 final class HyperMonitor {
-    static let hyper: NSEvent.ModifierFlags = [.control, .option, .shift, .command]
+    /// The modifiers every Hyper chord holds. ⇧ is optional: remappers send ⌃⌥⌘ or ⌃⌥⇧⌘.
+    static let hyper: NSEvent.ModifierFlags = [.control, .option, .command]
 
     private var monitor: Any?
     private let canvasFor: (NSWindow?) -> CanvasView?
