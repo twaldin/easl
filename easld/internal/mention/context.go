@@ -462,9 +462,12 @@ type reading struct {
 
 // Reading is b with its mention reads served from reads, for one render (its budget afresh).
 func Reading(b BoardView, reads *Reads) BoardView {
-	reads.spent, reads.over = 0, false
+	reads.ResetBudget()
 	return reading{b, reads}
 }
+
+// ResetBudget starts a render afresh: nothing spent, not Overflowed.
+func (r *Reads) ResetBudget() { r.spent, r.over = 0, false }
 
 // charge takes n bytes of a render's code lines from b's budget; false, the render overflowed,
 // once they pass it.
@@ -510,9 +513,15 @@ func textAtCommit(file, commit string) (string, bool) {
 
 // noteLines is MentionContext.noteLines: a whole note up to limit lines and characters.
 func noteLines(markdown, id string, limit, characters int, indent string) []string {
+	source, total := measure.NoteLinesHead(markdown, limit)
+	return noteHeadLines(source, total, id, characters, indent)
+}
+
+// noteHeadLines is noteLines of a note whose first lines are source (at most limit) and that
+// has total lines.
+func noteHeadLines(source []string, total int, id string, characters int, indent string) []string {
 	var lines []string
 	count := 0
-	source, total := measure.NoteLinesHead(markdown, limit)
 	for _, line := range source {
 		// Counted only past what is left: a line that cannot fit is not counted through.
 		n := measure.CharCountUpTo(line, characters-count+1)
@@ -526,6 +535,35 @@ func noteLines(markdown, id string, limit, characters int, indent string) []stri
 		lines = append(lines, fmt.Sprintf("%s… %d more lines (easl get %s)", indent, total-len(lines), id))
 	}
 	return lines
+}
+
+// noteBody is the first limit lines and the line count of a group member note's body: its
+// nonblank lines, the first left out when skipTitle, joined with LF and read again as lines
+// (NoteLines), as MentionContext.memberDetail reads it, without splitting all of the note. Only
+// a note's last line can end in CR, so the join splits where the lines did, and that CR goes.
+func noteBody(markdown string, skipTitle bool, limit int) ([]string, int) {
+	var head []string
+	total, first := 0, true
+	measure.EachNoteLine(markdown, func(line string) bool {
+		if first {
+			first = false
+			if skipTitle {
+				return true
+			}
+		}
+		if measure.TrimWS(line) == "" {
+			return true
+		}
+		if total < limit {
+			head = append(head, strings.TrimSuffix(line, "\r"))
+		}
+		total++
+		return true
+	})
+	if total == 0 {
+		return []string{""}, 1
+	}
+	return head, total
 }
 
 // noteItemLines is MentionContext.noteItemLines: a note block as the note reads now.
@@ -1090,18 +1128,9 @@ func memberDetail(object model.Object, indent string, b BoardView) (string, []st
 		if !ok {
 			return "", nil
 		}
-		source := measure.NoteLines(markdown)
-		titled := len(source) > 0 && lineTitle(source[0], b) == title(object, b)
-		if titled {
-			source = source[1:]
-		}
-		var body []string
-		for _, l := range source {
-			if measure.TrimWS(l) != "" {
-				body = append(body, l)
-			}
-		}
-		return "", noteLines(strings.Join(body, "\n"), object.ID, groupExcerptLines, groupExcerptLines*groupLineChars, indent+"  ")
+		first, _ := measure.NoteLinesHead(markdown, 1)
+		head, total := noteBody(markdown, lineTitle(first[0], b) == title(object, b), groupExcerptLines)
+		return "", noteHeadLines(head, total, object.ID, groupExcerptLines*groupLineChars, indent+"  ")
 	case model.Browser:
 		u, ok := nonEmpty(object.Props, "url")
 		if !ok || u == title(object, b) {

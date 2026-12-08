@@ -47,10 +47,12 @@ const (
 	holdPageNotice
 )
 
-// preparedItem is a message's inbox rendering made ahead; over, it outgrew the batch budget.
+// preparedItem is a message's inbox rendering made ahead, with its size in a batch; fits false,
+// it cannot fit one alone (or outgrew the render budget).
 type preparedItem struct {
-	item map[string]any
-	over bool
+	item  map[string]any
+	bytes int
+	fits  bool
 }
 
 func holdOf(tile string, m board.Message, wakeOnly bool) messageHold {
@@ -110,13 +112,14 @@ func (r *Router) queueMessage(text string, terminal model.Object, b *board.Board
 			}
 			item := b.InboxMessageReading(message, terminal.ID, r.reg.SortedBoards(), reads)
 			if reads.Complete() {
-				if _, fits := renderedBytes(item); reads.Overflowed() || !fits {
+				itemBytes, fits := renderedBytes(item)
+				if reads.Overflowed() || !fits {
 					return nil, invalid("%s; nothing was queued", board.InboxBytesReason)
 				}
 				if err := b.QueueMessage(message, terminal.ID); err != nil {
 					return nil, err
 				}
-				r.prepared = map[messageHold]preparedItem{{terminal.ID, message.ID, holdOrdinary}: {item: item}}
+				r.prepared = map[messageHold]preparedItem{{terminal.ID, message.ID, holdOrdinary}: {item, itemBytes, true}}
 				r.serveInbox(terminal.ID, b)
 				r.prepared = nil
 				return r.messageResult(message, terminal, b, false), nil
@@ -368,29 +371,26 @@ func pendingFor(tile string, b *board.Board, protocol int, wakeOnly bool) []boar
 
 // readInbox answers a poll with what offer held for c, rendered as inboxResult does with the
 // mentions' reads (files, git objects, long titles) made with the registry's lock let go
-// (mention.Reads). The lock taken again, what c still holds is rendered again from the queue as
-// it reads then; a poll whose reads keep growing lets go of what it holds and answers with
-// none, for the next poll.
+// (mention.Reads), and no further than the batch they make ends. The lock taken again, what c
+// still holds is rendered again from the queue as it reads then; a poll whose reads keep
+// growing lets go of what it holds and answers with none, for the next poll. What the batch
+// leaves goes to the polls waiting for it.
 func (r *Router) readInbox(messages []board.Message, tile string, b *board.Board, c Conn, protocol int, wakeOnly bool) (any, error) {
 	reads := mention.NewReads(board.InboxBytes)
 	for round := 0; ; round++ {
-		boards := r.reg.SortedBoards()
-		prepared := map[messageHold]preparedItem{}
-		for _, m := range messages {
-			if wakeOnly && m.HTML != "" {
-				continue
-			}
-			item := b.InboxMessageReading(m, tile, boards, reads)
-			prepared[holdOf(tile, m, wakeOnly)] = preparedItem{item, reads.Overflowed()}
-		}
+		prepared := r.prepareBatch(messages, tile, b, wakeOnly, reads)
 		if reads.Complete() {
 			r.prepared = prepared
-			result := r.inboxResult(messages, tile, b, c, wakeOnly)
+			result, released := r.inboxResult(messages, tile, b, c, wakeOnly)
 			r.prepared = nil
+			if released {
+				r.serveInbox(tile, b)
+			}
 			return result, nil
 		}
 		if round == 4 {
 			r.letGo(messages, tile, c, wakeOnly)
+			r.serveInbox(tile, b)
 			return map[string]any{"messages": []any{}}, nil
 		}
 		r.reg.Mu.Unlock()
@@ -406,17 +406,56 @@ func (r *Router) readInbox(messages []board.Message, tile string, b *board.Board
 			r.letGo(messages, tile, c, wakeOnly)
 			return map[string]any{"messages": []any{}}, nil
 		}
-		held := map[messageHold]bool{}
-		for _, m := range messages {
-			held[holdOf(tile, m, wakeOnly)] = true
+		messages = r.stillHeld(messages, tile, b, c, protocol, wakeOnly)
+	}
+}
+
+// prepareBatch renders messages through reads, in order, each against a budget of its own,
+// until the batch they make would end: those after are left unrendered (inboxResult lets c go
+// of them).
+func (r *Router) prepareBatch(messages []board.Message, tile string, b *board.Board, wakeOnly bool, reads *mention.Reads) map[messageHold]preparedItem {
+	boards := r.reg.SortedBoards()
+	prepared := map[messageHold]preparedItem{}
+	size, count := len(`{"messages":[]}`), 0
+	for _, m := range messages {
+		reads.ResetBudget()
+		var item map[string]any
+		if wakeOnly && m.HTML != "" {
+			item = b.HTMLNotice(m)
+		} else {
+			item = b.InboxMessageReading(m, tile, boards, reads)
 		}
-		messages = messages[:0]
-		for _, m := range pendingFor(tile, b, protocol, wakeOnly) {
-			if hold := holdOf(tile, m, wakeOnly); held[hold] && r.messageHolds[hold] == c {
-				messages = append(messages, m)
-			}
+		itemBytes, fits := renderedBytes(item)
+		fits = fits && !reads.Overflowed()
+		prepared[holdOf(tile, m, wakeOnly)] = preparedItem{item, itemBytes, fits}
+		if !fits {
+			continue
+		}
+		if count > 0 && size+1+itemBytes > board.InboxBytes {
+			break
+		}
+		if count > 0 {
+			size++
+		}
+		size += itemBytes
+		count++
+	}
+	return prepared
+}
+
+// stillHeld is messages as tile's queue holds them now, those c still holds, in its order.
+func (r *Router) stillHeld(messages []board.Message, tile string, b *board.Board, c Conn, protocol int, wakeOnly bool) []board.Message {
+	held := map[messageHold]bool{}
+	for _, m := range messages {
+		held[holdOf(tile, m, wakeOnly)] = true
+	}
+	var still []board.Message
+	for _, m := range pendingFor(tile, b, protocol, wakeOnly) {
+		if hold := holdOf(tile, m, wakeOnly); held[hold] && r.messageHolds[hold] == c {
+			still = append(still, m)
 		}
 	}
+	return still
 }
 
 // letGo: c no longer holds messages.
@@ -428,44 +467,50 @@ func (r *Router) letGo(messages []board.Message, tile string, c Conn, wakeOnly b
 	}
 }
 
-// inboxResult renders what offer held for c: page messages as ID-only notices for a wakeOnly
-// request, as labeled data otherwise. A batch stops before it outgrows board.InboxBytes, and c
-// lets go of the rest, free for the next poll; a message that cannot fit even alone is dropped
-// with one bounded outcome (dropUnfit), and the batch goes on.
-func (r *Router) inboxResult(messages []board.Message, tile string, b *board.Board, c Conn, wakeOnly bool) map[string]any {
+// inboxResult renders what offer held for c (its prepared rendering when made ahead): page
+// messages as ID-only notices for a wakeOnly request, as labeled data otherwise. A batch stops
+// before it outgrows board.InboxBytes, and c lets go of the rest (released), free for the next
+// poll; a message that cannot fit even alone is dropped with one bounded outcome (dropUnfit),
+// and the batch goes on.
+func (r *Router) inboxResult(messages []board.Message, tile string, b *board.Board, c Conn, wakeOnly bool) (result map[string]any, released bool) {
 	boards := r.reg.SortedBoards()
 	rendered := make([]any, 0, len(messages))
 	size := len(`{"messages":[]}`)
 	for i, m := range messages {
-		var item map[string]any
-		over := false
-		if p, ok := r.prepared[holdOf(tile, m, wakeOnly)]; ok {
-			item, over = p.item, p.over
-		} else if wakeOnly && m.HTML != "" {
-			item = b.HTMLNotice(m)
-		} else {
-			item = b.InboxMessage(m, tile, boards)
+		p, ok := r.prepared[holdOf(tile, m, wakeOnly)]
+		if !ok {
+			if wakeOnly && m.HTML != "" {
+				p.item = b.HTMLNotice(m)
+			} else {
+				p.item = b.InboxMessage(m, tile, boards)
+			}
+			p.bytes, p.fits = renderedBytes(p.item)
 		}
-		itemBytes, fits := renderedBytes(item)
-		if over || !fits {
+		if !p.fits {
 			r.dropUnfit(m, tile, b, wakeOnly)
 			continue
 		}
-		if len(rendered) > 0 && size+1+itemBytes > board.InboxBytes {
-			for _, rest := range messages[i:] {
-				if hold := holdOf(tile, rest, wakeOnly); r.messageHolds[hold] == c {
-					delete(r.messageHolds, hold)
-				}
-			}
+		if len(rendered) > 0 && size+1+p.bytes > board.InboxBytes {
+			r.letGo(messages[i:], tile, c, wakeOnly)
+			released = true
 			break
 		}
 		if len(rendered) > 0 {
 			size++
 		}
-		size += itemBytes
-		rendered = append(rendered, item)
+		size += p.bytes
+		rendered = append(rendered, p.item)
 	}
-	return map[string]any{"messages": rendered}
+	return map[string]any{"messages": rendered}, released
+}
+
+// needsReads: rendering m reads files, git objects or long titles (its mentions), unless it was
+// rendered ahead.
+func (r *Router) needsReads(m board.Message, tile string, wakeOnly bool) bool {
+	if _, ok := r.prepared[holdOf(tile, m, wakeOnly)]; ok {
+		return false
+	}
+	return m.HTML == "" && len(m.Mentions) > 0
 }
 
 // renderedBytes is item's size in an inbox batch, and whether it fits one alone. It stops
@@ -505,10 +550,12 @@ func boundedID(id string) string {
 	return id
 }
 
-// serveInbox: a message reached tile's queue (or agent.restart let it go again), and each open
-// long poll for it, oldest first, takes what its capability takes and nobody holds. Rendering
-// can bounce a message and serve other polls, reshaping the list, so after each reply it looks
-// again from the start.
+// serveInbox: a message reached tile's queue (or agent.restart or another poll let it go
+// again), and each open long poll for it, oldest first, takes what its capability takes and
+// nobody holds. A poll whose messages all render without reads is answered now; rendering can
+// bounce a message and serve other polls, reshaping the list, so after each reply it looks again
+// from the start. One whose messages read files, git objects or long titles is answered once
+// this request lets go of the lock, with those reads made outside it (serveLater).
 func (r *Router) serveInbox(tile string, b *board.Board) {
 	kept := r.inboxWaiters[:0]
 	for _, w := range r.inboxWaiters {
@@ -536,9 +583,31 @@ func (r *Router) serveInbox(tile string, b *board.Board) {
 		}
 		r.inboxWaiters = append(r.inboxWaiters[:i:i], r.inboxWaiters[i+1:]...)
 		w.timer.Stop()
-		w.conn.Send(okReply(w.id, r.inboxResult(offered, tile, b, w.conn, w.wakeOnly)))
+		if slices.ContainsFunc(offered, func(m board.Message) bool { return r.needsReads(m, tile, w.wakeOnly) }) {
+			go r.serveLater(w, offered)
+			continue
+		}
+		result, _ := r.inboxResult(offered, tile, b, w.conn, w.wakeOnly)
+		w.conn.Send(okReply(w.id, result))
 		i = 0
 	}
+}
+
+// serveLater answers waiting poll w with messages, held for it, as readInbox renders them, under
+// the lock it takes.
+func (r *Router) serveLater(w *inboxWaiter, messages []board.Message) {
+	r.reg.Mu.Lock()
+	defer r.reg.Mu.Unlock()
+	b, err := r.boardForObject(w.tile)
+	var result any
+	if err == nil {
+		result, err = r.readInbox(r.stillHeld(messages, w.tile, b, w.conn, w.protocol, w.wakeOnly), w.tile, b, w.conn, w.protocol, w.wakeOnly)
+	}
+	if err != nil {
+		w.conn.Send(errorReply(w.id, asFailure(err)))
+		return
+	}
+	w.conn.Send(okReply(w.id, result))
 }
 
 // messagesDelivered: tile's integration delivered messages. One that started a new turn

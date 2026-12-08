@@ -111,6 +111,20 @@ func NoteLines(text string) []string {
 // rest.
 func NoteLinesHead(text string, n int) ([]string, int) {
 	var head []string
+	total := 0
+	EachNoteLine(text, func(line string) bool {
+		if total < n {
+			head = append(head, line)
+		}
+		total++
+		return true
+	})
+	return head, total
+}
+
+// EachNoteLine calls fn with NoteLines(text) in order until fn returns false, without
+// splitting the rest.
+func EachNoteLine(text string, fn func(line string) bool) {
 	pieces, start := 0, 0
 	for i := 0; ; {
 		j := strings.IndexByte(text[i:], '\n')
@@ -119,22 +133,17 @@ func NoteLinesHead(text string, n int) ([]string, int) {
 		}
 		j += i
 		if j == 0 || text[j-1] != '\r' {
-			if pieces < n {
-				head = append(head, strings.TrimSuffix(text[start:j], "\r"))
+			if !fn(strings.TrimSuffix(text[start:j], "\r")) {
+				return
 			}
 			pieces++
 			start = j + 1
 		}
 		i = j + 1
 	}
-	last := strings.TrimSuffix(text[start:], "\r")
-	if pieces > 0 && last == "" {
-		return head, pieces
+	if last := strings.TrimSuffix(text[start:], "\r"); pieces == 0 || last != "" {
+		fn(last)
 	}
-	if pieces < n {
-		head = append(head, last)
-	}
-	return head, pieces + 1
 }
 
 // FirstLineLF is SplitLFOmittingEmpty(text)'s first piece, found without splitting the rest;
