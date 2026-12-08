@@ -598,6 +598,11 @@ func (r *Router) inboxResult(messages []board.Message, tile string, b *board.Boa
 	size := len(`{"messages":[]}`)
 	for i, m := range messages {
 		p, ok := r.prepared[holdOf(tile, m, wakeOnly)]
+		if ok && p.item == nil && !b.SenderTooLong(m, boards, senders) {
+			// Rendered ahead as unfit, its sender's name then past a batch, renamed since: taken
+			// as not rendered ahead.
+			ok = false
+		}
 		switch {
 		case !ok && r.needsReads(m, tile, wakeOnly):
 			r.letGo(messages[i:], tile, h, wakeOnly)
@@ -614,7 +619,7 @@ func (r *Router) inboxResult(messages []board.Message, tile string, b *board.Boa
 				p.bytes, p.fits = renderedBytes(p.item)
 			}
 		case p.item == nil:
-			// Rendered ahead as unfit, its sender's name then past a batch: dropped.
+			// Rendered ahead as unfit, its sender's name past a batch still: dropped.
 		case !wakeOnly || m.HTML == "":
 			// Rendered ahead: its sender is taken as it is now, as a sender on another board may
 			// have gone, been renamed, or another taken its name, meanwhile.

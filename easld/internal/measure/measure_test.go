@@ -199,6 +199,28 @@ func TestAnUnobservedGitReturnsOnceItExits(t *testing.T) {
 	}
 }
 
+// A git whose exit can be neither observed nor polled for, killed for outgrowing its output
+// limit, is reaped at once, not at its context's end.
+func TestAKilledUnobservedGitIsReapedAtOnce(t *testing.T) {
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte("#!/bin/sh\nexec 2>&-\nexec head -c 50000000 /dev/zero\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	unobservedGit(t, true)
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	_, err := RunGitContext(ctx, []string{"remote"}, t.TempDir(), nil, 1024, 0)
+	var failure *GitError
+	if !errors.As(err, &failure) || failure.Kind != "outputTooLarge" {
+		t.Fatalf("got %v", err)
+	}
+	if took := time.Since(started); took > 150*time.Millisecond {
+		t.Fatalf("returned after %v", took)
+	}
+}
+
 // kevent's answers to a NOTE_EXIT registration: a registration error arrives as err or as an
 // EV_ERROR event, ESRCH (an exited child) meaning exited either way.
 func TestExitEventReadsKevent(t *testing.T) {

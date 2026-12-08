@@ -38,12 +38,15 @@ func exitEvent(n int, err error, flags, fflags uint32, data int64) (observed, ag
 
 // pollExit, for a git, pid, whose exit awaitExit could not observe, returns once git has
 // exited unreaped, polling for it, and kills git's group at ctx's end meanwhile. Unable to poll,
-// it waits for ctx's end and kills git's group then: git is never reaped before it returns, so
-// the group id stays git's.
-func pollExit(ctx context.Context, pid int, kill func()) {
+// it waits for ctx's end and kills git's group then, unless killed already (git dies, so Wait
+// returns at once): git is never reaped before it returns, so the group id stays git's.
+func pollExit(ctx context.Context, pid int, killed bool, kill func()) {
 	tick := time.NewTicker(5 * time.Millisecond)
 	defer tick.Stop()
 	done := ctx.Done()
+	if killed {
+		done = nil
+	}
 	for {
 		exited, err := pollExited(pid)
 		if exited {

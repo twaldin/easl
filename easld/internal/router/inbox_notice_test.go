@@ -1976,22 +1976,25 @@ func TestASendersHugeRenameBuildsNoHeaderForItsPlainMessages(t *testing.T) {
 	}
 }
 
-// hugeRename queues 31 mention-bearing messages to a host from a sender on another board,
-// renames the sender to name, before the poll (early) or while its mention read is held, and
-// fails t unless the poll drops all 31 holding the lock under 20 ms and allocating under 4 MiB:
-// nothing naming the sender is built, and no more of name scanned than a batch.
-func hugeRename(t *testing.T, name string, early bool) {
-	f := newFixture(t)
-	host := f.namedTerminal("", "")
+// renameWhilePolling queues 31 mention-bearing messages to a host from a sender on another
+// board (named, or unnamed), sets the sender's props, before the poll (early) or while its
+// mention read is held, and fails t unless the poll holds the lock under 20 ms and allocates
+// under maxAlloc. It is the poll's reply, the host and the sender.
+func renameWhilePolling(t *testing.T, named bool, props map[string]any, early bool, maxAlloc uint64) (f *fixture, reply map[string]any, host, sender string) {
+	f = newFixture(t)
+	host = f.namedTerminal("", "")
 	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
 	other, _ := f.openBoard("other")
-	sender := f.namedTerminal("lead", other)
+	sender = f.namedTerminal("", other)
+	if named {
+		sender = f.namedTerminal("lead", other)
+	}
 	small := idOf(f.result("object.create", note(900, map[string]any{"markdown": "hi"})))
 	for i := range 31 {
 		f.result("agent.prompt", map[string]any{"target": host, "text": fmt.Sprintf("see %d", i), "caller": sender, "mentions": []any{map[string]any{"object": small}}})
 	}
 	rename := func() {
-		f.result("object.update", map[string]any{"id": sender, "props": map[string]any{"name": name}})
+		f.result("object.update", map[string]any{"id": sender, "props": props})
 	}
 	c := &conn{}
 	defer c.close()
@@ -1999,10 +2002,14 @@ func hugeRename(t *testing.T, name string, early bool) {
 	poll := func() {
 		done <- f.router.HandleConn(map[string]any{"id": "reading", "method": "agent.inbox", "params": map[string]any{"tile": host}}, c)
 	}
+	var replied any
 	var during func()
 	if early {
 		rename()
-		during = poll
+		during = func() {
+			poll()
+			replied = <-done
+		}
 	} else {
 		promptWithCode(f, host, "two.go")
 		entered, release := holdReads(f)
@@ -2012,7 +2019,7 @@ func hugeRename(t *testing.T, name string, early bool) {
 		rename()
 		during = func() {
 			release()
-			<-done
+			replied = <-done
 		}
 	}
 	var before, after runtime.MemStats
@@ -2021,13 +2028,21 @@ func hugeRename(t *testing.T, name string, early bool) {
 	runtime.ReadMemStats(&after)
 	allocated := after.TotalAlloc - before.TotalAlloc
 	t.Logf("the poll held the lock %v and allocated %d KiB", stall, allocated>>10)
-	if (!raceDetector && stall >= 20*time.Millisecond) || allocated > 4<<20 {
+	if (!raceDetector && stall >= 20*time.Millisecond) || allocated > maxAlloc {
 		t.Fatalf("the poll held the lock %v and allocated %d KiB", stall, allocated>>10)
 	}
+	return f, replied.(map[string]any), host, sender
+}
+
+// hugeRename is renameWhilePolling to name, the poll dropping all 31 messages, allocating
+// under 4 MiB: nothing naming the sender is built, and no more of name decoded than a batch.
+func hugeRename(t *testing.T, name string, early bool) {
+	f, _, host, sender := renameWhilePolling(t, true, map[string]any{"name": name}, early, 4<<20)
 	for _, m := range f.board.Messages(host) {
-		if m.From == sender {
-			t.Fatalf("%s's message %q is still queued", sender, m.Text)
+		if m.From != sender {
+			continue
 		}
+		t.Fatalf("%s's message %q is still queued", sender, m.Text)
 	}
 }
 
@@ -2046,6 +2061,69 @@ func TestASendersHugeRenameBeforeAPollDropsItsMentionMessages(t *testing.T) {
 // A sender renamed to "n" and 24 MiB of spaces: its name is not scanned through under the lock.
 func TestASendersHugeRenameIsNotScannedThrough(t *testing.T) {
 	hugeRename(t, "n"+strings.Repeat(" ", 24<<20), false)
+}
+
+// An unnamed sender titled 24 MiB of whitespace is "Terminal", as Swift's label: its messages
+// are delivered, and finding its title blank holds the lock under 20 ms.
+func TestABlankHugeTitleIsTerminal(t *testing.T) {
+	for _, early := range []bool{false, true} {
+		_, reply, _, sender := renameWhilePolling(t, false, map[string]any{"title": strings.Repeat(" ", 24<<20)}, early, 4<<20)
+		delivered := 0
+		for _, m := range messagesOf(t, reply) {
+			if from, _ := m["from"].(map[string]any); from["tile"] == sender {
+				if from["name"] != "Terminal" {
+					t.Fatalf("from %v", from["name"])
+				}
+				delivered++
+			}
+		}
+		if delivered != 31 {
+			t.Fatalf("early %v: delivered %d of 31", early, delivered)
+		}
+	}
+}
+
+// A sender named 24 MiB of whitespace and titled "Lead" is "Lead", as Swift's label; its
+// address names it by that blank name, past a batch, so its messages are dropped as unfit,
+// found holding the lock under 20 ms and allocating under 4 MiB.
+func TestABlankHugeNameFallsBackToTheTitle(t *testing.T) {
+	f, reply, host, sender := renameWhilePolling(t, true, map[string]any{"name": strings.Repeat(" ", 24<<20), "title": "Lead"}, false, 4<<20)
+	f.router.reg.Mu.Lock()
+	var label string
+	for _, b := range f.router.reg.SortedBoards() {
+		if tile, ok := b.Objects()[sender]; ok {
+			label = board.PromptLabel(tile)
+		}
+	}
+	queued := f.board.Messages(host)
+	f.router.reg.Mu.Unlock()
+	if label != "Lead" {
+		t.Fatalf("label %.20q", label)
+	}
+	if n := len(messagesOf(t, reply)); n != 1 || len(queued) != 1 || queued[0].From == sender {
+		t.Fatalf("delivered %d, still queued %v", n, queued)
+	}
+}
+
+// A message whose sender was past a batch when a poll rendered ahead, renamed short while the
+// poll reads another, is delivered by that poll under its new name, not dropped.
+func TestASenderRenamedShortWhileAPollReadsKeepsItsMessage(t *testing.T) {
+	f := newFixture(t)
+	host := f.namedTerminal("", "")
+	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
+	other, _ := f.openBoard("other")
+	sender := f.namedTerminal("lead", other)
+	f.result("agent.prompt", map[string]any{"target": host, "text": "first", "caller": sender})
+	promptWithCode(f, host, "two.go")
+	f.result("object.update", map[string]any{"id": sender, "props": map[string]any{"name": strings.Repeat("n", 8<<20)}})
+	c := &conn{}
+	defer c.close()
+	got := messagesOf(t, pollWhileReading(f, c, host, func() {
+		f.result("object.update", map[string]any{"id": sender, "props": map[string]any{"name": "latest"}})
+	}))
+	if len(got) != 2 || got[0]["text"] != "first" || got[0]["from"].(map[string]any)["name"] != "latest" {
+		t.Fatalf("delivered %v", got)
+	}
 }
 
 // A sender renamed shorter while a poll reads leaves the batch room for more, but a message

@@ -3,6 +3,7 @@ package measure
 import (
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/rivo/uniseg"
 )
@@ -60,6 +61,35 @@ func IsWS(r rune) bool { return r == '\t' || unicode.Is(unicode.Zs, r) }
 
 // TrimWS is trimmingCharacters(in: .whitespaces).
 func TrimWS(s string) string { return strings.TrimFunc(s, IsWS) }
+
+// IsBlank is TrimWS(s) == "" at memory speed: a run of s equal to the blank blankRun bytes
+// before it (a multiple of every rune width, starting on a rune) is blank, so a long run of
+// whitespace is compared, not decoded. A failed comparison is not retried for blankRun bytes,
+// so the comparisons cost at most one pass over s.
+func IsBlank(s string) bool {
+	const blankRun = 192
+	next := blankRun
+	for i := 0; i < len(s); {
+		if i >= next && i+blankRun <= len(s) && utf8.RuneStart(s[i-blankRun]) {
+			if s[i:i+blankRun] == s[i-blankRun:i] {
+				i += blankRun
+				next = i
+				continue
+			}
+			next = i + blankRun
+		}
+		if c := s[i]; c == ' ' || c == '\t' {
+			i++
+			continue
+		}
+		r, w := utf8.DecodeRuneInString(s[i:])
+		if !IsWS(r) {
+			return false
+		}
+		i += w
+	}
+	return true
+}
 
 // IsWhitespaceChar is Character.isWhitespace for a Character.
 func IsWhitespaceChar(c string) bool {

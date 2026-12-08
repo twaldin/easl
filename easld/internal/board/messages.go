@@ -37,13 +37,8 @@ func AgentName(terminal model.Object) (string, bool) {
 // no name or shares it on b.
 func Address(terminal model.Object, b *Board, boards []*Board) string {
 	name, ok := AgentName(terminal)
-	if !ok {
+	if !ok || b.nameShared(terminal, name) {
 		return terminal.ID
-	}
-	for _, o := range b.objects {
-		if other, named := AgentName(o); named && other == name && o.ID != terminal.ID && o.Type == model.Terminal {
-			return terminal.ID
-		}
 	}
 	folder := BoardName(b.root)
 	found := store.IsDirectory(b.root)
@@ -56,6 +51,16 @@ func Address(terminal model.Object, b *Board, boards []*Board) string {
 		return name + "@" + b.id
 	}
 	return name + "@" + folder
+}
+
+// nameShared: another terminal on b has terminal's agent name, name.
+func (b *Board) nameShared(terminal model.Object, name string) bool {
+	for _, o := range b.objects {
+		if other, named := AgentName(o); named && other == name && o.ID != terminal.ID && o.Type == model.Terminal {
+			return true
+		}
+	}
+	return false
 }
 
 // renamed keeps aliases as a terminal's props.name changes (commit): its old name becomes its
@@ -460,10 +465,11 @@ func (b *Board) restoreMessages(ordinary, html map[string][]Message) {
 }
 
 // PromptLabel is how the tray names a terminal (PromptTarget.label without a shown title): its
-// name, else its title, else "Terminal".
+// name, else its title, else "Terminal". A blank name or title is found at memory speed
+// (measure.IsBlank), however long.
 func PromptLabel(terminal model.Object) string {
 	for _, key := range []string{"name", "title"} {
-		if s, ok := terminal.Props[key].(string); ok && measure.TrimWS(s) != "" {
+		if s, ok := terminal.Props[key].(string); ok && !measure.IsBlank(s) {
 			return s
 		}
 	}
@@ -754,8 +760,9 @@ func (b *Board) RefreshSender(m Message, item map[string]any, boards []*Board, s
 	return fresh, true, false
 }
 
-// senderOf is m's sender through senders, when given: a terminal sender too long (labelTooLong)
-// is only that, nothing built.
+// senderOf is m's sender through senders, when given: a terminal sender whose label is past an
+// inbox batch, its JSON never shorter, is only tooLong, nothing built; one whose address is
+// (a blank name past a batch names it there) is tooLong, too.
 func (b *Board) senderOf(m Message, boards []*Board, senders Senders) sender {
 	if m.HTML != "" || m.From == "" {
 		from, name, hasName := b.inboxSender(m, boards)
@@ -767,7 +774,9 @@ func (b *Board) senderOf(m Message, boards []*Board, senders Senders) sender {
 	var s sender
 	for _, other := range boards {
 		if tile, ok := other.objects[m.From]; ok {
-			s.tooLong = labelTooLong(tile)
+			// Its label, or its address, naming it by its agent name, blank or not, alone.
+			name, named := AgentName(tile)
+			s.tooLong = len(PromptLabel(tile)) > InboxBytes || named && len(name) > InboxBytes && !other.nameShared(tile, name)
 			break
 		}
 	}
@@ -778,23 +787,6 @@ func (b *Board) senderOf(m Message, boards []*Board, senders Senders) sender {
 		senders[m.From] = s
 	}
 	return s
-}
-
-// labelTooLong: terminal's PromptLabel is past an inbox batch, its JSON never shorter, found
-// without scanning a string longer than a batch: a name or title that long counts as one that
-// is not blank, the label.
-func labelTooLong(terminal model.Object) bool {
-	for _, key := range []string{"name", "title"} {
-		s, ok := terminal.Props[key].(string)
-		switch {
-		case !ok:
-		case len(s) > InboxBytes:
-			return true
-		case measure.TrimWS(s) != "":
-			return false
-		}
-	}
-	return false
 }
 
 // inboxSender is m's `from`, and its sender's name when it still names one (hasName).

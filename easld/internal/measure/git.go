@@ -147,12 +147,12 @@ func RunGitContext(parent context.Context, args []string, dir string, allowed []
 	select {
 	case observed := <-exited:
 		if !observed {
-			pollExit(ctx, cmd.Process.Pid, kill)
+			pollExit(ctx, cmd.Process.Pid, killed, kill)
 		}
 	case <-ctx.Done():
 		kill()
 		if !<-exited {
-			pollExit(ctx, cmd.Process.Pid, kill)
+			pollExit(ctx, cmd.Process.Pid, killed, kill)
 		}
 	}
 	err = cmd.Wait()
