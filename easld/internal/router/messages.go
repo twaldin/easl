@@ -68,6 +68,8 @@ type preparedItem struct {
 	bytes      int
 	fits       bool
 	overflowed bool
+	// unsized: item was not encoded under the lock (sizeWithin); bytes and fits wait for it.
+	unsized bool
 }
 
 func holdOf(tile string, m board.Message, wakeOnly bool) messageHold {
@@ -145,7 +147,7 @@ func (r *Router) queueMessage(ctx context.Context, text string, terminal model.O
 					if err := b.QueueMessage(message, terminal.ID); err != nil {
 						return nil, err
 					}
-					r.prepared = map[messageHold]preparedItem{{terminal.ID, message.ID, holdOrdinary}: {item, itemBytes, true, false}}
+					r.prepared = map[messageHold]preparedItem{{terminal.ID, message.ID, holdOrdinary}: {item, itemBytes, true, false, false}}
 					r.serveInboxKnowing(terminal.ID, b, labels)
 					r.prepared = nil
 					return r.messageResult(message, terminal, b, false), nil
@@ -155,7 +157,7 @@ func (r *Router) queueMessage(ctx context.Context, text string, terminal model.O
 		if changes == maxReadChanges {
 			return nil, fail(api.CodeUnavailable, "the files %s's mentions name kept changing while easl read them, so nothing was queued; send again", terminal.ID)
 		}
-		if senders.Relearning() {
+		if senders.Renamed() {
 			if learnt == maxReadChanges {
 				return nil, fail(api.CodeUnavailable, "the sender's name or title kept changing while easl read it, so nothing was queued; send again")
 			}
@@ -487,7 +489,7 @@ func (r *Router) readInbox(messages []board.Message, tile string, b *board.Board
 		}
 		senders := board.NewSenders(labels)
 		complete, rendered := r.prepareBatch(messages, tile, b, wakeOnly, reads, senders, prepared)
-		if complete || changes == maxReadChanges || senders.Relearning() && learnt == maxReadChanges {
+		if complete || changes == maxReadChanges || senders.Renamed() && learnt == maxReadChanges {
 			released := false
 			if !complete {
 				r.letGo(messages[rendered:], tile, h, wakeOnly)
@@ -501,12 +503,19 @@ func (r *Router) readInbox(messages []board.Message, tile string, b *board.Board
 			}
 			return result, nil
 		}
-		if senders.Relearning() {
+		if senders.Renamed() {
 			learnt++
 		}
 		r.reg.Mu.Unlock()
 		r.fetch(reads, ctx)
 		labels.Learn(senders)
+		for hold, p := range prepared {
+			if p.unsized {
+				p.bytes, p.fits = renderedBytes(p.item)
+				p.unsized, p.fits = false, p.fits && !p.overflowed
+				prepared[hold] = p
+			}
+		}
 		r.reg.Mu.Lock()
 		messages = r.stillHeld(messages, tile, b, h, protocol, wakeOnly)
 	}
@@ -548,10 +557,19 @@ func (r *Router) prepareBatch(messages []board.Message, tile string, b *board.Bo
 			b.SenderUnclassified(rest, boards, senders)
 		}
 	}
+	// unsized: the first message whose item waits to be sized with the lock let go. Those after
+	// it are built (not sized), for that one pass to size them all; the batch they make waits.
+	unsized := -1
+	stop := func(i int) (bool, int) {
+		meetRest(i + 1)
+		if unsized >= 0 {
+			return false, unsized
+		}
+		return false, i
+	}
 	for i, m := range messages {
 		if b.SenderUnclassified(m, boards, senders) {
-			meetRest(i + 1)
-			return false, i
+			return stop(i)
 		}
 		hold := holdOf(tile, m, wakeOnly)
 		p, ok := prepared[hold]
@@ -566,17 +584,24 @@ func (r *Router) prepareBatch(messages []board.Message, tile string, b *board.Bo
 				p.item = b.InboxMessageReading(m, tile, boards, reads, senders)
 			}
 			if !reads.Complete() {
-				meetRest(i + 1)
-				return false, i
+				return stop(i)
 			}
 			if p.item != nil {
 				p.overflowed = reads.Overflowed()
-				p.bytes, p.fits = renderedBytes(p.item)
-				p.fits = p.fits && !p.overflowed
+				if unsized >= 0 {
+					p.unsized = true
+				} else {
+					sized := false
+					p.bytes, p.fits, sized = sizeWithin(p.item, senders)
+					p.unsized, p.fits = !sized, p.fits && !p.overflowed
+				}
 			}
 			prepared[hold] = p
 		}
-		if !p.fits {
+		if p.unsized && unsized < 0 {
+			unsized = i
+		}
+		if unsized >= 0 || !p.fits {
 			continue
 		}
 		if count > 0 && size+1+p.bytes > board.InboxBytes {
@@ -587,6 +612,9 @@ func (r *Router) prepareBatch(messages []board.Message, tile string, b *board.Bo
 		}
 		size += p.bytes
 		count++
+	}
+	if unsized >= 0 {
+		return false, unsized
 	}
 	return true, len(messages)
 }
@@ -653,7 +681,11 @@ func (r *Router) inboxResult(messages []board.Message, tile string, b *board.Boa
 				p.item = b.InboxMessage(m, tile, boards, senders)
 			}
 			if p.item != nil {
-				p.bytes, p.fits = renderedBytes(p.item)
+				sized := false
+				if p.bytes, p.fits, sized = sizeWithin(p.item, senders); !sized {
+					r.letGo(messages[i:], tile, h, wakeOnly)
+					return map[string]any{"messages": rendered}, true
+				}
 			}
 		case p.item == nil:
 			// Rendered ahead as unfit for its sender, unfit still: dropped.
@@ -665,10 +697,12 @@ func (r *Router) inboxResult(messages []board.Message, tile string, b *board.Boa
 			case unfit:
 				p.fits = false
 			case changed:
-				fits := false
-				p.item = item
-				p.bytes, fits = renderedBytes(item)
-				p.fits = fits && !p.overflowed
+				fits, sized := false, false
+				if p.bytes, fits, sized = sizeWithin(item, senders); !sized {
+					r.letGo(messages[i:], tile, h, wakeOnly)
+					return map[string]any{"messages": rendered}, true
+				}
+				p.item, p.fits = item, fits && !p.overflowed
 			}
 		}
 		if !p.fits {
@@ -708,6 +742,26 @@ func (r *Router) needsReads(m board.Message, tile string, wakeOnly bool, b *boar
 func renderedBytes(item map[string]any) (int, bool) {
 	encoded, err := swiftjson.EncodeWithin(item, false, true, board.InboxBytes-len(`{"messages":[]}`))
 	return len(encoded), !errors.Is(err, swiftjson.ErrTooLarge)
+}
+
+// sizeWithin is renderedBytes within the encoding senders' lock hold has room for: sized false,
+// item takes more, and is sized with the lock let go.
+func sizeWithin(item map[string]any, senders *board.Senders) (n int, fits, sized bool) {
+	limit, room := board.InboxBytes-len(`{"messages":[]}`), senders.EncodeRoom()
+	if room <= 0 {
+		return 0, false, false
+	}
+	encoded, err := swiftjson.EncodeWithin(item, false, true, min(limit, room))
+	switch {
+	case err == nil:
+		senders.Encoded(len(encoded))
+		return len(encoded), true, true
+	case room < limit:
+		senders.Encoded(room)
+		return 0, false, false
+	}
+	senders.Encoded(limit)
+	return 0, false, true
 }
 
 // dropUnfit takes m, which cannot fit an inbox batch even alone (its mentions' context grew, or a

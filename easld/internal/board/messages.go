@@ -718,18 +718,19 @@ type Senders struct {
 	labels   *Labels
 	budget   int
 	bySender map[string]sender
-	// used: the strings whose facts it read; unlearnt: what Learn is to learn of others, for
-	// the senders in unlearntFor; current: the sender being read.
-	used        map[stringKey]bool
-	unlearnt    map[stringKey]fact
-	unlearntFor map[string]bool
-	current     string
+	// used: the strings whose facts it read; unlearnt: what Learn is to learn of others; seen:
+	// each sender's name and title as met.
+	used     map[stringKey]bool
+	unlearnt map[stringKey]fact
+	seen     map[string]nameTitle
+	// encodeRoom: how many more bytes of messages it encodes (Encoded).
+	encodeRoom int
 }
 
 // NewSenders is an empty Senders for one lock hold of the call labels serves.
 func NewSenders(labels *Labels) *Senders {
 	return &Senders{labels: labels, budget: lockBudget, bySender: map[string]sender{},
-		used: map[stringKey]bool{}, unlearnt: map[stringKey]fact{}, unlearntFor: map[string]bool{}}
+		used: map[stringKey]bool{}, unlearnt: map[stringKey]fact{}, seen: map[string]nameTitle{}, encodeRoom: encodeBudget}
 }
 
 type sender struct {
@@ -752,16 +753,23 @@ func (b *Board) SenderTooLong(m Message, boards []*Board, senders *Senders) bool
 }
 
 // MessageUnfit: m cannot fit an inbox batch, for its sender alone (SenderTooLong) or its sender
-// and its text together, found from their sizes escaped as JSON before anything is built or
-// encoded, reading no more of the text than the room its sender leaves.
+// and its text together, found from their sizes, the text's raw, which escaped is never less,
+// before anything is built or encoded. One nearer the edge is found by encoding it, within
+// EncodeRoom.
 func (b *Board) MessageUnfit(m Message, boards []*Board, senders *Senders) bool {
 	s := b.senderOf(m, boards, senders)
-	if s.tooLong {
-		return true
-	}
-	room := InboxBytes - s.size
-	return !s.unclassified && swiftjson.EscapedLen(m.Text, true, room) > room
+	return s.tooLong || !s.unclassified && s.size+len(m.Text) > InboxBytes
 }
+
+// encodeBudget is how many bytes of messages one Senders, one lock hold, encodes to size them: a
+// message past it is sized with the lock let go.
+const encodeBudget = 512 << 10
+
+// EncodeRoom is how many more bytes of messages senders' lock hold may encode.
+func (senders *Senders) EncodeRoom() int { return senders.encodeRoom }
+
+// Encoded charges n bytes encoded to senders' lock hold.
+func (senders *Senders) Encoded(n int) { senders.encodeRoom -= n }
 
 // SenderUnclassified: m's sender's label or address turns on names or titles senders could not
 // read under the lock (Unlearnt), so m cannot be rendered until its Labels learns them.
@@ -830,7 +838,9 @@ func (b *Board) senderOf(m Message, boards []*Board, senders *Senders) sender {
 		}
 		// Its label and its address, naming it by its agent name, blank or not, each alone,
 		// escaped as JSON.
-		senders.current = m.From
+		name, _ := tile.Props["name"].(string)
+		title, _ := tile.Props["title"].(string)
+		senders.seen[m.From] = nameTitle{keyOf(name), keyOf(title)}
 		label, known := senders.label(tile)
 		labelSize, agentSize := 0, 0
 		if known {

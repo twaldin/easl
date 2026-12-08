@@ -2538,6 +2538,76 @@ func TestASenderTooLongWithEachTextIsNeverEncodedPerMessage(t *testing.T) {
 	}
 }
 
+// A sender whose every name and title fact (blankness, escaped size, a digest against a name
+// of the same length) is learnt over several passes, renamed once while a read lets the lock
+// go: only that rename counts against the retry limit, and the prompt and the poll both
+// succeed.
+func TestLearningFactsOfAnUnchangedSenderIsNoRetry(t *testing.T) {
+	f := newFixture(t)
+	host := f.namedTerminal("", "")
+	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
+	other, _ := f.openBoard("other")
+	f.namedTerminal(strings.Repeat("\t", 100<<10), other)
+	sender := f.namedTerminal(strings.Repeat(" ", 100<<10), other)
+	title := func(n int) string { return " " + strings.Repeat("x", 100<<10+n) + " " }
+	f.result("object.update", map[string]any{"id": sender, "props": map[string]any{"title": title(0)}})
+	renameOnFourth := func() {
+		var reads atomic.Int32
+		f.router.fetch = func(r *mention.Reads, ctx context.Context) {
+			if reads.Add(1) == 4 {
+				f.result("object.update", map[string]any{"id": sender, "props": map[string]any{"title": title(1)}})
+			}
+			r.Fetch(ctx)
+		}
+	}
+	renameOnFourth()
+	f.result("agent.prompt", map[string]any{"target": host, "text": "first", "caller": sender})
+	f.result("object.update", map[string]any{"id": sender, "props": map[string]any{"title": title(2)}})
+	renameOnFourth()
+	if _, got := pollInbox(f, host); len(got) != 1 || got[0]["text"] != "first" {
+		t.Fatalf("the poll delivered %v", got)
+	}
+}
+
+// boundaryDrops queues 32 messages of text from an unnamed sender, retitles it title, and fails
+// t unless the poll drops all 32 holding the lock under 20 ms.
+func boundaryDrops(t *testing.T, text, title string) {
+	f := newFixture(t)
+	host := f.namedTerminal("", "")
+	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
+	other, _ := f.openBoard("other")
+	sender := f.namedTerminal("", other)
+	for i := range 32 {
+		f.result("agent.prompt", map[string]any{"target": host, "text": fmt.Sprintf("%02d", i) + text, "caller": sender})
+	}
+	f.result("object.update", map[string]any{"id": sender, "props": map[string]any{"title": title}})
+	stall, got := pollInbox(f, host)
+	t.Logf("the poll held the lock %v", stall)
+	if !raceDetector && stall >= 20*time.Millisecond {
+		t.Fatalf("the poll held the lock %v", stall)
+	}
+	if len(got) != 0 || len(f.board.Messages(host)) != 0 {
+		t.Fatalf("delivered %d, %d still queued", len(got), len(f.board.Messages(host)))
+	}
+}
+
+// A 240 KiB title and 16 KiB texts, together a batch before the JSON around them: each message
+// is found unfit by encoding it, no more of them under the lock than its encoding budget.
+func TestMessagesAtTheEdgeAreEncodedWithinTheBudget(t *testing.T) {
+	boundaryDrops(t, strings.Repeat("t", 16<<10-2), strings.Repeat("é☃x", 40<<10))
+}
+
+// 255 KiB texts of mixed UTF-8 and a 4 KiB title: their raw sizes alone prove them unfit.
+func TestTextsPastTheRoomASenderLeavesAreDroppedUnread(t *testing.T) {
+	boundaryDrops(t, strings.Repeat("é☃x", 255<<10/6), strings.Repeat("y", 4<<10))
+}
+
+// 250 KiB texts whose escaping takes them past a batch with a 2 KiB title, their raw sizes
+// fitting: no more of them is encoded under the lock than its encoding budget.
+func TestTextsEscapedPastABatchAreEncodedWithinTheBudget(t *testing.T) {
+	boundaryDrops(t, strings.Repeat("é☃x", 245<<10/6)+strings.Repeat("\x01", 1500), strings.Repeat("y", 2<<10))
+}
+
 // A sender renamed shorter while a poll reads leaves the batch room for more, but a message
 // past what was rendered ahead is never rendered at delivery: its file is not read under the
 // lock, and it waits for the next poll.
