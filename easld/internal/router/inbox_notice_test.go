@@ -3736,3 +3736,42 @@ func TestPointArrowsAreFoundNearTheirShapes(t *testing.T) {
 		t.Fatalf("the poll delivered %d", len(got))
 	}
 }
+
+// One message mentioning 512 shapes centred alike, wide and tall in turn, among 24,000 small
+// objects around them that none meets: the poll holds the lock under 20 ms, the shapes parted
+// by their edges where their centres cannot part them.
+func TestShapesCentredAlikeArePartedByTheirEdges(t *testing.T) {
+	f := newFixture(t)
+	objects := []model.Object{{ID: "obj_host", Type: model.Terminal, Frame: model.Frame{W: 600, H: 400}, Props: map[string]any{}}}
+	targets := make([]map[string]any, 512)
+	for i := range targets {
+		id := fmt.Sprintf("obj_s%03d", i)
+		// Longer as they thin, so that none holds another.
+		long, thin := 400+float64(i/2), 10-float64(i/2)*0.03
+		at := model.Frame{X: 5000 - long/2, Y: 5000 - thin/2, W: long, H: thin}
+		if i%2 == 1 {
+			at = model.Frame{X: 5000 - thin/2, Y: 5000 - long/2, W: thin, H: long}
+		}
+		objects = append(objects, model.Object{ID: id, Type: model.Shape, Frame: at, Props: map[string]any{"kind": "rect"}})
+		targets[i] = map[string]any{"kind": "object", "object": id}
+	}
+	for i := range 24_000 {
+		dx, dy := 20+float64(i%170), 20+float64(i/170%170)
+		if i/170/170%2 == 1 {
+			dx = -dx - 4
+		}
+		objects = append(objects, model.Object{ID: fmt.Sprintf("obj_n%05d", i), Type: model.Shape,
+			Frame: model.Frame{X: 5000 + dx, Y: 5000 + dy, W: 2, H: 2}, Props: map[string]any{"kind": "rect"}})
+	}
+	id := bigBoard(f, "centred", objects)
+	f.result("agent.report", map[string]any{"tile": "obj_host", "kind": "omp", "state": "idle", "protocol": 1.0})
+	queueMentions(f, id, "obj_host", targets...)
+	stall, got := pollInbox(f, "obj_host")
+	t.Logf("the poll held the lock %v", stall)
+	if !raceDetector && stall >= 20*time.Millisecond {
+		t.Fatalf("the poll held the lock %v", stall)
+	}
+	if len(got) != 1 {
+		t.Fatalf("the poll delivered %d", len(got))
+	}
+}

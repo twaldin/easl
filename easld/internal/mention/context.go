@@ -635,24 +635,25 @@ func (f *frozen) Objects() map[string]model.Object { return f.objects }
 func freeze(b BoardView, targets []map[string]any) *frozen {
 	objects, index := b.Objects(), indexOf(b)
 	f := &frozen{id: b.ID(), root: b.Root(), objects: map[string]model.Object{}}
-	// add copies the object id names, an arrow with the objects its ends are on (its line names
-	// them).
-	var add func(id string) (model.Object, bool)
-	add = func(id string) (model.Object, bool) {
-		if o, ok := f.objects[id]; ok {
-			return o, true
-		}
+	// copied copies the object id names alone; add copies it, an arrow with the objects its own
+	// ends are on (its line names them), not theirs.
+	copied := func(id string) (model.Object, bool) {
 		o, ok := objects[id]
-		if !ok {
-			return o, false
+		if ok {
+			f.objects[id] = o
 		}
-		f.objects[id] = o
-		if o.Type == model.Arrow {
+		return o, ok
+	}
+	endsCopied := map[string]bool{}
+	add := func(id string) (model.Object, bool) {
+		o, ok := copied(id)
+		if ok && o.Type == model.Arrow && !endsCopied[id] {
+			endsCopied[id] = true
 			from, to := arrowEnds(o)
-			add(from)
-			add(to)
+			copied(from)
+			copied(to)
 		}
-		return o, true
+		return o, ok
 	}
 	var described []model.Object
 	isDescribed, expanded := map[string]bool{}, map[string]bool{}
@@ -758,74 +759,100 @@ func pointEnd(arrow model.Object, key string) (x, y float64, ok bool) {
 	return x, y, n == 2
 }
 
-// frameTree is a bounding-volume tree over frames: each node bounds its frames, split in two
-// along the longer side of their centers' spread, so a frame or point is tried against the
-// frames near it alone, however they lie.
+// frameTree is a bounding-volume tree over frames: each node bounds its frames (their extents,
+// whichever way a frame's width and height run), split in two along whichever of their centres
+// and edges spreads widest, so a frame or point is tried against the frames near it alone,
+// however they lie.
 type frameTree struct {
-	minX, minY, maxX, maxY float64
-	frames                 []model.Frame // a leaf's
-	low, high              *frameTree
+	bounds    extent
+	frames    []model.Frame // a leaf's
+	low, high *frameTree
+}
+
+// extent is the area a frame covers, its edges in order however its width and height run.
+type extent struct{ minX, minY, maxX, maxY float64 }
+
+func extentOf(f model.Frame) extent {
+	return extent{min(f.X, f.MaxX()), min(f.Y, f.MaxY()), max(f.X, f.MaxX()), max(f.Y, f.MaxY())}
+}
+
+// meets: e and o share a point, edges included.
+func (e extent) meets(o extent) bool {
+	return max(e.minX, o.minX) <= min(e.maxX, o.maxX) && max(e.minY, o.minY) <= min(e.maxY, o.maxY)
 }
 
 const frameTreeLeaf = 4
 
+// newFrameTree is the tree over frames, a copy of them sorted in place as it splits.
 func newFrameTree(frames []model.Frame) *frameTree {
-	t := &frameTree{minX: math.Inf(1), minY: math.Inf(1), maxX: math.Inf(-1), maxY: math.Inf(-1)}
+	return buildFrameTree(slices.Clone(frames))
+}
+
+// frameKeys are what a node's frames may be split along: their centres, then their edges.
+var frameKeys = []func(extent) float64{
+	func(e extent) float64 { return e.minX + e.maxX },
+	func(e extent) float64 { return e.minY + e.maxY },
+	func(e extent) float64 { return e.minX },
+	func(e extent) float64 { return e.maxX },
+	func(e extent) float64 { return e.minY },
+	func(e extent) float64 { return e.maxY },
+}
+
+func buildFrameTree(frames []model.Frame) *frameTree {
+	t := &frameTree{bounds: extent{math.Inf(1), math.Inf(1), math.Inf(-1), math.Inf(-1)}}
 	for _, f := range frames {
-		t.minX, t.minY = min(t.minX, f.X), min(t.minY, f.Y)
-		t.maxX, t.maxY = max(t.maxX, f.MaxX()), max(t.maxY, f.MaxY())
+		e := extentOf(f)
+		t.bounds = extent{min(t.bounds.minX, e.minX), min(t.bounds.minY, e.minY), max(t.bounds.maxX, e.maxX), max(t.bounds.maxY, e.maxY)}
 	}
 	if len(frames) <= frameTreeLeaf {
 		t.frames = frames
 		return t
 	}
-	sorted := slices.Clone(frames)
-	centre := func(f model.Frame) (float64, float64) { return f.X + f.W/2, f.Y + f.H/2 }
-	loX, loY, hiX, hiY := math.Inf(1), math.Inf(1), math.Inf(-1), math.Inf(-1)
-	for _, f := range sorted {
-		x, y := centre(f)
-		loX, loY, hiX, hiY = min(loX, x), min(loY, y), max(hiX, x), max(hiY, y)
+	// The key the frames spread widest along; centres first, so that frames all centred alike
+	// still part by their edges.
+	best, widest := frameKeys[0], -1.0
+	for _, key := range frameKeys {
+		lo, hi := math.Inf(1), math.Inf(-1)
+		for _, f := range frames {
+			v := key(extentOf(f))
+			lo, hi = min(lo, v), max(hi, v)
+		}
+		if hi-lo > widest {
+			best, widest = key, hi-lo
+		}
 	}
-	if hiX-loX >= hiY-loY {
-		slices.SortFunc(sorted, func(a, b model.Frame) int { ax, _ := centre(a); bx, _ := centre(b); return cmp.Compare(ax, bx) })
-	} else {
-		slices.SortFunc(sorted, func(a, b model.Frame) int { _, ay := centre(a); _, by := centre(b); return cmp.Compare(ay, by) })
-	}
-	half := len(sorted) / 2
-	t.low, t.high = newFrameTree(sorted[:half]), newFrameTree(sorted[half:])
+	slices.SortFunc(frames, func(a, b model.Frame) int { return cmp.Compare(best(extentOf(a)), best(extentOf(b))) })
+	half := len(frames) / 2
+	t.low, t.high = buildFrameTree(frames[:half]), buildFrameTree(frames[half:])
 	return t
 }
 
-// meets: frame meets one of the tree's frames (intersection).
+// meets: frame's extent meets one of the tree's frames' (a superset of the frames it
+// intersects, holds or lies in; the render says which).
 func (t *frameTree) meets(frame model.Frame) bool {
-	if max(t.minX, frame.X) > min(t.maxX, frame.MaxX()) || max(t.minY, frame.Y) > min(t.maxY, frame.MaxY()) {
-		return false
-	}
-	if t.low == nil {
-		for _, f := range t.frames {
-			if _, ok := intersection(frame, f); ok {
-				return true
-			}
-		}
-		return false
-	}
-	return t.low.meets(frame) || t.high.meets(frame)
+	e := extentOf(frame)
+	return t.meetsExtent(e)
 }
 
-// contains: one of the tree's frames holds the point (rectContainsPoint).
-func (t *frameTree) contains(x, y float64) bool {
-	if x < t.minX || x > t.maxX || y < t.minY || y > t.maxY {
+func (t *frameTree) meetsExtent(e extent) bool {
+	if !t.bounds.meets(e) {
 		return false
 	}
 	if t.low == nil {
 		for _, f := range t.frames {
-			if rectContainsPoint(f, x, y) {
+			if extentOf(f).meets(e) {
 				return true
 			}
 		}
 		return false
 	}
-	return t.low.contains(x, y) || t.high.contains(x, y)
+	return t.low.meetsExtent(e) || t.high.meetsExtent(e)
+}
+
+// contains: one of the tree's frames' extents holds the point, edges included (a superset of
+// rectContainsPoint).
+func (t *frameTree) contains(x, y float64) bool {
+	return t.meetsExtent(extent{x, y, x, y})
 }
 
 // frozenLabels is what Label reads of b for targets, as it is now: the objects they name.

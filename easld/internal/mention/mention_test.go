@@ -837,3 +837,46 @@ func TestLabelsTakeOnlyTheirTargets(t *testing.T) {
 		t.Fatalf("took %d objects", len(got))
 	}
 }
+
+// Shapes drawn right to left or bottom to top over an HTML tile: what freeze takes says they lie
+// over it, as the board does (drain checks the two agree).
+func TestInvertedShapesAreFrozenWithWhatTheyLieOn(t *testing.T) {
+	b := newBoard(t)
+	page := b.create(model.HTML, map[string]any{"html": "<p>hi</p>"}, frame(0, 0, 300, 300))
+	for _, at := range []model.Frame{frame(50, 10, -20, 20), frame(110, 150, 20, -20), frame(250, 250, -20, -20)} {
+		shape := b.create(model.Shape, map[string]any{"kind": "rect"}, at)
+		b.stage(t, map[string]any{"kind": "object", "object": shape.ID})
+		contains(t, b.drain(), "over html "+page.ID)
+	}
+}
+
+// arrowChain is a board of n arrows, each from the next and to a shape, and the shape.
+func arrowChain(t *testing.T, n int) (*testBoard, []model.Object) {
+	b := newBoard(t)
+	shape := b.create(model.Shape, map[string]any{"kind": "rect"}, frame(0, 0, 60, 60))
+	arrows := make([]model.Object, n)
+	for i := range arrows {
+		arrows[i] = model.Object{ID: fmt.Sprintf("arr_%05d", i), Type: model.Arrow, Rev: 1, Props: map[string]any{
+			"from": map[string]any{"object": fmt.Sprintf("arr_%05d", i+1)}, "to": map[string]any{"object": shape.ID}}}
+		b.objects[arrows[i].ID] = arrows[i]
+	}
+	return b, arrows
+}
+
+// The first of 10,000 arrows each drawn from the next: freeze takes it and its own two ends,
+// not the chain behind them.
+func TestAnArrowIsFrozenWithItsOwnEndsAlone(t *testing.T) {
+	b, arrows := arrowChain(t, 10_000)
+	if got := freeze(b, []map[string]any{{"kind": "object", "object": arrows[0].ID}}).objects; len(got) != 3 {
+		t.Fatalf("took %d objects", len(got))
+	}
+}
+
+// Two arrows of a chain mentioned, the second the first's end: each comes with its own ends.
+func TestAnArrowAtAnotherArrowsEndBringsItsOwnEnds(t *testing.T) {
+	b, arrows := arrowChain(t, 10)
+	got := freeze(b, []map[string]any{{"kind": "object", "object": arrows[0].ID}, {"kind": "object", "object": arrows[1].ID}}).objects
+	if _, ok := got[arrows[2].ID]; !ok || len(got) != 4 {
+		t.Fatalf("took %d objects, %s among them: %v", len(got), arrows[2].ID, ok)
+	}
+}

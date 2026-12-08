@@ -267,17 +267,17 @@ func FromSnapshot(s *store.Snapshot) *Board {
 			}
 		}
 		MarkRestored(o)
+		// A record repeating an id replaces the one before it, in the indexes too.
+		var was map[string]any
 		if prev, repeated := b.objects[o.ID]; repeated {
-			// A record repeating an id replaces the one before it, in the indexes too.
+			was = prev.Props
 			b.indexed(&prev, &o)
 		} else {
 			b.indexed(nil, &o)
 		}
+		b.reindexKey(o.ID, was, o.Props)
 		b.objects[o.ID] = o
 		b.changedAt[o.ID] = s.Revision
-		if key, ok := Key(o.Props); ok {
-			b.holders(key)[o.ID] = true
-		}
 	}
 	for range 8 {
 		changed := false

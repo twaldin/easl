@@ -611,8 +611,11 @@ func indexesMatch(t *testing.T, b *Board, after string) {
 	for _, o := range b.objects {
 		fresh.indexed(nil, &o)
 	}
-	if !reflect.DeepEqual(b.mentionIndex, fresh.mentionIndex) || !reflect.DeepEqual(b.names, fresh.names) {
-		t.Fatalf("after %s the indexes are\n%+v\n%v\nnot\n%+v\n%v", after, b.mentionIndex, b.names, fresh.mentionIndex, fresh.names)
+	for _, o := range b.objects {
+		fresh.reindexKey(o.ID, nil, o.Props)
+	}
+	if !reflect.DeepEqual(b.mentionIndex, fresh.mentionIndex) || !reflect.DeepEqual(b.names, fresh.names) || !reflect.DeepEqual(b.keyHolders, fresh.keyHolders) {
+		t.Fatalf("after %s the indexes are\n%+v\n%v\n%v\nnot\n%+v\n%v\n%v", after, b.mentionIndex, b.names, b.keyHolders, fresh.mentionIndex, fresh.names, fresh.keyHolders)
 	}
 }
 
@@ -650,10 +653,31 @@ func TestTheIndexesFollowTheObjects(t *testing.T) {
 		}
 		indexesMatch(t, b, "deleting "+id)
 	}
+	if _, err := b.Update(peer.ID, nil, nil, nil, map[string]any{"key": "new"}, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	indexesMatch(t, b, "keying")
 	repeated := b.Snapshot()
 	again := peer
-	again.Props = map[string]any{"name": "x"}
+	again.Props = map[string]any{"name": "x", "key": "old"}
 	repeated.Objects = append([]model.Object{again}, repeated.Objects...)
 	repeated.Objects = append(repeated.Objects, model.Object{ID: "obj_group", Type: model.Group, Frame: model.Frame{W: 1, H: 1}, Props: map[string]any{"members": []any{shape.ID}}})
 	indexesMatch(t, FromSnapshot(repeated), "loading")
+}
+
+// A board file recording a tile twice, keyed "old" then "new": the tile holds "new" alone.
+func TestARepeatedRecordHoldsItsLastKeyAlone(t *testing.T) {
+	b := New("brd_keys", t.TempDir())
+	tile := b.Create(model.Note, map[string]any{"markdown": "hi", "key": "new"}, frame(0, 0, 100, 100), "", "")
+	snapshot := b.Snapshot()
+	old := tile
+	old.Props = map[string]any{"markdown": "hi", "key": "old"}
+	snapshot.Objects = append([]model.Object{old}, snapshot.Objects...)
+	loaded := FromSnapshot(snapshot)
+	if _, held, _ := loaded.Holder("old"); held {
+		t.Fatal(`"old" still names the tile`)
+	}
+	if holder, held, _ := loaded.Holder("new"); !held || holder.ID != tile.ID {
+		t.Fatalf(`"new" names %v, %v`, holder.ID, held)
+	}
 }
