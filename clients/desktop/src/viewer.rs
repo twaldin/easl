@@ -130,6 +130,25 @@ fn canvas(width: f64, height: f64, drawer: bool) -> Frame {
     }
 }
 
+fn paints_in(camera: Camera, viewport: Frame) -> impl Fn(Frame) -> bool {
+    // Pad in screen pixels before inverting the camera, so the margin does not shrink with zoom.
+    let pad = 8.;
+    let [left, top] = camera
+        .world([viewport.x - pad, viewport.y - pad])
+        .map(f64::next_down);
+    let [right, bottom] = camera
+        .world([viewport.x + viewport.w + pad, viewport.y + viewport.h + pad])
+        .map(f64::next_up);
+    let nonempty = viewport.w > 0. && viewport.h > 0.;
+    move |frame| {
+        nonempty
+            && frame.x <= right
+            && frame.x + frame.w >= left
+            && frame.y <= bottom
+            && frame.y + frame.h >= top
+    }
+}
+
 fn center(frame: Frame) -> [f64; 2] {
     [frame.x + frame.w / 2., frame.y + frame.h / 2.]
 }
@@ -282,12 +301,23 @@ fn short_line(text: &str) -> String {
         .collect()
 }
 
+fn context_chip(scene: &Scene, item: &AskContext) -> (String, Option<String>) {
+    match item {
+        AskContext::Object(id) => match scene.ask_context_target(id) {
+            Some((title, frame)) => (short_line(title), frame.map(|_| id.clone())),
+            None => (format!("{} (gone)", short_line(id)), None),
+        },
+        AskContext::Text(text) => (short_line(text), None),
+    }
+}
+
 impl Viewer {
     /// The highlighted ask's options, expiry, and context references.
     fn ask_detail(&self, ask: &Ask, cx: &mut Context<Self>) -> Option<Div> {
         if ask.options.is_empty() && ask.expires_at.is_none() && ask.context.is_empty() {
             return None;
         }
+        let scene = self.scene.as_ref()?;
         let note = |text: String| {
             div()
                 .truncate()
@@ -321,10 +351,7 @@ impl Viewer {
                 .children(option.why.as_deref().map(|why| note(short_line(why))))
         });
         let context = ask.context.iter().map(|item| {
-            let (label, target) = match item {
-                AskContext::Object(id) => (id, self.context_frame(id).map(|_| id.clone())),
-                AskContext::Text(text) => (text, None),
-            };
+            let (label, target) = context_chip(scene, item);
             div()
                 .rounded(px(4.))
                 .px_2()
@@ -335,7 +362,7 @@ impl Viewer {
                 .when(target.is_none(), |chip| {
                     chip.cursor(gpui::CursorStyle::Arrow)
                 })
-                .child(div().truncate().child(short_line(label)))
+                .child(div().truncate().child(label))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |viewer, _, window, cx| {
@@ -516,12 +543,7 @@ impl Viewer {
     }
 
     fn context_frame(&self, id: &str) -> Option<Frame> {
-        self.scene
-            .as_ref()?
-            .objects
-            .iter()
-            .find(|object| object.id == id)?
-            .drawable_frame()
+        self.scene.as_ref()?.ask_context_target(id)?.1
     }
 
     fn key_down(
@@ -535,9 +557,7 @@ impl Viewer {
         };
         if key == "space" {
             // Pressing Space only changes how the next drag behaves.
-            if !self.space_down {
-                self.space_down = true;
-            }
+            self.space_down = true;
             return;
         }
         let viewport = self.viewport(window);
@@ -650,6 +670,7 @@ impl Viewer {
             return (scene.child(notice), format!("Read only   ·   {label}"));
         };
         let zoom = self.camera.zoom();
+        let paints = paints_in(self.camera, viewport);
         let mut in_view = 0;
         let mut selected = None;
         let mut scene = scene.children(board.objects.iter().filter_map(|object| {
@@ -657,11 +678,12 @@ impl Viewer {
             if is_selected {
                 selected = Some(object);
             }
-            let frame = self.camera.screen_frame(object.drawable_frame()?);
-            if !viewport.intersects(frame) {
+            let frame = object.drawable_frame()?;
+            if !paints(frame) {
                 return None;
             }
-            in_view += 1;
+            let frame = self.camera.screen_frame(frame);
+            in_view += usize::from(viewport.intersects(frame));
             Some(card(object, frame, zoom, is_selected))
         }));
         if board.objects.is_empty() {
@@ -850,7 +872,7 @@ impl Render for Viewer {
             .track_focus(&self.keyboard)
             .on_key_down(cx.listener(Self::key_down))
             .on_key_up(cx.listener(|viewer, event: &gpui::KeyUpEvent, _, _| {
-                if event.keystroke.key == "space" && viewer.space_down {
+                if event.keystroke.key == "space" {
                     viewer.space_down = false;
                 }
             }))
@@ -957,6 +979,83 @@ impl Render for Viewer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use easl_desktop::BoardSnapshot;
+    use serde_json::json;
+
+    #[test]
+    fn paint_viewport_keeps_edge_paint_when_zoomed_and_panned() {
+        let mut camera = Camera::default();
+        camera.zoom_to(0.25, [0., 0.]);
+        camera.pan([-40., 30.]);
+        let paints = paints_in(camera, canvas(960., 660., true));
+        for (x, y, paints_tile) in [
+            (160., -120., true),
+            (144., 0., true),
+            (110., 0., false),
+            (2816., 0., true),
+            (2864., 0., false),
+            (200., -136., true),
+            (200., -170., false),
+            (200., 2360., true),
+            (200., 2400., false),
+        ] {
+            let frame = Frame { x, y, w: 8., h: 8. };
+            assert_eq!(paints(frame), paints_tile, "{frame:?}");
+        }
+        let no_canvas = paints_in(camera, canvas(220., 660., true));
+        let frame = Frame {
+            x: 160.,
+            y: 0.,
+            w: 8.,
+            h: 8.,
+        };
+        assert!(!no_canvas(frame));
+    }
+
+    #[test]
+    fn context_chips_distinguish_titles_untitled_tiles_and_gone_tiles() {
+        let note = |id, width, title| {
+            json!({
+                "id": id, "type": "note", "z": 1, "rev": 1,
+                "frame": {"x": 0, "y": 0, "w": width, "h": 100},
+                "props": {"title": title},
+            })
+        };
+        let snapshot = json!({
+            "board": "brd_fixture", "root": "/fixture", "revision": 1,
+            "objects": [
+                note("obj_titled", 100, "Release notes"),
+                note("obj_empty", 100, ""),
+                note("obj_hidden", 0, "Hidden notes"),
+                {
+                    "id": "obj_ask", "type": "question", "z": 2, "rev": 1,
+                    "frame": {"x": 0, "y": 200, "w": 100, "h": 100},
+                    "props": {"context": [
+                        {"object": "obj_titled"}, {"object": "obj_empty"},
+                        {"object": "obj_hidden"}, {"object": "obj_missing"},
+                        {"path": "README.md"},
+                    ]},
+                },
+            ],
+        });
+        let scene = Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap());
+        let chips = scene.asks[0]
+            .context
+            .iter()
+            .map(|item| context_chip(&scene, item))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            chips,
+            [
+                ("Release notes".into(), Some("obj_titled".into())),
+                ("obj_empty".into(), Some("obj_empty".into())),
+                ("Hidden notes".into(), None),
+                ("obj_missing (gone)".into(), None),
+                ("README.md".into(), None),
+            ]
+        );
+    }
 
     fn ask(id: &str, frame: Option<Frame>) -> Ask {
         Ask {
@@ -1119,14 +1218,13 @@ mod tests {
 
     #[test]
     fn stale_scene_badges_distinguish_close_conflict_and_disconnect() {
-        let scene = Scene {
+        let scene = Scene::from_snapshot(BoardSnapshot {
             board: "brd_fixture".into(),
             root: "/fixture".into(),
             revision: 12,
             closed: false,
             objects: vec![],
-            asks: vec![],
-        };
+        });
         for (state, text) in [
             (Availability::Closed, "Stale: board closed"),
             (
