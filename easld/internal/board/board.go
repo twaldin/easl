@@ -189,6 +189,10 @@ type Board struct {
 	// defaultQuestionArchiveAfter is the host delay for a new question that names none.
 	// The registry copies it on open; a standalone board is the historical 10. Not saved.
 	defaultQuestionArchiveAfter float64
+	// mentionIndex and names index the objects as they change (indexed): arrows and groups for
+	// mention renders, terminals by their agent names' length for addresses.
+	mentionIndex mention.Index
+	names        map[int]map[string]string
 }
 
 // New is an empty board.
@@ -204,8 +208,35 @@ func New(id, root string) *Board {
 		Activity: NewActivityLog(DefaultActivityCapacity, nil), replayActor: UserActor, cascades: map[string]cascade{}, cascadeRev: -1,
 		workingDirectories: map[string]string{}, promptTarget: store.PromptTargetState{FocusOrder: []string{}}, viewers: map[string]*viewerHistory{},
 		defaultQuestionArchiveAfter: question.DefaultArchiveAfter,
+		mentionIndex:                mention.NewIndex(), names: map[int]map[string]string{},
 	}
 }
+
+// indexed keeps the board's indexes as an object changes from was (nil: new) to now (nil:
+// gone).
+func (b *Board) indexed(was, now *model.Object) {
+	if was != nil {
+		b.mentionIndex.Remove(*was)
+		if name, named := AgentName(*was); named && was.Type == model.Terminal {
+			delete(b.names[len(name)], was.ID)
+			if len(b.names[len(name)]) == 0 {
+				delete(b.names, len(name))
+			}
+		}
+	}
+	if now != nil {
+		b.mentionIndex.Add(*now)
+		if name, named := AgentName(*now); named && now.Type == model.Terminal {
+			if b.names[len(name)] == nil {
+				b.names[len(name)] = map[string]string{}
+			}
+			b.names[len(name)][now.ID] = name
+		}
+	}
+}
+
+// MentionIndex is the board's arrows and groups as mention renders find them.
+func (b *Board) MentionIndex() *mention.Index { return &b.mentionIndex }
 
 // TileTitleHeight is a tile's title bar (RenderMath.tileTitleHeight).
 const TileTitleHeight = 26.0
@@ -237,6 +268,7 @@ func FromSnapshot(s *store.Snapshot) *Board {
 		}
 		MarkRestored(o)
 		b.objects[o.ID] = o
+		b.indexed(nil, &o)
 		b.changedAt[o.ID] = s.Revision
 		if key, ok := Key(o.Props); ok {
 			b.holders(key)[o.ID] = true
@@ -818,6 +850,7 @@ func (b *Board) delete(id, caller string, actor Actor) error {
 		return NotFound("object %s", id)
 	}
 	delete(b.objects, id)
+	b.indexed(&removed, nil)
 	delete(b.changedAt, id)
 	b.reindexKey(id, removed.Props, nil)
 	b.forgetAliases(id)
@@ -963,8 +996,12 @@ func (b *Board) restore(o model.Object, intentActor model.Actor) {
 func (b *Board) commit(o model.Object) {
 	b.bumpRevision()
 	var old map[string]any
-	if prev, ok := b.objects[o.ID]; ok {
+	prev, existed := b.objects[o.ID]
+	if existed {
 		old = prev.Props
+		b.indexed(&prev, &o)
+	} else {
+		b.indexed(nil, &o)
 	}
 	b.reindexKey(o.ID, old, o.Props)
 	b.renamed(o.ID, old, o.Props, o.Type)

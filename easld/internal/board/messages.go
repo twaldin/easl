@@ -725,9 +725,8 @@ type Senders struct {
 	unlearnt  map[stringKey]fact
 	seen      map[string]nameTitle
 	seenPeers map[nameLength]peers
-	// byLength and terminals: each board's terminals by their names' length, found once.
-	byLength  map[nameLength]*sameName
-	terminals map[string]map[int][]model.Object
+	// byLength: a board's terminals named as long, as first met.
+	byLength map[nameLength]*sameName
 	// encodeRoom: how many more bytes of messages it encodes (Encoded).
 	encodeRoom int
 }
@@ -737,7 +736,7 @@ func NewSenders(labels *Labels) *Senders {
 	return &Senders{labels: labels, budget: lockBudget, bySender: map[string]sender{},
 		used: map[stringKey]bool{}, unlearnt: map[stringKey]fact{}, seen: map[string]nameTitle{},
 		seenPeers: map[nameLength]peers{},
-		byLength:  map[nameLength]*sameName{}, terminals: map[string]map[int][]model.Object{}, encodeRoom: encodeBudget}
+		byLength:  map[nameLength]*sameName{}, encodeRoom: encodeBudget}
 }
 
 type sender struct {

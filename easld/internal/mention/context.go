@@ -1,10 +1,12 @@
 package mention
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -408,8 +410,6 @@ type Reads struct {
 	over    bool
 	// direct: a Context render with the lock let go makes each read it lacks at once.
 	direct context.Context
-	// kinds: the last board's arrows and groups freeze found.
-	kinds *kinds
 }
 
 type readKind int
@@ -554,7 +554,7 @@ func Context(mentions []model.Mention, b BoardView, caller, message string, revi
 		for i, m := range mentions {
 			targets[i] = m.Target
 		}
-		reads, at := v.reads, v.reads.freeze(v.BoardView, targets, revision)
+		reads, at := v.reads, freeze(v.BoardView, targets)
 		reads.missing[k] = func(ctx context.Context) any {
 			own := &Reads{have: reads.have, budget: reads.budget, direct: ctx}
 			body := contextBody(mentions, reading{at, own}, caller)
@@ -584,6 +584,9 @@ func contextBody(mentions []model.Mention, b BoardView, caller string) string {
 // Context, a Fetch makes them with the lock let go, and a render after takes them while b stays
 // at revision (until then they are ""). key names the targets, the same while it does.
 func Labels(targets []map[string]any, b BoardView, key string, revision int) []string {
+	if len(targets) == 0 {
+		return nil
+	}
 	v, ok := b.(reading)
 	if !ok {
 		return labels(targets, b)
@@ -593,7 +596,7 @@ func Labels(targets []map[string]any, b BoardView, key string, revision int) []s
 		return got.([]string)
 	}
 	if _, noted := v.reads.missing[k]; !noted {
-		reads, at := v.reads, v.reads.freeze(v.BoardView, targets, revision)
+		reads, at := v.reads, frozenLabels(v.BoardView, targets)
 		reads.missing[k] = func(ctx context.Context) any {
 			return labels(targets, reading{at, &Reads{have: reads.have, budget: reads.budget, direct: ctx}})
 		}
@@ -621,94 +624,155 @@ func (f *frozen) ID() string                       { return f.id }
 func (f *frozen) Root() string                     { return f.root }
 func (f *frozen) Objects() map[string]model.Object { return f.objects }
 
-// freeze is what Resolve, Render and Label read of b for targets, as it is now (b at
-// revision): the objects they name; for an object, every arrow (its own are described) and
-// each arrow's ends; for a shape, the objects its frame meets (what it encloses and lies on);
-// for a group, every group with its members (the group they make is looked for) besides.
-func (r *Reads) freeze(b BoardView, targets []map[string]any, revision int) *frozen {
-	objects := b.Objects()
+// freeze is what Resolve and Render read of b for targets, as it is now: the objects they
+// name; the objects described (an object mentioned, a group's members, nested groups' too) with
+// the arrows on them and those arrows' ends; for each shape described, the objects its frame
+// meets (what it encloses and lies on), the arrows on them and the arrows with no end on an
+// object that start or end in it; for a group, every group with its members (the group the
+// members make is looked for). Arrows and groups are found through b's Index, the objects met
+// in one walk of b for all its shapes.
+func freeze(b BoardView, targets []map[string]any) *frozen {
+	objects, index := b.Objects(), indexOf(b)
 	f := &frozen{id: b.ID(), root: b.Root(), objects: map[string]model.Object{}}
-	add := func(id string) {
-		if o, ok := objects[id]; ok {
+	add := func(id string) (model.Object, bool) {
+		o, ok := objects[id]
+		if ok {
 			f.objects[id] = o
 		}
+		return o, ok
 	}
-	arrows, groups := false, false
+	var described []model.Object
+	seen := map[string]bool{}
+	var walk func(ids []string)
+	walk = func(ids []string) {
+		for _, id := range ids {
+			if seen[id] {
+				continue
+			}
+			seen[id] = true
+			o, ok := add(id)
+			if !ok {
+				continue
+			}
+			described = append(described, o)
+			if o.Type == model.Group {
+				if members, ok := groupMembers(o.Props); ok {
+					walk(members)
+				}
+			}
+		}
+	}
+	groups := false
 	for _, target := range targets {
 		t, err := DecodeTarget(target)
 		if err != nil {
 			continue
 		}
-		for _, id := range t.ObjectIDs() {
-			add(id)
-		}
 		switch t.Kind {
 		case "group":
-			arrows, groups = true, true
+			groups = true
+			walk(t.Objects)
 		case "object":
-			o, ok := objects[t.Object]
-			if !ok {
-				continue
+			if o, ok := add(t.Object); ok && !seen[o.ID] {
+				seen[o.ID] = true
+				described = append(described, o)
 			}
-			arrows = true
-			if o.Type == model.Shape {
-				for id, other := range objects {
-					if _, meets := intersection(other.Frame, o.Frame); meets {
-						f.objects[id] = other
-					}
-				}
+		default:
+			for _, id := range t.ObjectIDs() {
+				add(id)
 			}
 		}
 	}
-	if !arrows {
-		return f
-	}
-	kinds := r.kindsOf(b, revision)
-	for _, arrow := range kinds.arrows {
-		f.objects[arrow.ID] = arrow
-		for _, end := range []string{"from", "to"} {
-			if e, ok := arrow.Props[end].(map[string]any); ok {
-				if id, ok := e["object"].(string); ok {
+	if groups {
+		for group := range index.groups {
+			if o, ok := add(group); ok {
+				members, _ := groupMembers(o.Props)
+				for _, id := range members {
 					add(id)
 				}
 			}
 		}
 	}
-	if groups {
-		for _, group := range kinds.groups {
-			f.objects[group.ID] = group
-			members, _ := groupMembers(group.Props)
-			for _, id := range members {
-				add(id)
+	arrowsOn := func(id string) {
+		for arrow := range index.arrowsOn[id] {
+			if o, ok := add(arrow); ok {
+				from, to := arrowEnds(o)
+				add(from)
+				add(to)
+			}
+		}
+	}
+	var shapes []model.Frame
+	for _, o := range described {
+		arrowsOn(o.ID)
+		if o.Type == model.Shape {
+			shapes = append(shapes, o.Frame)
+		}
+	}
+	if len(shapes) == 0 {
+		return f
+	}
+	for _, id := range meeting(objects, shapes) {
+		f.objects[id] = objects[id]
+		arrowsOn(id)
+	}
+	for arrow := range index.loose {
+		o, ok := objects[arrow]
+		if !ok {
+			continue
+		}
+		spec, ok := parseArrow(o.Props)
+		if !ok {
+			continue
+		}
+		for _, shape := range shapes {
+			if rectContainsPoint(shape, spec.from.x, spec.from.y) || rectContainsPoint(shape, spec.to.x, spec.to.y) {
+				f.objects[arrow] = o
+				break
 			}
 		}
 	}
 	return f
 }
 
-// kinds are a board's arrows and groups at a revision.
-type kinds struct {
-	board          string
-	at             int
-	arrows, groups []model.Object
-}
-
-// kindsOf is b's arrows and groups, found once while b stays at revision.
-func (r *Reads) kindsOf(b BoardView, revision int) *kinds {
-	if k := r.kinds; k != nil && k.board == b.ID() && k.at == revision {
-		return k
+// meeting are the objects whose frames meet any of frames (intersection), found in one walk of
+// objects: frames sorted by their left edges, each object tried only against those whose left
+// edge lies within the widest frame's width of its own span.
+func meeting(objects map[string]model.Object, frames []model.Frame) []string {
+	sorted := slices.Clone(frames)
+	slices.SortFunc(sorted, func(a, b model.Frame) int { return cmp.Compare(a.X, b.X) })
+	widest := 0.0
+	for _, frame := range sorted {
+		widest = max(widest, frame.MaxX()-frame.X)
 	}
-	k := &kinds{board: b.ID(), at: revision}
-	for _, o := range b.Objects() {
-		switch o.Type {
-		case model.Arrow:
-			k.arrows = append(k.arrows, o)
-		case model.Group:
-			k.groups = append(k.groups, o)
+	var out []string
+	for id, o := range objects {
+		from, _ := slices.BinarySearchFunc(sorted, o.Frame.X-widest, func(f model.Frame, x float64) int { return cmp.Compare(f.X, x) })
+		for _, frame := range sorted[from:] {
+			if frame.X > o.Frame.MaxX() {
+				break
+			}
+			if _, meets := intersection(o.Frame, frame); meets {
+				out = append(out, id)
+				break
+			}
 		}
 	}
-	r.kinds = k
-	return k
+	return out
+}
+
+// frozenLabels is what Label reads of b for targets, as it is now: the objects they name.
+func frozenLabels(b BoardView, targets []map[string]any) *frozen {
+	objects := b.Objects()
+	f := &frozen{id: b.ID(), root: b.Root(), objects: map[string]model.Object{}}
+	for _, target := range targets {
+		for _, id := range model.MentionObjects(target) {
+			if o, ok := objects[id]; ok {
+				f.objects[id] = o
+			}
+		}
+	}
+	return f
 }
 
 // ResetBudget starts a render afresh: nothing spent, not Overflowed.

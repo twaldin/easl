@@ -3462,3 +3462,142 @@ func TestAPromptsDiagramLabelReadsItsPathWithTheLockLetGo(t *testing.T) {
 		t.Fatalf("the mention is labelled %q", label)
 	}
 }
+
+// queueMentions queues a message to tile on board id from a script mentioning targets.
+func queueMentions(f *fixture, id, tile string, targets ...map[string]any) {
+	f.t.Helper()
+	mentions := make([]model.Mention, len(targets))
+	for i, target := range targets {
+		mentions[i] = model.Mention{ID: model.NewID("men"), Target: target, Label: "mention", StagedAt: time.Now()}
+	}
+	f.router.reg.Mu.Lock()
+	b, _ := f.router.reg.Board(id)
+	err := b.QueueMessage(board.NewMessage("see these", "", "script", "now", mentions), tile)
+	f.router.reg.Mu.Unlock()
+	if err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// A prompt mentioning nothing lets the lock go to read nothing: an HTML tile retitled on every
+// read could not keep it from being queued.
+func TestAPromptWithoutMentionsReadsNothing(t *testing.T) {
+	f := newFixture(t)
+	host := f.namedTerminal("", "")
+	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
+	page := idOf(f.result("object.create", map[string]any{"type": "html", "props": map[string]any{"html": "<p>hi</p>", "title": "page"},
+		"frame": map[string]any{"x": 900.0, "y": 0.0, "w": 400.0, "h": 300.0}}))
+	var reads atomic.Int32
+	f.router.fetch = func(r *mention.Reads, ctx context.Context) {
+		f.result("object.update", map[string]any{"id": page, "props": map[string]any{"title": fmt.Sprintf("page %d", reads.Add(1))}})
+		r.Fetch(ctx)
+	}
+	if reply := f.call("agent.prompt", map[string]any{"target": host, "text": "plain", "from": "script"}); reply["ok"] != true {
+		t.Fatalf("the prompt: %v", reply)
+	}
+	if n := reads.Load(); n != 0 {
+		t.Fatalf("the prompt let the lock go %d times", n)
+	}
+}
+
+// A group mention whose member shape, and a nested group's, lie over an HTML tile in no group:
+// each member says what it lies over.
+func TestAGroupsMemberShapesSayWhatTheyLieOver(t *testing.T) {
+	f := newFixture(t)
+	host := f.namedTerminal("", "")
+	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
+	page := idOf(f.result("object.create", map[string]any{"type": "html", "props": map[string]any{"html": "<p>hi</p>"},
+		"frame": map[string]any{"x": 900.0, "y": 0.0, "w": 400.0, "h": 300.0}}))
+	shape := func(x float64) string {
+		return idOf(f.result("object.create", map[string]any{"type": "shape", "props": map[string]any{"kind": "rect"},
+			"frame": map[string]any{"x": x, "y": 60.0, "w": 60.0, "h": 60.0}}))
+	}
+	direct, nested := shape(930), shape(1100)
+	inner := idOf(f.result("object.create", map[string]any{"type": "group", "props": map[string]any{"members": []any{nested}, "title": "Inner"}}))
+	queueMentions(f, f.board.ID(), host, map[string]any{"kind": "group", "objects": []any{direct, inner}})
+	_, got := pollInbox(f, host)
+	if len(got) != 1 {
+		t.Fatalf("the poll delivered %v", got)
+	}
+	if context := got[0]["context"].(string); strings.Count(context, "over html "+page) != 2 {
+		t.Fatalf("the context:\n%s", context)
+	}
+}
+
+// One message mentioning 96 shapes apart on a board of 20,000 objects: the poll holds the lock
+// under 20 ms, the board walked once for what they all lie on.
+func TestManyMentionedShapesWalkTheBoardOnce(t *testing.T) {
+	f := newFixture(t)
+	objects := make([]model.Object, 20_000)
+	for i := range objects {
+		objects[i] = model.Object{ID: fmt.Sprintf("obj_s%05d", i), Type: model.Shape,
+			Frame: model.Frame{X: float64(i%200) * 100, Y: 1000 + float64(i/200)*100, W: 60, H: 60}, Props: map[string]any{"kind": "rect"}}
+	}
+	objects = append(objects, model.Object{ID: "obj_host", Type: model.Terminal, Frame: model.Frame{W: 600, H: 400}, Props: map[string]any{}})
+	id := bigBoard(f, "shapes", objects)
+	f.result("agent.report", map[string]any{"tile": "obj_host", "kind": "omp", "state": "idle", "protocol": 1.0})
+	targets := make([]map[string]any, 96)
+	for i := range targets {
+		targets[i] = map[string]any{"kind": "object", "object": objects[i*200+i].ID}
+	}
+	queueMentions(f, id, "obj_host", targets...)
+	stall, got := pollInbox(f, "obj_host")
+	t.Logf("the poll held the lock %v", stall)
+	if !raceDetector && stall >= 20*time.Millisecond {
+		t.Fatalf("the poll held the lock %v", stall)
+	}
+	if len(got) != 1 {
+		t.Fatalf("the poll delivered %v", got)
+	}
+}
+
+// A note mentioned on a board of 65,000 arrows between other shapes: the poll holds the lock
+// under 20 ms, no arrow but the note's own copied.
+func TestAMentionCopiesOnlyItsOwnArrows(t *testing.T) {
+	f := newFixture(t)
+	objects := []model.Object{
+		{ID: "obj_host", Type: model.Terminal, Frame: model.Frame{W: 600, H: 400}, Props: map[string]any{}},
+		{ID: "obj_note", Type: model.Note, Frame: model.Frame{X: 900, W: 300, H: 200}, Props: map[string]any{"markdown": "hi"}},
+		{ID: "obj_a", Type: model.Shape, Frame: model.Frame{X: 2000, W: 60, H: 60}, Props: map[string]any{"kind": "rect"}},
+		{ID: "obj_b", Type: model.Shape, Frame: model.Frame{X: 2200, W: 60, H: 60}, Props: map[string]any{"kind": "rect"}},
+	}
+	for i := range 65_000 {
+		objects = append(objects, model.Object{ID: fmt.Sprintf("obj_r%05d", i), Type: model.Arrow, Frame: model.Frame{X: 2060, W: 140, H: 60},
+			Props: map[string]any{"from": map[string]any{"object": "obj_a"}, "to": map[string]any{"object": "obj_b"}}})
+	}
+	id := bigBoard(f, "arrows", objects)
+	f.result("agent.report", map[string]any{"tile": "obj_host", "kind": "omp", "state": "idle", "protocol": 1.0})
+	queueMentions(f, id, "obj_host", map[string]any{"kind": "object", "object": "obj_note"})
+	stall, got := pollInbox(f, "obj_host")
+	t.Logf("the poll held the lock %v", stall)
+	if !raceDetector && stall >= 20*time.Millisecond {
+		t.Fatalf("the poll held the lock %v", stall)
+	}
+	if len(got) != 1 || !strings.Contains(got[0]["context"].(string), "note obj_note") {
+		t.Fatalf("the poll delivered %.300v", got)
+	}
+}
+
+// A sender on a board of 80,000 terminals whose names are of other lengths than its own: the
+// poll holds the lock under 20 ms, none of them met.
+func TestASenderNeverMeetsTerminalsNamedOtherLengths(t *testing.T) {
+	f := newFixture(t)
+	host := f.namedTerminal("", "")
+	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
+	terminals := make([]model.Object, 80_000)
+	for i := range terminals {
+		terminals[i] = model.Object{ID: fmt.Sprintf("obj_t%05d", i), Type: model.Terminal,
+			Frame: model.Frame{X: float64(i) * 700, W: 600, H: 400}, Props: map[string]any{"name": strings.Repeat("n", 2+i%400)}}
+	}
+	terminals = append(terminals, model.Object{ID: "obj_lead", Type: model.Terminal, Frame: model.Frame{Y: 5000, W: 600, H: 400}, Props: map[string]any{"name": "L"}})
+	bigBoard(f, "many", terminals)
+	f.result("agent.prompt", map[string]any{"target": host, "text": "hello", "caller": "obj_lead"})
+	stall, got := pollInbox(f, host)
+	t.Logf("the poll held the lock %v", stall)
+	if !raceDetector && stall >= 20*time.Millisecond {
+		t.Fatalf("the poll held the lock %v", stall)
+	}
+	if len(got) != 1 || got[0]["from"].(map[string]any)["address"] != "L@many" {
+		t.Fatalf("the poll delivered %.300v", got)
+	}
+}

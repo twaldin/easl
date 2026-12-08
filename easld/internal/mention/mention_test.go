@@ -825,3 +825,15 @@ func TestClipCountsCharactersOnOneLine(t *testing.T) {
 		t.Errorf("clip to 27: %q", got)
 	}
 }
+
+// Labels take of the board only the objects their targets name: a shape's label copies neither
+// what it encloses nor the arrows on it.
+func TestLabelsTakeOnlyTheirTargets(t *testing.T) {
+	b := newBoard(t)
+	shape := b.create(model.Shape, map[string]any{"kind": "rect", "text": "box"}, frame(0, 0, 400, 400))
+	inside := b.create(model.Note, map[string]any{"markdown": "hi"}, frame(100, 100, 50, 50))
+	b.create(model.Arrow, map[string]any{"from": map[string]any{"object": shape.ID}, "to": map[string]any{"object": inside.ID}}, frame(0, 0, 10, 10))
+	if got := frozenLabels(b, []map[string]any{{"kind": "object", "object": shape.ID}}).objects; len(got) != 1 {
+		t.Fatalf("took %d objects", len(got))
+	}
+}

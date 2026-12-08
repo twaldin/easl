@@ -234,12 +234,12 @@ func (senders *Senders) nameShared(b *Board, terminal model.Object, name string)
 // all of their length.
 const shortName = 64
 
-// sameName is b's terminals whose names are n bytes long (members, peers by id), counted by
-// name (count, by keyOf) once counted; known false until every name's digest it needs is
-// learnt.
+// sameName is b's terminals whose names are n bytes long (members: name by id; peers: their
+// keys), counted by name (count, by keyOf) once counted; known false until every name's digest
+// it needs is learnt.
 type sameName struct {
 	n       int
-	members []model.Object
+	members map[string]string
 	peers   peers
 	count   map[string]int
 	counted bool
@@ -262,10 +262,9 @@ func (senders *Senders) sameNames(b *Board, n int) *sameName {
 	if g, ok := senders.byLength[length]; ok {
 		return g
 	}
-	g := &sameName{n: n, members: senders.terminalsByLength(b)[n], peers: peers{}}
-	for _, o := range g.members {
-		name, _ := AgentName(o)
-		g.peers[o.ID] = keyOf(name)
+	g := &sameName{n: n, members: b.names[n], peers: make(peers, len(b.names[n]))}
+	for id, name := range g.members {
+		g.peers[id] = keyOf(name)
 	}
 	senders.seenPeers[length] = g.peers
 	senders.byLength[length] = g
@@ -284,8 +283,7 @@ func (senders *Senders) counted(g *sameName) (known bool) {
 	if g.byName && g.n > shortName {
 		senders.budget -= total
 	}
-	for _, o := range g.members {
-		name, _ := AgentName(o)
+	for _, name := range g.members {
 		if g.byName {
 			g.count[name]++
 			continue
@@ -299,22 +297,4 @@ func (senders *Senders) counted(g *sameName) (known bool) {
 		g.count[string(f.digest[:])]++
 	}
 	return g.known
-}
-
-// terminalsByLength is b's named terminals by their names' length, found once per senders.
-func (senders *Senders) terminalsByLength(b *Board) map[int][]model.Object {
-	if byLength, ok := senders.terminals[b.id]; ok {
-		return byLength
-	}
-	byLength := map[int][]model.Object{}
-	for _, o := range b.objects {
-		if o.Type != model.Terminal {
-			continue
-		}
-		if name, named := AgentName(o); named {
-			byLength[len(name)] = append(byLength[len(name)], o)
-		}
-	}
-	senders.terminals[b.id] = byLength
-	return byLength
 }
