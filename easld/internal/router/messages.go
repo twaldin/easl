@@ -109,7 +109,7 @@ func (r *Router) queueMessage(ctx context.Context, text string, terminal model.O
 	reads := mention.NewReads(board.InboxBytes)
 	revision := b.Revision()
 	labels := board.NewLabels()
-	for changes := 0; ; {
+	for changes, learnt := 0, 0; ; {
 		senders := board.NewSenders(labels)
 		targets := make([]map[string]any, len(mentions))
 		for i, m := range mentions {
@@ -146,7 +146,7 @@ func (r *Router) queueMessage(ctx context.Context, text string, terminal model.O
 						return nil, err
 					}
 					r.prepared = map[messageHold]preparedItem{{terminal.ID, message.ID, holdOrdinary}: {item, itemBytes, true, false}}
-					r.serveInbox(terminal.ID, b)
+					r.serveInboxKnowing(terminal.ID, b, labels)
 					r.prepared = nil
 					return r.messageResult(message, terminal, b, false), nil
 				}
@@ -154,6 +154,12 @@ func (r *Router) queueMessage(ctx context.Context, text string, terminal model.O
 		}
 		if changes == maxReadChanges {
 			return nil, fail(api.CodeUnavailable, "the files %s's mentions name kept changing while easl read them, so nothing was queued; send again", terminal.ID)
+		}
+		if senders.Unlearnt() {
+			if learnt == maxReadChanges {
+				return nil, fail(api.CodeUnavailable, "the sender's name or title kept changing while easl read it, so nothing was queued; send again")
+			}
+			learnt++
 		}
 		r.reg.Mu.Unlock()
 		r.fetch(reads, ctx)
@@ -461,7 +467,7 @@ func (r *Router) readInbox(messages []board.Message, tile string, b *board.Board
 	prepared := map[messageHold]preparedItem{}
 	revision := b.Revision()
 	ctx := h.conn.Context()
-	for changes := 0; ; {
+	for changes, learnt := 0, 0; ; {
 		if !h.conn.IsOpen() || ctx.Err() != nil {
 			r.letGo(messages, tile, h, wakeOnly)
 			r.serveInbox(tile, b)
@@ -481,7 +487,7 @@ func (r *Router) readInbox(messages []board.Message, tile string, b *board.Board
 		}
 		senders := board.NewSenders(labels)
 		complete, rendered := r.prepareBatch(messages, tile, b, wakeOnly, reads, senders, prepared)
-		if complete || changes == maxReadChanges {
+		if complete || changes == maxReadChanges || senders.Unlearnt() && learnt == maxReadChanges {
 			released := false
 			if !complete {
 				r.letGo(messages[rendered:], tile, h, wakeOnly)
@@ -491,9 +497,12 @@ func (r *Router) readInbox(messages []board.Message, tile string, b *board.Board
 			result, rest := r.inboxResult(messages, tile, b, h, wakeOnly, senders)
 			r.prepared = nil
 			if released || rest {
-				r.serveInbox(tile, b)
+				r.serveInboxKnowing(tile, b, labels)
 			}
 			return result, nil
+		}
+		if senders.Unlearnt() {
+			learnt++
 		}
 		r.reg.Mu.Unlock()
 		r.fetch(reads, ctx)
@@ -675,14 +684,18 @@ func (r *Router) inboxResult(messages []board.Message, tile string, b *board.Boa
 	return map[string]any{"messages": rendered}, released
 }
 
-// needsReads: rendering m reads files, git objects or long titles (its mentions), or names or
-// titles of its sender's not read under the lock (senders, for this lock hold), unless it was
-// rendered ahead.
+// needsReads: rendering m reads files, git objects or long titles (its mentions), unless it was
+// rendered ahead, or names or titles of its sender's not read under the lock (senders, for this
+// lock hold), rendered ahead or not.
 func (r *Router) needsReads(m board.Message, tile string, wakeOnly bool, b *board.Board, boards []*board.Board, senders *board.Senders) bool {
-	if _, ok := r.prepared[holdOf(tile, m, wakeOnly)]; ok {
+	if m.HTML != "" {
 		return false
 	}
-	return m.HTML == "" && (len(m.Mentions) > 0 || b.SenderUnclassified(m, boards, senders))
+	if b.SenderUnclassified(m, boards, senders) {
+		return true
+	}
+	_, prepared := r.prepared[holdOf(tile, m, wakeOnly)]
+	return !prepared && len(m.Mentions) > 0
 }
 
 // renderedBytes is item's size in an inbox batch, and whether it fits one alone. It stops
@@ -730,6 +743,11 @@ func boundedID(id string) string {
 // is answered by readInbox on its own connection's goroutine (Conn.Go, answerWoken), which
 // makes those reads with the lock let go; a connection closing takes none.
 func (r *Router) serveInbox(tile string, b *board.Board) {
+	r.serveInboxKnowing(tile, b, board.NewLabels())
+}
+
+// serveInboxKnowing is serveInbox knowing what labels learnt of senders' names and titles.
+func (r *Router) serveInboxKnowing(tile string, b *board.Board, labels *board.Labels) {
 	kept := r.inboxWaiters[:0]
 	for _, w := range r.inboxWaiters {
 		if w.conn.IsOpen() {
@@ -743,7 +761,7 @@ func (r *Router) serveInbox(tile string, b *board.Board) {
 	if _, restarting := r.restarts[tile]; restarting {
 		return
 	}
-	boards, senders := r.reg.SortedBoards(), board.NewSenders(board.NewLabels())
+	boards, senders := r.reg.SortedBoards(), board.NewSenders(labels)
 	for i := 0; i < len(r.inboxWaiters); {
 		w := r.inboxWaiters[i]
 		if w.tile != tile {
@@ -867,11 +885,14 @@ func (r *Router) htmlSend(encoded []byte, page string, b *board.Board, mayStartT
 // (`message`), with a reason by its bounded id alone. Waits on the receiver look again.
 func (r *Router) bounce(b *board.Board, bounce board.Bounce, reason string) {
 	boards := r.reg.SortedBoards()
+	// Named only by a bounce without reason: a reason's names the tile by its id.
 	receiver := bounce.Tile
-	if terminal, ok := b.Objects()[bounce.Tile]; ok {
-		receiver = board.Address(terminal, b, boards)
-	} else if bounce.Name != "" {
-		receiver = bounce.Name + "@" + board.BoardName(b.Root())
+	if reason == "" {
+		if terminal, ok := b.Objects()[bounce.Tile]; ok {
+			receiver = board.Address(terminal, b, boards)
+		} else if bounce.Name != "" {
+			receiver = bounce.Name + "@" + board.BoardName(b.Root())
+		}
 	}
 	for _, m := range bounce.Messages {
 		delete(r.messageHolds, messageHold{bounce.Tile, m.ID, holdOrdinary})

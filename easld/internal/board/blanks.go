@@ -7,16 +7,17 @@ import (
 
 	"github.com/twaldin/easl/easld/internal/measure"
 	"github.com/twaldin/easl/easld/internal/model"
+	"github.com/twaldin/easl/easld/internal/swiftjson"
 )
 
 // Labels is one call's (an inbox poll's, a prompt's, a serving of waiting polls') knowledge of
 // senders' names and titles too long to read under the registry's lock, learnt with it let go
-// (Learn): whether each is blank, and a digest of each name compared with another. It is known
-// by the string itself, its bytes and length, and holds those strings, so their bytes are no
-// other string's, until the call drops it.
+// (Learn): whether each is blank, its size escaped as JSON, and a digest of each name compared
+// with another. It is known by the string itself, its bytes and length, and holds those strings,
+// so their bytes are no other string's, until the call drops it or a Learn finds them no
+// longer met.
 type Labels struct {
-	blank  map[stringKey]knownBlank
-	digest map[stringKey]knownDigest
+	known map[stringKey]fact
 }
 
 type stringKey struct {
@@ -24,46 +25,82 @@ type stringKey struct {
 	n    int
 }
 
-type knownBlank struct {
-	s     string
-	blank bool
-}
-
-type knownDigest struct {
-	s   string
-	sum [sha256.Size]byte
+// fact is what is known of s: each of blank, escaped and digest once its has flag is set.
+type fact struct {
+	s                               string
+	hasBlank, hasEscaped, hasDigest bool
+	blank                           bool
+	escaped                         int
+	digest                          [sha256.Size]byte
 }
 
 func keyOf(s string) stringKey { return stringKey{unsafe.StringData(s), len(s)} }
 
 // NewLabels is a call's empty Labels.
-func NewLabels() *Labels {
-	return &Labels{blank: map[stringKey]knownBlank{}, digest: map[stringKey]knownDigest{}}
-}
+func NewLabels() *Labels { return &Labels{known: map[stringKey]fact{}} }
 
 // lockBudget is how many bytes of senders' names and titles one Senders, one lock hold, reads:
 // one past it waits for Learn.
 const lockBudget = 64 << 10
 
-// Learn learns, with no lock held, what senders could not read under it.
+// Learn learns, with no lock held, what senders could not read under it, and lets go of what
+// it knew that senders did not meet: a sender renamed meanwhile holds no string of its old
+// names.
 func (labels *Labels) Learn(senders *Senders) {
-	for k, s := range senders.unblanked {
-		labels.blank[k] = knownBlank{s, measure.IsBlank(s)}
+	known := make(map[stringKey]fact, len(senders.used)+len(senders.unlearnt))
+	for k := range senders.used {
+		if f, ok := labels.known[k]; ok {
+			known[k] = f
+		}
 	}
-	for k, s := range senders.undigested {
-		labels.digest[k] = knownDigest{s, sha256.Sum256(unsafe.Slice(unsafe.StringData(s), len(s)))}
+	for k, want := range senders.unlearnt {
+		f, ok := known[k]
+		if !ok {
+			f = labels.known[k]
+		}
+		f.s = want.s
+		if want.hasBlank && !f.hasBlank {
+			f.blank, f.hasBlank = measure.IsBlank(want.s), true
+		}
+		if want.hasEscaped && !f.hasEscaped {
+			f.escaped, f.hasEscaped = swiftjson.EscapedLen(want.s, true, InboxBytes), true
+		}
+		if want.hasDigest && !f.hasDigest {
+			f.digest, f.hasDigest = sha256.Sum256(unsafe.Slice(unsafe.StringData(want.s), len(want.s))), true
+		}
+		known[k] = f
 	}
+	labels.known = known
 }
 
 // Unlearnt: senders met a name or title it could not read under the lock (Learn learns it).
-func (senders *Senders) Unlearnt() bool {
-	return len(senders.unblanked) > 0 || len(senders.undigested) > 0
+func (senders *Senders) Unlearnt() bool { return len(senders.unlearnt) > 0 }
+
+// fact is what senders' Labels knows of s, s met.
+func (senders *Senders) fact(s string) (fact, stringKey) {
+	k := keyOf(s)
+	f, ok := senders.labels.known[k]
+	if ok {
+		senders.used[k] = true
+	}
+	return f, k
+}
+
+// later records that Learn is to learn what want asks of s.
+func (senders *Senders) later(k stringKey, s string, want fact) {
+	f := senders.unlearnt[k]
+	f.s = s
+	f.hasBlank = f.hasBlank || want.hasBlank
+	f.hasEscaped = f.hasEscaped || want.hasEscaped
+	f.hasDigest = f.hasDigest || want.hasDigest
+	senders.unlearnt[k] = f
 }
 
 // blank is whether s is blank (measure.IsBlank); known false: Learn learns it.
 func (senders *Senders) blank(s string) (blank, known bool) {
-	if e, ok := senders.labels.blank[keyOf(s)]; ok {
-		return e.blank, true
+	f, k := senders.fact(s)
+	if f.hasBlank {
+		return f.blank, true
 	}
 	if s == "" {
 		return true, true
@@ -77,8 +114,25 @@ func (senders *Senders) blank(s string) (blank, known bool) {
 		senders.budget -= len(s)
 		return measure.IsBlank(s), true
 	}
-	senders.unblanked[keyOf(s)] = s
+	senders.later(k, s, fact{hasBlank: true})
 	return false, false
+}
+
+// escaped is s's size escaped as JSON, or past InboxBytes when it is; known false: Learn
+// learns it.
+func (senders *Senders) escaped(s string) (n int, known bool) {
+	f, k := senders.fact(s)
+	switch {
+	case f.hasEscaped:
+		return f.escaped, true
+	case len(s) > InboxBytes:
+		return len(s), true
+	case len(s) <= senders.budget:
+		senders.budget -= len(s)
+		return swiftjson.EscapedLen(s, true, InboxBytes), true
+	}
+	senders.later(k, s, fact{hasEscaped: true})
+	return 0, false
 }
 
 // equal is a == b; known false: Learn learns their digests.
@@ -89,20 +143,20 @@ func (senders *Senders) equal(a, b string) (equal, known bool) {
 	if unsafe.StringData(a) == unsafe.StringData(b) {
 		return true, true
 	}
-	da, aKnown := senders.labels.digest[keyOf(a)]
-	db, bKnown := senders.labels.digest[keyOf(b)]
+	fa, ka := senders.fact(a)
+	fb, kb := senders.fact(b)
 	switch {
-	case aKnown && bKnown:
-		return da.sum == db.sum, true
+	case fa.hasDigest && fb.hasDigest:
+		return fa.digest == fb.digest, true
 	case len(a) <= senders.budget:
 		senders.budget -= len(a)
 		return a == b, true
 	}
-	if !aKnown {
-		senders.undigested[keyOf(a)] = a
+	if !fa.hasDigest {
+		senders.later(ka, a, fact{hasDigest: true})
 	}
-	if !bKnown {
-		senders.undigested[keyOf(b)] = b
+	if !fb.hasDigest {
+		senders.later(kb, b, fact{hasDigest: true})
 	}
 	return false, false
 }

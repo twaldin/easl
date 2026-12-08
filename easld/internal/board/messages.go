@@ -715,17 +715,18 @@ func (b *Board) InboxMessageReading(m Message, terminal string, boards []*Board,
 // lockBudget bytes of names and titles; a sender whose label or address turns on more is
 // unclassified, until its call's Labels learns them (Learn) with the lock let go.
 type Senders struct {
-	labels     *Labels
-	budget     int
-	bySender   map[string]sender
-	unblanked  map[stringKey]string
-	undigested map[stringKey]string
+	labels   *Labels
+	budget   int
+	bySender map[string]sender
+	// used: the strings whose facts it read; unlearnt: what Learn is to learn of others.
+	used     map[stringKey]bool
+	unlearnt map[stringKey]fact
 }
 
 // NewSenders is an empty Senders for one lock hold of the call labels serves.
 func NewSenders(labels *Labels) *Senders {
 	return &Senders{labels: labels, budget: lockBudget, bySender: map[string]sender{},
-		unblanked: map[stringKey]string{}, undigested: map[stringKey]string{}}
+		used: map[stringKey]bool{}, unlearnt: map[stringKey]fact{}}
 }
 
 type sender struct {
@@ -810,16 +811,25 @@ func (b *Board) senderOf(m Message, boards []*Board, senders *Senders) sender {
 		if !ok {
 			continue
 		}
+		// Its label and its address, naming it by its agent name, blank or not, each alone,
+		// escaped as JSON.
 		label, known := senders.label(tile)
+		labelSize, agentSize := 0, 0
+		if known {
+			labelSize, known = senders.escaped(label)
+		}
 		agent, named := AgentName(tile)
 		shared := false
-		if known && len(label) <= InboxBytes && named {
+		if known && labelSize <= InboxBytes && named {
 			shared, known = senders.nameShared(other, tile, agent)
+		}
+		if known && labelSize <= InboxBytes && named && !shared {
+			agentSize, known = senders.escaped(agent)
 		}
 		switch {
 		case !known:
 			s = sender{unclassified: true}
-		case len(label) > InboxBytes || named && !shared && len(agent) > InboxBytes:
+		case labelSize > InboxBytes || agentSize > InboxBytes:
 			s = sender{tooLong: true}
 		default:
 			address := tile.ID

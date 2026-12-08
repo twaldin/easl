@@ -2382,6 +2382,116 @@ func TestHugeNamesDifferingAtTheEndAreToldApartOffTheLock(t *testing.T) {
 	}
 }
 
+// A poll waiting when a prompt arrives from a sender titled 65,537 spaces, more than one lock
+// hold reads, takes it as the prompt learnt it: "hello" from "Terminal", never nothing.
+func TestAWaitingPollTakesAPromptsLearntLabel(t *testing.T) {
+	f := newFixture(t)
+	host := f.namedTerminal("", "")
+	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
+	other, _ := f.openBoard("other")
+	sender := f.namedTerminal("", other)
+	f.result("object.update", map[string]any{"id": sender, "props": map[string]any{"title": strings.Repeat(" ", 65537)}})
+	c := &conn{}
+	defer c.close()
+	if got := f.on(c, "agent.inbox", map[string]any{"tile": host, "waitMs": 5000.0}); got != nil {
+		t.Fatalf("the poll did not wait: %v", got)
+	}
+	f.result("agent.prompt", map[string]any{"target": host, "text": "hello", "caller": sender})
+	got := messagesOf(t, replied(t, c, "the waiting poll"))
+	if len(got) != 1 || got[0]["text"] != "hello" || got[0]["from"].(map[string]any)["name"] != "Terminal" {
+		t.Fatalf("the waiting poll took %v", got)
+	}
+}
+
+// renamedOnEveryRead renames sender to a new 1 MiB blank title each time the router lets the
+// lock go to read, up to 20 times; it is how many times it did.
+func renamedOnEveryRead(f *fixture, sender string) *atomic.Int32 {
+	var renames atomic.Int32
+	f.router.fetch = func(reads *mention.Reads, ctx context.Context) {
+		if n := renames.Add(1); n <= 20 {
+			f.result("object.update", map[string]any{"id": sender, "props": map[string]any{"title": strings.Repeat(" ", 1<<20+int(n))}})
+		}
+		reads.Fetch(ctx)
+	}
+	return &renames
+}
+
+// A sender whose 1 MiB blank title changes every time the lock is let go to learn it stops a
+// prompt and a poll after maxReadChanges passes: the prompt is refused, the poll answers.
+func TestASenderRenamedOnEveryReadStopsAtTheRetryLimit(t *testing.T) {
+	f := newFixture(t)
+	host := f.namedTerminal("", "")
+	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
+	other, _ := f.openBoard("other")
+	sender := f.namedTerminal("lead", other)
+	f.result("agent.prompt", map[string]any{"target": host, "text": "queued", "caller": sender})
+	f.result("object.update", map[string]any{"id": sender, "props": map[string]any{"name": nil, "title": strings.Repeat(" ", 1<<20)}})
+	renames := renamedOnEveryRead(f, sender)
+	if reply := f.call("agent.prompt", map[string]any{"target": host, "text": "hi", "caller": sender}); reply["ok"] == true {
+		t.Fatal("a prompt whose sender kept changing was queued")
+	}
+	if n := renames.Load(); n > maxReadChanges+1 {
+		t.Fatalf("the prompt let the lock go %d times", n)
+	}
+	renames.Store(0)
+	if _, got := pollInbox(f, host); len(got) != 0 {
+		t.Fatalf("the poll delivered %v", got)
+	}
+	if n := renames.Load(); n > maxReadChanges+1 {
+		t.Fatalf("the poll let the lock go %d times", n)
+	}
+}
+
+// 32 messages dropped for a sender renamed to 8 MiB, to a host whose name shares a 4 MiB
+// prefix with 15 others on its board: the drops never work out the host's address, and the
+// poll holds the lock under 20 ms.
+func TestDroppingOversizedMessagesNeverAddressesTheReceiver(t *testing.T) {
+	f := newFixture(t)
+	host := f.namedTerminal("", "")
+	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
+	other, _ := f.openBoard("other")
+	sender := f.namedTerminal("lead", other)
+	for i := range 32 {
+		f.result("agent.prompt", map[string]any{"target": host, "text": fmt.Sprintf("plain %d", i), "caller": sender})
+	}
+	prefix := strings.Repeat("h", 4<<20)
+	f.result("object.update", map[string]any{"id": host, "props": map[string]any{"name": prefix + "00"}})
+	for i := 1; i < 16; i++ {
+		f.namedTerminal(fmt.Sprintf("%s%02d", prefix, i), "")
+	}
+	f.result("object.update", map[string]any{"id": sender, "props": map[string]any{"name": strings.Repeat("n", 8<<20)}})
+	stall, got := pollInbox(f, host)
+	t.Logf("the poll held the lock %v", stall)
+	if !raceDetector && stall >= 20*time.Millisecond {
+		t.Fatalf("the poll held the lock %v", stall)
+	}
+	if len(got) != 0 || len(f.board.Messages(host)) != 0 {
+		t.Fatalf("delivered %d, %d still queued", len(got), len(f.board.Messages(host)))
+	}
+}
+
+// 32 messages whose sender is renamed to 240 KiB of U+0001, six times that escaped: the poll
+// drops all 32 holding the lock under 20 ms, the name's escaped size learnt once.
+func TestASenderNameThatEscapesPastABatchIsDroppedWithoutEncoding(t *testing.T) {
+	f := newFixture(t)
+	host := f.namedTerminal("", "")
+	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
+	other, _ := f.openBoard("other")
+	sender := f.namedTerminal("lead", other)
+	for i := range 32 {
+		f.result("agent.prompt", map[string]any{"target": host, "text": fmt.Sprintf("plain %d", i), "caller": sender})
+	}
+	f.result("object.update", map[string]any{"id": sender, "props": map[string]any{"name": strings.Repeat("\x01", 240<<10)}})
+	stall, got := pollInbox(f, host)
+	t.Logf("the poll held the lock %v", stall)
+	if !raceDetector && stall >= 20*time.Millisecond {
+		t.Fatalf("the poll held the lock %v", stall)
+	}
+	if len(got) != 0 || len(f.board.Messages(host)) != 0 {
+		t.Fatalf("delivered %d, %d still queued", len(got), len(f.board.Messages(host)))
+	}
+}
+
 // A sender renamed shorter while a poll reads leaves the batch room for more, but a message
 // past what was rendered ahead is never rendered at delivery: its file is not read under the
 // lock, and it waits for the next poll.
