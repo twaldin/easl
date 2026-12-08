@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -2123,6 +2124,100 @@ func TestASenderRenamedShortWhileAPollReadsKeepsItsMessage(t *testing.T) {
 	}))
 	if len(got) != 2 || got[0]["text"] != "first" || got[0]["from"].(map[string]any)["name"] != "latest" {
 		t.Fatalf("delivered %v", got)
+	}
+}
+
+// A message with a pinned git mention, skipped by a poll's ahead rendering while its sender was
+// past a batch, its sender renamed short while the poll reads another: its git read is not made
+// under the lock at delivery (the lock is held under 20 ms though git takes 120 ms), and the
+// next poll delivers it.
+func TestAShortRenamedSendersGitReadIsNotMadeUnderTheLock(t *testing.T) {
+	f := newFixture(t)
+	host := f.namedTerminal("", "")
+	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
+	other, _ := f.openBoard("other")
+	sender := f.namedTerminal("lead", other)
+	code := pinnedCode(f)
+	f.result("agent.prompt", map[string]any{"target": host, "text": "first", "caller": sender,
+		"mentions": []any{map[string]any{"object": code, "lines": map[string]any{"start": 1.0, "end": 1.0}}}})
+	f.result("object.update", map[string]any{"id": sender, "props": map[string]any{"name": strings.Repeat("n", 8<<20)}})
+	promptWithCode(f, host, "two.go")
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte("#!/bin/sh\nsleep 0.12\nexec "+git+" \"$@\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	entered, release := holdReads(f)
+	defer release()
+	c := &conn{}
+	defer c.close()
+	done := make(chan any, 1)
+	go func() {
+		done <- f.router.HandleConn(map[string]any{"id": "reading", "method": "agent.inbox", "params": map[string]any{"tile": host}}, c)
+	}()
+	waitFor(t, entered, "the poll's mention read")
+	f.result("object.update", map[string]any{"id": sender, "props": map[string]any{"name": "latest"}})
+	var reply any
+	stall := lockStall(f, host, func() {
+		release()
+		reply = <-done
+	})
+	if !raceDetector && stall >= 20*time.Millisecond {
+		t.Fatalf("delivery held the lock %v", stall)
+	}
+	got := messagesOf(t, reply.(map[string]any))
+	t.Logf("the poll delivered %d", len(got))
+	if len(got) == 0 {
+		next := &conn{}
+		defer next.close()
+		got = messagesOf(t, f.router.HandleConn(map[string]any{"id": "next", "method": "agent.inbox", "params": map[string]any{"tile": host}}, next).(map[string]any))
+	}
+	if len(got) == 0 || got[0]["text"] != "first" || got[0]["from"].(map[string]any)["name"] != "latest" {
+		t.Fatalf("delivered %v", got)
+	}
+}
+
+// mixedBlank is n bytes of whitespace, space, tab, U+00A0 and U+3000 in a seeded random order
+// that never repeats a run long enough for measure.IsBlank to compare instead of decode.
+func mixedBlank(n int) string {
+	ws := []string{" ", "\t", "\u00a0", "\u3000"}
+	random := rand.New(rand.NewPCG(3, 4))
+	var b strings.Builder
+	b.Grow(n)
+	for b.Len() < n-3 {
+		b.WriteString(ws[random.IntN(len(ws))])
+	}
+	return b.String()
+}
+
+// A sender's 24 MiB title or name of mixed whitespace is classified with the lock let go: an
+// unnamed sender so titled is "Terminal", its messages delivered; one so named and titled
+// "Lead" is "Lead". Either way the lock is held under 20 ms.
+func TestAMixedBlankHugeLabelIsClassifiedWithTheLockLetGo(t *testing.T) {
+	blank := mixedBlank(24 << 20)
+	for _, early := range []bool{false, true} {
+		_, reply, _, sender := renameWhilePolling(t, false, map[string]any{"title": blank}, early, 1<<30)
+		delivered := 0
+		for _, m := range messagesOf(t, reply) {
+			if from, _ := m["from"].(map[string]any); from["tile"] == sender && from["name"] == "Terminal" {
+				delivered++
+			}
+		}
+		if delivered != 31 {
+			t.Fatalf("early %v: delivered %d of 31 as Terminal", early, delivered)
+		}
+	}
+	f, _, _, sender := renameWhilePolling(t, true, map[string]any{"name": blank, "title": "Lead"}, false, 1<<30)
+	f.router.reg.Mu.Lock()
+	defer f.router.reg.Mu.Unlock()
+	for _, b := range f.router.reg.SortedBoards() {
+		if tile, ok := b.Objects()[sender]; ok && board.PromptLabel(tile) != "Lead" {
+			t.Fatalf("label %.20q", board.PromptLabel(tile))
+		}
 	}
 }
 

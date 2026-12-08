@@ -109,6 +109,7 @@ func (r *Router) queueMessage(ctx context.Context, text string, terminal model.O
 	reads := mention.NewReads(board.InboxBytes)
 	revision := b.Revision()
 	for changes := 0; ; {
+		var unclassified []string
 		targets := make([]map[string]any, len(mentions))
 		for i, m := range mentions {
 			target, err := promptMention(m, b, reads)
@@ -126,26 +127,30 @@ func (r *Router) queueMessage(ctx context.Context, text string, terminal model.O
 			if id != "" {
 				message.ID = id
 			}
-			boards := r.reg.SortedBoards()
-			if b.SenderTooLong(message, boards, nil) {
-				return nil, invalid("%s; nothing was queued", board.InboxBytesReason)
-			}
-			item := b.InboxMessageReading(message, terminal.ID, boards, reads, nil)
-			if reads.Complete() {
-				itemBytes, fits := renderedBytes(item)
-				if reads.Overflowed() || !fits {
+			boards, senders := r.reg.SortedBoards(), board.NewSenders(r.blanks)
+			if b.SenderUnclassified(message, boards, senders) {
+				unclassified = senders.Unclassified
+			} else {
+				if b.SenderTooLong(message, boards, senders) {
 					return nil, invalid("%s; nothing was queued", board.InboxBytesReason)
 				}
-				if ctx.Err() != nil {
-					return nil, errClosing
+				item := b.InboxMessageReading(message, terminal.ID, boards, reads, senders)
+				if reads.Complete() {
+					itemBytes, fits := renderedBytes(item)
+					if reads.Overflowed() || !fits {
+						return nil, invalid("%s; nothing was queued", board.InboxBytesReason)
+					}
+					if ctx.Err() != nil {
+						return nil, errClosing
+					}
+					if err := b.QueueMessage(message, terminal.ID); err != nil {
+						return nil, err
+					}
+					r.prepared = map[messageHold]preparedItem{{terminal.ID, message.ID, holdOrdinary}: {item, itemBytes, true, false}}
+					r.serveInbox(terminal.ID, b)
+					r.prepared = nil
+					return r.messageResult(message, terminal, b, false), nil
 				}
-				if err := b.QueueMessage(message, terminal.ID); err != nil {
-					return nil, err
-				}
-				r.prepared = map[messageHold]preparedItem{{terminal.ID, message.ID, holdOrdinary}: {item, itemBytes, true, false}}
-				r.serveInbox(terminal.ID, b)
-				r.prepared = nil
-				return r.messageResult(message, terminal, b, false), nil
 			}
 		}
 		if changes == maxReadChanges {
@@ -153,7 +158,9 @@ func (r *Router) queueMessage(ctx context.Context, text string, terminal model.O
 		}
 		r.reg.Mu.Unlock()
 		r.fetch(reads, ctx)
+		blank := board.ClassifyBlanks(unclassified)
 		r.reg.Mu.Lock()
+		r.blanks.Add(unclassified, blank)
 		if ctx.Err() != nil {
 			return nil, errClosing
 		}
@@ -474,7 +481,8 @@ func (r *Router) readInbox(messages []board.Message, tile string, b *board.Board
 			clear(prepared)
 			changes++
 		}
-		complete, rendered := r.prepareBatch(messages, tile, b, wakeOnly, reads, prepared)
+		senders := board.NewSenders(r.blanks)
+		complete, rendered := r.prepareBatch(messages, tile, b, wakeOnly, reads, senders, prepared)
 		if complete || changes == maxReadChanges {
 			released := false
 			if !complete {
@@ -491,7 +499,9 @@ func (r *Router) readInbox(messages []board.Message, tile string, b *board.Board
 		}
 		r.reg.Mu.Unlock()
 		r.fetch(reads, ctx)
+		blank := board.ClassifyBlanks(senders.Unclassified)
 		r.reg.Mu.Lock()
+		r.blanks.Add(senders.Unclassified, blank)
 		messages = r.stillHeld(messages, tile, b, h, protocol, wakeOnly)
 	}
 }
@@ -519,12 +529,16 @@ func (r *Router) deliverable(tile string, b *board.Board) error {
 
 // prepareBatch renders into prepared, through reads, the messages it lacks, in order, each
 // against a budget of its own, until the batch they make would end (complete) or a message
-// lacks reads, its size unknown until they are made: those after it are neither rendered nor
+// lacks reads, its size unknown until they are made, or its sender's label turns on a long
+// string not classified (in senders.Unclassified): those after it are neither rendered nor
 // read. rendered is how many messages lead the batch rendered.
-func (r *Router) prepareBatch(messages []board.Message, tile string, b *board.Board, wakeOnly bool, reads *mention.Reads, prepared map[messageHold]preparedItem) (complete bool, rendered int) {
-	boards, senders := r.reg.SortedBoards(), board.Senders{}
+func (r *Router) prepareBatch(messages []board.Message, tile string, b *board.Board, wakeOnly bool, reads *mention.Reads, senders *board.Senders, prepared map[messageHold]preparedItem) (complete bool, rendered int) {
+	boards := r.reg.SortedBoards()
 	size, count := len(`{"messages":[]}`), 0
 	for i, m := range messages {
+		if b.SenderUnclassified(m, boards, senders) {
+			return false, i
+		}
 		hold := holdOf(tile, m, wakeOnly)
 		p, ok := prepared[hold]
 		if !ok {
@@ -593,14 +607,22 @@ func (r *Router) letGo(messages []board.Message, tile string, h holder, wakeOnly
 // (released), free for the next poll; a message that cannot fit even alone is dropped with one
 // bounded outcome (dropUnfit), and the batch goes on.
 func (r *Router) inboxResult(messages []board.Message, tile string, b *board.Board, h holder, wakeOnly bool) (result map[string]any, released bool) {
-	boards, senders := r.reg.SortedBoards(), board.Senders{}
+	boards, senders := r.reg.SortedBoards(), board.NewSenders(r.blanks)
 	rendered := make([]any, 0, len(messages))
 	size := len(`{"messages":[]}`)
 	for i, m := range messages {
-		p, ok := r.prepared[holdOf(tile, m, wakeOnly)]
+		hold := holdOf(tile, m, wakeOnly)
+		if b.SenderUnclassified(m, boards, senders) {
+			// Its sender's label turns on a long name or title not classified: a poll
+			// classifies it with the lock let go.
+			r.letGo(messages[i:], tile, h, wakeOnly)
+			return map[string]any{"messages": rendered}, true
+		}
+		p, ok := r.prepared[hold]
 		if ok && p.item == nil && !b.SenderTooLong(m, boards, senders) {
 			// Rendered ahead as unfit, its sender's name then past a batch, renamed since: taken
-			// as not rendered ahead.
+			// as not rendered ahead, its reads, if any, made by a poll with the lock let go.
+			delete(r.prepared, hold)
 			ok = false
 		}
 		switch {
@@ -652,13 +674,13 @@ func (r *Router) inboxResult(messages []board.Message, tile string, b *board.Boa
 	return map[string]any{"messages": rendered}, released
 }
 
-// needsReads: rendering m reads files, git objects or long titles (its mentions), unless it was
-// rendered ahead.
+// needsReads: rendering m reads files, git objects or long titles (its mentions), or
+// classifies a long name or title its sender's label turns on, unless it was rendered ahead.
 func (r *Router) needsReads(m board.Message, tile string, wakeOnly bool) bool {
 	if _, ok := r.prepared[holdOf(tile, m, wakeOnly)]; ok {
 		return false
 	}
-	return m.HTML == "" && len(m.Mentions) > 0
+	return m.HTML == "" && (len(m.Mentions) > 0 || board.SenderLabelUnknown(m, r.reg.SortedBoards(), r.blanks))
 }
 
 // renderedBytes is item's size in an inbox batch, and whether it fits one alone. It stops
