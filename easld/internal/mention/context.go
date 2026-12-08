@@ -1,19 +1,15 @@
 package mention
 
 import (
-	"bufio"
-	"bytes"
 	"cmp"
 	"context"
 	"fmt"
-	"io"
 	"math"
 	"os"
 	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/twaldin/easl/easld/internal/measure"
 	"github.com/twaldin/easl/easld/internal/model"
@@ -48,15 +44,48 @@ const (
 // revision. caller is the terminal the context goes to ("" for none): a mention of it says
 // `(your terminal)`.
 func Resolve(m model.Mention, index int, b BoardView, caller string) Resolved {
+	return planMention(m, index, b, caller, make(codeBatch))()
+}
+
+// ResolveAll resolves mentions in order, sharing live file reads across their excerpts.
+func ResolveAll(mentions []model.Mention, index int, b BoardView, caller string) []Resolved {
+	if len(mentions) == 0 {
+		return nil
+	}
+	batch := make(codeBatch)
+	plans := make([]func() Resolved, len(mentions))
+	for i, m := range mentions {
+		plans[i] = planMention(m, index+i, b, caller, batch)
+	}
+	resolved := make([]Resolved, len(mentions))
+	for i, render := range plans {
+		resolved[i] = render()
+	}
+	return resolved
+}
+
+func planMention(m model.Mention, index int, b BoardView, caller string, batch codeBatch) func() Resolved {
 	t, err := DecodeTarget(m.Target)
 	if err != nil {
-		return Resolved{ID: m.ID, Ref: "canvas:" + m.ID, Label: m.Label}
+		return func() Resolved { return Resolved{ID: m.ID, Ref: "canvas:" + m.ID, Label: m.Label} }
 	}
-	objects := b.Objects()
 	edited := ""
 	if m.Edited {
 		edited = " (edited)"
 	}
+	var detail func() []string
+	switch t.Kind {
+	case "code":
+		render := planCodeExcerpt(t.Path, t.Side, t.Commit, &t.Lines, maxExcerptLines, b, batch)
+		detail = func() []string { return render("") }
+	case "group":
+		detail = planGroup(t.Objects, t.Name, index, edited, b, caller, batch)
+	}
+	return func() Resolved { return resolve(m, t, index, edited, b, caller, detail) }
+}
+
+func resolve(m model.Mention, t Target, index int, edited string, b BoardView, caller string, detail func() []string) Resolved {
+	objects := b.Objects()
 	n := "[" + itoa(index) + "]"
 	var lines []string
 	switch t.Kind {
@@ -70,7 +99,7 @@ func Resolve(m model.Mention, index int, b BoardView, caller string) Resolved {
 		}
 		lines = append(lines, fmt.Sprintf("%s code %s:%d-%d%s · tile %s%s%s%s", n, t.Path, t.Lines.Start, t.Lines.End, symbol, t.Object,
 			provenance(t.Object, t.Side, t.Commit, t.Diff != nil, b), diff, edited))
-		lines = append(lines, codeExcerpt(t.Path, t.Side, t.Commit, &t.Lines, maxExcerptLines, "", b)...)
+		lines = append(lines, detail()...)
 	case "dom":
 		textPart, pointPart := "", ""
 		if t.DOMText != nil {
@@ -115,7 +144,7 @@ func Resolve(m model.Mention, index int, b BoardView, caller string) Resolved {
 		}
 		lines = append(lines, terminalLines(text)...)
 	case "group":
-		lines = append(lines, groupLines(t.Objects, t.Name, index, edited, b, caller)...)
+		lines = append(lines, detail()...)
 	case "image":
 		file := measure.ImageFile(t.Path, b.Root())
 		extent := " (file unreadable)"
@@ -305,11 +334,11 @@ func excerpt(text codeRead, r model.LineRange, limit int, indent string, b Board
 		} else {
 			label = label[:5]
 		}
-		line := text.lines[number-text.first]
-		if !charge(b, len(indent)+len(marker)+len(label)+max(len(line), text.wide[number])) {
+		line := text.line(number)
+		if !charge(b, len(indent)+len(marker)+len(label)+max(len(line.text), line.wide)) {
 			return lines
 		}
-		lines = append(lines, indent+marker+label+line)
+		lines = append(lines, indent+marker+label+line.text)
 	}
 	if r.End > to {
 		lines = append(lines, indent+"    …")
@@ -325,25 +354,38 @@ func absolutePath(path, root string) string {
 	return strings.TrimSuffix(root, "/") + "/" + path
 }
 
-func codeExcerpt(path string, side, commit *string, r *model.LineRange, limit int, indent string, b BoardView) []string {
-	k := readKey{kind: readCode, path: path, root: b.Root()}
+func planCodeExcerpt(path string, side, commit *string, r *model.LineRange, limit int, b BoardView, batch codeBatch) func(string) []string {
+	k := readKey{kind: readCode}
+	var window codeWindow
+	budget := measure.MaxReadBytes
 	if commit != nil && (side == nil || *side != "new") {
-		k.commit, k.pinned = *commit, true
-	}
-	budget := 0
-	if v, ok := b.(reading); ok && !k.pinned {
-		budget = v.reads.budget
-	}
-	if budget > 0 {
+		k.path, k.root, k.commit, k.pinned = path, b.Root(), *commit, true
+	} else {
+		k.path = absolutePath(path, b.Root())
+		if v, ok := b.(reading); ok && v.reads.budget > 0 {
+			budget = v.reads.budget
+		}
 		start := 1
 		if r != nil {
 			start = max(1, r.Start)
 		}
 		// EOF may shorten the range and make room for context before its start.
-		k.line = max(1, start-contextLines)
-		k.end = min(start, measure.MaxReadBytes) + limit - 1
+		window = codeWindow{max(1, start-contextLines), min(start, measure.MaxReadBytes) + limit - 1}
 	}
-	got := read(b, k, func(ctx context.Context) codeRead { return codeLines(ctx, k, budget) })
+	source := batch.add(k, window)
+	k.line, k.end = window.first, window.last
+	return func(indent string) []string {
+		// A deferred fetch still needs the shared scan after this render returns.
+		if v, ok := b.(reading); !ok || v.reads.direct != nil {
+			defer source.release()
+		}
+		got := read(b, k, func(ctx context.Context) codeRead { return source.read(ctx, k, budget) })
+		return codeExcerpt(got, r, limit, indent, b)
+	}
+}
+
+// codeExcerpt formats the lines selected from Swift MentionContext.codeText's file or failure.
+func codeExcerpt(got codeRead, r *model.LineRange, limit int, indent string, b BoardView) []string {
 	if got.count == 0 {
 		return []string{indent + got.failure}
 	}
@@ -351,89 +393,6 @@ func codeExcerpt(path string, side, commit *string, r *model.LineRange, limit in
 		return excerpt(got, model.LineRange{Start: 1, End: got.count}, limit, indent, b)
 	}
 	return excerpt(got, *r, limit, indent, b)
-}
-
-func codeLines(ctx context.Context, k readKey, budget int) codeRead {
-	file := absolutePath(k.path, k.root)
-	if k.pinned {
-		if text, ok := textAtCommit(ctx, file, k.commit); ok {
-			lines := measure.SideLines(text)
-			return codeRead{first: 1, count: len(lines), lines: lines}
-		}
-		return codeRead{failure: "    (" + k.path + " is not readable at " + measure.CharPrefix(k.commit, 7) + ")"}
-	}
-	if budget > 0 {
-		if got, ok := codeWindow(ctx, file, k.line, k.end, budget); ok {
-			return got
-		}
-	} else if data, err := measure.ReadRegular(file); err == nil && utf8.Valid(data) {
-		lines := measure.SideLines(string(data))
-		return codeRead{first: 1, count: len(lines), lines: lines}
-	}
-	return codeRead{failure: "    (file unreadable: " + file + ")"}
-}
-
-// codeWindow checks the whole file as before, but keeps only lines an inbox excerpt can use.
-// An overlong line needs a byte count, not its contents.
-func codeWindow(ctx context.Context, file string, first, last, budget int) (codeRead, bool) {
-	f, err := measure.OpenRegular(file)
-	if err != nil {
-		return codeRead{}, false
-	}
-	defer f.Close()
-	src := &io.LimitedReader{R: f, N: measure.MaxReadBytes + 1}
-	s := bufio.NewScanner(src)
-	size := budget + 2 + utf8.UTFMax // CRLF and a rune split across buffers
-	s.Buffer(nil, size)
-	s.Split(func(data []byte, eof bool) (int, []byte, error) {
-		if i := bytes.IndexByte(data, '\n'); i >= 0 {
-			return i + 1, data[:i+1], nil
-		}
-		if eof || len(data) == size {
-			end := len(data)
-			if !eof {
-				for i := end - utf8.UTFMax + 1; i < end; i++ {
-					if !utf8.FullRune(data[i:]) {
-						end = i
-						break
-					}
-				}
-			}
-			if end > 0 {
-				return end, data[:end], nil
-			}
-		}
-		return 0, nil, nil
-	})
-	out := codeRead{first: first}
-	newLine := true
-	for s.Scan() {
-		frag := s.Bytes()
-		if ctx.Err() != nil || !utf8.Valid(frag) {
-			return codeRead{}, false
-		}
-		endsLine := frag[len(frag)-1] == '\n'
-		if newLine {
-			out.count++
-			if out.count >= first && out.count <= last {
-				if endsLine {
-					frag = bytes.TrimSuffix(frag[:len(frag)-1], []byte{'\r'})
-				}
-				var line string
-				if len(frag) > budget {
-					if out.wide == nil {
-						out.wide = make(map[int]int)
-					}
-					out.wide[out.count] = len(frag)
-				} else {
-					line = string(frag)
-				}
-				out.lines = append(out.lines, line)
-			}
-		}
-		newLine = endsLine
-	}
-	return out, s.Err() == nil && src.N > 0
 }
 
 // imageSize is an image file's natural size (measure.ImageNaturalSize), read through Reads.
@@ -522,10 +481,17 @@ type noteRead struct {
 }
 
 type codeRead struct {
-	first, count int // lines starts at first, count includes lines outside the window
-	lines        []string
-	wide         map[int]int // minimum byte counts of overlong lines, without their text
-	failure      string
+	count   int
+	lines   []string         // pinned text, in full
+	window  map[int]codeLine // live text, only at requested line numbers
+	failure string
+}
+
+func (c codeRead) line(number int) codeLine {
+	if c.lines != nil {
+		return codeLine{text: c.lines[number-1]}
+	}
+	return c.window[number]
 }
 
 type imageRead struct {
@@ -648,10 +614,9 @@ type contextRead struct {
 }
 
 func contextBody(mentions []model.Mention, b BoardView, caller string) string {
-	resolved := make([]Resolved, len(mentions))
+	resolved := ResolveAll(mentions, 1, b, caller)
 	targets := make([]map[string]any, len(mentions))
 	for i, m := range mentions {
-		resolved[i] = Resolve(m, i+1, b, caller)
 		targets[i] = m.Target
 	}
 	return body(resolved, b, targets)
@@ -1472,9 +1437,9 @@ func groupTarget(id string, b BoardView) ([]string, bool) {
 	return present, len(present) > 0
 }
 
-// groupLines is MentionContext.groupLines: each member (nested groups' members under it) with
-// a cut of its content, then the arrows among them.
-func groupLines(ids []string, name *string, index int, edited string, b BoardView, caller string) []string {
+// planGroup is MentionContext.groupLines: each member (nested groups' members under it) with
+// a cut of its content, then the arrows among them. Plan the shown members' file reads first.
+func planGroup(ids []string, name *string, index int, edited string, b BoardView, caller string, batch codeBatch) func() []string {
 	objects := b.Objects()
 	var group *model.Object
 	for _, o := range sortedObjects(b) {
@@ -1494,11 +1459,10 @@ func groupLines(ids []string, name *string, index int, edited string, b BoardVie
 	if group != nil {
 		head += " · group " + group.ID
 	}
-	lines := []string{head + edited}
-
 	type entry struct {
 		object model.Object
 		depth  int
+		code   func(string) (string, []string)
 	}
 	var entries []entry
 	seen := map[string]bool{}
@@ -1513,7 +1477,7 @@ func groupLines(ids []string, name *string, index int, edited string, b BoardVie
 			if !ok {
 				continue
 			}
-			entries = append(entries, entry{o, depth})
+			entries = append(entries, entry{object: o, depth: depth})
 			if o.Type == model.Group {
 				if members, ok := groupMembers(o.Props); ok {
 					walk(members, depth+1)
@@ -1584,41 +1548,55 @@ func groupLines(ids []string, name *string, index int, edited string, b BoardVie
 		}
 	}
 	shown := listed[:min(len(listed), budget)]
-	room := budget - len(shown)
-	cutTexts := 0
-	for _, e := range shown {
-		indent := "    " + strings.Repeat("  ", e.depth)
-		suffix, detail := memberDetail(e.object, indent, b)
-		lines = append(lines, indent+"- "+describe(e.object, b, caller, arrowIDs)+suffix)
-		if len(detail) <= room {
-			for _, d := range detail {
-				lines = append(lines, clip(d, groupLineChars))
+	for i := range shown {
+		if shown[i].object.Type == model.Code {
+			shown[i].code = planCodeMember(shown[i].object, b, batch)
+		}
+	}
+	return func() []string {
+		lines := []string{head + edited}
+		room := budget - len(shown)
+		cutTexts := 0
+		for _, e := range shown {
+			indent := "    " + strings.Repeat("  ", e.depth)
+			var suffix string
+			var detail []string
+			if e.code != nil {
+				suffix, detail = e.code(indent)
+			} else {
+				suffix, detail = memberDetail(e.object, indent, b)
 			}
-			room -= len(detail)
-		} else {
-			cutTexts++
+			lines = append(lines, indent+"- "+describe(e.object, b, caller, arrowIDs)+suffix)
+			if len(detail) <= room {
+				for _, d := range detail {
+					lines = append(lines, clip(d, groupLineChars))
+				}
+				room -= len(detail)
+			} else {
+				cutTexts++
+			}
 		}
-	}
-	cutMembers := len(listed) - len(shown)
-	if len(arrowLines) > 0 {
-		lines = append(lines, "    arrows among them:")
-		lines = append(lines, arrowLines...)
-	}
-	var cut []string
-	if cutTexts > 0 {
-		cut = append(cut, fmt.Sprintf("the text of %d member%s", cutTexts, plural(cutTexts)))
-	}
-	if cutMembers > 0 {
-		cut = append(cut, fmt.Sprintf("%d more member%s", cutMembers, plural(cutMembers)))
-	}
-	if len(cut) > 0 {
-		more := "easl get <id>"
-		if group != nil {
-			more = "easl get " + group.ID + " --as graph"
+		cutMembers := len(listed) - len(shown)
+		if len(arrowLines) > 0 {
+			lines = append(lines, "    arrows among them:")
+			lines = append(lines, arrowLines...)
 		}
-		lines = append(lines, "    (left out to keep this short: "+strings.Join(cut, " and ")+"; read them with "+more+")")
+		var cut []string
+		if cutTexts > 0 {
+			cut = append(cut, fmt.Sprintf("the text of %d member%s", cutTexts, plural(cutTexts)))
+		}
+		if cutMembers > 0 {
+			cut = append(cut, fmt.Sprintf("%d more member%s", cutMembers, plural(cutMembers)))
+		}
+		if len(cut) > 0 {
+			more := "easl get <id>"
+			if group != nil {
+				more = "easl get " + group.ID + " --as graph"
+			}
+			lines = append(lines, "    (left out to keep this short: "+strings.Join(cut, " and ")+"; read them with "+more+")")
+		}
+		return lines
 	}
-	return lines
 }
 
 func plural(n int) string {
@@ -1649,24 +1627,30 @@ func arrowLine(arrow model.Object, spec arrowSpec, b BoardView) string {
 	return end(spec.from) + " → " + end(spec.to) + label + relationText(spec.relation) + " · arrow " + arrow.ID
 }
 
+func planCodeMember(object model.Object, b BoardView, batch codeBatch) func(string) (string, []string) {
+	if path, r, commit, ok := codeMentionOf(object, b); ok {
+		render := planCodeExcerpt(path, nil, commit, &r, groupExcerptLines, b, batch)
+		return func(indent string) (string, []string) {
+			suffix := fmt.Sprintf(" · lines %d-%d%s", r.Start, r.End, provenance(object.ID, nil, commit, false, b))
+			return suffix, render(indent)
+		}
+	}
+	path, ok := nonEmpty(object.Props, "path")
+	if !ok {
+		return nil
+	}
+	var commit *string
+	if c, ok := nonEmpty(object.Props, "pinnedCommit"); ok {
+		commit = &c
+	}
+	render := planCodeExcerpt(path, nil, commit, nil, groupExcerptLines, b, batch)
+	return func(indent string) (string, []string) { return "", render(indent) }
+}
+
 // memberDetail is MentionContext.memberDetail: what a group mention adds to a member's line
 // (suffix) and under it.
 func memberDetail(object model.Object, indent string, b BoardView) (string, []string) {
 	switch object.Type {
-	case model.Code:
-		if path, r, commit, ok := codeMentionOf(object, b); ok {
-			suffix := fmt.Sprintf(" · lines %d-%d%s", r.Start, r.End, provenance(object.ID, nil, commit, false, b))
-			return suffix, codeExcerpt(path, nil, commit, &r, groupExcerptLines, indent, b)
-		}
-		path, ok := nonEmpty(object.Props, "path")
-		if !ok {
-			return "", nil
-		}
-		var commit *string
-		if c, ok := nonEmpty(object.Props, "pinnedCommit"); ok {
-			commit = &c
-		}
-		return "", codeExcerpt(path, nil, commit, nil, groupExcerptLines, indent, b)
 	case model.Note:
 		markdown, ok := str(object.Props, "markdown")
 		if !ok {

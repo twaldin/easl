@@ -88,10 +88,7 @@ func (b *Board) Drain(peek bool, caller, prompt string, includeTray bool) ([]men
 	} else if includeTray {
 		staged = b.tray
 	}
-	var resolved []mention.Resolved
-	for i, m := range staged {
-		resolved = append(resolved, mention.Resolve(m, i+1, b, caller))
-	}
+	resolved := mention.ResolveAll(staged, 1, b, caller)
 	var blocks []string
 	if len(resolved) > 0 {
 		targets := make([]map[string]any, len(staged))
@@ -271,10 +268,9 @@ func (b *Board) resolveHandoffs(caller string, index int) ([]mention.Resolved, [
 // the block header naming that sender (or header, a board's own; "" for none): what a drain
 // gives a hand-off and agent.inbox a message.
 func (b *Board) handoffBlock(mentions []model.Mention, sender, fromName string, hasName bool, header, caller string, index int) ([]mention.Resolved, string) {
-	part := make([]mention.Resolved, 0, len(mentions))
+	part := mention.ResolveAll(mentions, index, b, caller)
 	targets := make([]map[string]any, len(mentions))
 	for i, m := range mentions {
-		part = append(part, mention.Resolve(m, index+len(part), b, caller))
 		targets[i] = m.Target
 	}
 	if header == "" {
