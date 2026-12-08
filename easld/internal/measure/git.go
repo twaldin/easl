@@ -108,19 +108,37 @@ func RunGitContext(parent context.Context, args []string, dir string, allowed []
 		}
 		<-stderrDone
 	}()
+	exited := make(chan struct{})
+	go func() {
+		defer close(exited)
+		awaitExit(cmd.Process.Pid)
+	}()
 	// Until its output ends (git, and every helper holding it, done), ctx ends, or it outgrows
-	// maxOutput. Then git's process group is killed while git is not yet reaped (Wait is last),
-	// so the group id is still git's; a helper that left the group and keeps the output open is
-	// let go of after a second.
+	// maxOutput; then until git exits, or ctx ends. git's process group is killed on overflow,
+	// on ctx's end, or when its output is still open, always while git is not yet reaped
+	// (awaitExit leaves it to Wait, last), so the group id is still git's; a helper that left
+	// the group and keeps the output open is let go of after a second.
+	killed := false
+	kill := func() {
+		if !killed {
+			killed = true
+			signalGroup(cmd.Process.Pid)
+		}
+	}
 	select {
 	case <-drained:
 	case <-ctx.Done():
 	case <-overflow:
 	}
 	select {
+	case <-overflow:
+		kill()
+	default:
+	}
+	select {
 	case <-drained:
 	default:
-		signalGroup(cmd.Process.Pid)
+		kill()
 		select {
 		case <-drained:
 		case <-time.After(time.Second):
@@ -129,16 +147,13 @@ func RunGitContext(parent context.Context, args []string, dir string, allowed []
 			<-drained
 		}
 	}
-	waited := make(chan error, 1)
-	go func() { waited <- cmd.Wait() }()
 	select {
-	case err = <-waited:
+	case <-exited:
 	case <-ctx.Done():
-		// Its output closed, git itself still runs: it alone is killed (os.Process knows
-		// whether it was reaped meanwhile).
-		cmd.Process.Kill()
-		err = <-waited
+		kill()
+		<-exited
 	}
+	err = cmd.Wait()
 	if stdout.over {
 		return nil, &GitError{Kind: "outputTooLarge"}
 	}

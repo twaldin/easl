@@ -41,12 +41,18 @@ func TestHungGitIsStopped(t *testing.T) {
 	}
 }
 
-// helperGit puts a git on PATH that starts a helper holding its output open, writes the
-// helper's pid to a file, and exits; the returned func is that pid once written.
-func helperGit(t *testing.T) func() int {
+// helperGit puts a git on PATH that starts a helper in its group, writes the helper's pid to
+// a file, and exits; the returned func is that pid once written. closesOutput: git first sends
+// its output (the helper's too) to /dev/null, then runs on beside the helper; otherwise the
+// helper holds git's output open.
+func helperGit(t *testing.T, closesOutput bool) func() int {
 	bin := t.TempDir()
 	pidFile := filepath.Join(bin, "helper.pid")
-	if err := os.WriteFile(filepath.Join(bin, "git"), []byte("#!/bin/sh\nsleep 30 &\necho $! > \""+pidFile+".tmp\"\nmv \""+pidFile+".tmp\" \""+pidFile+"\"\nexit 0\n"), 0o755); err != nil {
+	script := "#!/bin/sh\nsleep 30 &\necho $! > \"" + pidFile + ".tmp\"\nmv \"" + pidFile + ".tmp\" \"" + pidFile + "\"\nexit 0\n"
+	if closesOutput {
+		script = "#!/bin/sh\nexec >/dev/null 2>&1\nsleep 30 &\necho $! > \"" + pidFile + ".tmp\"\nmv \"" + pidFile + ".tmp\" \"" + pidFile + "\"\nexec sleep 30\n"
+	}
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
@@ -77,7 +83,7 @@ func gone(t *testing.T, pid int) {
 // A git run cancelled after git exited, while a helper it started still holds its output open,
 // returns at once and kills that helper.
 func TestACancelledGitKillsAHelperHoldingItsOutput(t *testing.T) {
-	helper := helperGit(t)
+	helper := helperGit(t, false)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
@@ -99,10 +105,53 @@ func TestACancelledGitKillsAHelperHoldingItsOutput(t *testing.T) {
 	gone(t, pid)
 }
 
+// A git run cancelled while git, its output closed, runs on beside a helper in its group
+// kills that helper too.
+func TestACancelledGitKillsItsGroupAfterItsOutputCloses(t *testing.T) {
+	helper := helperGit(t, true)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := RunGitContext(ctx, []string{"remote"}, t.TempDir(), nil, 0, 0)
+		done <- err
+	}()
+	pid := helper()
+	time.Sleep(50 * time.Millisecond) // git's output is closed; git and its helper run
+	cancel()
+	err := <-done
+	var failure *GitError
+	if !errors.As(err, &failure) || failure.Kind != "cancelled" {
+		t.Fatalf("got %v", err)
+	}
+	gone(t, pid)
+}
+
+// A git outgrowing its output limit after closing its stderr is stopped at the limit, not
+// left blocked on the pipe until its timeout.
+func TestOutputPastItsLimitWithStderrClosedStopsGitAtOnce(t *testing.T) {
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte("#!/bin/sh\nexec 2>&-\nexec head -c 50000000 /dev/zero\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	saved := gitTimeout
+	gitTimeout = 5 * time.Second
+	t.Cleanup(func() { gitTimeout = saved })
+	started := time.Now()
+	_, err := RunGit([]string{"remote"}, t.TempDir(), nil, 1024, 0)
+	var failure *GitError
+	if !errors.As(err, &failure) || failure.Kind != "outputTooLarge" {
+		t.Fatalf("got %v", err)
+	}
+	if took := time.Since(started); took > time.Second {
+		t.Fatalf("stopped after %v", took)
+	}
+}
+
 // A git run whose helper keeps its output open after git exits is ended at its timeout,
 // helper and all.
 func TestAGitWhoseHelperHoldsItsOutputEndsAtItsTimeout(t *testing.T) {
-	helper := helperGit(t)
+	helper := helperGit(t, false)
 	saved := gitTimeout
 	gitTimeout = 200 * time.Millisecond
 	t.Cleanup(func() { gitTimeout = saved })
@@ -117,7 +166,7 @@ func TestAGitWhoseHelperHoldsItsOutputEndsAtItsTimeout(t *testing.T) {
 // git's process group is signalled only while git is not yet reaped, so its id is still the
 // group's; nothing the run started outlives it.
 func TestGitsGroupIsSignalledBeforeGitIsReaped(t *testing.T) {
-	helper := helperGit(t)
+	helper := helperGit(t, false)
 	saved := signalGroup
 	t.Cleanup(func() { signalGroup = saved })
 	var unreaped []bool

@@ -699,14 +699,20 @@ func (b *Board) RefreshSender(m Message, item map[string]any, boards []*Board) (
 	from, name, hasName := b.inboxSender(m, boards)
 	old, _ := item["from"].(map[string]any)
 	context, _ := item["context"].(string)
-	// The block's opening line and header, as rendered with the sender item names (a sender
-	// still found has a board), matched whole: a name may hold line breaks.
+	// The header names the sender only when the message has a mention block and a terminal
+	// sent it; it changed only when that sender's name did. Then the block's opening line and
+	// header, as rendered with the sender item names (a sender still found has a board), are
+	// matched whole: a name may hold line breaks.
 	oldName, _ := old["name"].(string)
 	_, oldHasName := old["board"]
-	open := mention.BlockOpen(b, m.From) + "\n"
-	was := open + messageHeader(m.From, oldName, oldHasName)
-	now := open + messageHeader(m.From, name, hasName)
-	headerChanged := was != now && strings.HasPrefix(context, was)
+	headerChanged := false
+	var was, now string
+	if context != "" && m.From != "" && (oldName != name || oldHasName != hasName) {
+		open := mention.BlockOpen(b, m.From) + "\n"
+		was = open + messageHeader(m.From, oldName, oldHasName)
+		now = open + messageHeader(m.From, name, hasName)
+		headerChanged = strings.HasPrefix(context, was)
+	}
 	if maps.Equal(from, old) && !headerChanged {
 		return item, false
 	}

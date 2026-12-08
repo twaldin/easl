@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1936,6 +1937,42 @@ func TestAMultilineSenderNamesHeaderIsReplacedWhole(t *testing.T) {
 	context := got[0]["context"].(string)
 	if strings.Count(context, "to its prompt to you") != 1 || !strings.Contains(context, "\"Build\nShip\" to its prompt to you") || strings.Contains(context, "Release") {
 		t.Fatalf("context %s", context)
+	}
+}
+
+// A sender renamed to 2 MiB while a poll reads costs its plain messages no header at
+// delivery: they have no mention block, so delivery neither builds one nor stalls the lock.
+func TestASendersHugeRenameBuildsNoHeaderForItsPlainMessages(t *testing.T) {
+	f := newFixture(t)
+	host := f.namedTerminal("", "")
+	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
+	other, _ := f.openBoard("other")
+	sender := f.namedTerminal("lead", other)
+	for i := range 24 {
+		f.result("agent.prompt", map[string]any{"target": host, "text": fmt.Sprintf("plain %d", i), "caller": sender})
+	}
+	promptWithCode(f, host, "two.go")
+	entered, release := holdReads(f)
+	defer release()
+	c := &conn{}
+	defer c.close()
+	done := make(chan any, 1)
+	go func() {
+		done <- f.router.HandleConn(map[string]any{"id": "reading", "method": "agent.inbox", "params": map[string]any{"tile": host}}, c)
+	}()
+	waitFor(t, entered, "the poll's mention read")
+	f.result("object.update", map[string]any{"id": sender, "props": map[string]any{"name": strings.Repeat("n", 2<<20)}})
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	stall := lockStall(f, host, func() {
+		release()
+		<-done
+	})
+	runtime.ReadMemStats(&after)
+	allocated := after.TotalAlloc - before.TotalAlloc
+	t.Logf("delivery held the lock %v and allocated %d MiB", stall, allocated>>20)
+	if stalled(stall) || allocated > 64<<20 {
+		t.Fatalf("delivery held the lock %v and allocated %d MiB", stall, allocated>>20)
 	}
 }
 
