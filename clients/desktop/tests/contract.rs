@@ -1,6 +1,6 @@
 use easl_desktop::{
-    Ask, AskOption, BoardSnapshot, Camera, Frame, Kind, Scene, TransportError, decode_reply,
-    read_reply,
+    Ask, AskContext, AskOption, BoardSnapshot, Camera, Frame, Kind, Scene, TransportError,
+    decode_reply, read_reply,
 };
 use serde_json::{Value, json};
 use std::{
@@ -231,6 +231,7 @@ fn open(
         model: model.map(Into::into),
         frame,
         options: vec![],
+        context: vec![],
         expires_at: None,
     }
 }
@@ -327,13 +328,27 @@ fn projects_open_asks_before_the_scene_drops_what_it_cannot_draw() {
 }
 
 #[test]
-fn projects_ask_options_recommendation_and_expiry_from_board_get() {
+fn projects_ask_options_recommendation_context_and_expiry_from_board_get() {
     // A question as easld's board.get returns it after `object.create`.
     let asked = json!({
         "createdAt": 818444297.2266951, "createdBy": {"kind": "user"},
         "frame": {"h": 344, "w": 460, "x": 0, "y": 0}, "id": "obj_asked",
         "props": {
             "asker": {"host": "mini", "name": "cos"}, "expiresAt": "2999-01-01T00:00:00Z",
+            "context": [
+                {"object": "obj_builder"},
+                7,
+                {"url": "https://example.com", "object": "obj_builder"},
+                {"object": "not an id"},
+                {"url": "https://example.com", "lines": null},
+                {"path": "notes/skip", "lines": {"start": 2, "end": 1}},
+                {"path": "notes/skip", "lines": {"start": 1.5, "end": 3}},
+                {"path": "notes/skip", "extra": true},
+                {"url": "https://example.com/one"},
+                {"path": "notes/one"},
+                {"path": "notes/two", "lines": {"start": 8, "end": 12}},
+                {"path": "notes/three", "lines": {"start": 2, "end": 2}},
+            ],
             "options": [
                 {"id": "now", "label": "Ship now", "why": "the fix is small"},
                 {"id": "later", "label": "After #28"},
@@ -347,7 +362,8 @@ fn projects_ask_options_recommendation_and_expiry_from_board_get() {
     plain["frame"]["y"] = json!(400);
     let props = plain["props"].as_object_mut().unwrap();
     props.remove("recommended");
-    props.remove("expiresAt");
+    props.insert("expiresAt".into(), json!("2999-01-01T00:00:00.125-05:30"));
+    props.remove("context");
     // As easld reads options: an entry without a string id and label is skipped, not its siblings.
     let mut mixed = asked.clone();
     mixed["id"] = json!("obj_mixed");
@@ -363,12 +379,14 @@ fn projects_ask_options_recommendation_and_expiry_from_board_get() {
         {"id": "now", "label": "Ship now", "why": "the fix is small", "extra": true},
     ]);
     mixed["props"]["recommended"] = json!("later");
+    mixed["props"]["expiresAt"] = json!("2999-02-30T00:00:00Z");
     let mut malformed = asked.clone();
     malformed["id"] = json!("obj_malformed");
     malformed["frame"]["y"] = json!(1200);
     malformed["props"]["options"] = json!({"id": "now", "label": "Ship now"});
     malformed["props"]["recommended"] = json!(["now"]);
     malformed["props"]["expiresAt"] = json!(1);
+    malformed["props"]["context"] = json!({"object": "obj_builder"});
     let scene = Scene::from_snapshot(decode(reply(vec![malformed, mixed, plain, asked])).unwrap());
 
     let option = |label: &str, why: Option<&str>, recommended: bool| AskOption {
@@ -388,8 +406,23 @@ fn projects_ask_options_recommendation_and_expiry_from_board_get() {
         ]
     );
     assert_eq!(asked.expires_at.as_deref(), Some("2999-01-01T00:00:00Z"));
+    assert_eq!(
+        asked.context,
+        [
+            AskContext::Object("obj_builder".into()),
+            AskContext::Text("https://example.com/one".into()),
+            AskContext::Text("notes/one".into()),
+            AskContext::Text("notes/two:8-12".into()),
+            AskContext::Text("notes/three:2".into()),
+        ]
+    );
     assert!(plain.options.iter().all(|option| !option.recommended));
-    assert_eq!((plain.options.len(), &plain.expires_at), (2, &None));
+    assert_eq!(plain.options.len(), 2);
+    assert_eq!(
+        plain.expires_at.as_deref(),
+        Some("2999-01-01T00:00:00.125-05:30")
+    );
+    assert!(plain.context.is_empty());
     assert_eq!(
         mixed.options,
         [
@@ -397,7 +430,9 @@ fn projects_ask_options_recommendation_and_expiry_from_board_get() {
             option("Ship now", Some("the fix is small"), false),
         ]
     );
+    assert_eq!(mixed.expires_at, None);
     assert_eq!((malformed.options.len(), &malformed.expires_at), (0, &None));
+    assert!(malformed.context.is_empty());
 }
 
 #[test]
