@@ -850,10 +850,10 @@ func (t *frameTree) meetsExtent(e extent) bool {
 }
 
 // contains: one of the tree's frames holds the point as the render takes it
-// (rectContainsPoint: its right and bottom edges, and any frame of no extent, hold none);
-// nodes are passed over by their extents, edges included.
+// (rectContainsPoint: its right and bottom edges, and any frame of no extent, hold none); a
+// node is passed over when its extent, right and bottom edges left out likewise, misses it.
 func (t *frameTree) contains(x, y float64) bool {
-	if !t.bounds.meets(extent{x, y, x, y}) {
+	if x < t.bounds.minX || x >= t.bounds.maxX || y < t.bounds.minY || y >= t.bounds.maxY {
 		return false
 	}
 	if t.low == nil {
