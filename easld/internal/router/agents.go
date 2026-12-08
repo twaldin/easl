@@ -416,7 +416,9 @@ func (r *Router) wait(id any, p map[string]any, c Conn) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	r.noteIntegrationGone(b, terminal.ID)
+	if r.noteIntegrationGone(b, terminal.ID) {
+		return nil, agentExited(terminal)
+	}
 	w := &waiter{id: id, conn: c, tile: terminal.ID, until: until, firstReportDeadline: time.Now().Add(r.FirstReportGrace), finished: make(chan struct{})}
 	if reply := r.reply(w, b, false); reply != nil {
 		c.Send(reply)
@@ -510,6 +512,21 @@ func formatSeconds(d time.Duration) string {
 	return strconv.FormatFloat(d.Seconds(), 'f', -1, 64)
 }
 
+// terminalGone: a committed step deleted terminal tile, so the waits on it are answered.
+func (r *Router) terminalGone(b *board.Board, tile string) {
+	delete(r.pendingPrompts, tile)
+	for _, w := range append([]*waiter(nil), r.waiters...) {
+		if w.tile != tile {
+			continue
+		}
+		if reply := r.reply(w, b, false); reply != nil {
+			w.conn.Send(reply)
+			r.remove(w)
+			r.finish(w)
+		}
+	}
+}
+
 func (r *Router) observe(b *board.Board, e model.Event) {
 	var tile string
 	exited := false
@@ -523,9 +540,6 @@ func (r *Router) observe(b *board.Board, e model.Event) {
 		if exited || state == "working" || state == "blocked" {
 			delete(r.pendingPrompts, tile)
 		}
-	case board.EventObjectDeleted:
-		tile, _ = data["id"].(string)
-		delete(r.pendingPrompts, tile)
 	default:
 		return
 	}
@@ -724,10 +738,8 @@ func (r *Router) executePrompt(p map[string]any) (any, error) {
 		return nil, restartingFailure(terminal.ID)
 	}
 	// A message integration killed since it last reported is found here, before anything is
-	// queued for it or typed into the shell it left behind.
-	r.noteIntegrationGone(b, terminal.ID)
-	terminal = b.Objects()[terminal.ID]
-	if b.AgentExited(terminal.ID) {
+	// queued for it or typed into the shell it left behind; this prompt is refused either way.
+	if r.noteIntegrationGone(b, terminal.ID) || b.AgentExited(terminal.ID) {
 		return nil, agentExited(terminal)
 	}
 	composer := boolParam(p, "composer")

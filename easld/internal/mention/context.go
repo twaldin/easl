@@ -117,8 +117,8 @@ func Resolve(m model.Mention, index int, b BoardView, caller string) Resolved {
 	case "image":
 		file := measure.ImageFile(t.Path, b.Root())
 		extent := " (file unreadable)"
-		if w, h, ok, _ := measure.ImageNaturalSize(file); ok {
-			extent = fmt.Sprintf(" of %d×%d", int(w), int(h))
+		if size := imageSize(file, b); size.ok {
+			extent = fmt.Sprintf(" of %d×%d", int(size.width), int(size.height))
 		}
 		lines = append(lines, fmt.Sprintf("%s image %s · pixel (%d, %d)%s, from its top-left · tile %s%s", n, t.Path, t.X, t.Y, extent, t.Object, edited))
 	case "note":
@@ -295,23 +295,19 @@ func absolutePath(path, root string) string {
 
 // codeText is MentionContext.codeText: the file a code mention reads (its lines), at commit
 // when the mention names one (old side or pinned), else the working tree; else why not.
-// Through Reading it reads nothing: it serves what the Reads hold and notes what they lack.
 func codeText(path string, side, commit *string, b BoardView) ([]string, string) {
-	k := readKey{path: path, root: b.Root()}
+	k := readKey{kind: readCode, path: path, root: b.Root()}
 	if commit != nil && (side == nil || *side != "new") {
 		k.commit, k.pinned = *commit, true
 	}
-	if v, ok := b.(reading); ok {
-		got, have := v.reads.have[k]
-		if !have {
-			v.reads.missing[k] = true
-		}
-		return got.lines, got.failure
-	}
-	return readCode(k)
+	got := read(b, k, func() codeRead {
+		lines, failure := codeLines(k)
+		return codeRead{lines, failure}
+	})
+	return got.lines, got.failure
 }
 
-func readCode(k readKey) ([]string, string) {
+func codeLines(k readKey) ([]string, string) {
 	file := absolutePath(k.path, k.root)
 	if k.pinned {
 		if text, ok := textAtCommit(file, k.commit); ok {
@@ -326,15 +322,56 @@ func readCode(k readKey) ([]string, string) {
 	return measure.SideLines(string(data)), ""
 }
 
-// Reads are code mention reads (files, git objects) made ahead, outside a lock, for a render
-// under it through Reading: render, Fetch what it lacked with the lock let go, render again
-// until Complete.
-type Reads struct {
-	have    map[readKey]codeRead
-	missing map[readKey]bool
+// imageSize is an image file's natural size (measure.ImageNaturalSize), read through Reads.
+func imageSize(file string, b BoardView) imageRead {
+	return read(b, readKey{kind: readImage, path: file}, func() imageRead {
+		w, h, ok, _ := measure.ImageNaturalSize(file)
+		return imageRead{w, h, ok}
+	})
 }
 
+// liveRoot is measure.LiveRoot (git worktrees), read through Reads.
+func liveRoot(ref string, b BoardView) liveRead {
+	root := b.Root()
+	return read(b, readKey{kind: readLive, path: ref, root: root}, func() liveRead {
+		path, ok := measure.LiveRoot(ref, root)
+		return liveRead{path, ok}
+	})
+}
+
+// read is fetch's value for k. Through Reading it reads nothing: it serves what the Reads
+// hold and notes what they lack (the zero T until then).
+func read[T any](b BoardView, k readKey, fetch func() T) T {
+	v, ok := b.(reading)
+	if !ok {
+		return fetch()
+	}
+	if got, have := v.reads.have[k]; have {
+		return got.(T)
+	}
+	v.reads.missing[k] = func() any { return fetch() }
+	var zero T
+	return zero
+}
+
+// Reads are mention reads (files, git objects, image headers) made ahead, outside a lock, for
+// a render under it through Reading: render, Fetch what it lacked with the lock let go, render
+// again until Complete.
+type Reads struct {
+	have    map[readKey]any
+	missing map[readKey]func() any
+}
+
+type readKind int
+
+const (
+	readCode readKind = iota
+	readImage
+	readLive
+)
+
 type readKey struct {
+	kind               readKind
 	path, root, commit string
 	pinned             bool
 }
@@ -344,8 +381,18 @@ type codeRead struct {
 	failure string
 }
 
+type imageRead struct {
+	width, height float64
+	ok            bool
+}
+
+type liveRead struct {
+	path string
+	ok   bool
+}
+
 func NewReads() *Reads {
-	return &Reads{have: map[readKey]codeRead{}, missing: map[readKey]bool{}}
+	return &Reads{have: map[readKey]any{}, missing: map[readKey]func() any{}}
 }
 
 // Complete: no render through Reading lacked a read since the last Fetch.
@@ -353,9 +400,8 @@ func (r *Reads) Complete() bool { return len(r.missing) == 0 }
 
 // Fetch makes the reads the renders lacked. It touches no board.
 func (r *Reads) Fetch() {
-	for k := range r.missing {
-		lines, failure := readCode(k)
-		r.have[k] = codeRead{lines, failure}
+	for k, fetch := range r.missing {
+		r.have[k] = fetch()
 	}
 	clear(r.missing)
 }
@@ -365,7 +411,7 @@ type reading struct {
 	reads *Reads
 }
 
-// Reading is b with its code mentions read through reads (codeText).
+// Reading is b with its mention reads served from reads.
 func Reading(b BoardView, reads *Reads) BoardView { return reading{b, reads} }
 
 // textAtCommit is GitDiffEngine.text(of:at:): file as of commit (`git cat-file blob`).
@@ -953,7 +999,7 @@ func arrowLine(arrow model.Object, spec arrowSpec, b BoardView) string {
 func memberDetail(object model.Object, indent string, b BoardView) (string, []string) {
 	switch object.Type {
 	case model.Code:
-		if path, r, commit, ok := codeMentionOf(object, b.Root()); ok {
+		if path, r, commit, ok := codeMentionOf(object, b); ok {
 			text, failure := codeText(path, nil, commit, b)
 			suffix := fmt.Sprintf(" · lines %d-%d%s", r.Start, r.End, provenance(object.ID, nil, commit, false, b))
 			if text == nil {
@@ -1007,7 +1053,7 @@ func memberDetail(object model.Object, indent string, b BoardView) (string, []st
 
 // codeMentionOf is what HandoffMention(object:).target(on:) gives a code tile with a range: a
 // code mention of its file's lines at its pinned commit, or its ref's.
-func codeMentionOf(tile model.Object, root string) (string, model.LineRange, *string, bool) {
+func codeMentionOf(tile model.Object, b BoardView) (string, model.LineRange, *string, bool) {
 	raw, ok := tile.Props["range"]
 	if !ok {
 		return "", model.LineRange{}, nil, false
@@ -1023,11 +1069,11 @@ func codeMentionOf(tile model.Object, root string) (string, model.LineRange, *st
 	}
 	if commit == nil {
 		if ref := measure.RefOf(tile.Props); ref != "" {
-			if live, ok := measure.LiveRoot(ref, root); ok {
+			if live := liveRoot(ref, b); live.ok {
 				if !strings.HasPrefix(path, "/") {
-					path = filepath.Join(live, path)
+					path = filepath.Join(live.path, path)
 				}
-				path = measure.RelativeToRoot(path, root)
+				path = measure.RelativeToRoot(path, b.Root())
 			} else if sha, ok := str(tile.Props, "refSha"); ok {
 				commit = &sha
 			} else {

@@ -138,6 +138,7 @@ func (r *Router) endClosingSessions(closing *boardClose) error {
 		b.OnTerminals = onTerminals
 		if err == nil {
 			closing.ended = append(closing.ended, closedTerminal(terminal))
+			r.terminalGone(b, terminal.ID)
 		}
 		r.reg.Mu.Unlock()
 		if err != nil {

@@ -106,7 +106,8 @@ type Board struct {
 	// htmlSendRate are each page's accepted send times inside the rate window; not saved.
 	htmlSendRate map[string][]time.Time
 	// exitedAgents are terminals whose message integration died without its release
-	// (MessageIntegrationDied), until an agent reports there again or the tile is released.
+	// (MessageIntegrationDied), until an agent reports there again or the tile is released;
+	// saved with the board, since the protocol it cleared is.
 	exitedAgents map[string]bool
 	// agentSessions number each terminal's agent sessions (AgentSession).
 	agentSessions map[string]int
@@ -303,6 +304,11 @@ func FromSnapshot(s *store.Snapshot) *Board {
 			b.relaunchedAgents[tile] = true
 		}
 	}
+	for _, tile := range s.ExitedAgents {
+		if o, ok := b.objects[tile]; ok && o.Type == model.Terminal {
+			b.exitedAgents[tile] = true
+		}
+	}
 	if s.Repo != nil {
 		r := *s.Repo
 		r.Worktrees = append([]store.WorktreeRecord{}, s.Repo.Worktrees...)
@@ -419,6 +425,9 @@ func (b *Board) Snapshot() *store.Snapshot {
 	}
 	if len(b.relaunchedAgents) > 0 {
 		s.RelaunchedAgents = slices.Sorted(maps.Keys(b.relaunchedAgents))
+	}
+	if len(b.exitedAgents) > 0 {
+		s.ExitedAgents = slices.Sorted(maps.Keys(b.exitedAgents))
 	}
 	if b.Repo != nil {
 		r := *b.Repo
@@ -1025,6 +1034,9 @@ func (b *Board) flushTerminals() {
 	for _, o := range removed {
 		if _, back := b.objects[o.ID]; !back && !seen[o.ID] {
 			ended = append(ended, o)
+			// A message prepared for the agent session there is never queued for a terminal an
+			// undo brings back (AgentSession).
+			b.agentSessions[o.ID]++
 		}
 		seen[o.ID] = true
 	}

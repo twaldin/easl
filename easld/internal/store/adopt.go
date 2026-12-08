@@ -415,11 +415,8 @@ func mergePathBoards(boards []pathBoard, existing *Snapshot, existingModified ti
 		target.FinalAnswers = mergedMap(target.FinalAnswers, snap.FinalAnswers)
 		target.TurnErrors = mergedMap(target.TurnErrors, snap.TurnErrors)
 		target.LifecycleSeq = mergedMap(target.LifecycleSeq, snap.LifecycleSeq)
-		if len(snap.RelaunchedAgents) > 0 {
-			target.RelaunchedAgents = append(target.RelaunchedAgents, snap.RelaunchedAgents...)
-			slices.Sort(target.RelaunchedAgents)
-			target.RelaunchedAgents = slices.Compact(target.RelaunchedAgents)
-		}
+		target.RelaunchedAgents = unionTiles(target.RelaunchedAgents, snap.RelaunchedAgents)
+		target.ExitedAgents = unionTiles(target.ExitedAgents, snap.ExitedAgents)
 		// Renamed terminals' old names and their unacknowledged messages come along: a message
 		// the board drops is neither delivered nor bounced.
 		target.Aliases = mergedMap(target.Aliases, snap.Aliases)
@@ -608,6 +605,14 @@ func minZ(objects []model.Object, none float64) float64 {
 		z = min(z, o.Z)
 	}
 	return z
+}
+
+// unionTiles is the sorted union of two tile lists; ours (nil included) when theirs is empty.
+func unionTiles(ours, theirs []string) []string {
+	if len(theirs) == 0 {
+		return ours
+	}
+	return slices.Compact(slices.Sorted(slices.Values(append(ours, theirs...))))
 }
 
 // mergedMap is ours with theirs' entries it lacks; nil when that is empty.

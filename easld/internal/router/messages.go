@@ -46,6 +46,11 @@ const (
 	holdPageNotice
 )
 
+type admittedMessage struct {
+	hold messageHold
+	item map[string]any
+}
+
 func holdOf(tile string, m board.Message, wakeOnly bool) messageHold {
 	switch {
 	case m.HTML == "":
@@ -60,14 +65,19 @@ func holdOf(tile string, m board.Message, wakeOnly bool) messageHold {
 // with agent.inbox; nothing is typed, so none of typing's refusals apply. From a terminal
 // (caller, honoured when it is a terminal on an open board) the message is the agent's; with a
 // label (`from`) or none, the user's. It is refused when its rendering cannot fit an inbox batch
-// alone. Rendering reads its code mentions' files and git objects with the registry's lock let
-// go (mention.Reads); the lock taken again, the recipient is checked again as ApiRouter.swift
-// does: still there, not restarting or exited, taking messages, in the same agent session. With
-// an id (`message`) already queued for the terminal it answers with that message and queues
-// nothing: a sender whose call timed out sends the same id again.
+// alone: text longer than a batch at once, unrendered. Rendering reads its mentions' files, git
+// objects and image headers with the registry's lock let go (mention.Reads); the lock taken
+// again, the recipient is checked again as ApiRouter.swift does: board open and not closing,
+// terminal still there, not restarting or exited, taking messages, in the same agent session.
+// A poll waiting for it takes the rendering made here. With an id (`message`) already queued
+// for the terminal it answers with that message and queues nothing: a sender whose call timed
+// out sends the same id again.
 func (r *Router) queueMessage(text string, terminal model.Object, b *board.Board, mentions []any, caller, label, when, id string) (any, error) {
 	if queued, ok := queuedMessage(b, terminal.ID, id); ok {
 		return r.messageResult(queued, terminal, b, true), nil
+	}
+	if len(text) > board.InboxBytes {
+		return nil, invalid("%s; nothing was queued", board.InboxBytesReason)
 	}
 	targets := make([]map[string]any, len(mentions))
 	for i, m := range mentions {
@@ -77,18 +87,18 @@ func (r *Router) queueMessage(text string, terminal model.Object, b *board.Board
 		}
 		targets[i] = target
 	}
+	sender := ""
+	if caller != "" {
+		if owner, ok := r.reg.Containing(caller); ok && owner.Objects()[caller].Type == model.Terminal {
+			sender = caller
+		}
+	}
 	session := b.AgentSession(terminal.ID)
 	reads := mention.NewReads()
 	for round := 0; ; round++ {
 		attached, err := b.MessageMentions(targets)
 		if err != nil {
 			return nil, err
-		}
-		sender := ""
-		if caller != "" {
-			if owner, ok := r.reg.Containing(caller); ok && owner.Objects()[caller].Type == model.Terminal {
-				sender = caller
-			}
 		}
 		message := board.NewMessage(text, sender, label, when, attached)
 		if id != "" {
@@ -102,10 +112,12 @@ func (r *Router) queueMessage(text string, terminal model.Object, b *board.Board
 			if err := b.QueueMessage(message, terminal.ID); err != nil {
 				return nil, err
 			}
+			r.admitted = admittedMessage{messageHold{terminal.ID, message.ID, holdOrdinary}, item}
 			r.serveInbox(terminal.ID, b)
+			r.admitted = admittedMessage{}
 			return r.messageResult(message, terminal, b, false), nil
 		}
-		if round == 3 {
+		if round == 4 {
 			return nil, fail(api.CodeUnavailable, "the files %s's mentions name kept changing while easl read them, so nothing was queued; send again", terminal.ID)
 		}
 		r.reg.Mu.Unlock()
@@ -113,6 +125,9 @@ func (r *Router) queueMessage(text string, terminal model.Object, b *board.Board
 		r.reg.Mu.Lock()
 		if current, open := r.reg.Board(b.ID()); !open || current != b {
 			return nil, fail(api.CodeNotFound, "board %s was closed", b.ID())
+		}
+		if _, err := r.availableBoard(b); err != nil {
+			return nil, err
 		}
 		current, ok := b.Objects()[terminal.ID]
 		if !ok {
@@ -125,8 +140,7 @@ func (r *Router) queueMessage(text string, terminal model.Object, b *board.Board
 		if _, restarting := r.restarts[terminal.ID]; restarting {
 			return nil, restartingFailure(terminal.ID)
 		}
-		r.noteIntegrationGone(b, terminal.ID)
-		if b.AgentExited(terminal.ID) {
+		if r.noteIntegrationGone(b, terminal.ID) || b.AgentExited(terminal.ID) {
 			return nil, agentExited(terminal)
 		}
 		if !board.TakesMessages(terminal) || b.AgentSession(terminal.ID) != session {
@@ -151,18 +165,20 @@ func queuedMessage(b *board.Board, terminal, id string) (board.Message, bool) {
 
 // noteIntegrationGone: the message integration in terminal tile reported a pid on this machine
 // (agent.report `pid`) that no longer runs, so it died without its release; it is ended
-// (Board.MessageIntegrationDied). A pid that runs, none reported, or a hosted terminal's proves
-// nothing. A signal-0 probe: no process starts, and nothing runs while terminals idle.
-func (r *Router) noteIntegrationGone(b *board.Board, tile string) {
+// (Board.MessageIntegrationDied), and the request that found it is refused, whatever the tile
+// takes next. A pid that runs, none reported, or a hosted terminal's proves nothing. A signal-0
+// probe: no process starts, and nothing runs while terminals idle.
+func (r *Router) noteIntegrationGone(b *board.Board, tile string) bool {
 	terminal, ok := b.Objects()[tile]
 	if !ok || !board.TakesMessages(terminal) || board.TerminalHost(terminal) != "" {
-		return
+		return false
 	}
 	pid, reported := board.TruncInt(asMap(terminal.Props["agent"])["pid"])
 	if !reported || pid < 1 || pid > math.MaxInt32 || processLives(pid) {
-		return
+		return false
 	}
 	b.MessageIntegrationDied(tile)
+	return true
 }
 
 // noticesDropped: a committed deletion took pending gesture notices for terminals along, which
@@ -349,9 +365,12 @@ func (r *Router) inboxResult(messages []board.Message, tile string, b *board.Boa
 	size := len(`{"messages":[]}`)
 	for i, m := range messages {
 		var item map[string]any
-		if wakeOnly && m.HTML != "" {
+		switch {
+		case wakeOnly && m.HTML != "":
 			item = b.HTMLNotice(m)
-		} else {
+		case r.admitted.hold == messageHold{tile, m.ID, holdOrdinary} && m.HTML == "":
+			item = r.admitted.item
+		default:
 			item = b.InboxMessage(m, tile, boards)
 		}
 		itemBytes, fits := renderedBytes(item)

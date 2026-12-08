@@ -825,7 +825,9 @@ func waitOn(f *fixture, tile string) (string, string) {
 	f.t.Helper()
 	waiter := &conn{}
 	defer waiter.close()
-	f.on(waiter, "agent.wait", map[string]any{"target": tile})
+	if reply := f.on(waiter, "agent.wait", map[string]any{"target": tile}); reply != nil {
+		return errorOf(reply)
+	}
 	got := waiter.messages()
 	if len(got) == 0 {
 		return "", ""
@@ -901,6 +903,64 @@ func TestUnrelatedDeletesLeaveAWaitAlone(t *testing.T) {
 	}
 }
 
+// slowCode is a code tile on path whose file is a FIFO: reading it blocks until
+// promptWhileReading writes it, a stand-in for a slow disk.
+func slowCode(f *fixture, name string) (tile, path string) {
+	f.t.Helper()
+	path = filepath.Join(f.board.Root(), name)
+	if err := os.WriteFile(path, []byte("package slow\n"), 0o644); err != nil {
+		f.t.Fatal(err)
+	}
+	tile = idOf(f.result("object.create", map[string]any{"type": "code", "props": map[string]any{"path": name},
+		"frame": map[string]any{"x": 900.0, "y": 0.0, "w": 400.0, "h": 200.0}}))
+	return tile, path
+}
+
+// promptWhileReading sends agent.prompt with params, whose mention reads path, made a FIFO; runs
+// meanwhile while that read blocks, which must take under 50 ms (the registry's lock is free);
+// then writes contents and returns the prompt's reply, which must come without a second read.
+func promptWhileReading(f *fixture, path string, contents []byte, params map[string]any, meanwhile func()) map[string]any {
+	f.t.Helper()
+	if err := os.Remove(path); err != nil {
+		f.t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(path, 0o600); err != nil {
+		f.t.Fatal(err)
+	}
+	done := make(chan map[string]any, 1)
+	go func() {
+		done <- f.router.HandleConn(map[string]any{"id": "p", "method": "agent.prompt", "params": params}, &conn{}).(map[string]any)
+	}()
+	writer, err := os.OpenFile(path, os.O_WRONLY, 0) // returns once the prompt opened the file to read
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	ran := make(chan time.Duration, 1)
+	go func() {
+		start := time.Now()
+		meanwhile()
+		ran <- time.Since(start)
+	}()
+	select {
+	case took := <-ran:
+		if took >= 50*time.Millisecond {
+			f.t.Errorf("the calls meanwhile took %v", took)
+		}
+	case <-time.After(2 * time.Second):
+		writer.Close()
+		f.t.Fatal("a call waited on the prompt's mention read: the registry lock was held")
+	}
+	writer.Write(contents)
+	writer.Close()
+	select {
+	case reply := <-done:
+		return reply
+	case <-time.After(2 * time.Second):
+		f.t.Fatal("the prompt read its mention again (a FIFO with no writer blocks)")
+	}
+	return nil
+}
+
 // A prompt's code mentions are read with the registry's lock let go: other calls run meanwhile.
 // The lock taken again, a recipient whose session ended meanwhile gets nothing; one still there
 // gets the message with the file's text.
@@ -910,49 +970,18 @@ func TestPromptMentionsAreReadOutsideTheRegistryLock(t *testing.T) {
 			f := newFixture(t)
 			host := f.namedTerminal("", "")
 			f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
-			path := filepath.Join(f.board.Root(), "slow.go")
-			if err := os.WriteFile(path, []byte("package slow\n"), 0o644); err != nil {
-				t.Fatal(err)
-			}
-			code := idOf(f.result("object.create", map[string]any{"type": "code", "props": map[string]any{"path": "slow.go"},
-				"frame": map[string]any{"x": 900.0, "y": 0.0, "w": 400.0, "h": 200.0}}))
-			if err := os.Remove(path); err != nil {
-				t.Fatal(err)
-			}
-			if err := syscall.Mkfifo(path, 0o600); err != nil {
-				t.Fatal(err)
-			}
-			done := make(chan map[string]any, 1)
-			go func() {
-				done <- f.router.HandleConn(map[string]any{"id": "p", "method": "agent.prompt", "params": map[string]any{
-					"target": host, "text": "see this", "from": "script", "mentions": []any{map[string]any{"object": code, "lines": map[string]any{"start": 1.0, "end": 1.0}}},
-				}}, &conn{}).(map[string]any)
-			}()
-			writer, err := os.OpenFile(path, os.O_WRONLY, 0) // returns once the prompt opened the file to read
-			if err != nil {
-				t.Fatal(err)
-			}
-			meanwhile := make(chan map[string]any, 1)
-			go func() {
-				params := map[string]any{"id": host}
-				method := "object.get"
+			code, path := slowCode(f, "slow.go")
+			reply := promptWhileReading(f, path, []byte("package slow // read meanwhile\n"), map[string]any{
+				"target": host, "text": "see this", "from": "script", "mentions": []any{map[string]any{"object": code, "lines": map[string]any{"start": 1.0, "end": 1.0}}},
+			}, func() {
+				method, params := "object.get", map[string]any{"id": host}
 				if release {
 					method, params = "agent.release", map[string]any{"tile": host, "kind": "omp"}
 				}
-				meanwhile <- f.router.HandleConn(map[string]any{"id": "m", "method": method, "params": params}, &conn{}).(map[string]any)
-			}()
-			select {
-			case reply := <-meanwhile:
-				if reply["ok"] != true {
-					t.Fatalf("the call meanwhile: %v", reply)
+				if got := f.call(method, params); got["ok"] != true {
+					t.Errorf("the call meanwhile: %v", got)
 				}
-			case <-time.After(2 * time.Second):
-				writer.Close()
-				t.Fatal("a call waited on the prompt's file read: the registry lock was held")
-			}
-			writer.WriteString("package slow // read meanwhile\n")
-			writer.Close()
-			reply := <-done
+			})
 			if release {
 				if code, message := errorOf(reply); code != "unavailable" || !strings.Contains(message, "session ended") || len(f.board.Messages(host)) != 0 {
 					t.Fatalf("a released recipient: %s %s, queued %d", code, message, len(f.board.Messages(host)))
@@ -963,6 +992,200 @@ func TestPromptMentionsAreReadOutsideTheRegistryLock(t *testing.T) {
 				t.Fatalf("prompt %v, queued %d", reply, len(f.board.Messages(host)))
 			}
 		})
+	}
+}
+
+// An image point mention's image header is read with the lock let go too.
+func TestAnImagePointMentionIsReadOutsideTheRegistryLock(t *testing.T) {
+	f := newFixture(t)
+	host := f.namedTerminal("", "")
+	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
+	picture := previewPNG(t, 4, 3)
+	path := filepath.Join(f.board.Root(), "slow.png")
+	if err := os.WriteFile(path, picture, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	image := previewObject(t, f, "slow.png")
+	waiting := &conn{}
+	defer waiting.close()
+	f.on(waiting, "agent.inbox", map[string]any{"tile": host, "waitMs": 5000.0})
+	reply := promptWhileReading(f, path, picture, map[string]any{
+		"target": host, "text": "look here", "from": "script", "mentions": []any{map[string]any{"object": image, "point": map[string]any{"x": 1.0, "y": 2.0}}},
+	}, func() {
+		if got := f.call("object.get", map[string]any{"id": host}); got["ok"] != true {
+			t.Errorf("object.get meanwhile: %v", got)
+		}
+	})
+	if reply["ok"] != true {
+		t.Fatalf("prompt %v", reply)
+	}
+	got := waiting.messages()
+	if encoded, _ := json.Marshal(got); len(got) != 1 || !strings.Contains(string(encoded), "pixel (1, 2) of 4×3") {
+		t.Fatalf("the waiting poll: %s", encoded)
+	}
+}
+
+// A poll waiting for the message takes the rendering agent.prompt admitted it with: its
+// mentions are not read again, under the lock.
+func TestAWaitingPollTakesThePromptsOwnRendering(t *testing.T) {
+	f := newFixture(t)
+	host := f.namedTerminal("", "")
+	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
+	waiting := &conn{}
+	defer waiting.close()
+	if got := f.on(waiting, "agent.inbox", map[string]any{"tile": host, "waitMs": 5000.0}); got != nil {
+		t.Fatalf("the poll did not wait: %v", got)
+	}
+	code, path := slowCode(f, "slow.go")
+	reply := promptWhileReading(f, path, []byte("package slow // read once\n"), map[string]any{
+		"target": host, "text": "see this", "from": "script", "mentions": []any{map[string]any{"object": code, "lines": map[string]any{"start": 1.0, "end": 1.0}}},
+	}, func() {})
+	if reply["ok"] != true {
+		t.Fatalf("prompt %v", reply)
+	}
+	got := waiting.messages()
+	if encoded, _ := json.Marshal(got); len(got) != 1 || !strings.Contains(string(encoded), "read once") {
+		t.Fatalf("the waiting poll: %s", encoded)
+	}
+}
+
+// A sending terminal deleted while the mentions are read keeps the message the agent's.
+func TestASenderDeletedMidReadStaysTheSender(t *testing.T) {
+	f := newFixture(t)
+	host := f.namedTerminal("", "")
+	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
+	sender := f.namedTerminal("", "")
+	code, path := slowCode(f, "slow.go")
+	reply := promptWhileReading(f, path, []byte("package slow\n"), map[string]any{
+		"target": host, "text": "from an agent", "caller": sender, "mentions": []any{map[string]any{"object": code, "lines": map[string]any{"start": 1.0, "end": 1.0}}},
+	}, func() {
+		if got := f.call("object.delete", map[string]any{"id": sender}); got["ok"] != true {
+			t.Errorf("delete meanwhile: %v", got)
+		}
+	})
+	if queued := f.board.Messages(host); reply["ok"] != true || len(queued) != 1 || queued[0].From != sender {
+		t.Fatalf("prompt %v, queued %+v", reply, queued)
+	}
+}
+
+// The lock taken again, a recipient terminal deleted and brought back by undo, or a board
+// closing, takes nothing from a prompt prepared before.
+func TestARecipientsLifetimeChangeMidReadQueuesNothing(t *testing.T) {
+	for _, change := range []string{"undo", "closing"} {
+		t.Run(change, func(t *testing.T) {
+			f := newFixture(t)
+			host := f.namedTerminal("", "")
+			report := func() map[string]any {
+				return f.call("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
+			}
+			report()
+			code, path := slowCode(f, "slow.go")
+			reply := promptWhileReading(f, path, []byte("package slow\n"), map[string]any{
+				"target": host, "text": "stale", "from": "script", "mentions": []any{map[string]any{"object": code, "lines": map[string]any{"start": 1.0, "end": 1.0}}},
+			}, func() {
+				if change == "closing" {
+					f.router.reg.Mu.Lock()
+					f.router.closing[f.board.ID()] = &boardClose{board: f.board}
+					f.router.reg.Mu.Unlock()
+					return
+				}
+				for _, got := range []map[string]any{
+					f.call("object.delete", map[string]any{"id": host, "viewer": testViewer, "step": 1.0}),
+					f.call("board.undo", map[string]any{"viewer": testViewer, "step": 1.0}),
+					report(),
+				} {
+					if got["ok"] != true {
+						t.Errorf("meanwhile: %v", got)
+					}
+				}
+			})
+			want := map[string]string{"undo": "unavailable", "closing": "conflict"}[change]
+			if code, message := errorOf(reply); code != want || len(f.board.Messages(host)) != 0 {
+				t.Fatalf("prompt: %s %s, queued %d", code, message, len(f.board.Messages(host)))
+			}
+		})
+	}
+}
+
+// Text longer than an inbox batch is refused before anything renders it.
+func TestAnOversizedPromptIsRefusedWithoutAStall(t *testing.T) {
+	f := newFixture(t)
+	host := f.namedTerminal("", "")
+	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
+	text := strings.Repeat("x", 20<<20)
+	start := time.Now()
+	reply := f.call("agent.prompt", map[string]any{"target": host, "text": text, "from": "script"})
+	took := time.Since(start)
+	if code, message := errorOf(reply); code != "invalid_params" || !strings.Contains(message, "inbox batch limit") || len(f.board.Messages(host)) != 0 {
+		t.Fatalf("a 20 MiB prompt: %s %s", code, message)
+	}
+	if took >= 50*time.Millisecond {
+		t.Fatalf("refusing a 20 MiB prompt held the lock %v", took)
+	}
+}
+
+// A prompt that finds a busy agent's integration dead releases the tile and is refused: it is
+// not typed into the shell left behind.
+func TestAPromptThatFindsABusyIntegrationDeadIsRefused(t *testing.T) {
+	f := newFixture(t)
+	host := f.agentTerminal("", map[string]any{"name": "worker"})
+	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "working", "protocol": 3.0, "pid": deadPID(t)})
+	if code, message := errorOf(f.call("agent.prompt", map[string]any{"target": host, "text": "hello", "from": "script"})); code != "unavailable" || !strings.Contains(message, "exited") {
+		t.Fatalf("a prompt to a dead busy integration: %s %s", code, message)
+	}
+	if terminal := f.board.Objects()[host]; board.TakesMessages(terminal) || len(f.board.Messages(host)) != 0 {
+		t.Fatalf("agent %v, queued %d", terminal.Props["agent"], len(f.board.Messages(host)))
+	}
+}
+
+// A failed batch that deleted a terminal a gesture notice held a wait on ends nothing; the
+// committed delete answers the wait.
+func TestAFailedTerminalDeleteLeavesItsWait(t *testing.T) {
+	f := newFixture(t)
+	host, page := f.pageHost(3, map[string]any{"html": "<p>x</p>"})
+	f.sent(page, "pending", true)
+	waiting := &conn{}
+	defer waiting.close()
+	if reply := f.on(waiting, "agent.wait", map[string]any{"target": host}); reply != nil {
+		t.Fatalf("a pending notice did not hold the wait: %v", reply)
+	}
+	failed := f.call("object.batch", map[string]any{"board": f.board.ID(), "ops": []any{
+		map[string]any{"method": "object.delete", "params": map[string]any{"id": host}},
+		map[string]any{"method": "object.update", "params": map[string]any{"id": "obj_missing", "props": map[string]any{"x": 1.0}}},
+	}})
+	if code, _ := errorOf(failed); code == "" {
+		t.Fatalf("the batch applied: %v", failed)
+	}
+	if got := waiting.messages(); len(got) != 0 {
+		t.Fatalf("a failed delete ended the wait: %v", got)
+	}
+	f.result("object.delete", map[string]any{"id": host})
+	if got := waiting.messages(); len(got) != 1 || got[0]["ok"] == true {
+		t.Fatalf("the wait after its terminal went: %v", got)
+	}
+}
+
+// An exited integration stays exited across closing and reopening its board.
+func TestReopeningABoardKeepsAnIntegrationExited(t *testing.T) {
+	f := newFixture(t)
+	host := f.agentTerminal("", map[string]any{"name": "worker"})
+	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 3.0, "pid": deadPID(t)})
+	if code, _ := waitOn(f, host); code != "unavailable" {
+		t.Fatalf("the dead integration was not found: %s", code)
+	}
+	restored, r, _ := f.restoredWith(func(map[string]any) {})
+	waiter := &conn{}
+	defer waiter.close()
+	reply := r.HandleConn(map[string]any{"id": "w", "method": "agent.wait", "params": map[string]any{"target": host}}, waiter)
+	got := waiter.messages()
+	if reply != nil {
+		got = []map[string]any{reply.(map[string]any)}
+	}
+	if len(got) == 0 {
+		t.Fatal("the reopened wait waits")
+	}
+	if code, message := errorOf(got[0]); !restored.AgentExited(host) || code != "unavailable" || !strings.Contains(message, "exited") {
+		t.Fatalf("after reopening: exited %v, wait %s %s", restored.AgentExited(host), code, message)
 	}
 }
 

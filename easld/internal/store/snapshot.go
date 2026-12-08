@@ -47,6 +47,10 @@ type Snapshot struct {
 	// RelaunchedAgents are the terminals whose relaunched agent (agent.restart) hasn't reported
 	// yet (Board.relaunchedAgents); nil when absent.
 	RelaunchedAgents []string
+	// ExitedAgents are the terminals whose message integration exited without its release, so
+	// nothing there takes messages until an agent reports again (Board.exitedAgents); nil when
+	// absent.
+	ExitedAgents []string
 	// Unknown holds the file's top-level keys easld doesn't know (written by a newer app), so a
 	// board easld rewrites keeps them.
 	Unknown map[string]any
@@ -101,7 +105,7 @@ func (s *Snapshot) MigrateFormat() {
 var snapshotKeys = map[string]bool{
 	"format": true, "id": true, "root": true, "revision": true, "objects": true, "tray": true, "attention": true,
 	"promptTarget": true, "finalAnswers": true, "turnErrors": true, "lifecycleSeq": true, "repo": true, "aliases": true,
-	"messages": true, "htmlMessages": true, "relaunchedAgents": true,
+	"messages": true, "htmlMessages": true, "relaunchedAgents": true, "exitedAgents": true,
 }
 
 // Message is an out-of-band agent.prompt queued for a terminal (AgentMessage), saved with the
@@ -313,11 +317,10 @@ func (s *Snapshot) JSON() map[string]any {
 		m["htmlMessages"] = queuesJSON(s.HTMLMessages, file)
 	}
 	if s.RelaunchedAgents != nil {
-		tiles := make([]any, len(s.RelaunchedAgents))
-		for i, tile := range s.RelaunchedAgents {
-			tiles[i] = tile
-		}
-		m["relaunchedAgents"] = tiles
+		m["relaunchedAgents"] = tilesJSON(s.RelaunchedAgents)
+	}
+	if s.ExitedAgents != nil {
+		m["exitedAgents"] = tilesJSON(s.ExitedAgents)
 	}
 	return m
 }
@@ -480,21 +483,42 @@ func DecodeSnapshot(data []byte) (*Snapshot, error) {
 	if s.HTMLMessages, err = decodeQueues(m, "htmlMessages"); err != nil {
 		return nil, err
 	}
-	if v, present := m["relaunchedAgents"]; present && v != nil {
-		items, ok := v.([]any)
-		if !ok {
-			return nil, decodeError("relaunchedAgents is not an array")
-		}
-		s.RelaunchedAgents = []string{}
-		for i, x := range items {
-			tile, ok := x.(string)
-			if !ok {
-				return nil, decodeError("relaunchedAgents[%d] is not a string", i)
-			}
-			s.RelaunchedAgents = append(s.RelaunchedAgents, tile)
-		}
+	if s.RelaunchedAgents, err = decodeTiles(m, "relaunchedAgents"); err != nil {
+		return nil, err
+	}
+	if s.ExitedAgents, err = decodeTiles(m, "exitedAgents"); err != nil {
+		return nil, err
 	}
 	return s, nil
+}
+
+func tilesJSON(tiles []string) []any {
+	items := make([]any, len(tiles))
+	for i, tile := range tiles {
+		items[i] = tile
+	}
+	return items
+}
+
+// decodeTiles is the list of tile ids at key, nil when absent.
+func decodeTiles(m map[string]any, key string) ([]string, error) {
+	v, present := m[key]
+	if !present || v == nil {
+		return nil, nil
+	}
+	items, ok := v.([]any)
+	if !ok {
+		return nil, decodeError("%s is not an array", key)
+	}
+	tiles := []string{}
+	for i, x := range items {
+		tile, ok := x.(string)
+		if !ok {
+			return nil, decodeError("%s[%d] is not a string", key, i)
+		}
+		tiles = append(tiles, tile)
+	}
+	return tiles, nil
 }
 
 func queuesJSON(queues map[string][]Message, timeOf func(time.Time) any) map[string]any {
