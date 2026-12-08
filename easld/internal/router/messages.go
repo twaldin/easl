@@ -420,6 +420,8 @@ func (r *Router) htmlSend(payload any, page string, b *board.Board, mayStartTurn
 		return nil, fail(api.CodeUnavailable, "the terminal that created this page (%s) is gone", creator)
 	case terminal.Type != model.Terminal:
 		return nil, fail(api.CodeUnavailable, "the tile that created this page (%s) is not a terminal", creator)
+	case b.AgentExited(creator):
+		return nil, fail(api.CodeUnavailable, "the agent in terminal %s that created this page exited: nothing takes its messages until an agent reports there again", creator)
 	case !board.TakesMessages(terminal):
 		return nil, fail(api.CodeUnavailable, "the agent in terminal %s that created this page takes no messages: it needs an integration that takes them (agent.report protocol ≥ 1)", creator)
 	case !board.TakesPageMessages(terminal):

@@ -587,6 +587,7 @@ func (b *Board) forgetMessages(removed model.Object) {
 		b.bouncing = append(b.bouncing, Bounce{Tile: removed.ID, Name: name, Messages: waiting, deleted: true})
 	}
 	delete(b.htmlSendRate, removed.ID)
+	delete(b.exitedAgents, removed.ID)
 	delete(b.htmlMessages, removed.ID)
 	for terminal, waiting := range b.htmlMessages {
 		if left := slices.DeleteFunc(slices.Clone(waiting), func(m Message) bool { return m.HTML == removed.ID }); len(left) == 0 {

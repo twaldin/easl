@@ -449,6 +449,17 @@ func lifecycleUnknown(terminal model.Object) *Failure {
 		"so agent.wait can't tell when it is done; poll agent.read with since: \"prompt\" instead"}
 }
 
+// agentExited is the refusal for a terminal whose message integration died without its release
+// (Board.AgentExited).
+func agentExited(terminal model.Object) *Failure {
+	kind := ""
+	if k, ok := asMap(terminal.Props["agent"])["kind"].(string); ok {
+		kind = " (" + k + ")"
+	}
+	return &Failure{api.CodeUnavailable, terminal.ID + "'s agent" + kind + " exited without releasing the terminal (killed or crashed: its shell is back at the prompt), " +
+		"so nothing there takes a prompt; what was queued for it bounced"}
+}
+
 // reply is the response for a satisfied waiter, nil while it must keep waiting. A terminal with
 // no lifecycle, or whose agent agent.restart relaunched and that hasn't reported yet, whatever it
 // shows meanwhile (Board.AwaitsRelaunchedAgent), gets the first-report grace.
@@ -470,6 +481,9 @@ func (r *Router) reply(w *waiter, b *board.Board, exited bool) map[string]any {
 			return nil
 		}
 		return errorReply(w.id, lifecycleUnknown(terminal))
+	}
+	if b.AgentExited(w.tile) {
+		return errorReply(w.id, agentExited(terminal))
 	}
 	// A message the terminal's integration hasn't delivered yet, or page data whose native gesture
 	// may start a turn: its turn hasn't started.
@@ -511,6 +525,14 @@ func (r *Router) observe(b *board.Board, e model.Event) {
 	case board.EventObjectDeleted:
 		tile, _ = data["id"].(string)
 		delete(r.pendingPrompts, tile)
+		// A deleted page takes its gesture notices along, which can end a wait on its creator:
+		// each other wait on this board looks again once the step that deleted it is over (the
+		// timer takes the registry's lock), so a failed batch that puts the page back ends none.
+		for _, w := range r.waiters {
+			if _, on := b.Objects()[w.tile]; on && w.tile != tile {
+				r.after(w, 0, func() { r.recheck(w) })
+			}
+		}
 	default:
 		return
 	}
@@ -707,6 +729,9 @@ func (r *Router) executePrompt(p map[string]any) (any, error) {
 	}
 	if _, restarting := r.restarts[terminal.ID]; restarting {
 		return nil, restartingFailure(terminal.ID)
+	}
+	if b.AgentExited(terminal.ID) {
+		return nil, agentExited(terminal)
 	}
 	composer := boolParam(p, "composer")
 	if !composer && board.TakesMessages(terminal) {

@@ -13,6 +13,7 @@ import (
 	"github.com/twaldin/easl/easld/internal/api"
 	"github.com/twaldin/easl/easld/internal/board"
 	"github.com/twaldin/easl/easld/internal/model"
+	"github.com/twaldin/easl/easld/internal/session"
 )
 
 // pageHost is a terminal whose integration reported protocol, and an HTML tile it created.
@@ -532,36 +533,42 @@ func TestStoredPageMessagesRestoreAsDataAndOnlyAStoredGestureWakes(t *testing.T)
 	}
 }
 
-// Unread page data holds off an unforced restart, also once its notice was acknowledged; a forced
-// restart drops it, and a page cannot send while the restart runs.
+// Unread page data, inert or with its notice acknowledged, holds off an unforced restart; a
+// forced restart drops it, and a page cannot send while the restart runs.
 func TestUnreadPageDataHoldsOffAnUnforcedRestart(t *testing.T) {
-	f := newFixture(t)
-	term := f.agentTerminal("", map[string]any{"name": "worker", "command": []any{"omp"}})
-	f.result("agent.report", map[string]any{"tile": term, "kind": "omp", "state": "idle", "protocol": 3.0, "draft": false})
-	page := idOf(f.result("object.create", map[string]any{"type": "html", "props": map[string]any{"html": "<p>x</p>"}, "caller": term,
-		"frame": map[string]any{"x": 700.0, "y": 0.0, "w": 400.0, "h": 300.0}}))
-	id := f.sent(page, "unread", true)
-	messagesOf(t, f.on(&conn{}, "agent.inbox", wake(term, map[string]any{"noticeAck": []any{id}})))
-	var during error
-	app := &scriptedClient{router: f.router, replies: []map[string]any{
-		{"ok": true, "result": map[string]any{"agent": map[string]any{"tile": term}, "command": []any{"omp"}}},
-	}, during: func() { _, during = f.send(page, "sent while restarting", true) }}
-	attached := f.router.HandleConn(map[string]any{"id": "a", "method": "client.attach", "params": map[string]any{
-		"version": float64(api.SchemaVersion), "schema": api.SchemaHash, "serves": []any{"agent.restart"}, "boards": []any{f.board.ID()},
-	}}, app).(map[string]any)
-	if attached["ok"] != true {
-		t.Fatalf("client.attach: %v", attached)
-	}
-	code, message := errorOf(f.call("agent.restart", map[string]any{"target": "worker", "mode": "fresh"}))
-	if code != "conflict" || !strings.Contains(message, "has a page message queued") || len(app.asked) != 0 || len(f.board.HTMLMessages(term)) != 1 {
-		t.Fatalf("unforced: %s %q, asked %d, queued %d", code, message, len(app.asked), len(f.board.HTMLMessages(term)))
-	}
-	f.result("agent.restart", map[string]any{"target": "worker", "mode": "fresh", "force": true})
-	if len(f.board.HTMLMessages(term)) != 0 || len(f.bounced()) != 0 {
-		t.Fatalf("forced: queued %+v, bounced %v", f.board.HTMLMessages(term), f.bounced())
-	}
-	if failure, _ := during.(*Failure); failure == nil || !strings.Contains(failure.Message, "restart") {
-		t.Fatalf("a send during the restart: %v", during)
+	for _, gesture := range []bool{false, true} {
+		t.Run(fmt.Sprint(gesture), func(t *testing.T) {
+			f := newFixture(t)
+			term := f.agentTerminal("", map[string]any{"name": "worker", "command": []any{"omp"}})
+			f.result("agent.report", map[string]any{"tile": term, "kind": "omp", "state": "idle", "protocol": 3.0, "draft": false})
+			page := idOf(f.result("object.create", map[string]any{"type": "html", "props": map[string]any{"html": "<p>x</p>"}, "caller": term,
+				"frame": map[string]any{"x": 700.0, "y": 0.0, "w": 400.0, "h": 300.0}}))
+			id := f.sent(page, "unread", gesture)
+			if gesture {
+				messagesOf(t, f.on(&conn{}, "agent.inbox", wake(term, map[string]any{"noticeAck": []any{id}})))
+			}
+			var during error
+			app := &scriptedClient{router: f.router, replies: []map[string]any{
+				{"ok": true, "result": map[string]any{"agent": map[string]any{"tile": term}, "command": []any{"omp"}}},
+			}, during: func() { _, during = f.send(page, "sent while restarting", true) }}
+			attached := f.router.HandleConn(map[string]any{"id": "a", "method": "client.attach", "params": map[string]any{
+				"version": float64(api.SchemaVersion), "schema": api.SchemaHash, "serves": []any{"agent.restart"}, "boards": []any{f.board.ID()},
+			}}, app).(map[string]any)
+			if attached["ok"] != true {
+				t.Fatalf("client.attach: %v", attached)
+			}
+			code, message := errorOf(f.call("agent.restart", map[string]any{"target": "worker", "mode": "fresh"}))
+			if code != "conflict" || !strings.Contains(message, "has a page message queued") || len(app.asked) != 0 || len(f.board.HTMLMessages(term)) != 1 {
+				t.Fatalf("unforced: %s %q, asked %d, queued %d", code, message, len(app.asked), len(f.board.HTMLMessages(term)))
+			}
+			f.result("agent.restart", map[string]any{"target": "worker", "mode": "fresh", "force": true})
+			if len(f.board.HTMLMessages(term)) != 0 || len(f.bounced()) != 0 {
+				t.Fatalf("forced: queued %+v, bounced %v", f.board.HTMLMessages(term), f.bounced())
+			}
+			if failure, _ := during.(*Failure); failure == nil || !strings.Contains(failure.Message, "restart") {
+				t.Fatalf("a send during the restart: %v", during)
+			}
+		})
 	}
 }
 
@@ -757,5 +764,111 @@ func TestABounceThatCannotFitGoesToHistory(t *testing.T) {
 	}
 	if got := f.bounced(); len(got) != 1 || !strings.HasSuffix(got[0], ": short (from "+board.Address(f.board.Objects()[sender], f.board, nil)+")") {
 		t.Fatalf("history: %d entries", len(got))
+	}
+}
+
+// An owned terminal confirmed back at its shell prompt has no integration to take what is sent:
+// its protocol goes, its page data is dropped, and page sends, prompts and waits say it exited
+// until an agent reports there again. A running foreground or an unreadable one changes nothing.
+func TestAConfirmedShellPromptEndsADeadMessageIntegration(t *testing.T) {
+	f, state := owning(t)
+	host := f.agentTerminal("", map[string]any{"name": "worker"})
+	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 3.0, "final": "Last answer."})
+	page := idOf(f.result("object.create", map[string]any{"type": "html", "props": map[string]any{"html": "<p>x</p>"}, "caller": host,
+		"frame": map[string]any{"x": 700.0, "y": 0.0, "w": 400.0, "h": 300.0}}))
+	f.sent(page, "queued before the crash", false)
+	labels := f.router.Owns.Labels(f.board.ID(), host)
+	line := fmt.Sprintf("pid=100\nlabels=canvas.home=%s canvas.board=%s canvas.tile=%s\n", labels[session.HomeLabel], labels["canvas.board"], host)
+	if err := os.WriteFile(filepath.Join(state, session.Prefix+host), []byte(line), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, observed := range []struct {
+		pid   int
+		known bool
+	}{{700, true}, {0, false}} {
+		f.router.sweepShellExits(func(int) (int, bool) { return observed.pid, observed.known })
+		if f.board.AgentExited(host) || len(f.board.HTMLMessages(host)) != 1 || !board.TakesPageMessages(f.board.Objects()[host]) {
+			t.Fatalf("foreground %v ended a live integration", observed)
+		}
+	}
+
+	f.router.sweepShellExits(func(int) (int, bool) { return 0, true })
+	terminal := f.board.Objects()[host]
+	if !f.board.AgentExited(host) || len(f.board.HTMLMessages(host)) != 0 || board.TakesMessages(terminal) || board.LifecycleState(terminal) != "idle" {
+		t.Fatalf("exited %v, pages %d, agent %v, lifecycle %v", f.board.AgentExited(host), len(f.board.HTMLMessages(host)), terminal.Props["agent"], terminal.Props["lifecycle"])
+	}
+	if _, err := f.send(page, "nobody listens", true); err == nil || !strings.Contains(err.Error(), "exited") {
+		t.Fatalf("a page send to an exited integration: %v", err)
+	}
+	if code, message := errorOf(f.call("agent.prompt", map[string]any{"target": host, "text": "hello", "from": "script"})); code != "unavailable" || !strings.Contains(message, "exited") {
+		t.Fatalf("a prompt to an exited integration: %s %s", code, message)
+	}
+	waiter := &conn{}
+	f.on(waiter, "agent.wait", map[string]any{"target": host})
+	if got := waiter.messages(); len(got) != 1 {
+		t.Fatalf("a wait on an exited integration got %d replies", len(got))
+	} else if code, message := errorOf(got[0]); code != "unavailable" || !strings.Contains(message, "exited") {
+		t.Fatalf("a wait on an exited integration: %s %s", code, message)
+	}
+	if final := f.result("agent.read", map[string]any{"target": host, "final": true}); final["text"] != "Last answer." {
+		t.Fatalf("the last answer went with the integration: %v", final)
+	}
+
+	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 3.0})
+	if f.board.AgentExited(host) {
+		t.Fatal("a new report left the terminal exited")
+	}
+	f.sent(page, "a new integration takes it", true)
+}
+
+// A stored row with an empty page origin is malformed: never read as an ordinary message.
+func TestAStoredRowWithAnEmptyPageOriginIsNeverOrdinary(t *testing.T) {
+	f := newFixture(t)
+	host, _ := f.pageHost(3, map[string]any{"html": "<p>x</p>"})
+	malformed := storedRow("msg_emptyOrigin", "page bytes posing as the user", 1)
+	malformed["html"], malformed["label"] = "", "script"
+	ordinary := storedRow("msg_realOrdinary", "a real script message", 2)
+	ordinary["label"] = "script"
+	restored, _, inbox := f.restoredWith(func(file map[string]any) {
+		file["messages"] = map[string]any{host: []any{malformed, ordinary}}
+		file["htmlMessages"] = map[string]any{host: []any{malformed}}
+	})
+	if got := restored.Messages(host); len(got) != 1 || got[0].ID != "msg_realOrdinary" || len(restored.HTMLMessages(host)) != 0 {
+		t.Fatalf("ordinary %+v, pages %+v", got, restored.HTMLMessages(host))
+	}
+	if got := inbox(map[string]any{"tile": host}); !reflect.DeepEqual(ids(got), []any{"msg_realOrdinary"}) {
+		t.Fatalf("protocol 1 read: %v", got)
+	}
+}
+
+// Deleting a page takes its pending gesture notice along, which ends a wait on its creator once
+// the deletion stands; a failed batch that puts the page back ends nothing.
+func TestDeletingAPageEndsAWaitItsGestureNoticeHeld(t *testing.T) {
+	f := newFixture(t)
+	host, page := f.pageHost(3, map[string]any{"html": "<p>x</p>"})
+	f.sent(page, "pending", true)
+	waiting := &conn{}
+	defer waiting.close()
+	if reply := f.router.HandleConn(map[string]any{"id": "w", "method": "agent.wait", "params": map[string]any{"target": host}}, waiting); reply != nil {
+		t.Fatalf("a pending notice did not hold the wait: %v", reply)
+	}
+	failed := f.call("object.batch", map[string]any{"board": f.board.ID(), "ops": []any{
+		map[string]any{"method": "object.delete", "params": map[string]any{"id": page}},
+		map[string]any{"method": "object.update", "params": map[string]any{"id": "obj_missing", "props": map[string]any{"x": 1.0}}},
+	}})
+	if code, _ := errorOf(failed); code == "" {
+		t.Fatalf("the batch applied: %v", failed)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if got := waiting.messages(); len(got) != 0 {
+		t.Fatalf("a failed delete ended the wait: %v", got)
+	}
+	f.result("object.delete", map[string]any{"id": page})
+	deadline := time.Now().Add(2 * time.Second)
+	for len(waiting.messages()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := waiting.messages(); len(got) != 1 || got[0]["ok"] != true {
+		t.Fatalf("the wait after the page went: %v", got)
 	}
 }

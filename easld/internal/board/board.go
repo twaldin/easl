@@ -105,6 +105,9 @@ type Board struct {
 	htmlMessages map[string][]Message
 	// htmlSendRate are each page's accepted send times inside the rate window; not saved.
 	htmlSendRate map[string][]time.Time
+	// exitedAgents are terminals whose message integration died without its release
+	// (MessageIntegrationDied), until an agent reports there again or the tile is released.
+	exitedAgents map[string]bool
 	// bouncing are messages bounced in the open step, handed on when it closes (flushBounces).
 	bouncing []Bounce
 	// createdTerminals and removedTerminals are the terminals created and deleted in the open
@@ -188,7 +191,7 @@ func New(id, root string) *Board {
 		finalAnswers:    map[string]string{}, turnErrors: map[string]string{}, changedAt: map[string]int{},
 		keyHolders: map[string]map[string]bool{}, seenSinceWorking: map[string]bool{}, lifecycleSeq: map[string]int{},
 		aliases: map[string]string{}, messages: map[string][]Message{}, htmlMessages: map[string][]Message{}, htmlSendRate: map[string][]time.Time{},
-		pendingApprovals: map[string][]approval{}, relaunchedAgents: map[string]bool{}, restartingAgents: map[string]bool{}, revHighWater: map[string]int{}, history: newHistory(),
+		pendingApprovals: map[string][]approval{}, relaunchedAgents: map[string]bool{}, restartingAgents: map[string]bool{}, exitedAgents: map[string]bool{}, revHighWater: map[string]int{}, history: newHistory(),
 		Activity: NewActivityLog(DefaultActivityCapacity, nil), replayActor: UserActor, cascades: map[string]cascade{}, cascadeRev: -1,
 		workingDirectories: map[string]string{}, promptTarget: store.PromptTargetState{FocusOrder: []string{}}, viewers: map[string]*viewerHistory{},
 		defaultQuestionArchiveAfter: question.DefaultArchiveAfter,

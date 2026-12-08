@@ -527,6 +527,10 @@ func decodeQueues(m map[string]any, key string) (map[string][]Message, error) {
 		}
 		out[tile] = []Message{}
 		for i, item := range items {
+			// A page row with an empty origin is malformed: dropped, never read as ordinary.
+			if row, _ := item.(map[string]any); row["html"] == "" {
+				continue
+			}
 			message, err := decodeMessage(item)
 			if err != nil {
 				return nil, decodeError("%s.%s[%d]: %v", key, tile, i, err)

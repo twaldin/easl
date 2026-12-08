@@ -240,6 +240,7 @@ func (b *Board) ReportLifecycle(r Report) error {
 		return err
 	}
 	delete(b.relaunchedAgents, r.Tile)
+	delete(b.exitedAgents, r.Tile)
 	if took, _ := TruncInt(before["protocol"]); took >= 1 && (before["kind"] != r.Kind || version == nil) {
 		b.endAgentSession(r.Tile)
 	}
@@ -432,6 +433,7 @@ func (b *Board) ReleaseAgent(tile string) error {
 		return nil
 	}
 	delete(b.pendingApprovals, tile)
+	delete(b.exitedAgents, tile)
 	if _, err := b.Update(tile, nil, nil, nil, map[string]any{"lifecycle": nil, "agent": nil}, tile, ""); err != nil {
 		return err
 	}
@@ -478,6 +480,7 @@ func (b *Board) RestartedAgent(tile string, command []string, agent any) error {
 		return err
 	}
 	delete(b.pendingApprovals, tile)
+	delete(b.exitedAgents, tile)
 	b.relaunchedAgents[tile] = true
 	delete(b.restartingAgents, tile)
 	words := make([]any, len(command))
@@ -515,6 +518,37 @@ func failedTurn(lifecycle any) bool {
 // agent.wait waits for the relaunched agent's first report.
 func (b *Board) AwaitsRelaunchedAgent(tile string) bool {
 	return b.relaunchedAgents[tile]
+}
+
+// AgentExited: the message integration in terminal tile died without its release
+// (MessageIntegrationDied); nothing there takes a prompt or a page message until an agent
+// reports there again or the tile is released.
+func (b *Board) AgentExited(tile string) bool { return b.exitedAgents[tile] }
+
+// MessageIntegrationDied: terminal tile's shell is confirmed back at its prompt while an
+// integration that took messages never released it (killed or crashed; Board.terminalProgram).
+// One still working or blocked is released. One idle or done keeps its lifecycle and answer but
+// takes no messages any more: its protocol goes and what was queued for it bounces, or is
+// dropped for page messages (endAgentSession).
+func (b *Board) MessageIntegrationDied(tile string) {
+	terminal, ok := b.objects[tile]
+	if !ok || !TakesMessages(terminal) {
+		return
+	}
+	if state := LifecycleState(terminal); state == "working" || state == "blocked" {
+		_ = b.ReleaseAgent(tile)
+		return
+	}
+	lifecycle, reported := terminal.Props["lifecycle"]
+	if !reported {
+		return
+	}
+	if _, err := b.Update(tile, nil, nil, nil, map[string]any{"agent": map[string]any{"protocol": nil}}, tile, ""); err != nil {
+		return
+	}
+	b.exitedAgents[tile] = true
+	b.endAgentSession(tile)
+	b.emit(EventAgentLifecycle, map[string]any{"tile": tile, "lifecycle": model.Clone(lifecycle)})
 }
 
 // NotifyingAgentSubmitted: Return was pressed in a terminal whose agent reports by
