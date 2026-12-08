@@ -108,11 +108,8 @@ func RunGitContext(parent context.Context, args []string, dir string, allowed []
 		}
 		<-stderrDone
 	}()
-	exited := make(chan struct{})
-	go func() {
-		defer close(exited)
-		awaitExit(cmd.Process.Pid)
-	}()
+	exited := make(chan bool, 1)
+	go func() { exited <- awaitExit(cmd.Process.Pid) }()
 	// Until its output ends (git, and every helper holding it, done), ctx ends, or it outgrows
 	// maxOutput; then until git exits, or ctx ends. git's process group is killed on overflow,
 	// on ctx's end, or when its output is still open, always while git is not yet reaped
@@ -147,13 +144,27 @@ func RunGitContext(parent context.Context, args []string, dir string, allowed []
 			<-drained
 		}
 	}
+	var observed bool
 	select {
-	case <-exited:
+	case observed = <-exited:
 	case <-ctx.Done():
 		kill()
-		<-exited
+		observed = <-exited
 	}
-	err = cmd.Wait()
+	if observed {
+		err = cmd.Wait()
+	} else {
+		// git's exit could not be observed: Wait for it, and on ctx's end kill git alone, as
+		// Wait may have reaped it and its group id be another's.
+		waited := make(chan error, 1)
+		go func() { waited <- cmd.Wait() }()
+		select {
+		case err = <-waited:
+		case <-ctx.Done():
+			cmd.Process.Kill()
+			err = <-waited
+		}
+	}
 	if stdout.over {
 		return nil, &GitError{Kind: "outputTooLarge"}
 	}
@@ -185,6 +196,9 @@ func RunGitContext(parent context.Context, args []string, dir string, allowed []
 // signalGroup kills the process group of git, pid, which must not be reaped yet: until it is,
 // the group id cannot name another group.
 var signalGroup = func(pid int) { syscall.Kill(-pid, syscall.SIGKILL) }
+
+// awaitExit is observeExit: git, pid, exited, still unreaped (false: not observable).
+var awaitExit = observeExit
 
 type limitedBuffer struct {
 	buf   bytes.Buffer

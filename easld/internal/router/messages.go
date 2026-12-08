@@ -584,7 +584,7 @@ func (r *Router) letGo(messages []board.Message, tile string, h holder, wakeOnly
 // (released), free for the next poll; a message that cannot fit even alone is dropped with one
 // bounded outcome (dropUnfit), and the batch goes on.
 func (r *Router) inboxResult(messages []board.Message, tile string, b *board.Board, h holder, wakeOnly bool) (result map[string]any, released bool) {
-	boards := r.reg.SortedBoards()
+	boards, senders := r.reg.SortedBoards(), board.Senders{}
 	rendered := make([]any, 0, len(messages))
 	size := len(`{"messages":[]}`)
 	for i, m := range messages {
@@ -603,7 +603,11 @@ func (r *Router) inboxResult(messages []board.Message, tile string, b *board.Boa
 		case !wakeOnly || m.HTML == "":
 			// Rendered ahead: its sender is taken as it is now, as a sender on another board may
 			// have gone, been renamed, or another taken its name, meanwhile.
-			if item, changed := b.RefreshSender(m, p.item, boards); changed {
+			item, changed, unfit := b.RefreshSender(m, p.item, boards, senders)
+			switch {
+			case unfit:
+				p.fits = false
+			case changed:
 				fits := false
 				p.item = item
 				p.bytes, fits = renderedBytes(item)

@@ -692,11 +692,40 @@ func (b *Board) InboxMessageReading(m Message, terminal string, boards []*Board,
 	return result
 }
 
+// Senders is RefreshSender's memo of each terminal sender for one batch, all under one lock
+// hold: a sender's address is worked out once, however many of its messages the batch holds.
+type Senders map[string]sender
+
+type sender struct {
+	from    map[string]any
+	name    string
+	hasName bool
+	// tooLong: its name alone is past an inbox batch, so no message naming it fits one.
+	tooLong bool
+}
+
 // RefreshSender is item, m's rendering made earlier, with its sender as it is now: `from`
 // (name, address, board) and the header of its mention block naming that sender, the rest of
 // that block as it was rendered. changed false: they still read the same, and item is returned.
-func (b *Board) RefreshSender(m Message, item map[string]any, boards []*Board) (map[string]any, bool) {
-	from, name, hasName := b.inboxSender(m, boards)
+// unfit: the sender's name alone is past an inbox batch, found before anything naming it is
+// built.
+func (b *Board) RefreshSender(m Message, item map[string]any, boards []*Board, senders Senders) (fresh map[string]any, changed, unfit bool) {
+	var from map[string]any
+	var name string
+	var hasName bool
+	if m.HTML == "" && m.From != "" {
+		s, ok := senders[m.From]
+		if !ok {
+			s = b.terminalSender(m, boards)
+			senders[m.From] = s
+		}
+		if s.tooLong {
+			return item, false, true
+		}
+		from, name, hasName = s.from, s.name, s.hasName
+	} else {
+		from, name, hasName = b.inboxSender(m, boards)
+	}
 	old, _ := item["from"].(map[string]any)
 	context, _ := item["context"].(string)
 	// The header names the sender only when the message has a mention block and a terminal
@@ -714,14 +743,29 @@ func (b *Board) RefreshSender(m Message, item map[string]any, boards []*Board) (
 		headerChanged = strings.HasPrefix(context, was)
 	}
 	if maps.Equal(from, old) && !headerChanged {
-		return item, false
+		return item, false, false
 	}
-	fresh := maps.Clone(item)
+	fresh = maps.Clone(item)
 	fresh["from"] = from
 	if headerChanged {
 		fresh["context"] = now + context[len(was):]
 	}
-	return fresh, true
+	return fresh, true, false
+}
+
+// terminalSender is inboxSender for m, sent by a terminal, unless that terminal's name alone
+// is past an inbox batch (its JSON is never shorter): then only tooLong, nothing built.
+func (b *Board) terminalSender(m Message, boards []*Board) sender {
+	for _, other := range boards {
+		if tile, ok := other.objects[m.From]; ok {
+			if len(PromptLabel(tile)) > InboxBytes {
+				return sender{tooLong: true}
+			}
+			break
+		}
+	}
+	from, name, hasName := b.inboxSender(m, boards)
+	return sender{from: from, name: name, hasName: hasName}
 }
 
 // inboxSender is m's `from`, and its sender's name when it still names one (hasName).

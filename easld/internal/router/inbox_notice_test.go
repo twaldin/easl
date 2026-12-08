@@ -1971,8 +1971,51 @@ func TestASendersHugeRenameBuildsNoHeaderForItsPlainMessages(t *testing.T) {
 	runtime.ReadMemStats(&after)
 	allocated := after.TotalAlloc - before.TotalAlloc
 	t.Logf("delivery held the lock %v and allocated %d MiB", stall, allocated>>20)
-	if stalled(stall) || allocated > 64<<20 {
+	if stalled(stall) || allocated > 4<<20 {
 		t.Fatalf("delivery held the lock %v and allocated %d MiB", stall, allocated>>20)
+	}
+}
+
+// A sender renamed to 8 MiB while a poll reads drops each of its mention-bearing messages as
+// unfit at delivery without building its address, header or context: nothing near its size
+// is allocated, and the lock is held under 20 ms.
+func TestASendersHugeRenameDropsItsMentionMessagesWithoutBuildingThem(t *testing.T) {
+	f := newFixture(t)
+	host := f.namedTerminal("", "")
+	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
+	other, _ := f.openBoard("other")
+	sender := f.namedTerminal("lead", other)
+	small := idOf(f.result("object.create", note(900, map[string]any{"markdown": "hi"})))
+	for i := range 31 {
+		f.result("agent.prompt", map[string]any{"target": host, "text": fmt.Sprintf("see %d", i), "caller": sender, "mentions": []any{map[string]any{"object": small}}})
+	}
+	promptWithCode(f, host, "two.go")
+	entered, release := holdReads(f)
+	defer release()
+	c := &conn{}
+	defer c.close()
+	done := make(chan any, 1)
+	go func() {
+		done <- f.router.HandleConn(map[string]any{"id": "reading", "method": "agent.inbox", "params": map[string]any{"tile": host}}, c)
+	}()
+	waitFor(t, entered, "the poll's mention read")
+	f.result("object.update", map[string]any{"id": sender, "props": map[string]any{"name": strings.Repeat("n", 8<<20)}})
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	stall := lockStall(f, host, func() {
+		release()
+		<-done
+	})
+	runtime.ReadMemStats(&after)
+	allocated := after.TotalAlloc - before.TotalAlloc
+	t.Logf("delivery held the lock %v and allocated %d KiB", stall, allocated>>10)
+	if (!raceDetector && stall >= 20*time.Millisecond) || allocated > 4<<20 {
+		t.Fatalf("delivery held the lock %v and allocated %d KiB", stall, allocated>>10)
+	}
+	for _, m := range f.board.Messages(host) {
+		if m.From == sender {
+			t.Fatalf("%s's message %q is still queued", sender, m.Text)
+		}
 	}
 }
 

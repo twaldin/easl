@@ -148,6 +148,29 @@ func TestOutputPastItsLimitWithStderrClosedStopsGitAtOnce(t *testing.T) {
 	}
 }
 
+// A git whose exit cannot be observed still ends at its context's end, not when it exits.
+func TestAGitWhoseExitCannotBeObservedEndsWithItsContext(t *testing.T) {
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte("#!/bin/sh\nexec >/dev/null 2>&1\nexec sleep 0.5\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	saved := awaitExit
+	t.Cleanup(func() { awaitExit = saved })
+	awaitExit = func(int) bool { return false }
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	_, err := RunGitContext(ctx, []string{"remote"}, t.TempDir(), nil, 0, 0)
+	var failure *GitError
+	if !errors.As(err, &failure) || (failure.Kind != "cancelled" && failure.Kind != "timedOut") {
+		t.Fatalf("got %v", err)
+	}
+	if took := time.Since(started); took > 250*time.Millisecond {
+		t.Fatalf("returned after %v", took)
+	}
+}
+
 // A git run whose helper keeps its output open after git exits is ended at its timeout,
 // helper and all.
 func TestAGitWhoseHelperHoldsItsOutputEndsAtItsTimeout(t *testing.T) {

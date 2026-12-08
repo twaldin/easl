@@ -4,12 +4,13 @@ package measure
 
 import "golang.org/x/sys/unix"
 
-// awaitExit blocks until child pid has exited, without reaping it (a kqueue NOTE_EXIT): until
-// Wait reaps it, its pid and process group id name nothing else.
-func awaitExit(pid int) {
+// observeExit blocks until child pid has exited, without reaping it (a kqueue NOTE_EXIT):
+// until Wait reaps it, its pid and process group id name nothing else. false: its exit could
+// not be observed, so nothing is known of it.
+func observeExit(pid int) bool {
 	kq, err := unix.Kqueue()
 	if err != nil {
-		return
+		return false
 	}
 	defer unix.Close(kq)
 	var change unix.Kevent_t
@@ -17,9 +18,13 @@ func awaitExit(pid int) {
 	change.Fflags = unix.NOTE_EXIT
 	events := make([]unix.Kevent_t, 1)
 	for {
-		// An exited child (a zombie already) refuses the registration: it has exited.
-		if _, err := unix.Kevent(kq, []unix.Kevent_t{change}, events, nil); err != unix.EINTR {
-			return
+		switch _, err := unix.Kevent(kq, []unix.Kevent_t{change}, events, nil); err {
+		case nil, unix.ESRCH:
+			// ESRCH: an exited child (a zombie already) refuses the registration.
+			return true
+		case unix.EINTR:
+		default:
+			return false
 		}
 	}
 }
