@@ -2492,6 +2492,52 @@ func TestASenderNameThatEscapesPastABatchIsDroppedWithoutEncoding(t *testing.T) 
 	}
 }
 
+// Six messages with code mentions from senders titled 1 MiB of distinct whitespace, then a
+// plain one, on an inbox nothing changes: each mention read lets the lock go, yet what was
+// learnt of every sender is kept and counts against no retry limit, and the first poll
+// delivers all seven.
+func TestReadsBetweenLearningPassesKeepWhatWasLearnt(t *testing.T) {
+	f := newFixture(t)
+	host := f.namedTerminal("", "")
+	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
+	other, _ := f.openBoard("other")
+	for i := range 6 {
+		sender := f.namedTerminal("", other)
+		f.result("object.update", map[string]any{"id": sender, "props": map[string]any{"title": strings.Repeat(" ", 1<<20+i)}})
+		code, _ := slowCode(f, fmt.Sprintf("read%d.go", i))
+		f.result("agent.prompt", map[string]any{"target": host, "text": fmt.Sprintf("read %d", i), "caller": sender,
+			"mentions": []any{map[string]any{"object": code, "lines": map[string]any{"start": 1.0, "end": 1.0}}}})
+	}
+	f.result("agent.prompt", map[string]any{"target": host, "text": "valid", "caller": f.namedTerminal("lead", other)})
+	_, got := pollInbox(f, host)
+	if len(got) != 7 || got[6]["text"] != "valid" {
+		t.Fatalf("the first poll delivered %d: %v", len(got), got)
+	}
+}
+
+// 32 messages of 32 KiB from a sender titled 240 KiB of mixed UTF-8, which fits a batch alone,
+// each too long with its text: the poll drops all 32 holding the lock under 20 ms, never
+// encoding the title for each.
+func TestASenderTooLongWithEachTextIsNeverEncodedPerMessage(t *testing.T) {
+	f := newFixture(t)
+	host := f.namedTerminal("", "")
+	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
+	other, _ := f.openBoard("other")
+	sender := f.namedTerminal("", other)
+	for i := range 32 {
+		f.result("agent.prompt", map[string]any{"target": host, "text": fmt.Sprintf("%02d", i) + strings.Repeat("t", 32<<10), "caller": sender})
+	}
+	f.result("object.update", map[string]any{"id": sender, "props": map[string]any{"title": strings.Repeat("é☃x", 40<<10)}})
+	stall, got := pollInbox(f, host)
+	t.Logf("the poll held the lock %v", stall)
+	if !raceDetector && stall >= 20*time.Millisecond {
+		t.Fatalf("the poll held the lock %v", stall)
+	}
+	if len(got) != 0 || len(f.board.Messages(host)) != 0 {
+		t.Fatalf("delivered %d, %d still queued", len(got), len(f.board.Messages(host)))
+	}
+}
+
 // A sender renamed shorter while a poll reads leaves the batch room for more, but a message
 // past what was rendered ahead is never rendered at delivery: its file is not read under the
 // lock, and it waits for the next poll.

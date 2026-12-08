@@ -718,15 +718,18 @@ type Senders struct {
 	labels   *Labels
 	budget   int
 	bySender map[string]sender
-	// used: the strings whose facts it read; unlearnt: what Learn is to learn of others.
-	used     map[stringKey]bool
-	unlearnt map[stringKey]fact
+	// used: the strings whose facts it read; unlearnt: what Learn is to learn of others, for
+	// the senders in unlearntFor; current: the sender being read.
+	used        map[stringKey]bool
+	unlearnt    map[stringKey]fact
+	unlearntFor map[string]bool
+	current     string
 }
 
 // NewSenders is an empty Senders for one lock hold of the call labels serves.
 func NewSenders(labels *Labels) *Senders {
 	return &Senders{labels: labels, budget: lockBudget, bySender: map[string]sender{},
-		used: map[stringKey]bool{}, unlearnt: map[stringKey]fact{}}
+		used: map[stringKey]bool{}, unlearnt: map[stringKey]fact{}, unlearntFor: map[string]bool{}}
 }
 
 type sender struct {
@@ -738,12 +741,26 @@ type sender struct {
 	tooLong bool
 	// unclassified: its label or address turns on what Learn learns; nothing is built.
 	unclassified bool
+	// size: its label's and its address name's sizes escaped as JSON, the least its from takes.
+	size int
 }
 
 // SenderTooLong: m's sender's name alone is past an inbox batch, so no rendering of m fits
 // one; found with nothing naming the sender built.
 func (b *Board) SenderTooLong(m Message, boards []*Board, senders *Senders) bool {
 	return b.senderOf(m, boards, senders).tooLong
+}
+
+// MessageUnfit: m cannot fit an inbox batch, for its sender alone (SenderTooLong) or its sender
+// and its text together, found from their sizes escaped as JSON before anything is built or
+// encoded, reading no more of the text than the room its sender leaves.
+func (b *Board) MessageUnfit(m Message, boards []*Board, senders *Senders) bool {
+	s := b.senderOf(m, boards, senders)
+	if s.tooLong {
+		return true
+	}
+	room := InboxBytes - s.size
+	return !s.unclassified && swiftjson.EscapedLen(m.Text, true, room) > room
 }
 
 // SenderUnclassified: m's sender's label or address turns on names or titles senders could not
@@ -755,10 +772,10 @@ func (b *Board) SenderUnclassified(m Message, boards []*Board, senders *Senders)
 // RefreshSender is item, m's rendering made earlier, with its sender as it is now: `from`
 // (name, address, board) and the header of its mention block naming that sender, the rest of
 // that block as it was rendered. changed false: they still read the same, and item is returned.
-// unfit: the sender's name alone is past an inbox batch (SenderTooLong), nothing built.
+// unfit: m cannot fit a batch with its sender as it is now (MessageUnfit), nothing built.
 func (b *Board) RefreshSender(m Message, item map[string]any, boards []*Board, senders *Senders) (fresh map[string]any, changed, unfit bool) {
 	s := b.senderOf(m, boards, senders)
-	if s.tooLong {
+	if b.MessageUnfit(m, boards, senders) {
 		return item, false, true
 	}
 	from, name, hasName := s.from, s.name, s.hasName
@@ -813,6 +830,7 @@ func (b *Board) senderOf(m Message, boards []*Board, senders *Senders) sender {
 		}
 		// Its label and its address, naming it by its agent name, blank or not, each alone,
 		// escaped as JSON.
+		senders.current = m.From
 		label, known := senders.label(tile)
 		labelSize, agentSize := 0, 0
 		if known {
@@ -836,7 +854,7 @@ func (b *Board) senderOf(m Message, boards []*Board, senders *Senders) sender {
 			if named && !shared {
 				address = other.namedAddress(agent, boards)
 			}
-			s = sender{from: map[string]any{"tile": m.From, "name": label, "address": address, "board": other.id}, name: label, hasName: true}
+			s = sender{from: map[string]any{"tile": m.From, "name": label, "address": address, "board": other.id}, name: label, hasName: true, size: labelSize + agentSize}
 		}
 		break
 	}

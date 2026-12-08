@@ -18,6 +18,8 @@ import (
 // longer met.
 type Labels struct {
 	known map[stringKey]fact
+	// learntFor: the senders some Learn learnt names or titles of.
+	learntFor map[string]bool
 }
 
 type stringKey struct {
@@ -37,7 +39,7 @@ type fact struct {
 func keyOf(s string) stringKey { return stringKey{unsafe.StringData(s), len(s)} }
 
 // NewLabels is a call's empty Labels.
-func NewLabels() *Labels { return &Labels{known: map[stringKey]fact{}} }
+func NewLabels() *Labels { return &Labels{known: map[stringKey]fact{}, learntFor: map[string]bool{}} }
 
 // lockBudget is how many bytes of senders' names and titles one Senders, one lock hold, reads:
 // one past it waits for Learn.
@@ -71,10 +73,24 @@ func (labels *Labels) Learn(senders *Senders) {
 		known[k] = f
 	}
 	labels.known = known
+	for sender := range senders.unlearntFor {
+		labels.learntFor[sender] = true
+	}
 }
 
 // Unlearnt: senders met a name or title it could not read under the lock (Learn learns it).
 func (senders *Senders) Unlearnt() bool { return len(senders.unlearnt) > 0 }
+
+// Relearning: of a sender whose names or titles a Learn learnt already, senders met one it could
+// not read: that sender was renamed since.
+func (senders *Senders) Relearning() bool {
+	for sender := range senders.unlearntFor {
+		if senders.labels.learntFor[sender] {
+			return true
+		}
+	}
+	return false
+}
 
 // fact is what senders' Labels knows of s, s met.
 func (senders *Senders) fact(s string) (fact, stringKey) {
@@ -94,6 +110,7 @@ func (senders *Senders) later(k stringKey, s string, want fact) {
 	f.hasEscaped = f.hasEscaped || want.hasEscaped
 	f.hasDigest = f.hasDigest || want.hasDigest
 	senders.unlearnt[k] = f
+	senders.unlearntFor[senders.current] = true
 }
 
 // blank is whether s is blank (measure.IsBlank); known false: Learn learns it.

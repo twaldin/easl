@@ -155,7 +155,7 @@ func (r *Router) queueMessage(ctx context.Context, text string, terminal model.O
 		if changes == maxReadChanges {
 			return nil, fail(api.CodeUnavailable, "the files %s's mentions name kept changing while easl read them, so nothing was queued; send again", terminal.ID)
 		}
-		if senders.Unlearnt() {
+		if senders.Relearning() {
 			if learnt == maxReadChanges {
 				return nil, fail(api.CodeUnavailable, "the sender's name or title kept changing while easl read it, so nothing was queued; send again")
 			}
@@ -487,7 +487,7 @@ func (r *Router) readInbox(messages []board.Message, tile string, b *board.Board
 		}
 		senders := board.NewSenders(labels)
 		complete, rendered := r.prepareBatch(messages, tile, b, wakeOnly, reads, senders, prepared)
-		if complete || changes == maxReadChanges || senders.Unlearnt() && learnt == maxReadChanges {
+		if complete || changes == maxReadChanges || senders.Relearning() && learnt == maxReadChanges {
 			released := false
 			if !complete {
 				r.letGo(messages[rendered:], tile, h, wakeOnly)
@@ -501,7 +501,7 @@ func (r *Router) readInbox(messages []board.Message, tile string, b *board.Board
 			}
 			return result, nil
 		}
-		if senders.Unlearnt() {
+		if senders.Relearning() {
 			learnt++
 		}
 		r.reg.Mu.Unlock()
@@ -541,12 +541,16 @@ func (r *Router) deliverable(tile string, b *board.Board) error {
 func (r *Router) prepareBatch(messages []board.Message, tile string, b *board.Board, wakeOnly bool, reads *mention.Reads, senders *board.Senders, prepared map[messageHold]preparedItem) (complete bool, rendered int) {
 	boards := r.reg.SortedBoards()
 	size, count := len(`{"messages":[]}`), 0
+	// meetRest has senders meet the senders of the messages from i on, so that the lock let go,
+	// their names and titles are learnt, and what is learnt of them kept, in one pass.
+	meetRest := func(i int) {
+		for _, rest := range messages[i:] {
+			b.SenderUnclassified(rest, boards, senders)
+		}
+	}
 	for i, m := range messages {
 		if b.SenderUnclassified(m, boards, senders) {
-			// The rest's senders, too, are learnt with the lock let go.
-			for _, rest := range messages[i+1:] {
-				b.SenderUnclassified(rest, boards, senders)
-			}
+			meetRest(i + 1)
 			return false, i
 		}
 		hold := holdOf(tile, m, wakeOnly)
@@ -556,12 +560,13 @@ func (r *Router) prepareBatch(messages []board.Message, tile string, b *board.Bo
 			switch {
 			case wakeOnly && m.HTML != "":
 				p.item = b.HTMLNotice(m)
-			case b.SenderTooLong(m, boards, senders):
-				// Unfit, its sender's name alone past a batch: nothing is built (p.item nil).
+			case b.MessageUnfit(m, boards, senders):
+				// Unfit, for its sender alone or with its text: nothing is built (p.item nil).
 			default:
 				p.item = b.InboxMessageReading(m, tile, boards, reads, senders)
 			}
 			if !reads.Complete() {
+				meetRest(i + 1)
 				return false, i
 			}
 			if p.item != nil {
@@ -629,9 +634,9 @@ func (r *Router) inboxResult(messages []board.Message, tile string, b *board.Boa
 			return map[string]any{"messages": rendered}, true
 		}
 		p, ok := r.prepared[hold]
-		if ok && p.item == nil && !b.SenderTooLong(m, boards, senders) {
-			// Rendered ahead as unfit, its sender's name then past a batch, renamed since: taken
-			// as not rendered ahead, its reads, if any, made by a poll with the lock let go.
+		if ok && p.item == nil && !b.MessageUnfit(m, boards, senders) {
+			// Rendered ahead as unfit for its sender, renamed since: taken as not rendered ahead,
+			// its reads, if any, made by a poll with the lock let go.
 			delete(r.prepared, hold)
 			ok = false
 		}
@@ -643,7 +648,7 @@ func (r *Router) inboxResult(messages []board.Message, tile string, b *board.Boa
 			switch {
 			case wakeOnly && m.HTML != "":
 				p.item = b.HTMLNotice(m)
-			case b.SenderTooLong(m, boards, senders):
+			case b.MessageUnfit(m, boards, senders):
 			default:
 				p.item = b.InboxMessage(m, tile, boards, senders)
 			}
@@ -651,7 +656,7 @@ func (r *Router) inboxResult(messages []board.Message, tile string, b *board.Boa
 				p.bytes, p.fits = renderedBytes(p.item)
 			}
 		case p.item == nil:
-			// Rendered ahead as unfit, its sender's name past a batch still: dropped.
+			// Rendered ahead as unfit for its sender, unfit still: dropped.
 		case !wakeOnly || m.HTML == "":
 			// Rendered ahead: its sender is taken as it is now, as a sender on another board may
 			// have gone, been renamed, or another taken its name, meanwhile.
