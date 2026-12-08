@@ -40,6 +40,11 @@ func Address(terminal model.Object, b *Board, boards []*Board) string {
 	if !ok || b.nameShared(terminal, name) {
 		return terminal.ID
 	}
+	return b.namedAddress(name, boards)
+}
+
+// namedAddress is Address of a terminal on b named name, a name no other terminal on b has.
+func (b *Board) namedAddress(name string, boards []*Board) string {
 	folder := BoardName(b.root)
 	found := store.IsDirectory(b.root)
 	for _, other := range boards {
@@ -685,7 +690,7 @@ func (b *Board) InboxMessage(m Message, terminal string, boards []*Board, sender
 func (b *Board) InboxMessageReading(m Message, terminal string, boards []*Board, reads *mention.Reads, senders *Senders) map[string]any {
 	s := b.senderOf(m, boards, senders)
 	if s.tooLong || s.unclassified {
-		s.from, s.name, s.hasName = b.inboxSender(m, boards, PromptLabel)
+		s.from, s.name, s.hasName = b.inboxSender(m, boards)
 	}
 	result := map[string]any{
 		"id": m.ID, "text": m.Text, "from": s.from, "attribution": m.Attribution(), "when": m.When,
@@ -706,19 +711,21 @@ func (b *Board) InboxMessageReading(m Message, terminal string, boards []*Board,
 
 // Senders is a memo of each terminal sender for one batch, all under one lock hold: whether
 // its name is too long, and else its `from`, worked out once however many of its messages the
-// batch holds. The `from` it holds is shared by those messages' items. Its labels are read
-// through blanks: a sender whose label turns on a long name or title blanks lacks is
-// unclassified, that string in Unclassified, for the caller to classify with the lock let go.
+// batch holds. The `from` it holds is shared by those messages' items. It reads at most
+// lockBudget bytes of names and titles; a sender whose label or address turns on more is
+// unclassified, until its call's Labels learns them (Learn) with the lock let go.
 type Senders struct {
-	blanks       Blanks
-	bySender     map[string]sender
-	pending      map[blankKey]bool
-	Unclassified []string
+	labels     *Labels
+	budget     int
+	bySender   map[string]sender
+	unblanked  map[stringKey]string
+	undigested map[stringKey]string
 }
 
-// NewSenders is an empty Senders reading labels through blanks.
-func NewSenders(blanks Blanks) *Senders {
-	return &Senders{blanks: blanks, bySender: map[string]sender{}, pending: map[blankKey]bool{}}
+// NewSenders is an empty Senders for one lock hold of the call labels serves.
+func NewSenders(labels *Labels) *Senders {
+	return &Senders{labels: labels, budget: lockBudget, bySender: map[string]sender{},
+		unblanked: map[stringKey]string{}, undigested: map[stringKey]string{}}
 }
 
 type sender struct {
@@ -728,18 +735,18 @@ type sender struct {
 	// tooLong: its name alone is past an inbox batch, so no message naming it fits one; from
 	// is not built.
 	tooLong bool
-	// unclassified: its label turns on a long string not classified yet; nothing is built.
+	// unclassified: its label or address turns on what Learn learns; nothing is built.
 	unclassified bool
 }
 
 // SenderTooLong: m's sender's name alone is past an inbox batch, so no rendering of m fits
-// one; found with nothing naming the sender built, and no string longer than a batch scanned.
+// one; found with nothing naming the sender built.
 func (b *Board) SenderTooLong(m Message, boards []*Board, senders *Senders) bool {
 	return b.senderOf(m, boards, senders).tooLong
 }
 
-// SenderUnclassified: m's sender's label turns on a long name or title senders' blanks lacks
-// (now in senders.Unclassified), so m cannot be rendered until it is classified.
+// SenderUnclassified: m's sender's label or address turns on names or titles senders could not
+// read under the lock (Unlearnt), so m cannot be rendered until its Labels learns them.
 func (b *Board) SenderUnclassified(m Message, boards []*Board, senders *Senders) bool {
 	return b.senderOf(m, boards, senders).unclassified
 }
@@ -781,52 +788,54 @@ func (b *Board) RefreshSender(m Message, item map[string]any, boards []*Board, s
 	return fresh, true, false
 }
 
-// senderOf is m's sender through senders (nil: none, its label read in place): a terminal
-// sender whose label is past an inbox batch, its JSON never shorter, is only tooLong, nothing
-// built; one whose address is (a blank name past a batch names it there) is tooLong, too.
+// senderOf is m's sender through senders (nil: none, read in place): a terminal sender whose
+// label is past an inbox batch, its JSON never shorter, is only tooLong, nothing built; one
+// whose address is (a blank name past a batch names it there) is tooLong, too.
 func (b *Board) senderOf(m Message, boards []*Board, senders *Senders) sender {
-	if m.HTML != "" || m.From == "" {
-		from, name, hasName := b.inboxSender(m, boards, PromptLabel)
-		return sender{from: from, name: name, hasName: hasName}
-	}
-	if senders != nil {
-		if s, ok := senders.bySender[m.From]; ok {
-			return s
+	if m.HTML != "" || m.From == "" || senders == nil {
+		from, name, hasName := b.inboxSender(m, boards)
+		s := sender{from: from, name: name, hasName: hasName}
+		if address, _ := from["address"].(string); m.HTML == "" && m.From != "" {
+			s.tooLong = len(name) > InboxBytes || len(address) > InboxBytes
 		}
+		return s
 	}
-	var s sender
-	label := PromptLabel
+	if s, ok := senders.bySender[m.From]; ok {
+		return s
+	}
+	// Closed since it sent: its id still names it.
+	s := sender{from: map[string]any{"tile": m.From, "name": m.From}}
 	for _, other := range boards {
-		if tile, ok := other.objects[m.From]; ok {
-			var name string
-			if senders == nil {
-				name = PromptLabel(tile)
-			} else {
-				var unknown []string
-				if name, unknown = labelOf(tile, senders.blanks); unknown != nil {
-					s.unclassified = true
-					senders.unclassified(unknown)
-				}
-				label = func(model.Object) string { return name }
-			}
-			// Its label, or its address, naming it by its agent name, blank or not, alone.
-			agent, named := AgentName(tile)
-			s.tooLong = !s.unclassified && (len(name) > InboxBytes || named && len(agent) > InboxBytes && !other.nameShared(tile, agent))
-			break
+		tile, ok := other.objects[m.From]
+		if !ok {
+			continue
 		}
+		label, known := senders.label(tile)
+		agent, named := AgentName(tile)
+		shared := false
+		if known && len(label) <= InboxBytes && named {
+			shared, known = senders.nameShared(other, tile, agent)
+		}
+		switch {
+		case !known:
+			s = sender{unclassified: true}
+		case len(label) > InboxBytes || named && !shared && len(agent) > InboxBytes:
+			s = sender{tooLong: true}
+		default:
+			address := tile.ID
+			if named && !shared {
+				address = other.namedAddress(agent, boards)
+			}
+			s = sender{from: map[string]any{"tile": m.From, "name": label, "address": address, "board": other.id}, name: label, hasName: true}
+		}
+		break
 	}
-	if !s.tooLong && !s.unclassified {
-		s.from, s.name, s.hasName = b.inboxSender(m, boards, label)
-	}
-	if senders != nil {
-		senders.bySender[m.From] = s
-	}
+	senders.bySender[m.From] = s
 	return s
 }
 
-// inboxSender is m's `from`, and its sender's name when it still names one (hasName); a
-// terminal sender's name is label's.
-func (b *Board) inboxSender(m Message, boards []*Board, label func(model.Object) string) (from map[string]any, senderName string, hasName bool) {
+// inboxSender is m's `from`, and its sender's name when it still names one (hasName).
+func (b *Board) inboxSender(m Message, boards []*Board) (from map[string]any, senderName string, hasName bool) {
 	from = map[string]any{}
 	if m.HTML != "" {
 		from["html"] = m.HTML
@@ -848,7 +857,7 @@ func (b *Board) inboxSender(m Message, boards []*Board, label func(model.Object)
 		}
 		if sender != nil {
 			tile := sender.objects[m.From]
-			senderName, hasName = label(tile), true
+			senderName, hasName = PromptLabel(tile), true
 			from["name"], from["address"], from["board"] = senderName, Address(tile, sender, boards), sender.id
 		} else {
 			// Closed since it sent: its id still names it.

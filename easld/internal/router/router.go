@@ -88,9 +88,6 @@ type Router struct {
 	// mentions or waiting for the lock then queues nothing.
 	stopping context.Context
 	stop     context.CancelFunc
-	// blanks: senders' long names and titles, classified blank or not with the lock let go
-	// (board.ClassifyBlanks), so a label is read under it without reading them.
-	blanks board.Blanks
 	// restarts: the terminals agent.restart is having a client kill and relaunch, each with
 	// the restart (a number from restartSeq) that holds it. Until it is done nothing reaches the
 	// terminal: agent.prompt is refused, agent.inbox offers nothing, another restart is refused.
@@ -134,7 +131,7 @@ type Router struct {
 // text of reg's boards through its clients.
 func New(reg *board.Registry) *Router {
 	r := &Router{reg: reg, clients: clients.New(), pendingPrompts: map[string]time.Time{}, messageHolds: map[messageHold]holder{}, watched: map[Conn]bool{}, restarts: map[string]uint64{}, closing: map[string]*boardClose{}, typing: map[string]int{}, diagrams: map[string]*diagramJob{},
-		cmux: map[string]*cmuxSocket{}, adopted: map[string]int{}, blanks: board.Blanks{},
+		cmux: map[string]*cmuxSocket{}, adopted: map[string]int{},
 		FirstReportGrace: 15 * time.Second, PromptStartGrace: 60 * time.Second, fetch: (*mention.Reads).Fetch}
 	r.promptEpoch = newPromptEpoch()
 	r.stopping, r.stop = context.WithCancel(context.Background())

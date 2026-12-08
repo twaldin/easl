@@ -2221,6 +2221,167 @@ func TestAMixedBlankHugeLabelIsClassifiedWithTheLockLetGo(t *testing.T) {
 	}
 }
 
+// pollInbox is tile's agent.inbox poll on a connection of its own, the lock's longest hold
+// meanwhile (lockStall), and the messages it handed out.
+func pollInbox(f *fixture, tile string) (time.Duration, []map[string]any) {
+	f.t.Helper()
+	c := &conn{}
+	defer c.close()
+	var reply any
+	stall := lockStall(f, tile, func() {
+		reply = f.router.HandleConn(map[string]any{"id": "poll", "method": "agent.inbox", "params": map[string]any{"tile": tile}}, c)
+	})
+	return stall, messagesOf(f.t, reply.(map[string]any))
+}
+
+// fromTerminal counts the messages from an unnamed sender, labeled "Terminal".
+func fromTerminal(messages []map[string]any) int {
+	n := 0
+	for _, m := range messages {
+		if from, _ := m["from"].(map[string]any); from["name"] == "Terminal" && from["tile"] != nil {
+			n++
+		}
+	}
+	return n
+}
+
+// Six polls at once, each of messages from 32 senders of its own titled with 300 KiB of
+// distinct whitespace (together more long labels than a shared memo of them would hold), each
+// learn their own senders' labels and answer promptly, every message "Terminal".
+func TestConcurrentPollsOfManyLongLabelsAllAnswer(t *testing.T) {
+	f := newFixture(t)
+	other, _ := f.openBoard("other")
+	hosts := make([]string, 6)
+	for h := range hosts {
+		hosts[h] = f.namedTerminal("", "")
+		f.result("agent.report", map[string]any{"tile": hosts[h], "kind": "omp", "state": "idle", "protocol": 1.0})
+		for i := range 32 {
+			sender := f.namedTerminal("", other)
+			n := h*32 + i
+			f.result("object.update", map[string]any{"id": sender, "props": map[string]any{"title": strings.Repeat(" ", 300<<10-n) + strings.Repeat("\t", n)}})
+			f.result("agent.prompt", map[string]any{"target": hosts[h], "text": fmt.Sprintf("plain %d", i), "caller": sender})
+		}
+	}
+	// Each poll lets the lock go long enough for the others to run between its rounds.
+	f.router.fetch = func(reads *mention.Reads, ctx context.Context) {
+		time.Sleep(time.Millisecond)
+		reads.Fetch(ctx)
+	}
+	replies := make(chan []map[string]any, len(hosts))
+	for _, host := range hosts {
+		go func() {
+			c := &conn{}
+			defer c.close()
+			replies <- messagesOf(t, f.router.HandleConn(map[string]any{"id": "poll", "method": "agent.inbox", "params": map[string]any{"tile": host}}, c).(map[string]any))
+		}()
+	}
+	for range hosts {
+		select {
+		case got := <-replies:
+			if n := fromTerminal(got); n == 0 || n != len(got) {
+				t.Fatalf("a poll delivered %d messages, %d as Terminal", len(got), n)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("a poll did not answer")
+		}
+	}
+}
+
+// A prompt's learnt long labels go with it: 64 prompts refused for their callers' distinct
+// 512 KiB titles leave nothing of them held once the callers are deleted.
+func TestRefusedPromptsLongLabelsAreNotHeld(t *testing.T) {
+	f := newFixture(t)
+	host := f.namedTerminal("", "")
+	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
+	other, _ := f.openBoard("other")
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	for i := range 64 {
+		caller := f.namedTerminal("", other)
+		f.result("object.update", map[string]any{"id": caller, "props": map[string]any{"title": " x" + strings.Repeat(" ", 512<<10+i)}})
+		if reply := f.call("agent.prompt", map[string]any{"target": host, "text": "hi", "caller": caller}); reply["ok"] == true {
+			t.Fatalf("prompt %d queued", i)
+		}
+		f.result("object.delete", map[string]any{"id": caller})
+	}
+	runtime.GC()
+	runtime.ReadMemStats(&after)
+	if held := int64(after.HeapAlloc) - int64(before.HeapAlloc); held > 8<<20 {
+		t.Fatalf("%d MiB held after the callers were deleted", held>>20)
+	}
+}
+
+// 32 senders titled with distinct 250 KiB of mixed whitespace, each under a batch alone, are
+// read in one lock hold no further than its budget: the poll holds the lock under 20 ms, and
+// every message is "Terminal".
+func TestManyMidSizeBlankLabelsStayWithinOneHoldsBudget(t *testing.T) {
+	f := newFixture(t)
+	host := f.namedTerminal("", "")
+	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
+	other, _ := f.openBoard("other")
+	blank := mixedBlank(250 << 10)
+	for i := range 32 {
+		sender := f.namedTerminal("", other)
+		f.result("agent.prompt", map[string]any{"target": host, "text": fmt.Sprintf("plain %d", i), "caller": sender})
+		f.result("object.update", map[string]any{"id": sender, "props": map[string]any{"title": blank + strings.Repeat(" ", i)}})
+	}
+	stall, got := pollInbox(f, host)
+	t.Logf("the poll held the lock %v", stall)
+	if !raceDetector && stall >= 20*time.Millisecond {
+		t.Fatalf("the poll held the lock %v", stall)
+	}
+	if n := fromTerminal(got); n != 32 {
+		t.Fatalf("delivered %d of 32 as Terminal", n)
+	}
+}
+
+// 18 senders named with 4 MiB of whitespace, 16 names differing only in their last 4 bytes,
+// two of them shared by two senders each: telling them apart holds the lock under 20 ms. The
+// four sharing a name are addressed by tile and delivered under their titles; the 14 others'
+// addresses name them, past a batch, so theirs are dropped.
+func TestHugeNamesDifferingAtTheEndAreToldApartOffTheLock(t *testing.T) {
+	f := newFixture(t)
+	host := f.namedTerminal("", "")
+	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
+	other, _ := f.openBoard("other")
+	name := func(i int) string {
+		suffix := ""
+		for bit := range 4 {
+			suffix += map[bool]string{false: " ", true: "\t"}[i>>bit&1 == 1]
+		}
+		return strings.Repeat(" ", 4<<20-4) + suffix
+	}
+	var senders []string
+	for i := range 18 {
+		sender := f.namedTerminal(fmt.Sprintf("s%d", i), other)
+		f.result("agent.prompt", map[string]any{"target": host, "text": fmt.Sprintf("plain %d", i), "caller": sender})
+		senders = append(senders, sender)
+	}
+	for i, sender := range senders {
+		f.result("object.update", map[string]any{"id": sender, "props": map[string]any{"name": name(i % 16), "title": fmt.Sprintf("T%d", i)}})
+	}
+	stall, got := pollInbox(f, host)
+	t.Logf("the poll held the lock %v", stall)
+	if !raceDetector && stall >= 20*time.Millisecond {
+		t.Fatalf("the poll held the lock %v", stall)
+	}
+	var titles []string
+	for _, m := range got {
+		from := m["from"].(map[string]any)
+		titles = append(titles, fmt.Sprint(from["name"]))
+		if from["address"] != from["tile"] {
+			t.Fatalf("%v addressed %.20q", from["name"], from["address"])
+		}
+	}
+	if !reflect.DeepEqual(titles, []string{"T0", "T1", "T16", "T17"}) {
+		t.Fatalf("delivered %v", titles)
+	}
+	if queued := f.board.Messages(host); len(queued) != 4 {
+		t.Fatalf("%d still queued", len(queued))
+	}
+}
+
 // A sender renamed shorter while a poll reads leaves the batch room for more, but a message
 // past what was rendered ahead is never rendered at delivery: its file is not read under the
 // lock, and it waits for the next poll.
