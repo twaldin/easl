@@ -63,9 +63,10 @@ type Router struct {
 	promptEpoch    string
 	promptReceipts map[string]*promptReceipt
 	waiters        []*waiter
-	// messageHolds: which connection holds each message agent.inbox handed out and its
-	// integration hasn't acked yet; offered again once that connection closes.
-	messageHolds map[messageHold]Conn
+	// messageHolds: which poll holds each message agent.inbox handed out and its integration
+	// hasn't acked yet; offered again once that poll's connection closes.
+	messageHolds map[messageHold]holder
+	pollSeq      uint64
 	// inboxWaiters are agent.inbox long polls waiting for a message to their terminal.
 	inboxWaiters []*inboxWaiter
 	// prepared are renderings made ahead, with their reads let go of the lock, that inboxResult
@@ -114,7 +115,7 @@ type Router struct {
 // New is a router over reg; it observes every board's events (agent.wait), and measures the
 // text of reg's boards through its clients.
 func New(reg *board.Registry) *Router {
-	r := &Router{reg: reg, clients: clients.New(), pendingPrompts: map[string]time.Time{}, messageHolds: map[messageHold]Conn{}, restarts: map[string]uint64{}, closing: map[string]*boardClose{}, typing: map[string]int{}, diagrams: map[string]*diagramJob{},
+	r := &Router{reg: reg, clients: clients.New(), pendingPrompts: map[string]time.Time{}, messageHolds: map[messageHold]holder{}, restarts: map[string]uint64{}, closing: map[string]*boardClose{}, typing: map[string]int{}, diagrams: map[string]*diagramJob{},
 		cmux: map[string]*cmuxSocket{}, adopted: map[string]int{},
 		FirstReportGrace: 15 * time.Second, PromptStartGrace: 60 * time.Second}
 	r.promptEpoch = newPromptEpoch()

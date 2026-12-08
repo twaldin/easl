@@ -12,7 +12,7 @@ import (
 // CR and CRLF included.
 func TestNoteBodyReadsWhatTheJoinedBodySplits(t *testing.T) {
 	for _, markdown := range []string{"", "t", "t\n", "t\n\n  \nbody", "t\na\nb\nc\nd\ne\nf\ng\nh", "t\nx\r\r", "t\nx\r\r\n\ny", "\n\nfirst",
-		"t\na\r\nb\r\n", "t\n\t\n", "t\nlast\r", "t\n\r", "t\nx\r\ny\r"} {
+		"t\na\r\nb\r\n", "t\n\t\n", "t\nlast\r", "t\n\r", "t\nx\r\ny\r", "title\nbody\n\r\r", "title\nbody\r\r", "title\n\r\r\nbody\n\r\r"} {
 		for _, skip := range []bool{false, true} {
 			source := measure.NoteLines(markdown)
 			if skip {

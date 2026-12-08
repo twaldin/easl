@@ -73,10 +73,12 @@ func (r *Router) boardClose(p map[string]any) (any, error) {
 		r.waitSessions(queued)
 		r.reg.Mu.Lock()
 		if endErr != nil {
+			r.wakeInboxes(b)
 			return nil, closing.failure(endErr)
 		}
 	}
 	if err := r.reg.Close(b.ID(), func() error { return r.forgetClosed(b) }); err != nil {
+		r.wakeInboxes(b)
 		return nil, closing.failure(err)
 	}
 	for _, terminal := range closing.terminals {
@@ -89,6 +91,14 @@ func (r *Router) boardClose(p map[string]any) (any, error) {
 		kept = append(kept, closedTerminal(terminal))
 	}
 	return map[string]any{"board": b.ID(), "root": b.Root(), "kept": kept, "ended": closing.ended}, nil
+}
+
+// wakeInboxes: b stays open after a close failed; what a poll let go of while it was closing
+// goes to the polls waiting on its terminals.
+func (r *Router) wakeInboxes(b *board.Board) {
+	for _, terminal := range sortedTerminals(b) {
+		r.serveInbox(terminal.ID, b)
+	}
 }
 
 func closedTerminal(terminal model.Object) map[string]any {

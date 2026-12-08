@@ -540,10 +540,11 @@ func noteHeadLines(source []string, total int, id string, characters int, indent
 // noteBody is the first limit lines and the line count of a group member note's body: its
 // nonblank lines, the first left out when skipTitle, joined with LF and read again as lines
 // (NoteLines), as MentionContext.memberDetail reads it, without splitting all of the note. Only
-// a note's last line can end in CR, so the join splits where the lines did, and that CR goes.
+// a note's last line can end in CR, so the join splits where the lines did; that CR goes, and a
+// last line it leaves empty goes too, as NoteLines drops an empty line after a final LF.
 func noteBody(markdown string, skipTitle bool, limit int) ([]string, int) {
 	var head []string
-	total, first := 0, true
+	total, first, lastEmpty := 0, true, false
 	measure.EachNoteLine(markdown, func(line string) bool {
 		if first {
 			first = false
@@ -554,14 +555,20 @@ func noteBody(markdown string, skipTitle bool, limit int) ([]string, int) {
 		if measure.TrimWS(line) == "" {
 			return true
 		}
+		line = strings.TrimSuffix(line, "\r")
 		if total < limit {
-			head = append(head, strings.TrimSuffix(line, "\r"))
+			head = append(head, line)
 		}
 		total++
+		lastEmpty = line == ""
 		return true
 	})
-	if total == 0 {
+	switch {
+	case total == 0:
 		return []string{""}, 1
+	case total > 1 && lastEmpty:
+		total--
+		head = head[:min(len(head), total)]
 	}
 	return head, total
 }

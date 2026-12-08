@@ -2,6 +2,7 @@ package router
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -1452,7 +1453,8 @@ func TestAnOversizedMessageLeavesTheNextOne(t *testing.T) {
 	}
 }
 
-// A waiting poll woken by a new message renders an older one's long title outside the lock.
+// A waiting poll that a new message wakes while an older one's long title needs parsing is
+// answered at once with none; its next poll parses that title outside the lock and takes both.
 func TestAWokenPollReadsOutsideTheLock(t *testing.T) {
 	f := newFixture(t)
 	host := f.namedTerminal("", "")
@@ -1470,19 +1472,240 @@ func TestAWokenPollReadsOutsideTheLock(t *testing.T) {
 		t.Fatalf("the second poll did not wait: %v", got)
 	}
 	holder.close()
-	stall := lockStall(f, host, func() {
+	woke := lockStall(f, host, func() {
 		f.call("agent.prompt", map[string]any{"target": host, "text": "wake", "from": "script"})
-		for deadline := time.Now().Add(2 * time.Second); len(waiting.messages()) == 0 && time.Now().Before(deadline); {
-			time.Sleep(time.Millisecond)
-		}
 	})
 	replies := waiting.messages()
-	if len(replies) != 1 || len(messagesOf(t, replies[0])) != 2 {
+	if len(replies) != 1 || len(messagesOf(t, replies[0])) != 0 {
 		t.Fatalf("the woken poll: %.300v", replies)
 	}
-	t.Logf("longest lock wait: %v", stall)
-	if stalled(stall) {
-		t.Fatalf("the woken poll held the lock %v", stall)
+	var next map[string]any
+	polled := lockStall(f, host, func() {
+		next = f.router.HandleConn(map[string]any{"id": "next", "method": "agent.inbox", "params": map[string]any{"tile": host}}, waiting).(map[string]any)
+	})
+	if got := messagesOf(t, next); len(got) != 2 {
+		t.Fatalf("the next poll took %d messages", len(got))
+	}
+	t.Logf("longest lock wait: %v waking, %v at the next poll", woke, polled)
+	if stalled(woke) || stalled(polled) {
+		t.Fatalf("the lock was held %v waking, %v at the next poll", woke, polled)
+	}
+}
+
+// regular makes path a regular file again, with contents.
+func regular(t *testing.T, path, contents string) {
+	t.Helper()
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(contents), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// unread: nobody has path, a FIFO, open to read.
+func unread(t *testing.T, path string) bool {
+	t.Helper()
+	w, err := os.OpenFile(path, os.O_WRONLY|syscall.O_NONBLOCK, 0)
+	if err == nil {
+		w.Close()
+		return false
+	}
+	if !errors.Is(err, syscall.ENXIO) {
+		t.Fatal(err)
+	}
+	return true
+}
+
+// pollWhileReading is c's agent.inbox poll of tile, whose mention read blocks on path, made a
+// FIFO: meanwhile runs while that read blocks (the lock let go), then the FIFO gets contents.
+func pollWhileReading(f *fixture, c *conn, tile, path, contents string, meanwhile func()) map[string]any {
+	f.t.Helper()
+	fifo(f.t, path)
+	done := make(chan map[string]any, 1)
+	go func() {
+		done <- f.router.HandleConn(map[string]any{"id": "reading", "method": "agent.inbox", "params": map[string]any{"tile": tile}}, c).(map[string]any)
+	}()
+	writer, err := os.OpenFile(path, os.O_WRONLY, 0) // returns once the poll opened the file to read
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	defer writer.Close()
+	meanwhile()
+	writer.WriteString(contents)
+	writer.Close()
+	select {
+	case reply := <-done:
+		return reply
+	case <-time.After(2 * time.Second):
+		f.t.Fatal("the poll did not answer")
+		return nil
+	}
+}
+
+// A waiting poll that a message needing reads wakes leaves no reader behind: it is answered at
+// once with none, and nothing opens the mention's file for it, before or after it hangs up. A
+// poll made once a forced restart began delivers nothing; after the restart, a poll takes both.
+func TestAWokenPollLeavesNoReaderBehind(t *testing.T) {
+	f := newFixture(t)
+	host := f.namedTerminal("", "")
+	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
+	code, path := slowCode(f, "woken.go")
+	f.result("agent.prompt", map[string]any{"target": host, "text": "see", "from": "script",
+		"mentions": []any{map[string]any{"object": code, "lines": map[string]any{"start": 1.0, "end": 1.0}}}})
+	holder := &conn{}
+	if got := messagesOf(t, f.on(holder, "agent.inbox", map[string]any{"tile": host})); len(got) != 1 {
+		t.Fatalf("the first poll: %v", got)
+	}
+	waiting := &conn{}
+	if got := f.on(waiting, "agent.inbox", map[string]any{"tile": host, "waitMs": 5000.0}); got != nil {
+		t.Fatalf("the second poll did not wait: %v", got)
+	}
+	fifo(t, path)
+	holder.close()
+	f.result("agent.prompt", map[string]any{"target": host, "text": "wake", "from": "script"})
+	replies := waiting.messages()
+	if len(replies) != 1 || len(messagesOf(t, replies[0])) != 0 {
+		t.Fatalf("the woken poll: %.300v", replies)
+	}
+	waiting.close()
+	time.Sleep(100 * time.Millisecond)
+	if !unread(t, path) {
+		t.Fatal("a reader opened the woken poll's mention file")
+	}
+	f.router.reg.Mu.Lock()
+	f.router.restarts[host] = 1
+	f.router.reg.Mu.Unlock()
+	next := &conn{}
+	defer next.close()
+	if got := messagesOf(t, f.on(next, "agent.inbox", map[string]any{"tile": host})); len(got) != 0 {
+		t.Fatalf("a restarting terminal's poll took %d messages", len(got))
+	}
+	f.router.reg.Mu.Lock()
+	delete(f.router.restarts, host)
+	f.router.reg.Mu.Unlock()
+	regular(t, path, "package slow\n")
+	if got := messagesOf(t, f.on(next, "agent.inbox", map[string]any{"tile": host})); len(got) != 2 {
+		t.Fatalf("the poll after the restart took %d messages", len(got))
+	}
+}
+
+// A poll whose terminal starts a forced restart while it reads delivers nothing and holds
+// nothing: the message waits for the relaunched integration's poll.
+func TestAPollDeliversNothingToATerminalThatStartedRestarting(t *testing.T) {
+	f := newFixture(t)
+	host := f.namedTerminal("", "")
+	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
+	code, path := slowCode(f, "restart.go")
+	f.result("agent.prompt", map[string]any{"target": host, "text": "see", "from": "script",
+		"mentions": []any{map[string]any{"object": code, "lines": map[string]any{"start": 1.0, "end": 1.0}}}})
+	c := &conn{}
+	defer c.close()
+	reply := pollWhileReading(f, c, host, path, "package slow\n", func() {
+		f.router.reg.Mu.Lock()
+		f.router.restarts[host] = 1
+		f.router.reg.Mu.Unlock()
+	})
+	if got := messagesOf(t, reply); len(got) != 0 {
+		t.Fatalf("the poll delivered %d messages to a restarting terminal", len(got))
+	}
+	f.router.reg.Mu.Lock()
+	delete(f.router.restarts, host)
+	f.router.reg.Mu.Unlock()
+	regular(t, path, "package slow\n")
+	if got := messagesOf(t, f.on(&conn{}, "agent.inbox", map[string]any{"tile": host})); len(got) != 1 {
+		t.Fatalf("after the restart a poll took %d messages", len(got))
+	}
+}
+
+// A message acked and queued again under its id while an earlier poll on the same connection
+// reads goes only to the poll that took it again, never to the earlier one as well.
+func TestAnAckedAndRequeuedIDGoesOnlyToThePollThatTookItAgain(t *testing.T) {
+	f := newFixture(t)
+	host := f.namedTerminal("", "")
+	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
+	code, path := slowCode(f, "again.go")
+	const id = "msg_requeued01"
+	f.result("agent.prompt", map[string]any{"target": host, "text": "first", "from": "script", "message": id,
+		"mentions": []any{map[string]any{"object": code, "lines": map[string]any{"start": 1.0, "end": 1.0}}}})
+	c := &conn{}
+	defer c.close()
+	var acked, second map[string]any
+	reply := pollWhileReading(f, c, host, path, "package slow\n", func() {
+		acked = f.on(c, "agent.inbox", map[string]any{"tile": host, "ack": []any{id}})
+		f.result("agent.prompt", map[string]any{"target": host, "text": "again", "from": "script", "message": id})
+		second = f.on(c, "agent.inbox", map[string]any{"tile": host})
+	})
+	if got := messagesOf(t, acked); len(got) != 0 {
+		t.Fatalf("the ack's poll took %d messages", len(got))
+	}
+	if got := messagesOf(t, second); len(got) != 1 || got[0]["text"] != "again" {
+		t.Fatalf("the second poll: %v", got)
+	}
+	if got := messagesOf(t, reply); len(got) != 0 {
+		t.Fatalf("the earlier poll delivered %v as well", got)
+	}
+}
+
+// A poll refused because its board began closing while it read lets go of what it held: once
+// the close fails, another poll takes the message at once and a waiting poll is woken.
+func TestAPollRefusedByAClosingBoardLetsGoOfItsMessages(t *testing.T) {
+	f := newFixture(t)
+	host := f.namedTerminal("", "")
+	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
+	code, path := slowCode(f, "closing.go")
+	f.result("agent.prompt", map[string]any{"target": host, "text": "see", "from": "script",
+		"mentions": []any{map[string]any{"object": code, "lines": map[string]any{"start": 1.0, "end": 1.0}}}})
+	c, waiting := &conn{}, &conn{}
+	defer c.close()
+	defer waiting.close()
+	reply := pollWhileReading(f, c, host, path, "package slow\n", func() {
+		if got := f.on(waiting, "agent.inbox", map[string]any{"tile": host, "waitMs": 5000.0}); got != nil {
+			t.Errorf("the waiting poll did not wait: %v", got)
+		}
+		f.router.reg.Mu.Lock()
+		f.router.closing[f.board.ID()] = &boardClose{board: f.board}
+		f.router.reg.Mu.Unlock()
+	})
+	if code, message := errorOf(reply); code != api.CodeConflict {
+		t.Fatalf("the poll on a closing board: %v %s", reply, message)
+	}
+	f.router.reg.Mu.Lock()
+	delete(f.router.closing, f.board.ID())
+	f.router.wakeInboxes(f.board)
+	f.router.reg.Mu.Unlock()
+	if replies := waiting.messages(); len(replies) != 1 {
+		t.Fatalf("the waiting poll: %d replies", len(replies))
+	}
+	regular(t, path, "package slow\n")
+	if got := messagesOf(t, f.on(&conn{}, "agent.inbox", map[string]any{"tile": host})); len(got) != 1 {
+		t.Fatalf("after the close failed a poll took %d messages", len(got))
+	}
+}
+
+// A message's reads end before a later message is read: one whose 100 KB text and 100 KB
+// excerpt make the batch full with the next leaves a third message's file unopened.
+func TestAPollReadsNoMessagePastOneWhoseSizeItDoesNotKnow(t *testing.T) {
+	f := newFixture(t)
+	host := f.namedTerminal("", "")
+	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
+	wide, widePath := slowCode(f, "wide.go")
+	if err := os.WriteFile(widePath, []byte(strings.Repeat("x", 100_000)+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	first := strings.Repeat("a", 100_000)
+	f.result("agent.prompt", map[string]any{"target": host, "text": first, "from": "script",
+		"mentions": []any{map[string]any{"object": wide, "lines": map[string]any{"start": 1.0, "end": 1.0}}}})
+	f.result("agent.prompt", map[string]any{"target": host, "text": strings.Repeat("b", 100_000), "from": "script"})
+	later, laterPath := slowCode(f, "later.go")
+	f.result("agent.prompt", map[string]any{"target": host, "text": "later", "from": "script",
+		"mentions": []any{map[string]any{"object": later, "lines": map[string]any{"start": 1.0, "end": 1.0}}}})
+	fifo(t, laterPath)
+	if got := messagesOf(t, pollWithin(f, "poll", map[string]any{"tile": host})); len(got) != 1 || got[0]["text"] != first {
+		t.Fatalf("the poll took %d messages", len(got))
+	}
+	if !unread(t, laterPath) {
+		t.Fatal("the poll opened the third message's file")
 	}
 }
 
