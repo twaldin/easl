@@ -15,7 +15,6 @@ import (
 	"github.com/twaldin/easl/easld/internal/mention"
 	"github.com/twaldin/easl/easld/internal/model"
 	"github.com/twaldin/easl/easld/internal/store"
-	"github.com/twaldin/easl/easld/internal/swiftjson"
 )
 
 // --- addresses (AgentAddress.swift) ---
@@ -482,13 +481,6 @@ func (b *Board) QueueMessage(m Message, terminal string) error {
 	}
 	if tile.Type != model.Terminal {
 		return InvalidParams("%s is not a terminal tile", terminal)
-	}
-	name := m.Label
-	if name == "" {
-		name = ScriptName
-	}
-	if batch, err := swiftjson.Encode(map[string]any{"messages": []any{map[string]any{"text": m.Text, "from": map[string]any{"name": name}}}}, false, true); err != nil || len(batch) > InboxBytes {
-		return InvalidParams("%s; nothing was queued", InboxBytesReason)
 	}
 	b.messages[terminal] = append(b.messages[terminal], m)
 	b.changed()

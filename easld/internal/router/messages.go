@@ -92,6 +92,9 @@ func (r *Router) queueMessage(text string, terminal model.Object, b *board.Board
 	if id != "" {
 		message.ID = id
 	}
+	if _, fits := renderedBytes(b.InboxMessage(message, terminal.ID, r.reg.SortedBoards())); !fits {
+		return nil, invalid("%s; nothing was queued", board.InboxBytesReason)
+	}
 	if err := b.QueueMessage(message, terminal.ID); err != nil {
 		return nil, err
 	}
@@ -270,8 +273,7 @@ func (r *Router) offer(tile string, b *board.Board, c Conn, protocol int, wakeOn
 func (r *Router) inboxResult(messages []board.Message, tile string, b *board.Board, c Conn, wakeOnly bool) map[string]any {
 	boards := r.reg.SortedBoards()
 	rendered := make([]any, 0, len(messages))
-	empty := len(`{"messages":[]}`)
-	size := empty
+	size := len(`{"messages":[]}`)
 	for i, m := range messages {
 		var item map[string]any
 		if wakeOnly && m.HTML != "" {
@@ -279,12 +281,12 @@ func (r *Router) inboxResult(messages []board.Message, tile string, b *board.Boa
 		} else {
 			item = b.InboxMessage(m, tile, boards)
 		}
-		encoded, _ := swiftjson.Encode(item, false, true)
-		if empty+len(encoded) > board.InboxBytes {
+		itemBytes, fits := renderedBytes(item)
+		if !fits {
 			r.dropUnfit(m, tile, b, wakeOnly)
 			continue
 		}
-		if len(rendered) > 0 && size+1+len(encoded) > board.InboxBytes {
+		if len(rendered) > 0 && size+1+itemBytes > board.InboxBytes {
 			for _, rest := range messages[i:] {
 				if hold := holdOf(tile, rest, wakeOnly); r.messageHolds[hold] == c {
 					delete(r.messageHolds, hold)
@@ -295,10 +297,16 @@ func (r *Router) inboxResult(messages []board.Message, tile string, b *board.Boa
 		if len(rendered) > 0 {
 			size++
 		}
-		size += len(encoded)
+		size += itemBytes
 		rendered = append(rendered, item)
 	}
 	return map[string]any{"messages": rendered}
+}
+
+// renderedBytes is item's size in an inbox batch, and whether it fits one alone.
+func renderedBytes(item map[string]any) (int, bool) {
+	encoded, _ := swiftjson.Encode(item, false, true)
+	return len(encoded), len(`{"messages":[]}`)+len(encoded) <= board.InboxBytes
 }
 
 // dropUnfit takes m, which cannot fit an inbox batch even alone (its mentions' context grew, or a
@@ -323,7 +331,9 @@ func (r *Router) dropUnfit(m board.Message, tile string, b *board.Board, wakeOnl
 }
 
 // serveInbox: a message reached tile's queue (or agent.restart let it go again), and each open
-// long poll for it, oldest first, takes what its capability takes and nobody holds.
+// long poll for it, oldest first, takes what its capability takes and nobody holds. Rendering
+// can bounce a message and serve other polls, reshaping the list, so after each reply it looks
+// again from the start.
 func (r *Router) serveInbox(tile string, b *board.Board) {
 	kept := r.inboxWaiters[:0]
 	for _, w := range r.inboxWaiters {
@@ -352,6 +362,7 @@ func (r *Router) serveInbox(tile string, b *board.Board) {
 		r.inboxWaiters = append(r.inboxWaiters[:i:i], r.inboxWaiters[i+1:]...)
 		w.timer.Stop()
 		w.conn.Send(okReply(w.id, r.inboxResult(offered, tile, b, w.conn, w.wakeOnly)))
+		i = 0
 	}
 }
 
@@ -421,7 +432,7 @@ func (r *Router) htmlSend(payload any, page string, b *board.Board, mayStartTurn
 // Each goes back to a sending terminal whose integration takes messages, as a message from easl
 // ("undelivered to bob@canvas: its first line…", or with a reason its id alone); a script's, or
 // one whose sender takes no messages or has closed, is logged in the receiver's board.history
-// (`message`). Waits on the receiver look again.
+// (`message`), with a reason by its bounded id alone. Waits on the receiver look again.
 func (r *Router) bounce(b *board.Board, bounce board.Bounce, reason string) {
 	boards := r.reg.SortedBoards()
 	receiver := bounce.Tile
@@ -432,7 +443,7 @@ func (r *Router) bounce(b *board.Board, bounce board.Bounce, reason string) {
 	}
 	for _, m := range bounce.Messages {
 		delete(r.messageHolds, messageHold{bounce.Tile, m.ID, holdOrdinary})
-		notice := "undelivered to " + receiver + ": " + board.Gist(m)
+		var notice string
 		if reason != "" {
 			// A stored message's id is unbounded too: quote at most 128 bytes of it.
 			id := m.ID
@@ -440,6 +451,8 @@ func (r *Router) bounce(b *board.Board, bounce board.Bounce, reason string) {
 				id = strings.ToValidUTF8(id[:128], "\uFFFD")
 			}
 			notice = "undelivered message " + id + " to " + bounce.Tile + ": " + reason
+		} else {
+			notice = "undelivered to " + receiver + ": " + board.Gist(m)
 		}
 		home, sent := r.reg.Containing(m.From)
 		if m.From != "" && sent {
@@ -452,6 +465,10 @@ func (r *Router) bounce(b *board.Board, bounce board.Bounce, reason string) {
 					continue
 				}
 			}
+		}
+		if reason != "" {
+			b.Activity.Record(board.KindMessage, board.SystemActor, b.Revision(), bounce.Tile, model.Terminal, notice+"; dropped", "")
+			continue
 		}
 		from := m.Label
 		switch {

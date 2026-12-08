@@ -464,8 +464,8 @@ func TestEmptyOrNullNoticeAckAtProtocol3StillAcksOrdinaryMessages(t *testing.T) 
 }
 
 // restoredWith reopens f's board from its file after edit changed the file's JSON, and returns
-// it with an agent.inbox caller on a fresh router over it.
-func (f *fixture) restoredWith(edit func(file map[string]any)) (*board.Board, func(map[string]any) []map[string]any) {
+// it with a fresh router over it and an agent.inbox caller on that router.
+func (f *fixture) restoredWith(edit func(file map[string]any)) (*board.Board, *Router, func(map[string]any) []map[string]any) {
 	f.t.Helper()
 	f.router.reg.Flush()
 	path := f.router.reg.Store.Path(f.board.ID())
@@ -490,7 +490,7 @@ func (f *fixture) restoredWith(edit func(file map[string]any)) (*board.Board, fu
 		f.t.Fatal(err)
 	}
 	r := New(again)
-	return restored, func(p map[string]any) []map[string]any {
+	return restored, r, func(p map[string]any) []map[string]any {
 		return messagesOf(f.t, r.HandleConn(map[string]any{"id": "1", "method": "agent.inbox", "params": p}, &conn{}).(map[string]any))
 	}
 }
@@ -511,7 +511,7 @@ func TestStoredPageMessagesRestoreAsDataAndOnlyAStoredGestureWakes(t *testing.T)
 		return m
 	}
 	moved, absent, inert, authorized := "msg_movedFromOrdinary", "msg_absentPermission", "msg_falsePermission", "msg_truePermission"
-	restored, inbox := f.restoredWith(func(file map[string]any) {
+	restored, _, inbox := f.restoredWith(func(file map[string]any) {
 		// A page row in the ordinary queue moves to the page queue; its repeat there is dropped.
 		file["messages"] = map[string]any{host: []any{row(moved, 1, true)}}
 		file["htmlMessages"] = map[string]any{host: []any{row(absent, 2, nil), row(inert, 3, false), row(moved, 1, true), row(authorized, 4, true)}}
@@ -565,23 +565,25 @@ func TestUnreadPageDataHoldsOffAnUnforcedRestart(t *testing.T) {
 	}
 }
 
-// An ordinary prompt that cannot fit an inbox batch is refused; a stored one that cannot is
-// dropped with one outcome naming its id, and the batch goes on to what follows it.
+// An ordinary prompt that cannot fit an inbox batch once rendered is refused; a stored one that
+// cannot is dropped with one bounded outcome naming its id, and the batch goes on to what
+// follows it.
 func TestAMessageThatCannotFitAnInboxBatchNeverBlocksTheNext(t *testing.T) {
 	f := newFixture(t)
 	host, page := f.pageHost(3, map[string]any{"html": "<p>x</p>"})
-	big := strings.Repeat("x", board.InboxBytes)
-	if code, message := errorOf(f.call("agent.prompt", map[string]any{"target": host, "text": big, "from": "script"})); code != "invalid_params" || !strings.Contains(message, "nothing was queued") {
+	// Text and sender name alone fit; with its id, attribution and time the reply does not.
+	if code, message := errorOf(f.call("agent.prompt", map[string]any{"target": host, "text": strings.Repeat("x", board.InboxBytes-60), "from": "script"})); code != "invalid_params" || !strings.Contains(message, "nothing was queued") {
 		t.Fatalf("an oversized prompt: %s %s", code, message)
 	}
 	if len(f.board.Messages(host)) != 0 {
 		t.Fatal("an oversized prompt was queued")
 	}
-	oversized := storedRow("msg_oversizedLegacy", big, 1)
-	oversized["label"] = "script"
+	// A legacy row whose sender label alone outgrows the batch.
+	oversized := storedRow("msg_oversizedLegacy", "short", 1)
+	oversized["label"] = strings.Repeat("L", board.InboxBytes)
 	notice := storedRow("msg_followingNotice", `"after"`, 2)
 	notice["html"], notice["mayStartTurn"] = page, true
-	restored, inbox := f.restoredWith(func(file map[string]any) {
+	restored, _, inbox := f.restoredWith(func(file map[string]any) {
 		file["messages"] = map[string]any{host: []any{oversized}}
 		file["htmlMessages"] = map[string]any{host: []any{notice}}
 	})
@@ -597,8 +599,50 @@ func TestAMessageThatCannotFitAnInboxBatchNeverBlocksTheNext(t *testing.T) {
 			outcomes = append(outcomes, e.Summary)
 		}
 	}
-	if len(outcomes) != 1 || !strings.Contains(outcomes[0], board.InboxBytesReason) || strings.Contains(outcomes[0], "xxxx") {
-		t.Fatalf("outcomes: %q", outcomes)
+	if len(outcomes) != 1 || !strings.Contains(outcomes[0], board.InboxBytesReason) || len(outcomes[0]) > 512 {
+		t.Fatalf("outcomes: %d, first %d bytes", len(outcomes), len(outcomes[0]))
+	}
+}
+
+// A drop's bounce that answers its sender's long poll leaves every other waiting poll its reply.
+func TestADropsBounceLeavesEveryWaitingPollItsReply(t *testing.T) {
+	f := newFixture(t)
+	sender := f.namedTerminal("", "")
+	f.result("agent.report", map[string]any{"tile": sender, "kind": "omp", "state": "idle", "protocol": 1.0})
+	host, page := f.pageHost(3, map[string]any{"html": "<p>x</p>"})
+	oversized := storedRow("msg_oversizedFromPeer", strings.Repeat("x", board.InboxBytes), 1)
+	oversized["from"] = sender
+	notice := storedRow("msg_waitingNotice", `"after"`, 2)
+	notice["html"], notice["mayStartTurn"] = page, true
+	restored, r, _ := f.restoredWith(func(file map[string]any) {
+		file["messages"] = map[string]any{host: []any{oversized}}
+		file["htmlMessages"] = map[string]any{host: []any{notice}}
+	})
+	r.reg.Mu.Lock()
+	r.restarts[host] = 1
+	r.reg.Mu.Unlock()
+	senderPoll, legacyPoll, wakePoll := &conn{}, &conn{}, &conn{}
+	for _, poll := range []struct {
+		c *conn
+		p map[string]any
+	}{
+		{senderPoll, map[string]any{"tile": sender, "waitMs": 5000.0}},
+		{legacyPoll, map[string]any{"tile": host, "waitMs": 5000.0}},
+		{wakePoll, wake(host, map[string]any{"waitMs": 5000.0})},
+	} {
+		if reply := r.HandleConn(map[string]any{"id": "poll", "method": "agent.inbox", "params": poll.p}, poll.c); reply != nil {
+			t.Fatalf("nothing waits yet: %v", reply)
+		}
+	}
+	r.reg.Mu.Lock()
+	delete(r.restarts, host)
+	r.serveInbox(host, restored)
+	r.reg.Mu.Unlock()
+	if got := senderPoll.messages(); len(got) != 1 || !strings.Contains(messagesOf(t, got[0])[0]["text"].(string), "undelivered message msg_oversizedFromPeer") {
+		t.Fatalf("sender: %v", got)
+	}
+	if got := wakePoll.messages(); len(got) != 1 || !reflect.DeepEqual(ids(messagesOf(t, got[0])), []any{"msg_waitingNotice"}) {
+		t.Fatalf("the notice's waiting poll: %v", got)
 	}
 }
 
