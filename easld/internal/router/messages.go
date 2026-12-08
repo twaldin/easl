@@ -1,8 +1,10 @@
 package router
 
 import (
+	"fmt"
 	"math"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/twaldin/easl/easld/internal/api"
@@ -263,11 +265,13 @@ func (r *Router) offer(tile string, b *board.Board, c Conn, protocol int, wakeOn
 
 // inboxResult renders what offer held for c: page messages as ID-only notices for a wakeOnly
 // request, as labeled data otherwise. A batch stops before it outgrows board.InboxBytes, and c
-// lets go of the rest, free for the next poll.
+// lets go of the rest, free for the next poll; a message that cannot fit even alone is dropped
+// with one bounded outcome (dropUnfit), and the batch goes on.
 func (r *Router) inboxResult(messages []board.Message, tile string, b *board.Board, c Conn, wakeOnly bool) map[string]any {
 	boards := r.reg.SortedBoards()
 	rendered := make([]any, 0, len(messages))
-	size := len(`{"messages":[]}`)
+	empty := len(`{"messages":[]}`)
+	size := empty
 	for i, m := range messages {
 		var item map[string]any
 		if wakeOnly && m.HTML != "" {
@@ -276,8 +280,10 @@ func (r *Router) inboxResult(messages []board.Message, tile string, b *board.Boa
 			item = b.InboxMessage(m, tile, boards)
 		}
 		encoded, _ := swiftjson.Encode(item, false, true)
-		// shortcut: an ordinary message too big for a batch alone still goes alone (easld doesn't
-		// cap agent.prompt's text at queueing as the app does); a page message always fits.
+		if empty+len(encoded) > board.InboxBytes {
+			r.dropUnfit(m, tile, b, wakeOnly)
+			continue
+		}
 		if len(rendered) > 0 && size+1+len(encoded) > board.InboxBytes {
 			for _, rest := range messages[i:] {
 				if hold := holdOf(tile, rest, wakeOnly); r.messageHolds[hold] == c {
@@ -293,6 +299,27 @@ func (r *Router) inboxResult(messages []board.Message, tile string, b *board.Boa
 		rendered = append(rendered, item)
 	}
 	return map[string]any{"messages": rendered}
+}
+
+// dropUnfit takes m, which cannot fit an inbox batch even alone (its mentions' context grew, or a
+// board file held it), off tile's queue: an ordinary message bounces with the reason, a page
+// message is logged in board.history.
+func (r *Router) dropUnfit(m board.Message, tile string, b *board.Board, wakeOnly bool) {
+	delete(r.messageHolds, holdOf(tile, m, wakeOnly))
+	if m.HTML == "" {
+		b.AckMessages([]string{m.ID}, tile, false)
+		name, _ := board.AgentName(b.Objects()[tile])
+		r.bounce(b, board.Bounce{Tile: tile, Name: name, Messages: []board.Message{m}}, board.InboxBytesReason)
+		return
+	}
+	b.AckMessages([]string{m.ID}, tile, true)
+	b.Activity.Record(board.KindMessage, board.SystemActor, b.Revision(), tile, model.Terminal,
+		fmt.Sprintf("undelivered page message %s to %s: exceeded the %d-byte inbox batch limit; dropped", m.ID, tile, board.InboxBytes), "")
+	for _, w := range append([]*waiter(nil), r.waiters...) {
+		if w.tile == tile {
+			r.recheck(w)
+		}
+	}
 }
 
 // serveInbox: a message reached tile's queue (or agent.restart let it go again), and each open
@@ -378,6 +405,9 @@ func (r *Router) htmlSend(payload any, page string, b *board.Board, mayStartTurn
 	case !board.TakesPageMessages(terminal):
 		return nil, fail(api.CodeUnavailable, "the agent in terminal %s that created this page does not take page messages: it needs an integration at protocol ≥ %d", creator, board.PageNoticeProtocol)
 	}
+	if _, restarting := r.restarts[creator]; restarting {
+		return nil, restartingFailure(creator)
+	}
 	message := board.NewHTMLMessage(board.HTMLPayloadText(encoded), page, mayStartTurn, now)
 	if err := b.QueueHTMLMessage(message, creator, now); err != nil {
 		return nil, err
@@ -387,11 +417,12 @@ func (r *Router) htmlSend(payload any, page string, b *board.Board, mayStartTurn
 }
 
 // bounce: messages whose receiver's agent session ended before its integration took them
-// (Board.endAgentSession), never dropped silently. Each goes back to a sending terminal whose
-// integration takes messages, as a message from easl ("undelivered to bob@canvas: its first
-// line…"); a script's, or one whose sender takes no messages or has closed, is logged in the
-// receiver's board.history (`message`). Waits on the receiver look again.
-func (r *Router) bounce(b *board.Board, bounce board.Bounce) {
+// (Board.endAgentSession), or that cannot fit an inbox batch (reason), never dropped silently.
+// Each goes back to a sending terminal whose integration takes messages, as a message from easl
+// ("undelivered to bob@canvas: its first line…", or with a reason its id alone); a script's, or
+// one whose sender takes no messages or has closed, is logged in the receiver's board.history
+// (`message`). Waits on the receiver look again.
+func (r *Router) bounce(b *board.Board, bounce board.Bounce, reason string) {
 	boards := r.reg.SortedBoards()
 	receiver := bounce.Tile
 	if terminal, ok := b.Objects()[bounce.Tile]; ok {
@@ -402,10 +433,21 @@ func (r *Router) bounce(b *board.Board, bounce board.Bounce) {
 	for _, m := range bounce.Messages {
 		delete(r.messageHolds, messageHold{bounce.Tile, m.ID, holdOrdinary})
 		notice := "undelivered to " + receiver + ": " + board.Gist(m)
+		if reason != "" {
+			// A stored message's id is unbounded too: quote at most 128 bytes of it.
+			id := m.ID
+			if len(id) > 128 {
+				id = strings.ToValidUTF8(id[:128], "\uFFFD")
+			}
+			notice = "undelivered message " + id + " to " + bounce.Tile + ": " + reason
+		}
 		home, sent := r.reg.Containing(m.From)
 		if m.From != "" && sent {
 			if tile := home.Objects()[m.From]; board.TakesMessages(tile) {
 				if err := home.QueueMessage(board.NewMessage(notice, "", board.BounceSender, "now", nil), m.From); err == nil {
+					if reason != "" {
+						b.Activity.Record(board.KindMessage, board.SystemActor, b.Revision(), bounce.Tile, model.Terminal, notice+"; dropped", "")
+					}
 					r.serveInbox(m.From, home)
 					continue
 				}

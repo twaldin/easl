@@ -463,49 +463,61 @@ func TestEmptyOrNullNoticeAckAtProtocol3StillAcksOrdinaryMessages(t *testing.T) 
 	}
 }
 
-func TestStoredPageMessagesRestoreAsDataAndOnlyAStoredGestureWakes(t *testing.T) {
-	f := newFixture(t)
-	host, page := f.pageHost(3, map[string]any{"html": "<p>stored permission</p>"})
+// restoredWith reopens f's board from its file after edit changed the file's JSON, and returns
+// it with an agent.inbox caller on a fresh router over it.
+func (f *fixture) restoredWith(edit func(file map[string]any)) (*board.Board, func(map[string]any) []map[string]any) {
+	f.t.Helper()
 	f.router.reg.Flush()
 	path := f.router.reg.Store.Path(f.board.ID())
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		t.Fatal(err)
+		f.t.Fatal(err)
 	}
 	var file map[string]any
 	if err := json.Unmarshal(raw, &file); err != nil {
-		t.Fatal(err)
+		f.t.Fatal(err)
 	}
+	edit(file)
+	edited, _ := json.Marshal(file)
+	if err := os.WriteFile(path, edited, 0o644); err != nil {
+		f.t.Fatal(err)
+	}
+	again := board.NewRegistry(filepath.Join(filepath.Dir(f.board.Root()), "boards"), time.Hour, "")
+	again.Mu.Lock()
+	restored, err := again.Open(f.board.Root())
+	again.Mu.Unlock()
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	r := New(again)
+	return restored, func(p map[string]any) []map[string]any {
+		return messagesOf(f.t, r.HandleConn(map[string]any{"id": "1", "method": "agent.inbox", "params": p}, &conn{}).(map[string]any))
+	}
+}
+
+func storedRow(id, text string, second int) map[string]any {
+	return map[string]any{"id": id, "text": text, "when": "now", "mentions": []any{}, "queuedAt": fmt.Sprintf("2026-12-08T00:00:%02dZ", second)}
+}
+
+func TestStoredPageMessagesRestoreAsDataAndOnlyAStoredGestureWakes(t *testing.T) {
+	f := newFixture(t)
+	host, page := f.pageHost(3, map[string]any{"html": "<p>stored permission</p>"})
 	row := func(id string, second int, may any) map[string]any {
-		m := map[string]any{"id": id, "text": `"` + id + `"`, "html": page, "when": "now", "mentions": []any{},
-			"queuedAt": fmt.Sprintf("2026-12-08T00:00:%02dZ", second)}
+		m := storedRow(id, `"`+id+`"`, second)
+		m["html"] = page
 		if may != nil {
 			m["mayStartTurn"] = may
 		}
 		return m
 	}
 	moved, absent, inert, authorized := "msg_movedFromOrdinary", "msg_absentPermission", "msg_falsePermission", "msg_truePermission"
-	// A page row in the ordinary queue moves to the page queue; its repeat there is dropped.
-	file["messages"] = map[string]any{host: []any{row(moved, 1, true)}}
-	file["htmlMessages"] = map[string]any{host: []any{row(absent, 2, nil), row(inert, 3, false), row(moved, 1, true), row(authorized, 4, true)}}
-	edited, _ := json.Marshal(file)
-	if err := os.WriteFile(path, edited, 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	again := board.NewRegistry(filepath.Join(filepath.Dir(f.board.Root()), "boards"), time.Hour, "")
-	again.Mu.Lock()
-	restored, err := again.Open(f.board.Root())
-	again.Mu.Unlock()
-	if err != nil {
-		t.Fatal(err)
-	}
+	restored, inbox := f.restoredWith(func(file map[string]any) {
+		// A page row in the ordinary queue moves to the page queue; its repeat there is dropped.
+		file["messages"] = map[string]any{host: []any{row(moved, 1, true)}}
+		file["htmlMessages"] = map[string]any{host: []any{row(absent, 2, nil), row(inert, 3, false), row(moved, 1, true), row(authorized, 4, true)}}
+	})
 	if len(restored.Messages(host)) != 0 {
 		t.Fatalf("a page row stayed in the ordinary queue: %+v", restored.Messages(host))
-	}
-	r := New(again)
-	inbox := func(p map[string]any) []map[string]any {
-		return messagesOf(t, r.HandleConn(map[string]any{"id": "1", "method": "agent.inbox", "params": p}, &conn{}).(map[string]any))
 	}
 	if got := inbox(wake(host, nil)); !reflect.DeepEqual(ids(got), []any{moved, authorized}) {
 		t.Fatalf("wake: %v", got)
@@ -521,7 +533,7 @@ func TestStoredPageMessagesRestoreAsDataAndOnlyAStoredGestureWakes(t *testing.T)
 }
 
 // Unread page data holds off an unforced restart, also once its notice was acknowledged; a forced
-// restart drops it.
+// restart drops it, and a page cannot send while the restart runs.
 func TestUnreadPageDataHoldsOffAnUnforcedRestart(t *testing.T) {
 	f := newFixture(t)
 	term := f.agentTerminal("", map[string]any{"name": "worker", "command": []any{"omp"}})
@@ -530,9 +542,10 @@ func TestUnreadPageDataHoldsOffAnUnforcedRestart(t *testing.T) {
 		"frame": map[string]any{"x": 700.0, "y": 0.0, "w": 400.0, "h": 300.0}}))
 	id := f.sent(page, "unread", true)
 	messagesOf(t, f.on(&conn{}, "agent.inbox", wake(term, map[string]any{"noticeAck": []any{id}})))
+	var during error
 	app := &scriptedClient{router: f.router, replies: []map[string]any{
 		{"ok": true, "result": map[string]any{"agent": map[string]any{"tile": term}, "command": []any{"omp"}}},
-	}}
+	}, during: func() { _, during = f.send(page, "sent while restarting", true) }}
 	attached := f.router.HandleConn(map[string]any{"id": "a", "method": "client.attach", "params": map[string]any{
 		"version": float64(api.SchemaVersion), "schema": api.SchemaHash, "serves": []any{"agent.restart"}, "boards": []any{f.board.ID()},
 	}}, app).(map[string]any)
@@ -546,6 +559,46 @@ func TestUnreadPageDataHoldsOffAnUnforcedRestart(t *testing.T) {
 	f.result("agent.restart", map[string]any{"target": "worker", "mode": "fresh", "force": true})
 	if len(f.board.HTMLMessages(term)) != 0 || len(f.bounced()) != 0 {
 		t.Fatalf("forced: queued %+v, bounced %v", f.board.HTMLMessages(term), f.bounced())
+	}
+	if failure, _ := during.(*Failure); failure == nil || !strings.Contains(failure.Message, "restart") {
+		t.Fatalf("a send during the restart: %v", during)
+	}
+}
+
+// An ordinary prompt that cannot fit an inbox batch is refused; a stored one that cannot is
+// dropped with one outcome naming its id, and the batch goes on to what follows it.
+func TestAMessageThatCannotFitAnInboxBatchNeverBlocksTheNext(t *testing.T) {
+	f := newFixture(t)
+	host, page := f.pageHost(3, map[string]any{"html": "<p>x</p>"})
+	big := strings.Repeat("x", board.InboxBytes)
+	if code, message := errorOf(f.call("agent.prompt", map[string]any{"target": host, "text": big, "from": "script"})); code != "invalid_params" || !strings.Contains(message, "nothing was queued") {
+		t.Fatalf("an oversized prompt: %s %s", code, message)
+	}
+	if len(f.board.Messages(host)) != 0 {
+		t.Fatal("an oversized prompt was queued")
+	}
+	oversized := storedRow("msg_oversizedLegacy", big, 1)
+	oversized["label"] = "script"
+	notice := storedRow("msg_followingNotice", `"after"`, 2)
+	notice["html"], notice["mayStartTurn"] = page, true
+	restored, inbox := f.restoredWith(func(file map[string]any) {
+		file["messages"] = map[string]any{host: []any{oversized}}
+		file["htmlMessages"] = map[string]any{host: []any{notice}}
+	})
+	if got := inbox(wake(host, nil)); !reflect.DeepEqual(ids(got), []any{"msg_followingNotice"}) {
+		t.Fatalf("wake after an oversized message: %v", ids(got))
+	}
+	if len(restored.Messages(host)) != 0 {
+		t.Fatal("the oversized message stayed queued")
+	}
+	var outcomes []string
+	for _, e := range restored.Activity.Entries() {
+		if strings.Contains(e.Summary, "msg_oversizedLegacy") {
+			outcomes = append(outcomes, e.Summary)
+		}
+	}
+	if len(outcomes) != 1 || !strings.Contains(outcomes[0], board.InboxBytesReason) || strings.Contains(outcomes[0], "xxxx") {
+		t.Fatalf("outcomes: %q", outcomes)
 	}
 }
 
@@ -609,11 +662,23 @@ func TestAnInboxBatchKeepsTheExcessFreeForTheNextPoll(t *testing.T) {
 	}
 }
 
-// A failed batch that deleted a page or its terminal puts their page queue back.
+// A failed batch that deleted a page or its terminal puts back their page queue and the page's
+// rate charges.
 func TestAFailedBatchPutsBackPageMessages(t *testing.T) {
 	f := newFixture(t)
 	host, page := f.pageHost(3, map[string]any{"html": "<p>x</p>"})
-	f.sent(page, "kept", true)
+	at := time.Unix(400_000, 0)
+	send := func() error {
+		f.router.reg.Mu.Lock()
+		defer f.router.reg.Mu.Unlock()
+		_, err := f.router.htmlSend("charged", page, f.board, true, at)
+		return err
+	}
+	for range 8 {
+		if err := send(); err != nil {
+			t.Fatal(err)
+		}
+	}
 	queued := f.board.HTMLMessages(host)
 	for _, deleted := range []string{page, host} {
 		failed := f.call("object.batch", map[string]any{"board": f.board.ID(), "ops": []any{
@@ -625,6 +690,9 @@ func TestAFailedBatchPutsBackPageMessages(t *testing.T) {
 		}
 		if got := f.board.HTMLMessages(host); !reflect.DeepEqual(got, queued) {
 			t.Fatalf("deleting %s: queue %+v, want %+v", deleted, got, queued)
+		}
+		if err := send(); err == nil || !strings.Contains(err.Error(), "8 messages in the last 10 seconds") {
+			t.Fatalf("deleting %s: the page's rate charges were lost: %v", deleted, err)
 		}
 	}
 }

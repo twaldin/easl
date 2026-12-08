@@ -15,6 +15,7 @@ import (
 	"github.com/twaldin/easl/easld/internal/mention"
 	"github.com/twaldin/easl/easld/internal/model"
 	"github.com/twaldin/easl/easld/internal/store"
+	"github.com/twaldin/easl/easld/internal/swiftjson"
 )
 
 // --- addresses (AgentAddress.swift) ---
@@ -192,7 +193,8 @@ const (
 )
 
 var (
-	inboxBytesReason           = fmt.Sprintf("this message cannot fit the %d-byte inbox batch limit", InboxBytes)
+	// InboxBytesReason is why a message that cannot fit an inbox batch alone is refused or bounced.
+	InboxBytesReason           = fmt.Sprintf("this message cannot fit the %d-byte inbox batch limit", InboxBytes)
 	htmlPageCountReason        = fmt.Sprintf("this page already has %d messages waiting", htmlPageCount)
 	htmlPageBytesReason        = fmt.Sprintf("this page's waiting messages are at %d bytes", htmlPageBytes)
 	htmlDestinationCountReason = fmt.Sprintf("the terminal that created this page already has %d messages waiting", htmlDestinationCount)
@@ -244,7 +246,7 @@ func (b *Board) QueueHTMLMessage(m Message, terminal string, now time.Time) erro
 // every cap has room.
 func (b *Board) htmlSendRefusal(page, destination string, bytes int, now time.Time) string {
 	if bytes > htmlMessageBytes {
-		return inboxBytesReason
+		return InboxBytesReason
 	}
 	pageCount, pageBytes, destinationCount, destinationBytes := 0, 0, 0, 0
 	for terminal, waiting := range b.htmlMessages {
@@ -480,6 +482,13 @@ func (b *Board) QueueMessage(m Message, terminal string) error {
 	}
 	if tile.Type != model.Terminal {
 		return InvalidParams("%s is not a terminal tile", terminal)
+	}
+	name := m.Label
+	if name == "" {
+		name = ScriptName
+	}
+	if batch, err := swiftjson.Encode(map[string]any{"messages": []any{map[string]any{"text": m.Text, "from": map[string]any{"name": name}}}}, false, true); err != nil || len(batch) > InboxBytes {
+		return InvalidParams("%s; nothing was queued", InboxBytesReason)
 	}
 	b.messages[terminal] = append(b.messages[terminal], m)
 	b.changed()
