@@ -47,7 +47,8 @@ private enum HyperHover {
         pump()
     }
 
-    /// Pumps until `condition` holds or `seconds` pass: a Hyper-click on a tile stages its mention from a task.
+    /// Pumps until `condition` holds or `seconds` pass. A Hyper-click on a tile stages its mention
+    /// from a task, which runs only while the scenario awaits.
     private static func eventually(within seconds: TimeInterval = 2, _ condition: () -> Bool) async -> Bool {
         let deadline = Date(timeIntervalSinceNow: seconds)
         while !condition() {
@@ -58,7 +59,24 @@ private enum HyperHover {
         return true
     }
 
-    static func main() async throws {
+    /// AppKit's run loop runs the scenario so it can await after pumping events. Under an async
+    /// main, the first await after a pump returned the concurrency drain loop's `CFRunLoopRun`,
+    /// which exits the process with status 0 mid-scenario.
+    static func main() {
+        let app = NSApplication.shared
+        Task { @MainActor in
+            do {
+                try await run()
+                exit(0)
+            } catch {
+                if !(error is Failure) { FileHandle.standardError.write(Data("FAIL \(error)\n".utf8)) }
+                exit(1)
+            }
+        }
+        app.run()
+    }
+
+    private static func run() async throws {
         let app = NSApplication.shared
         _ = app.setActivationPolicy(.accessory)
         app.finishLaunching()
