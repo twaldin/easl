@@ -240,6 +240,34 @@ func TestCodeMentionContextIncludesTheRealExcerpt(t *testing.T) {
 	contains(t, b.drain(), "    (file unreadable: "+b.root+"/gone.txt)")
 }
 
+func TestBudgetedCodeMentionReadsItsExcerptAfterAnOversizedLine(t *testing.T) {
+	const budget = 384
+	b := newBoard(t)
+	code := b.create(model.Code, map[string]any{"path": "code.txt"}, frame(0, 0, 640, 446))
+	m := b.stage(t, map[string]any{"kind": "code", "object": code.ID, "path": "code.txt", "lines": lines(5, 6)})
+	render := func(text string) string {
+		writeFile(t, b.root, "code.txt", text)
+		reads := NewReads(budget)
+		Context([]model.Mention{m}, Reading(b, reads), "", "msg", 1)
+		reads.Fetch(t.Context())
+		body := Context([]model.Mention{m}, Reading(b, reads), "", "msg", 1)
+		if reads.Overflowed() {
+			t.Fatal("a line outside the excerpt made the message too large")
+		}
+		return body
+	}
+	// The first line spans buffers, with a UTF-8 rune at the split.
+	prefix := strings.Repeat("x", budget+5) + "é\r\nsecond\nthird\nfourth\n"
+	body := render(prefix + "fifth\r\nlast\r")
+	contains(t, body, "    2    second\n")
+	contains(t, body, "  > 5    fifth\n  > 6    last\r\n")
+	lacks(t, body, "xxxxxxxx")
+
+	body = render(prefix + "fifth\nsixth\n7\n8\n9\n10\n11\n12\n13\n14\n15\n16\n\xff")
+	contains(t, body, "(file unreadable: "+filepath.Join(b.root, "code.txt")+")")
+	lacks(t, body, "fifth")
+}
+
 // BoardTests.domChipsLeadWithTextTagAndTileAndEndWithTheSelector
 func TestDomLabels(t *testing.T) {
 	b := newBoard(t)

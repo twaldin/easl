@@ -1,9 +1,12 @@
 package mention
 
 import (
+	"bufio"
+	"bytes"
 	"cmp"
 	"context"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -67,12 +70,7 @@ func Resolve(m model.Mention, index int, b BoardView, caller string) Resolved {
 		}
 		lines = append(lines, fmt.Sprintf("%s code %s:%d-%d%s · tile %s%s%s%s", n, t.Path, t.Lines.Start, t.Lines.End, symbol, t.Object,
 			provenance(t.Object, t.Side, t.Commit, t.Diff != nil, b), diff, edited))
-		text, failure := codeText(t.Path, t.Side, t.Commit, b)
-		if text != nil {
-			lines = append(lines, excerpt(text, t.Lines, maxExcerptLines, "", b)...)
-		} else {
-			lines = append(lines, failure)
-		}
+		lines = append(lines, codeExcerpt(t.Path, t.Side, t.Commit, &t.Lines, maxExcerptLines, "", b)...)
 	case "dom":
 		textPart, pointPart := "", ""
 		if t.DOMText != nil {
@@ -286,8 +284,8 @@ func provenance(object string, side, commit *string, explicit bool, b BoardView)
 // excerpt is MentionContext.excerpt: the mentioned lines marked `>`, with up to contextLines
 // unmarked lines around them while the whole fits in limit lines. Through a Reads with a budget
 // it stops at the first line past it (charge).
-func excerpt(text []string, r model.LineRange, limit int, indent string, b BoardView) []string {
-	count := len(text)
+func excerpt(text codeRead, r model.LineRange, limit int, indent string, b BoardView) []string {
+	count := text.count
 	start, end := max(1, r.Start), min(count, r.End)
 	if start > end {
 		return []string{fmt.Sprintf("%s    (range %d-%d is outside the file)", indent, r.Start, r.End)}
@@ -307,10 +305,11 @@ func excerpt(text []string, r model.LineRange, limit int, indent string, b Board
 		} else {
 			label = label[:5]
 		}
-		if !charge(b, len(indent)+len(marker)+len(label)+len(text[number-1])) {
+		line := text.lines[number-text.first]
+		if !charge(b, len(indent)+len(marker)+len(label)+max(len(line), text.wide[number])) {
 			return lines
 		}
-		lines = append(lines, indent+marker+label+text[number-1])
+		lines = append(lines, indent+marker+label+line)
 	}
 	if r.End > to {
 		lines = append(lines, indent+"    …")
@@ -326,33 +325,115 @@ func absolutePath(path, root string) string {
 	return strings.TrimSuffix(root, "/") + "/" + path
 }
 
-// codeText is MentionContext.codeText: the file a code mention reads (its lines), at commit
-// when the mention names one (old side or pinned), else the working tree; else why not.
-func codeText(path string, side, commit *string, b BoardView) ([]string, string) {
+func codeExcerpt(path string, side, commit *string, r *model.LineRange, limit int, indent string, b BoardView) []string {
 	k := readKey{kind: readCode, path: path, root: b.Root()}
 	if commit != nil && (side == nil || *side != "new") {
 		k.commit, k.pinned = *commit, true
 	}
-	got := read(b, k, func(ctx context.Context) codeRead {
-		lines, failure := codeLines(ctx, k)
-		return codeRead{lines, failure}
-	})
-	return got.lines, got.failure
+	budget := 0
+	if v, ok := b.(reading); ok && !k.pinned {
+		budget = v.reads.budget
+	}
+	if budget > 0 {
+		start := 1
+		if r != nil {
+			start = max(1, r.Start)
+		}
+		// EOF may shorten the range and make room for context before its start.
+		k.line = max(1, start-contextLines)
+		k.end = min(start, measure.MaxReadBytes) + limit - 1
+	}
+	got := read(b, k, func(ctx context.Context) codeRead { return codeLines(ctx, k, budget) })
+	if got.count == 0 {
+		return []string{indent + got.failure}
+	}
+	if r == nil {
+		return excerpt(got, model.LineRange{Start: 1, End: got.count}, limit, indent, b)
+	}
+	return excerpt(got, *r, limit, indent, b)
 }
 
-func codeLines(ctx context.Context, k readKey) ([]string, string) {
+func codeLines(ctx context.Context, k readKey, budget int) codeRead {
 	file := absolutePath(k.path, k.root)
 	if k.pinned {
 		if text, ok := textAtCommit(ctx, file, k.commit); ok {
-			return measure.SideLines(text), ""
+			lines := measure.SideLines(text)
+			return codeRead{first: 1, count: len(lines), lines: lines}
 		}
-		return nil, "    (" + k.path + " is not readable at " + measure.CharPrefix(k.commit, 7) + ")"
+		return codeRead{failure: "    (" + k.path + " is not readable at " + measure.CharPrefix(k.commit, 7) + ")"}
 	}
-	data, err := measure.ReadRegular(file)
-	if err != nil || !utf8.Valid(data) {
-		return nil, "    (file unreadable: " + file + ")"
+	if budget > 0 {
+		if got, ok := codeWindow(ctx, file, k.line, k.end, budget); ok {
+			return got
+		}
+	} else if data, err := measure.ReadRegular(file); err == nil && utf8.Valid(data) {
+		lines := measure.SideLines(string(data))
+		return codeRead{first: 1, count: len(lines), lines: lines}
 	}
-	return measure.SideLines(string(data)), ""
+	return codeRead{failure: "    (file unreadable: " + file + ")"}
+}
+
+// codeWindow checks the whole file as before, but keeps only lines an inbox excerpt can use.
+// An overlong line needs a byte count, not its contents.
+func codeWindow(ctx context.Context, file string, first, last, budget int) (codeRead, bool) {
+	f, err := measure.OpenRegular(file)
+	if err != nil {
+		return codeRead{}, false
+	}
+	defer f.Close()
+	src := &io.LimitedReader{R: f, N: measure.MaxReadBytes + 1}
+	s := bufio.NewScanner(src)
+	size := budget + 2 + utf8.UTFMax // CRLF and a rune split across buffers
+	s.Buffer(nil, size)
+	s.Split(func(data []byte, eof bool) (int, []byte, error) {
+		if i := bytes.IndexByte(data, '\n'); i >= 0 {
+			return i + 1, data[:i+1], nil
+		}
+		if eof || len(data) == size {
+			end := len(data)
+			if !eof {
+				for i := end - utf8.UTFMax + 1; i < end; i++ {
+					if !utf8.FullRune(data[i:]) {
+						end = i
+						break
+					}
+				}
+			}
+			if end > 0 {
+				return end, data[:end], nil
+			}
+		}
+		return 0, nil, nil
+	})
+	out := codeRead{first: first}
+	newLine := true
+	for s.Scan() {
+		frag := s.Bytes()
+		if ctx.Err() != nil || !utf8.Valid(frag) {
+			return codeRead{}, false
+		}
+		endsLine := frag[len(frag)-1] == '\n'
+		if newLine {
+			out.count++
+			if out.count >= first && out.count <= last {
+				if endsLine {
+					frag = bytes.TrimSuffix(frag[:len(frag)-1], []byte{'\r'})
+				}
+				var line string
+				if len(frag) > budget {
+					if out.wide == nil {
+						out.wide = make(map[int]int)
+					}
+					out.wide[out.count] = len(frag)
+				} else {
+					line = string(frag)
+				}
+				out.lines = append(out.lines, line)
+			}
+		}
+		newLine = endsLine
+	}
+	return out, s.Err() == nil && src.N > 0
 }
 
 // imageSize is an image file's natural size (measure.ImageNaturalSize), read through Reads.
@@ -400,9 +481,8 @@ func read[T any](b BoardView, k readKey, fetch func(context.Context) T) T {
 
 // Reads are mention reads (files, git objects, image headers, live worktrees) made ahead,
 // outside a lock, for a render under it through Reading: render, Fetch what it lacked with the
-// lock let go, render again until Complete. With a budget a render stops adding code lines once
-// they pass it (Overflowed), and no line kept is longer than the budget, so an oversized render
-// copies little.
+// lock let go, then render again until Complete. With a budget, a render stops at oversized
+// excerpts (Overflowed).
 type Reads struct {
 	have    map[readKey]any
 	missing map[readKey]func(context.Context) any
@@ -432,7 +512,7 @@ type readKey struct {
 	kind               readKind
 	path, root, commit string
 	pinned             bool
-	line               int
+	line, end          int
 }
 
 // noteRead is a scan of a note's markdown, with the markdown it scanned.
@@ -442,8 +522,10 @@ type noteRead struct {
 }
 
 type codeRead struct {
-	lines   []string
-	failure string
+	first, count int // lines starts at first, count includes lines outside the window
+	lines        []string
+	wide         map[int]int // minimum byte counts of overlong lines, without their text
+	failure      string
 }
 
 type imageRead struct {
@@ -475,26 +557,17 @@ func (r *Reads) Fetch(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		r.keep(k, fetch(ctx))
+		r.have[k] = fetch(ctx)
 		delete(r.missing, k)
 	}
-}
-
-// keep is got, made for k, as r holds it: no code line longer than its budget.
-func (r *Reads) keep(k readKey, got any) any {
-	if code, ok := got.(codeRead); ok && r.budget > 0 {
-		for i, line := range code.lines {
-			code.lines[i] = line[:min(len(line), r.budget)]
-		}
-	}
-	r.have[k] = got
-	return got
 }
 
 // lack notes fetch as the read k lacks, or, direct, makes it now (made).
 func (r *Reads) lack(k readKey, fetch func(context.Context) any) (got any, made bool) {
 	if r.direct != nil {
-		return r.keep(k, fetch(r.direct)), true
+		got = fetch(r.direct)
+		r.have[k] = got
+		return got, true
 	}
 	r.missing[k] = fetch
 	return nil, false
@@ -559,7 +632,10 @@ func Context(mentions []model.Mention, b BoardView, caller, message string, revi
 		reads.missing[k] = func(ctx context.Context) any {
 			own := &Reads{have: reads.have, budget: reads.budget, direct: ctx}
 			body := contextBody(mentions, reading{at, own}, caller)
-			return contextRead{body, own.over}
+			if own.over {
+				return contextRead{over: true}
+			}
+			return contextRead{body: body}
 		}
 	}
 	return ""
@@ -1579,12 +1655,8 @@ func memberDetail(object model.Object, indent string, b BoardView) (string, []st
 	switch object.Type {
 	case model.Code:
 		if path, r, commit, ok := codeMentionOf(object, b); ok {
-			text, failure := codeText(path, nil, commit, b)
 			suffix := fmt.Sprintf(" · lines %d-%d%s", r.Start, r.End, provenance(object.ID, nil, commit, false, b))
-			if text == nil {
-				return suffix, []string{indent + failure}
-			}
-			return suffix, excerpt(text, r, groupExcerptLines, indent, b)
+			return suffix, codeExcerpt(path, nil, commit, &r, groupExcerptLines, indent, b)
 		}
 		path, ok := nonEmpty(object.Props, "path")
 		if !ok {
@@ -1594,11 +1666,7 @@ func memberDetail(object model.Object, indent string, b BoardView) (string, []st
 		if c, ok := nonEmpty(object.Props, "pinnedCommit"); ok {
 			commit = &c
 		}
-		text, failure := codeText(path, nil, commit, b)
-		if text == nil {
-			return "", []string{indent + failure}
-		}
-		return "", excerpt(text, model.LineRange{Start: 1, End: max(1, len(text))}, groupExcerptLines, indent, b)
+		return "", codeExcerpt(path, nil, commit, nil, groupExcerptLines, indent, b)
 	case model.Note:
 		markdown, ok := str(object.Props, "markdown")
 		if !ok {

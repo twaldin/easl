@@ -141,8 +141,11 @@ func (r *Router) queueMessage(ctx context.Context, text string, terminal model.O
 				}
 				item := b.InboxMessageReading(message, terminal.ID, boards, reads, senders)
 				if reads.Complete() {
+					if reads.Overflowed() {
+						return nil, invalid("%s; nothing was queued", board.InboxBytesReason)
+					}
 					itemBytes, fits := renderedBytes(item)
-					if reads.Overflowed() || !fits {
+					if !fits {
 						return nil, invalid("%s; nothing was queued", board.InboxBytesReason)
 					}
 					if ctx.Err() != nil {
