@@ -508,23 +508,13 @@ func (b *Board) QueueMessage(m Message, terminal string) error {
 	return nil
 }
 
-// MessageMentions are the mentions targets name as a message carries them: one each, in order
-// (a target given twice once), every object on this board. Their labels read through reads
-// (mention.Reading), when given.
-func (b *Board) MessageMentions(targets []map[string]any, reads *mention.Reads) ([]model.Mention, error) {
-	var view mention.BoardView = b
-	if reads != nil {
-		view = mention.Reading(b, reads)
-	}
-	var mentions []model.Mention
+// MessageMentions are the mentions targets name as message carries them: one each, in order
+// (a target given twice once), every object on this board. Their labels are made through reads
+// with the lock let go (mention.Labels): "" until a Fetch made them.
+func (b *Board) MessageMentions(targets []map[string]any, message string, reads *mention.Reads) ([]model.Mention, error) {
+	var unique []map[string]any
 	for _, target := range targets {
-		duplicate := false
-		for _, m := range mentions {
-			if model.Equal(m.Target, target) {
-				duplicate = true
-			}
-		}
-		if duplicate {
+		if slices.ContainsFunc(unique, func(u map[string]any) bool { return model.Equal(u, target) }) {
 			continue
 		}
 		for _, id := range model.MentionObjects(target) {
@@ -532,7 +522,12 @@ func (b *Board) MessageMentions(targets []map[string]any, reads *mention.Reads) 
 				return nil, NotFound("object %s", id)
 			}
 		}
-		mentions = append(mentions, model.Mention{ID: model.NewID("men"), Target: target, Label: mention.Label(target, view), StagedAt: time.Now()})
+		unique = append(unique, target)
+	}
+	labels := mention.Labels(unique, mention.Reading(b, reads), message, b.revision)
+	mentions := make([]model.Mention, len(unique))
+	for i, target := range unique {
+		mentions[i] = model.Mention{ID: model.NewID("men"), Target: target, Label: labels[i], StagedAt: time.Now()}
 	}
 	return mentions, nil
 }
@@ -729,7 +724,10 @@ type Senders struct {
 	used      map[stringKey]bool
 	unlearnt  map[stringKey]fact
 	seen      map[string]nameTitle
-	seenPeers map[string]peers
+	seenPeers map[nameLength]peers
+	// byLength and terminals: each board's terminals by their names' length, found once.
+	byLength  map[nameLength]*sameName
+	terminals map[string]map[int][]model.Object
 	// encodeRoom: how many more bytes of messages it encodes (Encoded).
 	encodeRoom int
 }
@@ -738,7 +736,8 @@ type Senders struct {
 func NewSenders(labels *Labels) *Senders {
 	return &Senders{labels: labels, budget: lockBudget, bySender: map[string]sender{},
 		used: map[stringKey]bool{}, unlearnt: map[stringKey]fact{}, seen: map[string]nameTitle{},
-		seenPeers: map[string]peers{}, encodeRoom: encodeBudget}
+		seenPeers: map[nameLength]peers{},
+		byLength:  map[nameLength]*sameName{}, terminals: map[string]map[int][]model.Object{}, encodeRoom: encodeBudget}
 }
 
 type sender struct {

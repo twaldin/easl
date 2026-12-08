@@ -16,6 +16,7 @@ import (
 )
 
 type testBoard struct {
+	t        *testing.T
 	id, root string
 	objects  map[string]model.Object
 	z        float64
@@ -23,7 +24,7 @@ type testBoard struct {
 }
 
 func newBoard(t *testing.T) *testBoard {
-	return &testBoard{id: "brd_test", root: t.TempDir(), objects: map[string]model.Object{}}
+	return &testBoard{t: t, id: "brd_test", root: t.TempDir(), objects: map[string]model.Object{}}
 }
 
 func (b *testBoard) ID() string                       { return b.id }
@@ -63,8 +64,22 @@ func (b *testBoard) stage(t *testing.T, target map[string]any) model.Mention {
 		t.Fatalf("stage %v: %v", target, err)
 	}
 	m := model.Mention{ID: fmt.Sprintf("men_%d", len(b.tray)+1), Target: canonical, Label: Label(canonical, b)}
+	if frozen := b.fetched(func(view BoardView) any {
+		return Labels([]map[string]any{canonical}, view, "stage", 1)
+	}).([]string); frozen[0] != m.Label {
+		t.Errorf("labelled from what freeze took: %q, from the board: %q", frozen[0], m.Label)
+	}
 	b.tray = append(b.tray, m)
 	return m
+}
+
+// fetched is what render makes through Reading once a Fetch made what it lacked: a render
+// from the objects freeze took of b, with the lock let go.
+func (b *testBoard) fetched(render func(BoardView) any) any {
+	reads := NewReads(0)
+	render(Reading(b, reads))
+	reads.Fetch(b.t.Context())
+	return render(Reading(b, reads))
 }
 
 func (b *testBoard) drain() string {
@@ -73,6 +88,13 @@ func (b *testBoard) drain() string {
 	for i, m := range b.tray {
 		resolved = append(resolved, Resolve(m, i+1, b, ""))
 		targets = append(targets, m.Target)
+	}
+	if len(b.tray) > 0 {
+		mentions := b.tray
+		frozen := Wrap(b, "", "", b.fetched(func(view BoardView) any { return Context(mentions, view, "", "drain", 1) }).(string))
+		if live := Render(resolved, b, targets, "", ""); frozen != live {
+			b.t.Errorf("rendered from what freeze took:\n%s\nfrom the board:\n%s", frozen, live)
+		}
 	}
 	b.tray = nil
 	return Render(resolved, b, targets, "", "")
@@ -789,5 +811,17 @@ func TestNoteFencesAnchorAndReportTheirState(t *testing.T) {
 	}
 	if got := AnchoringRanges("```python file=src/a.py#L3-4\n```\n", measure.LinkReading{Root: root, Board: root}); got != "```python file=src/a.py#L3-4 anchor=\"def a():\"\n```\n" {
 		t.Errorf("anchoring ranges %q", got)
+	}
+}
+
+// clip counts Characters on one line, as Swift does once each LF is a space: 25 a's, then a LF
+// with a combining mark twice, then z, are 28 Characters on one line, which a 28 clip keeps.
+func TestClipCountsCharactersOnOneLine(t *testing.T) {
+	text := strings.Repeat("a", 25) + "\n\u0301\n\u0301z"
+	if got, want := clip(text, 28), strings.ReplaceAll(text, "\n", " "); got != want {
+		t.Errorf("clip: %q, want %q", got, want)
+	}
+	if got := clip(text, 27); got != strings.Repeat("a", 25)+" \u0301"+"…" {
+		t.Errorf("clip to 27: %q", got)
 	}
 }

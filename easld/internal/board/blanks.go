@@ -19,15 +19,21 @@ import (
 // longer met.
 type Labels struct {
 	known map[stringKey]fact
-	// observed: each sender's name and title as the last Learn found them; observedPeers: for
-	// each terminal whose address was worked out, the names of the terminals on its board as
-	// long as its own (peers, by id), its address turning on them, as the last Learn found them.
+	// observed: each sender's name and title as the last Learn found them; observedPeers: the
+	// terminals named as long as each other on a board (peers) that an address turned on, as the
+	// last Learn found them.
 	observed      map[string]nameTitle
-	observedPeers map[string]peers
+	observedPeers map[nameLength]peers
 }
 
-// peers are the names of the terminals an address turns on, by terminal id.
+// peers are the names of a board's terminals named as long as each other, by terminal id.
 type peers map[string]stringKey
+
+// nameLength is a board's terminals whose names are n bytes long.
+type nameLength struct {
+	board string
+	n     int
+}
 
 // nameTitle is a sender's name and title, by their keys.
 type nameTitle struct{ name, title stringKey }
@@ -50,7 +56,7 @@ func keyOf(s string) stringKey { return stringKey{unsafe.StringData(s), len(s)} 
 
 // NewLabels is a call's empty Labels.
 func NewLabels() *Labels {
-	return &Labels{known: map[stringKey]fact{}, observed: map[string]nameTitle{}, observedPeers: map[string]peers{}}
+	return &Labels{known: map[stringKey]fact{}, observed: map[string]nameTitle{}, observedPeers: map[nameLength]peers{}}
 }
 
 // lockBudget is how many bytes of senders' names and titles one Senders, one lock hold, reads:
@@ -88,8 +94,8 @@ func (labels *Labels) Learn(senders *Senders) {
 	for sender, seen := range senders.seen {
 		labels.observed[sender] = seen
 	}
-	for terminal, seen := range senders.seenPeers {
-		labels.observedPeers[terminal] = seen
+	for length, seen := range senders.seenPeers {
+		labels.observedPeers[length] = seen
 	}
 }
 
@@ -104,8 +110,8 @@ func (senders *Senders) Renamed() bool {
 			return true
 		}
 	}
-	for terminal, seen := range senders.seenPeers {
-		if observed, ok := senders.labels.observedPeers[terminal]; ok && !maps.Equal(observed, seen) {
+	for length, seen := range senders.seenPeers {
+		if observed, ok := senders.labels.observedPeers[length]; ok && !maps.Equal(observed, seen) {
 			return true
 		}
 	}
@@ -171,32 +177,6 @@ func (senders *Senders) escaped(s string) (n int, known bool) {
 	return 0, false
 }
 
-// equal is a == b; known false: Learn learns their digests.
-func (senders *Senders) equal(a, b string) (equal, known bool) {
-	if len(a) != len(b) {
-		return false, true
-	}
-	if unsafe.StringData(a) == unsafe.StringData(b) {
-		return true, true
-	}
-	fa, ka := senders.fact(a)
-	fb, kb := senders.fact(b)
-	switch {
-	case fa.hasDigest && fb.hasDigest:
-		return fa.digest == fb.digest, true
-	case len(a) <= senders.budget:
-		senders.budget -= len(a)
-		return a == b, true
-	}
-	if !fa.hasDigest {
-		senders.later(ka, a, fact{hasDigest: true})
-	}
-	if !fb.hasDigest {
-		senders.later(kb, b, fact{hasDigest: true})
-	}
-	return false, false
-}
-
 // label is PromptLabel(terminal) through senders; known false: it turns on a name or title
 // Learn learns.
 func (senders *Senders) label(terminal model.Object) (label string, known bool) {
@@ -218,37 +198,123 @@ func (senders *Senders) label(terminal model.Object) (label string, known bool) 
 	return "Terminal", true
 }
 
-// nameShared is b.nameShared through senders; known false: it turns on names Learn learns. It
-// notes every peer it turns on, the terminals named as long as name, before comparing any.
+// nameShared is b.nameShared through senders; known false: it turns on names Learn learns.
+// The terminals named as long as name on b are found and noted (seenPeers) once per senders
+// (sameNames), and counted by name once a name may be shared, however many senders' addresses
+// turn on them.
 func (senders *Senders) nameShared(b *Board, terminal model.Object, name string) (shared, known bool) {
-	seen := peers{}
-	for _, o := range b.objects {
-		if other, named := peerName(o, terminal, name); named {
-			seen[o.ID] = keyOf(other)
+	g := senders.sameNames(b, len(name))
+	_, member := g.peers[terminal.ID]
+	others := len(g.peers)
+	if member {
+		others--
+	}
+	if others == 0 {
+		return false, true
+	}
+	if !senders.counted(g) {
+		return false, false
+	}
+	if !member && !g.byName {
+		// Its digest is only learnt with the peers' when it is one of them.
+		if f, k := senders.fact(name); !f.hasDigest {
+			senders.later(k, name, fact{hasDigest: true})
+			return false, false
 		}
 	}
-	senders.seenPeers[terminal.ID] = seen
-	known = true
-	for _, o := range b.objects {
-		other, named := peerName(o, terminal, name)
-		if !named {
-			continue
-		}
-		equal, k := senders.equal(name, other)
-		if k && equal {
-			return true, true
-		}
-		known = known && k
+	n := g.count[g.keyOf(senders, name)]
+	if member {
+		n--
 	}
-	return false, known
+	return n > 0, true
 }
 
-// peerName is o's name when o is a terminal other than terminal named as long as name, the
-// only ones name can equal.
-func peerName(o, terminal model.Object, name string) (string, bool) {
-	if o.Type != model.Terminal || o.ID == terminal.ID {
-		return "", false
+// shortName is how long a name may be to be counted by itself, read under the lock
+// whatever senders' budget; longer ones are counted by their digests unless the budget covers
+// all of their length.
+const shortName = 64
+
+// sameName is b's terminals whose names are n bytes long (members, peers by id), counted by
+// name (count, by keyOf) once counted; known false until every name's digest it needs is
+// learnt.
+type sameName struct {
+	n       int
+	members []model.Object
+	peers   peers
+	count   map[string]int
+	counted bool
+	byName  bool
+	known   bool
+}
+
+// keyOf is the key count counts name by: name itself, or its digest.
+func (g *sameName) keyOf(senders *Senders, name string) string {
+	if g.byName {
+		return name
 	}
-	other, named := AgentName(o)
-	return other, named && len(other) == len(name)
+	f, _ := senders.fact(name)
+	return string(f.digest[:])
+}
+
+// sameNames is b's terminals named n bytes long as senders found them first.
+func (senders *Senders) sameNames(b *Board, n int) *sameName {
+	length := nameLength{b.id, n}
+	if g, ok := senders.byLength[length]; ok {
+		return g
+	}
+	g := &sameName{n: n, members: senders.terminalsByLength(b)[n], peers: peers{}}
+	for _, o := range g.members {
+		name, _ := AgentName(o)
+		g.peers[o.ID] = keyOf(name)
+	}
+	senders.seenPeers[length] = g.peers
+	senders.byLength[length] = g
+	return g
+}
+
+// counted counts g's names, once: by the names themselves when short or senders' budget covers
+// them, else by their digests, known once Learn learnt them all.
+func (senders *Senders) counted(g *sameName) (known bool) {
+	if g.counted {
+		return g.known
+	}
+	g.counted, g.known, g.count = true, true, map[string]int{}
+	total := g.n * len(g.members)
+	g.byName = g.n <= shortName || total <= senders.budget
+	if g.byName && g.n > shortName {
+		senders.budget -= total
+	}
+	for _, o := range g.members {
+		name, _ := AgentName(o)
+		if g.byName {
+			g.count[name]++
+			continue
+		}
+		f, k := senders.fact(name)
+		if !f.hasDigest {
+			senders.later(k, name, fact{hasDigest: true})
+			g.known = false
+			continue
+		}
+		g.count[string(f.digest[:])]++
+	}
+	return g.known
+}
+
+// terminalsByLength is b's named terminals by their names' length, found once per senders.
+func (senders *Senders) terminalsByLength(b *Board) map[int][]model.Object {
+	if byLength, ok := senders.terminals[b.id]; ok {
+		return byLength
+	}
+	byLength := map[int][]model.Object{}
+	for _, o := range b.objects {
+		if o.Type != model.Terminal {
+			continue
+		}
+		if name, named := AgentName(o); named {
+			byLength[len(name)] = append(byLength[len(name)], o)
+		}
+	}
+	senders.terminals[b.id] = byLength
+	return byLength
 }

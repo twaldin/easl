@@ -3,7 +3,6 @@ package mention
 import (
 	"context"
 	"fmt"
-	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -409,9 +408,8 @@ type Reads struct {
 	over    bool
 	// direct: a Context render with the lock let go makes each read it lacks at once.
 	direct context.Context
-	// frozen is the last board Context took as it was (freeze), at frozenAt.
-	frozen   *frozen
-	frozenAt int
+	// kinds: the last board's arrows and groups freeze found.
+	kinds *kinds
 }
 
 type readKind int
@@ -426,6 +424,7 @@ const (
 	readNoteBody
 	readNoteItem
 	readContext
+	readLabels
 )
 
 type readKey struct {
@@ -535,10 +534,10 @@ func Reading(b BoardView, reads *Reads) BoardView {
 // Context is the body of the mention block on b of a message's mentions to caller (numbered
 // from 1): Render's lines past its opening line and header (Wrap puts them around it). Through
 // Reading nothing of it is resolved, split, scanned or built under the lock: the render notes
-// it lacking, and a Fetch renders it with the lock let go from b as it is now (frozen), the
-// reads it lacks made at once; a render after takes it while b stays at revision, Overflowed
-// once the body passes the budget. message names the message, its mentions the same while it
-// keeps its id.
+// it lacking, and a Fetch renders it with the lock let go from the objects it reads as they are
+// now (freeze), the reads it lacks made at once; a render after takes it while b stays at
+// revision, Overflowed once the body passes the budget. message names the message, its
+// mentions the same while it keeps its id.
 func Context(mentions []model.Mention, b BoardView, caller, message string, revision int) string {
 	v, ok := b.(reading)
 	if !ok {
@@ -551,7 +550,11 @@ func Context(mentions []model.Mention, b BoardView, caller, message string, revi
 		return c.body
 	}
 	if _, noted := v.reads.missing[k]; !noted {
-		reads, at := v.reads, v.reads.freeze(v.BoardView, revision)
+		targets := make([]map[string]any, len(mentions))
+		for i, m := range mentions {
+			targets[i] = m.Target
+		}
+		reads, at := v.reads, v.reads.freeze(v.BoardView, targets, revision)
 		reads.missing[k] = func(ctx context.Context) any {
 			own := &Reads{have: reads.have, budget: reads.budget, direct: ctx}
 			body := contextBody(mentions, reading{at, own}, caller)
@@ -577,8 +580,38 @@ func contextBody(mentions []model.Mention, b BoardView, caller string) string {
 	return body(resolved, b, targets)
 }
 
-// frozen is a board as it was: its objects map a copy, each object's props shared, as a board
-// replaces an object's props whole (a copy written) and never writes them in place.
+// Labels are Label of each of targets on b. Through Reading none is made under the lock: as
+// Context, a Fetch makes them with the lock let go, and a render after takes them while b stays
+// at revision (until then they are ""). key names the targets, the same while it does.
+func Labels(targets []map[string]any, b BoardView, key string, revision int) []string {
+	v, ok := b.(reading)
+	if !ok {
+		return labels(targets, b)
+	}
+	k := readKey{kind: readLabels, path: key, root: b.Root(), commit: b.ID(), line: revision}
+	if got, have := v.reads.have[k]; have {
+		return got.([]string)
+	}
+	if _, noted := v.reads.missing[k]; !noted {
+		reads, at := v.reads, v.reads.freeze(v.BoardView, targets, revision)
+		reads.missing[k] = func(ctx context.Context) any {
+			return labels(targets, reading{at, &Reads{have: reads.have, budget: reads.budget, direct: ctx}})
+		}
+	}
+	return make([]string, len(targets))
+}
+
+func labels(targets []map[string]any, b BoardView) []string {
+	out := make([]string, len(targets))
+	for i, target := range targets {
+		out[i] = Label(target, b)
+	}
+	return out
+}
+
+// frozen is the objects of a board a render reads, as they were: a map of its own, each
+// object's props shared, as a board replaces an object's props whole (a copy written) and
+// never writes them in place.
 type frozen struct {
 	id, root string
 	objects  map[string]model.Object
@@ -588,13 +621,94 @@ func (f *frozen) ID() string                       { return f.id }
 func (f *frozen) Root() string                     { return f.root }
 func (f *frozen) Objects() map[string]model.Object { return f.objects }
 
-// freeze is b as it is now, at revision: the one taken last while b stays there.
-func (r *Reads) freeze(b BoardView, revision int) *frozen {
-	if f := r.frozen; f != nil && r.frozenAt == revision && f.id == b.ID() && f.root == b.Root() {
+// freeze is what Resolve, Render and Label read of b for targets, as it is now (b at
+// revision): the objects they name; for an object, every arrow (its own are described) and
+// each arrow's ends; for a shape, the objects its frame meets (what it encloses and lies on);
+// for a group, every group with its members (the group they make is looked for) besides.
+func (r *Reads) freeze(b BoardView, targets []map[string]any, revision int) *frozen {
+	objects := b.Objects()
+	f := &frozen{id: b.ID(), root: b.Root(), objects: map[string]model.Object{}}
+	add := func(id string) {
+		if o, ok := objects[id]; ok {
+			f.objects[id] = o
+		}
+	}
+	arrows, groups := false, false
+	for _, target := range targets {
+		t, err := DecodeTarget(target)
+		if err != nil {
+			continue
+		}
+		for _, id := range t.ObjectIDs() {
+			add(id)
+		}
+		switch t.Kind {
+		case "group":
+			arrows, groups = true, true
+		case "object":
+			o, ok := objects[t.Object]
+			if !ok {
+				continue
+			}
+			arrows = true
+			if o.Type == model.Shape {
+				for id, other := range objects {
+					if _, meets := intersection(other.Frame, o.Frame); meets {
+						f.objects[id] = other
+					}
+				}
+			}
+		}
+	}
+	if !arrows {
 		return f
 	}
-	r.frozen, r.frozenAt = &frozen{b.ID(), b.Root(), maps.Clone(b.Objects())}, revision
-	return r.frozen
+	kinds := r.kindsOf(b, revision)
+	for _, arrow := range kinds.arrows {
+		f.objects[arrow.ID] = arrow
+		for _, end := range []string{"from", "to"} {
+			if e, ok := arrow.Props[end].(map[string]any); ok {
+				if id, ok := e["object"].(string); ok {
+					add(id)
+				}
+			}
+		}
+	}
+	if groups {
+		for _, group := range kinds.groups {
+			f.objects[group.ID] = group
+			members, _ := groupMembers(group.Props)
+			for _, id := range members {
+				add(id)
+			}
+		}
+	}
+	return f
+}
+
+// kinds are a board's arrows and groups at a revision.
+type kinds struct {
+	board          string
+	at             int
+	arrows, groups []model.Object
+}
+
+// kindsOf is b's arrows and groups, found once while b stays at revision.
+func (r *Reads) kindsOf(b BoardView, revision int) *kinds {
+	if k := r.kinds; k != nil && k.board == b.ID() && k.at == revision {
+		return k
+	}
+	k := &kinds{board: b.ID(), at: revision}
+	for _, o := range b.Objects() {
+		switch o.Type {
+		case model.Arrow:
+			k.arrows = append(k.arrows, o)
+		case model.Group:
+			k.groups = append(k.groups, o)
+		}
+	}
+	r.kinds = k
+	return k
 }
 
 // ResetBudget starts a render afresh: nothing spent, not Overflowed.

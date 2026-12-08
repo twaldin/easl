@@ -21,13 +21,14 @@ type BoardView interface {
 
 func itoa(n int) string { return strconv.Itoa(n) }
 
-// clip is MentionContext.clip: text on one line, cut to limit Characters with an ellipsis. Only
-// its first limit+1 Characters are read: a LF becoming a space never joins Characters, so text
-// longer than that is longer than limit on one line too.
+// clip is MentionContext.clip: text on one line (each LF a space), cut to limit Characters with
+// an ellipsis. A space joins Characters a LF parts, a Prepend's before it and combining marks
+// after it, so a Character on one line is at most three of text's: only text's first
+// 3(limit+1) are read.
 func clip(text string, limit int) string {
-	head := measure.CharPrefix(text, limit+1)
+	head := measure.CharPrefix(text, 3*(limit+1))
 	flat := strings.ReplaceAll(head, "\n", " ")
-	if len(head) < len(text) || measure.CharCount(flat) > limit {
+	if measure.CharCountUpTo(flat, limit+1) > limit {
 		return measure.CharPrefix(flat, limit-1) + "…"
 	}
 	return flat

@@ -21,6 +21,7 @@ import (
 	"github.com/twaldin/easl/easld/internal/board"
 	"github.com/twaldin/easl/easld/internal/mention"
 	"github.com/twaldin/easl/easld/internal/model"
+	"github.com/twaldin/easl/easld/internal/store"
 )
 
 // pageHost is a terminal whose integration reported protocol, and an HTML tile it created.
@@ -3330,5 +3331,134 @@ func TestAPeerReplacedOnEveryReadStopsAtTheRetryLimit(t *testing.T) {
 	pollInbox(f, host)
 	if n := replacements.Load(); n > maxReadChanges+2 {
 		t.Fatalf("the poll let the lock go %d times", n)
+	}
+}
+
+// bigBoard opens a board named name holding objects, written as its board file first (made
+// one by one, they would take minutes), and is its id.
+func bigBoard(f *fixture, name string, objects []model.Object) string {
+	f.t.Helper()
+	root := filepath.Join(f.t.TempDir(), name)
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		f.t.Fatal(err)
+	}
+	format, id, now := store.Format, store.PathID(root), time.Now()
+	for i := range objects {
+		objects[i].Z, objects[i].Rev, objects[i].CreatedBy = float64(i+1), 1, model.Actor{Kind: "user"}
+		objects[i].CreatedAt, objects[i].UpdatedAt, objects[i].ContentUpdatedAt = now, now, now
+	}
+	data, err := (&store.Snapshot{Format: &format, ID: id, Root: root, Revision: 1, Objects: objects}).Encode()
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	if err := os.WriteFile(f.router.reg.Store.Path(id), data, 0o644); err != nil {
+		f.t.Fatal(err)
+	}
+	return f.result("board.open", map[string]any{"root": root})["board"].(string)
+}
+
+// 32 senders on a board of 8,000 terminals whose names are all as long: the poll works out
+// their addresses holding the lock under 20 ms, the peers they turn on found once.
+func TestSendersAmongManyNamesAsLongAreAddressedOnce(t *testing.T) {
+	f := newFixture(t)
+	host := f.namedTerminal("", "")
+	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
+	terminals := make([]model.Object, 8000)
+	for i := range terminals {
+		terminals[i] = model.Object{ID: fmt.Sprintf("obj_t%05d", i), Type: model.Terminal,
+			Frame: model.Frame{X: float64(i) * 700, W: 600, H: 400}, Props: map[string]any{"name": fmt.Sprintf("t%05d", i)}}
+	}
+	bigBoard(f, "many", terminals)
+	for i := range 32 {
+		f.result("agent.prompt", map[string]any{"target": host, "text": fmt.Sprintf("from %d", i), "caller": terminals[i].ID})
+	}
+	stall, got := pollInbox(f, host)
+	t.Logf("the poll held the lock %v", stall)
+	if !raceDetector && stall >= 20*time.Millisecond {
+		t.Fatalf("the poll held the lock %v", stall)
+	}
+	if len(got) != 32 || got[0]["from"].(map[string]any)["address"] != "t00000@many" {
+		t.Fatalf("the poll delivered %d: %.300v", len(got), got)
+	}
+}
+
+// A terminal selection mentioned on a board of 260,000 shapes besides: the poll copies the
+// terminal alone, holding the lock under 5 ms.
+func TestASelectionRendersWithoutCopyingTheBoard(t *testing.T) {
+	f := newFixture(t)
+	shapes := make([]model.Object, 260_000)
+	for i := range shapes {
+		shapes[i] = model.Object{ID: fmt.Sprintf("obj_s%06d", i), Type: model.Shape,
+			Frame: model.Frame{X: float64(i%500) * 50, Y: 5000 + float64(i/500)*50, W: 40, H: 40}, Props: map[string]any{"kind": "rect"}}
+	}
+	shapes = append(shapes, model.Object{ID: "obj_host", Type: model.Terminal, Frame: model.Frame{W: 600, H: 400}, Props: map[string]any{}})
+	id := bigBoard(f, "shapes", shapes)
+	f.result("agent.report", map[string]any{"tile": "obj_host", "kind": "omp", "state": "idle", "protocol": 1.0})
+	f.router.reg.Mu.Lock()
+	b, _ := f.router.reg.Board(id)
+	err := b.QueueMessage(board.NewMessage("see the selection", "", "script", "now", []model.Mention{
+		{ID: model.NewID("men"), Target: map[string]any{"kind": "terminal", "object": "obj_host", "text": "make test"}, Label: "Selection", StagedAt: time.Now()},
+	}), "obj_host")
+	f.router.reg.Mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stall, got := pollInbox(f, "obj_host")
+	t.Logf("the poll held the lock %v", stall)
+	if !raceDetector && stall >= 5*time.Millisecond {
+		t.Fatalf("the poll held the lock %v", stall)
+	}
+	if len(got) != 1 || !strings.Contains(got[0]["context"].(string), "make test") {
+		t.Fatalf("the poll delivered %.300v", got)
+	}
+}
+
+// A prompt mentioning an HTML tile titled one 1.5 MiB Character holds the lock under 20 ms:
+// its label is clipped with the lock let go.
+func TestAPromptLabelsItsMentionsWithTheLockLetGo(t *testing.T) {
+	f := newFixture(t)
+	host := f.namedTerminal("", "")
+	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
+	page := idOf(f.result("object.create", map[string]any{"type": "html", "props": map[string]any{"html": "<p>hi</p>", "title": "e" + strings.Repeat("\u0301", 768<<10)},
+		"frame": map[string]any{"x": 900.0, "y": 0.0, "w": 400.0, "h": 300.0}}))
+	stall := lockStall(f, host, func() {
+		f.call("agent.prompt", map[string]any{"target": host, "text": "see", "from": "script", "mentions": []any{map[string]any{"object": page}}})
+	})
+	t.Logf("the prompt held the lock %v", stall)
+	if !raceDetector && stall >= 20*time.Millisecond {
+		t.Fatalf("the prompt held the lock %v", stall)
+	}
+}
+
+// An untitled diagram of a file in a folder that is a worktree only while a prompt's reads are
+// made with the lock let go: the mention's label names the file by the worktree, made then,
+// never under the lock.
+func TestAPromptsDiagramLabelReadsItsPathWithTheLockLetGo(t *testing.T) {
+	f := newFixture(t)
+	host := f.namedTerminal("", "")
+	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
+	tree := filepath.Join(t.TempDir(), "w")
+	if err := os.MkdirAll(tree, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	diagram := idOf(f.result("object.create", map[string]any{"type": "diagram", "props": map[string]any{"path": filepath.Join(tree, "a.go"), "line": 3.0},
+		"frame": map[string]any{"x": 900.0, "y": 0.0, "w": 400.0, "h": 300.0}}))
+	f.router.fetch = func(reads *mention.Reads, ctx context.Context) {
+		dotGit := filepath.Join(tree, ".git")
+		if err := os.MkdirAll(dotGit, 0o755); err != nil {
+			t.Error(err)
+		}
+		reads.Fetch(ctx)
+		if err := os.Remove(dotGit); err != nil {
+			t.Error(err)
+		}
+	}
+	f.result("agent.prompt", map[string]any{"target": host, "text": "see", "from": "script", "mentions": []any{map[string]any{"object": diagram}}})
+	_, got := pollInbox(f, host)
+	if len(got) != 1 {
+		t.Fatalf("the poll delivered %v", got)
+	}
+	if label := got[0]["mentions"].([]any)[0].(map[string]any)["label"]; label != "diagram Callers of w/a.go:3" {
+		t.Fatalf("the mention is labelled %q", label)
 	}
 }
