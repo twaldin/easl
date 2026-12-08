@@ -2,7 +2,7 @@ use serde::{
     Deserialize, Deserializer,
     de::{self, DeserializeOwned, MapAccess, Visitor, value::MapAccessDeserializer},
 };
-use serde_json::value::RawValue;
+use serde_json::{Map, Value, value::RawValue};
 use std::{cmp::Ordering, fmt, marker::PhantomData};
 
 #[derive(Debug, Deserialize)]
@@ -38,6 +38,17 @@ pub struct BoardObject {
     preview: Option<String>,
     archived: bool,
     ink: bool,
+    /// Set only while a question waits on the user.
+    ask: Option<Asker>,
+    /// A terminal agent's model.
+    model: Option<String>,
+}
+
+#[derive(Debug)]
+struct Asker {
+    tile: Option<String>,
+    /// `name@host` or `name`.
+    name: Option<String>,
 }
 
 impl BoardObject {
@@ -106,6 +117,7 @@ impl<'de> Deserialize<'de> for BoardObject {
         let (title, preview, archived, ink) = props
             .display(&kind)
             .map_err(<D::Error as de::Error>::custom)?;
+        let (ask, model) = props.needs_you(&kind, archived);
         Ok(Self {
             id,
             kind,
@@ -117,6 +129,8 @@ impl<'de> Deserialize<'de> for BoardObject {
             preview,
             archived,
             ink,
+            ask,
+            model,
         })
     }
 }
@@ -139,11 +153,17 @@ struct Props<'a> {
     archived: Option<&'a RawValue>,
     #[serde(borrow)]
     kind: Option<&'a RawValue>,
+    #[serde(borrow)]
+    status: Option<&'a RawValue>,
+    #[serde(borrow)]
+    asker: Option<&'a RawValue>,
+    #[serde(borrow)]
+    agent: Option<&'a RawValue>,
 }
 
 impl Props<'_> {
     fn display(
-        self,
+        &self,
         kind: &Kind,
     ) -> serde_json::Result<(Option<String>, Option<String>, bool, bool)> {
         fn read<T: DeserializeOwned>(value: Option<&RawValue>) -> serde_json::Result<Option<T>> {
@@ -178,6 +198,43 @@ impl Props<'_> {
             archived,
             ink,
         ))
+    }
+
+    /// A waiting question's asker or a terminal agent's model, for Needs you. A malformed value
+    /// is left out and never fails the snapshot.
+    fn needs_you(&self, kind: &Kind, archived: bool) -> (Option<Asker>, Option<String>) {
+        fn object(value: Option<&RawValue>) -> Map<String, Value> {
+            value
+                .and_then(|value| serde_json::from_str(value.get()).ok())
+                .unwrap_or_default()
+        }
+        fn text(object: &Map<String, Value>, key: &str) -> Option<String> {
+            object.get(key)?.as_str().map(str::to_owned)
+        }
+
+        let status: Option<String> = self
+            .status
+            .and_then(|value| serde_json::from_str(value.get()).ok());
+        match kind {
+            // As in easld, a status it does not know leaves a question open.
+            Kind::Question
+                if !archived
+                    && !matches!(
+                        status.as_deref(),
+                        Some("answered" | "cancelled" | "expired")
+                    ) =>
+            {
+                let asker = object(self.asker);
+                let name = text(&asker, "name").map(|name| match text(&asker, "host") {
+                    Some(host) => format!("{name}@{host}"),
+                    None => name,
+                });
+                let tile = text(&asker, "tile");
+                (Some(Asker { tile, name }), None)
+            }
+            Kind::Terminal => (None, text(&object(self.agent), "model")),
+            _ => (None, None),
+        }
     }
 }
 
@@ -289,6 +346,20 @@ pub struct Scene {
     pub revision: u64,
     pub closed: bool,
     pub objects: Vec<BoardObject>,
+    /// Open asks in reading order, including ones with nothing to draw.
+    pub asks: Vec<Ask>,
+}
+
+/// An open question waiting on the user, identified by `(board, id)`.
+#[derive(Debug, PartialEq)]
+pub struct Ask {
+    pub board: String,
+    pub id: String,
+    pub question: String,
+    pub asker: Option<String>,
+    pub model: Option<String>,
+    /// `None` when the ask has nothing to draw on the canvas.
+    pub frame: Option<Frame>,
 }
 
 impl Scene {
@@ -300,6 +371,39 @@ impl Scene {
             closed,
             mut objects,
         } = snapshot;
+        let mut waiting: Vec<_> = objects
+            .iter()
+            .filter_map(|object| Some((object, object.ask.as_ref()?)))
+            .collect();
+        waiting.sort_unstable_by(|(a, _), (b, _)| {
+            a.frame
+                .y
+                .total_cmp(&b.frame.y)
+                .then(a.frame.x.total_cmp(&b.frame.x))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let asks = waiting
+            .into_iter()
+            .map(|(object, asker)| {
+                // Only the terminal the ask names may label it or lend it a model.
+                let terminal = asker.tile.as_deref().and_then(|tile| {
+                    objects
+                        .iter()
+                        .find(|other| other.kind == Kind::Terminal && other.id == tile)
+                });
+                Ask {
+                    board: board.clone(),
+                    id: object.id.clone(),
+                    question: object.preview().unwrap_or(object.title()).to_owned(),
+                    asker: asker
+                        .name
+                        .clone()
+                        .or_else(|| terminal.and_then(|terminal| terminal.title.clone())),
+                    model: terminal.and_then(|terminal| terminal.model.clone()),
+                    frame: object.drawable_frame(),
+                }
+            })
+            .collect();
         objects.retain(|object| !object.archived && object.drawable_frame().is_some());
         objects.sort_unstable_by(
             |a, b| match (a.kind == Kind::Group, b.kind == Kind::Group) {
@@ -316,6 +420,7 @@ impl Scene {
             revision,
             closed,
             objects,
+            asks,
         }
     }
 }
@@ -366,9 +471,14 @@ impl Camera {
             .rev()
             .find(|&scale| scale <= limit)
             .unwrap_or(limit);
+        self.center_on(bounds, viewport);
+    }
+
+    /// Keeps the zoom and moves the middle of `frame` to the middle of `viewport`.
+    pub fn center_on(&mut self, frame: Frame, viewport: Frame) {
         self.offset = [
-            viewport.x + viewport.w / 2.0 - (bounds.x + bounds.w / 2.0) * self.scale,
-            viewport.y + viewport.h / 2.0 - (bounds.y + bounds.h / 2.0) * self.scale,
+            viewport.x + viewport.w / 2.0 - (frame.x + frame.w / 2.0) * self.scale,
+            viewport.y + viewport.h / 2.0 - (frame.y + frame.h / 2.0) * self.scale,
         ];
     }
 
