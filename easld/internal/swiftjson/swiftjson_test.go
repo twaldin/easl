@@ -74,3 +74,25 @@ func TestEncodeMatchesJSONEncoder(t *testing.T) {
 		t.Error("NaN encoded; JSONEncoder throws")
 	}
 }
+
+// EscapedLen is the size Encode writes for a string, quotes left out, slashes escaped or not;
+// with a limit, it says only that a string's passes it.
+func TestEscapedLenIsWhatEncodeWrites(t *testing.T) {
+	for _, s := range []string{"", "plain", "a/b", "\"\\\n\r\t\b\f", "\x01\x1f", "é☃𐀀", "\xff\xfe", "x\xe3\x80"} {
+		for _, slashes := range []bool{false, true} {
+			encoded, err := Encode(s, false, slashes)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n := EscapedLen(s, slashes, 1<<20); n != len(encoded)-2 {
+				t.Errorf("EscapedLen(%q, %v) = %d, Encode wrote %d", s, slashes, n, len(encoded)-2)
+			}
+		}
+	}
+	if n := EscapedLen("\x01\x01\x01", true, 7); n <= 7 {
+		t.Errorf("past its limit: %d", n)
+	}
+	if _, err := EncodeWithin(map[string]any{"s": "\x01\x01\x01"}, false, true, 20); err != ErrTooLarge {
+		t.Errorf("EncodeWithin wrote an escaped string past its limit: %v", err)
+	}
+}

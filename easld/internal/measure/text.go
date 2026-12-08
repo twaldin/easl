@@ -3,6 +3,7 @@ package measure
 import (
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/rivo/uniseg"
 )
@@ -22,6 +23,16 @@ func Chars(s string) []string {
 
 // CharCount is String.count.
 func CharCount(s string) int { return uniseg.GraphemeClusterCount(s) }
+
+// CharCountUpTo is min(String.count, limit): it stops counting at limit.
+func CharCountUpTo(s string, limit int) int {
+	n, state := 0, -1
+	for len(s) > 0 && n < limit {
+		_, s, _, state = uniseg.FirstGraphemeClusterInString(s, state)
+		n++
+	}
+	return n
+}
 
 // CharPrefix is String(s.prefix(n)).
 func CharPrefix(s string, n int) string {
@@ -50,6 +61,35 @@ func IsWS(r rune) bool { return r == '\t' || unicode.Is(unicode.Zs, r) }
 
 // TrimWS is trimmingCharacters(in: .whitespaces).
 func TrimWS(s string) string { return strings.TrimFunc(s, IsWS) }
+
+// IsBlank is TrimWS(s) == "" at memory speed: a run of s equal to the blank blankRun bytes
+// before it (a multiple of every rune width, starting on a rune) is blank, so a long run of
+// whitespace is compared, not decoded. A failed comparison is not retried for blankRun bytes,
+// so the comparisons cost at most one pass over s.
+func IsBlank(s string) bool {
+	const blankRun = 192
+	next := blankRun
+	for i := 0; i < len(s); {
+		if i >= next && i+blankRun <= len(s) && utf8.RuneStart(s[i-blankRun]) {
+			if s[i:i+blankRun] == s[i-blankRun:i] {
+				i += blankRun
+				next = i
+				continue
+			}
+			next = i + blankRun
+		}
+		if c := s[i]; c == ' ' || c == '\t' {
+			i++
+			continue
+		}
+		r, w := utf8.DecodeRuneInString(s[i:])
+		if !IsWS(r) {
+			return false
+		}
+		i += w
+	}
+	return true
+}
 
 // IsWhitespaceChar is Character.isWhitespace for a Character.
 func IsWhitespaceChar(c string) bool {
@@ -95,6 +135,66 @@ func NoteLines(text string) []string {
 		lines = lines[:len(lines)-1]
 	}
 	return lines
+}
+
+// NoteLinesHead is NoteLines' first n lines and how many it has, read without splitting the
+// rest.
+func NoteLinesHead(text string, n int) ([]string, int) {
+	var head []string
+	total := 0
+	EachNoteLine(text, func(line string) bool {
+		if total < n {
+			head = append(head, line)
+		}
+		total++
+		return true
+	})
+	return head, total
+}
+
+// EachNoteLine calls fn with NoteLines(text) in order until fn returns false, without
+// splitting the rest.
+func EachNoteLine(text string, fn func(line string) bool) {
+	pieces, start := 0, 0
+	for i := 0; ; {
+		j := strings.IndexByte(text[i:], '\n')
+		if j < 0 {
+			break
+		}
+		j += i
+		if j == 0 || text[j-1] != '\r' {
+			if !fn(strings.TrimSuffix(text[start:j], "\r")) {
+				return
+			}
+			pieces++
+			start = j + 1
+		}
+		i = j + 1
+	}
+	if last := strings.TrimSuffix(text[start:], "\r"); pieces == 0 || last != "" {
+		fn(last)
+	}
+}
+
+// FirstLineLF is SplitLFOmittingEmpty(text)'s first piece, found without splitting the rest;
+// ok false when it has none.
+func FirstLineLF(text string) (line string, ok bool) {
+	start := 0
+	for i := 0; ; {
+		j := strings.IndexByte(text[i:], '\n')
+		if j < 0 {
+			break
+		}
+		j += i
+		if j == 0 || text[j-1] != '\r' {
+			if j > start {
+				return text[start:j], true
+			}
+			start = j + 1
+		}
+		i = j + 1
+	}
+	return text[start:], start < len(text)
 }
 
 // SplitOnce is Swift's split(separator:maxSplits: 1) with empty pieces omitted.

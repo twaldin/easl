@@ -603,3 +603,81 @@ func TestANewCodeTileWithoutAFrameWidensToItsFilesLongestLine(t *testing.T) {
 		}
 	}
 }
+
+// indexesMatch fails t unless b's indexes are what indexing its objects afresh makes.
+func indexesMatch(t *testing.T, b *Board, after string) {
+	t.Helper()
+	fresh := New(b.id, b.root)
+	for _, o := range b.objects {
+		fresh.indexed(nil, &o)
+	}
+	for _, o := range b.objects {
+		fresh.reindexKey(o.ID, nil, o.Props)
+	}
+	if !reflect.DeepEqual(b.mentionIndex, fresh.mentionIndex) || !reflect.DeepEqual(b.names, fresh.names) || !reflect.DeepEqual(b.keyHolders, fresh.keyHolders) {
+		t.Fatalf("after %s the indexes are\n%+v\n%v\n%v\nnot\n%+v\n%v\n%v", after, b.mentionIndex, b.names, b.keyHolders, fresh.mentionIndex, fresh.names, fresh.keyHolders)
+	}
+}
+
+// The board's indexes follow its objects: created, moved, renamed, rebound, deleted, and loaded
+// from a file repeating an id and holding a group refit.
+func TestTheIndexesFollowTheObjects(t *testing.T) {
+	b := New("brd_index", t.TempDir())
+	lead := b.Create(model.Terminal, map[string]any{"name": "lead"}, frame(0, 0, 600, 400), "", "")
+	peer := b.Create(model.Terminal, map[string]any{"name": "peer"}, frame(700, 0, 600, 400), "", "")
+	shape := b.Create(model.Shape, map[string]any{"kind": "rect"}, frame(0, 500, 60, 60), "", "")
+	arrow := b.Create(model.Arrow, map[string]any{"from": map[string]any{"object": lead.ID}, "to": map[string]any{"object": shape.ID}}, nil, "", "")
+	loose := b.Create(model.Arrow, map[string]any{"from": map[string]any{"point": []any{1.0, 2.0}}, "to": map[string]any{"point": []any{3.0, 4.0}}}, nil, "", "")
+	group := b.Create(model.Group, map[string]any{"members": []any{shape.ID}}, nil, "", "")
+	indexesMatch(t, b, "creating")
+	for what, update := range map[string]func() (model.Object, error){
+		"moving": func() (model.Object, error) { return b.Update(shape.ID, nil, frame(10, 510, 60, 60), nil, nil, "", "") },
+		"renaming": func() (model.Object, error) {
+			return b.Update(peer.ID, nil, nil, nil, map[string]any{"name": "a longer name"}, "", "")
+		},
+		"rebinding": func() (model.Object, error) {
+			return b.Update(arrow.ID, nil, nil, nil, map[string]any{"to": map[string]any{"object": peer.ID}}, "", "")
+		},
+		"loosening": func() (model.Object, error) {
+			return b.Update(loose.ID, nil, nil, nil, map[string]any{"to": map[string]any{"point": []any{9.0, 9.0}}}, "", "")
+		},
+	} {
+		if _, err := update(); err != nil {
+			t.Fatal(err)
+		}
+		indexesMatch(t, b, what)
+	}
+	for _, id := range []string{lead.ID, group.ID, loose.ID} {
+		if err := b.Delete(id, ""); err != nil {
+			t.Fatal(err)
+		}
+		indexesMatch(t, b, "deleting "+id)
+	}
+	if _, err := b.Update(peer.ID, nil, nil, nil, map[string]any{"key": "new"}, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	indexesMatch(t, b, "keying")
+	repeated := b.Snapshot()
+	again := peer
+	again.Props = map[string]any{"name": "x", "key": "old"}
+	repeated.Objects = append([]model.Object{again}, repeated.Objects...)
+	repeated.Objects = append(repeated.Objects, model.Object{ID: "obj_group", Type: model.Group, Frame: model.Frame{W: 1, H: 1}, Props: map[string]any{"members": []any{shape.ID}}})
+	indexesMatch(t, FromSnapshot(repeated), "loading")
+}
+
+// A board file recording a tile twice, keyed "old" then "new": the tile holds "new" alone.
+func TestARepeatedRecordHoldsItsLastKeyAlone(t *testing.T) {
+	b := New("brd_keys", t.TempDir())
+	tile := b.Create(model.Note, map[string]any{"markdown": "hi", "key": "new"}, frame(0, 0, 100, 100), "", "")
+	snapshot := b.Snapshot()
+	old := tile
+	old.Props = map[string]any{"markdown": "hi", "key": "old"}
+	snapshot.Objects = append([]model.Object{old}, snapshot.Objects...)
+	loaded := FromSnapshot(snapshot)
+	if _, held, _ := loaded.Holder("old"); held {
+		t.Fatal(`"old" still names the tile`)
+	}
+	if holder, held, _ := loaded.Holder("new"); !held || holder.ID != tile.ID {
+		t.Fatalf(`"new" names %v, %v`, holder.ID, held)
+	}
+}

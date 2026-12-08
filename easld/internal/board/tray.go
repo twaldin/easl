@@ -278,16 +278,22 @@ func (b *Board) handoffBlock(mentions []model.Mention, sender, fromName string, 
 		targets[i] = m.Target
 	}
 	if header == "" {
-		name := ""
-		if hasName {
-			name = " \"" + fromName + "\""
-		}
-		header = "Attached by a script to its prompt to you (agent.prompt):"
-		if sender != "" {
-			header = "Attached by terminal " + sender + name + " to its prompt to you (agent.prompt):"
-		}
+		header = messageHeader(sender, fromName, hasName)
 	}
 	return part, mention.Render(part, b, targets, sender, header)
+}
+
+// messageHeader is the header of a message's mention block, naming its sender: a terminal (by
+// its name when it still has one), else a script.
+func messageHeader(sender, fromName string, hasName bool) string {
+	if sender == "" {
+		return "Attached by a script to its prompt to you (agent.prompt):"
+	}
+	name := ""
+	if hasName {
+		name = " \"" + fromName + "\""
+	}
+	return "Attached by terminal " + sender + name + " to its prompt to you (agent.prompt):"
 }
 
 func (b *Board) commitHandoffs(ids []string) {

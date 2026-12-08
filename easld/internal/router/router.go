@@ -6,6 +6,7 @@
 package router
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,6 +22,7 @@ import (
 	"github.com/twaldin/easl/easld/internal/board"
 	"github.com/twaldin/easl/easld/internal/clients"
 	"github.com/twaldin/easl/easld/internal/measure"
+	"github.com/twaldin/easl/easld/internal/mention"
 	"github.com/twaldin/easl/easld/internal/model"
 	"github.com/twaldin/easl/easld/internal/relay"
 	"github.com/twaldin/easl/easld/internal/server"
@@ -49,6 +51,11 @@ type Conn interface {
 	IsOpen() bool
 	// Done is closed when the connection closes.
 	Done() <-chan struct{}
+	// Context ends once the connection closes or its server begins closing.
+	Context() context.Context
+	// Go runs f on a goroutine of the connection's own, which its server waits for on close as
+	// it does for a request's; false, f not run, once the connection or server is closing.
+	Go(f func()) bool
 }
 
 // Router serves the API over a board registry.
@@ -63,11 +70,24 @@ type Router struct {
 	promptEpoch    string
 	promptReceipts map[string]*promptReceipt
 	waiters        []*waiter
-	// messageHolds: which connection holds each message agent.inbox handed out and its
-	// integration hasn't acked yet; offered again once that connection closes.
-	messageHolds map[messageHold]Conn
+	// messageHolds: which poll holds each message agent.inbox handed out and its integration
+	// hasn't acked yet; offered again once that poll's connection closes.
+	messageHolds map[messageHold]holder
+	pollSeq      uint64
+	// watched: the connections holding messages whose close releaseClosed waits for (watchHolds).
+	watched map[Conn]bool
 	// inboxWaiters are agent.inbox long polls waiting for a message to their terminal.
 	inboxWaiters []*inboxWaiter
+	// prepared are renderings made ahead, with their reads let go of the lock, that inboxResult
+	// takes as they are: agent.prompt's for the polls waiting for its message (queueMessage), a
+	// poll's own (readInbox). Nil otherwise.
+	prepared map[messageHold]preparedItem
+	// fetch makes a Reads' reads with the lock let go ((*mention.Reads).Fetch).
+	fetch func(reads *mention.Reads, ctx context.Context)
+	// stopping ends once easld begins shutting down (Shutdown): a prompt still reading its
+	// mentions or waiting for the lock then queues nothing.
+	stopping context.Context
+	stop     context.CancelFunc
 	// restarts: the terminals agent.restart is having a client kill and relaunch, each with
 	// the restart (a number from restartSeq) that holds it. Until it is done nothing reaches the
 	// terminal: agent.prompt is refused, agent.inbox offers nothing, another restart is refused.
@@ -110,10 +130,11 @@ type Router struct {
 // New is a router over reg; it observes every board's events (agent.wait), and measures the
 // text of reg's boards through its clients.
 func New(reg *board.Registry) *Router {
-	r := &Router{reg: reg, clients: clients.New(), pendingPrompts: map[string]time.Time{}, messageHolds: map[messageHold]Conn{}, restarts: map[string]uint64{}, closing: map[string]*boardClose{}, typing: map[string]int{}, diagrams: map[string]*diagramJob{},
+	r := &Router{reg: reg, clients: clients.New(), pendingPrompts: map[string]time.Time{}, messageHolds: map[messageHold]holder{}, watched: map[Conn]bool{}, restarts: map[string]uint64{}, closing: map[string]*boardClose{}, typing: map[string]int{}, diagrams: map[string]*diagramJob{},
 		cmux: map[string]*cmuxSocket{}, adopted: map[string]int{},
-		FirstReportGrace: 15 * time.Second, PromptStartGrace: 60 * time.Second}
+		FirstReportGrace: 15 * time.Second, PromptStartGrace: 60 * time.Second, fetch: (*mention.Reads).Fetch}
 	r.promptEpoch = newPromptEpoch()
+	r.stopping, r.stop = context.WithCancel(context.Background())
 	r.promptReceipts = make(map[string]*promptReceipt)
 	r.surfaces = surfaces.New(r.clients, r.surfaceEnds)
 	reg.Hook = func(b *board.Board, e model.Event) {
@@ -121,13 +142,18 @@ func New(reg *board.Registry) *Router {
 		r.observe(b, e)
 		r.observeSurfaces(b, e)
 	}
-	reg.Bounced = r.bounce
+	reg.Bounced = func(b *board.Board, bounce board.Bounce) { r.bounce(b, bounce, "") }
+	reg.NoticesDropped = r.noticesDropped
 	reg.Terminals = r.terminals
 	reg.Opened = r.opened
 	reg.Texts = r.clients
 	r.clients.OnPresence(r.clientsChanged)
 	return r
 }
+
+// Shutdown: easld is closing. A prompt still reading its mentions, or waiting for the lock,
+// queues nothing from now on, so nothing changes the boards once the server has closed.
+func (r *Router) Shutdown() { r.stop() }
 
 // Clients is the attached clients.
 func (r *Router) Clients() *clients.Registry { return r.clients }
@@ -158,7 +184,7 @@ func (r *Router) HandleConn(req any, c Conn) any {
 	if reply, ok := r.surfaceCall(req, c); ok {
 		return reply
 	}
-	reply, before, after := r.locked(req, c)
+	reply, before, after := r.locked(req, c, blankSender(req))
 	if after != before {
 		r.waitSessions(after)
 	}
@@ -176,15 +202,16 @@ func (r *Router) HandleConn(req any, c Conn) any {
 }
 
 // locked handles req under the registry's lock, with the session jobs queued before and after.
-func (r *Router) locked(req any, c Conn) (reply any, before, after uint64) {
+// blankFrom is blankSender's verdict, made before the lock.
+func (r *Router) locked(req any, c Conn, blankFrom bool) (reply any, before, after uint64) {
 	r.reg.Mu.Lock()
 	defer r.reg.Mu.Unlock()
 	before = r.queuedSessions()
-	reply = r.handle(req, c)
+	reply = r.handle(req, c, blankFrom)
 	return reply, before, r.queuedSessions()
 }
 
-func (r *Router) handle(req any, c Conn) any {
+func (r *Router) handle(req any, c Conn, blankFrom bool) any {
 	m, _ := req.(map[string]any)
 	id := m["id"]
 	method, ok := m["method"].(string)
@@ -195,7 +222,7 @@ func (r *Router) handle(req any, c Conn) any {
 	if !present || params == nil {
 		params = map[string]any{}
 	}
-	result, err := r.call(id, method, params, c)
+	result, err := r.call(id, method, params, c, blankFrom)
 	if err != nil {
 		return errorReply(id, asFailure(err))
 	}
@@ -263,14 +290,14 @@ func nonFinite(v any) (swiftjson.NonFinite, bool) {
 	return swiftjson.NonFinite{}, false
 }
 
-func (r *Router) call(id any, method string, raw any, c Conn) (any, error) {
+func (r *Router) call(id any, method string, raw any, c Conn, blankFrom bool) (any, error) {
 	if method == "client.attach" {
 		// A newer client may send params this server doesn't know: they are ignored.
 		raw = known(method, raw)
 	}
 	if method == "agent.prompt" {
 		p, _ := raw.(map[string]any)
-		return r.prompt(p)
+		return r.prompt(r.stopping, p, blankFrom)
 	}
 	if err := checkParams(method, raw); err != nil {
 		return nil, err

@@ -736,6 +736,45 @@ func TestCloseWaitsForHandlersOfRequestsAlreadyReceived(t *testing.T) {
 	}
 }
 
+// Work a request hands to its connection's own goroutine (Go) is waited for by Close as a
+// handler is, and its reply flushed; once Close began, Go runs nothing.
+func TestCloseWaitsForAConnectionsOwnWork(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	conns := make(chan *Conn, 1)
+	s := start(t, func(req any, c *Conn) any {
+		conns <- c
+		c.Go(func() {
+			close(started)
+			<-release
+			c.Send(map[string]any{"id": "later"})
+		})
+		return nil
+	})
+	c := dial(t, s)
+	c.write(t, `{"id":"a"}`+"\n")
+	<-started
+	conn := <-conns
+	closed := make(chan struct{})
+	go func() { s.Close(); close(closed) }()
+	select {
+	case <-closed:
+		t.Fatal("Close returned while the connection's work still ran")
+	case <-time.After(150 * time.Millisecond):
+	}
+	if conn.Go(func() { t.Error("work ran once Close began") }) {
+		t.Fatal("Go took work once Close began")
+	}
+	close(release)
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close did not return after the work finished")
+	}
+	if got := c.read(t).(map[string]any)["id"]; got != "later" {
+		t.Fatalf("reply %v, want later", got)
+	}
+}
+
 func TestCloseDoesNotReadNewRequestsFromOpenConnections(t *testing.T) {
 	var mu sync.Mutex
 	handled := 0

@@ -1,6 +1,7 @@
 package router
 
 import (
+	"context"
 	"errors"
 	"math"
 	"path/filepath"
@@ -416,6 +417,9 @@ func (r *Router) wait(id any, p map[string]any, c Conn) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if r.noteIntegrationGone(b, terminal.ID) {
+		return nil, agentExited(terminal)
+	}
 	w := &waiter{id: id, conn: c, tile: terminal.ID, until: until, firstReportDeadline: time.Now().Add(r.FirstReportGrace), finished: make(chan struct{})}
 	if reply := r.reply(w, b, false); reply != nil {
 		c.Send(reply)
@@ -449,6 +453,17 @@ func lifecycleUnknown(terminal model.Object) *Failure {
 		"so agent.wait can't tell when it is done; poll agent.read with since: \"prompt\" instead"}
 }
 
+// agentExited is the refusal for a terminal whose message integration died without its release
+// (Board.AgentExited).
+func agentExited(terminal model.Object) *Failure {
+	kind := ""
+	if k, ok := asMap(terminal.Props["agent"])["kind"].(string); ok {
+		kind = " (" + k + ")"
+	}
+	return &Failure{api.CodeUnavailable, terminal.ID + "'s agent" + kind + " exited without releasing the terminal (killed or crashed: its shell is back at the prompt), " +
+		"so nothing there takes a prompt; what was queued for it bounced"}
+}
+
 // reply is the response for a satisfied waiter, nil while it must keep waiting. A terminal with
 // no lifecycle, or whose agent agent.restart relaunched and that hasn't reported yet, whatever it
 // shows meanwhile (Board.AwaitsRelaunchedAgent), gets the first-report grace.
@@ -471,8 +486,12 @@ func (r *Router) reply(w *waiter, b *board.Board, exited bool) map[string]any {
 		}
 		return errorReply(w.id, lifecycleUnknown(terminal))
 	}
-	// A message the terminal's integration hasn't delivered yet: its turn hasn't started.
-	if len(b.Messages(w.tile)) > 0 {
+	if b.AgentExited(w.tile) {
+		return errorReply(w.id, agentExited(terminal))
+	}
+	// A message the terminal's integration hasn't delivered yet, or page data whose native gesture
+	// may start a turn: its turn hasn't started.
+	if b.HasPendingTurn(w.tile) {
 		return nil
 	}
 	if prompted, ok := r.pendingPrompts[w.tile]; ok {
@@ -494,6 +513,21 @@ func formatSeconds(d time.Duration) string {
 	return strconv.FormatFloat(d.Seconds(), 'f', -1, 64)
 }
 
+// terminalGone: a committed step deleted terminal tile, so the waits on it are answered.
+func (r *Router) terminalGone(b *board.Board, tile string) {
+	delete(r.pendingPrompts, tile)
+	for _, w := range append([]*waiter(nil), r.waiters...) {
+		if w.tile != tile {
+			continue
+		}
+		if reply := r.reply(w, b, false); reply != nil {
+			w.conn.Send(reply)
+			r.remove(w)
+			r.finish(w)
+		}
+	}
+}
+
 func (r *Router) observe(b *board.Board, e model.Event) {
 	var tile string
 	exited := false
@@ -507,9 +541,6 @@ func (r *Router) observe(b *board.Board, e model.Event) {
 		if exited || state == "working" || state == "blocked" {
 			delete(r.pendingPrompts, tile)
 		}
-	case board.EventObjectDeleted:
-		tile, _ = data["id"].(string)
-		delete(r.pendingPrompts, tile)
 	default:
 		return
 	}
@@ -636,7 +667,7 @@ func (r *Router) finalAnswer(terminal model.Object, b *board.Board, p map[string
 	}
 	state := stateOf(terminal)
 	_, prompted := r.pendingPrompts[terminal.ID]
-	prompted = prompted || len(b.Messages(terminal.ID)) > 0
+	prompted = prompted || b.HasPendingTurn(terminal.ID)
 	if prompted || state == "working" || state == "blocked" {
 		why := state
 		if prompted {
@@ -666,7 +697,22 @@ func (r *Router) finalAnswer(terminal model.Object, b *board.Board, p map[string
 	return result, nil
 }
 
-func (r *Router) executePrompt(p map[string]any) (any, error) {
+// blankSender: agent.prompt's sender label (`from`) is a blank string. It is told before the
+// registry's lock is taken, since telling a label blank can scan all of it and a label can be
+// megabytes; executePrompt refuses it in its turn, so a submission's receipt records that.
+func blankSender(req any) bool {
+	m, _ := req.(map[string]any)
+	if m["method"] != "agent.prompt" {
+		return false
+	}
+	p, _ := m["params"].(map[string]any)
+	s, ok := p["from"].(string)
+	return ok && measure.TrimWS(s) == ""
+}
+
+// executePrompt is agent.prompt; blankFrom is blankSender's verdict on p, and ctx ends with the
+// request's connection or easld's shutdown (its mention reads stop then, queueing nothing).
+func (r *Router) executePrompt(ctx context.Context, p map[string]any, blankFrom bool) (any, error) {
 	if err := checkComposer(p); err != nil {
 		return nil, err
 	}
@@ -695,8 +741,8 @@ func (r *Router) executePrompt(p map[string]any) (any, error) {
 	label := ""
 	if value, present := p["from"]; present && value != nil {
 		s, ok := value.(string)
-		if !ok || measure.TrimWS(s) == "" {
-			return nil, invalid("from is a sender label such as \"machine-watch\"")
+		if !ok || blankFrom {
+			return nil, invalid(`from is a sender label such as "machine-watch"`)
 		}
 		label = s
 	}
@@ -707,9 +753,14 @@ func (r *Router) executePrompt(p map[string]any) (any, error) {
 	if _, restarting := r.restarts[terminal.ID]; restarting {
 		return nil, restartingFailure(terminal.ID)
 	}
+	// A message integration killed since it last reported is found here, before anything is
+	// queued for it or typed into the shell it left behind; this prompt is refused either way.
+	if r.noteIntegrationGone(b, terminal.ID) || b.AgentExited(terminal.ID) {
+		return nil, agentExited(terminal)
+	}
 	composer := boolParam(p, "composer")
 	if !composer && board.TakesMessages(terminal) {
-		return r.queueMessage(text, terminal, b, mentions, caller, label, when, id)
+		return r.queueMessage(ctx, text, terminal, b, mentions, caller, label, when, id)
 	}
 	if when == "next-turn" && stateOf(terminal) == "working" {
 		return nil, fail(api.CodeConflict, "%s is in its turn and its integration takes no messages, so typed text would join that turn; agent.wait for it and send again, or send with when: \"now\"", terminal.ID)
@@ -742,7 +793,7 @@ func (r *Router) executePrompt(p map[string]any) (any, error) {
 			return nil, invalid("mentions must be a list of {object, lines?, point?}")
 		}
 		for _, item := range items {
-			t, err := promptMention(item, b)
+			t, err := promptMention(item, b, nil)
 			if err != nil {
 				return nil, err
 			}
@@ -1074,9 +1125,12 @@ func (r *Router) restartRefusal(b *board.Board, terminal model.Object, agent map
 		return fail(api.CodeConflict, "%s was just prompted and hasn't started that turn: restarting would lose the prompt. Wait for it (agent.wait), or force: true restarts anyway", terminal.ID)
 	}
 	// A message its integration hasn't taken yet: its turn hasn't started, as agent.wait counts it.
-	// A restart would bounce it (EndAgentSession).
+	// A restart would bounce an ordinary message (EndAgentSession) and drop a page message.
 	if len(b.Messages(terminal.ID)) > 0 {
 		return fail(api.CodeConflict, "%s has a message queued that its agent hasn't taken yet: restarting would bounce it. Wait for it (agent.wait), or force: true restarts anyway (the message bounces)", terminal.ID)
+	}
+	if len(b.HTMLMessages(terminal.ID)) > 0 {
+		return fail(api.CodeConflict, "%s has a page message queued that its agent hasn't taken yet: restarting would drop it. Read and ack it via agent.inbox with protocol: 2, or force: true restarts anyway", terminal.ID)
 	}
 	switch draft, reported := agent["draft"].(bool); {
 	case !reported:

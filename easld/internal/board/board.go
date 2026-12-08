@@ -100,6 +100,20 @@ type Board struct {
 	// messages are the out-of-band messages queued for each terminal, oldest first, until its
 	// integration acks them (messages.go); saved with the board.
 	messages map[string][]Message
+	// htmlMessages are the page messages (canvasKit.send) queued for each terminal, oldest
+	// first, until its integration acks their data (messages.go); saved with the board.
+	htmlMessages map[string][]Message
+	// htmlSendRate are each page's accepted send times inside the rate window; not saved.
+	htmlSendRate map[string][]time.Time
+	// exitedAgents are terminals whose message integration died without its release
+	// (MessageIntegrationDied), until an agent reports there again or the tile is released;
+	// saved with the board, since the protocol it cleared is.
+	exitedAgents map[string]bool
+	// agentSessions number each terminal's agent sessions (AgentSession).
+	agentSessions map[string]int
+	// droppedNotices are the terminals whose pending gesture notices a deletion in the open step
+	// removed, handed on when it closes (flushDroppedNotices).
+	droppedNotices map[string]bool
 	// bouncing are messages bounced in the open step, handed on when it closes (flushBounces).
 	bouncing []Bounce
 	// createdTerminals and removedTerminals are the terminals created and deleted in the open
@@ -152,6 +166,9 @@ type Board struct {
 	// were): a failed batch reverts both, so it reports neither (Board.onTerminalsEnded, plus the
 	// created). The registry's router starts and ends the sessions of those easld owns.
 	OnTerminals func(created, ended []model.Object)
+	// OnNoticesDropped receives, once the outermost step closes, the terminals whose pending
+	// gesture notices it deleted with their page (the registry's router rechecks their waits).
+	OnNoticesDropped func(terminals []string)
 	// OnChange is called after any persisted change (the store debounces saves).
 	OnChange func()
 	// Viewport is the canvas rect a window shows; easld has none (nil), so placement ignores it.
@@ -172,6 +189,10 @@ type Board struct {
 	// defaultQuestionArchiveAfter is the host delay for a new question that names none.
 	// The registry copies it on open; a standalone board is the historical 10. Not saved.
 	defaultQuestionArchiveAfter float64
+	// mentionIndex and names index the objects as they change (indexed): arrows and groups for
+	// mention renders, terminals by their agent names' length for addresses.
+	mentionIndex mention.Index
+	names        map[int]map[string]string
 }
 
 // New is an empty board.
@@ -182,13 +203,40 @@ func New(id, root string) *Board {
 		composerPrompts: map[string][]ComposerPrompt{},
 		finalAnswers:    map[string]string{}, turnErrors: map[string]string{}, changedAt: map[string]int{},
 		keyHolders: map[string]map[string]bool{}, seenSinceWorking: map[string]bool{}, lifecycleSeq: map[string]int{},
-		aliases: map[string]string{}, messages: map[string][]Message{},
-		pendingApprovals: map[string][]approval{}, relaunchedAgents: map[string]bool{}, restartingAgents: map[string]bool{}, revHighWater: map[string]int{}, history: newHistory(),
+		aliases: map[string]string{}, messages: map[string][]Message{}, htmlMessages: map[string][]Message{}, htmlSendRate: map[string][]time.Time{},
+		pendingApprovals: map[string][]approval{}, relaunchedAgents: map[string]bool{}, restartingAgents: map[string]bool{}, exitedAgents: map[string]bool{}, agentSessions: map[string]int{}, droppedNotices: map[string]bool{}, revHighWater: map[string]int{}, history: newHistory(),
 		Activity: NewActivityLog(DefaultActivityCapacity, nil), replayActor: UserActor, cascades: map[string]cascade{}, cascadeRev: -1,
 		workingDirectories: map[string]string{}, promptTarget: store.PromptTargetState{FocusOrder: []string{}}, viewers: map[string]*viewerHistory{},
 		defaultQuestionArchiveAfter: question.DefaultArchiveAfter,
+		mentionIndex:                mention.NewIndex(), names: map[int]map[string]string{},
 	}
 }
+
+// indexed keeps the board's indexes as an object changes from was (nil: new) to now (nil:
+// gone).
+func (b *Board) indexed(was, now *model.Object) {
+	if was != nil {
+		b.mentionIndex.Remove(*was)
+		if name, named := AgentName(*was); named && was.Type == model.Terminal {
+			delete(b.names[len(name)], was.ID)
+			if len(b.names[len(name)]) == 0 {
+				delete(b.names, len(name))
+			}
+		}
+	}
+	if now != nil {
+		b.mentionIndex.Add(*now)
+		if name, named := AgentName(*now); named && now.Type == model.Terminal {
+			if b.names[len(name)] == nil {
+				b.names[len(name)] = map[string]string{}
+			}
+			b.names[len(name)][now.ID] = name
+		}
+	}
+}
+
+// MentionIndex is the board's arrows and groups as mention renders find them.
+func (b *Board) MentionIndex() *mention.Index { return &b.mentionIndex }
 
 // TileTitleHeight is a tile's title bar (RenderMath.tileTitleHeight).
 const TileTitleHeight = 26.0
@@ -219,11 +267,17 @@ func FromSnapshot(s *store.Snapshot) *Board {
 			}
 		}
 		MarkRestored(o)
+		// A record repeating an id replaces the one before it, in the indexes too.
+		var was map[string]any
+		if prev, repeated := b.objects[o.ID]; repeated {
+			was = prev.Props
+			b.indexed(&prev, &o)
+		} else {
+			b.indexed(nil, &o)
+		}
+		b.reindexKey(o.ID, was, o.Props)
 		b.objects[o.ID] = o
 		b.changedAt[o.ID] = s.Revision
-		if key, ok := Key(o.Props); ok {
-			b.holders(key)[o.ID] = true
-		}
 	}
 	for range 8 {
 		changed := false
@@ -233,7 +287,9 @@ func FromSnapshot(s *store.Snapshot) *Board {
 				continue
 			}
 			if f, ok := b.fittedFrame(g); ok && f != g.Frame {
+				was := g
 				g.Frame = f
+				b.indexed(&was, &g)
 				b.objects[id] = g
 				changed = true
 			}
@@ -281,14 +337,15 @@ func FromSnapshot(s *store.Snapshot) *Board {
 			b.aliases[alias] = tile
 		}
 	}
-	for tile, waiting := range s.Messages {
-		if o, ok := b.objects[tile]; ok && o.Type == model.Terminal && len(waiting) > 0 {
-			b.messages[tile] = append([]Message{}, waiting...)
-		}
-	}
+	b.restoreMessages(s.Messages, s.HTMLMessages)
 	for _, tile := range s.RelaunchedAgents {
 		if o, ok := b.objects[tile]; ok && o.Type == model.Terminal {
 			b.relaunchedAgents[tile] = true
+		}
+	}
+	for _, tile := range s.ExitedAgents {
+		if o, ok := b.objects[tile]; ok && o.Type == model.Terminal {
+			b.exitedAgents[tile] = true
 		}
 	}
 	if s.Repo != nil {
@@ -399,8 +456,17 @@ func (b *Board) Snapshot() *store.Snapshot {
 			s.Messages[tile] = append([]Message{}, waiting...)
 		}
 	}
+	if len(b.htmlMessages) > 0 {
+		s.HTMLMessages = map[string][]Message{}
+		for tile, waiting := range b.htmlMessages {
+			s.HTMLMessages[tile] = append([]Message{}, waiting...)
+		}
+	}
 	if len(b.relaunchedAgents) > 0 {
 		s.RelaunchedAgents = slices.Sorted(maps.Keys(b.relaunchedAgents))
+	}
+	if len(b.exitedAgents) > 0 {
+		s.ExitedAgents = slices.Sorted(maps.Keys(b.exitedAgents))
 	}
 	if b.Repo != nil {
 		r := *b.Repo
@@ -791,6 +857,7 @@ func (b *Board) delete(id, caller string, actor Actor) error {
 		return NotFound("object %s", id)
 	}
 	delete(b.objects, id)
+	b.indexed(&removed, nil)
 	delete(b.changedAt, id)
 	b.reindexKey(id, removed.Props, nil)
 	b.forgetAliases(id)
@@ -936,8 +1003,12 @@ func (b *Board) restore(o model.Object, intentActor model.Actor) {
 func (b *Board) commit(o model.Object) {
 	b.bumpRevision()
 	var old map[string]any
-	if prev, ok := b.objects[o.ID]; ok {
+	prev, existed := b.objects[o.ID]
+	if existed {
 		old = prev.Props
+		b.indexed(&prev, &o)
+	} else {
+		b.indexed(nil, &o)
 	}
 	b.reindexKey(o.ID, old, o.Props)
 	b.renamed(o.ID, old, o.Props, o.Type)
@@ -984,6 +1055,7 @@ func (b *Board) endStep() {
 	b.flushBounces()
 	b.flushComposerNotices()
 	b.flushTerminals()
+	b.flushDroppedNotices()
 }
 
 // flushTerminals hands OnTerminals, once no step is open, the terminals created since that are
@@ -1006,6 +1078,9 @@ func (b *Board) flushTerminals() {
 	for _, o := range removed {
 		if _, back := b.objects[o.ID]; !back && !seen[o.ID] {
 			ended = append(ended, o)
+			// A message prepared for the agent session there is never queued for a terminal an
+			// undo brings back (AgentSession).
+			b.agentSessions[o.ID]++
 		}
 		seen[o.ID] = true
 	}
@@ -1027,6 +1102,8 @@ func (b *Board) Atomically(body func() error) error {
 	b.history.begin()
 	mark := b.history.mark()
 	handed, queued, named := maps.Clone(b.handoffs), maps.Clone(b.messages), maps.Clone(b.aliases)
+	pages, rates := maps.Clone(b.htmlMessages), maps.Clone(b.htmlSendRate)
+	exited, dropped := maps.Clone(b.exitedAgents), maps.Clone(b.droppedNotices)
 	prompts, notices := cloneComposerPrompts(b.composerPrompts), cloneComposerNotices(b.composerNotices)
 	defer func() {
 		b.endStep()
@@ -1039,6 +1116,8 @@ func (b *Board) Atomically(body func() error) error {
 		b.revert(b.history.discard(mark))
 		b.replayVerb, b.replayActor = "", UserActor
 		b.handoffs, b.messages, b.aliases = handed, queued, named
+		b.htmlMessages, b.htmlSendRate = pages, rates
+		b.exitedAgents, b.droppedNotices = exited, dropped
 		b.composerPrompts, b.composerNotices = prompts, notices
 		b.scheduleComposerExpiry()
 		return err

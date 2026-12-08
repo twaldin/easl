@@ -1,6 +1,7 @@
 package router
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -20,7 +21,45 @@ type conn struct {
 	sent   []map[string]any
 	closed bool
 	done   chan struct{}
+	work   sync.WaitGroup
+	ctx    context.Context
+	cancel context.CancelFunc
+	// before runs on each of c's own goroutines (Go) ahead of its work.
+	before func()
 }
+
+func (c *conn) Context() context.Context {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.ctx == nil {
+		c.ctx, c.cancel = context.WithCancel(context.Background())
+		if c.closed {
+			c.cancel()
+		}
+	}
+	return c.ctx
+}
+
+func (c *conn) Go(f func()) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return false
+	}
+	c.work.Add(1)
+	before := c.before
+	go func() {
+		defer c.work.Done()
+		if before != nil {
+			before()
+		}
+		f()
+	}()
+	return true
+}
+
+// settle waits for what runs on c's own goroutines (Go).
+func (c *conn) settle() { c.work.Wait() }
 
 func (c *conn) Send(v any) bool {
 	c.mu.Lock()
@@ -54,6 +93,9 @@ func (c *conn) close() {
 	if !c.closed {
 		c.closed = true
 		close(c.done)
+		if c.cancel != nil {
+			c.cancel()
+		}
 	}
 }
 
@@ -1059,7 +1101,7 @@ func TestAMessageWhoseReceiversSessionEndsBounces(t *testing.T) {
 		t.Fatalf("still queued: %v", f.board.Messages(reviewer))
 	}
 
-	f.board.AckMessages([]string{back[0]["id"].(string)}, lead)
+	f.board.AckMessages([]string{back[0]["id"].(string)}, lead, false)
 	report(reviewer, "omp", 1.0)
 	f.result("agent.report_session", map[string]any{"tile": reviewer, "kind": "omp", "sessionId": "ses_1"})
 	for _, end := range []struct {
@@ -1078,7 +1120,7 @@ func TestAMessageWhoseReceiversSessionEndsBounces(t *testing.T) {
 		if got := texts(f.board.Messages(lead)); !reflect.DeepEqual(got, []string{"undelivered to reviewer@root: " + end.text}) {
 			t.Errorf("%s: %q", end.text, got)
 		}
-		f.board.AckMessages([]string{f.board.Messages(lead)[0].ID}, lead)
+		f.board.AckMessages([]string{f.board.Messages(lead)[0].ID}, lead, false)
 	}
 	// The same session reported again ends nothing.
 	report(reviewer, "omp", 1.0)

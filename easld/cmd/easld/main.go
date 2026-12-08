@@ -173,8 +173,10 @@ func run(args []string, stderr io.Writer) int {
 	}
 	fmt.Fprintf(stderr, "easld: serving %s (boards in %s%s)\n", path, filepath.Join(*home, "boards"), owns)
 	<-signals
-	// Close stops accepting, lets the requests already read finish and unlinks the socket (only
-	// if it is still ours); the boards are saved after that, with nothing left changing them.
+	// Shutdown stops prompts still reading or waiting for the lock from queueing; Close stops
+	// accepting, lets the requests already read finish and unlinks the socket (only if it is
+	// still ours); the boards are saved after that, with nothing left changing them.
+	r.Shutdown()
 	srv.Close()
 	r.CloseOwnedSockets()
 	reg.Flush()

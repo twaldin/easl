@@ -16,6 +16,7 @@ import (
 )
 
 type testBoard struct {
+	t        *testing.T
 	id, root string
 	objects  map[string]model.Object
 	z        float64
@@ -23,7 +24,7 @@ type testBoard struct {
 }
 
 func newBoard(t *testing.T) *testBoard {
-	return &testBoard{id: "brd_test", root: t.TempDir(), objects: map[string]model.Object{}}
+	return &testBoard{t: t, id: "brd_test", root: t.TempDir(), objects: map[string]model.Object{}}
 }
 
 func (b *testBoard) ID() string                       { return b.id }
@@ -63,8 +64,22 @@ func (b *testBoard) stage(t *testing.T, target map[string]any) model.Mention {
 		t.Fatalf("stage %v: %v", target, err)
 	}
 	m := model.Mention{ID: fmt.Sprintf("men_%d", len(b.tray)+1), Target: canonical, Label: Label(canonical, b)}
+	if frozen := b.fetched(func(view BoardView) any {
+		return Labels([]map[string]any{canonical}, view, "stage", 1)
+	}).([]string); frozen[0] != m.Label {
+		t.Errorf("labelled from what freeze took: %q, from the board: %q", frozen[0], m.Label)
+	}
 	b.tray = append(b.tray, m)
 	return m
+}
+
+// fetched is what render makes through Reading once a Fetch made what it lacked: a render
+// from the objects freeze took of b, with the lock let go.
+func (b *testBoard) fetched(render func(BoardView) any) any {
+	reads := NewReads(0)
+	render(Reading(b, reads))
+	reads.Fetch(b.t.Context())
+	return render(Reading(b, reads))
 }
 
 func (b *testBoard) drain() string {
@@ -73,6 +88,13 @@ func (b *testBoard) drain() string {
 	for i, m := range b.tray {
 		resolved = append(resolved, Resolve(m, i+1, b, ""))
 		targets = append(targets, m.Target)
+	}
+	if len(b.tray) > 0 {
+		mentions := b.tray
+		frozen := Wrap(b, "", "", b.fetched(func(view BoardView) any { return Context(mentions, view, "", "drain", 1) }).(string))
+		if live := Render(resolved, b, targets, "", ""); frozen != live {
+			b.t.Errorf("rendered from what freeze took:\n%s\nfrom the board:\n%s", frozen, live)
+		}
 	}
 	b.tray = nil
 	return Render(resolved, b, targets, "", "")
@@ -789,5 +811,97 @@ func TestNoteFencesAnchorAndReportTheirState(t *testing.T) {
 	}
 	if got := AnchoringRanges("```python file=src/a.py#L3-4\n```\n", measure.LinkReading{Root: root, Board: root}); got != "```python file=src/a.py#L3-4 anchor=\"def a():\"\n```\n" {
 		t.Errorf("anchoring ranges %q", got)
+	}
+}
+
+// clip counts Characters on one line, as Swift does once each LF is a space: 25 a's, then a LF
+// with a combining mark twice, then z, are 28 Characters on one line, which a 28 clip keeps.
+func TestClipCountsCharactersOnOneLine(t *testing.T) {
+	text := strings.Repeat("a", 25) + "\n\u0301\n\u0301z"
+	if got, want := clip(text, 28), strings.ReplaceAll(text, "\n", " "); got != want {
+		t.Errorf("clip: %q, want %q", got, want)
+	}
+	if got := clip(text, 27); got != strings.Repeat("a", 25)+" \u0301"+"…" {
+		t.Errorf("clip to 27: %q", got)
+	}
+}
+
+// Labels take of the board only the objects their targets name: a shape's label copies neither
+// what it encloses nor the arrows on it.
+func TestLabelsTakeOnlyTheirTargets(t *testing.T) {
+	b := newBoard(t)
+	shape := b.create(model.Shape, map[string]any{"kind": "rect", "text": "box"}, frame(0, 0, 400, 400))
+	inside := b.create(model.Note, map[string]any{"markdown": "hi"}, frame(100, 100, 50, 50))
+	b.create(model.Arrow, map[string]any{"from": map[string]any{"object": shape.ID}, "to": map[string]any{"object": inside.ID}}, frame(0, 0, 10, 10))
+	if got := frozenLabels(b, []map[string]any{{"kind": "object", "object": shape.ID}}).objects; len(got) != 1 {
+		t.Fatalf("took %d objects", len(got))
+	}
+}
+
+// Shapes drawn right to left or bottom to top over an HTML tile: what freeze takes says they lie
+// over it, as the board does (drain checks the two agree).
+func TestInvertedShapesAreFrozenWithWhatTheyLieOn(t *testing.T) {
+	b := newBoard(t)
+	page := b.create(model.HTML, map[string]any{"html": "<p>hi</p>"}, frame(0, 0, 300, 300))
+	for _, at := range []model.Frame{frame(50, 10, -20, 20), frame(110, 150, 20, -20), frame(250, 250, -20, -20)} {
+		shape := b.create(model.Shape, map[string]any{"kind": "rect"}, at)
+		b.stage(t, map[string]any{"kind": "object", "object": shape.ID})
+		contains(t, b.drain(), "over html "+page.ID)
+	}
+}
+
+// arrowChain is a board of n arrows, each from the next and to a shape, and the shape.
+func arrowChain(t *testing.T, n int) (*testBoard, []model.Object) {
+	b := newBoard(t)
+	shape := b.create(model.Shape, map[string]any{"kind": "rect"}, frame(0, 0, 60, 60))
+	arrows := make([]model.Object, n)
+	for i := range arrows {
+		arrows[i] = model.Object{ID: fmt.Sprintf("arr_%05d", i), Type: model.Arrow, Rev: 1, Props: map[string]any{
+			"from": map[string]any{"object": fmt.Sprintf("arr_%05d", i+1)}, "to": map[string]any{"object": shape.ID}}}
+		b.objects[arrows[i].ID] = arrows[i]
+	}
+	return b, arrows
+}
+
+// The first of 10,000 arrows each drawn from the next: freeze takes it and its own two ends,
+// not the chain behind them.
+func TestAnArrowIsFrozenWithItsOwnEndsAlone(t *testing.T) {
+	b, arrows := arrowChain(t, 10_000)
+	if got := freeze(b, []map[string]any{{"kind": "object", "object": arrows[0].ID}}).objects; len(got) != 3 {
+		t.Fatalf("took %d objects", len(got))
+	}
+}
+
+// Two arrows of a chain mentioned, the second the first's end: each comes with its own ends.
+func TestAnArrowAtAnotherArrowsEndBringsItsOwnEnds(t *testing.T) {
+	b, arrows := arrowChain(t, 10)
+	got := freeze(b, []map[string]any{{"kind": "object", "object": arrows[0].ID}, {"kind": "object", "object": arrows[1].ID}}).objects
+	if _, ok := got[arrows[2].ID]; !ok || len(got) != 4 {
+		t.Fatalf("took %d objects, %s among them: %v", len(got), arrows[2].ID, ok)
+	}
+}
+
+// Arrows between points, one starting on a shape's right edge, one on its bottom edge, one
+// inside it: only the one inside can be the shape's inner arrow, and freeze takes it alone
+// besides the shape (a shape drawn right to left holds no point, as the render takes it).
+func TestLooseArrowsOnAShapesFarEdgesAreLeftOut(t *testing.T) {
+	b := newBoard(t)
+	shape := b.create(model.Shape, map[string]any{"kind": "rect"}, frame(0, 0, 100, 100))
+	inverted := b.create(model.Shape, map[string]any{"kind": "rect"}, frame(400, 0, -100, 100))
+	loose := func(x, y float64) model.Object {
+		return b.create(model.Arrow, map[string]any{"from": map[string]any{"point": []any{x, y}}, "to": map[string]any{"point": []any{x + 500, y + 500}}}, frame(x, y, 500, 500))
+	}
+	loose(100, 50)
+	loose(50, 100)
+	loose(350, 50)
+	inside := loose(50, 50)
+	got := freeze(b, []map[string]any{{"kind": "object", "object": shape.ID}, {"kind": "object", "object": inverted.ID}}).objects
+	for id := range got {
+		if b.objects[id].Type == model.Arrow && id != inside.ID {
+			t.Fatalf("took arrow %s at %v", id, b.objects[id].Props["from"])
+		}
+	}
+	if _, ok := got[inside.ID]; !ok {
+		t.Fatal("left out the arrow inside the shape")
 	}
 }

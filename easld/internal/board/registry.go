@@ -45,6 +45,9 @@ type Registry struct {
 	Hook func(*Board, model.Event)
 	// Bounced handles messages that bounced on any open board (Board.OnMessagesBounced).
 	Bounced func(*Board, Bounce)
+	// NoticesDropped handles terminals whose pending gesture notices a deletion removed on any
+	// open board (Board.OnNoticesDropped).
+	NoticesDropped func(*Board, []string)
 	// Terminals handles the terminals created and ended on any open board (Board.OnTerminals).
 	Terminals func(b *Board, created, ended []model.Object)
 	// Opened observes each board as it opens from `root` (standardized), its spooled reports
@@ -127,6 +130,11 @@ func (r *Registry) Open(root string) (*Board, error) {
 	b.OnTerminals = func(created, ended []model.Object) {
 		if r.Terminals != nil {
 			r.Terminals(b, created, ended)
+		}
+	}
+	b.OnNoticesDropped = func(terminals []string) {
+		if r.NoticesDropped != nil {
+			r.NoticesDropped(b, terminals)
 		}
 	}
 	r.boards[id] = b
@@ -245,7 +253,7 @@ func (r *Registry) Close(id string, persistClosed func() error) error {
 		r.closedComposerReceipts[id] = b.composerReceipts
 	}
 	delete(r.boards, id)
-	b.OnChange, b.OnEvent, b.OnMessagesBounced, b.OnTerminals = nil, nil, nil, nil
+	b.OnChange, b.OnEvent, b.OnMessagesBounced, b.OnTerminals, b.OnNoticesDropped = nil, nil, nil, nil, nil
 	b.Viewport, b.Texts = nil, nil
 	r.Store.Cancel(id)
 	if r.Frontmost == id {

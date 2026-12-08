@@ -18,16 +18,31 @@ import (
 type encoder struct {
 	pretty      bool
 	escapeSlash bool
-	buf         bytes.Buffer
-	err         error
+	// limit, when positive, is the most bytes the output may take (EncodeWithin).
+	limit int
+	buf   bytes.Buffer
+	err   error
 }
 
 // Encode writes v (generic JSON values; typed ones go through encoding/json first) as Swift's
 // JSONEncoder would with sortedKeys. Like JSONEncoder it fails on NaN and infinities (NonFinite)
 // and then writes nothing.
 func Encode(v any, pretty, escapeSlashes bool) ([]byte, error) {
-	e := &encoder{pretty: pretty, escapeSlash: escapeSlashes}
+	return EncodeWithin(v, pretty, escapeSlashes, 0)
+}
+
+// ErrTooLarge is EncodeWithin's failure once the output would pass its limit.
+var ErrTooLarge = errors.New("swiftjson: the output passes its limit")
+
+// EncodeWithin is Encode for output of at most limit bytes (none when limit ≤ 0): it stops at
+// the first string that would pass it, before writing that string or escaping more of it than
+// the room left, with ErrTooLarge.
+func EncodeWithin(v any, pretty, escapeSlashes bool, limit int) ([]byte, error) {
+	e := &encoder{pretty: pretty, escapeSlash: escapeSlashes, limit: limit}
 	e.value(v, 0)
+	if e.err == nil && limit > 0 && e.buf.Len() > limit {
+		e.err = ErrTooLarge
+	}
 	if e.err != nil {
 		return nil, e.err
 	}
@@ -62,6 +77,9 @@ func (e *encoder) indent(depth int) {
 }
 
 func (e *encoder) value(v any, depth int) {
+	if e.err != nil {
+		return
+	}
 	switch x := v.(type) {
 	case nil:
 		e.buf.WriteString("null")
@@ -166,6 +184,14 @@ func (e *encoder) fail(err error) {
 
 func (e *encoder) str(s string) {
 	const hex = "0123456789abcdef"
+	// A string writes at least its bytes and two quotes; escaped, it may write more.
+	if e.limit > 0 {
+		room := e.limit - e.buf.Len() - 2
+		if len(s) > room || EscapedLen(s, e.escapeSlash, room) > room {
+			e.fail(ErrTooLarge)
+			return
+		}
+	}
 	e.buf.WriteByte('"')
 	for i := 0; i < len(s); {
 		c := s[i]
@@ -208,6 +234,31 @@ func (e *encoder) str(s string) {
 		i++
 	}
 	e.buf.WriteByte('"')
+}
+
+// EscapedLen is the size of s escaped as str writes it, quotes left out, counted no further
+// than past limit: a result past limit only says s's is.
+func EscapedLen(s string, escapeSlashes bool, limit int) int {
+	n := 0
+	for i := 0; i < len(s) && n <= limit; {
+		c := s[i]
+		if c >= utf8.RuneSelf {
+			r, size := utf8.DecodeRuneInString(s[i:])
+			n += utf8.RuneLen(r)
+			i += size
+			continue
+		}
+		switch {
+		case c == '"' || c == '\\' || c == '\n' || c == '\r' || c == '\t' || c == '\b' || c == '\f' || c == '/' && escapeSlashes:
+			n += 2
+		case c < 0x20:
+			n += 6
+		default:
+			n++
+		}
+		i++
+	}
+	return n
 }
 
 func (e *encoder) number(v float64) {

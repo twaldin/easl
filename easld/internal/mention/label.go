@@ -1,6 +1,7 @@
 package mention
 
 import (
+	"context"
 	"regexp"
 	"sort"
 	"strconv"
@@ -20,13 +21,46 @@ type BoardView interface {
 
 func itoa(n int) string { return strconv.Itoa(n) }
 
-// clip is MentionContext.clip: text on one line, cut to limit Characters with an ellipsis.
+// clip is MentionContext.clip: text on one line (each LF a space), cut to limit Characters with
+// an ellipsis. A space joins Characters a LF parts, a Prepend's before it and combining marks
+// after it, so a Character on one line is at most three of text's: only text's first
+// 3(limit+1) are read.
 func clip(text string, limit int) string {
-	flat := strings.ReplaceAll(text, "\n", " ")
-	if measure.CharCount(flat) > limit {
+	head := measure.CharPrefix(text, 3*(limit+1))
+	flat := strings.ReplaceAll(head, "\n", " ")
+	if measure.CharCountUpTo(flat, limit+1) > limit {
 		return measure.CharPrefix(flat, limit-1) + "…"
 	}
 	return flat
+}
+
+// title is Title, with an untitled note's first line parsed through Reads when it is long
+// (lineTitle).
+func title(o model.Object, b BoardView) string {
+	if o.Type != model.Note {
+		return Title(o)
+	}
+	if s, ok := nonEmpty(o.Props, "title"); ok {
+		return s
+	}
+	if markdown, ok := str(o.Props, "markdown"); ok {
+		if line, ok := measure.FirstLineLF(markdown); ok {
+			return lineTitle(line, b)
+		}
+	}
+	return ""
+}
+
+// inlineTitleBytes is the longest note line whose markdown a title parses where it is asked
+// for; a longer one parses through Reads, outside the registry's lock.
+const inlineTitleBytes = 4096
+
+// lineTitle is a note line as a title, PlainTextOfLine of the whole line.
+func lineTitle(line string, b BoardView) string {
+	if len(line) <= inlineTitleBytes {
+		return PlainTextOfLine(line)
+	}
+	return read(b, readKey{kind: readTitle, path: line}, func(context.Context) string { return PlainTextOfLine(line) })
 }
 
 func str(props map[string]any, key string) (string, bool) {
@@ -85,8 +119,8 @@ func Title(o model.Object) string {
 			return s
 		}
 		if markdown, ok := str(p, "markdown"); ok {
-			if lines := measure.SplitLFOmittingEmpty(markdown); len(lines) > 0 {
-				return PlainTextOfLine(lines[0])
+			if line, ok := measure.FirstLineLF(markdown); ok {
+				return PlainTextOfLine(line)
 			}
 		}
 		return ""
@@ -238,7 +272,7 @@ func label(t Target, b BoardView) string {
 	objects := b.Objects()
 	switch t.Kind {
 	case "code":
-		location := measure.PathLabel(t.Path) + ":" + lineSpan(t.Lines)
+		location := pathLabel(t.Path, b) + ":" + lineSpan(t.Lines)
 		if t.Side != nil && *t.Side == "old" {
 			location += " (old)"
 		}
@@ -258,7 +292,7 @@ func label(t Target, b BoardView) string {
 			parts = append(parts, "pixel "+itoa(t.Point.X)+","+itoa(t.Point.Y))
 		}
 		if tile, ok := objects[t.Object]; ok {
-			parts = append(parts, clip(Title(tile), 24))
+			parts = append(parts, clip(title(tile, b), 24))
 		}
 		parts = append(parts, t.Selector)
 		return strings.Join(parts, " · ")
@@ -291,11 +325,11 @@ func label(t Target, b BoardView) string {
 		}
 		return itoa(len(t.Objects)) + " objects"
 	case "image":
-		return measure.PathLabel(t.Path) + " at (" + itoa(t.X) + ", " + itoa(t.Y) + ")"
+		return pathLabel(t.Path, b) + " at (" + itoa(t.X) + ", " + itoa(t.Y) + ")"
 	case "note":
 		note := t.Object
 		if tile, ok := objects[t.Object]; ok {
-			note = clip(Title(tile), 14)
+			note = clip(title(tile, b), 14)
 		}
 		summary := t.Item.Summary()
 		if summary == "" {
@@ -307,9 +341,9 @@ func label(t Target, b BoardView) string {
 		if !ok {
 			return t.Object
 		}
-		name := Title(object)
+		name := title(object, b)
 		if object.Type == model.Code {
-			name = measure.PathLabel(name)
+			name = pathLabel(name, b)
 		}
 		if name == string(object.Type) {
 			return name
@@ -317,7 +351,7 @@ func label(t Target, b BoardView) string {
 		return string(object.Type) + " " + clip(name, 28)
 	case "console":
 		out := t.Entry.Noun() + " \"" + clip(t.Entry.Text, 32) + "\""
-		if s := t.Entry.ShortSource(); s != nil {
+		if s := t.Entry.ShortSource(b); s != nil {
 			out += " · " + *s
 		}
 		return out

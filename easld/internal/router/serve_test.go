@@ -2,6 +2,7 @@ package router
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"image"
 	"image/jpeg"
@@ -100,8 +101,10 @@ func (c *gateClient) Send(v any) bool {
 	return true
 }
 
-func (c *gateClient) IsOpen() bool          { return true }
-func (c *gateClient) Done() <-chan struct{} { return nil }
+func (c *gateClient) IsOpen() bool             { return true }
+func (c *gateClient) Done() <-chan struct{}    { return nil }
+func (c *gateClient) Go(f func()) bool         { go f(); return true }
+func (c *gateClient) Context() context.Context { return context.Background() }
 
 func TestHTMLMeasureReturnsTheClientSizeWithoutLockingTheBoard(t *testing.T) {
 	f := newFixture(t)

@@ -1,9 +1,13 @@
 package mention
 
 import (
+	"cmp"
+	"context"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -65,7 +69,7 @@ func Resolve(m model.Mention, index int, b BoardView, caller string) Resolved {
 			provenance(t.Object, t.Side, t.Commit, t.Diff != nil, b), diff, edited))
 		text, failure := codeText(t.Path, t.Side, t.Commit, b)
 		if text != nil {
-			lines = append(lines, excerpt(text, t.Lines, maxExcerptLines, "")...)
+			lines = append(lines, excerpt(text, t.Lines, maxExcerptLines, "", b)...)
 		} else {
 			lines = append(lines, failure)
 		}
@@ -117,8 +121,8 @@ func Resolve(m model.Mention, index int, b BoardView, caller string) Resolved {
 	case "image":
 		file := measure.ImageFile(t.Path, b.Root())
 		extent := " (file unreadable)"
-		if w, h, ok, _ := measure.ImageNaturalSize(file); ok {
-			extent = fmt.Sprintf(" of %d×%d", int(w), int(h))
+		if size := imageSize(file, b); size.ok {
+			extent = fmt.Sprintf(" of %d×%d", int(size.width), int(size.height))
 		}
 		lines = append(lines, fmt.Sprintf("%s image %s · pixel (%d, %d)%s, from its top-left · tile %s%s", n, t.Path, t.X, t.Y, extent, t.Object, edited))
 	case "note":
@@ -133,9 +137,9 @@ func Resolve(m model.Mention, index int, b BoardView, caller string) Resolved {
 		}
 		lines = append(lines, n+" "+describe(object, b, caller, nil)+edited)
 		if markdown, ok := str(object.Props, "markdown"); ok && object.Type == model.Note {
-			lines = append(lines, noteLines(markdown, t.Object, maxNoteLines, maxNoteCharacters, "    ")...)
+			lines = append(lines, noteLines(markdown, t.Object, maxNoteLines, maxNoteCharacters, "    ", b)...)
 		}
-		if object.Type == model.Question {
+		if object.Type == model.Question && !past(b, question.MentionBytes(object.Props)) {
 			lines = append(lines, question.MentionLines(object.Props)...)
 		}
 		// A terminal's screen and the page elements under a shape are the app's to read.
@@ -146,7 +150,11 @@ func Resolve(m model.Mention, index int, b BoardView, caller string) Resolved {
 			rev = "@rev" + itoa(o.Rev)
 		}
 	}
-	return Resolved{ID: m.ID, Ref: "canvas:" + m.ID + rev, Label: m.Label, Summary: strings.Join(lines, "\n")}
+	summary := ""
+	if !past(b, linesBytes(lines)) {
+		summary = strings.Join(lines, "\n")
+	}
+	return Resolved{ID: m.ID, Ref: "canvas:" + m.ID + rev, Label: m.Label, Summary: summary}
 }
 
 // Render is MentionContext.render: the `<canvas-mentions>` block around resolved mentions.
@@ -156,14 +164,23 @@ func Render(resolved []Resolved, b BoardView, targets []map[string]any, from, he
 	if len(resolved) == 0 {
 		return ""
 	}
-	open := "<canvas-mentions board=\"" + b.ID() + "\" root=\"" + b.Root() + "\""
-	if from != "" {
-		open += " from=\"" + from + "\""
+	return Wrap(b, from, header, body(resolved, b, targets))
+}
+
+// Wrap is Render's block on b around its body: the opening line, from (""for none) naming
+// whose, and header, when not "".
+func Wrap(b BoardView, from, header, body string) string {
+	open := BlockOpen(b, from)
+	if header == "" {
+		return open + "\n" + body
 	}
-	out := []string{open + ">"}
-	if header != "" {
-		out = append(out, header)
-	}
+	return open + "\n" + header + "\n" + body
+}
+
+// body is Render's block past its opening line and header: the resolved mentions and how to
+// read more. Through Reading, a body past the budget overflows and is not built.
+func body(resolved []Resolved, b BoardView, targets []map[string]any) string {
+	out := make([]string, 0, len(resolved)+3)
 	for _, r := range resolved {
 		out = append(out, r.Summary)
 	}
@@ -192,7 +209,19 @@ func Render(resolved []Resolved, b BoardView, targets []map[string]any, from, he
 		out = append(out, "Read more of a terminal: easl agent.read --target <id> (--block -1: its last command's output, -2 the one before)")
 	}
 	out = append(out, "</canvas-mentions>")
+	if past(b, linesBytes(out)) {
+		return ""
+	}
 	return strings.Join(out, "\n")
+}
+
+// BlockOpen is the opening line of Render's block on b, from (""for none) naming whose.
+func BlockOpen(b BoardView, from string) string {
+	open := "<canvas-mentions board=\"" + b.ID() + "\" root=\"" + b.Root() + "\""
+	if from != "" {
+		open += " from=\"" + from + "\""
+	}
+	return open + ">"
 }
 
 func terminalLines(lines []string) []string {
@@ -212,7 +241,7 @@ func terminalName(id string, b BoardView, caller string) string {
 	if !ok {
 		return ""
 	}
-	return " \"" + clip(Title(o), 60) + "\""
+	return " \"" + clip(title(o, b), 60) + "\""
 }
 
 // provenance is MentionContext.provenance: where a code mention's lines come from.
@@ -255,8 +284,9 @@ func provenance(object string, side, commit *string, explicit bool, b BoardView)
 }
 
 // excerpt is MentionContext.excerpt: the mentioned lines marked `>`, with up to contextLines
-// unmarked lines around them while the whole fits in limit lines.
-func excerpt(text []string, r model.LineRange, limit int, indent string) []string {
+// unmarked lines around them while the whole fits in limit lines. Through a Reads with a budget
+// it stops at the first line past it (charge).
+func excerpt(text []string, r model.LineRange, limit int, indent string, b BoardView) []string {
 	count := len(text)
 	start, end := max(1, r.Start), min(count, r.End)
 	if start > end {
@@ -277,6 +307,9 @@ func excerpt(text []string, r model.LineRange, limit int, indent string) []strin
 		} else {
 			label = label[:5]
 		}
+		if !charge(b, len(indent)+len(marker)+len(label)+len(text[number-1])) {
+			return lines
+		}
 		lines = append(lines, indent+marker+label+text[number-1])
 	}
 	if r.End > to {
@@ -296,22 +329,595 @@ func absolutePath(path, root string) string {
 // codeText is MentionContext.codeText: the file a code mention reads (its lines), at commit
 // when the mention names one (old side or pinned), else the working tree; else why not.
 func codeText(path string, side, commit *string, b BoardView) ([]string, string) {
-	file := absolutePath(path, b.Root())
+	k := readKey{kind: readCode, path: path, root: b.Root()}
 	if commit != nil && (side == nil || *side != "new") {
-		if text, ok := textAtCommit(file, *commit); ok {
+		k.commit, k.pinned = *commit, true
+	}
+	got := read(b, k, func(ctx context.Context) codeRead {
+		lines, failure := codeLines(ctx, k)
+		return codeRead{lines, failure}
+	})
+	return got.lines, got.failure
+}
+
+func codeLines(ctx context.Context, k readKey) ([]string, string) {
+	file := absolutePath(k.path, k.root)
+	if k.pinned {
+		if text, ok := textAtCommit(ctx, file, k.commit); ok {
 			return measure.SideLines(text), ""
 		}
-		return nil, "    (" + path + " is not readable at " + measure.CharPrefix(*commit, 7) + ")"
+		return nil, "    (" + k.path + " is not readable at " + measure.CharPrefix(k.commit, 7) + ")"
 	}
-	data, err := os.ReadFile(file)
+	data, err := measure.ReadRegular(file)
 	if err != nil || !utf8.Valid(data) {
 		return nil, "    (file unreadable: " + file + ")"
 	}
 	return measure.SideLines(string(data)), ""
 }
 
+// imageSize is an image file's natural size (measure.ImageNaturalSize), read through Reads.
+func imageSize(file string, b BoardView) imageRead {
+	return read(b, readKey{kind: readImage, path: file}, func(context.Context) imageRead {
+		w, h, ok, _ := measure.ImageNaturalSize(file)
+		return imageRead{w, h, ok}
+	})
+}
+
+// liveRoot is measure.LiveRoot (git worktrees), read through Reads.
+func liveRoot(ref string, b BoardView) liveRead {
+	root := b.Root()
+	return read(b, readKey{kind: readLive, path: ref, root: root}, func(context.Context) liveRead {
+		path, ok := measure.LiveRoot(ref, root)
+		return liveRead{path, ok}
+	})
+}
+
+// pathLabel is measure.PathLabel (an absolute path's worktree, from its `.git`), read through
+// Reads.
+func pathLabel(path string, b BoardView) string {
+	if !strings.HasPrefix(path, "/") {
+		return path
+	}
+	return read(b, readKey{kind: readPathLabel, path: path}, func(context.Context) string { return measure.PathLabel(path) })
+}
+
+// read is fetch's value for k. Through Reading it reads nothing: it serves what the Reads
+// hold and notes what they lack (the zero T until then).
+func read[T any](b BoardView, k readKey, fetch func(context.Context) T) T {
+	v, ok := b.(reading)
+	if !ok {
+		return fetch(context.Background())
+	}
+	if got, have := v.reads.have[k]; have {
+		return got.(T)
+	}
+	if got, made := v.reads.lack(k, func(ctx context.Context) any { return fetch(ctx) }); made {
+		return got.(T)
+	}
+	var zero T
+	return zero
+}
+
+// Reads are mention reads (files, git objects, image headers, live worktrees) made ahead,
+// outside a lock, for a render under it through Reading: render, Fetch what it lacked with the
+// lock let go, render again until Complete. With a budget a render stops adding code lines once
+// they pass it (Overflowed), and no line kept is longer than the budget, so an oversized render
+// copies little.
+type Reads struct {
+	have    map[readKey]any
+	missing map[readKey]func(context.Context) any
+	budget  int
+	spent   int
+	over    bool
+	// direct: a Context render with the lock let go makes each read it lacks at once.
+	direct context.Context
+}
+
+type readKind int
+
+const (
+	readCode readKind = iota
+	readImage
+	readLive
+	readPathLabel
+	readTitle
+	readNoteLines
+	readNoteBody
+	readNoteItem
+	readContext
+	readLabels
+)
+
+type readKey struct {
+	kind               readKind
+	path, root, commit string
+	pinned             bool
+	line               int
+}
+
+// noteRead is a scan of a note's markdown, with the markdown it scanned.
+type noteRead struct {
+	markdown string
+	value    any
+}
+
+type codeRead struct {
+	lines   []string
+	failure string
+}
+
+type imageRead struct {
+	width, height float64
+	ok            bool
+}
+
+type liveRead struct {
+	path string
+	ok   bool
+}
+
+// NewReads is an empty Reads; budget, when positive, is the most bytes of code lines a render
+// through it takes.
+func NewReads(budget int) *Reads {
+	return &Reads{have: map[readKey]any{}, missing: map[readKey]func(context.Context) any{}, budget: budget}
+}
+
+// Complete: no render through Reading lacked a read since the last Fetch.
+func (r *Reads) Complete() bool { return len(r.missing) == 0 }
+
+// Overflowed: the last render through Reading stopped at the budget.
+func (r *Reads) Overflowed() bool { return r.over }
+
+// Fetch makes the reads the renders lacked, until ctx ends (a git read it runs is killed, and
+// those left stay lacking). It touches no board.
+func (r *Reads) Fetch(ctx context.Context) {
+	for k, fetch := range r.missing {
+		if ctx.Err() != nil {
+			return
+		}
+		r.keep(k, fetch(ctx))
+		delete(r.missing, k)
+	}
+}
+
+// keep is got, made for k, as r holds it: no code line longer than its budget.
+func (r *Reads) keep(k readKey, got any) any {
+	if code, ok := got.(codeRead); ok && r.budget > 0 {
+		for i, line := range code.lines {
+			code.lines[i] = line[:min(len(line), r.budget)]
+		}
+	}
+	r.have[k] = got
+	return got
+}
+
+// lack notes fetch as the read k lacks, or, direct, makes it now (made).
+func (r *Reads) lack(k readKey, fetch func(context.Context) any) (got any, made bool) {
+	if r.direct != nil {
+		return r.keep(k, fetch(r.direct)), true
+	}
+	r.missing[k] = fetch
+	return nil, false
+}
+
+// LiveRoot is measure.LiveRoot through r (have false until a Fetch made it); a nil r reads now.
+func (r *Reads) LiveRoot(ref, root string) (path string, ok, have bool) {
+	if r == nil {
+		path, ok = measure.LiveRoot(ref, root)
+		return path, ok, true
+	}
+	k := readKey{kind: readLive, path: ref, root: root}
+	got, have := r.have[k]
+	if !have {
+		got, have = r.lack(k, func(context.Context) any {
+			path, ok := measure.LiveRoot(ref, root)
+			return liveRead{path, ok}
+		})
+	}
+	if !have {
+		return "", false, false
+	}
+	live := got.(liveRead)
+	return live.path, live.ok, true
+}
+
+type reading struct {
+	BoardView
+	reads *Reads
+}
+
+// Reading is b with its mention reads served from reads, for one render (its budget afresh).
+func Reading(b BoardView, reads *Reads) BoardView {
+	reads.ResetBudget()
+	return reading{b, reads}
+}
+
+// Context is the body of the mention block on b of a message's mentions to caller (numbered
+// from 1): Render's lines past its opening line and header (Wrap puts them around it). Through
+// Reading nothing of it is resolved, split, scanned or built under the lock: the render notes
+// it lacking, and a Fetch renders it with the lock let go from the objects it reads as they are
+// now (freeze), the reads it lacks made at once; a render after takes it while b stays at
+// revision, Overflowed once the body passes the budget. message names the message, its
+// mentions the same while it keeps its id.
+func Context(mentions []model.Mention, b BoardView, caller, message string, revision int) string {
+	v, ok := b.(reading)
+	if !ok {
+		return contextBody(mentions, b, caller)
+	}
+	k := readKey{kind: readContext, path: message, root: b.Root(), commit: b.ID() + "\x00" + caller, line: revision}
+	if got, have := v.reads.have[k]; have {
+		c := got.(contextRead)
+		v.reads.over = v.reads.over || c.over
+		return c.body
+	}
+	if _, noted := v.reads.missing[k]; !noted {
+		targets := make([]map[string]any, len(mentions))
+		for i, m := range mentions {
+			targets[i] = m.Target
+		}
+		reads, at := v.reads, freeze(v.BoardView, targets)
+		reads.missing[k] = func(ctx context.Context) any {
+			own := &Reads{have: reads.have, budget: reads.budget, direct: ctx}
+			body := contextBody(mentions, reading{at, own}, caller)
+			return contextRead{body, own.over}
+		}
+	}
+	return ""
+}
+
+// contextRead is a Context render's body, "" when it overflowed.
+type contextRead struct {
+	body string
+	over bool
+}
+
+func contextBody(mentions []model.Mention, b BoardView, caller string) string {
+	resolved := make([]Resolved, len(mentions))
+	targets := make([]map[string]any, len(mentions))
+	for i, m := range mentions {
+		resolved[i] = Resolve(m, i+1, b, caller)
+		targets[i] = m.Target
+	}
+	return body(resolved, b, targets)
+}
+
+// Labels are Label of each of targets on b. Through Reading none is made under the lock: as
+// Context, a Fetch makes them with the lock let go, and a render after takes them while b stays
+// at revision (until then they are ""). key names the targets, the same while it does.
+func Labels(targets []map[string]any, b BoardView, key string, revision int) []string {
+	if len(targets) == 0 {
+		return nil
+	}
+	v, ok := b.(reading)
+	if !ok {
+		return labels(targets, b)
+	}
+	k := readKey{kind: readLabels, path: key, root: b.Root(), commit: b.ID(), line: revision}
+	if got, have := v.reads.have[k]; have {
+		return got.([]string)
+	}
+	if _, noted := v.reads.missing[k]; !noted {
+		reads, at := v.reads, frozenLabels(v.BoardView, targets)
+		reads.missing[k] = func(ctx context.Context) any {
+			return labels(targets, reading{at, &Reads{have: reads.have, budget: reads.budget, direct: ctx}})
+		}
+	}
+	return make([]string, len(targets))
+}
+
+func labels(targets []map[string]any, b BoardView) []string {
+	out := make([]string, len(targets))
+	for i, target := range targets {
+		out[i] = Label(target, b)
+	}
+	return out
+}
+
+// frozen is the objects of a board a render reads, as they were: a map of its own, each
+// object's props shared, as a board replaces an object's props whole (a copy written) and
+// never writes them in place.
+type frozen struct {
+	id, root string
+	objects  map[string]model.Object
+}
+
+func (f *frozen) ID() string                       { return f.id }
+func (f *frozen) Root() string                     { return f.root }
+func (f *frozen) Objects() map[string]model.Object { return f.objects }
+
+// freeze is what Resolve and Render read of b for targets, as it is now: the objects they
+// name; the objects described (an object mentioned, a group's members, nested groups' too) with
+// the arrows on them and those arrows' ends; for each shape described, the objects its frame
+// meets (what it encloses and lies on), the arrows on them and the arrows with no end on an
+// object that start or end in it; for a group, every group with its members (the group the
+// members make is looked for). Arrows and groups are found through b's Index, the objects met
+// in one walk of b for all its shapes.
+func freeze(b BoardView, targets []map[string]any) *frozen {
+	objects, index := b.Objects(), indexOf(b)
+	f := &frozen{id: b.ID(), root: b.Root(), objects: map[string]model.Object{}}
+	// copied copies the object id names alone; add copies it, an arrow with the objects its own
+	// ends are on (its line names them), not theirs.
+	copied := func(id string) (model.Object, bool) {
+		o, ok := objects[id]
+		if ok {
+			f.objects[id] = o
+		}
+		return o, ok
+	}
+	endsCopied := map[string]bool{}
+	add := func(id string) (model.Object, bool) {
+		o, ok := copied(id)
+		if ok && o.Type == model.Arrow && !endsCopied[id] {
+			endsCopied[id] = true
+			from, to := arrowEnds(o)
+			copied(from)
+			copied(to)
+		}
+		return o, ok
+	}
+	var described []model.Object
+	isDescribed, expanded := map[string]bool{}, map[string]bool{}
+	describe := func(o model.Object) {
+		if !isDescribed[o.ID] {
+			isDescribed[o.ID] = true
+			described = append(described, o)
+		}
+	}
+	var walk func(ids []string)
+	walk = func(ids []string) {
+		for _, id := range ids {
+			o, ok := add(id)
+			if !ok {
+				continue
+			}
+			describe(o)
+			if o.Type == model.Group && !expanded[id] {
+				expanded[id] = true
+				if members, ok := groupMembers(o.Props); ok {
+					walk(members)
+				}
+			}
+		}
+	}
+	groups := false
+	for _, target := range targets {
+		t, err := DecodeTarget(target)
+		if err != nil {
+			continue
+		}
+		switch t.Kind {
+		case "group":
+			groups = true
+			walk(t.Objects)
+		case "object":
+			if o, ok := add(t.Object); ok {
+				describe(o)
+			}
+		default:
+			for _, id := range t.ObjectIDs() {
+				add(id)
+			}
+		}
+	}
+	if groups {
+		for group := range index.groups {
+			if o, ok := add(group); ok {
+				members, _ := groupMembers(o.Props)
+				for _, id := range members {
+					add(id)
+				}
+			}
+		}
+	}
+	arrowsOn := func(id string) {
+		for arrow := range index.arrowsOn[id] {
+			add(arrow)
+		}
+	}
+	var shapes []model.Frame
+	for _, o := range described {
+		arrowsOn(o.ID)
+		if o.Type == model.Shape {
+			shapes = append(shapes, o.Frame)
+		}
+	}
+	if len(shapes) == 0 {
+		return f
+	}
+	tree := newFrameTree(shapes)
+	for id, frame := range index.frames {
+		if tree.meets(frame) {
+			add(id)
+			arrowsOn(id)
+		}
+	}
+	for arrow, ends := range index.loose {
+		if ends.from && tree.contains(ends.fromX, ends.fromY) || ends.to && tree.contains(ends.toX, ends.toY) {
+			add(arrow)
+		}
+	}
+	return f
+}
+
+// pointEnd is the point an arrow's end key is at, as parseBinding reads one: exactly two
+// numbers.
+func pointEnd(arrow model.Object, key string) (x, y float64, ok bool) {
+	e, _ := arrow.Props[key].(map[string]any)
+	list, _ := e["point"].([]any)
+	n := 0
+	for _, v := range list {
+		if f, isNumber := v.(float64); isNumber {
+			switch n {
+			case 0:
+				x = f
+			case 1:
+				y = f
+			}
+			n++
+		}
+	}
+	return x, y, n == 2
+}
+
+// frameTree is a bounding-volume tree over frames: each node bounds its frames (their extents,
+// whichever way a frame's width and height run), split in two along whichever of their centres
+// and edges spreads widest, so a frame or point is tried against the frames near it alone,
+// however they lie.
+type frameTree struct {
+	bounds    extent
+	frames    []model.Frame // a leaf's
+	low, high *frameTree
+}
+
+// extent is the area a frame covers, its edges in order however its width and height run.
+type extent struct{ minX, minY, maxX, maxY float64 }
+
+func extentOf(f model.Frame) extent {
+	return extent{min(f.X, f.MaxX()), min(f.Y, f.MaxY()), max(f.X, f.MaxX()), max(f.Y, f.MaxY())}
+}
+
+// meets: e and o share a point, edges included.
+func (e extent) meets(o extent) bool {
+	return max(e.minX, o.minX) <= min(e.maxX, o.maxX) && max(e.minY, o.minY) <= min(e.maxY, o.maxY)
+}
+
+const frameTreeLeaf = 4
+
+// newFrameTree is the tree over frames, a copy of them sorted in place as it splits.
+func newFrameTree(frames []model.Frame) *frameTree {
+	return buildFrameTree(slices.Clone(frames))
+}
+
+// frameKeys are what a node's frames may be split along: their centres, then their edges.
+var frameKeys = []func(extent) float64{
+	func(e extent) float64 { return e.minX + e.maxX },
+	func(e extent) float64 { return e.minY + e.maxY },
+	func(e extent) float64 { return e.minX },
+	func(e extent) float64 { return e.maxX },
+	func(e extent) float64 { return e.minY },
+	func(e extent) float64 { return e.maxY },
+}
+
+func buildFrameTree(frames []model.Frame) *frameTree {
+	t := &frameTree{bounds: extent{math.Inf(1), math.Inf(1), math.Inf(-1), math.Inf(-1)}}
+	for _, f := range frames {
+		e := extentOf(f)
+		t.bounds = extent{min(t.bounds.minX, e.minX), min(t.bounds.minY, e.minY), max(t.bounds.maxX, e.maxX), max(t.bounds.maxY, e.maxY)}
+	}
+	if len(frames) <= frameTreeLeaf {
+		t.frames = frames
+		return t
+	}
+	// The key the frames spread widest along; centres first, so that frames all centred alike
+	// still part by their edges.
+	best, widest := frameKeys[0], -1.0
+	for _, key := range frameKeys {
+		lo, hi := math.Inf(1), math.Inf(-1)
+		for _, f := range frames {
+			v := key(extentOf(f))
+			lo, hi = min(lo, v), max(hi, v)
+		}
+		if hi-lo > widest {
+			best, widest = key, hi-lo
+		}
+	}
+	slices.SortFunc(frames, func(a, b model.Frame) int { return cmp.Compare(best(extentOf(a)), best(extentOf(b))) })
+	half := len(frames) / 2
+	t.low, t.high = buildFrameTree(frames[:half]), buildFrameTree(frames[half:])
+	return t
+}
+
+// meets: frame's extent meets one of the tree's frames' (a superset of the frames it
+// intersects, holds or lies in; the render says which).
+func (t *frameTree) meets(frame model.Frame) bool {
+	e := extentOf(frame)
+	return t.meetsExtent(e)
+}
+
+func (t *frameTree) meetsExtent(e extent) bool {
+	if !t.bounds.meets(e) {
+		return false
+	}
+	if t.low == nil {
+		for _, f := range t.frames {
+			if extentOf(f).meets(e) {
+				return true
+			}
+		}
+		return false
+	}
+	return t.low.meetsExtent(e) || t.high.meetsExtent(e)
+}
+
+// contains: one of the tree's frames holds the point as the render takes it
+// (rectContainsPoint: its right and bottom edges, and any frame of no extent, hold none); a
+// node is passed over when its extent, right and bottom edges left out likewise, misses it.
+func (t *frameTree) contains(x, y float64) bool {
+	if x < t.bounds.minX || x >= t.bounds.maxX || y < t.bounds.minY || y >= t.bounds.maxY {
+		return false
+	}
+	if t.low == nil {
+		for _, f := range t.frames {
+			if rectContainsPoint(f, x, y) {
+				return true
+			}
+		}
+		return false
+	}
+	return t.low.contains(x, y) || t.high.contains(x, y)
+}
+
+// frozenLabels is what Label reads of b for targets, as it is now: the objects they name.
+func frozenLabels(b BoardView, targets []map[string]any) *frozen {
+	objects := b.Objects()
+	f := &frozen{id: b.ID(), root: b.Root(), objects: map[string]model.Object{}}
+	for _, target := range targets {
+		for _, id := range model.MentionObjects(target) {
+			if o, ok := objects[id]; ok {
+				f.objects[id] = o
+			}
+		}
+	}
+	return f
+}
+
+// ResetBudget starts a render afresh: nothing spent, not Overflowed.
+func (r *Reads) ResetBudget() { r.spent, r.over = 0, false }
+
+// past: n bytes a render through b writes are past its budget, so it overflowed and they are
+// not written: what passes an inbox batch is never built.
+func past(b BoardView, n int) bool {
+	v, ok := b.(reading)
+	if !ok || v.reads.budget <= 0 || n <= v.reads.budget {
+		return false
+	}
+	v.reads.over = true
+	return true
+}
+
+// linesBytes is how many bytes lines take joined by line breaks.
+func linesBytes(lines []string) int {
+	n := len(lines)
+	for _, l := range lines {
+		n += len(l)
+	}
+	return n
+}
+
+// charge takes n bytes of a render's code lines from b's budget; false, the render overflowed,
+// once they pass it.
+func charge(b BoardView, n int) bool {
+	v, ok := b.(reading)
+	if !ok || v.reads.budget <= 0 {
+		return true
+	}
+	v.reads.spent += n
+	v.reads.over = v.reads.over || v.reads.spent > v.reads.budget
+	return !v.reads.over
+}
+
 // textAtCommit is GitDiffEngine.text(of:at:): file as of commit (`git cat-file blob`).
-func textAtCommit(file, commit string) (string, bool) {
+func textAtCommit(ctx context.Context, file, commit string) (string, bool) {
 	directory := filepath.Dir(measure.StandardPath(file))
 	for {
 		if info, err := os.Stat(directory); (err == nil && info.IsDir()) || directory == "/" {
@@ -319,7 +925,7 @@ func textAtCommit(file, commit string) (string, bool) {
 		}
 		directory = filepath.Dir(directory)
 	}
-	out, err := measure.RunGit([]string{"rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir", "--git-common-dir"}, directory, nil, 0, 0)
+	out, err := measure.RunGitContext(ctx, []string{"rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir", "--git-common-dir"}, directory, nil, 0, 0)
 	if err != nil {
 		return "", false
 	}
@@ -333,30 +939,99 @@ func textAtCommit(file, commit string) (string, bool) {
 	if strings.HasPrefix(real, toplevel) {
 		relative = real[len(toplevel):]
 	}
-	data, err := measure.RunGit([]string{"cat-file", "blob", "--end-of-options", commit + ":" + relative}, lines[0], nil, 4<<20, 0)
+	data, err := measure.RunGitContext(ctx, []string{"cat-file", "blob", "--end-of-options", commit + ":" + relative}, lines[0], nil, 4<<20, 0)
 	if err != nil {
 		return "", false
 	}
 	return strings.ToValidUTF8(string(data), "\uFFFD"), true
 }
 
+// noteScan is scan(markdown), k's scan of a note's markdown. A note over inlineTitleBytes is
+// scanned through Reads, outside the registry's lock, once for as long as its markdown stays
+// the same (compared by its string, which an unchanged note shares).
+func noteScan[T any](b BoardView, k readKey, markdown string, scan func(string) T) T {
+	v, ok := b.(reading)
+	if !ok || len(markdown) <= inlineTitleBytes {
+		return scan(markdown)
+	}
+	if got, have := v.reads.have[k]; have && got.(noteRead).markdown == markdown {
+		return got.(noteRead).value.(T)
+	}
+	if got, made := v.reads.lack(k, func(context.Context) any { return noteRead{markdown, scan(markdown)} }); made {
+		return got.(noteRead).value.(T)
+	}
+	var zero T
+	return zero
+}
+
+type noteHead struct {
+	lines []string
+	total int
+}
+
 // noteLines is MentionContext.noteLines: a whole note up to limit lines and characters.
-func noteLines(markdown, id string, limit, characters int, indent string) []string {
+func noteLines(markdown, id string, limit, characters int, indent string, b BoardView) []string {
+	head := noteScan(b, readKey{kind: readNoteLines, path: id, line: limit}, markdown, func(markdown string) noteHead {
+		source, total := measure.NoteLinesHead(markdown, limit)
+		return noteHead{source, total}
+	})
+	return noteHeadLines(head.lines, head.total, id, characters, indent)
+}
+
+// noteHeadLines is noteLines of a note whose first lines are source (at most limit) and that
+// has total lines.
+func noteHeadLines(source []string, total int, id string, characters int, indent string) []string {
 	var lines []string
 	count := 0
-	source := measure.NoteLines(markdown)
-	for _, line := range source[:min(len(source), limit)] {
-		n := measure.CharCount(line)
+	for _, line := range source {
+		// Counted only past what is left: a line that cannot fit is not counted through.
+		n := measure.CharCountUpTo(line, characters-count+1)
 		if count+n > characters {
 			break
 		}
 		lines = append(lines, indent+line)
 		count += n + 1
 	}
-	if len(source) > len(lines) {
-		lines = append(lines, fmt.Sprintf("%s… %d more lines (easl get %s)", indent, len(source)-len(lines), id))
+	if total > len(lines) {
+		lines = append(lines, fmt.Sprintf("%s… %d more lines (easl get %s)", indent, total-len(lines), id))
 	}
 	return lines
+}
+
+// noteBody is the first limit lines and the line count of a group member note's body: its
+// nonblank lines, the first left out when skipTitle, joined with LF and read again as lines
+// (NoteLines), as MentionContext.memberDetail reads it, without splitting all of the note. Only
+// a note's last line can end in CR, so the join splits where the lines did; that CR goes, and a
+// last line it leaves empty goes too, as NoteLines drops an empty line after a final LF.
+func noteBody(markdown string, skipTitle bool, limit int) ([]string, int) {
+	var head []string
+	total, first, lastEmpty := 0, true, false
+	measure.EachNoteLine(markdown, func(line string) bool {
+		if first {
+			first = false
+			if skipTitle {
+				return true
+			}
+		}
+		if measure.TrimWS(line) == "" {
+			return true
+		}
+		line = strings.TrimSuffix(line, "\r")
+		if total < limit {
+			head = append(head, line)
+		}
+		total++
+		lastEmpty = line == ""
+		return true
+	})
+	switch {
+	case total == 0:
+		return []string{""}, 1
+	case total > 1 && lastEmpty:
+		total--
+		head = head[:min(len(head), total)]
+	}
+	return head, total
 }
 
 // noteItemLines is MentionContext.noteItemLines: a note block as the note reads now.
@@ -366,7 +1041,15 @@ func noteItemLines(item NoteItem, id string, index int, edited string, b BoardVi
 		return []string{fmt.Sprintf("[%d] note %s (deleted)", index, id)}
 	}
 	markdown, _ := str(note.Props, "markdown")
-	found, unchanged, isFound := FindNoteItem(item.Text, item.Lines.Start, markdown)
+	type itemRead struct {
+		found, unchanged, isFound bool
+		item                      NoteItem
+	}
+	got := noteScan(b, readKey{kind: readNoteItem, path: id, root: item.Text, line: item.Lines.Start}, markdown, func(markdown string) itemRead {
+		found, unchanged, isFound := FindNoteItem(item.Text, item.Lines.Start, markdown)
+		return itemRead{item: found, unchanged: unchanged, isFound: isFound}
+	})
+	found, unchanged, isFound := got.item, got.unchanged, got.isFound
 	current := item
 	if isFound {
 		current = found
@@ -379,7 +1062,7 @@ func noteItemLines(item NoteItem, id string, index int, edited string, b BoardVi
 	if len(current.Headings) > 0 {
 		path = " · in " + strings.Join(current.Headings, " › ")
 	}
-	lines := []string{fmt.Sprintf("[%d] note %s \"%s\" · %s, markdown %s%s%s", index, id, clip(Title(note), 60), current.Noun(), where, path, edited)}
+	lines := []string{fmt.Sprintf("[%d] note %s \"%s\" · %s, markdown %s%s%s", index, id, clip(title(note, b), 60), current.Noun(), where, path, edited)}
 	switch {
 	case !isFound:
 		lines = append(lines, "    (no longer in the note; as it read when mentioned:)")
@@ -399,7 +1082,7 @@ func noteItemLines(item NoteItem, id string, index int, edited string, b BoardVi
 func consoleLines(entry PageLogEntry, id, url string, index int, edited string, b BoardView) []string {
 	tile := ""
 	if o, ok := b.Objects()[id]; ok {
-		tile = " \"" + clip(Title(o), 60) + "\""
+		tile = " \"" + clip(title(o, b), 60) + "\""
 	}
 	when := ""
 	if c := entry.ClockTime(); c != nil {
@@ -625,7 +1308,7 @@ func host(object model.Object, b BoardView) (model.Object, model.Frame, bool, bo
 // are arrows said elsewhere.
 func describe(object model.Object, b BoardView, caller string, omitting map[string]bool) string {
 	parts := []string{string(object.Type) + " " + object.ID}
-	title := Title(object)
+	title := title(object, b)
 	if title != "" {
 		if object.Type == model.Shape {
 			parts = append(parts, "\""+strings.ReplaceAll(title, "\n", "\\n")+"\"")
@@ -875,7 +1558,7 @@ func arrowLine(arrow model.Object, spec arrowSpec, b BoardView) string {
 		name := ""
 		if e.isObject {
 			if o, ok := b.Objects()[e.object]; ok {
-				name = Title(o)
+				name = title(o, b)
 			}
 		}
 		if name == "" {
@@ -895,13 +1578,13 @@ func arrowLine(arrow model.Object, spec arrowSpec, b BoardView) string {
 func memberDetail(object model.Object, indent string, b BoardView) (string, []string) {
 	switch object.Type {
 	case model.Code:
-		if path, r, commit, ok := codeMentionOf(object, b.Root()); ok {
+		if path, r, commit, ok := codeMentionOf(object, b); ok {
 			text, failure := codeText(path, nil, commit, b)
 			suffix := fmt.Sprintf(" · lines %d-%d%s", r.Start, r.End, provenance(object.ID, nil, commit, false, b))
 			if text == nil {
 				return suffix, []string{indent + failure}
 			}
-			return suffix, excerpt(text, r, groupExcerptLines, indent)
+			return suffix, excerpt(text, r, groupExcerptLines, indent, b)
 		}
 		path, ok := nonEmpty(object.Props, "path")
 		if !ok {
@@ -915,27 +1598,31 @@ func memberDetail(object model.Object, indent string, b BoardView) (string, []st
 		if text == nil {
 			return "", []string{indent + failure}
 		}
-		return "", excerpt(text, model.LineRange{Start: 1, End: max(1, len(text))}, groupExcerptLines, indent)
+		return "", excerpt(text, model.LineRange{Start: 1, End: max(1, len(text))}, groupExcerptLines, indent, b)
 	case model.Note:
 		markdown, ok := str(object.Props, "markdown")
 		if !ok {
 			return "", nil
 		}
-		source := measure.NoteLines(markdown)
-		titled := len(source) > 0 && PlainTextOfLine(source[0]) == Title(object)
-		if titled {
-			source = source[1:]
+		type bodyRead struct {
+			first                  string
+			titled, untitled       []string
+			titledN, untitledTotal int
 		}
-		var body []string
-		for _, l := range source {
-			if measure.TrimWS(l) != "" {
-				body = append(body, l)
-			}
+		got := noteScan(b, readKey{kind: readNoteBody, path: object.ID}, markdown, func(markdown string) bodyRead {
+			first, _ := measure.NoteLinesHead(markdown, 1)
+			titled, titledN := noteBody(markdown, true, groupExcerptLines)
+			untitled, untitledTotal := noteBody(markdown, false, groupExcerptLines)
+			return bodyRead{first[0], titled, untitled, titledN, untitledTotal}
+		})
+		head, total := got.untitled, got.untitledTotal
+		if lineTitle(got.first, b) == title(object, b) {
+			head, total = got.titled, got.titledN
 		}
-		return "", noteLines(strings.Join(body, "\n"), object.ID, groupExcerptLines, groupExcerptLines*groupLineChars, indent+"  ")
+		return "", noteHeadLines(head, total, object.ID, groupExcerptLines*groupLineChars, indent+"  ")
 	case model.Browser:
 		u, ok := nonEmpty(object.Props, "url")
-		if !ok || u == Title(object) {
+		if !ok || u == title(object, b) {
 			return "", nil
 		}
 		return " · " + u, nil
@@ -949,7 +1636,7 @@ func memberDetail(object model.Object, indent string, b BoardView) (string, []st
 
 // codeMentionOf is what HandoffMention(object:).target(on:) gives a code tile with a range: a
 // code mention of its file's lines at its pinned commit, or its ref's.
-func codeMentionOf(tile model.Object, root string) (string, model.LineRange, *string, bool) {
+func codeMentionOf(tile model.Object, b BoardView) (string, model.LineRange, *string, bool) {
 	raw, ok := tile.Props["range"]
 	if !ok {
 		return "", model.LineRange{}, nil, false
@@ -965,11 +1652,11 @@ func codeMentionOf(tile model.Object, root string) (string, model.LineRange, *st
 	}
 	if commit == nil {
 		if ref := measure.RefOf(tile.Props); ref != "" {
-			if live, ok := measure.LiveRoot(ref, root); ok {
+			if live := liveRoot(ref, b); live.ok {
 				if !strings.HasPrefix(path, "/") {
-					path = filepath.Join(live, path)
+					path = filepath.Join(live.path, path)
 				}
-				path = measure.RelativeToRoot(path, root)
+				path = measure.RelativeToRoot(path, b.Root())
 			} else if sha, ok := str(tile.Props, "refSha"); ok {
 				commit = &sha
 			} else {

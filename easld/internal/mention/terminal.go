@@ -211,19 +211,19 @@ func (e PageLogEntry) Noun() string {
 var schemePrefix = regexp.MustCompile(`^[a-z]+://`)
 
 // ShortSource is `app.js:12` for `http://localhost:3000/static/app.js?v=3:12:5`.
-func (e PageLogEntry) ShortSource() *string {
+func (e PageLogEntry) ShortSource(b BoardView) *string {
 	if e.Source == nil {
 		return nil
 	}
 	source := *e.Source
 	parts := strings.Split(source, ":")
 	if len(parts) < 3 {
-		return new(measure.PathLabel(source))
+		return new(pathLabel(source, b))
 	}
 	line, err1 := strconv.Atoi(parts[len(parts)-2])
 	_, err2 := strconv.Atoi(parts[len(parts)-1])
 	if err1 != nil || err2 != nil {
-		return new(measure.PathLabel(source))
+		return new(pathLabel(source, b))
 	}
 	file := strings.Join(parts[:len(parts)-2], ":")
 	path := file

@@ -43,8 +43,12 @@ type startedSession struct {
 
 // terminals is the registry's Board.OnTerminals, under its lock: the sessions of the owned
 // terminals (no `props.host`: a hosted one's is its Mac's to start and end) a step created and
-// ended are started and ended once the request that closed it has let go of the lock.
+// ended are started and ended once the request that closed it has let go of the lock. A wait on
+// a terminal a step ended is answered only now, since a batch that fails puts it back.
 func (r *Router) terminals(b *board.Board, created, ended []model.Object) {
+	for _, o := range ended {
+		r.terminalGone(b, o.ID)
+	}
 	if r.Owns == nil {
 		return
 	}

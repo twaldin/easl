@@ -415,27 +415,13 @@ func mergePathBoards(boards []pathBoard, existing *Snapshot, existingModified ti
 		target.FinalAnswers = mergedMap(target.FinalAnswers, snap.FinalAnswers)
 		target.TurnErrors = mergedMap(target.TurnErrors, snap.TurnErrors)
 		target.LifecycleSeq = mergedMap(target.LifecycleSeq, snap.LifecycleSeq)
-		if len(snap.RelaunchedAgents) > 0 {
-			target.RelaunchedAgents = append(target.RelaunchedAgents, snap.RelaunchedAgents...)
-			slices.Sort(target.RelaunchedAgents)
-			target.RelaunchedAgents = slices.Compact(target.RelaunchedAgents)
-		}
+		target.RelaunchedAgents = unionTiles(target.RelaunchedAgents, snap.RelaunchedAgents)
+		target.ExitedAgents = unionTiles(target.ExitedAgents, snap.ExitedAgents)
 		// Renamed terminals' old names and their unacknowledged messages come along: a message
 		// the board drops is neither delivered nor bounced.
 		target.Aliases = mergedMap(target.Aliases, snap.Aliases)
-		for _, tile := range sortedKeys(snap.Messages) {
-			if target.Messages == nil {
-				target.Messages = map[string][]Message{}
-			}
-			for _, m := range snap.Messages[tile] {
-				mentions := make([]model.Mention, len(m.Mentions))
-				for i, men := range m.Mentions {
-					mentions[i] = r.rerootMention(men)
-				}
-				m.Mentions = mentions
-				target.Messages[tile] = append(target.Messages[tile], m)
-			}
-		}
+		target.Messages = r.mergeQueues(target.Messages, snap.Messages)
+		target.HTMLMessages = r.mergeQueues(target.HTMLMessages, snap.HTMLMessages)
 		if theirs := snap.PromptTarget; theirs != nil {
 			ours := PromptTargetState{FocusOrder: []string{}}
 			if target.PromptTarget != nil {
@@ -619,6 +605,14 @@ func minZ(objects []model.Object, none float64) float64 {
 		z = min(z, o.Z)
 	}
 	return z
+}
+
+// unionTiles is the sorted union of two tile lists; ours (nil included) when theirs is empty.
+func unionTiles(ours, theirs []string) []string {
+	if len(theirs) == 0 {
+		return ours
+	}
+	return slices.Compact(slices.Sorted(slices.Values(append(ours, theirs...))))
 }
 
 // mergedMap is ours with theirs' entries it lacks; nil when that is empty.
@@ -939,6 +933,25 @@ func (r *rerooter) rerootMention(m model.Mention) model.Mention {
 	}
 	m.Target = target
 	return m
+}
+
+// mergeQueues appends from's queues to into's, terminal by terminal, their mentions rerooted;
+// nil when both are empty.
+func (r *rerooter) mergeQueues(into, from map[string][]Message) map[string][]Message {
+	for _, tile := range sortedKeys(from) {
+		if into == nil {
+			into = map[string][]Message{}
+		}
+		for _, m := range from[tile] {
+			mentions := make([]model.Mention, len(m.Mentions))
+			for i, men := range m.Mentions {
+				mentions[i] = r.rerootMention(men)
+			}
+			m.Mentions = mentions
+			into[tile] = append(into[tile], m)
+		}
+	}
+	return into
 }
 
 // backUp is RepoBoardMigration.backUp: file moves to BackupFolder, as `<id>-<unix seconds>.json`
