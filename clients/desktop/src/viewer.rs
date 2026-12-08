@@ -147,8 +147,9 @@ fn ask_index(asks: &[Ask], id: Option<&str>) -> Option<usize> {
     asks.iter().position(|ask| ask.id == id)
 }
 
-fn drawer_index(asks: &[Ask], cursor: Option<&str>) -> Option<usize> {
-    ask_index(asks, cursor).or_else(|| (!asks.is_empty()).then_some(0))
+/// The drawer row to highlight: the cursor's ask, else `row` clamped to the list.
+fn drawer_index(asks: &[Ask], cursor: Option<&str>, row: usize) -> Option<usize> {
+    ask_index(asks, cursor).or_else(|| Some(row.min(asks.len().checked_sub(1)?)))
 }
 
 fn step_ask(asks: &[Ask], from: Option<&str>, previous: bool) -> Option<usize> {
@@ -171,6 +172,20 @@ fn select_ask(ask: &Ask, selection: &mut Option<String>, camera: &mut Camera, vi
     if let Some(frame) = ask.frame {
         camera.center_on(frame, viewport);
     }
+}
+
+/// The viewer's shortcuts are bare keys, and Shift only reverses `n`: a chord such as Ctrl+N,
+/// Alt+R, Cmd+Q or Shift+Q is not one of them.
+fn shortcut(keystroke: &gpui::Keystroke) -> Option<&str> {
+    let gpui::Modifiers {
+        control,
+        alt,
+        shift,
+        platform,
+        ..
+    } = keystroke.modifiers;
+    let key = keystroke.key.as_str();
+    (!control && !alt && !platform && (!shift || key == "n")).then_some(key)
 }
 
 fn pixels(value: f64) -> Pixels {
@@ -265,6 +280,59 @@ fn short_line(text: &str) -> String {
         .chars()
         .take(200)
         .collect()
+}
+
+/// The highlighted ask's options, the recommended one outlined, and when it stops waiting.
+fn ask_detail(ask: &Ask) -> Option<Div> {
+    if ask.options.is_empty() && ask.expires_at.is_none() {
+        return None;
+    }
+    let note = |text: String| {
+        div()
+            .truncate()
+            .text_size(px(11.))
+            .text_color(rgb(MUTED))
+            .child(text)
+    };
+    let options = ask.options.iter().map(|option| {
+        div()
+            .px_2()
+            .py_1()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(rgb(if option.recommended { ACCENT } else { 0x212631 }))
+            .bg(rgb(0x212631))
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(div().truncate().child(short_line(&option.label)))
+                    .when(option.recommended, |line| {
+                        line.child(
+                            div()
+                                .flex_none()
+                                .text_size(px(11.))
+                                .text_color(rgb(ACCENT))
+                                .child("Recommended"),
+                        )
+                    }),
+            )
+            .children(option.why.as_deref().map(|why| note(short_line(why))))
+    });
+    Some(
+        div()
+            .pt_2()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .text_size(px(12.))
+            .children(options)
+            .children(
+                ask.expires_at
+                    .as_deref()
+                    .map(|at| note(format!("Expires {}", short_line(at)))),
+            ),
+    )
 }
 
 impl Viewer {
@@ -367,7 +435,8 @@ impl Viewer {
         let first_load = self.scene.replace(scene).is_none();
         if self.drawer {
             let asks = self.open_asks();
-            let focus = drawer_index(asks, self.drawer_cursor.as_deref());
+            // An ask that leaves hands its row to the one that takes its place.
+            let focus = drawer_index(asks, self.drawer_cursor.as_deref(), old_focus.unwrap_or(0));
             if old_focus != focus
                 || self.drawer_cursor.as_ref() != focus.map(|index| &asks[index].id)
             {
@@ -386,7 +455,7 @@ impl Viewer {
     fn set_drawer(&mut self, open: bool) {
         self.drawer = open;
         let focus = if open {
-            drawer_index(self.open_asks(), self.selection.as_deref())
+            drawer_index(self.open_asks(), self.selection.as_deref(), 0)
         } else {
             None
         };
@@ -417,8 +486,11 @@ impl Viewer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(key) = shortcut(&event.keystroke) else {
+            return;
+        };
         let viewport = self.viewport(window);
-        match event.keystroke.key.as_str() {
+        match key {
             "space" => self.space_down = true,
             key @ ("1" | "2" | "3" | "4") => {
                 self.camera.zoom_to(
@@ -620,6 +692,7 @@ impl Viewer {
                             line.child(div().flex_none().child("off-canvas"))
                         }),
                 )
+                .when(focused, |row| row.children(ask_detail(ask)))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |viewer, _, window, cx| {
@@ -843,6 +916,8 @@ mod tests {
             asker: None,
             model: None,
             frame,
+            options: vec![],
+            expires_at: None,
         }
     }
 
@@ -860,7 +935,7 @@ mod tests {
     #[test]
     fn drawer_focus_wraps_and_follows_ids_as_open_asks_change() {
         let mut asks = vec![ask("a", None), ask("b", None), ask("c", None)];
-        assert_eq!(drawer_index(&asks, None), Some(0));
+        assert_eq!(drawer_index(&asks, None, 0), Some(0));
         let next = step_ask(&asks, Some("a"), false).unwrap();
         let cursor = asks[next].id.clone();
         assert_eq!(cursor, "b");
@@ -869,13 +944,89 @@ mod tests {
 
         asks.remove(0);
         asks.insert(1, ask("d", None));
-        assert_eq!(drawer_index(&asks, Some(&cursor)), Some(0));
+        assert_eq!(drawer_index(&asks, Some(&cursor), 1), Some(0));
         assert_eq!(step_ask(&asks, Some(&cursor), false), Some(1));
 
         asks.remove(0);
-        let fallback = drawer_index(&asks, Some(&cursor)).unwrap();
+        let fallback = drawer_index(&asks, Some(&cursor), 0).unwrap();
         assert_eq!(asks[fallback].id, "d");
-        assert_eq!(drawer_index(&[], Some(&cursor)), None);
+        assert_eq!(drawer_index(&[], Some(&cursor), 0), None);
+    }
+
+    #[test]
+    fn a_resolved_highlight_leaves_its_row_highlighted_clamped_to_the_list() {
+        let mut asks = vec![
+            ask("a", None),
+            ask("b", None),
+            ask("c", None),
+            ask("d", None),
+        ];
+        // As in `install`: the row the cursor held in the list being replaced.
+        let mut cursor = asks[2].id.clone();
+        let mut row = ask_index(&asks, Some(&cursor)).unwrap();
+        for (resolved, expected) in [("a", "c"), ("c", "d"), ("d", "b"), ("b", "")] {
+            asks.retain(|ask| ask.id != resolved);
+            let focus = drawer_index(&asks, Some(&cursor), row);
+            assert_eq!(focus.map_or("", |index| asks[index].id.as_str()), expected);
+            if let Some(index) = focus {
+                (cursor, row) = (asks[index].id.clone(), index);
+            }
+        }
+        // Rows that arrive after the list emptied start at the top.
+        assert_eq!(drawer_index(&[ask("e", None)], Some(&cursor), 0), Some(0));
+    }
+
+    #[test]
+    fn shortcuts_ignore_modifier_chords_but_keep_shift_n() {
+        use gpui::Keystroke;
+        for chord in [
+            "ctrl-n",
+            "ctrl-shift-n",
+            "alt-shift-n",
+            "cmd-shift-n",
+            "alt-h",
+            "cmd-q",
+            "super-r",
+            "ctrl-j",
+            "alt-k",
+            "cmd-1",
+            "ctrl-home",
+            "alt-enter",
+            "cmd-up",
+            "ctrl-down",
+            "alt-escape",
+            "shift-q",
+            "shift-h",
+            "shift-r",
+            "shift-j",
+            "shift-k",
+            "shift-1",
+            "shift-home",
+            "shift-enter",
+            "shift-up",
+            "shift-down",
+            "shift-left",
+            "shift-escape",
+            "shift-space",
+            "Q",
+        ] {
+            assert_eq!(shortcut(&Keystroke::parse(chord).unwrap()), None, "{chord}");
+        }
+        for key in [
+            "h", "n", "r", "j", "k", "1", "4", "q", "home", "enter", "up", "down", "escape",
+        ] {
+            assert_eq!(shortcut(&Keystroke::parse(key).unwrap()), Some(key));
+        }
+        for previous in ["shift-n", "N"] {
+            let previous = Keystroke::parse(previous).unwrap();
+            assert_eq!(shortcut(&previous), Some("n"));
+            assert!(previous.modifiers.shift);
+        }
+        // macOS reports arrow keys with Fn held.
+        assert_eq!(
+            shortcut(&Keystroke::parse("fn-down").unwrap()),
+            Some("down")
+        );
     }
 
     #[test]
