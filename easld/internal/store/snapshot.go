@@ -3,6 +3,7 @@ package store
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"sort"
 	"time"
 
@@ -40,6 +41,9 @@ type Snapshot struct {
 	// Messages are the peer messages each terminal's integration hasn't acked yet
 	// (Board.messages); nil when absent.
 	Messages map[string][]Message
+	// HTMLMessages are the page messages (canvasKit.send) waiting for each terminal
+	// (Board.htmlMessages); nil when absent.
+	HTMLMessages map[string][]Message
 	// RelaunchedAgents are the terminals whose relaunched agent (agent.restart) hasn't reported
 	// yet (Board.relaunchedAgents); nil when absent.
 	RelaunchedAgents []string
@@ -97,7 +101,7 @@ func (s *Snapshot) MigrateFormat() {
 var snapshotKeys = map[string]bool{
 	"format": true, "id": true, "root": true, "revision": true, "objects": true, "tray": true, "attention": true,
 	"promptTarget": true, "finalAnswers": true, "turnErrors": true, "lifecycleSeq": true, "repo": true, "aliases": true,
-	"messages": true, "relaunchedAgents": true,
+	"messages": true, "htmlMessages": true, "relaunchedAgents": true,
 }
 
 // Message is an out-of-band agent.prompt queued for a terminal (AgentMessage), saved with the
@@ -115,14 +119,34 @@ type Message struct {
 	// Mentions are the board objects the sender attached, as a hand-off's.
 	Mentions []model.Mention
 	QueuedAt time.Time
+	// HTML is the sending HTML tile (canvasKit.send); "" unless a page sent it.
+	HTML string
+	// MayStartTurn is a page message's native turn decision; nil (an older file) or false
+	// never starts a turn.
+	MayStartTurn *bool
+	// NoticeAcknowledged: a page message's wake notice was consumed; its payload stays queued.
+	NoticeAcknowledged bool
 }
 
-// Attribution is `agent` when a terminal sent the message, `user` for a script.
+// Attribution is `agent` when a terminal sent the message, `html` when a page did, `user` for a
+// script.
 func (m Message) Attribution() string {
+	if m.HTML != "" {
+		return "html"
+	}
 	if m.From == "" {
 		return "user"
 	}
 	return "agent"
+}
+
+// RetainedBytes is what the board file stores for m (HtmlSendBudget.retainedBytes).
+func (m Message) RetainedBytes() int {
+	data, err := swiftjson.Encode(m.json(func(t time.Time) any { return model.FileTime(t) }), false, true)
+	if err != nil {
+		return math.MaxInt
+	}
+	return len(data)
 }
 
 func (m Message) json(timeOf func(time.Time) any) map[string]any {
@@ -136,6 +160,13 @@ func (m Message) json(timeOf func(time.Time) any) map[string]any {
 	}
 	if m.Label != "" {
 		out["label"] = m.Label
+	}
+	if m.HTML != "" {
+		out["html"] = m.HTML
+		out["noticeAcknowledged"] = m.NoticeAcknowledged
+		if m.MayStartTurn != nil {
+			out["mayStartTurn"] = *m.MayStartTurn
+		}
 	}
 	return out
 }
@@ -276,15 +307,10 @@ func (s *Snapshot) JSON() map[string]any {
 		m["aliases"] = stringMap(s.Aliases)
 	}
 	if s.Messages != nil {
-		queues := make(map[string]any, len(s.Messages))
-		for tile, waiting := range s.Messages {
-			list := make([]any, len(waiting))
-			for i, message := range waiting {
-				list[i] = message.json(file)
-			}
-			queues[tile] = list
-		}
-		m["messages"] = queues
+		m["messages"] = queuesJSON(s.Messages, file)
+	}
+	if s.HTMLMessages != nil {
+		m["htmlMessages"] = queuesJSON(s.HTMLMessages, file)
 	}
 	if s.RelaunchedAgents != nil {
 		tiles := make([]any, len(s.RelaunchedAgents))
@@ -448,26 +474,11 @@ func DecodeSnapshot(data []byte) (*Snapshot, error) {
 	if s.Aliases, err = decodeStringMap(m, "aliases"); err != nil {
 		return nil, err
 	}
-	if v, present := m["messages"]; present && v != nil {
-		queues, ok := v.(map[string]any)
-		if !ok {
-			return nil, decodeError("messages is not an object")
-		}
-		s.Messages = map[string][]Message{}
-		for tile, x := range queues {
-			items, ok := x.([]any)
-			if !ok {
-				return nil, decodeError("messages.%s is not an array", tile)
-			}
-			s.Messages[tile] = []Message{}
-			for i, item := range items {
-				message, err := decodeMessage(item)
-				if err != nil {
-					return nil, decodeError("messages.%s[%d]: %v", tile, i, err)
-				}
-				s.Messages[tile] = append(s.Messages[tile], message)
-			}
-		}
+	if s.Messages, err = decodeQueues(m, "messages"); err != nil {
+		return nil, err
+	}
+	if s.HTMLMessages, err = decodeQueues(m, "htmlMessages"); err != nil {
+		return nil, err
 	}
 	if v, present := m["relaunchedAgents"]; present && v != nil {
 		items, ok := v.([]any)
@@ -484,6 +495,46 @@ func DecodeSnapshot(data []byte) (*Snapshot, error) {
 		}
 	}
 	return s, nil
+}
+
+func queuesJSON(queues map[string][]Message, timeOf func(time.Time) any) map[string]any {
+	out := make(map[string]any, len(queues))
+	for tile, waiting := range queues {
+		list := make([]any, len(waiting))
+		for i, message := range waiting {
+			list[i] = message.json(timeOf)
+		}
+		out[tile] = list
+	}
+	return out
+}
+
+// decodeQueues is the message queues under key, by terminal; nil when absent.
+func decodeQueues(m map[string]any, key string) (map[string][]Message, error) {
+	v, present := m[key]
+	if !present || v == nil {
+		return nil, nil
+	}
+	queues, ok := v.(map[string]any)
+	if !ok {
+		return nil, decodeError("%s is not an object", key)
+	}
+	out := map[string][]Message{}
+	for tile, x := range queues {
+		items, ok := x.([]any)
+		if !ok {
+			return nil, decodeError("%s.%s is not an array", key, tile)
+		}
+		out[tile] = []Message{}
+		for i, item := range items {
+			message, err := decodeMessage(item)
+			if err != nil {
+				return nil, decodeError("%s.%s[%d]: %v", key, tile, i, err)
+			}
+			out[tile] = append(out[tile], message)
+		}
+	}
+	return out, nil
 }
 
 func decodeMessage(v any) (Message, error) {
@@ -504,15 +555,27 @@ func decodeMessage(v any) (Message, error) {
 	if message.QueuedAt, ok = decodeTime(m["queuedAt"]); !ok {
 		return message, fmt.Errorf("queuedAt is not an ISO 8601 date")
 	}
-	for _, key := range []string{"from", "label"} {
+	for _, key := range []string{"from", "label", "html"} {
 		if x, present := m[key]; present && x != nil {
 			if _, ok := x.(string); !ok {
 				return message, fmt.Errorf("%s is not a string", key)
 			}
 		}
 	}
+	for _, key := range []string{"mayStartTurn", "noticeAcknowledged"} {
+		if x, present := m[key]; present && x != nil {
+			if _, ok := x.(bool); !ok {
+				return message, fmt.Errorf("%s is not a boolean", key)
+			}
+		}
+	}
 	message.From, _ = m["from"].(string)
 	message.Label, _ = m["label"].(string)
+	message.HTML, _ = m["html"].(string)
+	if may, ok := m["mayStartTurn"].(bool); ok {
+		message.MayStartTurn = &may
+	}
+	message.NoticeAcknowledged, _ = m["noticeAcknowledged"].(bool)
 	list, ok := m["mentions"].([]any)
 	if !ok {
 		return message, fmt.Errorf("missing mentions")

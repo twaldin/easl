@@ -471,8 +471,9 @@ func (r *Router) reply(w *waiter, b *board.Board, exited bool) map[string]any {
 		}
 		return errorReply(w.id, lifecycleUnknown(terminal))
 	}
-	// A message the terminal's integration hasn't delivered yet: its turn hasn't started.
-	if len(b.Messages(w.tile)) > 0 {
+	// A message the terminal's integration hasn't delivered yet, or page data whose native gesture
+	// may start a turn: its turn hasn't started.
+	if b.HasPendingTurn(w.tile) {
 		return nil
 	}
 	if prompted, ok := r.pendingPrompts[w.tile]; ok {
@@ -636,7 +637,7 @@ func (r *Router) finalAnswer(terminal model.Object, b *board.Board, p map[string
 	}
 	state := stateOf(terminal)
 	_, prompted := r.pendingPrompts[terminal.ID]
-	prompted = prompted || len(b.Messages(terminal.ID)) > 0
+	prompted = prompted || b.HasPendingTurn(terminal.ID)
 	if prompted || state == "working" || state == "blocked" {
 		why := state
 		if prompted {

@@ -346,6 +346,7 @@ func Export(snap Snapshot, path string) error {
 	snap.LifecycleSeq = nil
 	snap.Repo = nil
 	snap.Messages = nil
+	snap.HTMLMessages = nil
 	snap.RelaunchedAgents = nil
 	snap.Unknown = nil // the app's export writes BoardSnapshot's own keys
 	data, err := swiftjson.Encode(snap.JSON(), true, false)

@@ -100,6 +100,11 @@ type Board struct {
 	// messages are the out-of-band messages queued for each terminal, oldest first, until its
 	// integration acks them (messages.go); saved with the board.
 	messages map[string][]Message
+	// htmlMessages are the page messages (canvasKit.send) queued for each terminal, oldest
+	// first, until its integration acks their data (messages.go); saved with the board.
+	htmlMessages map[string][]Message
+	// htmlSendRate are each page's accepted send times inside the rate window; not saved.
+	htmlSendRate map[string][]time.Time
 	// bouncing are messages bounced in the open step, handed on when it closes (flushBounces).
 	bouncing []Bounce
 	// createdTerminals and removedTerminals are the terminals created and deleted in the open
@@ -182,7 +187,7 @@ func New(id, root string) *Board {
 		composerPrompts: map[string][]ComposerPrompt{},
 		finalAnswers:    map[string]string{}, turnErrors: map[string]string{}, changedAt: map[string]int{},
 		keyHolders: map[string]map[string]bool{}, seenSinceWorking: map[string]bool{}, lifecycleSeq: map[string]int{},
-		aliases: map[string]string{}, messages: map[string][]Message{},
+		aliases: map[string]string{}, messages: map[string][]Message{}, htmlMessages: map[string][]Message{}, htmlSendRate: map[string][]time.Time{},
 		pendingApprovals: map[string][]approval{}, relaunchedAgents: map[string]bool{}, restartingAgents: map[string]bool{}, revHighWater: map[string]int{}, history: newHistory(),
 		Activity: NewActivityLog(DefaultActivityCapacity, nil), replayActor: UserActor, cascades: map[string]cascade{}, cascadeRev: -1,
 		workingDirectories: map[string]string{}, promptTarget: store.PromptTargetState{FocusOrder: []string{}}, viewers: map[string]*viewerHistory{},
@@ -281,11 +286,7 @@ func FromSnapshot(s *store.Snapshot) *Board {
 			b.aliases[alias] = tile
 		}
 	}
-	for tile, waiting := range s.Messages {
-		if o, ok := b.objects[tile]; ok && o.Type == model.Terminal && len(waiting) > 0 {
-			b.messages[tile] = append([]Message{}, waiting...)
-		}
-	}
+	b.restoreMessages(s.Messages, s.HTMLMessages)
 	for _, tile := range s.RelaunchedAgents {
 		if o, ok := b.objects[tile]; ok && o.Type == model.Terminal {
 			b.relaunchedAgents[tile] = true
@@ -397,6 +398,12 @@ func (b *Board) Snapshot() *store.Snapshot {
 		s.Messages = map[string][]Message{}
 		for tile, waiting := range b.messages {
 			s.Messages[tile] = append([]Message{}, waiting...)
+		}
+	}
+	if len(b.htmlMessages) > 0 {
+		s.HTMLMessages = map[string][]Message{}
+		for tile, waiting := range b.htmlMessages {
+			s.HTMLMessages[tile] = append([]Message{}, waiting...)
 		}
 	}
 	if len(b.relaunchedAgents) > 0 {
@@ -1027,6 +1034,7 @@ func (b *Board) Atomically(body func() error) error {
 	b.history.begin()
 	mark := b.history.mark()
 	handed, queued, named := maps.Clone(b.handoffs), maps.Clone(b.messages), maps.Clone(b.aliases)
+	pages, rates := maps.Clone(b.htmlMessages), maps.Clone(b.htmlSendRate)
 	prompts, notices := cloneComposerPrompts(b.composerPrompts), cloneComposerNotices(b.composerNotices)
 	defer func() {
 		b.endStep()
@@ -1039,6 +1047,7 @@ func (b *Board) Atomically(body func() error) error {
 		b.revert(b.history.discard(mark))
 		b.replayVerb, b.replayActor = "", UserActor
 		b.handoffs, b.messages, b.aliases = handed, queued, named
+		b.htmlMessages, b.htmlSendRate = pages, rates
 		b.composerPrompts, b.composerNotices = prompts, notices
 		b.scheduleComposerExpiry()
 		return err

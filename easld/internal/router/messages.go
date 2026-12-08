@@ -1,29 +1,55 @@
 package router
 
 import (
+	"math"
 	"regexp"
 	"time"
 
+	"github.com/twaldin/easl/easld/internal/api"
 	"github.com/twaldin/easl/easld/internal/board"
 	"github.com/twaldin/easl/easld/internal/model"
+	"github.com/twaldin/easl/easld/internal/swiftjson"
 )
 
 // Peer messages (docs/contracts.md, Peer messages): agent.prompt to a terminal whose
 // integration takes messages queues out of band (Board.QueueMessage), and that integration
 // takes them with agent.inbox. A port of ApiRouter.swift's queueMessage, inbox and their helpers.
 
-// inboxWaiter is an agent.inbox long poll waiting for a message to its terminal.
+// inboxWaiter is an agent.inbox long poll waiting for a message to its terminal, with that
+// request's capability (protocol, wakeOnly).
 type inboxWaiter struct {
-	id    any
-	conn  Conn
-	tile  string
-	timer *time.Timer
+	id       any
+	conn     Conn
+	tile     string
+	protocol int
+	wakeOnly bool
+	timer    *time.Timer
 }
 
-// messageHold names a message agent.inbox handed out: by terminal and id, since a sender's own
-// id (agent.prompt `message`) may name a message to each of several terminals.
+// messageHold names a delivery agent.inbox handed out: by terminal and id, since a sender's own
+// id (agent.prompt `message`) may name a message to each of several terminals, and by kind,
+// since a page message's notice and data are held and acked independently.
 type messageHold struct {
 	tile, message string
+	kind          holdKind
+}
+
+type holdKind int
+
+const (
+	holdOrdinary holdKind = iota
+	holdPageData
+	holdPageNotice
+)
+
+func holdOf(tile string, m board.Message, wakeOnly bool) messageHold {
+	switch {
+	case m.HTML == "":
+		return messageHold{tile, m.ID, holdOrdinary}
+	case wakeOnly:
+		return messageHold{tile, m.ID, holdPageNotice}
+	}
+	return messageHold{tile, m.ID, holdPageData}
 }
 
 // queueMessage is an out-of-band agent.prompt: queued for terminal, whose integration takes it
@@ -108,11 +134,10 @@ var messageIDPattern = regexp.MustCompile(`^msg_[A-Za-z0-9_-]{8,64}$`)
 
 // inbox is agent.inbox: a terminal's integration acks what it delivered, then takes what waits
 // for it (held by this connection until acked, offered again once it closes), or waits up to
-// waitMs for a message.
+// waitMs for a message. Ordinary messages go to every protocol; without wakeOnly, protocol ≥ 2
+// also reads page data, escaped and labeled; with wakeOnly, protocol ≥ 3 also takes ID-only
+// notices of gesture-authorized page messages, acked with noticeAck, which keeps their data.
 func (r *Router) inbox(id any, p map[string]any, c Conn) (any, error) {
-	if _, present := p["noticeAck"]; present {
-		return nil, invalid("unknown params noticeAck; easld does not support HTML submission notices")
-	}
 	tile, err := str(p, "tile")
 	if err != nil {
 		return nil, err
@@ -128,24 +153,71 @@ func (r *Router) inbox(id any, p map[string]any, c Conn) (any, error) {
 	if waitMs < 0 || waitMs > 60_000 {
 		return nil, invalid("waitMs is from 0 to 60000")
 	}
+	protocol := 1
+	if v, present := p["protocol"]; present && v != nil {
+		n, ok := v.(float64)
+		if !ok || n != math.Trunc(n) || n < math.MinInt64 || n >= math.MaxInt64 {
+			return nil, invalid("protocol must be a representable integer")
+		}
+		protocol = int(n)
+	}
+	if protocol < 1 {
+		return nil, invalid("protocol is at least 1")
+	}
+	if v, present := p["wakeOnly"]; present && v != nil {
+		if _, ok := v.(bool); !ok {
+			return nil, invalid("wakeOnly must be a boolean")
+		}
+	}
+	noticeAck, hasNoticeAck := p["noticeAck"]
+	if noticeAck != nil {
+		items, ok := noticeAck.([]any)
+		for _, x := range items {
+			if _, isString := x.(string); !isString {
+				ok = false
+			}
+		}
+		if !ok {
+			return nil, invalid("noticeAck must be an array of message ids")
+		}
+	}
+	wakeOnly := boolParam(p, "wakeOnly")
+	if hasNoticeAck && (!wakeOnly || protocol < board.PageNoticeProtocol) {
+		return nil, invalid("noticeAck requires wakeOnly: true and protocol ≥ %d", board.PageNoticeProtocol)
+	}
 	for hold, holder := range r.messageHolds {
 		if !holder.IsOpen() {
 			delete(r.messageHolds, hold)
 		}
 	}
+	delivered := false
 	if ack := strings_(p["ack"]); len(ack) > 0 {
+		delivered = len(b.AckMessages(ack, tile, false)) > 0
 		for _, message := range ack {
-			delete(r.messageHolds, messageHold{tile, message})
+			delete(r.messageHolds, messageHold{tile, message, holdOrdinary})
 		}
-		if len(b.AckMessages(ack, tile)) > 0 {
-			r.messagesDelivered(tile, b, boolParam(p, "started"))
+		if !wakeOnly && protocol >= board.PageDataProtocol {
+			delivered = len(b.AckMessages(ack, tile, true)) > 0 || delivered
+			for _, message := range ack {
+				delete(r.messageHolds, messageHold{tile, message, holdPageData})
+				delete(r.messageHolds, messageHold{tile, message, holdPageNotice})
+			}
 		}
 	}
-	offered := r.offer(tile, b, c)
+	if receipts := strings_(noticeAck); len(receipts) > 0 {
+		delivered = b.AckHTMLNotices(receipts, tile) || delivered
+		for _, message := range receipts {
+			delete(r.messageHolds, messageHold{tile, message, holdPageNotice})
+		}
+	}
+	if delivered {
+		r.messagesDelivered(tile, b, boolParam(p, "started"))
+	}
+	offered := r.offer(tile, b, c, protocol, wakeOnly)
 	if len(offered) > 0 || waitMs == 0 {
-		return r.inboxResult(offered, tile, b), nil
+		return r.inboxResult(offered, tile, b, c, wakeOnly), nil
 	}
-	w := &inboxWaiter{id: id, conn: c, tile: tile}
+	w := &inboxWaiter{id: id, conn: c, tile: tile, protocol: protocol, wakeOnly: wakeOnly}
 	r.inboxWaiters = append(r.inboxWaiters, w)
 	w.timer = time.AfterFunc(time.Duration(waitMs)*time.Millisecond, func() {
 		r.reg.Mu.Lock()
@@ -161,34 +233,70 @@ func (r *Router) inbox(id any, p map[string]any, c Conn) (any, error) {
 	return nil, nil
 }
 
-// offer is the messages for tile no open connection holds, now held by c; none while
-// agent.restart has a client kill and relaunch it (restarts).
-func (r *Router) offer(tile string, b *board.Board, c Conn) []board.Message {
+// offer is at most one inbox batch of the deliveries for tile that this request's capability
+// takes and no open connection holds, now held by c; none while agent.restart has a client
+// kill and relaunch it (restarts).
+func (r *Router) offer(tile string, b *board.Board, c Conn, protocol int, wakeOnly bool) []board.Message {
 	if _, restarting := r.restarts[tile]; restarting {
 		return nil
 	}
+	pending := b.Messages(tile)
+	if (wakeOnly && protocol >= board.PageNoticeProtocol) || (!wakeOnly && protocol >= board.PageDataProtocol) {
+		pending = b.PendingMessages(tile)
+	}
 	var free []board.Message
-	for _, m := range b.Messages(tile) {
-		if holder, held := r.messageHolds[messageHold{tile, m.ID}]; held && holder.IsOpen() {
+	for _, m := range pending {
+		if len(free) == board.InboxCount {
+			break
+		}
+		if wakeOnly && m.HTML != "" && !b.Notifies(m) {
+			continue
+		}
+		if holder, held := r.messageHolds[holdOf(tile, m, wakeOnly)]; held && holder.IsOpen() {
 			continue
 		}
 		free = append(free, m)
-		r.messageHolds[messageHold{tile, m.ID}] = c
+		r.messageHolds[holdOf(tile, m, wakeOnly)] = c
 	}
 	return free
 }
 
-func (r *Router) inboxResult(messages []board.Message, tile string, b *board.Board) map[string]any {
+// inboxResult renders what offer held for c: page messages as ID-only notices for a wakeOnly
+// request, as labeled data otherwise. A batch stops before it outgrows board.InboxBytes, and c
+// lets go of the rest, free for the next poll.
+func (r *Router) inboxResult(messages []board.Message, tile string, b *board.Board, c Conn, wakeOnly bool) map[string]any {
 	boards := r.reg.SortedBoards()
-	rendered := make([]any, len(messages))
+	rendered := make([]any, 0, len(messages))
+	size := len(`{"messages":[]}`)
 	for i, m := range messages {
-		rendered[i] = b.InboxMessage(m, tile, boards)
+		var item map[string]any
+		if wakeOnly && m.HTML != "" {
+			item = b.HTMLNotice(m)
+		} else {
+			item = b.InboxMessage(m, tile, boards)
+		}
+		encoded, _ := swiftjson.Encode(item, false, true)
+		// shortcut: an ordinary message too big for a batch alone still goes alone (easld doesn't
+		// cap agent.prompt's text at queueing as the app does); a page message always fits.
+		if len(rendered) > 0 && size+1+len(encoded) > board.InboxBytes {
+			for _, rest := range messages[i:] {
+				if hold := holdOf(tile, rest, wakeOnly); r.messageHolds[hold] == c {
+					delete(r.messageHolds, hold)
+				}
+			}
+			break
+		}
+		if len(rendered) > 0 {
+			size++
+		}
+		size += len(encoded)
+		rendered = append(rendered, item)
 	}
 	return map[string]any{"messages": rendered}
 }
 
-// serveInbox: a message reached tile's queue (or agent.restart let it go again), and the oldest
-// open long poll for it takes it.
+// serveInbox: a message reached tile's queue (or agent.restart let it go again), and each open
+// long poll for it, oldest first, takes what its capability takes and nobody holds.
 func (r *Router) serveInbox(tile string, b *board.Board) {
 	kept := r.inboxWaiters[:0]
 	for _, w := range r.inboxWaiters {
@@ -203,14 +311,20 @@ func (r *Router) serveInbox(tile string, b *board.Board) {
 	if _, restarting := r.restarts[tile]; restarting {
 		return
 	}
-	for i, w := range r.inboxWaiters {
+	for i := 0; i < len(r.inboxWaiters); {
+		w := r.inboxWaiters[i]
 		if w.tile != tile {
+			i++
+			continue
+		}
+		offered := r.offer(tile, b, w.conn, w.protocol, w.wakeOnly)
+		if len(offered) == 0 {
+			i++
 			continue
 		}
 		r.inboxWaiters = append(r.inboxWaiters[:i:i], r.inboxWaiters[i+1:]...)
 		w.timer.Stop()
-		w.conn.Send(okReply(w.id, r.inboxResult(r.offer(tile, b, w.conn), tile, b)))
-		return
+		w.conn.Send(okReply(w.id, r.inboxResult(offered, tile, b, w.conn, w.wakeOnly)))
 	}
 }
 
@@ -232,6 +346,46 @@ func (r *Router) messagesDelivered(tile string, b *board.Board, started bool) {
 	}
 }
 
+// htmlSend is canvasKit.send (HtmlChannel.send), the host's native page-data writer: page's
+// JSON payload is queued, escaped, as data for the agent terminal that created page, which
+// must still be a terminal whose integration takes page messages. mayStartTurn is true only
+// when the host consumed a fresh native gesture for this send; false stores inert data that
+// wakes nothing.
+func (r *Router) htmlSend(payload any, page string, b *board.Board, mayStartTurn bool, now time.Time) (map[string]any, error) {
+	encoded, err := swiftjson.Encode(payload, false, true)
+	if err != nil {
+		return nil, invalid("malformed message: the payload is not JSON")
+	}
+	if len(encoded) > board.HTMLPayloadBytes {
+		return nil, fail(api.CodeTooLarge, "message too large (%d bytes, limit %d)", len(encoded), board.HTMLPayloadBytes)
+	}
+	object, err := b.Object(page)
+	if err != nil {
+		return nil, err
+	}
+	creator := object.CreatedBy.Tile
+	if object.CreatedBy.Kind != "agent" {
+		return nil, fail(api.CodeUnavailable, "this tile was made by the user, so canvasKit.send has no agent terminal to send to")
+	}
+	terminal, ok := b.Objects()[creator]
+	switch {
+	case !ok:
+		return nil, fail(api.CodeUnavailable, "the terminal that created this page (%s) is gone", creator)
+	case terminal.Type != model.Terminal:
+		return nil, fail(api.CodeUnavailable, "the tile that created this page (%s) is not a terminal", creator)
+	case !board.TakesMessages(terminal):
+		return nil, fail(api.CodeUnavailable, "the agent in terminal %s that created this page takes no messages: it needs an integration that takes them (agent.report protocol ≥ 1)", creator)
+	case !board.TakesPageMessages(terminal):
+		return nil, fail(api.CodeUnavailable, "the agent in terminal %s that created this page does not take page messages: it needs an integration at protocol ≥ %d", creator, board.PageNoticeProtocol)
+	}
+	message := board.NewHTMLMessage(board.HTMLPayloadText(encoded), page, mayStartTurn, now)
+	if err := b.QueueHTMLMessage(message, creator, now); err != nil {
+		return nil, err
+	}
+	r.serveInbox(creator, b)
+	return map[string]any{"terminal": creator, "message": message.ID}, nil
+}
+
 // bounce: messages whose receiver's agent session ended before its integration took them
 // (Board.endAgentSession), never dropped silently. Each goes back to a sending terminal whose
 // integration takes messages, as a message from easl ("undelivered to bob@canvas: its first
@@ -246,7 +400,7 @@ func (r *Router) bounce(b *board.Board, bounce board.Bounce) {
 		receiver = bounce.Name + "@" + board.BoardName(b.Root())
 	}
 	for _, m := range bounce.Messages {
-		delete(r.messageHolds, messageHold{bounce.Tile, m.ID})
+		delete(r.messageHolds, messageHold{bounce.Tile, m.ID, holdOrdinary})
 		notice := "undelivered to " + receiver + ": " + board.Gist(m)
 		home, sent := r.reg.Containing(m.From)
 		if m.From != "" && sent {

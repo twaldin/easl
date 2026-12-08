@@ -1059,7 +1059,7 @@ func TestAMessageWhoseReceiversSessionEndsBounces(t *testing.T) {
 		t.Fatalf("still queued: %v", f.board.Messages(reviewer))
 	}
 
-	f.board.AckMessages([]string{back[0]["id"].(string)}, lead)
+	f.board.AckMessages([]string{back[0]["id"].(string)}, lead, false)
 	report(reviewer, "omp", 1.0)
 	f.result("agent.report_session", map[string]any{"tile": reviewer, "kind": "omp", "sessionId": "ses_1"})
 	for _, end := range []struct {
@@ -1078,7 +1078,7 @@ func TestAMessageWhoseReceiversSessionEndsBounces(t *testing.T) {
 		if got := texts(f.board.Messages(lead)); !reflect.DeepEqual(got, []string{"undelivered to reviewer@root: " + end.text}) {
 			t.Errorf("%s: %q", end.text, got)
 		}
-		f.board.AckMessages([]string{f.board.Messages(lead)[0].ID}, lead)
+		f.board.AckMessages([]string{f.board.Messages(lead)[0].ID}, lead, false)
 	}
 	// The same session reported again ends nothing.
 	report(reviewer, "omp", 1.0)
