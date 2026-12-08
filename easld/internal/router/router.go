@@ -68,9 +68,10 @@ type Router struct {
 	messageHolds map[messageHold]Conn
 	// inboxWaiters are agent.inbox long polls waiting for a message to their terminal.
 	inboxWaiters []*inboxWaiter
-	// admitted is the message agent.prompt queued as it serves the polls waiting for it, with
-	// the rendering it was admitted with, which they take as is (queueMessage).
-	admitted admittedMessage
+	// prepared are renderings made ahead, with their reads let go of the lock, that inboxResult
+	// takes as they are: agent.prompt's for the polls waiting for its message (queueMessage), a
+	// poll's own (readInbox). Nil otherwise.
+	prepared map[messageHold]preparedItem
 	// restarts: the terminals agent.restart is having a client kill and relaunch, each with
 	// the restart (a number from restartSeq) that holds it. Until it is done nothing reaches the
 	// terminal: agent.prompt is refused, agent.inbox offers nothing, another restart is refused.

@@ -107,6 +107,57 @@ func NoteLines(text string) []string {
 	return lines
 }
 
+// NoteLinesHead is NoteLines' first n lines and how many it has, read without splitting the
+// rest.
+func NoteLinesHead(text string, n int) ([]string, int) {
+	var head []string
+	pieces, start := 0, 0
+	for i := 0; ; {
+		j := strings.IndexByte(text[i:], '\n')
+		if j < 0 {
+			break
+		}
+		j += i
+		if j == 0 || text[j-1] != '\r' {
+			if pieces < n {
+				head = append(head, strings.TrimSuffix(text[start:j], "\r"))
+			}
+			pieces++
+			start = j + 1
+		}
+		i = j + 1
+	}
+	last := strings.TrimSuffix(text[start:], "\r")
+	if pieces > 0 && last == "" {
+		return head, pieces
+	}
+	if pieces < n {
+		head = append(head, last)
+	}
+	return head, pieces + 1
+}
+
+// FirstLineLF is SplitLFOmittingEmpty(text)'s first piece, found without splitting the rest;
+// ok false when it has none.
+func FirstLineLF(text string) (line string, ok bool) {
+	start := 0
+	for i := 0; ; {
+		j := strings.IndexByte(text[i:], '\n')
+		if j < 0 {
+			break
+		}
+		j += i
+		if j == 0 || text[j-1] != '\r' {
+			if j > start {
+				return text[start:j], true
+			}
+			start = j + 1
+		}
+		i = j + 1
+	}
+	return text[start:], start < len(text)
+}
+
 // SplitOnce is Swift's split(separator:maxSplits: 1) with empty pieces omitted.
 func SplitOnce(s string, sep byte) []string {
 	var out []string

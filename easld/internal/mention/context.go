@@ -512,8 +512,8 @@ func textAtCommit(file, commit string) (string, bool) {
 func noteLines(markdown, id string, limit, characters int, indent string) []string {
 	var lines []string
 	count := 0
-	source := measure.NoteLines(markdown)
-	for _, line := range source[:min(len(source), limit)] {
+	source, total := measure.NoteLinesHead(markdown, limit)
+	for _, line := range source {
 		// Counted only past what is left: a line that cannot fit is not counted through.
 		n := measure.CharCountUpTo(line, characters-count+1)
 		if count+n > characters {
@@ -522,8 +522,8 @@ func noteLines(markdown, id string, limit, characters int, indent string) []stri
 		lines = append(lines, indent+line)
 		count += n + 1
 	}
-	if len(source) > len(lines) {
-		lines = append(lines, fmt.Sprintf("%s… %d more lines (easl get %s)", indent, len(source)-len(lines), id))
+	if total > len(lines) {
+		lines = append(lines, fmt.Sprintf("%s… %d more lines (easl get %s)", indent, total-len(lines), id))
 	}
 	return lines
 }

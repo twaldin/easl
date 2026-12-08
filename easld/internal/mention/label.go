@@ -42,8 +42,8 @@ func title(o model.Object, b BoardView) string {
 		return s
 	}
 	if markdown, ok := str(o.Props, "markdown"); ok {
-		if lines := measure.SplitLFOmittingEmpty(markdown); len(lines) > 0 {
-			return lineTitle(lines[0], b)
+		if line, ok := measure.FirstLineLF(markdown); ok {
+			return lineTitle(line, b)
 		}
 	}
 	return ""
@@ -117,8 +117,8 @@ func Title(o model.Object) string {
 			return s
 		}
 		if markdown, ok := str(p, "markdown"); ok {
-			if lines := measure.SplitLFOmittingEmpty(markdown); len(lines) > 0 {
-				return PlainTextOfLine(lines[0])
+			if line, ok := measure.FirstLineLF(markdown); ok {
+				return PlainTextOfLine(line)
 			}
 		}
 		return ""

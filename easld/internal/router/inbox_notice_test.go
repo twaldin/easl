@@ -1362,6 +1362,49 @@ func TestALongUntitledNoteTitleIsItsWholeMarkdown(t *testing.T) {
 	}
 }
 
+// A 6 MiB note of many lines under a long markdown title renders with the lock held under 50 ms:
+// its title is found and its excerpt read without splitting every line.
+func TestAManyLineNoteStallsNothing(t *testing.T) {
+	f := newFixture(t)
+	host := f.namedTerminal("", "")
+	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
+	markdown := "[Runbook](https://example.com/" + strings.Repeat("a", 5000) + ")\n" + strings.Repeat("event: connected\n", (6<<20)/17)
+	note := idOf(f.result("object.create", note(900, map[string]any{"markdown": markdown})))
+	var reply map[string]any
+	stall := lockStall(f, host, func() {
+		reply = f.call("agent.prompt", map[string]any{"target": host, "text": "see", "from": "script", "mentions": []any{map[string]any{"object": note}}})
+	})
+	if reply["ok"] != true || len(f.board.Messages(host)) != 1 {
+		t.Fatalf("prompt %v", reply)
+	}
+	t.Logf("longest lock wait: %v", stall)
+	if stalled(stall) {
+		t.Fatalf("the note mention held the lock %v", stall)
+	}
+}
+
+// A poll that comes after the message was queued renders it with its long titles parsed outside
+// the lock, as the note reads at delivery.
+func TestALaterPollParsesLongTitlesOutsideTheLock(t *testing.T) {
+	f := newFixture(t)
+	host := f.namedTerminal("", "")
+	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
+	links := strings.Repeat(" [x](https://example.com/y)", (4<<20)/27)
+	note := idOf(f.result("object.create", note(900, map[string]any{"markdown": "Stale" + links})))
+	f.result("agent.prompt", map[string]any{"target": host, "text": "see", "from": "script", "mentions": []any{map[string]any{"object": note}}})
+	f.result("object.update", map[string]any{"id": note, "props": map[string]any{"markdown": "Fresh" + links}})
+	var reply map[string]any
+	stall := lockStall(f, host, func() { reply = f.call("agent.inbox", map[string]any{"tile": host}) })
+	encoded, _ := json.Marshal(reply)
+	if got := messagesOf(t, reply); len(got) != 1 || !strings.Contains(string(encoded), `\"Fresh x x`) {
+		t.Fatalf("the later poll: %.400s", encoded)
+	}
+	t.Logf("longest lock wait: %v", stall)
+	if stalled(stall) {
+		t.Fatalf("the later poll held the lock %v", stall)
+	}
+}
+
 // A blank sender label is told before the lock, however long it is, and refused whether the
 // prompt would be typed or queued.
 func TestABlankSenderLabelIsToldBeforeTheLock(t *testing.T) {
