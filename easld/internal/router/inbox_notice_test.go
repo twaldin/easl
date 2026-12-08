@@ -948,7 +948,7 @@ func promptWhileReading(f *fixture, path string, contents []byte, params map[str
 	}()
 	select {
 	case took := <-ran:
-		if took >= 50*time.Millisecond {
+		if stalled(took) {
 			f.t.Errorf("the calls meanwhile took %v", took)
 		}
 	case <-time.After(2 * time.Second):
@@ -1124,7 +1124,7 @@ func TestAnOversizedPromptIsRefusedWithoutAStall(t *testing.T) {
 	if code, message := errorOf(reply); code != "invalid_params" || !strings.Contains(message, "inbox batch limit") || len(f.board.Messages(host)) != 0 {
 		t.Fatalf("a 20 MiB prompt: %s %s", code, message)
 	}
-	if took >= 50*time.Millisecond {
+	if stalled(took) {
 		t.Fatalf("refusing a 20 MiB prompt held the lock %v", took)
 	}
 }
@@ -1246,14 +1246,16 @@ func TestDeletingAPageEndsAWaitItsGestureNoticeHeld(t *testing.T) {
 	}
 }
 
-// lockStall runs during while object.get of probe repeats, and is the longest one took: the
-// longest stretch during held the registry's lock.
+// lockStall runs during while object.get of probe repeats on a connection of its own, and is
+// the longest one took: the longest stretch during held the registry's lock.
 func lockStall(f *fixture, probe string, during func()) time.Duration {
 	done := make(chan struct{})
 	go func() {
 		during()
 		close(done)
 	}()
+	prober := &conn{}
+	defer prober.close()
 	var longest time.Duration
 	for {
 		select {
@@ -1262,13 +1264,18 @@ func lockStall(f *fixture, probe string, during func()) time.Duration {
 		default:
 		}
 		start := time.Now()
-		f.call("object.get", map[string]any{"id": probe})
+		f.router.HandleConn(map[string]any{"id": "probe", "method": "object.get", "params": map[string]any{"id": probe}}, prober)
 		longest = max(longest, time.Since(start))
 	}
 }
 
+// stalled: d breaks the 50 ms lock-hold bar. The race detector slows every line several times
+// over, so a race build logs latencies without holding them to the bar.
+func stalled(d time.Duration) bool { return !raceDetector && d >= 50*time.Millisecond }
+
 // Refusing what cannot fit a batch or a page payload holds the lock under 50 ms: a 20 MiB sender
-// label, a mention of a 16 MiB line or of 12 lines (60 MiB), a 20 MiB page send.
+// label, one padded with 16 MiB of spaces, a mention of a 16 MiB line or of 12 lines (60 MiB),
+// a 20 MiB page send.
 func TestOversizedPromptsAndPageSendsStallNothing(t *testing.T) {
 	f := newFixture(t)
 	host, page := f.pageHost(3, map[string]any{"html": "<p>x</p>"})
@@ -1289,6 +1296,9 @@ func TestOversizedPromptsAndPageSendsStallNothing(t *testing.T) {
 		"label": func() (string, string) {
 			return errorOf(f.call("agent.prompt", map[string]any{"target": host, "text": "ping", "from": huge}))
 		},
+		"padded label": func() (string, string) {
+			return errorOf(f.call("agent.prompt", map[string]any{"target": host, "text": "ping", "from": "x" + strings.Repeat(" ", 16<<20)}))
+		},
 		"line":  mentioning(1),
 		"lines": mentioning(12),
 		"page": func() (string, string) {
@@ -1302,15 +1312,66 @@ func TestOversizedPromptsAndPageSendsStallNothing(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			var code, message string
 			stall := lockStall(f, page, func() { code, message = refuse() })
-			want := map[string]string{"label": "invalid_params", "line": "invalid_params", "lines": "invalid_params", "page": "too_large"}[name]
+			want := map[string]string{"label": "invalid_params", "padded label": "invalid_params", "line": "invalid_params", "lines": "invalid_params", "page": "too_large"}[name]
 			if code != want || len(f.board.Messages(host)) != 0 || len(f.board.HTMLMessages(host)) != 0 {
 				t.Fatalf("%s %s", code, message)
 			}
 			t.Logf("longest lock wait while refusing: %v", stall)
-			if stall >= 50*time.Millisecond {
+			if stalled(stall) {
 				t.Fatalf("refusing it held the lock %v", stall)
 			}
 		})
+	}
+}
+
+// A note mention with one 6 MiB line counts that line's characters only up to the excerpt's
+// budget: the prompt queues, the lock held under 50 ms.
+func TestANoteWithAHugeLineStallsNothing(t *testing.T) {
+	f := newFixture(t)
+	host := f.namedTerminal("", "")
+	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
+	note := idOf(f.result("object.create", note(900, map[string]any{"markdown": "# t\n" + strings.Repeat("é", 3<<20)})))
+	var reply map[string]any
+	stall := lockStall(f, host, func() {
+		reply = f.call("agent.prompt", map[string]any{"target": host, "text": "see", "from": "script", "mentions": []any{map[string]any{"object": note}}})
+	})
+	if reply["ok"] != true || len(f.board.Messages(host)) != 1 {
+		t.Fatalf("prompt %v", reply)
+	}
+	t.Logf("longest lock wait: %v", stall)
+	if stalled(stall) {
+		t.Fatalf("the note mention held the lock %v", stall)
+	}
+}
+
+// A code mention's path in a sibling worktree is labelled from that worktree's `.git` with the
+// lock let go.
+func TestASiblingWorktreePathIsLabelledOutsideTheRegistryLock(t *testing.T) {
+	f := newFixture(t)
+	host := f.namedTerminal("", "")
+	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
+	sibling := filepath.Join(filepath.Dir(f.board.Root()), "sibling")
+	if err := os.MkdirAll(sibling, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitFile := filepath.Join(sibling, ".git")
+	link := []byte("gitdir: " + filepath.Join(sibling, "gitdir") + "\n")
+	for path, contents := range map[string][]byte{gitFile: link, filepath.Join(sibling, "b.go"): []byte("package b\n")} {
+		if err := os.WriteFile(path, contents, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	code := idOf(f.result("object.create", map[string]any{"type": "code", "props": map[string]any{"path": filepath.Join(sibling, "b.go")},
+		"frame": map[string]any{"x": 900.0, "y": 0.0, "w": 400.0, "h": 200.0}}))
+	reply := promptWhileReading(f, gitFile, link, map[string]any{
+		"target": host, "text": "see the sibling", "from": "script", "mentions": []any{map[string]any{"object": code, "lines": map[string]any{"start": 1.0, "end": 1.0}}},
+	}, func() {
+		if got := f.call("object.get", map[string]any{"id": host}); got["ok"] != true {
+			t.Errorf("object.get meanwhile: %v", got)
+		}
+	})
+	if reply["ok"] != true || len(f.board.Messages(host)) != 1 {
+		t.Fatalf("prompt %v, queued %d", reply, len(f.board.Messages(host)))
 	}
 }
 

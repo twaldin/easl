@@ -99,7 +99,7 @@ func (r *Router) queueMessage(text string, terminal model.Object, b *board.Board
 			targets[i] = target
 		}
 		if reads.Complete() {
-			attached, err := b.MessageMentions(targets)
+			attached, err := b.MessageMentions(targets, reads)
 			if err != nil {
 				return nil, err
 			}

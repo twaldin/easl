@@ -343,6 +343,15 @@ func liveRoot(ref string, b BoardView) liveRead {
 	})
 }
 
+// pathLabel is measure.PathLabel (an absolute path's worktree, from its `.git`), read through
+// Reads.
+func pathLabel(path string, b BoardView) string {
+	if !strings.HasPrefix(path, "/") {
+		return path
+	}
+	return read(b, readKey{kind: readPathLabel, path: path}, func() string { return measure.PathLabel(path) })
+}
+
 // read is fetch's value for k. Through Reading it reads nothing: it serves what the Reads
 // hold and notes what they lack (the zero T until then).
 func read[T any](b BoardView, k readKey, fetch func() T) T {
@@ -377,6 +386,7 @@ const (
 	readCode readKind = iota
 	readImage
 	readLive
+	readPathLabel
 )
 
 type readKey struct {
@@ -503,7 +513,8 @@ func noteLines(markdown, id string, limit, characters int, indent string) []stri
 	count := 0
 	source := measure.NoteLines(markdown)
 	for _, line := range source[:min(len(source), limit)] {
-		n := measure.CharCount(line)
+		// Counted only past what is left: a line that cannot fit is not counted through.
+		n := measure.CharCountUpTo(line, characters-count+1)
 		if count+n > characters {
 			break
 		}

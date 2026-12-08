@@ -238,7 +238,7 @@ func label(t Target, b BoardView) string {
 	objects := b.Objects()
 	switch t.Kind {
 	case "code":
-		location := measure.PathLabel(t.Path) + ":" + lineSpan(t.Lines)
+		location := pathLabel(t.Path, b) + ":" + lineSpan(t.Lines)
 		if t.Side != nil && *t.Side == "old" {
 			location += " (old)"
 		}
@@ -291,7 +291,7 @@ func label(t Target, b BoardView) string {
 		}
 		return itoa(len(t.Objects)) + " objects"
 	case "image":
-		return measure.PathLabel(t.Path) + " at (" + itoa(t.X) + ", " + itoa(t.Y) + ")"
+		return pathLabel(t.Path, b) + " at (" + itoa(t.X) + ", " + itoa(t.Y) + ")"
 	case "note":
 		note := t.Object
 		if tile, ok := objects[t.Object]; ok {
@@ -309,7 +309,7 @@ func label(t Target, b BoardView) string {
 		}
 		name := Title(object)
 		if object.Type == model.Code {
-			name = measure.PathLabel(name)
+			name = pathLabel(name, b)
 		}
 		if name == string(object.Type) {
 			return name
@@ -317,7 +317,7 @@ func label(t Target, b BoardView) string {
 		return string(object.Type) + " " + clip(name, 28)
 	case "console":
 		out := t.Entry.Noun() + " \"" + clip(t.Entry.Text, 32) + "\""
-		if s := t.Entry.ShortSource(); s != nil {
+		if s := t.Entry.ShortSource(b); s != nil {
 			out += " · " + *s
 		}
 		return out

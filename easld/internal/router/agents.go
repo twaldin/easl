@@ -725,7 +725,9 @@ func (r *Router) executePrompt(p map[string]any) (any, error) {
 	label := ""
 	if value, present := p["from"]; present && value != nil {
 		s, ok := value.(string)
-		if !ok || measure.TrimWS(s) == "" {
+		// A label longer than a batch is not scanned: queueMessage refuses it by its length, and
+		// typed delivery carries no label.
+		if !ok || (len(s) <= board.InboxBytes && measure.TrimWS(s) == "") {
 			return nil, invalid("from is a sender label such as \"machine-watch\"")
 		}
 		label = s

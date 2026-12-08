@@ -498,8 +498,13 @@ func (b *Board) QueueMessage(m Message, terminal string) error {
 }
 
 // MessageMentions are the mentions targets name as a message carries them: one each, in order
-// (a target given twice once), every object on this board.
-func (b *Board) MessageMentions(targets []map[string]any) ([]model.Mention, error) {
+// (a target given twice once), every object on this board. Their labels read through reads
+// (mention.Reading), when given.
+func (b *Board) MessageMentions(targets []map[string]any, reads *mention.Reads) ([]model.Mention, error) {
+	var view mention.BoardView = b
+	if reads != nil {
+		view = mention.Reading(b, reads)
+	}
 	var mentions []model.Mention
 	for _, target := range targets {
 		duplicate := false
@@ -516,7 +521,7 @@ func (b *Board) MessageMentions(targets []map[string]any) ([]model.Mention, erro
 				return nil, NotFound("object %s", id)
 			}
 		}
-		mentions = append(mentions, model.Mention{ID: model.NewID("men"), Target: target, Label: mention.Label(target, b), StagedAt: time.Now()})
+		mentions = append(mentions, model.Mention{ID: model.NewID("men"), Target: target, Label: mention.Label(target, view), StagedAt: time.Now()})
 	}
 	return mentions, nil
 }

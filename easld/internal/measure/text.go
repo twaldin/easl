@@ -23,6 +23,16 @@ func Chars(s string) []string {
 // CharCount is String.count.
 func CharCount(s string) int { return uniseg.GraphemeClusterCount(s) }
 
+// CharCountUpTo is min(String.count, limit): it stops counting at limit.
+func CharCountUpTo(s string, limit int) int {
+	n, state := 0, -1
+	for len(s) > 0 && n < limit {
+		_, s, _, state = uniseg.FirstGraphemeClusterInString(s, state)
+		n++
+	}
+	return n
+}
+
 // CharPrefix is String(s.prefix(n)).
 func CharPrefix(s string, n int) string {
 	if n <= 0 {
