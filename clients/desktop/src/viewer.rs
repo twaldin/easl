@@ -1,7 +1,7 @@
 use crate::{Launch, Source};
 use easl_desktop::{
-    Ask, BoardObject, BoardUpdate, Camera, Frame, Kind, Scene, TransportError, follow_board,
-    read_reply,
+    Ask, AskContext, BoardObject, BoardUpdate, Camera, Frame, Kind, Scene, TransportError,
+    follow_board, read_reply,
 };
 use gpui::{
     App, Context, Div, Entity, FocusHandle, MouseButton, Pixels, Point, Render, ScrollHandle,
@@ -219,7 +219,7 @@ fn card(object: &BoardObject, frame: Frame, zoom: f64, selected: bool) -> Div {
             .w(pixels(frame.w.max(1.)))
             .h(pixels(frame.h.max(1.)))
             .border_1()
-            .border_color(rgb(DRAWING));
+            .border_color(rgb(if selected { ACCENT } else { DRAWING }));
     }
     let mut card = positioned
         .w(pixels(frame.w))
@@ -282,60 +282,95 @@ fn short_line(text: &str) -> String {
         .collect()
 }
 
-/// The highlighted ask's options, the recommended one outlined, and when it stops waiting.
-fn ask_detail(ask: &Ask) -> Option<Div> {
-    if ask.options.is_empty() && ask.expires_at.is_none() {
-        return None;
-    }
-    let note = |text: String| {
-        div()
-            .truncate()
-            .text_size(px(11.))
-            .text_color(rgb(MUTED))
-            .child(text)
-    };
-    let options = ask.options.iter().map(|option| {
-        div()
-            .px_2()
-            .py_1()
-            .rounded(px(6.))
-            .border_1()
-            .border_color(rgb(if option.recommended { ACCENT } else { 0x212631 }))
-            .bg(rgb(0x212631))
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(div().truncate().child(short_line(&option.label)))
-                    .when(option.recommended, |line| {
-                        line.child(
-                            div()
-                                .flex_none()
-                                .text_size(px(11.))
-                                .text_color(rgb(ACCENT))
-                                .child("Recommended"),
-                        )
-                    }),
-            )
-            .children(option.why.as_deref().map(|why| note(short_line(why))))
-    });
-    Some(
-        div()
-            .pt_2()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .text_size(px(12.))
-            .children(options)
-            .children(
-                ask.expires_at
-                    .as_deref()
-                    .map(|at| note(format!("Expires {}", short_line(at)))),
-            ),
-    )
-}
-
 impl Viewer {
+    /// The highlighted ask's options, expiry, and context references.
+    fn ask_detail(&self, ask: &Ask, cx: &mut Context<Self>) -> Option<Div> {
+        if ask.options.is_empty() && ask.expires_at.is_none() && ask.context.is_empty() {
+            return None;
+        }
+        let note = |text: String| {
+            div()
+                .truncate()
+                .text_size(px(11.))
+                .text_color(rgb(MUTED))
+                .child(text)
+        };
+        let options = ask.options.iter().map(|option| {
+            div()
+                .px_2()
+                .py_1()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(rgb(if option.recommended { ACCENT } else { 0x212631 }))
+                .bg(rgb(0x212631))
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(div().truncate().child(short_line(&option.label)))
+                        .when(option.recommended, |line| {
+                            line.child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(ACCENT))
+                                    .child("Recommended"),
+                            )
+                        }),
+                )
+                .children(option.why.as_deref().map(|why| note(short_line(why))))
+        });
+        let context = ask.context.iter().map(|item| {
+            let (label, target) = match item {
+                AskContext::Object(id) => (id, self.context_frame(id).map(|_| id.clone())),
+                AskContext::Text(text) => (text, None),
+            };
+            div()
+                .rounded(px(4.))
+                .px_2()
+                .bg(rgb(HEADER))
+                .text_size(px(11.))
+                .text_color(rgb(if target.is_some() { ACCENT } else { MUTED }))
+                .when(target.is_some(), |chip| chip.cursor_pointer())
+                .when(target.is_none(), |chip| {
+                    chip.cursor(gpui::CursorStyle::Arrow)
+                })
+                .child(div().truncate().child(short_line(label)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |viewer, _, window, cx| {
+                        // A chip press must not activate the surrounding ask row.
+                        cx.stop_propagation();
+                        if let Some((id, frame)) = target
+                            .as_ref()
+                            .and_then(|id| Some((id, viewer.context_frame(id)?)))
+                        {
+                            if viewer.selection.as_ref() != Some(id) {
+                                viewer.selection = Some(id.clone());
+                            }
+                            viewer.camera.center_on(frame, viewer.viewport(window));
+                            cx.notify();
+                        }
+                    }),
+                )
+        });
+        Some(
+            div()
+                .pt_2()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .text_size(px(12.))
+                .children(options)
+                .children(
+                    ask.expires_at
+                        .as_deref()
+                        .map(|at| note(format!("Expires {}", short_line(at)))),
+                )
+                .children(context),
+        )
+    }
+
     fn read_error(err: TransportError) -> String {
         eprintln!("board.get failed: {err}");
         err.to_string()
@@ -480,6 +515,15 @@ impl Viewer {
         }
     }
 
+    fn context_frame(&self, id: &str) -> Option<Frame> {
+        self.scene
+            .as_ref()?
+            .objects
+            .iter()
+            .find(|object| object.id == id)?
+            .drawable_frame()
+    }
+
     fn key_down(
         &mut self,
         event: &gpui::KeyDownEvent,
@@ -489,9 +533,15 @@ impl Viewer {
         let Some(key) = shortcut(&event.keystroke) else {
             return;
         };
+        if key == "space" {
+            // Pressing Space only changes how the next drag behaves.
+            if !self.space_down {
+                self.space_down = true;
+            }
+            return;
+        }
         let viewport = self.viewport(window);
         match key {
-            "space" => self.space_down = true,
             key @ ("1" | "2" | "3" | "4") => {
                 self.camera.zoom_to(
                     Camera::ZOOM_PRESETS[usize::from(key.as_bytes()[0] - b'1')],
@@ -692,7 +742,7 @@ impl Viewer {
                             line.child(div().flex_none().child("off-canvas"))
                         }),
                 )
-                .when(focused, |row| row.children(ask_detail(ask)))
+                .when(focused, |row| row.children(self.ask_detail(ask, cx)))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |viewer, _, window, cx| {
@@ -800,7 +850,7 @@ impl Render for Viewer {
             .track_focus(&self.keyboard)
             .on_key_down(cx.listener(Self::key_down))
             .on_key_up(cx.listener(|viewer, event: &gpui::KeyUpEvent, _, _| {
-                if event.keystroke.key == "space" {
+                if event.keystroke.key == "space" && viewer.space_down {
                     viewer.space_down = false;
                 }
             }))
@@ -917,6 +967,7 @@ mod tests {
             model: None,
             frame,
             options: vec![],
+            context: vec![],
             expires_at: None,
         }
     }

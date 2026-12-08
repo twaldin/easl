@@ -51,6 +51,7 @@ struct Waiting {
     /// `name@host` or `name`.
     name: Option<String>,
     options: Vec<AskOption>,
+    context: Vec<AskContext>,
     expires_at: Option<String>,
 }
 
@@ -166,6 +167,8 @@ struct Props<'a> {
     options: Option<&'a RawValue>,
     #[serde(borrow)]
     recommended: Option<&'a RawValue>,
+    #[serde(borrow)]
+    context: Option<&'a RawValue>,
     #[serde(borrow, rename = "expiresAt")]
     expires_at: Option<&'a RawValue>,
 }
@@ -209,7 +212,7 @@ impl Props<'_> {
         ))
     }
 
-    /// A waiting question's asker, options and expiry or a terminal agent's model, for Needs you.
+    /// A waiting question's details or a terminal agent's model, for Needs you.
     /// A malformed value is left out and never fails the snapshot.
     fn needs_you(&self, kind: &Kind, archived: bool) -> (Option<Waiting>, Option<String>) {
         fn parse<T: DeserializeOwned>(value: Option<&RawValue>) -> Option<T> {
@@ -253,7 +256,13 @@ impl Props<'_> {
                     tile: text(&asker, "tile"),
                     name,
                     options,
-                    expires_at: parse(self.expires_at),
+                    context: parse::<Vec<Value>>(self.context)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter_map(AskContext::from_value)
+                        .collect(),
+                    expires_at: parse::<String>(self.expires_at)
+                        .filter(|text| validate_rfc3339(text).is_some()),
                 };
                 (Some(waiting), None)
             }
@@ -263,6 +272,58 @@ impl Props<'_> {
             }
             _ => (None, None),
         }
+    }
+}
+
+// Keep the host's original spelling for display.
+fn validate_rfc3339(text: &str) -> Option<()> {
+    fn decimal(bytes: &[u8]) -> Option<u32> {
+        bytes.iter().try_fold(0, |n, &digit| {
+            digit
+                .is_ascii_digit()
+                .then(|| n * 10 + u32::from(digit - b'0'))
+        })
+    }
+
+    let (stamp, zone) = text.as_bytes().split_at_checked(19)?;
+    if [stamp[4], stamp[7], stamp[10], stamp[13], stamp[16]] != *b"--T::" {
+        return None;
+    }
+    let year = decimal(&stamp[..4])?;
+    let leap_year =
+        year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+    let days = match decimal(&stamp[5..7])? {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap_year => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if !(1..=days).contains(&decimal(&stamp[8..10])?)
+        || decimal(&stamp[11..13])? >= 24
+        || decimal(&stamp[14..16])? >= 60
+        || decimal(&stamp[17..19])? >= 60
+    {
+        return None;
+    }
+    let zone = if let Some(fraction) = zone.strip_prefix(b".") {
+        let digits = fraction
+            .iter()
+            .take_while(|digit| digit.is_ascii_digit())
+            .count();
+        if digits == 0 {
+            return None;
+        }
+        &fraction[digits..]
+    } else {
+        zone
+    };
+    match zone {
+        b"Z" => Some(()),
+        [b'+' | b'-', _, _, b':', _, _] => {
+            (decimal(&zone[1..3])? < 24 && decimal(&zone[4..])? < 60).then_some(())
+        }
+        _ => None,
     }
 }
 
@@ -390,6 +451,8 @@ pub struct Ask {
     pub frame: Option<Frame>,
     /// In the asker's order.
     pub options: Vec<AskOption>,
+    /// In the asker's order.
+    pub context: Vec<AskContext>,
     /// When the ask stops waiting, as the host wrote it (RFC 3339).
     pub expires_at: Option<String>,
 }
@@ -401,6 +464,70 @@ pub struct AskOption {
     /// The asker's case for it.
     pub why: Option<String>,
     pub recommended: bool,
+}
+
+/// A reference in the highlighted ask. Only an object ID can jump within the viewer.
+#[derive(Debug, PartialEq)]
+pub enum AskContext {
+    Object(String),
+    Text(String),
+}
+
+impl AskContext {
+    fn from_value(item: Value) -> Option<Self> {
+        let Value::Object(mut fields) = item else {
+            return None;
+        };
+        let lines = fields.remove("lines");
+        if fields.len() != 1 {
+            return None;
+        }
+        let (kind, Value::String(mut text)) = fields.into_iter().next()? else {
+            return None;
+        };
+        if text.is_empty() {
+            return None;
+        }
+        match (kind.as_str(), lines) {
+            ("object", None) => {
+                // The host's ID pattern also matches before a final line terminator.
+                let id = text
+                    .strip_suffix("\r\n")
+                    .or_else(|| {
+                        text.strip_suffix([
+                            '\n', '\r', '\x0b', '\x0c', '\u{85}', '\u{2028}', '\u{2029}',
+                        ])
+                    })
+                    .unwrap_or(&text);
+                let (prefix, suffix) = id.split_once('_')?;
+                (!prefix.is_empty()
+                    && prefix.bytes().all(|byte| byte.is_ascii_lowercase())
+                    && !suffix.is_empty()
+                    && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+                .then_some(Self::Object(text))
+            }
+            ("url" | "path", None) => Some(Self::Text(text)),
+            ("path", Some(Value::Object(lines))) if lines.len() == 2 => {
+                let start = lines.get("start")?.as_f64()?;
+                let end = lines.get("end")?.as_f64()?;
+                if start.fract() != 0.
+                    || end.fract() != 0.
+                    || start < 1.
+                    || end < start
+                    || end > (i64::MAX / 2) as f64
+                {
+                    return None;
+                }
+                use fmt::Write as _;
+                let _ = write!(text, ":{}", start as i64);
+                if start != end {
+                    let _ = write!(text, "-{}", end as i64);
+                }
+                Some(Self::Text(text))
+            }
+            _ => None,
+        }
+    }
 }
 
 impl Scene {
@@ -446,6 +573,7 @@ impl Scene {
                     model: terminal.and_then(|terminal| terminal.model.clone()),
                     frame: object.drawable_frame(),
                     options: waiting.options,
+                    context: waiting.context,
                     expires_at: waiting.expires_at,
                 }
             })
@@ -575,4 +703,42 @@ where
         }
     }
     deserializer.deserialize_map(ObjectVisitor(PhantomData))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_rfc3339;
+
+    #[test]
+    fn expiry_requires_an_rfc3339_calendar_date_clock_and_zone() {
+        for valid in [
+            "2999-01-01T00:00:00Z",
+            "2000-02-29T23:59:59.12345678901+05:30",
+            "2026-11-30T12:34:56-03:30",
+        ] {
+            assert!(validate_rfc3339(valid).is_some(), "{valid}");
+        }
+        for invalid in [
+            "",
+            "tomorrow",
+            "2026-01-01",
+            "2026-01-01 00:00:00Z",
+            "1900-02-29T00:00:00Z",
+            "2026-04-31T00:00:00Z",
+            "2026-13-01T00:00:00Z",
+            "2026-01-00T00:00:00Z",
+            "2026-01-01T24:00:00Z",
+            "2026-01-01T00:60:00Z",
+            "2026-01-01T00:00:60Z",
+            "2026-01-01T00:00:00.Z",
+            "2026-01-01T00:00:00",
+            "2026-01-01T00:00:00+24:00",
+            "2026-01-01T00:00:00-03:60",
+            "2026-01-01T00:00:00+0530",
+            "2026-01-01T00:00:00Z\n",
+            "2026-01-01T00:00:éZ",
+        ] {
+            assert!(validate_rfc3339(invalid).is_none(), "{invalid:?}");
+        }
+    }
 }

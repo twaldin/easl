@@ -4,6 +4,7 @@
 import argparse
 from contextlib import ExitStack, contextmanager
 import hashlib
+from itertools import groupby
 import json
 import math
 import os
@@ -1126,21 +1127,31 @@ def ask(id, frame, question, options, recommended=None, **props):
                 options=[dict(id=key, label=label, **({"why": why} if why else {})) for key, label, why in options])
 
 
+DRAWER_CONTEXT = [
+    {"object": "obj_builder"},
+    {"object": "obj_missing"},
+    {"url": "https://example.com/releases/drawer/context/check-the-live-render"},
+    {"path": "clients/desktop/tests/documents/long-context-reference.md", "lines": {"start": 12, "end": 29}},
+]
+
+
 DRAWER_CARDS = [
-    card("obj_builder", "terminal", (0, 0, 460, 240), 1, 1, title="Builder",
+    card("obj_builder", "terminal", (0, 0, 360, 240), 1, 1, title="Builder",
          agent={"kind": "fixture", "model": "fixture/model"}),
     ask("obj_ship", (0, 300, 460, 344), "Ship the drawer?",
         [("now", "Ship now", "The fix is small and green"), ("later", "After the freeze", "Friday is the cutoff"),
-         ("never", "Never", None)], "now", asker={"tile": "obj_builder"}),
+         ("never", "Never", None)], "now", asker={"tile": "obj_builder"},
+        context=DRAWER_CONTEXT),
     ask("obj_badge", (600, 300, 460, 294), "Pick the badge color?",
         [("accent", "Accent blue", None), ("muted", "Muted grey", None)], "muted",
-        asker={"name": "cos", "host": "mini"}),
+        asker={"name": "cos", "host": "mini"}, expiresAt="2999-02-30T00:00:00Z"),
     ask("obj_archive", (0, 700, 460, 244), "Archive the old tiles?", [("archive", "Archive", None)],
         asker={"name": "Janitor"}),
     ask("obj_merge", (600, 700, 460, 294), "Merge #31 before the perf lane lands on main?",
         [("yes", "Yes, merge it now while every check is green and the diff is small",
           "Every check passed on the last full run of the suite"), ("no", "No", None)], "yes",
-        asker={"name": "Reviewer"}, expiresAt="2999-01-01T00:00:00Z"),
+        asker={"name": "Reviewer"}, expiresAt="2999-01-01T00:00:00.125-05:30",
+        context=[{"path": "ignored", "lines": {"start": 4, "end": 2}}, *DRAWER_CONTEXT]),
     *(ask(f"obj_later_{n}", (600 * (n % 2), 1100 + 300 * n, 460, 194), f"Later question {n}?",
           [("ok", "Okay", None)], asker={"name": "Queue"}) for n in range(1, 7)),
 ]
@@ -1152,6 +1163,17 @@ DRAWER_DETAIL = {
     "obj_merge": ([(True, True), (False, False)], True),
     "later": ([(False, False)], False),
 }
+
+
+def ends_with_ellipsis(image, bounds):
+    ink = image.crop(bounds)
+    columns = [{y for y in range(ink.height) if min(ink.getpixel((x, y))) >= 105}
+               for x in range(ink.width)]
+    marks = [set().union(*rows) for inked, rows in groupby(columns, bool) if inked]
+    if len(marks) < 3:
+        return False
+    dots = set.union(*marks[-3:])
+    return max(dots) - min(dots) <= 2
 
 
 def drawer_state(window, image):
@@ -1210,9 +1232,24 @@ def drawer_state(window, image):
         options.append(dict(top=y0, bottom=y1, recommended=outlined[0], lines=lines, badge_x=badge_x,
                             badge_ink=len(badge), label_ink=bright_pixels(image, (x0, label[0], badge_x - 4, label[1])),
                             why_ink=bright_pixels(image, (x0, lines[1][0], x1, lines[1][1])) if len(lines) > 1 else 0))
-    after = (left + 21, (boxes[-1][1] if boxes else top + 40) + 2, width - 22, end - 4)
+    after_options = (boxes[-1][1] if boxes else top + 40) + 2
+    chips, run = [], None
+    for y in range(after_options, end):
+        inside = match(image.getpixel((left + 25, y)), "header")
+        if inside and run is None:
+            run = y
+        elif not inside and run is not None:
+            label = (left + 28, run, width - 28, y)
+            ink = image.crop(label)
+            chips.append(dict(click=[left + 36, (run + y) // 2], bounds=list(label),
+                              ink=sum(min(rgb) >= 125 for rgb in ink.getdata()),
+                              accent=sum(match(rgb, "selected") for rgb in ink.getdata())))
+            run = None
+    expiry_end = chips[0]["bounds"][1] - 2 if chips else end - 4
+    after = (left + 21, after_options, width - 22, expiry_end)
     return dict(rows=[[top, end] for top, end, _ in rows], focused=focused[0], question=list(question),
                 options=options, expiry_ink=bright_pixels(image, after) if after[1] < after[3] else 0,
+                context=chips, expiry_box=list(after),
                 selected=[index for index, (top, end, _) in enumerate(rows)
                           if match(image.getpixel((left + 12, (top + end) // 2)), "selected")])
 
@@ -1293,6 +1330,16 @@ def prove_drawer(box, viewer, easld, receipt):
                     require(len(drawn["lines"]) == 1 + why and (drawn["why_ink"] >= 10) == why,
                             f"{detail}: option reason drawn wrong: {drawn}")
                 require((state["expiry_ink"] >= 10) == expiry, f"{detail}: expiry drawn wrong: {state}")
+                expected_chips = [True, False, False, False] if detail in ("obj_ship", "obj_merge") else []
+                require(len(state["context"]) == len(expected_chips),
+                        f"{detail}: wrong number of context chips: {state['context']}")
+                for chip, active in zip(state["context"], expected_chips):
+                    require(chip["ink"] >= 10 and (chip["accent"] >= 10) == active,
+                            f"{detail}: context label or link not drawn correctly: {chip}")
+                if window.width == 220 and expected_chips:
+                    for chip in state["context"][2:]:
+                        require(ends_with_ellipsis(image, chip["bounds"]),
+                                f"{detail}: long context label does not end with an ellipsis: {chip}")
                 if other_ask_than is not None:
                     before = shots[other_ask_than]
                     require(ImageChops.difference(image.crop(state["question"]),
@@ -1304,12 +1351,12 @@ def prove_drawer(box, viewer, easld, receipt):
                             f"canvas changed since {same_canvas_as}")
                 if outline is not None:
                     bounds = canvas_outline(image, crop[2], crop[3])
-                    require(bounds is not None, "no selected ask on the canvas")
+                    require(bounds is not None, "no selected object on the canvas")
                     left, top, right, bottom = bounds
                     center = ((left + right) / 2, (top + bottom) / 2)
                     require(abs(right - left - outline) <= 2 and abs(center[0] - crop[2] / 2) <= 1.5 and
                             abs(center[1] - crop[3] / 2) <= 1.5,
-                            f"selected ask outline {bounds} is not centered beside the drawer")
+                            f"selected object outline {bounds} is not centered beside the drawer")
                     state["outline"] = bounds
                 return dict(detail=detail, **state)
             return check
@@ -1337,6 +1384,21 @@ def prove_drawer(box, viewer, easld, receipt):
              "ctrl+h", "ctrl+n", "alt+n", "super+q", "ctrl+q", "alt+Home", "ctrl+1", "alt+Right",
              "shift+h", "shift+q", "shift+Home", "shift+3", "shift+Right", "shift+Down", "h")
         settled("03-chords-ignored-h-opens")
+
+        def click_chip(chip):
+            nonlocal started
+            started = time.monotonic()
+            window.xdo("mousemove", "--window", window.id, *chip["click"], "click", 1)
+
+        drawable, *inert = receipt["frames"]["03-chords-ignored-h-opens"]["context"]
+        for chip in inert:
+            click_chip(chip)
+        step("03a-inert-context", drawer(0, "obj_ship", same_canvas_as="03-chords-ignored-h-opens"))
+        settled("03a-inert-context")
+        click_chip(drawable)
+        step("03b-context-centers-target", drawer(0, "obj_ship", outline=90))
+        require(rpc(endpoint, "board.get", board=board) == snapshot, "context clicks changed the board")
+
         step("04-up-wraps-scrolls", drawer(None, "later", last=True), "Up")
         host_cancels("obj_later_6")
         step("05-live-removal-last-clamps", drawer(None, "later", last=True, other_ask_than="04-up-wraps-scrolls"))
