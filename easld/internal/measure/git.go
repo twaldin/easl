@@ -144,27 +144,18 @@ func RunGitContext(parent context.Context, args []string, dir string, allowed []
 			<-drained
 		}
 	}
-	var observed bool
 	select {
-	case observed = <-exited:
+	case observed := <-exited:
+		if !observed {
+			pollExit(ctx, cmd.Process.Pid, kill)
+		}
 	case <-ctx.Done():
 		kill()
-		observed = <-exited
-	}
-	if observed {
-		err = cmd.Wait()
-	} else {
-		// git's exit could not be observed: Wait for it, and on ctx's end kill git alone, as
-		// Wait may have reaped it and its group id be another's.
-		waited := make(chan error, 1)
-		go func() { waited <- cmd.Wait() }()
-		select {
-		case err = <-waited:
-		case <-ctx.Done():
-			cmd.Process.Kill()
-			err = <-waited
+		if !<-exited {
+			pollExit(ctx, cmd.Process.Pid, kill)
 		}
 	}
+	err = cmd.Wait()
 	if stdout.over {
 		return nil, &GitError{Kind: "outputTooLarge"}
 	}

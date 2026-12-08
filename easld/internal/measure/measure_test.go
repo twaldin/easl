@@ -3,6 +3,7 @@ package measure
 import (
 	"context"
 	"errors"
+	"fmt"
 	"image"
 	"image/png"
 	"os"
@@ -148,26 +149,80 @@ func TestOutputPastItsLimitWithStderrClosedStopsGitAtOnce(t *testing.T) {
 	}
 }
 
-// A git whose exit cannot be observed still ends at its context's end, not when it exits.
-func TestAGitWhoseExitCannotBeObservedEndsWithItsContext(t *testing.T) {
+// unobservedGit makes git's exit unobservable to awaitExit, and, unpollable, to pollExited.
+func unobservedGit(t *testing.T, unpollable bool) {
+	savedAwait, savedPoll := awaitExit, pollExited
+	t.Cleanup(func() { awaitExit, pollExited = savedAwait, savedPoll })
+	awaitExit = func(int) bool { return false }
+	if unpollable {
+		pollExited = func(int) (bool, error) { return false, syscall.ENOSYS }
+	}
+}
+
+// A git whose exit awaitExit cannot observe, its output closed, ends with its context, git
+// and the helper in its group killed: polled or not.
+func TestAnUnobservedGitEndsWithItsContextGroupAndAll(t *testing.T) {
+	for _, unpollable := range []bool{false, true} {
+		t.Run(fmt.Sprint("unpollable=", unpollable), func(t *testing.T) {
+			helper := helperGit(t, true)
+			unobservedGit(t, unpollable)
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+			defer cancel()
+			started := time.Now()
+			_, err := RunGitContext(ctx, []string{"remote"}, t.TempDir(), nil, 0, 0)
+			var failure *GitError
+			if !errors.As(err, &failure) || failure.Kind != "timedOut" {
+				t.Fatalf("got %v", err)
+			}
+			if took := time.Since(started); took > 250*time.Millisecond {
+				t.Fatalf("returned after %v", took)
+			}
+			gone(t, helper())
+		})
+	}
+}
+
+// A git whose exit awaitExit cannot observe returns once it exits, not at its timeout.
+func TestAnUnobservedGitReturnsOnceItExits(t *testing.T) {
 	bin := t.TempDir()
-	if err := os.WriteFile(filepath.Join(bin, "git"), []byte("#!/bin/sh\nexec >/dev/null 2>&1\nexec sleep 0.5\n"), 0o755); err != nil {
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte("#!/bin/sh\nexec >/dev/null 2>&1\nexec sleep 0.05\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	saved := awaitExit
-	t.Cleanup(func() { awaitExit = saved })
-	awaitExit = func(int) bool { return false }
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
-	defer cancel()
+	unobservedGit(t, false)
 	started := time.Now()
-	_, err := RunGitContext(ctx, []string{"remote"}, t.TempDir(), nil, 0, 0)
-	var failure *GitError
-	if !errors.As(err, &failure) || (failure.Kind != "cancelled" && failure.Kind != "timedOut") {
-		t.Fatalf("got %v", err)
+	if _, err := RunGit([]string{"remote"}, t.TempDir(), nil, 0, 5*time.Second); err != nil {
+		t.Fatal(err)
 	}
-	if took := time.Since(started); took > 250*time.Millisecond {
+	if took := time.Since(started); took > 500*time.Millisecond {
 		t.Fatalf("returned after %v", took)
+	}
+}
+
+// kevent's answers to a NOTE_EXIT registration: a registration error arrives as err or as an
+// EV_ERROR event, ESRCH (an exited child) meaning exited either way.
+func TestExitEventReadsKevent(t *testing.T) {
+	for _, c := range []struct {
+		name            string
+		n               int
+		err             error
+		flags, fflags   uint32
+		data            int64
+		observed, again bool
+	}{
+		{name: "interrupted", err: syscall.EINTR, again: true},
+		{name: "exited before registering", err: syscall.ESRCH, observed: true},
+		{name: "refused", err: syscall.EBADF},
+		{name: "nothing yet", again: true},
+		{name: "EV_ERROR ESRCH", n: 1, flags: evError, data: int64(syscall.ESRCH), observed: true},
+		{name: "EV_ERROR ENOMEM", n: 1, flags: evError, data: int64(syscall.ENOMEM)},
+		{name: "EV_ERROR NOTE_EXIT ENOMEM", n: 1, flags: evError, fflags: noteExit, data: int64(syscall.ENOMEM)},
+		{name: "NOTE_EXIT", n: 1, fflags: noteExit, observed: true},
+		{name: "another event", n: 1, again: true},
+	} {
+		if observed, again := exitEvent(c.n, c.err, c.flags, c.fflags, c.data); observed != c.observed || again != c.again {
+			t.Errorf("%s: observed %v again %v", c.name, observed, again)
+		}
 	}
 }
 

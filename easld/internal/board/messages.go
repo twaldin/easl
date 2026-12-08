@@ -665,18 +665,23 @@ func (b *Board) flushBounces() {
 }
 
 // InboxMessage is m as agent.inbox hands it to terminal's integration (AgentMessages
-// `delivered`): the sender's name and address as they are now (boards are the open boards),
-// and its mentions resolved now into the hand-off block a drain gives (handoffBlock).
-func (b *Board) InboxMessage(m Message, terminal string, boards []*Board) map[string]any {
-	return b.InboxMessageReading(m, terminal, boards, nil)
+// `delivered`): the sender's name and address as they are now (boards are the open boards,
+// senders a batch's memo of them, or nil), and its mentions resolved now into the hand-off
+// block a drain gives (handoffBlock). A caller checks SenderTooLong first: m's rendering then
+// cannot fit a batch, and building it is costly.
+func (b *Board) InboxMessage(m Message, terminal string, boards []*Board, senders Senders) map[string]any {
+	return b.InboxMessageReading(m, terminal, boards, nil, senders)
 }
 
 // InboxMessageReading is InboxMessage with its code mentions read through reads, when given
 // (mention.Reading): no file or git read runs, so a caller can make them with its lock let go.
-func (b *Board) InboxMessageReading(m Message, terminal string, boards []*Board, reads *mention.Reads) map[string]any {
-	from, senderName, hasName := b.inboxSender(m, boards)
+func (b *Board) InboxMessageReading(m Message, terminal string, boards []*Board, reads *mention.Reads, senders Senders) map[string]any {
+	s := b.senderOf(m, boards, senders)
+	if s.tooLong {
+		s.from, s.name, s.hasName = b.inboxSender(m, boards)
+	}
 	result := map[string]any{
-		"id": m.ID, "text": m.Text, "from": from, "attribution": m.Attribution(), "when": m.When,
+		"id": m.ID, "text": m.Text, "from": s.from, "attribution": m.Attribution(), "when": m.When,
 		"queuedAt": model.FileTime(m.QueuedAt),
 	}
 	if m.HTML != "" {
@@ -687,45 +692,41 @@ func (b *Board) InboxMessageReading(m Message, terminal string, boards []*Board,
 	}
 	if len(m.Mentions) > 0 {
 		result["mentions"] = mentionsJSON(m.Mentions)
-		_, result["context"] = b.handoffBlock(m.Mentions, m.From, senderName, hasName, "", terminal, 1, reads)
+		_, result["context"] = b.handoffBlock(m.Mentions, m.From, s.name, s.hasName, "", terminal, 1, reads)
 	}
 	return result
 }
 
-// Senders is RefreshSender's memo of each terminal sender for one batch, all under one lock
-// hold: a sender's address is worked out once, however many of its messages the batch holds.
+// Senders is a memo of each terminal sender for one batch, all under one lock hold: whether
+// its name is too long, and else its `from`, worked out once however many of its messages the
+// batch holds. The `from` it holds is shared by those messages' items.
 type Senders map[string]sender
 
 type sender struct {
 	from    map[string]any
 	name    string
 	hasName bool
-	// tooLong: its name alone is past an inbox batch, so no message naming it fits one.
+	// tooLong: its name alone is past an inbox batch, so no message naming it fits one; from
+	// is not built.
 	tooLong bool
+}
+
+// SenderTooLong: m's sender's name alone is past an inbox batch, so no rendering of m fits
+// one; found with nothing naming the sender built, and no string longer than a batch scanned.
+func (b *Board) SenderTooLong(m Message, boards []*Board, senders Senders) bool {
+	return b.senderOf(m, boards, senders).tooLong
 }
 
 // RefreshSender is item, m's rendering made earlier, with its sender as it is now: `from`
 // (name, address, board) and the header of its mention block naming that sender, the rest of
 // that block as it was rendered. changed false: they still read the same, and item is returned.
-// unfit: the sender's name alone is past an inbox batch, found before anything naming it is
-// built.
+// unfit: the sender's name alone is past an inbox batch (SenderTooLong), nothing built.
 func (b *Board) RefreshSender(m Message, item map[string]any, boards []*Board, senders Senders) (fresh map[string]any, changed, unfit bool) {
-	var from map[string]any
-	var name string
-	var hasName bool
-	if m.HTML == "" && m.From != "" {
-		s, ok := senders[m.From]
-		if !ok {
-			s = b.terminalSender(m, boards)
-			senders[m.From] = s
-		}
-		if s.tooLong {
-			return item, false, true
-		}
-		from, name, hasName = s.from, s.name, s.hasName
-	} else {
-		from, name, hasName = b.inboxSender(m, boards)
+	s := b.senderOf(m, boards, senders)
+	if s.tooLong {
+		return item, false, true
 	}
+	from, name, hasName := s.from, s.name, s.hasName
 	old, _ := item["from"].(map[string]any)
 	context, _ := item["context"].(string)
 	// The header names the sender only when the message has a mention block and a terminal
@@ -753,19 +754,47 @@ func (b *Board) RefreshSender(m Message, item map[string]any, boards []*Board, s
 	return fresh, true, false
 }
 
-// terminalSender is inboxSender for m, sent by a terminal, unless that terminal's name alone
-// is past an inbox batch (its JSON is never shorter): then only tooLong, nothing built.
-func (b *Board) terminalSender(m Message, boards []*Board) sender {
+// senderOf is m's sender through senders, when given: a terminal sender too long (labelTooLong)
+// is only that, nothing built.
+func (b *Board) senderOf(m Message, boards []*Board, senders Senders) sender {
+	if m.HTML != "" || m.From == "" {
+		from, name, hasName := b.inboxSender(m, boards)
+		return sender{from: from, name: name, hasName: hasName}
+	}
+	if s, ok := senders[m.From]; ok {
+		return s
+	}
+	var s sender
 	for _, other := range boards {
 		if tile, ok := other.objects[m.From]; ok {
-			if len(PromptLabel(tile)) > InboxBytes {
-				return sender{tooLong: true}
-			}
+			s.tooLong = labelTooLong(tile)
 			break
 		}
 	}
-	from, name, hasName := b.inboxSender(m, boards)
-	return sender{from: from, name: name, hasName: hasName}
+	if !s.tooLong {
+		s.from, s.name, s.hasName = b.inboxSender(m, boards)
+	}
+	if senders != nil {
+		senders[m.From] = s
+	}
+	return s
+}
+
+// labelTooLong: terminal's PromptLabel is past an inbox batch, its JSON never shorter, found
+// without scanning a string longer than a batch: a name or title that long counts as one that
+// is not blank, the label.
+func labelTooLong(terminal model.Object) bool {
+	for _, key := range []string{"name", "title"} {
+		s, ok := terminal.Props[key].(string)
+		switch {
+		case !ok:
+		case len(s) > InboxBytes:
+			return true
+		case measure.TrimWS(s) != "":
+			return false
+		}
+	}
+	return false
 }
 
 // inboxSender is m's `from`, and its sender's name when it still names one (hasName).

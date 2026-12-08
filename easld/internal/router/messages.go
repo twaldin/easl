@@ -126,7 +126,11 @@ func (r *Router) queueMessage(ctx context.Context, text string, terminal model.O
 			if id != "" {
 				message.ID = id
 			}
-			item := b.InboxMessageReading(message, terminal.ID, r.reg.SortedBoards(), reads)
+			boards := r.reg.SortedBoards()
+			if b.SenderTooLong(message, boards, nil) {
+				return nil, invalid("%s; nothing was queued", board.InboxBytesReason)
+			}
+			item := b.InboxMessageReading(message, terminal.ID, boards, reads, nil)
 			if reads.Complete() {
 				itemBytes, fits := renderedBytes(item)
 				if reads.Overflowed() || !fits {
@@ -518,24 +522,29 @@ func (r *Router) deliverable(tile string, b *board.Board) error {
 // lacks reads, its size unknown until they are made: those after it are neither rendered nor
 // read. rendered is how many messages lead the batch rendered.
 func (r *Router) prepareBatch(messages []board.Message, tile string, b *board.Board, wakeOnly bool, reads *mention.Reads, prepared map[messageHold]preparedItem) (complete bool, rendered int) {
-	boards := r.reg.SortedBoards()
+	boards, senders := r.reg.SortedBoards(), board.Senders{}
 	size, count := len(`{"messages":[]}`), 0
 	for i, m := range messages {
 		hold := holdOf(tile, m, wakeOnly)
 		p, ok := prepared[hold]
 		if !ok {
 			reads.ResetBudget()
-			if wakeOnly && m.HTML != "" {
+			switch {
+			case wakeOnly && m.HTML != "":
 				p.item = b.HTMLNotice(m)
-			} else {
-				p.item = b.InboxMessageReading(m, tile, boards, reads)
+			case b.SenderTooLong(m, boards, senders):
+				// Unfit, its sender's name alone past a batch: nothing is built (p.item nil).
+			default:
+				p.item = b.InboxMessageReading(m, tile, boards, reads, senders)
 			}
 			if !reads.Complete() {
 				return false, i
 			}
-			p.overflowed = reads.Overflowed()
-			p.bytes, p.fits = renderedBytes(p.item)
-			p.fits = p.fits && !p.overflowed
+			if p.item != nil {
+				p.overflowed = reads.Overflowed()
+				p.bytes, p.fits = renderedBytes(p.item)
+				p.fits = p.fits && !p.overflowed
+			}
 			prepared[hold] = p
 		}
 		if !p.fits {
@@ -594,12 +603,18 @@ func (r *Router) inboxResult(messages []board.Message, tile string, b *board.Boa
 			r.letGo(messages[i:], tile, h, wakeOnly)
 			return map[string]any{"messages": rendered}, true
 		case !ok:
-			if wakeOnly && m.HTML != "" {
+			switch {
+			case wakeOnly && m.HTML != "":
 				p.item = b.HTMLNotice(m)
-			} else {
-				p.item = b.InboxMessage(m, tile, boards)
+			case b.SenderTooLong(m, boards, senders):
+			default:
+				p.item = b.InboxMessage(m, tile, boards, senders)
 			}
-			p.bytes, p.fits = renderedBytes(p.item)
+			if p.item != nil {
+				p.bytes, p.fits = renderedBytes(p.item)
+			}
+		case p.item == nil:
+			// Rendered ahead as unfit, its sender's name then past a batch: dropped.
 		case !wakeOnly || m.HTML == "":
 			// Rendered ahead: its sender is taken as it is now, as a sender on another board may
 			// have gone, been renamed, or another taken its name, meanwhile.
