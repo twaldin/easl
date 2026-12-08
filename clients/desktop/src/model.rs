@@ -39,16 +39,19 @@ pub struct BoardObject {
     archived: bool,
     ink: bool,
     /// Set only while a question waits on the user.
-    ask: Option<Asker>,
+    ask: Option<Waiting>,
     /// A terminal agent's model.
     model: Option<String>,
 }
 
+/// What Needs you shows of an open question beyond its text.
 #[derive(Debug)]
-struct Asker {
+struct Waiting {
     tile: Option<String>,
     /// `name@host` or `name`.
     name: Option<String>,
+    options: Vec<AskOption>,
+    expires_at: Option<String>,
 }
 
 impl BoardObject {
@@ -159,6 +162,12 @@ struct Props<'a> {
     asker: Option<&'a RawValue>,
     #[serde(borrow)]
     agent: Option<&'a RawValue>,
+    #[serde(borrow)]
+    options: Option<&'a RawValue>,
+    #[serde(borrow)]
+    recommended: Option<&'a RawValue>,
+    #[serde(borrow, rename = "expiresAt")]
+    expires_at: Option<&'a RawValue>,
 }
 
 impl Props<'_> {
@@ -200,21 +209,23 @@ impl Props<'_> {
         ))
     }
 
-    /// A waiting question's asker or a terminal agent's model, for Needs you. A malformed value
-    /// is left out and never fails the snapshot.
-    fn needs_you(&self, kind: &Kind, archived: bool) -> (Option<Asker>, Option<String>) {
-        fn object(value: Option<&RawValue>) -> Map<String, Value> {
-            value
-                .and_then(|value| serde_json::from_str(value.get()).ok())
-                .unwrap_or_default()
+    /// A waiting question's asker, options and expiry or a terminal agent's model, for Needs you.
+    /// A malformed value is left out and never fails the snapshot.
+    fn needs_you(&self, kind: &Kind, archived: bool) -> (Option<Waiting>, Option<String>) {
+        fn parse<T: DeserializeOwned>(value: Option<&RawValue>) -> Option<T> {
+            serde_json::from_str(value?.get()).ok()
         }
         fn text(object: &Map<String, Value>, key: &str) -> Option<String> {
             object.get(key)?.as_str().map(str::to_owned)
         }
+        #[derive(Deserialize)]
+        struct Choice {
+            id: String,
+            label: String,
+            why: Option<String>,
+        }
 
-        let status: Option<String> = self
-            .status
-            .and_then(|value| serde_json::from_str(value.get()).ok());
+        let status: Option<String> = parse(self.status);
         match kind {
             // As in easld, a status it does not know leaves a question open.
             Kind::Question
@@ -224,15 +235,33 @@ impl Props<'_> {
                         Some("answered" | "cancelled" | "expired")
                     ) =>
             {
-                let asker = object(self.asker);
+                let asker: Map<String, Value> = parse(self.asker).unwrap_or_default();
                 let name = text(&asker, "name").map(|name| match text(&asker, "host") {
                     Some(host) => format!("{name}@{host}"),
                     None => name,
                 });
-                let tile = text(&asker, "tile");
-                (Some(Asker { tile, name }), None)
+                let recommended: Option<String> = parse(self.recommended);
+                let options = parse::<Vec<Choice>>(self.options)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|Choice { id, label, why }| AskOption {
+                        recommended: recommended.as_ref() == Some(&id),
+                        label,
+                        why,
+                    })
+                    .collect();
+                let waiting = Waiting {
+                    tile: text(&asker, "tile"),
+                    name,
+                    options,
+                    expires_at: parse(self.expires_at),
+                };
+                (Some(waiting), None)
             }
-            Kind::Terminal => (None, text(&object(self.agent), "model")),
+            Kind::Terminal => {
+                let agent: Map<String, Value> = parse(self.agent).unwrap_or_default();
+                (None, text(&agent, "model"))
+            }
             _ => (None, None),
         }
     }
@@ -360,6 +389,19 @@ pub struct Ask {
     pub model: Option<String>,
     /// `None` when the ask has nothing to draw on the canvas.
     pub frame: Option<Frame>,
+    /// In the asker's order.
+    pub options: Vec<AskOption>,
+    /// When the ask stops waiting, as the host wrote it (RFC 3339).
+    pub expires_at: Option<String>,
+}
+
+/// One answer an ask offers.
+#[derive(Debug, PartialEq)]
+pub struct AskOption {
+    pub label: String,
+    /// The asker's case for it.
+    pub why: Option<String>,
+    pub recommended: bool,
 }
 
 impl Scene {
@@ -371,11 +413,14 @@ impl Scene {
             closed,
             mut objects,
         } = snapshot;
+        // The asks take what Needs you shows from the objects, which keep only what they draw.
         let mut waiting: Vec<_> = objects
-            .iter()
-            .filter_map(|object| Some((object, object.ask.as_ref()?)))
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(index, object)| Some((index, object.ask.take()?)))
             .collect();
         waiting.sort_unstable_by(|(a, _), (b, _)| {
+            let (a, b) = (&objects[*a], &objects[*b]);
             a.frame
                 .y
                 .total_cmp(&b.frame.y)
@@ -384,9 +429,10 @@ impl Scene {
         });
         let asks = waiting
             .into_iter()
-            .map(|(object, asker)| {
+            .map(|(index, waiting)| {
+                let object = &objects[index];
                 // Only the terminal the ask names may label it or lend it a model.
-                let terminal = asker.tile.as_deref().and_then(|tile| {
+                let terminal = waiting.tile.as_deref().and_then(|tile| {
                     objects
                         .iter()
                         .find(|other| other.kind == Kind::Terminal && other.id == tile)
@@ -395,12 +441,13 @@ impl Scene {
                     board: board.clone(),
                     id: object.id.clone(),
                     question: object.preview().unwrap_or(object.title()).to_owned(),
-                    asker: asker
+                    asker: waiting
                         .name
-                        .clone()
                         .or_else(|| terminal.and_then(|terminal| terminal.title.clone())),
                     model: terminal.and_then(|terminal| terminal.model.clone()),
                     frame: object.drawable_frame(),
+                    options: waiting.options,
+                    expires_at: waiting.expires_at,
                 }
             })
             .collect();

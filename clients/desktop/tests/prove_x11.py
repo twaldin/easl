@@ -34,6 +34,8 @@ COLORS = {
     "drawing": (0x6b, 0x73, 0x80),
     "ink": (0xf0, 0xf2, 0xf6),
     "stale": (0xff, 0xc6, 0x8b),
+    "panel": (0x21, 0x26, 0x31),
+    "focus": (0x35, 0x4c, 0x68),
 }
 
 
@@ -1008,13 +1010,7 @@ def capture_set(box, viewer, easld, out):
         return current
 
     with ExitStack() as stack:
-        display = dict(box.x11(stack), LIBGL_ALWAYS_SOFTWARE="1")
-        viewer_env = display
-        if library_dir := os.environ.get("EASL_CAPTURE_VIEWER_LIB_DIR"):
-            library_dir = Path(library_dir)
-            require(library_dir.is_absolute() and library_dir.is_dir(),
-                    "EASL_CAPTURE_VIEWER_LIB_DIR must name an absolute library directory")
-            viewer_env = dict(display, LD_LIBRARY_PATH=str(library_dir))
+        display, viewer_env = software_display(box, stack)
         proxy = box.scratch / "viewer.sock"
         wire = stack.enter_context(LiveWire(proxy, endpoint))
         with box.daemon("easld", easld, endpoint):
@@ -1111,6 +1107,252 @@ def capture_set(box, viewer, easld, out):
     return result
 
 
+def software_display(box, stack):
+    """A private display with software rendering, and the viewer's environment on it."""
+    display = dict(box.x11(stack), LIBGL_ALWAYS_SOFTWARE="1")
+    if library_dir := os.environ.get("EASL_CAPTURE_VIEWER_LIB_DIR"):
+        library_dir = Path(library_dir)
+        require(library_dir.is_absolute() and library_dir.is_dir(),
+                "EASL_CAPTURE_VIEWER_LIB_DIR must name an absolute library directory")
+        return display, dict(display, LD_LIBRARY_PATH=str(library_dir))
+    return display, display
+
+
+def ask(id, frame, question, options, recommended=None, **props):
+    """An open question; each option is (id, label, why or None)."""
+    if recommended is not None:
+        props["recommended"] = recommended
+    return card(id, "question", frame, 2, 1, question=question, status="open", **props,
+                options=[dict(id=key, label=label, **({"why": why} if why else {})) for key, label, why in options])
+
+
+DRAWER_CARDS = [
+    card("obj_builder", "terminal", (0, 0, 460, 240), 1, 1, title="Builder",
+         agent={"kind": "fixture", "model": "fixture/model"}),
+    ask("obj_ship", (0, 300, 460, 344), "Ship the drawer?",
+        [("now", "Ship now", "The fix is small and green"), ("later", "After the freeze", "Friday is the cutoff"),
+         ("never", "Never", None)], "now", asker={"tile": "obj_builder"}),
+    ask("obj_badge", (600, 300, 460, 294), "Pick the badge color?",
+        [("accent", "Accent blue", None), ("muted", "Muted grey", None)], "muted",
+        asker={"name": "cos", "host": "mini"}),
+    ask("obj_archive", (0, 700, 460, 244), "Archive the old tiles?", [("archive", "Archive", None)],
+        asker={"name": "Janitor"}),
+    ask("obj_merge", (600, 700, 460, 294), "Merge #31 before the perf lane lands on main?",
+        [("yes", "Yes, merge it now while every check is green and the diff is small",
+          "Every check passed on the last full run of the suite"), ("no", "No", None)], "yes",
+        asker={"name": "Reviewer"}, expiresAt="2999-01-01T00:00:00Z"),
+    *(ask(f"obj_later_{n}", (600 * (n % 2), 1100 + 300 * n, 460, 194), f"Later question {n}?",
+          [("ok", "Okay", None)], asker={"name": "Queue"}) for n in range(1, 7)),
+]
+# What the highlighted row must show: per option (recommended, why), then whether an expiry follows.
+DRAWER_DETAIL = {
+    "obj_ship": ([(True, True), (False, True), (False, False)], False),
+    "obj_badge": ([(False, False), (True, False)], False),
+    "obj_archive": ([(False, False)], False),
+    "obj_merge": ([(True, True), (False, False)], True),
+    "later": ([(False, False)], False),
+}
+
+
+def accent_ink(image, box):
+    return sum(match(rgb, "selected") for rgb in image.crop(box).getdata())
+
+
+def drawer_state(window, image):
+    """The open drawer's rows, top to bottom as drawn, and the highlighted row's options; None when closed."""
+    width, bottom = window.width, window.canvas_height
+    left = max(0, width - 300)
+    if not match(image.getpixel((left + 4, bottom - 8)), "panel"):
+        return None
+    for x in range(width - 11, width):
+        for y in range(bottom):
+            require(match(image.getpixel((x, y)), "panel"), f"drawer content past its right margin at {(x, y)}")
+    rows, start, kind = [], None, None
+    for y in range(40, bottom + 1):
+        rgb = image.getpixel((left + 16, y)) if y < bottom else None
+        now = next((name for name in ("body", "focus") if rgb and match(rgb, name)), None)
+        if now != kind:
+            if kind is not None and y - start >= 20:
+                rows.append((start, y, kind))
+            start, kind = y, now
+    for top, end, kind in rows:
+        for x in (*range(left + 13, left + 21), *range(width - 21, width - 13)):
+            for y in range(top + 9, end - 9):
+                require(match(image.getpixel((x, y)), kind), f"drawer row content spills into its padding at {(x, y)}")
+    focused = [index for index, (_, _, kind) in enumerate(rows) if kind == "focus"]
+    require(len(focused) == 1, f"expected one highlighted row, got {focused} in {rows}")
+    top, end, _ = rows[focused[0]]
+    require(bright_pixels(image, (left + 21, top + 4, width - 22, top + 24)) >= 10, "highlighted question has no text")
+    boxes, run = [], None
+    for y in range(top, end):
+        inside = match(image.getpixel((left + 25, y)), "panel")
+        if inside and run is None:
+            run = y
+        elif not inside and run is not None:
+            if y - run >= 16:
+                boxes.append((run, y))
+            run = None
+    options = []
+    for y0, y1 in boxes:
+        mid = (y0 + y1) // 2
+        outlined = [match(image.getpixel((x, mid)), "selected") for x in (left + 21, width - 22)]
+        require(outlined[0] == outlined[1], f"option at y={y0} is only partly outlined")
+        inner = (left + 26, y0 + 3, width - 26, y1 - 3)
+        options.append(dict(top=y0, height=y1 - y0, recommended=outlined[0], text_ink=bright_pixels(image, inner),
+                            badge_ink=accent_ink(image, inner)))
+    after = (left + 21, (boxes[-1][1] if boxes else top + 40) + 2, width - 22, end - 4)
+    return dict(rows=[[top, end] for top, end, _ in rows], focused=focused[0], options=options,
+                expiry_ink=bright_pixels(image, after) if after[1] < after[3] else 0,
+                selected=[index for index, (top, end, _) in enumerate(rows)
+                          if match(image.getpixel((left + 12, (top + end) // 2)), "selected")])
+
+
+def canvas_outline(image, width, height):
+    region = image.crop((0, 0, width, height))
+    accent = Image.new("RGB", region.size, COLORS["selected"])
+    return ImageChops.difference(region, accent).convert("L").point(lambda v: 255 if v <= 4 else 0).getbbox()
+
+
+def prove_drawer(box, viewer, easld, receipt):
+    root = box.scratch / "board"
+    root.mkdir()
+    endpoint, proxy = box.scratch / "easl.sock", box.scratch / "viewer.sock"
+    board = seed(box.home, root, DRAWER_CARDS)
+    box.identities[board] = "<board>"
+    with ExitStack() as stack:
+        stack.enter_context(box.daemon("easld", easld, endpoint))
+        require(rpc(endpoint, "system.ping") == {"version": 2, "app": "easl"}, "expected easld API v2")
+        require(rpc(endpoint, "board.open", root=str(root))["board"] == board, "easld did not open the drawer fixture")
+        snapshot = rpc(endpoint, "board.get", board=board)
+        require(fields(snapshot) == fields(dict(board=board, root=str(root), revision=REVISION, objects=DRAWER_CARDS)),
+                "easld did not load the drawer fixture")
+        revisions = [snapshot["revision"]]
+        display, viewer_env = software_display(box, stack)
+        wire = stack.enter_context(LiveWire(proxy, endpoint))
+        started = time.monotonic()
+        proc, log = stack.enter_context(box.child("viewer", viewer, "--socket", proxy, "--board", board, env=viewer_env))
+        window = Window(box, display, proc)
+        shots = {}
+
+        def canvas_box():
+            return (0, 0, max(0, window.width - 300), window.canvas_height)
+
+        def step(name, check, *keys):
+            nonlocal started
+            if keys:
+                started = time.monotonic()
+                window.xdo("key", "--delay", 20, *keys)
+            shots[name] = frame(window, receipt, name, check, started)
+
+        def settled(name):
+            time.sleep(0.4)
+            require(ImageChops.difference(window.capture(), shots[name]).getbbox() is None,
+                    f"{name}: the view kept changing after its checkpoint")
+
+        def closed(image, tiles=True):
+            require(drawer_state(window, image) is None, "drawer is open")
+            board_area = image.crop((0, 0, window.width, window.canvas_height))
+            drawn = sum(count for count, rgb in board_area.getcolors(1 << 20) if match(rgb, "body"))
+            require(drawn >= 1000 or not tiles, "board tiles are not drawn")
+            return dict(drawer=False, tile_pixels=drawn)
+
+        def drawer(row, detail, selected=(), last=False, same_canvas_as=None, outline=None):
+            options, expiry = DRAWER_DETAIL[detail]
+
+            def check(image):
+                state = drawer_state(window, image)
+                require(state is not None, "drawer is closed")
+                rows = state["rows"]
+                if last:
+                    require(state["focused"] == len(rows) - 1 and rows[-1][1] <= window.canvas_height - 12 and
+                            len(rows) >= 5, f"highlighted row is not the last row, fully scrolled into view: {state}")
+                else:
+                    require(state["focused"] == row, f"highlighted row {state['focused']}, expected {row}")
+                require(state["selected"] == list(selected), f"selected rows {state['selected']}, expected {selected}")
+                seen = state["options"]
+                require(len(seen) == len(options), f"{detail}: {len(seen)} options drawn, expected {len(options)}")
+                for drawn, (recommended, why) in zip(seen, options):
+                    badge = drawn["badge_ink"] >= 10 if recommended else drawn["badge_ink"] == 0
+                    require(drawn["recommended"] == recommended and badge, f"{detail}: recommendation drawn wrong: {drawn}")
+                    require(drawn["text_ink"] >= 10 and (drawn["height"] >= 38) == why,
+                            f"{detail}: option label or why drawn wrong: {drawn}")
+                require((state["expiry_ink"] >= 10) == expiry, f"{detail}: expiry drawn wrong: {state}")
+                crop = canvas_box()
+                if same_canvas_as is not None:
+                    require(ImageChops.difference(image.crop(crop), shots[same_canvas_as].crop(crop)).getbbox() is None,
+                            f"canvas changed since {same_canvas_as}")
+                if outline is not None:
+                    bounds = canvas_outline(image, crop[2], crop[3])
+                    require(bounds is not None, "no selected ask on the canvas")
+                    left, top, right, bottom = bounds
+                    center = ((left + right) / 2, (top + bottom) / 2)
+                    require(abs(right - left - outline) <= 2 and abs(center[0] - crop[2] / 2) <= 1.5 and
+                            abs(center[1] - crop[3] / 2) <= 1.5,
+                            f"selected ask outline {bounds} is not centered beside the drawer")
+                    state["outline"] = bounds
+                return dict(detail=detail, **state)
+            return check
+
+        def host_cancels(id):
+            nonlocal started
+            started = time.monotonic()
+            require(rpc(endpoint, "object.update", id=id, props={"status": "cancelled"})["object"]["id"] == id,
+                    "host did not cancel the ask")
+            current = rpc(endpoint, "board.get", board=board)
+            revisions.append(current["revision"])
+            until(f"viewer loads revision {current['revision']}", proc, lambda: require(
+                f"board.get loaded board={board} revision={current['revision']} " in log.read_text(), "not yet"))
+            return current
+
+        step("01-closed", closed)
+
+        def zoomed(image):
+            require(ImageChops.difference(image, shots["01-closed"]).getbbox(), "zoom unchanged")
+            return closed(image)
+
+        step("02-closed-25", zoomed, "2")
+        # Chords are not shortcuts: none of them may open the drawer, select, move the camera or quit.
+        step("03-chords-ignored-h-opens", drawer(0, "obj_ship", same_canvas_as="02-closed-25"),
+             "ctrl+h", "ctrl+n", "alt+n", "super+q", "ctrl+q", "alt+Home", "ctrl+1", "alt+Right", "h")
+        settled("03-chords-ignored-h-opens")
+        step("04-up-wraps-scrolls", drawer(None, "later", last=True), "Up")
+        host_cancels("obj_later_6")
+        step("05-live-removal-last-clamps", drawer(None, "later", last=True))
+        step("06-down-wraps-top", drawer(0, "obj_ship"), "Down")
+        step("07-down", drawer(1, "obj_badge"), "Down")
+        step("08-down", drawer(2, "obj_archive"), "Down")
+        step("09-up", drawer(1, "obj_badge"), "Up")
+        step("10-enter-selects", drawer(1, "obj_badge", selected=[1], outline=115), "Return")
+        step("11-n-next", drawer(2, "obj_archive", selected=[2], outline=115), "n")
+        step("12-shift-n-previous", drawer(1, "obj_badge", selected=[1], outline=115), "shift+n")
+        step("13-chords-ignored-down", drawer(2, "obj_archive", selected=[1], same_canvas_as="12-shift-n-previous"),
+             "ctrl+n", "alt+n", "ctrl+shift+n", "alt+Down", "ctrl+j", "super+k", "ctrl+Return", "alt+h",
+             "ctrl+Escape", "super+q", "Down")
+        settled("13-chords-ignored-down")
+        host_cancels("obj_archive")
+        step("14-live-removal-same-row", drawer(2, "obj_merge", selected=[1]))
+        last = host_cancels("obj_ship")
+        step("15-live-removal-follows-ask", drawer(1, "obj_merge", selected=[0]))
+
+        window.xdo("windowsize", "--sync", window.id, 220, window.height)
+        geometry = window.xdo("getwindowgeometry", "--shell", window.id)
+        window.width = int(re.search(rb"^WIDTH=(\d+)$", geometry, re.M)[1])
+        require(window.width == 220, f"viewer window did not narrow to 220 px: {window.width}")
+        step("16-narrow-220", drawer(1, "obj_merge", selected=[0]))
+        step("17-h-closes", lambda image: closed(image, tiles=False), "h")
+        step("18-h-reopens-on-selection", drawer(0, "obj_badge", selected=[0]), "h")
+        step("19-escape-closes", lambda image: closed(image, tiles=False), "Escape")
+        window.quit()
+
+        requests = [payload for _, kind, payload in wire.records() if kind == "request"]
+        methods = [payload["method"] for payload in requests]
+        require(methods == ["events.subscribe"] + ["board.get"] * len(revisions), f"unexpected viewer requests: {methods}")
+        require(all(payload["params"]["board"] == board for payload in requests), "viewer named another board")
+        require(rpc(endpoint, "board.get", board=board) == last, "viewer changed the board")
+        require(not any((box.home / "zmx").glob("*")), "drawer journey created terminal session files")
+        receipt["drawer"] = dict(viewer_requests=methods, host_revisions=revisions, board_unchanged_by_viewer=True)
+
+
 def run_capture_set(args):
     with tempfile.TemporaryDirectory(prefix="easl-viewer-proof-", dir="/tmp") as temp:
         box = Sandbox(Path(temp), None)
@@ -1139,7 +1381,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for flag in ("viewer", "easld", "out"):
         parser.add_argument(f"--{flag}", type=Path, required=True)
-    parser.add_argument("--capture-set", action="store_true", help="capture six comparison screens instead of replaying")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--capture-set", action="store_true", help="capture six comparison screens instead of replaying")
+    modes.add_argument("--drawer", action="store_true", help="replay the Needs-you drawer journey instead")
     args = parser.parse_args()
     for flag in ("viewer", "easld", "out"):
         if not getattr(args, flag).is_absolute():
@@ -1147,6 +1391,8 @@ def main():
     if args.capture_set:
         run_capture_set(args)
         return
+    proof, done = ((prove_drawer, "Needs-you drawer journey") if args.drawer
+                   else (prove, "native X11 screenshots and API receipt"))
     args.out.mkdir(mode=0o700)
     receipt = {"ok": False, "frames": {}, "viewers": {}, "timing": {
         "first_verified_capture_ms": "viewer launch or input dispatch to first matching X11 window capture; includes capture and retry overhead",
@@ -1156,7 +1402,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="easl-viewer-proof-", dir="/tmp") as temp:
         box = Sandbox(Path(temp), args.out)
         try:
-            prove(box, args.viewer.resolve(strict=True), args.easld.resolve(strict=True), receipt)
+            proof(box, args.viewer.resolve(strict=True), args.easld.resolve(strict=True), receipt)
         except (AssertionError, OSError, ValueError, subprocess.SubprocessError, KeyboardInterrupt) as error:
             receipt["failure"] = box.normalize(str(error))
             raise SystemExit(receipt["failure"]) from None
@@ -1164,7 +1410,7 @@ def main():
             receipt["ok"] = True
         finally:
             save_json(args.out / "receipt.json", receipt)
-    print(f"PASS: native X11 screenshots and API receipt in {args.out}")
+    print(f"PASS: {done} in {args.out}")
 
 
 if __name__ == "__main__":
