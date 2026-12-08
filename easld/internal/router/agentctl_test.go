@@ -353,6 +353,7 @@ func (c *scriptedClient) Send(v any) bool {
 
 func (c *scriptedClient) IsOpen() bool          { return true }
 func (c *scriptedClient) Done() <-chan struct{} { return nil }
+func (c *scriptedClient) Go(f func()) bool      { go f(); return true }
 
 func TestRestartGoesToTheBoardsClientWithTheTileResolved(t *testing.T) {
 	f := newFixture(t)

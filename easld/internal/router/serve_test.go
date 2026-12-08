@@ -102,6 +102,7 @@ func (c *gateClient) Send(v any) bool {
 
 func (c *gateClient) IsOpen() bool          { return true }
 func (c *gateClient) Done() <-chan struct{} { return nil }
+func (c *gateClient) Go(f func()) bool      { go f(); return true }
 
 func TestHTMLMeasureReturnsTheClientSizeWithoutLockingTheBoard(t *testing.T) {
 	f := newFixture(t)

@@ -190,7 +190,7 @@ func (w *Worktree) Name() string { return filepath.Base(w.Toplevel) }
 
 // Branch is the branch checked out; "" when detached.
 func (w *Worktree) Branch() string {
-	data, err := os.ReadFile(filepath.Join(w.GitDir, "HEAD"))
+	data, err := ReadRegular(filepath.Join(w.GitDir, "HEAD"))
 	if err != nil {
 		return ""
 	}
@@ -204,13 +204,13 @@ func (w *Worktree) Branch() string {
 
 // DefaultBranch is origin/HEAD's target, else main, else master; "" when none.
 func (w *Worktree) DefaultBranch() string {
-	if data, err := os.ReadFile(filepath.Join(w.CommonDir, "refs/remotes/origin/HEAD")); err == nil {
+	if data, err := ReadRegular(filepath.Join(w.CommonDir, "refs/remotes/origin/HEAD")); err == nil {
 		ref := strings.TrimSpace(string(data))
 		if strings.HasPrefix(ref, "ref: refs/remotes/") {
 			return ref[len("ref: refs/remotes/"):]
 		}
 	}
-	packed, _ := os.ReadFile(filepath.Join(w.CommonDir, "packed-refs"))
+	packed, _ := ReadRegular(filepath.Join(w.CommonDir, "packed-refs"))
 	lines := splitNewlines(string(packed))
 	for _, name := range []string{"main", "master"} {
 		if _, err := os.Stat(filepath.Join(w.CommonDir, "refs/heads", name)); err == nil {
@@ -238,7 +238,7 @@ func (w *Worktree) Siblings() []*Worktree {
 	entries, _ := os.ReadDir(linked)
 	var others []*Worktree
 	for _, entry := range entries {
-		data, err := os.ReadFile(filepath.Join(linked, entry.Name(), "gitdir"))
+		data, err := ReadRegular(filepath.Join(linked, entry.Name(), "gitdir"))
 		if err != nil {
 			continue
 		}
@@ -265,7 +265,7 @@ func (w *Worktree) Siblings() []*Worktree {
 }
 
 func linkedGitDir(file string) (string, bool) {
-	data, err := os.ReadFile(file)
+	data, err := ReadRegular(file)
 	if err != nil {
 		return "", false
 	}
@@ -284,7 +284,7 @@ func linkedGitDir(file string) (string, bool) {
 }
 
 func commonDirOf(gitDir string) string {
-	data, err := os.ReadFile(filepath.Join(gitDir, "commondir"))
+	data, err := ReadRegular(filepath.Join(gitDir, "commondir"))
 	if err != nil {
 		return gitDir
 	}

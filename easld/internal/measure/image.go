@@ -71,7 +71,7 @@ func FittedImage(w, h, maxWidth float64) (float64, float64) {
 // app's ImageIO/NSImage read (SVG, PDF, HEIC/AVIF, ICO, PSD, ICNS, JPEG 2000).
 func ImageNaturalSize(file string) (w, h float64, ok bool, err error) {
 	ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(file), "."))
-	f, openErr := os.Open(file)
+	f, openErr := OpenRegular(file)
 	if openErr != nil {
 		return 0, 0, false, nil
 	}

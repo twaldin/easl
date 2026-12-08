@@ -96,6 +96,8 @@ type Conn struct {
 	open    bool
 	// stopping: the server is closing and no longer reads requests (see stopReading).
 	stopping bool
+	// serving is the server's count of request-handling goroutines (see Go).
+	serving *sync.WaitGroup
 
 	done    chan struct{} // closed once the connection is closed (see Done)
 	written chan struct{} // closed when the writer has finished and the socket is closed
@@ -179,6 +181,23 @@ func (c *Conn) IsOpen() bool {
 // Done is closed when the connection closes (the peer left, it fell too far behind, or the
 // server closed), so holders of a Conn (event subscribers, waiters) can let go of it.
 func (c *Conn) Done() <-chan struct{} { return c.done }
+
+// Go runs f on a goroutine Close waits for as it waits for request handlers: the work a
+// deferred reply does once woken. false, f not run, once the connection is closed or the
+// server is closing.
+func (c *Conn) Go(f func()) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.open || c.stopping || c.serving == nil {
+		return false
+	}
+	c.serving.Add(1)
+	go func() {
+		defer c.serving.Done()
+		f()
+	}()
+	return true
+}
 
 // Send queues one JSON line, encoded as the app's JSONEncoder writes it (numbers as Swift
 // formats a Double, `/` escaped). It never blocks on the peer: lines go out in Send order from
@@ -664,6 +683,7 @@ func (s *Server) acceptLoop() {
 		c.answers = s.answers
 		c.pushes = s.pushes
 		c.text = s.text
+		c.serving = &s.serving
 		s.mu.Lock()
 		if s.closed {
 			s.mu.Unlock()

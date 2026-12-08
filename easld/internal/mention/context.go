@@ -133,7 +133,7 @@ func Resolve(m model.Mention, index int, b BoardView, caller string) Resolved {
 		}
 		lines = append(lines, n+" "+describe(object, b, caller, nil)+edited)
 		if markdown, ok := str(object.Props, "markdown"); ok && object.Type == model.Note {
-			lines = append(lines, noteLines(markdown, t.Object, maxNoteLines, maxNoteCharacters, "    ")...)
+			lines = append(lines, noteLines(markdown, t.Object, maxNoteLines, maxNoteCharacters, "    ", b)...)
 		}
 		if object.Type == model.Question {
 			lines = append(lines, question.MentionLines(object.Props)...)
@@ -319,7 +319,7 @@ func codeLines(k readKey) ([]string, string) {
 		}
 		return nil, "    (" + k.path + " is not readable at " + measure.CharPrefix(k.commit, 7) + ")"
 	}
-	data, err := os.ReadFile(file)
+	data, err := measure.ReadRegular(file)
 	if err != nil || !utf8.Valid(data) {
 		return nil, "    (file unreadable: " + file + ")"
 	}
@@ -388,12 +388,22 @@ const (
 	readLive
 	readPathLabel
 	readTitle
+	readNoteLines
+	readNoteBody
+	readNoteItem
 )
 
 type readKey struct {
 	kind               readKind
 	path, root, commit string
 	pinned             bool
+	line               int
+}
+
+// noteRead is a scan of a note's markdown, with the markdown it scanned.
+type noteRead struct {
+	markdown string
+	value    any
 }
 
 type codeRead struct {
@@ -423,9 +433,15 @@ func (r *Reads) Complete() bool { return len(r.missing) == 0 }
 // Overflowed: the last render through Reading stopped at the budget.
 func (r *Reads) Overflowed() bool { return r.over }
 
-// Fetch makes the reads the renders lacked. It touches no board.
-func (r *Reads) Fetch() {
+// Fetch makes the reads the renders lacked, until done closes (those left still lacking). It
+// touches no board.
+func (r *Reads) Fetch(done <-chan struct{}) {
 	for k, fetch := range r.missing {
+		select {
+		case <-done:
+			return
+		default:
+		}
 		got := fetch()
 		if code, ok := got.(codeRead); ok && r.budget > 0 {
 			for i, line := range code.lines {
@@ -433,8 +449,8 @@ func (r *Reads) Fetch() {
 			}
 		}
 		r.have[k] = got
+		delete(r.missing, k)
 	}
-	clear(r.missing)
 }
 
 // LiveRoot is measure.LiveRoot through r (have false until a Fetch made it); a nil r reads now.
@@ -511,10 +527,34 @@ func textAtCommit(file, commit string) (string, bool) {
 	return strings.ToValidUTF8(string(data), "\uFFFD"), true
 }
 
+// noteScan is scan(markdown), k's scan of a note's markdown. A note over inlineTitleBytes is
+// scanned through Reads, outside the registry's lock, once for as long as its markdown stays
+// the same (compared by its string, which an unchanged note shares).
+func noteScan[T any](b BoardView, k readKey, markdown string, scan func(string) T) T {
+	v, ok := b.(reading)
+	if !ok || len(markdown) <= inlineTitleBytes {
+		return scan(markdown)
+	}
+	if got, have := v.reads.have[k]; have && got.(noteRead).markdown == markdown {
+		return got.(noteRead).value.(T)
+	}
+	v.reads.missing[k] = func() any { return noteRead{markdown, scan(markdown)} }
+	var zero T
+	return zero
+}
+
+type noteHead struct {
+	lines []string
+	total int
+}
+
 // noteLines is MentionContext.noteLines: a whole note up to limit lines and characters.
-func noteLines(markdown, id string, limit, characters int, indent string) []string {
-	source, total := measure.NoteLinesHead(markdown, limit)
-	return noteHeadLines(source, total, id, characters, indent)
+func noteLines(markdown, id string, limit, characters int, indent string, b BoardView) []string {
+	head := noteScan(b, readKey{kind: readNoteLines, path: id, line: limit}, markdown, func(markdown string) noteHead {
+		source, total := measure.NoteLinesHead(markdown, limit)
+		return noteHead{source, total}
+	})
+	return noteHeadLines(head.lines, head.total, id, characters, indent)
 }
 
 // noteHeadLines is noteLines of a note whose first lines are source (at most limit) and that
@@ -580,7 +620,15 @@ func noteItemLines(item NoteItem, id string, index int, edited string, b BoardVi
 		return []string{fmt.Sprintf("[%d] note %s (deleted)", index, id)}
 	}
 	markdown, _ := str(note.Props, "markdown")
-	found, unchanged, isFound := FindNoteItem(item.Text, item.Lines.Start, markdown)
+	type itemRead struct {
+		found, unchanged, isFound bool
+		item                      NoteItem
+	}
+	got := noteScan(b, readKey{kind: readNoteItem, path: id, root: item.Text, line: item.Lines.Start}, markdown, func(markdown string) itemRead {
+		found, unchanged, isFound := FindNoteItem(item.Text, item.Lines.Start, markdown)
+		return itemRead{item: found, unchanged: unchanged, isFound: isFound}
+	})
+	found, unchanged, isFound := got.item, got.unchanged, got.isFound
 	current := item
 	if isFound {
 		current = found
@@ -1135,8 +1183,21 @@ func memberDetail(object model.Object, indent string, b BoardView) (string, []st
 		if !ok {
 			return "", nil
 		}
-		first, _ := measure.NoteLinesHead(markdown, 1)
-		head, total := noteBody(markdown, lineTitle(first[0], b) == title(object, b), groupExcerptLines)
+		type bodyRead struct {
+			first                  string
+			titled, untitled       []string
+			titledN, untitledTotal int
+		}
+		got := noteScan(b, readKey{kind: readNoteBody, path: object.ID}, markdown, func(markdown string) bodyRead {
+			first, _ := measure.NoteLinesHead(markdown, 1)
+			titled, titledN := noteBody(markdown, true, groupExcerptLines)
+			untitled, untitledTotal := noteBody(markdown, false, groupExcerptLines)
+			return bodyRead{first[0], titled, untitled, titledN, untitledTotal}
+		})
+		head, total := got.untitled, got.untitledTotal
+		if lineTitle(got.first, b) == title(object, b) {
+			head, total = got.titled, got.titledN
+		}
 		return "", noteHeadLines(head, total, object.ID, groupExcerptLines*groupLineChars, indent+"  ")
 	case model.Browser:
 		u, ok := nonEmpty(object.Props, "url")

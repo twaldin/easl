@@ -20,7 +20,25 @@ type conn struct {
 	sent   []map[string]any
 	closed bool
 	done   chan struct{}
+	work   sync.WaitGroup
 }
+
+func (c *conn) Go(f func()) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return false
+	}
+	c.work.Add(1)
+	go func() {
+		defer c.work.Done()
+		f()
+	}()
+	return true
+}
+
+// settle waits for what runs on c's own goroutines (Go).
+func (c *conn) settle() { c.work.Wait() }
 
 func (c *conn) Send(v any) bool {
 	c.mu.Lock()

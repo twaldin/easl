@@ -21,6 +21,7 @@ import (
 	"github.com/twaldin/easl/easld/internal/board"
 	"github.com/twaldin/easl/easld/internal/clients"
 	"github.com/twaldin/easl/easld/internal/measure"
+	"github.com/twaldin/easl/easld/internal/mention"
 	"github.com/twaldin/easl/easld/internal/model"
 	"github.com/twaldin/easl/easld/internal/relay"
 	"github.com/twaldin/easl/easld/internal/server"
@@ -49,6 +50,9 @@ type Conn interface {
 	IsOpen() bool
 	// Done is closed when the connection closes.
 	Done() <-chan struct{}
+	// Go runs f on a goroutine of the connection's own, which its server waits for on close as
+	// it does for a request's; false, f not run, once the connection or server is closing.
+	Go(f func()) bool
 }
 
 // Router serves the API over a board registry.
@@ -73,6 +77,8 @@ type Router struct {
 	// takes as they are: agent.prompt's for the polls waiting for its message (queueMessage), a
 	// poll's own (readInbox). Nil otherwise.
 	prepared map[messageHold]preparedItem
+	// fetch makes a Reads' reads with the lock let go ((*mention.Reads).Fetch).
+	fetch func(reads *mention.Reads, done <-chan struct{})
 	// restarts: the terminals agent.restart is having a client kill and relaunch, each with
 	// the restart (a number from restartSeq) that holds it. Until it is done nothing reaches the
 	// terminal: agent.prompt is refused, agent.inbox offers nothing, another restart is refused.
@@ -117,7 +123,7 @@ type Router struct {
 func New(reg *board.Registry) *Router {
 	r := &Router{reg: reg, clients: clients.New(), pendingPrompts: map[string]time.Time{}, messageHolds: map[messageHold]holder{}, restarts: map[string]uint64{}, closing: map[string]*boardClose{}, typing: map[string]int{}, diagrams: map[string]*diagramJob{},
 		cmux: map[string]*cmuxSocket{}, adopted: map[string]int{},
-		FirstReportGrace: 15 * time.Second, PromptStartGrace: 60 * time.Second}
+		FirstReportGrace: 15 * time.Second, PromptStartGrace: 60 * time.Second, fetch: (*mention.Reads).Fetch}
 	r.promptEpoch = newPromptEpoch()
 	r.promptReceipts = make(map[string]*promptReceipt)
 	r.surfaces = surfaces.New(r.clients, r.surfaceEnds)
