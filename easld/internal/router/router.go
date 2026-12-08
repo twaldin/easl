@@ -288,7 +288,7 @@ func (r *Router) call(id any, method string, raw any, c Conn, blankFrom bool) (a
 	}
 	if method == "agent.prompt" {
 		p, _ := raw.(map[string]any)
-		return r.prompt(p, blankFrom)
+		return r.prompt(c.Context(), p, blankFrom)
 	}
 	if err := checkParams(method, raw); err != nil {
 		return nil, err

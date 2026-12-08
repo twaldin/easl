@@ -62,11 +62,10 @@ func RunGitContext(parent context.Context, args []string, dir string, allowed []
 	}
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "git", append([]string{"-c", "core.quotepath=off", "--no-pager"}, args...)...)
+	cmd := exec.Command("git", append([]string{"-c", "core.quotepath=off", "--no-pager"}, args...)...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	// A process git started (a hook, ssh) may outlive it holding its output open; don't wait
-	// for that past the kill.
+	// for that past a second once git exits.
 	cmd.WaitDelay = time.Second
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0", "GIT_NO_LAZY_FETCH=1")
@@ -75,7 +74,23 @@ func RunGitContext(parent context.Context, args []string, dir string, allowed []
 	var stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	err := cmd.Run()
+	if err := cmd.Start(); err != nil {
+		return nil, &GitError{Kind: "launch", Stderr: err.Error()}
+	}
+	// git and what it started run in a process group of their own: killed once ctx ends, even
+	// after git exited and only a helper holds its output open, and once git is done.
+	group := -cmd.Process.Pid
+	waited := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			syscall.Kill(group, syscall.SIGKILL)
+		case <-waited:
+		}
+	}()
+	err := cmd.Wait()
+	close(waited)
+	syscall.Kill(group, syscall.SIGKILL)
 	if stdout.over {
 		return nil, &GitError{Kind: "outputTooLarge"}
 	}
@@ -86,7 +101,7 @@ func RunGitContext(parent context.Context, args []string, dir string, allowed []
 		return nil, &GitError{Kind: "cancelled"}
 	}
 	status := 0
-	if err != nil {
+	if err != nil && !errors.Is(err, exec.ErrWaitDelay) {
 		var exit *exec.ExitError
 		if !errors.As(err, &exit) {
 			return nil, &GitError{Kind: "launch", Stderr: err.Error()}

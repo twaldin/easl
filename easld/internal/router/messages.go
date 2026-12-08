@@ -4,9 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"math"
-	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -64,11 +62,12 @@ const (
 )
 
 // preparedItem is a message's inbox rendering made ahead, with its size in a batch; fits false,
-// it cannot fit one alone (or outgrew the render budget).
+// it cannot fit one alone or outgrew the render budget (overflowed).
 type preparedItem struct {
-	item  map[string]any
-	bytes int
-	fits  bool
+	item       map[string]any
+	bytes      int
+	fits       bool
+	overflowed bool
 }
 
 func holdOf(tile string, m board.Message, wakeOnly bool) messageHold {
@@ -92,7 +91,7 @@ func holdOf(tile string, m board.Message, wakeOnly bool) messageHold {
 // A poll waiting for it takes the rendering made here. With an id (`message`) already queued
 // for the terminal it answers with that message and queues nothing: a sender whose call timed
 // out sends the same id again.
-func (r *Router) queueMessage(text string, terminal model.Object, b *board.Board, mentions []any, caller, label, when, id string) (any, error) {
+func (r *Router) queueMessage(ctx context.Context, text string, terminal model.Object, b *board.Board, mentions []any, caller, label, when, id string) (any, error) {
 	if queued, ok := queuedMessage(b, terminal.ID, id); ok {
 		return r.messageResult(queued, terminal, b, true), nil
 	}
@@ -136,7 +135,7 @@ func (r *Router) queueMessage(text string, terminal model.Object, b *board.Board
 				if err := b.QueueMessage(message, terminal.ID); err != nil {
 					return nil, err
 				}
-				r.prepared = map[messageHold]preparedItem{{terminal.ID, message.ID, holdOrdinary}: {item, itemBytes, true}}
+				r.prepared = map[messageHold]preparedItem{{terminal.ID, message.ID, holdOrdinary}: {item, itemBytes, true, false}}
 				r.serveInbox(terminal.ID, b)
 				r.prepared = nil
 				return r.messageResult(message, terminal, b, false), nil
@@ -146,8 +145,11 @@ func (r *Router) queueMessage(text string, terminal model.Object, b *board.Board
 			return nil, fail(api.CodeUnavailable, "the files %s's mentions name kept changing while easl read them, so nothing was queued; send again", terminal.ID)
 		}
 		r.reg.Mu.Unlock()
-		r.fetch(reads, context.Background())
+		r.fetch(reads, ctx)
 		r.reg.Mu.Lock()
+		if ctx.Err() != nil {
+			return nil, fail(api.CodeUnavailable, "the prompt's connection closed or easld is closing while its mentions were read, so nothing was queued; send again")
+		}
 		if b.Revision() != revision {
 			revision = b.Revision()
 			changes++
@@ -369,7 +371,9 @@ func (r *Router) offer(tile string, b *board.Board, h holder, protocol int, wake
 		if wakeOnly && m.HTML != "" && !b.Notifies(m) {
 			continue
 		}
-		if held, ok := r.messageHolds[holdOf(tile, m, wakeOnly)]; ok && held.conn.IsOpen() {
+		// Held, even by a connection now closed: that one's holds go to the waiting polls first
+		// (releaseClosed), never to whichever poll comes next.
+		if _, held := r.messageHolds[holdOf(tile, m, wakeOnly)]; held {
 			continue
 		}
 		free = append(free, m)
@@ -523,8 +527,9 @@ func (r *Router) prepareBatch(messages []board.Message, tile string, b *board.Bo
 			if !reads.Complete() {
 				return false, i
 			}
+			p.overflowed = reads.Overflowed()
 			p.bytes, p.fits = renderedBytes(p.item)
-			p.fits = p.fits && !reads.Overflowed()
+			p.fits = p.fits && !p.overflowed
 			prepared[hold] = p
 		}
 		if !p.fits {
@@ -568,9 +573,10 @@ func (r *Router) letGo(messages []board.Message, tile string, h holder, wakeOnly
 
 // inboxResult renders what offer held for h (its prepared rendering when made ahead): page
 // messages as ID-only notices for a wakeOnly request, as labeled data otherwise. A batch stops
-// before it outgrows board.InboxBytes, and h lets go of the rest (released), free for the next
-// poll; a message that cannot fit even alone is dropped with one bounded outcome (dropUnfit),
-// and the batch goes on.
+// before it outgrows board.InboxBytes, or at a message whose mentions read files and that was
+// not rendered ahead (those reads are never made under the lock), and h lets go of the rest
+// (released), free for the next poll; a message that cannot fit even alone is dropped with one
+// bounded outcome (dropUnfit), and the batch goes on.
 func (r *Router) inboxResult(messages []board.Message, tile string, b *board.Board, h holder, wakeOnly bool) (result map[string]any, released bool) {
 	boards := r.reg.SortedBoards()
 	rendered := make([]any, 0, len(messages))
@@ -578,6 +584,9 @@ func (r *Router) inboxResult(messages []board.Message, tile string, b *board.Boa
 	for i, m := range messages {
 		p, ok := r.prepared[holdOf(tile, m, wakeOnly)]
 		switch {
+		case !ok && r.needsReads(m, tile, wakeOnly):
+			r.letGo(messages[i:], tile, h, wakeOnly)
+			return map[string]any{"messages": rendered}, true
 		case !ok:
 			if wakeOnly && m.HTML != "" {
 				p.item = b.HTMLNotice(m)
@@ -586,15 +595,13 @@ func (r *Router) inboxResult(messages []board.Message, tile string, b *board.Boa
 			}
 			p.bytes, p.fits = renderedBytes(p.item)
 		case !wakeOnly || m.HTML == "":
-			// Rendered ahead: its sender's name and address are taken as they are now, as a
-			// sender on another board may have gone, or another taken its name, meanwhile.
-			if from := b.InboxFrom(m, boards); !reflect.DeepEqual(from, p.item["from"]) {
-				item := maps.Clone(p.item)
-				item["from"] = from
+			// Rendered ahead: its sender is taken as it is now, as a sender on another board may
+			// have gone, been renamed, or another taken its name, meanwhile.
+			if item, changed := b.RefreshSender(m, p.item, boards); changed {
 				fits := false
 				p.item = item
 				p.bytes, fits = renderedBytes(item)
-				p.fits = p.fits && fits
+				p.fits = fits && !p.overflowed
 			}
 		}
 		if !p.fits {

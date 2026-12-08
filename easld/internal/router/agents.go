@@ -1,6 +1,7 @@
 package router
 
 import (
+	"context"
 	"errors"
 	"math"
 	"path/filepath"
@@ -709,8 +710,9 @@ func blankSender(req any) bool {
 	return ok && measure.TrimWS(s) == ""
 }
 
-// executePrompt is agent.prompt; blankFrom is blankSender's verdict on p.
-func (r *Router) executePrompt(p map[string]any, blankFrom bool) (any, error) {
+// executePrompt is agent.prompt; blankFrom is blankSender's verdict on p, and ctx ends with the
+// request's connection or easld's shutdown (its mention reads stop then, queueing nothing).
+func (r *Router) executePrompt(ctx context.Context, p map[string]any, blankFrom bool) (any, error) {
 	if err := checkComposer(p); err != nil {
 		return nil, err
 	}
@@ -758,7 +760,7 @@ func (r *Router) executePrompt(p map[string]any, blankFrom bool) (any, error) {
 	}
 	composer := boolParam(p, "composer")
 	if !composer && board.TakesMessages(terminal) {
-		return r.queueMessage(text, terminal, b, mentions, caller, label, when, id)
+		return r.queueMessage(ctx, text, terminal, b, mentions, caller, label, when, id)
 	}
 	if when == "next-turn" && stateOf(terminal) == "working" {
 		return nil, fail(api.CodeConflict, "%s is in its turn and its integration takes no messages, so typed text would join that turn; agent.wait for it and send again, or send with when: \"now\"", terminal.ID)

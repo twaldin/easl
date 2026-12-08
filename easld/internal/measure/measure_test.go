@@ -1,6 +1,7 @@
 package measure
 
 import (
+	"context"
 	"errors"
 	"image"
 	"image/png"
@@ -10,6 +11,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -36,6 +38,73 @@ func TestHungGitIsStopped(t *testing.T) {
 	if elapsed := time.Since(started); elapsed > 5*time.Second {
 		t.Fatalf("returned after %v", elapsed)
 	}
+}
+
+// helperGit puts a git on PATH that starts a helper holding its output open, writes the
+// helper's pid to a file, and exits; the returned func is that pid once written.
+func helperGit(t *testing.T) func() int {
+	bin := t.TempDir()
+	pidFile := filepath.Join(bin, "helper.pid")
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte("#!/bin/sh\nsleep 30 &\necho $! > \""+pidFile+".tmp\"\nmv \""+pidFile+".tmp\" \""+pidFile+"\"\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return func() int {
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+			if data, err := os.ReadFile(pidFile); err == nil {
+				pid, _ := strconv.Atoi(strings.TrimSpace(string(data)))
+				return pid
+			}
+		}
+		t.Fatal("git never started its helper")
+		return 0
+	}
+}
+
+// gone fails t unless process pid ends within 2 s.
+func gone(t *testing.T, pid int) {
+	t.Helper()
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		if syscall.Kill(pid, 0) != nil {
+			return
+		}
+	}
+	syscall.Kill(pid, syscall.SIGKILL)
+	t.Fatalf("git's helper %d outlived it", pid)
+}
+
+// A git run cancelled after git exited, while a helper it started still holds its output open,
+// returns at once and kills that helper.
+func TestACancelledGitKillsAHelperHoldingItsOutput(t *testing.T) {
+	helper := helperGit(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := RunGitContext(ctx, []string{"remote"}, t.TempDir(), nil, 0, 0)
+		done <- err
+	}()
+	pid := helper()
+	time.Sleep(50 * time.Millisecond) // git has exited; its helper holds the pipe
+	cancelled := time.Now()
+	cancel()
+	err := <-done
+	var failure *GitError
+	if !errors.As(err, &failure) || failure.Kind != "cancelled" {
+		t.Fatalf("got %v", err)
+	}
+	if took := time.Since(cancelled); took > 500*time.Millisecond {
+		t.Fatalf("returned %v after the cancel", took)
+	}
+	gone(t, pid)
+}
+
+// A git run that ends while a helper it started holds its output open kills that helper.
+func TestAFinishedGitKillsAHelperHoldingItsOutput(t *testing.T) {
+	helper := helperGit(t)
+	if _, err := RunGit([]string{"remote"}, t.TempDir(), nil, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	gone(t, helper())
 }
 
 func write(t *testing.T, root, path string, lines ...string) {

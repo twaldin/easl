@@ -692,10 +692,33 @@ func (b *Board) InboxMessageReading(m Message, terminal string, boards []*Board,
 	return result
 }
 
-// InboxFrom is InboxMessage's `from` for m: its sender's name and address as they are now.
-func (b *Board) InboxFrom(m Message, boards []*Board) map[string]any {
-	from, _, _ := b.inboxSender(m, boards)
-	return from
+// RefreshSender is item, m's rendering made earlier, with its sender as it is now: `from`
+// (name, address, board) and the header of its mention block naming that sender, the rest of
+// that block as it was rendered. changed false: they still read the same, and item is returned.
+func (b *Board) RefreshSender(m Message, item map[string]any, boards []*Board) (map[string]any, bool) {
+	from, name, hasName := b.inboxSender(m, boards)
+	old, _ := item["from"].(map[string]any)
+	context, hasContext := item["context"].(string)
+	header, start, end := "", 0, 0
+	if hasContext {
+		header = messageHeader(m.From, name, hasName)
+		// The header is the block's second line, under its opening tag.
+		if open := strings.IndexByte(context, '\n'); open >= 0 {
+			if line := strings.IndexByte(context[open+1:], '\n'); line >= 0 {
+				start, end = open+1, open+1+line
+			}
+		}
+	}
+	headerChanged := end > start && context[start:end] != header
+	if maps.Equal(from, old) && !headerChanged {
+		return item, false
+	}
+	fresh := maps.Clone(item)
+	fresh["from"] = from
+	if headerChanged {
+		fresh["context"] = context[:start] + header + context[end:]
+	}
+	return fresh, true
 }
 
 // inboxSender is m's `from`, and its sender's name when it still names one (hasName).

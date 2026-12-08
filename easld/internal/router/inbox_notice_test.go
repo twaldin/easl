@@ -1792,54 +1792,210 @@ func TestADeliveredMessageNamesItsSenderAsItIsThen(t *testing.T) {
 	}
 }
 
+// pinnedCode is a code tile on f's board, made a git repository, pinned to its one commit: its
+// mentions read the file with git.
+func pinnedCode(f *fixture) string {
+	f.t.Helper()
+	root := f.board.Root()
+	if err := os.WriteFile(filepath.Join(root, "a.go"), []byte("package a\n"), 0o644); err != nil {
+		f.t.Fatal(err)
+	}
+	for _, args := range [][]string{{"init", "-q", "-b", "main"}, {"add", "a.go"}, {"-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "a"}} {
+		if out, err := exec.Command("git", append([]string{"-C", root}, args...)...).CombinedOutput(); err != nil {
+			f.t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	sha, err := exec.Command("git", "-C", root, "rev-parse", "HEAD").Output()
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return idOf(f.result("object.create", map[string]any{"type": "code", "props": map[string]any{"path": "a.go", "pinnedCommit": strings.TrimSpace(string(sha))},
+		"frame": map[string]any{"x": 900.0, "y": 0.0, "w": 400.0, "h": 200.0}}))
+}
+
+// blockGit makes git in f's board's repository block reading its config, a FIFO held open with
+// nothing written; the returned func waits until a git has opened it.
+func blockGit(f *fixture) (opened func()) {
+	f.t.Helper()
+	config := filepath.Join(f.board.Root(), ".git", "config")
+	fifo(f.t, config)
+	held := make(chan *os.File, 1)
+	go func() {
+		w, _ := os.OpenFile(config, os.O_WRONLY, 0) // returns once git opens it
+		held <- w
+	}()
+	return func() {
+		select {
+		case w := <-held:
+			f.t.Cleanup(func() { w.Close() })
+		case <-time.After(5 * time.Second):
+			f.t.Fatal("git never read its config")
+		}
+	}
+}
+
 // A poll whose pinned mention's git read blocks ends with its connection: git is killed, and
 // the poll answers at once instead of when git's timeout ends it.
 func TestAPollsGitReadEndsWithItsConnection(t *testing.T) {
 	f := newFixture(t)
 	host := f.namedTerminal("", "")
 	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
-	root := f.board.Root()
-	if err := os.WriteFile(filepath.Join(root, "a.go"), []byte("package a\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	for _, args := range [][]string{{"init", "-q", "-b", "main"}, {"add", "a.go"}, {"-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "a"}} {
-		if out, err := exec.Command("git", append([]string{"-C", root}, args...)...).CombinedOutput(); err != nil {
-			t.Fatalf("git %v: %v %s", args, err, out)
-		}
-	}
-	sha, err := exec.Command("git", "-C", root, "rev-parse", "HEAD").Output()
-	if err != nil {
-		t.Fatal(err)
-	}
-	code := idOf(f.result("object.create", map[string]any{"type": "code", "props": map[string]any{"path": "a.go", "pinnedCommit": strings.TrimSpace(string(sha))},
-		"frame": map[string]any{"x": 900.0, "y": 0.0, "w": 400.0, "h": 200.0}}))
+	code := pinnedCode(f)
 	f.result("agent.prompt", map[string]any{"target": host, "text": "pinned", "from": "script",
 		"mentions": []any{map[string]any{"object": code, "lines": map[string]any{"start": 1.0, "end": 1.0}}}})
-	// git now blocks reading its config: a FIFO held open with nothing written.
-	config := filepath.Join(root, ".git", "config")
-	fifo(t, config)
-	held := make(chan *os.File, 1)
-	go func() {
-		w, _ := os.OpenFile(config, os.O_WRONLY, 0) // returns once git opens it
-		held <- w
-	}()
+	opened := blockGit(f)
 	c := &conn{}
 	done := make(chan map[string]any, 1)
 	go func() {
 		done <- f.router.HandleConn(map[string]any{"id": "poll", "method": "agent.inbox", "params": map[string]any{"tile": host}}, c).(map[string]any)
 	}()
-	var writer *os.File
-	select {
-	case writer = <-held:
-		defer writer.Close()
-	case <-time.After(5 * time.Second):
-		t.Fatal("git never read its config")
-	}
+	opened()
 	c.close()
 	select {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("the poll's git read outlived its connection")
+	}
+}
+
+// A prompt whose pinned mention's git read blocks ends with its connection (as with easld's
+// shutdown): git is killed and nothing is queued, then or later.
+func TestAPromptsGitReadEndsWithItsConnectionQueueingNothing(t *testing.T) {
+	f := newFixture(t)
+	host := f.namedTerminal("", "")
+	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
+	code := pinnedCode(f)
+	opened := blockGit(f)
+	c := &conn{}
+	done := make(chan map[string]any, 1)
+	go func() {
+		done <- f.router.HandleConn(map[string]any{"id": "prompt", "method": "agent.prompt", "params": map[string]any{"target": host, "text": "pinned", "from": "script",
+			"mentions": []any{map[string]any{"object": code, "lines": map[string]any{"start": 1.0, "end": 1.0}}}}}, c).(map[string]any)
+	}()
+	opened()
+	c.close()
+	select {
+	case reply := <-done:
+		if code, _ := errorOf(reply); code != api.CodeUnavailable {
+			t.Fatalf("the prompt: %v", reply)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the prompt's git read outlived its connection")
+	}
+	f.router.reg.Mu.Lock()
+	queued := len(f.board.Messages(host))
+	f.router.reg.Mu.Unlock()
+	if queued != 0 {
+		t.Fatalf("%d messages queued", queued)
+	}
+}
+
+// A sender renamed shorter while a poll reads leaves the batch room for more, but a message
+// past what was rendered ahead is never rendered at delivery: its file is not read under the
+// lock, and it waits for the next poll.
+func TestAShrunkBatchRendersNothingMoreAtDelivery(t *testing.T) {
+	f := newFixture(t)
+	host := f.namedTerminal("", "")
+	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
+	other, _ := f.openBoard("other")
+	sender := f.namedTerminal(strings.Repeat("r", 20_000), other)
+	f.result("agent.prompt", map[string]any{"target": host, "text": strings.Repeat("a", 219_000), "caller": sender})
+	promptWithCode(f, host, "two.go")
+	f.result("agent.prompt", map[string]any{"target": host, "text": strings.Repeat("c", 30_000), "from": "script"})
+	code, path := slowCode(f, "four.go")
+	f.result("agent.prompt", map[string]any{"target": host, "text": "four", "from": "script",
+		"mentions": []any{map[string]any{"object": code, "lines": map[string]any{"start": 1.0, "end": 1.0}}}})
+	f.router.reg.Mu.Lock()
+	boards, total := f.router.reg.SortedBoards(), 2
+	for _, m := range f.board.Messages(host)[:3] {
+		n, _ := renderedBytes(f.board.InboxMessage(m, host, boards))
+		total += n
+	}
+	f.router.reg.Mu.Unlock()
+	if total <= board.InboxBytes {
+		t.Fatalf("the first three messages make %d bytes: they must outgrow a batch", total)
+	}
+	wasOpened := opened(t, path)
+	c := &conn{}
+	defer c.close()
+	got := messagesOf(t, pollWhileReading(f, c, host, func() {
+		f.result("object.update", map[string]any{"id": sender, "props": map[string]any{"name": "short"}})
+	}))
+	if len(got) != 3 {
+		t.Fatalf("the poll took %d messages", len(got))
+	}
+	if wasOpened() {
+		t.Fatal("the fourth message's file was read at delivery")
+	}
+}
+
+// A message rendered while its sender's name outgrew a batch, renamed back before delivery, is
+// delivered as it fits then, not dropped.
+func TestAMessageThatFitsAgainAtDeliveryIsDelivered(t *testing.T) {
+	f := newFixture(t)
+	host := f.namedTerminal("", "")
+	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
+	other, _ := f.openBoard("other")
+	sender := f.namedTerminal("lead", other)
+	text := strings.Repeat("a", 250_000)
+	f.result("agent.prompt", map[string]any{"target": host, "text": text, "caller": sender})
+	promptWithCode(f, host, "two.go")
+	f.result("object.update", map[string]any{"id": sender, "props": map[string]any{"name": strings.Repeat("l", 20_000)}})
+	c := &conn{}
+	defer c.close()
+	got := messagesOf(t, pollWhileReading(f, c, host, func() {
+		f.result("object.update", map[string]any{"id": sender, "props": map[string]any{"name": "lead"}})
+	}))
+	if len(got) != 2 || got[0]["text"] != text {
+		t.Fatalf("the poll took %d messages", len(got))
+	}
+}
+
+// A hold whose connection closed is not taken by the next poll's offer before the polls already
+// waiting are served: the oldest waiting poll gets it.
+func TestAClosedHoldGoesToTheWaitingPollNotTheNextOffer(t *testing.T) {
+	f := newFixture(t)
+	host := f.namedTerminal("", "")
+	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
+	f.result("agent.prompt", map[string]any{"target": host, "text": "held", "from": "script"})
+	waiting, late := &conn{}, &conn{}
+	defer waiting.close()
+	defer late.close()
+	holder := heldWhileWaiting(f, host, waiting)
+	f.router.reg.Mu.Lock()
+	holder.close()
+	taken := f.router.offer(host, f.board, f.router.newHolder(late), 1, false)
+	f.router.reg.Mu.Unlock()
+	if len(taken) != 0 {
+		t.Fatalf("the next offer took %d messages", len(taken))
+	}
+	if got := messagesOf(t, replied(t, waiting, "the waiting poll")); len(got) != 1 {
+		t.Fatalf("the waiting poll took %d messages", len(got))
+	}
+}
+
+// A message rendered ahead names its sender as it is at delivery in its mention block's header
+// too, as in `from`.
+func TestARenamedSendersHeaderIsAsItIsAtDelivery(t *testing.T) {
+	f := newFixture(t)
+	host := f.namedTerminal("", "")
+	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
+	other, _ := f.openBoard("other")
+	sender := f.namedTerminal("old-lead", other)
+	small := idOf(f.result("object.create", note(900, map[string]any{"markdown": "hi"})))
+	f.result("agent.prompt", map[string]any{"target": host, "text": "see", "caller": sender, "mentions": []any{map[string]any{"object": small}}})
+	promptWithCode(f, host, "two.go")
+	c := &conn{}
+	defer c.close()
+	got := messagesOf(t, pollWhileReading(f, c, host, func() {
+		f.result("object.update", map[string]any{"id": sender, "props": map[string]any{"name": "new-lead"}})
+	}))
+	if len(got) != 2 {
+		t.Fatalf("the poll took %d messages", len(got))
+	}
+	from, context := got[0]["from"].(map[string]any), got[0]["context"].(string)
+	if from["name"] != "new-lead" || !strings.Contains(context, `"new-lead"`) || strings.Contains(context, "old-lead") {
+		t.Fatalf("from %v, context %s", from, context)
 	}
 }
 
