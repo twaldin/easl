@@ -738,7 +738,8 @@ def prove_live(box, display, viewer, easld, endpoint, daemon, manifest, receipt)
                 "burst did not pull the intermediate and final host revisions")
 
         started = time.monotonic()
-        window.xdo("type", "--clearmodifiers", "--delay", 4, "silent test")
+        # Use text without viewer shortcuts so the camera and selection stay put.
+        window.xdo("type", "--clearmodifiers", "--delay", 4, "sample text")
         show("28-live-typing-read-only", moved, tile_y=final, selected=True)
         require(rpc(endpoint, "board.get", board=board) == moved, "typing changed a tile or board revision")
         live["typing_unchanged"] = True
@@ -765,7 +766,7 @@ def prove_live(box, display, viewer, easld, endpoint, daemon, manifest, receipt)
         rpc(endpoint, "object.get", id=tile_id, error="not_found")
         deleted = sample("delete", visible, absent=tile_id)
         last_live = show("32-live-deleted", deleted, gaps=(final,))
-        window.xdo("type", "--clearmodifiers", "--delay", 4, "no target")
+        window.xdo("type", "--clearmodifiers", "--delay", 4, "deleted tile")
         require(rpc(endpoint, "board.get", board=board) == deleted, "typing after deletion changed another tile")
 
         count = len(requests())

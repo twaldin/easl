@@ -1,15 +1,16 @@
 use crate::{Launch, Source};
 use easl_desktop::{
-    BoardObject, BoardUpdate, Camera, Frame, Kind, Scene, TransportError, follow_board, read_reply,
+    Ask, BoardObject, BoardUpdate, Camera, Frame, Kind, Scene, TransportError, follow_board,
+    read_reply,
 };
 use gpui::{
-    App, Context, Div, Entity, FocusHandle, MouseButton, Pixels, Point, Render, Subscription, Task,
-    Window, div, prelude::*, px, rgb,
+    App, Context, Div, Entity, FocusHandle, MouseButton, Pixels, Point, Render, ScrollHandle,
+    Subscription, Task, Window, div, prelude::*, px, rgb,
 };
 use std::path::{Path, PathBuf};
 
 const FOOTER: f64 = 44.;
-const DRAWER: f64 = 300.;
+const DRAWER_WIDTH: f64 = 300.;
 const BOARD: u32 = 0x15181e;
 const GROUP: u32 = 0x1e2229;
 const TILE: u32 = 0x303641;
@@ -29,6 +30,8 @@ pub(crate) struct Viewer {
     camera: Camera,
     selection: Option<String>,
     drawer: bool,
+    drawer_cursor: Option<String>,
+    drawer_scroll: ScrollHandle,
     keyboard: FocusHandle,
     space_down: bool,
     drag: Option<[f64; 2]>,
@@ -88,6 +91,8 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
             camera: Camera::default(),
             selection: None,
             drawer: false,
+            drawer_cursor: None,
+            drawer_scroll: ScrollHandle::new(),
             keyboard,
             space_down: false,
             drag: None,
@@ -111,22 +116,61 @@ fn xy(point: Point<Pixels>) -> [f64; 2] {
     [point.x.into(), point.y.into()]
 }
 
+fn drawer_width(window_w: f64) -> f64 {
+    DRAWER_WIDTH.min(window_w)
+}
+
 /// The board's part of the window: above the footer and left of an open drawer.
 fn canvas(width: f64, height: f64, drawer: bool) -> Frame {
     Frame {
         x: 0.,
         y: 0.,
-        w: if drawer {
-            (width - DRAWER).max(0.)
-        } else {
-            width
-        },
+        w: width - if drawer { drawer_width(width) } else { 0. },
         h: (height - FOOTER).max(0.),
     }
 }
 
 fn center(frame: Frame) -> [f64; 2] {
     [frame.x + frame.w / 2., frame.y + frame.h / 2.]
+}
+
+fn drawer_hint(drawer: bool, has_asks: bool) -> Option<&'static str> {
+    drawer.then_some(if has_asks {
+        "Esc: Close drawer   ·   ↑/↓: Move   ·   Enter: Select"
+    } else {
+        "Esc: Close drawer"
+    })
+}
+
+fn ask_index(asks: &[Ask], id: Option<&str>) -> Option<usize> {
+    let id = id?;
+    asks.iter().position(|ask| ask.id == id)
+}
+
+fn drawer_index(asks: &[Ask], cursor: Option<&str>) -> Option<usize> {
+    ask_index(asks, cursor).or_else(|| (!asks.is_empty()).then_some(0))
+}
+
+fn step_ask(asks: &[Ask], from: Option<&str>, previous: bool) -> Option<usize> {
+    let count = asks.len();
+    if count == 0 {
+        return None;
+    }
+    Some(match (ask_index(asks, from), previous) {
+        (None | Some(0), true) => count - 1,
+        (Some(index), true) => index - 1,
+        (None, false) => 0,
+        (Some(index), false) => (index + 1) % count,
+    })
+}
+
+fn select_ask(ask: &Ask, selection: &mut Option<String>, camera: &mut Camera, viewport: Frame) {
+    if selection.as_ref() != Some(&ask.id) {
+        *selection = Some(ask.id.clone());
+    }
+    if let Some(frame) = ask.frame {
+        camera.center_on(frame, viewport);
+    }
 }
 
 fn pixels(value: f64) -> Pixels {
@@ -319,9 +363,108 @@ impl Viewer {
         }) {
             self.selection = None;
         }
-        if self.scene.replace(scene).is_none() {
+        let old_focus = ask_index(self.open_asks(), self.drawer_cursor.as_deref());
+        let first_load = self.scene.replace(scene).is_none();
+        if self.drawer {
+            let asks = self.open_asks();
+            let focus = drawer_index(asks, self.drawer_cursor.as_deref());
+            if old_focus != focus
+                || self.drawer_cursor.as_ref() != focus.map(|index| &asks[index].id)
+            {
+                self.focus_drawer(focus);
+            }
+        }
+        if first_load {
             self.fit_board(viewport);
         }
+    }
+
+    fn open_asks(&self) -> &[Ask] {
+        self.scene.as_ref().map_or(&[], |scene| &scene.asks)
+    }
+
+    fn set_drawer(&mut self, open: bool) {
+        self.drawer = open;
+        let focus = if open {
+            drawer_index(self.open_asks(), self.selection.as_deref())
+        } else {
+            None
+        };
+        self.focus_drawer(focus);
+    }
+
+    fn focus_drawer(&mut self, index: Option<usize>) {
+        let id = index.map(|index| &self.open_asks()[index].id);
+        if self.drawer_cursor.as_ref() != id {
+            self.drawer_cursor = id.cloned();
+        }
+        if let Some(index) = index {
+            self.drawer_scroll.scroll_to_item(index);
+        }
+    }
+
+    fn activate_ask(&mut self, index: usize, viewport: Frame) {
+        let ask = &self.scene.as_ref().unwrap().asks[index];
+        select_ask(ask, &mut self.selection, &mut self.camera, viewport);
+        if self.drawer {
+            self.focus_drawer(Some(index));
+        }
+    }
+
+    fn key_down(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let viewport = self.viewport(window);
+        match event.keystroke.key.as_str() {
+            "space" => self.space_down = true,
+            key @ ("1" | "2" | "3" | "4") => {
+                self.camera.zoom_to(
+                    Camera::ZOOM_PRESETS[usize::from(key.as_bytes()[0] - b'1')],
+                    center(viewport),
+                );
+            }
+            "home" => self.fit_board(viewport),
+            "left" => self.camera.pan([64., 0.]),
+            "right" => self.camera.pan([-64., 0.]),
+            key @ ("up" | "down" | "k" | "j") if self.drawer && !self.open_asks().is_empty() => {
+                let previous = matches!(key, "up" | "k");
+                let index = step_ask(self.open_asks(), self.drawer_cursor.as_deref(), previous);
+                self.focus_drawer(index);
+            }
+            "up" => self.camera.pan([0., 64.]),
+            "down" => self.camera.pan([0., -64.]),
+            "enter" if self.drawer => {
+                let Some(index) = ask_index(self.open_asks(), self.drawer_cursor.as_deref()) else {
+                    return;
+                };
+                self.activate_ask(index, viewport);
+            }
+            "n" => {
+                let previous = event.keystroke.modifiers.shift;
+                let Some(index) = step_ask(self.open_asks(), self.selection.as_deref(), previous)
+                else {
+                    return;
+                };
+                self.activate_ask(index, viewport);
+            }
+            "escape" if self.drawer => self.set_drawer(false),
+            "escape" => self.selection = None,
+            "h" if !event.is_held => self.set_drawer(!self.drawer),
+            "r" if !event.is_held
+                && matches!(
+                    self.availability,
+                    Availability::Disconnected(_) | Availability::Unavailable(_)
+                ) =>
+            {
+                self.connect(window, cx);
+            }
+            "q" => window.remove_window(),
+            _ => return,
+        }
+        cx.notify();
     }
 
     fn object_at(&self, point: [f64; 2]) -> Option<&BoardObject> {
@@ -435,17 +578,18 @@ impl Viewer {
         (scene, status)
     }
 
-    fn needs_you(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let asks = self.scene.as_ref().map_or(&[][..], |scene| &scene.asks);
+    fn needs_you(&self, width: f64, cx: &mut Context<Self>) -> impl IntoElement {
+        let asks = self.open_asks();
         let rows = asks.iter().map(|ask| {
-            let (id, frame) = (ask.id.clone(), ask.frame);
+            let id = ask.id.clone();
+            let focused = self.drawer_cursor.as_ref() == Some(&ask.id);
             let selected = self.selection.as_ref() == Some(&ask.id);
             div()
                 .p_2()
                 .rounded(px(8.))
                 .border_1()
                 .border_color(rgb(if selected { ACCENT } else { TILE }))
-                .bg(rgb(TILE))
+                .bg(rgb(if focused { 0x354c68 } else { TILE }))
                 .cursor_pointer()
                 .child(
                     div()
@@ -472,19 +616,17 @@ impl Viewer {
                                 .bg(rgb(HEADER))
                                 .child(short_line(model))
                         }))
-                        .when(frame.is_none(), |line| {
+                        .when(ask.frame.is_none(), |line| {
                             line.child(div().flex_none().child("off-canvas"))
                         }),
                 )
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |viewer, _, window, cx| {
-                        viewer.selection = Some(id.clone());
-                        if let Some(frame) = frame {
-                            let viewport = viewer.viewport(window);
-                            viewer.camera.center_on(frame, viewport);
+                        if let Some(index) = ask_index(viewer.open_asks(), Some(&id)) {
+                            viewer.activate_ask(index, viewer.viewport(window));
+                            cx.notify();
                         }
-                        cx.notify();
                     }),
                 )
         });
@@ -493,7 +635,7 @@ impl Viewer {
             .top_0()
             .right_0()
             .bottom_0()
-            .w(pixels(DRAWER))
+            .w(pixels(width))
             .flex()
             .flex_col()
             .gap_2()
@@ -520,6 +662,7 @@ impl Viewer {
                     .flex_col()
                     .gap_2()
                     .overflow_y_scroll()
+                    .track_scroll(&self.drawer_scroll)
                     .children(rows),
             )
     }
@@ -552,9 +695,10 @@ impl Render for Viewer {
             .text_size(px(13.))
             .text_color(rgb(status_color))
             .child(status);
-        let asks = self.scene.as_ref().map_or(0, |scene| scene.asks.len());
+        let asks = self.open_asks().len();
         if self.drawer {
-            board = board.child(self.needs_you(cx));
+            let width = drawer_width(window.viewport_size().width.into());
+            board = board.child(self.needs_you(width, cx));
         }
         // With no open asks and the drawer closed, the footer stays as it was.
         if asks > 0 || self.drawer {
@@ -568,7 +712,7 @@ impl Render for Viewer {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|viewer, _, _, cx| {
-                            viewer.drawer = !viewer.drawer;
+                            viewer.set_drawer(!viewer.drawer);
                             cx.notify();
                         }),
                     ),
@@ -581,29 +725,7 @@ impl Render for Viewer {
             .font_family(".SystemUIFont")
             .text_color(rgb(INK))
             .track_focus(&self.keyboard)
-            .on_key_down(cx.listener(|viewer, event: &gpui::KeyDownEvent, window, cx| {
-                let viewport = viewer.viewport(window);
-                match event.keystroke.key.as_str() {
-                    "space" => viewer.space_down = true,
-                    key @ ("1" | "2" | "3" | "4") => {
-                        viewer.camera.zoom_to(Camera::ZOOM_PRESETS[usize::from(key.as_bytes()[0] - b'1')], center(viewport));
-                    }
-                    "home" => viewer.fit_board(viewport),
-                    "left" => viewer.camera.pan([64., 0.]),
-                    "right" => viewer.camera.pan([-64., 0.]),
-                    "up" => viewer.camera.pan([0., 64.]),
-                    "down" => viewer.camera.pan([0., -64.]),
-                    "escape" if viewer.drawer => viewer.drawer = false,
-                    "escape" => viewer.selection = None,
-                    "h" if !event.is_held => viewer.drawer = !viewer.drawer,
-                    "r" if !event.is_held && matches!(viewer.availability, Availability::Disconnected(_) | Availability::Unavailable(_)) => {
-                        viewer.connect(window, cx);
-                    }
-                    "q" => window.remove_window(),
-                    _ => return,
-                }
-                cx.notify();
-            }))
+            .on_key_down(cx.listener(Self::key_down))
             .on_key_up(cx.listener(|viewer, event: &gpui::KeyUpEvent, _, _| {
                 if event.keystroke.key == "space" {
                     viewer.space_down = false;
@@ -697,7 +819,9 @@ impl Render for Viewer {
                             .truncate()
                             .text_size(px(11.))
                             .text_color(rgb(MUTED))
-                            .child(if cfg!(target_os = "macos") {
+                            .child(if let Some(hint) = drawer_hint(self.drawer, asks > 0) {
+                                hint
+                            } else if cfg!(target_os = "macos") {
                                 "1–4 or ⌘ + scroll: Zoom   ·   Scroll or Space + drag: Pan   ·   Home: Fit   ·   Esc: Clear selection"
                             } else {
                                 "1–4 or Ctrl + scroll: Zoom   ·   Scroll or Space + drag: Pan   ·   Home: Fit   ·   Esc: Clear selection"
@@ -710,6 +834,86 @@ impl Render for Viewer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ask(id: &str, frame: Option<Frame>) -> Ask {
+        Ask {
+            board: "brd_fixture".into(),
+            id: id.into(),
+            question: "Ready?".into(),
+            asker: None,
+            model: None,
+            frame,
+        }
+    }
+
+    #[test]
+    fn footer_describes_escape_and_only_offers_drawer_navigation_with_rows() {
+        assert_eq!(drawer_hint(false, false), None);
+        assert_eq!(drawer_hint(false, true), None);
+        assert_eq!(drawer_hint(true, false), Some("Esc: Close drawer"));
+        let open = drawer_hint(true, true).unwrap();
+        assert!(open.starts_with("Esc: Close drawer"));
+        assert!(open.contains("↑/↓") && open.contains("Enter"));
+        assert!(!open.contains("Clear selection"));
+    }
+
+    #[test]
+    fn drawer_focus_wraps_and_follows_ids_as_open_asks_change() {
+        let mut asks = vec![ask("a", None), ask("b", None), ask("c", None)];
+        assert_eq!(drawer_index(&asks, None), Some(0));
+        let next = step_ask(&asks, Some("a"), false).unwrap();
+        let cursor = asks[next].id.clone();
+        assert_eq!(cursor, "b");
+        assert_eq!(step_ask(&asks, Some("a"), true), Some(2));
+        assert_eq!(step_ask(&asks, Some("c"), false), Some(0));
+
+        asks.remove(0);
+        asks.insert(1, ask("d", None));
+        assert_eq!(drawer_index(&asks, Some(&cursor)), Some(0));
+        assert_eq!(step_ask(&asks, Some(&cursor), false), Some(1));
+
+        asks.remove(0);
+        let fallback = drawer_index(&asks, Some(&cursor)).unwrap();
+        assert_eq!(asks[fallback].id, "d");
+        assert_eq!(drawer_index(&[], Some(&cursor)), None);
+    }
+
+    #[test]
+    fn cycling_asks_wraps_and_only_moves_the_camera_for_drawable_asks() {
+        let frame = Frame {
+            x: 800.,
+            y: -500.,
+            w: 460.,
+            h: 300.,
+        };
+        let asks = [ask("drawable", Some(frame)), ask("off-canvas", None)];
+        let mut selection = Some("not-an-ask".to_owned());
+        let mut camera = Camera::default();
+        assert_eq!(step_ask(&[], selection.as_deref(), false), None);
+        assert_eq!(step_ask(&[], selection.as_deref(), true), None);
+        assert_eq!(step_ask(&asks, selection.as_deref(), true), Some(1));
+
+        // Next selects the first ask, then the off-canvas one; previous jumps back.
+        for drawer in [false, true] {
+            selection = None;
+            let viewport = canvas(960., 660., drawer);
+            for (previous, expected) in [
+                (false, "drawable"),
+                (false, "off-canvas"),
+                (true, "drawable"),
+            ] {
+                let index = step_ask(&asks, selection.as_deref(), previous).unwrap();
+                let offset = camera.offset;
+                select_ask(&asks[index], &mut selection, &mut camera, viewport);
+                assert_eq!(selection.as_deref(), Some(expected));
+                if expected == "drawable" {
+                    assert_eq!(center(camera.screen_frame(frame)), center(viewport));
+                } else {
+                    assert_eq!(camera.offset, offset);
+                }
+            }
+        }
+    }
 
     #[test]
     fn stale_scene_badges_distinguish_close_conflict_and_disconnect() {
@@ -760,5 +964,25 @@ mod tests {
         camera.center_on(ask, visible);
         assert_eq!(camera.zoom(), 0.25);
         assert_eq!(center(camera.screen_frame(ask)), [330., 308.]);
+    }
+
+    #[test]
+    fn narrow_drawer_uses_only_the_window_width_and_keeps_camera_finite() {
+        let width = 240.;
+        assert_eq!(drawer_width(width), width);
+        let visible = canvas(width, 660., true);
+        assert_eq!(visible.w, 0.);
+        assert_eq!(canvas(width, 660., false).w, width);
+        let frame = Frame {
+            x: -800.,
+            y: 500.,
+            w: 120.,
+            h: 90.,
+        };
+        let mut camera = Camera::default();
+        camera.fit(frame, visible);
+        select_ask(&ask("narrow", Some(frame)), &mut None, &mut camera, visible);
+        assert_eq!(camera.zoom(), 1.);
+        assert_eq!(center(camera.screen_frame(frame)), [0., 308.]);
     }
 }
