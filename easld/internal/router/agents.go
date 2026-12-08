@@ -777,7 +777,7 @@ func (r *Router) executePrompt(p map[string]any) (any, error) {
 			return nil, invalid("mentions must be a list of {object, lines?, point?}")
 		}
 		for _, item := range items {
-			t, err := promptMention(item, b)
+			t, err := promptMention(item, b, nil)
 			if err != nil {
 				return nil, err
 			}

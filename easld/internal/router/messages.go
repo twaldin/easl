@@ -1,6 +1,7 @@
 package router
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"regexp"
@@ -76,16 +77,9 @@ func (r *Router) queueMessage(text string, terminal model.Object, b *board.Board
 	if queued, ok := queuedMessage(b, terminal.ID, id); ok {
 		return r.messageResult(queued, terminal, b, true), nil
 	}
-	if len(text) > board.InboxBytes {
+	// The text and a label render as they are, so together longer than a batch nothing fits.
+	if len(text)+len(label) > board.InboxBytes {
 		return nil, invalid("%s; nothing was queued", board.InboxBytesReason)
-	}
-	targets := make([]map[string]any, len(mentions))
-	for i, m := range mentions {
-		target, err := promptMention(m, b)
-		if err != nil {
-			return nil, err
-		}
-		targets[i] = target
 	}
 	sender := ""
 	if caller != "" {
@@ -94,28 +88,38 @@ func (r *Router) queueMessage(text string, terminal model.Object, b *board.Board
 		}
 	}
 	session := b.AgentSession(terminal.ID)
-	reads := mention.NewReads()
+	reads := mention.NewReads(board.InboxBytes)
 	for round := 0; ; round++ {
-		attached, err := b.MessageMentions(targets)
-		if err != nil {
-			return nil, err
-		}
-		message := board.NewMessage(text, sender, label, when, attached)
-		if id != "" {
-			message.ID = id
-		}
-		item := b.InboxMessageReading(message, terminal.ID, r.reg.SortedBoards(), reads)
-		if reads.Complete() {
-			if _, fits := renderedBytes(item); !fits {
-				return nil, invalid("%s; nothing was queued", board.InboxBytesReason)
-			}
-			if err := b.QueueMessage(message, terminal.ID); err != nil {
+		targets := make([]map[string]any, len(mentions))
+		for i, m := range mentions {
+			target, err := promptMention(m, b, reads)
+			if err != nil {
 				return nil, err
 			}
-			r.admitted = admittedMessage{messageHold{terminal.ID, message.ID, holdOrdinary}, item}
-			r.serveInbox(terminal.ID, b)
-			r.admitted = admittedMessage{}
-			return r.messageResult(message, terminal, b, false), nil
+			targets[i] = target
+		}
+		if reads.Complete() {
+			attached, err := b.MessageMentions(targets)
+			if err != nil {
+				return nil, err
+			}
+			message := board.NewMessage(text, sender, label, when, attached)
+			if id != "" {
+				message.ID = id
+			}
+			item := b.InboxMessageReading(message, terminal.ID, r.reg.SortedBoards(), reads)
+			if reads.Complete() {
+				if _, fits := renderedBytes(item); reads.Overflowed() || !fits {
+					return nil, invalid("%s; nothing was queued", board.InboxBytesReason)
+				}
+				if err := b.QueueMessage(message, terminal.ID); err != nil {
+					return nil, err
+				}
+				r.admitted = admittedMessage{messageHold{terminal.ID, message.ID, holdOrdinary}, item}
+				r.serveInbox(terminal.ID, b)
+				r.admitted = admittedMessage{}
+				return r.messageResult(message, terminal, b, false), nil
+			}
 		}
 		if round == 4 {
 			return nil, fail(api.CodeUnavailable, "the files %s's mentions name kept changing while easl read them, so nothing was queued; send again", terminal.ID)
@@ -395,10 +399,11 @@ func (r *Router) inboxResult(messages []board.Message, tile string, b *board.Boa
 	return map[string]any{"messages": rendered}
 }
 
-// renderedBytes is item's size in an inbox batch, and whether it fits one alone.
+// renderedBytes is item's size in an inbox batch, and whether it fits one alone. It stops
+// encoding once item outgrows a batch.
 func renderedBytes(item map[string]any) (int, bool) {
-	encoded, _ := swiftjson.Encode(item, false, true)
-	return len(encoded), len(`{"messages":[]}`)+len(encoded) <= board.InboxBytes
+	encoded, err := swiftjson.EncodeWithin(item, false, true, board.InboxBytes-len(`{"messages":[]}`))
+	return len(encoded), !errors.Is(err, swiftjson.ErrTooLarge)
 }
 
 // dropUnfit takes m, which cannot fit an inbox batch even alone (its mentions' context grew, or a
@@ -485,12 +490,9 @@ func (r *Router) messagesDelivered(tile string, b *board.Board, started bool) {
 	}
 }
 
-// htmlSend is canvasKit.send (HtmlChannel.send), the host's native page-data writer: page's
-// JSON payload is queued, escaped, as data for the agent terminal that created page, which
-// must still be a terminal whose integration takes page messages. mayStartTurn is true only
-// when the host consumed a fresh native gesture for this send; false stores inert data that
-// wakes nothing.
-func (r *Router) htmlSend(payload any, page string, b *board.Board, mayStartTurn bool, now time.Time) (map[string]any, error) {
+// pagePayload is a canvasKit.send payload as page data is queued: JSON, at most
+// board.HTMLPayloadBytes. The host encodes it before taking the registry's lock (htmlSend).
+func pagePayload(payload any) ([]byte, error) {
 	encoded, err := swiftjson.Encode(payload, false, true)
 	if err != nil {
 		return nil, invalid("malformed message: the payload is not JSON")
@@ -498,6 +500,15 @@ func (r *Router) htmlSend(payload any, page string, b *board.Board, mayStartTurn
 	if len(encoded) > board.HTMLPayloadBytes {
 		return nil, fail(api.CodeTooLarge, "message too large (%d bytes, limit %d)", len(encoded), board.HTMLPayloadBytes)
 	}
+	return encoded, nil
+}
+
+// htmlSend is canvasKit.send (HtmlChannel.send), the host's native page-data writer, under the
+// registry's lock: page's payload, encoded (pagePayload), is queued, escaped, as data for the
+// agent terminal that created page, which must still be a terminal whose integration takes
+// page messages. mayStartTurn is true only when the host consumed a fresh native gesture for
+// this send; false stores inert data that wakes nothing.
+func (r *Router) htmlSend(encoded []byte, page string, b *board.Board, mayStartTurn bool, now time.Time) (map[string]any, error) {
 	object, err := b.Object(page)
 	if err != nil {
 		return nil, err

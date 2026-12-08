@@ -65,7 +65,7 @@ func Resolve(m model.Mention, index int, b BoardView, caller string) Resolved {
 			provenance(t.Object, t.Side, t.Commit, t.Diff != nil, b), diff, edited))
 		text, failure := codeText(t.Path, t.Side, t.Commit, b)
 		if text != nil {
-			lines = append(lines, excerpt(text, t.Lines, maxExcerptLines, "")...)
+			lines = append(lines, excerpt(text, t.Lines, maxExcerptLines, "", b)...)
 		} else {
 			lines = append(lines, failure)
 		}
@@ -255,8 +255,9 @@ func provenance(object string, side, commit *string, explicit bool, b BoardView)
 }
 
 // excerpt is MentionContext.excerpt: the mentioned lines marked `>`, with up to contextLines
-// unmarked lines around them while the whole fits in limit lines.
-func excerpt(text []string, r model.LineRange, limit int, indent string) []string {
+// unmarked lines around them while the whole fits in limit lines. Through a Reads with a budget
+// it stops at the first line past it (charge).
+func excerpt(text []string, r model.LineRange, limit int, indent string, b BoardView) []string {
 	count := len(text)
 	start, end := max(1, r.Start), min(count, r.End)
 	if start > end {
@@ -276,6 +277,9 @@ func excerpt(text []string, r model.LineRange, limit int, indent string) []strin
 			label += strings.Repeat(" ", 5-len(label))
 		} else {
 			label = label[:5]
+		}
+		if !charge(b, len(indent)+len(marker)+len(label)+len(text[number-1])) {
+			return lines
 		}
 		lines = append(lines, indent+marker+label+text[number-1])
 	}
@@ -354,12 +358,17 @@ func read[T any](b BoardView, k readKey, fetch func() T) T {
 	return zero
 }
 
-// Reads are mention reads (files, git objects, image headers) made ahead, outside a lock, for
-// a render under it through Reading: render, Fetch what it lacked with the lock let go, render
-// again until Complete.
+// Reads are mention reads (files, git objects, image headers, live worktrees) made ahead,
+// outside a lock, for a render under it through Reading: render, Fetch what it lacked with the
+// lock let go, render again until Complete. With a budget a render stops adding code lines once
+// they pass it (Overflowed), and no line kept is longer than the budget, so an oversized render
+// copies little.
 type Reads struct {
 	have    map[readKey]any
 	missing map[readKey]func() any
+	budget  int
+	spent   int
+	over    bool
 }
 
 type readKind int
@@ -391,19 +400,48 @@ type liveRead struct {
 	ok   bool
 }
 
-func NewReads() *Reads {
-	return &Reads{have: map[readKey]any{}, missing: map[readKey]func() any{}}
+// NewReads is an empty Reads; budget, when positive, is the most bytes of code lines a render
+// through it takes.
+func NewReads(budget int) *Reads {
+	return &Reads{have: map[readKey]any{}, missing: map[readKey]func() any{}, budget: budget}
 }
 
 // Complete: no render through Reading lacked a read since the last Fetch.
 func (r *Reads) Complete() bool { return len(r.missing) == 0 }
 
+// Overflowed: the last render through Reading stopped at the budget.
+func (r *Reads) Overflowed() bool { return r.over }
+
 // Fetch makes the reads the renders lacked. It touches no board.
 func (r *Reads) Fetch() {
 	for k, fetch := range r.missing {
-		r.have[k] = fetch()
+		got := fetch()
+		if code, ok := got.(codeRead); ok && r.budget > 0 {
+			for i, line := range code.lines {
+				code.lines[i] = line[:min(len(line), r.budget)]
+			}
+		}
+		r.have[k] = got
 	}
 	clear(r.missing)
+}
+
+// LiveRoot is measure.LiveRoot through r (have false until a Fetch made it); a nil r reads now.
+func (r *Reads) LiveRoot(ref, root string) (path string, ok, have bool) {
+	if r == nil {
+		path, ok = measure.LiveRoot(ref, root)
+		return path, ok, true
+	}
+	k := readKey{kind: readLive, path: ref, root: root}
+	if got, have := r.have[k]; have {
+		live := got.(liveRead)
+		return live.path, live.ok, true
+	}
+	r.missing[k] = func() any {
+		path, ok := measure.LiveRoot(ref, root)
+		return liveRead{path, ok}
+	}
+	return "", false, false
 }
 
 type reading struct {
@@ -411,8 +449,23 @@ type reading struct {
 	reads *Reads
 }
 
-// Reading is b with its mention reads served from reads.
-func Reading(b BoardView, reads *Reads) BoardView { return reading{b, reads} }
+// Reading is b with its mention reads served from reads, for one render (its budget afresh).
+func Reading(b BoardView, reads *Reads) BoardView {
+	reads.spent, reads.over = 0, false
+	return reading{b, reads}
+}
+
+// charge takes n bytes of a render's code lines from b's budget; false, the render overflowed,
+// once they pass it.
+func charge(b BoardView, n int) bool {
+	v, ok := b.(reading)
+	if !ok || v.reads.budget <= 0 {
+		return true
+	}
+	v.reads.spent += n
+	v.reads.over = v.reads.over || v.reads.spent > v.reads.budget
+	return !v.reads.over
+}
 
 // textAtCommit is GitDiffEngine.text(of:at:): file as of commit (`git cat-file blob`).
 func textAtCommit(file, commit string) (string, bool) {
@@ -1005,7 +1058,7 @@ func memberDetail(object model.Object, indent string, b BoardView) (string, []st
 			if text == nil {
 				return suffix, []string{indent + failure}
 			}
-			return suffix, excerpt(text, r, groupExcerptLines, indent)
+			return suffix, excerpt(text, r, groupExcerptLines, indent, b)
 		}
 		path, ok := nonEmpty(object.Props, "path")
 		if !ok {
@@ -1019,7 +1072,7 @@ func memberDetail(object model.Object, indent string, b BoardView) (string, []st
 		if text == nil {
 			return "", []string{indent + failure}
 		}
-		return "", excerpt(text, model.LineRange{Start: 1, End: max(1, len(text))}, groupExcerptLines, indent)
+		return "", excerpt(text, model.LineRange{Start: 1, End: max(1, len(text))}, groupExcerptLines, indent, b)
 	case model.Note:
 		markdown, ok := str(object.Props, "markdown")
 		if !ok {

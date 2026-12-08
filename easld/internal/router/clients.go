@@ -12,6 +12,7 @@ import (
 	"github.com/twaldin/easl/easld/internal/board"
 	"github.com/twaldin/easl/easld/internal/clients"
 	"github.com/twaldin/easl/easld/internal/measure"
+	"github.com/twaldin/easl/easld/internal/mention"
 	"github.com/twaldin/easl/easld/internal/model"
 )
 
@@ -225,8 +226,9 @@ func (r *Router) forward(method, board string, params map[string]any, deadline t
 func millis(n int) time.Duration { return time.Duration(max(0, n)) * time.Millisecond }
 
 // promptMention is HandoffMention(json:).target(on:): an agent.prompt mention as the target it
-// stages, what a Hyper-click on the same place stages.
-func promptMention(v any, b *board.Board) (map[string]any, error) {
+// stages, what a Hyper-click on the same place stages. A branch-anchored code tile's worktree
+// is looked up through reads (nil: now); until a Fetch makes it, reads is not Complete.
+func promptMention(v any, b *board.Board, reads *mention.Reads) (map[string]any, error) {
 	fields, ok := v.(map[string]any)
 	if !ok {
 		return nil, invalid("a mention is {object, lines?, point?}, not %s", describe(v))
@@ -289,7 +291,7 @@ func promptMention(v any, b *board.Board) (map[string]any, error) {
 		// A branch-anchored tile: the file in the worktree that has the ref checked out, else
 		// the SHA the tile last resolved it to.
 		if ref := measure.RefOf(tile.Props); commit == "" && ref != "" {
-			if live, ok := measure.LiveRoot(ref, b.Root()); ok {
+			if live, ok, _ := reads.LiveRoot(ref, b.Root()); ok {
 				if !strings.HasPrefix(path, "/") {
 					path = filepath.Join(live, path)
 				}
