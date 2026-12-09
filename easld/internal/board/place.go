@@ -1,7 +1,9 @@
 package board
 
 import (
+	"cmp"
 	"math"
+	"slices"
 	"time"
 
 	"github.com/twaldin/easl/easld/internal/model"
@@ -306,38 +308,103 @@ func (b *Board) freeSlot(w, h float64, anchor model.Frame, beside bool, minimum 
 
 // ClearOrigin keeps ideal's size and returns the nearest origin that misses every blocked
 // frame. Distance is geometric; ties break by smaller Y, then X. No gap and no viewport:
-// those belong to automatic placement.
+// those belong to automatic placement. Ideal stays when no candidate is clear.
+//
+// The candidates are ideal's origin and every blocked frame's edges, crossed. A NaN edge (of a
+// frame whose coordinates overflowed) is none: a slot there misses everything, and would be
+// no place to put a tile. They are visited nearest first along each axis, and a slot is never
+// nearer than its offset along either axis (math.Hypot does not round below the longer leg), so
+// once one is clear the columns and rows farther out than it are skipped, and only a slot that
+// would beat it is tested against the blocked frames.
 func ClearOrigin(ideal model.Frame, blocked []model.Frame) model.Frame {
 	if !frameHits(ideal, blocked) {
 		return ideal
 	}
-	xs := map[float64]bool{ideal.X: true}
-	ys := map[float64]bool{ideal.Y: true}
+	var fewX, fewY [16]float64
+	ex := edges{all: 1 + 2*len(blocked)}
+	ey := ex
+	xs, ys := ex.add(fewX[:0], ideal.X), ey.add(fewY[:0], ideal.Y)
 	for _, o := range blocked {
-		xs[o.MaxX()] = true
-		xs[clearedEdge(o.X, ideal.W)] = true
-		ys[o.MaxY()] = true
-		ys[clearedEdge(o.Y, ideal.H)] = true
+		xs = ex.add(xs, o.MaxX())
+		xs = ex.add(xs, clearedEdge(o.X, ideal.W))
+		ys = ey.add(ys, o.MaxY())
+		ys = ey.add(ys, clearedEdge(o.Y, ideal.H))
 	}
+	cols, rows := ex.nearestFirst(xs, ideal.X), ey.nearestFirst(ys, ideal.Y)
 	best := ideal
 	bestD := math.Inf(1)
 	found := false
-	for x := range xs {
-		for y := range ys {
+	for _, x := range cols {
+		dx := x - ideal.X
+		if found && math.Abs(dx) > bestD {
+			break
+		}
+		for _, y := range rows {
+			dy := y - ideal.Y
+			if found && math.Abs(dy) > bestD {
+				break
+			}
+			d := math.Hypot(dx, dy)
+			if found && !(d < bestD || (d == bestD && (y < best.Y || (y == best.Y && x < best.X)))) {
+				continue
+			}
 			slot := model.Frame{X: x, Y: y, W: ideal.W, H: ideal.H}
 			if frameHits(slot, blocked) {
 				continue
 			}
-			d := math.Hypot(x-ideal.X, y-ideal.Y)
-			if !found || d < bestD || (d == bestD && (y < best.Y || (y == best.Y && x < best.X))) {
-				best, bestD, found = slot, d, true
-			}
+			best, bestD, found = slot, d, true
 		}
 	}
 	if !found {
 		return ideal
 	}
 	return best
+}
+
+// edges keeps one axis's candidate origins in a slice its methods take and return, as append
+// does: each value once, of 0 and -0 the one given last, NaN never. While few distinct values
+// have come, a repeat is dropped as it comes, in the buffer the slice started in, so tiles that
+// share their edges cost no allocation. Once that buffer is full every value is kept, repeats
+// too, and nearestFirst drops them once sorted.
+type edges struct {
+	all  int     // how many values can come
+	many bool    // the buffer filled: repeats are kept
+	zero float64 // the last zero given, of either sign
+}
+
+// add is kept with v given.
+func (e *edges) add(kept []float64, v float64) []float64 {
+	if math.IsNaN(v) {
+		return kept
+	}
+	if v == 0 {
+		e.zero = v
+	}
+	if !e.many {
+		if slices.Contains(kept, v) {
+			return kept
+		}
+		if len(kept) == cap(kept) {
+			e.many = true
+			kept = append(make([]float64, 0, e.all), kept...)
+		}
+	}
+	return append(kept, v)
+}
+
+// nearestFirst is the distinct values given, ordered by distance from origin, then value.
+func (e *edges) nearestFirst(kept []float64, origin float64) []float64 {
+	slices.SortFunc(kept, func(a, b float64) int {
+		if c := cmp.Compare(math.Abs(a-origin), math.Abs(b-origin)); c != 0 {
+			return c
+		}
+		return cmp.Compare(a, b)
+	})
+	vs := slices.Compact(kept)
+	if i := slices.Index(vs, 0); i >= 0 {
+		vs[i] = e.zero
+	}
+	return vs
 }
 
 func frameHits(frame model.Frame, blocked []model.Frame) bool {
