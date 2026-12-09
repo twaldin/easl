@@ -932,7 +932,7 @@ final class CanvasView: NSScrollView {
 
     func admitsKeyDown(_ event: NSEvent) -> Bool {
         guard !isHidden, remote?.mirror.availability != .closed, event.window === window,
-              !HyperMonitor.isHyper(event.modifierFlags) else { return true }
+              !HyperMonitor.isFourKeyHyper(event.modifierFlags) else { return true }
         guard let remote, let id = focusedTerminal, remote.mirror.isProvisional(id),
               !CanvasWindowController.allowsProvisionalTerminalKey(event) else { return true }
         (tiles[id]?.content as? TerminalTile)?.terminal.refuseKey(event)
@@ -942,10 +942,11 @@ final class CanvasView: NSScrollView {
 
     private func handleMouse(_ event: NSEvent) -> NSEvent? {
         if event.type == .keyDown { return admitsKeyDown(event) ? event : nil }
-        guard !isHidden, remote?.mirror.availability != .closed, event.window === window, !HyperMonitor.isHyper(event.modifierFlags) else { return event }
+        guard !isHidden, remote?.mirror.availability != .closed, event.window === window else { return event }
         switch event.type {
         case .leftMouseDown:
-            guard let hit = hitView(event), hit.isDescendant(of: document) else { return event }
+            // Hyper counts only on the press: a move it starts ends on its release, whatever is held by then.
+            guard !HyperMonitor.isHyper(event.modifierFlags), let hit = hitView(event), hit.isDescendant(of: document) else { return event }
             let point = docPoint(event)
             if drawingOwnsPoint(point) { return event }
             if let shape = shapeHitTest?(point) {

@@ -1992,7 +1992,7 @@ final class CanvasWindow: NSWindow {
         case .otherMouseDown where event.buttonNumber == 2:
             cancelMiddlePan()
             discardingMiddleSequence = false
-            guard !HyperMonitor.isHyper(event.modifierFlags), canvas(at: event.locationInWindow) != nil else { return false }
+            guard canvas(at: event.locationInWindow) != nil else { return false }
             middlePan = (CanvasDragPan(at: event.locationInWindow), event)
             return true
         case .otherMouseDragged where event.buttonNumber == 2:

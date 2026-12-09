@@ -15,7 +15,7 @@ final class HyperMonitor {
     private var monitor: Any?
     private let canvasFor: (NSWindow?) -> CanvasView?
     /// A Hyper press away from tiles and drawings: a click on the group under it, or a marquee.
-    private var press: (canvas: CanvasView, press: GroupMention.Press, focus: NSResponder?)?
+    private var press: (canvas: CanvasView, press: GroupMention.Press)?
     /// Where Hyper is being held, so an async hover answer from a tile can redraw the outline.
     private var hoverContext: (canvas: CanvasView, point: NSPoint)?
     /// Hyper as the last flagsChanged left it. Remappers that synthesize Hyper from an event tap
@@ -44,7 +44,7 @@ final class HyperMonitor {
             }
         }
         NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.hyperHeld = false }
+            MainActor.assumeIsolated { self?.releaseHyper() }
         }
     }
 
@@ -52,14 +52,16 @@ final class HyperMonitor {
         flags.intersection(.deviceIndependentFlagsMask).isSuperset(of: hyper)
     }
 
+    /// Hyper on the keyboard (Paste Mentions defaults to ⌃⌥⇧⌘V) is all four modifiers: ⇧ is
+    /// optional only for pointer gestures, so a ⌃⌥⌘ key stays an ordinary shortcut.
+    static func isFourKeyHyper(_ flags: NSEvent.ModifierFlags) -> Bool {
+        isHyper(flags) && flags.contains(.shift)
+    }
+
     private func handle(_ event: NSEvent) -> NSEvent? {
         let hyper = Self.isHyper(event.modifierFlags)
         if event.type == .flagsChanged { hyperHeld = hyper }
-        if !hyper, event.type == .keyDown || event.type == .leftMouseDown {
-            hyperHeld = false
-            // hover(active: false) leaves a Hyper press in progress, and its marquee, alone.
-            if let context = hoverContext { hover(context.canvas, at: context.point, active: false) }
-        }
+        if !hyper, event.type == .keyDown || event.type == .leftMouseDown { releaseHyper() }
         guard let canvas = canvasFor(event.window) else { return event }
         switch event.type {
         case .flagsChanged:
@@ -69,21 +71,21 @@ final class HyperMonitor {
             updateHover(canvas, event: event, active: hyper || hyperHeld)
             return event
         case .leftMouseDown where hyper:
-            let focus = event.window?.firstResponder
             if let shape = canvas.shape(atWindowPoint: event.locationInWindow) {
-                canvas.toggleMention(MentionContext.drawingTarget(shape, selection: canvas.selection, on: canvas.board))
-                Self.keepFocus(focus, in: event.window)
+                Self.keepingFocus(in: event.window) {
+                    canvas.toggleMention(MentionContext.drawingTarget(shape, selection: canvas.selection, on: canvas.board))
+                }
             } else if let (tile, point) = canvas.tile(atWindowPoint: event.locationInWindow) {
                 let content = tile.content
                 let fallback = MentionTarget.object(tile.objectID)
                 let window = event.window
                 Task { @MainActor in
-                    canvas.toggleMention(await content.resolveMention(at: point) ?? fallback)
-                    Self.keepFocus(focus, in: window)
+                    let target = await content.resolveMention(at: point) ?? fallback
+                    Self.keepingFocus(in: window) { canvas.toggleMention(target) }
                 }
             } else {
                 let start = canvas.document.convert(event.locationInWindow, from: nil)
-                press = (canvas, GroupMention.Press(start: start, window: event.locationInWindow, group: canvas.group(atWindowPoint: event.locationInWindow)?.objectID), focus)
+                press = (canvas, GroupMention.Press(start: start, window: event.locationInWindow, group: canvas.group(atWindowPoint: event.locationInWindow)?.objectID))
             }
             return nil
         case .leftMouseDragged where press != nil:
@@ -98,17 +100,19 @@ final class HyperMonitor {
         case .leftMouseUp where press != nil:
             if var current = press {
                 let point = canvas.document.convert(event.locationInWindow, from: nil)
-                switch current.press.release(at: point, window: event.locationInWindow) {
-                case .group(let id):
-                    if let target = GroupMention.target(id, on: canvas.board) { canvas.toggleMention(target) }
-                case .marquee(let rect):
-                    let ids = canvas.objects(inDocRect: rect)
-                    if ids.count == 1 { _ = try? canvas.board.stage(.object(ids[0])) }
-                    if ids.count > 1 { _ = try? canvas.board.stage(.group(objects: ids, name: nil)) }
-                case .nothing:
-                    break
+                let outcome = current.press.release(at: point, window: event.locationInWindow)
+                Self.keepingFocus(in: event.window) {
+                    switch outcome {
+                    case .group(let id):
+                        if let target = GroupMention.target(id, on: canvas.board) { canvas.toggleMention(target) }
+                    case .marquee(let rect):
+                        let ids = canvas.objects(inDocRect: rect)
+                        if ids.count == 1 { _ = try? canvas.board.stage(.object(ids[0])) }
+                        if ids.count > 1 { _ = try? canvas.board.stage(.group(objects: ids, name: nil)) }
+                    case .nothing:
+                        break
+                    }
                 }
-                Self.keepFocus(current.focus, in: event.window)
             }
             press = nil
             canvas.overlay.outline = nil
@@ -116,6 +120,13 @@ final class HyperMonitor {
         default:
             return event
         }
+    }
+
+    /// Hyper is no longer held, though no flagsChanged said so: clear the outline now.
+    private func releaseHyper() {
+        hyperHeld = false
+        // hover(active: false) leaves a Hyper press in progress, and its marquee, alone.
+        if let context = hoverContext { hover(context.canvas, at: context.point, active: false) }
     }
 
     private func updateHover(_ canvas: CanvasView, event: NSEvent, active: Bool) {
@@ -145,10 +156,12 @@ final class HyperMonitor {
         canvas.showOutline(tile.content.outline(for: target) ?? tile.content.bounds, in: tile)
     }
 
-    /// Staging a mention never moves keyboard focus: whatever had it when the Hyper-click began
-    /// (a terminal, the canvas, a page) still has it, so a key meant for the canvas (Esc) never
-    /// reaches an agent the user didn't click into.
-    private static func keepFocus(_ responder: NSResponder?, in window: NSWindow?) {
+    /// Staging a mention never moves keyboard focus: whatever has it as the mention stages (a
+    /// terminal, the canvas, a page, or the composer clicked while a tile resolved the mention)
+    /// keeps it, so a key meant for the canvas (Esc) never reaches an agent the user didn't click into.
+    private static func keepingFocus(in window: NSWindow?, _ stage: () -> Void) {
+        let responder = window?.firstResponder
+        stage()
         guard let window, let responder, window.firstResponder !== responder else { return }
         if let view = responder as? NSView, view.window !== window { return }
         window.makeFirstResponder(responder)

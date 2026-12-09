@@ -23,7 +23,7 @@ final class EmptyBoardHint: NSVisualEffectView {
             ("omp, claude, codex, gemini, and opencode report when they need you, follow their reads, and get your mentions; aider says when it waits.", .systemFont(ofSize: 13), .secondaryLabelColor),
             ("Or right-click anywhere → New Terminal Here.", .systemFont(ofSize: 13), .secondaryLabelColor),
             ("Hyper is ⌃⌥⇧⌘: Hyper-click code, notes, shapes, or web pages to point your agent at them.", .systemFont(ofSize: 13), .secondaryLabelColor),
-            ("⌃⌥⇧⌘ is Control+Option+Shift+Command; on a PC keyboard, Ctrl+Alt+Shift+Win.", .systemFont(ofSize: 12), .tertiaryLabelColor),
+            ("⌃⌥⇧⌘ is Control+Option+Shift+Command; on a PC keyboard, Ctrl+Alt+Shift+Win. Shift is optional for a click.", .systemFont(ofSize: 12), .tertiaryLabelColor),
             ("New here? Help › Get Started walks you through a first Hyper-click; Help › easl Basics explains the rest.", .systemFont(ofSize: 13), .tertiaryLabelColor),
         ]
         for (text, font, color) in lines {

@@ -652,7 +652,7 @@ A v0.3.0 client can still use the current easld without receipt fields or previe
   | Command-modified Ghostty New Terminal or Close Terminal remaps without a menu binding, except Escape | Preserve existing terminal-remap routing. Refuse non-Command remaps without an enabled menu action |
   | Enabled application, board, navigation, and window menu commands with Command or Control, including Close and Write Prompt | Preserve existing routing, including configured Control bindings |
   | Option-only menu bindings, even for enabled commands | Refuse visibly; native AppKit does not dispatch them as key equivalents |
-  | Hyper chords | Preserve existing Hyper routing |
+  | Hyper chords with all four modifiers (⌃⌥⇧⌘) | Preserve existing Hyper routing. A ⌃⌥⌘ chord without ⇧ follows the rows above |
   | Composer input or input owned by another tile or window | Unchanged |
   | Host-confirmed terminal input | Existing attachment-readiness checks and the click-to-resume refusal below |
 

@@ -148,6 +148,7 @@ private enum HyperHover {
             try require(canvas.overlay.outline == nil, "A move after Hyper's release must not outline")
         case "resign":
             NotificationCenter.default.post(name: NSApplication.didResignActiveNotification, object: app)
+            try require(canvas.overlay.outline == nil, "The app resigning active must clear the Hyper outline")
             move(to: point(60, 90))
             try require(canvas.overlay.outline == nil, "A move after the app resigns active must not keep a stale Hyper outline")
         case "key":
@@ -178,12 +179,18 @@ private enum HyperHover {
                 try require(canvas.overlay.outline == nil, "Holding \(chord.name) over a tile must not outline it")
             }
             flags([], at: point(50, 80))
+            // Counted, not read off the tray at the end: two wrongly accepted clicks on one tile would stage and unstage it.
+            var trayChanges = 0
+            board.onEvent = { event in
+                if case .trayChanged = event { trayChanges += 1 }
+                canvas.apply(event)
+            }
             // A ⌃-click opens a context menu, whose tracking loop would never end here.
             for chord in others where !chord.flags.contains(.control) {
                 post(event(.leftMouseDown, at: point(50, 80), flags: chord.flags), event(.leftMouseUp, at: point(50, 80), flags: chord.flags))
+                let changed = await eventually(within: 0.5) { trayChanges > 0 }
+                try require(!changed, "A \(chord.name)-click must not stage a mention")
             }
-            let stagedWithout = await eventually(within: 0.5) { !board.tray.isEmpty }
-            try require(!stagedWithout, "A click without all of ⌃⌥⌘ must not stage a mention")
             let hypers: [(name: String, flags: NSEvent.ModifierFlags, tile: TileFrameView)] = [
                 ("⌃⌥⌘", [.control, .option, .command], tile), ("⌃⌥⇧⌘", [.control, .option, .shift, .command], otherTile),
             ]
