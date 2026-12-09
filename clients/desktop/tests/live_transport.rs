@@ -15,7 +15,7 @@ use std::{
     os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU32, Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const BOARD: &str = "brd_live";
@@ -119,17 +119,13 @@ impl Peer {
     }
 
     async fn expect_quiet(&mut self) {
-        self.expect_quiet_for(Duration::from_millis(450)).await;
-    }
-
-    async fn expect_quiet_for(&mut self, quiet: Duration) {
         future::or(
             async {
                 let bytes = self.0.fill_buf().await.unwrap();
                 panic!("unexpected request or disconnect: {bytes:?}");
             },
             async {
-                Timer::after(quiet).await;
+                Timer::after(Duration::from_millis(450)).await;
             },
         )
         .await;
@@ -260,11 +256,16 @@ fn rests_after_a_slow_read_before_reading_again() {
         peer.expect_get().await;
         Timer::after(Duration::from_millis(150)).await;
         peer.event("object.updated", BOARD).await;
+        let replied = Instant::now();
         peer.snapshot(BOARD, 2, false).await;
-        // A read that took 150 ms is not repeated for at least 450 ms after its reply.
-        peer.expect_quiet_for(Duration::from_millis(300)).await;
         assert_eq!(next_scene(&updates).await.revision, 2);
         peer.expect_get().await;
+        // A read that took at least 150 ms is not repeated for three times as long after its reply.
+        let rested = replied.elapsed();
+        assert!(
+            rested >= Duration::from_millis(450),
+            "read again after {rested:?}"
+        );
         peer.snapshot(BOARD, 3, false).await;
         assert_eq!(next_scene(&updates).await.revision, 3);
         drop(updates);

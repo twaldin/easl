@@ -25,7 +25,8 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 const COALESCE: Duration = Duration::from_millis(40);
 // easld answers every request under one lock, and a large board with arrows can take tens of
 // milliseconds to read. Resting three times as long as the last read, up to a second, keeps the
-// viewer to about a quarter of a busy host while edits stream in.
+// viewer to about a quarter of a busy host while edits stream in. A read short enough to rest
+// within the coalescing window does not rest, so a fast board keeps its timing.
 const REST_PER_READ: u32 = 3;
 const MAX_REST: Duration = Duration::from_secs(1);
 const CONFLICT_RECHECK: Duration = Duration::from_millis(200);
@@ -104,7 +105,13 @@ pub async fn follow_board(
                         decode_snapshot(reply, board)
                     })
                     .await;
-                next_read = Instant::now() + (started.elapsed() * REST_PER_READ).min(MAX_REST);
+                let rest = started.elapsed() * REST_PER_READ;
+                next_read = Instant::now()
+                    + if rest <= COALESCE {
+                        Duration::ZERO
+                    } else {
+                        rest.min(MAX_REST)
+                    };
                 follow.complete(snapshot, started).await?;
                 continue;
             }
