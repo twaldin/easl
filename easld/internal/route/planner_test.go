@@ -7,10 +7,9 @@ import (
 	"github.com/twaldin/easl/easld/internal/model"
 )
 
-// Routing a board again gives its routes to the bit. Two `avoid` arrows here end at x = +0 and
-// x = -0: one grid line, which keeps the sign of whichever of them sorts first, so the lines go
-// in in the same order every time.
-func TestRoutingAgainKeepsTheSignOfZero(t *testing.T) {
+// signedZeroBoard: two `avoid` arrows end at x = +0 and x = -0: one grid line, which keeps the
+// sign of whichever of them sorts first.
+func signedZeroBoard() Geometry {
 	var b board
 	objects := map[string]model.Object{}
 	var tiles []model.Object
@@ -27,7 +26,13 @@ func TestRoutingAgainKeepsTheSignOfZero(t *testing.T) {
 		arrow.Props["to"] = map[string]any{"point": []any{end.x, end.y}}
 		objects[arrow.ID] = arrow
 	}
-	g := Geometry{Objects: objects}
+	return Geometry{Objects: objects}
+}
+
+// Routing a board again gives its routes to the bit: on signedZeroBoard the lines go in in the
+// same order every time.
+func TestRoutingAgainKeepsTheSignOfZero(t *testing.T) {
+	g := signedZeroBoard()
 	first := g.Routing(nil).Paths
 	for range 64 {
 		for id, path := range g.Routing(nil).Paths {

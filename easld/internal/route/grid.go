@@ -3,6 +3,8 @@ package route
 import (
 	"math"
 	"sort"
+	"sync"
+	"time"
 )
 
 // grid is the orthogonal grid searches run on: what blocks each node and edge, what running each
@@ -18,10 +20,67 @@ type grid struct {
 	rightHugs, downHugs []uint8
 	// Arrows routed on the edge to the right / down.
 	usedRight, usedDown []uint16
-	best                []float64
-	parent              []int32
-	stamp               []uint32
-	generation          uint32
+	*scratch
+}
+
+// scratch is what a search knows of each (node, heading) state, passed from grid to grid through
+// spare: only entries stamped with the search's generation are its own, so none need resetting.
+type scratch struct {
+	best       []float64
+	parent     []int32
+	stamp      []uint32
+	generation uint32
+}
+
+// spare is the scratch the last grid finished with, for the next one; idle for ttl, it goes.
+// newGrid's million-node cap holds it to 64 MB.
+var spare = struct {
+	sync.Mutex
+	s *scratch
+	// seq counts the scratches put: a drop armed before the last is stale.
+	seq  uint64
+	idle *time.Timer
+	ttl  time.Duration
+}{ttl: 10 * time.Second}
+
+// newScratch: the spare scratch for `states` states when it is big enough, else new.
+func newScratch(states int) *scratch {
+	spare.Lock()
+	s := spare.s
+	spare.s = nil
+	spare.Unlock()
+	if s != nil && cap(s.stamp) >= states {
+		s.best, s.parent, s.stamp = s.best[:states], s.parent[:states], s.stamp[:states]
+		return s
+	}
+	return &scratch{best: make([]float64, states), parent: make([]int32, states), stamp: make([]uint32, states)}
+}
+
+// release passes the grid's scratch on unless the spare is as big: the grid searches no more.
+func (g *grid) release() {
+	s := g.scratch
+	g.scratch = nil
+	spare.Lock()
+	defer spare.Unlock()
+	if spare.s != nil && cap(spare.s.stamp) >= cap(s.stamp) {
+		return
+	}
+	spare.s = s
+	spare.seq++
+	seq := spare.seq
+	if spare.idle != nil {
+		spare.idle.Stop()
+	}
+	spare.idle = time.AfterFunc(spare.ttl, func() { dropIdle(seq) })
+}
+
+// dropIdle lets the spare scratch go unless one was put after this drop was armed.
+func dropIdle(seq uint64) {
+	spare.Lock()
+	if spare.seq == seq {
+		spare.s = nil
+	}
+	spare.Unlock()
 }
 
 const gridEpsilon = 0.001
@@ -42,13 +101,7 @@ func newGrid(xs, ys []float64, blocks []Rect, regions []Region) *grid {
 	g.downHugs = make([]uint8, count)
 	g.usedRight = make([]uint16, count)
 	g.usedDown = make([]uint16, count)
-	g.best = make([]float64, count*4)
-	g.parent = make([]int32, count*4)
-	g.stamp = make([]uint32, count*4)
-	for i := range g.best {
-		g.best[i] = math.Inf(1)
-		g.parent[i] = -1
-	}
+	g.scratch = newScratch(count * 4)
 	for _, r := range blocks {
 		g.cover(r)
 	}
@@ -345,7 +398,8 @@ func (g *grid) points(f *found) []Point {
 func (g *grid) search(q gridQuery) *found {
 	g.generation++
 	if g.generation == 0 {
-		clear(g.stamp)
+		// Stamps past len, from searches on larger grids, are as stale.
+		clear(g.stamp[:cap(g.stamp)])
 		g.generation = 1
 	}
 	gen := g.generation
