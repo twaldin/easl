@@ -34,8 +34,12 @@ func placeLabels(connectors []Connector, routes [][]Point, obstacles, titles, gr
 	segs := newLabelSegments(routes, obstacles, titles, groups)
 	candidates := map[int][]labelCandidate{}
 	clearCount := map[int]int{}
+	// Each label's collisions only look at what can reach its own spots.
+	local := map[int]*labelSegments{}
 	for _, index := range labelled {
 		all := labelCandidates(routes[index], index, *connectors[index].Label, segs)
+		near := segs.near(all)
+		local[index] = near
 		// Acceptable spots, best first: clear beside or on the route, then beside it with another
 		// line close by, then a clear leader.
 		type scored struct {
@@ -44,7 +48,7 @@ func placeLabels(connectors []Connector, routes [][]Point, obstacles, titles, gr
 		}
 		var open []scored
 		for order, spot := range all {
-			if score := segs.collisions(spot, index, nil, underCost); score < underCost {
+			if score := near.collisions(spot, index, nil, underCost); score < underCost {
 				open = append(open, scored{score, order, spot})
 			}
 		}
@@ -117,7 +121,7 @@ func placeLabels(connectors []Connector, routes [][]Point, obstacles, titles, gr
 		}
 		fewest := math.MaxInt
 		for _, candidate := range candidates[index] {
-			if count := segs.collisions(candidate, index, placed, fewest); count < fewest {
+			if count := local[index].collisions(candidate, index, placed, fewest); count < fewest {
 				fewest = count
 				chosen[index] = candidate
 			}
@@ -190,6 +194,53 @@ func newLabelSegments(routes [][]Point, obstacles, titles, groups []Rect) *label
 		}
 	}
 	return s
+}
+
+// near is s cut down to what collisions can count for `spots`: the tiles, title bands, and other
+// arrows' segments that come within reach of their bounds (a spot's own clearance, half a point
+// more for a segment's bounds). The slack is wide enough that rounding never decides what is left
+// out; a spot that isn't finite keeps everything.
+func (s *labelSegments) near(spots []labelCandidate) *labelSegments {
+	x0, y0, x1, y1 := math.Inf(1), math.Inf(1), math.Inf(-1), math.Inf(-1)
+	add := func(x, y float64) {
+		x0, y0, x1, y1 = math.Min(x0, x), math.Min(y0, y), math.Max(x1, x), math.Max(y1, y)
+	}
+	for _, spot := range spots {
+		add(spot.rect.MinX(), spot.rect.MinY())
+		add(spot.rect.MaxX(), spot.rect.MaxY())
+		for _, p := range spot.leader {
+			add(p.X, p.Y)
+		}
+	}
+	for _, v := range []float64{x0, y0, x1, y1} {
+		if math.IsInf(v, 0) || math.IsNaN(v) {
+			return s
+		}
+	}
+	slack := LabelClearance + 1 + 1e-9*max(math.Abs(x0), math.Abs(y0), math.Abs(x1), math.Abs(y1))
+	x0, y0, x1, y1 = x0-slack, y0-slack, x1+slack, y1+slack
+	// apart: out of reach (a rect with a NaN side never is).
+	apart := func(r Rect) bool { return r.MinX() > x1 || r.MaxX() < x0 || r.MinY() > y1 || r.MaxY() < y0 }
+	out := &labelSegments{routes: s.routes, groups: s.groups}
+	for _, o := range s.obstacles {
+		if !apart(o) {
+			out.obstacles = append(out.obstacles, o)
+		}
+	}
+	for _, t := range s.titles {
+		if !apart(t) {
+			out.titles = append(out.titles, t)
+		}
+	}
+	for k, b := range s.bounds {
+		if !apart(b) {
+			out.owners = append(out.owners, s.owners[k])
+			out.starts = append(out.starts, s.starts[k])
+			out.ends = append(out.ends, s.ends[k])
+			out.bounds = append(out.bounds, b)
+		}
+	}
+	return out
 }
 
 // othersNear: whether another arrow's line comes within `reach` of `rect`.
