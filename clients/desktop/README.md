@@ -2,7 +2,7 @@
 
 This standalone Rust workspace opens an API v2 board in a native GPUI window. It shows host geometry and static previews, not running terminals or pages. The viewer does not attach a client, open a board on the host, write through the API, or save a board.
 
-Over a Unix socket, the viewer subscribes before reading the board. Object changes prompt a fresh snapshot of the same board. A closed board keeps its last view with a stale label and updates when the host reopens it. If the host is still closing the board, the viewer rechecks once and keeps listening for edits on the same subscription. If the connection stops, the last view stays visible and says it is disconnected. Press `r` to retry the same socket and board when the viewer offers a retry. The viewer does not reconnect on its own.
+Over a Unix socket, the viewer subscribes before reading the board. Object changes prompt a fresh snapshot of the same board. The host handles one request at a time, so after a read that takes more than about 13 ms, the viewer waits three times as long as that read took, up to a second, before it reads again. A stream of edits then cannot fill the host's time with the viewer's reads. A closed board keeps its last view with a stale label and updates when the host reopens it. If the host is still closing the board, the viewer rechecks once and keeps listening for edits on the same subscription. If the connection stops, the last view stays visible and says it is disconnected. Press `r` to retry the same socket and board when the viewer offers a retry. The viewer does not reconnect on its own.
 
 A malformed response or one over 32 MiB stops updates rather than displaying a partial board.
 

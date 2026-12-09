@@ -15,7 +15,7 @@ use std::{
     os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU32, Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const BOARD: &str = "brd_live";
@@ -239,6 +239,35 @@ fn coalesces_a_burst_and_keeps_a_fragment_across_the_refresh_deadline() {
         peer.snapshot(BOARD, 33, false).await;
         assert_eq!(next_scene(&updates).await.revision, 33);
         peer.expect_quiet().await;
+        drop(updates);
+        worker.await.unwrap();
+    });
+}
+
+#[test]
+fn rests_after_a_slow_read_before_reading_again() {
+    with_peer(|mut peer, updates, worker| async move {
+        peer.subscribe().await;
+        peer.expect_get().await;
+        peer.snapshot(BOARD, 1, false).await;
+        assert_eq!(next_scene(&updates).await.revision, 1);
+
+        peer.event("object.updated", BOARD).await;
+        peer.expect_get().await;
+        Timer::after(Duration::from_millis(150)).await;
+        peer.event("object.updated", BOARD).await;
+        let replied = Instant::now();
+        peer.snapshot(BOARD, 2, false).await;
+        assert_eq!(next_scene(&updates).await.revision, 2);
+        peer.expect_get().await;
+        // A read that took at least 150 ms is not repeated for three times as long after its reply.
+        let rested = replied.elapsed();
+        assert!(
+            rested >= Duration::from_millis(450),
+            "read again after {rested:?}"
+        );
+        peer.snapshot(BOARD, 3, false).await;
+        assert_eq!(next_scene(&updates).await.revision, 3);
         drop(updates);
         worker.await.unwrap();
     });
