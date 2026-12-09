@@ -181,7 +181,8 @@ type Board struct {
 	// steady is what settled was routed from when routing that again gives settled back
 	// (route.Result.Steady); nil when it might not.
 	steady *routedFrom
-	// edits counts changes to objects (commit, delete): all of the board routing reads.
+	// edits counts changes to what routing reads of the objects (a create, a delete, a commit
+	// routesAlike doesn't keep): all of the board routing reads.
 	edits uint64
 
 	// Lock serialises timer callbacks with requests. A standalone board without one
@@ -1028,7 +1029,9 @@ func (b *Board) commit(o model.Object) {
 	b.reindexKey(o.ID, old, o.Props)
 	b.renamed(o.ID, old, o.Props, o.Type)
 	b.objects[o.ID] = o
-	b.edits++
+	if !existed || !routesAlike(prev, o) {
+		b.edits++
+	}
 	b.changedAt[o.ID] = b.revision
 	if o.Rev > b.revHighWater[o.ID] {
 		b.revHighWater[o.ID] = o.Rev
@@ -1340,6 +1343,53 @@ func sameSizes(a, b map[string]route.Size) bool {
 	return maps.EqualFunc(a, b, func(x, y route.Size) bool {
 		return math.Float64bits(x.W) == math.Float64bits(y.W) && math.Float64bits(x.H) == math.Float64bits(y.H)
 	})
+}
+
+// routesAlike: routing (route.Geometry) reads nothing of a and b that differs, to the bit. Of any
+// object it reads the type, the frame and whether it is hidden (an archived question); of arrows,
+// groups, shapes, code tiles and diagrams their props too (ends, route and caption; members,
+// padding and flow; kind and fill; the line rows and node boxes bound ends sit at). Nothing else:
+// not a terminal's lifecycle, agent or title, a note's text, a page's url, z or parent.
+func routesAlike(a, b model.Object) bool {
+	if a.Type != b.Type || a.Hidden() != b.Hidden() || !sameFrame(a.Frame, b.Frame) {
+		return false
+	}
+	switch a.Type {
+	case model.Arrow, model.Group, model.Shape, model.Code, model.Diagram:
+		return identical(a.Props, b.Props)
+	}
+	return true
+}
+
+// sameFrame: the same frame, bit for bit (the sign of zero included).
+func sameFrame(a, b model.Frame) bool {
+	return math.Float64bits(a.X) == math.Float64bits(b.X) && math.Float64bits(a.Y) == math.Float64bits(b.Y) &&
+		math.Float64bits(a.W) == math.Float64bits(b.W) && math.Float64bits(a.H) == math.Float64bits(b.H)
+}
+
+// identical: the same JSON value, bit for bit (the sign of zero included); a value of any other
+// Go type counts as different.
+func identical(a, b any) bool {
+	switch x := a.(type) {
+	case nil:
+		return b == nil
+	case bool:
+		y, ok := b.(bool)
+		return ok && x == y
+	case string:
+		y, ok := b.(string)
+		return ok && x == y
+	case float64:
+		y, ok := b.(float64)
+		return ok && math.Float64bits(x) == math.Float64bits(y)
+	case map[string]any:
+		y, ok := b.(map[string]any)
+		return ok && maps.EqualFunc(x, y, identical)
+	case []any:
+		y, ok := b.([]any)
+		return ok && slices.EqualFunc(x, y, identical)
+	}
+	return false
 }
 
 // LabelSizes is the chip of every arrow with a caption (DrawingStyle.arrowLabel: its label, else

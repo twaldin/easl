@@ -2,6 +2,7 @@ package router
 
 import (
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -275,6 +276,193 @@ func TestAReadKeepsNoRoutingThatRoutingAgainChanges(t *testing.T) {
 	}
 }
 
+// everyEndBoard is arrowBoardObjects with a terminal, a page and an html tile (routing reads only
+// their type and frame), a solid shape between the terminal and the page, a code tile and a
+// diagram arrows end in a line and a node of, and a group around the terminal and the html tile,
+// with arrows bound to each, one with a free end.
+func everyEndBoard() []model.Object {
+	objects := arrowBoardObjects(0, 90, 16)
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	add := func(id string, typ model.ObjectType, frame model.Frame, props map[string]any) {
+		objects = append(objects, model.Object{ID: id, Type: typ, Frame: frame, Z: float64(len(objects)), Rev: 1,
+			CreatedBy: model.Actor{Kind: "user"}, CreatedAt: at, UpdatedAt: at, ContentUpdatedAt: at, Props: props})
+	}
+	add("obj_term", model.Terminal, model.Frame{X: -2400, Y: 600, W: 600, H: 400}, map[string]any{"title": "agent"})
+	add("obj_wall", model.Shape, model.Frame{X: -1700, Y: 650, W: 300, H: 300}, map[string]any{"kind": "rect", "fill": "solid"})
+	add("obj_page", model.Browser, model.Frame{X: -1200, Y: 600, W: 600, H: 400}, map[string]any{"url": "https://example.com/1"})
+	add("obj_html", model.HTML, model.Frame{X: -2400, Y: 1300, W: 400, H: 300}, map[string]any{"html": "<p>1</p>"})
+	add("obj_code", model.Code, model.Frame{X: -1200, Y: 1300, W: 500, H: 400}, map[string]any{"path": "src/a.go"})
+	add("obj_diagram", model.Diagram, model.Frame{X: -600, Y: 1300, W: 400, H: 300}, map[string]any{"kind": "calls", "path": "src/a.go", "symbol": "f"})
+	add("obj_group", model.Group, model.Frame{X: -2424, Y: 544, W: 648, H: 1080}, map[string]any{"members": []any{"obj_term", "obj_html"}, "title": "agents"})
+	add("obj_tp", model.Arrow, model.Frame{}, map[string]any{"from": map[string]any{"object": "obj_term"}, "to": map[string]any{"object": "obj_page"}, "route": "avoid", "label": "drives"})
+	add("obj_hc", model.Arrow, model.Frame{}, map[string]any{"from": map[string]any{"object": "obj_html"},
+		"to": map[string]any{"object": "obj_code", "lines": map[string]any{"start": 3.0, "end": 4.0}}, "route": "orthogonal"})
+	add("obj_pd", model.Arrow, model.Frame{}, map[string]any{"from": map[string]any{"object": "obj_page"}, "to": map[string]any{"object": "obj_diagram", "node": "f"}})
+	add("obj_tf", model.Arrow, model.Frame{}, map[string]any{"from": map[string]any{"object": "obj_term"}, "to": map[string]any{"point": []any{-2600.0, 0.0}}})
+	return objects
+}
+
+// steadyRouting is the board's routing once reads keep it (Board.Settled gives it back without
+// routing again); it fails t when they don't.
+func (a *afresh) steadyRouting(when string) *route.Result {
+	a.t.Helper()
+	a.r.reg.Mu.Lock()
+	defer a.r.reg.Mu.Unlock()
+	kept := a.b.Settled()
+	if a.b.Settled() != kept {
+		a.t.Fatalf("%s: reads route the board again", when)
+	}
+	return kept
+}
+
+// An edit to what routing reads nothing of (a terminal's agent state or title, a note's text, a
+// page's url or title, an html tile's page, stacking, an undo or redo of one) keeps the board's
+// routing: board.get after it routes nothing again, and its reads are what routing the board
+// afresh on every read gives, to the bit.
+func TestEditsRoutingReadsNothingOfKeepTheRouting(t *testing.T) {
+	objects := everyEndBoard()
+	r, b := openArrowBoard(t, objects)
+	var note string
+	for _, o := range objects {
+		if o.Type == model.Note {
+			note = o.ID
+			break
+		}
+	}
+	a := &afresh{t: t, r: r, b: b}
+	for i := range 3 {
+		a.read(fmt.Sprintf("read %d", i+1))
+	}
+	kept := a.steadyRouting("the board as loaded")
+	call := func(method string, params map[string]any) func() {
+		return func() { callOK(t, r, method, params) }
+	}
+	for _, e := range []struct {
+		name string
+		edit func()
+	}{
+		{"the terminal's agent reports working", call("agent.report", map[string]any{"tile": "obj_term", "kind": "omp", "state": "working"})},
+		{"the terminal's agent reports idle", call("agent.report", map[string]any{"tile": "obj_term", "kind": "omp", "state": "idle"})},
+		{"the terminal's title", call("object.update", map[string]any{"id": "obj_term", "props": map[string]any{"title": "build"}})},
+		{"the terminal's title as the app keeps it", func() {
+			r.reg.Mu.Lock()
+			defer r.reg.Mu.Unlock()
+			if err := b.WriteBookkeeping("obj_term", map[string]any{"title": "build 2"}); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"a note's text", call("object.update", map[string]any{"id": note, "props": map[string]any{"markdown": "edited"}, "viewer": testViewer, "step": 1.0})},
+		{"the undo of the note's text", call("board.undo", map[string]any{"viewer": testViewer, "step": 1.0})},
+		{"the redo of the note's text", call("board.redo", map[string]any{"viewer": testViewer, "step": 1.0})},
+		{"the page's url", call("object.update", map[string]any{"id": "obj_page", "props": map[string]any{"url": "https://example.com/2"}})},
+		{"the page's title", call("object.update", map[string]any{"id": "obj_page", "props": map[string]any{"title": "Example"}})},
+		{"the html tile's page", call("object.update", map[string]any{"id": "obj_html", "props": map[string]any{"html": "<p>2</p>"}})},
+		{"the terminal's z", call("object.update", map[string]any{"id": "obj_term", "z": 1000.0})},
+	} {
+		e.edit()
+		for i := range 2 {
+			a.read(fmt.Sprintf("read %d after %s", i+1, e.name))
+			callOK(t, r, "board.get", map[string]any{"board": b.ID()})
+		}
+		if a.steadyRouting(e.name) != kept {
+			t.Fatalf("%s routed the board again", e.name)
+		}
+	}
+}
+
+// Every edit to what routing reads routes the board again on the next read, which is what routing
+// the board afresh on every read gives, to the bit: a create, a delete, a move (to -0 from +0
+// too), an arrow's route, caption, colour or free end (to -0 from +0), a group's title, padding,
+// flow or members, a shape's kind or fill, a code tile's range, zoom or caption, a diagram's zoom,
+// a question archived or brought back, an undo or redo of a move, and a batch rolled back.
+func TestEditsRoutingReadsRouteTheBoardAgain(t *testing.T) {
+	objects := everyEndBoard()
+	r, b := openArrowBoard(t, objects)
+	var question, note string
+	ends := map[string]bool{}
+	for _, o := range objects {
+		if o.Type == model.Arrow {
+			from, _ := o.Props["from"].(map[string]any)["object"].(string)
+			to, _ := o.Props["to"].(map[string]any)["object"].(string)
+			ends[from], ends[to] = true, true
+		}
+	}
+	for _, o := range objects {
+		switch {
+		case o.Type == model.Question:
+			question = o.ID
+		case o.Type == model.Note && !ends[o.ID] && note == "":
+			note = o.ID
+		}
+	}
+	a := &afresh{t: t, r: r, b: b}
+	for i := range 3 {
+		a.read(fmt.Sprintf("read %d", i+1))
+	}
+	call := func(method string, params map[string]any) func() {
+		return func() { callOK(t, r, method, params) }
+	}
+	update := func(id string, params map[string]any) func() {
+		params["id"] = id
+		return call("object.update", params)
+	}
+	props := func(id string, props map[string]any) func() { return update(id, map[string]any{"props": props}) }
+	page := func(x float64) map[string]any { return map[string]any{"x": x, "y": 600.0, "w": 600.0, "h": 400.0} }
+	free := func(y float64) map[string]any {
+		return map[string]any{"to": map[string]any{"point": []any{-2600.0, y}}}
+	}
+	negZero := math.Copysign(0, -1)
+	for _, e := range []struct {
+		name string
+		edit func()
+	}{
+		{"a note created", call("object.create", map[string]any{"type": "note", "frame": map[string]any{"x": -1700.0, "y": 1100.0, "w": 200.0, "h": 120.0}, "props": map[string]any{"markdown": "new"}})},
+		{"a note deleted", call("object.delete", map[string]any{"id": note})},
+		{"the page moved", update("obj_page", map[string]any{"frame": page(-1170)})},
+		{"the page moved to x +0", update("obj_page", map[string]any{"frame": page(0)})},
+		{"the page moved to x -0", update("obj_page", map[string]any{"frame": page(negZero)})},
+		{"the page moved back, as a viewer's step", update("obj_page", map[string]any{"frame": page(-1200), "viewer": testViewer, "step": 1.0})},
+		{"the move undone", call("board.undo", map[string]any{"viewer": testViewer, "step": 1.0})},
+		{"the move redone", call("board.redo", map[string]any{"viewer": testViewer, "step": 1.0})},
+		{"an arrow's route", props("obj_tp", map[string]any{"route": "orthogonal"})},
+		{"an arrow's label", props("obj_tp", map[string]any{"label": "steers"})},
+		{"an arrow's colour", props("obj_tp", map[string]any{"color": "red"})},
+		{"an arrow's free end", props("obj_tf", free(10))},
+		{"an arrow's free end at y +0", props("obj_tf", free(0))},
+		{"an arrow's free end at y -0", props("obj_tf", free(negZero))},
+		{"the group's title", props("obj_group", map[string]any{"title": "crew"})},
+		{"the group's padding", props("obj_group", map[string]any{"padding": 40.0})},
+		{"the group's flow", props("obj_group", map[string]any{"flow": "down"})},
+		{"the group's members", props("obj_group", map[string]any{"members": []any{"obj_term"}})},
+		{"the shape's kind", props("obj_wall", map[string]any{"kind": "ellipse"})},
+		{"the shape's fill", props("obj_wall", map[string]any{"fill": "none"})},
+		{"the code tile's range", props("obj_code", map[string]any{"range": map[string]any{"start": 40.0, "end": 44.0}})},
+		{"the code tile's zoom", props("obj_code", map[string]any{"zoom": 2.0})},
+		{"the code tile's caption", props("obj_code", map[string]any{"caption": "why"})},
+		{"the diagram's zoom", props("obj_diagram", map[string]any{"zoom": 2.0})},
+		{"the question brought back", props(question, map[string]any{"archived": false})},
+		{"the question archived", props(question, map[string]any{"archived": true})},
+		{"a batch rolled back", func() {
+			reply := r.HandleConn(map[string]any{"id": "r", "method": "object.batch", "params": map[string]any{"ops": []any{
+				map[string]any{"method": "object.update", "params": map[string]any{"id": "obj_page", "frame": page(-1000)}},
+				map[string]any{"method": "object.delete", "params": map[string]any{"id": "obj_gone"}},
+			}}}, &conn{}).(map[string]any)
+			if reply["ok"] == true {
+				t.Fatalf("the batch deleting a missing object went through: %v", reply)
+			}
+		}},
+	} {
+		kept := a.steadyRouting("before " + e.name)
+		e.edit()
+		for i := range 2 {
+			a.read(fmt.Sprintf("read %d after %s", i+1, e.name))
+		}
+		if a.steadyRouting("after "+e.name) == kept {
+			t.Fatalf("%s kept the routing from before it", e.name)
+		}
+	}
+}
+
 // openArrowBoard is a router with a board of `objects` open, loaded from its file as easld
 // loads it.
 func openArrowBoard(tb testing.TB, objects []model.Object) (*Router, *board.Board) {
@@ -312,32 +500,52 @@ func callOK(tb testing.TB, r *Router, method string, params map[string]any) map[
 	return reply["result"].(map[string]any)
 }
 
-// BenchmarkBoardGetArrows reads a 600-object board with 40 arrows: unchanged, and after moving a
-// tile an `avoid` arrow is bound to.
+// BenchmarkBoardGetArrows reads boards of 100, 200, 300 and 600 objects, one in 15 an arrow:
+// unchanged, after moving a tile an `avoid` arrow is bound to, and after editing the text of a
+// note an arrow is bound to (props, which routing reads nothing of).
 func BenchmarkBoardGetArrows(b *testing.B) {
-	objects := arrowBoardObjects(1, 550, 40)
-	r, bd := openArrowBoard(b, objects)
-	get := map[string]any{"board": bd.ID()}
-	callOK(b, r, "board.get", get)
-	b.Run("unchanged", func(b *testing.B) {
-		for b.Loop() {
+	for _, size := range []struct{ tiles, arrows int }{{92, 6}, {183, 13}, {275, 20}, {550, 40}} {
+		objects := arrowBoardObjects(1, size.tiles, size.arrows)
+		b.Run(fmt.Sprintf("objects=%d", len(objects)), func(b *testing.B) {
+			r, bd := openArrowBoard(b, objects)
+			get := map[string]any{"board": bd.ID()}
 			callOK(b, r, "board.get", get)
-		}
-	})
-	b.Run("move", func(b *testing.B) {
-		var tile model.Object
-		for _, o := range objects {
-			if o.Type == model.Arrow && o.Props["route"] == "avoid" {
-				tile = bd.Objects()[o.Props["from"].(map[string]any)["object"].(string)]
-				break
+			var tile, note model.Object
+			stored := bd.Objects()
+			for _, o := range objects {
+				if o.Type != model.Arrow {
+					continue
+				}
+				from := stored[o.Props["from"].(map[string]any)["object"].(string)]
+				if tile.ID == "" && o.Props["route"] == "avoid" {
+					tile = from
+				}
+				if note.ID == "" && from.Type == model.Note {
+					note = from
+				}
 			}
-		}
-		step := 40.0
-		for b.Loop() {
-			step = -step
-			tile.Frame.X += step
-			callOK(b, r, "object.update", map[string]any{"id": tile.ID, "frame": tile.Frame.JSON()})
-			callOK(b, r, "board.get", get)
-		}
-	})
+			b.Run("unchanged", func(b *testing.B) {
+				for b.Loop() {
+					callOK(b, r, "board.get", get)
+				}
+			})
+			b.Run("move", func(b *testing.B) {
+				step := 40.0
+				for b.Loop() {
+					step = -step
+					tile.Frame.X += step
+					callOK(b, r, "object.update", map[string]any{"id": tile.ID, "frame": tile.Frame.JSON()})
+					callOK(b, r, "board.get", get)
+				}
+			})
+			b.Run("props", func(b *testing.B) {
+				edits := 0
+				for b.Loop() {
+					edits++
+					callOK(b, r, "object.update", map[string]any{"id": note.ID, "props": map[string]any{"markdown": fmt.Sprintf("note %d", edits)}})
+					callOK(b, r, "board.get", get)
+				}
+			})
+		})
+	}
 }
