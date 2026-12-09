@@ -176,7 +176,8 @@ func (r *Router) Handle(req any, c *server.Conn) any {
 
 // HandleConn is Handle for any connection. The sessions of owned terminals a request created or
 // deleted are up or gone (or their failure logged) before it is answered, and a finite diagram
-// reload has waited for its graph: both happen once the registry's lock is let go.
+// reload has waited for its graph: both happen once the registry's lock is let go. A measured
+// read (layout.check, text.measure) creates and deletes none, so waits for no session.
 func (r *Router) HandleConn(req any, c Conn) any {
 	if reply, ok := r.hostCall(req); ok {
 		return reply
@@ -185,7 +186,7 @@ func (r *Router) HandleConn(req any, c Conn) any {
 		return reply
 	}
 	reply, before, after := r.locked(req, c, blankSender(req))
-	if after != before {
+	if after != before && !measuredRead(req) {
 		r.waitSessions(after)
 	}
 	if wait, ok := reply.(diagramWait); ok {
@@ -209,6 +210,14 @@ func (r *Router) locked(req any, c Conn, blankFrom bool) (reply any, before, aft
 	before = r.queuedSessions()
 	reply = r.handle(req, c, blankFrom)
 	return reply, before, r.queuedSessions()
+}
+
+// measuredRead: req is layout.check or text.measure, which queue no session job but let the
+// registry's lock go while a client measures their text (unlockedTexts): the jobs locked counts
+// as queued meanwhile are other requests', which those requests wait for.
+func measuredRead(req any) bool {
+	m, _ := req.(map[string]any)
+	return m["method"] == "layout.check" || m["method"] == "text.measure"
 }
 
 func (r *Router) handle(req any, c Conn, blankFrom bool) any {

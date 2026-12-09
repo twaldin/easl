@@ -32,7 +32,9 @@ type Env struct {
 	Settled          *route.Result
 	// Texts measures the notes, text shapes and code captions checked for fit, in one batch
 	// (ObjectMeasure.note at a natural width, a text shape at its frame's width, captionWidth).
-	// Nil: none are measured.
+	// Nil: none are measured. It may let the lock on the objects go while it measures (the
+	// router's layout.check does): once Check has called it, Check reads only its own copies of
+	// the objects it checks for fit, and reports the objects as they were before the call.
 	Texts measure.Texts
 	// NoteRoot is where a note's fences and images are read (its link root).
 	NoteRoot func(o model.Object) string

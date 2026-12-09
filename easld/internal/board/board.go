@@ -21,6 +21,7 @@ import (
 	"github.com/twaldin/easl/easld/internal/question"
 	"github.com/twaldin/easl/easld/internal/route"
 	"github.com/twaldin/easl/easld/internal/store"
+	"github.com/twaldin/easl/easld/internal/textmeasure"
 )
 
 // Error is a board failure with its API error code (BoardError: not_found, conflict,
@@ -1158,7 +1159,7 @@ func (b *Board) ArrowPaths(ids []string) map[string][]route.Point {
 	if len(ids) == 0 {
 		return paths
 	}
-	labels, _ := b.LabelSizes()
+	labels, _ := b.LabelSizes(b.Texts)
 	drawn := b.drawnRouting(labels, !b.history.isOpen())
 	var missing []string
 	for _, id := range ids {
@@ -1271,7 +1272,7 @@ func (b *Board) detachArrows(id string, actor Actor, caller string) {
 		}
 	}
 	if unhidden != nil {
-		labels, _ := b.LabelSizes()
+		labels, _ := b.LabelSizes(b.Texts)
 		drawn := route.Geometry{Objects: unhidden, LabelSizes: labels}.DrawnRouting(nil)
 		for _, id := range ids {
 			if _, ok := paths[id]; !ok {
@@ -1313,10 +1314,10 @@ func (b *Board) Overlaps(id string) []string {
 // mentionView adapts the board for the mention package.
 var _ mention.BoardView = (*Board)(nil)
 
-// Settled is the drawing layer's routing of the board as it is now (Board.settledRouting after
-// settleArrows), which layout math routes on from.
-func (b *Board) Settled() *route.Result {
-	labels, _ := b.LabelSizes()
+// Settled is the drawing layer's routing of the board as it is now, its arrows' chips at labels
+// (LabelSizes), and keeps it as the last (Board.settledRouting after settleArrows): what layout
+// math routes on from.
+func (b *Board) Settled(labels map[string]route.Size) *route.Result {
 	return b.drawnRouting(labels, true)
 }
 
@@ -1393,14 +1394,51 @@ func identical(a, b any) bool {
 }
 
 // LabelSizes is the chip of every arrow with a caption (DrawingStyle.arrowLabel: its label, else
-// its relation), measured by Texts in one batch, and which of them the glyph table approximated.
-// Nil without Texts.
-func (b *Board) LabelSizes() (sizes map[string]route.Size, approximate map[string]bool) {
-	if b.Texts == nil {
+// its relation), measured by texts in one batch, and which of them the glyph table approximated.
+// Nil without texts. texts may let the registry's lock go while it measures (the router's
+// layout.check does), so the board may change meanwhile: the sizes are of the arrows as they are
+// once it returns, a chip's size its caption's, and the glyph table's (approximate) for a caption
+// it wasn't given.
+func (b *Board) LabelSizes(texts measure.Texts) (sizes map[string]route.Size, approximate map[string]bool) {
+	if texts == nil {
 		return nil, nil
 	}
-	var ids []string
-	var items []measure.TextItem
+	ids, items := b.labelItems()
+	if len(items) == 0 {
+		return nil, nil
+	}
+	edits := b.edits
+	measured := texts.MeasureText(items)
+	if b.edits != edits {
+		byCaption := make(map[string]measure.TextSize, len(items))
+		for i, item := range items {
+			byCaption[item.Text] = measured[i]
+		}
+		ids, items = b.labelItems()
+		if len(items) == 0 {
+			return nil, nil
+		}
+		measured = make([]measure.TextSize, len(items))
+		for i, item := range items {
+			size, ok := byCaption[item.Text]
+			if !ok {
+				size = textmeasure.Approximate(items[i : i+1])[0]
+			}
+			measured[i] = size
+		}
+	}
+	sizes, approximate = map[string]route.Size{}, map[string]bool{}
+	for i, size := range measured {
+		sizes[ids[i]] = route.Size{W: size.W, H: size.H}
+		if size.Approximate {
+			approximate[ids[i]] = true
+		}
+	}
+	return sizes, approximate
+}
+
+// labelItems is every arrow with a caption, by id, and its chip as LabelSizes measures it.
+func (b *Board) labelItems() (ids []string, items []measure.TextItem) {
 	for _, id := range b.sortedIDs() {
 		o := b.objects[id]
 		if o.Type != model.Arrow {
@@ -1411,15 +1449,5 @@ func (b *Board) LabelSizes() (sizes map[string]route.Size, approximate map[strin
 			items = append(items, measure.TextItem{Kind: "arrowLabel", Text: spec.Caption()})
 		}
 	}
-	if len(items) == 0 {
-		return nil, nil
-	}
-	sizes, approximate = map[string]route.Size{}, map[string]bool{}
-	for i, size := range b.Texts.MeasureText(items) {
-		sizes[ids[i]] = route.Size{W: size.W, H: size.H}
-		if size.Approximate {
-			approximate[ids[i]] = true
-		}
-	}
-	return sizes, approximate
+	return ids, items
 }
