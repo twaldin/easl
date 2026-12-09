@@ -261,6 +261,7 @@ func (p planner) solve(indices []int, flows map[int]Flow, keep map[int]keptRoute
 			}
 			chosen[item.index] = chosenRoute{f.start, f.goal, grid1.points(f)}
 		}
+		grid1.release()
 	}
 
 	// Ports: arrows sharing a side spread along it; a kept route whose port moves routes again.
@@ -325,6 +326,7 @@ func (p planner) solve(indices []int, flows map[int]Flow, keep map[int]keptRoute
 		}
 		return result
 	}
+	defer g.release()
 	for _, index := range keptSorted {
 		if nodes, ok := g.nodesAlong(keep[index].route); ok {
 			g.use(nodes, 1)
