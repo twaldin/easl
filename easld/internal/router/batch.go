@@ -283,10 +283,7 @@ func (r *Router) batch(p map[string]any, from Conn) (any, error) {
 	if err := checkBatchTerminalExpiry(b, resolvedOps, names); err != nil {
 		return nil, err
 	}
-	pre := map[string]model.Object{}
-	for id, o := range b.Objects() {
-		pre[id] = o.Clone()
-	}
+	pre := overlapsBeforeBatch(b.Objects())
 	var results []map[string]any
 	err = b.Atomically(func() error {
 		last := map[string]geomOp{}

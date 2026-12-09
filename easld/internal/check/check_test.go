@@ -343,3 +343,38 @@ func TestCheckWithSharedFilesAtSeveralWidthsMatchesPerTileRows(t *testing.T) {
 		}
 	}
 }
+
+// BenchmarkCheckScopes is layout.check of a board of 600 disjoint notes: for 1, 16, 64, 300 and
+// 600 ids, for a rect covering the board, and for the whole board.
+func BenchmarkCheckScopes(b *testing.B) {
+	objects := map[string]model.Object{}
+	var ids []string
+	for i := range 600 {
+		id := "obj_" + itoa(1000+i)
+		ids = append(ids, id)
+		objects[id] = model.Object{ID: id, Type: model.Note, Frame: model.Frame{X: float64(i % 24 * 520), Y: float64(i / 24 * 420), W: 300, H: 200},
+			Props: map[string]any{"markdown": "note " + itoa(i)}}
+	}
+	env := Env{Root: b.TempDir()}
+	for _, n := range []int{1, 16, 64, 300, 600} {
+		b.Run("ids="+itoa(n), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				Check(objects, env, ids[:n], nil)
+			}
+		})
+	}
+	rect := &model.Frame{X: -100, Y: -100, W: 24 * 520, H: 26 * 420}
+	b.Run("rect", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			Check(objects, env, nil, rect)
+		}
+	})
+	b.Run("board", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			Check(objects, env, nil, nil)
+		}
+	})
+}

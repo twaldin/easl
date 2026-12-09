@@ -456,3 +456,34 @@ func TestFramelessCreateYieldsToALaterLayoutOverlap(t *testing.T) {
 		t.Fatalf("layout op marked moved: %v", held)
 	}
 }
+
+func TestBatchKeepsAnObjectOverItsOldPartnerButNotOverANewOne(t *testing.T) {
+	f := newFixture(t)
+	spot := func(x float64) map[string]any {
+		p := note(0, map[string]any{"markdown": "n"})
+		p["frame"] = map[string]any{"x": x, "y": 6000.0, "w": 100.0, "h": 100.0}
+		p["overlap"] = "allow"
+		return p
+	}
+	a := idOf(f.result("object.create", spot(0)))
+	f.result("object.create", spot(50))
+	c := idOf(f.result("object.create", spot(1000)))
+	move := func(id string, x float64) (map[string]any, model.Frame) {
+		batch := f.result("object.batch", map[string]any{"ops": []any{
+			map[string]any{"method": "object.update", "params": map[string]any{
+				"id": id, "frame": map[string]any{"x": x, "y": 6000.0, "w": 100.0, "h": 100.0},
+			}},
+		}})
+		return batch["results"].([]any)[0].(map[string]any), f.board.Objects()[id].Frame
+	}
+
+	// a and b overlapped before the batch, so a stays on b.
+	if res, got := move(a, 30); res["placement"] != nil || got.X != 30 {
+		t.Fatalf("a kept over its old partner b: %v stored %v", res, got)
+	}
+	// Onto c, which it never overlapped, it is a new overlap: a moves clear.
+	res, got := move(a, 980)
+	if res["placement"] != "moved" || got.Intersects(f.board.Objects()[c].Frame) {
+		t.Fatalf("a over the new c: %v stored %v", res, got)
+	}
+}
