@@ -40,11 +40,27 @@ func denseBoard(seed uint64) Geometry {
 	return Geometry{Objects: objects, LabelSizes: labels}
 }
 
+// negativeWidthBoard is a captioned line along a group's title band, beside a tile whose stored
+// width is negative and huge: the tile's own right edge is at -1000, but standardized and inset
+// (as a leader is tested against it) its right edge rounds to 0, over the line.
+func negativeWidthBoard() Geometry {
+	var b board
+	tile := b.tile(-1000, -300, -1e22, 295)
+	member := b.tile(-200, 40, 300, 100)
+	group := b.group([]model.Object{member}, "")
+	line := b.line(Point{-90, 0}, Point{-20, 0})
+	line.Props["label"] = "calls"
+	return Geometry{
+		Objects:    map[string]model.Object{tile.ID: tile, member.ID: member, group.ID: group, line.ID: line},
+		LabelSizes: map[string]Size{line.ID: {W: 48, H: 20}},
+	}
+}
+
 // A label's spots collide with the tiles, title bands, and lines near them exactly as with every
 // one on the board, as placeLabels asks (alone, short of an acceptable score; among placed labels,
 // in full), so it counts only those near.
 func TestLabelSpotsCollideWithWhatIsNearThemAsWithEverything(t *testing.T) {
-	boards := []Geometry{geometry(t, atlas(t), nil)}
+	boards := []Geometry{geometry(t, atlas(t), nil), negativeWidthBoard()}
 	for seed := range uint64(3) {
 		boards = append(boards, denseBoard(seed))
 	}

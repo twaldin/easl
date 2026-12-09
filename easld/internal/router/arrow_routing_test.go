@@ -5,7 +5,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
-	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -107,11 +107,21 @@ func arrowBoardObjects(seed uint64, tiles, arrows int) []model.Object {
 	return objects
 }
 
-// referencePaths is ArrowPaths as every read routed the board afresh: the drawing layer's
-// routing from `last` (also returned), and the board's routing for the arrows that leaves out.
-func referencePaths(b *board.Board, last *route.Result, ids []string) (map[string][]route.Point, *route.Result) {
-	labels, _ := b.LabelSizes()
-	drawn := route.Geometry{Objects: b.Objects(), LabelSizes: labels, Settled: last}.DrawnRouting(nil)
+// afresh checks a board's arrow reads against routing the board afresh on every read: last is
+// the routing the reads so far settled on, as routing afresh gives it.
+type afresh struct {
+	t    *testing.T
+	r    *Router
+	b    *board.Board
+	last *route.Result
+}
+
+// next is what a read of the arrows `ids` reports routing the board afresh from the last read
+// (Board.ArrowPaths): the drawing layer's routing, and the board's routing for the arrows that
+// leaves out. That routing becomes the last. The registry must be locked.
+func (a *afresh) next(ids []string) map[string][]route.Point {
+	labels, _ := a.b.LabelSizes()
+	drawn := route.Geometry{Objects: a.b.Objects(), LabelSizes: labels, Settled: a.last}.DrawnRouting(nil)
 	paths := map[string][]route.Point{}
 	var missing []string
 	for _, id := range ids {
@@ -122,12 +132,43 @@ func referencePaths(b *board.Board, last *route.Result, ids []string) (map[strin
 		}
 	}
 	if len(missing) > 0 {
-		for id, path := range (route.Geometry{Objects: b.Objects(), Settled: drawn}).Routes(nil, missing) {
+		for id, path := range (route.Geometry{Objects: a.b.Objects(), Settled: drawn}).Routes(nil, missing) {
 			paths[id] = path
 		}
 	}
-	return paths, drawn
+	a.last = drawn
+	return paths
 }
+
+// read reads the board's arrows as board.get does (none routed on a board without arrows), then
+// its routing as layout.check does, and checks each against routing afresh, to the bit.
+func (a *afresh) read(when string) {
+	a.t.Helper()
+	a.r.reg.Mu.Lock()
+	defer a.r.reg.Mu.Unlock()
+	var ids []string
+	for id, o := range a.b.Objects() {
+		if o.Type == model.Arrow {
+			ids = append(ids, id)
+		}
+	}
+	slices.Sort(ids)
+	if len(ids) > 0 {
+		if got, want := a.b.ArrowPaths(ids), a.next(ids); !exact(got, want) {
+			a.t.Fatalf("%s: arrow paths %v, routing afresh %v", when, got, want)
+		}
+	}
+	labels, _ := a.b.LabelSizes()
+	want := route.Geometry{Objects: a.b.Objects(), LabelSizes: labels, Settled: a.last}.DrawnRouting(nil)
+	if got := a.b.Settled(); !exact(got, want) {
+		a.t.Fatalf("%s: settled routing differs from routing afresh", when)
+	}
+	a.last = want
+}
+
+// exact: the same to the bit, the sign of zero included (fmt prints every float exactly, and
+// maps in key order).
+func exact(a, b any) bool { return fmt.Sprint(a) == fmt.Sprint(b) }
 
 // widerTexts measures as texts does, captions 12 points wider (as a client attaching might).
 type widerTexts struct{ texts measure.Texts }
@@ -148,11 +189,10 @@ func TestArrowReadsAreWhatRoutingAfreshOnEveryReadGives(t *testing.T) {
 	for seed := range uint64(2) {
 		objects := arrowBoardObjects(seed, 90, 16)
 		r, b := openArrowBoard(t, objects)
-		var arrows, bound []string
+		var bound []string
 		ends := map[string]bool{}
 		for _, o := range objects {
 			if o.Type == model.Arrow {
-				arrows = append(arrows, o.ID)
 				from, _ := o.Props["from"].(map[string]any)["object"].(string)
 				to, _ := o.Props["to"].(map[string]any)["object"].(string)
 				ends[from], ends[to] = true, true
@@ -161,30 +201,15 @@ func TestArrowReadsAreWhatRoutingAfreshOnEveryReadGives(t *testing.T) {
 				}
 			}
 		}
-		var last *route.Result
-		read := func(when string) {
-			t.Helper()
-			r.reg.Mu.Lock()
-			defer r.reg.Mu.Unlock()
-			want, drawn := referencePaths(b, last, arrows)
-			if got := b.ArrowPaths(arrows); !reflect.DeepEqual(got, want) {
-				t.Fatalf("seed %d, %s: arrow paths differ from routing afresh", seed, when)
-			}
-			labels, _ := b.LabelSizes()
-			again := route.Geometry{Objects: b.Objects(), LabelSizes: labels, Settled: drawn}.DrawnRouting(nil)
-			if got := b.Settled(); !reflect.DeepEqual(got, again) {
-				t.Fatalf("seed %d, %s: settled routing differs from routing afresh", seed, when)
-			}
-			last = again
-		}
+		a := &afresh{t: t, r: r, b: b}
 		edit := func(method string, params map[string]any) {
 			callOK(t, r, method, params)
 			for i := range 3 {
-				read(fmt.Sprintf("read %d after %s %v", i+1, method, params))
+				a.read(fmt.Sprintf("seed %d, read %d after %s %v", seed, i+1, method, params))
 			}
 		}
 		for i := range 3 {
-			read(fmt.Sprintf("read %d", i+1))
+			a.read(fmt.Sprintf("seed %d, read %d", seed, i+1))
 		}
 		r.reg.Mu.Lock()
 		frame := b.Objects()[bound[0]].Frame
@@ -198,7 +223,7 @@ func TestArrowReadsAreWhatRoutingAfreshOnEveryReadGives(t *testing.T) {
 			if o.Type != model.Note || ends[o.ID] {
 				continue
 			}
-			for _, path := range last.Paths {
+			for _, path := range a.last.Paths {
 				near := route.Bounds(path)
 				if (model.Frame{X: near.X - 60, Y: near.Y - 60, W: near.W + 120, H: near.H + 120}).Intersects(o.Frame) {
 					beside = o.ID
@@ -213,8 +238,40 @@ func TestArrowReadsAreWhatRoutingAfreshOnEveryReadGives(t *testing.T) {
 		b.Texts = widerTexts{b.Texts}
 		r.reg.Mu.Unlock()
 		for i := range 3 {
-			read(fmt.Sprintf("read %d with wider captions", i+1))
+			a.read(fmt.Sprintf("seed %d, read %d with wider captions", seed, i+1))
 		}
+	}
+}
+
+// A read only keeps a routing that routing again gives back. An `avoid` arrow from a tile back to
+// itself, created in a batch, routes to a dot when the batch reports it and around the tile the
+// next time: a read that kept the batch's routing would report the dot.
+func TestAReadKeepsNoRoutingThatRoutingAgainChanges(t *testing.T) {
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	var notes []model.Object
+	for i, frame := range []model.Frame{{X: 50, Y: 300, W: 20, H: 50}, {X: 100, Y: 350, W: 140, H: 20}} {
+		notes = append(notes, model.Object{ID: fmt.Sprintf("obj_note%d", i), Type: model.Note, Frame: frame, Z: float64(i), Rev: 1,
+			CreatedBy: model.Actor{Kind: "user"}, CreatedAt: at, UpdatedAt: at, ContentUpdatedAt: at, Props: map[string]any{"markdown": "note"}})
+	}
+	r, b := openArrowBoard(t, notes)
+	a := &afresh{t: t, r: r, b: b}
+	for i := range 2 {
+		a.read(fmt.Sprintf("read %d of the notes", i+1))
+	}
+	loop := map[string]any{"from": map[string]any{"object": notes[0].ID}, "to": map[string]any{"object": notes[0].ID}, "route": "avoid"}
+	result := callOK(t, r, "object.batch", map[string]any{"ops": []any{
+		map[string]any{"method": "object.create", "params": map[string]any{"type": "arrow", "props": loop}},
+	}})
+	reported := result["results"].([]any)[0].(map[string]any)["object"].(map[string]any)
+	id := reported["id"].(string)
+	r.reg.Mu.Lock()
+	want := a.next([]string{id})[id]
+	r.reg.Mu.Unlock()
+	if !exact(reported["frame"], route.Bounds(want).JSON()) {
+		t.Fatalf("the batch reported the arrow at %v, routing afresh %v", reported["frame"], want)
+	}
+	for i := range 3 {
+		a.read(fmt.Sprintf("read %d after the batch", i+1))
 	}
 }
 

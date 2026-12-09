@@ -198,8 +198,8 @@ func newLabelSegments(routes [][]Point, obstacles, titles, groups []Rect) *label
 
 // near is s cut down to what collisions can count for `spots`: the tiles, title bands, and other
 // arrows' segments that come within reach of their bounds (a spot's own clearance, half a point
-// more for a segment's bounds). The slack is wide enough that rounding never decides what is left
-// out; a spot that isn't finite keeps everything.
+// more for a segment's bounds). The margin is wide enough that rounding never decides what is
+// left out; a spot that isn't finite keeps everything.
 func (s *labelSegments) near(spots []labelCandidate) *labelSegments {
 	x0, y0, x1, y1 := math.Inf(1), math.Inf(1), math.Inf(-1), math.Inf(-1)
 	add := func(x, y float64) {
@@ -217,23 +217,27 @@ func (s *labelSegments) near(spots []labelCandidate) *labelSegments {
 			return s
 		}
 	}
-	slack := LabelClearance + 1 + 1e-9*max(math.Abs(x0), math.Abs(y0), math.Abs(x1), math.Abs(y1))
-	x0, y0, x1, y1 = x0-slack, y0-slack, x1+slack, y1+slack
-	// apart: out of reach (a rect with a NaN side never is).
-	apart := func(r Rect) bool { return r.MinX() > x1 || r.MaxX() < x0 || r.MinY() > y1 || r.MaxY() < y0 }
+	spread := max(math.Abs(x0), math.Abs(y0), math.Abs(x1), math.Abs(y1))
+	// reaches: r comes within reach, by a margin past any rounding of the spots' coordinates or
+	// r's own: an edge collisions tests (r's, or r's standardized and inset, which a negative size
+	// can round far off) is within a few ulps of r's largest coordinate. A NaN side always reaches.
+	reaches := func(r Rect) bool {
+		margin := LabelClearance + 1 + 1e-9*max(spread, math.Abs(r.X), math.Abs(r.Y), math.Abs(r.W), math.Abs(r.H))
+		return !(r.MinX() > x1+margin || r.MaxX() < x0-margin || r.MinY() > y1+margin || r.MaxY() < y0-margin)
+	}
 	out := &labelSegments{routes: s.routes, groups: s.groups}
 	for _, o := range s.obstacles {
-		if !apart(o) {
+		if reaches(o) {
 			out.obstacles = append(out.obstacles, o)
 		}
 	}
 	for _, t := range s.titles {
-		if !apart(t) {
+		if reaches(t) {
 			out.titles = append(out.titles, t)
 		}
 	}
 	for k, b := range s.bounds {
-		if !apart(b) {
+		if reaches(b) {
 			out.owners = append(out.owners, s.owners[k])
 			out.starts = append(out.starts, s.starts[k])
 			out.ends = append(out.ends, s.ends[k])
