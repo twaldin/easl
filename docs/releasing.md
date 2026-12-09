@@ -78,7 +78,7 @@ Drop `--generate-notes` while no earlier release is published (`gh release list 
 
 With the secrets set (One-time setup, step 6), bump `VERSION`, then push a `v*` tag.
 
-Both macOS CI jobs and the Release workflow use the `xcode-27` runner with the Xcode app and build pinned in `scripts/select-ci-swift.sh`. The script checks that build and the Swift 6.4 minor version before any build, and prints the runner image and SDK version. The full Xcode installation provides swift-testing, the macOS SDK, and the signing and notarization tools. The pinned app is listed in the [Xcode 27 runner inventory](https://github.com/actions/runner-images/blob/main/images/macos/xcode-27-arm64-Readme.md); a missing or changed toolchain fails rather than falling back to the image's Command Line Tools.
+Both macOS CI jobs and the Release workflow use the `xcode-27` runner with the Xcode app and build pinned in `scripts/select-ci-swift.sh`. The script checks that build and the Swift 6.4 minor version before any build, sets `SDKROOT` to that Xcode's macOS SDK for the later steps, and prints the runner image and SDK version. The full Xcode installation provides swift-testing, the macOS SDK, and the signing and notarization tools. The pinned app is listed in the [Xcode 27 runner inventory](https://github.com/actions/runner-images/blob/main/images/macos/xcode-27-arm64-Readme.md); a missing or changed toolchain fails rather than falling back to the image's Command Line Tools.
 
 ## After every release
 
