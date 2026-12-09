@@ -10,6 +10,7 @@ Each version's section is its GitHub release's notes.
 - Hyper-click, Hyper-drag and the Hyper hover outline accept ⌃⌥⌘ as well as ⌃⌥⇧⌘, so a Caps Lock rule that sends three modifiers works. Keyboard shortcuts are unchanged: Paste Mentions still defaults to ⌃⌥⇧⌘V.
 - Pressing Hyper while dragging a tile, before letting go, still saves the move, and a middle-button drag pans the board while Hyper is held.
 - Clicking the composer while a Hyper-click on a page is still resolving keeps the keyboard in the composer, instead of returning it to where it was at the click.
+- Switching to another app in the middle of a Hyper-drag cancels the drag and removes its box at once.
 
 ## 0.3.13
 

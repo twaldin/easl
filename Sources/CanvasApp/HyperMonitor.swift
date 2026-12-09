@@ -16,6 +16,9 @@ final class HyperMonitor {
     private let canvasFor: (NSWindow?) -> CanvasView?
     /// A Hyper press away from tiles and drawings: a click on the group under it, or a marquee.
     private var press: (canvas: CanvasView, press: GroupMention.Press)?
+    /// A press the app resigning active cancelled: the rest of its drag and its release are
+    /// consumed, so they never reach a view that didn't see the press.
+    private var discardingPress = false
     /// Where Hyper is being held, so an async hover answer from a tile can redraw the outline.
     private var hoverContext: (canvas: CanvasView, point: NSPoint)?
     /// Hyper as the last flagsChanged left it. Remappers that synthesize Hyper from an event tap
@@ -44,7 +47,7 @@ final class HyperMonitor {
             }
         }
         NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.releaseHyper() }
+            MainActor.assumeIsolated { self?.resign() }
         }
     }
 
@@ -62,6 +65,7 @@ final class HyperMonitor {
         let hyper = Self.isHyper(event.modifierFlags)
         if event.type == .flagsChanged { hyperHeld = hyper }
         if !hyper, event.type == .keyDown || event.type == .leftMouseDown { releaseHyper() }
+        if event.type == .leftMouseDown { discardingPress = false }
         guard let canvas = canvasFor(event.window) else { return event }
         switch event.type {
         case .flagsChanged:
@@ -117,6 +121,11 @@ final class HyperMonitor {
             press = nil
             canvas.overlay.outline = nil
             return nil
+        case .leftMouseDragged where discardingPress:
+            return nil
+        case .leftMouseUp where discardingPress:
+            discardingPress = false
+            return nil
         default:
             return event
         }
@@ -127,6 +136,17 @@ final class HyperMonitor {
         hyperHeld = false
         // hover(active: false) leaves a Hyper press in progress, and its marquee, alone.
         if let context = hoverContext { hover(context.canvas, at: context.point, active: false) }
+    }
+
+    /// The app resigned active, so neither Hyper's release nor a press's mouse-up may arrive: drop
+    /// the press and its marquee now. Releasing Hyper alone leaves a press to finish.
+    private func resign() {
+        if let current = press {
+            press = nil
+            discardingPress = true
+            current.canvas.overlay.outline = nil
+        }
+        releaseHyper()
     }
 
     private func updateHover(_ canvas: CanvasView, event: NSEvent, active: Bool) {

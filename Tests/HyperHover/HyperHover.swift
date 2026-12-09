@@ -151,6 +151,20 @@ private enum HyperHover {
             try require(canvas.overlay.outline == nil, "The app resigning active must clear the Hyper outline")
             move(to: point(60, 90))
             try require(canvas.overlay.outline == nil, "A move after the app resigns active must not keep a stale Hyper outline")
+            // A Hyper-drag on empty canvas outlives releasing Hyper, but not the app resigning.
+            let hyper: NSEvent.ModifierFlags = [.control, .option, .command]
+            let gap = canvas.document.convert(NSPoint(x: (tile.frame.maxX + otherTile.frame.minX) / 2, y: tile.frame.midY), to: nil)
+            try require(canvas.tile(atWindowPoint: gap) == nil && canvas.shape(atWindowPoint: gap) == nil && canvas.group(atWindowPoint: gap) == nil,
+                        "Setup: the Hyper-drag must start on empty canvas")
+            let dragged = NSPoint(x: gap.x, y: gap.y - 40), resumed = NSPoint(x: gap.x, y: gap.y - 60)
+            post(event(.leftMouseDown, at: gap, flags: hyper), event(.leftMouseDragged, at: dragged, flags: hyper))
+            try require(canvas.overlay.outline != nil, "A Hyper-drag on empty canvas must draw its marquee")
+            flags([], at: dragged)
+            try require(canvas.overlay.outline != nil, "Releasing Hyper mid-drag must keep the marquee")
+            NotificationCenter.default.post(name: NSApplication.didResignActiveNotification, object: app)
+            try require(canvas.overlay.outline == nil, "The app resigning active must clear a Hyper-drag's marquee")
+            post(event(.leftMouseDragged, at: resumed), event(.leftMouseUp, at: resumed))
+            try require(canvas.overlay.outline == nil, "The rest of a Hyper-drag the app resigned during must not draw a marquee")
         case "key":
             // F13: a key without Hyper that neither the canvas nor a terminal acts on.
             post(NSEvent.keyEvent(with: .keyDown, location: point(50, 80, on: otherTile), modifierFlags: [],
