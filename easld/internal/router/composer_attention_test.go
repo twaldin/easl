@@ -15,8 +15,8 @@ func TestBoardGetOmitsEmptyAttentionAndSortsMarkers(t *testing.T) {
 	if _, present := f.result("board.get", map[string]any{})["attention"]; present {
 		t.Fatal("empty attention was emitted")
 	}
-	note := f.board.Create(model.Note, map[string]any{"markdown": "n"}, &model.Frame{W: 10, H: 10}, "", "")
-	other := f.board.Create(model.Note, map[string]any{"markdown": "o"}, &model.Frame{X: 40, W: 10, H: 10}, "", "")
+	note, _ := f.board.Create(model.Note, map[string]any{"markdown": "n"}, &model.Frame{W: 10, H: 10}, "", "")
+	other, _ := f.board.Create(model.Note, map[string]any{"markdown": "o"}, &model.Frame{X: 40, W: 10, H: 10}, "", "")
 	if _, _, err := f.board.RaiseAttention(other.ID, nil, ""); err != nil {
 		t.Fatal(err)
 	}
@@ -36,8 +36,8 @@ func TestBoardGetOmitsEmptyAttentionAndSortsMarkers(t *testing.T) {
 
 func TestViewSeenStaleMarkerAndRevisionKeepNewerState(t *testing.T) {
 	f := newFixture(t)
-	term := f.board.Create(model.Terminal, map[string]any{}, &model.Frame{W: 10, H: 10}, "", "")
-	note := f.board.Create(model.Note, map[string]any{"markdown": "n"}, &model.Frame{Y: 40, W: 10, H: 10}, "", "")
+	term, _ := f.board.Create(model.Terminal, map[string]any{}, &model.Frame{W: 10, H: 10}, "", "")
+	note, _ := f.board.Create(model.Note, map[string]any{"markdown": "n"}, &model.Frame{Y: 40, W: 10, H: 10}, "", "")
 	first, _, err := f.board.RaiseAttention(note.ID, nil, "")
 	if err != nil {
 		t.Fatal(err)
@@ -109,7 +109,7 @@ func TestComposerPromptRefusesMentionsAndStagedWithoutComposer(t *testing.T) {
 
 func TestStagedMentionsKeepOrderAndRejectAMissingObject(t *testing.T) {
 	f := newFixture(t)
-	note := f.board.Create(model.Note, map[string]any{"markdown": "n"}, &model.Frame{W: 10, H: 10}, "", "")
+	note, _ := f.board.Create(model.Note, map[string]any{"markdown": "n"}, &model.Frame{W: 10, H: 10}, "", "")
 	raw := []any{
 		map[string]any{"id": "men_b", "label": "b", "edited": false, "stagedAt": 7.5e8, "target": map[string]any{"kind": "object", "object": note.ID}},
 		map[string]any{"id": "men_a", "label": "a", "edited": false, "stagedAt": "2026-10-17T22:14:00.123Z", "target": map[string]any{"kind": "object", "object": note.ID}},
@@ -132,8 +132,8 @@ func TestStagedMentionsKeepOrderAndRejectAMissingObject(t *testing.T) {
 
 func TestComposerManifestRemainsScopedAndStableDuringReceiptRollover(t *testing.T) {
 	f := newFixture(t)
-	terminal := f.board.Create(model.Terminal, map[string]any{}, &model.Frame{W: 100, H: 100}, "", "")
-	note := f.board.Create(model.Note, map[string]any{"markdown": "context"}, &model.Frame{Y: 120, W: 100, H: 100}, "", "")
+	terminal, _ := f.board.Create(model.Terminal, map[string]any{}, &model.Frame{W: 100, H: 100}, "", "")
+	note, _ := f.board.Create(model.Note, map[string]any{"markdown": "context"}, &model.Frame{Y: 120, W: 100, H: 100}, "", "")
 	mention := model.Mention{ID: "men_original", Target: map[string]any{"kind": "object", "object": note.ID}, Label: "context", StagedAt: time.Now()}
 	returnPrompt := func() {
 		f.board.QueueComposerPrompt("inspect the context", terminal.ID, []model.Mention{mention}, false, "vw_viewer01", time.Now())

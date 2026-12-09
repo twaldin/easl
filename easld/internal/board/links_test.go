@@ -15,7 +15,8 @@ func browser(b *Board, url, profile string) model.Object {
 	if profile != "" {
 		props["profile"] = profile
 	}
-	return b.Create(model.Browser, props, frame(2000, 0, 600, 400), "", "")
+	o, _ := b.Create(model.Browser, props, frame(2000, 0, 600, 400), "", "")
+	return o
 }
 
 func link(t *testing.T, b *Board, text, source, profile string) (model.Object, bool) {
@@ -99,7 +100,7 @@ func TestOnlyBrowserTilesCountAndOtherProfilesAreOtherPages(t *testing.T) {
 
 func TestANewTileOpensBesideItsSourceCreditedToTheCaller(t *testing.T) {
 	b := New("brd_links", t.TempDir())
-	terminal := b.Create(model.Terminal, map[string]any{}, frame(0, 0, 600, 400), "", "")
+	terminal, _ := b.Create(model.Terminal, map[string]any{}, frame(0, 0, 600, 400), "", "")
 	o, existing := link(t, b, "https://example.com/new", terminal.ID, "")
 	if existing {
 		t.Fatal("reused a tile on an empty board")
@@ -122,13 +123,13 @@ func TestANewTileOpensBesideItsSourceCreditedToTheCaller(t *testing.T) {
 // Several tiles showing one address: the one nearest the source, then the lowest id.
 func TestTheNearestOfSeveralTilesShowingTheAddressIsReused(t *testing.T) {
 	b := New("brd_links", t.TempDir())
-	terminal := b.Create(model.Terminal, map[string]any{}, frame(0, 0, 600, 400), "", "")
+	terminal, _ := b.Create(model.Terminal, map[string]any{}, frame(0, 0, 600, 400), "", "")
 	b.Create(model.Browser, map[string]any{"url": "https://example.com/"}, frame(5000, 0, 600, 400), "", "")
-	near := b.Create(model.Browser, map[string]any{"url": "https://example.com/"}, frame(700, 0, 600, 400), "", "")
+	near, _ := b.Create(model.Browser, map[string]any{"url": "https://example.com/"}, frame(700, 0, 600, 400), "", "")
 	if o, _ := link(t, b, "https://example.com", terminal.ID, ""); o.ID != near.ID {
 		t.Errorf("reused %s, want the nearer %s", o.ID, near.ID)
 	}
-	mirror := b.Create(model.Browser, map[string]any{"url": "https://example.com/"}, frame(-700, 0, 600, 400), "", "")
+	mirror, _ := b.Create(model.Browser, map[string]any{"url": "https://example.com/"}, frame(-700, 0, 600, 400), "", "")
 	want := min(near.ID, mirror.ID)
 	if o, _ := link(t, b, "https://example.com", terminal.ID, ""); o.ID != want {
 		t.Errorf("of two as near, reused %s, want the lower id %s", o.ID, want)

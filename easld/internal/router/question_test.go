@@ -55,7 +55,8 @@ func (f *fixture) refused(method string, params map[string]any) string {
 }
 
 func (f *fixture) terminal() string {
-	return f.board.Create(model.Terminal, map[string]any{}, &model.Frame{W: 1000, H: 620}, "", "").ID
+	o, _ := f.board.Create(model.Terminal, map[string]any{}, &model.Frame{W: 1000, H: 620}, "", "")
+	return o.ID
 }
 
 func TestAQuestionIsCreatedOpenAskedByItsCallerAndSizedByItsProps(t *testing.T) {
@@ -400,8 +401,9 @@ func TestAWorktreeAgentsContextPathsMeanItsOwnCheckout(t *testing.T) {
 		t.Fatal(err)
 	}
 	f := &fixture{t: t, router: New(reg), board: b, conn: &conn{}}
-	agent := b.Create(model.Terminal, map[string]any{"cwd": filepath.Join(worktree, "src")}, &model.Frame{W: 1000, H: 620}, "", "").ID
-	home := b.Create(model.Terminal, map[string]any{"cwd": repo}, &model.Frame{X: 2000, W: 1000, H: 620}, "", "").ID
+	agentTile, _ := b.Create(model.Terminal, map[string]any{"cwd": filepath.Join(worktree, "src")}, &model.Frame{W: 1000, H: 620}, "", "")
+	homeTile, _ := b.Create(model.Terminal, map[string]any{"cwd": repo}, &model.Frame{X: 2000, W: 1000, H: 620}, "", "")
+	agent, home := agentTile.ID, homeTile.ID
 	ask := func(context []any, caller string) map[string]any {
 		return f.result("object.create", map[string]any{"type": "question", "board": b.ID(), "caller": caller, "props": map[string]any{
 			"question": "Review this change?", "options": []any{map[string]any{"id": "a", "label": "Yes"}}, "context": context,

@@ -44,18 +44,18 @@ func (b *Board) viewport() *model.Frame {
 
 // Place is where a new object goes when nobody gave it a frame (Board.place(width:height:near:)):
 // the free slot nearest the caller's tile, else nearest the viewport center; stacking (an
-// agent's own create) stacks an agent's answers beside its latest one.
+// agent's own create) stacks an agent's answers beside its latest one. Where no slot beside the
+// caller is one a board file holds (freeSlot finds none), it goes as without a caller.
 func (b *Board) Place(w, h float64, caller string, minimum *Size, stacking bool) model.Frame {
 	anchor, ok := b.objects[caller]
 	if caller == "" || !ok || anchor.Hidden() {
-		view := model.Frame{}
-		if v := b.viewport(); v != nil {
-			view = *v
-		}
-		return b.PlaceIdeal(model.Frame{X: view.X + view.W/2 - w/2, Y: view.Y + view.H/2 - h/2, W: w, H: h})
+		return b.placeCentered(w, h)
 	}
 	order := []side{sideRight, sideBelow, sideLeft, sideAbove}
-	beside, _ := b.freeSlot(w, h, anchor.Frame, true, minimum, order, nil, nil)
+	beside, ok := b.freeSlot(w, h, anchor.Frame, true, minimum, order, nil, nil)
+	if !ok {
+		return b.placeCentered(w, h)
+	}
 	if !stacking {
 		return beside
 	}
@@ -64,7 +64,10 @@ func (b *Board) Place(w, h float64, caller string, minimum *Size, stacking bool)
 		return beside
 	}
 	prev := previous.Frame
-	stacked, _ := b.freeSlot(w, h, prev, true, minimum, []side{sideBelow, sideRight, sideLeft, sideAbove}, nil, nil)
+	stacked, ok := b.freeSlot(w, h, prev, true, minimum, []side{sideBelow, sideRight, sideLeft, sideAbove}, nil, nil)
+	if !ok {
+		return beside
+	}
 	gap := PlacementGap
 	below := math.Abs(stacked.Y-(prev.MaxY()+gap)) < 1 && stacked.X < prev.MaxX() && stacked.MaxX() > prev.X
 	right := math.Abs(stacked.X-(prev.MaxX()+gap)) < 1 && stacked.Y < prev.MaxY() && stacked.MaxY() > prev.Y
@@ -72,6 +75,15 @@ func (b *Board) Place(w, h float64, caller string, minimum *Size, stacking bool)
 		return stacked
 	}
 	return beside
+}
+
+// placeCentered is the free slot nearest the viewport center (the origin without a viewport).
+func (b *Board) placeCentered(w, h float64) model.Frame {
+	view := model.Frame{}
+	if v := b.viewport(); v != nil {
+		view = *v
+	}
+	return b.PlaceIdeal(model.Frame{X: view.X + view.W/2 - w/2, Y: view.Y + view.H/2 - h/2, W: w, H: h})
 }
 
 func (b *Board) latestAnswer(caller string) (model.Object, bool) {
@@ -108,15 +120,21 @@ func (b *Board) inViewClass(slot model.Frame) int {
 	return 2
 }
 
-// PlaceIdeal is the free slot nearest ideal (Board.place(_:)).
+// PlaceIdeal is the free slot nearest ideal (Board.place(_:)). Where none is a slot a board file
+// holds (freeSlot finds none), ideal anyway, its origin whole points, as RefitFrame grows anyway:
+// one a board file holds, as every caller's ideal is (a fit past the float range is refused
+// before it is placed, and easld has no viewport to center on).
 func (b *Board) PlaceIdeal(ideal model.Frame) model.Frame {
-	f, _ := b.freeSlot(ideal.W, ideal.H, ideal, false, nil, []side{sideRight, sideBelow, sideLeft, sideAbove}, nil, nil)
-	return f
+	if f, ok := b.freeSlot(ideal.W, ideal.H, ideal, false, nil, []side{sideRight, sideBelow, sideLeft, sideAbove}, nil, nil); ok {
+		return f
+	}
+	return model.Frame{X: math.Round(ideal.X), Y: math.Round(ideal.Y), W: ideal.W, H: ideal.H}
 }
 
 // RefitFrame is where id goes when it grows to size in place (`size: "fit"` without a given
 // origin): grown from a corner clear of what it didn't already cover, else the nearest free
-// slot within its longer side, else grown from its top-left anyway.
+// slot within its longer side, else grown from its top-left anyway. Where that is no frame a
+// board file holds (a size past the float range, or a tile already moved past it), it is refused.
 func (b *Board) RefitFrame(id string, w, h float64) (model.Frame, error) {
 	current, err := b.Object(id)
 	if err != nil {
@@ -147,11 +165,16 @@ func (b *Board) RefitFrame(id string, w, h float64) (model.Frame, error) {
 	if nearby, ok := b.freeSlot(grown.W, grown.H, grown, false, nil, []side{sideRight, sideBelow, sideLeft, sideAbove}, ignoring, &within); ok {
 		return nearby, nil
 	}
-	return model.Frame{X: math.Round(grown.X), Y: math.Round(grown.Y), W: grown.W, H: grown.H}, nil
+	fallback := model.Frame{X: math.Round(grown.X), Y: math.Round(grown.Y), W: grown.W, H: grown.H}
+	if !finite(fallback) {
+		return model.Frame{}, InvalidParams("%s can't grow to %v by %v in place: that frame is past what a board file holds", id, w, h)
+	}
+	return fallback, nil
 }
 
 // LayoutRefit is Layout.refit: current grown to size from its top-left, top-right, bottom-left
-// or bottom-right corner, the first that overlaps none of neighbours current didn't overlap.
+// or bottom-right corner, the first that overlaps none of neighbours current didn't overlap. A
+// corner past the float range (current's far edge overflowed) is none: no board file holds it.
 func LayoutRefit(current model.Frame, w, h float64, neighbours []model.Frame) (model.Frame, bool) {
 	var fresh []model.Frame
 	for _, n := range neighbours {
@@ -163,6 +186,9 @@ func LayoutRefit(current model.Frame, w, h float64, neighbours []model.Frame) (m
 	top, bottom := current.Y, current.MaxY()-h
 	for _, c := range [][2]float64{{left, top}, {right, top}, {left, bottom}, {right, bottom}} {
 		f := model.Frame{X: c[0], Y: c[1], W: w, H: h}
+		if !finite(f) {
+			continue
+		}
 		clear := true
 		for _, n := range fresh {
 			if n.Intersects(f) {
@@ -188,12 +214,24 @@ func (c slotCost) less(o slotCost) bool {
 	return false
 }
 
+// rank is where a clear slot that a board file holds stands before its cost: 0 for one that
+// costs a number throughout, 1 for one whose cost has a NaN, which orders with nothing. A slot
+// of rank 1 is taken only when none of rank 0 is clear.
+func (c slotCost) rank() int {
+	for _, v := range c {
+		if math.IsNaN(v) {
+			return 1
+		}
+	}
+	return 0
+}
+
 // freeSlot is Board.freeSlot: beside anchor (nearest by gap, then side in order) or replacing it
 // (nearest by origin), clear of accidental overlaps by PlacementGap. Solid shapes block; archived
 // questions, arrows, and unfilled drawings do not.
 func (b *Board) freeSlot(w, h float64, anchor model.Frame, beside bool, minimum *Size, order []side, ignoring map[string]bool, within *float64) (model.Frame, bool) {
 	gap := PlacementGap
-	var blocked []model.Frame
+	blocked := make([]model.Frame, 0, len(b.objects))
 	for _, o := range b.objects {
 		if ignoring[o.ID] || !route.CountsForOverlaps(o) {
 			continue
@@ -204,19 +242,46 @@ func (b *Board) freeSlot(w, h float64, anchor model.Frame, beside bool, minimum 
 	if view := b.viewport(); view != nil && view.Intersects(anchor) && view.W > 2*gap && view.H > 2*gap {
 		screen = &model.Frame{X: view.X + gap, Y: view.Y + gap, W: view.W - 2*gap, H: view.H - 2*gap}
 	}
-	xs := map[float64]bool{math.Round(anchor.X): true, math.Round(anchor.MaxX() - w): true}
-	ys := map[float64]bool{math.Round(anchor.Y): true, math.Round(anchor.MaxY() - h): true}
-	for _, f := range blocked {
-		xs[math.Ceil(f.MaxX())] = true
-		xs[math.Floor(f.X-w)] = true
-		ys[math.Ceil(f.MaxY())] = true
-		ys[math.Floor(f.Y-h)] = true
+	return freeSlotAmong(w, h, anchor, beside, minimum, order, blocked, screen, within)
+}
+
+// freeSlotAmong is freeSlot's search, among blocked (the obstacles grown by the gap) and on screen.
+//
+// The candidates are anchor's edges, the obstacles' and the screen's, crossed; a NaN edge is
+// none, as in ClearOrigin. A slot no board file holds, at an infinite origin or of a size that
+// is not finite, is never taken: where only such slots are clear, none is found. One that costs
+// NaN (beside an anchor whose edge overflowed), which orders with nothing and, met first, would
+// keep every slot after it out, is taken only when no slot that costs a number is clear
+// (slotCost.rank). A slot's cost leads with its distance, beside anchor or from its origin, which
+// is never less than the slot's offset along either axis: math.Hypot does not round below the
+// longer leg, and math.Round keeps order. So columns and rows are visited least offset first,
+// and once a slot of rank 0 is clear those farther out than it are skipped; replacing anchor, so
+// are those farther than within from its origin. That takes an anchor and size of finite edges,
+// so that no offset or distance is NaN, and no screen, which ranks how much of a slot it shows
+// before its distance. Otherwise every slot is still tried.
+//
+// A slot left of or above an obstacle is at the obstacle's edge less its size, which can round
+// back inside the obstacle (clearedEdge): beside a terminal at 2e307 that is 1.7e308 wide and
+// high, a 1e308 slot left of it at 2e307 - 1e308 ends past 2e307. So when no slot of rank 0 is
+// clear and an obstacle's edge rounds so, the candidates are taken again with those edges
+// rounded outward, and tried too. Where a slot of rank 0 is clear, the first try's stands.
+func freeSlotAmong(w, h float64, anchor model.Frame, beside bool, minimum *Size, order []side, blocked []model.Frame, screen *model.Frame, within *float64) (model.Frame, bool) {
+	gap := PlacementGap
+	// lead is the cost's distance; offX and offY are the least a column or row makes it.
+	lead := 3
+	offX := func(x float64) float64 { return math.Abs(x - anchor.X) }
+	offY := func(y float64) float64 { return math.Abs(y - anchor.Y) }
+	limit := math.Inf(1)
+	if beside {
+		lead = 1
+		offX = func(x float64) float64 { return math.Round(math.Max(0, math.Max(anchor.X-(x+w), x-anchor.MaxX()))) }
+		offY = func(y float64) float64 { return math.Round(math.Max(0, math.Max(anchor.Y-(y+h), y-anchor.MaxY()))) }
+	} else if within != nil {
+		limit = *within
 	}
-	if screen != nil {
-		xs[math.Ceil(screen.X)] = true
-		xs[math.Floor(screen.MaxX()-w)] = true
-		ys[math.Ceil(screen.Y)] = true
-		ys[math.Floor(screen.MaxY()-h)] = true
+	prune := screen == nil
+	for _, v := range [...]float64{anchor.X, anchor.Y, anchor.MaxX(), anchor.MaxY(), w, h} {
+		prune = prune && !math.IsInf(v, 0) && !math.IsNaN(v)
 	}
 	indexOf := func(s side) int {
 		for i, x := range order {
@@ -278,30 +343,77 @@ func (b *Board) freeSlot(w, h float64, anchor model.Frame, beside bool, minimum 
 	}
 	var best model.Frame
 	var bestCost slotCost
-	found := false
+	bestRank, found := 0, false
+	hit := 0 // the obstacle that last blocked a slot, tried first: slots tried in turn lie close
 	consider := func(slot model.Frame, cut bool) {
 		if within != nil && math.Hypot(slot.X-anchor.X, slot.Y-anchor.Y) > *within {
 			return
 		}
 		c := cost(slot, cut)
-		if found && !c.less(bestCost) {
+		if found && bestRank == 0 && !c.less(bestCost) {
+			return // a best of rank 0 yields only to a lesser cost
+		}
+		if hit < len(blocked) && blocked[hit].Intersects(slot) {
 			return
 		}
-		for _, f := range blocked {
+		for i, f := range blocked {
 			if f.Intersects(slot) {
+				hit = i
 				return
 			}
 		}
-		best, bestCost, found = slot, c, true
+		if !finite(slot) {
+			return // no board file holds it
+		}
+		r := c.rank() // ranked once clear: most slots tried are blocked
+		if found && (r > bestRank || (r == bestRank && !c.less(bestCost))) {
+			return
+		}
+		best, bestCost, bestRank, found = slot, c, r, true
+		if r == 0 {
+			limit = c[lead]
+		}
 	}
-	for x := range xs {
-		for y := range ys {
-			slot := model.Frame{X: x, Y: y, W: w, H: h}
-			consider(slot, false)
-			if smaller, ok := cutDown(slot); ok {
-				consider(smaller, true)
+	// search tries the candidate slots; outward, with the edges left of and above the obstacles
+	// rounded clear of them.
+	search := func(outward bool) {
+		var fewX, fewY [16]float64
+		ex := edges{all: 4 + 2*len(blocked)}
+		ey := ex
+		xs := ex.add(ex.add(fewX[:0], math.Round(anchor.X)), math.Round(anchor.MaxX()-w))
+		ys := ey.add(ey.add(fewY[:0], math.Round(anchor.Y)), math.Round(anchor.MaxY()-h))
+		for _, f := range blocked {
+			left, top := f.X-w, f.Y-h
+			if outward {
+				left, top = clearedEdge(f.X, w), clearedEdge(f.Y, h)
+			}
+			xs = ex.add(ex.add(xs, math.Ceil(f.MaxX())), math.Floor(left))
+			ys = ey.add(ey.add(ys, math.Ceil(f.MaxY())), math.Floor(top))
+		}
+		if screen != nil {
+			xs = ex.add(ex.add(xs, math.Ceil(screen.X)), math.Floor(screen.MaxX()-w))
+			ys = ey.add(ey.add(ys, math.Ceil(screen.Y)), math.Floor(screen.MaxY()-h))
+		}
+		rows := ey.leastFirst(ys, offY)
+		for _, x := range ex.leastFirst(xs, offX) {
+			if prune && offX(x) > limit {
+				break
+			}
+			for _, y := range rows {
+				if prune && offY(y) > limit {
+					break
+				}
+				slot := model.Frame{X: x, Y: y, W: w, H: h}
+				consider(slot, false)
+				if smaller, ok := cutDown(slot); ok {
+					consider(smaller, true)
+				}
 			}
 		}
+	}
+	search(false)
+	if (!found || bestRank != 0) && roundsBack(blocked, w, h) {
+		search(true)
 	}
 	return best, found
 }
@@ -312,10 +424,11 @@ func (b *Board) freeSlot(w, h float64, anchor model.Frame, beside bool, minimum 
 //
 // The candidates are ideal's origin and every blocked frame's edges, crossed. A NaN edge (of a
 // frame whose coordinates overflowed) is none: a slot there misses everything, and would be
-// no place to put a tile. They are visited nearest first along each axis, and a slot is never
-// nearer than its offset along either axis (math.Hypot does not round below the longer leg), so
-// once one is clear the columns and rows farther out than it are skipped, and only a slot that
-// would beat it is tested against the blocked frames.
+// no place to put a tile. Nor is a slot at an infinite edge, which no board file holds: where
+// only such slots are clear, ideal stays. They are visited nearest first along each axis, and a
+// slot is never nearer than its offset along either axis (math.Hypot does not round below the
+// longer leg), so once one is clear the columns and rows farther out than it are skipped, and
+// only a slot that would beat it is tested against the blocked frames.
 func ClearOrigin(ideal model.Frame, blocked []model.Frame) model.Frame {
 	if !frameHits(ideal, blocked) {
 		return ideal
@@ -349,7 +462,7 @@ func ClearOrigin(ideal model.Frame, blocked []model.Frame) model.Frame {
 				continue
 			}
 			slot := model.Frame{X: x, Y: y, W: ideal.W, H: ideal.H}
-			if frameHits(slot, blocked) {
+			if !finite(slot) || frameHits(slot, blocked) {
 				continue
 			}
 			best, bestD, found = slot, d, true
@@ -365,7 +478,7 @@ func ClearOrigin(ideal model.Frame, blocked []model.Frame) model.Frame {
 // does: each value once, of 0 and -0 the one given last, NaN never. While few distinct values
 // have come, a repeat is dropped as it comes, in the buffer the slice started in, so tiles that
 // share their edges cost no allocation. Once that buffer is full every value is kept, repeats
-// too, and nearestFirst drops them once sorted.
+// too, and distinct drops them once sorted.
 type edges struct {
 	all  int     // how many values can come
 	many bool    // the buffer filled: repeats are kept
@@ -400,7 +513,36 @@ func (e *edges) nearestFirst(kept []float64, origin float64) []float64 {
 		}
 		return cmp.Compare(a, b)
 	})
-	vs := slices.Compact(kept)
+	return e.distinct(kept)
+}
+
+// leastFirst is the distinct values given, ordered by off, then value; a NaN off, which orders
+// with nothing, counts as +Inf. off gives equal values the same; it is taken once a value.
+func (e *edges) leastFirst(kept []float64, off func(float64) float64) []float64 {
+	byOff := make([][2]float64, len(kept))
+	for i, v := range kept {
+		o := off(v)
+		if math.IsNaN(o) {
+			o = math.Inf(1)
+		}
+		byOff[i] = [2]float64{o, v}
+	}
+	slices.SortFunc(byOff, func(a, b [2]float64) int {
+		if c := cmp.Compare(a[0], b[0]); c != 0 {
+			return c
+		}
+		return cmp.Compare(a[1], b[1])
+	})
+	for i, p := range byOff {
+		kept[i] = p[1]
+	}
+	return e.distinct(kept)
+}
+
+// distinct is sorted, where repeats lie side by side, with each value once and its zero the one
+// given last.
+func (e *edges) distinct(sorted []float64) []float64 {
+	vs := slices.Compact(sorted)
 	if i := slices.Index(vs, 0); i >= 0 {
 		vs[i] = e.zero
 	}
@@ -414,6 +556,16 @@ func frameHits(frame model.Frame, blocked []model.Frame) bool {
 		}
 	}
 	return false
+}
+
+// finite is whether f is a frame a board file holds: no field infinite or NaN.
+func finite(f model.Frame) bool {
+	for _, v := range [...]float64{f.X, f.Y, f.W, f.H} {
+		if math.IsInf(v, 0) || math.IsNaN(v) {
+			return false
+		}
+	}
+	return true
 }
 
 // PlacementIgnore is ids an explicit frame may cover: itself, groups that contain it (or the
@@ -458,6 +610,17 @@ func clearedEdge(edge, size float64) float64 {
 		return math.Nextafter(left, math.Inf(-1))
 	}
 	return left
+}
+
+// roundsBack is whether an origin left of or above some frame of blocked, at its edge less w or
+// h, rounds back inside it: where clearedEdge moves it.
+func roundsBack(blocked []model.Frame, w, h float64) bool {
+	for _, f := range blocked {
+		if f.X-w+w > f.X || f.Y-h+h > f.Y {
+			return true
+		}
+	}
+	return false
 }
 
 // BlockingFrames are accidental-overlap obstacles, excluding ignoring. keep drops pre-existing

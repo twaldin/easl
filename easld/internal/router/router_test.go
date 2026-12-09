@@ -435,7 +435,7 @@ func TestBatchGroupReferencesAndInvalidGroupRollback(t *testing.T) {
 
 func TestBatchSimulationMergesHTMLState(t *testing.T) {
 	f := newFixture(t)
-	o := f.board.Create(model.HTML, map[string]any{"state": map[string]any{"draft": "keep", "cards": "old"}}, nil, "", "")
+	o, _ := f.board.Create(model.HTML, map[string]any{"state": map[string]any{"draft": "keep", "cards": "old"}}, nil, "", "")
 	state := batchState{live: f.board, inputs: map[string]batchInput{}}
 	if err := state.advance("object.update", map[string]any{"id": o.ID, "props": map[string]any{"state": map[string]any{"cards": "new", "missing": nil}}}, nil, 0); err != nil {
 		t.Fatal(err)

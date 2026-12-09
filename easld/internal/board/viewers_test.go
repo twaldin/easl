@@ -80,7 +80,7 @@ func TestViewerHTMLStateUndoRedo(t *testing.T) {
 			if tc.before != nil {
 				props["state"] = tc.before
 			}
-			page := b.Create(model.HTML, props, frame(0, 0, 200, 100), "", "")
+			page, _ := b.Create(model.HTML, props, frame(0, 0, 200, 100), "", "")
 			before := page.Clone().Props
 			viewerWrite(t, b, viewerA, 1, func() error {
 				_, err := b.Update(page.ID, nil, nil, nil, map[string]any{"state": tc.patch}, "", "")
@@ -101,7 +101,7 @@ func TestViewerHTMLStateUndoRedo(t *testing.T) {
 
 func TestViewerHTMLStateUndoKeepsConcurrentStateChanges(t *testing.T) {
 	b := New("brd", "/r")
-	page := b.Create(model.HTML, map[string]any{"state": map[string]any{"draft": "saved"}}, frame(0, 0, 200, 100), "", "")
+	page, _ := b.Create(model.HTML, map[string]any{"state": map[string]any{"draft": "saved"}}, frame(0, 0, 200, 100), "", "")
 	viewerWrite(t, b, viewerA, 1, func() error {
 		_, err := b.Update(page.ID, nil, nil, nil, map[string]any{"state": map[string]any{"draft": nil, "submitted": "sub_test"}}, "", "")
 		return err
@@ -116,7 +116,7 @@ func TestViewerHTMLStateUndoKeepsConcurrentStateChanges(t *testing.T) {
 
 func TestViewerUndoRevertsItsMoveAndKeepsAnAgentsLaterEdit(t *testing.T) {
 	b := New("brd", "/r")
-	n := b.Create(model.Note, map[string]any{"markdown": "plan"}, frame(0, 0, 200, 100), "", "")
+	n, _ := b.Create(model.Note, map[string]any{"markdown": "plan"}, frame(0, 0, 200, 100), "", "")
 	viewerMove(t, b, viewerA, 1, n.ID, frame(300, 40, 200, 100))
 	agentWrite(t, b, n.ID, nil, map[string]any{"markdown": "plan, revised"})
 	want := replayed{step: 1, changed: []string{n.ID}, deleted: []string{}, kept: []string{}, pushed: true}
@@ -136,7 +136,7 @@ func TestViewerUndoRevertsItsMoveAndKeepsAnAgentsLaterEdit(t *testing.T) {
 
 func TestViewerUndoKeepsAFieldChangedSinceAndARetryUndoesNothingMore(t *testing.T) {
 	b := New("brd", "/r")
-	n := b.Create(model.Note, map[string]any{"markdown": "plan"}, frame(0, 0, 200, 100), "", "")
+	n, _ := b.Create(model.Note, map[string]any{"markdown": "plan"}, frame(0, 0, 200, 100), "", "")
 	viewerWrite(t, b, viewerA, 1, func() error {
 		_, err := b.Update(n.ID, nil, nil, nil, map[string]any{"markdown": "draft"}, "", "")
 		return err
@@ -157,7 +157,7 @@ func TestViewerUndoKeepsAFieldChangedSinceAndARetryUndoesNothingMore(t *testing.
 
 func TestViewerUndoRevertsOnlyTheFieldsStillAsItsStepLeftThem(t *testing.T) {
 	b := New("brd", "/r")
-	n := b.Create(model.Note, map[string]any{"markdown": "plan"}, frame(0, 0, 200, 100), "", "")
+	n, _ := b.Create(model.Note, map[string]any{"markdown": "plan"}, frame(0, 0, 200, 100), "", "")
 	viewerWrite(t, b, viewerA, 1, func() error {
 		_, err := b.Update(n.ID, nil, frame(300, 0, 200, 100), nil, map[string]any{"markdown": "plan v2"}, "", "")
 		return err
@@ -181,8 +181,8 @@ func TestViewerUndoRevertsOnlyTheFieldsStillAsItsStepLeftThem(t *testing.T) {
 
 func TestEachViewerUndoesOnlyItsOwnStep(t *testing.T) {
 	b := New("brd", "/r")
-	first := b.Create(model.Note, map[string]any{"markdown": "a"}, frame(0, 0, 200, 100), "", "")
-	second := b.Create(model.Note, map[string]any{"markdown": "b"}, frame(0, 200, 200, 100), "", "")
+	first, _ := b.Create(model.Note, map[string]any{"markdown": "a"}, frame(0, 0, 200, 100), "", "")
+	second, _ := b.Create(model.Note, map[string]any{"markdown": "b"}, frame(0, 200, 200, 100), "", "")
 	viewerMove(t, b, viewerA, 1, first.ID, frame(300, 0, 200, 100))
 	viewerMove(t, b, viewerB, 1, second.ID, frame(300, 200, 200, 100))
 	if got, want := replayOf(t, b, viewerA, 1, false), (replayed{step: 1, changed: []string{first.ID}, deleted: []string{}, kept: []string{}, pushed: true}); !reflect.DeepEqual(got, want) {
@@ -203,7 +203,7 @@ func TestViewerUndoOfACreateRemovesItUnlessSomeoneEditedIt(t *testing.T) {
 	b := New("brd", "/r")
 	var scratch, draft model.Object
 	viewerWrite(t, b, viewerA, 1, func() error {
-		scratch = b.Create(model.Note, map[string]any{"markdown": "scratch"}, frame(0, 0, 200, 100), "", "")
+		scratch, _ = b.Create(model.Note, map[string]any{"markdown": "scratch"}, frame(0, 0, 200, 100), "", "")
 		return nil
 	})
 	if got, want := replayOf(t, b, viewerA, 1, false), (replayed{step: 1, changed: []string{}, deleted: []string{scratch.ID}, kept: []string{}, pushed: true}); !reflect.DeepEqual(got, want) {
@@ -213,7 +213,7 @@ func TestViewerUndoOfACreateRemovesItUnlessSomeoneEditedIt(t *testing.T) {
 		t.Fatal("the created note is still there")
 	}
 	viewerWrite(t, b, viewerA, 2, func() error {
-		draft = b.Create(model.Note, map[string]any{"markdown": "draft"}, frame(0, 0, 200, 100), "", "")
+		draft, _ = b.Create(model.Note, map[string]any{"markdown": "draft"}, frame(0, 0, 200, 100), "", "")
 		return nil
 	})
 	agentWrite(t, b, draft.ID, nil, map[string]any{"markdown": "agent's draft"})
@@ -227,9 +227,9 @@ func TestViewerUndoOfACreateRemovesItUnlessSomeoneEditedIt(t *testing.T) {
 
 func TestViewerUndoOfADeleteRecreatesItWhereNothingTookItsPlace(t *testing.T) {
 	b := New("brd", "/r")
-	a := b.Create(model.Shape, map[string]any{"kind": "rect"}, frame(0, 0, 160, 100), "", "")
-	c := b.Create(model.Shape, map[string]any{"kind": "rect"}, frame(400, 0, 160, 100), "", "")
-	arrow := b.Create(model.Arrow, map[string]any{"from": map[string]any{"object": a.ID}, "to": map[string]any{"object": c.ID}}, frame(0, 0, 0, 0), "", "")
+	a, _ := b.Create(model.Shape, map[string]any{"kind": "rect"}, frame(0, 0, 160, 100), "", "")
+	c, _ := b.Create(model.Shape, map[string]any{"kind": "rect"}, frame(400, 0, 160, 100), "", "")
+	arrow, _ := b.Create(model.Arrow, map[string]any{"from": map[string]any{"object": a.ID}, "to": map[string]any{"object": c.ID}}, frame(0, 0, 0, 0), "", "")
 	agentWrite(t, b, c.ID, nil, map[string]any{"text": "target"})
 	if _, err := b.Stage(map[string]any{"kind": "object", "object": c.ID}); err != nil {
 		t.Fatal(err)
@@ -253,9 +253,9 @@ func TestViewerUndoOfADeleteRecreatesItWhereNothingTookItsPlace(t *testing.T) {
 	}
 
 	keyed := New("brd", "/r")
-	release := keyed.Create(model.Note, map[string]any{"markdown": "release", "key": "REL-1"}, frame(0, 0, 200, 100), "", "")
+	release, _ := keyed.Create(model.Note, map[string]any{"markdown": "release", "key": "REL-1"}, frame(0, 0, 200, 100), "", "")
 	viewerWrite(t, keyed, viewerA, 1, func() error { return keyed.Delete(release.ID, "") })
-	taker := keyed.Create(model.Note, map[string]any{"markdown": "another", "key": "REL-1"}, frame(300, 0, 200, 100), "", agentTile)
+	taker, _ := keyed.Create(model.Note, map[string]any{"markdown": "another", "key": "REL-1"}, frame(300, 0, 200, 100), "", agentTile)
 	if got, want := replayOf(t, keyed, viewerA, 1, false), (replayed{step: 1, changed: []string{}, deleted: []string{}, kept: []string{release.ID}, pushed: false}); !reflect.DeepEqual(got, want) {
 		t.Fatalf("undo with the key taken %+v, want %+v", got, want)
 	}
@@ -267,8 +267,8 @@ func TestViewerUndoOfADeleteRecreatesItWhereNothingTookItsPlace(t *testing.T) {
 	}
 
 	orphaned := New("brd", "/r")
-	parent := orphaned.Create(model.Shape, map[string]any{"kind": "rect"}, frame(0, 0, 400, 300), "", "")
-	child := orphaned.Create(model.Note, map[string]any{"markdown": "inside"}, frame(20, 20, 200, 100), parent.ID, "")
+	parent, _ := orphaned.Create(model.Shape, map[string]any{"kind": "rect"}, frame(0, 0, 400, 300), "", "")
+	child, _ := orphaned.Create(model.Note, map[string]any{"markdown": "inside"}, frame(20, 20, 200, 100), parent.ID, "")
 	viewerWrite(t, orphaned, viewerA, 1, func() error { return orphaned.Delete(child.ID, "") })
 	if err := orphaned.Delete(parent.ID, agentTile); err != nil {
 		t.Fatal(err)
@@ -294,7 +294,7 @@ func TestViewerUndoOfATerminalDeleteReportsItCreated(t *testing.T) {
 		}
 		reports = append(reports, [2][]string{ids(created), ids(ended)})
 	}
-	term := b.Create(model.Terminal, map[string]any{}, frame(0, 0, 1000, 620), "", "")
+	term, _ := b.Create(model.Terminal, map[string]any{}, frame(0, 0, 1000, 620), "", "")
 	viewerWrite(t, b, viewerA, 1, func() error { return b.Delete(term.ID, "") })
 	if got, want := replayOf(t, b, viewerA, 1, false), (replayed{step: 1, changed: []string{term.ID}, deleted: []string{}, kept: []string{}, pushed: true}); !reflect.DeepEqual(got, want) {
 		t.Fatalf("undo %+v, want %+v", got, want)
@@ -307,7 +307,7 @@ func TestViewerUndoOfATerminalDeleteReportsItCreated(t *testing.T) {
 
 func TestARetriedViewerUndoAnswersWhatTheFirstDid(t *testing.T) {
 	b := New("brd", "/r")
-	n := b.Create(model.Note, map[string]any{"markdown": "plan"}, frame(0, 0, 200, 100), "", "")
+	n, _ := b.Create(model.Note, map[string]any{"markdown": "plan"}, frame(0, 0, 200, 100), "", "")
 	viewerMove(t, b, viewerA, 1, n.ID, frame(300, 0, 200, 100))
 	want := replayed{step: 1, changed: []string{n.ID}, deleted: []string{}, kept: []string{}, pushed: true}
 	if got := replayOf(t, b, viewerA, 1, false); !reflect.DeepEqual(got, want) {
@@ -341,7 +341,7 @@ func TestARetriedViewerUndoAnswersWhatTheFirstDid(t *testing.T) {
 
 func TestViewerUndoOfAStepThatNeverLandedUndoesTheLatestBelowIt(t *testing.T) {
 	b := New("brd", "/r")
-	n := b.Create(model.Note, map[string]any{"markdown": "plan"}, frame(0, 0, 200, 100), "", "")
+	n, _ := b.Create(model.Note, map[string]any{"markdown": "plan"}, frame(0, 0, 200, 100), "", "")
 	viewerMove(t, b, viewerA, 1, n.ID, frame(300, 0, 200, 100))
 	stale := 1
 	err := b.AsViewerEdit(&ViewerEdit{Viewer: viewerA, Step: 2}, func() error {
@@ -369,8 +369,8 @@ func TestViewerUndoOfAStepThatNeverLandedUndoesTheLatestBelowIt(t *testing.T) {
 
 func TestALateWriteJoinsItsOwnStep(t *testing.T) {
 	b := New("brd", "/r")
-	first := b.Create(model.Note, map[string]any{"markdown": "one"}, frame(0, 0, 200, 100), "", "")
-	second := b.Create(model.Note, map[string]any{"markdown": "two"}, frame(0, 200, 200, 100), "", "")
+	first, _ := b.Create(model.Note, map[string]any{"markdown": "one"}, frame(0, 0, 200, 100), "", "")
+	second, _ := b.Create(model.Note, map[string]any{"markdown": "two"}, frame(0, 200, 200, 100), "", "")
 	viewerWrite(t, b, viewerA, 1, func() error {
 		_, err := b.Update(first.ID, nil, nil, nil, map[string]any{"markdown": "one, edited"}, "", "")
 		return err
@@ -393,7 +393,7 @@ func TestALateWriteJoinsItsOwnStep(t *testing.T) {
 
 func TestANewViewerStepClearsRedo(t *testing.T) {
 	b := New("brd", "/r")
-	n := b.Create(model.Note, map[string]any{"markdown": "plan"}, frame(0, 0, 200, 100), "", "")
+	n, _ := b.Create(model.Note, map[string]any{"markdown": "plan"}, frame(0, 0, 200, 100), "", "")
 	viewerMove(t, b, viewerA, 1, n.ID, frame(300, 0, 200, 100))
 	replayOf(t, b, viewerA, 1, false)
 	viewerMove(t, b, viewerA, 2, n.ID, frame(0, 300, 200, 100))
@@ -407,7 +407,7 @@ func TestANewViewerStepClearsRedo(t *testing.T) {
 
 func TestTheSeventeenthViewerEvictsTheLeastRecentlyUsed(t *testing.T) {
 	b := New("brd", "/r")
-	n := b.Create(model.Note, map[string]any{"markdown": "plan"}, frame(0, 0, 200, 100), "", "")
+	n, _ := b.Create(model.Note, map[string]any{"markdown": "plan"}, frame(0, 0, 200, 100), "", "")
 	viewer := func(i int) string { return fmt.Sprintf("vw_viewer%02d", i) }
 	for i := range 16 {
 		viewerMove(t, b, viewer(i), 1, n.ID, frame(float64(10*(i+1)), 0, 200, 100))
@@ -425,7 +425,7 @@ func TestTheSeventeenthViewerEvictsTheLeastRecentlyUsed(t *testing.T) {
 
 func TestAViewerUndoBelowTheRetainedStepsIsAConflict(t *testing.T) {
 	b := New("brd", "/r")
-	n := b.Create(model.Note, map[string]any{"markdown": "plan"}, frame(0, 0, 200, 100), "", "")
+	n, _ := b.Create(model.Note, map[string]any{"markdown": "plan"}, frame(0, 0, 200, 100), "", "")
 	for step := 1; step <= 201; step++ {
 		viewerMove(t, b, viewerA, step, n.ID, frame(float64(step), 0, 200, 100))
 	}
@@ -441,7 +441,7 @@ func TestAViewerUndoBelowTheRetainedStepsIsAConflict(t *testing.T) {
 
 func TestReceiptRetirementPreservesTwoHundredLiveStepsAfterUndoThenEditCycles(t *testing.T) {
 	b := New("brd", "/r")
-	n := b.Create(model.Note, map[string]any{"markdown": "plan"}, frame(0, 0, 200, 100), "", "")
+	n, _ := b.Create(model.Note, map[string]any{"markdown": "plan"}, frame(0, 0, 200, 100), "", "")
 	for step := 1; step <= 200; step++ {
 		viewerMove(t, b, viewerA, step, n.ID, frame(float64(step), 0, 200, 100))
 	}
@@ -486,8 +486,8 @@ func TestReceiptRetirementPreservesTwoHundredLiveStepsAfterUndoThenEditCycles(t 
 
 func TestARetiredReceiptAliasCannotReplayAnotherLiveStepAfterRedo(t *testing.T) {
 	b := New("brd", "/r")
-	first := b.Create(model.Note, map[string]any{"markdown": "first"}, frame(0, 0, 200, 100), "", "")
-	second := b.Create(model.Note, map[string]any{"markdown": "second"}, frame(400, 0, 200, 100), "", "")
+	first, _ := b.Create(model.Note, map[string]any{"markdown": "first"}, frame(0, 0, 200, 100), "", "")
+	second, _ := b.Create(model.Note, map[string]any{"markdown": "second"}, frame(400, 0, 200, 100), "", "")
 	viewerMove(t, b, viewerA, 1, first.ID, frame(100, 0, 200, 100))
 	viewerMove(t, b, viewerA, 2, second.ID, frame(500, 0, 200, 100))
 	if got := replayOf(t, b, viewerA, 3, false); got.step != 2 {
@@ -530,7 +530,7 @@ func TestARetiredReceiptAliasCannotReplayAnotherLiveStepAfterRedo(t *testing.T) 
 
 func TestEvictingAStepRetiresItsReceiptAliasButItsOwnIDStillConflicts(t *testing.T) {
 	b := New("brd", "/r")
-	n := b.Create(model.Note, map[string]any{"markdown": "plan"}, frame(0, 0, 200, 100), "", "")
+	n, _ := b.Create(model.Note, map[string]any{"markdown": "plan"}, frame(0, 0, 200, 100), "", "")
 	viewerMove(t, b, viewerA, 1, n.ID, frame(1, 0, 200, 100))
 	if got := replayOf(t, b, viewerA, 1000, false); got.step != 1 {
 		t.Fatalf("aliased undo %+v, want step 1", got)

@@ -55,7 +55,9 @@ func (b *Board) OpenLink(url, source, caller string, props map[string]any) (o mo
 	all["url"] = url
 	w, h := DefaultSize(model.Browser)
 	frame := b.Place(w, h, source, nil, false)
-	return b.Create(model.Browser, all, &frame, "", caller), false
+	// Only a group's create is refused, never a browser's.
+	o, _ = b.Create(model.Browser, all, &frame, "", caller)
+	return o, false
 }
 
 // centerDistance is Frame.centerDistance: how far a's center is from b's.

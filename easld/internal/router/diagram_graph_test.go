@@ -507,7 +507,7 @@ func TestCorruptedKnowledgeNeverFallsBackToLegacyGraph(t *testing.T) {
 			t.Errorf("corrupt knowledge selected a graph: %v", got)
 		}
 		f.router.reg.Mu.Lock()
-		object := f.board.Create(model.Diagram, props, nil, "", "")
+		object, _ := f.board.Create(model.Diagram, props, nil, "", "")
 		f.router.reg.Mu.Unlock()
 		reload := f.result("object.reload", map[string]any{"id": object.ID})
 		if reload["loaded"] != false || reload["nodes"] != nil {

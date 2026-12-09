@@ -50,8 +50,8 @@ func TestStaleListsEveryReasonInOrderWithoutChangingTheBoard(t *testing.T) {
 
 func TestStaleCreatorMustStillBeATerminalOnThisBoard(t *testing.T) {
 	b := New("brd", "/r")
-	wrongType := b.Create(model.Note, map[string]any{"markdown": "not a terminal"}, nil, "", "")
-	o := b.Create(model.Note, map[string]any{"markdown": "owned"}, nil, "", wrongType.ID)
+	wrongType, _ := b.Create(model.Note, map[string]any{"markdown": "not a terminal"}, nil, "", "")
+	o, _ := b.Create(model.Note, map[string]any{"markdown": "owned"}, nil, "", wrongType.ID)
 	got := b.Stale(time.Now(), 7*24*time.Hour, nil)
 	if len(got) != 1 || got[0].(map[string]any)["id"] != o.ID || !reflect.DeepEqual(got[0].(map[string]any)["reasons"], []any{"creator-gone"}) {
 		t.Fatalf("nonterminal creator wasn't classified as gone: %v", got)

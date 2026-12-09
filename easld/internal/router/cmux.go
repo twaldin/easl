@@ -165,7 +165,10 @@ func (r *Router) cmuxOpenSplit(tile string, params map[string]any) (map[string]a
 	if err != nil {
 		return nil, err
 	}
-	o := b.Create(model.Browser, props, nil, "", terminal.ID)
+	o, err := b.Create(model.Browser, props, nil, "", terminal.ID)
+	if err != nil {
+		return nil, err
+	}
 	return map[string]any{
 		"surface_id":         o.ID,
 		"workspace_id":       b.ID(),

@@ -10,9 +10,11 @@ import (
 )
 
 // clearOriginEveryCandidate is ClearOrigin as it was before it pruned: every candidate origin
-// tested, sets kept as maps. But for one change, which ClearOrigin makes too: a NaN edge is no
-// candidate. The old search took a slot at one for clear (NaN misses every frame) and kept it or
-// a real slot by map order, so the frame it chose came out NaN or not from one call to the next.
+// tested, sets kept as maps. But for two changes, which ClearOrigin makes too: a NaN edge is no
+// candidate, and neither is a slot at an infinite edge. The old search took a slot at a NaN edge
+// for clear (NaN misses every frame) and kept it or a real slot by map order, so the frame it
+// chose came out NaN or not from one call to the next; and it could take a slot at an infinite
+// edge, which no board file holds.
 func clearOriginEveryCandidate(ideal model.Frame, blocked []model.Frame) model.Frame {
 	if !frameHits(ideal, blocked) {
 		return ideal
@@ -36,7 +38,7 @@ func clearOriginEveryCandidate(ideal model.Frame, blocked []model.Frame) model.F
 	for x := range xs {
 		for y := range ys {
 			slot := model.Frame{X: x, Y: y, W: ideal.W, H: ideal.H}
-			if frameHits(slot, blocked) {
+			if !finite(slot) || frameHits(slot, blocked) {
 				continue
 			}
 			d := math.Hypot(x-ideal.X, y-ideal.Y)
@@ -235,6 +237,8 @@ func TestClearOriginEdgeCases(t *testing.T) {
 	// A clear slot a hair right of ideal's column, as far as the one found first in it (Hypot
 	// rounds the hair away), wins for its smaller Y.
 	hair := model.Frame{X: -20, Y: -100, W: 20 + 1e-9, H: 5}
+	m := math.MaxFloat64
+	center := model.Frame{X: -5e307, Y: -5e307, W: 1e308, H: 1e308}
 	cases := []struct {
 		name    string
 		ideal   model.Frame
@@ -277,6 +281,11 @@ func TestClearOriginEdgeCases(t *testing.T) {
 		// +Inf plus -Inf: the frame's right edge is NaN, its left one +Inf.
 		{name: "infinities cancelled", ideal: model.Frame{W: 1, H: 1}, blocked: []model.Frame{{W: 1, H: 1}, {X: math.Inf(1), Y: 5, W: math.Inf(-1), H: 1}},
 			want: &model.Frame{Y: -1, W: 1, H: 1}},
+		// Frames that reach past the float range on every side: every slot clear of them is at an
+		// infinite edge, which no board file holds, so ideal stays.
+		{name: "only infinite slots clear", ideal: center,
+			blocked: []model.Frame{{X: -m, Y: -m, W: m, H: m}, {X: 1e293, Y: -m, W: m, H: m}, {X: -m, Y: 1e293, W: m, H: m}, {X: 1e293, Y: 1e293, W: m, H: m}},
+			want:    &center},
 	}
 	for _, c := range cases {
 		checkClearOrigin(t, c.name, c.ideal, c.blocked)

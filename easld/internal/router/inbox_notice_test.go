@@ -312,7 +312,8 @@ func TestPageSendRecipientMustBeItsCreatingTerminalTakingPageMessages(t *testing
 	created := func(caller string) string {
 		f.router.reg.Mu.Lock()
 		defer f.router.reg.Mu.Unlock()
-		return f.board.Create(model.HTML, map[string]any{"html": "<p>x</p>"}, frame, "", caller).ID
+		o, _ := f.board.Create(model.HTML, map[string]any{"html": "<p>x</p>"}, frame, "", caller)
+		return o.ID
 	}
 	plain := f.namedTerminal("", "")
 	legacy := f.namedTerminal("", "")
