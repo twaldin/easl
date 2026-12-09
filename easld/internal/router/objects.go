@@ -316,7 +316,7 @@ func (r *Router) create(p map[string]any, from Conn) (any, error) {
 	if err := b.AsViewerEdit(edit, func() error {
 		var err error
 		o, err = writeInGroup(b, group, caller, func() (model.Object, error) {
-			return b.Create(typ, props, frame, parent, caller, expiry...), nil
+			return b.Create(typ, props, frame, parent, caller, expiry...)
 		})
 		return err
 	}); err != nil {
@@ -1309,6 +1309,18 @@ type fit struct {
 	approximate bool
 }
 
+// newFit is a measured size as a fit. One past the float range (a width laid out at a small
+// zoom overflows) is no size a board file holds, so it is refused before anything is placed or
+// written.
+func newFit(w, h float64, approximate bool) (*fit, error) {
+	for _, v := range [...]float64{w, h} {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return nil, invalid("a fit of %v by %v is past what a board file holds: give a smaller width", w, h)
+		}
+	}
+	return &fit{board.Size{W: w, H: h}, approximate}, nil
+}
+
 // fitSize is the measured size an object.create/update with `size: "fit"` gets, or a note or
 // image created without a frame height; nil otherwise. guard is the batch plan's inputs; a
 // single write guards only this fit (board identity, and the object's rev when one was read).
@@ -1358,7 +1370,7 @@ func (r *Router) fitSize(method string, p map[string]any, state *batchState, gua
 		if err != nil {
 			return nil, err
 		}
-		return &fit{board.Size{W: w, H: h}, approximate}, nil
+		return newFit(w, h, approximate)
 	}
 	id, err := str(p, "id")
 	if err != nil {
@@ -1407,7 +1419,7 @@ func (r *Router) fitSize(method string, p map[string]any, state *batchState, gua
 	if err != nil {
 		return nil, err
 	}
-	return &fit{board.Size{W: w, H: h}, approximate}, nil
+	return newFit(w, h, approximate)
 }
 
 // fitted resolves `size: "fit"` into a whole frame: the measured size at the given (or

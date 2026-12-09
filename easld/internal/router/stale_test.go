@@ -120,7 +120,7 @@ func TestBoardStaleDoesNotInferExitBeforeQueuedStart(t *testing.T) {
 		f.router.waitSessions(queued)
 	})
 	f.router.reg.Mu.Lock()
-	o := f.board.Create("terminal", map[string]any{"name": "starting"}, nil, "", "")
+	o, _ := f.board.Create("terminal", map[string]any{"name": "starting"}, nil, "", "")
 	f.router.reg.Mu.Unlock()
 	got := f.result("board.stale", map[string]any{})["objects"]
 	if !reflect.DeepEqual(got, []any{}) {

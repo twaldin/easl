@@ -77,9 +77,9 @@ func TestFormatOneBoardLoadsMigrated(t *testing.T) {
 
 func TestRevisionsChangedSinceAndRevConflicts(t *testing.T) {
 	b := New("brd", "/r")
-	a := b.Create(model.Note, map[string]any{"markdown": "a"}, frame(0, 0, 100, 100), "", "")
+	a, _ := b.Create(model.Note, map[string]any{"markdown": "a"}, frame(0, 0, 100, 100), "", "")
 	cursor := b.Revision()
-	c := b.Create(model.Note, map[string]any{"markdown": "c"}, frame(300, 0, 100, 100), "", "")
+	c, _ := b.Create(model.Note, map[string]any{"markdown": "c"}, frame(300, 0, 100, 100), "", "")
 	if got := b.Changed(cursor); !reflect.DeepEqual(got, []string{c.ID}) {
 		t.Fatalf("changed since %d: %v", cursor, got)
 	}
@@ -105,8 +105,8 @@ func TestRevisionsChangedSinceAndRevConflicts(t *testing.T) {
 // host written differently and other props pass.
 func TestATerminalsHostCantChange(t *testing.T) {
 	b := New("brd", "/r")
-	hosted := b.Create(model.Terminal, map[string]any{"host": "deckbox", "command": []any{"omp"}}, frame(0, 0, 100, 100), "", "")
-	local := b.Create(model.Terminal, map[string]any{}, frame(200, 0, 100, 100), "", "")
+	hosted, _ := b.Create(model.Terminal, map[string]any{"host": "deckbox", "command": []any{"omp"}}, frame(0, 0, 100, 100), "", "")
+	local, _ := b.Create(model.Terminal, map[string]any{}, frame(200, 0, 100, 100), "", "")
 	for name, c := range map[string]struct {
 		id    string
 		props map[string]any
@@ -147,12 +147,12 @@ func TestTerminalsAreReportedWhenTheirStepCloses(t *testing.T) {
 		}
 		reports = append(reports, [2][]string{ids(created), ids(ended)})
 	}
-	alone := b.Create(model.Terminal, map[string]any{}, frame(0, 0, 100, 100), "", "")
+	alone, _ := b.Create(model.Terminal, map[string]any{}, frame(0, 0, 100, 100), "", "")
 	b.Create(model.Note, map[string]any{"markdown": "n"}, frame(0, 200, 100, 100), "", "")
 	var batched model.Object
 	_ = b.Atomically(func() error {
-		batched = b.Create(model.Terminal, map[string]any{"host": "deckbox"}, frame(200, 0, 100, 100), "", "")
-		brief := b.Create(model.Terminal, map[string]any{}, frame(400, 0, 100, 100), "", "")
+		batched, _ = b.Create(model.Terminal, map[string]any{"host": "deckbox"}, frame(200, 0, 100, 100), "", "")
+		brief, _ := b.Create(model.Terminal, map[string]any{}, frame(400, 0, 100, 100), "", "")
 		if len(reports) != 1 {
 			t.Errorf("reported before the step closed: %v", reports)
 		}
@@ -176,7 +176,7 @@ func TestTerminalsAreReportedWhenTheirStepCloses(t *testing.T) {
 
 func TestFailedAtomicStepRevertsEverythingAsOneRevision(t *testing.T) {
 	b := New("brd", "/r")
-	keep := b.Create(model.Note, map[string]any{"markdown": "keep", "key": "K"}, frame(0, 0, 100, 100), "", "")
+	keep, _ := b.Create(model.Note, map[string]any{"markdown": "keep", "key": "K"}, frame(0, 0, 100, 100), "", "")
 	before := b.Revision()
 	events := recorder(b)
 	err := b.Atomically(func() error {
@@ -222,7 +222,7 @@ func TestFailedAtomicStepRevertsEverythingAsOneRevision(t *testing.T) {
 
 func TestBookkeepingWrittenInAFailedAtomicStepIsKeptWithoutARevision(t *testing.T) {
 	b := New("brd", "/r")
-	diagram := b.Create(model.Diagram, map[string]any{"path": "main.go", "symbol": "run"}, frame(0, 0, 760, 480), "", "")
+	diagram, _ := b.Create(model.Diagram, map[string]any{"path": "main.go", "symbol": "run"}, frame(0, 0, 760, 480), "", "")
 	graph := map[string]any{"root": "main.go#run", "nodes": []any{map[string]any{"id": "main.go#run"}}, "computedAt": "2026-10-17T12:00:00Z"}
 	rollback := errors.New("rollback")
 	err := b.Atomically(func() error {
@@ -243,7 +243,7 @@ func TestBookkeepingWrittenInAFailedAtomicStepIsKeptWithoutARevision(t *testing.
 
 func TestKeysAreUniqueAndFollowDeletes(t *testing.T) {
 	b := New("brd", "/r")
-	a := b.Create(model.Note, map[string]any{"markdown": "a", "key": "REL-1"}, frame(0, 0, 100, 100), "", "")
+	a, _ := b.Create(model.Note, map[string]any{"markdown": "a", "key": "REL-1"}, frame(0, 0, 100, 100), "", "")
 	err := b.CheckKey(map[string]any{"key": "REL-1"}, "")
 	if err == nil || err.Error() != `key "REL-1" is held by `+a.ID+` (note "a")` {
 		t.Fatalf("conflict: %v", err)
@@ -271,9 +271,12 @@ func TestKeysAreUniqueAndFollowDeletes(t *testing.T) {
 
 func TestGroupsFollowMembersWithOneCascadeEntryPerRevision(t *testing.T) {
 	b := New("brd", "/r")
-	m1 := b.Create(model.Note, map[string]any{"markdown": "1"}, frame(0, 0, 100, 100), "", "")
-	m2 := b.Create(model.Note, map[string]any{"markdown": "2"}, frame(200, 0, 100, 100), "", "")
-	g := b.Create(model.Group, map[string]any{"members": []any{m1.ID, m2.ID}, "title": "G"}, nil, "", "")
+	m1, _ := b.Create(model.Note, map[string]any{"markdown": "1"}, frame(0, 0, 100, 100), "", "")
+	m2, _ := b.Create(model.Note, map[string]any{"markdown": "2"}, frame(200, 0, 100, 100), "", "")
+	g, err := b.Create(model.Group, map[string]any{"members": []any{m1.ID, m2.ID}, "title": "G"}, nil, "", "")
+	if err != nil {
+		t.Fatalf("creating the group: %v", err)
+	}
 	if want := (model.Frame{X: -24, Y: -56, W: 348, H: 180}); g.Frame != want {
 		t.Fatalf("group frame %v, want %v", g.Frame, want)
 	}
@@ -301,10 +304,37 @@ func TestGroupsFollowMembersWithOneCascadeEntryPerRevision(t *testing.T) {
 	}
 }
 
+// A member moved so far from the other that the group around both would reach past the float
+// range moves, and the group keeps the frame it had, one a board file holds. The board saves, and
+// loads with the group as saved.
+func TestGroupsPastTheFloatRangeKeepTheirFrame(t *testing.T) {
+	b := New("brd", "/r")
+	m1, _ := b.Create(model.Note, map[string]any{"markdown": "1"}, frame(1e308, 0, 100, 100), "", "")
+	m2, _ := b.Create(model.Note, map[string]any{"markdown": "2"}, frame(0, 0, 100, 100), "", "")
+	g, err := b.Create(model.Group, map[string]any{"members": []any{m1.ID, m2.ID}}, nil, "", "")
+	if err != nil {
+		t.Fatalf("creating the group: %v", err)
+	}
+	moved, err := b.Update(m2.ID, nil, frame(-1e308, 0, 100, 100), nil, nil, "", "")
+	if err != nil || moved.Frame != *frame(-1e308, 0, 100, 100) {
+		t.Fatalf("the member's move: %v, %v", moved.Frame, err)
+	}
+	if got := b.Objects()[g.ID].Frame; got != g.Frame {
+		t.Fatalf("group after the move %v, want %v", got, g.Frame)
+	}
+	snapshot := b.Snapshot()
+	if _, err := snapshot.Encode(); err != nil {
+		t.Fatalf("the board does not save: %v", err)
+	}
+	if got := FromSnapshot(snapshot).Objects()[g.ID].Frame; got != g.Frame {
+		t.Fatalf("group loaded at %v, want %v", got, g.Frame)
+	}
+}
+
 func TestOnlyHTMLUpdatesMergeStateKeys(t *testing.T) {
 	for _, typ := range []model.ObjectType{model.HTML, model.Shape} {
 		b := New("brd", "/r")
-		o := b.Create(typ, map[string]any{"state": map[string]any{"draft": "saved", "cards": "old"}}, nil, "", "")
+		o, _ := b.Create(typ, map[string]any{"state": map[string]any{"draft": "saved", "cards": "old"}}, nil, "", "")
 		updated, err := b.Update(o.ID, nil, nil, nil, map[string]any{"state": map[string]any{"cards": "new"}}, "", "")
 		if err != nil {
 			t.Fatal(err)
@@ -321,9 +351,9 @@ func TestOnlyHTMLUpdatesMergeStateKeys(t *testing.T) {
 
 func TestDeletingABoundObjectFreesArrowEndsWhereTheyWere(t *testing.T) {
 	b := New("brd", "/r")
-	a := b.Create(model.Shape, map[string]any{"kind": "rect"}, frame(0, 0, 160, 100), "", "")
-	c := b.Create(model.Shape, map[string]any{"kind": "rect"}, frame(400, 0, 160, 100), "", "")
-	arrow := b.Create(model.Arrow, map[string]any{"from": map[string]any{"object": a.ID}, "to": map[string]any{"object": c.ID}}, frame(0, 0, 0, 0), "", "")
+	a, _ := b.Create(model.Shape, map[string]any{"kind": "rect"}, frame(0, 0, 160, 100), "", "")
+	c, _ := b.Create(model.Shape, map[string]any{"kind": "rect"}, frame(400, 0, 160, 100), "", "")
+	arrow, _ := b.Create(model.Arrow, map[string]any{"from": map[string]any{"object": a.ID}, "to": map[string]any{"object": c.ID}}, frame(0, 0, 0, 0), "", "")
 	path := b.ArrowPaths([]string{arrow.ID})[arrow.ID]
 	end := path[len(path)-1]
 	if err := b.Delete(c.ID, ""); err != nil {
@@ -345,7 +375,7 @@ func lifecycle(b *Board, tile string) map[string]any {
 
 func TestLifecycleStalenessApprovalsAndDone(t *testing.T) {
 	b := New("brd", "/r")
-	term := b.Create(model.Terminal, map[string]any{}, frame(0, 0, 1000, 620), "", "")
+	term, _ := b.Create(model.Terminal, map[string]any{}, frame(0, 0, 1000, 620), "", "")
 	seq := func(n int) *int { return &n }
 	call := func(s string) *string { return &s }
 	report := func(r Report) {
@@ -390,7 +420,7 @@ func TestLifecycleStalenessApprovalsAndDone(t *testing.T) {
 // done. Any other lifecycle the restart began with ends.
 func TestARestartKeepsAnUnseenAnswerThroughoutTheKilledAgentsRelease(t *testing.T) {
 	b := New("brd", "/r")
-	term := b.Create(model.Terminal, map[string]any{}, frame(0, 0, 1000, 620), "", "")
+	term, _ := b.Create(model.Terminal, map[string]any{}, frame(0, 0, 1000, 620), "", "")
 	report := func(state string, message *string) {
 		t.Helper()
 		if err := b.ReportLifecycle(Report{Tile: term.ID, Kind: "omp", State: state, Message: message}); err != nil {
@@ -431,7 +461,7 @@ func TestARestartKeepsAnUnseenAnswerThroughoutTheKilledAgentsRelease(t *testing.
 // has no error to report again (#102). A turn starting ends it, with the turn error.
 func TestARestartKeepsATurnThatEndedOnAnErrorUntilANewTurn(t *testing.T) {
 	b := New("brd", "/r")
-	term := b.Create(model.Terminal, map[string]any{}, frame(0, 0, 1000, 620), "", "")
+	term, _ := b.Create(model.Terminal, map[string]any{}, frame(0, 0, 1000, 620), "", "")
 	report := func(state string, failure *string) {
 		t.Helper()
 		if err := b.ReportLifecycle(Report{Tile: term.ID, Kind: "omp", State: state, Error: failure}); err != nil {
@@ -492,10 +522,10 @@ func TestARestartKeepsATurnThatEndedOnAnErrorUntilANewTurn(t *testing.T) {
 
 func TestAttentionFromEarlierTurnsClearsOnTheNextMarker(t *testing.T) {
 	b := New("brd", "/r")
-	term := b.Create(model.Terminal, map[string]any{}, frame(0, 0, 1000, 620), "", "")
-	n1 := b.Create(model.Note, map[string]any{"markdown": "1"}, frame(0, 700, 100, 100), "", "")
-	n2 := b.Create(model.Note, map[string]any{"markdown": "2"}, frame(200, 700, 100, 100), "", "")
-	n3 := b.Create(model.Note, map[string]any{"markdown": "3"}, frame(400, 700, 100, 100), "", "")
+	term, _ := b.Create(model.Terminal, map[string]any{}, frame(0, 0, 1000, 620), "", "")
+	n1, _ := b.Create(model.Note, map[string]any{"markdown": "1"}, frame(0, 700, 100, 100), "", "")
+	n2, _ := b.Create(model.Note, map[string]any{"markdown": "2"}, frame(200, 700, 100, 100), "", "")
+	n3, _ := b.Create(model.Note, map[string]any{"markdown": "3"}, frame(400, 700, 100, 100), "", "")
 	_ = b.ReportLifecycle(Report{Tile: term.ID, Kind: "omp", State: "working"})
 	if _, cleared, _ := b.RaiseAttention(n1.ID, nil, term.ID); len(cleared) != 0 {
 		t.Fatal("cleared within a turn")
@@ -520,16 +550,16 @@ func sortedPair(a, b string) []string {
 
 func TestPlacementBesideTheCallerAndStackingAnswers(t *testing.T) {
 	b := New("brd", "/r")
-	term := b.Create(model.Terminal, map[string]any{}, frame(0, 0, 1000, 620), "", "")
-	first := b.Create(model.Note, map[string]any{"markdown": "1"}, nil, "", term.ID)
+	term, _ := b.Create(model.Terminal, map[string]any{}, frame(0, 0, 1000, 620), "", "")
+	first, _ := b.Create(model.Note, map[string]any{"markdown": "1"}, nil, "", term.ID)
 	if first.Frame != (model.Frame{X: 1024, Y: 0, W: 280, H: 266}) {
 		t.Fatalf("first answer at %v", first.Frame)
 	}
-	second := b.Create(model.Note, map[string]any{"markdown": "2"}, nil, "", term.ID)
+	second, _ := b.Create(model.Note, map[string]any{"markdown": "2"}, nil, "", term.ID)
 	if second.Frame != (model.Frame{X: 1024, Y: 290, W: 280, H: 266}) {
 		t.Fatalf("second answer at %v, want below the first", second.Frame)
 	}
-	nobody := b.Create(model.Note, map[string]any{"markdown": "u"}, nil, "", "")
+	nobody, _ := b.Create(model.Note, map[string]any{"markdown": "u"}, nil, "", "")
 	for _, o := range []model.Object{term, first, second} {
 		if o.Frame.Intersects(model.Frame{X: nobody.Frame.X - 23, Y: nobody.Frame.Y - 23, W: nobody.Frame.W + 46, H: nobody.Frame.H + 46}) {
 			t.Fatalf("user's note at %v crowds %v", nobody.Frame, o.Frame)
@@ -545,7 +575,7 @@ func TestFollowHistoryToleratesEntriesThatArentObjects(t *testing.T) {
 		t.Fatal(err)
 	}
 	b := New("brd", root)
-	term := b.Create(model.Terminal, map[string]any{}, frame(0, 0, 1000, 620), "", "")
+	term, _ := b.Create(model.Terminal, map[string]any{}, frame(0, 0, 1000, 620), "", "")
 	history := make([]any, FollowHistoryLimit)
 	history[0] = "junk"
 	b.Create(model.Code, map[string]any{"path": "a.go", "followOf": term.ID, "history": history}, frame(0, 700, 600, 400), "", "")
@@ -598,7 +628,7 @@ func TestANewCodeTileWithoutAFrameWidensToItsFilesLongestLine(t *testing.T) {
 		{map[string]any{"path": "wide.ts", "followOf": "obj_t"}, nil, fallback},
 		{map[string]any{"path": "wide.ts"}, frame(0, 0, 500, 300), 500},
 	} {
-		if got := b.Create(model.Code, c.props, c.frame, "", ""); got.Frame.W != c.w {
+		if got, _ := b.Create(model.Code, c.props, c.frame, "", ""); got.Frame.W != c.w {
 			t.Errorf("%v: width %v, want %v", c.props, got.Frame.W, c.w)
 		}
 	}
@@ -623,12 +653,15 @@ func indexesMatch(t *testing.T, b *Board, after string) {
 // from a file repeating an id and holding a group refit.
 func TestTheIndexesFollowTheObjects(t *testing.T) {
 	b := New("brd_index", t.TempDir())
-	lead := b.Create(model.Terminal, map[string]any{"name": "lead"}, frame(0, 0, 600, 400), "", "")
-	peer := b.Create(model.Terminal, map[string]any{"name": "peer"}, frame(700, 0, 600, 400), "", "")
-	shape := b.Create(model.Shape, map[string]any{"kind": "rect"}, frame(0, 500, 60, 60), "", "")
-	arrow := b.Create(model.Arrow, map[string]any{"from": map[string]any{"object": lead.ID}, "to": map[string]any{"object": shape.ID}}, nil, "", "")
-	loose := b.Create(model.Arrow, map[string]any{"from": map[string]any{"point": []any{1.0, 2.0}}, "to": map[string]any{"point": []any{3.0, 4.0}}}, nil, "", "")
-	group := b.Create(model.Group, map[string]any{"members": []any{shape.ID}}, nil, "", "")
+	lead, _ := b.Create(model.Terminal, map[string]any{"name": "lead"}, frame(0, 0, 600, 400), "", "")
+	peer, _ := b.Create(model.Terminal, map[string]any{"name": "peer"}, frame(700, 0, 600, 400), "", "")
+	shape, _ := b.Create(model.Shape, map[string]any{"kind": "rect"}, frame(0, 500, 60, 60), "", "")
+	arrow, _ := b.Create(model.Arrow, map[string]any{"from": map[string]any{"object": lead.ID}, "to": map[string]any{"object": shape.ID}}, nil, "", "")
+	loose, _ := b.Create(model.Arrow, map[string]any{"from": map[string]any{"point": []any{1.0, 2.0}}, "to": map[string]any{"point": []any{3.0, 4.0}}}, nil, "", "")
+	group, err := b.Create(model.Group, map[string]any{"members": []any{shape.ID}}, nil, "", "")
+	if err != nil {
+		t.Fatalf("creating the group: %v", err)
+	}
 	indexesMatch(t, b, "creating")
 	for what, update := range map[string]func() (model.Object, error){
 		"moving": func() (model.Object, error) { return b.Update(shape.ID, nil, frame(10, 510, 60, 60), nil, nil, "", "") },
@@ -668,7 +701,7 @@ func TestTheIndexesFollowTheObjects(t *testing.T) {
 // A board file recording a tile twice, keyed "old" then "new": the tile holds "new" alone.
 func TestARepeatedRecordHoldsItsLastKeyAlone(t *testing.T) {
 	b := New("brd_keys", t.TempDir())
-	tile := b.Create(model.Note, map[string]any{"markdown": "hi", "key": "new"}, frame(0, 0, 100, 100), "", "")
+	tile, _ := b.Create(model.Note, map[string]any{"markdown": "hi", "key": "new"}, frame(0, 0, 100, 100), "", "")
 	snapshot := b.Snapshot()
 	old := tile
 	old.Props = map[string]any{"markdown": "hi", "key": "old"}

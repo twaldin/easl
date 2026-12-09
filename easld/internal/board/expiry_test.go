@@ -31,8 +31,8 @@ func TestObjectExpiryTimerDeletesThroughNormalSystemPath(t *testing.T) {
 	t.Cleanup(func() { b.mu.Lock(); b.StopQuestionExpiry(); b.mu.Unlock() })
 	b.mu.Lock()
 	at := time.Now().Add(120 * time.Millisecond)
-	o := b.Create(model.Note, map[string]any{"markdown": "temporary"}, nil, "", "", Expiry{At: &at})
-	arrow := b.Create(model.Arrow, map[string]any{"from": map[string]any{"object": o.ID}, "to": map[string]any{"point": []any{400.0, 500.0}}}, nil, "", "")
+	o, _ := b.Create(model.Note, map[string]any{"markdown": "temporary"}, nil, "", "", Expiry{At: &at})
+	arrow, _ := b.Create(model.Arrow, map[string]any{"from": map[string]any{"object": o.ID}, "to": map[string]any{"point": []any{400.0, 500.0}}}, nil, "", "")
 	_, err := b.Stage(map[string]any{"kind": "object", "object": o.ID})
 	if err != nil {
 		b.mu.Unlock()
@@ -69,8 +69,8 @@ func TestObjectExpiryCancellationAndMovingLaterInvalidateWaitingTimer(t *testing
 	t.Cleanup(func() { b.mu.Lock(); b.StopQuestionExpiry(); b.mu.Unlock() })
 	b.mu.Lock()
 	soon := time.Now().Add(30 * time.Millisecond)
-	cancelled := b.Create(model.Note, map[string]any{"markdown": "keep"}, nil, "", "", Expiry{At: &soon})
-	moved := b.Create(model.Note, map[string]any{"markdown": "later"}, nil, "", "", Expiry{At: &soon})
+	cancelled, _ := b.Create(model.Note, map[string]any{"markdown": "keep"}, nil, "", "", Expiry{At: &soon})
+	moved, _ := b.Create(model.Note, map[string]any{"markdown": "later"}, nil, "", "", Expiry{At: &soon})
 	time.Sleep(60 * time.Millisecond)
 	later := time.Now().Add(200 * time.Millisecond)
 	if _, err := b.Update(cancelled.ID, nil, nil, nil, nil, "", "", Expiry{}); err != nil {
@@ -103,7 +103,7 @@ func TestObjectExpiryRollbackRestoresDeadlineAndTimer(t *testing.T) {
 	t.Cleanup(func() { b.mu.Lock(); b.StopQuestionExpiry(); b.mu.Unlock() })
 	b.mu.Lock()
 	at := time.Now().Add(120 * time.Millisecond)
-	o := b.Create(model.Note, map[string]any{"markdown": "original"}, nil, "", "", Expiry{At: &at})
+	o, _ := b.Create(model.Note, map[string]any{"markdown": "original"}, nil, "", "", Expiry{At: &at})
 	err := b.Atomically(func() error {
 		_, err := b.Update(o.ID, nil, nil, nil, nil, "", "", Expiry{})
 		if err != nil {
@@ -134,8 +134,8 @@ func TestObjectExpiryPersistsAcrossRestartAndExpiresSynchronouslyOnOpen(t *testi
 		t.Fatal(err)
 	}
 	at := time.Now().Add(120 * time.Millisecond).UTC()
-	o := b.Create(model.Note, map[string]any{"markdown": "closed"}, nil, "", "", Expiry{At: &at})
-	kept := b.Create(model.Note, map[string]any{"markdown": "permanent"}, nil, "", "")
+	o, _ := b.Create(model.Note, map[string]any{"markdown": "closed"}, nil, "", "", Expiry{At: &at})
+	kept, _ := b.Create(model.Note, map[string]any{"markdown": "permanent"}, nil, "", "")
 	if err := first.Close(b.ID(), nil); err != nil {
 		first.Mu.Unlock()
 		t.Fatal(err)

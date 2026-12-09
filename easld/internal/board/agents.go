@@ -889,8 +889,9 @@ func (b *Board) Follow(tile, path string, rng *model.LineRange, changes []model.
 		}
 		return b.unrecorded(func() error {
 			frame := b.Place(w, h, tile, &FollowMinimumSize, false)
-			follow = b.Create(model.Code, created, &frame, "", tile)
-			return nil
+			var err error
+			follow, err = b.Create(model.Code, created, &frame, "", tile)
+			return err
 		})
 	}()
 	if err != nil {

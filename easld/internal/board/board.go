@@ -302,7 +302,7 @@ func FromSnapshot(s *store.Snapshot) *Board {
 			if g.Type != model.Group {
 				continue
 			}
-			if f, ok := b.fittedFrame(g); ok && f != g.Frame {
+			if f, ok := b.fittedFrame(g); ok && f != g.Frame && finite(f) {
 				was := g
 				g.Frame = f
 				b.indexed(&was, &g)
@@ -598,8 +598,10 @@ type Expiry struct {
 }
 
 // Create adds an object (Board.create). Without a frame it is placed beside the caller, or at
-// the viewport's center (the origin without one); a group's frame follows its members.
-func (b *Board) Create(typ model.ObjectType, props map[string]any, frame *model.Frame, parent, caller string, expiry ...Expiry) model.Object {
+// the viewport's center (the origin without one); a group's frame follows its members. As in
+// write, a group around members that reach past the float range has no frame a board file
+// holds: its create is refused before anything is written.
+func (b *Board) Create(typ model.ObjectType, props map[string]any, frame *model.Frame, parent, caller string, expiry ...Expiry) (model.Object, error) {
 	z := 0.0
 	first := true
 	for _, o := range b.objects {
@@ -632,6 +634,9 @@ func (b *Board) Create(typ model.ObjectType, props map[string]any, frame *model.
 		o.Frame = model.Frame{W: w, H: h}
 	}
 	if fitted, ok := b.fittedFrame(o); ok {
+		if !finite(fitted) {
+			return model.Object{}, InvalidParams("a group can't fit around those members: that frame is past what a board file holds")
+		}
 		o.Frame = fitted
 	} else if frame == nil {
 		o.Frame = b.PlaceNew(typ, props, caller, true)
@@ -646,7 +651,7 @@ func (b *Board) Create(typ model.ObjectType, props map[string]any, frame *model.
 	b.emit(EventObjectCreated, o.APIJSON())
 	// A create opens no step of its own: outside one it is reported now.
 	b.flushTerminals()
-	return o
+	return o, nil
 }
 
 // Update patches an object (Board.update); a group's frame is never taken from frame. actor
@@ -789,6 +794,12 @@ func (b *Board) write(id string, rev *int, frame *model.Frame, z *float64, props
 		}
 	}
 	if fitted, ok := b.fittedFrame(o); ok {
+		// A group around members that reach past the float range has no frame a board file
+		// holds. The write that would give it one is refused: a member joining fails with it, and
+		// a member's own move (refitGroups) leaves the group the frame it had.
+		if !finite(fitted) {
+			return before, InvalidParams("group %s can't fit around its members: that frame is past what a board file holds", id)
+		}
 		o.Frame = fitted
 	}
 	o.ContentUpdatedAt = before.ContentTime()

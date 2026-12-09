@@ -235,7 +235,11 @@ func TestBatchRelocatesForNewOverlapButKeepsPreExistingPair(t *testing.T) {
 func TestHomeMigrationKeepsExactFinalFrames(t *testing.T) {
 	f := newFixture(t)
 	create := func(typ model.ObjectType, props map[string]any, frame model.Frame) string {
-		return f.board.Create(typ, props, &frame, "", "").ID
+		o, err := f.board.Create(typ, props, &frame, "", "")
+		if err != nil {
+			t.Fatalf("creating a %s: %v", typ, err)
+		}
+		return o.ID
 	}
 	terminal := create(model.Terminal, nil, model.Frame{X: 680, Y: 200, W: 930, H: 870})
 	header := create(model.HTML, map[string]any{"key": "tstack/home/needs"}, model.Frame{X: 100, Y: 200, W: 560, H: 200})

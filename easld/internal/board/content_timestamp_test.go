@@ -12,7 +12,7 @@ import (
 
 func TestContentTimestampCreationAndFileRoundTrip(t *testing.T) {
 	b := New("brd_content", "/r")
-	o := b.Create(model.Note, map[string]any{"markdown": "new"}, nil, "", "")
+	o, _ := b.Create(model.Note, map[string]any{"markdown": "new"}, nil, "", "")
 	if !o.ContentTime().Equal(o.CreatedAt) || !o.UpdatedAt.Equal(o.CreatedAt) {
 		t.Fatalf("creation timestamps = %+v", o)
 	}

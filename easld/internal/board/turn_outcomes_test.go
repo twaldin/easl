@@ -12,7 +12,7 @@ import (
 func TestSavedLegacyFailureGainsRunFieldsWithoutChangingItsTimestamp(t *testing.T) {
 	b := New("brd", "/r")
 	failure := strings.Repeat("界", 501)
-	term := b.Create(model.Terminal, map[string]any{
+	term, _ := b.Create(model.Terminal, map[string]any{
 		"agent":     map[string]any{"kind": "omp"},
 		"lifecycle": map[string]any{"state": "idle", "seen": true, "error": failure, "message": failure},
 	}, frame(0, 0, 1000, 620), "", "")
@@ -41,7 +41,7 @@ func TestSavedLegacyFailureGainsRunFieldsWithoutChangingItsTimestamp(t *testing.
 
 func TestSavedExplicitFailureKeepsItsRunButDropsAnObsoleteBlocker(t *testing.T) {
 	b := New("brd", "/r")
-	term := b.Create(model.Terminal, map[string]any{
+	term, _ := b.Create(model.Terminal, map[string]any{
 		"agent":     map[string]any{"kind": "omp", "protocol": 4.0},
 		"lifecycle": map[string]any{"state": "blocked", "seen": false, "error": "provider refused", "errorCount": 3.0, "errorSince": "2026-10-27T12:00:00.123Z", "message": "Allow push?"},
 	}, frame(0, 0, 1000, 620), "", "")

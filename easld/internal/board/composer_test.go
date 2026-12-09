@@ -15,11 +15,11 @@ func frameAt(x, y, w, h float64) *model.Frame {
 func composerBoard(t *testing.T) (*Board, model.Object, model.Object) {
 	t.Helper()
 	b := New("brd", "/r")
-	term := b.Create(model.Terminal, map[string]any{"name": "alpha"}, frameAt(0, 0, 100, 100), "", "")
+	term, _ := b.Create(model.Terminal, map[string]any{"name": "alpha"}, frameAt(0, 0, 100, 100), "", "")
 	if err := b.ReportLifecycle(Report{Tile: term.ID, Kind: "omp", State: "idle"}); err != nil {
 		t.Fatal(err)
 	}
-	note := b.Create(model.Note, map[string]any{"markdown": "n"}, frameAt(0, 200, 100, 100), "", "")
+	note, _ := b.Create(model.Note, map[string]any{"markdown": "n"}, frameAt(0, 200, 100, 100), "", "")
 	return b, term, note
 }
 
@@ -39,7 +39,7 @@ func idsOf(event model.Event) []string {
 
 func TestComposerQueueNumbersOriginsAndLeavesTheOtherTerminal(t *testing.T) {
 	b, alpha, note := composerBoard(t)
-	beta := b.Create(model.Terminal, map[string]any{"name": "beta"}, frameAt(200, 0, 100, 100), "", "")
+	beta, _ := b.Create(model.Terminal, map[string]any{"name": "beta"}, frameAt(200, 0, 100, 100), "", "")
 	if err := b.ReportLifecycle(Report{Tile: beta.ID, Kind: "omp", State: "idle"}); err != nil {
 		t.Fatal(err)
 	}
@@ -195,7 +195,7 @@ func TestFailedDeleteNeitherLosesNorEmitsTheQueue(t *testing.T) {
 
 func TestPartialCommitThenReleaseReturnsTheRemainder(t *testing.T) {
 	b, alpha, note := composerBoard(t)
-	other := b.Create(model.Note, map[string]any{"markdown": "o"}, frameAt(0, 400, 100, 100), "", "")
+	other, _ := b.Create(model.Note, map[string]any{"markdown": "o"}, frameAt(0, 400, 100, 100), "", "")
 	b.QueueComposerPrompt("both", alpha.ID, []model.Mention{staged("men_one", note.ID, "n"), staged("men_two", other.ID, "o")}, false, "vw_viewer01", time.Now())
 	b.CommitComposerPrompts([]string{b.composerPrompts[alpha.ID][0].Mentions[0].ID})
 	var returned []string
@@ -246,7 +246,7 @@ func TestWithdrawEmitsNothing(t *testing.T) {
 
 func TestAnswerClaimSubmitsAnEmptyIDList(t *testing.T) {
 	b := New("brd", "/r")
-	term := b.Create(model.Terminal, map[string]any{}, frameAt(0, 0, 100, 100), "", "")
+	term, _ := b.Create(model.Terminal, map[string]any{}, frameAt(0, 0, 100, 100), "", "")
 	if err := b.ReportLifecycle(Report{Tile: term.ID, Kind: "codex", State: "blocked"}); err != nil {
 		t.Fatal(err)
 	}
@@ -301,7 +301,7 @@ func TestAttentionMarkersOmitNoneAndSort(t *testing.T) {
 	if _, _, err := b.RaiseAttention(note.ID, nil, alpha.ID); err != nil {
 		t.Fatal(err)
 	}
-	other := b.Create(model.Note, map[string]any{"markdown": "o"}, frameAt(0, 400, 10, 10), "", "")
+	other, _ := b.Create(model.Note, map[string]any{"markdown": "o"}, frameAt(0, 400, 10, 10), "", "")
 	if _, _, err := b.RaiseAttention(other.ID, nil, alpha.ID); err != nil {
 		t.Fatal(err)
 	}

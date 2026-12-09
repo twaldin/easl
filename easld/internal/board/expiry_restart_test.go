@@ -24,7 +24,7 @@ func TestObjectExpiryRestartSchedulesTheStoredFutureDeadline(t *testing.T) {
 		t.Fatal(err)
 	}
 	at := time.Now().Add(250 * time.Millisecond)
-	o := b.Create(model.Note, map[string]any{"markdown": "restart"}, nil, "", "", Expiry{At: &at})
+	o, _ := b.Create(model.Note, map[string]any{"markdown": "restart"}, nil, "", "", Expiry{At: &at})
 	if err := first.Close(b.ID(), nil); err != nil {
 		first.Mu.Unlock()
 		t.Fatal(err)
@@ -59,7 +59,7 @@ func TestObjectAndQuestionExpiryShareTheirEarliestDeadline(t *testing.T) {
 	t.Cleanup(func() { b.mu.Lock(); b.StopQuestionExpiry(); b.mu.Unlock() })
 	b.mu.Lock()
 	at := time.Now().Add(80 * time.Millisecond)
-	o := b.Create(model.Note, map[string]any{"markdown": "temporary"}, nil, "", "", Expiry{At: &at})
+	o, _ := b.Create(model.Note, map[string]any{"markdown": "temporary"}, nil, "", "", Expiry{At: &at})
 	q := ask(t, b.Board, expiring(time.Now().Add(180*time.Millisecond)), nil, "")
 	b.mu.Unlock()
 	waitObjectDeleted(t, b, o.ID)
