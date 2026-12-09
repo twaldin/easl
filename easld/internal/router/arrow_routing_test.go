@@ -276,11 +276,24 @@ func TestAReadKeepsNoRoutingThatRoutingAgainChanges(t *testing.T) {
 	}
 }
 
+// graphKnowledge is a knowledge graph of nodes f and g, f at `level` and g at level 1, as a
+// caller gives it.
+func graphKnowledge(level float64) map[string]any {
+	return map[string]any{
+		"nodes": []any{graphNode("f", "f", map[string]any{"level": level}), graphNode("g", "g", map[string]any{"level": 1.0})},
+		"edges": []any{map[string]any{"from": "f", "to": "g"}},
+	}
+}
+
 // everyEndBoard is arrowBoardObjects with a terminal, a page and an html tile (routing reads only
 // their type and frame), a solid shape between the terminal and the page, a code tile and a
-// diagram arrows end in a line and a node of, and a group around the terminal and the html tile,
-// with arrows bound to each, one with a free end.
-func everyEndBoard() []model.Object {
+// knowledge-graph diagram arrows end in a line and a node of, and a group around the terminal
+// and the html tile, with arrows bound to each, one with a free end.
+func everyEndBoard(t *testing.T) []model.Object {
+	knowledge, problem := graphOf(map[string]any{"knowledge": graphKnowledge(0)})
+	if problem != "" {
+		t.Fatal(problem)
+	}
 	objects := arrowBoardObjects(0, 90, 16)
 	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	add := func(id string, typ model.ObjectType, frame model.Frame, props map[string]any) {
@@ -292,7 +305,7 @@ func everyEndBoard() []model.Object {
 	add("obj_page", model.Browser, model.Frame{X: -1200, Y: 600, W: 600, H: 400}, map[string]any{"url": "https://example.com/1"})
 	add("obj_html", model.HTML, model.Frame{X: -2400, Y: 1300, W: 400, H: 300}, map[string]any{"html": "<p>1</p>"})
 	add("obj_code", model.Code, model.Frame{X: -1200, Y: 1300, W: 500, H: 400}, map[string]any{"path": "src/a.go"})
-	add("obj_diagram", model.Diagram, model.Frame{X: -600, Y: 1300, W: 400, H: 300}, map[string]any{"kind": "calls", "path": "src/a.go", "symbol": "f"})
+	add("obj_diagram", model.Diagram, model.Frame{X: -600, Y: 1300, W: 400, H: 300}, map[string]any{"kind": "graph", "knowledge": knowledge})
 	add("obj_group", model.Group, model.Frame{X: -2424, Y: 544, W: 648, H: 1080}, map[string]any{"members": []any{"obj_term", "obj_html"}, "title": "agents"})
 	add("obj_tp", model.Arrow, model.Frame{}, map[string]any{"from": map[string]any{"object": "obj_term"}, "to": map[string]any{"object": "obj_page"}, "route": "avoid", "label": "drives"})
 	add("obj_hc", model.Arrow, model.Frame{}, map[string]any{"from": map[string]any{"object": "obj_html"},
@@ -320,7 +333,7 @@ func (a *afresh) steadyRouting(when string) *route.Result {
 // routing: board.get after it routes nothing again, and its reads are what routing the board
 // afresh on every read gives, to the bit.
 func TestEditsRoutingReadsNothingOfKeepTheRouting(t *testing.T) {
-	objects := everyEndBoard()
+	objects := everyEndBoard(t)
 	r, b := openArrowBoard(t, objects)
 	var note string
 	for _, o := range objects {
@@ -373,10 +386,11 @@ func TestEditsRoutingReadsNothingOfKeepTheRouting(t *testing.T) {
 // Every edit to what routing reads routes the board again on the next read, which is what routing
 // the board afresh on every read gives, to the bit: a create, a delete, a move (to -0 from +0
 // too), an arrow's route, caption, colour or free end (to -0 from +0), a group's title, padding,
-// flow or members, a shape's kind or fill, a code tile's range, zoom or caption, a diagram's zoom,
-// a question archived or brought back, an undo or redo of a move, and a batch rolled back.
+// flow or members, a shape's kind or fill, a code tile's range, zoom or caption and a diagram's
+// zoom or node level (each moving the end of an arrow bound to a line or node), a question
+// archived or brought back, an undo or redo of a move, and a batch rolled back.
 func TestEditsRoutingReadsRouteTheBoardAgain(t *testing.T) {
-	objects := everyEndBoard()
+	objects := everyEndBoard(t)
 	r, b := openArrowBoard(t, objects)
 	var question, note string
 	ends := map[string]bool{}
@@ -412,6 +426,12 @@ func TestEditsRoutingReadsRouteTheBoardAgain(t *testing.T) {
 		return map[string]any{"to": map[string]any{"point": []any{-2600.0, y}}}
 	}
 	negZero := math.Copysign(0, -1)
+	// moved is the arrow whose end each edit to a code tile or diagram moves, bound to a line or
+	// node of it.
+	moved := map[string]string{
+		"the code tile's range": "obj_hc", "the code tile's zoom": "obj_hc", "the code tile's caption": "obj_hc",
+		"the diagram's zoom": "obj_pd", "a diagram node's level": "obj_pd",
+	}
 	for _, e := range []struct {
 		name string
 		edit func()
@@ -440,6 +460,7 @@ func TestEditsRoutingReadsRouteTheBoardAgain(t *testing.T) {
 		{"the code tile's zoom", props("obj_code", map[string]any{"zoom": 2.0})},
 		{"the code tile's caption", props("obj_code", map[string]any{"caption": "why"})},
 		{"the diagram's zoom", props("obj_diagram", map[string]any{"zoom": 2.0})},
+		{"a diagram node's level", props("obj_diagram", map[string]any{"knowledge": graphKnowledge(2)})},
 		{"the question brought back", props(question, map[string]any{"archived": false})},
 		{"the question archived", props(question, map[string]any{"archived": true})},
 		{"a batch rolled back", func() {
@@ -453,12 +474,18 @@ func TestEditsRoutingReadsRouteTheBoardAgain(t *testing.T) {
 		}},
 	} {
 		kept := a.steadyRouting("before " + e.name)
+		was := a.last.Paths[moved[e.name]]
 		e.edit()
 		for i := range 2 {
 			a.read(fmt.Sprintf("read %d after %s", i+1, e.name))
 		}
 		if a.steadyRouting("after "+e.name) == kept {
 			t.Fatalf("%s kept the routing from before it", e.name)
+		}
+		if id := moved[e.name]; id != "" {
+			if now := a.last.Paths[id]; len(now) < 2 || exact(now, was) {
+				t.Fatalf("%s left arrow %s at %v, where it was", e.name, id, now)
+			}
 		}
 	}
 }
@@ -502,14 +529,31 @@ func callOK(tb testing.TB, r *Router, method string, params map[string]any) map[
 
 // BenchmarkBoardGetArrows reads boards of 100, 200, 300 and 600 objects, one in 15 an arrow:
 // unchanged, after moving a tile an `avoid` arrow is bound to, and after editing the text of a
-// note an arrow is bound to (props, which routing reads nothing of).
+// note an arrow is bound to (props, which routing reads nothing of). Each starts timing on a
+// settled board, so its first read routes no more than the rest.
 func BenchmarkBoardGetArrows(b *testing.B) {
 	for _, size := range []struct{ tiles, arrows int }{{92, 6}, {183, 13}, {275, 20}, {550, 40}} {
 		objects := arrowBoardObjects(1, size.tiles, size.arrows)
 		b.Run(fmt.Sprintf("objects=%d", len(objects)), func(b *testing.B) {
 			r, bd := openArrowBoard(b, objects)
 			get := map[string]any{"board": bd.ID()}
-			callOK(b, r, "board.get", get)
+			// settle reads the board until reads keep its routing, then once more, which keeps the
+			// routing of the arrows it leaves out.
+			settle := func(b *testing.B) {
+				b.Helper()
+				for range 10 {
+					callOK(b, r, "board.get", get)
+					r.reg.Mu.Lock()
+					kept := bd.Settled()
+					steady := bd.Settled() == kept
+					r.reg.Mu.Unlock()
+					if steady {
+						callOK(b, r, "board.get", get)
+						return
+					}
+				}
+				b.Fatal("reads never keep the board's routing")
+			}
 			var tile, note model.Object
 			stored := bd.Objects()
 			for _, o := range objects {
@@ -525,11 +569,13 @@ func BenchmarkBoardGetArrows(b *testing.B) {
 				}
 			}
 			b.Run("unchanged", func(b *testing.B) {
+				settle(b)
 				for b.Loop() {
 					callOK(b, r, "board.get", get)
 				}
 			})
 			b.Run("move", func(b *testing.B) {
+				settle(b)
 				step := 40.0
 				for b.Loop() {
 					step = -step
@@ -539,6 +585,7 @@ func BenchmarkBoardGetArrows(b *testing.B) {
 				}
 			})
 			b.Run("props", func(b *testing.B) {
+				settle(b)
 				edits := 0
 				for b.Loop() {
 					edits++
