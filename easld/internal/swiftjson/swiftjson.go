@@ -10,8 +10,9 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
-	"sort"
+	"slices"
 	"strconv"
+	"sync"
 	"unicode/utf8"
 )
 
@@ -22,6 +23,11 @@ type encoder struct {
 	limit int
 	buf   bytes.Buffer
 	err   error
+	// keys is where a map's keys are sorted: the tail past what the maps being written hold,
+	// so no map allocates its own.
+	keys []string
+	// keysUsed is the most of keys that held a key since the encoder was released.
+	keysUsed int
 }
 
 // Encode writes v (generic JSON values; typed ones go through encoding/json first) as Swift's
@@ -38,7 +44,9 @@ var ErrTooLarge = errors.New("swiftjson: the output passes its limit")
 // the first string that would pass it, before writing that string or escaping more of it than
 // the room left, with ErrTooLarge.
 func EncodeWithin(v any, pretty, escapeSlashes bool, limit int) ([]byte, error) {
-	e := &encoder{pretty: pretty, escapeSlash: escapeSlashes, limit: limit}
+	e := encoders.Get().(*encoder)
+	defer e.release()
+	e.pretty, e.escapeSlash, e.limit = pretty, escapeSlashes, limit
 	e.value(v, 0)
 	if e.err == nil && limit > 0 && e.buf.Len() > limit {
 		e.err = ErrTooLarge
@@ -46,7 +54,41 @@ func EncodeWithin(v any, pretty, escapeSlashes bool, limit int) ([]byte, error) 
 	if e.err != nil {
 		return nil, e.err
 	}
-	return e.buf.Bytes(), nil
+	if e.buf.Cap() > maxKept {
+		// release lets this encoder and its buffer go, so the output is the buffer.
+		return e.buf.Bytes(), nil
+	}
+	// Room for the newline of the line the output goes out as, which callers append.
+	out := make([]byte, e.buf.Len(), e.buf.Len()+1)
+	copy(out, e.buf.Bytes())
+	return out, nil
+}
+
+// encoders hands encoders, and the buffer each has grown, from one encoding to the next: a
+// reply is written in one buffer and copied out once, rather than grown by doubling each time.
+var encoders = sync.Pool{New: func() any { return new(encoder) }}
+
+// maxKept is the most an encoder's buffer may have grown to for the pool to keep it, and
+// maxKeptKeys the most room for keys: one wide map must not slow every encoding after it.
+const (
+	maxKept     = 4 << 20
+	maxKeptKeys = 1024
+)
+
+func (e *encoder) release() {
+	if e.buf.Cap() > maxKept {
+		return
+	}
+	e.buf.Reset()
+	if cap(e.keys) > maxKeptKeys {
+		e.keys = nil
+	} else {
+		clear(e.keys[:e.keysUsed])
+		e.keys = e.keys[:0]
+	}
+	e.keysUsed = 0
+	e.err = nil
+	encoders.Put(e)
 }
 
 // NonFinite is JSONEncoder's EncodingError.invalidValue for a NaN or infinite Double. Error() is
@@ -132,11 +174,13 @@ func (e *encoder) value(v any, depth int) {
 			e.buf.WriteByte('}')
 			return
 		}
-		keys := make([]string, 0, len(x))
+		base := len(e.keys)
 		for k := range x {
-			keys = append(keys, k)
+			e.keys = append(e.keys, k)
 		}
-		sort.Strings(keys)
+		e.keysUsed = max(e.keysUsed, len(e.keys))
+		keys := e.keys[base:]
+		slices.Sort(keys)
 		for i, k := range keys {
 			if i > 0 {
 				e.buf.WriteByte(',')
@@ -152,6 +196,7 @@ func (e *encoder) value(v any, depth int) {
 			}
 			e.value(x[k], depth+1)
 		}
+		e.keys = e.keys[:base]
 		if e.pretty {
 			e.indent(depth)
 		}
@@ -182,6 +227,20 @@ func (e *encoder) fail(err error) {
 	}
 }
 
+// plain marks the bytes a string writes as they are: printable ASCII but `"` and `\`, and `/`
+// unless slashes are escaped. A byte from 0x80 on is UTF-8, which str looks at whole.
+var plain, plainButSlash = func() (a, b [256]bool) {
+	for c := 0x20; c < utf8.RuneSelf; c++ {
+		a[c] = c != '"' && c != '\\'
+		b[c] = a[c] && c != '/'
+	}
+	return
+}()
+
+// escapes is how a byte of ASCII that isn't plain is written, but a control character without
+// a short escape: `\u00` and two hex digits.
+var escapes = [utf8.RuneSelf]string{'"': `\"`, '\\': `\\`, '/': `\/`, '\n': `\n`, '\r': `\r`, '\t': `\t`, '\b': `\b`, '\f': `\f`}
+
 func (e *encoder) str(s string) {
 	const hex = "0123456789abcdef"
 	// A string writes at least its bytes and two quotes; escaped, it may write more.
@@ -192,47 +251,40 @@ func (e *encoder) str(s string) {
 			return
 		}
 	}
+	table := &plain
+	if e.escapeSlash {
+		table = &plainButSlash
+	}
 	e.buf.WriteByte('"')
+	// Bytes that are written as they are go out in runs.
+	run := 0
 	for i := 0; i < len(s); {
 		c := s[i]
-		if c >= utf8.RuneSelf {
-			r, size := utf8.DecodeRuneInString(s[i:])
-			e.buf.WriteRune(r)
-			i += size
+		if table[c] {
+			i++
 			continue
 		}
-		switch c {
-		case '"':
-			e.buf.WriteString(`\"`)
-		case '\\':
-			e.buf.WriteString(`\\`)
-		case '/':
-			if e.escapeSlash {
-				e.buf.WriteString(`\/`)
-			} else {
-				e.buf.WriteByte('/')
+		if c >= utf8.RuneSelf {
+			if r, size := utf8.DecodeRuneInString(s[i:]); r != utf8.RuneError || size > 1 {
+				i += size
+				continue
 			}
-		case '\n':
-			e.buf.WriteString(`\n`)
-		case '\r':
-			e.buf.WriteString(`\r`)
-		case '\t':
-			e.buf.WriteString(`\t`)
-		case '\b':
-			e.buf.WriteString(`\b`)
-		case '\f':
-			e.buf.WriteString(`\f`)
-		default:
-			if c < 0x20 {
+			e.buf.WriteString(s[run:i])
+			e.buf.WriteRune(utf8.RuneError) // a byte that isn't UTF-8
+		} else {
+			e.buf.WriteString(s[run:i])
+			if escape := escapes[c]; escape != "" {
+				e.buf.WriteString(escape)
+			} else {
 				e.buf.WriteString(`\u00`)
 				e.buf.WriteByte(hex[c>>4])
 				e.buf.WriteByte(hex[c&0xf])
-			} else {
-				e.buf.WriteByte(c)
 			}
 		}
 		i++
+		run = i
 	}
+	e.buf.WriteString(s[run:])
 	e.buf.WriteByte('"')
 }
 
@@ -283,8 +335,12 @@ func AppendNumber(dst []byte, v float64) []byte {
 		}
 		return append(dst, '0')
 	}
-	if abs := math.Abs(v); abs > 1<<53 || abs < 1e-4 {
+	abs := math.Abs(v)
+	if abs > 1<<53 || abs < 1e-4 {
 		return strconv.AppendFloat(dst, v, 'e', -1, 64) // two exponent digits at least, as Swift
+	}
+	if v == math.Trunc(v) {
+		return strconv.AppendInt(dst, int64(v), 10)
 	}
 	return strconv.AppendFloat(dst, v, 'f', -1, 64)
 }
