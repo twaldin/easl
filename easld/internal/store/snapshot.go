@@ -1,9 +1,11 @@
 package store
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"time"
 
@@ -833,12 +835,31 @@ func decodeRepo(v any) (*RepoRecord, error) {
 	return r, nil
 }
 
-// SortObjects orders objects as Board.snapshot does: by z (ties by id, so files are stable).
+// SortObjects orders objects as Board.snapshot does: by z (ties by id, so files are stable;
+// objects equal in both keep their order). It sorts positions and then moves each object once:
+// objects are big enough that sorting them in place spends its time copying them.
 func SortObjects(list []model.Object) {
-	sort.SliceStable(list, func(i, j int) bool {
-		if list[i].Z != list[j].Z {
-			return list[i].Z < list[j].Z
-		}
-		return list[i].ID < list[j].ID
+	order := make([]int32, len(list))
+	for i := range order {
+		order[i] = int32(i)
+	}
+	slices.SortFunc(order, func(i, j int32) int {
+		return cmp.Or(cmp.Compare(list[i].Z, list[j].Z), cmp.Compare(list[i].ID, list[j].ID), cmp.Compare(i, j))
 	})
+	// list[k] becomes the object that was at order[k]: follow each cycle of that permutation.
+	for start := range order {
+		if int(order[start]) == start {
+			continue
+		}
+		first := list[start]
+		k := start
+		for int(order[k]) != start {
+			list[k] = list[order[k]]
+			next := int(order[k])
+			order[k] = int32(k)
+			k = next
+		}
+		list[k] = first
+		order[k] = int32(k)
+	}
 }

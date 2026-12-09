@@ -351,7 +351,7 @@ func (r *Router) boardGet(p map[string]any) (any, error) {
 		}
 	}
 	store.SortObjects(ordered)
-	objects := []any{}
+	objects := make([]any, 0, len(ordered))
 	for _, o := range b.Reported(ordered) {
 		objects = append(objects, objectJSON(summarized(o)))
 	}
