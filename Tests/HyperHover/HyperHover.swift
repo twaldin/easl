@@ -5,7 +5,8 @@ import CanvasCore
 
 /// Hyper from an event-tap remapper (Superkey, Hyperkey): flagsChanged carries ⌃⌥⇧⌘, but mouse
 /// moves carry no modifiers. The hover outline must follow the pointer until Hyper is released,
-/// and a key-down or click without Hyper proves a release the app missed.
+/// and a key-down or click without Hyper proves a release the app missed. `chords`: ⌃⌥⌘ and
+/// ⌃⌥⇧⌘ both outline and Hyper-click, and no chord without all of ⌃⌥⌘ does either.
 @main
 @MainActor
 private enum HyperHover {
@@ -46,7 +47,36 @@ private enum HyperHover {
         pump()
     }
 
-    static func main() async throws {
+    /// Pumps until `condition` holds or `seconds` pass. A Hyper-click on a tile stages its mention
+    /// from a task, which runs only while the scenario awaits.
+    private static func eventually(within seconds: TimeInterval = 2, _ condition: () -> Bool) async -> Bool {
+        let deadline = Date(timeIntervalSinceNow: seconds)
+        while !condition() {
+            guard Date() < deadline else { return false }
+            pump()
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        return true
+    }
+
+    /// AppKit's run loop runs the scenario so it can await after pumping events. Under an async
+    /// main, the first await after a pump returned the concurrency drain loop's `CFRunLoopRun`,
+    /// which exits the process with status 0 mid-scenario.
+    static func main() {
+        let app = NSApplication.shared
+        Task { @MainActor in
+            do {
+                try await run()
+                exit(0)
+            } catch {
+                if !(error is Failure) { FileHandle.standardError.write(Data("FAIL \(error)\n".utf8)) }
+                exit(1)
+            }
+        }
+        app.run()
+    }
+
+    private static func run() async throws {
         let app = NSApplication.shared
         _ = app.setActivationPolicy(.accessory)
         app.finishLaunching()
@@ -89,8 +119,8 @@ private enum HyperHover {
         }
         try require(canvas.tile(atWindowPoint: point(50, 80))?.0 === tile, "Setup: the Hyper point must land on the tile")
         try require(canvas.tile(atWindowPoint: point(50, 80, on: otherTile))?.0 === otherTile, "Setup: the second point must land on the second tile")
-        func event(_ type: NSEvent.EventType, at location: NSPoint) -> NSEvent {
-            NSEvent.mouseEvent(with: type, location: location, modifierFlags: [],
+        func event(_ type: NSEvent.EventType, at location: NSPoint, flags: NSEvent.ModifierFlags = []) -> NSEvent {
+            NSEvent.mouseEvent(with: type, location: location, modifierFlags: flags,
                                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
                                context: nil, eventNumber: tag, clickCount: type == .mouseMoved ? 0 : 1,
                                pressure: type == .leftMouseDown ? 1 : 0)!
@@ -104,7 +134,7 @@ private enum HyperHover {
         }
         func move(to location: NSPoint) { post(event(.mouseMoved, at: location)) }
 
-        flags(HyperMonitor.hyper, at: point(50, 80))
+        flags([.control, .option, .shift, .command], at: point(50, 80))
         let first = canvas.overlay.outline
         try require(first != nil, "Holding Hyper over a tile must outline it")
         move(to: point(50, 80, on: otherTile))
@@ -118,8 +148,23 @@ private enum HyperHover {
             try require(canvas.overlay.outline == nil, "A move after Hyper's release must not outline")
         case "resign":
             NotificationCenter.default.post(name: NSApplication.didResignActiveNotification, object: app)
+            try require(canvas.overlay.outline == nil, "The app resigning active must clear the Hyper outline")
             move(to: point(60, 90))
             try require(canvas.overlay.outline == nil, "A move after the app resigns active must not keep a stale Hyper outline")
+            // A Hyper-drag on empty canvas outlives releasing Hyper, but not the app resigning.
+            let hyper: NSEvent.ModifierFlags = [.control, .option, .command]
+            let gap = canvas.document.convert(NSPoint(x: (tile.frame.maxX + otherTile.frame.minX) / 2, y: tile.frame.midY), to: nil)
+            try require(canvas.tile(atWindowPoint: gap) == nil && canvas.shape(atWindowPoint: gap) == nil && canvas.group(atWindowPoint: gap) == nil,
+                        "Setup: the Hyper-drag must start on empty canvas")
+            let dragged = NSPoint(x: gap.x, y: gap.y - 40), resumed = NSPoint(x: gap.x, y: gap.y - 60)
+            post(event(.leftMouseDown, at: gap, flags: hyper), event(.leftMouseDragged, at: dragged, flags: hyper))
+            try require(canvas.overlay.outline != nil, "A Hyper-drag on empty canvas must draw its marquee")
+            flags([], at: dragged)
+            try require(canvas.overlay.outline != nil, "Releasing Hyper mid-drag must keep the marquee")
+            NotificationCenter.default.post(name: NSApplication.didResignActiveNotification, object: app)
+            try require(canvas.overlay.outline == nil, "The app resigning active must clear a Hyper-drag's marquee")
+            post(event(.leftMouseDragged, at: resumed), event(.leftMouseUp, at: resumed))
+            try require(canvas.overlay.outline == nil, "The rest of a Hyper-drag the app resigned during must not draw a marquee")
         case "key":
             // F13: a key without Hyper that neither the canvas nor a terminal acts on.
             post(NSEvent.keyEvent(with: .keyDown, location: point(50, 80, on: otherTile), modifierFlags: [],
@@ -135,6 +180,46 @@ private enum HyperHover {
             try require(canvas.overlay.outline == nil, "A click without Hyper must clear an outline whose release was missed")
             move(to: point(60, 90))
             try require(canvas.overlay.outline == nil, "A move after a click without Hyper must not outline")
+        case "chords":
+            flags([], at: point(50, 80))
+            try require(canvas.overlay.outline == nil, "Releasing Hyper must clear the outline")
+            let others: [(name: String, flags: NSEvent.ModifierFlags)] = [
+                ("⌘", [.command]), ("⌥⌘", [.option, .command]), ("⌃⌘", [.control, .command]), ("⌃⌥", [.control, .option]),
+                ("⌥⇧⌘", [.option, .shift, .command]), ("⌃⇧⌘", [.control, .shift, .command]), ("⌃⌥⇧", [.control, .option, .shift]),
+            ]
+            for chord in others {
+                try require(!HyperMonitor.isHyper(chord.flags), "\(chord.name) must not be Hyper")
+                flags(chord.flags, at: point(50, 80))
+                try require(canvas.overlay.outline == nil, "Holding \(chord.name) over a tile must not outline it")
+            }
+            flags([], at: point(50, 80))
+            // Counted, not read off the tray at the end: two wrongly accepted clicks on one tile would stage and unstage it.
+            var trayChanges = 0
+            board.onEvent = { event in
+                if case .trayChanged = event { trayChanges += 1 }
+                canvas.apply(event)
+            }
+            // A ⌃-click opens a context menu, whose tracking loop would never end here.
+            for chord in others where !chord.flags.contains(.control) {
+                post(event(.leftMouseDown, at: point(50, 80), flags: chord.flags), event(.leftMouseUp, at: point(50, 80), flags: chord.flags))
+                let changed = await eventually(within: 0.5) { trayChanges > 0 }
+                try require(!changed, "A \(chord.name)-click must not stage a mention")
+            }
+            let hypers: [(name: String, flags: NSEvent.ModifierFlags, tile: TileFrameView)] = [
+                ("⌃⌥⌘", [.control, .option, .command], tile), ("⌃⌥⇧⌘", [.control, .option, .shift, .command], otherTile),
+            ]
+            for chord in hypers {
+                let location = point(50, 80, on: chord.tile)
+                try require(HyperMonitor.isHyper(chord.flags), "\(chord.name) must be Hyper")
+                flags(chord.flags, at: location)
+                try require(canvas.overlay.outline != nil, "Holding \(chord.name) over a tile must outline it")
+                post(event(.leftMouseDown, at: location, flags: chord.flags), event(.leftMouseUp, at: location, flags: chord.flags))
+                let staged = await eventually { board.tray.contains { $0.target.objectIDs == [chord.tile.objectID] } }
+                try require(staged, "A \(chord.name)-click must stage a mention of the tile under it")
+                flags([], at: location)
+            }
+            print("PASS chords: ⌃⌥⌘ and ⌃⌥⇧⌘ outline and stage; ⌘, ⌥⌘, ⌃⌘, ⌃⌥, ⌥⇧⌘, ⌃⇧⌘ and ⌃⌥⇧ do not")
+            return
         default:
             fatalError("unknown scenario \(scenario)")
         }
