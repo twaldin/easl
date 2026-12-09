@@ -16,6 +16,12 @@ import (
 // fake zmx in `state`.
 func owning(t *testing.T) (f *fixture, state string) {
 	f = newFixture(t)
+	return f, own(t, f.router)
+}
+
+// own makes r own its boards' terminals (--own-terminals), its sessions run by the fake zmx in
+// `state`.
+func own(t *testing.T, r *Router) (state string) {
 	dir := t.TempDir()
 	zmx, err := zmxtest.Install(dir)
 	if err != nil {
@@ -26,10 +32,10 @@ func owning(t *testing.T) (f *fixture, state string) {
 		t.Fatal(err)
 	}
 	// easld started in an easl tile: that tile's cmux variables are in its environment.
-	f.router.Sessions = &session.Manager{Zmx: zmx, Dir: state, Shell: "/bin/sh", Home: dir, Env: []string{"HOME=" + dir, "PATH=/usr/bin:/bin", "CMUX_SOCKET_PATH=/old/cmux.sock", "CMUX_SOCKET_PASSWORD=secret"}}
-	f.router.Owns = &session.Owner{Socket: "/home/u/.local/state/easl/easl.sock", Home: "/home/u/.local/state/easl", Resources: session.Resources("/home/u")}
-	f.router.reg.AgentReports = filepath.Join(dir, "agent-reports")
-	return f, state
+	r.Sessions = &session.Manager{Zmx: zmx, Dir: state, Shell: "/bin/sh", Home: dir, Env: []string{"HOME=" + dir, "PATH=/usr/bin:/bin", "CMUX_SOCKET_PATH=/old/cmux.sock", "CMUX_SOCKET_PASSWORD=secret"}}
+	r.Owns = &session.Owner{Socket: "/home/u/.local/state/easl/easl.sock", Home: "/home/u/.local/state/easl", Resources: session.Resources("/home/u")}
+	r.reg.AgentReports = filepath.Join(dir, "agent-reports")
+	return state
 }
 
 // sessions are the tiles whose sessions the fake zmx runs.

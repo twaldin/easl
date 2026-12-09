@@ -86,7 +86,8 @@ func describeID(v any) string {
 
 var textKinds = []string{"note", "text", "label", "arrowLabel", "caption"}
 
-// textMeasure is text.measure: sizes from the client that serves it, else the glyph table's.
+// textMeasure is text.measure: sizes from the client that serves it, else the glyph table's,
+// measured with the registry's lock released (unlockedTexts).
 func (r *Router) textMeasure(p map[string]any) (any, error) {
 	list, ok := p["items"].([]any)
 	if !ok {
@@ -140,7 +141,7 @@ func (r *Router) textMeasure(p map[string]any) (any, error) {
 		}
 		items[i] = item
 	}
-	sizes := r.clients.MeasureText(items)
+	sizes := unlockedTexts{r}.MeasureText(items)
 	out := make([]any, len(sizes))
 	approximate := false
 	for i, size := range sizes {
@@ -208,6 +209,20 @@ func (r *Router) await(c *clients.Client, board, method string, params map[strin
 		return nil, &clients.Failure{Code: api.CodeInternal, Message: fmt.Sprintf("%s answered %s with %s, not an object", c.Name(), method, describe(result)), Transport: true}
 	}
 	return m, nil
+}
+
+// unlockedTexts measures text through the clients (measure.Texts) with the registry's lock
+// released, as await waits on a client, so the boards stay usable while it lays the text out; the
+// lock is taken back however measuring ends. Whatever the caller read of the boards before may
+// have changed when it returns: for reads that check again (layout.check) or read nothing after
+// (text.measure), which wait for no session job queued meanwhile (measuredRead). A write measures
+// holding the lock (Registry.Texts).
+type unlockedTexts struct{ r *Router }
+
+func (t unlockedTexts) MeasureText(items []measure.TextItem) []measure.TextSize {
+	t.r.reg.Mu.Unlock()
+	defer t.r.reg.Mu.Lock()
+	return t.r.clients.MeasureText(items)
 }
 
 // forward is client then await: the whole of a delegated call after easld's own checks.

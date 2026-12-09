@@ -121,7 +121,7 @@ type afresh struct {
 // (Board.ArrowPaths): the drawing layer's routing, and the board's routing for the arrows that
 // leaves out. That routing becomes the last. The registry must be locked.
 func (a *afresh) next(ids []string) map[string][]route.Point {
-	labels, _ := a.b.LabelSizes()
+	labels, _ := a.b.LabelSizes(a.b.Texts)
 	drawn := route.Geometry{Objects: a.b.Objects(), LabelSizes: labels, Settled: a.last}.DrawnRouting(nil)
 	paths := map[string][]route.Point{}
 	var missing []string
@@ -159,9 +159,9 @@ func (a *afresh) read(when string) {
 			a.t.Fatalf("%s: arrow paths %v, routing afresh %v", when, got, want)
 		}
 	}
-	labels, _ := a.b.LabelSizes()
+	labels, _ := a.b.LabelSizes(a.b.Texts)
 	want := route.Geometry{Objects: a.b.Objects(), LabelSizes: labels, Settled: a.last}.DrawnRouting(nil)
-	if got := a.b.Settled(); !exact(got, want) {
+	if got := a.b.Settled(labels); !exact(got, want) {
 		a.t.Fatalf("%s: settled routing differs from routing afresh", when)
 	}
 	a.last = want
@@ -321,8 +321,9 @@ func (a *afresh) steadyRouting(when string) *route.Result {
 	a.t.Helper()
 	a.r.reg.Mu.Lock()
 	defer a.r.reg.Mu.Unlock()
-	kept := a.b.Settled()
-	if a.b.Settled() != kept {
+	labels, _ := a.b.LabelSizes(a.b.Texts)
+	kept := a.b.Settled(labels)
+	if a.b.Settled(labels) != kept {
 		a.t.Fatalf("%s: reads route the board again", when)
 	}
 	return kept
@@ -545,8 +546,9 @@ func BenchmarkBoardGetArrows(b *testing.B) {
 				for range 10 {
 					callOK(b, r, "board.get", get)
 					r.reg.Mu.Lock()
-					kept := bd.Settled()
-					steady := bd.Settled() == kept
+					labels, _ := bd.LabelSizes(bd.Texts)
+					kept := bd.Settled(labels)
+					steady := bd.Settled(labels) == kept
 					r.reg.Mu.Unlock()
 					if steady {
 						callOK(b, r, "board.get", get)
