@@ -426,8 +426,8 @@ func TestEditsRoutingReadsRouteTheBoardAgain(t *testing.T) {
 		return map[string]any{"to": map[string]any{"point": []any{-2600.0, y}}}
 	}
 	negZero := math.Copysign(0, -1)
-	// moved is the arrow whose end each edit to a code tile or diagram moves, bound to a line or
-	// node of it.
+	// moved is the arrow whose end each edit to a code tile or diagram moves: its `to`, bound to
+	// a line or node of it.
 	moved := map[string]string{
 		"the code tile's range": "obj_hc", "the code tile's zoom": "obj_hc", "the code tile's caption": "obj_hc",
 		"the diagram's zoom": "obj_pd", "a diagram node's level": "obj_pd",
@@ -483,8 +483,9 @@ func TestEditsRoutingReadsRouteTheBoardAgain(t *testing.T) {
 			t.Fatalf("%s kept the routing from before it", e.name)
 		}
 		if id := moved[e.name]; id != "" {
-			if now := a.last.Paths[id]; len(now) < 2 || exact(now, was) {
-				t.Fatalf("%s left arrow %s at %v, where it was", e.name, id, now)
+			now := a.last.Paths[id]
+			if len(was) < 2 || len(now) < 2 || exact(now[len(now)-1], was[len(was)-1]) {
+				t.Fatalf("%s left the end of arrow %s at %v, where it was (%v before)", e.name, id, now, was)
 			}
 		}
 	}
