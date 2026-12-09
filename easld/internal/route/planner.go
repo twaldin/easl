@@ -282,7 +282,12 @@ func (p planner) solve(indices []int, flows map[int]Flow, keep map[int]keptRoute
 	// each rerouted against all the others.
 	xs2 := append([]float64(nil), baseXs...)
 	ys2 := append([]float64(nil), baseYs...)
-	for _, ports := range assigned {
+	// In the items' order: lines equal but for the sign of zero merge into whichever sorts first.
+	for _, item := range items {
+		ports, ok := assigned[item.index]
+		if !ok {
+			continue
+		}
 		for _, pt := range []port{ports.start, ports.goal} {
 			xs2 = append(xs2, pt.stub.X, pt.point.X)
 			ys2 = append(ys2, pt.stub.Y, pt.point.Y)

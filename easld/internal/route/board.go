@@ -350,19 +350,25 @@ func overlaps(objects map[string]model.Object, scope map[string]bool) [][]string
 		groupMembers[group.ID] = all
 		return all
 	}
+	inScope := make([]bool, len(solid))
+	for i, o := range solid {
+		inScope[i] = scope == nil || scope[o.ID]
+	}
 	result := [][]string{}
-	for index, a := range solid {
-		for _, b := range solid[index+1:] {
-			if scope != nil && !scope[a.ID] && !scope[b.ID] {
+	for i := range solid {
+		a := &solid[i]
+		for j := i + 1; j < len(solid); j++ {
+			if !inScope[i] && !inScope[j] {
 				continue
 			}
+			b := &solid[j]
 			if !a.Frame.Intersects(b.Frame) { // Frame.intersects, not CGRect's
 				continue
 			}
-			if a.Type == model.Group && members(a)[b.ID] {
+			if a.Type == model.Group && members(*a)[b.ID] {
 				continue
 			}
-			if b.Type == model.Group && members(b)[a.ID] {
+			if b.Type == model.Group && members(*b)[a.ID] {
 				continue
 			}
 			result = append(result, []string{a.ID, b.ID})

@@ -1,7 +1,9 @@
 package route
 
 import (
+	"maps"
 	"math"
+	"slices"
 	"sort"
 )
 
@@ -82,6 +84,26 @@ type Result struct {
 	Paths  map[string][]Point
 	Labels map[string]Label
 	memo   memo
+}
+
+// Steady reports whether routing the same board again with r as Settled gives r back, r having
+// been routed with `last` as Settled: all a routing takes from the last is its memo, and r's came
+// out as last's went in (routes bit for bit, what kept compares by value).
+func (r *Result) Steady(last *Result) bool {
+	if last == nil {
+		return false
+	}
+	a, b := r.memo, last.memo
+	return maps.Equal(a.obstacles, b.obstacles) && maps.Equal(a.regions, b.regions) && maps.Equal(a.ends, b.ends) &&
+		maps.Equal(a.flows, b.flows) && maps.EqualFunc(a.centerlines, b.centerlines, samePath) &&
+		maps.EqualFunc(a.sketches, b.sketches, samePath)
+}
+
+// samePath: the same points bit for bit.
+func samePath(a, b []Point) bool {
+	return slices.EqualFunc(a, b, func(p, q Point) bool {
+		return math.Float64bits(p.X) == math.Float64bits(q.X) && math.Float64bits(p.Y) == math.Float64bits(q.Y)
+	})
 }
 
 // memo is each routed arrow's route before nudging, with what it was routed around.

@@ -178,6 +178,11 @@ type Board struct {
 	Texts measure.Texts
 	// settled is the drawing layer's last routing (Board.settledRouting).
 	settled *route.Result
+	// steady is what settled was routed from when routing that again gives settled back
+	// (route.Result.Steady); nil when it might not.
+	steady *routedFrom
+	// edits counts changes to objects (commit, delete): all of the board routing reads.
+	edits uint64
 
 	// Lock serialises timer callbacks with requests. A standalone board without one
 	// leaves expiry to its caller.
@@ -193,6 +198,15 @@ type Board struct {
 	// mention renders, terminals by their agent names' length for addresses.
 	mentionIndex mention.Index
 	names        map[int]map[string]string
+}
+
+// routedFrom is what a steady routing was routed from: the objects as of Board.edits, and the
+// label sizes; with the board's routing from it for the arrows it leaves out (unrouted), once
+// one is read.
+type routedFrom struct {
+	edits    uint64
+	labels   map[string]route.Size
+	unrouted map[string][]route.Point
 }
 
 // New is an empty board.
@@ -857,6 +871,7 @@ func (b *Board) delete(id, caller string, actor Actor) error {
 		return NotFound("object %s", id)
 	}
 	delete(b.objects, id)
+	b.edits++
 	b.indexed(&removed, nil)
 	delete(b.changedAt, id)
 	b.reindexKey(id, removed.Props, nil)
@@ -1013,6 +1028,7 @@ func (b *Board) commit(o model.Object) {
 	b.reindexKey(o.ID, old, o.Props)
 	b.renamed(o.ID, old, o.Props, o.Type)
 	b.objects[o.ID] = o
+	b.edits++
 	b.changedAt[o.ID] = b.revision
 	if o.Rev > b.revHighWater[o.ID] {
 		b.revHighWater[o.ID] = o.Rev
@@ -1140,10 +1156,7 @@ func (b *Board) ArrowPaths(ids []string) map[string][]route.Point {
 		return paths
 	}
 	labels, _ := b.LabelSizes()
-	drawn := route.Geometry{Objects: b.objects, LabelSizes: labels, Settled: b.settled}.DrawnRouting(nil)
-	if !b.history.isOpen() {
-		b.settled = drawn
-	}
+	drawn := b.drawnRouting(labels, !b.history.isOpen())
 	var missing []string
 	for _, id := range ids {
 		if path, ok := drawn.DrawnPath(id); ok && len(path) >= 2 {
@@ -1153,10 +1166,29 @@ func (b *Board) ArrowPaths(ids []string) map[string][]route.Point {
 		}
 	}
 	if len(missing) > 0 {
-		for id, path := range (route.Geometry{Objects: b.objects, Settled: b.settled}).Routes(nil, missing) {
+		for id, path := range b.unrouted(missing) {
 			if _, ok := paths[id]; !ok {
 				paths[id] = path
 			}
+		}
+	}
+	return paths
+}
+
+// unrouted is the board's routing from object frames on from settled (route.Geometry.Routes) of
+// the arrows `ids`; a steady routing keeps it.
+func (b *Board) unrouted(ids []string) map[string][]route.Point {
+	geometry := route.Geometry{Objects: b.objects, Settled: b.settled}
+	if b.steady == nil || b.steady.edits != b.edits {
+		return geometry.Routes(nil, ids)
+	}
+	if b.steady.unrouted == nil {
+		b.steady.unrouted = geometry.Routes(nil, nil)
+	}
+	paths := map[string][]route.Point{}
+	for _, id := range ids {
+		if path, ok := b.steady.unrouted[id]; ok {
+			paths[id] = slices.Clone(path)
 		}
 	}
 	return paths
@@ -1282,8 +1314,32 @@ var _ mention.BoardView = (*Board)(nil)
 // settleArrows), which layout math routes on from.
 func (b *Board) Settled() *route.Result {
 	labels, _ := b.LabelSizes()
-	b.settled = route.Geometry{Objects: b.objects, LabelSizes: labels, Settled: b.settled}.DrawnRouting(nil)
-	return b.settled
+	return b.drawnRouting(labels, true)
+}
+
+// drawnRouting is the drawing layer's routing of the board as it is now, from the last
+// (route.Geometry.DrawnRouting); `settle` keeps it as the last. Once a routing comes out steady,
+// routing the same objects and labels again gives it back, so it stands until one changes.
+func (b *Board) drawnRouting(labels map[string]route.Size, settle bool) *route.Result {
+	if b.steady != nil && b.steady.edits == b.edits && sameSizes(b.steady.labels, labels) {
+		return b.settled
+	}
+	drawn := route.Geometry{Objects: b.objects, LabelSizes: labels, Settled: b.settled}.DrawnRouting(nil)
+	if settle {
+		b.steady = nil
+		if drawn.Steady(b.settled) {
+			b.steady = &routedFrom{edits: b.edits, labels: labels}
+		}
+		b.settled = drawn
+	}
+	return drawn
+}
+
+// sameSizes: the same label sizes, bit for bit.
+func sameSizes(a, b map[string]route.Size) bool {
+	return maps.EqualFunc(a, b, func(x, y route.Size) bool {
+		return math.Float64bits(x.W) == math.Float64bits(y.W) && math.Float64bits(x.H) == math.Float64bits(y.H)
+	})
 }
 
 // LabelSizes is the chip of every arrow with a caption (DrawingStyle.arrowLabel: its label, else
