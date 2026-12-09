@@ -119,13 +119,17 @@ impl Peer {
     }
 
     async fn expect_quiet(&mut self) {
+        self.expect_quiet_for(Duration::from_millis(450)).await;
+    }
+
+    async fn expect_quiet_for(&mut self, quiet: Duration) {
         future::or(
             async {
                 let bytes = self.0.fill_buf().await.unwrap();
                 panic!("unexpected request or disconnect: {bytes:?}");
             },
             async {
-                Timer::after(Duration::from_millis(450)).await;
+                Timer::after(quiet).await;
             },
         )
         .await;
@@ -239,6 +243,30 @@ fn coalesces_a_burst_and_keeps_a_fragment_across_the_refresh_deadline() {
         peer.snapshot(BOARD, 33, false).await;
         assert_eq!(next_scene(&updates).await.revision, 33);
         peer.expect_quiet().await;
+        drop(updates);
+        worker.await.unwrap();
+    });
+}
+
+#[test]
+fn rests_after_a_slow_read_before_reading_again() {
+    with_peer(|mut peer, updates, worker| async move {
+        peer.subscribe().await;
+        peer.expect_get().await;
+        peer.snapshot(BOARD, 1, false).await;
+        assert_eq!(next_scene(&updates).await.revision, 1);
+
+        peer.event("object.updated", BOARD).await;
+        peer.expect_get().await;
+        Timer::after(Duration::from_millis(150)).await;
+        peer.event("object.updated", BOARD).await;
+        peer.snapshot(BOARD, 2, false).await;
+        // A read that took 150 ms is not repeated for at least 450 ms after its reply.
+        peer.expect_quiet_for(Duration::from_millis(300)).await;
+        assert_eq!(next_scene(&updates).await.revision, 2);
+        peer.expect_get().await;
+        peer.snapshot(BOARD, 3, false).await;
+        assert_eq!(next_scene(&updates).await.revision, 3);
         drop(updates);
         worker.await.unwrap();
     });

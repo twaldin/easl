@@ -23,6 +23,11 @@ use std::{
 const SUBSCRIBE_ID: &str = "easl-viewer-events";
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 const COALESCE: Duration = Duration::from_millis(40);
+// easld answers every request under one lock, and a large board with arrows can take tens of
+// milliseconds to read. Resting three times as long as the last read, up to a second, keeps the
+// viewer to about a quarter of a busy host while edits stream in.
+const REST_PER_READ: u32 = 3;
+const MAX_REST: Duration = Duration::from_secs(1);
 const CONFLICT_RECHECK: Duration = Duration::from_millis(200);
 const EVENTS: &[&str] = &[
     "object.created",
@@ -80,12 +85,13 @@ pub async fn follow_board(
             .await?;
 
         let get = request(REQUEST_ID, "board.get", board, None)?;
+        let mut next_read = Instant::now();
         loop {
             let due = match follow.status {
                 Status::Tracking {
                     refresh: Refresh::Needed(at),
                     ..
-                } => Some(at),
+                } => Some(at.max(next_read)),
                 _ => None,
             };
             if let Status::Tracking { refresh, .. } = &mut follow.status
@@ -98,6 +104,7 @@ pub async fn follow_board(
                         decode_snapshot(reply, board)
                     })
                     .await;
+                next_read = Instant::now() + (started.elapsed() * REST_PER_READ).min(MAX_REST);
                 follow.complete(snapshot, started).await?;
                 continue;
             }
