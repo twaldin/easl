@@ -2,23 +2,29 @@
 """Replay the read-only viewer against a synthetic easld board in a private Xvfb."""
 
 import argparse
+import atexit
 from contextlib import ExitStack, contextmanager
+import ctypes
 import hashlib
 from itertools import groupby
 import json
 import math
 import os
 from pathlib import Path
+import random
 import re
 import select
+import shutil
 import signal
 import socket
+import statistics
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 
-from PIL import Image, ImageChops
+from PIL import Image, ImageChops, ImageDraw
 
 
 REVISION = 19
@@ -64,6 +70,159 @@ CARDS = [
 
 def save_json(path, value):
     path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+SIGNALS = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
+
+
+class Interrupts:
+    """SIGHUP, SIGINT, and SIGTERM stop a proof with one KeyboardInterrupt, raised only where the proof can clean up.
+
+    Inside `with interrupts:`, a signal waits until the outermost such block ends, so that a child the block starts is
+    already on its sandbox's list to stop, a thread it starts is on an exit stack and its sandbox's list to stop, and a
+    stop or file the block begins is complete. A signal that comes while the proof handles an earlier error, as when it
+    cleans up after one, or that waits in a block an error leaves, does not raise: that error already stops the proof,
+    and its cleanup runs to the end. Only the first signal counts, so that another cannot cut short the cleanup the
+    first one started.
+    """
+
+    def __init__(self):
+        self.received, self.raised, self.held, self.handling = None, False, 0, False
+
+    def handle(self, signum, _frame):
+        self.received = self.received or signal.Signals(signum)
+        if not self.held:
+            self.interrupt(sys.exc_info()[1] is not None)
+
+    def interrupt(self, failing):
+        if self.received and not self.raised and not failing:
+            self.raised = True
+            raise KeyboardInterrupt(f"proof interrupted by {self.received.name}")
+
+    def __enter__(self):
+        if not self.held:
+            self.handling = sys.exc_info()[1] is not None
+        self.held += 1
+
+    def __exit__(self, exc_type, _exc, _traceback):
+        self.held -= 1
+        if not self.held:
+            self.interrupt(self.handling or exc_type is not None)
+
+    def commit(self):
+        """Ignore every signal from now on, including one that waits in the current block: the proof has published
+        its pass, so it exits 0."""
+        self.raised = True
+        for signum in SIGNALS:
+            signal.signal(signum, signal.SIG_IGN)
+
+
+interrupts = Interrupts()
+
+
+def isolate():
+    """Move this process, and so every child it starts, into new user, network, and mount namespaces, with the same
+    user and group IDs inside.
+
+    Xvfb listens only on an abstract socket, which belongs to this network namespace and goes away with Xvfb, even if
+    Xvfb is killed. So the proof's display can't collide with another on the host or leave a socket in /tmp. An X11
+    client that the abstract socket refuses, as once Xvfb has exited, tries /tmp/.X11-unix next, so an empty, read-only
+    file system covers that directory in this mount namespace, and no client of the proof can reach a host display.
+    The rest of /tmp stays the host's, so without /tmp/.X11-unix the proof stops here: there is nothing to cover, and a
+    host display could create the directory later.
+    """
+    uid, gid = os.getuid(), os.getgid()
+    libc = ctypes.CDLL(None, use_errno=True)
+    # CLONE_NEWUSER | CLONE_NEWNET | CLONE_NEWNS, from <sched.h>. The process must not have started a thread yet.
+    if libc.unshare(0x10000000 | 0x40000000 | 0x00020000):
+        raise SystemExit(f"cannot create private namespaces: {os.strerror(ctypes.get_errno())}")
+    for name, value in (("setgroups", "deny"), ("uid_map", f"{uid} {uid} 1"), ("gid_map", f"{gid} {gid} 1")):
+        (Path("/proc/self") / name).write_text(value)
+    # MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, from <sys/mount.h>. No mount made here reaches the host: in a mount
+    # namespace that a new user namespace owns, the host's shared mounts become slaves.
+    if libc.mount(b"tmpfs", b"/tmp/.X11-unix", b"tmpfs", 0x1 | 0x2 | 0x4 | 0x8, None):
+        raise SystemExit(f"cannot cover /tmp/.X11-unix: {os.strerror(ctypes.get_errno())}")
+
+
+# Every scratch directory made and not yet removed. The list is the proof's owner of them: `scratch_dir` removes its
+# directory when its block ends, and an exit handler removes any that are left, so one signal cannot leave one behind.
+scratch_dirs = []
+
+# Walks `remove_tree` makes over a tree whose children keep vanishing underneath it, before it gives up.
+REMOVE_WALKS = 4
+
+
+def remove_tree(path):
+    """Remove `path` with its contents. A child that vanishes while `rmtree` walks the tree raises FileNotFoundError, as
+    does a missing `path`, so only a `path` that is no longer there counts as removed; otherwise walk it again, and
+    raise the error if a few walks do not finish. Any other error propagates at once."""
+    for walk in range(REMOVE_WALKS):
+        try:
+            shutil.rmtree(path)
+            return
+        except FileNotFoundError:
+            if not os.path.lexists(path):
+                return
+            if walk == REMOVE_WALKS - 1:
+                raise
+
+
+def remove_scratch_dirs():
+    """Remove each scratch directory still on the list, with its contents, and take it off the list only once it is
+    gone. A signal waits while the directories are removed."""
+    with interrupts:
+        for path in list(scratch_dirs):
+            remove_tree(path)
+            scratch_dirs.remove(path)
+
+
+def remove_scratch_dirs_at_exit():
+    # The proof is over, so no signal needs to stop it now, and one that waited cannot cut the removal short.
+    interrupts.commit()
+    remove_scratch_dirs()
+
+
+atexit.register(remove_scratch_dirs_at_exit)
+
+
+@contextmanager
+def scratch_dir():
+    """A new private directory in /tmp, removed with its contents when the block ends, or else when the proof exits. A
+    signal waits while the directory is made, so that it is on the list from the moment it exists. The one signal
+    that stops the proof can interrupt only one of the two removals, so the other still runs."""
+    with interrupts:
+        path = Path(tempfile.mkdtemp(prefix="easl-viewer-proof-", dir="/tmp"))
+        scratch_dirs.append(path)
+    try:
+        yield path
+    finally:
+        remove_scratch_dirs()
+
+
+def say(line):
+    """Print `line`. If the print fails or a signal interrupts it, stdout then goes to /dev/null, so that exiting
+    neither blocks on the same pipe nor fails on it again."""
+    try:
+        print(line, flush=True)
+    except BaseException:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, sys.stdout.fileno())
+        os.close(devnull)
+        raise
+
+
+def publish(path, value):
+    """Replace `path` with `value` in one step, so a reader finds the earlier file or the new one, never part of one."""
+    pending = path.with_name(f".{path.name}.pending")
+    # A signal waits until the file is replaced. A failure leaves no pending file behind, and the replace is the last
+    # step, so once it succeeds, nothing can fail the publish.
+    with interrupts:
+        try:
+            save_json(pending, value)
+            pending.replace(path)
+        except BaseException:
+            pending.unlink(missing_ok=True)
+            raise
 
 
 def seed(home, root, cards=CARDS, *, stored_root=None):
@@ -129,6 +288,22 @@ class Sandbox:
         self.env = dict(PATH=os.defpath, HOME=str(self.home), TMPDIR=str(scratch), LANG="C.UTF-8",
                         TZ="UTC", XDG_RUNTIME_DIR=str(runtime))
         self.identities = {}
+        # Each child the sandbox started and has not yet reaped, in start order.
+        self.children = []
+        # Each relay started in the sandbox, closed or not.
+        self.wires = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        # Stops a child whose own `with` never began, as when a signal came between its start and that `with`, and a
+        # relay whose exit stack lost it, as when a signal came as the stack took it off to close it.
+        with interrupts:
+            for wire in reversed(self.wires):
+                wire.close()
+            for proc in reversed(list(self.children)):
+                self.stop(proc)
 
     def normalize(self, text):
         text = text.replace(str(self.scratch), "<scratch>")
@@ -139,27 +314,38 @@ class Sandbox:
     @contextmanager
     def child(self, name, *command, env=None, **options):
         log = self.scratch / f"{name}.log"
-        with log.open("wb") as stderr, subprocess.Popen(
-            command, cwd=self.cwd, env=self.env if env is None else env,
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=stderr, start_new_session=True, **options,
-        ) as proc:
-            try:
-                yield proc, log
-            finally:
-                if proc.poll() is None:
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=4)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                        proc.wait()
+        with log.open("wb") as stderr, interrupts:
+            proc = subprocess.Popen(command, cwd=self.cwd, env=self.env if env is None else env,
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=stderr,
+                                    start_new_session=True, **options)
+            self.children.append(proc)
+        try:
+            yield proc, log
+        finally:
+            with interrupts:
+                self.stop(proc)
                 if self.out is not None:
                     (self.out / log.name).write_text(self.normalize(log.read_text(errors="replace")),
                                                      encoding="utf-8")
 
+    def stop(self, proc):
+        """Stop `proc` with SIGTERM, or SIGKILL if it still runs 4 s later."""
+        with interrupts:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=4)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+            if proc in self.children:
+                self.children.remove(proc)
+
     def run(self, *command, env=None, **options):
-        return subprocess.run(command, cwd=self.cwd, env=self.env if env is None else env,
-                              capture_output=True, timeout=4, **options)
+        # A signal waits for the command, which has at most 4 s, so that it never outlives the proof.
+        with interrupts:
+            return subprocess.run(command, cwd=self.cwd, env=self.env if env is None else env,
+                                  capture_output=True, timeout=4, **options)
 
     @contextmanager
     def daemon(self, name, easld, endpoint):
@@ -182,17 +368,25 @@ class Sandbox:
         # Xvfb reads the cookie from its auth file; clients need a separate record keyed by its display.
         auth(server_auth, ":0")
         read_fd, write_fd = os.pipe()
-        with os.fdopen(read_fd, "rb") as ready:
+        # A signal waits until Xvfb reports its display, or for at most 8 s, so that Xvfb has started when it stops.
+        with os.fdopen(read_fd, "rb", buffering=0) as ready, interrupts:
             try:
+                # With -displayfd, Xvfb makes no lock file. Without the unix listener, its one socket is abstract.
                 stack.enter_context(self.child("xvfb", "Xvfb", "-displayfd", str(write_fd),
                                                "-screen", "0", "1280x880x24", "-dpi", str(DPI), "-noreset",
-                                               "-nolisten", "tcp", "-auth", server_auth,
+                                               "-nolisten", "unix", "-nolisten", "tcp", "-auth", server_auth,
                                                pass_fds=(write_fd,)))
             finally:
                 os.close(write_fd)
-            require(select.select([ready], [], [], 8)[0], "Xvfb did not report a display")
-            number = ready.readline().strip().decode("ascii")
-        require(number.isdecimal(), "Xvfb closed without a display number")
+            deadline, report = time.monotonic() + 8, b""
+            while not report.endswith(b"\n"):
+                require(select.select([ready], [], [], max(0, deadline - time.monotonic()))[0],
+                        "Xvfb did not report a display")
+                chunk = ready.read(16)
+                require(chunk, "Xvfb closed without a display number")
+                report += chunk
+        number = report.strip().decode("ascii")
+        require(number.isdecimal(), f"Xvfb reported display {number!r}")
         display = f":{number}"
         auth(client_auth, display)
         unauthenticated = dict(self.env, DISPLAY=display, XAUTHORITY=str(self.scratch / "no.auth"))
@@ -479,20 +673,32 @@ class LiveWire:
         self.held = None
         self.failure = None
 
-    def __enter__(self):
+    def start(self, box, stack):
+        """Listen at `path`, and relay on a new thread that `stack` stops when it closes, or else `box` when it ends."""
         self.listener = socket.socket(socket.AF_UNIX)
         self.listener.bind(str(self.path))
         self.path.chmod(0o600)
         self.listener.listen()
         self.listener.settimeout(0.1)
         self.thread = threading.Thread(target=self.serve)
-        self.thread.start()
+        # A signal waits until the thread is on `stack` and `box`, so that the proof never waits at exit for a thread
+        # that nothing stops.
+        with interrupts:
+            self.thread.start()
+            box.wires.append(self)
+            stack.push(self)
         return self
 
+    def close(self):
+        """Stop the thread, which takes at most about 1 s, and close the listener. Closing again does nothing."""
+        # A signal waits until both are done.
+        with interrupts:
+            self.stop.set()
+            self.thread.join(timeout=4)
+            self.listener.close()
+
     def __exit__(self, exc_type, _exc, _traceback):
-        self.stop.set()
-        self.thread.join(timeout=4)
-        self.listener.close()
+        self.close()
         if exc_type is None:
             require(not self.thread.is_alive(), "private forwarder did not stop")
             self.records()
@@ -619,9 +825,9 @@ def prove_live(box, display, viewer, easld, endpoint, daemon, manifest, receipt)
         return current
 
     started = time.monotonic()
-    with LiveWire(proxy, endpoint) as wire, box.child(
-        "live", viewer, "--socket", proxy, "--board", board, env=display,
-    ) as (proc, log):
+    with ExitStack() as stack:
+        wire = LiveWire(proxy, endpoint).start(box, stack)
+        proc, log = stack.enter_context(box.child("live", viewer, "--socket", proxy, "--board", board, env=display))
         window = Window(box, display, proc)
 
         def show(name, current, tile_y=None, selected=False, gaps=(), stale=False,
@@ -917,7 +1123,7 @@ def prove_capture(box, display, viewer, endpoint, manifest, receipt):
     receipt["offline_capture"] = dict(daemon_absent=True, revision=manifest["revision"])
 
 
-def prove(box, viewer, easld, receipt):
+def prove(box, viewer, easld, receipt, save):
     root = box.scratch / "board"
     root.mkdir()
     endpoint = box.scratch / "easl.sock"
@@ -970,15 +1176,18 @@ def sha256(path):
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
-def capture_set(box, viewer, easld, out):
+def pins():
     import tomllib
 
     desktop = Path(__file__).resolve().parents[1]
     cargo = tomllib.loads((desktop / "Cargo.toml").read_text())
     toolchain = tomllib.loads((desktop / "rust-toolchain.toml").read_text())
+    return dict(gpui=cargo["dependencies"]["gpui"]["rev"], rust=toolchain["toolchain"]["channel"])
+
+
+def capture_set(box, viewer, easld, out):
     result = dict(schema_version=1, api_version=2, dpi=DPI, scale=1,
-                  backend="x11/xvfb/lavapipe", pins=dict(
-                      gpui=cargo["dependencies"]["gpui"]["rev"], rust=toolchain["toolchain"]["channel"]),
+                  backend="x11/xvfb/lavapipe", pins=pins(),
                   executable_sha256={"easl-desktop": sha256(viewer), "easld": sha256(easld)}, screens=[])
     root = box.scratch / "board"
     root.mkdir()
@@ -1013,7 +1222,7 @@ def capture_set(box, viewer, easld, out):
     with ExitStack() as stack:
         display, viewer_env = software_display(box, stack)
         proxy = box.scratch / "viewer.sock"
-        wire = stack.enter_context(LiveWire(proxy, endpoint))
+        wire = LiveWire(proxy, endpoint).start(box, stack)
         with box.daemon("easld", easld, endpoint):
             initial = opened()
             require(fields(initial) == fields(dict(board=board, root=str(root), revision=REVISION, objects=CARDS)),
@@ -1260,7 +1469,7 @@ def canvas_outline(image, width, height):
     return ImageChops.difference(region, accent).convert("L").point(lambda v: 255 if v <= 4 else 0).getbbox()
 
 
-def prove_drawer(box, viewer, easld, receipt):
+def prove_drawer(box, viewer, easld, receipt, save):
     root = box.scratch / "board"
     root.mkdir()
     endpoint, proxy = box.scratch / "easl.sock", box.scratch / "viewer.sock"
@@ -1275,7 +1484,7 @@ def prove_drawer(box, viewer, easld, receipt):
                 "easld did not load the drawer fixture")
         revisions = [snapshot["revision"]]
         display, viewer_env = software_display(box, stack)
-        wire = stack.enter_context(LiveWire(proxy, endpoint))
+        wire = LiveWire(proxy, endpoint).start(box, stack)
         started = time.monotonic()
         proc, log = stack.enter_context(box.child("viewer", viewer, "--socket", proxy, "--board", board, env=viewer_env))
         window = Window(box, display, proc)
@@ -1440,10 +1649,409 @@ def prove_drawer(box, viewer, easld, receipt):
         receipt["drawer"] = dict(viewer_requests=methods, host_revisions=revisions, board_unchanged_by_viewer=True)
 
 
+PERF_SEED = 600
+PERF_GRID = (28, 20)  # columns × rows: 560 tiles
+PERF_ARROWS = 40
+PERF_RUNS = 3
+PERF_LAPS = 5
+PERF_SPREAD = .15
+# Space-drags from the canvas center. Every four return the camera to where they started.
+PERF_PANS = [(200, 0), (0, 150), (-200, 0), (0, -150)] * 5
+# Fit, then each zoom preset in turn, five times over: every key is a zoom change that draws a frame.
+PERF_PRESETS = ["Home", "2", "3", "4"] * 5
+# Each phase: its name, the key that starts it, and what each of its laps sends.
+PERF_PHASES = (("pan-fit", None, PERF_PANS), ("zoom-25", "2", PERF_PANS), ("zoom-50", "3", PERF_PANS),
+               ("zoom-100", "4", PERF_PANS), ("presets", None, PERF_PRESETS))
+ZOOM_PRESETS = (.1, .25, .5, 1.)  # Camera::ZOOM_PRESETS in src/model.rs: keys 1 to 4
+# Camera checkpoints compare only pixels whose centers are at least PERF_INSET from the frame of every tile and arrow,
+# or that far inside a tile and PERF_CORNER_INSET inside its rounded corners. GPUI puts each edge of a tile on a whole
+# pixel, up to 1 px from where the camera places it, and smooths only the corners, so a camera 1 px off can pass but
+# not one 2 px off.
+PERF_INSET = 1
+PERF_CORNER_INSET = 1.5
+PERF_KINDS = ("note", "note", "terminal", "code", "browser", "image", "html", "diagram", "changes")
+PERF_WORDS = ("anchor arrow board budget cache camera canvas drawer frame glyph group host label layout "
+              "offset pan pixel preview render revision selection shader snapshot socket stream tile viewer "
+              "zoom").split()
+# Every run must stay at or under these: the highest of 18 lavapipe runs times 1.25, rounded up to the next 10 ms
+# or whole MiB. See the README.
+PERF_BUDGET = dict(first_frame_ms=460, peak_rss_kib=205 * 1024, cpu_ms={
+    "open": 200, "pan-fit": 500, "zoom-25": 290, "zoom-50": 370, "zoom-100": 240, "presets": 250})
+
+
+def perf_cards():
+    """A seeded board: a grid of 560 tiles with titles and previews, and 40 arrows to right-hand neighbours."""
+    rng = random.Random(PERF_SEED)
+
+    def words(low, high):
+        return " ".join(rng.choice(PERF_WORDS) for _ in range(rng.randint(low, high)))
+
+    columns, rows = PERF_GRID
+    tiles = []
+    for index in range(columns * rows):
+        row, column = divmod(index, columns)
+        w, h = rng.randrange(240, 361, 8), rng.randrange(160, 261, 4)
+        frame = (column * 400 + rng.randrange(0, 401 - w, 4), row * 300 + rng.randrange(0, 301 - h, 4), w, h)
+        kind = rng.choice(PERF_KINDS)
+        if kind == "note":
+            props = dict(title=words(1, 8), markdown="\n".join(words(4, 60) for _ in range(rng.randint(1, 8))))
+        elif kind == "terminal":
+            props = dict(name=words(1, 3), command=words(2, 40).split(), agent=dict(model=rng.choice(PERF_WORDS)))
+        elif kind in ("code", "image"):
+            props = dict(path=f"{rng.choice(PERF_WORDS)}/{words(1, 4).replace(' ', '_')}."
+                              f"{'rs' if kind == 'code' else 'png'}")
+        else:
+            props = dict(title=words(1, 12))
+        tiles.append(card(f"obj_perf{index:03d}", kind, frame, index + 1, 1, **props))
+    arrows = []
+    # Point ends keep the host from rerouting the arrows when it loads the board.
+    starts = [index for index in range(len(tiles)) if index % columns < columns - 1]
+    for index, tile in enumerate(sorted(rng.sample(starts, PERF_ARROWS))):
+        left, right = tiles[tile]["frame"], tiles[tile + 1]["frame"]
+        ax, ay = left["x"] + left["w"], left["y"] + left["h"] // 2
+        bx, by = right["x"], right["y"] + right["h"] // 2
+        arrows.append(card(f"obj_arrow{index:02d}", "arrow", (ax, min(ay, by), bx - ax, abs(by - ay)), 1000 + index, 1,
+                           **{"from": dict(point=[ax, ay]), "to": dict(point=[bx, by])}))
+    return tiles + arrows
+
+
+def cpu_ms(pid):
+    """User plus system time the process and all of its threads have used so far, from /proc/<pid>/stat."""
+    stat = Path(f"/proc/{pid}/stat").read_text()
+    user, system = stat[stat.rindex(")") + 2:].split()[11:13]
+    return (int(user) + int(system)) * 1000 // os.sysconf("SC_CLK_TCK")
+
+
+def peak_rss_kib(pid):
+    return int(re.search(r"^VmHWM:\s+(\d+) kB$", Path(f"/proc/{pid}/status").read_text(), re.M)[1])
+
+
+def quiet(proc, still=.25, timeout=10):
+    """Wait until the process has used no CPU for `still` seconds."""
+    deadline = time.monotonic() + timeout
+    last, since = cpu_ms(proc.pid), time.monotonic()
+    while time.monotonic() - since < still:
+        require(proc.poll() is None, f"viewer exited with {proc.returncode}")
+        require(time.monotonic() < deadline, "viewer did not go idle")
+        time.sleep(.02)
+        if (now := cpu_ms(proc.pid)) != last:
+            last, since = now, time.monotonic()
+
+
+class PerfBoard:
+    """Where the viewer must draw the perf board under each camera, as `Camera` in src/model.rs places it.
+
+    A camera is (zoom, x, y): board point (bx, by) lands on canvas pixel (bx × zoom + x, by × zoom + y). A capture
+    shows a camera when every canvas pixel whose center is PERF_INSET or more inside a tile, and PERF_CORNER_INSET or
+    more inside its rounded corners, is painted, every pixel whose center is PERF_INSET or more from all tiles and
+    arrows is backdrop, and each tile shows its body color near its lower right corner and, from 50%, where the viewer
+    draws a header, its header color near its upper right corner.
+    """
+
+    def __init__(self, objects):
+        self.frames = [(o["type"] == "arrow", *(o["frame"][key] for key in "xywh")) for o in objects]
+        self.views = {}
+
+    def fit(self, window):
+        """The camera on open and on Home: the largest preset at or under the zoom that fits the board, centered."""
+        left, top = (min(frame[index] for frame in self.frames) for index in (1, 2))
+        width = max(x + w for _, x, _, w, _ in self.frames) - left
+        height = max(y + h for _, _, y, _, h in self.frames) - top
+
+        def inner(extent):
+            return extent - min(48., extent / 2)
+
+        limit = min(inner(window.width) / width, inner(window.canvas_height) / height)
+        zoom = next((preset for preset in reversed(ZOOM_PRESETS) if preset <= limit), limit)
+        return zoom, window.width / 2 - (left + width / 2) * zoom, window.canvas_height / 2 - (top + height / 2) * zoom
+
+    def after(self, window, camera, move):
+        """The camera after Home, a zoom preset key around the canvas center, or a (dx, dy) Space-drag."""
+        zoom, x, y = camera
+        if move == "Home":
+            return self.fit(window)
+        if isinstance(move, str):
+            scale = ZOOM_PRESETS[int(move) - 1]
+            if scale == zoom:
+                return camera
+            cx, cy = window.width / 2, window.canvas_height / 2
+            return scale, cx - (cx - x) / zoom * scale, cy - (cy - y) / zoom * scale
+        return zoom, x + move[0], y + move[1]
+
+    def view(self, window, camera):
+        """Masks of the canvas pixels that must be painted and of those that must be backdrop, and tile colors."""
+        key = window.width, window.canvas_height, camera
+        if key not in self.views:
+            self.views[key] = self.draw(window.width, window.canvas_height, camera)
+        return self.views[key]
+
+    def draw(self, width, height, camera):
+        zoom, dx, dy = camera
+        painted, drawn = Image.new("L", (width, height)), Image.new("L", (width, height))
+        fill, cover = ImageDraw.Draw(painted), ImageDraw.Draw(drawn)
+        colors = []
+        for arrow, x, y, w, h in self.frames:
+            # The viewer outlines an arrow's frame, at least 1 px wide and high.
+            least = 1 if arrow else 0
+            x, y, w, h = x * zoom + dx, y * zoom + dy, max(w * zoom, least), max(h * zoom, least)
+            if x >= width or y >= height or x + w <= 0 or y + h <= 0:
+                continue
+            # Pixel (i, j) has its center at (i + .5, j + .5).
+            cover.rectangle((math.floor(x - PERF_INSET - .5) + 1, math.floor(y - PERF_INSET - .5) + 1,
+                             math.ceil(x + w + PERF_INSET - .5) - 1, math.ceil(y + h + PERF_INSET - .5) - 1), fill=255)
+            if arrow:
+                continue
+            # `radius` in src/viewer.rs rounds each corner of a tile by up to 8 pixels.
+            radius = min(8, w / 2, h / 2)
+            arc = max(radius - PERF_CORNER_INSET, 0)
+            for row in range(max(math.ceil(y + PERF_INSET - .5), 0),
+                             min(math.floor(y + h - PERF_INSET - .5), height - 1) + 1):
+                # How far the row's centers reach into the top or bottom corners.
+                into = max(y + radius - (row + .5), row + .5 - (y + h - radius))
+                if into <= 0:
+                    left, right = x + PERF_INSET, x + w - PERF_INSET
+                else:
+                    reach = math.sqrt(max(arc * arc - into * into, 0))
+                    left, right = x + radius - reach, x + w - radius + reach
+                if (first := math.ceil(left - .5)) <= (last := math.floor(right - .5)):
+                    fill.rectangle((first, row, last, row), fill=255)
+            samples = [((x + w - 4, y + h - 4), "body")]
+            if zoom >= .5 and w >= 64 and h >= 20:
+                samples.append(((x + w - 4, y + 12), "header"))
+            for point, color in samples:
+                point = tuple(map(math.floor, point))
+                if 0 <= point[0] < width and 0 <= point[1] < height:
+                    colors.append((point, color))
+        bare = ImageChops.invert(drawn)
+        counts = painted.histogram()[255], bare.histogram()[255]
+        require(min(counts) >= 1000, f"camera {camera} shows too few tile or backdrop pixels to check: {counts}")
+        return painted, bare, colors
+
+    def check(self, window, camera):
+        """A capture of `window` that shows the board under `camera`."""
+        image = window.capture()
+        painted, bare, colors = self.view(window, camera)
+        canvas = image.crop((0, 0, window.width, window.canvas_height))
+        red, green, blue = ImageChops.difference(canvas, Image.new("RGB", canvas.size, COLORS["background"])).split()
+        backdrop = ImageChops.lighter(ImageChops.lighter(red, green), blue).point(lambda v: 255 if v <= 4 else 0)
+        hidden = ImageChops.multiply(painted, backdrop).histogram()[255]
+        stray = ImageChops.multiply(bare, ImageChops.invert(backdrop)).histogram()[255]
+        wrong = [f"{color} at {point} is {image.getpixel(point)}" for point, color in colors
+                 if not match(image.getpixel(point), color)]
+        require(not (hidden or stray or wrong),
+                f"capture is not the board at zoom {camera[0]:g}, offset ({camera[1]:.1f}, {camera[2]:.1f}): "
+                f"{hidden} tile pixels show backdrop, {stray} backdrop pixels show paint, {len(wrong)} of "
+                f"{len(colors)} tile colors differ{'; first ' + wrong[0] if wrong else ''}")
+        return image
+
+
+class PerfViewer:
+    """One run on the perf board: fresh viewer processes, the camera each input must reach, and the CPU time and
+    peak memory of each phase in `record`, which the manifest holds while it grows."""
+
+    def __init__(self, box, stack, display, viewer_env, command, loaded, layout, run, save):
+        self.box, self.stack, self.display, self.viewer_env = box, stack, display, viewer_env
+        self.command, self.loaded, self.layout, self.save = command, loaded, layout, save
+        self.record = dict(run=run, launches=[], phases=[])
+        self.proc = None
+
+    def show(self):
+        """Wait for a capture of the board under the camera that the inputs so far lead to."""
+        self.image = until("camera checkpoint", self.proc, lambda: self.layout.check(self.window, self.camera))
+
+    def launch(self):
+        """Quit the run's earlier viewer, then start a fresh one and time it until it idles on the fitted board."""
+        if self.proc:
+            self.quit()
+        launches = self.record["launches"]
+        started = time.monotonic()
+        self.proc, self.log = self.stack.enter_context(self.box.child(
+            f"viewer-{self.record['run']}-{len(launches) + 1}", *self.command, env=self.viewer_env))
+        self.window = Window(self.box, self.display, self.proc)
+        self.camera = self.layout.fit(self.window)
+        self.show()
+        first_frame_ms = elapsed(started)
+        quiet(self.proc)
+        launches.append(dict(cpu_ms=cpu_ms(self.proc.pid), first_frame_ms=first_frame_ms))
+
+    def turn(self):
+        """Raise and focus this viewer's window, then wait until it is idle on its camera."""
+        self.window.xdo("windowraise", self.window.id, "windowfocus", "--sync", self.window.id)
+        quiet(self.proc)
+        self.show()
+
+    def measure(self, moves):
+        """CPU time from before the first move until the viewer idles after the last. A move is a key or a (dx, dy)
+        Space-drag from the canvas center, and waits for a frame of the camera it leads to."""
+        before = cpu_ms(self.proc.pid)
+        for move in moves:
+            if isinstance(move, str):
+                self.window.xdo("key", move)
+            else:
+                start = (self.window.width // 2, self.window.canvas_height // 2)
+                self.window.drag(start, (start[0] + move[0], start[1] + move[1]))
+            self.camera = self.layout.after(self.window, self.camera, move)
+            self.show()
+        quiet(self.proc)
+        return cpu_ms(self.proc.pid) - before
+
+    def begin(self, name, action, **detail):
+        self.phase = dict(phase=name, action=action, **detail)
+        self.record["phases"].append(self.phase)
+
+    def checkpoint(self, cpu):
+        """End the phase on `cpu` ms with its camera, peak memory, and a PNG, and publish the manifest."""
+        zoom, x, y = self.camera
+        self.phase.update(cpu_ms=cpu, camera=dict(zoom=zoom, offset=[round(x, 3), round(y, 3)]),
+                          peak_rss_kib=peak_rss_kib(self.proc.pid))
+        self.image.save(self.box.out / f"run{self.record['run']}-{self.phase['phase']}.png")
+        self.save()
+
+    def quit(self):
+        self.turn()
+        self.window.quit()
+        loads, failures = status(self.log, {})
+        load = re.fullmatch(re.escape(self.loaded) + r"(\d+(?:\.\d+)?)", loads[0] if len(loads) == 1 else "")
+        require(load and not failures, f"expected one successful viewer load: {loads + failures}")
+        return float(load[1])
+
+    def finish(self):
+        """Quit the run's last viewer, complete the run's record, and publish the manifest."""
+        board_get_ms = self.quit()
+        self.record.update(
+            first_frame_ms=statistics.median(launch["first_frame_ms"] for launch in self.record["launches"]),
+            viewer_board_get_ms=board_get_ms, peak_rss_kib=self.record["phases"][-1]["peak_rss_kib"])
+        self.save()
+
+
+def perf_journey(viewers, laps):
+    """Every viewer opens and fits the board, pans at fit zoom, zooms to each preset and pans again, then cycles
+    through fit and the presets.
+
+    The viewers take turns launch by launch and lap by lap, so a change in the shared host's load lands on all of
+    them alike. Each keeps its last launch for the camera journey. `open` counts each viewer's mean launch. Any
+    other phase counts all it sent, from the zoom key that starts it to its last lap, divided by its laps, which
+    evens out both a burst of load from another process and the rounding to whole ticks.
+    """
+    for _ in range(laps):
+        for viewer in viewers:
+            viewer.launch()
+    for viewer in viewers:
+        launches = [launch["cpu_ms"] for launch in viewer.record["launches"]]
+        viewer.begin("open", f"{laps} launches; fit on open", launch_cpu_ms=launches)
+        viewer.checkpoint(round(statistics.mean(launches), 1))
+    for name, key, moves in PERF_PHASES:
+        kind = "Space-drags" if isinstance(moves[0], tuple) else "zoom keys"
+        for viewer in viewers:
+            viewer.begin(name, f"{f'{key}: zoom preset, then ' if key else ''}{laps} laps of {len(moves)} {kind}",
+                         lap_cpu_ms=[])
+            if key:
+                viewer.turn()
+                viewer.phase["preset_cpu_ms"] = viewer.measure([key])
+        for _ in range(laps):
+            for viewer in viewers:
+                viewer.turn()
+                viewer.phase["lap_cpu_ms"].append(viewer.measure(moves))
+        for viewer in viewers:
+            spent = viewer.phase.get("preset_cpu_ms", 0) + sum(viewer.phase["lap_cpu_ms"])
+            viewer.checkpoint(round(spent / laps, 1))
+
+
+def perf_problems(manifest):
+    """Summarize the measured runs in the manifest, and list each metric that strays from its median or budget."""
+    runs = manifest["runs"]
+    metrics = {"first_frame_ms": [run["first_frame_ms"] for run in runs],
+               "peak_rss_kib": [run["peak_rss_kib"] for run in runs]}
+    for index, phase in enumerate(runs[0]["phases"]):
+        metrics[f"cpu_ms.{phase['phase']}"] = [run["phases"][index]["cpu_ms"] for run in runs]
+    problems = []
+    summary = manifest["summary"] = {}
+    for name, values in metrics.items():
+        median = statistics.median(values)
+        group, _, key = name.partition(".")
+        budget = PERF_BUDGET[group][key] if key else PERF_BUDGET[group]
+        # A median of 0 is under one tick: nothing measured to hold the runs to.
+        spread = max(abs(value - median) for value in values) / median if median > 0 else None
+        summary[name] = dict(values=values, median=median, spread=None if spread is None else round(spread, 3),
+                             budget=budget)
+        if spread is None:
+            problems.append(f"{name} is unresolved: its median is {median}, so the runs cannot be compared: {values}")
+        # Wall-clock first-frame time is budgeted but too load-sensitive to hold to the spread.
+        elif name != "first_frame_ms" and spread > PERF_SPREAD:
+            problems.append(f"{name} varies {spread:.0%} from its median across runs: {values}")
+        if max(values) > budget:
+            problems.append(f"{name} exceeds its budget of {budget}: {values}")
+    return problems
+
+
+def prove_perf(box, viewer, easld, manifest, save):
+    root = box.scratch / "board"
+    root.mkdir()
+    endpoint = box.scratch / "easl.sock"
+    cards = perf_cards()
+    board = seed(box.home, root, cards, stored_root=root.name)
+    box.identities[board] = "<board>"
+    fixture = json.loads((box.home / "boards" / f"{board}.json").read_text())
+    fixture["id"] = "viewer-perf-v1"
+    manifest.update(
+        schema_version=1, api_version=2, dpi=DPI, backend="x11/xvfb/lavapipe", pins=pins(),
+        executable_sha256={"easl-desktop": sha256(viewer), "easld": sha256(easld)},
+        fixture=dict(id=fixture["id"], seed=PERF_SEED, tiles=len(cards) - PERF_ARROWS, arrows=PERF_ARROWS,
+                     sha256=hashlib.sha256(json.dumps(fixture, sort_keys=True).encode()).hexdigest()),
+        journey=dict(laps=PERF_LAPS, phases=[dict(phase=name, key=key, lap=moves) for name, key, moves in PERF_PHASES]),
+        checkpoint=f"after each launch, key, and drag, a capture where every canvas pixel whose center is {PERF_INSET} "
+                   f"px or more inside a fixture tile, and {PERF_CORNER_INSET} px or more inside its rounded corners, "
+                   "is painted, every pixel whose center is that far from all tiles and arrows is backdrop, and each "
+                   "tile shows its body color, and from 50% its header color, where the camera puts it",
+        timing={"cpu_ms": "user + system time of every viewer thread from /proc/<pid>/stat, in 10 ms ticks: open "
+                          "is a run's mean launch until idle on the fitted board; any other phase is the CPU of its "
+                          "zoom key, if it has one, plus that of all its laps, each until idle, divided by its laps",
+                "peak_rss_kib": "VmHWM from /proc/<pid>/status",
+                "first_frame_ms": "each run's median launch until the first capture that shows the fitted board; "
+                                  "includes capture overhead"},
+        budget=PERF_BUDGET, warmup=None, runs=[])
+    save()
+    with ExitStack() as stack:
+        display, viewer_env = software_display(box, stack)
+        manifest["lavapipe_threads"] = int(display["LP_NUM_THREADS"])
+        stack.enter_context(box.daemon("easld", easld, endpoint))
+        require(rpc(endpoint, "system.ping") == {"version": 2, "app": "easl"}, "expected easld API v2")
+        require(rpc(endpoint, "board.open", root=str(root)) == dict(board=board, root=str(root), objects=len(cards)),
+                "easld did not open the perf fixture")
+        snapshot = rpc(endpoint, "board.get", board=board)
+        require(fields(snapshot) == fields(dict(board=board, root=str(root), revision=REVISION, objects=cards)),
+                "easld did not load the perf fixture unchanged")
+        layout = PerfBoard(snapshot["objects"])
+        command = (viewer, "--socket", endpoint, "--board", board)
+        loaded = f"board.get loaded board={board} revision={REVISION} objects={len(cards)} elapsed_ms="
+
+        def start(viewers, run):
+            return PerfViewer(box, viewers, display, viewer_env, command, loaded, layout, run, save)
+
+        # Run 0 fills Mesa's shader cache and the page cache in this private home; only later runs count.
+        with ExitStack() as viewers:
+            warmup = start(viewers, 0)
+            manifest["warmup"] = warmup.record
+            perf_journey([warmup], 1)
+            warmup.finish()
+        with ExitStack() as viewers:
+            runs = [start(viewers, run) for run in range(1, PERF_RUNS + 1)]
+            manifest["runs"] = [run.record for run in runs]
+            perf_journey(runs, PERF_LAPS)
+            for run in runs:
+                run.finish()
+        require(rpc(endpoint, "board.get", board=board) == snapshot, "viewer changed the perf board")
+        require(not any((box.home / "zmx").glob("*")), "perf journey created terminal session files")
+    require(manifest["executable_sha256"] == {"easl-desktop": sha256(viewer), "easld": sha256(easld)},
+            "a supplied executable changed during the perf journey")
+    problems = perf_problems(manifest)
+    require(not problems, "; ".join(problems))
+
+
 def run_capture_set(args):
-    with tempfile.TemporaryDirectory(prefix="easl-viewer-proof-", dir="/tmp") as temp:
-        box = Sandbox(Path(temp), None)
-        try:
+    box = None
+    try:
+        with scratch_dir() as temp, Sandbox(temp, None) as box:
             viewer, easld = (path.resolve(strict=True) for path in (args.viewer, args.easld))
             for path in (viewer, easld):
                 require(path.is_file() and os.access(path, os.X_OK), f"not an executable file: {path}")
@@ -1451,53 +2059,88 @@ def run_capture_set(args):
                     require(file.read(4) == b"\x7fELF", f"not a native Linux executable: {path}")
             args.out.mkdir(mode=0o700)
             result = capture_set(box, viewer, easld, args.out)
-            pending = args.out / ".manifest.json"
-            save_json(pending, result)
-            pending.replace(args.out / "manifest.json")
-        except (AssertionError, ImportError, KeyError, OSError, ValueError, subprocess.SubprocessError,
-                KeyboardInterrupt) as error:
-            raise SystemExit(box.normalize(str(error))) from None
-    print(f"PASS: native X11 capture set in {args.out}")
+        # A print that fails or is interrupted fails the command, so a manifest appears only once PASS is out.
+        say(f"PASS: native X11 capture set in {args.out}")
+        with interrupts:
+            publish(args.out / "manifest.json", result)
+            interrupts.commit()
+    except (AssertionError, ImportError, KeyError, OSError, ValueError, subprocess.SubprocessError,
+            KeyboardInterrupt) as error:
+        raise SystemExit(box.normalize(str(error)) if box else str(error)) from None
+
+
+def record(args, proof, done, receipt, name):
+    """Run `proof` in a private sandbox, and publish `receipt` as `name` in a new output directory as soon as the
+    directory exists, whenever the proof calls `save`, and once the sandbox is gone, with `ok` or the failure."""
+
+    def save():
+        publish(args.out / name, receipt)
+
+    box, created = None, False
+    try:
+        with interrupts:
+            args.out.mkdir(mode=0o700)
+            created = True
+            save()
+        with scratch_dir() as temp, Sandbox(temp, args.out) as box:
+            proof(box, args.viewer.resolve(strict=True), args.easld.resolve(strict=True), receipt, save)
+        # A print that fails or is interrupted fails the proof, so `ok` is true only once PASS is out.
+        say(f"PASS: {done} in {args.out}")
+        receipt["ok"] = True
+        with interrupts:
+            save()
+            interrupts.commit()
+    except BaseException as error:
+        if not created:
+            raise
+        # A signal cannot interrupt this handler: the error it handles already stops the proof.
+        expected = isinstance(error, (AssertionError, OSError, ValueError, subprocess.SubprocessError,
+                                      KeyboardInterrupt))
+        failure = str(error) if expected else f"{type(error).__name__}: {error}"
+        receipt.update(ok=False, failure=box.normalize(failure) if box else failure)
+        save()
+        if expected:
+            raise SystemExit(receipt["failure"]) from None
+        raise
 
 
 def main():
-    def terminate(_signum, _frame):
-        raise KeyboardInterrupt("proof interrupted")
+    for signum in SIGNALS:
+        signal.signal(signum, interrupts.handle)
+    try:
+        run()
+    finally:
+        # Whether the proof passed or an error is leaving it, the exit handler removes the scratch directories that are
+        # left, and no signal may cut that short, so none raises from here on. This still runs while an error is handled.
+        interrupts.commit()
 
-    signal.signal(signal.SIGTERM, terminate)
+
+def run():
     parser = argparse.ArgumentParser(description=__doc__)
     for flag in ("viewer", "easld", "out"):
         parser.add_argument(f"--{flag}", type=Path, required=True)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--capture-set", action="store_true", help="capture six comparison screens instead of replaying")
     modes.add_argument("--drawer", action="store_true", help="replay the Needs-you drawer journey instead")
+    modes.add_argument("--perf", action="store_true", help="measure a 600-object pan and zoom against its budget")
     args = parser.parse_args()
     for flag in ("viewer", "easld", "out"):
         if not getattr(args, flag).is_absolute():
             parser.error(f"--{flag} must be an absolute path")
+    isolate()
     if args.capture_set:
         run_capture_set(args)
         return
+    if args.perf:
+        record(args, prove_perf, "600-object pan and zoom budget", {"ok": False}, "manifest.json")
+        return
     proof, done = ((prove_drawer, "Needs-you drawer journey") if args.drawer
                    else (prove, "native X11 screenshots and API receipt"))
-    args.out.mkdir(mode=0o700)
-    receipt = {"ok": False, "frames": {}, "viewers": {}, "timing": {
+    record(args, proof, done, {"ok": False, "frames": {}, "viewers": {}, "timing": {
         "first_verified_capture_ms": "viewer launch or input dispatch to first matching X11 window capture; includes capture and retry overhead",
         "viewer_board_get_ms": "viewer diagnostic for reading and decoding board.get",
         "before_board_get_ms / after_board_get_ms": "independent Unix socket round trip to board.get",
-    }}
-    with tempfile.TemporaryDirectory(prefix="easl-viewer-proof-", dir="/tmp") as temp:
-        box = Sandbox(Path(temp), args.out)
-        try:
-            proof(box, args.viewer.resolve(strict=True), args.easld.resolve(strict=True), receipt)
-        except (AssertionError, OSError, ValueError, subprocess.SubprocessError, KeyboardInterrupt) as error:
-            receipt["failure"] = box.normalize(str(error))
-            raise SystemExit(receipt["failure"]) from None
-        else:
-            receipt["ok"] = True
-        finally:
-            save_json(args.out / "receipt.json", receipt)
-    print(f"PASS: {done} in {args.out}")
+    }}, "receipt.json")
 
 
 if __name__ == "__main__":
