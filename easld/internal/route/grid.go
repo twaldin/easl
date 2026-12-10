@@ -57,14 +57,25 @@ func (t *tables) zeroed(count int) {
 	clear(t.usedDown)
 }
 
+// searchState is what a search knows of one (node, heading) state, its three fields side by side
+// so that a visit touches one cache line.
+type searchState struct {
+	// best is the cheapest cost found to the state, and parent the state before it on that route
+	// (-1 at a start).
+	best   float64
+	parent int32
+	// stamp is the generation of the search the entry belongs to when the state is waiting to be
+	// expanded, one more once it has been; an entry stamped otherwise is another search's.
+	stamp uint32
+}
+
 // scratch is the memory a grid works in, passed from grid to grid through spare: its tables,
 // zeroed for each grid, and what a search knows of each (node, heading) state, of which only
 // entries stamped with the search's generation are its own, so none need resetting.
 type scratch struct {
 	tables
-	best       []float64
-	parent     []int32
-	stamp      []uint32
+	states []searchState
+	// generation is even: a search's stamps are it and the odd number after.
 	generation uint32
 	// heap is the search's open list, kept for its capacity: each search starts it empty.
 	heap minHeap
@@ -93,12 +104,12 @@ func newScratch(count int) *scratch {
 	s := spare.s
 	spare.s = nil
 	spare.Unlock()
-	if s != nil && cap(s.stamp) >= states {
-		s.best, s.parent, s.stamp = s.best[:states], s.parent[:states], s.stamp[:states]
+	if s != nil && cap(s.states) >= states {
+		s.states = s.states[:states]
 		s.tables.zeroed(count)
 		return s
 	}
-	fresh := &scratch{tables: newTables(count), best: make([]float64, states), parent: make([]int32, states), stamp: make([]uint32, states)}
+	fresh := &scratch{tables: newTables(count), states: make([]searchState, states)}
 	if s != nil {
 		fresh.heap = s.heap
 	}
@@ -115,7 +126,7 @@ func (g *grid) release() {
 	}
 	spare.Lock()
 	defer spare.Unlock()
-	if spare.s != nil && cap(spare.s.stamp) >= cap(s.stamp) {
+	if spare.s != nil && cap(spare.s.states) >= cap(s.states) {
 		return
 	}
 	spare.s = s
@@ -464,36 +475,43 @@ func (g *grid) points(f *found) []Point {
 // search: the cheapest route from a start port's stub to a goal port's stub (A* over (node,
 // heading) states, reversing never allowed), within the query's window.
 func (g *grid) search(q gridQuery) *found {
-	g.generation++
+	g.generation += 2
 	if g.generation == 0 {
 		// Stamps past len, from searches on larger grids, are as stale.
-		clear(g.stamp[:cap(g.stamp)])
-		g.generation = 1
+		clear(g.states[:cap(g.states)])
+		g.generation = 2
 	}
 	gen := g.generation
-	goalAt := map[int][]int{}
+	// goalNodes[m] is the node of goal goalOf[m], in the goals' order.
+	var goalNodes, goalOf []int
 	var goalStubs []Point
 	for k, goal := range q.goals {
 		n, ok := g.index(goal.stub)
 		if !ok || g.nodeBlocked(n, &q) {
 			continue
 		}
-		goalAt[n] = append(goalAt[n], k)
+		goalNodes = append(goalNodes, n)
+		goalOf = append(goalOf, k)
 		goalStubs = append(goalStubs, goal.stub)
 	}
-	if len(goalAt) == 0 {
+	if len(goalNodes) == 0 {
 		return nil
 	}
 	estimate := func(x, y float64) float64 {
 		least := math.Inf(1)
 		for _, s := range goalStubs {
-			least = swiftMin(least, math.Abs(s.X-x)+math.Abs(s.Y-y))
+			if d := math.Abs(s.X-x) + math.Abs(s.Y-y); d < least {
+				least = d
+			}
 		}
 		return least
 	}
 	heap := &g.heap
 	heap.items = heap.items[:0]
-	startAt := map[int]int{}
+	states := g.states
+	nx := g.nx
+	// startAt: the start of each state a start port stubs at, the last port winning a state.
+	var startStates, startOf []int
 	for k, start := range q.starts {
 		n, ok := g.index(start.stub)
 		if !ok || g.nodeBlocked(n, &q) {
@@ -501,14 +519,12 @@ func (g *grid) search(q gridQuery) *found {
 		}
 		state := n*4 + start.heading
 		cost := start.cost + math.Abs(start.point.X-start.stub.X) + math.Abs(start.point.Y-start.stub.Y)
-		if g.stamp[state] == gen && g.best[state] <= cost {
+		if st := &states[state]; st.stamp-gen < 2 && st.best <= cost {
 			continue
 		}
-		g.stamp[state] = gen
-		g.best[state] = cost
-		g.parent[state] = -1
-		startAt[state] = k
-		heap.push(state, cost+estimate(g.xs[n%g.nx], g.ys[n/g.nx]))
+		states[state] = searchState{best: cost, parent: -1, stamp: gen}
+		startStates, startOf = append(startStates, state), append(startOf, k)
+		heap.push(state, cost+estimate(g.xs[n%nx], g.ys[n/nx]))
 	}
 	i0, i1, j0, j1 := q.window[0], q.window[1], q.window[2], q.window[3]
 	finishState, finishGoal, finishCost, finished := 0, 0, 0.0, false
@@ -517,26 +533,36 @@ func (g *grid) search(q gridQuery) *found {
 		if !ok {
 			break
 		}
-		cost := g.best[state]
+		node := &states[state]
+		cost := node.best
 		if finished && cost >= finishCost {
 			break
 		}
-		n := state / 4
-		heading := state % 4
-		if goals, ok := goalAt[n]; ok {
-			for _, k := range goals {
-				goal := q.goals[k]
-				turn := bendCost
-				if heading == (goal.heading+2)%4 {
-					turn = 0
-				}
-				total := cost + turn + goal.cost + math.Abs(goal.point.X-goal.stub.X) + math.Abs(goal.point.Y-goal.stub.Y)
-				if !finished || total < finishCost {
-					finishState, finishGoal, finishCost, finished = state, k, total, true
-				}
+		if node.stamp != gen {
+			// Expanded already, from a better entry of this state: expanding it again finds nothing.
+			continue
+		}
+		node.stamp = gen + 1
+		n := state >> 2
+		heading := state & 3
+		for m, goalNode := range goalNodes {
+			if goalNode != n {
+				continue
+			}
+			k := goalOf[m]
+			goal := q.goals[k]
+			turn := bendCost
+			if heading == (goal.heading+2)%4 {
+				turn = 0
+			}
+			total := cost + turn + goal.cost + math.Abs(goal.point.X-goal.stub.X) + math.Abs(goal.point.Y-goal.stub.Y)
+			if !finished || total < finishCost {
+				finishState, finishGoal, finishCost, finished = state, k, total, true
 			}
 		}
-		i, j := n%g.nx, n/g.nx
+		j := int(uint32(n) / uint32(nx))
+		i := n - j*nx
+		x, y := g.xs[i], g.ys[j]
 		for direction := range 4 {
 			if direction == (heading+2)%4 {
 				continue
@@ -555,13 +581,21 @@ func (g *grid) search(q gridQuery) *found {
 			if ni < i0 || ni > i1 || nj < j0 || nj > j1 {
 				continue
 			}
-			next := nj*g.nx + ni
+			next := nj*nx + ni
 			horizontal := direction%2 == 0
 			edge := min(n, next)
-			if g.edgeBlocked(edge, horizontal, &q) || g.nodeBlocked(next, &q) {
+			// Both checks pass an edge and node no obstacle covers when the query adds none.
+			covered := g.node[next]
+			if horizontal {
+				covered |= g.right[edge]
+			} else {
+				covered |= g.down[edge]
+			}
+			if (covered != 0 || len(q.extra) != 0) && (g.edgeBlocked(edge, horizontal, &q) || g.nodeBlocked(next, &q)) {
 				continue
 			}
-			length := math.Abs(g.xs[ni]-g.xs[i]) + math.Abs(g.ys[nj]-g.ys[j])
+			nextX, nextY := g.xs[ni], g.ys[nj]
+			length := math.Abs(nextX-x) + math.Abs(nextY-y)
 			factor := g.downFactor[edge]
 			if horizontal {
 				factor = g.rightFactor[edge]
@@ -581,8 +615,8 @@ func (g *grid) search(q gridQuery) *found {
 					step += float64(float64(length*narrowShareCost) * float64(used))
 				}
 				if horizontal {
-					if nj > 0 && g.usedDown[next] > 0 && g.usedDown[next-g.nx] > 0 {
-						step += float64(crossCost * float64(min(g.usedDown[next], g.usedDown[next-g.nx])))
+					if nj > 0 && g.usedDown[next] > 0 && g.usedDown[next-nx] > 0 {
+						step += float64(crossCost * float64(min(g.usedDown[next], g.usedDown[next-nx])))
 					}
 				} else if ni > 0 && g.usedRight[next] > 0 && g.usedRight[next-1] > 0 {
 					step += float64(crossCost * float64(min(g.usedRight[next], g.usedRight[next-1])))
@@ -590,29 +624,33 @@ func (g *grid) search(q gridQuery) *found {
 			}
 			nextCost := cost + step
 			nextState := next*4 + direction
-			if g.stamp[nextState] == gen && g.best[nextState] <= nextCost {
+			nextNode := &states[nextState]
+			if nextNode.stamp-gen < 2 && nextNode.best <= nextCost {
 				continue
 			}
-			g.stamp[nextState] = gen
-			g.best[nextState] = nextCost
-			g.parent[nextState] = int32(state)
-			heap.push(nextState, nextCost+estimate(g.xs[ni], g.ys[nj]))
+			*nextNode = searchState{best: nextCost, parent: int32(state), stamp: gen}
+			heap.push(nextState, nextCost+estimate(nextX, nextY))
 		}
 	}
 	if !finished {
 		return nil
 	}
-	states := []int{finishState}
-	for g.parent[states[len(states)-1]] >= 0 {
-		states = append(states, int(g.parent[states[len(states)-1]]))
+	route := []int{finishState}
+	for states[route[len(route)-1]].parent >= 0 {
+		route = append(route, int(states[route[len(route)-1]].parent))
 	}
-	start, ok := startAt[states[len(states)-1]]
-	if !ok {
+	start := -1
+	for m, state := range startStates {
+		if state == route[len(route)-1] {
+			start = startOf[m]
+		}
+	}
+	if start < 0 {
 		return nil
 	}
-	nodes := make([]int, len(states))
-	for k, s := range states {
-		nodes[len(states)-1-k] = s / 4
+	nodes := make([]int, len(route))
+	for k, s := range route {
+		nodes[len(route)-1-k] = s / 4
 	}
 	return &found{nodes: nodes, start: q.starts[start], goal: q.goals[finishGoal], cost: finishCost}
 }
