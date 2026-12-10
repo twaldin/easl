@@ -7,17 +7,30 @@ use std::{
     fmt, fs,
     io::{self, BufRead, BufReader},
     path::Path,
+    process::ExitStatus,
 };
 
 const REQUEST_ID: &str = "easl-viewer-board";
 const MAX_REPLY_BYTES: usize = 32 * 1024 * 1024;
 const READ_LIMIT: u64 = MAX_REPLY_BYTES as u64 + 1;
 
-#[cfg(unix)]
 #[path = "live.rs"]
 mod live;
-#[cfg(unix)]
-pub use live::follow_board;
+#[path = "relay.rs"]
+mod relay;
+pub use live::{Follower, follow_board};
+pub use relay::Relay;
+
+/// How the viewer reaches the host's API.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Link {
+    /// The host's own private socket.
+    #[cfg(unix)]
+    Socket(std::path::PathBuf),
+    /// A process whose stdin and stdout are the host's socket, such as
+    /// `ssh <host> nc -U -N <socket>`.
+    Relay(Relay),
+}
 
 #[derive(Debug)]
 pub enum BoardUpdate {
@@ -25,6 +38,8 @@ pub enum BoardUpdate {
     Revalidated,
     Closed,
     Unavailable(TransportError),
+    /// The link failed. A [`Follower`] link's last update.
+    Ended(TransportError),
 }
 
 #[derive(Debug)]
@@ -35,7 +50,6 @@ pub enum TransportError {
     },
     Json(serde_json::Error),
     InvalidSocket,
-    UnsupportedSocket,
     InvalidBoard,
     InvalidReply(&'static str),
     ReplyTooLarge,
@@ -47,6 +61,14 @@ pub enum TransportError {
     Server {
         code: String,
         message: String,
+    },
+    /// The link failed while a relay process carried it.
+    RelayEnded {
+        source: Box<TransportError>,
+        /// The relay's failing exit status, if it exited by itself.
+        exit: Option<ExitStatus>,
+        /// The last line the relay wrote to stderr.
+        said: Option<String>,
     },
 }
 
@@ -66,9 +88,6 @@ impl fmt::Display for TransportError {
             Self::InvalidSocket => {
                 f.write_str("live board requires an absolute, private Unix socket path")
             }
-            Self::UnsupportedSocket => f.write_str(
-                "local Unix sockets are unsupported on this platform; use a captured reply",
-            ),
             Self::InvalidBoard => f.write_str("live board id cannot be empty"),
             Self::InvalidReply(reason) => write!(f, "invalid board.get reply: {reason}"),
             Self::ReplyTooLarge => write!(f, "board.get reply exceeds {MAX_REPLY_BYTES} bytes"),
@@ -82,6 +101,16 @@ impl fmt::Display for TransportError {
             Self::Server { code, message } => {
                 write!(f, "host rejected request ({code}): {message}")
             }
+            Self::RelayEnded { source, exit, said } => {
+                write!(f, "{source}")?;
+                if let Some(exit) = exit {
+                    write!(f, "; relay {exit}")?;
+                }
+                if let Some(said) = said {
+                    write!(f, "; relay said: {said}")?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -91,6 +120,7 @@ impl Error for TransportError {
         match self {
             Self::Io { source, .. } => Some(source),
             Self::Json(source) => Some(source),
+            Self::RelayEnded { source, .. } => Some(source.as_ref()),
             _ => None,
         }
     }
@@ -206,13 +236,4 @@ pub fn read_reply(path: &Path, board: &str) -> Result<BoardSnapshot, TransportEr
         ));
     }
     Ok(snapshot)
-}
-
-#[cfg(not(unix))]
-pub async fn follow_board(
-    _socket: &Path,
-    _board: &str,
-    _updates: smol::channel::Sender<BoardUpdate>,
-) -> Result<(), TransportError> {
-    Err(TransportError::UnsupportedSocket)
 }

@@ -1,0 +1,79 @@
+name: desktop
+
+# Builds and tests the easl Next viewer (clients/desktop) natively: GPUI's Windows renderer cannot be cross-compiled
+# from Linux, so Windows builds on a Windows runner.
+on:
+  pull_request:
+    paths:
+      - "clients/desktop/**"
+      - ".github/workflows/desktop.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+    working-directory: clients/desktop
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    env:
+      # The static C runtime: the .exe runs without the Visual C++ redistributable. Tests share the flag, and so the build.
+      RUSTFLAGS: "-C target-feature=+crt-static"
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust from rust-toolchain.toml
+        run: |
+          rustup toolchain install
+          rustup show
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: clients/desktop
+      # Everything that builds on Windows: the viewer's unit tests, the contract, and the relay transport.
+      # live_transport.rs needs Unix sockets and compiles to nothing here.
+      - name: Test
+        run: cargo test --locked --release
+      - name: Build
+        run: cargo build --locked --release
+      - name: Check --help
+        run: ./target/release/easl-desktop.exe --help
+      - uses: actions/upload-artifact@v6
+        with:
+          name: easl-desktop-windows-x64
+          path: clients/desktop/target/release/easl-desktop.exe
+          if-no-files-found: error
+
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install GPUI's X11 and Wayland libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxkbcommon-x11-dev libxcb1-dev libwayland-dev libvulkan-dev
+      - name: Rust from rust-toolchain.toml
+        run: |
+          rustup toolchain install
+          rustup show
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: clients/desktop
+      # tests/prove_x11.py stays local: it needs unprivileged user namespaces, which Ubuntu 24.04 restricts.
+      - name: Test
+        run: cargo test --locked --release
+      - name: Build
+        run: cargo build --locked --release
+      - name: Check --help
+        run: ./target/release/easl-desktop --help
+      - uses: actions/upload-artifact@v6
+        with:
+          name: easl-desktop-linux-x64
+          path: clients/desktop/target/release/easl-desktop
+          if-no-files-found: error

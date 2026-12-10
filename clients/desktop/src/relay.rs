@@ -1,0 +1,522 @@
+//! A relay: a process whose stdin and stdout carry the host's API. `--ssh` builds the one the Mac
+//! app uses for remote boards (`RemoteHost.relayArguments`): the host's socket relayed by
+//! `ssh <target> nc -U -N <socket>`.
+
+use super::{TransportError, io_error};
+use smol::{
+    Timer, future,
+    io::{AsyncRead, AsyncReadExt, AsyncWrite},
+    process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio},
+};
+use std::{
+    future::Future,
+    io,
+    net::Ipv6Addr,
+    pin::Pin,
+    task::{Context, Poll},
+    time::Duration,
+};
+
+/// The host's socket unless `--host-socket` names another, in the remote `$HOME`.
+const HOST_SOCKET: &str = "~/.local/state/easl/easl.sock";
+/// Never prompt (there's no terminal to answer in), give up on an unreachable host in 10 s, and
+/// notice a dead link in 30 s instead of waiting for TCP.
+const SSH_OPTIONS: [&str; 8] = [
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    "ConnectTimeout=10",
+    "-o",
+    "ServerAliveInterval=10",
+    "-o",
+    "ServerAliveCountMax=3",
+];
+/// How long a relay that ended the link has to exit by itself, and then for its stderr to end.
+const GRACE: Duration = Duration::from_millis(500);
+/// The end of a relay's stderr kept for a diagnostic: room for ssh's last words, never a flood.
+const STDERR_TAIL: usize = 4096;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Relay {
+    program: String,
+    args: Vec<String>,
+}
+
+impl Relay {
+    /// `program` (normally `ssh`, found on `PATH`) relaying `target`'s socket over its stdio.
+    /// Without `host_socket`, the socket is the host's `~/.local/state/easl/easl.sock`; a `~/`
+    /// prefix is the remote `$HOME`.
+    pub fn ssh(program: &str, target: &str, host_socket: Option<&str>) -> Result<Self, String> {
+        check_target(target)?;
+        let socket = remote_path(host_socket.unwrap_or(HOST_SOCKET))?;
+        let mut args = vec!["-T".to_owned()];
+        args.extend(SSH_OPTIONS.map(str::to_owned));
+        args.extend(["--", target, "nc", "-U", "-N", &socket].map(str::to_owned));
+        Ok(Self {
+            program: program.to_owned(),
+            args,
+        })
+    }
+
+    /// A command line, split into words without a shell: whitespace separates words, `'…'` is
+    /// literal, and inside `"…"` only `\"` and `\\` are escapes. A backslash anywhere else is
+    /// literal, so Windows paths need no quotes.
+    pub fn command(line: &str) -> Result<Self, String> {
+        let mut words = split(line)?.into_iter();
+        let program = words.next().ok_or("relay command is empty")?;
+        if program.is_empty() {
+            return Err("relay command names no program: its first word is empty".into());
+        }
+        Ok(Self {
+            program,
+            args: words.collect(),
+        })
+    }
+
+    pub fn program(&self) -> &str {
+        &self.program
+    }
+
+    pub fn args(&self) -> &[String] {
+        &self.args
+    }
+
+    /// Runs `follow` over a new relay process, then ends and reaps the process, whatever the
+    /// outcome; dropping the future first kills it too. The relay's stderr is drained throughout,
+    /// so it can never stall on a full pipe. A failure names the relay's exit status, if it exited
+    /// by itself, and the last line it wrote to stderr.
+    pub(super) async fn run<F>(&self, follow: impl FnOnce(Pipe) -> F) -> Result<(), TransportError>
+    where
+        F: Future<Output = Result<(), TransportError>>,
+    {
+        let mut child = self.spawn().map_err(io_error("start relay"))?;
+        let pipe = Pipe {
+            stdout: child.stdout.take().expect("relay stdout is piped"),
+            stdin: child.stdin.take().expect("relay stdin is piped"),
+        };
+        let mut stderr = child.stderr.take().expect("relay stderr is piped");
+        let mut tail = Vec::new();
+        let stop = async {
+            // Its stdin closes with the pipe when `follow` returns.
+            let result = follow(pipe).await;
+            // A failed link gives a relay that ended it the time to exit and say why; one the
+            // viewer left ends now.
+            let exited = match result {
+                Ok(()) => None,
+                Err(_) => {
+                    future::or(async { child.status().await.ok() }, async {
+                        Timer::after(GRACE).await;
+                        None
+                    })
+                    .await
+                }
+            };
+            if exited.is_none() {
+                let _ = child.kill();
+            }
+            let _ = child.status().await;
+            (result, exited)
+        };
+        let (result, exited) = future::or(stop, async {
+            drain(&mut stderr, &mut tail).await;
+            future::pending().await
+        })
+        .await;
+        let Err(source) = result else {
+            return Ok(());
+        };
+        // The rest of stderr, unless something the relay started still holds it open.
+        future::or(drain(&mut stderr, &mut tail), async {
+            Timer::after(GRACE).await;
+        })
+        .await;
+        let exit = exited.filter(|status| !status.success());
+        let said = last_line(&tail);
+        if exit.is_none() && said.is_none() {
+            return Err(source);
+        }
+        Err(TransportError::RelayEnded {
+            source: Box::new(source),
+            exit,
+            said,
+        })
+    }
+
+    fn spawn(&self) -> io::Result<Child> {
+        let mut command = Command::new(&self.program);
+        command
+            .args(&self.args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        {
+            use smol::process::windows::CommandExt;
+            // CREATE_NO_WINDOW: a console relay such as ssh.exe must not open a window of its own.
+            command.creation_flags(0x0800_0000);
+        }
+        command.spawn()
+    }
+}
+
+/// The relay's stdout and stdin as one stream.
+pub(super) struct Pipe {
+    stdout: ChildStdout,
+    stdin: ChildStdin,
+}
+
+impl AsyncRead for Pipe {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stdout).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Pipe {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stdin).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stdin).poll_flush(cx)
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stdin).poll_close(cx)
+    }
+}
+
+/// Reads `stderr` to its end, keeping only its last `STDERR_TAIL` bytes in `tail`.
+async fn drain(stderr: &mut ChildStderr, tail: &mut Vec<u8>) {
+    let mut chunk = [0; 1024];
+    while let Ok(read @ 1..) = stderr.read(&mut chunk).await {
+        tail.extend_from_slice(&chunk[..read]);
+        tail.drain(..tail.len().saturating_sub(STDERR_TAIL));
+    }
+}
+
+fn last_line(tail: &[u8]) -> Option<String> {
+    String::from_utf8_lossy(tail)
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_owned)
+}
+
+/// An ssh target must be one word, not an option, with both parts of `user@host` present. Older
+/// ssh clients expand host names into shell commands in the user's ssh configuration
+/// (`RemoteHost.problem(withHost:)`). OpenSSH also takes an `ssh://` URI and percent-decodes its
+/// user after these checks, so nothing URI-like passes: no `/`, and no `:` outside a host that is
+/// an IPv6 address.
+fn check_target(target: &str) -> Result<(), String> {
+    if target.is_empty() {
+        return Err(
+            "ssh target is empty: pass a tailnet name, an ssh config alias or user@host".into(),
+        );
+    }
+    if target.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!(
+            "ssh target {target:?} isn't one host: a tailnet name, an ssh config alias or user@host has no spaces"
+        ));
+    }
+    if target.contains([
+        '"', '\'', '`', '$', '\\', ';', '&', '<', '>', '|', '(', ')', '{', '}',
+    ]) {
+        return Err(format!(
+            "ssh target {target:?} contains shell metacharacters"
+        ));
+    }
+    if target.starts_with('-') {
+        return Err(format!(
+            "ssh target {target} starts with -, which ssh would take for an option"
+        ));
+    }
+    let (user, host) = match target.rsplit_once('@') {
+        Some((user, host)) => (Some(user), host),
+        None => (None, target),
+    };
+    if target.contains('/')
+        || user.is_some_and(|user| user.contains(':'))
+        || (host.contains(':') && host.parse::<Ipv6Addr>().is_err())
+    {
+        return Err(format!(
+            "ssh target {target} looks like a URI or a path: pass a tailnet name, an ssh config alias, user@host or an IPv6 address"
+        ));
+    }
+    if user.is_some_and(str::is_empty) || host.is_empty() {
+        return Err(format!("ssh target {target} needs both parts of user@host"));
+    }
+    if host.starts_with('-') {
+        return Err(format!(
+            "ssh target {target} has a host part starting with -"
+        ));
+    }
+    Ok(())
+}
+
+/// `path` as one word of the remote shell command, which ssh joins with spaces for the host's
+/// shell to split again.
+fn remote_path(path: &str) -> Result<String, String> {
+    if path.is_empty() {
+        return Err("host socket is empty".into());
+    }
+    if path.chars().any(char::is_control) {
+        return Err(format!("host socket {path:?} contains a control character"));
+    }
+    if path.starts_with('-') {
+        return Err(format!(
+            "host socket {path} starts with -, which nc would take for an option"
+        ));
+    }
+    Ok(match path.strip_prefix("~/") {
+        Some(rest) => format!("\"$HOME\"/{}", quote(rest)),
+        None => quote(path),
+    })
+}
+
+/// `RemoteHost.quote`: a safe word as it is, anything else in single quotes.
+fn quote(word: &str) -> String {
+    if !word.is_empty()
+        && word
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"@%+=:,./-_".contains(&b))
+    {
+        return word.to_owned();
+    }
+    format!("'{}'", word.replace('\'', r"'\''"))
+}
+
+fn split(line: &str) -> Result<Vec<String>, String> {
+    let unterminated = |quote| format!("relay command has an unterminated {quote}");
+    let mut words = Vec::new();
+    let mut word: Option<String> = None;
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            c if c.is_whitespace() => words.extend(word.take()),
+            '\'' => {
+                let word = word.get_or_insert_default();
+                loop {
+                    match chars.next().ok_or_else(|| unterminated('\''))? {
+                        '\'' => break,
+                        c => word.push(c),
+                    }
+                }
+            }
+            '"' => {
+                let word = word.get_or_insert_default();
+                loop {
+                    match chars.next().ok_or_else(|| unterminated('"'))? {
+                        '"' => break,
+                        '\\' => match chars.next().ok_or_else(|| unterminated('"'))? {
+                            c @ ('"' | '\\') => word.push(c),
+                            c => word.extend(['\\', c]),
+                        },
+                        c => word.push(c),
+                    }
+                }
+            }
+            c => word.get_or_insert_default().push(c),
+        }
+    }
+    words.extend(word);
+    Ok(words)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OPTIONS: [&str; 9] = [
+        "-T",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=10",
+        "-o",
+        "ServerAliveInterval=10",
+        "-o",
+        "ServerAliveCountMax=3",
+    ];
+
+    fn ssh_args(target: &str, socket: &str) -> Vec<String> {
+        OPTIONS
+            .iter()
+            .chain(&["--", target, "nc", "-U", "-N", socket])
+            .map(|arg| arg.to_string())
+            .collect()
+    }
+
+    #[test]
+    fn ssh_relays_the_default_socket_in_the_remote_home() {
+        let relay = Relay::ssh("ssh", "tim@100.107.83.38", None).unwrap();
+        assert_eq!(relay.program(), "ssh");
+        assert_eq!(
+            relay.args(),
+            ssh_args(
+                "tim@100.107.83.38",
+                r#""$HOME"/.local/state/easl/easl.sock"#
+            )
+        );
+    }
+
+    #[test]
+    fn ssh_quotes_a_host_socket_so_the_remote_shell_reads_one_literal_word() {
+        for (socket, word) in [
+            ("/run/user/1000/easl.sock", "/run/user/1000/easl.sock"),
+            ("~/easl/easl.sock", r#""$HOME"/easl/easl.sock"#),
+            (
+                "~/Application Support/easl.sock",
+                r#""$HOME"/'Application Support/easl.sock'"#,
+            ),
+            ("~/it's.sock", r#""$HOME"/'it'\''s.sock'"#),
+            ("relative.sock", "relative.sock"),
+            ("~user/easl.sock", "'~user/easl.sock'"),
+            ("/tmp/x; rm -rf ~", "'/tmp/x; rm -rf ~'"),
+            ("/tmp/$(id)`id`", "'/tmp/$(id)`id`'"),
+            ("/tmp/'; id; '", r#"'/tmp/'\''; id; '\'''"#),
+            ("/tmp/a\"b|c&d>e", "'/tmp/a\"b|c&d>e'"),
+            ("~/", r#""$HOME"/''"#),
+        ] {
+            let relay = Relay::ssh("ssh", "host", Some(socket)).unwrap();
+            assert_eq!(relay.args(), ssh_args("host", word), "{socket}");
+        }
+    }
+
+    #[test]
+    fn ssh_refuses_a_host_socket_it_cannot_pass_as_one_word() {
+        for (socket, problem) in [
+            ("", "empty"),
+            ("/tmp/a\nid", "control character"),
+            ("/tmp/a\0b", "control character"),
+            ("/tmp/a\rb", "control character"),
+            ("-e/tmp/easl.sock", "starts with -"),
+        ] {
+            let error = Relay::ssh("ssh", "host", Some(socket)).unwrap_err();
+            assert!(error.contains(problem), "{socket:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn ssh_takes_one_host_and_never_an_option() {
+        for target in [
+            "deckbox",
+            "tim@deckbox",
+            "a@b@deckbox",
+            "deckbox.tail-net.ts.net",
+            "tim@100.107.83.38",
+            "tim@fd7a:115c:a1e0::1",
+            "::1",
+            "fd7a:115c:a1e0::273b:5327",
+            "tim@::1",
+        ] {
+            assert!(Relay::ssh("ssh", target, None).is_ok(), "{target}");
+        }
+        for (target, problem) in [
+            ("", "empty"),
+            ("-oProxyCommand=id", "starts with -"),
+            ("-", "starts with -"),
+            ("tim@-oProxyCommand=id", "host part starting with -"),
+            ("@deckbox", "both parts"),
+            ("tim@", "both parts"),
+            ("tim deckbox", "no spaces"),
+            ("deckbox\t", "no spaces"),
+            ("deck\nbox", "no spaces"),
+            ("deck\0box", "no spaces"),
+            ("deck\u{7f}box", "no spaces"),
+            ("deck\u{a0}box", "no spaces"),
+            ("deckbox;id", "metacharacters"),
+            ("$(id)", "metacharacters"),
+            ("`id`", "metacharacters"),
+            ("deck'box", "metacharacters"),
+            ("deck|box", "metacharacters"),
+            ("ssh://tim@deckbox", "URI"),
+            ("ssh://%2DoProxyCommand=id@deckbox", "URI"),
+            ("ssh://deckbox:2222", "URI"),
+            ("sftp://deckbox", "URI"),
+            ("deckbox/easl", "URI"),
+            ("urn:example:host", "URI"),
+            ("mailto:fixture@example.test", "URI"),
+            ("ssh:deckbox", "URI"),
+            ("ssh:user@host", "URI"),
+            ("deckbox:2222", "URI"),
+            ("tim:secret@deckbox", "URI"),
+            ("tim@[::1]", "URI"),
+            ("tim@fe80::1%eth0", "URI"),
+        ] {
+            let error = Relay::ssh("ssh", target, None).unwrap_err();
+            assert!(error.contains(problem), "{target:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn relay_command_splits_words_without_a_shell() {
+        for (line, words) in [
+            (
+                "wsl.exe -e nc -U -N /home/u/.local/state/easl/easl.sock",
+                &[
+                    "wsl.exe",
+                    "-e",
+                    "nc",
+                    "-U",
+                    "-N",
+                    "/home/u/.local/state/easl/easl.sock",
+                ][..],
+            ),
+            (
+                r"C:\Windows\System32\wsl.exe   -e  nc",
+                &[r"C:\Windows\System32\wsl.exe", "-e", "nc"],
+            ),
+            (
+                r#""C:\Program Files\relay.exe" --socket '/home/u/my state/easl.sock'"#,
+                &[
+                    r"C:\Program Files\relay.exe",
+                    "--socket",
+                    "/home/u/my state/easl.sock",
+                ],
+            ),
+            (
+                r#"relay "say \"hi\" \\ there" a"b c"d '' "it's""#,
+                &["relay", r#"say "hi" \ there"#, "ab cd", "", "it's"],
+            ),
+            ("relay $HOME;id|cat `x`", &["relay", "$HOME;id|cat", "`x`"]),
+            ("nc -U ''", &["nc", "-U", ""]),
+            (" \t relay\n", &["relay"]),
+        ] {
+            let relay = Relay::command(line).unwrap();
+            assert_eq!(relay.program(), words[0], "{line}");
+            assert_eq!(relay.args(), &words[1..], "{line}");
+        }
+        for (line, problem) in [
+            ("", "empty"),
+            ("   ", "empty"),
+            ("''", "names no program"),
+            (r#""" -U"#, "names no program"),
+            ("relay 'open", "unterminated '"),
+            (r#"relay "open"#, "unterminated \""),
+            (r#"relay "open\"#, "unterminated \""),
+        ] {
+            let error = Relay::command(line).unwrap_err();
+            assert!(error.contains(problem), "{line:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn the_last_line_of_stderr_names_a_failure() {
+        assert_eq!(
+            last_line(b"Warning: added host\r\nssh: connect to host deckbox port 22: Connection refused\r\n\r\n")
+                .as_deref(),
+            Some("ssh: connect to host deckbox port 22: Connection refused")
+        );
+        assert_eq!(last_line(b" \n\n"), None);
+    }
+}

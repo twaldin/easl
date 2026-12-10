@@ -1,0 +1,3 @@
+[env]
+# Load fontconfig at run time, so a Linux build needs neither pkg-config nor fontconfig's headers.
+RUST_FONTCONFIG_DLOPEN = "1"

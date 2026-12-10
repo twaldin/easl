@@ -1,0 +1,522 @@
+//! The relay transport (`--ssh`, `--relay`) on every platform. This binary is its own harness
+//! (`harness = false`): run with `RELAY_HOST` set, it is the relay process a test spawns, so no
+//! test needs a shell or another program. As a relay it reports its pid and arguments to the
+//! test, then carries its stdin and stdout to the test's host socket and back, like `nc -U -N`.
+
+use easl_desktop::{BoardUpdate, Follower, Link, Relay, Scene, TransportError, follow_board};
+use serde_json::{Value, json};
+use smol::{
+    Task, Timer,
+    channel::Receiver,
+    future,
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream},
+};
+use std::{
+    env,
+    future::Future,
+    io::{self, Write},
+    net,
+    panic::{self, AssertUnwindSafe},
+    path::Path,
+    process::ExitCode,
+    thread,
+    time::{Duration, Instant},
+};
+
+const BOARD: &str = "brd_relay";
+const GET_ID: &str = "easl-viewer-board";
+/// The test's host, where a relay process connects.
+const RELAY_HOST: &str = "EASL_DESKTOP_TEST_RELAY_HOST";
+/// How long a `--linger` relay runs on after its host hangs up.
+const LINGER: Duration = Duration::from_millis(300);
+
+const TESTS: &[(&str, fn(&TcpListener))] = &[
+    (
+        "follows_a_board_through_a_relay_and_ends_it_when_the_viewer_leaves",
+        follows_a_board_through_a_relay_and_ends_it_when_the_viewer_leaves,
+    ),
+    (
+        "dropping_a_link_kills_its_relay",
+        dropping_a_link_kills_its_relay,
+    ),
+    (
+        "a_relay_that_exits_disconnects_with_its_status_and_last_words",
+        a_relay_that_exits_disconnects_with_its_status_and_last_words,
+    ),
+    (
+        "retry_starts_a_fresh_relay_that_recovers_the_board",
+        retry_starts_a_fresh_relay_that_recovers_the_board,
+    ),
+    (
+        "a_flood_on_stderr_cannot_stall_the_relay",
+        a_flood_on_stderr_cannot_stall_the_relay,
+    ),
+    (
+        "ssh_arguments_reach_the_relay_as_built",
+        ssh_arguments_reach_the_relay_as_built,
+    ),
+    (
+        "a_relay_that_cannot_start_says_so",
+        a_relay_that_cannot_start_says_so,
+    ),
+    (
+        "stopping_kills_and_reaps_a_relay_that_ignores_the_end_of_its_input",
+        stopping_kills_and_reaps_a_relay_that_ignores_the_end_of_its_input,
+    ),
+    (
+        "a_new_link_waits_until_the_last_relay_is_reaped_however_late_it_exits",
+        a_new_link_waits_until_the_last_relay_is_reaped_however_late_it_exits,
+    ),
+    (
+        "repeated_retries_start_one_replacement",
+        repeated_retries_start_one_replacement,
+    ),
+];
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if let Ok(host) = env::var(RELAY_HOST) {
+        return relay(&host, args);
+    }
+    let listener = net::TcpListener::bind("127.0.0.1:0").unwrap();
+    // SAFETY: this is the only thread. Binding std's listener starts none, and smol's reactor
+    // starts only once the listener joins it below. Every relay a test spawns inherits the address.
+    unsafe { env::set_var(RELAY_HOST, listener.local_addr().unwrap().to_string()) };
+    let listener = TcpListener::try_from(listener).unwrap();
+
+    let filters: Vec<_> = args.iter().filter(|arg| !arg.starts_with('-')).collect();
+    let tests: Vec<_> = TESTS
+        .iter()
+        .filter(|(name, _)| filters.is_empty() || filters.iter().any(|f| name.contains(f.as_str())))
+        .collect();
+    println!("\nrunning {} tests", tests.len());
+    let mut failed = Vec::new();
+    for (name, test) in &tests {
+        let passed = panic::catch_unwind(AssertUnwindSafe(|| test(&listener))).is_ok();
+        println!("test {name} ... {}", if passed { "ok" } else { "FAILED" });
+        if !passed {
+            failed.push(name);
+        }
+    }
+    println!(
+        "\ntest result: {}. {} passed; {} failed\n",
+        if failed.is_empty() { "ok" } else { "FAILED" },
+        tests.len() - failed.len(),
+        failed.len(),
+    );
+    if failed.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(101)
+    }
+}
+
+/// The relay process. `--hold` keeps it running after its stdin ends, so only a kill ends it;
+/// `--linger` keeps it running for `LINGER` after its host hangs up; `--flood-stderr` first writes
+/// more to stderr than a pipe holds. It exits 3 once the host hangs up.
+fn relay(host: &str, args: Vec<String>) -> ExitCode {
+    let mut upstream = net::TcpStream::connect(host).unwrap();
+    let hello = json!({"pid": std::process::id(), "args": args});
+    writeln!(upstream, "{hello}").unwrap();
+    if args.iter().any(|arg| arg == "--flood-stderr") {
+        io::stderr().write_all(&vec![b'.'; 1 << 20]).unwrap();
+        eprintln!();
+    }
+    let hold = args.iter().any(|arg| arg == "--hold");
+    let requests = upstream.try_clone().unwrap();
+    thread::spawn(move || {
+        pump(io::stdin(), &requests);
+        if !hold {
+            let _ = requests.shutdown(net::Shutdown::Write);
+        }
+    });
+    pump(&upstream, io::stdout());
+    eprintln!("relay: the host hung up");
+    if args.iter().any(|arg| arg == "--linger") {
+        thread::sleep(LINGER);
+    }
+    ExitCode::from(3)
+}
+
+/// Copies `from` to `to` one read at a time. Not `io::copy`: on Linux it splices a socket into a
+/// pipe, holding the pipe while it waits on the socket, so the viewer's reads of that pipe would
+/// wait too.
+fn pump(mut from: impl io::Read, mut to: impl Write) {
+    let mut chunk = [0; 8192];
+    while let Ok(read @ 1..) = from.read(&mut chunk) {
+        if to
+            .write_all(&chunk[..read])
+            .and_then(|()| to.flush())
+            .is_err()
+        {
+            return;
+        }
+    }
+}
+
+fn helper(flags: &[&str]) -> Relay {
+    let exe = env::current_exe().unwrap().display().to_string();
+    assert!(!exe.contains('\''), "test binary path {exe:?} has a quote");
+    Relay::command(&format!("'{exe}' relay {}", flags.join(" "))).unwrap()
+}
+
+struct Peer {
+    wire: BufReader<TcpStream>,
+    pid: u32,
+    args: Vec<String>,
+}
+
+impl Peer {
+    async fn accept(listener: &TcpListener) -> Self {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut wire = BufReader::new(stream);
+        let hello = read(&mut wire).await;
+        Self {
+            wire,
+            pid: hello["pid"].as_u64().unwrap() as u32,
+            args: serde_json::from_value(hello["args"].clone()).unwrap(),
+        }
+    }
+
+    async fn send(&mut self, message: Value) {
+        let mut line = serde_json::to_vec(&message).unwrap();
+        line.push(b'\n');
+        self.wire.get_mut().write_all(&line).await.unwrap();
+    }
+
+    async fn subscribe(&mut self) {
+        let request = read(&mut self.wire).await;
+        assert_eq!(request["method"], "events.subscribe");
+        assert_eq!(request["params"]["board"], BOARD);
+        self.send(json!({"id": request["id"], "ok": true, "result": {}}))
+            .await;
+    }
+
+    async fn expect_get(&mut self) {
+        let request = read(&mut self.wire).await;
+        assert_eq!(request["id"], GET_ID);
+        assert_eq!(request["method"], "board.get");
+        assert_eq!(request["params"], json!({"board": BOARD}));
+    }
+
+    async fn snapshot(&mut self, revision: u64) {
+        self.send(json!({"id": GET_ID, "ok": true, "result": {
+            "board": BOARD, "root": "/fixture", "revision": revision, "objects": []
+        }}))
+        .await;
+    }
+
+    async fn load(&mut self, updates: &Receiver<BoardUpdate>, revision: u64) {
+        self.subscribe().await;
+        self.expect_get().await;
+        self.snapshot(revision).await;
+        assert_eq!(next_scene(updates).await.revision, revision);
+    }
+
+    /// The relay's end of the host socket closes, as only its exit does for a relay that holds on.
+    async fn expect_gone(mut self) {
+        let mut rest = Vec::new();
+        match self.wire.read_to_end(&mut rest).await {
+            Ok(_) => assert!(rest.is_empty(), "relay sent more: {rest:?}"),
+            Err(error) => assert!(
+                matches!(
+                    error.kind(),
+                    io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+                ),
+                "{error}"
+            ),
+        }
+        assert_reaped(self.pid).await;
+    }
+}
+
+async fn read(wire: &mut BufReader<TcpStream>) -> Value {
+    let mut line = String::new();
+    wire.read_line(&mut line).await.unwrap();
+    assert!(line.ends_with('\n'), "missing line: {line:?}");
+    serde_json::from_str(&line).unwrap()
+}
+
+/// Whether relay `pid` has exited and been reaped: a zombie keeps its `/proc` entry until its
+/// parent reaps it. Other platforms cannot tell here, so they count it as reaped.
+fn reaped(pid: u32) -> bool {
+    !cfg!(target_os = "linux") || !Path::new(&format!("/proc/{pid}")).exists()
+}
+
+async fn assert_reaped(pid: u32) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !reaped(pid) {
+        assert!(Instant::now() < deadline, "relay {pid} was not reaped");
+        Timer::after(Duration::from_millis(10)).await;
+    }
+}
+
+fn follow(relay: &Relay) -> (Receiver<BoardUpdate>, Task<Result<(), TransportError>>) {
+    let (tx, rx) = smol::channel::bounded(4);
+    let link = Link::Relay(relay.clone());
+    (
+        rx,
+        smol::spawn(async move { follow_board(&link, BOARD, tx).await }),
+    )
+}
+
+fn follower(relay: Relay) -> Follower {
+    Follower::new(Link::Relay(relay), BOARD.to_owned())
+}
+
+/// What the viewer does for each link: it runs the worker to its end.
+fn start(follower: &mut Follower) -> (Receiver<BoardUpdate>, Task<()>) {
+    let (updates, worker) = follower.connect();
+    (updates, smol::spawn(worker))
+}
+
+fn within_deadline(scenario: impl Future<Output = ()>) {
+    smol::block_on(future::or(
+        async {
+            Timer::after(Duration::from_secs(20)).await;
+            panic!("relay transport did not complete the scripted exchange");
+        },
+        scenario,
+    ));
+}
+
+async fn next_scene(updates: &Receiver<BoardUpdate>) -> Scene {
+    match updates.recv().await.unwrap() {
+        BoardUpdate::Sample(scene) => scene,
+        other => panic!("expected a sample, got {other:?}"),
+    }
+}
+
+fn follows_a_board_through_a_relay_and_ends_it_when_the_viewer_leaves(listener: &TcpListener) {
+    within_deadline(async {
+        let (updates, worker) = follow(&helper(&["--hold"]));
+        let mut peer = Peer::accept(listener).await;
+        assert_eq!(peer.args, ["relay", "--hold"]);
+        peer.load(&updates, 1).await;
+        peer.send(json!({"event": "object.updated", "board": BOARD, "data": {}}))
+            .await;
+        peer.expect_get().await;
+        peer.snapshot(2).await;
+        assert_eq!(next_scene(&updates).await.revision, 2);
+        drop(updates);
+        worker.await.unwrap();
+        peer.expect_gone().await;
+    });
+}
+
+fn dropping_a_link_kills_its_relay(listener: &TcpListener) {
+    within_deadline(async {
+        let (updates, worker) = follow(&helper(&["--hold"]));
+        let mut peer = Peer::accept(listener).await;
+        peer.load(&updates, 1).await;
+        drop(worker);
+        peer.expect_gone().await;
+        assert!(updates.recv().await.is_err());
+    });
+}
+
+fn a_relay_that_exits_disconnects_with_its_status_and_last_words(listener: &TcpListener) {
+    within_deadline(async {
+        let (updates, worker) = follow(&helper(&[]));
+        let mut peer = Peer::accept(listener).await;
+        peer.load(&updates, 1).await;
+        let pid = peer.pid;
+        drop(peer);
+        let error = worker.await.unwrap_err();
+        let TransportError::RelayEnded { exit, said, .. } = &error else {
+            panic!("expected the relay's diagnostic, got {error:?}");
+        };
+        assert_eq!(exit.and_then(|status| status.code()), Some(3), "{error}");
+        assert_eq!(said.as_deref(), Some("relay: the host hung up"));
+        let message = error.to_string();
+        assert!(
+            message.starts_with("read board stream: ")
+                && message.ends_with("; relay said: relay: the host hung up"),
+            "{message}"
+        );
+        assert!(
+            updates.recv().await.is_err(),
+            "a disconnect must leave the last sample in place"
+        );
+        assert_reaped(pid).await;
+    });
+}
+
+fn retry_starts_a_fresh_relay_that_recovers_the_board(listener: &TcpListener) {
+    within_deadline(async {
+        let relay = helper(&[]);
+        let (updates, worker) = follow(&relay);
+        let mut peer = Peer::accept(listener).await;
+        peer.load(&updates, 5).await;
+        let first = peer.pid;
+        drop(peer);
+        assert!(worker.await.is_err());
+
+        // R follows the same relay again, in a new process.
+        let (updates, worker) = follow(&relay);
+        let mut peer = Peer::accept(listener).await;
+        assert_ne!(peer.pid, first);
+        peer.load(&updates, 7).await;
+        drop(updates);
+        worker.await.unwrap();
+    });
+}
+
+fn a_flood_on_stderr_cannot_stall_the_relay(listener: &TcpListener) {
+    within_deadline(async {
+        let (updates, worker) = follow(&helper(&["--flood-stderr"]));
+        let mut peer = Peer::accept(listener).await;
+        peer.load(&updates, 1).await;
+        drop(peer);
+        let error = worker.await.unwrap_err().to_string();
+        assert!(
+            error.ends_with("; relay said: relay: the host hung up"),
+            "{error}"
+        );
+    });
+}
+
+fn ssh_arguments_reach_the_relay_as_built(listener: &TcpListener) {
+    within_deadline(async {
+        let exe = env::current_exe().unwrap().display().to_string();
+        let relay = Relay::ssh(
+            &exe,
+            "tester@fixture-host",
+            Some("~/easl state/it's \"here\".sock"),
+        )
+        .unwrap();
+        let (updates, worker) = follow(&relay);
+        let mut peer = Peer::accept(listener).await;
+        assert_eq!(
+            peer.args,
+            [
+                "-T",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=10",
+                "-o",
+                "ServerAliveInterval=10",
+                "-o",
+                "ServerAliveCountMax=3",
+                "--",
+                "tester@fixture-host",
+                "nc",
+                "-U",
+                "-N",
+                r#""$HOME"/'easl state/it'\''s "here".sock'"#,
+            ]
+        );
+        peer.load(&updates, 1).await;
+        drop(updates);
+        worker.await.unwrap();
+    });
+}
+
+fn a_relay_that_cannot_start_says_so(_: &TcpListener) {
+    within_deadline(async {
+        let (_updates, worker) =
+            follow(&Relay::command("easl-desktop-test-no-such-relay").unwrap());
+        let error = worker.await.unwrap_err();
+        assert!(
+            matches!(&error, TransportError::Io { action: "start relay", source } if source.kind() == io::ErrorKind::NotFound),
+            "{error:?}"
+        );
+    });
+}
+
+/// The viewer's window closing: it drops its updates, then waits for the link to stop before it
+/// quits. A relay that runs on after its input ends must still be gone by then.
+fn stopping_kills_and_reaps_a_relay_that_ignores_the_end_of_its_input(listener: &TcpListener) {
+    within_deadline(async {
+        let mut follower = follower(helper(&["--hold"]));
+        let (updates, worker) = start(&mut follower);
+        let mut peer = Peer::accept(listener).await;
+        peer.load(&updates, 1).await;
+        drop(updates);
+        follower.stopped().await;
+        assert!(reaped(peer.pid), "relay {} outlived its link", peer.pid);
+        worker.await;
+        peer.expect_gone().await;
+    });
+}
+
+fn a_new_link_waits_until_the_last_relay_is_reaped_however_late_it_exits(listener: &TcpListener) {
+    within_deadline(async {
+        let mut follower = follower(helper(&["--linger"]));
+        let (updates, worker) = start(&mut follower);
+        let mut peer = Peer::accept(listener).await;
+        peer.load(&updates, 1).await;
+        // A reply nobody asked for fails the link, and the host hangs up. The relay runs on for
+        // LINGER, and the link gives it that long to exit by itself and say why.
+        peer.send(json!({"id": "unasked", "ok": true, "result": {}}))
+            .await;
+        let last = peer.pid;
+        drop(peer);
+        let hung_up = Instant::now();
+
+        let (next_updates, next_worker) = start(&mut follower);
+        let mut peer = Peer::accept(listener).await;
+        let waited = hung_up.elapsed();
+        assert!(
+            reaped(last),
+            "relay {last} was not reaped before the next one started"
+        );
+        assert!(
+            waited >= LINGER,
+            "the next relay started {waited:?} after the hang-up"
+        );
+        assert!(matches!(
+            updates.recv().await,
+            Ok(BoardUpdate::Ended(TransportError::RelayEnded { .. }))
+        ));
+        worker.await;
+        peer.load(&next_updates, 2).await;
+        drop(next_updates);
+        next_worker.await;
+        peer.expect_gone().await;
+    });
+}
+
+/// R pressed again and again before the first replacement starts: every link it replaced before it
+/// started never starts.
+fn repeated_retries_start_one_replacement(listener: &TcpListener) {
+    within_deadline(async {
+        let mut follower = follower(helper(&["--hold"]));
+        let (updates, first) = start(&mut follower);
+        let mut peer = Peer::accept(listener).await;
+        peer.load(&updates, 1).await;
+        let replaced = peer.pid;
+        drop(updates);
+        let (updates, second) = follower.connect();
+        drop(updates);
+        let (updates, third) = follower.connect();
+        drop(updates);
+        let (updates, last) = follower.connect();
+        let workers = [second, third, last].map(smol::spawn);
+
+        let mut peer = Peer::accept(listener).await;
+        assert!(
+            reaped(replaced),
+            "relay {replaced} was not reaped before its replacement started"
+        );
+        peer.load(&updates, 2).await;
+        future::or(
+            async {
+                listener.accept().await.unwrap();
+                panic!("a second replacement started");
+            },
+            async {
+                Timer::after(Duration::from_millis(300)).await;
+            },
+        )
+        .await;
+        drop(updates);
+        first.await;
+        for worker in workers {
+            worker.await;
+        }
+        peer.expect_gone().await;
+    });
+}

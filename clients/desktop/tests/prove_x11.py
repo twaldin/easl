@@ -1649,6 +1649,238 @@ def prove_drawer(box, viewer, easld, receipt, save):
         receipt["drawer"] = dict(viewer_requests=methods, host_revisions=revisions, board_unchanged_by_viewer=True)
 
 
+SSH_TARGET = "proof@remote-host"
+# What the viewer must pass ssh before the socket's word: RemoteHost.relayArguments' options, then `nc -U -N`.
+SSH_ARGS = ["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=10",
+            "-o", "ServerAliveCountMax=3", "--", SSH_TARGET, "nc", "-U", "-N"]
+SSH_QUOTED_SOCKET = "~/easl state/it's.sock"
+# The socket's word in the remote command, without --host-socket and with SSH_QUOTED_SOCKET.
+SSH_SOCKET_WORDS = {None: '"$HOME"/.local/state/easl/easl.sock',
+                    SSH_QUOTED_SOCKET: "\"$HOME\"/'easl state/it'\\''s.sock'"}
+FAKE_SSH = r'''
+"""ssh for the --ssh proof. It records how the viewer ran it, with every relay that ran before it and still has a
+process, even an unreaped one, and requires the exact arguments the viewer must pass. Then it has a shell split the
+remote command, as sshd has the host's login shell do, and relays stdin and stdout to the socket that command names, as
+`nc -U` does. Unlike `nc -N`, it keeps the socket open once stdin ends, so that only the viewer can end it. Each request
+the viewer sends is recorded too."""
+import json
+import os
+import select
+import socket
+import subprocess
+import sys
+from pathlib import Path
+
+config = json.loads((Path(__file__).parent / "ssh.json").read_text())
+args = sys.argv[1:]
+calls = Path(config["calls"])
+earlier = [json.loads(line)["pid"] for line in calls.read_text().splitlines()] if calls.exists() else []
+with calls.open("a") as log:
+    log.write(json.dumps(dict(pid=os.getpid(), args=args,
+                              running=[pid for pid in earlier if Path(f"/proc/{pid}").exists()])) + "\n")
+
+
+def refuse(problem):
+    print(f"fake ssh: {problem}", file=sys.stderr, flush=True)
+    sys.exit(255)
+
+
+if args[:-1] != config["prefix"] or args[-1] not in config["sockets"]:
+    refuse(f"unexpected arguments {args!r}")
+# sshd joins the words after the target with spaces for the shell to split again.
+command = " ".join(args[len(config["prefix"]) - 3:])
+words = subprocess.run(["/bin/sh", "-c", 'printf "%s\\0" ' + command], env=dict(HOME=config["home"], PATH=os.defpath),
+                       capture_output=True, check=True).stdout.split(b"\0")[:-1]
+path = config["sockets"][args[-1]]
+if words != [b"nc", b"-U", b"-N", os.fsencode(path)]:
+    refuse(f"the host's shell read {words!r}")
+host = socket.socket(socket.AF_UNIX)
+host.connect(path)
+reading, pending = True, b""
+while True:
+    ready = select.select([host, 0] if reading else [host], [], [])[0]
+    if 0 in ready:
+        chunk = os.read(0, 65536)
+        if chunk:
+            *lines, pending = (pending + chunk).split(b"\n")
+            with open(config["traffic"], "a") as log:
+                for line in lines:
+                    log.write(json.dumps(dict(pid=os.getpid(), request=json.loads(line))) + "\n")
+            host.sendall(chunk)
+        else:
+            reading = False
+    if host in ready:
+        chunk = host.recv(65536)
+        if not chunk:
+            break
+        view = memoryview(chunk)
+        while view:
+            view = view[os.write(1, view):]
+'''
+
+
+def prove_ssh(box, viewer, easld, receipt, save):
+    """Open the synthetic board with `--ssh`, through a fake `ssh` first on the viewer's PATH that relays to a private
+    easld and outlives the end of its input: a live load and a host edit, the relay's death, R, a quoted --host-socket,
+    and R pressed three times on an unavailable board. No relay may start while an earlier one still has a process, and
+    each viewer must have killed and reaped its relay by the time it exits."""
+    remote = box.scratch / "remote"
+    endpoint = remote / ".local" / "state" / "easl" / "easl.sock"
+    endpoint.parent.mkdir(mode=0o700, parents=True)
+    quoted = remote / "easl state" / "it's.sock"
+    quoted.parent.mkdir(mode=0o700)
+    quoted.symlink_to(endpoint)
+    root = box.scratch / "board"
+    root.mkdir()
+    board = seed(box.home, root)
+    box.identities[board] = "<board>"
+    bin_dir = box.scratch / "bin"
+    bin_dir.mkdir(mode=0o700)
+    calls, traffic = box.scratch / "ssh-calls.jsonl", box.scratch / "ssh-traffic.jsonl"
+    save_json(bin_dir / "ssh.json", dict(calls=str(calls), traffic=str(traffic), home=str(remote), prefix=SSH_ARGS,
+                                         sockets={SSH_SOCKET_WORDS[None]: str(endpoint),
+                                                  SSH_SOCKET_WORDS[SSH_QUOTED_SOCKET]: str(quoted)}))
+    fake_ssh = bin_dir / "ssh"
+    fake_ssh.write_text(f"#!{sys.executable}{FAKE_SSH}", encoding="utf-8")
+    fake_ssh.chmod(0o700)
+
+    def relays():
+        return [json.loads(line) for line in calls.read_text().splitlines()] if calls.exists() else []
+
+    def gone(*pids):
+        for pid in pids:
+            require(not Path(f"/proc/{pid}").exists(), f"relay {pid} is still running or unreaped")
+
+    with ExitStack() as stack:
+        stack.enter_context(box.daemon("easld", easld, endpoint))
+        require(rpc(endpoint, "system.ping") == {"version": 2, "app": "easl"}, "expected easld API v2")
+        require(rpc(endpoint, "board.open", root=str(root))["board"] == board, "easld did not open the fixture")
+        snapshot = rpc(endpoint, "board.get", board=board)
+        require(fields(snapshot) == fields(dict(board=board, root=str(root), revision=REVISION, objects=CARDS)),
+                "easld did not load the fixture")
+        display, viewer_env = software_display(box, stack)
+        env = dict(viewer_env, PATH=f"{bin_dir}:{os.defpath}")
+
+        def edit(current):
+            """Move the archived question, which the viewer hides, so that only the revision shows the edit."""
+            row = next(o for o in current["objects"] if o["id"] == "obj_archived")
+            rpc(endpoint, "object.update", id=row["id"], rev=row["rev"], frame=dict(x=row["frame"]["x"] + 1))
+            edited = rpc(endpoint, "board.get", board=board)
+            require(edited["revision"] > current["revision"], "host did not advance the board")
+            return edited
+
+        def live(window, stale=False):
+            def check(image):
+                return dict(**scene(1)(image), **footer(window, image, stale))
+            return check
+
+        # Each exits 2 before it opens a window or starts ssh; a window would keep it running past `run`'s timeout.
+        for target, problem in (("-oProxyCommand=false", b"starts with -"), ("ssh:deckbox", b"URI"),
+                                ("urn:example:host", b"URI"), ("mailto:fixture@example.test", b"URI")):
+            refused = box.run(viewer, "--ssh", target, "--board", board, env=env)
+            require(refused.returncode == 2 and problem in refused.stderr and not relays(),
+                    f"viewer did not refuse the ssh target {target}: {refused}")
+
+        stats = receipt["viewers"]["ssh"] = {"expected_failures": 1}
+        started = time.monotonic()
+        with box.child("ssh-viewer", viewer, "--ssh", SSH_TARGET, "--board", board, env=env) as (proc, log):
+            def loaded(revision):
+                require(f"board.get loaded board={board} revision={revision} objects={len(CARDS)} " in log.read_text(),
+                        f"viewer did not load revision {revision}")
+
+            window = Window(box, display, proc)
+            frame(window, receipt, "ssh-01-live", live(window), started)
+            loaded(snapshot["revision"])
+            first = relays()
+            require([call["args"] for call in first] == [SSH_ARGS + [SSH_SOCKET_WORDS[None]]],
+                    f"viewer ran ssh as {first}")
+            edited = edit(snapshot)
+            until("live edit over ssh", proc, lambda: loaded(edited["revision"]))
+
+            started = time.monotonic()
+            os.kill(first[0]["pid"], signal.SIGKILL)
+            frame(window, receipt, "ssh-02-relay-killed", live(window, stale=True), started)
+            until("killed relay reaped", proc, lambda: gone(first[0]["pid"]))
+            until("disconnect diagnostic", proc, lambda: require(
+                re.search(r"^board stream failed: read board stream: .*; relay signal: 9\b", log.read_text(), re.M),
+                "the disconnect does not name the relay's signal"))
+            latest = edit(edited)
+            require(len(relays()) == 1, "viewer started another relay without R")
+
+            started = time.monotonic()
+            window.xdo("key", "r")
+            frame(window, receipt, "ssh-03-live-after-retry", live(window), started)
+            until("retry over ssh", proc, lambda: loaded(latest["revision"]))
+            retried = relays()
+            require(len(retried) == 2 and retried[1]["args"] == retried[0]["args"] and
+                    retried[1]["pid"] != retried[0]["pid"], f"R did not start one new relay: {retried}")
+            window.quit()
+            gone(*(call["pid"] for call in relays()))
+            loads, failures = status(log, stats)
+            require(len(loads) == 3 and len(failures) == 1, f"unexpected viewer diagnostics: {loads + failures}")
+            stats["diagnostic"] = box.normalize(failures[0])
+
+        stats = receipt["viewers"]["ssh-quoted"] = {"expected_failures": 0}
+        started = time.monotonic()
+        with box.child("ssh-quoted-viewer", viewer, "--ssh", SSH_TARGET, "--host-socket", SSH_QUOTED_SOCKET,
+                       "--board", board, env=env) as (proc, log):
+            window = Window(box, display, proc)
+            frame(window, receipt, "ssh-04-quoted-host-socket", live(window), started)
+            window.quit()
+            gone(*(call["pid"] for call in relays()))
+            loads, failures = status(log, stats)
+            require(len(loads) == 1 and not failures, f"unexpected viewer diagnostics: {loads + failures}")
+        quoted_relays = relays()[2:]
+        require([call["args"] for call in quoted_relays] == [SSH_ARGS + [SSH_SOCKET_WORDS[SSH_QUOTED_SOCKET]]],
+                f"viewer ran ssh as {quoted_relays}")
+
+        stats = receipt["viewers"]["ssh-unavailable"] = {"expected_failures": 2}
+        started = time.monotonic()
+        with box.child("ssh-unavailable-viewer", viewer, "--ssh", SSH_TARGET, "--board", MISSING_BOARD,
+                       env=env) as (proc, log):
+            def unavailable(image):
+                rgb = image.getpixel((40, 34))
+                require(match(rgb, "error"), f"expected the unavailable board's card, got {rgb}")
+                return dict(card_rgb=rgb, **footer(window, image, stale=True))
+
+            def refusals(count):
+                found = log.read_text().count("board.get failed: board unavailable (not_found)")
+                require(found == count, f"viewer read the missing board {found} times, not {count}")
+
+            window = Window(box, display, proc)
+            frame(window, receipt, "ssh-05-unavailable", unavailable, started)
+            until("unavailable board over ssh", proc, lambda: refusals(1))
+            # The link and its relay are still up. Each R would replace them, but only the first counts: the next
+            # link may start only once the viewer has killed and reaped the last relay.
+            started = time.monotonic()
+            window.xdo("key", "--delay", 0, "r", "r", "r")
+            until("retry of the unavailable board", proc, lambda: refusals(2))
+            frame(window, receipt, "ssh-06-unavailable-after-retry", unavailable, started)
+            time.sleep(.5)
+            window.quit()
+            gone(*(call["pid"] for call in relays()))
+            loads, failures = status(log, stats)
+            require(not loads and len(failures) == 2, f"unexpected viewer diagnostics: {loads + failures}")
+        every = relays()
+        require(len(every) == 5 and every[4]["args"] == every[3]["args"] == SSH_ARGS + [SSH_SOCKET_WORDS[None]],
+                f"R pressed three times did not start exactly one relay: {every[3:]}")
+        require(not any(call["running"] for call in every), f"a relay started while an earlier one ran: {every}")
+
+        pids = [call["pid"] for call in every]
+        requests = [json.loads(line) for line in traffic.read_text().splitlines()]
+        methods = [(pids.index(row["pid"]) + 1, row["request"]["method"]) for row in requests]
+        require(methods == [(1, "events.subscribe"), (1, "board.get"), (1, "board.get"),
+                            *((link, method) for link in range(2, 6) for method in ("events.subscribe", "board.get"))],
+                f"expected only explicit read-only traffic on each relay: {methods}")
+        require([row["request"]["params"]["board"] for row in requests] == [board] * 7 + [MISSING_BOARD] * 4,
+                "viewer named another board")
+        require(rpc(endpoint, "board.get", board=board) == latest, "viewer changed the board")
+        receipt["ssh"] = dict(target=SSH_TARGET, relays=[call["args"] for call in every], requests=methods,
+                              host_revisions=[snapshot["revision"], edited["revision"], latest["revision"]],
+                              board_unchanged_by_viewer=True, relays_reaped_before_the_next_started=True,
+                              relays_reaped_before_their_viewer_exited=True)
+
+
 PERF_SEED = 600
 PERF_GRID = (28, 20)  # columns × rows: 560 tiles
 PERF_ARROWS = 40
@@ -2123,6 +2355,7 @@ def run():
     modes.add_argument("--capture-set", action="store_true", help="capture six comparison screens instead of replaying")
     modes.add_argument("--drawer", action="store_true", help="replay the Needs-you drawer journey instead")
     modes.add_argument("--perf", action="store_true", help="measure a 600-object pan and zoom against its budget")
+    modes.add_argument("--ssh", action="store_true", help="open the board with --ssh through a fake ssh relay instead")
     args = parser.parse_args()
     for flag in ("viewer", "easld", "out"):
         if not getattr(args, flag).is_absolute():
@@ -2135,6 +2368,7 @@ def run():
         record(args, prove_perf, "600-object pan and zoom budget", {"ok": False}, "manifest.json")
         return
     proof, done = ((prove_drawer, "Needs-you drawer journey") if args.drawer
+                   else (prove_ssh, "ssh relay journey") if args.ssh
                    else (prove, "native X11 screenshots and API receipt"))
     record(args, proof, done, {"ok": False, "frames": {}, "viewers": {}, "timing": {
         "first_verified_capture_ms": "viewer launch or input dispatch to first matching X11 window capture; includes capture and retry overhead",

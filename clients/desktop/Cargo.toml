@@ -16,6 +16,11 @@ viewer = ["dep:gpui", "dep:gpui_platform"]
 name = "easl-desktop"
 required-features = ["viewer"]
 
+# Its own harness: the test binary is also the relay process its tests spawn, with clean stdio.
+[[test]]
+name = "stdio_transport"
+harness = false
+
 [dependencies]
 serde_json = { version = "1", features = ["raw_value"] }
 serde = { version = "1", features = ["derive"] }
