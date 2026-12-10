@@ -18,8 +18,10 @@ type grid struct {
 	rightFactor, downFactor []float32
 	// Tiles' margins the edge to the right / down runs along: 2 is a one-track gap.
 	rightHugs, downHugs []uint8
-	// Arrows routed on the edge to the right / down.
+	// Arrows routed on the edge to the right / down; lossy once a count wrapped past 65535 or
+	// stopped at 0, after which adding and removing a route no longer cancel out.
 	usedRight, usedDown []uint16
+	lossy               bool
 	*scratch
 }
 
@@ -335,11 +337,13 @@ func (g *grid) use(nodes []int, delta int) {
 			continue
 		}
 		n := min(a, b)
+		used := g.usedDown
 		if a-b == 1 || b-a == 1 {
-			g.usedRight[n] = uint16(max(0, int(g.usedRight[n])+delta))
-		} else {
-			g.usedDown[n] = uint16(max(0, int(g.usedDown[n])+delta))
+			used = g.usedRight
 		}
+		count := int(used[n]) + delta
+		g.lossy = g.lossy || count < 0 || count > math.MaxUint16
+		used[n] = uint16(max(0, count))
 	}
 }
 

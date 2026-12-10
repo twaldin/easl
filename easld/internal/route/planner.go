@@ -2,6 +2,7 @@ package route
 
 import (
 	"math"
+	"slices"
 	"sort"
 )
 
@@ -349,7 +350,6 @@ func (p planner) solve(indices []int, flows map[int]Flow, keep map[int]keptRoute
 		}
 		return p.router.Connectors[order[a].index].ID < p.router.Connectors[order[b].index].ID
 	})
-	routes := map[int]*found{}
 	routeOne := func(item prepared) *found {
 		ports := assigned[item.index]
 		if f := p.search(item, g, []port{ports.start}, []port{ports.goal}, true); f != nil {
@@ -358,27 +358,7 @@ func (p planner) solve(indices []int, flows map[int]Flow, keep map[int]keptRoute
 		e := candidates[item.index]
 		return p.search(item, g, e.starts, e.goals, true)
 	}
-	for _, item := range order {
-		f := routeOne(item)
-		if f == nil {
-			continue
-		}
-		g.use(f.nodes, 1)
-		routes[item.index] = f
-	}
-	for _, item := range order {
-		old, ok := routes[item.index]
-		if !ok {
-			continue
-		}
-		g.use(old.nodes, -1)
-		f := routeOne(item)
-		if f == nil {
-			f = old
-		}
-		g.use(f.nodes, 1)
-		routes[item.index] = f
-	}
+	routes := routeInTurn(g, order, routeOne)
 	for _, item := range items {
 		var sketch []Point
 		if c, ok := chosen[item.index]; ok {
@@ -395,6 +375,43 @@ func (p planner) solve(indices []int, flows map[int]Flow, keep map[int]keptRoute
 		}
 	}
 	return result
+}
+
+// routeInTurn routes each of order in turn around the arrows routed before it (pass 2), then
+// each again around all the others (pass 3).
+func routeInTurn(g *grid, order []prepared, routeOne func(prepared) *found) map[int]*found {
+	routes := map[int]*found{}
+	last := -1 // in order, the last arrow pass 2 routes
+	for k, item := range order {
+		f := routeOne(item)
+		if f == nil {
+			continue
+		}
+		g.use(f.nodes, 1)
+		routes[item.index] = f
+		last = k
+	}
+	unchanged := true // every reroute so far found the route it had
+	for k, item := range order {
+		old, ok := routes[item.index]
+		if !ok {
+			continue
+		}
+		if k == last && unchanged && !g.lossy {
+			// The arrows before it kept their routes, so the counts are back to those pass 2 routed
+			// it on, and nothing else a search reads has changed: routing it again would find old.
+			break
+		}
+		g.use(old.nodes, -1)
+		f := routeOne(item)
+		if f == nil {
+			f = old
+		}
+		unchanged = unchanged && slices.Equal(f.nodes, old.nodes)
+		g.use(f.nodes, 1)
+		routes[item.index] = f
+	}
+	return routes
 }
 
 func reversed(path []Point) []Point {
