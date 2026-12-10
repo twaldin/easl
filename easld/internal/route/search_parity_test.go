@@ -179,8 +179,9 @@ func parityHashes(name string, g Geometry) []string {
 
 // Every routing of 64 seeded boards and 9 edge boards (fresh, after a move, moved back, drawn,
 // drawn after a move) is what the routing was before the search's open list sank its entries
-// through a hole, skipped the obstacle tests a node or edge no obstacle covers, and scored a
-// neighbour by its grid indexes: the same hash of every route, label and memo.
+// through a hole, skipped the obstacle tests a node or edge no obstacle covers, scored a
+// neighbour by its grid indexes, and kept a state's cost, parent and stamp together and left
+// expanded states unexpanded again: the same hash of every route, label and memo.
 func TestSearchRoutesAsBeforeItsRewrite(t *testing.T) {
 	var got []string
 	for seed := uint64(1); seed <= 64; seed++ {

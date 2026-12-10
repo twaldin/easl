@@ -58,7 +58,7 @@ func TestABoardRoutesTheSameOnScratchOtherBoardsLeft(t *testing.T) {
 // there would match the generations it counts again.
 func TestScratchForgetsEveryStampWhenItsGenerationWraps(t *testing.T) {
 	fresh := func(states int) *scratch {
-		return &scratch{best: make([]float64, states), parent: make([]int32, states), stamp: make([]uint32, states)}
+		return &scratch{states: make([]searchState, states)}
 	}
 	// onGrid: an open n×n grid 20 apart searching on `s` as newScratch passes it on, and a query
 	// across it.
@@ -70,7 +70,7 @@ func TestScratchForgetsEveryStampWhenItsGenerationWraps(t *testing.T) {
 		g := newGrid(lines, lines, nil, nil)
 		states := n * n * 4
 		s.tables = g.scratch.tables
-		s.best, s.parent, s.stamp = s.best[:states], s.parent[:states], s.stamp[:states]
+		s.states = s.states[:states]
 		g.scratch = s
 		end := lines[n-1]
 		return g, gridQuery{
@@ -84,12 +84,12 @@ func TestScratchForgetsEveryStampWhenItsGenerationWraps(t *testing.T) {
 	// On its last generation, with stamps a larger grid left of the one it counts after wrapping,
 	// over costs no route beats.
 	s := fresh(30 * 30 * 4)
-	for i := range s.stamp {
-		s.stamp[i], s.best[i] = 2, -1
+	for i := range s.states {
+		s.states[i] = searchState{best: -1, stamp: 4}
 	}
-	s.generation = math.MaxUint32
+	s.generation = math.MaxUint32 - 1
 	small, smallQuery := onGrid(5, s)
-	if small.search(smallQuery) == nil || s.generation != 1 {
+	if small.search(smallQuery) == nil || s.generation != 2 {
 		t.Fatalf("small grid: no route, or generation %d after wrapping", s.generation)
 	}
 	big, query = onGrid(30, s)
