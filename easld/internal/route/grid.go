@@ -225,23 +225,35 @@ func spansDown(r Rect, y0, y1, x float64) bool {
 // cover blocks what lies inside `rect`; running along its edges (a tile's margin) costs hugCost
 // extra.
 func (g *grid) cover(rect Rect) {
-	i0 := g.lower(g.xs, rect.MinX())
-	i1 := g.upper(g.xs, rect.MaxX()) - 1
-	j0 := g.lower(g.ys, rect.MinY())
-	j1 := g.upper(g.ys, rect.MaxY()) - 1
+	minX, maxX, minY, maxY := rect.MinX(), rect.MaxX(), rect.MinY(), rect.MaxY()
+	i0 := g.lower(g.xs, minX)
+	i1 := g.upper(g.xs, maxX) - 1
+	j0 := g.lower(g.ys, minY)
+	j1 := g.upper(g.ys, maxY) - 1
 	if i0 > i1 || j0 > j1 {
 		return
 	}
+	// The lines from i0 to i1 are all within ε of the rect's x span, and those from j0 to j1 of its
+	// y span: an edge between two of them runs inside the rect's span, so all spansRight asks of a
+	// horizontal edge is that its y be inside the rect (spansDown, its x).
+	loX, hiX, loY, hiY := minX+gridEpsilon, maxX-gridEpsilon, minY+gridEpsilon, maxY-gridEpsilon
+	// An edge runs inside the rect's span only if the span is ordered (NaN and flipped bounds are
+	// not), whatever the window says.
+	orderedX, orderedY := minX <= maxX, minY <= maxY
 	hug := float32(hugCost)
 	for j := j0; j <= j1; j++ {
-		edgeY := math.Abs(g.ys[j]-rect.MinY()) < gridEpsilon || math.Abs(g.ys[j]-rect.MaxY()) < gridEpsilon
+		y := g.ys[j]
+		insideY := y > loY && y < hiY
+		edgeY := math.Abs(y-minY) < gridEpsilon || math.Abs(y-maxY) < gridEpsilon
 		for i := i0; i <= i1; i++ {
 			n := j*g.nx + i
-			if gridInside(rect, g.xs[i], g.ys[j]) {
+			x := g.xs[i]
+			insideX := x > loX && x < hiX
+			if insideX && insideY {
 				g.node[n]++
 			}
 			if i < i1 {
-				if spansRight(rect, g.xs[i], g.xs[i+1], g.ys[j]) {
+				if insideY && orderedX {
 					g.right[n]++
 				} else if edgeY {
 					g.rightFactor[n] += hug
@@ -249,10 +261,9 @@ func (g *grid) cover(rect Rect) {
 				}
 			}
 			if j < j1 {
-				edgeX := math.Abs(g.xs[i]-rect.MinX()) < gridEpsilon || math.Abs(g.xs[i]-rect.MaxX()) < gridEpsilon
-				if spansDown(rect, g.ys[j], g.ys[j+1], g.xs[i]) {
+				if insideX && orderedY {
 					g.down[n]++
-				} else if edgeX {
+				} else if math.Abs(x-minX) < gridEpsilon || math.Abs(x-maxX) < gridEpsilon {
 					g.downFactor[n] += hug
 					g.downHugs[n]++
 				}
@@ -265,30 +276,35 @@ func (g *grid) cover(rect Rect) {
 func (g *grid) soften(region Region) {
 	frame := region.Frame
 	title := region.Title()
+	minX, maxX, minY, maxY := frame.MinX(), frame.MaxX(), frame.MinY(), frame.MaxY()
+	titleMinY, titleMaxY := title.MinY(), title.MaxY()
 	border := float32(borderCost)
 	titled := float32(titleCost)
-	i0 := g.lower(g.xs, frame.MinX()-borderBand)
-	i1 := g.upper(g.xs, frame.MaxX()+borderBand) - 1
-	j0 := g.lower(g.ys, frame.MinY()-borderBand)
-	j1 := g.upper(g.ys, frame.MaxY()+borderBand) - 1
+	i0 := g.lower(g.xs, minX-borderBand)
+	i1 := g.upper(g.xs, maxX+borderBand) - 1
+	j0 := g.lower(g.ys, minY-borderBand)
+	j1 := g.upper(g.ys, maxY+borderBand) - 1
 	if i0 > i1 || j0 > j1 {
 		return
 	}
 	for j := j0; j <= j1; j++ {
 		y := g.ys[j]
+		alongY := math.Abs(y-minY) < borderBand || math.Abs(y-maxY) < borderBand || math.Abs(y-titleMaxY) < borderBand
+		inTitle := y > titleMinY && y < titleMaxY
+		belowTop := j+1 < g.ny && g.ys[j+1] > minY && y < maxY
 		for i := i0; i <= i1; i++ {
 			x := g.xs[i]
 			n := j*g.nx + i
-			if i+1 < g.nx && g.xs[i+1] > frame.MinX() && x < frame.MaxX() {
-				if math.Abs(y-frame.MinY()) < borderBand || math.Abs(y-frame.MaxY()) < borderBand || math.Abs(y-title.MaxY()) < borderBand {
+			if i+1 < g.nx && g.xs[i+1] > minX && x < maxX {
+				if alongY {
 					g.rightFactor[n] += border
 				}
-				if y > title.MinY() && y < title.MaxY() {
+				if inTitle {
 					g.rightFactor[n] += titled
 				}
 			}
-			if j+1 < g.ny && g.ys[j+1] > frame.MinY() && y < frame.MaxY() {
-				if math.Abs(x-frame.MinX()) < borderBand || math.Abs(x-frame.MaxX()) < borderBand {
+			if belowTop {
+				if math.Abs(x-minX) < borderBand || math.Abs(x-maxX) < borderBand {
 					g.downFactor[n] += border
 				}
 			}

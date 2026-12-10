@@ -15,8 +15,8 @@ import (
 )
 
 // updateParity rewrites testdata/search_parity.txt from the current routing: run it only to pin a
-// routing a change meant to alter. The file as committed was written by the routing before the
-// search's heap and blocking checks were rewritten (7bd286c4), so it holds the search to that
+// routing a change meant to alter. The file as committed was written (with %#v, so a nil leader
+// and an empty one differ) by the routing as of 1c862e1c, so it holds the search to that
 // routing's every route, label and memo, to the bit.
 var updateParity = flag.Bool("update-parity", false, "rewrite testdata/search_parity.txt")
 
@@ -162,7 +162,7 @@ func parityHashes(name string, g Geometry) []string {
 		}
 	}
 	hash := func(r *Result) string {
-		sum := sha256.Sum256([]byte(routingBits(r)))
+		sum := sha256.Sum256(fmt.Appendf(nil, "%#v", *r)) // %#v: a nil and an empty leader differ
 		return hex.EncodeToString(sum[:12])
 	}
 	fresh := g.Routing(nil)

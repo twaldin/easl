@@ -198,3 +198,29 @@ func TestRoutingInTurnMatchesReroutingEveryArrow(t *testing.T) {
 		t.Fatalf("skipped the last reroute %d times, rerouted it after others moved %d, on lossy counts %d", skipped, rerouted, lossy)
 	}
 }
+
+// An arrow's own ends are never in its way, and the box of an end bound to something that is not an
+// obstacle (a group, an unfilled shape) is a block only for that arrow: obstacles with no id are
+// nobody's end, whatever an arrow bound to nothing names.
+func TestPrepareExemptsObstaclesAnArrowPassesThrough(t *testing.T) {
+	margin := func(r Rect) Rect { return r.InsetBy(-plannerMargin, -plannerMargin) }
+	a, b := Rect{X: 0, Y: 0, W: 100, H: 60}, Rect{X: 300, Y: 0, W: 100, H: 60}
+	unnamed, around := Rect{X: 150, Y: 10, W: 40, H: 40}, Rect{X: 140, Y: 0, W: 80, H: 80}
+	obstacles := []Obstacle{{ID: "a", Rect: a}, {ID: "b", Rect: b}, {ID: "", Rect: unnamed}}
+	cases := []struct {
+		name          string
+		c             Connector
+		exempt, extra []Rect
+	}{
+		{"point ends in an unnamed obstacle", Connector{From: PointEnd(Point{160, 20}), To: PointEnd(Point{180, 40})}, []Rect{margin(unnamed)}, nil},
+		{"tile ends are not exempt, and add no block", Connector{From: RectEnd(a), To: RectEnd(b), FromObject: "a", ToObject: "b"}, nil, nil},
+		{"an end bound to a group blocks only here", Connector{From: RectEnd(a), To: RectEnd(around), FromObject: "a", ToObject: "g"}, []Rect{margin(unnamed)}, []Rect{margin(around)}},
+		{"an end on nothing blocks too", Connector{From: RectEnd(around), To: PointEnd(Point{500, 500})}, []Rect{margin(unnamed)}, []Rect{margin(around)}},
+	}
+	for _, c := range cases {
+		got := planner{Router{Connectors: []Connector{c.c}, Obstacles: obstacles}}.prepare(0, FlowRight)
+		if !slices.Equal(got.exempt, c.exempt) || !slices.Equal(got.extra, c.extra) {
+			t.Errorf("%s: exempt %v, extra %v; want %v, %v", c.name, got.exempt, got.extra, c.exempt, c.extra)
+		}
+	}
+}
