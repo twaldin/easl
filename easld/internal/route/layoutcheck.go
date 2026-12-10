@@ -69,7 +69,11 @@ func (g Geometry) LayoutCheck(scope map[string]bool, rows map[string]CodeRows) R
 	report := Report{Overlaps: overlaps(g.Objects, scope), Crossings: []Crossing{}, LabelOverlaps: []LabelOverlap{}, Hints: []string{}}
 	routing := g.Routing(rows)
 	routes := routing.Paths
-	blockers := sortedObjects(g.Objects, BlocksRoutes)
+	// Blockers are tested only against routes and their labels (no label without a route).
+	var blockers []model.Object
+	if len(routes) > 0 {
+		blockers = sortedObjects(g.Objects, BlocksRoutes)
+	}
 	for _, arrowID := range sortedKeys(routes) {
 		path := routes[arrowID]
 		o, ok := g.Objects[arrowID]

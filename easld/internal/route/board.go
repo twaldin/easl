@@ -27,14 +27,20 @@ func Routes(objects map[string]model.Object, labelSizes map[string]Size, only []
 	return Geometry{Objects: objects, LabelSizes: labelSizes}.Routes(nil, only)
 }
 
+// sortedObjects is the objects `keep` keeps, in id order. It sorts their ids, not copies of the
+// objects (a few hundred bytes each), which a board-sized sort spent most of its time moving.
 func sortedObjects(objects map[string]model.Object, keep func(model.Object) bool) []model.Object {
-	var out []model.Object
-	for _, o := range objects {
+	var ids []string
+	for id, o := range objects {
 		if keep(o) {
-			out = append(out, o)
+			ids = append(ids, id)
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	slices.Sort(ids)
+	out := make([]model.Object, len(ids))
+	for i, id := range ids {
+		out[i] = objects[id]
+	}
 	return out
 }
 

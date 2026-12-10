@@ -13,7 +13,7 @@ package check
 
 import (
 	"math"
-	"sort"
+	"slices"
 
 	"github.com/twaldin/easl/easld/internal/measure"
 	"github.com/twaldin/easl/easld/internal/model"
@@ -80,8 +80,9 @@ func Check(objects map[string]model.Object, env Env, ids []string, rect *model.F
 	}
 	rows := LineRows(tiles, excerpts, env.Root, ReadFile)
 
-	var measurable []model.Object
-	for _, o := range objects {
+	// The objects checked for fit, in id order: their ids are sorted, not copies of the objects.
+	var measured []string
+	for id, o := range objects {
 		if scope != nil && !scope[o.ID] {
 			continue
 		}
@@ -92,9 +93,13 @@ func Check(objects map[string]model.Object, env Env, ids []string, rect *model.F
 		default:
 			continue
 		}
-		measurable = append(measurable, o)
+		measured = append(measured, id)
 	}
-	sort.Slice(measurable, func(i, j int) bool { return measurable[i].ID < measurable[j].ID })
+	slices.Sort(measured)
+	measurable := make([]model.Object, len(measured))
+	for i, id := range measured {
+		measurable[i] = objects[id]
+	}
 
 	routeRows := map[string]route.CodeRows{}
 	for id, r := range rows {

@@ -344,6 +344,67 @@ func TestCheckWithSharedFilesAtSeveralWidthsMatchesPerTileRows(t *testing.T) {
 	}
 }
 
+// recordedTexts measures every text 500 by 300 points and records the batch's texts in order.
+type recordedTexts struct{ texts *[]any }
+
+func (r recordedTexts) MeasureText(items []measure.TextItem) []measure.TextSize {
+	sizes := make([]measure.TextSize, len(items))
+	for i, item := range items {
+		*r.texts = append(*r.texts, item.Text)
+		sizes[i] = measure.TextSize{W: 500, H: 300}
+	}
+	return sizes
+}
+
+// What layout.check lists comes in id order, whatever order the board's map gives its objects:
+// the text it sends to be measured, what overflows, and the objects an arrow crosses.
+func TestCheckListsObjectsInIDOrder(t *testing.T) {
+	b := newBoard(t)
+	var texts, solids []any
+	for i := range 30 {
+		frame := model.Frame{X: float64(i * 400), Y: 0, W: 100, H: 40}
+		var o model.Object
+		if i%3 == 0 {
+			o = b.create(model.Shape, map[string]any{"kind": "text"}, frame)
+			o.Props["text"] = o.ID
+		} else {
+			o = b.create(model.Note, map[string]any{}, frame)
+			o.Props["markdown"] = o.ID
+		}
+		texts = append(texts, o.ID)
+	}
+	// Created right to left along the arrow, so their ids run against its way.
+	for i := range 12 {
+		solids = append(solids, solid(b, float64(11-i)*150, 600, 100, 100).ID)
+	}
+	arrow := b.create(model.Arrow, map[string]any{"from": map[string]any{"point": []any{-100.0, 650.0}}, "to": map[string]any{"point": []any{1900.0, 650.0}}, "route": "straight"}, model.Frame{})
+	all := append(append([]any(nil), solids...), texts...)
+	var reversed []string
+	for i := len(all) - 1; i >= 0; i-- {
+		reversed = append(reversed, all[i].(string))
+	}
+	for _, c := range []struct {
+		name string
+		ids  []string
+		rect *model.Frame
+	}{{"board", nil, nil}, {"ids", reversed, nil}, {"rect", nil, &model.Frame{X: -200, Y: -200, W: 13000, H: 1200}}} {
+		var measured []any
+		env := b.env()
+		env.Texts = recordedTexts{&measured}
+		data, _ := json.Marshal(Check(b.objects, env, c.ids, c.rect))
+		var got map[string]any
+		json.Unmarshal(data, &got)
+		var overflowing []any
+		for _, o := range got["overflow"].([]any) {
+			overflowing = append(overflowing, o.(map[string]any)["id"])
+		}
+		crossings := []any{map[string]any{"arrow": arrow.ID, "crosses": solids}}
+		if !reflect.DeepEqual(measured, texts) || !reflect.DeepEqual(overflowing, texts) || !reflect.DeepEqual(got["arrowCrossings"], crossings) {
+			t.Errorf("%s: measured %v, overflowing %v, crossings %v; want %v, %v, %v", c.name, measured, overflowing, got["arrowCrossings"], texts, texts, crossings)
+		}
+	}
+}
+
 // BenchmarkCheckScopes is layout.check of a board of 600 disjoint notes: for 1, 16, 64, 300 and
 // 600 ids, for a rect covering the board, and for the whole board.
 func BenchmarkCheckScopes(b *testing.B) {
