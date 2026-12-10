@@ -5,8 +5,10 @@ import (
 	"maps"
 	"math"
 	"math/rand/v2"
+	"runtime"
 	"slices"
 	"testing"
+	"weak"
 
 	"github.com/twaldin/easl/easld/internal/model"
 )
@@ -130,7 +132,7 @@ func TestLabelSpotsCollideWithWhatIsNearThemAsWithEverything(t *testing.T) {
 			if !ok {
 				continue
 			}
-			spots := labelCandidates(in.routes[owner], owner, size, segs)
+			spots := labelCandidates(in.routes[owner], owner, size, segs, &labelScratch{})
 			near := segs.near(spots)
 			type ask struct {
 				placed []Rect
@@ -246,7 +248,7 @@ func TestLabelSpotsCountEveryTermShortOfTheLimit(t *testing.T) {
 			if !ok {
 				continue
 			}
-			spots := labelCandidates(in.routes[owner], owner, size, segs)
+			spots := labelCandidates(in.routes[owner], owner, size, segs, &labelScratch{})
 			near := segs.near(spots)
 			placed := []Rect{spots[0].rect, spots[len(spots)/2].rect, spots[len(spots)-1].rect}
 			for _, spot := range spots {
@@ -375,6 +377,120 @@ func TestSegmentsWhoseSpanOverflowsAreNeverApart(t *testing.T) {
 					t.Errorf("%+v by %v (limit %d): %d collisions, %d counted in full", spot, path, limit, got, want)
 				}
 			}
+		}
+	}
+}
+
+// One labelScratch passed from label to label builds each label's spots as a fresh one does, and
+// the leaders it cut for a label are still what they were, two points with no room to grow into
+// their neighbours', after the labels that came after: across the chunks it moves on to, the
+// slab it overwrites for the next label, and a label with more spots than any before it.
+func TestLabelSpotsOnAScratchPassedAlongAreThoseOnAFreshOne(t *testing.T) {
+	boards := []Geometry{geometry(t, atlas(t), nil), negativeWidthBoard()}
+	for seed := range uint64(3) {
+		boards = append(boards, denseBoard(seed))
+	}
+	mostFeet := 0
+	for n, g := range boards {
+		in := labelInputsOf(g)
+		segs := newLabelSegments(in.routes, in.obstacles, in.titles, in.frames)
+		var shared labelScratch
+		type kept struct {
+			leader []Point
+			want   string
+		}
+		var held []kept
+		for owner, id := range in.ids {
+			size, ok := g.LabelSizes[id]
+			if !ok {
+				continue
+			}
+			want := labelCandidates(in.routes[owner], owner, size, segs, &labelScratch{})
+			got := labelCandidates(in.routes[owner], owner, size, segs, &shared)
+			if len(got) != len(want) {
+				t.Fatalf("board %d, arrow %d: %d spots on a scratch passed along, %d on a fresh one", n, owner, len(got), len(want))
+			}
+			for k := range want {
+				if g, w := fmt.Sprintf("%#v", got[k]), fmt.Sprintf("%#v", want[k]); g != w {
+					t.Fatalf("board %d, arrow %d, spot %d: %s on a scratch passed along, %s on a fresh one", n, owner, k, g, w)
+				}
+				if l := got[k].leader; l != nil {
+					if len(l) != 2 || cap(l) != 2 {
+						t.Fatalf("board %d, arrow %d, spot %d: a leader of %d points with room for %d", n, owner, k, len(l), cap(l))
+					}
+					held = append(held, kept{l, fmt.Sprintf("%#v", l)})
+				}
+			}
+		}
+		for k, h := range held {
+			if got := fmt.Sprintf("%#v", h.leader); got != h.want {
+				t.Fatalf("board %d: leader %d of %d is %s, was %s when its label's spots were built", n, k, len(held), got, h.want)
+			}
+		}
+		mostFeet = max(mostFeet, 2*len(held))
+	}
+	if mostFeet <= footChunk {
+		t.Fatalf("no board's labels cut more than %d points of leaders: none takes a scratch past its first chunk", mostFeet)
+	}
+}
+
+// A label left with no clear spot keeps only its own spots, not the slab an earlier, larger label
+// grew: none keep nothing, a few are copied out (the slab stays for the next label), and most of
+// the slab is kept as it is, with none of the earlier label's leaders left in its tail.
+func TestBlockedLabelsKeepNoMoreThanTheirOwnSpots(t *testing.T) {
+	const slab = 4096
+	stale := []Point{{1, 2}, {3, 4}}
+	filled := func(n int) ([]labelCandidate, weak.Pointer[labelCandidate]) {
+		all := make([]labelCandidate, slab)
+		for k := range all {
+			all[k] = labelCandidate{rect: Rect{X: float64(k)}, leader: stale}
+		}
+		return all[:n], weak.Make(&all[0])
+	}
+	for _, n := range []int{0, 3, slab/2 - 1} {
+		var scratch labelScratch
+		var kept []labelCandidate
+		var slabRef weak.Pointer[labelCandidate]
+		func() {
+			scratch.spots, slabRef = filled(n)
+			want := append([]labelCandidate(nil), scratch.spots...)
+			kept = keepSpots(scratch.spots, &scratch)
+			if len(kept) != n || (n == 0) != (kept == nil) {
+				t.Fatalf("%d spots kept as %d (nil: %v)", n, len(kept), kept == nil)
+			}
+			if cap(kept) >= slab {
+				t.Fatalf("%d spots kept in room for %d, the slab of an earlier label", n, cap(kept))
+			}
+			for k := range want {
+				if fmt.Sprintf("%#v", kept[k]) != fmt.Sprintf("%#v", want[k]) {
+					t.Fatalf("spot %d of %d changed in the copy", k, n)
+				}
+			}
+			if cap(scratch.spots) != slab {
+				t.Fatalf("%d spots took the slab (room for %d) from the next label", n, cap(scratch.spots))
+			}
+		}()
+		scratch = labelScratch{} // placeLabels returns: only what it kept is left
+		runtime.GC()
+		if slabRef.Value() != nil {
+			t.Fatalf("%d spots kept hold the earlier label's slab of %d", n, slab)
+		}
+		runtime.KeepAlive(kept)
+	}
+
+	var scratch labelScratch
+	all, _ := filled(slab/2 + 1)
+	scratch.spots = all
+	kept := keepSpots(all, &scratch)
+	if len(kept) != slab/2+1 || cap(kept) != len(kept) {
+		t.Fatalf("most of the slab kept as %d spots with room for %d", len(kept), cap(kept))
+	}
+	if scratch.spots != nil {
+		t.Fatal("a slab given to a label was left to the next one too")
+	}
+	for k, spot := range all[len(kept):slab] {
+		if spot.leader != nil || spot.rect != (Rect{}) {
+			t.Fatalf("slot %d past the kept spots still holds an earlier label's spot", len(kept)+k)
 		}
 	}
 }
