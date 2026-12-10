@@ -179,23 +179,31 @@ func recordsPlacement(method string, p map[string]any) bool {
 	return p["size"] != "fit" || hasX || hasY
 }
 
-func pairKey(a, b string) string {
-	if a > b {
-		a, b = b, a
+// overlapsBefore is what settleOverlaps needs of the board as a batch found it: each object's
+// frame, and for each object the ones it overlapped by accident.
+type overlapsBefore struct {
+	frames   map[string]model.Frame
+	partners map[string][]string
+}
+
+func overlapsBeforeBatch(objects map[string]model.Object) overlapsBefore {
+	pre := overlapsBefore{frames: make(map[string]model.Frame, len(objects)), partners: map[string][]string{}}
+	for id, o := range objects {
+		pre.frames[id] = o.Frame
 	}
-	return a + "\x00" + b
+	for _, pair := range route.Overlaps(objects, nil) {
+		if len(pair) == 2 {
+			pre.partners[pair[0]] = append(pre.partners[pair[0]], pair[1])
+			pre.partners[pair[1]] = append(pre.partners[pair[1]], pair[0])
+		}
+	}
+	return pre
 }
 
 // settleOverlaps moves batch objects whose final frames created overlap pairs that were not
 // on the board before the batch. Later ops are considered first, so an earlier request keeps
 // its spot. Layout commands are left as written.
-func (r *Router) settleOverlaps(b *board.Board, results []map[string]any, last map[string]geomOp, pre map[string]model.Object) error {
-	prePairs := map[string]bool{}
-	for _, pair := range route.Overlaps(pre, nil) {
-		if len(pair) == 2 {
-			prePairs[pairKey(pair[0], pair[1])] = true
-		}
-	}
+func (r *Router) settleOverlaps(b *board.Board, results []map[string]any, last map[string]geomOp, pre overlapsBefore) error {
 	ids := make([]string, 0, len(last))
 	for id, op := range last {
 		if op.hold || op.allow {
@@ -214,16 +222,14 @@ func (r *Router) settleOverlaps(b *board.Board, results []map[string]any, last m
 		if err != nil || placementExempt(o.Type) || o.Hidden() {
 			continue
 		}
-		if before, ok := pre[id]; ok && before.Frame == o.Frame {
+		if before, ok := pre.frames[id]; ok && before == o.Frame {
 			continue
 		}
 		op := last[id]
 		ignoring := b.PlacementIgnore(id, op.caller, op.group)
 		keep := map[string]bool{}
-		for other := range b.Objects() {
-			if prePairs[pairKey(id, other)] {
-				keep[other] = true
-			}
+		for _, other := range pre.partners[id] {
+			keep[other] = true
 		}
 		blocked := b.BlockingFrames(ignoring, keep)
 		if !frameHits(o.Frame, blocked) {
