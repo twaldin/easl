@@ -1,7 +1,7 @@
 use crate::{Launch, Source};
 use easl_desktop::{
-    Ask, AskContext, BoardObject, BoardUpdate, Camera, Frame, Kind, Scene, TransportError,
-    follow_board, read_reply,
+    Ask, AskContext, BoardObject, BoardUpdate, Camera, Follower, Frame, Kind, Scene,
+    TransportError, read_reply,
 };
 use gpui::{
     App, Context, Div, Entity, FocusHandle, MouseButton, Pixels, Point, Render, ScrollHandle,
@@ -25,7 +25,7 @@ const ZOOM_SCROLL_STEP: f64 = 48.;
 pub(crate) struct Viewer {
     scene: Option<Scene>,
     availability: Availability,
-    live_source: Option<(PathBuf, String)>,
+    live: Option<Follower>,
     updates: Option<Task<()>>,
     camera: Camera,
     selection: Option<String>,
@@ -86,7 +86,7 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
         let mut viewer = Viewer {
             scene: None,
             availability: Availability::Connecting,
-            live_source: None,
+            live: None,
             updates: None,
             camera: Camera::default(),
             selection: None,
@@ -100,8 +100,8 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
             _activation: activation,
         };
         match launch.source {
-            Source::Socket(socket) => {
-                viewer.live_source = Some((socket, launch.board));
+            Source::Live(link) => {
+                viewer.live = Some(Follower::new(link, launch.board));
                 viewer.connect(window, cx);
             }
             Source::Reply(path) => {
@@ -430,21 +430,15 @@ impl Viewer {
     }
 
     fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((socket, board)) = self.live_source.clone() else {
+        let Some(live) = &mut self.live else {
             return;
         };
         self.availability = Availability::Connecting;
-        let (send, receive) = smol::channel::bounded(1);
-        let worker = cx.background_executor().spawn(async move {
-            follow_board(&socket, &board, send).await.map_err(|err| {
-                eprintln!("board stream failed: {err}");
-                if matches!(err, TransportError::UnsupportedSocket) {
-                    Availability::Failed(err.to_string())
-                } else {
-                    Availability::Disconnected(err.to_string())
-                }
-            })
-        });
+        // Closes the last link's updates, which ends its worker; the next link waits for that.
+        self.updates = None;
+        let (receive, worker) = live.connect();
+        // Detached, so that each worker reaches its end, where it reaps any relay it ran.
+        cx.background_executor().spawn(worker).detach();
         self.updates = Some(cx.spawn_in(window, async move |this, cx| {
             while let Ok(update) = receive.recv().await {
                 if this
@@ -464,6 +458,10 @@ impl Viewer {
                             BoardUpdate::Unavailable(err) => {
                                 Availability::Unavailable(err.to_string())
                             }
+                            BoardUpdate::Ended(err) => {
+                                eprintln!("board stream failed: {err}");
+                                Availability::Disconnected(err.to_string())
+                            }
                         };
                         cx.notify();
                     })
@@ -472,13 +470,18 @@ impl Viewer {
                     return;
                 }
             }
-            if let Err(availability) = worker.await {
-                let _ = this.update_in(cx, |viewer, _, cx| {
-                    viewer.availability = availability;
-                    cx.notify();
-                });
-            }
         }));
+    }
+
+    /// Ends the live link, if any: resolves once its worker has killed and reaped any relay it ran.
+    pub(crate) fn stop(&mut self, _: &mut Context<Self>) -> impl Future<Output = ()> + use<> {
+        self.updates = None;
+        let stopped = self.live.take().map(|live| live.stopped());
+        async move {
+            if let Some(stopped) = stopped {
+                stopped.await;
+            }
+        }
     }
 
     fn viewport(&self, window: &Window) -> Frame {

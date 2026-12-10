@@ -1,6 +1,6 @@
 #![cfg(unix)]
 
-use easl_desktop::{BoardUpdate, Scene, TransportError, follow_board};
+use easl_desktop::{BoardUpdate, Link, Scene, TransportError, follow_board};
 use serde_json::{Value, json};
 use smol::{
     Task, Timer,
@@ -161,8 +161,8 @@ async fn follow(
     Task<Result<(), TransportError>>,
 ) {
     let (tx, rx) = smol::channel::bounded(4);
-    let path = path.to_owned();
-    let worker = smol::spawn(async move { follow_board(&path, BOARD, tx).await });
+    let link = Link::Socket(path.to_owned());
+    let worker = smol::spawn(async move { follow_board(&link, BOARD, tx).await });
     let (stream, _) = listener.accept().await.unwrap();
     (Peer(BufReader::new(stream)), rx, worker)
 }
@@ -453,7 +453,7 @@ fn rejects_a_snapshot_for_another_board_without_publishing_it() {
 fn rejects_an_empty_board_instead_of_subscribing_to_every_board() {
     let (tx, _rx) = smol::channel::bounded(1);
     assert!(matches!(
-        smol::block_on(follow_board(std::path::Path::new("/"), "", tx)),
+        smol::block_on(follow_board(&Link::Socket("/".into()), "", tx)),
         Err(TransportError::InvalidBoard)
     ));
 }

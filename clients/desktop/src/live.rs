@@ -1,5 +1,5 @@
 use super::{
-    BoardUpdate, READ_LIMIT, REQUEST_ID, Reply, TransportError, WireString, check_line,
+    BoardUpdate, Link, READ_LIMIT, REQUEST_ID, Reply, TransportError, WireString, check_line,
     decode_snapshot, io_error,
 };
 use crate::model::{BoardSnapshot, Scene, parse_object};
@@ -7,21 +7,21 @@ use serde::{Deserialize, Serialize, de::IgnoredAny};
 use serde_json::value::RawValue;
 use smol::{
     Timer,
-    channel::Sender,
+    channel::{Receiver, Sender},
     future,
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::unix::UnixStream,
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
 };
 use std::{
     future::Future,
     io,
-    os::unix::fs::{FileTypeExt, PermissionsExt},
-    path::Path,
     time::{Duration, Instant},
 };
 
 const SUBSCRIBE_ID: &str = "easl-viewer-events";
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
+// ssh gives up on an unreachable host after 10 s; the rest is for its login and the host's first
+// reply.
+const RELAY_SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(20);
 const COALESCE: Duration = Duration::from_millis(40);
 // easld answers every request under one lock, and a large board with arrows can take tens of
 // milliseconds to read. Resting three times as long as the last read, up to a second, keeps the
@@ -38,103 +38,201 @@ const EVENTS: &[&str] = &[
     "board.opened",
 ];
 
+/// Follows `board` on the host `link` reaches, sending each change to `updates` until the link
+/// fails or `updates` closes. A relay process lives only as long as this future: it is ended and
+/// reaped before this returns, and killed if the future is dropped first.
 pub async fn follow_board(
-    socket: &Path,
+    link: &Link,
     board: &str,
     updates: Sender<BoardUpdate>,
 ) -> Result<(), TransportError> {
     if board.is_empty() {
         return Err(TransportError::InvalidBoard);
     }
-    if !socket.is_absolute() {
-        return Err(TransportError::InvalidSocket);
+    // Nobody is left to show the board, so there is nothing to connect for.
+    if updates.is_closed() {
+        return Ok(());
     }
-
     let cancel = async {
         updates.closed().await;
         Ok(())
     };
-    let follow = async {
-        let stream = before_deadline(Instant::now() + RPC_TIMEOUT, "open board socket", async {
-            let metadata = smol::fs::symlink_metadata(socket)
-                .await
-                .map_err(io_error("inspect board socket"))?;
-            if !metadata.file_type().is_socket() || metadata.permissions().mode() & 0o077 != 0 {
+    match link {
+        #[cfg(unix)]
+        Link::Socket(socket) => {
+            use smol::net::unix::UnixStream;
+            use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+
+            if !socket.is_absolute() {
                 return Err(TransportError::InvalidSocket);
             }
-            UnixStream::connect(socket)
-                .await
-                .map_err(io_error("connect to board socket"))
-        })
-        .await?;
-        let mut wire = Wire {
-            stream: BufReader::new(stream),
-            line: Vec::new(),
-            batch: 0,
-        };
-        let mut follow = Follow {
-            board,
-            updates: &updates,
-            status: Status::opened(),
-        };
-        let subscribe = request(SUBSCRIBE_ID, "events.subscribe", board, Some(EVENTS))?;
-        follow
-            .rpc(&mut wire, &subscribe, "events.subscribe", |reply| {
-                parse_object::<IgnoredAny>(reply.rpc_result(SUBSCRIBE_ID)?.get().as_bytes())
-                    .map_err(TransportError::Json)
+            future::or(cancel, async {
+                let stream =
+                    before_deadline(Instant::now() + RPC_TIMEOUT, "open board socket", async {
+                        let metadata = smol::fs::symlink_metadata(socket)
+                            .await
+                            .map_err(io_error("inspect board socket"))?;
+                        if !metadata.file_type().is_socket()
+                            || metadata.permissions().mode() & 0o077 != 0
+                        {
+                            return Err(TransportError::InvalidSocket);
+                        }
+                        UnixStream::connect(socket)
+                            .await
+                            .map_err(io_error("connect to board socket"))
+                    })
+                    .await?;
+                follow_stream(stream, board, &updates, RPC_TIMEOUT).await
             })
-            .await?;
+            .await
+        }
+        Link::Relay(relay) => {
+            relay
+                .run(|pipe| {
+                    future::or(
+                        cancel,
+                        follow_stream(pipe, board, &updates, RELAY_SUBSCRIBE_TIMEOUT),
+                    )
+                })
+                .await
+        }
+    }
+}
 
-        let get = request(REQUEST_ID, "board.get", board, None)?;
-        let mut next_read = Instant::now();
-        loop {
-            let due = match follow.status {
-                Status::Tracking {
-                    refresh: Refresh::Needed(at),
-                    ..
-                } => Some(at.max(next_read)),
-                _ => None,
-            };
-            if let Status::Tracking { refresh, .. } = &mut follow.status
-                && due.is_some_and(|at| at <= Instant::now())
-            {
-                *refresh = Refresh::InFlight;
-                let started = Instant::now();
-                let snapshot = follow
-                    .rpc(&mut wire, &get, "board.get", |reply| {
-                        decode_snapshot(reply, board)
-                    })
-                    .await;
-                let rest = started.elapsed() * REST_PER_READ;
-                next_read = Instant::now()
-                    + if rest <= COALESCE {
-                        Duration::ZERO
-                    } else {
-                        rest.min(MAX_REST)
-                    };
-                follow.complete(snapshot, started).await?;
-                continue;
+/// Follows one board on one host, a link at a time: each link starts only once the last one's
+/// worker has ended, after killing and reaping any relay process it ran.
+pub struct Follower {
+    link: Link,
+    board: String,
+    /// Closes when the last link's worker ends.
+    last: Option<Receiver<()>>,
+}
+
+impl Follower {
+    pub fn new(link: Link, board: String) -> Self {
+        Self {
+            link,
+            board,
+            last: None,
+        }
+    }
+
+    /// A new link: its updates, which end with [`BoardUpdate::Ended`] if the link fails, and the
+    /// worker that carries it. Run the worker to its end, since dropping it cannot wait for its
+    /// relay to be reaped. Dropping the updates ends the worker. A link whose updates are dropped
+    /// before the last link's worker ends never starts.
+    pub fn connect(
+        &mut self,
+    ) -> (
+        Receiver<BoardUpdate>,
+        impl Future<Output = ()> + Send + use<>,
+    ) {
+        let (send, updates) = smol::channel::bounded(1);
+        let (alive, ended) = smol::channel::bounded::<()>(1);
+        let last = self.last.replace(ended);
+        let (link, board) = (self.link.clone(), self.board.clone());
+        let worker = async move {
+            let _alive = alive;
+            if let Some(last) = last {
+                let _ = last.recv().await;
             }
-            let message = match due {
-                Some(at) => {
-                    future::or(async { wire.message(board).await.map(Some) }, async {
-                        Timer::at(at).await;
-                        Ok(None)
-                    })
-                    .await?
-                }
-                None => Some(wire.message(board).await?),
-            };
-            match message {
-                Some(Message::Event(event)) => follow.event(event).await,
-                Some(Message::Reply(_)) => {
-                    return Err(TransportError::InvalidReply("unsolicited reply"));
-                }
-                None => {}
+            if let Err(error) = follow_board(&link, &board, send.clone()).await {
+                let _ = send.send(BoardUpdate::Ended(error)).await;
+            }
+        };
+        (updates, worker)
+    }
+
+    /// Resolves once the last link's worker has ended, after killing and reaping any relay it ran.
+    /// Drop that link's updates first, or this waits for the link to fail.
+    pub fn stopped(&self) -> impl Future<Output = ()> + Send + use<> {
+        let last = self.last.clone();
+        async move {
+            if let Some(last) = last {
+                let _ = last.recv().await;
             }
         }
+    }
+}
+
+async fn follow_stream(
+    stream: impl AsyncRead + AsyncWrite + Unpin,
+    board: &str,
+    updates: &Sender<BoardUpdate>,
+    subscribe_timeout: Duration,
+) -> Result<(), TransportError> {
+    let mut wire = Wire {
+        stream: BufReader::new(stream),
+        line: Vec::new(),
+        batch: 0,
     };
-    future::or(cancel, follow).await
+    let mut follow = Follow {
+        board,
+        updates,
+        status: Status::opened(),
+    };
+    let subscribe = request(SUBSCRIBE_ID, "events.subscribe", board, Some(EVENTS))?;
+    follow
+        .rpc(
+            &mut wire,
+            &subscribe,
+            "events.subscribe",
+            subscribe_timeout,
+            |reply| {
+                parse_object::<IgnoredAny>(reply.rpc_result(SUBSCRIBE_ID)?.get().as_bytes())
+                    .map_err(TransportError::Json)
+            },
+        )
+        .await?;
+
+    let get = request(REQUEST_ID, "board.get", board, None)?;
+    let mut next_read = Instant::now();
+    loop {
+        let due = match follow.status {
+            Status::Tracking {
+                refresh: Refresh::Needed(at),
+                ..
+            } => Some(at.max(next_read)),
+            _ => None,
+        };
+        if let Status::Tracking { refresh, .. } = &mut follow.status
+            && due.is_some_and(|at| at <= Instant::now())
+        {
+            *refresh = Refresh::InFlight;
+            let started = Instant::now();
+            let snapshot = follow
+                .rpc(&mut wire, &get, "board.get", RPC_TIMEOUT, |reply| {
+                    decode_snapshot(reply, board)
+                })
+                .await;
+            let rest = started.elapsed() * REST_PER_READ;
+            next_read = Instant::now()
+                + if rest <= COALESCE {
+                    Duration::ZERO
+                } else {
+                    rest.min(MAX_REST)
+                };
+            follow.complete(snapshot, started).await?;
+            continue;
+        }
+        let message = match due {
+            Some(at) => {
+                future::or(async { wire.message(board).await.map(Some) }, async {
+                    Timer::at(at).await;
+                    Ok(None)
+                })
+                .await?
+            }
+            None => Some(wire.message(board).await?),
+        };
+        match message {
+            Some(Message::Event(event)) => follow.event(event).await,
+            Some(Message::Reply(_)) => {
+                return Err(TransportError::InvalidReply("unsolicited reply"));
+            }
+            None => {}
+        }
+    }
 }
 
 fn request(
@@ -183,13 +281,13 @@ async fn before_deadline<T>(
     future::or(timeout, work).await
 }
 
-struct Wire {
-    stream: BufReader<UnixStream>,
+struct Wire<S> {
+    stream: BufReader<S>,
     line: Vec<u8>,
     batch: u8,
 }
 
-impl Wire {
+impl<S: AsyncRead + Unpin> Wire<S> {
     async fn message(&mut self, board: &str) -> Result<Message<'_>, TransportError> {
         // A stream of ready reads must still give the deadline and cancellation a poll.
         if self.batch == 64 {
@@ -312,12 +410,13 @@ enum Refresh {
 impl Follow<'_> {
     async fn rpc<T>(
         &mut self,
-        wire: &mut Wire,
+        wire: &mut Wire<impl AsyncRead + AsyncWrite + Unpin>,
         request: &[u8],
         action: &'static str,
+        timeout: Duration,
         decode: impl FnOnce(Reply<'_>) -> Result<T, TransportError>,
     ) -> Result<T, TransportError> {
-        let deadline = Instant::now() + RPC_TIMEOUT;
+        let deadline = Instant::now() + timeout;
         before_deadline(deadline, action, async {
             wire.stream
                 .get_mut()
