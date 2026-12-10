@@ -190,10 +190,10 @@ func TestBlockedChecksAgreeWithTheLongFormOnEveryNodeAndEdge(t *testing.T) {
 				if got, want := g.nodeBlocked(n, &q), g.blockedRef(n, false, false, &q); got != want {
 					t.Fatalf("seed %d node %d blocked %v, long form %v (query %+v)", seed, n, got, want, q)
 				}
-				if n%g.nx == g.nx-1 || n/g.nx == g.ny-1 {
-					continue
-				}
 				for _, horizontal := range []bool{true, false} {
+					if horizontal && n%g.nx == g.nx-1 || !horizontal && n/g.nx == g.ny-1 {
+						continue // no edge off the grid
+					}
 					if got, want := g.edgeBlocked(n, horizontal, &q), g.blockedRef(n, true, horizontal, &q); got != want {
 						t.Fatalf("seed %d edge %d (horizontal %v) blocked %v, long form %v (query %+v)", seed, n, horizontal, got, want, q)
 					}

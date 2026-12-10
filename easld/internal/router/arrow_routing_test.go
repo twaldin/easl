@@ -505,6 +505,7 @@ func openArrowBoard(tb testing.TB, objects []model.Object) (*Router, *board.Boar
 	r := New(reg)
 	format := store.Format
 	id := store.PathID(root)
+	tb.Cleanup(func() { reg.Store.Cancel(id) }) // no pending save of a seeded board outlives the test
 	data, err := (&store.Snapshot{Format: &format, ID: id, Root: root, Revision: 1, Objects: objects}).Encode()
 	if err != nil {
 		tb.Fatal(err)

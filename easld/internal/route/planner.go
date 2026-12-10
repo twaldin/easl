@@ -34,12 +34,7 @@ type prepared struct {
 
 func (p planner) prepare(index int, flow Flow) prepared {
 	c := p.router.Connectors[index]
-	ends := map[string]bool{}
-	for _, id := range []string{c.FromObject, c.ToObject} {
-		if id != "" {
-			ends[id] = true
-		}
-	}
+	isEnd := func(id string) bool { return id != "" && (id == c.FromObject || id == c.ToObject) }
 	var boxes []Rect
 	for _, e := range []ArrowEnd{c.From, c.To} {
 		if b, ok := e.box(); ok {
@@ -49,7 +44,7 @@ func (p planner) prepare(index int, flow Flow) prepared {
 	centers := []Point{{c.From.Aim().MidX(), c.From.Aim().MidY()}, {c.To.Aim().MidX(), c.To.Aim().MidY()}}
 	var exempt []Rect
 	for _, o := range p.router.Obstacles {
-		if ends[o.ID] {
+		if isEnd(o.ID) {
 			continue
 		}
 		rect := o.Rect
@@ -68,9 +63,13 @@ func (p planner) prepare(index int, flow Flow) prepared {
 			exempt = append(exempt, rect.InsetBy(-plannerMargin, -plannerMargin))
 		}
 	}
-	obstacleIDs := map[string]bool{}
-	for _, o := range p.router.Obstacles {
-		obstacleIDs[o.ID] = true
+	isObstacle := func(id string) bool {
+		for _, o := range p.router.Obstacles {
+			if o.ID == id {
+				return true
+			}
+		}
+		return false
 	}
 	var extra []Rect
 	for _, end := range []struct {
@@ -78,7 +77,7 @@ func (p planner) prepare(index int, flow Flow) prepared {
 		end    ArrowEnd
 	}{{c.FromObject, c.From}, {c.ToObject, c.To}} {
 		b, ok := end.end.box()
-		if !ok || (end.object != "" && obstacleIDs[end.object]) {
+		if !ok || (end.object != "" && isObstacle(end.object)) {
 			continue
 		}
 		extra = append(extra, b.InsetBy(-plannerMargin, -plannerMargin))
