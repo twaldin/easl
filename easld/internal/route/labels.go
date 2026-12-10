@@ -2,6 +2,7 @@ package route
 
 import (
 	"math"
+	"slices"
 	"sort"
 )
 
@@ -36,38 +37,40 @@ func placeLabels(connectors []Connector, routes [][]Point, obstacles, titles, gr
 	clearCount := map[int]int{}
 	// Each label's collisions only look at what can reach its own spots.
 	local := map[int]*labelSegments{}
+	var scores []int
 	for _, index := range labelled {
 		all := labelCandidates(routes[index], index, *connectors[index].Label, segs)
 		near := segs.near(all)
 		local[index] = near
 		// Acceptable spots, best first: clear beside or on the route, then beside it with another
-		// line close by, then a clear leader.
-		type scored struct {
-			score, order int
-			spot         labelCandidate
-		}
-		var open []scored
-		for order, spot := range all {
-			if score := near.collisions(spot, index, nil, underCost); score < underCost {
-				open = append(open, scored{score, order, spot})
+		// line close by, then a clear leader; equals as found. A score under underCost picks one of
+		// a few buckets, so the order is a counting sort.
+		scores = scores[:0]
+		var starts [underCost + 1]int
+		for _, spot := range all {
+			score := near.collisions(spot, index, nil, underCost)
+			scores = append(scores, score)
+			if score < underCost {
+				starts[score+1]++
 			}
 		}
-		sort.SliceStable(open, func(a, b int) bool {
-			if open[a].score != open[b].score {
-				return open[a].score < open[b].score
-			}
-			return open[a].order < open[b].order
-		})
-		if len(open) == 0 {
+		for k := range underCost {
+			starts[k+1] += starts[k]
+		}
+		open := starts[underCost]
+		if open == 0 {
 			candidates[index] = all
 		} else {
-			spots := make([]labelCandidate, len(open))
-			for k, s := range open {
-				spots[k] = s.spot
+			spots := make([]labelCandidate, open)
+			for k, score := range scores {
+				if score < underCost {
+					spots[starts[score]] = all[k]
+					starts[score]++
+				}
 			}
 			candidates[index] = spots
 		}
-		clearCount[index] = len(open)
+		clearCount[index] = open
 	}
 	// clash: two placed labels in each other's way: chips closer than 2 points, or a leader
 	// through the other chip.
@@ -167,33 +170,84 @@ func placeLabels(connectors []Connector, routes [][]Point, obstacles, titles, gr
 	}
 	result := map[string]Label{}
 	for index, spot := range chosen {
-		result[connectors[index].ID] = Label{Rect: spot.rect, Leader: spot.leader}
+		// Off the slab every spot's leader shares.
+		result[connectors[index].ID] = Label{Rect: spot.rect, Leader: slices.Clone(spot.leader)}
 	}
 	return result
 }
 
 // labelSegments: every route's segments, tiles, title bands, and group frames (whose borders a
-// tether keeps off), for label collision tests.
+// tether keeps off), for label collision tests, held as the edges those tests compare: segments'
+// bounds as they are and half a point wider (padded, as a chip tests them), and by route (lines,
+// for a chip's distance from its own); tiles as they are, and half a point in as a leader tests
+// them (insets, whose edges are insetEdges).
 type labelSegments struct {
-	owners                    []int
-	starts, ends              []Point
-	bounds                    []Rect
-	routes                    [][]Point
-	obstacles, titles, groups []Rect
+	owners                        []int
+	starts, ends                  []Point
+	bounds, padded                []edges
+	routes                        [][]Point
+	lines                         [][]edges
+	obstacles, titles, insetEdges []edges
+	insets, groups                []Rect
 }
 
 func newLabelSegments(routes [][]Point, obstacles, titles, groups []Rect) *labelSegments {
-	s := &labelSegments{routes: routes, obstacles: obstacles, titles: titles, groups: groups}
+	s := &labelSegments{routes: routes, groups: groups, obstacles: make([]edges, len(obstacles)), titles: make([]edges, len(titles)),
+		insets: make([]Rect, len(obstacles)), insetEdges: make([]edges, len(obstacles)), lines: make([][]edges, len(routes))}
+	for k, o := range obstacles {
+		s.obstacles[k], s.insets[k] = edgesOf(o), o.InsetBy(0.5, 0.5)
+		s.insetEdges[k] = edgesOf(s.insets[k])
+	}
+	for k, t := range titles {
+		s.titles[k] = edgesOf(t)
+	}
 	for owner, route := range routes {
 		for i := range len(route) - 1 {
 			a, b := route[i], route[i+1]
+			bounds := Rect{swiftMin(a.X, b.X), swiftMin(a.Y, b.Y), math.Abs(a.X - b.X), math.Abs(a.Y - b.Y)}
 			s.owners = append(s.owners, owner)
 			s.starts = append(s.starts, a)
 			s.ends = append(s.ends, b)
-			s.bounds = append(s.bounds, Rect{swiftMin(a.X, b.X), swiftMin(a.Y, b.Y), math.Abs(a.X - b.X), math.Abs(a.Y - b.Y)})
+			s.bounds = append(s.bounds, edgesOf(bounds))
+			s.padded = append(s.padded, edgesOf(bounds.InsetBy(-0.5, -0.5)))
+			s.lines[owner] = append(s.lines[owner], segmentEdges(a, b))
 		}
 	}
 	return s
+}
+
+// edges: a rect's sides as Intersects compares them, whether it is null, and its extent: its
+// largest coordinate or size, which the rounding of any side (its own, or standardized and inset,
+// which a negative size can round far off) stays within a few ulps of.
+type edges struct {
+	x0, y0, x1, y1, extent float64
+	null                   bool
+}
+
+func edgesOf(r Rect) edges {
+	return edges{r.MinX(), r.MinY(), r.MaxX(), r.MaxY(), max(math.Abs(r.X), math.Abs(r.Y), math.Abs(r.W), math.Abs(r.H)), r.IsNull()}
+}
+
+// segmentEdges: segment a–b's bounds as edges, their size (b - a, which segmentIntersects and
+// DistanceToSegment measure the segment by) in the extent: one whose size overflows is never apart.
+func segmentEdges(a, b Point) edges {
+	return edges{min(a.X, b.X), min(a.Y, b.Y), max(a.X, b.X), max(a.Y, b.Y),
+		max(math.Abs(a.X), math.Abs(a.Y), math.Abs(b.X), math.Abs(b.Y), math.Abs(b.X-a.X), math.Abs(b.Y-a.Y)), false}
+}
+
+// intersects is Rect.Intersects of the rects e and o are the edges of.
+func (e edges) intersects(o edges) bool {
+	return !e.null && !o.null && e.x0 < o.x1 && o.x0 < e.x1 && e.y0 < o.y1 && o.y0 < e.y1
+}
+
+// apart: whether e and o keep more than `gap` apart on an axis, by a margin past any rounding of
+// their sides. Then of a segment (segmentEdges) and a rect (edgesOf), no point of the segment comes
+// within `gap` of the rect as segmentIntersects, DistanceToSegment and distanceToRectBorder
+// compute it: none crosses the rect, and each distance is past `gap` or NaN. A NaN or infinite
+// extent is never apart.
+func (e edges) apart(o edges, gap float64) bool {
+	margin := gap + 1e-6 + 1e-9*max(e.extent, o.extent)
+	return e.x0 > o.x1+margin || e.x1 < o.x0-margin || e.y0 > o.y1+margin || e.y1 < o.y0-margin
 }
 
 // near is s cut down to what collisions can count for `spots`: the tiles, title bands, and other
@@ -203,7 +257,7 @@ func newLabelSegments(routes [][]Point, obstacles, titles, groups []Rect) *label
 func (s *labelSegments) near(spots []labelCandidate) *labelSegments {
 	x0, y0, x1, y1 := math.Inf(1), math.Inf(1), math.Inf(-1), math.Inf(-1)
 	add := func(x, y float64) {
-		x0, y0, x1, y1 = math.Min(x0, x), math.Min(y0, y), math.Max(x1, x), math.Max(y1, y)
+		x0, y0, x1, y1 = min(x0, x), min(y0, y), max(x1, x), max(y1, y)
 	}
 	for _, spot := range spots {
 		add(spot.rect.MinX(), spot.rect.MinY())
@@ -218,17 +272,18 @@ func (s *labelSegments) near(spots []labelCandidate) *labelSegments {
 		}
 	}
 	spread := max(math.Abs(x0), math.Abs(y0), math.Abs(x1), math.Abs(y1))
-	// reaches: r comes within reach, by a margin past any rounding of the spots' coordinates or
-	// r's own: an edge collisions tests (r's, or r's standardized and inset, which a negative size
-	// can round far off) is within a few ulps of r's largest coordinate. A NaN side always reaches.
-	reaches := func(r Rect) bool {
-		margin := LabelClearance + 1 + 1e-9*max(spread, math.Abs(r.X), math.Abs(r.Y), math.Abs(r.W), math.Abs(r.H))
-		return !(r.MinX() > x1+margin || r.MaxX() < x0-margin || r.MinY() > y1+margin || r.MaxY() < y0-margin)
+	// reaches: e comes within reach, by a margin past any rounding of the spots' coordinates or
+	// e's sides. A NaN side always reaches.
+	reaches := func(e edges) bool {
+		margin := LabelClearance + 1 + 1e-9*max(spread, e.extent)
+		return !(e.x0 > x1+margin || e.x1 < x0-margin || e.y0 > y1+margin || e.y1 < y0-margin)
 	}
-	out := &labelSegments{routes: s.routes, groups: s.groups}
-	for _, o := range s.obstacles {
+	out := &labelSegments{routes: s.routes, lines: s.lines, groups: s.groups}
+	for k, o := range s.obstacles {
 		if reaches(o) {
 			out.obstacles = append(out.obstacles, o)
+			out.insets = append(out.insets, s.insets[k])
+			out.insetEdges = append(out.insetEdges, s.insetEdges[k])
 		}
 	}
 	for _, t := range s.titles {
@@ -242,6 +297,7 @@ func (s *labelSegments) near(spots []labelCandidate) *labelSegments {
 			out.starts = append(out.starts, s.starts[k])
 			out.ends = append(out.ends, s.ends[k])
 			out.bounds = append(out.bounds, b)
+			out.padded = append(out.padded, s.padded[k])
 		}
 	}
 	return out
@@ -250,8 +306,9 @@ func (s *labelSegments) near(spots []labelCandidate) *labelSegments {
 // othersNear: whether another arrow's line comes within `reach` of `rect`.
 func (s *labelSegments) othersNear(rect Rect, owner int, reach float64) bool {
 	area := rect.InsetBy(-reach, -reach)
+	sides := edgesOf(area)
 	for k, o := range s.owners {
-		if o == owner || !s.bounds[k].InsetBy(-0.5, -0.5).Intersects(area) {
+		if o == owner || !s.padded[k].intersects(sides) {
 			continue
 		}
 		if segmentIntersects(s.starts[k], s.ends[k], area) {
@@ -263,21 +320,21 @@ func (s *labelSegments) othersNear(rect Rect, owner int, reach float64) bool {
 
 // othersCrossing: how many other arrows' segments cross segment a–b.
 func (s *labelSegments) othersCrossing(a, b Point, owner int) int {
-	box := Rect{swiftMin(a.X, b.X), swiftMin(a.Y, b.Y), math.Abs(a.X - b.X), math.Abs(a.Y - b.Y)}.InsetBy(-0.5, -0.5)
+	box := edgesOf(Rect{swiftMin(a.X, b.X), swiftMin(a.Y, b.Y), math.Abs(a.X - b.X), math.Abs(a.Y - b.Y)}.InsetBy(-0.5, -0.5))
 	count := 0
 	for k, o := range s.owners {
-		if o != owner && s.bounds[k].Intersects(box) && properlyIntersect(a, b, s.starts[k], s.ends[k]) {
+		if o != owner && s.bounds[k].intersects(box) && properlyIntersect(a, b, s.starts[k], s.ends[k]) {
 			count++
 		}
 	}
 	return count
 }
 
-// othersUnder: how many other arrows' segments run under `rect`.
-func (s *labelSegments) othersUnder(rect Rect, owner int) int {
+// othersUnder: how many other arrows' segments run under `rect` (whose edges are `sides`).
+func (s *labelSegments) othersUnder(rect Rect, sides edges, owner int) int {
 	count := 0
 	for k, o := range s.owners {
-		if o != owner && s.bounds[k].InsetBy(-0.5, -0.5).Intersects(rect) && segmentIntersects(s.starts[k], s.ends[k], rect) {
+		if o != owner && s.padded[k].intersects(sides) && segmentIntersects(s.starts[k], s.ends[k], rect) {
 			count++
 		}
 	}
@@ -287,13 +344,35 @@ func (s *labelSegments) othersUnder(rect Rect, owner int) int {
 // collisions: how bad a label at `candidate` would be, 0 when clear, counted up to `limit`: a
 // tile, title band, placed label, or its own route under it (unless on it) counts coverCost;
 // another arrow's line under it underCost; a leader leaderCost; another arrow nearer than its own
-// (beside the route) 1; each line its leader crosses 3, and each tile or label coverCost.
+// (beside the route) 1; each line its leader crosses 3, and each tile or label coverCost. Every
+// term adds, so the count stops once it reaches `limit` (callers tell nothing past it apart): the
+// terms that test nothing come first, then the rest from the cheapest.
 func (s *labelSegments) collisions(candidate labelCandidate, owner int, labels []Rect, limit int) int {
 	rect := candidate.rect
-	inner := rect.InsetBy(0.5, 0.5)
+	leader := candidate.leader
+	led := len(leader) == 2
 	count := 0
+	if led {
+		count += leaderCost
+		if !candidate.tethered && hypot(leader[1].X-leader[0].X, leader[1].Y-leader[0].Y) > shortLeader+LabelClearance {
+			count++
+		}
+	}
+	// A leader from a bundle costs what a spot beside it does.
+	if candidate.bundled {
+		if leader == nil {
+			count += bundleCost
+		} else {
+			count += bundleCost - leaderCost
+		}
+	}
+	if count >= limit {
+		return count
+	}
+	inner := rect.InsetBy(0.5, 0.5)
+	sides := edgesOf(inner)
 	for _, o := range s.obstacles {
-		if o.Intersects(inner) {
+		if o.intersects(sides) {
 			count += coverCost
 			if count >= limit {
 				return count
@@ -301,7 +380,7 @@ func (s *labelSegments) collisions(candidate labelCandidate, owner int, labels [
 		}
 	}
 	for _, t := range s.titles {
-		if t.Intersects(inner) {
+		if t.intersects(sides) {
 			count += coverCost
 			if count >= limit {
 				return count
@@ -316,45 +395,55 @@ func (s *labelSegments) collisions(candidate labelCandidate, owner int, labels [
 			}
 		}
 	}
-	under := s.othersUnder(inner, owner)
+	under := s.othersUnder(inner, sides, owner)
 	count += underCost * under
 	if count >= limit {
 		return count
 	}
-	if leader := candidate.leader; len(leader) == 2 {
-		count += leaderCost
-		if !candidate.tethered && hypot(leader[1].X-leader[0].X, leader[1].Y-leader[0].Y) > shortLeader+LabelClearance {
-			count++
-		}
+	if led {
 		if under == 0 && s.othersNear(rect, owner, 3) {
 			count++
 		}
 		count += 3 * s.othersCrossing(leader[0], leader[1], owner)
-		for _, o := range s.obstacles {
-			if segmentIntersects(leader[0], leader[1], o.InsetBy(0.5, 0.5)) {
+		if count >= limit {
+			return count
+		}
+		along := segmentEdges(leader[0], leader[1])
+		for k, o := range s.insetEdges {
+			if !along.apart(o, 0) && segmentIntersects(leader[0], leader[1], s.insets[k]) {
 				count += coverCost
+				if count >= limit {
+					return count
+				}
 			}
 		}
 		for _, l := range labels {
 			if segmentIntersects(leader[0], leader[1], l) {
 				count += coverCost
+				if count >= limit {
+					return count
+				}
 			}
 		}
 	} else if under == 0 && !candidate.onLine && s.othersNear(rect, owner, LabelClearance-1) {
 		count++
 	}
-	// A leader from a bundle costs what a spot beside it does.
-	if candidate.bundled {
-		if candidate.leader == nil {
-			count += bundleCost
-		} else {
-			count += bundleCost - leaderCost
-		}
-	}
-	if count < limit && !candidate.onLine && distanceFromPath(s.routes[owner], rect) < LabelClearance-1 {
+	if count < limit && !candidate.onLine && pathWithin(s.routes[owner], s.lines[owner], rect, LabelClearance-1) {
 		count += coverCost
 	}
 	return count
+}
+
+// pathWithin: whether `path` (its segments' edges `lines`) comes within `gap` of `rect`
+// (distanceFromPath is under it), measured once a segment isn't apart from it.
+func pathWithin(path []Point, lines []edges, rect Rect, gap float64) bool {
+	sides := edgesOf(rect)
+	for _, line := range lines {
+		if !line.apart(sides, gap) {
+			return distanceFromPath(path, rect) < gap
+		}
+	}
+	return len(path) < 2 && distanceFromPath(path, rect) < gap
 }
 
 type stretch struct{ lo, hi float64 }
@@ -459,26 +548,21 @@ func labelCandidates(route []Point, owner int, size Size, segs *labelSegments) [
 		}
 		return -a.index > -b.index
 	})
-	// fractions: spots along a segment of `length`, from its middle outward, about every 12 pt.
-	fractions := func(length float64) []float64 {
-		steps := max(2, min(24, int(length/12)))
-		out := make([]float64, steps+1)
-		for k := range out {
-			out[k] = float64(k) / float64(steps)
-		}
-		sort.SliceStable(out, func(x, y int) bool {
-			dx, dy := math.Abs(out[x]-0.5), math.Abs(out[y]-0.5)
-			if dx != dy {
-				return dx < dy
-			}
-			return out[x] < out[y]
-		})
-		return out
-	}
 	w, h := size.W, size.H
 	clearance := LabelClearance
 	first, last := route[0], route[len(route)-1]
-	var result []labelCandidate
+	// Room for a chip on the line at each spot and two beside it per reach (a segment shorter
+	// than the chip hangs more), and for their leaders, all on one slab.
+	total := 0
+	for _, seg := range ranks {
+		total += len(fractions(seg.length))
+	}
+	out := make([]labelCandidate, 0, total*(3+2*len(leaderReaches)))
+	feet := make([]Point, 0, total*4*len(leaderReaches))
+	lead := func(foot, end Point) []Point {
+		feet = append(feet, foot, end)
+		return feet[len(feet)-2 : len(feet) : len(feet)]
+	}
 	// bundled: whether a chip beside segment `index` spanning low…high along it (a leader: its
 	// foot) sits by a bundled stretch.
 	bundled := func(index int, low, high float64) bool {
@@ -586,6 +670,23 @@ func labelCandidates(route []Point, owner int, size Size, segs *labelSegments) [
 		}
 		return best
 	}
+	// add keeps `spot`, unless a chip on the line that would hide the arrowhead or the tail; one
+	// beside a bundle is tried first led to where its line runs alone.
+	add := func(spot labelCandidate) {
+		if spot.onLine {
+			if spot.rect.InsetBy(-12, -12).Contains(last) || spot.rect.InsetBy(-6, -6).Contains(first) {
+				return
+			}
+			out = append(out, spot)
+			return
+		}
+		if spot.bundled && spot.leader == nil {
+			if leader := tether(spot.rect); leader != nil {
+				out = append(out, labelCandidate{rect: spot.rect, leader: leader, tethered: true})
+			}
+		}
+		out = append(out, spot)
+	}
 	// Beside the route, on it (-1), then leaders.
 	reaches := []float64{clearance, -1}
 	for _, r := range leaderReaches {
@@ -607,7 +708,7 @@ func labelCandidates(route []Point, owner int, size Size, segs *labelSegments) [
 						x = swiftMin(swiftMax(x, low+w/2), high-w/2)
 					}
 					if onLine {
-						result = append(result, labelCandidate{rect: Rect{x - w/2, a.Y - h/2, w, h}, onLine: true})
+						add(labelCandidate{rect: Rect{x - w/2, a.Y - h/2, w, h}, onLine: true})
 						continue
 					}
 					// Centred on the spot, or (a segment shorter than the chip) hanging off either
@@ -622,15 +723,16 @@ func labelCandidates(route []Point, owner int, size Size, segs *labelSegments) [
 						ca := labelCandidate{rect: above}
 						cb := labelCandidate{rect: below}
 						if leader {
-							ca.leader = []Point{{x, a.Y}, {x, above.MaxY()}}
-							cb.leader = []Point{{x, a.Y}, {x, below.MinY()}}
+							ca.leader = lead(Point{x, a.Y}, Point{x, above.MaxY()})
+							cb.leader = lead(Point{x, a.Y}, Point{x, below.MinY()})
 							ca.bundled = bundled(seg.index, x-0.5, x+0.5)
 							cb.bundled = ca.bundled
 						} else {
 							ca.bundled = bundled(seg.index, above.MinX(), above.MaxX())
 							cb.bundled = bundled(seg.index, below.MinX(), below.MaxX())
 						}
-						result = append(result, ca, cb)
+						add(ca)
+						add(cb)
 					}
 				case vertical:
 					low, high := swiftMin(a.Y, b.Y), swiftMax(a.Y, b.Y)
@@ -639,7 +741,7 @@ func labelCandidates(route []Point, owner int, size Size, segs *labelSegments) [
 						y = swiftMin(swiftMax(y, low+h/2), high-h/2)
 					}
 					if onLine {
-						result = append(result, labelCandidate{rect: Rect{a.X - w/2, y - h/2, w, h}, onLine: true})
+						add(labelCandidate{rect: Rect{a.X - w/2, y - h/2, w, h}, onLine: true})
 						continue
 					}
 					right := Rect{a.X + reach, y - h/2, w, h}
@@ -653,15 +755,16 @@ func labelCandidates(route []Point, owner int, size Size, segs *labelSegments) [
 					cr := labelCandidate{rect: right, bundled: spanBundled}
 					cl := labelCandidate{rect: left, bundled: spanBundled}
 					if leader {
-						cr.leader = []Point{{a.X, y}, {right.MinX(), y}}
-						cl.leader = []Point{{a.X, y}, {left.MaxX(), y}}
+						cr.leader = lead(Point{a.X, y}, Point{right.MinX(), y})
+						cl.leader = lead(Point{a.X, y}, Point{left.MaxX(), y})
 					}
-					result = append(result, cr, cl)
+					add(cr)
+					add(cl)
 				default:
 					length := hypot(b.X-a.X, b.Y-a.Y)
 					point := Point{a.X + float64((b.X-a.X)*fraction), a.Y + float64((b.Y-a.Y)*fraction)}
 					if onLine {
-						result = append(result, labelCandidate{rect: Rect{point.X - w/2, point.Y - h/2, w, h}, onLine: true})
+						add(labelCandidate{rect: Rect{point.X - w/2, point.Y - h/2, w, h}, onLine: true})
 						continue
 					}
 					normal := Point{(a.Y - b.Y) / length, (b.X - a.X) / length}
@@ -676,33 +779,40 @@ func labelCandidates(route []Point, owner int, size Size, segs *labelSegments) [
 						edge := Point{center.X - float64(n.X*(lift-reach)), center.Y - float64(n.Y*(lift-reach))}
 						c := labelCandidate{rect: rect}
 						if leader {
-							c.leader = []Point{point, edge}
+							c.leader = lead(point, edge)
 						}
-						result = append(result, c)
+						add(c)
 					}
 				}
 			}
 		}
 	}
-	// A chip on the line never hides the arrowhead or the tail; one beside a bundle is tried
-	// first led to where its line runs alone.
-	var out []labelCandidate
-	for _, spot := range result {
-		if spot.onLine {
-			if spot.rect.InsetBy(-12, -12).Contains(last) || spot.rect.InsetBy(-6, -6).Contains(first) {
-				continue
-			}
-			out = append(out, spot)
-			continue
-		}
-		if spot.bundled && spot.leader == nil {
-			if leader := tether(spot.rect); leader != nil {
-				out = append(out, labelCandidate{rect: spot.rect, leader: leader, tethered: true})
-			}
-		}
-		out = append(out, spot)
-	}
 	return out
+}
+
+// fractionTable[n]: the n+1 spots that cut a segment in n, from its middle outward.
+var fractionTable = func() (table [25][]float64) {
+	for steps := 2; steps < len(table); steps++ {
+		out := make([]float64, steps+1)
+		for k := range out {
+			out[k] = float64(k) / float64(steps)
+		}
+		sort.SliceStable(out, func(x, y int) bool {
+			dx, dy := math.Abs(out[x]-0.5), math.Abs(out[y]-0.5)
+			if dx != dy {
+				return dx < dy
+			}
+			return out[x] < out[y]
+		})
+		table[steps] = out
+	}
+	return table
+}()
+
+// fractions: spots along a segment of `length`, from its middle outward, about every 12 pt
+// (fractionTable's, read only).
+func fractions(length float64) []float64 {
+	return fractionTable[max(2, min(24, int(length/12)))]
 }
 
 // properlyIntersect: whether segments a–b and c–d cross at a point inside both (touching ends

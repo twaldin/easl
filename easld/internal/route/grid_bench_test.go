@@ -91,3 +91,30 @@ func BenchmarkRoutingAfterAMove(b *testing.B) {
 		}
 	}
 }
+
+// Every other arrow captioned on a board of `tiles` notes and 40 arrows: placing the captions
+// along the routed arrows.
+func BenchmarkPlaceLabels(b *testing.B) {
+	for _, tiles := range []int{100, 300, 600} {
+		b.Run(fmt.Sprintf("tiles=%d", tiles), func(b *testing.B) {
+			g := Geometry{Objects: scratchBoard(1, tiles, 40), LabelSizes: map[string]Size{}}
+			for i, id := range sortedKeys(g.Objects) {
+				if g.Objects[id].Type == model.Arrow && i%2 == 0 {
+					g.LabelSizes[id] = Size{W: float64(40 + i%5*12), H: 22}
+				}
+			}
+			in := labelInputsOf(g)
+			connectors := make([]Connector, len(in.ids))
+			for i, id := range in.ids {
+				connectors[i] = Connector{ID: id}
+				if size, ok := g.LabelSizes[id]; ok {
+					connectors[i].Label = &size
+				}
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				placeLabels(connectors, in.routes, in.obstacles, in.titles, in.frames)
+			}
+		})
+	}
+}
