@@ -12,30 +12,66 @@ import (
 type grid struct {
 	xs, ys []float64
 	nx, ny int
+	// lossy: a count of arrows routed on an edge wrapped past 65535 or stopped at 0, after which
+	// adding and removing a route no longer cancel out.
+	lossy bool
+	*scratch
+}
+
+// tables are the grid's per-node and per-edge arrays, all of one length: a node and the edges
+// right of and down from it share an index.
+type tables struct {
 	// Obstacles whose inside covers the node / the edge to the right / the edge down.
 	node, right, down []uint16
 	// Extra cost per point of length of the edge to the right / down.
 	rightFactor, downFactor []float32
 	// Tiles' margins the edge to the right / down runs along: 2 is a one-track gap.
 	rightHugs, downHugs []uint8
-	// Arrows routed on the edge to the right / down; lossy once a count wrapped past 65535 or
-	// stopped at 0, after which adding and removing a route no longer cancel out.
+	// Arrows routed on the edge to the right / down.
 	usedRight, usedDown []uint16
-	lossy               bool
-	*scratch
 }
 
-// scratch is what a search knows of each (node, heading) state, passed from grid to grid through
-// spare: only entries stamped with the search's generation are its own, so none need resetting.
+func newTables(count int) tables {
+	return tables{
+		node: make([]uint16, count), right: make([]uint16, count), down: make([]uint16, count),
+		rightFactor: make([]float32, count), downFactor: make([]float32, count),
+		rightHugs: make([]uint8, count), downHugs: make([]uint8, count),
+		usedRight: make([]uint16, count), usedDown: make([]uint16, count),
+	}
+}
+
+// zeroed: the tables cut to `count` entries, all zero.
+func (t *tables) zeroed(count int) {
+	t.node, t.right, t.down = t.node[:count], t.right[:count], t.down[:count]
+	t.rightFactor, t.downFactor = t.rightFactor[:count], t.downFactor[:count]
+	t.rightHugs, t.downHugs = t.rightHugs[:count], t.downHugs[:count]
+	t.usedRight, t.usedDown = t.usedRight[:count], t.usedDown[:count]
+	clear(t.node)
+	clear(t.right)
+	clear(t.down)
+	clear(t.rightFactor)
+	clear(t.downFactor)
+	clear(t.rightHugs)
+	clear(t.downHugs)
+	clear(t.usedRight)
+	clear(t.usedDown)
+}
+
+// scratch is the memory a grid works in, passed from grid to grid through spare: its tables,
+// zeroed for each grid, and what a search knows of each (node, heading) state, of which only
+// entries stamped with the search's generation are its own, so none need resetting.
 type scratch struct {
+	tables
 	best       []float64
 	parent     []int32
 	stamp      []uint32
 	generation uint32
+	// heap is the search's open list, kept for its capacity: each search starts it empty.
+	heap minHeap
 }
 
 // spare is the scratch the last grid finished with, for the next one; idle for ttl, it goes.
-// newGrid's million-node cap holds it to 64 MB.
+// newGrid's million-node cap holds it to 84 MB.
 var spare = struct {
 	sync.Mutex
 	s *scratch
@@ -45,23 +81,37 @@ var spare = struct {
 	ttl  time.Duration
 }{ttl: 10 * time.Second}
 
-// newScratch: the spare scratch for `states` states when it is big enough, else new.
-func newScratch(states int) *scratch {
+// maxSpareHeap caps the heap capacity (items, 16 bytes each) a spare scratch holds on to.
+const maxSpareHeap = 1 << 20
+
+// newScratch: the spare scratch for `count` nodes when it is big enough, else new (with the
+// spare's heap).
+func newScratch(count int) *scratch {
+	states := count * 4
 	spare.Lock()
 	s := spare.s
 	spare.s = nil
 	spare.Unlock()
 	if s != nil && cap(s.stamp) >= states {
 		s.best, s.parent, s.stamp = s.best[:states], s.parent[:states], s.stamp[:states]
+		s.tables.zeroed(count)
 		return s
 	}
-	return &scratch{best: make([]float64, states), parent: make([]int32, states), stamp: make([]uint32, states)}
+	fresh := &scratch{tables: newTables(count), best: make([]float64, states), parent: make([]int32, states), stamp: make([]uint32, states)}
+	if s != nil {
+		fresh.heap = s.heap
+	}
+	return fresh
 }
 
 // release passes the grid's scratch on unless the spare is as big: the grid searches no more.
 func (g *grid) release() {
 	s := g.scratch
 	g.scratch = nil
+	s.heap.items = s.heap.items[:0]
+	if cap(s.heap.items) > maxSpareHeap {
+		s.heap.items = nil
+	}
 	spare.Lock()
 	defer spare.Unlock()
 	if spare.s != nil && cap(spare.s.stamp) >= cap(s.stamp) {
@@ -94,16 +144,7 @@ func newGrid(xs, ys []float64, blocks []Rect, regions []Region) *grid {
 		return nil
 	}
 	count := g.nx * g.ny
-	g.node = make([]uint16, count)
-	g.right = make([]uint16, count)
-	g.down = make([]uint16, count)
-	g.rightFactor = make([]float32, count)
-	g.downFactor = make([]float32, count)
-	g.rightHugs = make([]uint8, count)
-	g.downHugs = make([]uint8, count)
-	g.usedRight = make([]uint16, count)
-	g.usedDown = make([]uint16, count)
-	g.scratch = newScratch(count * 4)
+	g.scratch = newScratch(count)
 	for _, r := range blocks {
 		g.cover(r)
 	}
@@ -428,7 +469,8 @@ func (g *grid) search(q gridQuery) *found {
 		}
 		return least
 	}
-	var heap minHeap
+	heap := &g.heap
+	heap.items = heap.items[:0]
 	startAt := map[int]int{}
 	for k, start := range q.starts {
 		n, ok := g.index(start.stub)

@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"math/rand/v2"
+	"reflect"
 	"slices"
 	"sync"
 	"testing"
@@ -67,6 +69,7 @@ func TestScratchForgetsEveryStampWhenItsGenerationWraps(t *testing.T) {
 		}
 		g := newGrid(lines, lines, nil, nil)
 		states := n * n * 4
+		s.tables = g.scratch.tables
 		s.best, s.parent, s.stamp = s.best[:states], s.parent[:states], s.stamp[:states]
 		g.scratch = s
 		end := lines[n-1]
@@ -169,5 +172,118 @@ func TestTheSpareScratchGoesWhenIdle(t *testing.T) {
 	dropIdle(stale + 1)
 	if held() != nil {
 		t.Fatal("the last put's drop left its scratch")
+	}
+}
+
+// A grid built on the scratch another left, larger or smaller and dirtied by everything a grid
+// does, starts with the tables and finds the routes of one on fresh scratch, whatever heap that
+// scratch searched with.
+func TestAGridOnUsedScratchIsAsOneOnFreshScratch(t *testing.T) {
+	sides := []int{3, 9, 4, 14, 6, 14, 2, 11}
+	for seed := uint64(1); seed <= 40; seed++ {
+		rng := rand.New(rand.NewPCG(seed, 7))
+		build := func(side int, rng *rand.Rand) (*grid, gridQuery) {
+			lines := func() []float64 {
+				out := make([]float64, side)
+				at := 0.0
+				for i := range out {
+					at += float64(10 + rng.IntN(40))
+					out[i] = at
+				}
+				return out
+			}
+			xs, ys := lines(), lines()
+			var blocks []Rect
+			for range rng.IntN(side*side/6 + 1) {
+				x0, y0 := xs[rng.IntN(side)], ys[rng.IntN(side)]
+				blocks = append(blocks, Rect{x0, y0, float64(rng.IntN(100)), float64(rng.IntN(100))})
+			}
+			var regions []Region
+			if rng.IntN(2) == 0 {
+				regions = append(regions, Region{Frame: Rect{xs[0], ys[0], xs[side-1] - xs[0], ys[side-1] - ys[0]}})
+			}
+			g := newGrid(xs, ys, blocks, regions)
+			endX, endY := g.xs[g.nx-1], g.ys[g.ny-1]
+			return g, gridQuery{
+				starts:     []port{{point: Point{g.xs[0] - 10, g.ys[0]}, stub: Point{g.xs[0], g.ys[0]}, heading: 2}},
+				goals:      []port{{point: Point{endX + 10, endY}, stub: Point{endX, endY}, heading: 0}},
+				window:     [4]int{0, g.nx - 1, 0, g.ny - 1},
+				congestion: true,
+			}
+		}
+		for _, side := range sides {
+			boardSeed := rng.Uint64()
+			spare.Lock()
+			spare.s = nil
+			spare.Unlock()
+			want, wantQuery := build(side, rand.New(rand.NewPCG(boardSeed, 1)))
+			wantTables := want.tables
+			wantTables.node = slices.Clone(want.node)
+			wantTables.right = slices.Clone(want.right)
+			wantTables.down = slices.Clone(want.down)
+			wantTables.rightFactor = slices.Clone(want.rightFactor)
+			wantTables.downFactor = slices.Clone(want.downFactor)
+			wantTables.rightHugs = slices.Clone(want.rightHugs)
+			wantTables.downHugs = slices.Clone(want.downHugs)
+			wantTables.usedRight = slices.Clone(want.usedRight)
+			wantTables.usedDown = slices.Clone(want.usedDown)
+			wantFound := want.search(wantQuery)
+			want.release()
+
+			// What a grid leaves behind: every table filled, a long heap.
+			spare.Lock()
+			spare.s = nil
+			spare.Unlock()
+			dirty, _ := build(sides[int(boardSeed%uint64(len(sides)))], rand.New(rand.NewPCG(boardSeed+1, 2)))
+			for _, table := range [][]uint16{dirty.node, dirty.right, dirty.down, dirty.usedRight, dirty.usedDown} {
+				for i := range table {
+					table[i] = uint16(i%5 + 1)
+				}
+			}
+			for i := range dirty.rightFactor {
+				dirty.rightFactor[i], dirty.downFactor[i] = 3, 5
+				dirty.rightHugs[i], dirty.downHugs[i] = 2, 2
+			}
+			for i := range 50 {
+				dirty.heap.push(i, float64(50-i))
+			}
+			dirty.release()
+
+			got, gotQuery := build(side, rand.New(rand.NewPCG(boardSeed, 1)))
+			if !reflect.DeepEqual(got.tables, wantTables) {
+				t.Fatalf("seed %d, side %d: tables differ on used scratch", seed, side)
+			}
+			gotFound := got.search(gotQuery)
+			if (gotFound == nil) != (wantFound == nil) {
+				t.Fatalf("seed %d, side %d: route found on one scratch only", seed, side)
+			}
+			if gotFound != nil && (!slices.Equal(gotFound.nodes, wantFound.nodes) || gotFound.start != wantFound.start ||
+				gotFound.goal != wantFound.goal || math.Float64bits(gotFound.cost) != math.Float64bits(wantFound.cost)) {
+				t.Fatalf("seed %d, side %d: routed %+v on used scratch, %+v on fresh", seed, side, gotFound, wantFound)
+			}
+			got.release()
+		}
+	}
+}
+
+// A scratch keeps the open list's memory for the next grid, up to maxSpareHeap items.
+func TestTheSpareScratchKeepsAHeapUpToACap(t *testing.T) {
+	lines := []float64{0, 20, 40}
+	for _, c := range []struct {
+		items int
+		kept  bool
+	}{{100, true}, {maxSpareHeap + 1, false}} {
+		spare.Lock()
+		spare.s = nil
+		spare.Unlock()
+		g := newGrid(lines, lines, nil, nil)
+		g.heap.items = make([]heapItem, 3, c.items)
+		g.release()
+		spare.Lock()
+		s := spare.s
+		spare.Unlock()
+		if s == nil || len(s.heap.items) != 0 || (cap(s.heap.items) == c.items) != c.kept {
+			t.Fatalf("a heap of %d items: spare holds %v", c.items, s)
+		}
 	}
 }
