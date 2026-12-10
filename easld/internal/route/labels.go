@@ -33,13 +33,14 @@ func placeLabels(connectors []Connector, routes [][]Point, obstacles, titles, gr
 		return map[string]Label{}
 	}
 	segs := newLabelSegments(routes, obstacles, titles, groups)
+	var scratch labelScratch
 	candidates := map[int][]labelCandidate{}
 	clearCount := map[int]int{}
 	// Each label's collisions only look at what can reach its own spots.
 	local := map[int]*labelSegments{}
 	var scores []int
 	for _, index := range labelled {
-		all := labelCandidates(routes[index], index, *connectors[index].Label, segs)
+		all := labelCandidates(routes[index], index, *connectors[index].Label, segs, &scratch)
 		near := segs.near(all)
 		local[index] = near
 		// Acceptable spots, best first: clear beside or on the route, then beside it with another
@@ -59,7 +60,7 @@ func placeLabels(connectors []Connector, routes [][]Point, obstacles, titles, gr
 		}
 		open := starts[underCost]
 		if open == 0 {
-			candidates[index] = all
+			candidates[index] = keepSpots(all, &scratch)
 		} else {
 			spots := make([]labelCandidate, open)
 			for k, score := range scores {
@@ -448,7 +449,46 @@ func pathWithin(path []Point, lines []edges, rect Rect, gap float64) bool {
 
 type stretch struct{ lo, hi float64 }
 
-func labelCandidates(route []Point, owner int, size Size, segs *labelSegments) []labelCandidate {
+// footChunk is how many points of leaders a labelScratch allocates at a time.
+const footChunk = 2048
+
+// labelScratch is the memory placeLabels passes from one label's labelCandidates to the next.
+type labelScratch struct {
+	// spots is the slab a label's spots are built on, left behind (grown to what that label
+	// needed) for the next label to overwrite: placeLabels copies out the spots it keeps.
+	spots []labelCandidate
+	// feet is the chunk the leaders are cut from, each two points with their capacity fixed. A
+	// leader outlives its label's spots (a placed spot's is cloned only at the end), so a full
+	// chunk is left to the leaders on it and a new one started, never reused.
+	feet []Point
+}
+
+// keepSpots is `all`, the spots of a label with no clear one (scratch.spots, as labelCandidates left
+// it), in memory that holds them alone, not what an earlier, larger label grew the slab to. Few
+// spots (under half the slab's room) are copied out and the slab stays with scratch for the next
+// label; none are nil, with no copy. Most of the slab in use, it goes to the label as it is, its
+// tail cleared of the leaders an earlier label left there, and the next label starts a slab of its
+// own. It stays a call of its own: inlined, it slows placeLabels' hot loop by 5-12%, though few
+// labels reach it.
+//
+//go:noinline
+func keepSpots(all []labelCandidate, scratch *labelScratch) []labelCandidate {
+	switch {
+	case len(all) == 0:
+		return nil
+	case len(all) < cap(all)/2:
+		kept := make([]labelCandidate, len(all))
+		copy(kept, all)
+		return kept
+	}
+	clear(all[len(all):cap(all)])
+	scratch.spots = nil
+	return all[:len(all):len(all)]
+}
+
+// labelCandidates is the spots for one label on `route`, in a slab that is scratch.spots, so only
+// valid until the next call with the same scratch (and not at all after scratch.spots is cleared).
+func labelCandidates(route []Point, owner int, size Size, segs *labelSegments, scratch *labelScratch) []labelCandidate {
 	spacing := ParallelSpacing * 1.5
 	// Each segment's length that no other arrow runs alongside (within 1.5 track spacings).
 	type ranked struct {
@@ -552,16 +592,22 @@ func labelCandidates(route []Point, owner int, size Size, segs *labelSegments) [
 	clearance := LabelClearance
 	first, last := route[0], route[len(route)-1]
 	// Room for a chip on the line at each spot and two beside it per reach (a segment shorter
-	// than the chip hangs more), and for their leaders, all on one slab.
+	// than the chip hangs more), on one slab, and a chunk of leaders at a time.
 	total := 0
 	for _, seg := range ranks {
 		total += len(fractions(seg.length))
 	}
-	out := make([]labelCandidate, 0, total*(3+2*len(leaderReaches)))
-	feet := make([]Point, 0, total*4*len(leaderReaches))
+	out := scratch.spots[:0]
+	if room := total * (3 + 2*len(leaderReaches)); cap(out) < room {
+		out = make([]labelCandidate, 0, room)
+	}
 	lead := func(foot, end Point) []Point {
-		feet = append(feet, foot, end)
-		return feet[len(feet)-2 : len(feet) : len(feet)]
+		if len(scratch.feet)+2 > cap(scratch.feet) {
+			scratch.feet = make([]Point, 0, min(footChunk, total*4*len(leaderReaches)))
+		}
+		scratch.feet = append(scratch.feet, foot, end)
+		n := len(scratch.feet)
+		return scratch.feet[n-2 : n : n]
 	}
 	// bundled: whether a chip beside segment `index` spanning low…high along it (a leader: its
 	// foot) sits by a bundled stretch.
@@ -787,6 +833,7 @@ func labelCandidates(route []Point, owner int, size Size, segs *labelSegments) [
 			}
 		}
 	}
+	scratch.spots = out
 	return out
 }
 
