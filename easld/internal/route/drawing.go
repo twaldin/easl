@@ -512,40 +512,47 @@ func (h *minHeap) push(state int, priority float64) {
 	child := len(h.items) - 1
 	for child > 0 {
 		parent := (child - 1) / 2
-		if !(h.items[child].priority < h.items[parent].priority) {
+		if !(priority < h.items[parent].priority) {
 			break
 		}
-		h.items[child], h.items[parent] = h.items[parent], h.items[child]
+		h.items[child] = h.items[parent]
 		child = parent
 	}
+	h.items[child] = heapItem{state, priority}
 }
 
 func (h *minHeap) pop() (int, bool) {
 	if len(h.items) == 0 {
 		return 0, false
 	}
-	top := h.items[0]
-	last := h.items[len(h.items)-1]
-	h.items = h.items[:len(h.items)-1]
-	if len(h.items) > 0 {
-		h.items[0] = last
-		parent := 0
-		for {
-			left := 2*parent + 1
-			right := left + 1
-			smallest := parent
-			if left < len(h.items) && h.items[left].priority < h.items[smallest].priority {
-				smallest = left
-			}
-			if right < len(h.items) && h.items[right].priority < h.items[smallest].priority {
-				smallest = right
-			}
-			if smallest == parent {
-				break
-			}
-			h.items[parent], h.items[smallest] = h.items[smallest], h.items[parent]
-			parent = smallest
+	items := h.items
+	top := items[0]
+	last := items[len(items)-1]
+	items = items[:len(items)-1]
+	h.items = items
+	// last sinks from the root as a hole, the smaller child moving up into it at each level: the
+	// swaps of sifting last down one by one, without writing last at every level.
+	hole := 0
+	for {
+		child := 2*hole + 1
+		if child >= len(items) {
+			break
 		}
+		smallest, least := hole, last.priority
+		if items[child].priority < least {
+			smallest, least = child, items[child].priority
+		}
+		if child+1 < len(items) && items[child+1].priority < least {
+			smallest = child + 1
+		}
+		if smallest == hole {
+			break
+		}
+		items[hole] = items[smallest]
+		hole = smallest
+	}
+	if len(items) > 0 {
+		items[hole] = last
 	}
 	return top.state, true
 }

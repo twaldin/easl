@@ -71,7 +71,8 @@ type scratch struct {
 }
 
 // spare is the scratch the last grid finished with, for the next one; idle for ttl, it goes.
-// newGrid's million-node cap holds it to 84 MB.
+// newGrid's million-node cap holds its tables and states to 84 MB (20 bytes a node, 16 a state),
+// and maxSpareHeap its open list to 16 MiB: 96.11 MiB (100.8 MB) at most.
 var spare = struct {
 	sync.Mutex
 	s *scratch
@@ -311,8 +312,11 @@ type found struct {
 
 func (g *grid) nodeBlocked(n int, q *gridQuery) bool {
 	count := int(g.node[n])
-	if len(q.exempt) == 0 && len(q.extra) == 0 {
-		return count > 0
+	if count == 0 && len(q.extra) == 0 {
+		return false
+	}
+	if count > 0 && len(q.exempt) == 0 {
+		return true
 	}
 	x, y := g.xs[n%g.nx], g.ys[n/g.nx]
 	if count > 0 {
@@ -341,8 +345,11 @@ func (g *grid) edgeBlocked(n int, horizontal bool, q *gridQuery) bool {
 	} else {
 		count = int(g.down[n])
 	}
-	if len(q.exempt) == 0 && len(q.extra) == 0 {
-		return count > 0
+	if count == 0 && len(q.extra) == 0 {
+		return false
+	}
+	if count > 0 && len(q.exempt) == 0 {
+		return true
 	}
 	i, j := n%g.nx, n/g.nx
 	spans := func(r Rect) bool {
@@ -461,8 +468,7 @@ func (g *grid) search(q gridQuery) *found {
 	if len(goalAt) == 0 {
 		return nil
 	}
-	estimate := func(n int) float64 {
-		x, y := g.xs[n%g.nx], g.ys[n/g.nx]
+	estimate := func(x, y float64) float64 {
 		least := math.Inf(1)
 		for _, s := range goalStubs {
 			least = swiftMin(least, math.Abs(s.X-x)+math.Abs(s.Y-y))
@@ -486,7 +492,7 @@ func (g *grid) search(q gridQuery) *found {
 		g.best[state] = cost
 		g.parent[state] = -1
 		startAt[state] = k
-		heap.push(state, cost+estimate(n))
+		heap.push(state, cost+estimate(g.xs[n%g.nx], g.ys[n/g.nx]))
 	}
 	i0, i1, j0, j1 := q.window[0], q.window[1], q.window[2], q.window[3]
 	finishState, finishGoal, finishCost, finished := 0, 0, 0.0, false
@@ -574,7 +580,7 @@ func (g *grid) search(q gridQuery) *found {
 			g.stamp[nextState] = gen
 			g.best[nextState] = nextCost
 			g.parent[nextState] = int32(state)
-			heap.push(nextState, nextCost+estimate(next))
+			heap.push(nextState, nextCost+estimate(g.xs[ni], g.ys[nj]))
 		}
 	}
 	if !finished {
