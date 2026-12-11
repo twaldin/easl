@@ -1,25 +1,28 @@
+use crate::palette::{
+    ACCENT, BOARD, ERROR, ERROR_SURFACE, FOCUS_RING, HAIRLINE, HIGHLIGHT, INK, MUTED, OUTLINE,
+    PANEL, RAISED, STALE, TILE,
+};
 use crate::{Launch, Source};
 use easl_desktop::{
     Ask, AskContext, BoardObject, BoardUpdate, Camera, Follower, Frame, Kind, Scene,
     TransportError, read_reply,
 };
 use gpui::{
-    App, Context, Div, Entity, FocusHandle, MouseButton, Pixels, Point, Render, ScrollHandle,
-    Subscription, Task, Window, div, prelude::*, px, rgb,
+    App, Bounds, Canvas, Context, Corners, Div, Edges, Entity, FocusHandle, MouseButton, Pixels,
+    Point, Render, ScrollHandle, Subscription, Task, Window, div, prelude::*, px, rgb,
 };
 use std::path::{Path, PathBuf};
 
 const FOOTER: f64 = 44.;
 const DRAWER_WIDTH: f64 = 300.;
-const BOARD: u32 = 0x15181e;
-const GROUP: u32 = 0x1e2229;
-const TILE: u32 = 0x303641;
-const HEADER: u32 = 0x3d4553;
-const INK: u32 = 0xf0f2f6;
-const MUTED: u32 = 0xc0c7d3;
-const ACCENT: u32 = 0xa4c9ff;
-const DRAWING: u32 = 0x6b7380;
-const STALE: u32 = 0xffc68b;
+/// A tile header's height in screen pixels: the height of a tile's title bar on macOS.
+const TILE_HEADER: f64 = 26.;
+/// The space above a tile's preview, and the height of its one line, in screen pixels.
+const PREVIEW_GAP: f64 = 6.;
+const PREVIEW_LINE: f64 = 16.;
+/// The least height that holds a tile's header and its whole preview line inside its 1 px edge.
+/// A shorter tile leaves the preview out rather than show part of it.
+const PREVIEW_HEIGHT: f64 = 1. + TILE_HEADER + PREVIEW_GAP + PREVIEW_LINE + 1.;
 const ZOOM_SCROLL_STEP: f64 = 48.;
 
 pub(crate) struct Viewer {
@@ -67,7 +70,7 @@ impl Availability {
             Self::Unavailable(_) => ("Board unavailable · R: Retry", STALE),
             Self::Disconnected(_) if scene.is_none() => ("Disconnected · R: Retry", STALE),
             Self::Disconnected(_) => ("Stale: disconnected · R: Retry", STALE),
-            Self::Failed(_) => ("No board loaded", STALE),
+            Self::Failed(_) => ("No board loaded", ERROR),
         }
     }
 }
@@ -211,18 +214,163 @@ fn pixels(value: f64) -> Pixels {
     px(value as f32)
 }
 
-fn radius(frame: Frame, group: bool) -> f64 {
-    (if group { 10.0_f64 } else { 8.0_f64 }).min(frame.w.min(frame.h) / 2.)
+/// Whether a card is large enough on screen to show its title: from 50%, at least 64 × 20 px.
+fn titled(frame: Frame, zoom: f64) -> bool {
+    zoom >= 0.5 && frame.w >= 64. && frame.h >= 20.
 }
 
-fn in_card(frame: Frame, group: bool, [x, y]: [f64; 2]) -> bool {
+/// A card's corner radius on screen. A tile without its title is square: macOS scales a tile's
+/// 8 pt corner with the board, to 2 px at 25%.
+fn radius(frame: Frame, group: bool, zoom: f64) -> f64 {
+    let corner: f64 = if group {
+        10.
+    } else if titled(frame, zoom) {
+        8.
+    } else {
+        0.
+    };
+    corner.min(frame.w.min(frame.h) / 2.)
+}
+
+fn in_card(frame: Frame, group: bool, zoom: f64, [x, y]: [f64; 2]) -> bool {
     if !frame.contains([x, y]) {
         return false;
     }
-    let r = radius(frame, group);
+    let r = radius(frame, group, zoom);
     let dx = r - (x - frame.x).min(frame.x + frame.w - x).min(r);
     let dy = r - (y - frame.y).min(frame.y + frame.h - y).min(r);
     dx * dx + dy * dy <= r * r
+}
+
+/// The color of a group's or tile's 1 px edge.
+///
+/// A group always shows its frame, as on macOS. A titled tile has a separator as quiet as the
+/// macOS one, since its title already marks it. A tile without its title has only its edge to
+/// show that it is there to select, so that edge clears 3:1 against all it can sit on: the board,
+/// a group, or a tile it overlaps, which shares its gray.
+fn edge(group: bool, titled: bool) -> u32 {
+    if group || !titled { OUTLINE } else { HAIRLINE }
+}
+
+/// The device pixel boundary that GPUI rounds a logical coordinate to at `scale`: the nearest,
+/// with halves toward zero.
+fn device_pixel(logical: f32, scale: f32) -> f32 {
+    let device = logical * scale;
+    (device.abs() - 0.5).ceil().copysign(device)
+}
+
+/// What an opaque rectangle of a titled tile's surface shows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Surface {
+    Header,
+    Body,
+    Edge,
+}
+
+/// Where a titled tile's surface lies at display `scale`, for the tile's logical `[left, top,
+/// right, bottom]` and corner `radius`, all as device pixel `[left, top, right, bottom]`: a quad
+/// for each corner, top left, top right, bottom left, then bottom right, and the opaque
+/// rectangles painted over them. Without its edge, as under a selected tile's ring, the header
+/// band and the body reach the tile's sides, and each edge is empty.
+///
+/// GPUI rounds each side of a rectangle to the nearest device pixel, so at a fractional scale a
+/// 1 px strip can cover one device pixel or two. GPUI's own 1 px border is the same whole number
+/// of device pixels on every side of a quad, and so is each edge here.
+fn surface(
+    [left, top, right, bottom]: [f32; 4],
+    radius: f32,
+    scale: f32,
+    edged: bool,
+) -> ([[f32; 4]; 4], [([f32; 4], Surface); 8]) {
+    use Surface::*;
+    let snap = |logical| device_pixel(logical, scale);
+    let line = if edged { snap(1.).max(1.) } else { 0. };
+    let (l, t, r, b) = (snap(left), snap(top), snap(right), snap(bottom));
+    // Where each corner's arc meets a straight side, and where the header band meets the body.
+    let (arc_l, arc_t) = (snap(left + radius), snap(top + radius));
+    let (arc_r, arc_b) = (snap(right - radius), snap(bottom - radius));
+    let band = snap(top + (1. + TILE_HEADER) as f32);
+    let (near_x, near_y) = (snap(left + radius * 2.), snap(top + radius * 2.));
+    let (far_x, far_y) = (snap(right - radius * 2.), snap(bottom - radius * 2.));
+    let corners = [
+        [l, t, near_x, near_y],
+        [far_x, t, r, near_y],
+        [l, far_y, near_x, b],
+        [far_x, far_y, r, b],
+    ];
+    let rects = [
+        // The header band and the body, inside the edge if any and clear of the corners' arcs.
+        ([arc_l, t + line, arc_r, band], Header),
+        ([l + line, arc_t, r - line, band], Header),
+        ([l + line, band, r - line, arc_b], Body),
+        ([arc_l, arc_b, arc_r, b - line], Body),
+        // The straight edges.
+        ([arc_l, t, arc_r, t + line], Edge),
+        ([arc_l, b - line, arc_r, b], Edge),
+        ([l, arc_t, l + line, arc_b], Edge),
+        ([r - line, arc_t, r, arc_b], Edge),
+    ];
+    (corners, rects)
+}
+
+/// A titled tile's surface: its edge, if any, header band, and body, as GPUI would paint the tile
+/// rounded and bordered under a rounded header, with far fewer pixels for a software renderer to
+/// shade. GPUI shades a rounded quad in strips as wide as a corner down each whole side, and a
+/// border widens them. Here a quad shades each corner, and opaque rectangles, painted after, fill
+/// the rest and hide all of each corner quad but its arc. The tile must reach a whole corner below
+/// its header band, so that each lower corner is all body. See `surface`.
+fn tile_surface(radius: f64, edge: Option<u32>) -> Canvas<()> {
+    gpui::canvas(
+        |_, _, _| {},
+        move |bounds, (), window, _| {
+            let scale = window.scale_factor();
+            let (corners, rects) = surface(
+                [bounds.left(), bounds.top(), bounds.right(), bounds.bottom()].map(f32::from),
+                radius as f32,
+                scale,
+                edge.is_some(),
+            );
+            // Logical bounds that GPUI rounds back to just these device pixels.
+            let at = |[left, top, right, bottom]: [f32; 4]| {
+                Bounds::from_corners(
+                    gpui::point(px(left / scale), px(top / scale)),
+                    gpui::point(px(right / scale), px(bottom / scale)),
+                )
+            };
+            let (zero, one, r) = (px(0.), px(1.), pixels(radius));
+            let (edge, header, body) = (edge.map(rgb), rgb(RAISED), rgb(TILE));
+            // Each corner shades its arc, and the edge along it if any, over the color inside.
+            let sides = [(true, true), (true, false), (false, true), (false, false)];
+            for (corner, (top, left)) in corners.into_iter().zip(sides) {
+                let radii = Corners {
+                    top_left: if top && left { r } else { zero },
+                    top_right: if top && !left { r } else { zero },
+                    bottom_left: if !top && left { r } else { zero },
+                    bottom_right: if !top && !left { r } else { zero },
+                };
+                let quad =
+                    gpui::fill(at(corner), if top { header } else { body }).corner_radii(radii);
+                window.paint_quad(match edge {
+                    Some(edge) => quad.border_color(edge).border_widths(Edges {
+                        top: if top { one } else { zero },
+                        bottom: if top { zero } else { one },
+                        left: if left { one } else { zero },
+                        right: if left { zero } else { one },
+                    }),
+                    None => quad,
+                });
+            }
+            for (rect, part) in rects {
+                let color = match (part, edge) {
+                    (Surface::Header, _) => header,
+                    (Surface::Body, _) => body,
+                    (Surface::Edge, Some(edge)) => edge,
+                    (Surface::Edge, None) => continue,
+                };
+                window.paint_quad(gpui::fill(at(rect), color));
+            }
+        },
+    )
 }
 
 fn drawing(kind: &Kind) -> bool {
@@ -231,53 +379,104 @@ fn drawing(kind: &Kind) -> bool {
 
 fn card(object: &BoardObject, frame: Frame, zoom: f64, selected: bool) -> Div {
     let group = object.kind == Kind::Group;
-    let corners = radius(frame, group);
     let positioned = div().absolute().left(pixels(frame.x)).top(pixels(frame.y));
     if drawing(&object.kind) {
-        return positioned
+        let bounds = positioned
             .w(pixels(frame.w.max(1.)))
-            .h(pixels(frame.h.max(1.)))
-            .border_1()
-            .border_color(rgb(if selected { ACCENT } else { DRAWING }));
+            .h(pixels(frame.h.max(1.)));
+        // Selected, its bounds take the 2 px accent ring of a selected tile.
+        return if selected {
+            bounds.border_2().border_color(rgb(ACCENT))
+        } else {
+            bounds.border_1().border_color(rgb(OUTLINE))
+        };
     }
+    let titled = titled(frame, zoom);
+    let corners = radius(frame, group, zoom);
+    let edge = edge(group, titled);
     let mut card = positioned
         .w(pixels(frame.w))
         .h(pixels(frame.h))
-        .rounded(pixels(corners))
-        .overflow_hidden()
-        .bg(rgb(if group { GROUP } else { TILE }));
-    if zoom >= 0.5 && frame.w >= 64. && frame.h >= 20. {
-        let header_height = if group { 32. * zoom } else { 24. };
-        card = card.child(
+        .overflow_hidden();
+    // A titled tile with a whole corner below its header paints its own surface; see
+    // `tile_surface`.
+    let painted = titled && !group && frame.h >= 1. + TILE_HEADER + corners;
+    card = if painted {
+        // Padding takes the place of the edge, so the header and preview sit inside it. Selected,
+        // the tile paints no edge under the ring, which would show through at its rounded corners.
+        card.p(px(1.)).child(
+            tile_surface(corners, (!selected).then_some(edge))
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+        )
+    } else {
+        // A titled tile too short for a whole corner below its header is all header, as a header
+        // band's square lower corners would show past the rounded ones that a click selects.
+        let card = card.rounded(pixels(corners)).bg(rgb(if group {
+            PANEL
+        } else if titled {
+            RAISED
+        } else {
+            TILE
+        }));
+        if selected {
+            // Padding takes the place of the edge, which the ring covers.
+            card.p(px(1.))
+        } else {
+            // GPUI draws a square card with a solid edge as five opaque rectangles, its inside
+            // and four strips, which a software renderer fills without blending or shading, far
+            // faster than a rounded card. Zoomed out, where hundreds of tiles show, every tile is
+            // square.
+            card.border_1().border_color(rgb(edge))
+        }
+    };
+    if titled {
+        let title = div().truncate().child(short_line(object.title()));
+        card = card.child(if group {
+            // As on macOS, the title band scales with the board. Its text scales too, but never
+            // below a tile title's size.
             div()
-                .h(pixels(header_height))
+                .h(pixels(32. * zoom))
+                .px(pixels(14. * zoom))
+                .flex()
+                .items_center()
+                .child(
+                    title
+                        .text_size(pixels((15. * zoom).clamp(13., 15.)))
+                        .line_height(gpui::relative(1.2))
+                        .font_weight(gpui::FontWeight::SEMIBOLD),
+                )
+        } else {
+            div()
+                .h(pixels(TILE_HEADER))
                 .px_2()
                 .flex()
                 .items_center()
-                .bg(rgb(if group { GROUP } else { HEADER }))
-                .rounded_t(pixels(corners))
                 .child(
-                    div()
-                        .truncate()
+                    title
                         .text_size(px(13.))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .child(short_line(object.title())),
-                ),
-        );
-        if !group && frame.h >= 44. {
+                        .font_weight(gpui::FontWeight::MEDIUM),
+                )
+        });
+        if !group && frame.h >= PREVIEW_HEIGHT {
             let label = object.preview().unwrap_or_else(|| object.kind.as_str());
             card = card.child(
                 div()
                     .px_2()
-                    .pt_1()
+                    .pt(pixels(PREVIEW_GAP))
                     .truncate()
                     .text_size(px(12.))
+                    .line_height(pixels(PREVIEW_LINE))
                     .text_color(rgb(MUTED))
                     .child(short_line(label)),
             );
         }
     }
     if selected {
+        // One 2 px ring in place of the card's edge, as on a selected shape or arrow. It takes no
+        // room, so that selecting a card moves nothing inside it.
         card = card.child(
             div()
                 .absolute()
@@ -331,8 +530,8 @@ impl Viewer {
                 .py_1()
                 .rounded(px(6.))
                 .border_1()
-                .border_color(rgb(if option.recommended { ACCENT } else { 0x212631 }))
-                .bg(rgb(0x212631))
+                .border_color(rgb(if option.recommended { ACCENT } else { HAIRLINE }))
+                .bg(rgb(PANEL))
                 .child(
                     div()
                         .flex()
@@ -343,6 +542,7 @@ impl Viewer {
                                 div()
                                     .flex_none()
                                     .text_size(px(11.))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(rgb(ACCENT))
                                     .child("Recommended"),
                             )
@@ -355,7 +555,7 @@ impl Viewer {
             div()
                 .rounded(px(4.))
                 .px_2()
-                .bg(rgb(HEADER))
+                .bg(rgb(RAISED))
                 .text_size(px(11.))
                 .text_color(rgb(if target.is_some() { ACCENT } else { MUTED }))
                 .when(target.is_some(), |chip| chip.cursor_pointer())
@@ -623,8 +823,8 @@ impl Viewer {
             };
             let frame = self.camera.screen_frame(frame);
             let group = object.kind == Kind::Group;
-            in_card(frame, group, point)
-                && (!group || point[1] < frame.y + 32. * self.camera.zoom())
+            let zoom = self.camera.zoom();
+            in_card(frame, group, zoom, point) && (!group || point[1] < frame.y + 32. * zoom)
         })
     }
 
@@ -664,11 +864,11 @@ impl Viewer {
             let notice = match &self.availability {
                 Availability::Unavailable(err)
                 | Availability::Disconnected(err)
-                | Availability::Failed(err) => message("Could not read board", err, 0x36262c),
+                | Availability::Failed(err) => message("Could not read board", err, true),
                 Availability::Closed => {
-                    message("Host closed board", "Waiting for it to reopen", 0x212631)
+                    message("Host closed board", "Waiting for it to reopen", false)
                 }
-                _ => message("Opening board…", "Reading its snapshot", 0x212631),
+                _ => message("Opening board…", "Reading its snapshot", false),
             };
             return (scene.child(notice), format!("Read only   ·   {label}"));
         };
@@ -690,7 +890,7 @@ impl Viewer {
             Some(card(object, frame, zoom, is_selected))
         }));
         if board.objects.is_empty() {
-            scene = scene.child(message("Board is empty", "No objects to preview", 0x212631));
+            scene = scene.child(message("Board is empty", "No objects to preview", false));
         }
         let title = Path::new(&board.root)
             .file_name()
@@ -735,8 +935,14 @@ impl Viewer {
                 .p_2()
                 .rounded(px(8.))
                 .border_1()
-                .border_color(rgb(if selected { ACCENT } else { TILE }))
-                .bg(rgb(if focused { 0x354c68 } else { TILE }))
+                .border_color(rgb(if selected {
+                    ACCENT
+                } else if focused {
+                    FOCUS_RING
+                } else {
+                    HAIRLINE
+                }))
+                .bg(rgb(if focused { HIGHLIGHT } else { TILE }))
                 .cursor_pointer()
                 .child(
                     div()
@@ -760,7 +966,7 @@ impl Viewer {
                                 .flex_none()
                                 .px_1()
                                 .rounded(px(4.))
-                                .bg(rgb(HEADER))
+                                .bg(rgb(RAISED))
                                 .child(short_line(model))
                         }))
                         .when(ask.frame.is_none(), |line| {
@@ -778,6 +984,7 @@ impl Viewer {
                     }),
                 )
         });
+        // The left hairline takes a pixel of the padding, so rows keep their place.
         div()
             .absolute()
             .top_0()
@@ -788,10 +995,13 @@ impl Viewer {
             .flex_col()
             .gap_2()
             .p_3()
-            .bg(rgb(0x212631))
+            .pl(px(11.))
+            .border_l_1()
+            .border_color(rgb(HAIRLINE))
+            .bg(rgb(PANEL))
             .child(
                 div()
-                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
                     .child(format!("Needs you ({})", asks.len())),
             )
             .when(asks.is_empty(), |panel| {
@@ -816,16 +1026,32 @@ impl Viewer {
     }
 }
 
-fn message(title: &'static str, detail: &str, background: u32) -> Div {
+/// A notice on the empty canvas: neutral, or red for a board that could not be read.
+fn message(title: &'static str, detail: &str, failed: bool) -> Div {
+    let (surface, edge, heading) = if failed {
+        (ERROR_SURFACE, ERROR, ERROR)
+    } else {
+        (TILE, HAIRLINE, INK)
+    };
     div()
         .absolute()
         .top(px(24.))
         .left(px(24.))
         .max_w(px(560.))
-        .bg(rgb(background))
+        .bg(rgb(surface))
+        .border_1()
+        .border_color(rgb(edge))
         .rounded(px(10.))
         .p_4()
-        .child(div().font_weight(gpui::FontWeight::MEDIUM).child(title))
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(rgb(heading))
+                .child(title),
+        )
         .child(
             div()
                 .text_size(px(13.))
@@ -854,6 +1080,7 @@ impl Render for Viewer {
                 div()
                     .flex_none()
                     .text_size(px(13.))
+                    .font_weight(gpui::FontWeight::MEDIUM)
                     .text_color(rgb(ACCENT))
                     .cursor_pointer()
                     .child(format!("Needs you ({asks})   ·   H"))
@@ -958,7 +1185,9 @@ impl Render for Viewer {
                 div()
                     .flex_none()
                     .h(pixels(FOOTER))
-                    .bg(rgb(0x212631))
+                    .bg(rgb(PANEL))
+                    .border_t_1()
+                    .border_color(rgb(HAIRLINE))
                     .px_3()
                     .pt_1()
                     .child(status)
@@ -985,6 +1214,126 @@ mod tests {
 
     use easl_desktop::BoardSnapshot;
     use serde_json::json;
+
+    #[test]
+    fn a_tile_without_its_title_shows_an_edge_at_3_to_1_on_any_ground() {
+        use crate::palette::contrast;
+        // Screen frames: a fitted overview, the 25% preset, just under 50%, and a tile too small
+        // for its title at 100%.
+        let tile = |w, h| Frame { x: 0., y: 0., w, h };
+        for (zoom, frame) in [
+            (0.08, tile(24., 16.)),
+            (0.1, tile(36., 24.)),
+            (0.25, tile(90., 60.)),
+            (0.49, tile(176., 118.)),
+            (1., tile(60., 120.)),
+            (1., tile(200., 18.)),
+        ] {
+            assert!(!titled(frame, zoom), "{zoom} {frame:?}");
+            let line = edge(false, titled(frame, zoom));
+            // What a tile can sit on: the board, a group, or a tile it overlaps.
+            for ground in [BOARD, PANEL, TILE] {
+                let ratio = contrast(line, ground);
+                assert!(
+                    ratio >= 3.,
+                    "#{line:06x} edge at {zoom} on #{ground:06x} is {ratio:.2}:1, under 3:1"
+                );
+            }
+        }
+        // A titled tile keeps the quiet separator: its title already marks it.
+        let titled_tile = tile(200., 120.);
+        for zoom in [0.5, 1.] {
+            assert!(titled(titled_tile, zoom));
+            assert_eq!(edge(false, titled(titled_tile, zoom)), HAIRLINE);
+        }
+    }
+
+    #[test]
+    fn a_click_hits_the_corners_a_card_draws() {
+        let frame = Frame {
+            x: 0.,
+            y: 0.,
+            w: 90.,
+            h: 60.,
+        };
+        let corner = [0.5, 0.5];
+        // Without its title, at 25%, a tile is square; with it, at 100%, its corner is rounded off.
+        assert!(in_card(frame, false, 0.25, corner));
+        assert!(!in_card(frame, false, 1., corner));
+        // A group keeps its rounded corners.
+        assert!(!in_card(frame, true, 0.25, corner));
+    }
+
+    #[test]
+    fn a_painted_tile_has_an_edge_as_wide_as_gpuis_border_on_every_side_or_none() {
+        use Surface::*;
+        // At whole and fractional display scales, for tiles whose sides fall on each phase of the
+        // device pixel grid that GPUI lays them out on, with an edge and, as under a selected
+        // tile's ring, without one.
+        let cases = [1_f32, 1.25, 1.5, 2.].map(|scale| [(scale, true), (scale, false)]);
+        for (scale, edged) in cases.into_iter().flatten() {
+            // How many device pixels wide GPUI draws a 1 px border. Without an edge, the header band
+            // and the body reach the tile's sides.
+            let line = if edged {
+                device_pixel(1., scale).max(1.) as i32
+            } else {
+                0
+            };
+            for n in 0..4 {
+                let (l, t) = (40 + n, 30 + n);
+                let (r, b) = (l + 300 + n, t + 150 + n);
+                let bounds = [l, t, r, b].map(|device| device as f32 / scale);
+                let (corners, rects) = surface(bounds, 8., scale, edged);
+                let snap = |logical| device_pixel(logical, scale) as i32;
+                let (arc_l, arc_t) = (snap(bounds[0] + 8.), snap(bounds[1] + 8.));
+                let (arc_r, arc_b) = (snap(bounds[2] - 8.), snap(bounds[3] - 8.));
+                let band = snap(bounds[1] + 27.);
+                let mut painted = vec![vec![None; (r - l) as usize]; (b - t) as usize];
+                for (rect, part) in rects {
+                    let [x0, y0, x1, y1] = rect.map(|device| device as i32);
+                    for row in &mut painted[(y0 - t) as usize..(y1 - t) as usize] {
+                        row[(x0 - l) as usize..(x1 - l) as usize].fill(Some(part));
+                    }
+                }
+                for y in t..b {
+                    for x in l..r {
+                        let pixel = painted[(y - t) as usize][(x - l) as usize];
+                        // Only a corner's quad paints its arc.
+                        if (x < arc_l || x >= arc_r) && (y < arc_t || y >= arc_b) {
+                            assert_eq!(pixel, None, "{scale}x {edged}: ({x}, {y}) over an arc");
+                            continue;
+                        }
+                        let edge = x < l + line || x >= r - line || y < t + line || y >= b - line;
+                        let expected = if edge {
+                            Edge
+                        } else if y < band {
+                            Header
+                        } else {
+                            Body
+                        };
+                        assert_eq!(
+                            pixel,
+                            Some(expected),
+                            "{scale}x {edged}: ({x}, {y}) in {bounds:?}"
+                        );
+                    }
+                }
+                let arcs = [
+                    [l, t, arc_l, arc_t],
+                    [arc_r, t, r, arc_t],
+                    [l, arc_b, arc_l, b],
+                    [arc_r, arc_b, r, b],
+                ];
+                for (quad, [x0, y0, x1, y1]) in corners.into_iter().zip(arcs) {
+                    let [left, top, right, bottom] = quad.map(|device| device as i32);
+                    assert!(
+                        left <= x0 && top <= y0 && right >= x1 && bottom >= y1,
+                        "{scale}x {edged}: corner {quad:?} misses its arc"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn paint_viewport_keeps_edge_paint_when_zoomed_and_panned() {

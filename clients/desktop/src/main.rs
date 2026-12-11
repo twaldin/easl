@@ -1,7 +1,11 @@
+mod palette;
 mod viewer;
 
 use easl_desktop::{Link, Relay};
-use gpui::{App, Bounds, QuitMode, TitlebarOptions, WindowBounds, WindowOptions, px, size};
+use gpui::{
+    App, Bounds, QuitMode, TextRenderingMode, TitlebarOptions, WindowBounds, WindowOptions, px,
+    size,
+};
 use std::{ffi::OsString, path::PathBuf, process::ExitCode};
 use viewer::Viewer;
 
@@ -114,6 +118,8 @@ fn main() -> ExitCode {
         }
     };
     gpui_platform::application().run(move |cx: &mut App| {
+        // Grayscale like macOS: subpixel text fringes light ink on the near-black board with color.
+        cx.set_text_rendering_mode(TextRenderingMode::Grayscale);
         let bounds = Bounds::centered(None, size(px(960.), px(660.)), cx);
         let window = match cx.open_window(
             WindowOptions {
