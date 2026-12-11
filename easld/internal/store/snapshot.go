@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"sort"
@@ -263,16 +264,23 @@ func (r RepoRecord) json() map[string]any {
 
 // JSON is the snapshot as the board file holds it (dates ISO 8601), unknown keys included.
 func (s *Snapshot) JSON() map[string]any {
-	file := func(t time.Time) any { return model.FileTime(t) }
 	objects := make([]any, len(s.Objects))
 	for i, o := range s.Objects {
 		objects[i] = o.FileJSON()
 	}
+	m := s.document()
+	m["objects"] = objects
+	return m
+}
+
+// document is the snapshot's JSON but for its objects.
+func (s *Snapshot) document() map[string]any {
+	file := func(t time.Time) any { return model.FileTime(t) }
 	m := make(map[string]any, len(snapshotKeys)+len(s.Unknown))
 	for k, v := range s.Unknown {
 		m[k] = v
 	}
-	m["id"], m["root"], m["revision"], m["objects"] = s.ID, s.Root, float64(s.Revision), objects
+	m["id"], m["root"], m["revision"] = s.ID, s.Root, float64(s.Revision)
 	if s.Format != nil {
 		m["format"] = float64(*s.Format)
 	}
@@ -338,7 +346,27 @@ func stringMap(in map[string]string) map[string]any {
 // Encode is the board file's bytes, as BoardStore.encoder writes them (sortedKeys, ISO 8601);
 // a swiftjson.NonFinite error when a number is NaN or infinite.
 func (s *Snapshot) Encode() ([]byte, error) {
-	return swiftjson.Encode(s.JSON(), false, true)
+	m := s.document()
+	// The objects are written from the snapshot's own: Board.Snapshot copies each one's props,
+	// so they need not be copied again to be encoded. They sit among the other keys, sorted.
+	m["objects"] = nil
+	keys := slices.Sorted(maps.Keys(m))
+	return swiftjson.EncodeCompact(func(w *swiftjson.Writer) {
+		w.BeginObject()
+		for _, k := range keys {
+			w.Key(k)
+			if k != "objects" {
+				w.Any(m[k])
+				continue
+			}
+			w.BeginArray()
+			for _, o := range s.Objects {
+				o.WriteFile(w)
+			}
+			w.EndArray()
+		}
+		w.EndObject()
+	})
 }
 
 // --- decoding ---

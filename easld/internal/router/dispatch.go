@@ -14,6 +14,7 @@ import (
 	"github.com/twaldin/easl/easld/internal/metrics"
 	"github.com/twaldin/easl/easld/internal/model"
 	"github.com/twaldin/easl/easld/internal/store"
+	"github.com/twaldin/easl/easld/internal/swiftjson"
 )
 
 func (r *Router) dispatch(method string, p map[string]any, from Conn) (any, error) {
@@ -322,6 +323,10 @@ func summarized(o model.Object) model.Object {
 
 func itoa(n int) string { return strconv.Itoa(n) }
 
+// What recording an object takes: tokens in all, of which strings are keys and strings and
+// numbers numbers; its props' are on top of these.
+const tokensPerObject, stringsPerObject, numbersPerObject = 48, 24, 10
+
 func (r *Router) boardGet(p map[string]any) (any, error) {
 	b, err := r.boardOf(p)
 	if err != nil {
@@ -351,9 +356,23 @@ func (r *Router) boardGet(p map[string]any) (any, error) {
 		}
 	}
 	store.SortObjects(ordered)
-	objects := make([]any, 0, len(ordered))
-	for _, o := range b.Reported(ordered) {
-		objects = append(objects, objectJSON(summarized(o)))
+	// The reply is encoded once the registry's lock is let go, so what it reads of the objects is
+	// recorded here, as the lock is held: a copy of the props nothing else holds, which the
+	// encoding then writes. Recording is also where a NaN or infinity is found, as the reply's
+	// encoding would have.
+	reported := b.Reported(ordered)
+	objects := swiftjson.NewTape(len(reported)*tokensPerObject, len(reported)*stringsPerObject, len(reported)*numbersPerObject)
+	w := objects.Writer()
+	w.BeginArray()
+	for _, o := range reported {
+		summarized(o).WriteAPI(w)
+	}
+	w.EndArray()
+	if err := objects.Err(); err != nil {
+		if nf, ok := err.(swiftjson.NonFinite); ok {
+			return nil, invalid("%s", nf.Debug())
+		}
+		return nil, err
 	}
 	result := map[string]any{"board": b.ID(), "root": b.Root(), "revision": float64(b.Revision()), "objects": objects}
 	if markers := b.AttentionMarkers(scope); len(markers) > 0 {

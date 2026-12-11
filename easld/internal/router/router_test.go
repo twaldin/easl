@@ -175,7 +175,7 @@ func (f *fixture) on(c *conn, method string, params map[string]any) map[string]a
 	if reply == nil {
 		return nil
 	}
-	return reply.(map[string]any)
+	return decoded(reply.(map[string]any))
 }
 
 func (f *fixture) result(method string, params map[string]any) map[string]any {
