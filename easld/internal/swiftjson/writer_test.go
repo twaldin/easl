@@ -1,7 +1,6 @@
 package swiftjson
 
 import (
-	"bytes"
 	"encoding"
 	"encoding/base64"
 	"encoding/json"
@@ -4287,7 +4286,7 @@ func TestTypedMapEntriesAreReorderedInPlace(t *testing.T) {
 					t.Fatal(err)
 				}
 				e := &encoder{pretty: mode.pretty, escapeSlash: mode.slashes, limit: len(want)}
-				e.buf = *bytes.NewBuffer(make([]byte, 0, len(want)))
+				e.buf = make(buffer, 0, len(want))
 				try(t, what, func() { e.value(v, 0) })
 				if e.err != nil || e.buf.String() != string(want) || e.buf.Cap() != len(want) {
 					t.Errorf("%s %+v: %s, %v, a buffer of %d bytes; want %s, %d bytes", what, mode, e.buf.Bytes(), e.err, e.buf.Cap(), want, len(want))
@@ -4325,7 +4324,7 @@ func BenchmarkReorderAboutALargeEntry(b *testing.B) {
 				size = size.plus(entries[i].size)
 			}
 			w := &Writer{e: &encoder{}}
-			w.e.buf = *bytes.NewBuffer(make([]byte, size[0]))
+			w.e.buf = make(buffer, size[0])
 			written := make([]placed, len(entries))
 			for b.Loop() {
 				copy(written, entries)

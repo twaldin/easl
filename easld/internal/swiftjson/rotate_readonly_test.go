@@ -3,7 +3,6 @@
 package swiftjson
 
 import (
-	"bytes"
 	"os"
 	"runtime/debug"
 	"syscall"
@@ -21,7 +20,7 @@ func TestRotatingNoneOrAllWritesNothing(t *testing.T) {
 	defer syscall.Munmap(page)
 	defer debug.SetPanicOnFault(debug.SetPanicOnFault(true))
 	w := &Writer{e: &encoder{}}
-	w.e.buf = *bytes.NewBuffer(page)
+	w.e.buf = page
 	for _, k := range []int{0, len(page)} {
 		func() {
 			defer func() {
