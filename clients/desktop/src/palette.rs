@@ -11,9 +11,11 @@ const fn gray(value: u8) -> u32 {
 
 /// The canvas behind everything on the board.
 pub(crate) const BOARD: u32 = gray(0x08);
-/// Groups, the Needs-you drawer, the footer, and the wells that hold an ask's options.
+/// Groups, the Needs-you drawer, the footer, the wells that hold an ask's options, and the
+/// interior of a semi-filled shape.
 pub(crate) const PANEL: u32 = gray(0x10);
-/// Tile bodies, drawer rows, and notices on the canvas.
+/// Tile bodies, drawer rows, notices on the canvas, a solid shape's interior, and an arrow's
+/// caption chip.
 pub(crate) const TILE: u32 = gray(0x19);
 /// Raised chrome: tile headers, context chips, and model badges.
 pub(crate) const RAISED: u32 = gray(0x24);
@@ -25,8 +27,8 @@ pub(crate) const HIGHLIGHT: u32 = gray(0x2e);
 /// The 1 px edge of a titled tile, drawer row, notice, drawer, or footer. It only sharpens an edge
 /// that a surface step or text already marks, so it stays as quiet as a macOS separator.
 pub(crate) const HAIRLINE: u32 = gray(0x30);
-/// Group frames, the bounds of shapes and arrows, and the edge of a tile without its title, which
-/// alone shows the tile is there.
+/// Group frames, the strokes and heads of shapes and arrows, and the edge of a tile without its
+/// title, which alone shows the tile is there.
 pub(crate) const OUTLINE: u32 = gray(0x73);
 /// The ring around the highlighted drawer row.
 pub(crate) const FOCUS_RING: u32 = gray(0x8a);
@@ -154,6 +156,26 @@ mod tests {
                 ratio >= 3.,
                 "#{line:06x} on #{surface:06x} is {ratio:.2}:1, under 3:1"
             );
+        }
+    }
+
+    #[test]
+    fn shape_interiors_and_arrow_captions_keep_their_strokes_and_text_readable() {
+        // A shape's interior is one step up from what it is drawn on, and is never lighter than
+        // a tile.
+        assert!(luminance(BOARD) < luminance(PANEL) && luminance(PANEL) < luminance(TILE));
+        for fill in [PANEL, TILE] {
+            for (name, ink, minimum) in [
+                ("INK", INK, 4.5),
+                ("MUTED", MUTED, 4.5),
+                ("OUTLINE", OUTLINE, 3.),
+            ] {
+                let ratio = contrast(ink, fill);
+                assert!(
+                    ratio >= minimum,
+                    "{name} on a #{fill:06x} interior is {ratio:.2}:1, under {minimum}:1"
+                );
+            }
         }
     }
 }

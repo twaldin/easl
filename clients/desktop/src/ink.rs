@@ -1,0 +1,1273 @@
+//! Ink strokes, drawn as images: a board's strokes in layers, and each layer in square tiles of
+//! the display's pixels. A tile is drawn over the first frames that show it at a zoom and a
+//! display scale, with all the ink of its layer that reaches it, and freed in the frame that
+//! stops showing it. A frame draws only so much ink, a line of a stroke at a time, and leaves the
+//! rest of a tile to the frames after. So a pan moves images that cover the screen at most once a
+//! layer, no frame draws more than a bounded amount of ink however much of it one tile holds, and
+//! the ink held is about what the screen shows. A stroke that a card drawn after it hides whole is
+//! drawn in no layer, and which tiles a layer's strokes reach is found once for each view of them:
+//! at once for a layer whose strokes all lie in a box of tiles off the view, and by a look at each
+//! of its strokes, with no grid of tiles, for one whose box meets the view but whose strokes reach
+//! none of its tiles.
+
+use crate::palette::OUTLINE;
+use crate::viewer::{ARROW_REACH, ARROW_STROKE, Opaque, chip_bounds, opaque};
+use easl_desktop::{BoardObject, Camera, Frame, Kind, ShapeKind, Stroke};
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, VecDeque};
+
+/// The side of a tile, in display pixels. Each tile is an image this size, far inside the least
+/// texture size a GPU gives GPUI's atlas, so that no ink is ever too large for it.
+pub(crate) const TILE: usize = 128;
+/// The work in pixels after which a frame draws no more into tiles: each tile it starts counts all
+/// of its own, each line and dot the pixels it reaches in it, and one more, and each stroke whose
+/// points it picks at a zoom one for each time that measures how far a point lies from a line. A
+/// frame starts no tile, line, dot or pick once its work reaches this, and finishes the one that
+/// crosses it, so it can end past this, starts at most 32 tiles, draws only part of one that holds
+/// more ink than this, and leaves the rest to the frames after.
+const FRAME_WORK: usize = 1 << 19;
+/// How far past its points a stroke paints on screen: a dot's radius and its anti-aliased edge.
+const INK_REACH: f64 = ARROW_STROKE as f64 + 0.5;
+/// The most objects a layer checks a stroke against: past them, any stroke inside the box round
+/// them all starts a layer.
+const COVERING: usize = 256;
+/// The most cards drawn after a stroke that it is checked against for one that hides it, nearest
+/// first: a stroke that only cards past them would hide is drawn all the same.
+const HIDING: usize = 64;
+
+/// What an ink stroke draws.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum InkMark {
+    /// A dot at this one of its points.
+    Dot([f32; 2]),
+    /// A line through those of its points that `Stroke::drawn` picks, which a tile picks only
+    /// once it draws them.
+    Line,
+}
+
+/// What `stroke` draws at `zoom`: a dot where it is one, see `Stroke::dot`, even in a frame too
+/// small for anything else; else its line, but nothing in a `tiny` frame, which shows its bounds
+/// instead.
+pub(crate) fn ink_mark(stroke: &Stroke, zoom: f64, tiny: bool) -> Option<InkMark> {
+    match stroke.dot(zoom) {
+        Some(point) => Some(InkMark::Dot(point)),
+        None => (!tiny).then_some(InkMark::Line),
+    }
+}
+
+/// Whether a stroke in `frame` on screen is too small for a line: see `ink_mark`.
+pub(crate) fn tiny(frame: Frame) -> bool {
+    frame.w < 3. && frame.h < 3.
+}
+
+/// Strokes drawn together, among the board's objects where the first of them is.
+#[derive(Debug, PartialEq)]
+struct Layer {
+    /// Where the layer paints: the index of its first stroke in the board's objects.
+    at: usize,
+    /// The indices of its strokes.
+    strokes: Vec<usize>,
+}
+
+/// The board's ink strokes, in layers at `zoom`: a stroke goes on the layer of the strokes before
+/// it unless something the board draws since that layer began reaches it on screen, which it must
+/// show over, and else starts a layer of its own. So each stroke paints over all that it reaches
+/// and the board draws before it, and under all that it reaches and the board draws after it, and
+/// strokes nothing else reaches share one layer. See `COVERING`. A stroke that a card after it
+/// hides whole is on none: see `hidden`.
+fn layers(objects: &[BoardObject], zoom: f64) -> Vec<Layer> {
+    let hidden = hidden(objects, zoom);
+    let mut layers: Vec<Layer> = Vec::new();
+    // What the board draws since the last layer began, and the box round all of it.
+    let (mut covering, mut around): (Vec<Frame>, Option<Frame>) = (Vec::new(), None);
+    for (index, object) in objects.iter().enumerate() {
+        let Some(frame) = object.drawable_frame() else {
+            continue;
+        };
+        let Some(ink) = ink_box(object, frame, zoom) else {
+            if !layers.is_empty() {
+                let painted = painted(object, frame, zoom);
+                around = Some(around.map_or(painted, |around| union(around, painted)));
+                covering.push(painted);
+            }
+            continue;
+        };
+        if hidden[index] {
+            continue;
+        }
+        let covered = around.is_some_and(|around| around.intersects(ink))
+            && (covering.len() > COVERING || covering.iter().any(|over| over.intersects(ink)));
+        match layers.last_mut() {
+            Some(layer) if !covered => layer.strokes.push(index),
+            _ => {
+                layers.push(Layer {
+                    at: index,
+                    strokes: vec![index],
+                });
+                covering.clear();
+                around = None;
+            }
+        }
+    }
+    layers
+}
+
+/// Where `object`, in `frame` on the board, paints at `zoom` if it is an ink stroke: round its
+/// points as far as its line reaches.
+fn ink_box(object: &BoardObject, frame: Frame, zoom: f64) -> Option<Frame> {
+    let shape = object
+        .shape()
+        .filter(|shape| shape.kind == ShapeKind::Ink)?;
+    let reach = INK_REACH / zoom;
+    let [low, high] = shape.ink.bounds();
+    Some(Frame {
+        x: frame.x + f64::from(low[0]) - reach,
+        y: frame.y + f64::from(low[1]) - reach,
+        w: f64::from(high[0] - low[0]) + reach * 2.,
+        h: f64::from(high[1] - low[1]) + reach * 2.,
+    })
+}
+
+/// Which of `objects` are ink strokes that a card drawn after them hides at `zoom`: one of the
+/// `HIDING` cards drawn nearest after a stroke paints over all that it paints, see `opaque`. One
+/// that a card hides only in part, or that only shapes and arrows cover, shows.
+fn hidden(objects: &[BoardObject], zoom: f64) -> Vec<bool> {
+    let mut hidden = vec![false; objects.len()];
+    let mut cards: VecDeque<Opaque> = VecDeque::with_capacity(HIDING);
+    for (index, object) in objects.iter().enumerate().rev() {
+        let Some(frame) = object.drawable_frame() else {
+            continue;
+        };
+        if let Some(ink) = ink_box(object, frame, zoom) {
+            hidden[index] = cards.iter().any(|card| card.covers(ink));
+        } else if let Some(card) = opaque(object, frame, zoom) {
+            cards.truncate(HIDING - 1);
+            cards.push_front(card);
+        }
+    }
+    hidden
+}
+
+/// Where `object`, in `frame` on the board, paints at `zoom`: an arrow reaches past its frame by
+/// its head and its caption's chip.
+fn painted(object: &BoardObject, frame: Frame, zoom: f64) -> Frame {
+    if object.kind != Kind::Arrow {
+        return frame;
+    }
+    let reach = ARROW_REACH / zoom;
+    let line = Frame {
+        x: frame.x - reach,
+        y: frame.y - reach,
+        w: frame.w + reach * 2.,
+        h: frame.h + reach * 2.,
+    };
+    chip_bounds(object, zoom).map_or(line, |chip| union(line, chip))
+}
+
+fn union(a: Frame, b: Frame) -> Frame {
+    let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+    Frame {
+        x,
+        y,
+        w: (a.x + a.w).max(b.x + b.w) - x,
+        h: (a.y + a.h).max(b.y + b.h) - y,
+    }
+}
+
+/// A stroke as a zoom and a display scale draw it: its index among the board's objects, its mark,
+/// its frame's top left corner in the board's display pixels, and the tiles that the box it
+/// paints in them reaches, from its first column and row to before its last.
+struct Placed {
+    index: usize,
+    mark: InkMark,
+    origin: [f64; 2],
+    tiles: [i64; 4],
+}
+
+/// The mark of `objects[index]`, if it shows one at `zoom` on a display of `scale`, `ratio`
+/// display pixels to a point of the board.
+fn place(
+    objects: &[BoardObject],
+    index: usize,
+    zoom: f64,
+    scale: f64,
+    ratio: f64,
+) -> Option<Placed> {
+    let object = &objects[index];
+    let frame = object.drawable_frame()?;
+    let stroke = &object.shape()?.ink;
+    let screen = Frame {
+        w: frame.w * zoom,
+        h: frame.h * zoom,
+        ..frame
+    };
+    let mark = ink_mark(stroke, zoom, tiny(screen))?;
+    let origin = [frame.x * ratio, frame.y * ratio];
+    let [low, high] = match mark {
+        InkMark::Dot(point) => [point; 2],
+        InkMark::Line => stroke.bounds(),
+    };
+    let reach = INK_REACH * scale;
+    let bounds = [
+        origin[0] + f64::from(low[0]) * ratio - reach,
+        origin[1] + f64::from(low[1]) * ratio - reach,
+        origin[0] + f64::from(high[0]) * ratio + reach,
+        origin[1] + f64::from(high[1]) * ratio + reach,
+    ];
+    let tile = TILE as f64;
+    Some(Placed {
+        index,
+        mark,
+        origin,
+        tiles: [
+            (bounds[0] / tile).floor(),
+            (bounds[1] / tile).floor(),
+            (bounds[2] / tile).ceil(),
+            (bounds[3] / tile).ceil(),
+        ]
+        .map(|edge| edge as i64),
+    })
+}
+
+/// A layer as a zoom and a display scale place it: where it paints among the board's objects,
+/// its strokes that show a mark there, in their order, the tiles round all that they reach, and
+/// for the tiles of the last view a frame showed, from its first column and row to before its
+/// last, those that they reach.
+struct Placing {
+    at: usize,
+    strokes: Vec<Placed>,
+    around: [i64; 4],
+    view: Option<[i64; 4]>,
+    keys: Vec<[i64; 2]>,
+}
+
+/// The tiles round those of `a` and of `b`, each from its first column and row to before its
+/// last.
+fn join(a: [i64; 4], b: [i64; 4]) -> [i64; 4] {
+    [
+        a[0].min(b[0]),
+        a[1].min(b[1]),
+        a[2].max(b[2]),
+        a[3].max(b[3]),
+    ]
+}
+
+/// The tiles both of `a` and of `b`, if there are any.
+fn meet(a: [i64; 4], b: [i64; 4]) -> Option<[i64; 4]> {
+    let [left, top, right, bottom] = [
+        a[0].max(b[0]),
+        a[1].max(b[1]),
+        a[2].min(b[2]),
+        a[3].min(b[3]),
+    ];
+    (left < right && top < bottom).then_some([left, top, right, bottom])
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many grids `reached` has made on this thread: a count of a pan's work that a test can
+    /// check, where how long the pan takes depends on the machine.
+    static GRIDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The tiles of `view`, from its first column and row to before its last, that `strokes` reach,
+/// row by row. Each stroke adds to the corners of its tiles in the view in a grid round all that
+/// they reach there, whose running sums then count the strokes over each tile, so that the work
+/// grows with the strokes and the tiles round those they reach, and not with how many tiles each
+/// stroke reaches. Strokes that reach none of the view's tiles need no grid.
+fn reached(strokes: &[Placed], view: [i64; 4]) -> Vec<[i64; 2]> {
+    let shown = strokes.iter().filter_map(|placed| meet(placed.tiles, view));
+    let Some([left, top, right, bottom]) = shown.clone().reduce(join) else {
+        return Vec::new();
+    };
+    #[cfg(test)]
+    GRIDS.set(GRIDS.get() + 1);
+    let width = (right - left) as usize + 1;
+    let mut counts = vec![0_i64; width * ((bottom - top) as usize + 1)];
+    let at = |column: i64, row: i64| (row - top) as usize * width + (column - left) as usize;
+    for [c0, r0, c1, r1] in shown {
+        counts[at(c0, r0)] += 1;
+        counts[at(c1, r0)] -= 1;
+        counts[at(c0, r1)] -= 1;
+        counts[at(c1, r1)] += 1;
+    }
+    let mut keys = Vec::new();
+    for row in top..bottom {
+        for column in left..right {
+            let n = at(column, row);
+            if row > top {
+                counts[n] += counts[n - width];
+            }
+            if column > left {
+                counts[n] += counts[n - 1];
+            }
+            if row > top && column > left {
+                counts[n] -= counts[n - width - 1];
+            }
+            if counts[n] > 0 {
+                keys.push([row, column]);
+            }
+        }
+    }
+    keys
+}
+
+/// What a frame shows of the board's ink.
+pub(crate) struct Shown<I> {
+    /// Each layer that shows ink: where among the board's objects it paints, and each of its
+    /// tiles that shows ink, with its top left corner in display pixels from the board's on
+    /// screen.
+    pub layers: Vec<(usize, Vec<(I, [i64; 2])>)>,
+    /// Whether ink that shows was left to the frames after, past `FRAME_WORK`.
+    pub pending: bool,
+}
+
+/// A tile of a layer: drawn, as its image, none where no ink reaches it, or still being drawn.
+enum Tile<I> {
+    Drawn(Option<I>),
+    Drawing(Progress),
+}
+
+/// A tile being drawn: the coverage of its pixels so far, `TILE` × `TILE`, and the next line or
+/// dot it draws: the stroke, by its index among the board's objects, and the line of it.
+struct Progress {
+    alpha: Vec<u8>,
+    stroke: usize,
+    segment: usize,
+}
+
+impl Progress {
+    fn new() -> Self {
+        Self {
+            alpha: vec![0; TILE * TILE],
+            stroke: 0,
+            segment: 0,
+        }
+    }
+}
+
+/// The tiles a board's ink is drawn in, of images of type `I`.
+pub(crate) struct InkTiles<I> {
+    /// The scene, by its generation, and the zoom the layers and tiles are for.
+    board: Option<(u64, u64)>,
+    /// The display scale the tiles are for.
+    scale: u32,
+    layers: Vec<Placing>,
+    /// Each tile, by its layer's first stroke and its column and row in the board's display
+    /// pixels, and the last frame that showed it.
+    tiles: HashMap<(usize, i64, i64), (Tile<I>, u64)>,
+    frame: u64,
+}
+
+impl<I> Default for InkTiles<I> {
+    fn default() -> Self {
+        Self {
+            board: None,
+            scale: 0,
+            layers: Vec::new(),
+            tiles: HashMap::new(),
+            frame: 0,
+        }
+    }
+}
+
+impl<I: Clone> InkTiles<I> {
+    /// The ink of `objects`, the scene of `generation`, that shows in `viewport` through `camera`
+    /// on a display of `scale`. Tiles are drawn up to `FRAME_WORK`, and each one drawn whole
+    /// becomes an image through `make`; every tile this frame does not show goes, its image to
+    /// `free`, as do all of them when the scene, the zoom, or the scale changes. The layers and
+    /// their strokes' places are found once for a scene, a zoom and a scale, and the tiles each
+    /// layer's strokes reach once for each view of them: at once for a layer whose strokes all lie
+    /// in a box of tiles off the view, and by a look at each of its strokes, with no grid of
+    /// tiles, for one whose box meets the view but whose strokes reach none of its tiles. So a
+    /// frame that shows what the one before it did does little more than show its images, and a
+    /// pan past layers off screen little more for each of them.
+    pub(crate) fn show(
+        &mut self,
+        objects: &[BoardObject],
+        generation: u64,
+        camera: Camera,
+        viewport: Frame,
+        scale: f32,
+        mut make: impl FnMut(Vec<u8>) -> I,
+        mut free: impl FnMut(I),
+    ) -> Shown<I> {
+        let zoom = camera.zoom();
+        let board = Some((generation, zoom.to_bits()));
+        let (scale_bits, scale, tile) = (scale.to_bits(), f64::from(scale), TILE as f64);
+        let ratio = zoom * scale;
+        if self.board != board || self.scale != scale_bits {
+            for (tile, _) in self.tiles.drain().map(|(_, tile)| tile) {
+                if let Tile::Drawn(Some(image)) = tile {
+                    free(image);
+                }
+            }
+            let place = |&index: &usize| place(objects, index, zoom, scale, ratio);
+            self.layers = layers(objects, zoom)
+                .into_iter()
+                .filter_map(|layer| {
+                    let strokes: Vec<_> = layer.strokes.iter().filter_map(place).collect();
+                    Some(Placing {
+                        at: layer.at,
+                        around: strokes.iter().map(|placed| placed.tiles).reduce(join)?,
+                        strokes,
+                        view: None,
+                        keys: Vec::new(),
+                    })
+                })
+                .collect();
+            (self.board, self.scale) = (board, scale_bits);
+        }
+        self.frame += 1;
+        let frame = self.frame;
+        // Where the board's display pixels start on screen: on a whole pixel, so that each pixel
+        // of a tile is one of the display's.
+        let offset = camera.offset.map(|at| (at * scale).round());
+        // The tiles of the board's display pixels that the viewport shows. A tile holds all the
+        // ink that reaches it, not only what the viewport shows of it, as a pan can show the rest
+        // of it.
+        let view = [
+            ((viewport.x * scale - offset[0]) / tile).floor(),
+            ((viewport.y * scale - offset[1]) / tile).floor(),
+            (((viewport.x + viewport.w) * scale - offset[0]) / tile).ceil(),
+            (((viewport.y + viewport.h) * scale - offset[1]) / tile).ceil(),
+        ]
+        .map(|edge| edge as i64);
+        let (mut work, mut pending, mut shown) = (0, false, Vec::new());
+        for layer in &mut self.layers {
+            if layer.view != Some(view) {
+                layer.keys = if meet(layer.around, view).is_some() {
+                    reached(&layer.strokes, view)
+                } else {
+                    Vec::new()
+                };
+                layer.view = Some(view);
+            }
+            let mut tiles = Vec::new();
+            for &[row, column] in &layer.keys {
+                let entry = match self.tiles.entry((layer.at, column, row)) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) if work < FRAME_WORK => {
+                        work += TILE * TILE;
+                        entry.insert((Tile::Drawing(Progress::new()), frame))
+                    }
+                    Entry::Vacant(_) => {
+                        pending = true;
+                        continue;
+                    }
+                };
+                entry.1 = frame;
+                let tile = &mut entry.0;
+                if let Tile::Drawing(progress) = tile {
+                    let at = [column, row];
+                    if !draw(
+                        objects,
+                        &layer.strokes,
+                        at,
+                        zoom,
+                        scale,
+                        progress,
+                        &mut work,
+                    ) {
+                        pending = true;
+                        continue;
+                    }
+                    let pixels = pixels(std::mem::take(&mut progress.alpha));
+                    *tile = Tile::Drawn(pixels.map(&mut make));
+                }
+                if let Tile::Drawn(Some(image)) = tile {
+                    let corner = [column, row].map(|at| at * TILE as i64);
+                    tiles.push((
+                        image.clone(),
+                        [corner[0] + offset[0] as i64, corner[1] + offset[1] as i64],
+                    ));
+                }
+            }
+            if !tiles.is_empty() {
+                shown.push((layer.at, tiles));
+            }
+        }
+        self.tiles.retain(|_, (tile, seen)| {
+            let shows = *seen == frame;
+            if !shows
+                && let Tile::Drawn(image) = tile
+                && let Some(image) = image.take()
+            {
+                free(image);
+            }
+            shows
+        });
+        Shown {
+            layers: shown,
+            pending,
+        }
+    }
+}
+
+/// Draws into `progress`, the tile at `column` and `row` of the board's display pixels, the ink
+/// of `strokes` of `objects` that reaches it at `zoom` on a display of `scale`, from the line or
+/// dot it reached before, adding what each takes to `work`: see `FRAME_WORK`. A stroke picks its
+/// points at a zoom the first time a tile draws it there, see `Stroke::pick`. Whether it drew the
+/// last before `work` reached that.
+fn draw(
+    objects: &[BoardObject],
+    strokes: &[Placed],
+    [column, row]: [i64; 2],
+    zoom: f64,
+    scale: f64,
+    progress: &mut Progress,
+    work: &mut usize,
+) -> bool {
+    let (tile, ratio) = (TILE as f64, zoom * scale);
+    let corner = [column as f64 * tile, row as f64 * tile];
+    let scale = scale as f32;
+    let next = strokes.partition_point(|placed| placed.index < progress.stroke);
+    for placed in strokes[next..].iter().filter(|placed| {
+        let [left, top, right, bottom] = placed.tiles;
+        (left..right).contains(&column) && (top..bottom).contains(&row)
+    }) {
+        let Some(shape) = objects[placed.index].shape() else {
+            continue;
+        };
+        if placed.index > progress.stroke {
+            (progress.stroke, progress.segment) = (placed.index, 0);
+        }
+        // A point of the stroke, in the tile's pixels from its top left corner.
+        let at = |[x, y]: [f32; 2]| {
+            [
+                (placed.origin[0] + f64::from(x) * ratio - corner[0]) as f32,
+                (placed.origin[1] + f64::from(y) * ratio - corner[1]) as f32,
+            ]
+        };
+        if *work >= FRAME_WORK {
+            return false;
+        }
+        match placed.mark {
+            InkMark::Dot(point) => {
+                let center = at(point);
+                *work += 1 + cover(&mut progress.alpha, center, center, ARROW_STROKE * scale);
+            }
+            InkMark::Line => {
+                *work += shape.ink.pick(zoom);
+                let points = shape.ink.drawn(zoom);
+                for (segment, pair) in points.windows(2).enumerate().skip(progress.segment) {
+                    if *work >= FRAME_WORK {
+                        progress.segment = segment;
+                        return false;
+                    }
+                    *work += 1 + cover(
+                        &mut progress.alpha,
+                        at(pair[0]),
+                        at(pair[1]),
+                        ARROW_STROKE * scale / 2.,
+                    );
+                }
+            }
+        }
+        (progress.stroke, progress.segment) = (placed.index + 1, 0);
+    }
+    true
+}
+
+/// The BGRA pixels of a tile whose pixels `alpha` covers, in the palette's outline gray, each as
+/// opaque as it is covered: none where nothing is.
+fn pixels(alpha: Vec<u8>) -> Option<Vec<u8>> {
+    if alpha.iter().all(|&covered| covered == 0) {
+        return None;
+    }
+    let [_, r, g, b] = OUTLINE.to_be_bytes();
+    let mut pixels = [b, g, r, 0].repeat(TILE * TILE);
+    for (pixel, covered) in pixels.chunks_exact_mut(4).zip(alpha) {
+        pixel[3] = covered;
+    }
+    Some(pixels)
+}
+
+/// Covers the pixels of `alpha`, `TILE` × `TILE`, as far as the line from `a` to `b`, `half` px
+/// to either side of it, covers them, by how far each pixel's center lies from it, with an
+/// anti-aliased edge 1 px wide: a dot where `a` is `b`. Returns how many pixels it looked at.
+fn cover(alpha: &mut [u8], a: [f32; 2], b: [f32; 2], half: f32) -> usize {
+    let ([ax, ay], [bx, by]) = (a, b);
+    let reach = half + 0.5;
+    let side = TILE as f32;
+    let (dx, dy) = (bx - ax, by - ay);
+    // The part of the segment within `reach` of the tile, from `low` to `high` along it: only
+    // pixels near it can be covered, so a long line that passes the tile looks at none.
+    let (mut low, mut high) = (0_f32, 1_f32);
+    for (start, delta) in [(ax, dx), (ay, dy)] {
+        let (near, far) = (-reach - start, side + reach - start);
+        if delta == 0. {
+            if near >= 0. || far <= 0. {
+                return 0;
+            }
+        } else {
+            let (t0, t1) = (near / delta, far / delta);
+            low = low.max(t0.min(t1));
+            high = high.min(t0.max(t1));
+        }
+    }
+    if low > high {
+        return 0;
+    }
+    let length = dx * dx + dy * dy;
+    let mut looked = 0;
+    let (y0, y1) = (ay + dy * low, ay + dy * high);
+    for row in span(y0.min(y1), y0.max(y1), reach) {
+        let y = row as f32 + 0.5;
+        // The part of the segment within `reach` of the row's center, `reach` to either side.
+        let (t0, t1) = if ay == by {
+            (low, high)
+        } else {
+            let (t0, t1) = ((y - reach - ay) / dy, (y + reach - ay) / dy);
+            (t0.min(t1).clamp(low, high), t0.max(t1).clamp(low, high))
+        };
+        let (x0, x1) = (ax + dx * t0, ax + dx * t1);
+        for column in span(x0.min(x1), x0.max(x1), reach) {
+            looked += 1;
+            // How far the pixel's center lies from the nearest point of the segment, squared.
+            let (px, py) = (column as f32 + 0.5 - ax, y - ay);
+            let t = if length > 0. {
+                ((px * dx + py * dy) / length).clamp(0., 1.)
+            } else {
+                0.
+            };
+            let (ox, oy) = (px - t * dx, py - t * dy);
+            let off = ox * ox + oy * oy;
+            if off < reach * reach {
+                let covered = ((reach - off.sqrt()).min(1.) * 255.).round() as u8;
+                let pixel = &mut alpha[row * TILE + column];
+                *pixel = (*pixel).max(covered);
+            }
+        }
+    }
+    looked
+}
+
+/// The pixels of a tile's side from `reach` before `low` to `reach` past `high`.
+fn span(low: f32, high: f32, reach: f32) -> std::ops::Range<usize> {
+    (low - reach).floor() as usize..((high + reach).ceil() as usize).min(TILE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use easl_desktop::Scene;
+    use serde_json::{Value, json};
+
+    fn scene(objects: Vec<(&str, [f64; 4], Value)>) -> Scene {
+        let objects: Vec<_> = objects
+            .into_iter()
+            .enumerate()
+            .map(|(index, (kind, [x, y, w, h], props))| {
+                json!({
+                    "id": format!("obj_{index}"), "type": kind, "z": index, "rev": 1,
+                    "frame": {"x": x, "y": y, "w": w, "h": h}, "props": props,
+                })
+            })
+            .collect();
+        let snapshot = json!({"board": "brd_t", "root": "/t", "revision": 1, "objects": objects});
+        Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap())
+    }
+
+    fn ink(points: Value) -> Value {
+        json!({"kind": "ink", "points": points})
+    }
+
+    /// The 300 strokes, each 138 × 100 and of 129 points, 40 × 30 apart in rows of 20, of a
+    /// board that fits at 100%.
+    fn waves() -> Scene {
+        scene(
+            (0..300)
+                .map(|i| {
+                    let points: Vec<_> = (0..129)
+                        .map(|j| {
+                            let j = f64::from(j);
+                            [136. * j / 128., 50. + 46. * (0.09 * j + f64::from(i)).sin()]
+                        })
+                        .collect();
+                    let at = [f64::from(i % 20) * 40., f64::from(i / 20) * 30.];
+                    ("shape", [at[0], at[1], 138., 100.], ink(json!(points)))
+                })
+                .collect(),
+        )
+    }
+
+    const VIEWPORT: Frame = Frame {
+        x: 0.,
+        y: 0.,
+        w: 960.,
+        h: 572.,
+    };
+
+    fn camera(zoom: f64, offset: [f64; 2]) -> Camera {
+        let mut camera = Camera::default();
+        camera.zoom_to(zoom, [0., 0.]);
+        camera.offset = offset;
+        camera
+    }
+
+    #[test]
+    fn a_stroke_of_one_point_is_a_dot() {
+        let strokes = [
+            json!([[4, 4]]),
+            json!([[4, 4], [4.2, 4.1], [4, 4]]),
+            json!([[0, 0], [10, 0]]),
+            json!([]),
+        ];
+        let scene = scene(
+            strokes
+                .into_iter()
+                .map(|points| ("shape", [0., 0., 12., 12.], ink(points)))
+                .collect(),
+        );
+        let mark = |index: usize, zoom, tiny| {
+            ink_mark(&scene.objects[index].shape().unwrap().ink, zoom, tiny)
+        };
+        let line = |index, zoom| mark(index, zoom, false) == Some(InkMark::Line);
+        assert_eq!(mark(0, 1., false), Some(InkMark::Dot([4., 4.])));
+        assert_eq!(mark(1, 1., false), Some(InkMark::Dot([4., 4.])));
+        assert!(line(2, 1.));
+        assert!(line(3, 1.));
+        // At 4%, the line's points are within half a pixel of its first, and it is a dot there.
+        assert_eq!(mark(2, 0.04, false), Some(InkMark::Dot([0., 0.])));
+        // In a frame too small for a line, a dot is still a dot, and a line leaves its bounds.
+        assert_eq!(mark(0, 1., true), Some(InkMark::Dot([4., 4.])));
+        assert_eq!(mark(2, 1., true), None);
+    }
+
+    #[test]
+    fn ink_covers_its_line_and_the_edge_round_it_and_meets_itself_across_tiles() {
+        let line = |a, b, half| {
+            let mut alpha = vec![0; TILE * TILE];
+            cover(&mut alpha, a, b, half);
+            alpha
+        };
+        let at = |alpha: &[u8], [x, y]: [usize; 2]| alpha[y * TILE + x];
+        // Along the middle of row 2, from 2 to 8, 1.5 px wide: a pixel the line runs through is
+        // opaque, one whose center lies 1 px off it a quarter, and one 1.5 px off clear.
+        let alpha = line([2., 2.5], [8., 2.5], 0.75);
+        assert!((2..8).all(|x| at(&alpha, [x, 2]) == 255));
+        assert_eq!(at(&alpha, [4, 1]), 64);
+        assert_eq!(at(&alpha, [4, 3]), 64);
+        assert_eq!(at(&alpha, [8, 2]), 191);
+        for clear in [[4, 0], [4, 4], [0, 2], [9, 2]] {
+            assert_eq!(at(&alpha, clear), 0, "{clear:?}");
+        }
+        // Corner to corner, through each pixel's center on the diagonal.
+        let alpha = line([0.5, 0.5], [9.5, 9.5], 0.75);
+        assert!((0..10).all(|step| at(&alpha, [step, step]) == 255));
+        assert!((0..8).all(|step| at(&alpha, [step + 2, step]) == 0));
+        // A dot covers its 1.5 px radius all round, with an edge past it.
+        let alpha = line([10.5, 10.5], [10.5, 10.5], 1.5);
+        let row = [8, 9, 10, 11, 12].map(|x| at(&alpha, [x, 10]));
+        assert_eq!(row, [0, 255, 255, 255, 0]);
+        assert_eq!([at(&alpha, [11, 11]), at(&alpha, [12, 12])], [149, 0]);
+        // A line that leaves a tile goes on in the next as it would in one image: each half of
+        // the tile between them holds what one of them does.
+        let ([a, b], shift) = (
+            [[100.3, 7.1], [171.9, 90.6]],
+            |[x, y]: [f32; 2], by: f32| [x - by, y],
+        );
+        let (left, right, middle) = (
+            line(a, b, 1.5),
+            line(shift(a, 128.), shift(b, 128.), 1.5),
+            line(shift(a, 64.), shift(b, 64.), 1.5),
+        );
+        for y in 0..TILE {
+            for x in 0..64 {
+                for (tile, x_in, middle_x) in [(&left, x + 64, x), (&right, x, x + 64)] {
+                    let (one, other) = (at(tile, [x_in, y]), at(&middle, [middle_x, y]));
+                    assert!(one.abs_diff(other) <= 1, "{x_in},{y}: {one} {other}");
+                }
+            }
+        }
+        assert!((0..TILE).any(|y| at(&right, [0, y]) == 255));
+    }
+
+    #[test]
+    fn no_ink_image_is_larger_than_a_tile_however_long_and_thin_its_stroke() {
+        // A stroke 100,000 px long and half a pixel tall: at 200% it would be an image 200,000
+        // display pixels wide, past any GPU's texture, but for the tiles that show it.
+        let scene = scene(vec![(
+            "shape",
+            [0., 100., 100_000., 1.],
+            ink(json!([[0, 0], [100_000, 0.5]])),
+        )]);
+        let mut sizes = Vec::new();
+        let shown = InkTiles::default().show(
+            &scene.objects,
+            1,
+            camera(1., [-50_000., 0.]),
+            VIEWPORT,
+            2.,
+            |pixels| sizes.push(pixels.len()),
+            |()| {},
+        );
+        assert!(!shown.pending);
+        // The tiles across the viewport, 1920 display pixels wide, and the one it starts inside.
+        assert_eq!(sizes.len(), 1920 / TILE + 1);
+        assert!(sizes.iter().all(|&size| size == TILE * TILE * 4));
+        assert_eq!(shown.layers[0].1.len(), sizes.len());
+    }
+
+    #[test]
+    fn a_frame_draws_a_bounded_amount_of_new_ink_and_the_frames_after_the_rest() {
+        let waves = waves();
+        let mut tiles = InkTiles::default();
+        let (mut made, mut frames) = (Vec::new(), 0);
+        let camera = camera(1., [31., 26.]);
+        loop {
+            let mut count = 0;
+            let shown = tiles.show(
+                &waves.objects,
+                1,
+                camera,
+                VIEWPORT,
+                2.,
+                |_| count += 1,
+                |()| {},
+            );
+            frames += 1;
+            made.push(count);
+            if !shown.pending {
+                // Every tile made shows, the whole board, 898 × 520 at 200%, in the viewport.
+                let shows: usize = shown.layers.iter().map(|(_, tiles)| tiles.len()).sum();
+                assert_eq!(shows, made.iter().sum::<usize>());
+                assert!(shows >= (1796 / TILE) * (1040 / TILE));
+                break;
+            }
+        }
+        // A tile counts all of its pixels, so a frame makes no more tiles than fit `FRAME_WORK`:
+        // here, fewer than the board needs, so it takes more than one frame.
+        assert!(frames > 1, "{made:?}");
+        assert!(
+            made.iter()
+                .all(|&count| count <= FRAME_WORK / (TILE * TILE)),
+            "{made:?}"
+        );
+        // Once all of it shows, a frame makes none, and asks for no frame after it.
+        let shown = tiles.show(
+            &waves.objects,
+            1,
+            camera,
+            VIEWPORT,
+            2.,
+            |_| unreachable!(),
+            |()| {},
+        );
+        assert!(!shown.pending);
+    }
+
+    #[test]
+    fn a_tile_is_freed_in_the_frame_that_stops_showing_it() {
+        let waves = waves();
+        let mut tiles = InkTiles::default();
+        // A viewport that shows part of the ink, 4 × 3 tiles of it at 100%.
+        let viewport = Frame {
+            w: 400.,
+            h: 300.,
+            ..VIEWPORT
+        };
+        let mut show = |camera, scale, generation| {
+            let (mut made, mut freed) = (0, 0);
+            let shown = tiles.show(
+                &waves.objects,
+                generation,
+                camera,
+                viewport,
+                scale,
+                |_| made += 1,
+                |()| freed += 1,
+            );
+            let shows: usize = shown.layers.iter().map(|(_, tiles)| tiles.len()).sum();
+            (made, freed, shows, shown.pending)
+        };
+        // The first frames at a zoom pick the strokes' points, and may leave tiles to the next.
+        let (mut made, mut freed) = (0, 0);
+        let shows = loop {
+            let (more, less, shows, pending) = show(camera(1., [0., 0.]), 1., 1);
+            (made, freed) = (made + more, freed + less);
+            if !pending {
+                break shows;
+            }
+        };
+        assert_eq!((made, freed, shows), (12, 0, 12));
+        // A pan of one tile frees the column it leaves in the same frame, and makes the one it
+        // shows.
+        let (made, freed, now, pending) = show(camera(1., [-(TILE as f64), 0.]), 1., 1);
+        assert!(
+            !pending && made > 0 && freed == made && now == shows,
+            "{made} {freed} {now}"
+        );
+        // Panned off the ink, a frame frees all of it.
+        let (made, freed, shows, _) = show(camera(1., [-10_000., 0.]), 1., 1);
+        assert_eq!((made, shows), (0, 0));
+        assert_eq!(freed, now);
+        // A new zoom, a new display scale, or a new scene draws it anew.
+        let (first, ..) = show(camera(1., [0., 0.]), 1., 1);
+        for (camera, scale, generation) in [
+            (camera(0.5, [0., 0.]), 1., 1),
+            (camera(0.5, [0., 0.]), 2., 1),
+            (camera(0.5, [0., 0.]), 2., 2),
+        ] {
+            let (_, freed, ..) = show(camera, scale, generation);
+            assert!(freed > 0);
+        }
+        assert!(first > 0);
+    }
+
+    #[test]
+    fn ink_is_drawn_in_the_layer_of_the_ink_before_it_unless_something_between_covers_it() {
+        let stroke = |x| ("shape", [x, 0., 20., 20.], ink(json!([[0, 0], [20, 20]])));
+        let note = |x| ("note", [x, 0., 20., 20.], json!({}));
+        let at = |objects: Vec<(&str, [f64; 4], Value)>| {
+            let scene = scene(objects);
+            layers(&scene.objects, 1.)
+                .into_iter()
+                .map(|layer| (layer.at, layer.strokes))
+                .collect::<Vec<_>>()
+        };
+        // A note away from the second stroke leaves it in the first's layer, under the note it
+        // does not reach.
+        assert_eq!(
+            at(vec![stroke(0.), note(100.), stroke(200.)]),
+            [(0, vec![0, 2])]
+        );
+        // A note it reaches, within the 2 px a line reaches past its points, it shows over.
+        assert_eq!(
+            at(vec![stroke(0.), note(221.), stroke(200.)]),
+            [(0, vec![0]), (2, vec![2])]
+        );
+        assert_eq!(
+            at(vec![stroke(0.), note(222.5), stroke(200.)]),
+            [(0, vec![0, 2])]
+        );
+        // Strokes and notes that each reach the one before: each stroke takes a layer of its own,
+        // which paints where it is, over the note before it and under the note after it. The fifth
+        // and the sixth are no different.
+        let alternating = (0..11)
+            .map(|index| if index % 2 == 0 { stroke(0.) } else { note(0.) })
+            .collect();
+        assert_eq!(
+            at(alternating),
+            (0..11)
+                .step_by(2)
+                .map(|index| (index, vec![index]))
+                .collect::<Vec<_>>()
+        );
+        // Strokes with nothing between them share a layer, however many.
+        let strokes = (0..300).map(|index| stroke(f64::from(index))).collect();
+        assert_eq!(at(strokes), [(0, (0..300).collect::<Vec<_>>())]);
+    }
+
+    #[test]
+    fn ink_that_a_card_drawn_after_it_hides_whole_is_drawn_in_no_layer() {
+        // Forty-eight 800 × 480 notes, each under a stroke across it and over the stroke before:
+        // at a display scale of 2, only the last stroke shows, in a layer of its own, at 100% and
+        // at 50% too, where the strokes run 5 px in from the notes' sides.
+        let across = || ink(json!([[10, 60], [790, 60], [790, 460], [10, 460]]));
+        let stacked = scene(
+            (0..96)
+                .map(|index| match index % 2 {
+                    0 => ("note", [0., 0., 800., 480.], json!({})),
+                    _ => ("shape", [0., 0., 800., 480.], across()),
+                })
+                .collect(),
+        );
+        let at = |scene: &Scene, zoom| {
+            let mut tiles = InkTiles::default();
+            loop {
+                let shown = tiles.show(
+                    &scene.objects,
+                    1,
+                    camera(zoom, [80., 46.]),
+                    VIEWPORT,
+                    2.,
+                    |_| (),
+                    |()| {},
+                );
+                if !shown.pending {
+                    break shown.layers.iter().map(|&(at, _)| at).collect::<Vec<_>>();
+                }
+            }
+        };
+        assert_eq!(at(&stacked, 1.), [95]);
+        assert_eq!(at(&stacked, 0.5), [95]);
+        // A stroke that reaches past the notes after it, or into one of their rounded corners,
+        // shows, as does one that only a shape covers.
+        let partly = scene(vec![
+            (
+                "shape",
+                [0., 0., 800., 480.],
+                ink(json!([[10, 60], [810, 60]])),
+            ),
+            ("note", [0., 0., 800., 480.], json!({})),
+            (
+                "shape",
+                [0., 0., 800., 480.],
+                ink(json!([[3, 3], [10, 10]])),
+            ),
+            ("note", [0., 0., 800., 480.], json!({})),
+            ("shape", [0., 0., 800., 480.], across()),
+            ("shape", [0., 0., 800., 480.], json!({"kind": "rect"})),
+        ]);
+        assert_eq!(at(&partly, 1.), [0, 2, 4]);
+        // Along a side, clear of the corners, a note hides a stroke that stays out of the pixel
+        // round its edge, and not one that reaches it.
+        let sides = scene(vec![
+            (
+                "shape",
+                [0., 0., 800., 480.],
+                ink(json!([[4, 100], [4, 300]])),
+            ),
+            (
+                "shape",
+                [0., 0., 800., 480.],
+                ink(json!([[2, 100], [2, 300]])),
+            ),
+            ("note", [0., 0., 800., 480.], json!({})),
+        ]);
+        assert_eq!(at(&sides, 1.), [1]);
+    }
+
+    #[test]
+    fn a_frame_like_the_one_before_draws_nothing_and_after_a_pan_or_a_zoom_shows_what_a_new_start_would()
+     {
+        let waves = waves();
+        // Each tile's corner on screen and pixels, in the order the layers show them, once no
+        // ink is left to the frames after.
+        let settle = |tiles: &mut InkTiles<Vec<u8>>, camera: Camera| {
+            let (mut made, mut freed) = (0, 0);
+            for _ in 0..200 {
+                let shown = tiles.show(
+                    &waves.objects,
+                    1,
+                    camera,
+                    VIEWPORT,
+                    2.,
+                    |pixels| {
+                        made += 1;
+                        pixels
+                    },
+                    |_| freed += 1,
+                );
+                if !shown.pending {
+                    let tiled = shown.layers.into_iter().flat_map(|(_, tiles)| tiles);
+                    return (
+                        tiled
+                            .map(|(pixels, corner)| (corner, pixels))
+                            .collect::<Vec<_>>(),
+                        made,
+                        freed,
+                    );
+                }
+            }
+            panic!("ink still pending");
+        };
+        let mut tiles = InkTiles::default();
+        let first = settle(&mut tiles, camera(1., [0., 0.]));
+        assert!(first.1 > 0);
+        // A frame with the view of the one before finds no tile that its strokes reach again:
+        // with the strokes' places taken from its layers, it shows all the same tiles.
+        let places: Vec<_> = tiles
+            .layers
+            .iter_mut()
+            .map(|layer| std::mem::take(&mut layer.strokes))
+            .collect();
+        let again = settle(&mut tiles, camera(1., [0., 0.]));
+        assert_eq!((&again.0, again.1, again.2), (&first.0, 0, 0));
+        for (layer, strokes) in tiles.layers.iter_mut().zip(places) {
+            layer.strokes = strokes;
+        }
+        for camera in [
+            camera(1., [-301.5, 187.]),
+            camera(0.75, [120., -40.]),
+            camera(1., [0., 0.]),
+        ] {
+            let shown = settle(&mut tiles, camera).0;
+            assert_eq!(shown, settle(&mut InkTiles::default(), camera).0);
+        }
+    }
+
+    #[test]
+    fn a_pan_shows_the_ink_of_a_tile_that_reaches_past_the_view() {
+        // At 100%, a viewport that shows the board from -480 to 480, and two strokes in the tile
+        // from 384 to 512: one in the viewport, and one past it, until a pan of 64 px shows it.
+        let scene = scene(vec![
+            ("shape", [450., -2., 12., 4.], ink(json!([[0, 2], [12, 2]]))),
+            ("shape", [497., -2., 10., 4.], ink(json!([[0, 2], [10, 2]]))),
+        ]);
+        let mut tiles = InkTiles::default();
+        let mut images: Vec<Vec<u8>> = Vec::new();
+        for (offset, columns) in [(480., [450..462, 0..0]), (416., [450..462, 497..507])] {
+            let shown = tiles.show(
+                &scene.objects,
+                1,
+                camera(1., [offset, 286.]),
+                VIEWPORT,
+                1.,
+                |pixels| {
+                    images.push(pixels);
+                    images.len() - 1
+                },
+                |_| {},
+            );
+            assert!(!shown.pending);
+            // The tile of the strokes, below the line at the top of the board.
+            let &(image, _) = shown.layers[0]
+                .1
+                .iter()
+                .find(|(_, corner)| *corner == [384 + offset as i64, 286])
+                .unwrap();
+            // The opacity of its top row of pixels along each stroke, and beside them.
+            let alpha = |x: usize| images[image][(x - 384) * 4 + 3];
+            for (stroke, mut xs) in columns.into_iter().enumerate() {
+                assert!(xs.all(|x| alpha(x) > 128), "{offset} {stroke}");
+            }
+            assert!((465..494).chain(510..512).all(|x| alpha(x) == 0));
+        }
+    }
+
+    #[test]
+    fn a_pan_past_layers_of_ink_off_screen_does_little_work_for_each() {
+        // 12,000 strokes 240 × 170 apart in 100 columns, each over a note of its own and so in a
+        // layer of its own, below the strip along the top of the board that a viewport of 1920 ×
+        // 1080 pans along; and 12,000 more, each over a note above and left of that strip and in
+        // a layer with a stroke below and right of it, round the strip but never in it.
+        let grid = |index: u32, [x, y]: [f64; 2]| {
+            [
+                x + 240. * f64::from(index % 100),
+                y + 170. * f64::from(index / 100),
+            ]
+        };
+        let layers = (0..12_000)
+            .map(|index| vec![grid(index, [0., 3_000.])])
+            .chain((0..12_000).map(|index| {
+                vec![
+                    grid(index, [-30_720., -30_720.]),
+                    grid(index, [30_720., 3_000.]),
+                ]
+            }));
+        // Each stroke's top left corner, and its layer: where its first stroke is.
+        let (mut objects, mut strokes) = (Vec::new(), Vec::new());
+        for corners in layers {
+            let [x, y] = corners[0];
+            objects.push(("note", [x, y, 200., 140.], json!({})));
+            let at = objects.len();
+            for [x, y] in corners {
+                strokes.push((at, [x, y]));
+                let line = ink(json!([[11, 45], [168, 104]]));
+                objects.push(("shape", [x, y, 200., 140.], line));
+            }
+        }
+        let board = scene(objects);
+        let viewport = Frame {
+            x: 0.,
+            y: 0.,
+            w: 1920.,
+            h: 1080.,
+        };
+        let mut tiles = InkTiles::default();
+        let mut show = |[x, y]: [f64; 2]| {
+            let at = camera(1., [-x, -y]);
+            tiles.show(&board.objects, 1, at, viewport, 2., |_| (), |()| {})
+        };
+        // The first frame lays the layers out. Then each of 32 pans of 256 px shows no ink, and
+        // finds that each layer reaches none of the view's tiles without a grid of them: none in
+        // all, where a grid of the view for each layer made 768,000.
+        assert!(show([0., 0.]).layers.is_empty());
+        let grids = GRIDS.get();
+        for step in 1..=32 {
+            let shown = show([256. * f64::from(step), 0.]);
+            assert!(shown.layers.is_empty() && !shown.pending);
+        }
+        assert_eq!(GRIDS.get() - grids, 0);
+        // Panned onto either kind of stroke, the viewport shows the layers of those whose ink
+        // reaches its 30 × 17 tiles of 64 px, and no others.
+        for [x0, y0] in [[2_624., 3_840.], [33_344., 3_840.]] {
+            let [x1, y1] = [x0 + 1920., y0 + 1088.];
+            let reaches = |&&(_, [x, y]): &&(usize, [f64; 2])| {
+                x + 11. - INK_REACH < x1
+                    && x + 168. + INK_REACH > x0
+                    && y + 45. - INK_REACH < y1
+                    && y + 104. + INK_REACH > y0
+            };
+            let mut reaching: Vec<_> = strokes.iter().filter(reaches).map(|&(at, _)| at).collect();
+            reaching.dedup();
+            let shown = loop {
+                let shown = show([x0, y0]);
+                if !shown.pending {
+                    break shown.layers.iter().map(|&(at, _)| at).collect::<Vec<_>>();
+                }
+            };
+            assert_eq!(reaching.len(), 56);
+            assert_eq!(shown, reaching);
+        }
+    }
+
+    #[test]
+    fn a_frame_draws_part_of_a_tile_with_more_ink_than_it_may_draw_and_the_frames_after_the_rest() {
+        // Three hundred strokes of 129 points, each up and down the same 120 × 120 frame.
+        let dense = scene(
+            (0..300)
+                .map(|i| {
+                    let points: Vec<_> = (0..129)
+                        .map(|j| {
+                            let y = if j % 2 == 0 { 8. } else { 110. };
+                            [2. + 0.86 * f64::from(j), y + f64::from(i % 3)]
+                        })
+                        .collect();
+                    ("shape", [0., 0., 120., 120.], ink(json!(points)))
+                })
+                .collect(),
+        );
+        for scale in [1., 2.] {
+            let mut tiles = InkTiles::default();
+            let mut images: Vec<Vec<u8>> = Vec::new();
+            let offset = [100., 100.];
+            let mut frames = 0;
+            let shown = loop {
+                let shown = tiles.show(
+                    &dense.objects,
+                    1,
+                    camera(1., offset),
+                    VIEWPORT,
+                    scale,
+                    |pixels| {
+                        images.push(pixels);
+                        images.len() - 1
+                    },
+                    |_| {},
+                );
+                frames += 1;
+                if !shown.pending {
+                    break shown;
+                }
+            };
+            // Each tile holds more ink than a frame draws, so takes frames to draw, and then holds
+            // what it would hold drawn all at once.
+            assert!(frames > 4, "{scale}: {frames}");
+            let tiled = &shown.layers[0].1;
+            assert_eq!(tiled.len(), if scale == 1. { 1 } else { 4 }, "{scale}");
+            for &(image, corner) in tiled {
+                let corner = [0, 1]
+                    .map(|axis| (corner[axis] - (offset[axis] * f64::from(scale)) as i64) as f32);
+                let mut alpha = vec![0; TILE * TILE];
+                for object in &dense.objects {
+                    let points = object.shape().unwrap().ink.drawn(1.);
+                    let at = |[x, y]: [f32; 2]| [x * scale - corner[0], y * scale - corner[1]];
+                    for pair in points.windows(2) {
+                        cover(
+                            &mut alpha,
+                            at(pair[0]),
+                            at(pair[1]),
+                            ARROW_STROKE * scale / 2.,
+                        );
+                    }
+                }
+                let drawn: Vec<u8> = images[image].chunks(4).map(|pixel| pixel[3]).collect();
+                assert!(drawn == alpha, "{scale} {corner:?}");
+            }
+        }
+    }
+}

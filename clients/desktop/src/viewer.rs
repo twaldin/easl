@@ -1,17 +1,20 @@
+use crate::ink::{self, InkTiles, ink_mark, tiny};
 use crate::palette::{
     ACCENT, BOARD, ERROR, ERROR_SURFACE, FOCUS_RING, HAIRLINE, HIGHLIGHT, INK, MUTED, OUTLINE,
     PANEL, RAISED, STALE, TILE,
 };
 use crate::{Launch, Source};
 use easl_desktop::{
-    Ask, AskContext, BoardObject, BoardUpdate, Camera, Follower, Frame, Kind, Scene,
-    TransportError, read_reply,
+    Ask, AskContext, BoardObject, BoardUpdate, BodyFont, Camera, Fill, Follower, Frame, Kind,
+    Scene, ShapeKind, TransportError, read_reply,
 };
 use gpui::{
-    App, Bounds, Canvas, Context, Corners, Div, Edges, Entity, FocusHandle, MouseButton, Pixels,
-    Point, Render, ScrollHandle, Subscription, Task, Window, div, prelude::*, px, rgb,
+    AnyElement, App, Bounds, Canvas, Context, Corners, Div, Edges, Entity, FocusHandle,
+    MouseButton, PathBuilder, Pixels, Point, Render, RenderImage, ScrollHandle, Subscription, Task,
+    Window, div, prelude::*, px, rgb,
 };
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 const FOOTER: f64 = 44.;
 const DRAWER_WIDTH: f64 = 300.;
@@ -24,6 +27,31 @@ const PREVIEW_LINE: f64 = 16.;
 /// A shorter tile leaves the preview out rather than show part of it.
 const PREVIEW_HEIGHT: f64 = 1. + TILE_HEADER + PREVIEW_GAP + PREVIEW_LINE + 1.;
 const ZOOM_SCROLL_STEP: f64 = 48.;
+/// The most rows of body text under a tile's header.
+const BODY_ROWS: usize = 40;
+/// Monospace for names and code: a path, a symbol, a command.
+#[cfg(target_os = "macos")]
+const MONO: &str = "Menlo";
+#[cfg(target_os = "windows")]
+const MONO: &str = "Consolas";
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+const MONO: &str = "DejaVu Sans Mono";
+/// The width of an arrow's line, and the size of its head, in screen pixels.
+pub(crate) const ARROW_STROKE: f32 = 1.5;
+const ARROW_HEAD: f32 = 12.;
+/// How far an arrow's head and line reach past its frame, in screen pixels: its head's half
+/// width, and half its line's width, anti-aliased.
+pub(crate) const ARROW_REACH: f64 = 8.;
+/// An arrow shows its head from 25% and its caption from 50%, which is also where a tile shows
+/// its title.
+const HEAD_ZOOM: f64 = 0.25;
+const CAPTION_ZOOM: f64 = 0.5;
+/// The shortest segment that a caption sits on, in screen pixels.
+const CAPTION_SEGMENT: f32 = 48.;
+const CAPTION_HEIGHT: f64 = 20.;
+/// How far a caption's chip beside a segment sits off its line, as on the host: clear of the
+/// head, which reaches 5.4 px to either side.
+const CAPTION_CLEARANCE: f32 = 6.;
 
 pub(crate) struct Viewer {
     scene: Option<Scene>,
@@ -39,6 +67,9 @@ pub(crate) struct Viewer {
     space_down: bool,
     drag: Option<[f64; 2]>,
     zoom_scroll: f64,
+    ink: InkTiles<Arc<RenderImage>>,
+    /// How many scenes the viewer has shown: the ink's tiles are each scene's own.
+    generation: u64,
     _activation: Subscription,
 }
 
@@ -100,6 +131,8 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
             space_down: false,
             drag: None,
             zoom_scroll: 0.,
+            ink: InkTiles::default(),
+            generation: 0,
             _activation: activation,
         };
         match launch.source {
@@ -150,6 +183,26 @@ fn paints_in(camera: Camera, viewport: Frame) -> impl Fn(Frame) -> bool {
             && frame.y <= bottom
             && frame.y + frame.h >= top
     }
+}
+
+/// The board area an arrow's caption chip covers at `zoom`, if it shows one there. It can reach
+/// past the arrow's frame: a chip is wider than an upright segment, and sits beside a short one.
+pub(crate) fn chip_bounds(object: &BoardObject, zoom: f64) -> Option<Frame> {
+    let arrow = object.arrow()?;
+    let width = chip_width(arrow.caption()?);
+    let [left, top, w, h] = chip_spot(object.frame, arrow.path(), zoom, width)?.map(f64::from);
+    Some(Frame {
+        x: object.frame.x + left / zoom,
+        y: object.frame.y + top / zoom,
+        w: w / zoom,
+        h: h / zoom,
+    })
+}
+
+/// Whether `object`, on its board `frame` at `zoom`, paints anything that `paints` keeps: inside
+/// its frame, with the room `paints` leaves for an arrow's head, or on an arrow's caption chip.
+fn shows(object: &BoardObject, frame: Frame, zoom: f64, paints: impl Fn(Frame) -> bool) -> bool {
+    paints(frame) || chip_bounds(object, zoom).is_some_and(&paints)
 }
 
 fn center(frame: Frame) -> [f64; 2] {
@@ -232,14 +285,63 @@ fn radius(frame: Frame, group: bool, zoom: f64) -> f64 {
     corner.min(frame.w.min(frame.h) / 2.)
 }
 
-fn in_card(frame: Frame, group: bool, zoom: f64, [x, y]: [f64; 2]) -> bool {
+fn in_card(frame: Frame, group: bool, zoom: f64, point: [f64; 2]) -> bool {
+    in_rounded(frame, radius(frame, group, zoom), point)
+}
+
+/// Whether `[x, y]` lies inside `frame` with its corners rounded by `r`.
+fn in_rounded(frame: Frame, r: f64, [x, y]: [f64; 2]) -> bool {
     if !frame.contains([x, y]) {
         return false;
     }
-    let r = radius(frame, group, zoom);
     let dx = r - (x - frame.x).min(frame.x + frame.w - x).min(r);
     let dy = r - (y - frame.y).min(frame.y + frame.h - y).min(r);
     dx * dx + dy * dy <= r * r
+}
+
+/// Where a card paints over all that is under it, on its board: a frame with its corners
+/// rounded by a radius.
+pub(crate) struct Opaque {
+    frame: Frame,
+    radius: f64,
+}
+
+impl Opaque {
+    /// Whether it paints over all of `area`: over each of its corners, as both are convex.
+    pub(crate) fn covers(&self, area: Frame) -> bool {
+        [area.x, area.x + area.w].into_iter().all(|x| {
+            [area.y, area.y + area.h]
+                .into_iter()
+                .all(|y| in_rounded(self.frame, self.radius, [x, y]))
+        })
+    }
+}
+
+/// What the card of `object`, a tile or a group on its board `frame`, paints over whole at
+/// `zoom`: all of it but the pixel round its edge, along its sides and its rounded corners
+/// alike, that GPUI may round off or blend. A shape or an arrow paints over nothing whole.
+pub(crate) fn opaque(object: &BoardObject, frame: Frame, zoom: f64) -> Option<Opaque> {
+    if drawing(&object.kind) {
+        return None;
+    }
+    let screen = Frame {
+        w: frame.w * zoom,
+        h: frame.h * zoom,
+        ..frame
+    };
+    // A card with rounded corners, less 1 px all round, is one whose corners are rounded 1 px
+    // less.
+    let radius = radius(screen, object.kind == Kind::Group, zoom);
+    let edge = 1. / zoom;
+    (frame.w > edge * 2. && frame.h > edge * 2.).then(|| Opaque {
+        frame: Frame {
+            x: frame.x + edge,
+            y: frame.y + edge,
+            w: frame.w - edge * 2.,
+            h: frame.h - edge * 2.,
+        },
+        radius: (radius - 1.).max(0.) / zoom,
+    })
 }
 
 /// The color of a group's or tile's 1 px edge.
@@ -381,15 +483,7 @@ fn card(object: &BoardObject, frame: Frame, zoom: f64, selected: bool) -> Div {
     let group = object.kind == Kind::Group;
     let positioned = div().absolute().left(pixels(frame.x)).top(pixels(frame.y));
     if drawing(&object.kind) {
-        let bounds = positioned
-            .w(pixels(frame.w.max(1.)))
-            .h(pixels(frame.h.max(1.)));
-        // Selected, its bounds take the 2 px accent ring of a selected tile.
-        return if selected {
-            bounds.border_2().border_color(rgb(ACCENT))
-        } else {
-            bounds.border_1().border_color(rgb(OUTLINE))
-        };
+        return drawn(object, frame, zoom, selected);
     }
     let titled = titled(frame, zoom);
     let corners = radius(frame, group, zoom);
@@ -461,17 +555,7 @@ fn card(object: &BoardObject, frame: Frame, zoom: f64, selected: bool) -> Div {
                 )
         });
         if !group && frame.h >= PREVIEW_HEIGHT {
-            let label = object.preview().unwrap_or_else(|| object.kind.as_str());
-            card = card.child(
-                div()
-                    .px_2()
-                    .pt(pixels(PREVIEW_GAP))
-                    .truncate()
-                    .text_size(px(12.))
-                    .line_height(pixels(PREVIEW_LINE))
-                    .text_color(rgb(MUTED))
-                    .child(short_line(label)),
-            );
+            card = card.child(body(object, frame));
         }
     }
     if selected {
@@ -498,6 +582,551 @@ fn short_line(text: &str) -> String {
         .chars()
         .take(200)
         .collect()
+}
+
+/// How many whole rows of body text fit under a tile's header and inside its edge: at least one,
+/// for a tile tall enough to show a preview at all.
+fn body_rows(height: f64) -> usize {
+    let rows = ((height - (PREVIEW_HEIGHT - PREVIEW_LINE)) / PREVIEW_LINE).floor();
+    (rows.max(1.) as usize).min(BODY_ROWS)
+}
+
+/// What a tile's body says where its props give nothing to show: its kind, but nothing for a
+/// note, which shows its Markdown and so nothing where that shows nothing, such as only blank
+/// lines or an empty fence.
+fn placeholder(object: &BoardObject) -> Option<&str> {
+    (object.kind != Kind::Note).then(|| object.kind.as_str())
+}
+
+/// A tile's lines under its header. They stay inside its edge, 8 px in from each side, so that
+/// they never reach a rounded corner, and end on a whole row so that none is cut in half.
+fn body(object: &BoardObject, frame: Frame) -> Div {
+    let rows = body_rows(frame.h);
+    let text = div()
+        .px_2()
+        .pt(pixels(PREVIEW_GAP))
+        .text_size(px(12.))
+        .line_height(pixels(PREVIEW_LINE))
+        .text_color(rgb(MUTED));
+    let Some(body) = object.body() else {
+        return text
+            .truncate()
+            .children(placeholder(object).map(str::to_owned));
+    };
+    let hint = body.hint.as_deref().filter(|_| rows > 1);
+    let budget = rows - usize::from(hint.is_some());
+    let lines =
+        match body.font {
+            BodyFont::Mono => div().font_family(MONO).text_size(px(11.)).children(
+                body.lines.iter().take(budget).map(|line| {
+                    div()
+                        .h(pixels(PREVIEW_LINE))
+                        .truncate()
+                        .child(line.to_string())
+                }),
+            ),
+            BodyFont::Prose => {
+                // Paragraphs wrap, and the block ends on a whole row, as each paragraph is whole
+                // rows tall. Each takes a row at least, a blank line of fenced code too, so no
+                // more than `budget` of them show.
+                div()
+                    .max_h(pixels(budget as f64 * PREVIEW_LINE))
+                    .overflow_hidden()
+                    .children(
+                        body.lines
+                            .iter()
+                            .take(budget)
+                            .map(|line| div().min_h(pixels(PREVIEW_LINE)).child(line.to_string())),
+                    )
+            }
+        };
+    text.child(lines).children(hint.map(|hint| {
+        div()
+            .h(pixels(PREVIEW_LINE))
+            .truncate()
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .text_color(rgb(INK))
+            .child(hint.to_owned())
+    }))
+}
+
+/// What an arrow draws, in screen pixels from the top left of its frame.
+#[derive(Debug, PartialEq)]
+struct ArrowArt {
+    /// The line, ending where its head begins.
+    line: Vec<[f32; 2]>,
+    /// The head's tip and the two corners of its base.
+    head: Option<[[f32; 2]; 3]>,
+    /// The caption's chip, as `[left, top, width, height]`.
+    chip: Option<[f32; 4]>,
+}
+
+/// How wide an arrow's caption chip is on screen: as wide as its text, up to 240 px.
+fn chip_width(caption: &str) -> f32 {
+    (caption.chars().count() as f32 * 6.6 + 18.).min(240.)
+}
+
+/// Where the caption chip of an arrow whose frame is `frame` goes, on its route `path` drawn at
+/// `zoom`, for a chip `width` px wide: `[left, top, width, height]` in screen pixels from the
+/// frame's top left. As on the host, a chip on the middle of the route's longest segment must
+/// stay 12 px clear of the head's tip and 6 px clear of the tail. Else it sits beside that
+/// segment, `CAPTION_CLEARANCE` px off its line, above it or right of an upright one, or else on
+/// the other side: the first of them that keeps that far off every segment, and so off the head,
+/// which reaches less far from its own. None does where no segment is `CAPTION_SEGMENT` px long,
+/// below `CAPTION_ZOOM`, or where the route crowds both sides.
+fn chip_spot(frame: Frame, path: &[[f64; 2]], zoom: f64, width: f32) -> Option<[f32; 4]> {
+    if zoom < CAPTION_ZOOM {
+        return None;
+    }
+    let screen = |[x, y]: [f64; 2]| [((x - frame.x) * zoom) as f32, ((y - frame.y) * zoom) as f32];
+    let (a, b, length) = path
+        .windows(2)
+        .map(|pair| {
+            let (a, b) = (screen(pair[0]), screen(pair[1]));
+            (a, b, (b[0] - a[0]).hypot(b[1] - a[1]))
+        })
+        .filter(|&(_, _, length)| length >= CAPTION_SEGMENT)
+        .max_by(|a, b| a.2.total_cmp(&b.2))?;
+    let (w, h) = (width, CAPTION_HEIGHT as f32);
+    let middle = [(a[0] + b[0]) / 2., (a[1] + b[1]) / 2.];
+    let near = |[x, y]: [f32; 2], margin: f32| {
+        (middle[0] - x).abs() < w / 2. + margin && (middle[1] - y).abs() < h / 2. + margin
+    };
+    let (tail, tip) = (screen(path[0]), screen(path[path.len() - 1]));
+    if !near(tip, 12.) && !near(tail, 6.) {
+        return Some([middle[0] - w / 2., middle[1] - h / 2., w, h]);
+    }
+    let normal = if (b[0] - a[0]).abs() < 0.5 {
+        [1., 0.]
+    } else {
+        let normal = [(a[1] - b[1]) / length, (b[0] - a[0]) / length];
+        if normal[1] > 0. {
+            normal.map(|value| -value)
+        } else {
+            normal
+        }
+    };
+    let lift = normal[0].abs() * w / 2. + normal[1].abs() * h / 2. + CAPTION_CLEARANCE;
+    [1., -1.]
+        .map(|side| {
+            let center = [
+                middle[0] + normal[0] * lift * side,
+                middle[1] + normal[1] * lift * side,
+            ];
+            [center[0] - w / 2., center[1] - h / 2., w, h]
+        })
+        .into_iter()
+        .find(|&chip| {
+            path.windows(2)
+                .all(|pair| gap(chip, screen(pair[0]), screen(pair[1])) > CAPTION_CLEARANCE - 0.5)
+        })
+}
+
+/// How near the segment from `a` to `b` comes to the rectangle `[left, top, width, height]`: 0
+/// where it touches it.
+fn gap([left, top, w, h]: [f32; 4], a: [f32; 2], b: [f32; 2]) -> f32 {
+    let (right, bottom) = (left + w, top + h);
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    // The part of the segment, from 0 to 1 along it, between each pair of the rectangle's sides.
+    let (mut enter, mut leave) = (0_f32, 1_f32);
+    for (toward, room) in [
+        (-dx, a[0] - left),
+        (dx, right - a[0]),
+        (-dy, a[1] - top),
+        (dy, bottom - a[1]),
+    ] {
+        if toward == 0. {
+            if room < 0. {
+                (enter, leave) = (1., 0.);
+            }
+        } else if toward < 0. {
+            enter = enter.max(room / toward);
+        } else {
+            leave = leave.min(room / toward);
+        }
+    }
+    if enter <= leave {
+        return 0.;
+    }
+    // Apart, the nearest points are a corner and the segment, or an end and the rectangle.
+    let to_segment = |[x, y]: [f32; 2]| {
+        let span = dx * dx + dy * dy;
+        let t = if span > 0. {
+            (((x - a[0]) * dx + (y - a[1]) * dy) / span).clamp(0., 1.)
+        } else {
+            0.
+        };
+        (x - (a[0] + t * dx)).hypot(y - (a[1] + t * dy))
+    };
+    let to_rect = |[x, y]: [f32; 2]| {
+        (left - x)
+            .max(x - right)
+            .max(0.)
+            .hypot((top - y).max(y - bottom).max(0.))
+    };
+    [[left, top], [right, top], [left, bottom], [right, bottom]]
+        .map(to_segment)
+        .into_iter()
+        .chain([a, b].map(to_rect))
+        .fold(f32::INFINITY, f32::min)
+}
+
+/// The head of an arrow that ends at `tip`, coming from `from`: a triangle `length` long and
+/// 90% as wide. `None` for a segment too short to have a direction.
+fn arrowhead(from: [f32; 2], tip: [f32; 2], length: f32) -> Option<[[f32; 2]; 3]> {
+    let (dx, dy) = (tip[0] - from[0], tip[1] - from[1]);
+    let reach = dx.hypot(dy);
+    if !(reach > 0.01 && length > 0.) {
+        return None;
+    }
+    let (ux, uy) = (dx / reach, dy / reach);
+    let base = [tip[0] - ux * length, tip[1] - uy * length];
+    let half = length * 0.45;
+    Some([
+        tip,
+        [base[0] - uy * half, base[1] + ux * half],
+        [base[0] + uy * half, base[1] - ux * half],
+    ])
+}
+
+/// The route of an arrow whose frame is `frame`, drawn at `zoom`, with its head and the chip of a
+/// caption `caption` px wide where the zoom shows them. The line is one device-independent
+/// 1.5 px stroke; the head is 12 px long, or as long as the last segment if that is shorter.
+fn arrow_art(frame: Frame, path: &[[f64; 2]], zoom: f64, caption: Option<f32>) -> Option<ArrowArt> {
+    let mut line: Vec<[f32; 2]> = path
+        .iter()
+        .map(|point| {
+            [
+                ((point[0] - frame.x) * zoom) as f32,
+                ((point[1] - frame.y) * zoom) as f32,
+            ]
+        })
+        .collect();
+    if line.len() < 2 {
+        return None;
+    }
+    let chip = caption.and_then(|width| chip_spot(frame, path, zoom, width));
+    let mut head = None;
+    if zoom >= HEAD_ZOOM {
+        let [from, tip] = [line[line.len() - 2], line[line.len() - 1]];
+        let reach = (tip[0] - from[0]).hypot(tip[1] - from[1]);
+        head = arrowhead(from, tip, ARROW_HEAD.min(reach));
+        if let Some([_, a, b]) = head {
+            // The line stops inside the head's base, so that its end never shows past the tip.
+            let base = [(a[0] + b[0]) / 2., (a[1] + b[1]) / 2.];
+            let end = line.len() - 1;
+            line[end] = [
+                base[0] + (tip[0] - base[0]) * 0.4,
+                base[1] + (tip[1] - base[1]) * 0.4,
+            ];
+        }
+    }
+    Some(ArrowArt { line, head, chip })
+}
+
+fn point_in(origin: gpui::Point<Pixels>, [x, y]: [f32; 2]) -> gpui::Point<Pixels> {
+    gpui::point(origin.x + px(x), origin.y + px(y))
+}
+
+/// A canvas over `frame`, `reach` px past it on every side, whose `paint` gets the screen
+/// position of the frame's top left corner.
+fn artwork(
+    frame: Frame,
+    reach: f64,
+    paint: impl FnOnce(gpui::Point<Pixels>, &mut Window) + 'static,
+) -> Canvas<()> {
+    gpui::canvas(
+        |_, _, _| {},
+        move |bounds, (), window, _| {
+            paint(
+                gpui::point(
+                    bounds.origin.x + pixels(reach),
+                    bounds.origin.y + pixels(reach),
+                ),
+                window,
+            )
+        },
+    )
+    .absolute()
+    .left(pixels(-reach))
+    .top(pixels(-reach))
+    .w(pixels(frame.w + reach * 2.))
+    .h(pixels(frame.h + reach * 2.))
+}
+
+fn stroke(width: f32) -> PathBuilder {
+    PathBuilder::stroke(px(width))
+}
+
+fn paint(window: &mut Window, path: Result<gpui::Path, impl Sized>, color: u32) {
+    // A path that cannot be built, such as a stroke of no length, draws nothing.
+    if let Ok(path) = path {
+        window.paint_path(path, rgb(color));
+    }
+}
+
+fn polyline(
+    origin: gpui::Point<Pixels>,
+    points: impl IntoIterator<Item = [f32; 2]>,
+    width: f32,
+) -> PathBuilder {
+    let mut line = stroke(width);
+    for (index, point) in points.into_iter().enumerate() {
+        if index == 0 {
+            line.move_to(point_in(origin, point));
+        } else {
+            line.line_to(point_in(origin, point));
+        }
+    }
+    line
+}
+
+/// An ellipse inscribed in a `w` × `h` box at `origin`, inset by `inset` on each side.
+fn ellipse(
+    mut path: PathBuilder,
+    origin: gpui::Point<Pixels>,
+    [w, h]: [f32; 2],
+    inset: f32,
+) -> PathBuilder {
+    let (rx, ry) = ((w / 2. - inset).max(0.), (h / 2. - inset).max(0.));
+    let (left, right, middle) = (
+        point_in(origin, [w / 2. - rx, h / 2.]),
+        point_in(origin, [w / 2. + rx, h / 2.]),
+        gpui::point(px(rx), px(ry)),
+    );
+    path.move_to(left);
+    path.arc_to(middle, px(0.), false, true, right);
+    path.arc_to(middle, px(0.), false, true, left);
+    path.close();
+    path
+}
+
+fn interior(fill: Fill) -> Option<u32> {
+    match fill {
+        Fill::None => None,
+        Fill::Semi => Some(PANEL),
+        Fill::Solid => Some(TILE),
+    }
+}
+
+/// A rectangle's or ellipse's own text, centered, in the lines that fit whole: an ellipse's is
+/// kept inside the box inscribed in it.
+fn shape_label(lines: &[Box<str>], frame: Frame, ellipse: bool) -> Option<Div> {
+    let (inset_x, inset_y) = if ellipse {
+        (frame.w * 0.15 + 4., frame.h * 0.15 + 2.)
+    } else {
+        (8., 4.)
+    };
+    let (w, h) = (frame.w - inset_x * 2., frame.h - inset_y * 2.);
+    let rows = (h / PREVIEW_LINE).floor();
+    (w >= 24. && rows >= 1.).then(|| {
+        div()
+            .absolute()
+            .left(pixels(inset_x))
+            .top(pixels(inset_y))
+            .w(pixels(w))
+            .h(pixels(h))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .overflow_hidden()
+            .text_size(px(13.))
+            .line_height(pixels(PREVIEW_LINE))
+            .text_color(rgb(INK))
+            .children(lines.iter().take(rows as usize).map(|line| {
+                div()
+                    .max_w_full()
+                    .flex_none()
+                    .h(pixels(PREVIEW_LINE))
+                    .truncate()
+                    .child(line.to_string())
+            }))
+    })
+}
+
+/// A shape or arrow, on its frame. Arrows and shapes draw what they are, and a click goes
+/// through them to what lies beneath. Selected, the frame takes the 2 px accent ring of a
+/// selected tile, which the drawing inside it never moves. An ink stroke's dot or line is drawn
+/// with the rest of its layer: see `ink`.
+fn drawn(object: &BoardObject, frame: Frame, zoom: f64, selected: bool) -> Div {
+    let mut bounds = div()
+        .absolute()
+        .left(pixels(frame.x))
+        .top(pixels(frame.y))
+        .w(pixels(frame.w.max(1.)))
+        .h(pixels(frame.h.max(1.)));
+    let outline = div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .border_1()
+        .border_color(rgb(OUTLINE));
+    // Too small to draw a route or a curve in: its bounds stay as the outline of a square. A
+    // stroke of one point is still a dot.
+    let tiny = tiny(frame);
+    let size = [frame.w.max(1.) as f32, frame.h.max(1.) as f32];
+    let mark = object
+        .shape()
+        .filter(|shape| shape.kind == ShapeKind::Ink)
+        .and_then(|shape| ink_mark(&shape.ink, zoom, tiny));
+    if let Some(arrow) = object.arrow().filter(|_| !tiny) {
+        let caption = arrow.caption();
+        if let Some(art) = arrow_art(object.frame, arrow.path(), zoom, caption.map(chip_width)) {
+            bounds = bounds.child(arrow_line(&art, frame));
+            if let (Some(chip), Some(caption)) = (art.chip, caption) {
+                bounds = bounds.child(caption_chip(caption, chip));
+            }
+        }
+    } else if let Some(shape) = object.shape().filter(|_| !tiny || mark.is_some()) {
+        match shape.kind {
+            ShapeKind::Rect => {
+                if let Some(fill) = interior(shape.fill) {
+                    bounds = bounds.bg(rgb(fill));
+                }
+                if !selected {
+                    bounds = bounds.child(outline);
+                }
+                if zoom >= CAPTION_ZOOM {
+                    bounds = bounds.children(shape_label(&shape.text, frame, false));
+                }
+            }
+            ShapeKind::Ellipse => {
+                let fill = interior(shape.fill);
+                bounds = bounds.child(artwork(frame, 0., move |origin, window| {
+                    if let Some(fill) = fill {
+                        paint(
+                            window,
+                            ellipse(PathBuilder::fill(), origin, size, 0.).build(),
+                            fill,
+                        );
+                    }
+                    paint(
+                        window,
+                        ellipse(stroke(1.), origin, size, 0.5).build(),
+                        OUTLINE,
+                    );
+                }));
+                if zoom >= CAPTION_ZOOM {
+                    bounds = bounds.children(shape_label(&shape.text, frame, true));
+                }
+            }
+            ShapeKind::Text => {
+                bounds = bounds.children(text_block(&shape.text, shape.text_size, frame, zoom));
+            }
+            ShapeKind::Ink => {}
+        }
+    } else if !selected {
+        bounds = bounds.child(outline);
+    }
+    if selected {
+        bounds = bounds.child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .border_2()
+                .border_color(rgb(ACCENT)),
+        );
+    }
+    bounds
+}
+
+fn arrow_line(art: &ArrowArt, frame: Frame) -> Canvas<()> {
+    let (line, head) = (art.line.clone(), art.head);
+    // The line is thinner below 50% so that a board of many arrows stays light.
+    let width = if head.is_some() { ARROW_STROKE } else { 1. };
+    artwork(frame, ARROW_REACH, move |origin, window| {
+        paint(window, polyline(origin, line, width).build(), OUTLINE);
+        if let Some(head) = head {
+            let mut fill = PathBuilder::fill();
+            fill.add_polygon(&head.map(|point| point_in(origin, point)), true);
+            paint(window, fill.build(), OUTLINE);
+        }
+    })
+}
+
+/// The ink a frame shows, by layer: see `Shown`.
+type InkLayers = Vec<(usize, Vec<(Arc<RenderImage>, [i64; 2])>)>;
+
+/// A layer of ink, over the board: each of its tiles' images, at its top left corner in display
+/// pixels from the board's on screen. See `InkTiles`.
+fn ink_layer(tiles: Vec<(Arc<RenderImage>, [i64; 2])>) -> Canvas<()> {
+    gpui::canvas(
+        |_, _, _| {},
+        move |bounds, (), window, _| {
+            let scale = window.scale_factor();
+            let origin =
+                [bounds.origin.x, bounds.origin.y].map(|at| (f32::from(at) * scale).round());
+            let side = px(ink::TILE as f32 / scale);
+            for (image, [x, y]) in tiles {
+                let at = gpui::point(
+                    px((origin[0] + x as f32) / scale),
+                    px((origin[1] + y as f32) / scale),
+                );
+                let tile = Bounds::new(at, gpui::size(side, side));
+                // A tile is far smaller than any atlas's texture, so it always finds room.
+                let _ = window.paint_image(tile, tile, Corners::default(), image, 0, false);
+            }
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
+/// A text shape's own `lines`, at its `size` times 20 px times the zoom, wrapped at the width of
+/// its `frame` on screen, as on the host. It shows the whole lines that fit the frame's height and
+/// nothing where not one does, or where its font is under 8 px.
+fn text_block(lines: &[Box<str>], size: f64, frame: Frame, zoom: f64) -> Option<Div> {
+    let size = (20. * size * zoom).min(400.);
+    let line = size * 1.2;
+    let rows = (frame.h / line).floor();
+    (size >= 8. && rows >= 1.).then(|| {
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .w_full()
+            .max_h(pixels(rows * line))
+            .overflow_hidden()
+            .text_size(pixels(size))
+            .line_height(pixels(line))
+            .text_color(rgb(INK))
+            .children(lines.iter().map(|line| div().child(line.to_string())))
+    })
+}
+
+/// An arrow's caption on a neutral chip at `[left, top, width, height]` from its frame's top
+/// left: see `chip_spot`.
+fn caption_chip(caption: &str, [left, top, width, height]: [f32; 4]) -> Div {
+    div()
+        .absolute()
+        .left(px(left))
+        .top(px(top))
+        .w(px(width))
+        .h(px(height))
+        .flex()
+        .justify_center()
+        .child(
+            div()
+                .min_w_0()
+                .max_w_full()
+                .h_full()
+                .px_2()
+                .rounded(pixels(CAPTION_HEIGHT / 2.))
+                .border_1()
+                .border_color(rgb(HAIRLINE))
+                .bg(rgb(TILE))
+                .text_size(px(11.))
+                .line_height(pixels(CAPTION_HEIGHT - 2.))
+                .text_color(rgb(MUTED))
+                .truncate()
+                .child(caption.to_owned()),
+        )
 }
 
 fn context_chip(scene: &Scene, item: &AskContext) -> (String, Option<String>) {
@@ -698,6 +1327,7 @@ impl Viewer {
         }
         let old_focus = ask_index(self.open_asks(), self.drawer_cursor.as_deref());
         let first_load = self.scene.replace(scene).is_none();
+        self.generation += 1;
         if self.drawer {
             let asks = self.open_asks();
             // An ask that leaves hands its row to the one that takes its place.
@@ -858,7 +1488,8 @@ impl Viewer {
         );
     }
 
-    fn draw_board(&self, viewport: Frame, label: &str) -> (Div, String) {
+    /// The board, with the layers of `ink` among its objects, and the footer's status.
+    fn draw_board(&self, viewport: Frame, label: &str, ink: InkLayers) -> (Div, String) {
         let scene = div().relative().flex_1().overflow_hidden().bg(rgb(BOARD));
         let Some(board) = &self.scene else {
             let notice = match &self.availability {
@@ -876,19 +1507,28 @@ impl Viewer {
         let paints = paints_in(self.camera, viewport);
         let mut in_view = 0;
         let mut selected = None;
-        let mut scene = scene.children(board.objects.iter().filter_map(|object| {
+        let mut layers = ink.into_iter().peekable();
+        let mut children: Vec<AnyElement> = Vec::with_capacity(board.objects.len());
+        for (index, object) in board.objects.iter().enumerate() {
+            // A layer of ink paints where its first stroke is among the board's objects.
+            if let Some((_, tiles)) = layers.next_if(|(at, _)| *at == index) {
+                children.push(ink_layer(tiles).into_any_element());
+            }
             let is_selected = self.selection.as_deref() == Some(object.id.as_str());
             if is_selected {
                 selected = Some(object);
             }
-            let frame = object.drawable_frame()?;
-            if !paints(frame) {
-                return None;
+            let Some(frame) = object.drawable_frame() else {
+                continue;
+            };
+            if !shows(object, frame, zoom, &paints) {
+                continue;
             }
             let frame = self.camera.screen_frame(frame);
             in_view += usize::from(viewport.intersects(frame));
-            Some(card(object, frame, zoom, is_selected))
-        }));
+            children.push(card(object, frame, zoom, is_selected).into_any_element());
+        }
+        let mut scene = scene.children(children);
         if board.objects.is_empty() {
             scene = scene.child(message("Board is empty", "No objects to preview", false));
         }
@@ -1063,7 +1703,36 @@ fn message(title: &'static str, detail: &str, failed: bool) -> Div {
 impl Render for Viewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (label, status_color) = self.availability.badge(self.scene.as_ref());
-        let (mut board, status) = self.draw_board(self.viewport(window), label);
+        let viewport = self.viewport(window);
+        let scale = window.scale_factor();
+        let ink = match &self.scene {
+            Some(scene) => {
+                let shown = self.ink.show(
+                    &scene.objects,
+                    self.generation,
+                    self.camera,
+                    viewport,
+                    scale,
+                    |pixels| {
+                        let side = ink::TILE as u32;
+                        let buffer = image::RgbaImage::from_raw(side, side, pixels)
+                            .expect("a tile's pixels fill it");
+                        Arc::new(RenderImage::new([image::Frame::new(buffer)]))
+                    },
+                    |image| {
+                        // It only takes the image out of the atlas, and does not fail.
+                        let _ = window.drop_image(image);
+                    },
+                );
+                // The ink a frame leaves undrawn, the next draws.
+                if shown.pending {
+                    window.request_animation_frame();
+                }
+                shown.layers
+            }
+            None => Vec::new(),
+        };
+        let (mut board, status) = self.draw_board(viewport, label, ink);
         let mut status = div()
             .truncate()
             .text_size(px(13.))
@@ -1636,5 +2305,253 @@ mod tests {
         select_ask(&ask("narrow", Some(frame)), &mut None, &mut camera, visible);
         assert_eq!(camera.zoom(), 1.);
         assert_eq!(center(camera.screen_frame(frame)), [0., 308.]);
+    }
+
+    fn near(a: [f32; 2], b: [f32; 2]) -> bool {
+        (a[0] - b[0]).abs() < 0.01 && (a[1] - b[1]).abs() < 0.01
+    }
+
+    fn at(frame: [f64; 4]) -> Frame {
+        let [x, y, w, h] = frame;
+        Frame { x, y, w, h }
+    }
+
+    #[test]
+    fn an_arrows_head_points_along_its_last_segment_and_its_line_ends_inside_the_head() {
+        // Down and to the right, at 100%: from (100, 50) to (300, 150) on the board.
+        let frame = at([100., 50., 200., 100.]);
+        let path = [[100., 50.], [300., 150.]];
+        let art = arrow_art(frame, &path, 1., None).unwrap();
+        let [tip, a, b] = art.head.unwrap();
+        assert!(near(tip, [200., 100.]));
+        // The base is ARROW_HEAD behind the tip along the segment, and square to it.
+        let base = [(a[0] + b[0]) / 2., (a[1] + b[1]) / 2.];
+        let length = (tip[0] - base[0]).hypot(tip[1] - base[1]);
+        assert!((length - ARROW_HEAD).abs() < 0.01, "{length}");
+        let across = [b[0] - a[0], b[1] - a[1]];
+        let along = [tip[0] - base[0], tip[1] - base[1]];
+        assert!((across[0] * along[0] + across[1] * along[1]).abs() < 0.01);
+        assert!((across[0].hypot(across[1]) - ARROW_HEAD * 0.9).abs() < 0.01);
+        // The line starts at the tail and stops past the base, inside the head.
+        assert!(near(art.line[0], [0., 0.]));
+        let end = *art.line.last().unwrap();
+        assert!(end[0] > base[0] && end[0] < tip[0] && end[1] > base[1] && end[1] < tip[1]);
+        // Pointing the other way mirrors it.
+        let back = arrow_art(frame, &[[300., 150.], [100., 50.]], 1., None).unwrap();
+        assert!(near(back.head.unwrap()[0], [0., 0.]));
+    }
+
+    #[test]
+    fn an_arrows_detail_follows_the_zoom_and_never_outruns_its_route() {
+        let frame = at([0., 0., 400., 150.]);
+        // Segments of 100, 150, and 300 px at 100%.
+        let jog = [[0., 0.], [100., 0.], [100., 150.], [400., 150.]];
+        // Below 25%, a line alone; from 25%, a head; from 50%, a caption on the longest segment.
+        let art = |zoom| arrow_art(frame, &jog, zoom, Some(60.)).unwrap();
+        let middle = |art: ArrowArt| {
+            let [left, top, w, h] = art.chip.unwrap();
+            [left + w / 2., top + h / 2.]
+        };
+        assert_eq!((art(0.1).head, art(0.1).chip), (None, None));
+        assert!(art(0.25).head.is_some() && art(0.25).chip.is_none());
+        assert!(art(0.49).chip.is_none());
+        // At 50% the segments are 50, 75, and 150 px, each long enough for a caption.
+        assert!(near(middle(art(0.5)), [125., 75.]));
+        assert!(near(middle(art(1.)), [250., 150.]));
+        // A route whose segments are all short has no room for a caption, nor has an arrow
+        // without one.
+        assert_eq!(arrow_art(frame, &jog, 0.5, None).unwrap().chip, None);
+        let short = at([0., 0., 40., 20.]);
+        assert_eq!(
+            arrow_art(short, &[[0., 0.], [40., 20.]], 1., Some(60.))
+                .unwrap()
+                .chip,
+            None
+        );
+        assert!(
+            arrow_art(short, &[[0., 0.], [40., 20.]], 1., Some(60.))
+                .unwrap()
+                .head
+                .is_some()
+        );
+    }
+
+    /// Whether `point` lies inside `[left, top, width, height]`, or within `margin` of it.
+    fn covers([left, top, w, h]: [f32; 4], [x, y]: [f32; 2], margin: f32) -> bool {
+        x > left - margin && x < left + w + margin && y > top - margin && y < top + h + margin
+    }
+
+    #[test]
+    fn a_caption_never_covers_its_arrows_head_or_tail() {
+        let width = chip_width("describes dependency");
+        // Two 64 px arrows, one each way, too short for the chip on their line: it sits above
+        // them, 6 px off, so that each shows its head and the two differ.
+        let level = at([0., 100., 64., 0.]);
+        let mut tips = vec![];
+        for path in [[[0., 100.], [64., 100.]], [[64., 100.], [0., 100.]]] {
+            let art = arrow_art(level, &path, 1., Some(width)).unwrap();
+            let chip = art.chip.unwrap();
+            assert!(near(
+                [chip[1] + chip[3], chip[0] + chip[2] / 2.],
+                [-6., 32.]
+            ));
+            for point in art.head.unwrap().into_iter().chain([art.line[0]]) {
+                assert!(
+                    !covers(chip, point, 0.5),
+                    "{path:?}: {point:?} under {chip:?}"
+                );
+            }
+            tips.push(art.head.unwrap()[0]);
+        }
+        assert_ne!(tips[0], tips[1]);
+        // A long arrow keeps its chip on its line, clear of its tip and its tail.
+        let long = arrow_art(
+            at([0., 0., 400., 0.]),
+            &[[0., 0.], [400., 0.]],
+            1.,
+            Some(width),
+        )
+        .unwrap()
+        .chip
+        .unwrap();
+        assert!(near(
+            [long[0] + long[2] / 2., long[1] + long[3] / 2.],
+            [200., 0.]
+        ));
+        assert!(!covers(long, [400., 0.], 12.) && !covers(long, [0., 0.], 6.));
+        // Slanted and short, the chip's nearest corner is 6 px off the line, above it.
+        let slant = arrow_art(
+            at([0., 0., 40., 40.]),
+            &[[0., 0.], [40., 40.]],
+            1.,
+            Some(width),
+        )
+        .unwrap()
+        .chip
+        .unwrap();
+        let corner = [slant[0], slant[1] + slant[3]];
+        assert!(((corner[0] - corner[1]) / 2_f32.sqrt() - CAPTION_CLEARANCE).abs() < 0.01);
+        // Where the route crowds the chip on both sides, there is none.
+        let crowded = [[0., 20.], [0., 10.], [64., 10.], [64., 0.]];
+        let art = arrow_art(at([0., 0., 64., 20.]), &crowded, 1., Some(width)).unwrap();
+        assert_eq!(art.chip, None);
+    }
+
+    #[test]
+    fn a_chip_past_its_arrows_frame_keeps_the_arrow_painted() {
+        let snapshot = json!({
+            "board": "brd_fixture", "root": "/fixture", "revision": 1,
+            "objects": [{
+                "id": "obj_down", "type": "arrow", "z": 1, "rev": 1,
+                "frame": {"x": 972, "y": 100, "w": 0, "h": 200},
+                "props": {"from": {"point": [972, 100]}, "to": {"point": [972, 300]},
+                    "label": "describes dependency"},
+            }],
+        });
+        let scene = Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap());
+        let arrow = &scene.objects[0];
+        let frame = arrow.drawable_frame().unwrap();
+        let paints = paints_in(Camera::default(), canvas(960., 704., false));
+        // Just past the right edge of a 960 px view, with room for a head, the line is out of
+        // view but its chip, centered on it, is not.
+        assert!(!paints(frame));
+        assert!(shows(arrow, frame, 1., &paints));
+        // Below 50% the chip is gone, and the arrow with it.
+        assert!(!shows(arrow, frame, 0.25, &paints));
+    }
+
+    #[test]
+    fn a_text_shape_shows_only_the_whole_lines_its_frame_holds() {
+        let text: Vec<Box<str>> = ["HIDDEN"].map(Box::from).into();
+        // At 100%, a line of the 20 px font is 24 px tall, so a 5 px frame shows no text.
+        assert!(text_block(&text, 1., at([0., 0., 120., 5.]), 1.).is_none());
+        assert!(text_block(&text, 1., at([0., 0., 120., 23.9]), 1.).is_none());
+        assert!(text_block(&text, 1., at([0., 0., 120., 24.]), 1.).is_some());
+        assert!(text_block(&text, 0.5, at([0., 0., 120., 11.9]), 1.).is_none());
+        assert!(text_block(&text, 0.5, at([0., 0., 120., 12.]), 1.).is_some());
+        // Nor does any frame below an 8 px font.
+        assert!(text_block(&text, 1., at([0., 0., 120., 100.]), 0.39).is_none());
+        assert!(text_block(&text, 1., at([0., 0., 120., 100.]), 0.4).is_some());
+    }
+
+    #[test]
+    fn a_head_never_outgrows_a_short_last_segment_or_points_nowhere() {
+        let frame = at([0., 0., 100., 100.]);
+        let short = [[0., 0.], [0., 100.], [5., 100.]];
+        let [tip, a, b] = arrow_art(frame, &short, 1., None).unwrap().head.unwrap();
+        assert!(near(tip, [5., 100.]));
+        // Its base is the whole 5 px segment long, not 12.
+        let base = [(a[0] + b[0]) / 2., (a[1] + b[1]) / 2.];
+        assert!(near(base, [0., 100.]), "{base:?}");
+        // No direction, no head: a route of one point, or a segment of no length.
+        assert_eq!(arrow_art(frame, &[[3., 3.]], 1., Some(60.)), None);
+        let art = arrow_art(frame, &[[3., 3.], [3., 3.]], 1., Some(60.)).unwrap();
+        assert_eq!((art.head, art.chip), (None, None));
+        assert_eq!(arrowhead([0., 0.], [0., 0.], 12.), None);
+        assert_eq!(arrowhead([0., 0.], [5., 0.], 0.), None);
+    }
+
+    #[test]
+    fn body_rows_are_the_whole_rows_under_the_header_and_inside_the_edge() {
+        // The least tile that shows a preview holds exactly one row.
+        assert_eq!(body_rows(PREVIEW_HEIGHT), 1);
+        assert_eq!(body_rows(PREVIEW_HEIGHT + PREVIEW_LINE - 0.5), 1);
+        assert_eq!(body_rows(PREVIEW_HEIGHT + PREVIEW_LINE), 2);
+        for rows in 1..=BODY_ROWS {
+            let height = PREVIEW_HEIGHT + PREVIEW_LINE * (rows - 1) as f64;
+            assert_eq!(body_rows(height), rows);
+            // The rows, the header, the gap, and both edges all fit in the tile.
+            let used = 1. + TILE_HEADER + PREVIEW_GAP + PREVIEW_LINE * rows as f64 + 1.;
+            assert!(used <= height);
+        }
+        assert_eq!(body_rows(1e9), BODY_ROWS);
+        assert_eq!(body_rows(f64::MAX), BODY_ROWS);
+    }
+
+    #[test]
+    fn a_note_with_nothing_to_show_draws_no_body_text_not_even_its_kind() {
+        let tile = |id, kind, props| {
+            json!({
+                "id": id, "type": kind, "z": 1, "rev": 1,
+                "frame": {"x": 0, "y": 0, "w": 200, "h": 120}, "props": props,
+            })
+        };
+        let snapshot = json!({
+            "board": "brd_fixture", "root": "/fixture", "revision": 1,
+            "objects": [
+                tile("obj_blank", "note", json!({"markdown": "```\n\n\n```"})),
+                tile("obj_word", "note", json!({"markdown": "note"})),
+                tile("obj_none", "note", json!({})),
+                tile("obj_term", "terminal", json!({})),
+            ],
+        });
+        let scene = Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap());
+        // What the body draws: its lines, else the placeholder.
+        let drawn = |id: &str| -> Vec<String> {
+            let object = scene.objects.iter().find(|object| object.id == id).unwrap();
+            match object.body() {
+                Some(body) => body.lines.iter().map(|line| line.to_string()).collect(),
+                None => placeholder(object).map(str::to_owned).into_iter().collect(),
+            }
+        };
+        assert_eq!(drawn("obj_blank"), Vec::<String>::new());
+        assert_eq!(drawn("obj_none"), Vec::<String>::new());
+        assert_eq!(drawn("obj_word"), ["note"]);
+        assert_eq!(drawn("obj_term"), ["terminal"]);
+    }
+
+    #[test]
+    fn a_shape_label_takes_only_the_rows_and_width_inside_its_shape() {
+        let text: Vec<Box<str>> = ["a", "b", "c", "d"].map(Box::from).into();
+        let frame = at([0., 0., 200., 40.]);
+        // 40 px less 8 px of padding is two rows; an ellipse takes 15% off each side besides.
+        assert!(shape_label(&text, frame, false).is_some());
+        assert!(shape_label(&text, at([0., 0., 200., 16.]), false).is_none());
+        assert!(shape_label(&text, at([0., 0., 200., 24.]), true).is_none());
+        assert!(shape_label(&text, at([0., 0., 40., 100.]), false).is_some());
+        assert!(shape_label(&text, at([0., 0., 39., 100.]), false).is_none());
+        assert!(shape_label(&text, at([0., 0., 22., 100.]), true).is_none());
+        assert!(shape_label(&text, at([0., 0., 90., 100.]), true).is_some());
+        assert!(shape_label(&text, at([0., 0., f64::MAX, f64::MAX]), false).is_some());
     }
 }

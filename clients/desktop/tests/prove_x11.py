@@ -677,7 +677,13 @@ def prove_preview_cutoff(box, display, viewer, endpoint, receipt):
         (.5, "under"): (240, 382, 200, 2 * (PREVIEW_HEIGHT - 1)),
     }
     cards = [card(f"obj_{role}_{round(zoom * 100)}", "note", bounds, index + 1, 1, title=role.title(),
-                  markdown="gypqjy Alphabet") for index, ((zoom, role), bounds) in enumerate(frames.items())]
+                  markdown="gypqjy Alpha") for index, ((zoom, role), bounds) in enumerate(frames.items())]
+    # Under its header a tile shows whole rows of body text: one 34 + 16 × k px tall shows k rows of a six-line note, and
+    # one 1 px shorter shows k - 1.
+    rows = {"tall": (480, 0, 200, 240), "three": (480, 260, 200, 82), "under": (480, 360, 200, 81)}
+    cards += [card(f"obj_rows_{role}", "note", bounds, 10 + index, 1, title=role.title(),
+                   markdown="\n".join(["gypqjy Alphabet", "Bravo quebec", "jumpy pigs", "yoyo gypsy", "ghi jkl",
+                                       "mno pqr"])) for index, (role, bounds) in enumerate(rows.items())]
     board = seed(box.home, root, cards)
     require(rpc(endpoint, "board.open", root=str(root)) == dict(board=board, root=str(root), objects=len(cards)),
             "cutoff board did not open")
@@ -716,8 +722,34 @@ def prove_preview_cutoff(box, display, viewer, endpoint, receipt):
 
             return check
 
+        def row_cutoff(camera):
+            scale, dx, dy = camera
+            require(scale == 1 and dx.is_integer() and dy.is_integer(), f"row cutoff camera {camera}")
+
+            def check(image):
+                crops = {}
+                for role, (x, y, w, h) in rows.items():
+                    x, y = round(x + dx), round(y + dy)
+                    crops[role] = image.crop((x + 9, y + 1 + TILE_HEADER, x + w - 9, y + h - 1))
+                shown = dict(tall=6, three=3, under=2)
+                for role, crop in crops.items():
+                    filled, gap = body_slots(crop)
+                    require(filled == set(range(shown[role])) and not gap,
+                            f"the {role} tile shows body rows {sorted(filled)} with ink in the gap at {gap}, not "
+                            f"{shown[role]} whole rows")
+                    # What it shows is what the tall tile shows, row for row, and the rest of it is bare.
+                    height = ROW_GAP + ROW_HEIGHT * shown[role]
+                    require(ImageChops.difference(crops["tall"].crop((0, 0, crop.width, height)),
+                                                  crop.crop((0, 0, crop.width, height))).getbbox() is None,
+                            f"the {role} tile's rows differ from the tall tile's")
+                return dict(rows={role: shown[role] for role in crops})
+
+            return check
+
         camera = layout.fit(window)
         frame(window, receipt, "22a-preview-cutoff-100", previews(camera), started)
+        started = time.monotonic()
+        frame(window, receipt, "22c-row-cutoff-100", row_cutoff(camera), started)
         started = time.monotonic()
         window.xdo("key", "3")
         frame(window, receipt, "22b-preview-cutoff-50", previews(layout.after(window, camera, "3")), started)
@@ -725,6 +757,728 @@ def prove_preview_cutoff(box, display, viewer, endpoint, receipt):
         loads, failures = status(log, stats)
         require(len(loads) == 1 and not failures and f"board={board} revision={REVISION} objects={len(cards)} "
                 in loads[0], "cutoff snapshot identity")
+
+
+# Real arrows, shapes, and tile bodies. At 100% the board fits with every tile and shape on the grid below; the host
+# routes the arrows that bind tiles when it loads the board, so their frames come from `board.get`. The proof places
+# each arrow's ends from its bindings as the host does, checks that `board.get` bounds that route, and then looks for
+# that route on screen. A free point left of the code tile is bound to one of its lines. Two short captioned arrows
+# pointing opposite ways, far enough apart that neither's head reaches the other at 25%, a text shape that must wrap,
+# a one-point ink stroke, and a note whose first line is narrow letters each have a spot right of the rest; so does an
+# archived question, whose labeled arrow must draw nothing. The board is 904 wide, so that the camera lands on whole
+# pixels at 50% and 25%.
+FIDELITY_CARDS = [
+    card("obj_left", "note", (0, 0, 240, 140), 1, 1, title="Left",
+         markdown="alpha one\n\nbravo two\ncharlie three\n# delta four\n> echo five"),
+    card("obj_right", "note", (480, 40, 240, 140), 2, 1, title="Right",
+         markdown=" ".join(f"word{n}" for n in range(1, 90))),
+    card("obj_code", "code", (0, 260, 240, 120), 3, 1, path="clients/desktop/src/viewer.rs",
+         symbol="fn card(object, frame)", range={"start": 380, "end": 492}, caption="Where tiles paint"),
+    card("obj_ask", "question", (480, 420, 240, 130), 4, 1, question="Pick one?", status="open", archived=False,
+         options=[dict(id=key, label=label) for key, label in (("a", "Ship now"), ("b", "Wait"), ("c", "Cancel"))],
+         recommended="a"),
+    card("obj_reads", "arrow", (240, 90, 240, 0), 10, 1,
+         **{"from": dict(object="obj_left"), "to": dict(object="obj_right")}, label="reads"),
+    card("obj_feeds", "arrow", (240, 160, 240, 100), 11, 1,
+         **{"from": dict(object="obj_code"), "to": dict(object="obj_right")}, relation="feeds"),
+    card("obj_asks", "arrow", (240, 320, 240, 160), 12, 1,
+         **{"from": dict(object="obj_code"), "to": dict(object="obj_ask")}, route="orthogonal", label="asks"),
+    card("obj_drops", "arrow", (120, 150, 0, 100), 13, 1,
+         **{"from": dict(object="obj_left"), "to": dict(object="obj_code")}, route="avoid"),
+    card("obj_line", "arrow", (-24, 322, 18, 54), 18, 1,
+         **{"from": dict(point=[-24, 322]), "to": dict(object="obj_code", lines={"start": 382, "end": 382})}),
+    card("obj_box", "shape", (500, 200, 200, 70), 14, 1, kind="rect", text="Rect label", fill="semi"),
+    card("obj_oval", "shape", (500, 300, 200, 90), 15, 1, kind="ellipse", text="Ellipse label", fill="solid"),
+    card("obj_words", "shape", (260, 10, 150, 28), 16, 1, kind="text", text="Free text"),
+    card("obj_scribble", "shape", (20, 420, 160, 80), 17, 1, kind="ink",
+         points=[[0, 70, .5], [40, 10, .5], [80, 70, .5], [120, 10, .5], [160, 70, .5]]),
+    card("obj_toward", "arrow", (780, 40, 64, 0), 19, 1,
+         **{"from": dict(point=[780, 40]), "to": dict(point=[844, 40])}, label="describes dependency"),
+    card("obj_away", "arrow", (780, 130, 64, 0), 20, 1,
+         **{"from": dict(point=[844, 130]), "to": dict(point=[780, 130])}, label="describes dependency"),
+    card("obj_wrap", "shape", (760, 160, 120, 100), 21, 1, kind="text", text="One two three four five six seven eight"),
+    card("obj_dot", "shape", (800, 275, 8, 8), 22, 1, kind="ink", points=[[4, 4]]),
+    card("obj_narrow", "note", (760, 300, 120, 66), 23, 1, title="Narrow", markdown="i" * 26 + "\nSECOND"),
+    card("obj_hidden", "question", (760, 420, 120, 100), 24, 1, question="Hidden?", status="answered", archived=True),
+    card("obj_phantom", "arrow", (726, 470, 28, 0), 25, 1,
+         **{"from": dict(object="obj_hidden"), "to": dict(object="obj_ask")}, label="answers"),
+]
+# The viewer's arrow constants (ARROW_*, HEAD_ZOOM, CAPTION_* in src/viewer.rs), and the line's color, as a pixel value.
+HEAD_LENGTH, HEAD_ZOOM, CAPTION_ZOOM, CAPTION_SEGMENT, CAPTION_HEIGHT, CAPTION_CLEARANCE = 12, .25, .5, 48, 20, 6
+STROKE_PEAK = (0x40, 0x7c)
+# A tile body's rows start this far under the tile's header, and are this tall.
+ROW_GAP, ROW_HEIGHT = 6, 16
+# The host's arrow geometry: ArrowGap and ParallelSpacing in easld/internal/route/drawing.go, and the code tile metrics
+# in codelines.go.
+ARROW_GAP, PARALLEL_SPACING = 6, 20
+CODE_TITLE, CODE_HEADER, CODE_CAPTION, CODE_ROW, CODE_PADDING, CODE_CONTEXT = 26, 26, 20, 16, 4, 3
+
+
+def simplified(points):
+    kept = []
+    for point in points:
+        if kept and abs(kept[-1][0] - point[0]) < .01 and abs(kept[-1][1] - point[1]) < .01:
+            continue
+        if len(kept) >= 2:
+            (ax, ay), (bx, by) = kept[-2:]
+            if abs((bx - ax) * (point[1] - by) - (by - ay) * (point[0] - bx)) < .01:
+                kept[-1] = point
+                continue
+        kept.append(point)
+    return kept * 2 if len(kept) == 1 else kept
+
+
+def code_line_y(line, frame, props):
+    """Where the host attaches an arrow end bound to `line` of a code tile at `frame`: `CodeLineY` in
+    easld/internal/route/codelines.go, for a tile scrolled to its range whose file the host has not read, which has
+    one row per line."""
+    zoom = props.get("zoom", 1)
+    zoom = min(max(zoom, .25), 8) if isinstance(zoom, (int, float)) and zoom > 0 else 1
+    top = CODE_TITLE + CODE_HEADER + (CODE_CAPTION if props.get("caption") else 0)
+    height = CODE_TITLE + max(0, frame[3] - CODE_TITLE) / zoom
+    shown, scroll = max(0, height - top), 0
+    if span := props.get("range"):
+        first = max(0, span["start"] - 1)
+        count = max(span["start"], span.get("end", span["start"])) - first
+        context = max(0, min(CODE_CONTEXT, math.floor((shown - CODE_PADDING) / CODE_ROW) - count))
+        scroll = max(0, first - context) * CODE_ROW
+    y = min(max(top + CODE_PADDING + max(0, line - 1) * CODE_ROW - scroll + CODE_ROW / 2, top), max(top, height))
+    return frame[1] + CODE_TITLE + zoom * (y - CODE_TITLE)
+
+
+def clamp(value, low, high):
+    return min(max(value, low), high) if low <= high else (low + high) / 2
+
+
+def aim(end):
+    """What the other end of an arrow aims at: a bound rectangle, a code line's row, or a point, as (x, y, w, h)."""
+    kind, box, *row = end
+    return box if kind == "rect" else (box[0], row[0], box[2], 0) if kind == "row" else (*box, 0, 0)
+
+
+def attach(end, other, shift=(0, 0)):
+    """Where a straight route leaves `end` for an end aiming at `other`, moved `shift` sideways: `attach` in
+    easld/internal/route/drawing.go, for rectangles."""
+    kind, box, *row = end
+    if kind == "point":
+        return box
+    x, y, w, h = box
+    if kind == "row":
+        return (x + w + ARROW_GAP if other[0] + other[2] > x else x - ARROW_GAP), row[0]
+    ox, oy, ow, oh = other
+    sx, sy = shift
+    y0, y1 = max(y, oy), min(y + h, oy + oh)
+    if y0 <= y1 and (ox >= x + w or ox + ow <= x):
+        return (x + w + ARROW_GAP if ox >= x + w else x - ARROW_GAP), clamp((y0 + y1) / 2 + sy, y0 + 2, y1 - 2)
+    x0, x1 = max(x, ox), min(x + w, ox + ow)
+    if x0 <= x1 and (oy >= y + h or oy + oh <= y):
+        return clamp((x0 + x1) / 2 + sx, x0 + 2, x1 - 2), (y + h + ARROW_GAP if oy >= y + h else y - ARROW_GAP)
+    cx, cy = clamp(x + w / 2 + sx, x + 2, x + w - 2), clamp(y + h / 2 + sy, y + 2, y + h - 2)
+    dx, dy = ox + ow / 2 + sx - cx, oy + oh / 2 + sy - cy
+    length = math.hypot(dx, dy)
+    dx, dy = (dx / length, dy / length) if length > 0 else (0, -1)
+    t = min((x + w - cx) / dx if dx > 0 else (x - cx) / dx if dx < 0 else math.inf,
+            (y + h - cy) / dy if dy > 0 else (y - cy) / dy if dy < 0 else math.inf) + ARROW_GAP
+    return cx + dx * t, cy + dy * t
+
+
+def port(end, horizontal, positive, other, across=0):
+    """Where an orthogonal route leaves `end` along an axis, moved `across` along its side: `sidePort` in
+    easld/internal/route/drawing.go."""
+    kind, box, *row = end
+    if kind == "point":
+        return box
+    x, y, w, h = box
+    if kind == "row":
+        return (x + w + ARROW_GAP if positive else x - ARROW_GAP), row[0]
+    if horizontal:
+        low, high = max(y, other[1]), min(y + h, other[1] + other[3])
+        shared = (low + high) / 2 if low <= high else y + h / 2
+        return (x + w + ARROW_GAP if positive else x - ARROW_GAP), clamp(shared + across, y + 4, y + h - 4)
+    low, high = max(x, other[0]), min(x + w, other[0] + other[2])
+    shared = (low + high) / 2 if low <= high else x + w / 2
+    return clamp(shared + across, x + 4, x + w - 4), (y + h + ARROW_GAP if positive else y - ARROW_GAP)
+
+
+def parallel_offsets(arrows):
+    """How far left of its way the host draws each of the `arrows`, by ID, that shares its two objects with another:
+    `ParallelOffsets` in easld/internal/route/drawing.go. `avoid` arrows and arrows with a free end have none."""
+    pairs = {}
+    for id, props in sorted(arrows.items()):
+        ends = [props.get(end, {}).get("object") for end in ("from", "to")]
+        if props.get("route") != "avoid" and None not in ends and ends[0] != ends[1]:
+            pairs.setdefault(tuple(sorted(ends)), []).append((id, ends[0] < ends[1]))
+    offsets = {}
+    for members in pairs.values():
+        for rank, (id, forward) in enumerate(members if len(members) > 1 else []):
+            shift = (rank - (len(members) - 1) / 2) * PARALLEL_SPACING
+            offsets[id] = shift if forward else -shift
+    return offsets
+
+
+def host_route(start, end, style, offset=0):
+    """The route the host draws between two ends, each ("point", (x, y)), ("rect", frame), or ("row", frame, y),
+    `offset` left of its way when it shares its two objects with other arrows: `Path` and `orthogonal` in
+    easld/internal/route/drawing.go, for arrows with nothing in the way of an `avoid` one."""
+    a, b = (end[1] if end[0] != "point" else aim(end) for end in (start, end))
+    gap_x, gap_y = max(b[0] - a[0] - a[2], a[0] - b[0] - b[2]), max(b[1] - a[1] - a[3], a[1] - b[1] - b[3])
+    if style == "straight" or not (gap_x > 0 or gap_y > 0):
+        (ax, ay, aw, ah), (bx, by, bw, bh) = aim(start), aim(end)
+        dx, dy = bx + bw / 2 - ax - aw / 2, by + bh / 2 - ay - ah / 2
+        length = math.hypot(dx, dy)
+        shift = (dy / length * offset, -dx / length * offset) if offset and length > 0 else (0, 0)
+        return [attach(start, aim(end), shift), attach(end, aim(start), shift)]
+    rows = "row" in (start[0], end[0])
+    if rows and gap_x <= 0:
+        tail, tip = port(start, True, True, aim(end), -offset), port(end, True, True, aim(start), -offset)
+        x = max(a[0] + a[2], b[0] + b[2]) + ARROW_GAP + 24 + offset
+        return simplified([tail, (x, tail[1]), (x, tip[1]), tip])
+    horizontal = rows or gap_x >= gap_y
+    axis = 0 if horizontal else 1
+    forward = b[axis] + b[axis + 2] / 2 >= a[axis] + a[axis + 2] / 2
+    # An offset is square to the way the route runs: up, along a run that heads right.
+    across = -offset if horizontal == forward else offset
+    tail = port(start, horizontal, forward, aim(end), across)
+    tip = port(end, horizontal, not forward, aim(start), across)
+    if horizontal:
+        jog = (tail[0] + tip[0]) / 2 - across
+        return simplified([tail, (jog, tail[1]), (jog, tip[1]), tip])
+    jog = (tail[1] + tip[1]) / 2 - across
+    return simplified([tail, (tail[0], jog), (tip[0], jog), tip])
+
+
+def require_bounds(id, route, frame):
+    """The host bounds each arrow by the route it drew, so `board.get` confirms the ends and turns placed here."""
+    xs, ys = [x for x, _ in route], [y for _, y in route]
+    x, y, w, h = frame
+    require(max(abs(min(xs) - x), abs(min(ys) - y), abs(max(xs) - x - w), abs(max(ys) - y - h)) < .05,
+            f"{id}: the host bounds its route by {frame}, not the route {route} placed here")
+
+
+def chip_box(points, caption):
+    """Where the viewer draws the caption chip of an arrow whose route is on screen at `points`, as (left, top, right,
+    bottom), or None without a segment CAPTION_SEGMENT px long. As on the host, a chip on the middle of the longest
+    segment stays 12 px clear of the head's tip and 6 px clear of the tail; else it sits CAPTION_CLEARANCE px beside
+    that segment, above it or right of an upright one."""
+    longest = None
+    for a, b in zip(points, points[1:]):
+        if math.dist(a, b) >= CAPTION_SEGMENT and (longest is None or math.dist(a, b) >= math.dist(*longest)):
+            longest = a, b
+    if longest is None:
+        return None
+    (ax, ay), (bx, by) = longest
+    w, h, length = min(len(caption) * 6.6 + 18, 240), CAPTION_HEIGHT, math.dist(*longest)
+    mx, my = (ax + bx) / 2, (ay + by) / 2
+    near = lambda point, margin: abs(mx - point[0]) < w / 2 + margin and abs(my - point[1]) < h / 2 + margin
+    if near(points[-1], 12) or near(points[0], 6):
+        nx, ny = (1, 0) if abs(bx - ax) < .5 else ((ay - by) / length, (bx - ax) / length)
+        nx, ny = (-nx, -ny) if ny > 0 else (nx, ny)
+        lift = abs(nx) * w / 2 + abs(ny) * h / 2 + CAPTION_CLEARANCE
+        mx, my = mx + nx * lift, my + ny * lift
+    return mx - w / 2, my - h / 2, mx + w / 2, my + h / 2
+
+
+def peak(image, point, radius=2):
+    """The brightest channel value in the square of pixels `radius` around screen `point`."""
+    x, y = math.floor(point[0]), math.floor(point[1])
+    return max(max(pixel) for pixel in image.crop((x - radius, y - radius, x + radius + 1, y + radius + 1)).getdata())
+
+
+def tinted(image, box):
+    """How many pixels in `box` have channels more than 1 apart, which no neutral gray, or antialiased edge of one,
+    has."""
+    red, green, blue = image.crop(box).split()
+    spread = ImageChops.subtract(ImageChops.lighter(ImageChops.lighter(red, green), blue),
+                                 ImageChops.darker(ImageChops.darker(red, green), blue))
+    return spread.point(lambda value: 255 if value > 1 else 0).histogram()[255]
+
+
+def body_slots(crop, scale=1):
+    """The rows of body text in `crop`, which starts under a tile's header and ends inside its edge, as the set of
+    ROW_HEIGHT-tall rows with ink in them, and the ink that falls in the gap above the first row, at display `scale`."""
+    rows = [row for row in range(crop.height)
+            if any(not match(crop.getpixel((col, row)), "body") for col in range(crop.width))]
+    gap, height = ROW_GAP * scale, ROW_HEIGHT * scale
+    return {int((row - gap) // height) for row in rows if row >= gap}, [row for row in rows if row < gap]
+
+
+def corner_bleed(image, frame, radius=8):
+    """The device pixels of a card's four corners, at scale 1, that lie more than 1.2 px outside its rounded corner
+    and are not the backdrop."""
+    left, top, right, bottom = frame
+    bleed = []
+    for i in range(left - 1, right + 1):
+        for j in range(top - 1, bottom + 1):
+            cx, cy = i + .5, j + .5
+            dx, dy = radius - min(cx - left, right - cx, radius), radius - min(cy - top, bottom - cy, radius)
+            if math.hypot(dx, dy) > radius + 1.2 and not match(image.getpixel((i, j)), "background"):
+                bleed.append((i, j))
+    return bleed
+
+
+def prove_fidelity(box, display, viewer, endpoint, receipt):
+    """Routed arrows, real shapes, and multi-line tile bodies, at 100%, 50%, and 25%: each arrow's line, head, and
+    caption lie where its bindings put them, a caption never hides its arrow's head, a shape is its own geometry and
+    not its bounds, a text shape wraps, a one-point stroke is a dot, each tile shows whole rows of body text inside
+    its edge, nothing reaches past a rounded corner, nothing is tinted, an arrow to an archived question draws nothing,
+    and the detail that does not fit a zoom is left out."""
+    root = box.scratch / "fidelity"
+    root.mkdir()
+    board = seed(box.home, root, FIDELITY_CARDS)
+    require(rpc(endpoint, "board.open", root=str(root)) ==
+            dict(board=board, root=str(root), objects=len(FIDELITY_CARDS)), "fidelity board did not open")
+    objects = rpc(endpoint, "board.get", board=board)["objects"]
+    frames = {o["id"]: tuple(o["frame"][key] for key in "xywh") for o in objects}
+    props = {o["id"]: o["props"] for o in objects}
+    kinds = {o["id"]: o["type"] for o in objects}
+    layout = PerfBoard(objects)
+    stats = receipt["viewers"]["fidelity"] = {"expected_failures": 0}
+
+    def end_of(binding):
+        """What an arrow end binds, as `host_route` takes it, or None for an archived question, which the host hides."""
+        if "point" in binding:
+            return "point", tuple(binding["point"])
+        id = binding["object"]
+        if kinds[id] == "question" and props[id].get("archived"):
+            return None
+        if kinds[id] == "code" and "lines" in binding:
+            return "row", frames[id], code_line_y(binding["lines"]["start"], frames[id], props[id])
+        return "rect", frames[id]
+
+    routes, hidden = {}, []
+    offsets = parallel_offsets({id: p for id, p in props.items() if kinds[id] == "arrow"})
+    for id, p in props.items():
+        if kinds[id] != "arrow":
+            continue
+        ends = end_of(p["from"]), end_of(p["to"])
+        if None in ends:
+            hidden.append(id)
+            continue
+        routes[id] = host_route(*ends, p.get("route", "straight"), offsets.get(id, 0))
+        require_bounds(id, routes[id], frames[id])
+    captions = {id: props[id].get("label", props[id].get("relation")) for id in routes}
+    require(routes["obj_reads"][0][1] == routes["obj_reads"][-1][1] and len(routes["obj_asks"]) == 4 and
+            len(routes["obj_feeds"]) == 2 and hidden == ["obj_phantom"],
+            f"the host routed the fidelity arrows unexpectedly: {routes}, hidden {hidden}")
+    # The free point is the tail, above the line it points to, which lies below the code tile's middle, on its left
+    # edge.
+    require(routes["obj_line"] == [(-24, 322), (-6, 376)], f"the line arrow's route is {routes['obj_line']}")
+    receipt["fidelity"] = dict(routes=routes, hidden=hidden)
+
+    def check_at(camera):
+        zoom, dx, dy = camera
+        problems, seen = [], {}
+
+        def screen(point):
+            return point[0] * zoom + dx, point[1] * zoom + dy
+
+        def tile(id):
+            x, y, w, h = (round(v) for v in (frames[id][0] * zoom + dx, frames[id][1] * zoom + dy,
+                                             frames[id][2] * zoom, frames[id][3] * zoom))
+            return x, y, w, h
+
+        def check(image):
+            problems.clear()
+            canvas = (0, 0, window.width, window.canvas_height)
+            if count := tinted(image, canvas):
+                problems.append(f"{count} canvas pixels are tinted")
+
+            def on_line(label, point, present=True, radius=2):
+                value = peak(image, point, radius)
+                lit = STROKE_PEAK[0] <= value <= STROKE_PEAK[1]
+                if present and not lit:
+                    problems.append(f"{label}: expected the line near {tuple(round(v, 1) for v in point)}, peak {value}")
+                if not present and value > 0x0c:
+                    problems.append(f"{label}: expected backdrop near {tuple(round(v, 1) for v in point)}, peak {value}")
+
+            def toward(a, b):
+                """The unit direction from `a` to `b`, and the distance."""
+                length = math.hypot(b[0] - a[0], b[1] - a[1])
+                return (b[0] - a[0]) / length, (b[1] - a[1]) / length, length
+
+            for id, path in routes.items():
+                points = [screen(point) for point in path]
+                segments = list(zip(points, points[1:]))
+                chip = chip_box(points, captions[id]) if captions[id] and zoom >= CAPTION_ZOOM else None
+
+                def under_chip(point, pad):
+                    return chip is not None and (chip[0] - pad <= point[0] <= chip[2] + pad and
+                                                 chip[1] - pad <= point[1] <= chip[3] + pad)
+
+                def clear(label, point, radius=1):
+                    """Backdrop near `point`, unless the chip is there."""
+                    if not under_chip(point, radius + 2):
+                        on_line(label, point, False, radius)
+
+                for index, (a, b) in enumerate(segments):
+                    ux, uy, length = toward(a, b)
+                    if length < 14:
+                        continue
+                    # Off the line it is backdrop: the line is 1.5 px wide, not a ribbon or a box.
+                    for t in (.25, .75):
+                        point = a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t
+                        if not under_chip(point, 2):
+                            on_line(f"{id} segment {index}", point)
+                        clear(f"{id} beside segment {index}", (point[0] - uy * 9, point[1] + ux * 9))
+                # The head: filled just behind the tip, and as wide as 12 px of it is, from 25%, wherever the chip is.
+                (ax, ay), (tx, ty) = points[-2:]
+                ux, uy, length = toward((ax, ay), (tx, ty))
+                reach = min(HEAD_LENGTH, length)
+                back = lambda d, s=0: (tx - ux * d - uy * s, ty - uy * d + ux * s)
+                for s in (-2.2, 0, 2.2):
+                    on_line(f"{id} head", back(reach * .66, s), radius=0)
+                clear(f"{id} beside head", back(reach * .66, reach * .45 + 4))
+                clear(f"{id} behind head", back(reach + 6, 7))
+                # No head at the tail, on a route long enough that the head does not reach back there.
+                (sx, sy), (bx, by) = points[:2]
+                sx_, sy_, first = toward((sx, sy), (bx, by))
+                if len(segments) > 1 or first >= HEAD_LENGTH + 12:
+                    clear(f"{id} tail", (sx + sx_ * 7 - sy_ * 4.5, sy + sy_ * 7 + sx_ * 4.5))
+                # The caption's chip, on the longest segment or beside it, and not there without room or zoom.
+                if captions[id]:
+                    longest = max(segments, key=lambda s: math.dist(*s))
+                    cx, cy = (((chip[0] + chip[2]) / 2, (chip[1] + chip[3]) / 2) if chip else
+                              ((longest[0][0] + longest[1][0]) / 2, (longest[0][1] + longest[1][1]) / 2))
+                    ink = bright_pixels(image, (round(cx) - 22, round(cy) - 6, round(cx) + 22, round(cy) + 6))
+                    if chip:
+                        if ink < 6:
+                            problems.append(f"{id}: the caption {captions[id]!r} shows {ink} bright pixels")
+                        # Above and below the text, the chip is its body color or its hairline edge, with no line
+                        # through it.
+                        for above in (-8, 8):
+                            pixel = image.getpixel((round(cx), round(cy) + above))
+                            if not (match(pixel, "body") or match(pixel, "edge")):
+                                problems.append(f"{id}: the chip is {pixel} {above} px from its middle")
+                    elif ink:
+                        problems.append(f"{id}: a caption shows at {zoom:g}x, {ink} bright pixels")
+                    seen[f"{id} caption"] = dict(chip=chip and [round(v, 1) for v in chip], bright=ink)
+
+            # The two short arrows that point opposite ways, with the same caption, do not look the same.
+            def around(id):
+                x, y, w, _ = tile(id)
+                return image.crop((x - 20, y - 30, x + w + 20, y + 10))
+            if not ImageChops.difference(around("obj_toward"), around("obj_away")).getbbox():
+                problems.append("the short arrows pointing opposite ways look the same")
+            # An arrow bound to an archived question draws nothing: neither its line nor its caption.
+            for id in hidden:
+                x, y, w, h = tile(id)
+                reach = max(2, round(14 * zoom))
+                if (value := max(max(pixel) for pixel in image.crop((x + 1, y - reach, x + w - 1, y + h + reach))
+                                 .getdata())) > 0x0c:
+                    problems.append(f"{id}: an arrow to an archived question paints {value} near its frame")
+
+            # Shapes are their own geometry. A rectangle is its bounds; an ellipse touches them only where it is
+            # widest; text shows no outline; ink is its stroke.
+            detail = zoom >= CAPTION_ZOOM
+            x, y, w, h = tile("obj_box")
+            for label, point, color in (("rectangle interior", (x + 6, y + 6), "panel"),
+                                        ("rectangle edge", (x + 1, y + h / 2), "outline")):
+                if not any(match(image.getpixel((round(point[0]) + d, round(point[1]))), color) for d in (-1, 0, 1)):
+                    problems.append(f"{label} is not {color}")
+            ink = bright_pixels(image, (x + 8, y + 4, x + w - 8, y + h - 4))
+            if (ink < 8) if detail else ink:
+                problems.append(f"rectangle label shows {ink} bright pixels at {zoom:g}x")
+            x, y, w, h = tile("obj_oval")
+            for label, point, color in (("ellipse corner", (x + 3, y + 3), "background"),
+                                        ("ellipse far corner", (x + w - 4, y + h - 4), "background"),
+                                        ("ellipse interior", (x + w * .1, y + h / 2), "body")):
+                if not match(image.getpixel((round(point[0]), round(point[1]))), color):
+                    problems.append(f"{label} at {tuple(round(v) for v in point)} is "
+                                    f"{image.getpixel((round(point[0]), round(point[1])))}, not {color}")
+            for label, point in (("ellipse top", (x + w / 2, y + .5)), ("ellipse left", (x + .5, y + h / 2)),
+                                 ("ellipse bottom", (x + w / 2, y + h - .5))):
+                on_line(label, point, True, 2)
+            ink = bright_pixels(image, (x + w // 4, y + h // 4, x + w - w // 4, y + h - h // 4))
+            if (ink < 8) if detail else ink:
+                problems.append(f"ellipse label shows {ink} bright pixels at {zoom:g}x")
+            x, y, w, h = tile("obj_words")
+            ink = bright_pixels(image, (x, y, x + w, y + h))
+            # A text shape's size scales with the board: 20 px at 100%, shown from 8 px.
+            if (ink < 12) if zoom >= .4 else ink:
+                problems.append(f"text shape shows {ink} bright pixels at {zoom:g}x")
+            for label, row in (("top", y - 1), ("bottom", y + h)):
+                if any(not match(image.getpixel((col, row)), "background") for col in range(x, x + w)):
+                    problems.append(f"text shape has an outline on its {label}")
+            x, y, w, h = frames["obj_scribble"]
+            for px, py in ((40, 10), (80, 70), (120, 10)):
+                on_line(f"ink vertex {px},{py}", screen((x + px, y + py)), True, 2)
+            for label, point in (("ink box top", screen((x + w / 2, y + 1))), ("ink box left", screen((x + 1, y + h / 2)))):
+                on_line(label, point, False, 0)
+            # A one-point stroke is a dot, as on the host, and no wider than one.
+            x, y, _, _ = frames["obj_dot"]
+            dot = screen((x + 4, y + 4))
+            on_line("ink dot", dot, True, 1)
+            on_line("beside the ink dot", (dot[0] + 6, dot[1]), False, 1)
+            # A text shape wraps at its frame's width: each of its first lines shows text, and none shows below it.
+            # Below an 8 px font it shows nothing.
+            x, y, w, h = tile("obj_wrap")
+            line = 24 * zoom
+            bands = [bright_pixels(image, (x, round(y + line * n), x + w, round(y + line * (n + 1))))
+                     for n in range(int(h // line))]
+            spill = bright_pixels(image, (x, y + h, x + w, y + h + round(line)))
+            lines, least = (3, 12) if zoom == 1 else (2, 4) if zoom >= .4 else (0, 0)
+            if min(bands[:lines], default=least) < least or (not lines and sum(bands)) or spill:
+                problems.append(f"the wrapping text shape shows {bands} bright pixels a line and {spill} below it")
+            seen["obj_wrap"] = dict(bands=bands, below=spill)
+
+            # Body rows: whole rows, inside the side padding, with nothing past a rounded corner. A narrow first line
+            # takes one row, and leaves the second row to the next line. A tile without its title, under 50% or
+            # 64 px wide, as `titled` in src/viewer.rs has it, is plain.
+            for id, lines in (("obj_left", 5), ("obj_right", 99), ("obj_code", 3), ("obj_ask", 2), ("obj_narrow", 2)):
+                x, y, w, h = tile(id)
+                if not detail or w < 64:
+                    if not all(match(image.getpixel((i, j)), "body") for i in range(x + 10, x + w - 10)
+                               for j in range(y + 2, y + h - 2)):
+                        problems.append(f"{id}: a tile at {zoom:g}x is not plain")
+                    continue
+                rows = max(1, (h - 34) // ROW_HEIGHT)
+                filled, gap = body_slots(image.crop((x + 9, y + 1 + 26, x + w - 9, y + h - 1)))
+                if filled != set(range(min(lines, rows))) or gap:
+                    problems.append(f"{id}: body rows {sorted(filled)} with ink in the gap at {gap}, not the first "
+                                    f"{min(lines, rows)} of {rows} rows")
+                for side, strip in (("left", (x + 1, y + 27, x + 8, y + h - 9)),
+                                    ("right", (x + w - 8, y + 27, x + w - 1, y + h - 9))):
+                    if any(not match(pixel, "body") for pixel in image.crop(strip).getdata()):
+                        problems.append(f"{id}: text reaches the {side} padding")
+                if bleed := corner_bleed(image, (x, y, x + w, y + h)):
+                    problems.append(f"{id}: {len(bleed)} pixels past a rounded corner, such as {bleed[:3]}")
+                seen[id] = dict(rows=rows, filled=sorted(filled))
+            require(not problems, f"{zoom:g}x: " + "; ".join(problems))
+            return dict(zoom=zoom, seen=seen)
+
+        return check
+
+    started = time.monotonic()
+    with box.child("fidelity", viewer, "--socket", endpoint, "--board", board, env=display) as (proc, log):
+        window = Window(box, display, proc)
+        camera = layout.fit(window)
+        require(camera[0] == 1, f"the fidelity board does not fit at 100%: {camera}")
+        frame(window, receipt, "23a-fidelity-100", check_at(camera), started)
+        for name, key in (("23b-fidelity-50", "3"), ("23c-fidelity-25", "2")):
+            started = time.monotonic()
+            window.xdo("key", key)
+            camera = layout.after(window, camera, key)
+            frame(window, receipt, name, check_at(camera), started)
+        window.quit()
+        loads, failures = status(log, stats)
+        require(len(loads) == 1 and not failures and f"board={board} revision={REVISION} objects="
+                f"{len(FIDELITY_CARDS)} " in loads[0], "fidelity snapshot identity")
+
+
+# Routes past what a jog shows, and shapes too small for what they hold, on a board that fits at 100%. A wall between
+# From and To sends their `avoid` arrow over it, into To's top. Two `orthogonal` arrows between A and B draw apart,
+# and the offset takes one's jog past its head. A text shape 5 px tall is too short for a line of its text, beside
+# one a line tall. A one-point stroke in a 2 × 2 frame sits beside one in an 8 × 8 frame. A note of only a fence and
+# blank lines sits beside one that says `note`.
+ROUTE_CARDS = [
+    card("obj_from", "note", (40, 60, 100, 100), 1, 1, title="From", markdown="a"),
+    card("obj_wall", "note", (280, 20, 52, 200), 2, 1, title="Wall", markdown="b"),
+    card("obj_to", "note", (340, 60, 100, 100), 3, 1, title="To", markdown="c"),
+    card("obj_pa", "note", (500, 60, 100, 100), 4, 1, title="A", markdown="d"),
+    card("obj_pb", "note", (619, 168, 100, 100), 5, 1, title="B", markdown="e"),
+    card("obj_over", "arrow", (146, 2, 244, 108), 10, 1,
+         **{"from": dict(object="obj_from"), "to": dict(object="obj_to")}, route="avoid"),
+    card("obj_pair1", "arrow", (599.5, 120, 13.5, 108), 11, 1,
+         **{"from": dict(object="obj_pa"), "to": dict(object="obj_pb")}, route="orthogonal"),
+    card("obj_pair2", "arrow", (606, 100, 13.5, 108), 12, 1,
+         **{"from": dict(object="obj_pa"), "to": dict(object="obj_pb")}, route="orthogonal"),
+    card("obj_short", "shape", (40, 330, 120, 5), 20, 1, kind="text", text="HIDDEN"),
+    card("obj_tall", "shape", (200, 330, 120, 24), 21, 1, kind="text", text="HIDDEN"),
+    card("obj_speck", "shape", (40, 420, 2, 2), 22, 1, kind="ink", points=[[1, 1]]),
+    card("obj_spot", "shape", (200, 420, 8, 8), 23, 1, kind="ink", points=[[4, 4]]),
+    card("obj_blank", "note", (360, 300, 140, 100), 24, 1, title="Blank", markdown="```\n\n\n```"),
+    card("obj_word", "note", (540, 300, 140, 100), 25, 1, title="Word", markdown="note"),
+]
+# The route easld's search draws for obj_over: out of From's right side, up the middle of the channel left of the
+# wall, over the wall's top, 18 px clear of it, and down into To's top. The tip at (390, 54) is where its bindings and
+# the wall put it, not To's left side, which faces From.
+AVOID_OVER = [(146, 110), (210, 110), (210, 2), (390, 2), (390, 54)]
+
+
+def prove_routes(box, display, viewer, endpoint, receipt):
+    """At 100%, an `avoid` arrow ends where the host's search ends it, over a tile in its way, and two orthogonal arrows
+    between the same two tiles each end at their own ports, though one's jog runs past its head. A text shape too
+    short for a line of its text shows none, in its frame or below it, and a one-point stroke in a 2 × 2 frame is the
+    same dot, pixel for pixel, as one in an 8 × 8 frame. A note of only a fence and blank lines draws nothing under its
+    header, where one that says `note` draws the word."""
+    root = box.scratch / "routes"
+    root.mkdir()
+    board = seed(box.home, root, ROUTE_CARDS)
+    require(rpc(endpoint, "board.open", root=str(root)) ==
+            dict(board=board, root=str(root), objects=len(ROUTE_CARDS)), "route board did not open")
+    objects = rpc(endpoint, "board.get", board=board)["objects"]
+    frames = {o["id"]: tuple(o["frame"][key] for key in "xywh") for o in objects}
+    arrows = {o["id"]: o["props"] for o in objects if o["type"] == "arrow"}
+    offsets = parallel_offsets(arrows)
+    require(offsets == {"obj_pair1": -PARALLEL_SPACING / 2, "obj_pair2": PARALLEL_SPACING / 2},
+            f"the pair's offsets are {offsets}")
+    routes = {id: host_route(*(("rect", frames[p[end]["object"]]) for end in ("from", "to")), p["route"], offsets[id])
+              for id, p in arrows.items() if p["route"] != "avoid"}
+    routes["obj_over"] = AVOID_OVER
+    for id, route in routes.items():
+        require_bounds(id, route, frames[id])
+    # The jog runs past the head, so the head is not at a corner of the arrow's bounds.
+    x, _, w, _ = frames["obj_pair2"]
+    require(routes["obj_pair2"][-1][0] < x + w, f"obj_pair2's head is at its bounds: {routes['obj_pair2']}")
+    receipt["routes"] = dict(routes=routes, offsets=offsets)
+    layout = PerfBoard(objects)
+    stats = receipt["viewers"]["routes"] = {"expected_failures": 0}
+
+    def check_at(camera):
+        zoom, dx, dy = camera
+
+        def screen(point):
+            return point[0] * zoom + dx, point[1] * zoom + dy
+
+        def tile(id):
+            return tuple(round(v) for v in (*screen(frames[id][:2]), frames[id][2] * zoom, frames[id][3] * zoom))
+
+        def check(image):
+            problems = []
+
+            def near(point):
+                return tuple(round(v, 1) for v in point)
+
+            def lit(label, point, radius=1):
+                if not STROKE_PEAK[0] <= (value := peak(image, point, radius)) <= STROKE_PEAK[1]:
+                    problems.append(f"{label}: expected the line near {near(point)}, peak {value}")
+
+            def bare(label, point):
+                if (value := peak(image, point, 1)) > 0x0c:
+                    problems.append(f"{label}: expected backdrop near {near(point)}, peak {value}")
+
+            # Every segment is where the host draws it, a head's too: a 6.5 px last segment is all head.
+            for id, path in routes.items():
+                points = [screen(point) for point in path]
+                for index, (a, b) in enumerate(zip(points, points[1:])):
+                    length = math.dist(a, b)
+                    for t in (.25, .5, .75) if length >= 24 else (.5,) if length >= 4 else ():
+                        lit(f"{id} segment {index}", (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t))
+            # The avoid arrow's head points down into To's top, and nothing runs straight from From toward To's left
+            # side, through the wall.
+            tx, ty = screen(AVOID_OVER[-1])
+            for s in (-2.2, 0, 2.2):
+                lit("obj_over head", (tx + s, ty - HEAD_LENGTH * .66), radius=0)
+            for x in (240, 265):
+                bare("between From and the wall", screen((x, 110)))
+            # No text in or below a text shape too short for a line of it, beside one that shows its line.
+            x, y, w, h = tile("obj_short")
+            hidden = bright_pixels(image, (x, y, x + w, y + h + 24))
+            x, y, w, h = tile("obj_tall")
+            shown = bright_pixels(image, (x, y, x + w, y + h))
+            if hidden or shown < 12:
+                problems.append(f"the 5 px text shape shows {hidden} bright pixels and the 24 px one {shown}")
+            # The dot in a 2 × 2 frame is the dot in an 8 × 8 one, not a square outline.
+            speck, spot = (image.crop((cx - 5, cy - 5, cx + 6, cy + 6)) for cx, cy in (
+                map(math.floor, screen(point)) for point in ((41, 421), (204, 424))))
+            if ImageChops.difference(speck, spot).getbbox() or peak(spot, (5, 5), 2) < STROKE_PEAK[0]:
+                problems.append(f"the 2 × 2 stroke {list(speck.getdata())} is not the 8 × 8 one's dot "
+                                f"{list(spot.getdata())}")
+            # Under its header, a note of a fence and blank lines draws no text, not even its kind's name.
+            bodies = {}
+            for id in ("obj_blank", "obj_word"):
+                x, y, w, h = tile(id)
+                bodies[id] = bright_pixels(image, (x + 4, y + TILE_HEADER + 2, x + w - 4, y + h - 4))
+            if bodies["obj_blank"] or bodies["obj_word"] < 12:
+                problems.append(f"under their headers, the blank note shows {bodies['obj_blank']} bright pixels and "
+                                f"the one that says `note` {bodies['obj_word']}")
+            require(not problems, f"{zoom:g}x: " + "; ".join(problems))
+            return dict(zoom=zoom, text_bright_pixels=dict(short=hidden, tall=shown),
+                        body_bright_pixels=dict(blank=bodies["obj_blank"], word=bodies["obj_word"]))
+
+        return check
+
+    started = time.monotonic()
+    with box.child("routes", viewer, "--socket", endpoint, "--board", board, env=display) as (proc, log):
+        window = Window(box, display, proc)
+        camera = layout.fit(window)
+        require(camera[0] == 1, f"the route board does not fit at 100%: {camera}")
+        frame(window, receipt, "23d-routes-100", check_at(camera), started)
+        window.quit()
+        loads, failures = status(log, stats)
+        require(len(loads) == 1 and not failures and f"board={board} revision={REVISION} objects="
+                f"{len(ROUTE_CARDS)} " in loads[0], "route snapshot identity")
+
+
+# At 100%, two strokes in the 128 px tile of ink from x = 384 to 512, centered at x = 0: one in the viewport, and one
+# past its right edge until a pan of 64 px shows it. Two rectangles fit the board at 50%.
+INK_PAN_CARDS = [
+    card("obj_left", "shape", (-900, -100, 10, 200), 1, 1, kind="rect"),
+    card("obj_right", "shape", (890, -100, 10, 200), 2, 1, kind="rect"),
+    card("obj_shown", "shape", (450, -2, 12, 4), 3, 1, kind="ink", points=[[0, 2], [12, 2]]),
+    card("obj_exposed", "shape", (497, -2, 10, 4), 4, 1, kind="ink", points=[[0, 2], [10, 2]]),
+]
+
+
+def ink_stack(x, strokes, z):
+    """`strokes` strokes across the bodies of notes at `x`, each over a note but the first, which is over none."""
+    cards = []
+    for index in range(strokes):
+        if index:
+            cards.append(card(f"obj_note_{x}_{index}", "note", (x, 0, 200, 100), z, 1, title="Note"))
+            z += 1
+        cards.append(card(f"obj_ink_{x}_{index}", "shape", (x, 0, 200, 100), z, 1, kind="ink",
+                          points=[[10, 70], [190, 70]]))
+        z += 1
+    return cards
+
+
+# Strokes and notes in turn, five strokes and then six, each on the note before it. The board fits at 100%.
+INK_STACK_CARDS = ink_stack(0, 5, 1) + ink_stack(260, 6, 20)
+
+
+def prove_ink(box, display, viewer, endpoint, receipt):
+    """At 100%, a tile of ink holds all the ink that reaches it, so a pan of 64 px shows a stroke that was past the
+    viewport in a tile that showed already, beside the stroke that showed before. And each stroke paints where it is
+    among the board's objects, so the fifth and the sixth of strokes that each lie over a note show over it."""
+    for name, cards in (("ink-pan", INK_PAN_CARDS), ("ink-stacks", INK_STACK_CARDS)):
+        root = box.scratch / name
+        root.mkdir()
+        board = seed(box.home, root, cards)
+        require(rpc(endpoint, "board.open", root=str(root)) == dict(board=board, root=str(root), objects=len(cards)),
+                f"{name} board did not open")
+        layout = PerfBoard(rpc(endpoint, "board.get", board=board)["objects"])
+        stats = receipt["viewers"][name] = {"expected_failures": 0}
+
+        def lit(camera, points, under=()):
+            zoom, dx, dy = camera
+
+            def check(image):
+                peaks = {label: peak(image, (x * zoom + dx, y * zoom + dy), 1) for label, (x, y) in points.items()}
+                below = {label: peak(image, (x * zoom + dx, y * zoom + dy), 1) for label, (x, y) in under}
+                dark = {label: value for label, value in peaks.items()
+                        if not STROKE_PEAK[0] <= value <= STROKE_PEAK[1]}
+                require(not dark and all(value < STROKE_PEAK[0] for value in below.values()),
+                        f"expected ink at {points} and none at {dict(under)}: peaks {peaks}, beside {below}")
+                return dict(camera=camera, peaks=peaks, beside=below)
+
+            return check
+
+        started = time.monotonic()
+        with box.child(name, viewer, "--socket", endpoint, "--board", board, env=display) as (proc, log):
+            window = Window(box, display, proc)
+            camera = layout.fit(window)
+            if name == "ink-pan":
+                frame(window, receipt, "24a-ink-pan-fit", lit(camera, {"obj_shown": (456, 0)}), started)
+                started = time.monotonic()
+                window.xdo("key", "4")
+                camera = layout.after(window, camera, "4")
+                require(camera == (1, 480, 308), f"the ink board is not centered at 100%: {camera}")
+                frame(window, receipt, "24b-ink-pan-100", lit(camera, {"obj_shown": (456, 0)}), started)
+                started = time.monotonic()
+                window.xdo("key", "Right")
+                camera = layout.after(window, camera, (-64, 0))
+                frame(window, receipt, "24c-ink-pan-right",
+                      lit(camera, {"obj_shown": (456, 0), "obj_exposed": (502, 0)}), started)
+            else:
+                require(camera[0] == 1, f"the ink stacks do not fit at 100%: {camera}")
+                strokes = {"fifth stroke": (100, 70), "sixth stroke": (360, 70)}
+                notes = [("fifth's note", (100, 82)), ("sixth's note", (360, 82))]
+                frame(window, receipt, "24d-ink-stacks", lit(camera, strokes, notes), started)
+            window.quit()
+            loads, failures = status(log, stats)
+            require(len(loads) == 1 and not failures and f"board={board} revision={REVISION} objects={len(cards)} "
+                    in loads[0], f"{name} snapshot identity")
 
 
 def prove_failures(box, display, viewer, endpoint, board, receipt):
@@ -954,7 +1708,7 @@ def prove_live(box, display, viewer, easld, endpoint, daemon, manifest, receipt)
                     border = "selected" if selected else "edge" if step == 1 else "body"
                     points.extend([
                         ((x - step, mid_y), "background"), ((x + step - 1, mid_y), border),
-                        ((mid_x, mid_y), "body"), ((x + width - step, mid_y), border),
+                        ((mid_x, tile_y + height - 12), "body"), ((x + width - step, mid_y), border),
                         ((x + width + step - 1, mid_y), "background"),
                         ((mid_x, tile_y + height + step - 1), "background"),
                     ])
@@ -1278,6 +2032,9 @@ def prove(box, viewer, easld, receipt, save):
         require(not any((box.home / "zmx").glob("*")), "daemon created terminal session files")
         prove_wide_fit(box, display, viewer, endpoint, receipt)
         prove_preview_cutoff(box, display, viewer, endpoint, receipt)
+        prove_fidelity(box, display, viewer, endpoint, receipt)
+        prove_routes(box, display, viewer, endpoint, receipt)
+        prove_ink(box, display, viewer, endpoint, receipt)
         prove_device_pixels(box, display, viewer, endpoint, receipt)
         prove_live(box, display, viewer, easld, endpoint, daemon, manifest, receipt)
         prove_capture(box, display, viewer, endpoint, manifest, receipt)
@@ -1591,10 +2348,16 @@ DEVICE_SCALES = (1, 1.25, 1.5, 2)
 # whole 8 px corner below the header.
 PAINTED_HEIGHT = 1 + TILE_HEADER + 8
 # Titled tiles whose edges land on every phase of the device pixel grid at 125% and 150%: each starts 1 px further right
-# and down than a multiple of 4, and is 1 px wider and taller than the last. A shape and an arrow show GPUI's own 1 px
-# border, and the ask's context chips select a tile, the shape, and the arrow. Two tiles at the same phase of the grid
-# are 1 px under and just PAINTED_HEIGHT tall. The board fits at 100% with offset DEVICE_FIT, and its short tile is too
-# short at 50% for a whole corner below its header.
+# and down than a multiple of 4, and is 1 px wider and taller than the last. A shape shows GPUI's own 1 px border, an
+# arrow its route, and the ask's context chips select a tile, the shape, and the arrow. Two tiles at the same phase of
+# the grid are 1 px under and just PAINTED_HEIGHT tall. The board fits at 100% with offset DEVICE_FIT, its short tile is
+# too short at 50% for a whole corner below its header, and its body tile holds DEVICE_BODY_ROWS rows, fewer than the 16
+# lines of its body, one of them long enough to wrap. Ink strokes of five points and of one lie right of the body tile.
+DEVICE_BODY = "\n".join(["first line of the body", "second line", "a third line that is long enough to wrap around "
+                         "the side of the tile once", "fourth", "fifth line", "sixth", "seventh line", "eighth",
+                         "ninth line", "tenth", "eleventh line", "twelfth", "thirteenth line", "fourteenth",
+                         "fifteenth line", "sixteenth"])
+DEVICE_BODY_ROWS = 10
 DEVICE_CARDS = [
     *(card(f"obj_edge{n}", "note", (221 * n, n, 200 + n, 100 + n), n + 1, 1, title=f"Edge {n}") for n in range(4)),
     card("obj_rect", "shape", (0, 160, 200, 100), 5, 1, kind="rect"),
@@ -1605,6 +2368,10 @@ DEVICE_CARDS = [
         context=[{"object": "obj_edge1"}, {"object": "obj_rect"}, {"object": "obj_arrow"}]),
     *(card(f"obj_corner{n}", "note", (520 + 180 * n, 240, 160, PAINTED_HEIGHT - 1 + n), 8 + n, 1, title="Corner")
       for n in range(2)),
+    card("obj_body", "note", (330, 300, 320, 200), 20, 1, title="Body", markdown=DEVICE_BODY),
+    card("obj_scribble", "shape", (690, 320, 160, 80), 21, 1, kind="ink",
+         points=[[0, 70, .5], [40, 10, .5], [80, 70, .5], [120, 10, .5], [160, 70, .5]]),
+    card("obj_dot", "shape", (760, 440, 8, 8), 22, 1, kind="ink", points=[[4, 4]]),
 ]
 DEVICE_FIT = (47, 58)
 # Inward from each side of a tile, what its edge or ring borders; a shape or arrow has nothing inside.
@@ -1669,7 +2436,8 @@ def prove_device_pixels(box, display, viewer, endpoint, receipt):
     """At each of DEVICE_SCALES: every side of a titled tile has an edge as many device pixels wide as GPUI's own 1 px
     border; a selected tile, shape, and arrow each have one ring, as wide as GPUI's 2 px border on every side, which
     moves nothing inside the tile; a selected tile has the same top corners whether or not it paints its own surface;
-    and a tile too short for a whole corner below its header paints its header only where a click selects it."""
+    an ink stroke's line runs through its vertices, not along its bounds, and a one-point stroke is a dot; and a tile too
+    short for a whole corner below its header paints its header only where a click selects it."""
     root = box.scratch / "device"
     root.mkdir()
     board = seed(box.home, root, DEVICE_CARDS)
@@ -1733,8 +2501,58 @@ def prove_device_pixels(box, display, viewer, endpoint, receipt):
             save(image, "fit")
             for n in range(4):
                 sides(image, f"tile {n} edge", at(f"obj_edge{n}"), "edge", TILE_SIDES, hairline)
-            for id, label in (("obj_rect", "shape border"), ("obj_arrow", "arrow border")):
-                sides(image, label, at(id), "outline", BARE_SIDES, hairline)
+            sides(image, "shape border", at("obj_rect"), "outline", BARE_SIDES, hairline)
+
+            # The arrow draws its route, not its bounds: every side of its frame is bare backdrop, its line runs from
+            # corner to corner, and it ends in a head at the far corner.
+            arrow = at("obj_arrow")
+            for side, line in crossings(image, arrow, scale, hairline).items():
+                found[f"arrow {side}"] = line
+                if [run[0] for run in line] != ["background"]:
+                    problems.append(f"{scale:g}x: the {side} of the arrow's frame is {line}, not backdrop")
+            ax, ay, aw, ah = arrow
+            length = math.hypot(aw, ah)
+            ux, uy = aw / length, ah / length
+
+            def lit(point, radius=1.5):
+                value = peak(image, (point[0] * scale, point[1] * scale), math.ceil(radius * scale))
+                return STROKE_PEAK[0] <= value <= STROKE_PEAK[1]
+
+            for t in (.3, .5, .7):
+                if not lit((ax + aw * t, ay + ah * t)):
+                    problems.append(f"{scale:g}x: the arrow's line is missing {t:g} of the way along it")
+            tip = ax + aw, ay + ah
+            for across in (-2.2, 2.2):
+                if not lit((tip[0] - ux * 8 - uy * across, tip[1] - uy * 8 + ux * across), .6):
+                    problems.append(f"{scale:g}x: the arrow's head is missing {across:+g} px across 8 px from its tip")
+            if lit((tip[0] - ux * 8 - uy * 8, tip[1] - uy * 8 + ux * 8), .6):
+                problems.append(f"{scale:g}x: the arrow's head is wider than a head")
+
+            # Ink in the display's pixels: a stroke's line runs through its vertices and not along its bounds, and a
+            # one-point stroke is a dot, with backdrop beside it. A frame may leave tiles of ink to the frames after.
+            sx, sy, sw, sh = at("obj_scribble")
+            dot_x, dot_y = at("obj_dot")[:2]
+            marks = [(f"ink vertex {px},{py}", (sx + px, sy + py), 2, True) for px, py in ((40, 10), (80, 70), (120, 10))]
+            marks += [("ink box top", (sx + sw / 2, sy + 1), 0, False),
+                      ("ink box left", (sx + 1, sy + sh / 2), 0, False),
+                      ("ink dot", (dot_x + 4, dot_y + 4), 1, True),
+                      ("beside the ink dot", (dot_x + 10, dot_y + 4), 1, False)]
+
+            def peaks(image):
+                """The peak around each of `marks` in `image`, by its label."""
+                return {label: peak(image, (point[0] * scale, point[1] * scale), math.ceil(radius * scale))
+                        for label, point, radius, _ in marks}
+
+            def inked(image):
+                return all((STROKE_PEAK[0] <= value <= STROKE_PEAK[1]) if present else value <= 0x0c
+                           for (_, _, _, present), value in zip(marks, peaks(image).values()))
+
+            shown = shows("the ink strokes show their line and their dot", inked)
+            found["ink"] = peaks(shown or window.capture())
+            if shown is not None:
+                save(shown, "ink")
+            else:
+                problems.append(f"{scale:g}x: ink peaks {found['ink']}")
 
             # A selected tile shows one ring over its surface, whether or not it paints the surface itself: the tiles
             # 1 px under PAINTED_HEIGHT and just that tall, at the same phase of the grid, have the same top corners.
@@ -1763,6 +2581,48 @@ def prove_device_pixels(box, display, viewer, endpoint, receipt):
                                     f"{len(differ)} of {len(below)} device pixels, such as {differ[:3]}")
             window.xdo("key", "Escape")
             shows("Escape clears the selection", lambda image: not any(accent(image, frame) for frame in pair))
+
+            # A tile with a long, many-row body: its interior is the same pixel for pixel selected or not, no text
+            # reaches its side padding, and nothing shows past its rounded corners.
+            body = at("obj_body")
+            x, y, w, h = body
+            window.xdo("mousemove", "--window", window.id, math.floor((x + w / 2) * scale),
+                       math.floor((y + h / 2) * scale), "click", 1)
+            picked = shows("a click selects the body tile", lambda image: accent(image, body))
+            window.xdo("key", "Escape")
+            plain = shows("Escape clears the body tile", lambda image: not accent(image, body))
+            if picked is not None and plain is not None:
+                save(picked, "body-selected")
+                save(plain, "body-cleared")
+                left, top, right, bottom = device_box(body, ring)
+                corner = math.ceil(8 * scale)
+                for crop in ((left + corner, top, right - corner, bottom), (left, top + corner, right, bottom - corner)):
+                    if moved := ImageChops.difference(picked.crop(crop), plain.crop(crop)).getbbox():
+                        problems.append(f"{scale:g}x: selecting the body tile changed what is inside its ring, at "
+                                        f"{moved} in {crop}")
+                left, top, right, bottom = device_frame(body, scale)
+                slots, gap = body_slots(plain.crop((left + math.ceil(9 * scale), top + math.ceil(27 * scale),
+                                                    right - math.ceil(9 * scale), bottom - math.ceil(1 * scale))), scale)
+                found["body rows"] = sorted(slots)
+                if slots != set(range(DEVICE_BODY_ROWS)) or gap:
+                    problems.append(f"{scale:g}x: the body tile shows text rows {sorted(slots)}, not the first "
+                                    f"{DEVICE_BODY_ROWS}, with ink in the gap at {gap}")
+                # Nothing but the body color between the text and each side, as far as the padding reaches.
+                for side, strip in (("left", (left + math.ceil(1 * scale), top + math.ceil(27 * scale),
+                                              left + math.floor(8 * scale), bottom - math.ceil(9 * scale))),
+                                    ("right", (right - math.floor(8 * scale), top + math.ceil(27 * scale),
+                                               right - math.ceil(1 * scale), bottom - math.ceil(9 * scale)))):
+                    if any(not match(pixel, "body") for pixel in plain.crop(strip).getdata()):
+                        problems.append(f"{scale:g}x: the body tile's text reaches its {side} padding")
+                radius = 8 * scale
+                for label, image in (("plain", plain), ("selected", picked)):
+                    outside = [(i, j) for i in range(left - 2, right + 2) for j in range(top - 2, bottom + 2)
+                               if math.hypot(radius - min(i + .5 - left, right - i - .5, radius),
+                                             radius - min(j + .5 - top, bottom - j - .5, radius)) > radius + 1.5
+                               and not match(image.getpixel((i, j)), "background")]
+                    if outside:
+                        problems.append(f"{scale:g}x: the {label} body tile paints {len(outside)} pixels outside its "
+                                        f"corners, such as {outside[:3]}")
 
             def chips(image):
                 """The device row through the middle of each context chip in the open drawer, top to bottom."""
@@ -2291,6 +3151,8 @@ ZOOM_PRESETS = (.1, .25, .5, 1.)  # Camera::ZOOM_PRESETS in src/model.rs: keys 1
 # not one 2 px off.
 PERF_INSET = 1
 PERF_CORNER_INSET = 1.5
+# An arrow's head and the edge of its stroke reach up to this many px past its frame, as ARROW_REACH in src/viewer.rs.
+PERF_ARROW_REACH = 8
 PERF_KINDS = ("note", "note", "terminal", "code", "browser", "image", "html", "diagram", "changes")
 PERF_WORDS = ("anchor arrow board budget cache camera canvas drawer frame glyph group host label layout "
               "offset pan pixel preview render revision selection shader snapshot socket stream tile viewer "
@@ -2413,14 +3275,16 @@ class PerfBoard:
         fill, cover = ImageDraw.Draw(painted), ImageDraw.Draw(drawn)
         colors = []
         for arrow, x, y, w, h in self.frames:
-            # The viewer outlines an arrow's frame, at least 1 px wide and high.
-            least = 1 if arrow else 0
+            # The viewer draws an arrow's route inside its frame, at least 1 px wide and high; its head and the edge of
+            # its stroke reach up to PERF_ARROW_REACH past it.
+            least, reach = (1, PERF_ARROW_REACH) if arrow else (0, 0)
             x, y, w, h = x * zoom + dx, y * zoom + dy, max(w * zoom, least), max(h * zoom, least)
             if x >= width or y >= height or x + w <= 0 or y + h <= 0:
                 continue
             # Pixel (i, j) has its center at (i + .5, j + .5).
-            cover.rectangle((math.floor(x - PERF_INSET - .5) + 1, math.floor(y - PERF_INSET - .5) + 1,
-                             math.ceil(x + w + PERF_INSET - .5) - 1, math.ceil(y + h + PERF_INSET - .5) - 1), fill=255)
+            cover.rectangle((math.floor(x - PERF_INSET - reach - .5) + 1, math.floor(y - PERF_INSET - reach - .5) + 1,
+                             math.ceil(x + w + PERF_INSET + reach - .5) - 1,
+                             math.ceil(y + h + PERF_INSET + reach - .5) - 1), fill=255)
             if arrow:
                 continue
             # `radius` in src/viewer.rs rounds each corner of a titled tile by up to 8 pixels. A tile too small or far

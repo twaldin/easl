@@ -10,7 +10,7 @@ publish = false
 
 [features]
 default = ["viewer"]
-viewer = ["dep:gpui", "dep:gpui_platform"]
+viewer = ["dep:gpui", "dep:gpui_platform", "dep:image"]
 
 [[bin]]
 name = "easl-desktop"
@@ -27,6 +27,8 @@ serde = { version = "1", features = ["derive"] }
 smol = "2.0.2"
 gpui = { git = "https://github.com/zed-industries/zed", rev = "d62d34e7670e83f6972ce583a54530bab66e8d9e", default-features = false, optional = true }
 gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "d62d34e7670e83f6972ce583a54530bab66e8d9e", default-features = false, optional = true }
+# The pixel buffer of the tiles that ink is drawn in; gpui's own.
+image = { version = "0.25", default-features = false, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "d62d34e7670e83f6972ce583a54530bab66e8d9e", default-features = false, optional = true, features = ["wayland", "x11"] }
