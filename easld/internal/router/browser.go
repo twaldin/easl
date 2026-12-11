@@ -81,6 +81,8 @@ func clientEntries(listed []clients.ListedClient, board string) []any {
 	return out
 }
 
+// fillMissingOwners has each browser tile on boards that names no drawing Mac drawn by the board's
+// earliest client, each fill an API write (Board.Sending): one easld couldn't send is left unmade.
 func (r *Router) fillMissingOwners(boards []string) {
 	for _, id := range boards {
 		b, ok := r.reg.Board(id)
@@ -99,7 +101,7 @@ func (r *Router) fillMissingOwners(boards []string) {
 			if _, has := o.Props["drawingMachine"]; has {
 				continue
 			}
-			_ = b.WriteQuiet(o.ID, map[string]any{"drawingMachine": machine})
+			_ = b.Sending(func() error { return b.WriteQuiet(o.ID, map[string]any{"drawingMachine": machine}) }, nil)
 		}
 	}
 }
@@ -245,7 +247,9 @@ func (r *Router) browserCall(p map[string]any) (any, error) {
 	return r.await(c, b.ID(), "browser.call", forward, browserDeadline(method, params))
 }
 
-func (r *Router) browserReport(p map[string]any, c Conn) (any, error) {
+// browserReport is browser.report: what the drawing Mac saw its page commit (url, pageTitle), an
+// API write on its own (Board.Sending) measured with its reply to request rid.
+func (r *Router) browserReport(rid any, p map[string]any, c Conn) (any, error) {
 	id, err := str(p, "id")
 	if err != nil {
 		return nil, err
@@ -298,27 +302,34 @@ func (r *Router) browserReport(p map[string]any, c Conn) (any, error) {
 			return nil, invalid("pageTitle must be a string or null")
 		}
 	}
-	updated := o
-	if _, present := p["url"]; present {
-		url, ok := p["url"].(string)
-		if !ok {
-			return nil, invalid("url must be a string")
-		}
-		updated, err = b.ReportBrowserURL(id, url, caller, actor)
-		if err != nil {
-			return nil, err
-		}
+	url, reportsURL := p["url"]
+	if _, ok := url.(string); reportsURL && !ok {
+		return nil, invalid("url must be a string")
 	}
-	if hasTitle {
-		if err := b.WriteBookkeeping(id, map[string]any{"pageTitle": title}); err != nil {
-			return nil, err
+	var result map[string]any
+	if err := b.Sending(func() error {
+		updated := o
+		if reportsURL {
+			var err error
+			if updated, err = b.ReportBrowserURL(id, url.(string), caller, actor); err != nil {
+				return err
+			}
 		}
-		updated, err = b.Object(id)
-		if err != nil {
-			return nil, err
+		if hasTitle {
+			if err := b.WriteBookkeeping(id, map[string]any{"pageTitle": title}); err != nil {
+				return err
+			}
+			var err error
+			if updated, err = b.Object(id); err != nil {
+				return err
+			}
 		}
+		result = map[string]any{"object": objectJSON(b.ReportedOne(updated))}
+		return nil
+	}, replyLine(rid, &result)); err != nil {
+		return nil, err
 	}
-	return map[string]any{"object": objectJSON(b.ReportedOne(updated))}, nil
+	return result, nil
 }
 
 func (r *Router) reloadBrowser(b *board.Board, o model.Object, p map[string]any, timeout int) (any, error) {

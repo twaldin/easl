@@ -80,9 +80,10 @@ func (b *Board) renamed(id string, old, new map[string]any, typ model.ObjectType
 		return
 	}
 	if after != "" {
-		delete(b.aliases, after)
+		forget(b, b.aliases, after)
 	}
 	if before != "" {
+		keep(b, b.aliases, before)
 		b.aliases[before] = id
 	}
 }
@@ -91,7 +92,7 @@ func (b *Board) renamed(id string, old, new map[string]any, typ model.ObjectType
 func (b *Board) forgetAliases(id string) {
 	for alias, tile := range b.aliases {
 		if tile == id {
-			delete(b.aliases, alias)
+			forget(b, b.aliases, alias)
 		}
 	}
 }
@@ -246,6 +247,7 @@ func (b *Board) QueueHTMLMessage(m Message, terminal string, now time.Time) erro
 	if reason := b.htmlSendRefusal(m.HTML, terminal, m.RetainedBytes(), now); reason != "" {
 		return &Error{"refused", reason}
 	}
+	keep(b, b.htmlMessages, terminal)
 	b.htmlMessages[terminal] = append(b.htmlMessages[terminal], m)
 	b.chargeHTMLSend(m.HTML, now)
 	b.changed()
@@ -299,9 +301,10 @@ func (b *Board) pruneHTMLSends(page string, now time.Time) []time.Time {
 		}
 	}
 	if len(kept) == 0 {
-		delete(b.htmlSendRate, page)
+		forget(b, b.htmlSendRate, page)
 		return nil
 	}
+	keep(b, b.htmlSendRate, page)
 	b.htmlSendRate[page] = kept
 	return kept
 }
@@ -313,6 +316,7 @@ func (b *Board) chargeHTMLSend(page string, now time.Time) {
 	if len(kept) > htmlRateCount {
 		kept = kept[len(kept)-htmlRateCount:]
 	}
+	keep(b, b.htmlSendRate, page)
 	b.htmlSendRate[page] = kept
 	for other := range b.htmlSendRate {
 		b.pruneHTMLSends(other, now)
@@ -377,6 +381,7 @@ func (b *Board) AckHTMLNotices(ids []string, terminal string) bool {
 		}
 	}
 	if changed {
+		keep(b, b.htmlMessages, terminal)
 		b.htmlMessages[terminal] = pages
 		b.changed()
 	}
@@ -503,6 +508,7 @@ func (b *Board) QueueMessage(m Message, terminal string) error {
 	if batch, err := swiftjson.Encode(map[string]any{"messages": []any{map[string]any{"text": m.Text, "from": map[string]any{"name": name}}}}, false, true); err != nil || len(batch) > InboxBytes {
 		return InvalidParams("%s; nothing was queued", InboxBytesReason)
 	}
+	keep(b, b.messages, terminal)
 	b.messages[terminal] = append(b.messages[terminal], m)
 	b.changed()
 	return nil
@@ -553,6 +559,7 @@ func (b *Board) AckMessages(ids []string, terminal string, pageData bool) []Mess
 	if len(acked) == 0 {
 		return nil
 	}
+	keep(b, queues, terminal)
 	if len(left) == 0 {
 		delete(queues, terminal)
 	} else {
@@ -567,9 +574,10 @@ func (b *Board) AckMessages(ids []string, terminal string, pageData bool) []Mess
 // queued for it bounce; its page messages are dropped, since a bounce would notify a script as
 // the user.
 func (b *Board) endAgentSession(terminal string) {
+	keep(b, b.agentSessions, terminal)
 	b.agentSessions[terminal]++
 	_, pages := b.htmlMessages[terminal]
-	delete(b.htmlMessages, terminal)
+	forget(b, b.htmlMessages, terminal)
 	waiting, ok := b.messages[terminal]
 	if !ok {
 		if pages {
@@ -577,8 +585,9 @@ func (b *Board) endAgentSession(terminal string) {
 		}
 		return
 	}
-	delete(b.messages, terminal)
+	forget(b, b.messages, terminal)
 	name, _ := AgentName(b.objects[terminal])
+	keepValue(b, &b.bouncing)
 	b.bouncing = append(b.bouncing, Bounce{Tile: terminal, Name: name, Messages: waiting})
 	b.changed()
 	b.flushBounces()
@@ -594,43 +603,52 @@ func (b *Board) EndAgentSession(terminal string) { b.endAgentSession(terminal) }
 // the messages that mentioned it, without that mention.
 func (b *Board) forgetMessages(removed model.Object) {
 	if waiting, ok := b.messages[removed.ID]; ok {
-		delete(b.messages, removed.ID)
+		forget(b, b.messages, removed.ID)
 		name, _ := AgentName(removed)
+		keepValue(b, &b.bouncing)
 		b.bouncing = append(b.bouncing, Bounce{Tile: removed.ID, Name: name, Messages: waiting, deleted: true})
 	}
-	delete(b.htmlSendRate, removed.ID)
-	delete(b.exitedAgents, removed.ID)
-	delete(b.htmlMessages, removed.ID)
+	forget(b, b.htmlSendRate, removed.ID)
+	forget(b, b.exitedAgents, removed.ID)
+	forget(b, b.htmlMessages, removed.ID)
 	for terminal, waiting := range b.htmlMessages {
 		var left []Message
 		for _, m := range waiting {
 			if m.HTML != removed.ID {
 				left = append(left, m)
 			} else if m.MayStartTurn != nil && *m.MayStartTurn && !m.NoticeAcknowledged {
+				keep(b, b.droppedNotices, terminal)
 				b.droppedNotices[terminal] = true
 			}
 		}
 		switch {
 		case len(left) == len(waiting):
 		case len(left) == 0:
-			delete(b.htmlMessages, terminal)
+			forget(b, b.htmlMessages, terminal)
 		default:
+			keep(b, b.htmlMessages, terminal)
 			b.htmlMessages[terminal] = left
 		}
 	}
 	for terminal, waiting := range b.messages {
 		kept := make([]Message, len(waiting))
+		dropped := false
 		for i, m := range waiting {
 			mentions := []model.Mention{}
 			for _, men := range m.Mentions {
 				if !contains(model.MentionObjects(men.Target), removed.ID) {
 					mentions = append(mentions, men)
+				} else {
+					dropped = true
 				}
 			}
 			m.Mentions = mentions
 			kept[i] = m
 		}
-		b.messages[terminal] = kept
+		if dropped {
+			keep(b, b.messages, terminal)
+			b.messages[terminal] = kept
+		}
 	}
 }
 
@@ -642,7 +660,7 @@ func (b *Board) AgentSession(terminal string) int { return b.agentSessions[termi
 // flushDroppedNotices hands OnNoticesDropped, once no step is open, the terminals whose pending
 // gesture notices a deletion removed; a failed batch put them back, so it reports none.
 func (b *Board) flushDroppedNotices() {
-	if b.history.isOpen() || len(b.droppedNotices) == 0 {
+	if b.holding() || len(b.droppedNotices) == 0 {
 		return
 	}
 	terminals := slices.Sorted(maps.Keys(b.droppedNotices))
@@ -655,7 +673,7 @@ func (b *Board) flushDroppedNotices() {
 // flushBounces hands the bounces due to OnMessagesBounced once no step is open: a deleted
 // terminal's only if it is still gone.
 func (b *Board) flushBounces() {
-	if b.history.isOpen() || len(b.bouncing) == 0 {
+	if b.holding() || len(b.bouncing) == 0 {
 		return
 	}
 	due := b.bouncing

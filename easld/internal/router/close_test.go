@@ -554,6 +554,77 @@ func TestBoardCloseRequiresObservedSessionExit(t *testing.T) {
 	}
 }
 
+func TestBoardCloseAtTheRevisionCeilingRetainsItsSession(t *testing.T) {
+	f, state := restorable(t)
+	tile := idOf(f.result("object.create", terminal(map[string]any{"name": "keep running"})))
+	snap := f.board.Snapshot()
+	snap.Revision = model.MaxRevision
+	f.result("board.close", map[string]any{})
+	if err := f.router.reg.Store.Write(snap); err != nil {
+		t.Fatal(err)
+	}
+	f.result("board.open", map[string]any{"root": snap.Root})
+	f.unlimited(snap.ID)
+	for range 2 {
+		code, message := errorOf(f.call("board.close", map[string]any{"endSessions": true}))
+		if code != "unavailable" || !strings.Contains(message, "revision") || !strings.Contains(message, "ended terminals []") {
+			t.Fatalf("close at the revision ceiling: %s %q", code, message)
+		}
+		if got := sessions(t, state); !reflect.DeepEqual(got, []string{tile}) {
+			t.Fatalf("refused close at the revision ceiling ended its session: %v", got)
+		}
+		f.object(tile)
+	}
+}
+
+func TestBoardClosePausesExpiryUntilItsFailedKillReturns(t *testing.T) {
+	f, state := owning(t)
+	f.agentTerminal("", nil)
+	expires := time.Now().Add(time.Second)
+	params := note(0, map[string]any{"title": "expiring"})
+	params["expires"] = expires.UTC().Format(time.RFC3339Nano)
+	expiring := idOf(f.result("object.create", params))
+	wrapper := filepath.Join(t.TempDir(), "zmx")
+	script := "#!/bin/sh\nif [ \"$1\" = kill ]; then : > \"$ZMX_DIR/.expiry-kill\"; while [ ! -e \"$ZMX_DIR/.expiry-release\" ]; do sleep 0.01; done; exit 1; fi\nexec '" + f.router.Sessions.Zmx + "' \"$@\"\n"
+	if err := os.WriteFile(wrapper, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f.router.Sessions.Zmx = wrapper
+	release := filepath.Join(state, ".expiry-release")
+	defer os.WriteFile(release, nil, 0o600)
+	done := make(chan map[string]any, 1)
+	go func() {
+		done <- f.router.HandleConn(map[string]any{"id": "close", "method": "board.close", "params": map[string]any{"endSessions": true}}, &conn{}).(map[string]any)
+	}()
+	waitCloseFile(t, filepath.Join(state, ".expiry-kill"))
+	time.Sleep(time.Until(expires.Add(100 * time.Millisecond)))
+	f.router.reg.Mu.Lock()
+	_, live := f.board.Objects()[expiring]
+	f.router.reg.Mu.Unlock()
+	if !live {
+		t.Error("expiry changed the checked board while the kill was in flight")
+	}
+	if err := os.WriteFile(release, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case reply := <-done:
+		if code, _ := errorOf(reply); code != "unavailable" {
+			t.Fatalf("failed kill closed its board: %v", reply)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("failed close did not finish")
+	}
+	for deadline := time.Now().Add(time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if code, _ := errorOf(f.call("object.get", map[string]any{"id": expiring})); code == "not_found" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("expiry did not resume after the failed close")
+		}
+	}
+}
+
 func TestBoardCloseDoesNotSuppressAnExistingWaitersGrace(t *testing.T) {
 	f, state := owning(t)
 	tile := f.agentTerminal("", map[string]any{"name": "silent"})
@@ -715,9 +786,13 @@ func TestBoardCloseSerializesSessionWorkAndRejectsConcurrentMutation(t *testing.
 	}
 	f.router.reg.Mu.Lock()
 	tray := f.board.Tray()
+	_, cmuxErr := f.router.cmuxDispatch(tile, "browser.open_split", map[string]any{"url": "https://example.com"})
 	f.router.reg.Mu.Unlock()
 	if len(tray) != 1 || tray[0].ID != mention {
 		t.Errorf("closing board's tray changed: %v", tray)
+	}
+	if cmuxErr == nil || asFailure(cmuxErr).Code != "conflict" {
+		t.Errorf("cmux split during close: %v", cmuxErr)
 	}
 	if err := os.WriteFile(release, nil, 0o600); err != nil {
 		t.Fatal(err)

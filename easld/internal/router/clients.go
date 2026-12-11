@@ -196,19 +196,32 @@ func (r *Router) client(method, board, need string) (*clients.Client, error) {
 
 // await forwards a checked call to c and waits for its answer with the registry's lock released,
 // so the boards stay usable (by c too) while c works. Whatever the caller read of the boards
-// before may have changed when it returns.
+// before may have changed when it returns. The client's own failure is relayed as it wrote it,
+// its message cut, as the caller is answered, to the line easld can send on board (bounded).
 func (r *Router) await(c *clients.Client, board, method string, params map[string]any, deadline time.Duration) (map[string]any, error) {
 	r.reg.Mu.Unlock()
 	result, failure := r.clients.Call(context.Background(), c, board, method, params, deadline)
 	r.reg.Mu.Lock()
 	if failure != nil {
-		return nil, failure
+		if failure.Transport {
+			return nil, failure
+		}
+		return nil, &bounded{failure, r.boardLine(board)}
 	}
 	m, ok := result.(map[string]any)
 	if !ok {
 		return nil, &clients.Failure{Code: api.CodeInternal, Message: fmt.Sprintf("%s answered %s with %s, not an object", c.Name(), method, describe(result)), Transport: true}
 	}
 	return m, nil
+}
+
+// boardLine is the longest line easld sends of open board id (Board.MaxLine), or of any board it
+// opens once that one is gone (Registry.MaxLine); 0: no limit.
+func (r *Router) boardLine(id string) int {
+	if b, ok := r.reg.Board(id); ok {
+		return b.MaxLine
+	}
+	return r.reg.MaxLine
 }
 
 // unlockedTexts measures text through the clients (measure.Texts) with the registry's lock

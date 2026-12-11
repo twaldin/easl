@@ -24,7 +24,7 @@ type boardClose struct {
 	board       *board.Board
 	disposition closeDisposition
 	terminals   []model.Object
-	ended       []any
+	ended       []string
 }
 
 func (r *Router) availableBoard(b *board.Board) (*board.Board, error) {
@@ -34,7 +34,7 @@ func (r *Router) availableBoard(b *board.Board) (*board.Board, error) {
 	return b, nil
 }
 
-func (r *Router) boardClose(p map[string]any) (any, error) {
+func (r *Router) boardClose(rid any, p map[string]any) (any, error) {
 	disposition := keepSessions
 	if value, present := p["endSessions"]; present {
 		end, ok := value.(bool)
@@ -57,28 +57,64 @@ func (r *Router) boardClose(p map[string]any) (any, error) {
 	if disposition == endOwnedSessions && r.Owns == nil {
 		return nil, fail(api.CodeUnsupported, "this easld does not own terminal sessions; omit endSessions")
 	}
-	closing := &boardClose{board: b, disposition: disposition, terminals: sortedTerminals(b), ended: []any{}}
+	closing := &boardClose{board: b, disposition: disposition, terminals: sortedTerminals(b)}
 	for _, terminal := range closing.terminals {
 		if _, restarting := r.restarts[terminal.ID]; restarting {
 			return nil, fail(api.CodeConflict, "terminal %s is restarting (agent.restart); wait before closing board %s", terminal.ID, b.ID())
 		}
-	}
-	if closing.disposition == endOwnedSessions {
-		r.closing[b.ID()] = closing
-		defer delete(r.closing, b.ID())
-		var endErr error
-		r.queueSession(func() { endErr = r.endClosingSessions(closing) })
-		queued := r.queuedSessions()
-		r.reg.Mu.Unlock()
-		r.waitSessions(queued)
-		r.reg.Mu.Lock()
-		if endErr != nil {
-			r.wakeInboxes(b)
-			return nil, closing.failure(endErr)
+		if disposition == endOwnedSessions && r.typing[terminal.ID] > 0 {
+			return nil, fail(api.CodeConflict, "terminal %s is being prompted (agent.prompt); wait before closing board %s", terminal.ID, b.ID())
 		}
 	}
-	if err := r.reg.Close(b.ID(), func() error { return r.forgetClosed(b) }); err != nil {
-		r.wakeInboxes(b)
+	if disposition == keepSessions {
+		return r.finishBoardClose(rid, closing)
+	}
+	r.closing[b.ID()] = closing
+	var result any
+	var closeErr error
+	r.queueSession(func() {
+		r.reg.Mu.Lock()
+		defer r.reg.Mu.Unlock()
+		closing.terminals = sortedTerminals(b)
+		result, closeErr = r.finishBoardClose(rid, closing)
+		delete(r.closing, b.ID())
+		if closeErr != nil {
+			r.wakeInboxes(b)
+		}
+	})
+	queued := r.queuedSessions()
+	r.reg.Mu.Unlock()
+	r.waitSessions(queued)
+	r.reg.Mu.Lock()
+	return result, closeErr
+}
+
+func (r *Router) finishBoardClose(rid any, closing *boardClose) (any, error) {
+	b := closing.board
+	kept, ending := []any{}, []any{}
+	for _, terminal := range closing.terminals {
+		if closing.disposition == endOwnedSessions && board.TerminalHost(terminal) == "" {
+			ending = append(ending, closedTerminal(terminal))
+		} else {
+			kept = append(kept, closedTerminal(terminal))
+		}
+	}
+	result := map[string]any{"board": b.ID(), "root": b.Root(), "kept": kept, "ended": ending}
+	if len(ending) > 0 {
+		if b.MaxLine > 0 {
+			if err := replyFits(b, rid, result); err != nil {
+				return nil, err
+			}
+		}
+		if err := r.endClosingSessions(closing); err != nil {
+			return nil, closing.failure(err)
+		}
+	}
+	if err := r.reg.Close(b.ID(), func() error { return r.forgetClosed(b) }, replyLine(rid, &result)); err != nil {
+		// A close refused before it did anything says so as any write easld can't send does.
+		if asFailure(err).Code == api.CodeTooLarge && len(closing.ended) == 0 {
+			return nil, err
+		}
 		return nil, closing.failure(err)
 	}
 	for _, terminal := range closing.terminals {
@@ -86,11 +122,7 @@ func (r *Router) boardClose(p map[string]any) (any, error) {
 	}
 	r.dropOwnedSockets(closing.terminals)
 	r.closedBoard(closing)
-	kept := []any{}
-	for _, terminal := range sortedTerminals(b) {
-		kept = append(kept, closedTerminal(terminal))
-	}
-	return map[string]any{"board": b.ID(), "root": b.Root(), "kept": kept, "ended": closing.ended}, nil
+	return result, nil
 }
 
 // wakeInboxes: b stays open after a close failed; what a poll let go of while it was closing
@@ -113,47 +145,50 @@ func closedTerminal(terminal model.Object) map[string]any {
 }
 
 func (closing *boardClose) failure(err error) error {
-	ended := make([]string, len(closing.ended))
-	for i, terminal := range closing.ended {
-		ended[i] = terminal.(map[string]any)["id"].(string)
-	}
-	return fail(api.CodeUnavailable, "couldn't close board %s; board remains open; ended terminals [%s]: %s", closing.board.ID(), strings.Join(ended, ", "), err)
+	return fail(api.CodeUnavailable, "couldn't close board %s; board remains open; ended terminals [%s]: %s", closing.board.ID(), strings.Join(closing.ended, ", "), err)
 }
 
 func (r *Router) endClosingSessions(closing *boardClose) error {
 	b := closing.board
-	r.reg.Mu.Lock()
 	merged := mergedInto(b)
-	r.reg.Mu.Unlock()
 	for _, terminal := range closing.terminals {
 		if board.TerminalHost(terminal) != "" {
 			continue
 		}
-		if _, err := r.Sessions.End(terminal.ID, r.Owns.Labels(b.ID(), terminal.ID), merged...); err != nil {
-			r.sessionFailed(b, terminal, "easld couldn't end its session: "+err.Error())
-			return fmt.Errorf("terminal %s: %w", terminal.ID, err)
-		}
-		if err := r.confirmSessionEnded(terminal.ID); err != nil {
-			r.sessionFailed(b, terminal, "easld couldn't confirm its session ended: "+err.Error())
-			return err
-		}
-		if spool := r.spoolOf(terminal.ID); spool != "" {
-			_ = os.RemoveAll(spool)
-		}
-		r.reg.Mu.Lock()
-		// The session is already ended. Do not queue a second kill that could catch a new one.
 		onTerminals := b.OnTerminals
-		b.OnTerminals = nil
-		err := b.Delete(terminal.ID, "")
+		b.OnTerminals = nil // The committed deletion must not queue a second kill.
+		err := b.SendingAfter(func() error {
+			return b.Delete(terminal.ID, "")
+		}, func() error {
+			r.reg.Mu.Unlock()
+			err := r.endClosingSession(b, terminal, merged)
+			r.reg.Mu.Lock()
+			if err == nil {
+				closing.ended = append(closing.ended, terminal.ID)
+			}
+			return err
+		})
 		b.OnTerminals = onTerminals
-		if err == nil {
-			closing.ended = append(closing.ended, closedTerminal(terminal))
-			r.terminalGone(b, terminal.ID)
-		}
-		r.reg.Mu.Unlock()
 		if err != nil {
-			return fmt.Errorf("terminal %s ended but couldn't be removed: %w", terminal.ID, err)
+			return fmt.Errorf("terminal %s couldn't be closed: %w", terminal.ID, err)
 		}
+		delete(r.startedSessions, terminal.ID)
+		r.terminalGone(b, terminal.ID)
+	}
+	return nil
+}
+
+func (r *Router) endClosingSession(b *board.Board, terminal model.Object, merged []string) error {
+	if _, err := r.Sessions.End(terminal.ID, r.Owns.Labels(b.ID(), terminal.ID), merged...); err != nil {
+		r.sessionFailed(b, terminal, "easld couldn't end its session: "+err.Error())
+		return err
+	}
+	if err := r.confirmSessionEnded(terminal.ID); err != nil {
+		r.sessionFailed(b, terminal, "easld couldn't confirm its session ended: "+err.Error())
+		return err
+	}
+	if spool := r.spoolOf(terminal.ID); spool != "" {
+		_ = os.RemoveAll(spool)
 	}
 	return nil
 }
@@ -163,7 +198,7 @@ func (r *Router) confirmSessionEnded(tile string) error {
 	for {
 		left := time.Until(deadline)
 		if left <= 0 {
-			return fmt.Errorf("terminal %s: zmx didn't confirm within %s that its session ended", tile, unlistedWithin)
+			return fmt.Errorf("zmx didn't confirm within %s that its session ended", unlistedWithin)
 		}
 		if sessions, err := r.Sessions.ListWithin(left); err == nil && !listed(sessions, tile) {
 			return nil

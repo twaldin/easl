@@ -1,3 +1,5 @@
+use crate::answering::{Act, Answering, Draft, Keys, PasteTarget, Phase, View, byte_size, explain};
+use crate::clipboard;
 use crate::ink::{self, InkTiles, ink_mark, tiny};
 use crate::palette::{
     ACCENT, BOARD, ERROR, ERROR_SURFACE, FOCUS_RING, HAIRLINE, HIGHLIGHT, INK, MUTED, OUTLINE,
@@ -5,8 +7,8 @@ use crate::palette::{
 };
 use crate::{Launch, Source};
 use easl_desktop::{
-    Ask, AskContext, BoardObject, BoardUpdate, BodyFont, Camera, Fill, Follower, Frame, Kind,
-    Scene, ShapeKind, TransportError, read_reply,
+    Answers, Ask, AskContext, BoardObject, BoardUpdate, BodyFont, Camera, Fill, Follower, Frame,
+    Kind, Scene, ShapeKind, TransportError, read_reply,
 };
 use gpui::{
     AnyElement, App, Bounds, Canvas, Context, Corners, Div, Edges, Entity, FocusHandle,
@@ -57,12 +59,18 @@ pub(crate) struct Viewer {
     scene: Option<Scene>,
     availability: Availability,
     live: Option<Follower>,
+    /// Sends the answers that the user confirms, over the live link.
+    answers: Option<Answers>,
+    /// Counts the links the viewer has made, so that an answer knows which link it went over.
+    link: u64,
     updates: Option<Task<()>>,
     camera: Camera,
     selection: Option<String>,
     drawer: bool,
     drawer_cursor: Option<String>,
     drawer_scroll: ScrollHandle,
+    /// The answers being composed or sent, and where the keys that compose them go.
+    answering: Answering,
     keyboard: FocusHandle,
     space_down: bool,
     drag: Option<[f64; 2]>,
@@ -115,18 +123,22 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
                 viewer.space_down = false;
                 viewer.drag = None;
                 viewer.zoom_scroll = 0.;
+                viewer.answering.blur();
             }
         });
         let mut viewer = Viewer {
             scene: None,
             availability: Availability::Connecting,
             live: None,
+            answers: None,
+            link: 0,
             updates: None,
             camera: Camera::default(),
             selection: None,
             drawer: false,
             drawer_cursor: None,
             drawer_scroll: ScrollHandle::new(),
+            answering: Answering::default(),
             keyboard,
             space_down: false,
             drag: None,
@@ -209,11 +221,87 @@ fn center(frame: Frame) -> [f64; 2] {
     [frame.x + frame.w / 2., frame.y + frame.h / 2.]
 }
 
-fn drawer_hint(drawer: bool, has_asks: bool) -> Option<&'static str> {
-    drawer.then_some(if has_asks {
-        "Esc: Close drawer   ·   ↑/↓: Move   ·   Enter: Select"
-    } else {
-        "Esc: Close drawer"
+/// How much of a long note its field shows: at most its last characters, and of those its last
+/// lines.
+const NOTE_TAIL_CHARS: usize = 320;
+const NOTE_TAIL_LINES: usize = 6;
+
+/// The end of `note` that its field shows, and whether that leaves some out. It reads no more of
+/// the note than it shows.
+fn note_tail(note: &str) -> (&str, bool) {
+    let mut lines = 1;
+    for (count, (index, c)) in note.char_indices().rev().enumerate() {
+        if count == NOTE_TAIL_CHARS {
+            return (&note[index + c.len_utf8()..], true);
+        }
+        if c == '\n' {
+            if lines == NOTE_TAIL_LINES {
+                return (&note[index + 1..], true);
+            }
+            lines += 1;
+        }
+    }
+    (note, false)
+}
+
+/// What the keyboard does in the drawer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AnswerMode {
+    /// Nothing to answer with: a capture, or no highlighted ask.
+    Idle,
+    /// `A` starts an answer to the highlighted ask, or takes up the one in progress.
+    Offered,
+    /// An answer is composed: its keys pick and send it. With `review`, its question changed, and
+    /// Enter keeps the answer for the question as it is now.
+    Choosing { options: bool, review: bool },
+    /// Keys type into its note.
+    Typing { review: bool },
+    /// The ask whose note had the keys has left: keys do nothing until Esc.
+    Orphaned,
+}
+
+fn drawer_hint(drawer: bool, has_asks: bool, mode: AnswerMode) -> Option<&'static str> {
+    drawer.then_some(match (has_asks, mode) {
+        (_, AnswerMode::Orphaned) => "Esc: Back   ·   The ask you were answering has closed",
+        (false, _) => "Esc: Close drawer",
+        (true, AnswerMode::Idle) => "Esc: Close drawer   ·   ↑/↓: Move   ·   Enter: Select",
+        (true, AnswerMode::Offered) => {
+            "Esc: Close drawer   ·   ↑/↓: Move   ·   Enter: Select   ·   A: Answer"
+        }
+        (
+            true,
+            AnswerMode::Choosing {
+                options: true,
+                review: false,
+            },
+        ) => "Esc: Cancel answer   ·   ↑/↓ or 1–9: Choose   ·   Tab: Note   ·   Enter: Send",
+        (
+            true,
+            AnswerMode::Choosing {
+                options: true,
+                review: true,
+            },
+        ) => "Esc: Cancel answer   ·   ↑/↓ or 1–9: Choose   ·   Tab: Note   ·   Enter: Keep answer",
+        (
+            true,
+            AnswerMode::Choosing {
+                options: false,
+                review: false,
+            },
+        ) => "Esc: Cancel answer   ·   Tab: Type   ·   Enter: Send",
+        (
+            true,
+            AnswerMode::Choosing {
+                options: false,
+                review: true,
+            },
+        ) => "Esc: Cancel answer   ·   Tab: Type   ·   Enter: Keep answer",
+        (true, AnswerMode::Typing { review: false }) => {
+            "Esc: Back   ·   Enter: Send   ·   Shift+Enter: New line"
+        }
+        (true, AnswerMode::Typing { review: true }) => {
+            "Esc: Back   ·   Enter: Keep answer   ·   Shift+Enter: New line"
+        }
     })
 }
 
@@ -1140,12 +1228,22 @@ fn context_chip(scene: &Scene, item: &AskContext) -> (String, Option<String>) {
 }
 
 impl Viewer {
-    /// The highlighted ask's options, expiry, and context references.
+    /// The highlighted ask's options, its note and the answer being composed for it, expiry, and
+    /// context references.
     fn ask_detail(&self, ask: &Ask, cx: &mut Context<Self>) -> Option<Div> {
-        if ask.options.is_empty() && ask.expires_at.is_none() && ask.context.is_empty() {
+        let can_answer = self.can_answer();
+        let draft = self.answering.draft(&ask.id);
+        if !can_answer
+            && ask.options.is_empty()
+            && ask.expires_at.is_none()
+            && ask.context.is_empty()
+        {
             return None;
         }
         let scene = self.scene.as_ref()?;
+        let field = can_answer.then(|| self.note_field(ask, draft, cx));
+        let panel = draft.map(|draft| self.draft_panel(ask, draft, cx));
+        let choosing = self.answering.composing(&ask.id) && !self.answering.typing(&ask.id);
         let note = |text: String| {
             div()
                 .truncate()
@@ -1153,18 +1251,36 @@ impl Viewer {
                 .text_color(rgb(MUTED))
                 .child(text)
         };
-        let options = ask.options.iter().map(|option| {
+        let options = ask.options.iter().enumerate().map(|(index, option)| {
+            let picked = draft.is_some_and(|draft| draft.picked(ask) == Some(index));
+            let (ask_id, option_id) = (ask.id.clone(), option.id.clone());
             div()
                 .px_2()
                 .py_1()
                 .rounded(px(6.))
                 .border_1()
-                .border_color(rgb(if option.recommended { ACCENT } else { HAIRLINE }))
-                .bg(rgb(PANEL))
+                .border_color(rgb(if picked {
+                    FOCUS_RING
+                } else if option.recommended {
+                    ACCENT
+                } else {
+                    HAIRLINE
+                }))
+                .bg(rgb(if picked { RAISED } else { PANEL }))
+                .when(can_answer, |option| option.cursor_pointer())
                 .child(
                     div()
                         .flex()
                         .gap_2()
+                        // The keys that pick appear while they choose this ask's options.
+                        .when(choosing && index < 9, |line| {
+                            line.child(
+                                div()
+                                    .flex_none()
+                                    .text_color(rgb(MUTED))
+                                    .child((index + 1).to_string()),
+                            )
+                        })
                         .child(div().truncate().child(short_line(&option.label)))
                         .when(option.recommended, |line| {
                             line.child(
@@ -1178,6 +1294,17 @@ impl Viewer {
                         }),
                 )
                 .children(option.why.as_deref().map(|why| note(short_line(why))))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |viewer, event: &gpui::MouseDownEvent, _, cx| {
+                        // A press on an option must not activate the surrounding ask row.
+                        cx.stop_propagation();
+                        if event.click_count == 1 {
+                            viewer.click_option(&ask_id, &option_id);
+                            cx.notify();
+                        }
+                    }),
+                )
         });
         let context = ask.context.iter().map(|item| {
             let (label, target) = context_chip(scene, item);
@@ -1194,9 +1321,14 @@ impl Viewer {
                 .child(div().truncate().child(label))
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |viewer, _, window, cx| {
+                    cx.listener(move |viewer, event: &gpui::MouseDownEvent, window, cx| {
                         // A chip press must not activate the surrounding ask row.
                         cx.stop_propagation();
+                        // The second press of a double click lands where the first did, which a
+                        // control may have just left, as when Cancel drops the answer above.
+                        if event.click_count > 1 {
+                            return;
+                        }
                         if let Some((id, frame)) = target
                             .as_ref()
                             .and_then(|id| Some((id, viewer.context_frame(id)?)))
@@ -1218,6 +1350,8 @@ impl Viewer {
                 .gap_1()
                 .text_size(px(12.))
                 .children(options)
+                .children(field)
+                .children(panel)
                 .children(
                     ask.expires_at
                         .as_deref()
@@ -1225,6 +1359,147 @@ impl Viewer {
                 )
                 .children(context),
         )
+    }
+
+    /// The highlighted ask's note. A click there types into it, even before an answer has started,
+    /// so a note alone can answer by mouse too.
+    fn note_field(&self, ask: &Ask, draft: Option<&Draft>, cx: &Context<Self>) -> Div {
+        let typing = self.answering.typing(&ask.id);
+        let note = draft.map_or("", |draft| draft.note.as_str());
+        let text = if note.is_empty() {
+            div()
+                .text_color(rgb(MUTED))
+                .child(if ask.options.is_empty() {
+                    "Type your answer"
+                } else {
+                    "Add a note (optional)"
+                })
+        } else {
+            // Only its end, where typing goes: laying out the whole of a long paste on every
+            // frame would hold up the window. The answer takes all of it.
+            let (tail, cut) = note_tail(note);
+            div()
+                .flex()
+                .flex_col()
+                .children(cut.then(|| {
+                    div()
+                        .text_color(rgb(MUTED))
+                        .child(format!("… ({})", byte_size(note.len())))
+                }))
+                .child(div().child(format!("{tail}{}", if typing { "\u{258f}" } else { "" })))
+        };
+        let id = ask.id.clone();
+        div()
+            .px_2()
+            .py_1()
+            // A box to write in once it is written in, a line until then.
+            .when(typing || !note.is_empty(), |field| field.min_h(px(44.)))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(rgb(if typing { FOCUS_RING } else { HAIRLINE }))
+            .bg(rgb(PANEL))
+            .when(!draft.is_some_and(Draft::busy), |field| {
+                field.cursor(gpui::CursorStyle::IBeam)
+            })
+            .child(text.whitespace_normal())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |viewer, event: &gpui::MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    if event.click_count == 1 {
+                        viewer.click_note(&id);
+                        cx.notify();
+                    }
+                }),
+            )
+    }
+
+    /// The buttons that send or drop the answer being composed, and below them how it stands, on a
+    /// line kept for it whether or not it says anything. So keeping an answer for a question that
+    /// changed moves nothing, even in a drawer scrolled to its end, and the second press of a
+    /// double click lands where the first did.
+    fn draft_panel(&self, ask: &Ask, draft: &Draft, cx: &Context<Self>) -> Div {
+        let busy = draft.busy();
+        let review = self.answering.review(ask);
+        // Clipped like the drawer's other lines, so that a glyph's edge never leaves the row's padding.
+        let line = |text: String, color: u32| {
+            div()
+                .overflow_hidden()
+                .text_size(px(11.))
+                .text_color(rgb(color))
+                .child(text)
+        };
+        let button = |label: &'static str, enabled: bool| {
+            div()
+                .px_2()
+                .py_1()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(rgb(HAIRLINE))
+                .bg(rgb(RAISED))
+                .text_color(rgb(if enabled { INK } else { MUTED }))
+                .when(enabled, |button| button.cursor_pointer())
+                .child(label)
+        };
+        let (send_id, drop_id) = (ask.id.clone(), ask.id.clone());
+        let status = if let Some(review) = review {
+            // On one line, as tall as the line left once it is kept.
+            line(review.notice().into(), STALE).truncate()
+        } else if self.answering.pasting(&ask.id) {
+            line("Waiting for the clipboard…".into(), MUTED)
+        } else {
+            match &draft.phase {
+                Phase::Ready => line("\u{a0}".into(), MUTED),
+                Phase::Sending => line("Sending…".into(), MUTED),
+                Phase::Sent => line("Answered. Waiting for the board…".into(), MUTED),
+                Phase::Failed(problem) => line(problem.clone(), ERROR),
+            }
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .children((!matches!(draft.phase, Phase::Sent)).then(|| {
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        button(
+                            if review.is_some() {
+                                "Keep answer"
+                            } else {
+                                "Answer"
+                            },
+                            review.is_some() || self.answering.can_send(ask),
+                        )
+                        // As wide for either label, so that Cancel stays where it is.
+                        .flex()
+                        .justify_center()
+                        .min_w(px(100.))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |viewer, event: &gpui::MouseDownEvent, window, cx| {
+                                cx.stop_propagation();
+                                // A double click is one press: it cannot both keep and send.
+                                if event.click_count == 1 {
+                                    viewer.confirm(&send_id, window, cx);
+                                    cx.notify();
+                                }
+                            }),
+                        ),
+                    )
+                    .child(button("Cancel", !busy).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |viewer, event: &gpui::MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            if event.click_count == 1 {
+                                viewer.answering.discard(&drop_id);
+                                cx.notify();
+                            }
+                        }),
+                    ))
+            }))
+            .child(status)
     }
 
     fn read_error(err: TransportError) -> String {
@@ -1265,7 +1540,9 @@ impl Viewer {
         self.availability = Availability::Connecting;
         // Closes the last link's updates, which ends its worker; the next link waits for that.
         self.updates = None;
-        let (receive, worker) = live.connect();
+        let (receive, answers, worker) = live.connect();
+        self.link += 1;
+        self.answers = Some(answers);
         // Detached, so that each worker reaches its end, where it reaps any relay it ran.
         cx.background_executor().spawn(worker).detach();
         self.updates = Some(cx.spawn_in(window, async move |this, cx| {
@@ -1305,6 +1582,7 @@ impl Viewer {
     /// Ends the live link, if any: resolves once its worker has killed and reaped any relay it ran.
     pub(crate) fn stop(&mut self, _: &mut Context<Self>) -> impl Future<Output = ()> + use<> {
         self.updates = None;
+        self.answers = None;
         let stopped = self.live.take().map(|live| live.stopped());
         async move {
             if let Some(stopped) = stopped {
@@ -1325,6 +1603,9 @@ impl Viewer {
         }) {
             self.selection = None;
         }
+        // An answer outlives its ask only until the snapshot that shows the ask gone.
+        self.answering
+            .install(&scene.asks, (self.link, scene.epoch));
         let old_focus = ask_index(self.open_asks(), self.drawer_cursor.as_deref());
         let first_load = self.scene.replace(scene).is_none();
         self.generation += 1;
@@ -1349,6 +1630,10 @@ impl Viewer {
 
     fn set_drawer(&mut self, open: bool) {
         self.drawer = open;
+        if !open {
+            // A drawer that opens again must not find the keyboard typing into a note.
+            self.answering.release();
+        }
         let focus = if open {
             drawer_index(self.open_asks(), self.selection.as_deref(), 0)
         } else {
@@ -1362,6 +1647,8 @@ impl Viewer {
         if self.drawer_cursor.as_ref() != id {
             self.drawer_cursor = id.cloned();
         }
+        // An answer keeps the keys only while its row is highlighted.
+        self.answering.highlight(self.drawer_cursor.as_deref());
         if let Some(index) = index {
             self.drawer_scroll.scroll_to_item(index);
         }
@@ -1379,12 +1666,206 @@ impl Viewer {
         self.scene.as_ref()?.ask_context_target(id)?.1
     }
 
+    fn can_answer(&self) -> bool {
+        self.answers.is_some()
+    }
+
+    fn answer_mode(&self) -> AnswerMode {
+        match self.answering.keys() {
+            Keys::Orphaned => return AnswerMode::Orphaned,
+            Keys::Compose { ask, typing, .. } => {
+                if let Some(ask) = self.open_asks().iter().find(|open| &open.id == ask)
+                    && let Some(draft) = self.answering.draft(&ask.id)
+                {
+                    let review = self.answering.review(ask).is_some();
+                    if *typing {
+                        return AnswerMode::Typing { review };
+                    }
+                    if !draft.busy() {
+                        return AnswerMode::Choosing {
+                            options: !ask.options.is_empty(),
+                            review,
+                        };
+                    }
+                }
+            }
+            Keys::Browse => {}
+        }
+        if self.can_answer() && self.drawer_cursor.is_some() {
+            AnswerMode::Offered
+        } else {
+            AnswerMode::Idle
+        }
+    }
+
+    /// The open ask `id`, borrowed apart from the rest of the viewer.
+    fn open_ask<'a>(scene: &'a Option<Scene>, id: &str) -> Option<&'a Ask> {
+        scene.as_ref()?.asks.iter().find(|ask| ask.id == id)
+    }
+
+    /// `A`: starts an answer to the highlighted ask, or takes up the one in progress. It sends
+    /// nothing.
+    fn begin_answer(&mut self) {
+        if !self.can_answer() {
+            return;
+        }
+        let Some(id) = self.drawer_cursor.clone() else {
+            return;
+        };
+        if let Some(ask) = Self::open_ask(&self.scene, &id) {
+            self.answering.begin(ask);
+            self.reveal(&id);
+        }
+    }
+
+    /// Scrolls the drawer so that the whole of the highlighted ask's row shows: an answer in
+    /// progress makes its row taller than the ask's detail.
+    fn reveal(&self, ask_id: &str) {
+        if !self.drawer || self.drawer_cursor.as_deref() != Some(ask_id) {
+            return;
+        }
+        if let Some(index) = ask_index(self.open_asks(), Some(ask_id)) {
+            self.drawer_scroll.scroll_to_item(index);
+        }
+    }
+
+    /// A click on an option picks it, or unpicks it. It sends nothing.
+    fn click_option(&mut self, ask_id: &str, option_id: &str) {
+        if !self.can_answer() {
+            return;
+        }
+        let Some(ask) = Self::open_ask(&self.scene, ask_id) else {
+            return;
+        };
+        if let Some(index) = ask.options.iter().position(|option| option.id == option_id) {
+            self.answering.click_option(ask, index);
+            self.reveal(ask_id);
+        }
+    }
+
+    /// A click on the note puts the keyboard in it.
+    fn click_note(&mut self, ask_id: &str) {
+        if !self.can_answer() {
+            return;
+        }
+        if let Some(ask) = Self::open_ask(&self.scene, ask_id) {
+            self.answering.click_note(ask);
+            self.reveal(ask_id);
+        }
+    }
+
+    /// The Answer button: sends, or keeps an answer for a question that changed, as Enter does.
+    fn confirm(&mut self, ask_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ask) = Self::open_ask(&self.scene, ask_id) else {
+            return;
+        };
+        if let Act::Send(id) = self.answering.confirm(ask) {
+            self.submit(&id, window, cx);
+        }
+    }
+
+    /// Why an answer failed, in the user's words. One that went unsent because the host closed
+    /// the board, or closed it and opened it again after the answer was composed in `view`, says
+    /// so.
+    fn failure(&self, error: &TransportError, view: View) -> String {
+        match (error, &self.availability) {
+            (TransportError::Unsent, Availability::Closed) => {
+                "The host closed this board. Answer again once it reopens.".into()
+            }
+            (TransportError::Unsent, _)
+                if view.0 == self.link && view != self.answering.view() =>
+            {
+                "The host closed this board and opened it again: nothing was sent. Check the ask, then answer again.".into()
+            }
+            _ => explain(error),
+        }
+    }
+
+    /// Sends the answer drafted for `id`: the one request the viewer writes besides reading the
+    /// board. The host's reply, an `object.update` that the viewer awaits off the UI thread, is
+    /// all that shows in the drawer until the board itself shows the ask gone.
+    fn submit(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // The view that the board shows, which the answer was composed or kept in.
+        let view = self.answering.view();
+        // Whether the link can take an answer comes first: one that cannot go copies none of its
+        // note.
+        let live = matches!(self.availability, Availability::Live)
+            && view.0 == self.link
+            && self.scene.as_ref().is_some_and(|scene| !scene.closed);
+        let Some(answers) = self.answers.clone().filter(|_| live) else {
+            let problem = self.failure(&TransportError::Unsent, view);
+            self.answering.settle(id, Err(problem));
+            return;
+        };
+        let Some(answer) =
+            Self::open_ask(&self.scene, id).and_then(|ask| self.answering.answer(ask))
+        else {
+            return;
+        };
+        let task = cx.spawn_in(window, {
+            let id = id.to_owned();
+            async move |this, cx| {
+                let result = answers.submit(answer).await;
+                let _ = this.update_in(cx, |viewer, _, cx| {
+                    let outcome = result.map(drop).map_err(|error| {
+                        eprintln!("answer to {id} failed: {error}");
+                        viewer.failure(&error, view)
+                    });
+                    if viewer.answering.settle(&id, outcome) {
+                        viewer.reveal(&id);
+                        cx.notify();
+                    }
+                });
+            }
+        });
+        self.answering.sending(id, task);
+    }
+
+    /// Reads the clipboard off the UI thread for the paste `target`, and hands its text, made
+    /// ready off the UI thread too, to [`Answering::paste`], which places it in the note that
+    /// asked for it. Pastes do not wait for each other: each lands where it was asked for.
+    fn paste(&mut self, target: PasteTarget, cx: &mut Context<Self>) {
+        let pasted = clipboard::text(cx, target.session());
+        cx.spawn(async move |this, cx| {
+            let pasted = pasted.await;
+            let _ = this.update(cx, |viewer, cx| {
+                if viewer.answering.paste(target, pasted) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     fn key_down(
         &mut self,
         event: &gpui::KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let asks = self.scene.as_ref().map_or(&[][..], |scene| &scene.asks);
+        match self.answering.key(asks, &event.keystroke, event.is_held) {
+            Act::Pass => {}
+            Act::Kept => return,
+            Act::Changed => {
+                if let Some(id) = self.drawer_cursor.clone() {
+                    self.reveal(&id);
+                }
+                cx.notify();
+                return;
+            }
+            Act::Send(id) => {
+                self.submit(&id, window, cx);
+                self.reveal(&id);
+                cx.notify();
+                return;
+            }
+            Act::Paste(target) => {
+                self.paste(target, cx);
+                cx.notify();
+                return;
+            }
+        }
         let Some(key) = shortcut(&event.keystroke) else {
             return;
         };
@@ -1395,6 +1876,7 @@ impl Viewer {
         }
         let viewport = self.viewport(window);
         match key {
+            "a" if self.drawer && !event.is_held => self.begin_answer(),
             key @ ("1" | "2" | "3" | "4") => {
                 self.camera.zoom_to(
                     Camera::ZOOM_PRESETS[usize::from(key.as_bytes()[0] - b'1')],
@@ -1501,7 +1983,7 @@ impl Viewer {
                 }
                 _ => message("Opening board…", "Reading its snapshot", false),
             };
-            return (scene.child(notice), format!("Read only   ·   {label}"));
+            return (scene.child(notice), format!("Board   ·   {label}"));
         };
         let zoom = self.camera.zoom();
         let paints = paints_in(self.camera, viewport);
@@ -1546,7 +2028,7 @@ impl Viewer {
         };
         let percent = percent.max(0.1);
         let mut status = format!(
-            "Read only   ·   {}   ·   {}   ·   Rev {}   ·   {limit}{percent:.decimals$}%   ·   {} of {} in view",
+            "Board   ·   {}   ·   {}   ·   Rev {}   ·   {limit}{percent:.decimals$}%   ·   {} of {} in view",
             label,
             short_line(title),
             board.revision,
@@ -1616,11 +2098,19 @@ impl Viewer {
                 .when(focused, |row| row.children(self.ask_detail(ask, cx)))
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |viewer, _, window, cx| {
+                    cx.listener(move |viewer, event: &gpui::MouseDownEvent, window, cx| {
+                        // The second press of a double click lands where the first did, which a
+                        // control may have just left, as when keeping an answer: it does nothing.
+                        if event.click_count > 1 {
+                            return;
+                        }
+                        // A click on the row, off its controls, takes the keys from its note
+                        // and its options, as a click beside a text field does.
+                        viewer.answering.release();
                         if let Some(index) = ask_index(viewer.open_asks(), Some(&id)) {
                             viewer.activate_ask(index, viewer.viewport(window));
-                            cx.notify();
                         }
+                        cx.notify();
                     }),
                 )
         });
@@ -1702,6 +2192,11 @@ fn message(title: &'static str, detail: &str, failed: bool) -> Div {
 
 impl Render for Viewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Whatever ended a stretch of typing asked for this frame: a read of the clipboard for its
+        // pastes, which can never land now, stops at once.
+        if let Some(session) = self.answering.abandoned() {
+            clipboard::abandon(session);
+        }
         let (label, status_color) = self.availability.badge(self.scene.as_ref());
         let viewport = self.viewport(window);
         let scale = window.scale_factor();
@@ -1755,7 +2250,11 @@ impl Render for Viewer {
                     .child(format!("Needs you ({asks})   ·   H"))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|viewer, _, _, cx| {
+                        cx.listener(|viewer, event: &gpui::MouseDownEvent, _, cx| {
+                            // A double click is one press: its second does not undo the first.
+                            if event.click_count > 1 {
+                                return;
+                            }
                             viewer.set_drawer(!viewer.drawer);
                             cx.notify();
                         }),
@@ -1771,6 +2270,7 @@ impl Render for Viewer {
             .track_focus(&self.keyboard)
             .on_key_down(cx.listener(Self::key_down))
             .on_key_up(cx.listener(|viewer, event: &gpui::KeyUpEvent, _, _| {
+                viewer.answering.key_up(&event.keystroke);
                 if event.keystroke.key == "space" {
                     viewer.space_down = false;
                 }
@@ -1865,7 +2365,7 @@ impl Render for Viewer {
                             .truncate()
                             .text_size(px(11.))
                             .text_color(rgb(MUTED))
-                            .child(if let Some(hint) = drawer_hint(self.drawer, asks > 0) {
+                            .child(if let Some(hint) = drawer_hint(self.drawer, asks > 0, self.answer_mode()) {
                                 hint
                             } else if cfg!(target_os = "macos") {
                                 "1–4 or ⌘ + scroll: Zoom   ·   Scroll or Space + drag: Pan   ·   Home: Fit   ·   Esc: Clear selection"
@@ -2082,6 +2582,7 @@ mod tests {
         Ask {
             board: "brd_fixture".into(),
             id: id.into(),
+            rev: 1,
             question: "Ready?".into(),
             asker: None,
             model: None,
@@ -2093,14 +2594,79 @@ mod tests {
     }
 
     #[test]
+    fn a_long_note_shows_only_its_end_and_how_long_it_is() {
+        assert_eq!(note_tail("a short\nnote"), ("a short\nnote", false));
+        let pasted = "word ".repeat(128 * 1024 / 5);
+        let (tail, cut) = note_tail(&pasted);
+        assert!(cut && pasted.ends_with(tail));
+        assert_eq!(tail.chars().count(), NOTE_TAIL_CHARS);
+        let wide = "é".repeat(NOTE_TAIL_CHARS * 2);
+        assert_eq!(note_tail(&wide).0.chars().count(), NOTE_TAIL_CHARS);
+        let lines = "a\n".repeat(20) + "é";
+        let (tail, cut) = note_tail(&lines);
+        assert!(cut && lines.ends_with(tail));
+        assert_eq!(tail.lines().count(), NOTE_TAIL_LINES);
+        assert_eq!(byte_size(100), "100 B");
+        assert_eq!(byte_size(128 * 1024), "128 KiB");
+        assert_eq!(byte_size(3 << 20), "3.0 MiB");
+    }
+
+    #[test]
     fn footer_describes_escape_and_only_offers_drawer_navigation_with_rows() {
-        assert_eq!(drawer_hint(false, false), None);
-        assert_eq!(drawer_hint(false, true), None);
-        assert_eq!(drawer_hint(true, false), Some("Esc: Close drawer"));
-        let open = drawer_hint(true, true).unwrap();
+        let choosing = |options, review| AnswerMode::Choosing { options, review };
+        for mode in [
+            AnswerMode::Idle,
+            AnswerMode::Offered,
+            choosing(true, false),
+            AnswerMode::Typing { review: false },
+        ] {
+            assert_eq!(drawer_hint(false, false, mode), None);
+            assert_eq!(drawer_hint(false, true, mode), None);
+            assert_eq!(drawer_hint(true, false, mode), Some("Esc: Close drawer"));
+        }
+        let open = drawer_hint(true, true, AnswerMode::Idle).unwrap();
         assert!(open.starts_with("Esc: Close drawer"));
         assert!(open.contains("↑/↓") && open.contains("Enter"));
-        assert!(!open.contains("Clear selection"));
+        assert!(!open.contains("Clear selection") && !open.contains("Answer"));
+        let offered = drawer_hint(true, true, AnswerMode::Offered).unwrap();
+        assert!(offered.starts_with(open) && offered.ends_with("A: Answer"));
+        // Composing, Esc drops the answer, then goes back. Enter sends, or for a question that
+        // changed, keeps the answer for it.
+        for (mode, esc, enter) in [
+            (choosing(true, false), "Esc: Cancel answer", "Enter: Send"),
+            (choosing(false, false), "Esc: Cancel answer", "Enter: Send"),
+            (
+                choosing(true, true),
+                "Esc: Cancel answer",
+                "Enter: Keep answer",
+            ),
+            (
+                choosing(false, true),
+                "Esc: Cancel answer",
+                "Enter: Keep answer",
+            ),
+            (
+                AnswerMode::Typing { review: false },
+                "Esc: Back",
+                "Enter: Send",
+            ),
+            (
+                AnswerMode::Typing { review: true },
+                "Esc: Back",
+                "Enter: Keep answer",
+            ),
+        ] {
+            let hint = drawer_hint(true, true, mode).unwrap();
+            assert!(hint.starts_with(esc) && hint.contains(enter), "{hint}");
+        }
+        // Keys left with an ask that closed only go back to the drawer, with asks left or none.
+        for has_asks in [true, false] {
+            let hint = drawer_hint(true, has_asks, AnswerMode::Orphaned).unwrap();
+            assert!(
+                hint.starts_with("Esc: Back") && !hint.contains("Enter"),
+                "{hint}"
+            );
+        }
     }
 
     #[test]
@@ -2244,6 +2810,7 @@ mod tests {
             root: "/fixture".into(),
             revision: 12,
             closed: false,
+            opening: None,
             objects: vec![],
         });
         for (state, text) in [

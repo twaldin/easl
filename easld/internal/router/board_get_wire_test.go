@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/twaldin/easl/easld/internal/board"
 	"github.com/twaldin/easl/easld/internal/model"
 	"github.com/twaldin/easl/easld/internal/store"
 	"github.com/twaldin/easl/easld/internal/swiftjson"
@@ -58,7 +59,7 @@ func TestBoardGetManifestIsTheObjectsAsTheAPICarriesThem(t *testing.T) {
 	store.SortObjects(stored)
 	var want []any
 	for _, o := range bd.Reported(stored) {
-		want = append(want, objectJSON(summarized(o)))
+		want = append(want, objectJSON(board.Summarized(o)))
 	}
 	for _, mode := range []struct{ pretty, slashes bool }{{false, true}, {true, true}, {false, false}, {true, false}} {
 		expected, err := swiftjson.Encode(want, mode.pretty, mode.slashes)

@@ -25,7 +25,7 @@ func TestObjectExpiryRestartSchedulesTheStoredFutureDeadline(t *testing.T) {
 	}
 	at := time.Now().Add(250 * time.Millisecond)
 	o, _ := b.Create(model.Note, map[string]any{"markdown": "restart"}, nil, "", "", Expiry{At: &at})
-	if err := first.Close(b.ID(), nil); err != nil {
+	if err := first.Close(b.ID(), nil, nil); err != nil {
 		first.Mu.Unlock()
 		t.Fatal(err)
 	}

@@ -22,6 +22,12 @@ type (
 	MentionID = string
 )
 
+// MaxRevision is the highest revision, a board's or an object's, that a board file holds exactly
+// and an int holds: 2^53, past which a double skips whole numbers (2^53 + 1 is written 2^53), or an
+// int's greatest, 2^31 - 1, where an int is 32 bits. Nothing advances a revision past it: a write
+// that would is refused.
+const MaxRevision = min(1<<53, math.MaxInt)
+
 // Crockford base32, as IDs.make.
 const idAlphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 
@@ -224,8 +230,11 @@ type Object struct {
 	UpdatedAt        time.Time
 	ContentUpdatedAt time.Time
 	ContentRev       int
-	Expires          *time.Time
-	Props            map[string]any
+	// ContentRevZero: the file named contentRev, 0, which the app holds apart from none (an Int?):
+	// FileJSON writes it back while ContentRev is 0.
+	ContentRevZero bool
+	Expires        *time.Time
+	Props          map[string]any
 	// Unknown is a stored object's keys easld doesn't know (written by a newer app); FileJSON
 	// writes them back, the API doesn't report them. Never changed, so copies share it.
 	Unknown map[string]any
@@ -325,7 +334,7 @@ func (o Object) FileJSON() map[string]any {
 	if !o.ContentUpdatedAt.IsZero() {
 		m["contentUpdatedAt"] = FileTime(o.ContentUpdatedAt)
 	}
-	if o.ContentRev != 0 {
+	if o.ContentRev != 0 || o.ContentRevZero {
 		m["contentRev"] = float64(o.ContentRev)
 	}
 	for k, v := range o.Unknown {
@@ -373,7 +382,7 @@ func (o Object) write(w *swiftjson.Writer, file bool) {
 	}
 	w.BeginObject()
 	if file {
-		if o.ContentRev != 0 {
+		if o.ContentRev != 0 || o.ContentRevZero {
 			key("contentRev")
 			w.Number(float64(o.ContentRev))
 		}
@@ -480,7 +489,7 @@ func ObjectFromJSON(v any) (Object, error) {
 		o.ContentUpdatedAt = parseFileTime(value)
 	}
 	if value, ok := m["contentRev"].(float64); ok {
-		o.ContentRev = int(value)
+		o.ContentRev, o.ContentRevZero = int(value), value == 0
 	}
 	if value, present := m["expires"]; present && value != nil {
 		text, ok := value.(string)

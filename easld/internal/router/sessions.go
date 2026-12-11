@@ -25,7 +25,7 @@ func (r *Router) hostCall(req any) (any, bool) {
 		params = map[string]any{}
 	}
 	if err := checkParams(method, params); err != nil {
-		return errorReply(id, asFailure(err)), true
+		return failureReply(id, err), true
 	}
 	p, _ := params.(map[string]any)
 	var result any
@@ -36,7 +36,7 @@ func (r *Router) hostCall(req any) (any, bool) {
 		result, err = r.session(method, p)
 	}
 	if err != nil {
-		return errorReply(id, asFailure(err)), true
+		return failureReply(id, err), true
 	}
 	return okReply(id, result), true
 }

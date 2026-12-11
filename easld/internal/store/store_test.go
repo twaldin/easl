@@ -91,12 +91,16 @@ func TestReadRefusesBoardsItCantRead(t *testing.T) {
 	}
 }
 
+// savedID is a board id as easld gives one (HashedID): `brd_` and 20 lowercase hex digits.
+const savedID = "brd_0123456789abcdef0123"
+
 // A crash between writing a save's temporary file and renaming it leaves the file behind;
 // opening the store removes such files and nothing else. Saves leave board files 0666 less the
 // umask, as Foundation's atomic write does.
 func TestStoreFilesAsTheAppLeavesThem(t *testing.T) {
 	dir := t.TempDir()
-	names := map[string]bool{".brd_x.json.tmp-0a1b2c3d4e5f": false, "brd_x.json": true, ".brd_x.json": true, "notes.json.tmp-1": true, ".DS_Store": true}
+	names := map[string]bool{"." + savedID + ".json.tmp-0a1b2c3d4e5f": false, savedID + ".json": true, "." + savedID + ".json": true,
+		"notes.json.tmp-1": true, ".DS_Store": true}
 	for name := range names {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte("{}"), 0o644); err != nil {
 			t.Fatal(err)
@@ -119,6 +123,122 @@ func TestStoreFilesAsTheAppLeavesThem(t *testing.T) {
 	}
 	if info.Mode().Perm() != 0o644 {
 		t.Fatalf("board file mode %v", info.Mode())
+	}
+}
+
+// The review of easld's store found that opening it removed `.migration.json.tmp-manual-copy`
+// from pre-repo-migration, a file no save makes. Opening the store removes, in the store and in
+// pre-repo-migration, a file only of the name a save there gives its temporary file: a dot, the
+// name of a file it writes there (a board's in the store; the ledger or a pending run in
+// pre-repo-migration), `.tmp-` and 12 lowercase hex digits; and no folder.
+func TestOpeningTheStoreRemovesOnlyTheTemporaryFilesItsSavesMake(t *testing.T) {
+	dir := t.TempDir()
+	backups := BackupFolder + "/"
+	names := map[string]bool{
+		"." + savedID + ".json.tmp-0a1b2c3d4e5f":                      false,
+		"." + savedID + ".json.tmp-manual-copy":                       true,
+		"." + savedID + ".json.tmp-0A1B2C3D4E5F":                      true,
+		"." + savedID + ".json.tmp-0a1b2c3d4e5":                       true,
+		"." + savedID + ".json.tmp-0a1b2c3d4e5f0":                     true,
+		"." + savedID + ".json.tmp-0a1b2c3d4e5f.bak":                  true,
+		".json.tmp-0a1b2c3d4e5f":                                      true,
+		savedID + ".json.tmp-0a1b2c3d4e5f":                            true,
+		backups + ".migration.json.tmp-0a1b2c3d4e5f":                  false,
+		backups + "." + savedID + ".pending.json.tmp-0a1b2c3d4e5f":    false,
+		backups + ".migration.json.tmp-manual-copy":                   true,
+		backups + ".migration.json.tmp-0a1b2c3d4e5":                   true,
+		backups + ".migration.json.tmp-0a1b2c3d4e5g":                  true,
+		backups + ".migration.json.tmp-0a1b2c3d4e5f-1":                true,
+		backups + ".pending.json.tmp-0a1b2c3d4e5f":                    true,
+		backups + "." + savedID + ".json.tmp-0a1b2c3d4e5f":            true,
+		backups + "." + savedID + ".pending.json.tmp-0a1b2c3d4e5f.gz": true,
+	}
+	if err := os.MkdirAll(filepath.Join(dir, BackupFolder), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name := range names {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("{}"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	folder := ".brd_dddddddddddddddddddd.json.tmp-0a1b2c3d4e5f"
+	if err := os.Mkdir(filepath.Join(dir, folder), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	names[folder] = true
+	New(dir, time.Hour, &sync.Mutex{})
+	for name, kept := range names {
+		if _, err := os.Stat(filepath.Join(dir, name)); (err == nil) != kept {
+			t.Errorf("%s: kept %v, want %v", name, err == nil, kept)
+		}
+	}
+}
+
+// The review of easld's store found that opening it removed `.manual-notes.json.tmp-0123456789ab`
+// from the store and `.manual-notes.pending.json.tmp-0123456789ab` from pre-repo-migration: any
+// name was taken for a board's id. Opening the store removes the temporary file of a board's file
+// or of a pending run only when its id is one easld gives a board: `brd_` and 20 lowercase hex
+// digits.
+func TestOpeningTheStoreKeepsTemporaryFilesOfNoBoardEasldGives(t *testing.T) {
+	dir := t.TempDir()
+	backups := BackupFolder + "/"
+	names := map[string]bool{
+		".manual-notes.json.tmp-0123456789ab":                               true,
+		backups + ".manual-notes.pending.json.tmp-0123456789ab":             true,
+		".brd_x.json.tmp-0123456789ab":                                      true,
+		".brd_.json.tmp-0123456789ab":                                       true,
+		".brd_0123456789ABCDEF0123.json.tmp-0123456789ab":                   true,
+		".brd_0123456789abcdef012.json.tmp-0123456789ab":                    true,
+		".brd_0123456789abcdef01234.json.tmp-0123456789ab":                  true,
+		".brd-0123456789abcdef0123.json.tmp-0123456789ab":                   true,
+		".obj_0123456789abcdef0123.json.tmp-0123456789ab":                   true,
+		backups + ".brd_x.pending.json.tmp-0123456789ab":                    true,
+		backups + ".brd_0123456789abcdef012g.pending.json.tmp-0123456789ab": true,
+		"." + savedID + ".json.tmp-0123456789ab":                            false,
+		backups + "." + savedID + ".pending.json.tmp-0123456789ab":          false,
+	}
+	if err := os.MkdirAll(filepath.Join(dir, BackupFolder), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name := range names {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("{}"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	New(dir, time.Hour, &sync.Mutex{})
+	for name, kept := range names {
+		if _, err := os.Stat(filepath.Join(dir, name)); (err == nil) != kept {
+			t.Errorf("%s: kept %v, want %v", name, err == nil, kept)
+		}
+	}
+}
+
+// The review of easld's store made pre-repo-migration a symbolic link to a folder elsewhere:
+// opening the store removed the temporary files a save of the ledger or of a pending run would
+// leave there, in that folder. Opening the store looks in pre-repo-migration only when it is a
+// folder of the store's: wherever a symbolic link there points, nothing in it is removed.
+func TestOpeningTheStoreRemovesNothingBehindABackupFolderThatIsALink(t *testing.T) {
+	dir := t.TempDir()
+	store, elsewhere := filepath.Join(dir, "boards"), filepath.Join(dir, "elsewhere")
+	for _, folder := range []string{store, elsewhere} {
+		if err := os.MkdirAll(folder, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	names := []string{".migration.json.tmp-0a1b2c3d4e5f", "." + savedID + ".pending.json.tmp-0a1b2c3d4e5f"}
+	for _, name := range names {
+		if err := os.WriteFile(filepath.Join(elsewhere, name), []byte("{}"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(elsewhere, filepath.Join(store, BackupFolder)); err != nil {
+		t.Fatal(err)
+	}
+	New(store, time.Hour, &sync.Mutex{})
+	for _, name := range names {
+		if _, err := os.Lstat(filepath.Join(elsewhere, name)); err != nil {
+			t.Errorf("%s was removed: %v", name, err)
+		}
 	}
 }
 

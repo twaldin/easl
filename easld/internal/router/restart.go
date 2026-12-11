@@ -2,6 +2,7 @@ package router
 
 import (
 	"fmt"
+	"maps"
 	"time"
 
 	"github.com/twaldin/easl/easld/internal/api"
@@ -16,43 +17,28 @@ import (
 // zmx no longer lists it, ends the killed agent's session (its queued messages bounce) and
 // records the relaunch (Board.RestartedAgent), then starts the relaunch in a new session. The
 // terminal is held meanwhile (restarts), with the registry's lock let go, as a client's restart
-// does. The caller holds the lock and has made the restart's first checks.
-func (r *Router) restartOwned(b *board.Board, terminal model.Object, mode string, args []string, force bool) (any, error) {
+// does. The caller holds the lock and has made the restart's first checks. rid is the request's
+// id: the relaunch's record and the reply that says it went are measured before the terminal is
+// held or the job queued, and again before the kill.
+func (r *Router) restartOwned(rid any, b *board.Board, terminal model.Object, mode string, args []string, force bool) (any, error) {
 	agent := asMap(terminal.Props["agent"])
-	kind, _ := agent["kind"].(string)
-	resumed := ""
-	if mode == "resume" {
-		resumed = session.ResumedSession(agent)
-	}
-	agentModel, _ := agent["model"].(string)
-	thinking, _ := agent["thinking"].(string)
-	launch, ok := session.RelaunchOf(kind, strings_(terminal.Props["command"]), resumed, agentModel, thinking, args)
+	launch, ok := relaunchOf(terminal, mode, args)
 	if !ok {
 		return nil, fail(api.CodeUnavailable, "%s runs no known agent and has no command to relaunch", terminal.ID)
 	}
-	// What the relaunched agent is until it reports: the same agent, model and thinking (and
-	// session, resumed), without what only the killed process knew. Taken now: the old agent's
-	// release as it exits clears props.agent.
-	var relaunched any
-	if agent != nil {
-		kept := map[string]any{}
-		for k, v := range agent {
-			kept[k] = v
-		}
-		delete(kept, "draft")
-		delete(kept, "pid")
-		if mode == "fresh" {
-			delete(kept, "sessionId")
-			delete(kept, "sessionPath")
-		}
-		relaunched = kept
-	}
+	relaunched := relaunchedAgent(agent, mode)
 	tile := terminal.ID
+	// Refuse an unsendable relaunch before holding or killing the terminal. The lifecycle
+	// worker checks again, as what came meanwhile may have grown it.
+	if err := b.CheckWrite(func() error { return b.RestartedAgent(tile, launch.Command, relaunched) }, r.restartReply(rid, b, tile, launch.Argv)); err != nil {
+		return nil, err
+	}
 	r.restartSeq++
 	op := r.restartSeq
 	r.restarts[tile] = op
 	var failure error
-	r.queueSession(func() { failure = r.relaunch(b, tile, launch, relaunched, force) })
+	var result map[string]any
+	r.queueSession(func() { result, failure = r.relaunch(rid, b, tile, launch, relaunched, force) })
 	queued := r.queuedSessions()
 	r.reg.Mu.Unlock()
 	r.waitSessions(queued)
@@ -65,27 +51,78 @@ func (r *Router) restartOwned(b *board.Board, terminal model.Object, mode string
 	if failure != nil {
 		return nil, failure
 	}
-	current, ok := b.Objects()[tile]
-	if !ok {
+	if _, ok := b.Objects()[tile]; !ok {
 		return nil, fail(api.CodeNotFound, "terminal %s was closed while it restarted", tile)
 	}
-	argv := make([]any, len(launch.Argv))
-	for i, word := range launch.Argv {
-		argv[i] = word
+	return result, nil
+}
+
+// relaunchOf is what agent.restart relaunches terminal as in mode with args: its agent's own
+// relaunch, resumed with its recorded model and thinking or fresh, else its command; false when
+// it has neither.
+func relaunchOf(terminal model.Object, mode string, args []string) (session.Relaunch, bool) {
+	agent := asMap(terminal.Props["agent"])
+	kind, _ := agent["kind"].(string)
+	resumed := ""
+	if mode == "resume" {
+		resumed = session.ResumedSession(agent)
 	}
-	return map[string]any{"agent": r.agentEntry(current, b), "command": argv}, nil
+	agentModel, _ := agent["model"].(string)
+	thinking, _ := agent["thinking"].(string)
+	return session.RelaunchOf(kind, strings_(terminal.Props["command"]), resumed, agentModel, thinking, args)
+}
+
+// relaunchedAgent is what the agent in mode's relaunch is until it reports, from agent, what it
+// was: the same agent, model and thinking (and session, resumed), without what only the killed
+// process knew; nil without one. Taken before the kill: the old agent's release as it exits
+// clears props.agent.
+func relaunchedAgent(agent map[string]any, mode string) any {
+	if agent == nil {
+		return nil
+	}
+	kept := maps.Clone(agent)
+	delete(kept, "draft")
+	delete(kept, "pid")
+	if mode == "fresh" {
+		delete(kept, "sessionId")
+		delete(kept, "sessionPath")
+	}
+	return kept
+}
+
+// restartResult is agent.restart's result: the relaunched terminal's agent entry, and the
+// command it was relaunched with.
+func restartResult(entry map[string]any, argv []string) map[string]any {
+	command := make([]any, len(argv))
+	for i, word := range argv {
+		command[i] = word
+	}
+	return map[string]any{"agent": entry, "command": command}
+}
+
+// restartReply is the line of agent.restart's reply to request rid once tile on b is relaunched
+// as argv: its agent entry as the tile reads then.
+func (r *Router) restartReply(rid any, b *board.Board, tile string, argv []string) func(bool) int {
+	return func(bool) int { return lineLen(okReply(rid, restartResult(r.agentEntry(b.Objects()[tile], b), argv))) }
 }
 
 // relaunch is restartOwned's job, off the registry's lock (TerminalHost.restart): the kill,
 // then, once zmx no longer lists the session (within unlistedWithin, each listing given what is
 // left of it: the job holds every queued start and end meanwhile), the relaunch. A failure
 // before the kill leaves the session as it was; one after it leaves the terminal without a
-// session, logged in its board's history as a failed start is.
-func (r *Router) relaunch(b *board.Board, tile string, launch session.Relaunch, agent any, force bool) error {
+// session, logged in its board's history as a failed start is. Relaunched, it answers with the
+// result measured with the record of the relaunch, as that record left the tile: what comes to
+// the tile while it starts doesn't grow the reply past what was measured.
+func (r *Router) relaunch(rid any, b *board.Board, tile string, launch session.Relaunch, agent any, force bool) (map[string]any, error) {
 	// Checked again at the kill: a turn, prompt or draft that came since would be lost too.
 	r.reg.Mu.Lock()
 	err := r.restartable(b, tile, force)
 	merged := mergedInto(b)
+	reply := r.restartReply(rid, b, tile, launch.Argv)
+	if err == nil {
+		// One easld couldn't record or send ends nothing.
+		err = b.CheckWrite(func() error { return b.RestartedAgent(tile, launch.Command, agent) }, reply)
+	}
 	if err == nil {
 		// From the kill until the relaunch is recorded, the killed agent's release waits for that
 		// record, which replaces it, so the tile keeps showing its lifecycle (an unseen done
@@ -94,10 +131,10 @@ func (r *Router) relaunch(b *board.Board, tile string, launch session.Relaunch, 
 	}
 	r.reg.Mu.Unlock()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if _, err := r.Sessions.End(tile, r.Owns.Labels(b.ID(), tile), merged...); err != nil {
-		return asFailure(err)
+		return nil, asFailure(err)
 	}
 	deadline := time.Now().Add(unlistedWithin)
 	for {
@@ -110,7 +147,7 @@ func (r *Router) relaunch(b *board.Board, tile string, launch session.Relaunch, 
 			if ok {
 				r.sessionFailed(b, terminal, "easld couldn't relaunch it: "+why)
 			}
-			return fail(api.CodeUnavailable, "terminal %s: %s", tile, why)
+			return nil, fail(api.CodeUnavailable, "terminal %s: %s", tile, why)
 		}
 		if list, err := r.Sessions.ListWithin(left); err == nil && !listed(list, tile) {
 			break
@@ -123,11 +160,26 @@ func (r *Router) relaunch(b *board.Board, tile string, launch session.Relaunch, 
 		r.reg.Mu.Unlock()
 		// Closed while its session was killed: its delete ended the agent session and bounced
 		// the queue; there is nothing to relaunch into.
-		return fail(api.CodeNotFound, "terminal %s was closed while it restarted: nothing was relaunched", tile)
+		return nil, fail(api.CodeNotFound, "terminal %s was closed while it restarted: nothing was relaunched", tile)
 	}
 	b.EndAgentSession(tile)
 	delete(r.pendingPrompts, tile)
-	err = b.RestartedAgent(tile, launch.Command, agent)
+	// Recorded as an API write (Board.Sending), with the reply that says it went, as the record
+	// leaves the tile: one easld couldn't send is refused, and nothing is relaunched, as when the
+	// record fails.
+	var result map[string]any
+	err = b.Sending(func() error {
+		if err := b.RestartedAgent(tile, launch.Command, agent); err != nil {
+			return err
+		}
+		result = restartResult(r.agentEntry(b.Objects()[tile], b), launch.Argv)
+		return nil
+	}, replyLine(rid, &result))
+	if err != nil {
+		r.reg.Mu.Unlock()
+		r.sessionFailed(b, terminal, "easld couldn't record its relaunch: "+err.Error())
+		return nil, err
+	}
 	cwd, _ := terminal.Props["cwd"].(string)
 	spawn := r.Owns.Request(b.ID(), tile, b.Root(), cwd, launch.Argv)
 	spawn.Merged = merged
@@ -135,19 +187,16 @@ func (r *Router) relaunch(b *board.Board, tile string, launch session.Relaunch, 
 		spawn.Env = cmuxEnv(spawn.Env, path, tile, b.ID())
 	}
 	r.reg.Mu.Unlock()
-	if err != nil {
-		return err
-	}
 	_, created, err := r.Sessions.Spawn(spawn)
 	switch {
 	case err != nil:
 		r.sessionFailed(b, terminal, "easld couldn't start its relaunch: "+err.Error())
-		return asFailure(err)
+		return nil, asFailure(err)
 	case !created:
-		return fail(api.CodeUnavailable, "terminal %s's session was started again before the relaunch could", tile)
+		return nil, fail(api.CodeUnavailable, "terminal %s's session was started again before the relaunch could", tile)
 	}
 	r.sessionStarted(b, terminal)
-	return nil
+	return result, nil
 }
 
 // unlistedWithin is how long a restart waits for zmx to stop listing the session it ended

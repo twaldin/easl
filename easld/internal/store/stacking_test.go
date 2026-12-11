@@ -48,7 +48,7 @@ func TestRawRepositoryMergeInputsMigrateBeforeBeingSavedAsFormat3(t *testing.T) 
 				t.Fatal(err)
 			}
 
-			s.Loading(existing.ID, common, adoptedAt)
+			opened(t, s, existing.ID, common)
 			merged := readStored(t, s, existing.ID)
 			var ids []string
 			var z []float64
@@ -80,7 +80,7 @@ func TestRawRepositoryMergeInputsMigrateBeforeBeingSavedAsFormat3(t *testing.T) 
 				t.Fatalf("merge changed the raw source backup: %v", err)
 			}
 			again := New(boards, time.Hour, nil)
-			again.Loading(existing.ID, common, adoptedAt)
+			opened(t, again, existing.ID, common)
 			if got := readStored(t, again, existing.ID); !reflect.DeepEqual(got.JSON(), merged.JSON()) {
 				t.Fatal("reopening migrated repository changed its saved state")
 			}

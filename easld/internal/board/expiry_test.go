@@ -136,7 +136,7 @@ func TestObjectExpiryPersistsAcrossRestartAndExpiresSynchronouslyOnOpen(t *testi
 	at := time.Now().Add(120 * time.Millisecond).UTC()
 	o, _ := b.Create(model.Note, map[string]any{"markdown": "closed"}, nil, "", "", Expiry{At: &at})
 	kept, _ := b.Create(model.Note, map[string]any{"markdown": "permanent"}, nil, "", "")
-	if err := first.Close(b.ID(), nil); err != nil {
+	if err := first.Close(b.ID(), nil, nil); err != nil {
 		first.Mu.Unlock()
 		t.Fatal(err)
 	}

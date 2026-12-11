@@ -104,8 +104,8 @@ func (r *Router) cmuxHandler(tile string) server.Handler {
 		defer r.reg.Mu.Unlock()
 		result, err := r.cmuxDispatch(tile, method, params)
 		if err != nil {
-			f := asFailure(err)
-			return cmuxFail(id, f.Code, f.Message)
+			// As the API answers it: a client's failure cut to the line (failureReply).
+			return failureReply(id, err)
 		}
 		return map[string]any{"id": id, "ok": true, "result": result}
 	}
@@ -165,8 +165,13 @@ func (r *Router) cmuxOpenSplit(tile string, params map[string]any) (map[string]a
 	if err != nil {
 		return nil, err
 	}
-	o, err := b.Create(model.Browser, props, nil, "", terminal.ID)
-	if err != nil {
+	// Created as an API write (Board.Sending): a page easld couldn't send is refused.
+	var o model.Object
+	if err := b.Sending(func() error {
+		var err error
+		o, err = b.Create(model.Browser, props, nil, "", terminal.ID)
+		return err
+	}, nil); err != nil {
 		return nil, err
 	}
 	return map[string]any{
@@ -260,7 +265,7 @@ func (r *Router) cmuxClose(tile string, params map[string]any) (map[string]any, 
 		} else {
 			delete(r.adopted, browser.ID)
 		}
-	} else if err := b.Delete(browser.ID, r.browserDriver(tile, browser, b)); err != nil {
+	} else if err := b.Sending(func() error { return b.Delete(browser.ID, r.browserDriver(tile, browser, b)) }, nil); err != nil {
 		return nil, err
 	}
 	return map[string]any{"surface_id": browser.ID, "workspace_id": b.ID()}, nil

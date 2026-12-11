@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/twaldin/easl/easld/internal/api"
+	"github.com/twaldin/easl/easld/internal/model"
 )
 
 type receiptClient struct {
@@ -135,14 +136,15 @@ func TestPromptReceiptsReserveBeforeDelegateAndNeverForwardQueries(t *testing.T)
 	if len(app.calls) != 0 {
 		t.Fatal("duplicate or receipt query forwarded")
 	}
-	original := map[string]any{"sent": true, "detail": map[string]any{"value": "original"}}
-	f.router.clients.Answer(app, map[string]any{"id": forwarded["id"], "ok": true, "result": original})
-	if result := receiptResult(t, receiptAwait(t, completed)); !reflect.DeepEqual(result, original) {
-		t.Fatalf("original success changed: %v", result)
+	f.router.clients.Answer(app, map[string]any{"id": forwarded["id"], "ok": true, "result": map[string]any{"sent": true, "waitable": true}})
+	original := receiptResult(t, receiptAwait(t, completed))
+	if original["delivery"] != "typed" || original["waitable"] != true || original["sent"] != nil {
+		t.Fatalf("original success isn't easld's typed answer: %v", original)
 	}
-	original["detail"].(map[string]any)["value"] = "mutated"
+	kept := model.Clone(original)
+	original["agent"].(map[string]any)["tile"] = "mutated"
 	cached := receiptResult(t, receiptRequest(f, receiptReconcile(params)))
-	if cached["detail"].(map[string]any)["value"] != "original" || len(app.calls) != 0 {
+	if !reflect.DeepEqual(cached, kept) || len(app.calls) != 0 {
 		t.Fatalf("cached result changed or query forwarded: %v", cached)
 	}
 }
@@ -233,10 +235,14 @@ func TestPromptReceiptsMetadataValidationAndReconcileRequirement(t *testing.T) {
 	}
 }
 
+// A delegate that may have typed keeps the composer's mentions queued and answers unknown; one
+// that answered its text went in answers typed, as easld measured it, whatever else its answer
+// held (a value easld couldn't send among it); a definite refusal withdraws them.
 func TestPromptReceiptsDelegateUncertaintyRetainsMentionsAndDefiniteRefusalWithdraws(t *testing.T) {
 	for _, outcome := range []string{"disconnect", "malformed", "nonfinite", "refused"} {
 		t.Run(outcome, func(t *testing.T) {
 			uncertain := outcome != "refused"
+			delivery := map[string]string{"disconnect": "unknown", "malformed": "unknown", "nonfinite": "typed"}[outcome]
 			f := newFixture(t)
 			tile := f.agentTerminal("", map[string]any{})
 			f.result("agent.report", map[string]any{"tile": tile, "kind": "omp", "state": "idle", "protocol": 1.0})
@@ -259,8 +265,8 @@ func TestPromptReceiptsDelegateUncertaintyRetainsMentionsAndDefiniteRefusalWithd
 			}
 			first := receiptAwait(t, completed)
 			if uncertain {
-				if result := receiptResult(t, first); result["delivery"] != "unknown" {
-					t.Fatalf("disconnect asserted refusal: %v", result)
+				if result := receiptResult(t, first); result["delivery"] != delivery {
+					t.Fatalf("%s answered %v, not delivery %s", outcome, result, delivery)
 				}
 			} else if code, message := errorOf(first); code != api.CodeUnavailable || message != "no terminal surface" {
 				t.Fatalf("definite delegate refusal changed: %v", first)

@@ -41,11 +41,14 @@ func (r *Router) surfaceCall(req any, c Conn) (any, bool) {
 	}
 	result, err := r.surface(method, params, c)
 	if err != nil {
-		return errorReply(id, asFailure(err)), true
+		return failureReply(id, err), true
 	}
 	return okReply(id, result), true
 }
 
+// surface is a surface.* call from c. A failure the drawing Mac answers goes to the caller as
+// await relays a client's (bounded): with its code and as much of its message as the line easld
+// can send on the stream's board has room for.
 func (r *Router) surface(method string, raw any, c Conn) (any, error) {
 	if err := checkParams(method, raw); err != nil {
 		return nil, err
@@ -61,7 +64,12 @@ func (r *Router) surface(method string, raw any, c Conn) (any, error) {
 	if method == "surface.stream" {
 		return r.openSurface(p, viewer)
 	}
-	return r.surfaces.Forward(viewer, method, p)
+	result, on, err := r.surfaces.Forward(viewer, method, p)
+	if err != nil && on != nil {
+		// MaxLine is set as the board opens, before any stream of it is.
+		return nil, &bounded{err, on.MaxLine}
+	}
+	return result, err
 }
 
 func (r *Router) openSurface(p map[string]any, viewer surfaces.Viewer) (any, error) {
@@ -91,7 +99,11 @@ func (r *Router) openSurface(p map[string]any, viewer surfaces.Viewer) (any, err
 	if drawer == nil {
 		return nil, r.drawingUnavailable(machine, host, b.ID(), "surface.stream")
 	}
-	return r.surfaces.Open(&r.reg.Mu, surfaces.Key{Board: b, Tile: id, Machine: machine}, viewer, hears, drawer, p)
+	result, err := r.surfaces.Open(&r.reg.Mu, surfaces.Key{Board: b, Tile: id, Machine: machine}, viewer, hears, drawer, p)
+	if err != nil {
+		return nil, &bounded{err, b.MaxLine}
+	}
+	return result, nil
 }
 
 func (r *Router) surfaceEnds(k surfaces.Key, drawer *clients.Client) surfaces.Ended {
@@ -234,7 +246,7 @@ func surfaceStreamID(p map[string]any) error {
 func surfaceInteger(p map[string]any, key string) error {
 	n, ok := p[key].(float64)
 	if !ok || n != math.Round(n) || n < 0 || n > maxSurfaceInteger {
-		return invalid("%s must be an integer from 0 to %d", key, maxSurfaceInteger)
+		return invalid("%s must be an integer from 0 to %d", key, int64(maxSurfaceInteger))
 	}
 	return nil
 }

@@ -1,13 +1,13 @@
 package board
 
 import (
+	"maps"
 	"sort"
 	"time"
 
 	"github.com/twaldin/easl/easld/internal/measure"
 	"github.com/twaldin/easl/easld/internal/model"
 	"github.com/twaldin/easl/easld/internal/question"
-	"github.com/twaldin/easl/easld/internal/store"
 )
 
 // maxExpiryWait is the longest the expiry timer sleeps; it checks again after.
@@ -64,12 +64,12 @@ func (b *Board) QuestionUpdate(id string, patch any, has bool, frame *model.Fram
 	if status == question.Open || frame != nil {
 		return fields, frame, nil
 	}
-	return fields, b.closedFrame(before, merged), nil
+	return fields, closedFrame(before, merged), nil
 }
 
 // closedFrame is Board.closedFrame: a closing question's frame: no taller than the closed tile
 // (at its zoom), where it was. Nil when it already is.
-func (b *Board) closedFrame(before model.Object, props map[string]any) *model.Frame {
+func closedFrame(before model.Object, props map[string]any) *model.Frame {
 	w, h := question.Size(props)
 	_, height := measure.Zoomed(w, h, measure.ZoomOf(props))
 	if !(height < before.Frame.H) {
@@ -119,8 +119,9 @@ func (b *Board) withdrawAnswer(id string) {
 		switch {
 		case len(left) == len(waiting):
 		case len(left) == 0:
-			delete(b.handoffs, terminal)
+			forget(b, b.handoffs, terminal)
 		default:
+			keep(b, b.handoffs, terminal)
 			b.handoffs[terminal] = left
 		}
 	}
@@ -149,11 +150,11 @@ func (b *Board) handoffStands(h Handoff) bool {
 
 // ExpireQuestions is Board.expireQuestions: open questions whose `expiresAt` is at or before now
 // become `expired`, frames shrunk as a closing question's are, written by the app itself (no undo
-// step). Returns their ids.
+// step), each as an API write (settle). Returns the ids of those expired.
 func (b *Board) ExpireQuestions(now time.Time) []string {
 	var due []string
 	for id, o := range b.objects {
-		if o.Type != model.Question {
+		if o.Type != model.Question || b.settleHeld[id].After(now) {
 			continue
 		}
 		spec := question.Read(o.Props)
@@ -162,6 +163,7 @@ func (b *Board) ExpireQuestions(now time.Time) []string {
 		}
 	}
 	sort.Strings(due)
+	expired := due[:0]
 	for _, id := range due {
 		before, ok := b.objects[id]
 		if !ok {
@@ -169,18 +171,23 @@ func (b *Board) ExpireQuestions(now time.Time) []string {
 		}
 		patch := map[string]any{"status": string(question.Expired)}
 		merged, _ := model.Merge(before.Props, patch).(map[string]any)
-		_, _ = b.Update(id, nil, b.closedFrame(before, merged), nil, patch, "", SystemActor)
+		if b.settle(id, now, func() error {
+			_, err := b.Update(id, nil, closedFrame(before, merged), nil, patch, "", SystemActor)
+			return err
+		}) {
+			expired = append(expired, id)
+		}
 	}
-	return due
+	return expired
 }
 
 // ArchiveQuestions is Board.archiveQuestions: closed questions whose archive deadline is at or
 // before now become archived. Status, answer and frame stay. Written by the app itself (no undo
-// step). Returns their ids.
+// step), each as an API write (settle). Returns the ids of those archived.
 func (b *Board) ArchiveQuestions(now time.Time) []string {
 	var due []string
 	for id, o := range b.objects {
-		if o.Type != model.Question {
+		if o.Type != model.Question || b.settleHeld[id].After(now) {
 			continue
 		}
 		if at, ok := question.Read(o.Props).ArchiveAt(o.UpdatedAt); ok && !at.After(now) {
@@ -188,32 +195,71 @@ func (b *Board) ArchiveQuestions(now time.Time) []string {
 		}
 	}
 	sort.Strings(due)
+	archived := due[:0]
 	for _, id := range due {
 		if _, ok := b.objects[id]; !ok {
 			continue
 		}
-		_, _ = b.Update(id, nil, nil, nil, map[string]any{"archived": true}, "", SystemActor)
+		if b.settle(id, now, func() error {
+			_, err := b.Update(id, nil, nil, nil, map[string]any{"archived": true}, "", SystemActor)
+			return err
+		}) {
+			archived = append(archived, id)
+		}
 	}
-	return due
+	return archived
 }
 
+// settleRetry is how long easld's own write that it couldn't send waits before it is tried again:
+// an object's deletion past its expires, an ask's expiry or archiving (settle, archiveDue), a
+// composer queue's expiry (ExpireComposerPrompts). A board held past the line isn't measured
+// again each time its timer fires.
+const settleRetry = time.Minute
+
+// settle writes easld's own change of object id, its deletion past its expires, an ask's expiry or
+// its archiving, as an API write (Sending), measured as any is, with all that follows from it
+// (arrows let go, groups refit): one that would leave a line easld can't send is left unwritten,
+// unheard, to be tried again once settleRetry has passed. Whether it was written.
+func (b *Board) settle(id string, now time.Time, write func() error) bool {
+	if err := b.Sending(write, nil); err != nil {
+		b.hold(id, now)
+		return false
+	}
+	delete(b.settleHeld, id)
+	return true
+}
+
+// hold leaves easld's own write of object id that it couldn't send until settleRetry after now.
+func (b *Board) hold(id string, now time.Time) {
+	if b.settleHeld == nil {
+		b.settleHeld = map[string]time.Time{}
+	}
+	b.settleHeld[id] = now.Add(settleRetry)
+}
+
+// ExpireObjects deletes the objects whose expires is at or before now, written by easld itself (no
+// undo step), each as an API write (settle) with its follow tiles, the arrows it lets go and the
+// groups it refits. Returns the ids of those deleted.
 func (b *Board) ExpireObjects(now time.Time) []string {
 	var due []string
 	for id, o := range b.objects {
-		if o.Expires != nil && !o.Expires.After(now) {
+		if o.Expires != nil && !o.Expires.After(now) && !b.settleHeld[id].After(now) {
 			due = append(due, id)
 		}
 	}
 	sort.Strings(due)
-	_ = b.unrecorded(func() error {
-		for _, id := range due {
-			if _, ok := b.objects[id]; ok {
-				_ = b.delete(id, "", SystemActor)
-			}
+	deleted := due[:0]
+	for _, id := range due {
+		if _, ok := b.objects[id]; !ok {
+			continue
 		}
-		return nil
-	})
-	return due
+		if b.settle(id, now, func() error {
+			return b.unrecorded(func() error { return b.delete(id, "", SystemActor) })
+		}) {
+			deleted = append(deleted, id)
+		}
+	}
+	return deleted
 }
 
 // ScheduleQuestionExpiry requires callers to hold Lock while changing the schedule.
@@ -227,8 +273,14 @@ func (b *Board) scheduleQuestionExpiry(now time.Time) {
 	var next time.Time
 	found := false
 	for _, o := range b.objects {
-		if o.Expires != nil && (!found || o.Expires.Before(next)) {
-			next, found = *o.Expires, true
+		if o.Expires != nil {
+			at := *o.Expires
+			if held := b.settleHeld[o.ID]; held.After(at) {
+				at = held
+			}
+			if !found || at.Before(next) {
+				next, found = at, true
+			}
 		}
 		if o.Type != model.Question {
 			continue
@@ -243,8 +295,16 @@ func (b *Board) scheduleQuestionExpiry(now time.Time) {
 		} else {
 			at, due = spec.ArchiveAt(o.UpdatedAt)
 		}
+		if held := b.settleHeld[o.ID]; held.After(at) {
+			at = held
+		}
 		if due && (!found || at.Before(next)) {
 			next, found = at, true
+		}
+	}
+	for id := range b.settleHeld {
+		if _, ok := b.objects[id]; !ok {
+			delete(b.settleHeld, id)
 		}
 	}
 	if !found || b.Lock == nil {
@@ -278,21 +338,51 @@ func (b *Board) StopQuestionExpiry() {
 	}
 }
 
-// scrubDueQuestions archives stored closed questions already past their archive deadline, before
-// a live board or its history exists. Only the flag changes.
-func scrubDueQuestions(snapshot *store.Snapshot, now time.Time) bool {
-	changed := false
-	for i := range snapshot.Objects {
-		object := &snapshot.Objects[i]
-		if object.Type != model.Question {
+// dueArchives is the closed asks already past their archive deadline at now, sorted.
+func (b *Board) dueArchives(now time.Time) []string {
+	var due []string
+	for id, o := range b.objects {
+		if o.Type != model.Question {
 			continue
 		}
-		at, ok := question.Read(object.Props).ArchiveAt(object.UpdatedAt)
-		if !ok || at.After(now) {
-			continue
+		if at, ok := question.Read(o.Props).ArchiveAt(o.UpdatedAt); ok && !at.After(now) {
+			due = append(due, id)
 		}
-		object.Props["archived"] = true
-		changed = true
 	}
-	return changed
+	sort.Strings(due)
+	return due
+}
+
+// archiveStored archives ask id as a board file opening does (archiveDue): the flag alone, with
+// no revision, stamp or step. Inside a write running (Sending), it is kept to be put back.
+func (b *Board) archiveStored(id string) {
+	o := b.objects[id]
+	b.touch(id)
+	was := o
+	o.Props = maps.Clone(o.Props)
+	o.Props["archived"] = true
+	b.indexed(&was, &o)
+	b.objects[id] = o
+	b.edits++
+}
+
+// archiveDue archives the closed asks already past their archive deadline as the board opens,
+// before anything is said of it: the flag alone, with no revision, stamp or step, the groups around
+// them refit as a board file loads them (refitStored). Each is an API write (Sending): one that
+// would leave a line easld can't send is left to ArchiveQuestions once settleRetry has passed.
+// Whether any was archived.
+func (b *Board) archiveDue(now time.Time) bool {
+	archived := false
+	for _, id := range b.dueArchives(now) {
+		if err := b.Sending(func() error {
+			b.archiveStored(id)
+			b.refitStored()
+			return nil
+		}, nil); err != nil {
+			b.hold(id, now)
+			continue
+		}
+		archived = true
+	}
+	return archived
 }

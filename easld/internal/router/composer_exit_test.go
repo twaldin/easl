@@ -133,7 +133,7 @@ func TestComposerSubmissionWaitsForItsTurnInsteadOfThePreviousDone(t *testing.T)
 			}
 			app := &scriptedClient{router: f.router, replies: []map[string]any{{"ok": true, "result": map[string]any{"sent": true}}}}
 			attachApp(f, app, map[string]any{"serves": []any{"agent.prompt"}})
-			if got := f.result("agent.prompt", map[string]any{"target": tile, "text": "next turn", "composer": true}); got["sent"] != true {
+			if got := f.result("agent.prompt", map[string]any{"target": tile, "text": "next turn", "composer": true}); got["delivery"] != "typed" {
 				t.Fatalf("submission result %v", got)
 			}
 			waiting := &conn{}

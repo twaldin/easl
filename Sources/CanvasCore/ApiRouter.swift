@@ -633,6 +633,9 @@ public final class ApiRouter {
     /// that guessed (`delta` for `dx`/`dy`) can correct itself from the error alone.
     static func checkParams(_ method: String, _ params: JSONValue) throws {
         guard let spec = ApiParams.methods[method], let given = params.object else { return }
+        if method == "object.update", given["board"] != nil || given["opening"] != nil {
+            throw Failure("invalid_params", "object.update on the Mac host does not accept board or opening")
+        }
         let unknown = given.keys.filter { !spec.accepted.contains($0) }.sorted()
         let missing = spec.required.filter { given[$0] == nil || given[$0] == .null }
         if spec.accepted.contains("overlap"), let overlap = given["overlap"], overlap != .string("allow") {

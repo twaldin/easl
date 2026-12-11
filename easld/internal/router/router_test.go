@@ -446,7 +446,7 @@ func TestBatchSimulationMergesHTMLState(t *testing.T) {
 }
 
 func TestHTMLSummaryWithoutStateKeepsExistingFormat(t *testing.T) {
-	o := summarized(model.Object{Type: model.HTML, Props: map[string]any{"html": "hello"}})
+	o := board.Summarized(model.Object{Type: model.HTML, Props: map[string]any{"html": "hello"}})
 	if o.Props["html"] != "(5 bytes, use object.get)" {
 		t.Fatalf("stateless summary = %v", o.Props)
 	}

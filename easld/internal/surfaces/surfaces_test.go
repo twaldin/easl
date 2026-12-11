@@ -180,7 +180,7 @@ func (r *relay) forward(viewer *link, method string, params map[string]any, answ
 	r.t.Helper()
 	done := make(chan outcome, 1)
 	go func() {
-		result, err := r.reg.Forward(viewer, method, params)
+		result, _, err := r.reg.Forward(viewer, method, params)
 		done <- outcome{result, err}
 	}()
 	select {
@@ -330,7 +330,7 @@ func TestAnEndedStreamHearsAndTakesNothingMore(t *testing.T) {
 
 	stopped := make(chan outcome, 1)
 	go func() {
-		result, err := r.reg.Forward(viewer, "surface.stop", map[string]any{"stream": "str_2"})
+		result, _, err := r.reg.Forward(viewer, "surface.stop", map[string]any{"stream": "str_2"})
 		stopped <- outcome{result, err}
 	}()
 	request := r.drawer.request(t)

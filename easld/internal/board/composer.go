@@ -2,6 +2,8 @@ package board
 
 import (
 	"log"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -153,7 +155,6 @@ func AnswersAsPrompt(terminal model.Object) bool {
 // QueueComposerPrompt queues text for terminal before it is typed. viewer "" is this
 // process's own composer (easld has none). Origins stay parallel to the copies.
 func (b *Board) QueueComposerPrompt(text, terminal string, mentions []model.Mention, answer bool, viewer string, now time.Time) string {
-	b.ExpireComposerPrompts(now)
 	copies := []model.Mention{}
 	origins := []string{}
 	if !answer {
@@ -178,6 +179,7 @@ func (b *Board) QueueComposerPrompt(text, terminal string, mentions []model.Ment
 	if b.composerPrompts == nil {
 		b.composerPrompts = map[string][]ComposerPrompt{}
 	}
+	b.keepQueue(terminal)
 	b.composerPrompts[terminal] = append(b.composerPrompts[terminal], prompt)
 	b.scheduleComposerExpiry()
 	return prompt.ID
@@ -199,6 +201,7 @@ func (b *Board) WithdrawComposerPrompt(id string) {
 		if !found {
 			continue
 		}
+		b.keepQueue(terminal)
 		if len(kept) == 0 {
 			delete(b.composerPrompts, terminal)
 		} else {
@@ -210,7 +213,6 @@ func (b *Board) WithdrawComposerPrompt(id string) {
 }
 
 func (b *Board) claimComposerPrompt(caller, submitted string, now time.Time) *ComposerPrompt {
-	b.ExpireComposerPrompts(now)
 	queue := b.composerPrompts[caller]
 	if len(queue) == 0 {
 		return nil
@@ -218,6 +220,10 @@ func (b *Board) claimComposerPrompt(caller, submitted string, now time.Time) *Co
 	folded := Fold(submitted)
 	index := -1
 	for i, prompt := range queue {
+		settled, over := prompt.expiration(now)
+		if settled || over {
+			continue
+		}
 		if prompt.claimedBy(folded) {
 			index = i
 			break
@@ -233,7 +239,8 @@ func (b *Board) claimComposerPrompt(caller, submitted string, now time.Time) *Co
 	}
 	found := queue[index]
 	if len(found.Mentions) == 0 {
-		queue = append(queue[:index], queue[index+1:]...)
+		queue = append(queue[:index:index], queue[index+1:]...)
+		b.keepQueue(caller)
 		if len(queue) == 0 {
 			delete(b.composerPrompts, caller)
 		} else {
@@ -259,47 +266,77 @@ func (b *Board) ComposerAgentReported(tile, state string, now time.Time) {
 	changed := false
 	for i := range queue {
 		if queue[i].Answer && queue[i].AnswerSettledAt == nil {
+			if !changed {
+				// A copy, so that what a write running journaled (keep) keeps its own.
+				queue = slices.Clone(queue)
+			}
 			settled := now
 			queue[i].AnswerSettledAt = &settled
 			changed = true
 		}
 	}
 	if changed {
+		b.keepQueue(tile)
 		b.composerPrompts[tile] = queue
 		b.scheduleComposerExpiry()
 	}
 }
 
-// ExpireComposerPrompts drops answers past their grace and returns prompts past the cap.
+func (p ComposerPrompt) expiration(now time.Time) (settled, over bool) {
+	return p.AnswerSettledAt != nil && now.Sub(*p.AnswerSettledAt) > composerAnswerGrace,
+		now.Sub(p.QueuedAt) > composerLifetime
+}
+
+// ExpireComposerPrompts is the composer timer's expiry: each terminal's queue (expireComposerQueue)
+// as an API write (Sending) of its own, measured as the exit sweep's return is: a queue whose
+// return would leave a line easld can't send stays as it is, to be tried again once settleRetry
+// has passed.
 func (b *Board) ExpireComposerPrompts(now time.Time) {
-	if b.composerPrompts == nil {
-		return
-	}
-	for terminal, queue := range b.composerPrompts {
-		var left []ComposerPrompt
-		var expired []ComposerPrompt
-		for _, prompt := range queue {
-			settled := prompt.AnswerSettledAt != nil && now.Sub(*prompt.AnswerSettledAt) > composerAnswerGrace
-			over := now.Sub(prompt.QueuedAt) > composerLifetime
-			if settled || over {
-				if over && !settled {
-					expired = append(expired, prompt)
-				}
-				continue
-			}
-			left = append(left, prompt)
-		}
-		if len(left) == len(queue) {
+	for _, terminal := range slices.Sorted(maps.Keys(b.composerPrompts)) {
+		if b.composerHeld[terminal].After(now) {
 			continue
 		}
-		if len(left) == 0 {
-			delete(b.composerPrompts, terminal)
-		} else {
-			b.composerPrompts[terminal] = left
+		if err := b.Sending(func() error {
+			b.expireComposerQueue(terminal, now)
+			return nil
+		}, nil); err != nil {
+			if b.composerHeld == nil {
+				b.composerHeld = map[string]time.Time{}
+			}
+			b.composerHeld[terminal] = now.Add(settleRetry)
+			continue
 		}
-		b.returnComposer(expired, terminal)
+		delete(b.composerHeld, terminal)
 	}
 	b.scheduleComposerExpiry()
+}
+
+// expireComposerQueue drops terminal's answers past their grace and returns its prompts past the
+// cap to their viewers.
+func (b *Board) expireComposerQueue(terminal string, now time.Time) {
+	queue := b.composerPrompts[terminal]
+	var left []ComposerPrompt
+	var expired []ComposerPrompt
+	for _, prompt := range queue {
+		settled, over := prompt.expiration(now)
+		if settled || over {
+			if over && !settled {
+				expired = append(expired, prompt)
+			}
+			continue
+		}
+		left = append(left, prompt)
+	}
+	if len(left) == len(queue) {
+		return
+	}
+	b.keepQueue(terminal)
+	if len(left) == 0 {
+		delete(b.composerPrompts, terminal)
+	} else {
+		b.composerPrompts[terminal] = left
+	}
+	b.returnComposer(expired, terminal)
 }
 
 // CommitComposerPrompts removes delivered copies and emits submitted for each
@@ -312,6 +349,7 @@ func (b *Board) CommitComposerPrompts(ids []string) int {
 	type key struct{ viewer, terminal string }
 	batched := map[key][]string{}
 	for terminal, queue := range b.composerPrompts {
+		was := count
 		var left []ComposerPrompt
 		for _, prompt := range queue {
 			before := len(prompt.Mentions)
@@ -339,6 +377,10 @@ func (b *Board) CommitComposerPrompts(ids []string) int {
 				left = append(left, prompt)
 			}
 		}
+		if count == was {
+			continue
+		}
+		b.keepQueue(terminal)
 		if len(left) == 0 {
 			delete(b.composerPrompts, terminal)
 		} else {
@@ -378,9 +420,18 @@ func (b *Board) DropComposerPrompts(terminal string) {
 	if !ok {
 		return
 	}
+	b.keepQueue(terminal)
 	delete(b.composerPrompts, terminal)
 	b.returnComposer(queue, terminal)
 	b.scheduleComposerExpiry()
+}
+
+// returnComposerPrompts returns every terminal's undrained prompts to their viewers
+// (DropComposerPrompts): the board closes.
+func (b *Board) returnComposerPrompts() {
+	for _, terminal := range slices.Sorted(maps.Keys(b.composerPrompts)) {
+		b.DropComposerPrompts(terminal)
+	}
 }
 
 // ForgetComposerPrompts drops mentions of a deleted object (those origins are returned)
@@ -388,6 +439,7 @@ func (b *Board) DropComposerPrompts(terminal string) {
 func (b *Board) ForgetComposerPrompts(id string) {
 	for terminal, queue := range b.composerPrompts {
 		left := make([]ComposerPrompt, len(queue))
+		dropped := false
 		for i, prompt := range queue {
 			var keptM []model.Mention
 			var keptO []string
@@ -398,6 +450,7 @@ func (b *Board) ForgetComposerPrompts(id string) {
 					origin = prompt.Origins[j]
 				}
 				if contains(model.MentionObjects(mention.Target), id) {
+					dropped = true
 					if origin != "" {
 						gone = append(gone, origin)
 					}
@@ -413,7 +466,10 @@ func (b *Board) ForgetComposerPrompts(id string) {
 				b.noteComposer(composerReturned, prompt.Viewer, terminal, gone)
 			}
 		}
-		b.composerPrompts[terminal] = left
+		if dropped {
+			b.keepQueue(terminal)
+			b.composerPrompts[terminal] = left
+		}
 	}
 	b.DropComposerPrompts(id)
 }
@@ -435,14 +491,20 @@ func (b *Board) noteComposer(kind composerKind, viewer, terminal string, ids []s
 	if viewer == "" {
 		return
 	}
+	keepValue(b, &b.composerNotices)
 	b.composerNotices = append(b.composerNotices, composerNotice{kind: kind, viewer: viewer, terminal: terminal, ids: append([]string(nil), ids...)})
 	b.flushComposerNotices()
 }
 
+// flushComposerNotices turns the notices of the steps closed into receipts, announced at once or,
+// inside a write running (Sending), as it is let go: board.get is measured with them, and they go
+// with it should it be refused.
 func (b *Board) flushComposerNotices() {
 	if b.history.isOpen() || len(b.composerNotices) == 0 {
 		return
 	}
+	keepValue(b, &b.composerNotices)
+	b.keepReceipts()
 	due := b.composerNotices
 	b.composerNotices = nil
 	for _, notice := range due {
@@ -457,12 +519,11 @@ func (b *Board) flushComposerNotices() {
 		receipt := map[string]any{"receipt": model.NewID("crp"), "event": name, "viewer": notice.viewer, "terminal": notice.terminal, "ids": ids}
 		b.composerReceipts = append(b.composerReceipts, receipt)
 		if len(b.composerReceipts) > 2000 {
-			copy(b.composerReceipts, b.composerReceipts[len(b.composerReceipts)-2000:])
-			clear(b.composerReceipts[2000:])
-			b.composerReceipts = b.composerReceipts[:2000]
+			b.composerReceipts = slices.Clone(b.composerReceipts[len(b.composerReceipts)-2000:])
 		}
 		b.emit(name, receipt)
 	}
+	b.receiptsLen = -1
 }
 
 func (b *Board) ComposerReceipts(viewer string) []map[string]any {
@@ -485,7 +546,8 @@ func (b *Board) scheduleComposerExpiry() {
 	}
 	var next time.Time
 	found := false
-	for _, queue := range b.composerPrompts {
+	for terminal, queue := range b.composerPrompts {
+		held := b.composerHeld[terminal]
 		for _, prompt := range queue {
 			due := prompt.QueuedAt.Add(composerLifetime)
 			if prompt.AnswerSettledAt != nil {
@@ -494,9 +556,18 @@ func (b *Board) scheduleComposerExpiry() {
 					due = grace
 				}
 			}
+			if held.After(due) {
+				due = held
+			}
 			if !found || due.Before(next) {
 				next, found = due, true
 			}
+		}
+	}
+	// A queue a write running took may come back as it is put back: its hold stays till then.
+	for terminal := range b.composerHeld {
+		if _, queued := b.composerPrompts[terminal]; !queued && b.tx == nil {
+			delete(b.composerHeld, terminal)
 		}
 	}
 	if !found {
@@ -530,34 +601,4 @@ func (b *Board) StopComposerExpiry() {
 		b.composerExpiry.Stop()
 		b.composerExpiry = nil
 	}
-}
-
-func cloneComposerPrompts(in map[string][]ComposerPrompt) map[string][]ComposerPrompt {
-	if in == nil {
-		return nil
-	}
-	out := make(map[string][]ComposerPrompt, len(in))
-	for terminal, queue := range in {
-		copied := make([]ComposerPrompt, len(queue))
-		for i, prompt := range queue {
-			copied[i] = prompt
-			copied[i].Mentions = append([]model.Mention(nil), prompt.Mentions...)
-			copied[i].Origins = append([]string(nil), prompt.Origins...)
-			if prompt.AnswerSettledAt != nil {
-				settled := *prompt.AnswerSettledAt
-				copied[i].AnswerSettledAt = &settled
-			}
-		}
-		out[terminal] = copied
-	}
-	return out
-}
-
-func cloneComposerNotices(in []composerNotice) []composerNotice {
-	out := make([]composerNotice, len(in))
-	for i, notice := range in {
-		out[i] = notice
-		out[i].ids = append([]string(nil), notice.ids...)
-	}
-	return out
 }

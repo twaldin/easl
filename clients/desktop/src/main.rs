@@ -1,3 +1,5 @@
+mod answering;
+mod clipboard;
 mod ink;
 mod palette;
 mod viewer;
@@ -126,7 +128,7 @@ fn main() -> ExitCode {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("easl · Read-only board".into()),
+                    title: Some("easl · Board".into()),
                     ..Default::default()
                 }),
                 ..Default::default()

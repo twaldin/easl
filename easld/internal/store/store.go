@@ -1,18 +1,21 @@
 package store
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/twaldin/easl/easld/internal/metrics"
@@ -42,14 +45,8 @@ type Store struct {
 	writeMu sync.Mutex
 	written map[string]uint64 // per board, the number of the snapshot on disk
 
-	// pathBoards are the stored boards of directories outside git (path-keyed), id → root, read
-	// when a repository's board first loads (Loading); nil until read. Used under lock.
-	pathBoards map[string]string
-	// legacyStored: the store held a legacy per-branch board (no `repo`, an id other than its
-	// root's PathID) when pathBoards was read. Used under lock.
-	legacyStored bool
-	// loaded is every board Loading was told of: never merged away while it may be open (its
-	// next save would bring its file back). Used under lock.
+	// loaded is the boards currently open, guarded by lock. Moving one would let its
+	// next save bring back the file we moved.
 	loaded map[string]bool
 }
 
@@ -59,14 +56,30 @@ type pendingSave struct {
 }
 
 // New opens (and creates) a store directory. lock is held while a debounced save takes its
-// snapshot: the lock the boards are changed under. Temporary files a crashed save left behind
-// are removed: one easld at a time uses a home (its instance lock), so none is being written.
+// snapshot: the lock the boards are changed under. Temporary files a crashed save left behind,
+// in the store (a board's) or in BackupFolder (a ledger staged or a pending run written there),
+// are removed, and no other file (isSaveTemp): one easld at a time uses a home (its instance
+// lock), so none is being written. BackupFolder is looked in only when it is a folder, not a
+// symbolic link to one (os.Lstat): easld removes nothing wherever such a link points.
 func New(dir string, debounce time.Duration, lock sync.Locker) *Store {
 	_ = os.MkdirAll(dir, 0o755)
-	if entries, err := os.ReadDir(dir); err == nil {
+	backups := filepath.Join(dir, BackupFolder)
+	folders := []string{dir}
+	if info, err := os.Lstat(backups); err == nil && info.IsDir() {
+		folders = append(folders, backups)
+	}
+	for _, folder := range folders {
+		entries, err := os.ReadDir(folder)
+		if err != nil {
+			log.Printf("easld: can't list %s for startup temp cleanup: %v", folder, err)
+			continue
+		}
 		for _, e := range entries {
-			if isSaveTemp(e.Name()) {
-				os.Remove(filepath.Join(dir, e.Name()))
+			if e.Type().IsRegular() && isSaveTemp(e.Name(), folder == backups) {
+				path := filepath.Join(folder, e.Name())
+				if err := remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+					log.Printf("easld: can't remove startup temp file %s: %v", path, err)
+				}
 			}
 		}
 	}
@@ -94,17 +107,104 @@ func (e *Unreadable) Error() string {
 	return fmt.Sprintf("board file %s can't be read (%v); it is left as it is", e.Path, e.Err)
 }
 
-// Read decodes a stored board: nil and no error when there is none, an *Unreadable error when
-// there is one easld can't open.
-func (s *Store) Read(id string) (*Snapshot, error) {
-	path := s.Path(id)
-	data, err := os.ReadFile(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
+type boardFileVersion struct {
+	entry, target fileStamp
+}
+
+func (v boardFileVersion) matches(path string) bool {
+	entry, err := stampAt(path, false)
+	if err != nil || entry != v.entry {
+		return false
+	}
+	if v.entry == v.target {
+		return true
+	}
+	target, err := stampAt(path, true)
+	return err == nil && target == v.target
+}
+
+// openBoardFile follows symlinks to regular files without waiting on a FIFO.
+func openBoardFile(path string, version *boardFileVersion) (*os.File, fs.FileInfo, error) {
+	if version != nil {
+		entry, err := stampAt(path, false)
+		if err != nil {
+			return nil, nil, err
+		}
+		version.entry = entry
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			// Open also reports ENOENT when the name is a dangling symlink.
+			if _, lerr := os.Lstat(path); lerr == nil {
+				return nil, nil, errNotRegular
+			} else {
+				return nil, nil, lerr
+			}
+		}
+		return nil, nil, err
+	}
+	info, err := f.Stat()
+	if err == nil && !info.Mode().IsRegular() {
+		err = errNotRegular
+	}
+	if err == nil && version != nil {
+		version.target, err = stampOf(f)
 	}
 	if err != nil {
-		return nil, &Unreadable{Path: path, Err: err}
+		f.Close()
+		return nil, nil, err
 	}
+	return f, info, nil
+}
+
+func readBoardFile(path string, version *boardFileVersion) ([]byte, error) {
+	f, info, err := openBoardFile(path, version)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	var data bytes.Buffer
+	data.Grow(int(min(info.Size(), 1<<30)) + bytes.MinRead)
+	if _, err := data.ReadFrom(f); err != nil {
+		return nil, err
+	}
+	if version != nil && !version.matches(path) {
+		return nil, errors.New("file changed while being read")
+	}
+	return data.Bytes(), nil
+}
+
+// Read decodes a stored board: nil and no error when there is none, an *Unreadable error when
+// there is one easld can't open, a file that isn't a regular file (readBoardFile) too, or one
+// holding another board than id: a board opened from it would be that board, which no call
+// naming it finds open.
+func (s *Store) Read(id string) (*Snapshot, error) {
+	snap, _, err := s.read(id, nil)
+	return snap, err
+}
+
+// read is Read, and the bytes of the file the board was read from.
+func (s *Store) read(id string, version *boardFileVersion) (*Snapshot, []byte, error) {
+	path := s.Path(id)
+	data, err := readBoardFile(path, version)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil, nil
+	}
+	if err != nil {
+		return nil, nil, &Unreadable{Path: path, Err: err}
+	}
+	snap, err := decodeStoredBoard(path, data)
+	if err != nil {
+		return nil, nil, err
+	}
+	if snap.ID != id {
+		return nil, nil, &Unreadable{Path: path, Err: fmt.Errorf("it holds board %s, not board %s", snap.ID, id)}
+	}
+	return snap, data, nil
+}
+
+func decodeStoredBoard(path string, data []byte) (*Snapshot, error) {
 	snap, err := DecodeSnapshot(data)
 	if err != nil {
 		return nil, &Unreadable{Path: path, Err: err}
@@ -171,6 +271,11 @@ func (s *Store) Cancel(id string) {
 	}
 }
 
+// MarkClosed lets later opens adopt a board that no longer has a live writer. The caller holds lock.
+func (s *Store) MarkClosed(id string) {
+	delete(s.loaded, id)
+}
+
 // Write saves a snapshot now, atomically (BoardStore.save). The caller holds the store's lock,
 // which snap was taken under. A snapshot that can't be encoded (NaN or infinity) leaves the
 // file as it was, as the app's save does when JSONEncoder throws.
@@ -186,18 +291,66 @@ func (s *Store) save(snap *Snapshot, n uint64) error {
 		return err
 	}
 	metrics.Shared.Record("save.encode", metrics.Since(start), 0)
+	return s.saveData(snap.ID, data, n, nil)
+}
+
+// saveData writes snapshot number n unless a later one is on disk already. If provided, check
+// validates the destination after staging, immediately before replacement.
+func (s *Store) saveData(id string, data []byte, n uint64, check func() error) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	if n <= s.written[snap.ID] {
+	if n <= s.written[id] {
 		return nil
 	}
-	start = time.Now()
-	if err := writeAtomic(s.Path(snap.ID), data); err != nil {
+	start := time.Now()
+	path := s.Path(id)
+	tmp, err := stageAtomic(path, data)
+	if err != nil {
+		return err
+	}
+	if check != nil {
+		if err := check(); err != nil {
+			os.Remove(tmp)
+			return err
+		}
+	}
+	if err := replaceStaged(tmp, path); err != nil {
 		return err
 	}
 	metrics.Shared.Record("save.write", metrics.Since(start), len(data))
-	s.written[snap.ID] = n
+	s.written[id] = n
 	return nil
+}
+
+// create is saveData of a board whose file the store doesn't hold: data staged as writeAtomic
+// stages it, then linked to the board's file, which never replaces a file there (a board restored
+// since easld looked for one), and fails, that file left as it is. written is whether the board's
+// file holds data: once it does, the staged file's name is removed, and a removal that fails is
+// the error, the board written (its next start removes the staged file, isSaveTemp).
+func (s *Store) create(id string, data []byte, n uint64) (written bool, err error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	path := s.Path(id)
+	tmp, err := stageAtomic(path, data)
+	if err != nil {
+		return false, err
+	}
+	err = link(tmp, path)
+	removed := remove(tmp)
+	if errors.Is(err, fs.ErrExist) {
+		err = fmt.Errorf("board %s's own file %s was made since the opening looked for it: easld leaves it as it is, and writes nothing in its place", id, path)
+	}
+	if err != nil {
+		if removed != nil {
+			err = errors.Join(err, fmt.Errorf("the file the board was staged in, %s, can't be removed (%w)", tmp, removed))
+		}
+		return false, err
+	}
+	s.written[id] = max(s.written[id], n)
+	if removed != nil {
+		return true, fmt.Errorf("board %s's own file %s is written, but the file it was staged in, %s, can't be removed (%w); easld removes it as it next starts", id, path, tmp, removed)
+	}
+	return true, nil
 }
 
 // Flush writes every pending save now and waits for saves already under way (shutdown). It
@@ -226,12 +379,22 @@ func (s *Store) Flush() {
 // writeAtomic replaces path with data as Data.write(options: .atomic) does: a temporary file
 // beside it (mode 0666 less the umask, as Foundation creates it), synced, then renamed over.
 func writeAtomic(path string, data []byte) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	tmp, err := stageAtomic(path, data)
+	if err != nil {
 		return err
+	}
+	return replaceStaged(tmp, path)
+}
+
+// stageAtomic is writeAtomic up to its rename: data in a temporary file beside path, synced; the
+// file's name. One that fails leaves nothing behind.
+func stageAtomic(path string, data []byte) (string, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return "", err
 	}
 	var tmp *os.File
 	for {
-		var suffix [6]byte
+		var suffix [tempDigits / 2]byte
 		rand.Read(suffix[:])
 		name := filepath.Join(filepath.Dir(path), saveTempPrefix(filepath.Base(path))+hex.EncodeToString(suffix[:]))
 		f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o666)
@@ -239,34 +402,104 @@ func writeAtomic(path string, data []byte) error {
 			continue
 		}
 		if err != nil {
-			return err
+			return "", err
 		}
 		tmp = f
 		break
 	}
 	_, err := tmp.Write(data)
 	if err == nil {
-		err = tmp.Sync()
+		err = fsync(tmp)
 	}
 	if closeErr := tmp.Close(); err == nil {
 		err = closeErr
 	}
-	if err == nil {
-		err = os.Rename(tmp.Name(), path)
-	}
 	if err != nil {
 		os.Remove(tmp.Name())
+		return "", err
+	}
+	return tmp.Name(), nil
+}
+
+// replaceStaged renames tmp, a file stageAtomic staged, over path; tmp is removed if that fails.
+func replaceStaged(tmp, path string) error {
+	err := rename(tmp, path)
+	if err != nil {
+		os.Remove(tmp)
 	}
 	return err
 }
 
-// saveTempPrefix starts the name of a save's temporary file for the file named base.
+// syncDir makes what was renamed, linked or unlinked in dir durable: a rename that must land
+// before a file moves (a pending run's) is on disk when the move starts, and a file's link into
+// BackupFolder before the file leaves the store.
+func syncDir(dir string) error {
+	f, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	err = fsync(f)
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	return err
+}
+
+// rename is os.Rename, for every file the store puts in place (replaceStaged), link os.Link, for
+// every file it moves or puts in place without replacing another (Store.move, Store.create),
+// remove os.Remove, for the file a board's own file was staged in once it is linked into place
+// (Store.create), stale pending runs and startup cleanup, and fsync (*os.File).Sync, for files
+// and directories: a test fails one as a file system can (EBUSY on a mount point, EIO
+// from a disk, EACCES). openFile is os.OpenFile, for every file the store reads through no
+// symbolic link (openRegular): a test changes the store as one opens, as another process can.
+var (
+	rename   = os.Rename
+	link     = os.Link
+	remove   = os.Remove
+	fsync    = (*os.File).Sync
+	openFile = os.OpenFile
+)
+
+// tempDigits is how many lowercase hex digits (random) end the name of a save's temporary file.
+const tempDigits = 12
+
+// saveTempPrefix starts the name of a save's temporary file for the file named base; tempDigits
+// lowercase hex digits end it.
 func saveTempPrefix(base string) string { return "." + base + ".tmp-" }
 
-// isSaveTemp is whether a store entry is a save's temporary file: `.<id>.json.tmp-<hex>`.
-func isSaveTemp(name string) bool {
-	head, _, found := strings.Cut(name, ".json.tmp-")
-	return found && strings.HasPrefix(head, ".")
+// stagedBase is the name of the file a save's temporary file named name was made for: name is
+// saveTempPrefix of it and tempDigits lowercase hex digits, exactly, or ok is false.
+func stagedBase(name string) (base string, ok bool) {
+	end := len(name) - tempDigits - len(".tmp-")
+	if end < 2 || name[0] != '.' || name[end:end+len(".tmp-")] != ".tmp-" {
+		return "", false
+	}
+	for _, c := range name[end+len(".tmp-"):] {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return "", false
+		}
+	}
+	return name[1:end], true
+}
+
+// isSaveTemp is whether name, a file in the store (backups false) or in BackupFolder (backups
+// true), is a temporary file a save makes there (stagedBase): of a board's file, `<id>.json`, in
+// the store; of LedgerFile or of a pending run, `<id>.pending.json`, in BackupFolder; id a board
+// id as easld gives one (isBoardID).
+func isSaveTemp(name string, backups bool) bool {
+	base, ok := stagedBase(name)
+	if !ok {
+		return false
+	}
+	if backups && base == LedgerFile {
+		return true
+	}
+	suffix := ".json"
+	if backups {
+		suffix = pendingSuffix
+	}
+	id, ok := strings.CutSuffix(base, suffix)
+	return ok && isBoardID(id)
 }
 
 // Stored is a board as stored on disk, whether or not it is open (BoardStore.Stored).
@@ -281,10 +514,9 @@ type Stored struct {
 	HasRepo     bool
 }
 
-// List is every readable board file in the store, sorted by id.
+// List is every board the store's readable files hold, one for each (listBoards), sorted by id.
 func (s *Store) List() []Stored {
-	var out []Stored
-	s.eachFile(func(snap *Snapshot, e fs.DirEntry) {
+	out := listBoards(s, func(snap *Snapshot, e fs.DirEntry) Stored {
 		entry := Stored{ID: snap.ID, Root: snap.Root, Archived: !IsDirectory(snap.Root), ObjectCount: len(snap.Objects)}
 		if info, err := e.Info(); err == nil {
 			t := info.ModTime()
@@ -301,38 +533,79 @@ func (s *Store) List() []Stored {
 			entry.HasRepo = true
 			entry.Worktrees = snap.Repo.WorktreeList(objects)
 		}
-		out = append(out, entry)
+		return entry
 	})
 	sort.SliceStable(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out
 }
 
-// Snapshots is every readable board file in the store as it decodes, sorted by id: the boards
-// List lists, with their objects.
+// Snapshots is every board the store's readable files hold as it decodes, sorted by id: the
+// boards List lists, with their objects.
 func (s *Store) Snapshots() []*Snapshot {
-	var out []*Snapshot
-	s.eachFile(func(snap *Snapshot, _ fs.DirEntry) { out = append(out, snap) })
+	out := listBoards(s, func(snap *Snapshot, _ fs.DirEntry) *Snapshot { return snap })
 	sort.SliceStable(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out
 }
 
-// eachFile calls f with every board file in the store that decodes, and its directory entry.
-func (s *Store) eachFile(f func(*Snapshot, fs.DirEntry)) {
+// listBoards is f of each readable board and the file that holds it. An unreadable canonical
+// entry suppresses alternate copies. Noncanonical files may use the app's encoding and trailing
+// commas (appJSON); the canonical name follows Read's validation. IDs are grouped as Swift
+// compares them (swiftString), with a readable canonical entry preferred over another spelling.
+func listBoards[T any](s *Store, f func(*Snapshot, fs.DirEntry) T) []T {
+	type found struct {
+		v   T
+		id  string
+		own bool
+	}
+	var all []found
+	at := map[string]int{}
+	// The ids, as Swift's `==` holds them, of the files named for a board that hold none easld reads
+	// as it.
+	unreadable := map[string]bool{}
 	entries, _ := os.ReadDir(s.Dir)
 	for _, e := range entries {
-		if e.IsDir() || filepath.Ext(e.Name()) != ".json" {
+		name, board := strings.CutSuffix(e.Name(), ".json")
+		if !board {
 			continue
 		}
-		data, err := os.ReadFile(filepath.Join(s.Dir, e.Name()))
+		path := filepath.Join(s.Dir, e.Name())
+		data, err := readBoardFile(path, nil)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		var snap *Snapshot
+		if err == nil {
+			snap, err = decodeStoredBoard(path, data)
+			if err != nil {
+				if text, appErr := appJSON(data); appErr == nil {
+					if alt, appErr := decodeStoredBoard(path, text); appErr == nil && !sameString(name, alt.ID) {
+						snap, err = alt, nil
+					}
+				}
+			}
+		}
+		if err != nil || !sameString(name, snap.ID) {
+			unreadable[swiftString(name)] = true
+		}
 		if err != nil {
 			continue
 		}
-		snap, err := DecodeSnapshot(data)
-		if err != nil {
-			continue
+		own := sameString(name, snap.ID)
+		id := swiftString(snap.ID)
+		if i, seen := at[id]; !seen {
+			at[id] = len(all)
+			all = append(all, found{f(snap, e), id, own})
+		} else if own && !all[i].own {
+			all[i] = found{f(snap, e), id, true}
 		}
-		f(snap, e)
 	}
+	out := make([]T, 0, len(all))
+	for _, b := range all {
+		if b.own || !unreadable[b.id] {
+			out = append(out, b.v)
+		}
+	}
+	return out
 }
 
 // Export writes a human-readable snapshot (BoardStore.export): the tray, attention markers,
@@ -364,6 +637,13 @@ func Export(snap Snapshot, path string) error {
 func HashedID(identity string) string {
 	sum := sha256.Sum256([]byte(identity))
 	return "brd_" + hex.EncodeToString(sum[:])[:20]
+}
+
+// isBoardID is whether id is a board id as HashedID gives every board easld opens: `brd_` and 20
+// lowercase hex digits.
+func isBoardID(id string) bool {
+	digits, ok := strings.CutPrefix(id, "brd_")
+	return ok && len(digits) == 20 && strings.Trim(digits, "0123456789abcdef") == ""
 }
 
 // RepoID is the board id of a repository: its common git directory.

@@ -144,7 +144,7 @@ func queuedSurfaceFrame(line []byte) *surfaceFrame {
 	}
 	if json.Unmarshal(line, &head) != nil || head.Event != "surface.frame" ||
 		head.Board == "" || head.Data.Stream == "" || head.Data.Format != "h264" ||
-		head.Data.Seq < 1 || head.Data.Seq > 9007199254740991 ||
+		head.Data.Seq < 1 || int64(head.Data.Seq) > 9007199254740991 ||
 		head.Data.Supersedes < 0 || head.Data.Supersedes >= head.Data.Seq {
 		return nil
 	}

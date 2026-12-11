@@ -37,7 +37,7 @@ func (f *fixture) openBoard(name string) (string, string) {
 func (f *fixture) closeBoard(id string) {
 	f.router.reg.Mu.Lock()
 	defer f.router.reg.Mu.Unlock()
-	if err := f.router.reg.Close(id, nil); err != nil {
+	if err := f.router.reg.Close(id, nil, nil); err != nil {
 		f.t.Fatal(err)
 	}
 }
@@ -361,7 +361,7 @@ func TestRestartGoesToTheBoardsClientWithTheTileResolved(t *testing.T) {
 	f := newFixture(t)
 	term := f.agentTerminal("", map[string]any{"name": "worker", "command": []any{"omp"}})
 	f.result("agent.report", map[string]any{"tile": term, "kind": "omp", "state": "idle", "draft": false})
-	relaunched := map[string]any{"agent": map[string]any{"tile": term, "kind": "omp"}, "command": []any{"omp", "--plan"}}
+	relaunched := map[string]any{"agent": map[string]any{"tile": term, "kind": "omp", "title": "set by the program"}, "command": []any{"omp", "--plan"}}
 	app := &scriptedClient{router: f.router, replies: []map[string]any{
 		{"ok": true, "result": relaunched},
 		{"ok": false, "error": map[string]any{"code": "conflict", "message": term + " has keyboard focus: the user may be typing in it; force: true restarts anyway"}},
@@ -373,8 +373,13 @@ func TestRestartGoesToTheBoardsClientWithTheTileResolved(t *testing.T) {
 		t.Fatalf("client.attach: %v", attached)
 	}
 
-	if got := f.result("agent.restart", map[string]any{"target": "worker", "mode": "fresh", "args": []any{"--plan"}}); !reflect.DeepEqual(got, relaunched) {
-		t.Errorf("the client's result isn't the caller's: %v", got)
+	// easld answers as it measured before the client was asked: the tile as the record of its
+	// relaunch leaves it, the command it relaunches, nothing the client's own answer adds.
+	got := f.result("agent.restart", map[string]any{"target": "worker", "mode": "fresh", "args": []any{"--plan"}})
+	agent, _ := got["agent"].(map[string]any)
+	if agent["tile"] != term || agent["kind"] != "omp" || !reflect.DeepEqual(agent["lifecycle"], map[string]any{"state": "unknown"}) || agent["title"] != nil ||
+		!reflect.DeepEqual(got["command"], []any{"omp", "--plan"}) {
+		t.Errorf("the caller's result isn't the relaunch easld measured: %v", got)
 	}
 	if code, message := errorOf(f.call("agent.restart", map[string]any{"target": term, "mode": "fresh"})); code != "conflict" || message != term+" has keyboard focus: the user may be typing in it; force: true restarts anyway" {
 		t.Errorf("the client's error isn't the caller's: %s %q", code, message)

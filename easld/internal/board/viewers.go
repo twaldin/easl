@@ -129,7 +129,8 @@ func (b *Board) viewerOf(viewer string, create bool) *viewerHistory {
 
 // AsViewerEdit runs body, one API write, as gesture edit.Step of remote viewer edit.Viewer: what
 // it changed joins that step of the viewer's history. A write that fails, or changes nothing,
-// files nothing. Without edit it is just body.
+// files nothing; inside a write running (Sending), it files once that write is let go.
+// Without edit it is just body.
 func (b *Board) AsViewerEdit(edit *ViewerEdit, body func() error) error {
 	if edit == nil {
 		return body()
@@ -143,7 +144,7 @@ func (b *Board) AsViewerEdit(edit *ViewerEdit, body func() error) error {
 		return err
 	}
 	if changes := b.history.openChanges(); len(changes) > 0 {
-		b.viewerOf(edit.Viewer, true).file(changes, edit.Step)
+		b.afterSent(func() { b.viewerOf(edit.Viewer, true).file(changes, edit.Step) })
 	}
 	return nil
 }
@@ -243,7 +244,8 @@ func (h *viewerHistory) answer(r viewerReceipt, b *Board) ViewerReplay {
 // latest step at or before step (a step whose writes never reached the host has nothing here),
 // a redo exactly step, dropping the steps undone after it. Only what is still as the step left
 // it goes back; what someone changed since stays, named in Kept. A retry of the same request
-// answers what the first did, as things are now, and replays nothing.
+// answers what the first did, as things are now, and replays nothing. Inside a write running
+// (Sending), the viewer's history moves once that write is let go, and not should it be refused.
 func (b *Board) ReplayViewer(viewer string, step int, redo bool) (ViewerReplay, error) {
 	if b.history.isOpen() {
 		return ViewerReplay{}, InvalidParams("board.undo and board.redo replay a remote window's own step; they aren't allowed inside another step")
@@ -295,29 +297,34 @@ func (b *Board) ReplayViewer(viewer string, step int, redo bool) (ViewerReplay, 
 			return ViewerReplay{}, err
 		}
 	}
-	if redo {
-		h.redo = h.redo[:i]
-	} else {
-		h.undo = slices.Delete(h.undo, i, i+1)
-	}
 	pushed := len(captured) > 0
-	if pushed {
-		back := viewerStep{t.id, captured}
-		if redo {
-			j, _ := slices.BinarySearchFunc(h.undo, t.id, byStepID)
-			h.undo = slices.Insert(h.undo, j, back)
-		} else {
-			h.redo = append(h.redo, back)
-		}
-	}
 	r := viewerReceipt{redo: redo, step: t.id, kept: plan.kept, touched: touchedBy(captured), pushed: pushed}
-	h.forget(t.id)
-	h.receipts[t.id] = r
-	if step != t.id {
-		h.receipts[step] = r
-	}
-	h.trimReceipts()
-	return h.answer(r, b), nil
+	b.afterSent(func() {
+		if redo {
+			h.redo = h.redo[:i]
+		} else {
+			h.undo = slices.Delete(h.undo, i, i+1)
+		}
+		if pushed {
+			back := viewerStep{t.id, captured}
+			if redo {
+				j, _ := slices.BinarySearchFunc(h.undo, t.id, byStepID)
+				h.undo = slices.Insert(h.undo, j, back)
+			} else {
+				h.redo = append(h.redo, back)
+			}
+		}
+		h.forget(t.id)
+		h.receipts[t.id] = r
+		if step != t.id {
+			h.receipts[step] = r
+		}
+		h.trimReceipts()
+	})
+	// A step pushed is on the opposite stack once the history has moved.
+	out := h.answer(r, b)
+	out.Pushed = pushed
+	return out, nil
 }
 
 func touchedBy(changes []change) []string {
@@ -569,6 +576,7 @@ func (b *Board) recreate(o model.Object) {
 	b.restore(o, intentActor)
 	b.history.record(change{kind: changeCreated, object: b.objects[o.ID]})
 	if o.Type == model.Terminal {
+		keepValue(b, &b.createdTerminals)
 		b.createdTerminals = append(b.createdTerminals, o.ID)
 	}
 	b.refitGroups(o.ID, UserActor, "", nil)
