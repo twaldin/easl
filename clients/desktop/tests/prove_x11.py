@@ -31,18 +31,21 @@ REVISION = 19
 DPI = 96
 STAMP = "2025-10-09T08:53:20Z"
 MISSING_BOARD = "brd_00000000000000000000"
+# The colors from src/palette.rs that the checks sample: "edge" is a titled tile's hairline, "outline" a group's frame,
+# the edge of a tile without its title, or a shape's bounds, and "focus" the highlighted drawer row.
 COLORS = {
-    "background": (0x15, 0x18, 0x1e),
-    "group": (0x1e, 0x22, 0x29),
-    "body": (0x30, 0x36, 0x41),
-    "header": (0x3d, 0x45, 0x53),
+    "background": (0x08, 0x08, 0x08),
+    "group": (0x10, 0x10, 0x10),
+    "body": (0x19, 0x19, 0x19),
+    "header": (0x24, 0x24, 0x24),
+    "edge": (0x30, 0x30, 0x30),
     "selected": (0xa4, 0xc9, 0xff),
-    "error": (0x36, 0x26, 0x2c),
-    "drawing": (0x6b, 0x73, 0x80),
-    "ink": (0xf0, 0xf2, 0xf6),
-    "stale": (0xff, 0xc6, 0x8b),
-    "panel": (0x21, 0x26, 0x31),
-    "focus": (0x35, 0x4c, 0x68),
+    "error": (0x2b, 0x14, 0x14),
+    "outline": (0x73, 0x73, 0x73),
+    "ink": (0xed, 0xed, 0xed),
+    "stale": (0xff, 0xb3, 0x40),
+    "panel": (0x10, 0x10, 0x10),
+    "focus": (0x2e, 0x2e, 0x2e),
 }
 
 
@@ -357,7 +360,7 @@ class Sandbox:
             until("daemon startup", proc, serving)
             yield proc
 
-    def x11(self, stack):
+    def x11(self, stack, screen=(1280, 880)):
         server_auth, client_auth = (self.scratch / name for name in ("server.auth", "client.auth"))
         cookie = os.urandom(16).hex()
 
@@ -373,7 +376,7 @@ class Sandbox:
             try:
                 # With -displayfd, Xvfb makes no lock file. Without the unix listener, its one socket is abstract.
                 stack.enter_context(self.child("xvfb", "Xvfb", "-displayfd", str(write_fd),
-                                               "-screen", "0", "1280x880x24", "-dpi", str(DPI), "-noreset",
+                                               "-screen", "0", "{}x{}x24".format(*screen), "-dpi", str(DPI), "-noreset",
                                                "-nolisten", "unix", "-nolisten", "tcp", "-auth", server_auth,
                                                pass_fds=(write_fd,)))
             finally:
@@ -399,7 +402,9 @@ class Sandbox:
 
 
 class Window:
-    def __init__(self, sandbox, env, process):
+    def __init__(self, sandbox, env, process, scale=1):
+        """The viewer's one window, at GPUI_X11_SCALE_FACTOR `scale`: 960 × 660 logical pixels, `scale` device pixels
+        each. Its size and every point on it are in device pixels."""
         self.sandbox, self.env, self.process = sandbox, env, process
 
         def find():
@@ -413,8 +418,9 @@ class Window:
         geometry = self.xdo("getwindowgeometry", "--shell", self.id)
         self.width, self.height = (int(re.search(rb"^" + k + rb"=(\d+)$", geometry, re.M)[1])
                                    for k in (b"WIDTH", b"HEIGHT"))
-        require((self.width, self.height) == (960, 660), f"unexpected window size {self.width}x{self.height}")
-        self.canvas_height = self.height - 44
+        require((self.width, self.height) == (round(960 * scale), round(660 * scale)),
+                f"unexpected window size {self.width}x{self.height}")
+        self.canvas_height = self.height - round(44 * scale)
         self.xdo("windowfocus", "--sync", self.id)
 
     def xdo(self, *args):
@@ -447,6 +453,24 @@ def bright_pixels(image, box):
     return sum(min(rgb) >= 125 for rgb in image.crop(box).getdata())
 
 
+def contrast(a, b):
+    """The WCAG 2 contrast ratio of two sRGB pixels, from 1 to 21."""
+    def luminance(rgb):
+        r, g, b = (c / 12.92 if c <= .04045 else ((c + .055) / 1.055) ** 2.4 for c in (v / 255 for v in rgb))
+        return .2126 * r + .7152 * g + .0722 * b
+
+    high, low = sorted(map(luminance, (a, b)), reverse=True)
+    return (high + .05) / (low + .05)
+
+
+# Where a tile's edge crosses what it sits on, in board units: a point on the edge, the outward direction, and the
+# ground there. Without titles, below 50%, the edge is all that shows a tile is there to select.
+OVERVIEW_EDGES = {
+    "back's top edge over the group": ((300, 136), (0, -1), "group"),
+    "front's left edge over the back tile": ((344, 300), (-1, 0), "body"),
+}
+
+
 def scene(zoom, anchor=(0, 0), pan=(0, 0), selected=False):
     def project(x, y):
         return tuple(a + (v + o - a) * zoom + d for a, v, o, d in zip(anchor, (x, y), (68, 22), pan))
@@ -463,10 +487,10 @@ def scene(zoom, anchor=(0, 0), pan=(0, 0), selected=False):
         }
         if zoom == 1:
             samples.update({
-                "outline over tile": ((410, 360), "drawing"),
-                "right edge inside": ((703, 358), "body"),
+                "outline over tile": ((410, 360), "outline"),
+                "right edge inside": ((703, 358), "edge"),
                 "right edge outside": ((704, 358), "group"),
-                "bottom edge inside": ((595, 467), "body"),
+                "bottom edge inside": ((595, 467), "edge"),
                 "bottom edge outside": ((595, 468), "group"),
             })
         readings = {}
@@ -483,9 +507,22 @@ def scene(zoom, anchor=(0, 0), pan=(0, 0), selected=False):
                      y + 22 if detail else math.floor(bottom) - 4)
         ink = bright_pixels(image, label_box)
         require(ink >= 8 if detail else ink == 0, f"{zoom:g}x: unexpected tile text ({ink} bright pixels)")
+        if not detail:
+            for name, (world, (dx, dy), ground) in OVERVIEW_EDGES.items():
+                x0, y0 = project(*world)
+                outside = image.getpixel((math.floor(x0 + 3 * dx), math.floor(y0 + 3 * dy)))
+                require(match(outside, ground), f"{name}: expected {ground} 3 px outside, got {outside}")
+                # The tile's edge is the 1 px line that stands out most from the ground within 2 px of where the
+                # camera puts it; GPUI rounds each edge to a whole pixel.
+                ratio, edge = max((contrast(rgb, outside), rgb) for rgb in (
+                    image.getpixel((math.floor(x0 + k * dx), math.floor(y0 + k * dy))) for k in range(-2, 3)))
+                require(ratio >= 3, f"{zoom:g}x: {name} is {edge} on {outside}, {ratio:.2f}:1, under 3:1")
+                readings[name] = dict(edge=edge, ground=outside, contrast=round(ratio, 2))
         if zoom == 0.25:
-            corner = image.getpixel((math.floor(right) - 1, y))
-            require(match(corner, "group"), f"overview corner must show the group underneath, got {corner}")
+            # Without its title a tile is square, so a point 1.5 px inside its corner is the tile, not the group that
+            # a rounded corner would show.
+            corner = image.getpixel((math.floor(right - 1.5), math.floor(top + 1.5)))
+            require(not match(corner, "group"), f"overview tile corner must be square, got {corner}")
             for name, origin, width, should_select in (
                 ("front", (344, 248), 360, selected), ("back", (120, 136), 390, False),
             ):
@@ -616,6 +653,78 @@ def prove_wide_fit(box, display, viewer, endpoint, receipt):
                                canvas_pixels=[window.width, window.canvas_height], scale=scale,
                                unchanged=rpc(endpoint, "board.get", board=board) == manifest)
     require(receipt["wide_fit"]["unchanged"], "viewer changed the wide board")
+
+
+# A tile header's height in src/viewer.rs, and PREVIEW_HEIGHT there: the least height that holds the header and the
+# whole preview line inside the tile's 1 px edge.
+TILE_HEADER = 26
+PREVIEW_HEIGHT = 50
+
+
+def prove_preview_cutoff(box, display, viewer, endpoint, receipt):
+    """At 100% and at 50%, a tile PREVIEW_HEIGHT px tall shows all of the preview a tall tile shows, and one 1 px
+    shorter shows none of it."""
+    root = box.scratch / "cutoff"
+    root.mkdir()
+    # For each zoom, a tall tile, one at the cutoff, and one under it. The board fits at 100%, and its even size and
+    # positions keep every edge and line on a whole pixel at both zooms.
+    frames = {
+        (1, "tall"): (0, 0, 200, 120),
+        (1, "cutoff"): (0, 140, 200, PREVIEW_HEIGHT),
+        (1, "under"): (0, 210, 200, PREVIEW_HEIGHT - 1),
+        (.5, "tall"): (240, 0, 200, 240),
+        (.5, "cutoff"): (240, 260, 200, 2 * PREVIEW_HEIGHT),
+        (.5, "under"): (240, 382, 200, 2 * (PREVIEW_HEIGHT - 1)),
+    }
+    cards = [card(f"obj_{role}_{round(zoom * 100)}", "note", bounds, index + 1, 1, title=role.title(),
+                  markdown="gypqjy Alphabet") for index, ((zoom, role), bounds) in enumerate(frames.items())]
+    board = seed(box.home, root, cards)
+    require(rpc(endpoint, "board.open", root=str(root)) == dict(board=board, root=str(root), objects=len(cards)),
+            "cutoff board did not open")
+    layout = PerfBoard(cards)
+    stats = receipt["viewers"]["preview-cutoff"] = {"expected_failures": 0}
+    started = time.monotonic()
+    with box.child("preview-cutoff", viewer, "--socket", endpoint, "--board", board, env=display) as (proc, log):
+        window = Window(box, display, proc)
+
+        def previews(camera):
+            scale, dx, dy = camera
+            require(scale in (1, .5) and dx.is_integer() and dy.is_integer(), f"cutoff camera {camera}")
+
+            def preview(image, role):
+                # Below the 1 px edge and the header, inside the side edges and clear of the rounded corners.
+                x, y, w, h = (round(v * scale + d) for v, d in zip(frames[scale, role], (dx, dy, 0, 0)))
+                return image.crop((x + 9, y + 1 + TILE_HEADER, x + w - 9, y + h - 1))
+
+            def ink_rows(crop):
+                return [row for row in range(crop.height)
+                        if any(not match(crop.getpixel((col, row)), "body") for col in range(crop.width))]
+
+            def check(image):
+                tall, cutoff, under = (preview(image, role) for role in ("tall", "cutoff", "under"))
+                rows = ink_rows(tall)
+                require(len(rows) >= 8, f"{scale:g}x: the tall tile shows no preview: ink rows {rows}")
+                require(rows[-1] < cutoff.height,
+                        f"{scale:g}x: the tall tile's preview reaches row {rows[-1]} under its header, past the "
+                        f"{cutoff.height} rows inside a {PREVIEW_HEIGHT} px tile")
+                require(ImageChops.difference(tall.crop((0, 0, *cutoff.size)), cutoff).getbbox() is None,
+                        f"{scale:g}x: a {PREVIEW_HEIGHT} px tile shows less of its preview than a tall tile")
+                cut = ink_rows(under)
+                require(not cut, f"{scale:g}x: a {PREVIEW_HEIGHT - 1} px tile shows {len(cut)} of the preview's "
+                                 f"{len(rows)} ink rows")
+                return dict(zoom=scale, preview_ink_rows=[rows[0], rows[-1]], rows_inside_cutoff_tile=cutoff.height)
+
+            return check
+
+        camera = layout.fit(window)
+        frame(window, receipt, "22a-preview-cutoff-100", previews(camera), started)
+        started = time.monotonic()
+        window.xdo("key", "3")
+        frame(window, receipt, "22b-preview-cutoff-50", previews(layout.after(window, camera, "3")), started)
+        window.quit()
+        loads, failures = status(log, stats)
+        require(len(loads) == 1 and not failures and f"board={board} revision={REVISION} objects={len(cards)} "
+                in loads[0], "cutoff snapshot identity")
 
 
 def prove_failures(box, display, viewer, endpoint, board, receipt):
@@ -836,12 +945,13 @@ def prove_live(box, display, viewer, easld, endpoint, daemon, manifest, receipt)
                 offset_x, offset_y = 68 + pan[0], 22 + pan[1]
                 points = [((220, 260), "body"), ((736, 420), "background")]
                 if zoom == 1:
-                    points.extend([((727, 420), "group"), ((728, 420), "background")])
+                    points.extend([((727, 420), "outline"), ((728, 420), "background")])
                 points.extend(((x + width // 2, y + height // 2), "background") for y in gaps)
                 if tile_y is not None:
                     mid_x, mid_y = x + width // 2, tile_y + height // 2
                     step = 1 if zoom == 1 else 4
-                    border = "selected" if selected else "body"
+                    # At 100% the border samples land on the tile's 1 px edge, and at 50% inside it.
+                    border = "selected" if selected else "edge" if step == 1 else "body"
                     points.extend([
                         ((x - step, mid_y), "background"), ((x + step - 1, mid_y), border),
                         ((mid_x, mid_y), "body"), ((x + width - step, mid_y), border),
@@ -1145,7 +1255,8 @@ def prove(box, viewer, easld, receipt, save):
                               expected=json.loads(box.normalize(json.dumps(expected))),
                               actual=json.loads(box.normalize(json.dumps(actual))))
         require(expected == actual, "board.get differs from the synthetic fixture; see receipt.json")
-        display = box.x11(stack)
+        # Room for the window at the largest of DEVICE_SCALES.
+        display = box.x11(stack, screen=(round(960 * max(DEVICE_SCALES)), round(660 * max(DEVICE_SCALES))))
         receipt["isolation"] = {"private_x11_auth_required": True, "lavapipe": True, "owned_terminals": False}
         stats = receipt["viewers"]["board"] = {"expected_failures": 0}
         start = time.monotonic()
@@ -1166,6 +1277,8 @@ def prove(box, viewer, easld, receipt, save):
         require(after == manifest, "viewer changed the board")
         require(not any((box.home / "zmx").glob("*")), "daemon created terminal session files")
         prove_wide_fit(box, display, viewer, endpoint, receipt)
+        prove_preview_cutoff(box, display, viewer, endpoint, receipt)
+        prove_device_pixels(box, display, viewer, endpoint, receipt)
         prove_live(box, display, viewer, easld, endpoint, daemon, manifest, receipt)
         prove_capture(box, display, viewer, endpoint, manifest, receipt)
         require(not any((box.home / "zmx").glob("*")), "live replay created terminal session files")
@@ -1261,7 +1374,9 @@ def capture_set(box, viewer, easld, out):
                     require(pixel(right - 12 * step, bottom - 4 * step) == body !=
                             pixel(right - 12 * step, bottom + 3 * step),
                             "foreground tile is not at the expected vertical camera checkpoint")
-                    require((pixel(right - step, mid_y) != body) == selected,
+                    # The selection ring is 2 px wide. Its inner pixel is the body otherwise; its outer one can be
+                    # an unselected tile's hairline.
+                    require((pixel(right - 2 * step, mid_y) != body) == selected,
                             "foreground selection edge is in the wrong state")
                     if live_badge is not None:
                         changed = ImageChops.difference(image.crop(badge), live_badge).getbbox() is not None
@@ -1467,6 +1582,281 @@ def canvas_outline(image, width, height):
     region = image.crop((0, 0, width, height))
     accent = Image.new("RGB", region.size, COLORS["selected"])
     return ImageChops.difference(region, accent).convert("L").point(lambda v: 255 if v <= 4 else 0).getbbox()
+
+
+# The display scales of the device-pixel replay: whole ones, and fractional ones, at which GPUI rounds each edge of a
+# rectangle and each stroke width to whole device pixels separately.
+DEVICE_SCALES = (1, 1.25, 1.5, 2)
+# The least height at which a titled tile paints its own surface, as in src/viewer.rs: its 1 px edge, its header, and a
+# whole 8 px corner below the header.
+PAINTED_HEIGHT = 1 + TILE_HEADER + 8
+# Titled tiles whose edges land on every phase of the device pixel grid at 125% and 150%: each starts 1 px further right
+# and down than a multiple of 4, and is 1 px wider and taller than the last. A shape and an arrow show GPUI's own 1 px
+# border, and the ask's context chips select a tile, the shape, and the arrow. Two tiles at the same phase of the grid
+# are 1 px under and just PAINTED_HEIGHT tall. The board fits at 100% with offset DEVICE_FIT, and its short tile is too
+# short at 50% for a whole corner below its header.
+DEVICE_CARDS = [
+    *(card(f"obj_edge{n}", "note", (221 * n, n, 200 + n, 100 + n), n + 1, 1, title=f"Edge {n}") for n in range(4)),
+    card("obj_rect", "shape", (0, 160, 200, 100), 5, 1, kind="rect"),
+    card("obj_arrow", "arrow", (240, 160, 203, 103), 6, 1,
+         **{"from": dict(point=[240, 160]), "to": dict(point=[443, 263])}),
+    card("obj_short", "note", (480, 160, 200, 50), 7, 1, title="Short"),
+    ask("obj_ring", (0, 300, 300, 200), "Ring?", [("a", "A", None)],
+        context=[{"object": "obj_edge1"}, {"object": "obj_rect"}, {"object": "obj_arrow"}]),
+    *(card(f"obj_corner{n}", "note", (520 + 180 * n, 240, 160, PAINTED_HEIGHT - 1 + n), 8 + n, 1, title="Corner")
+      for n in range(2)),
+]
+DEVICE_FIT = (47, 58)
+# Inward from each side of a tile, what its edge or ring borders; a shape or arrow has nothing inside.
+TILE_SIDES = dict(top="header", left="body", right="body", bottom="body")
+BARE_SIDES = dict.fromkeys(TILE_SIDES, "background")
+
+
+def device_px(value, scale):
+    """The device pixel boundary that GPUI rounds a logical coordinate to: the nearest, with halves toward zero."""
+    scaled = value * scale
+    return int(math.copysign(math.ceil(abs(scaled) - .5), scaled))
+
+
+def stroke_px(width, scale):
+    """How many device pixels across GPUI draws a stroke `width` logical pixels wide: rounded, and at least 1."""
+    return max(1, device_px(width, scale))
+
+
+def device_frame(frame, scale):
+    """Where GPUI lays out logical `frame` on the device pixel grid, as (left, top, right, bottom): it rounds the
+    position and the size, each as device_px does."""
+    x, y, w, h = frame
+    left, top = device_px(x, scale), device_px(y, scale)
+    return left, top, left + device_px(w, scale), top + device_px(h, scale)
+
+
+def hits_card(frame, radius, point):
+    """Whether a click at logical `point` selects a card with `frame` and corner `radius`, as `in_card` in
+    src/viewer.rs tests it."""
+    (left, top, width, height), (x, y) = frame, point
+    if not (left <= x < left + width and top <= y < top + height):
+        return False
+    dx = radius - min(x - left, left + width - x, radius)
+    dy = radius - min(y - top, top + height - y, radius)
+    return dx * dx + dy * dy <= radius * radius
+
+
+def crossings(image, frame, scale, reach):
+    """For each side of logical `frame`, the palette colors on a line of device pixels across its middle, from 4
+    outside the side to `reach` + 4 inside it, as [name, count] runs. A pixel that matches no color is "?"."""
+    x, y, w, h = frame
+    left, top, right, bottom = device_frame(frame, scale)
+    # Under a tile's header and its preview line.
+    column, row = math.floor((x + w / 2) * scale), math.floor((y + h * .6) * scale)
+    lines = dict(top=[(column, j) for j in range(top - 4, top + reach + 4)],
+                 left=[(i, row) for i in range(left - 4, left + reach + 4)],
+                 right=[(i, row) for i in range(right + 3, right - reach - 5, -1)],
+                 bottom=[(column, j) for j in range(bottom + 3, bottom - reach - 5, -1)])
+    sides = {}
+    for side, points in lines.items():
+        runs = sides[side] = []
+        for point in points:
+            name = next((name for name in COLORS if match(image.getpixel(point), name)), "?")
+            if runs and runs[-1][0] == name:
+                runs[-1][1] += 1
+            else:
+                runs.append([name, 1])
+    return sides
+
+
+def prove_device_pixels(box, display, viewer, endpoint, receipt):
+    """At each of DEVICE_SCALES: every side of a titled tile has an edge as many device pixels wide as GPUI's own 1 px
+    border; a selected tile, shape, and arrow each have one ring, as wide as GPUI's 2 px border on every side, which
+    moves nothing inside the tile; a selected tile has the same top corners whether or not it paints its own surface;
+    and a tile too short for a whole corner below its header paints its header only where a click selects it."""
+    root = box.scratch / "device"
+    root.mkdir()
+    board = seed(box.home, root, DEVICE_CARDS)
+    require(rpc(endpoint, "board.open", root=str(root)) ==
+            dict(board=board, root=str(root), objects=len(DEVICE_CARDS)), "device-pixel board did not open")
+    frames = {o["id"]: tuple(o["frame"][key] for key in "xywh") for o in DEVICE_CARDS}
+    problems, results = [], receipt.setdefault("device_pixels", {})
+    for scale in DEVICE_SCALES:
+        name = f"device-{round(scale * 100)}"
+        found = results[f"{scale:g}"] = {}
+        hairline, ring = stroke_px(1, scale), stroke_px(2, scale)
+        stats = receipt["viewers"][name] = {"expected_failures": 0}
+        env = dict(display, GPUI_X11_SCALE_FACTOR=f"{scale:g}")
+        with box.child(name, viewer, "--socket", endpoint, "--board", board, env=env) as (proc, log):
+            window = Window(box, env, proc, scale)
+
+            def at(id, zoom=1, offset=DEVICE_FIT):
+                return tuple(v * zoom + d for v, d in zip(frames[id], (*offset, 0, 0)))
+
+            def device_box(frame, inset=0):
+                left, top, right, bottom = device_frame(frame, scale)
+                return left + inset, top + inset, right - inset, bottom - inset
+
+            def header_at(frame):
+                x, y, w, _ = frame
+                point = math.floor((x + w / 2) * scale), math.floor((y + 13) * scale)
+                return lambda image: match(image.getpixel(point), "header")
+
+            def accent(image, frame):
+                return any(match(rgb, "selected") for rgb in image.crop(device_box(frame, -2)).getdata())
+
+            def shows(label, condition, timeout=10):
+                """The first capture within `timeout` s for which `condition` holds, or else None, and a problem."""
+                def probe():
+                    image = window.capture()
+                    require(condition(image), label)
+                    return image
+                try:
+                    return until(label, proc, probe, timeout)
+                except AssertionError:
+                    require(proc.poll() is None, f"{name}: viewer exited with {proc.returncode}")
+                    problems.append(f"{scale:g}x: {label}")
+
+            def sides(image, label, frame, color, inside, width):
+                runs = found[label] = crossings(image, frame, scale, width)
+                for side, line in runs.items():
+                    if [run[0] for run in line] != ["background", color, inside[side]] or line[1][1] != width:
+                        problems.append(f"{scale:g}x: the {side} of the {label} is {line} from outside in, not "
+                                        f"{width} px of {color} between background and {inside[side]}")
+
+            def save(image, label):
+                image.save(box.out / f"41-{name}-{label}.png")
+
+            def fitted():
+                image = window.capture()
+                require(header_at(at("obj_short"))(image), "board not fitted at 100%")
+                return image
+
+            # Fitted at 100%: each tile's edge, and GPUI's own border on the shape and the arrow.
+            image = until(f"{name} fit", proc, fitted)
+            save(image, "fit")
+            for n in range(4):
+                sides(image, f"tile {n} edge", at(f"obj_edge{n}"), "edge", TILE_SIDES, hairline)
+            for id, label in (("obj_rect", "shape border"), ("obj_arrow", "arrow border")):
+                sides(image, label, at(id), "outline", BARE_SIDES, hairline)
+
+            # A selected tile shows one ring over its surface, whether or not it paints the surface itself: the tiles
+            # 1 px under PAINTED_HEIGHT and just that tall, at the same phase of the grid, have the same top corners.
+            pair, corner, tops = [at(f"obj_corner{n}") for n in range(2)], round(8 * scale), {}
+            for frame in pair:
+                x, y, w, h = frame
+                window.xdo("mousemove", "--window", window.id, math.floor((x + w / 2) * scale),
+                           math.floor((y + h / 2) * scale), "click", 1)
+                image = shows(f"a click selects only the {h:g} px tile",
+                              lambda image, frame=frame: all(accent(image, f) == (f == frame) for f in pair))
+                if image is None:
+                    break
+                save(image, f"corner-{h:g}-selected")
+                left, top, right, _ = device_frame(frame, scale)
+                # Each top corner's square of device pixels from 2 outside the tile, by where it lies from the tile's
+                # top left device pixel.
+                tops[h] = {(i - left, j - top): image.getpixel((i, j)) for j in range(top - 2, top + corner)
+                           for i in (*range(left - 2, left + corner), *range(right - corner, right + 2))}
+            if len(tops) == 2:
+                (low, below), (high, painted) = tops.items()
+                differ = [[*point, "#%02x%02x%02x" % below[point], "#%02x%02x%02x" % painted[point]]
+                          for point in below if below[point] != painted[point]]
+                found["selected corners"] = dict(heights=[low, high], pixels=len(below), differ=differ)
+                if differ:
+                    problems.append(f"{scale:g}x: the top corners of selected {low:g} and {high:g} px tiles differ at "
+                                    f"{len(differ)} of {len(below)} device pixels, such as {differ[:3]}")
+            window.xdo("key", "Escape")
+            shows("Escape clears the selection", lambda image: not any(accent(image, frame) for frame in pair))
+
+            def chips(image):
+                """The device row through the middle of each context chip in the open drawer, top to bottom."""
+                x, rows, start = round((960 - 300 + 25) * scale), [], None
+                for y in range(window.canvas_height + 1):
+                    inside = y < window.canvas_height and match(image.getpixel((x, y)), "header")
+                    if inside and start is None:
+                        start = y
+                    elif not inside and start is not None:
+                        if y - start >= 10 * scale:
+                            rows.append((start + y) // 2)
+                        start = None
+                return rows
+
+            # Each context chip selects its object and centers it left of the drawer, at 100%.
+            window.xdo("key", "h")
+            image = shows("the drawer shows three context chips", lambda image: len(chips(image)) == 3)
+            rows = chips(image) if image else []
+            targets = ("obj_edge1", "tile", TILE_SIDES), ("obj_rect", "shape", BARE_SIDES), \
+                ("obj_arrow", "arrow", BARE_SIDES)
+            for row, (id, label, inside) in zip(rows, targets):
+                w, h = frames[id][2:]
+                frame = (330 - w / 2, 308 - h / 2, w, h)
+                window.xdo("mousemove", "--window", window.id, round((960 - 300 + 36) * scale), row, "click", 1)
+                image = shows(f"its chip selects the {label}", lambda image, frame=frame: accent(image, frame))
+                if image is None:
+                    continue
+                save(image, f"{label}-selected")
+                sides(image, f"selected {label} ring", frame, "selected", inside, ring)
+                if id != "obj_edge1":
+                    continue
+                # Clearing the selection leaves the tile's header, title, body, and edge as they were inside the ring,
+                # but for its corners. Escape closes the drawer, and again clears the selection.
+                window.xdo("key", "Escape", "Escape")
+                plain = shows("Escape clears the selection", lambda image, frame=frame: not accent(image, frame))
+                if plain is not None:
+                    save(plain, "tile-cleared")
+                    left, top, right, bottom = device_box(frame, ring)
+                    corner = math.ceil(8 * scale)
+                    bands = (left + corner, top, right - corner, bottom), (left, top + corner, right, bottom - corner)
+                    for crop in bands:
+                        if moved := ImageChops.difference(image.crop(crop), plain.crop(crop)).getbbox():
+                            problems.append(f"{scale:g}x: selecting the tile changed what is inside its ring, at "
+                                            f"{moved} in {crop}")
+                window.xdo("key", "h")
+                shows("the drawer reopens with its chips in place", lambda image: chips(image) == rows)
+
+            # At 50%, a tile too short for a whole corner below its header. GPUI rounds the tile's position and size to
+            # whole device pixels, so every header pixel must be one that a click at its corner furthest into the tile
+            # selects. The viewer agrees at each corner: such a click on the header pixel nearest the corner selects the
+            # tile, and a click inside its bounds but outside its rounded corner selects nothing.
+            window.xdo("key", "Escape", "Escape", "Home", "3")
+            short = at("obj_short", .5, (480 - (480 - DEVICE_FIT[0]) * .5, 308 - (308 - DEVICE_FIT[1]) * .5))
+            image = shows("the short tile shows at 50%",
+                          lambda image: header_at(short)(image) and not accent(image, short))
+            if image is not None:
+                save(image, "short")
+                left, top, right, bottom = device_box(short)
+                header = [(i, j) for i in range(left - 2, right + 2) for j in range(top - 2, bottom + 2)
+                          if match(image.getpixel((i, j)), "header")]
+                x, y, w, h = short
+
+                def furthest_in(i, j):
+                    """The corner of device pixel (i, j) nearest the middle of the short tile."""
+                    return i + ((i + .5) / scale < x + w / 2), j + ((j + .5) / scale < y + h / 2)
+
+                def hits(point):
+                    return hits_card(short, 8, (point[0] / scale, point[1] / scale))
+
+                outside = [pixel for pixel in header if not hits(furthest_in(*pixel))]
+                clicks = {}
+                found["short tile"] = dict(frame=short, header_pixels=len(header), outside=outside, clicks=clicks)
+                if outside:
+                    problems.append(f"{scale:g}x: {len(outside)} of a short tile's {len(header)} header pixels lie "
+                                    f"wholly outside the rounded corners a click selects, such as {outside[:3]}")
+                for corner, (cx, cy) in {"top left": (x, y), "top right": (x + w, y), "bottom left": (x, y + h),
+                                         "bottom right": (x + w, y + h)}.items():
+                    pixel = min(header, key=lambda p: math.dist(((p[0] + .5) / scale, (p[1] + .5) / scale), (cx, cy)))
+                    hit = furthest_in(*pixel)
+                    miss = (left + 1 if cx == x else right - 2, top + 1 if cy == y else bottom - 2)
+                    require(not hits(miss), f"{scale:g}x: {miss} is not outside the short tile's {corner} corner")
+                    window.xdo("mousemove", "--window", window.id, *hit, "click", 1)
+                    selected = shows(f"a click at {hit}, in the short tile's header pixel {pixel} nearest its {corner} "
+                                     f"corner, selects it", lambda image: accent(image, short), timeout=3)
+                    window.xdo("mousemove", "--window", window.id, *miss, "click", 1)
+                    cleared = shows(f"a click at {miss}, outside the short tile's {corner} corner, selects nothing",
+                                    lambda image: not accent(image, short), timeout=3)
+                    clicks[corner] = dict(header_pixel=pixel, hit=hit, selected=selected is not None, miss=miss,
+                                          cleared=cleared is not None)
+            window.quit()
+            loads, failures = status(log, stats)
+            require(len(loads) == 1 and not failures,
+                    f"{name}: expected one successful viewer load: {loads + failures}")
+    require(not problems, "; ".join(problems))
 
 
 def prove_drawer(box, viewer, easld, receipt, save):
@@ -2033,8 +2423,10 @@ class PerfBoard:
                              math.ceil(x + w + PERF_INSET - .5) - 1, math.ceil(y + h + PERF_INSET - .5) - 1), fill=255)
             if arrow:
                 continue
-            # `radius` in src/viewer.rs rounds each corner of a tile by up to 8 pixels.
-            radius = min(8, w / 2, h / 2)
+            # `radius` in src/viewer.rs rounds each corner of a titled tile by up to 8 pixels. A tile too small or far
+            # out for its title is square.
+            titled = zoom >= .5 and w >= 64 and h >= 20
+            radius = min(8, w / 2, h / 2) if titled else 0
             arc = max(radius - PERF_CORNER_INSET, 0)
             for row in range(max(math.ceil(y + PERF_INSET - .5), 0),
                              min(math.floor(y + h - PERF_INSET - .5), height - 1) + 1):
@@ -2048,7 +2440,7 @@ class PerfBoard:
                 if (first := math.ceil(left - .5)) <= (last := math.floor(right - .5)):
                     fill.rectangle((first, row, last, row), fill=255)
             samples = [((x + w - 4, y + h - 4), "body")]
-            if zoom >= .5 and w >= 64 and h >= 20:
+            if titled:
                 samples.append(((x + w - 4, y + 12), "header"))
             for point, color in samples:
                 point = tuple(map(math.floor, point))

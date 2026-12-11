@@ -2,6 +2,8 @@
 
 This standalone Rust workspace opens an API v2 board in a native GPUI window. It shows host geometry and static previews, not running terminals or pages. The viewer does not attach a client, open a board on the host, write through the API, or save a board.
 
+The board is drawn in neutral grays on near-black, with no tinted surfaces. Each group shows a frame and its title, and each tile a header with its title inside a quiet hairline edge. A tile too small or too far out to show its title is square, with an outline that has at least 3:1 contrast against the board, a group, or a tile it overlaps. A selected tile, group, shape, or arrow has a 2 px accent ring. A tile shows its preview line only if the whole line fits under its header. Text is antialiased in grayscale on every platform, as on macOS. `src/palette.rs` holds every color, and its tests keep the grays untinted and text, rings, and outlines within WCAG contrast.
+
 Over the host's socket, directly or through a relay process such as `ssh`, the viewer subscribes before reading the board. Object changes prompt a fresh snapshot of the same board. The host handles one request at a time, so after a read that takes more than about 13 ms, the viewer waits three times as long as that read took, up to a second, before it reads again. A stream of edits then cannot fill the host's time with the viewer's reads. A closed board keeps its last view with a stale label and updates when the host reopens it. If the host is still closing the board, the viewer rechecks once and keeps listening for edits on the same subscription. If the connection stops, the last view stays visible and says it is disconnected. Press `r` to retry the same link and board when the viewer offers a retry. The viewer does not reconnect on its own.
 
 A malformed response or one over 32 MiB stops updates rather than displaying a partial board.
@@ -74,6 +76,8 @@ python3 tests/prove_x11.py \
   --easld /absolute/path/to/easld \
   --out /absolute/path/to/new-evidence
 ```
+
+The replay also runs the viewer with `GPUI_X11_SCALE_FACTOR` set to 1, 1.25, 1.5, and 2. At each scale, every side of a titled tile must have an edge as many device pixels wide as GPUI's own 1 px border. A selected tile, shape, and arrow must each have one ring as wide as GPUI's 2 px border on every side, and selecting the tile must not move anything inside its ring. Selected, a 35 px tile, the shortest with a whole corner below its header, must have the same top corners, pixel for pixel, as a 34 px tile. A tile too short for a whole corner below its header must paint its header only where a click selects it.
 
 To replay the Needs you drawer instead, add `--drawer`. The replay checks the highlighted ask's options, recommendation, expiry, and context at 960×660 and at 220 px wide. It clicks context chips to check that only a drawable tile can change the selection or camera. It also checks keyboard navigation, ignored modifier chords, and host cancellations while the drawer is open. The command fails if the viewer sends anything other than `events.subscribe` and `board.get`. It uses software rendering and `EASL_CAPTURE_VIEWER_LIB_DIR` as described below.
 
