@@ -1,6 +1,9 @@
 use serde::{
     Deserialize, Deserializer,
-    de::{self, DeserializeOwned, MapAccess, Visitor, value::MapAccessDeserializer},
+    de::{
+        self, DeserializeOwned, IgnoredAny, MapAccess, SeqAccess, Visitor,
+        value::MapAccessDeserializer,
+    },
 };
 use serde_json::{Map, Value, value::RawValue};
 use std::{
@@ -8,7 +11,10 @@ use std::{
     collections::{HashMap, HashSet},
     fmt,
     marker::PhantomData,
+    sync::{Arc, OnceLock},
 };
+
+mod avoid;
 
 #[derive(Debug, Deserialize)]
 pub struct BoardSnapshot {
@@ -47,6 +53,22 @@ pub struct BoardObject {
     ask: Option<Waiting>,
     /// A terminal agent's model.
     model: Option<String>,
+    /// What a tile shows under its header, cut to `BODY_LINES` lines of `BODY_COLUMNS` characters.
+    /// `preview` keeps the prop it comes from whole.
+    body: Option<Box<Body>>,
+    arrow: Option<Box<Arrow>>,
+    shape: Option<Box<Shape>>,
+    /// Where a code tile shows its lines, for an arrow bound to one.
+    rows: Option<Box<CodeRows>>,
+    /// A group's members and flow, for the routes of `avoid` arrows.
+    group: Option<Box<Group>>,
+}
+
+/// A group's members and the way its diagram reads, as a heading: right, down, left, or up.
+#[derive(Debug)]
+struct Group {
+    members: Box<[String]>,
+    flow: Option<usize>,
 }
 
 /// What Needs you shows of an open question beyond its text.
@@ -85,6 +107,65 @@ impl BoardObject {
             frame.h = 1.0;
         }
         Some(frame)
+    }
+
+    /// The lines a tile shows under its header, if its props give any.
+    pub fn body(&self) -> Option<&Body> {
+        self.body.as_deref()
+    }
+
+    /// An arrow's route, ends, and caption.
+    pub fn arrow(&self) -> Option<&Arrow> {
+        self.arrow.as_deref()
+    }
+
+    /// A shape's kind, fill, and text.
+    pub fn shape(&self) -> Option<&Shape> {
+        self.shape.as_deref()
+    }
+
+    /// Whether a scene draws this object: not hidden, with a frame to draw in, and, for an arrow,
+    /// with a route.
+    fn drawn(&self) -> bool {
+        !self.archived
+            && self.drawable_frame().is_some()
+            && self
+                .arrow
+                .as_deref()
+                .is_none_or(|arrow| !arrow.path.is_empty())
+    }
+
+    /// Whether `avoid` routes go around this object, as on the host: a tile, text, or a filled
+    /// shape, unless it is hidden.
+    fn blocks_routes(&self) -> bool {
+        !self.archived
+            && match self.kind {
+                Kind::Arrow | Kind::Group => false,
+                Kind::Shape => self.shape.as_deref().is_some_and(|shape| shape.blocks),
+                _ => true,
+            }
+    }
+
+    /// What an arrow end bound to this object attaches to: on a code tile, the row of the end's
+    /// `line` if it names one; an ellipse's curve; else the frame, as for a diagram's node, whose
+    /// box the wire does not carry. `None` for an archived question, which the host hides.
+    fn target(&self, line: Option<f64>) -> Option<Target> {
+        if self.archived {
+            return None;
+        }
+        Some(match (line, self.rows.as_deref()) {
+            (Some(line), Some(rows)) => Target::Row {
+                rect: self.frame,
+                y: rows.line_y(line, self.frame),
+            },
+            _ => Target::Outline {
+                rect: self.frame,
+                ellipse: self
+                    .shape
+                    .as_deref()
+                    .is_some_and(|shape| shape.kind == ShapeKind::Ellipse),
+            },
+        })
     }
 }
 
@@ -127,6 +208,15 @@ impl<'de> Deserialize<'de> for BoardObject {
             .display(&kind)
             .map_err(<D::Error as de::Error>::custom)?;
         let (ask, model) = props.needs_you(&kind, archived);
+        let body = props
+            .body(&kind, preview.as_deref(), ask.as_ref())
+            .map(Box::new);
+        let arrow = (kind == Kind::Arrow).then(|| Box::new(props.arrow()));
+        let shape = (kind == Kind::Shape).then(|| Box::new(props.shape()));
+        let rows = (kind == Kind::Code).then(|| Box::new(props.code_rows()));
+        let group = (kind == Kind::Group)
+            .then(|| props.group().map(Box::new))
+            .flatten();
         Ok(Self {
             id,
             kind,
@@ -140,6 +230,11 @@ impl<'de> Deserialize<'de> for BoardObject {
             ink,
             ask,
             model,
+            body,
+            arrow,
+            shape,
+            rows,
+            group,
         })
     }
 }
@@ -176,6 +271,52 @@ struct Props<'a> {
     context: Option<&'a RawValue>,
     #[serde(borrow, rename = "expiresAt")]
     expires_at: Option<&'a RawValue>,
+    #[serde(borrow)]
+    cwd: Option<&'a RawValue>,
+    #[serde(borrow)]
+    url: Option<&'a RawValue>,
+    #[serde(borrow)]
+    symbol: Option<&'a RawValue>,
+    #[serde(borrow)]
+    caption: Option<&'a RawValue>,
+    #[serde(borrow)]
+    range: Option<&'a RawValue>,
+    #[serde(borrow)]
+    base: Option<&'a RawValue>,
+    #[serde(borrow)]
+    head: Option<&'a RawValue>,
+    #[serde(borrow, rename = "ref")]
+    git_ref: Option<&'a RawValue>,
+    #[serde(borrow)]
+    paths: Option<&'a RawValue>,
+    #[serde(borrow)]
+    text: Option<&'a RawValue>,
+    #[serde(borrow)]
+    fill: Option<&'a RawValue>,
+    #[serde(borrow)]
+    points: Option<&'a RawValue>,
+    #[serde(borrow, rename = "textSize")]
+    text_size: Option<&'a RawValue>,
+    #[serde(borrow)]
+    from: Option<&'a RawValue>,
+    #[serde(borrow)]
+    to: Option<&'a RawValue>,
+    #[serde(borrow)]
+    route: Option<&'a RawValue>,
+    #[serde(borrow)]
+    label: Option<&'a RawValue>,
+    #[serde(borrow)]
+    relation: Option<&'a RawValue>,
+    #[serde(borrow)]
+    zoom: Option<&'a RawValue>,
+    #[serde(borrow, rename = "followOf")]
+    follow_of: Option<&'a RawValue>,
+    #[serde(borrow)]
+    history: Option<&'a RawValue>,
+    #[serde(borrow)]
+    members: Option<&'a RawValue>,
+    #[serde(borrow)]
+    flow: Option<&'a RawValue>,
 }
 
 impl Props<'_> {
@@ -220,9 +361,6 @@ impl Props<'_> {
     /// A waiting question's details or a terminal agent's model, for Needs you.
     /// A malformed value is left out and never fails the snapshot.
     fn needs_you(&self, kind: &Kind, archived: bool) -> (Option<Waiting>, Option<String>) {
-        fn parse<T: DeserializeOwned>(value: Option<&RawValue>) -> Option<T> {
-            serde_json::from_str(value?.get()).ok()
-        }
         fn text(object: &Map<String, Value>, key: &str) -> Option<String> {
             object.get(key)?.as_str().map(str::to_owned)
         }
@@ -276,6 +414,1725 @@ impl Props<'_> {
                 (None, text(&agent, "model"))
             }
             _ => (None, None),
+        }
+    }
+}
+
+/// The most lines of a tile's body that a snapshot keeps, and the most characters of each, so
+/// that no tile grows the time to paint it. A path list is cut as it decodes. A note's or a
+/// question's body is cut from its text, which the tile's `preview` keeps whole: the host sends a
+/// live note's Markdown cut to 400 characters, and a reply is at most 32 MiB.
+pub const BODY_LINES: usize = 24;
+pub const BODY_COLUMNS: usize = 160;
+/// The most points of an ink stroke that a snapshot keeps.
+const INK_POINTS: usize = 257;
+/// How many times a stroke is drawn with fewer points as the zoom halves: see `Stroke::drawn`.
+const STROKE_ZOOMS: usize = 8;
+/// The most lines of its text that a question keeps.
+const QUESTION_LINES: usize = 6;
+
+/// A prop's value if it decodes as `T`. A malformed one is left out and never fails the snapshot.
+fn parse<T: DeserializeOwned>(value: Option<&RawValue>) -> Option<T> {
+    serde_json::from_str(value?.get()).ok()
+}
+
+fn text(value: Option<&RawValue>) -> Option<String> {
+    parse(value)
+}
+
+fn clip(line: &str) -> Box<str> {
+    line.chars().take(BODY_COLUMNS).collect::<String>().into()
+}
+
+/// Up to `keep` lines of `text` that show something, each clipped. With `markdown`, a line is
+/// read as plain text, and a blank line inside fenced code is kept as written: see `plain`.
+fn text_lines(text: &str, markdown: bool, keep: usize) -> Vec<Box<str>> {
+    let mut blocks = Blocks::default();
+    lines(text)
+        .filter_map(|line| {
+            let ((indent, line), fenced) = if markdown {
+                let fenced = blocks.fence.is_some();
+                let line = plain(line, &mut blocks)?;
+                (line, fenced && blocks.fence.is_some())
+            } else {
+                ((0, line.trim()), false)
+            };
+            (fenced || !line.is_empty()).then(|| {
+                std::iter::repeat_n(' ', indent)
+                    .chain(line.chars())
+                    .take(BODY_COLUMNS)
+                    .collect::<String>()
+                    .into()
+            })
+        })
+        .take(keep)
+        .collect()
+}
+
+/// The lines of `text`, each ended by a line feed, a carriage return, or both, as CommonMark ends
+/// them.
+fn lines(text: &str) -> impl Iterator<Item = &str> {
+    let mut rest = Some(text).filter(|text| !text.is_empty());
+    std::iter::from_fn(move || {
+        let text = rest?;
+        let Some(end) = text.find(['\n', '\r']) else {
+            rest = None;
+            return Some(text);
+        };
+        let next = end
+            + if text[end..].starts_with("\r\n") {
+                2
+            } else {
+                1
+            };
+        rest = Some(&text[next..]).filter(|rest| !rest.is_empty());
+        Some(&text[..end])
+    })
+}
+
+/// How many of `mark` `text` starts with.
+fn run(text: &str, mark: u8) -> usize {
+    text.bytes().take_while(|&byte| byte == mark).count()
+}
+
+/// The only whitespace CommonMark reads around a line's marks: a no-break space is text.
+const BLANK: [char; 2] = [' ', '\t'];
+
+/// A place in a line of Markdown: its byte, and its column, as far as a tab reaches the next
+/// multiple of four. Where a container's mark or indentation takes the first columns of a tab,
+/// the place stays on the tab, at the column the rest of it starts at.
+#[derive(Clone, Copy)]
+struct Place {
+    at: usize,
+    column: usize,
+}
+
+/// The column a tab, or what is left of one, at `column` reaches.
+fn tab_stop(column: usize) -> usize {
+    column + 4 - column % 4
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many spaces and tabs `blank` and `indented` have stepped over, and how many containers
+    /// `plain` has checked a line against, on this thread: a count of the work of reading Markdown
+    /// that a test can check, where how long it takes depends on the machine.
+    static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// `place` past the spaces and tabs at it.
+fn blank(bytes: &[u8], mut place: Place) -> Place {
+    while let Some(&byte @ (b' ' | b'\t')) = bytes.get(place.at) {
+        #[cfg(test)]
+        STEPS.set(STEPS.get() + 1);
+        place.column = if byte == b'\t' {
+            tab_stop(place.column)
+        } else {
+            place.column + 1
+        };
+        place.at += 1;
+    }
+    place
+}
+
+/// `place` `columns` on into the spaces and tabs at it, which reach at least that far: inside a
+/// tab where they end part of the way through one.
+fn indented(bytes: &[u8], mut place: Place, columns: usize) -> Place {
+    let column = place.column + columns;
+    while place.column < column {
+        #[cfg(test)]
+        STEPS.set(STEPS.get() + 1);
+        let next = if bytes[place.at] == b'\t' {
+            tab_stop(place.column)
+        } else {
+            place.column + 1
+        };
+        if next > column {
+            place.column = column;
+            break;
+        }
+        place = Place {
+            at: place.at + 1,
+            column: next,
+        };
+    }
+    place
+}
+
+/// Past the quote mark at `place`, and the column after it, a space or the first column of a tab.
+fn quote_mark(bytes: &[u8], place: Place) -> Place {
+    let after = Place {
+        at: place.at + 1,
+        column: place.column + 1,
+    };
+    match bytes.get(after.at) {
+        Some(b' ' | b'\t') => indented(bytes, after, 1),
+        _ => after,
+    }
+}
+
+/// A container a line of Markdown can be in: a quote, or a list item whose text starts this many
+/// columns past where the containers round it leave its first line.
+#[derive(Clone, Copy)]
+enum Container {
+    Quote,
+    Item(usize),
+}
+
+/// A code fence that is open: its mark, its length, and how many columns past its containers it
+/// is indented.
+#[derive(Clone, Copy)]
+struct Fence {
+    mark: u8,
+    length: usize,
+    indent: usize,
+}
+
+/// What the lines of Markdown before a line leave open.
+#[derive(Default)]
+struct Blocks {
+    /// The containers, outermost first.
+    containers: Vec<Container>,
+    /// Where among them each quote is, outermost first.
+    quotes: Vec<usize>,
+    /// Whether the innermost of them is a list item that holds nothing yet, which a blank line
+    /// ends.
+    empty: bool,
+    /// The fence open in the innermost of them.
+    fence: Option<Fence>,
+    /// Whether a paragraph is open in the innermost of them, which a line can go on, or
+    /// underline into a heading.
+    paragraph: bool,
+}
+
+impl Blocks {
+    fn open(&mut self, container: Container) {
+        if let Container::Quote = container {
+            self.quotes.push(self.containers.len());
+        }
+        self.containers.push(container);
+    }
+
+    /// Ends all but the first `keep` containers.
+    fn close(&mut self, keep: usize) {
+        self.containers.truncate(keep);
+        while self.quotes.last().is_some_and(|&quote| quote >= keep) {
+            self.quotes.pop();
+        }
+    }
+
+    /// How many containers a line reaches that is blank past the first `reached` of them: as in
+    /// CommonMark, it goes on in each list item up to the next quote, but one that holds
+    /// nothing yet.
+    fn blank_reach(&self, reached: usize) -> usize {
+        let quotes = &self.quotes[self.quotes.partition_point(|&quote| quote < reached)..];
+        match quotes.first() {
+            Some(&quote) => quote,
+            None => self.containers.len() - usize::from(self.empty),
+        }
+    }
+}
+
+/// Where in a line of Markdown the rest of it is a thematic break: three or more of one of `-`,
+/// `_` and `*`, with spaces and tabs between them. One scan from the line's end finds them all,
+/// so that a line that opens many containers is not read again for each.
+fn rules(bytes: &[u8]) -> std::ops::Range<usize> {
+    let mut marks = bytes
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, byte)| !matches!(byte, b' ' | b'\t'));
+    let Some((last, &mark @ (b'-' | b'_' | b'*'))) = marks.next() else {
+        return 0..0;
+    };
+    // The first of the run of marks it ends, and the third from its end.
+    let (mut first, mut third, mut count) = (last, last, 1);
+    for (at, &byte) in marks {
+        if byte != mark {
+            break;
+        }
+        (first, count) = (at, count + 1);
+        if count == 3 {
+            third = at;
+        }
+    }
+    if count < 3 { 0..0 } else { first..third + 1 }
+}
+
+/// `line` from `place`, as written but for what is left of a tab whose first columns a
+/// container's mark or indentation takes: that many columns of spaces.
+fn written(line: &str, place: Place) -> (usize, &str) {
+    let bytes = line.as_bytes();
+    if bytes.get(place.at) == Some(&b'\t') {
+        // Marks and indentation are ASCII: a column a byte, but for a tab.
+        let tab = bytes[..place.at].iter().fold(0, |column, &byte| {
+            if byte == b'\t' {
+                tab_stop(column)
+            } else {
+                column + 1
+            }
+        });
+        if tab < place.column {
+            return (tab_stop(tab) - place.column, &line[place.at + 1..]);
+        }
+    }
+    (0, &line[place.at..])
+}
+
+/// Whether `text` could underline a paragraph's line into a heading: all `=` or all `-`.
+fn underline(text: &str) -> bool {
+    !text.is_empty()
+        && (text.bytes().all(|byte| byte == b'=') || text.bytes().all(|byte| byte == b'-'))
+}
+
+/// If the text at `place`, in a line its containers leave at column `from`, starts a list item:
+/// where the item's text starts, how many columns past `from` that is, whether it has any text,
+/// and whether it could start under a paragraph's line, as a bullet or `1.` can, rather than go on
+/// the paragraph.
+fn list_item(bytes: &[u8], place: Place, from: usize) -> Option<(Place, usize, bool, bool)> {
+    let text = &bytes[place.at..];
+    let (marker, first) = match text.first()? {
+        b'-' | b'+' | b'*' => (1, true),
+        _ => {
+            let digits = text.iter().take_while(|byte| byte.is_ascii_digit()).count();
+            if !(1..=9).contains(&digits) || !matches!(text.get(digits), Some(b'.' | b')')) {
+                return None;
+            }
+            let number = text[..digits].iter().skip_while(|&&digit| digit == b'0');
+            (digits + 1, number.eq(b"1"))
+        }
+    };
+    let after = Place {
+        at: place.at + marker,
+        column: place.column + marker,
+    };
+    let words = blank(bytes, after);
+    if words.at == after.at && words.at < bytes.len() {
+        return None;
+    }
+    let text = words.at < bytes.len();
+    // One to four columns of spaces after the marker are its own; more leave it one, and so does
+    // an item without text.
+    let (start, column) = if !text {
+        (words, after.column + 1)
+    } else if words.column - after.column > 4 {
+        (indented(bytes, after, 1), after.column + 1)
+    } else {
+        (words, words.column)
+    };
+    Some((start, column - from, text, first))
+}
+
+/// A line of Markdown as plain text, given what the lines before it leave open: how many columns
+/// of spaces it starts with, and its text. As in CommonMark, the line first goes on in the
+/// containers it reaches, outermost first: past a quote's `>` and the column after it, past as
+/// many columns of indentation as a list item's text has, or blank in a list item that holds
+/// something. Then it opens any quotes and list items it starts with, and what is left is a fence,
+/// a heading, a thematic break, indented code, or a paragraph's line. A fence, which the line
+/// opens or closes, a thematic break, and a line of `=` or `-` that underlines a paragraph show
+/// nothing. A fenced line is kept as written inside its containers, tabs and all, less as many
+/// columns of indentation as its fence has there. A line indented four columns or more past its
+/// containers is kept too, but trimmed. A heading's marks are removed: `#` to `######` before a
+/// space, a tab, or the end of the line, and a closing run of `#` after a space or a tab. `#42`
+/// is not a heading. A paragraph's line that starts list items keeps their markers. A line that
+/// does not reach all the containers goes on a paragraph open in them, if it can, and else ends
+/// those it does not reach, and the fence in them. Each line is read once, however many
+/// containers it is in or opens.
+fn plain<'a>(line: &'a str, blocks: &mut Blocks) -> Option<(usize, &'a str)> {
+    let bytes = line.as_bytes();
+    let mut place = Place { at: 0, column: 0 };
+    // Where the spaces and tabs at `place` end, which the containers' checks share.
+    let mut gap = blank(bytes, place);
+    let mut reached = 0;
+    while let Some(&container) = blocks.containers.get(reached) {
+        #[cfg(test)]
+        STEPS.set(STEPS.get() + 1);
+        if place.at > gap.at {
+            gap = blank(bytes, place);
+        }
+        let room = gap.column - place.column;
+        match container {
+            Container::Quote if room < 4 && bytes.get(gap.at) == Some(&b'>') => {
+                place = quote_mark(bytes, gap);
+            }
+            Container::Item(_) if gap.at == bytes.len() => {
+                (place, reached) = (gap, blocks.blank_reach(reached));
+                break;
+            }
+            Container::Item(width) if room >= width => place = indented(bytes, place, width),
+            _ => break,
+        }
+        reached += 1;
+    }
+    let all = reached == blocks.containers.len();
+    if let Some(open) = blocks.fence {
+        if all {
+            let start = blank(bytes, place);
+            let indent = start.column - place.column;
+            let text = &line[start.at..];
+            // Only a run of the opening mark, as long or longer and followed by nothing but
+            // spaces and tabs, closes it.
+            let closing = run(text, open.mark);
+            if indent < 4
+                && closing >= open.length
+                && text[closing..].trim_start_matches(BLANK).is_empty()
+            {
+                blocks.fence = None;
+                return None;
+            }
+            return Some(written(
+                line,
+                indented(bytes, place, indent.min(open.indent)),
+            ));
+        }
+        blocks.fence = None;
+    }
+    blocks.empty = false;
+    // The containers the line opens, and where the list items it opens last start. A line that
+    // could go on a paragraph that the containers it reaches hold does not underline it with a
+    // list item, nor start one that a paragraph's line cannot.
+    let (mut opened, mut items) = (false, None);
+    let (end, rule) = (line.trim_end_matches(BLANK).len(), rules(bytes));
+    loop {
+        let start = blank(bytes, place);
+        if start.column - place.column >= 4 {
+            break;
+        }
+        let text = &line[start.at..end.max(start.at)];
+        let goes_on = blocks.paragraph && all && !opened;
+        let (container, empty) = if bytes.get(start.at) == Some(&b'>') {
+            items = None;
+            place = quote_mark(bytes, start);
+            (Container::Quote, false)
+        } else {
+            if goes_on && underline(text) || rule.contains(&start.at) {
+                break;
+            }
+            let Some((inner, width, words, first)) = list_item(bytes, start, place.column) else {
+                break;
+            };
+            if goes_on && !(words && first) {
+                break;
+            }
+            items = items.or(Some(start.at));
+            place = inner;
+            (Container::Item(width), !words)
+        };
+        if !opened {
+            blocks.close(reached);
+            blocks.paragraph = false;
+            opened = true;
+        }
+        blocks.open(container);
+        blocks.empty = empty;
+    }
+    let start = blank(bytes, place);
+    let indent = start.column - place.column;
+    let text = &line[start.at..end.max(start.at)];
+    let rule = rule.contains(&start.at);
+    // A line can underline the paragraph, or go on it, which keeps the containers it does not
+    // reach.
+    if blocks.paragraph && !text.is_empty() {
+        if indent < 4 && all && underline(text) {
+            blocks.paragraph = false;
+            return None;
+        }
+        if indent >= 4 || !(rule || fence(text).is_some() || heading(text).is_some()) {
+            return Some((0, text));
+        }
+    }
+    if !opened {
+        blocks.close(reached);
+    }
+    blocks.paragraph = false;
+    // An item without text shows its marker.
+    let items = items.map_or(text, |at| &line[at..end.max(at)]);
+    if text.is_empty() {
+        return Some((0, items));
+    }
+    if indent >= 4 {
+        return Some((0, text));
+    }
+    if rule {
+        return None;
+    }
+    if let Some((mark, length)) = fence(text) {
+        blocks.fence = Some(Fence {
+            mark,
+            length,
+            indent,
+        });
+        return None;
+    }
+    if let Some(heading) = heading(text) {
+        return Some((0, heading));
+    }
+    blocks.paragraph = true;
+    Some((0, items))
+}
+
+/// The mark and length of the fence that `text` opens, if it opens one: a run of three or more
+/// backticks or tildes, and for backticks, an info string without one.
+fn fence(text: &str) -> Option<(u8, usize)> {
+    [b'`', b'~'].into_iter().find_map(|mark| {
+        let length = run(text, mark);
+        (length >= 3 && (mark == b'~' || !text[length..].contains('`'))).then_some((mark, length))
+    })
+}
+
+/// The text of the heading that `text` is, if it is one, without its marks: `#` to `######`
+/// before a space, a tab, or the end of the line, and a closing run of `#` after a space or a tab.
+fn heading(text: &str) -> Option<&str> {
+    let level = run(text, b'#');
+    if !(1..=6).contains(&level) || !(text.len() == level || text[level..].starts_with(BLANK)) {
+        return None;
+    }
+    let text = text[level..].trim_matches(BLANK);
+    let open = text.trim_end_matches('#');
+    Some(if open.is_empty() || open.ends_with(BLANK) {
+        open.trim_end_matches(BLANK)
+    } else {
+        text
+    })
+}
+
+fn lines_of(lines: impl IntoIterator<Item = Option<String>>) -> Vec<Box<str>> {
+    lines
+        .into_iter()
+        .flatten()
+        .map(|line| clip(line.trim()))
+        .filter(|line| !line.is_empty())
+        .collect()
+}
+
+/// How a tile's body lines are set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BodyFont {
+    /// Text that wraps, as a note's or a question's.
+    Prose,
+    /// Names and code, one line each: a path, a symbol, a command.
+    Mono,
+}
+
+/// What a tile shows under its header: lines from its props and, for a question, a hint after them.
+#[derive(Debug, PartialEq)]
+pub struct Body {
+    pub font: BodyFont,
+    pub lines: Box<[Box<str>]>,
+    /// A question's state: how many options it offers, or how it closed.
+    pub hint: Option<Box<str>>,
+}
+
+/// The first and last line of a code tile's range, as the wire has them.
+#[derive(Deserialize)]
+struct LineSpan {
+    start: u64,
+    end: u64,
+}
+
+impl LineSpan {
+    fn label(self) -> Option<String> {
+        match (self.start, self.end) {
+            (0, _) => None,
+            (start, end) if end == start => Some(format!("line {start}")),
+            (start, end) if end > start => Some(format!("lines {start}-{end}")),
+            _ => None,
+        }
+    }
+}
+
+/// A sequence that keeps its first `BODY_LINES` items and skips the rest as it reads them.
+struct Few<T>(Vec<T>);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Few<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Items<T>(PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for Items<T> {
+            type Value = Few<T>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an array")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Few<T>, A::Error> {
+                let mut items = Vec::new();
+                while items.len() < BODY_LINES {
+                    match seq.next_element::<T>()? {
+                        Some(item) => items.push(item),
+                        None => return Ok(Few(items)),
+                    }
+                }
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(Few(items))
+            }
+        }
+        deserializer.deserialize_seq(Items(PhantomData))
+    }
+}
+
+impl Waiting {
+    fn hint(&self) -> Box<str> {
+        let mut hint = match self.options.len() {
+            0 => "Open · answer with a note".to_owned(),
+            1 => "Open · 1 option".to_owned(),
+            count => format!("Open · {count} options"),
+        };
+        if let Some(option) = self.options.iter().find(|option| option.recommended) {
+            hint.push_str(" · recommends ");
+            hint.push_str(&option.label);
+        }
+        clip(&hint)
+    }
+}
+
+impl Props<'_> {
+    /// The lines a tile shows under its header, from what its props give.
+    fn body(&self, kind: &Kind, preview: Option<&str>, ask: Option<&Waiting>) -> Option<Body> {
+        let mut hint = None;
+        let (font, lines) = match kind {
+            Kind::Note => (BodyFont::Prose, text_lines(preview?, true, BODY_LINES)),
+            Kind::Question => {
+                hint = match ask {
+                    Some(waiting) => Some(waiting.hint()),
+                    None => text(self.status)
+                        .and_then(|status| match status.as_str() {
+                            "answered" => Some("Answered"),
+                            "cancelled" => Some("Cancelled"),
+                            "expired" => Some("Expired"),
+                            _ => None,
+                        })
+                        .map(Box::from),
+                };
+                (BodyFont::Prose, text_lines(preview?, false, QUESTION_LINES))
+            }
+            Kind::Terminal => {
+                let command = preview.map(|command| {
+                    "$ ".chars()
+                        .chain(command.chars())
+                        .take(BODY_COLUMNS)
+                        .collect()
+                });
+                (BodyFont::Mono, lines_of([command, text(self.cwd)]))
+            }
+            Kind::Code => {
+                let range = parse::<LineSpan>(self.range).and_then(LineSpan::label);
+                let git_ref = text(self.git_ref).map(|name| format!("@ {name}"));
+                (
+                    BodyFont::Mono,
+                    lines_of([text(self.symbol), range, text(self.caption), git_ref]),
+                )
+            }
+            Kind::Changes => {
+                // `head` compares two commits, `git diff base...head`. `ref` reviews the worktree
+                // that has the branch checked out, uncommitted work and all, if one does, so it is
+                // only named against its base. With either, the base defaults to the merge-base.
+                let base = text(self.base);
+                let against = match (text(self.head), text(self.git_ref)) {
+                    (Some(head), _) => {
+                        format!("{}...{head}", base.as_deref().unwrap_or("merge-base"))
+                    }
+                    (None, Some(name)) => {
+                        format!("{name} vs {}", base.as_deref().unwrap_or("merge-base"))
+                    }
+                    (None, None) => format!("vs {}", base.as_deref().unwrap_or("HEAD")),
+                };
+                let paths = parse::<Few<String>>(self.paths).map_or_else(Vec::new, |few| few.0);
+                (
+                    BodyFont::Mono,
+                    lines_of(
+                        std::iter::once(Some(against))
+                            .chain(paths.into_iter().map(Some))
+                            .take(BODY_LINES),
+                    ),
+                )
+            }
+            Kind::Browser => (BodyFont::Mono, lines_of([text(self.url)])),
+            Kind::Image => (BodyFont::Prose, lines_of([text(self.caption)])),
+            Kind::Diagram => (
+                BodyFont::Mono,
+                lines_of([text(self.symbol), text(self.path)]),
+            ),
+            _ => return None,
+        };
+        // A note's fenced code keeps its blank lines, but a body of blank lines shows nothing.
+        lines.iter().any(|line| !line.is_empty()).then(|| Body {
+            font,
+            lines: lines.into(),
+            hint,
+        })
+    }
+
+    fn arrow(&self) -> Arrow {
+        let end = |value| parse::<EndWire>(value).and_then(EndWire::end);
+        let style = match text(self.route).as_deref() {
+            Some("orthogonal") => RouteStyle::Orthogonal,
+            Some("avoid") => RouteStyle::Avoid,
+            _ => RouteStyle::Straight,
+        };
+        // As on the host, the label is the caption, and an empty one shows none. Without a label,
+        // the relation is.
+        let caption = text(self.label)
+            .or_else(|| text(self.relation))
+            .and_then(|caption| text_lines(&caption, false, 1).pop());
+        Arrow {
+            from: end(self.from),
+            to: end(self.to),
+            route: style,
+            caption,
+            path: Box::default(),
+        }
+    }
+
+    fn shape(&self) -> Shape {
+        let named = text(self.kind);
+        let kind = match named.as_deref() {
+            Some("ellipse") => ShapeKind::Ellipse,
+            Some("text") => ShapeKind::Text,
+            Some("ink") => ShapeKind::Ink,
+            _ => ShapeKind::Rect,
+        };
+        let fill = match text(self.fill).as_deref() {
+            Some("semi") => Fill::Semi,
+            Some("solid") => Fill::Solid,
+            _ => Fill::None,
+        };
+        // As on the host, text and a filled rectangle or ellipse are in an `avoid` route's way,
+        // and a shape of a kind the host does not know is not.
+        let blocks = match named.as_deref() {
+            Some("text") => true,
+            Some("rect" | "ellipse") => fill != Fill::None,
+            _ => false,
+        };
+        let words =
+            text(self.text).map_or_else(Vec::new, |words| text_lines(&words, false, BODY_LINES));
+        let ink = match kind {
+            ShapeKind::Ink => parse::<Ink>(self.points).map_or_else(Vec::new, |ink| ink.0),
+            _ => Vec::new(),
+        };
+        let text_size = parse::<f64>(self.text_size)
+            .filter(|size| size.is_finite())
+            .map_or(1., |size| size.clamp(0.25, 8.));
+        Shape {
+            kind,
+            fill,
+            text: words.into(),
+            ink: Stroke::new(ink),
+            text_size,
+            blocks,
+        }
+    }
+
+    /// A group's members and flow, if it has a list of members, as the host requires of a group.
+    fn group(&self) -> Option<Group> {
+        let members = parse::<Vec<Value>>(self.members)?
+            .into_iter()
+            .filter_map(|member| match member {
+                Value::String(id) => Some(id),
+                _ => None,
+            })
+            .collect();
+        let flow = match text(self.flow).as_deref() {
+            Some("right") => Some(0),
+            Some("down") => Some(1),
+            Some("left") => Some(2),
+            Some("up") => Some(3),
+            _ => None,
+        };
+        Some(Group { members, flow })
+    }
+
+    fn code_rows(&self) -> CodeRows {
+        let zoom = parse::<f64>(self.zoom)
+            .filter(|zoom| zoom.is_finite() && *zoom > 0.)
+            .map_or(1., |zoom| zoom.clamp(0.25, 8.));
+        let caption = text(self.caption).is_some_and(|caption| !caption.is_empty());
+        // A tile that follows another shows its history in a bar when it has any. `board.get` has
+        // the host's count of it, such as `(3 locations, use object.get)`, in place of the list.
+        let history = text(self.follow_of).is_some()
+            && (parse::<Vec<IgnoredAny>>(self.history).is_some_and(|items| !items.is_empty())
+                || text(self.history).is_some_and(|count| !count.starts_with("(0 ")));
+        let range = parse::<Span>(self.range).and_then(|span| {
+            let start = integer(span.start.as_ref())?;
+            let end = integer(span.end.as_ref()).unwrap_or(start).max(start);
+            let first = (start - 1.).max(0.);
+            Some([first, end - first])
+        });
+        CodeRows {
+            zoom,
+            top: CodeRows::TITLE
+                + CodeRows::HEADER
+                + if caption { CodeRows::CAPTION } else { 0. }
+                + if history { CodeRows::HISTORY } else { 0. },
+            range,
+        }
+    }
+}
+
+/// A line range as the wire may have it: its `start` and `end`, which the host reads only when
+/// each is an integer.
+#[derive(Deserialize)]
+struct Span {
+    start: Option<Value>,
+    end: Option<Value>,
+}
+
+/// A JSON number with no fraction, as the host reads an integer.
+fn integer(value: Option<&Value>) -> Option<f64> {
+    value?.as_f64().filter(|value| value.fract() == 0.)
+}
+
+/// Where a code tile shows each line, for an arrow end bound to it: as the host places a line's
+/// row when it has not read the file, one row per line (`CodeLineY` in `easld/internal/route`).
+#[derive(Debug, PartialEq)]
+struct CodeRows {
+    /// The tile's content zoom, under its title bar's own size.
+    zoom: f64,
+    /// The height of the tile's chrome above its rows, before its zoom.
+    top: f64,
+    /// The row the tile's range starts at, and how many rows the range takes.
+    range: Option<[f64; 2]>,
+}
+
+impl CodeRows {
+    const TITLE: f64 = 26.;
+    const HEADER: f64 = 26.;
+    const CAPTION: f64 = 20.;
+    const HISTORY: f64 = 22.;
+    const ROW: f64 = 16.;
+    const PADDING: f64 = 4.;
+    /// The rows shown above a range, where they fit.
+    const CONTEXT: f64 = 3.;
+
+    /// The board `y` of the middle of `line`'s row on a tile whose frame is `frame`, scrolled to
+    /// show its range near its top, and kept inside the rows that the tile shows.
+    fn line_y(&self, line: f64, frame: Frame) -> f64 {
+        let height = Self::TITLE + (frame.h - Self::TITLE).max(0.) / self.zoom;
+        let shown = (height - self.top).max(0.);
+        let scroll = self.range.map_or(0., |[row, count]| {
+            let visible = ((shown - Self::PADDING) / Self::ROW).floor();
+            let context = Self::CONTEXT.min(visible - count).max(0.);
+            (row - context).max(0.) * Self::ROW
+        });
+        let y =
+            self.top + Self::PADDING + (line - 1.).max(0.) * Self::ROW - scroll + Self::ROW / 2.;
+        let y = y.max(self.top).min(self.top.max(height));
+        frame.y + Self::TITLE + self.zoom * (y - Self::TITLE)
+    }
+}
+
+/// How the host routes an arrow between its ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouteStyle {
+    /// One segment.
+    Straight,
+    /// Horizontal and vertical segments with one jog.
+    Orthogonal,
+    /// Orthogonal segments around whatever is in the way. The wire carries the route's bounds, not
+    /// its points, so the viewer searches the route around the tiles in its way as the host does,
+    /// for the arrow alone: see `avoid`.
+    Avoid,
+}
+
+/// One end of an arrow, as `ArrowProps` binds it.
+#[derive(Debug, PartialEq)]
+enum End {
+    Point([f64; 2]),
+    /// An object, and on a code tile, the line whose row the end attaches to.
+    Object {
+        id: String,
+        line: Option<f64>,
+    },
+}
+
+#[derive(Deserialize)]
+struct EndWire {
+    object: Option<String>,
+    point: Option<[f64; 2]>,
+    lines: Option<Value>,
+}
+
+impl EndWire {
+    fn end(self) -> Option<End> {
+        match self {
+            Self {
+                object: Some(id),
+                lines,
+                ..
+            } if !id.is_empty() => {
+                // As on the host, a range without an integer start and end binds the whole tile.
+                let line = lines
+                    .and_then(|lines| serde_json::from_value::<Span>(lines).ok())
+                    .and_then(|span| {
+                        integer(span.end.as_ref())?;
+                        integer(span.start.as_ref())
+                    });
+                Some(End::Object { id, line })
+            }
+            Self {
+                point: Some(point), ..
+            } if point.iter().all(|value| (*value as f32).is_finite()) => Some(End::Point(point)),
+            _ => None,
+        }
+    }
+}
+
+/// An arrow's route and caption. The wire gives an arrow its ends, its route style, and the bounds
+/// of the route the host drew, not that route's points. The viewer routes between its ends, as
+/// `route` and `avoid` do, once the scene has the objects an arrow binds.
+#[derive(Debug, PartialEq)]
+pub struct Arrow {
+    from: Option<End>,
+    to: Option<End>,
+    route: RouteStyle,
+    caption: Option<Box<str>>,
+    path: Box<[[f64; 2]]>,
+}
+
+impl Arrow {
+    pub fn route(&self) -> RouteStyle {
+        self.route
+    }
+
+    /// The label, else the relation: one line, as the host draws on the arrow's chip.
+    pub fn caption(&self) -> Option<&str> {
+        self.caption.as_deref()
+    }
+
+    /// The route in board coordinates, from its tail to its head: two points or more inside the
+    /// arrow's frame, and four at most unless it is `Avoid`. Empty until the arrow is in a `Scene`,
+    /// which keeps no arrow without a route.
+    pub fn path(&self) -> &[[f64; 2]] {
+        &self.path
+    }
+}
+
+/// The space between a bound arrow end and the outline it attaches to, as on the host.
+const ARROW_GAP: f64 = 6.;
+/// How far apart the host draws arrows between the same two objects, and spreads `avoid` arrows
+/// that end on the same side.
+const PARALLEL_SPACING: f64 = 20.;
+
+/// What one end of an arrow attaches to, once the scene has the object it binds.
+#[derive(Clone, Copy, Debug)]
+enum Target {
+    /// A free point.
+    Point([f64; 2]),
+    /// An object's frame, or the ellipse inscribed in it.
+    Outline { rect: Frame, ellipse: bool },
+    /// The row at `y` on a code tile: the end is on the tile's left or right edge.
+    Row { rect: Frame, y: f64 },
+}
+
+impl Target {
+    /// What the other end aims at: the outline's bounds, the row, or the point.
+    fn aim(self) -> Frame {
+        match self {
+            Self::Point([x, y]) => Frame { x, y, w: 0., h: 0. },
+            Self::Outline { rect, .. } => rect,
+            Self::Row { rect, y } => Frame { h: 0., y, ..rect },
+        }
+    }
+
+    /// The bound object's frame, or the point.
+    fn reach(self) -> Frame {
+        match self {
+            Self::Outline { rect, .. } | Self::Row { rect, .. } => rect,
+            Self::Point(_) => self.aim(),
+        }
+    }
+}
+
+/// `value` within `low` and `high`, or halfway between them if they cross.
+fn clamp(value: f64, low: f64, high: f64) -> f64 {
+    if low <= high {
+        value.max(low).min(high)
+    } else {
+        (low + high) / 2.
+    }
+}
+
+/// The middle of the overlap of `[a0, a1]` and `[b0, b1]`, if they overlap.
+fn overlap_middle(a0: f64, a1: f64, b0: f64, b1: f64) -> Option<f64> {
+    let (low, high) = (a0.max(b0), a1.min(b1));
+    (low <= high).then_some((low + high) / 2.)
+}
+
+/// Where a ray from `origin`, inside `rect` or the ellipse inscribed in it, leaves it along the
+/// unit vector `direction`.
+fn boundary(rect: Frame, ellipse: bool, origin: [f64; 2], [dx, dy]: [f64; 2]) -> [f64; 2] {
+    let t = if ellipse {
+        let (rx, ry) = ((rect.w / 2.).max(1e-4), (rect.h / 2.).max(1e-4));
+        let ox = (origin[0] - (rect.x + rect.w / 2.)) / rx;
+        let oy = (origin[1] - (rect.y + rect.h / 2.)) / ry;
+        let (ex, ey) = (dx / rx, dy / ry);
+        let a = ex * ex + ey * ey;
+        let b = 2. * (ox * ex + oy * ey);
+        let c = ox * ox + oy * oy - 1.;
+        if a > 0. {
+            ((-b + (b * b - 4. * a * c).sqrt()) / (2. * a)).max(0.)
+        } else {
+            0.
+        }
+    } else {
+        let exit = |d: f64, origin: f64, low: f64, high: f64| {
+            if d > 0. {
+                (high - origin) / d
+            } else if d < 0. {
+                (low - origin) / d
+            } else {
+                f64::INFINITY
+            }
+        };
+        exit(dx, origin[0], rect.x, rect.x + rect.w)
+            .min(exit(dy, origin[1], rect.y, rect.y + rect.h))
+            .max(0.)
+    };
+    [origin[0] + dx * t, origin[1] + dy * t]
+}
+
+/// Where a straight route leaves `end` for an end that aims at `other`, as the host attaches it:
+/// a row's end on its tile's right edge unless `other` lies wholly to its left; an outline's
+/// through the middle of the overlap of the sides that face `other` when the two sit side by
+/// side or stacked, else on the line from its middle to `other`'s. `shift` moves the route
+/// sideways, as the host keeps apart arrows between the same two objects.
+fn attach(end: Target, other: Frame, [sx, sy]: [f64; 2]) -> [f64; 2] {
+    let (rect, ellipse) = match end {
+        Target::Point(point) => return point,
+        Target::Row { rect, y } => {
+            return if other.x + other.w > rect.x {
+                [rect.x + rect.w + ARROW_GAP, y]
+            } else {
+                [rect.x - ARROW_GAP, y]
+            };
+        }
+        Target::Outline { rect, ellipse } => (rect, ellipse),
+    };
+    let (right, bottom) = (rect.x + rect.w, rect.y + rect.h);
+    let (other_right, other_bottom) = (other.x + other.w, other.y + other.h);
+    let middle = [rect.x + rect.w / 2., rect.y + rect.h / 2.];
+    let (y0, y1) = (rect.y.max(other.y), bottom.min(other_bottom));
+    if y0 <= y1 && (other.x >= right || other_right <= rect.x) {
+        let dir = if other.x >= right { 1. } else { -1. };
+        let y = clamp((y0 + y1) / 2. + sy, y0 + 2., y1 - 2.);
+        let edge = boundary(rect, ellipse, [middle[0], y], [dir, 0.]);
+        return [edge[0] + dir * ARROW_GAP, y];
+    }
+    let (x0, x1) = (rect.x.max(other.x), right.min(other_right));
+    if x0 <= x1 && (other.y >= bottom || other_bottom <= rect.y) {
+        let dir = if other.y >= bottom { 1. } else { -1. };
+        let x = clamp((x0 + x1) / 2. + sx, x0 + 2., x1 - 2.);
+        let edge = boundary(rect, ellipse, [x, middle[1]], [0., dir]);
+        return [x, edge[1] + dir * ARROW_GAP];
+    }
+    let center = [
+        clamp(middle[0] + sx, rect.x + 2., right - 2.),
+        clamp(middle[1] + sy, rect.y + 2., bottom - 2.),
+    ];
+    let (dx, dy) = (
+        other.x + other.w / 2. + sx - center[0],
+        other.y + other.h / 2. + sy - center[1],
+    );
+    let length = dx.hypot(dy);
+    let direction = if length > 0. {
+        [dx / length, dy / length]
+    } else {
+        [0., -1.]
+    };
+    let edge = boundary(rect, ellipse, center, direction);
+    [
+        edge[0] + direction[0] * ARROW_GAP,
+        edge[1] + direction[1] * ARROW_GAP,
+    ]
+}
+
+/// Where an orthogonal route leaves `end` along an axis, toward increasing `x` or `y` if
+/// `positive`, as the host places its port: a row's end on its tile's edge; an outline's in the
+/// middle of its side, lined up with `other` where their extents overlap, and moved `across` it.
+fn port(end: Target, horizontal: bool, positive: bool, across: f64, other: Frame) -> [f64; 2] {
+    let (rect, ellipse) = match end {
+        Target::Point(point) => return point,
+        Target::Row { rect, y } => {
+            return if positive {
+                [rect.x + rect.w + ARROW_GAP, y]
+            } else {
+                [rect.x - ARROW_GAP, y]
+            };
+        }
+        Target::Outline { rect, ellipse } => (rect, ellipse),
+    };
+    let dir = if positive { 1. } else { -1. };
+    if horizontal {
+        let shared = overlap_middle(rect.y, rect.y + rect.h, other.y, other.y + other.h)
+            .unwrap_or(rect.y + rect.h / 2.);
+        let y = clamp(shared + across, rect.y + 4., rect.y + rect.h - 4.);
+        let edge = boundary(rect, ellipse, [rect.x + rect.w / 2., y], [dir, 0.]);
+        [edge[0] + dir * ARROW_GAP, y]
+    } else {
+        let shared = overlap_middle(rect.x, rect.x + rect.w, other.x, other.x + other.w)
+            .unwrap_or(rect.x + rect.w / 2.);
+        let x = clamp(shared + across, rect.x + 4., rect.x + rect.w - 4.);
+        let edge = boundary(rect, ellipse, [x, rect.y + rect.h / 2.], [0., dir]);
+        [x, edge[1] + dir * ARROW_GAP]
+    }
+}
+
+/// The shape of the host's route between two ends.
+#[derive(Clone, Copy, PartialEq)]
+enum Course {
+    Straight,
+    /// Out along an axis, across halfway and `shift` past it, and on along it.
+    Jog {
+        horizontal: bool,
+        shift: f64,
+    },
+    /// Out of the right of each of two stacked ends and round at `x`, for a row's end, which
+    /// leaves its tile only sideways.
+    Loop {
+        x: f64,
+    },
+}
+
+impl Course {
+    /// The route from `start` to `end`.
+    fn between(self, start: [f64; 2], end: [f64; 2]) -> Vec<[f64; 2]> {
+        simplified(match self {
+            Self::Straight => vec![start, end],
+            Self::Jog {
+                horizontal: true,
+                shift,
+            } => {
+                let jog = (start[0] + end[0]) / 2. + shift;
+                vec![start, [jog, start[1]], [jog, end[1]], end]
+            }
+            Self::Jog {
+                horizontal: false,
+                shift,
+            } => {
+                let jog = (start[1] + end[1]) / 2. + shift;
+                vec![start, [start[0], jog], [end[0], jog], end]
+            }
+            Self::Loop { x } => vec![start, [x, start[1]], [x, end[1]], end],
+        })
+    }
+}
+
+/// `ends` moved to the opposite corners of `frame` nearest them, nearest a free point's first,
+/// as the host's straight and orthogonal routes end at opposite corners of their bounds.
+fn cornered(frame: Frame, ends: [[f64; 2]; 2], pinned: [bool; 2]) -> [[f64; 2]; 2] {
+    let (left, top, right, bottom) = (frame.x, frame.y, frame.x + frame.w, frame.y + frame.h);
+    let corners = [[left, top], [right, bottom], [right, top], [left, bottom]];
+    // How far a pair of corners is from the free points' ends, then from the others'.
+    let cost = |pair: &[[f64; 2]; 2]| {
+        let mut cost = [0.; 2];
+        for ((end, corner), pinned) in ends.iter().zip(pair).zip(pinned) {
+            cost[usize::from(!pinned)] +=
+                (end[0] - corner[0]).powi(2) + (end[1] - corner[1]).powi(2);
+        }
+        cost
+    };
+    (0..4)
+        .map(|index| [corners[index], corners[index ^ 1]])
+        .min_by(|a, b| {
+            let (a, b) = (cost(a), cost(b));
+            a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1]))
+        })
+        .unwrap_or(ends)
+}
+
+/// The route of an arrow whose bounds are `frame`, from the end at `from` to the one at `to`, and
+/// `offset` to the left of its way when it shares its two objects with other arrows.
+///
+/// Each end is placed as the host places it: a free point where it is, a code line's end on its
+/// tile's left or right edge at the line's row, and any other on the side of its object that faces
+/// the other end, `ARROW_GAP` off it, moved along its side by the offset. An orthogonal route then
+/// jogs halfway between them, moved the same way. Where that route does not fit the bounds, the
+/// host knew what the snapshot does not say, such as a line's row in a file the viewer does not
+/// read, or a diagram node's box. Then, as the host's straight and orthogonal routes end at
+/// opposite corners of their bounds unless an offset moves them, each end moves to the nearer of
+/// a pair of them and the route jogs halfway. A free point stays where it is, inside the bounds.
+fn route(
+    frame: Frame,
+    style: RouteStyle,
+    from: Target,
+    to: Target,
+    offset: f64,
+) -> Box<[[f64; 2]]> {
+    let (left, top) = (frame.x, frame.y);
+    let (right, bottom) = (frame.x + frame.w, frame.y + frame.h);
+    let (a, b) = (from.reach(), to.reach());
+    let gap_x = (b.x - (a.x + a.w)).max(a.x - (b.x + b.w));
+    let gap_y = (b.y - (a.y + a.h)).max(a.y - (b.y + b.h));
+    let rows = matches!(from, Target::Row { .. }) || matches!(to, Target::Row { .. });
+    // Ends that overlap have no facing sides to jog between.
+    let (course, ends) = if style == RouteStyle::Straight || !(gap_x > 0. || gap_y > 0.) {
+        let ([ax, ay], [bx, by]) = (from.aim().middle(), to.aim().middle());
+        let (dx, dy) = (bx - ax, by - ay);
+        let length = dx.hypot(dy);
+        let shift = if offset != 0. && length > 0. {
+            [dy / length * offset, -dx / length * offset]
+        } else {
+            [0., 0.]
+        };
+        (
+            Course::Straight,
+            [attach(from, to.aim(), shift), attach(to, from.aim(), shift)],
+        )
+    } else if rows && gap_x <= 0. {
+        (
+            Course::Loop {
+                x: (a.x + a.w).max(b.x + b.w) + ARROW_GAP + 24. + offset,
+            },
+            [
+                port(from, true, true, -offset, to.aim()),
+                port(to, true, true, -offset, from.aim()),
+            ],
+        )
+    } else {
+        let horizontal = rows || gap_x >= gap_y;
+        let forward = if horizontal {
+            b.x + b.w / 2. >= a.x + a.w / 2.
+        } else {
+            b.y + b.h / 2. >= a.y + a.h / 2.
+        };
+        // An offset is square to the way the route runs: up, along a run that heads right.
+        let across = if horizontal == forward {
+            -offset
+        } else {
+            offset
+        };
+        (
+            Course::Jog {
+                horizontal,
+                shift: -across,
+            },
+            [
+                port(from, horizontal, forward, across, to.aim()),
+                port(to, horizontal, !forward, across, from.aim()),
+            ],
+        )
+    };
+    let host = course.between(ends[0], ends[1]);
+    let reach = host.iter().fold(
+        [f64::INFINITY, f64::INFINITY, -f64::INFINITY, -f64::INFINITY],
+        |[x0, y0, x1, y1], [x, y]| [x0.min(*x), y0.min(*y), x1.max(*x), y1.max(*y)],
+    );
+    if reach
+        .iter()
+        .zip([left, top, right, bottom])
+        .all(|(reach, bound)| (reach - bound).abs() <= 0.05)
+    {
+        return host.into();
+    }
+    let inside = |[x, y]: [f64; 2]| [x.max(left).min(right), y.max(top).min(bottom)];
+    let free = [from, to].map(|end| match end {
+        Target::Point(point) => Some(point),
+        _ => None,
+    });
+    let (course, [start, end]) = match course {
+        // A loop's bounds run from its ends to the loop, between the ends' rows.
+        Course::Loop { .. } => {
+            let down = ends[0][1] <= ends[1][1];
+            (
+                Course::Loop { x: right },
+                [
+                    [ends[0][0], if down { top } else { bottom }],
+                    [ends[1][0], if down { bottom } else { top }],
+                ],
+            )
+        }
+        Course::Jog { horizontal, .. } => (
+            Course::Jog {
+                horizontal,
+                shift: 0.,
+            },
+            cornered(frame, ends, free.map(|point| point.is_some())),
+        ),
+        Course::Straight => (
+            course,
+            cornered(frame, ends, free.map(|point| point.is_some())),
+        ),
+    };
+    let [start, end] = [free[0].unwrap_or(start), free[1].unwrap_or(end)].map(inside);
+    course.between(start, end).into()
+}
+
+/// `points` without a repeat of the point before, or a middle point of a straight run.
+fn simplified(points: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
+    let mut kept: Vec<[f64; 2]> = Vec::with_capacity(points.len());
+    for point in points {
+        if kept.last().is_some_and(|last| {
+            (last[0] - point[0]).abs() < 0.01 && (last[1] - point[1]).abs() < 0.01
+        }) {
+            continue;
+        }
+        if let [.., a, b] = kept[..] {
+            let cross = (b[0] - a[0]) * (point[1] - b[1]) - (b[1] - a[1]) * (point[0] - b[0]);
+            if cross.abs() < 0.01 {
+                *kept.last_mut().unwrap() = point;
+                continue;
+            }
+        }
+        kept.push(point);
+    }
+    if kept.len() == 1 {
+        kept.push(kept[0]);
+    }
+    kept
+}
+
+/// What a shape draws.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShapeKind {
+    /// Also a kind this viewer does not know, drawn as its bounds.
+    Rect,
+    Ellipse,
+    /// Text alone, without an outline.
+    Text,
+    Ink,
+}
+
+/// How much of a rectangle's or ellipse's interior a shape covers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fill {
+    None,
+    Semi,
+    Solid,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Shape {
+    pub kind: ShapeKind,
+    pub fill: Fill,
+    /// The shape's own text, cut to `BODY_LINES` lines of `BODY_COLUMNS` characters.
+    pub text: Box<[Box<str>]>,
+    /// An ink stroke's points.
+    pub ink: Stroke,
+    /// A text shape's size, as a multiple of its 20 pt font.
+    pub text_size: f64,
+    /// Whether an `avoid` route goes around it: text, or a filled rectangle or ellipse.
+    blocks: bool,
+}
+
+/// An ink stroke: its points in object-local coordinates, thinned to at most `INK_POINTS` (its
+/// ends and the points where it bends most stay, see `thin`), and the fewer of them it is drawn
+/// with at each zoom.
+#[derive(Debug, Default)]
+pub struct Stroke {
+    points: Box<[[f32; 2]]>,
+    /// How far its farthest point lies from its first.
+    reach: f32,
+    /// The least and the most of its points' coordinates: the corners of the box round them.
+    bounds: [[f32; 2]; 2],
+    /// What `drawn` gives at the zooms from each power of a half down to the next, made the first
+    /// time the stroke is drawn there.
+    drawn: [OnceLock<Arc<[[f32; 2]]>>; STROKE_ZOOMS],
+}
+
+impl PartialEq for Stroke {
+    fn eq(&self, other: &Self) -> bool {
+        self.points == other.points
+    }
+}
+
+impl Stroke {
+    fn new(points: Vec<[f32; 2]>) -> Self {
+        let reach = points.first().map_or(0., |&[x0, y0]| {
+            points
+                .iter()
+                .map(|&[x, y]| (x - x0).hypot(y - y0))
+                .fold(0., f32::max)
+        });
+        let bounds = points.first().map_or([[0.; 2]; 2], |&first| {
+            points.iter().fold([first; 2], |[low, high], &[x, y]| {
+                [
+                    [low[0].min(x), low[1].min(y)],
+                    [high[0].max(x), high[1].max(y)],
+                ]
+            })
+        });
+        Self {
+            points: points.into(),
+            reach,
+            bounds,
+            drawn: Default::default(),
+        }
+    }
+
+    pub fn points(&self) -> &[[f32; 2]] {
+        &self.points
+    }
+
+    /// The corners of the box round its points, the least first: all at 0 for no points.
+    pub fn bounds(&self) -> [[f32; 2]; 2] {
+        self.bounds
+    }
+
+    /// Where the stroke is a dot at `zoom`, as the host draws a stroke of one point: at its first
+    /// point, when every point lies within half a screen pixel of it.
+    pub fn dot(&self, zoom: f64) -> Option<[f32; 2]> {
+        let &first = self.points.first()?;
+        (f64::from(self.reach) * zoom < 0.5).then_some(first)
+    }
+
+    /// Picks the points `drawn` gives at `zoom`, unless it has already, and says how many times
+    /// it measured how far one of the stroke's points lies from a line through two others: none
+    /// where it had picked them before.
+    pub fn pick(&self, zoom: f64) -> usize {
+        let halvings = halvings(zoom);
+        let mut measured = 0;
+        self.drawn[halvings].get_or_init(|| {
+            let points;
+            (points, measured) = simplify(&self.points, tolerance(halvings));
+            points
+        });
+        measured
+    }
+
+    /// The points to draw the stroke through at `zoom`, at most 1: of its own, those that keep
+    /// every other within a quarter of a screen pixel of the line, see `simplify`. They are made
+    /// once for each halving of the zoom, the first time the stroke is drawn there, so that a pan,
+    /// or a zoom to another in the same half, draws them again as they are.
+    pub fn drawn(&self, zoom: f64) -> Arc<[[f32; 2]]> {
+        let halvings = halvings(zoom);
+        self.drawn[halvings]
+            .get_or_init(|| simplify(&self.points, tolerance(halvings)).0)
+            .clone()
+    }
+}
+
+/// Which of the zooms a stroke picks its points for `zoom` is in: the number of halvings from
+/// 100% to it, up to the last.
+fn halvings(zoom: f64) -> usize {
+    (-zoom.log2()).floor().clamp(0., (STROKE_ZOOMS - 1) as f64) as usize
+}
+
+/// How far a stroke's line may pass from its points at the zooms `halvings` halvings from 100%:
+/// a quarter of a screen pixel at the least of them.
+fn tolerance(halvings: usize) -> f32 {
+    0.25 * f32::powi(2., halvings as i32)
+}
+
+/// How far `p` lies from the segment from `a` to `b`.
+fn off(a: [f32; 2], p: [f32; 2], b: [f32; 2]) -> f64 {
+    let [a, p, b] = [a, p, b].map(|[x, y]| [f64::from(x), f64::from(y)]);
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    let span = dx * dx + dy * dy;
+    let t = if span > 0. {
+        (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / span).clamp(0., 1.)
+    } else {
+        0.
+    };
+    (p[0] - (a[0] + t * dx)).hypot(p[1] - (a[1] + t * dy))
+}
+
+/// The points of a stroke that a line through them keeps every other within `tolerance` of, by
+/// Ramer–Douglas–Peucker: its first and last, and between two kept points the one farthest from
+/// the segment between them, while that is more than `tolerance` off it. And how many times it
+/// measured how far a point lies from a segment.
+fn simplify(points: &[[f32; 2]], tolerance: f32) -> (Arc<[[f32; 2]]>, usize) {
+    let Some(last) = points.len().checked_sub(1) else {
+        return (Arc::from([]), 0);
+    };
+    let mut kept = vec![false; points.len()];
+    (kept[0], kept[last]) = (true, true);
+    let (mut spans, mut measured) = (vec![(0, last)], 0);
+    while let Some((a, b)) = spans.pop() {
+        measured += b - a;
+        let farthest = (a + 1..b)
+            .map(|index| (off(points[a], points[index], points[b]), index))
+            .max_by(|x, y| x.0.total_cmp(&y.0));
+        if let Some((distance, index)) = farthest
+            && distance > f64::from(tolerance)
+        {
+            kept[index] = true;
+            spans.extend([(a, index), (index, b)]);
+        }
+    }
+    let kept = points
+        .iter()
+        .zip(kept)
+        .filter_map(|(&point, kept)| kept.then_some(point))
+        .collect();
+    (kept, measured)
+}
+
+/// An ink stroke's `[x, y, pressure?]` points, thinned as they are read, so that a stroke of any
+/// length holds at most twice `INK_POINTS` while it decodes.
+struct Ink(Vec<[f32; 2]>);
+
+impl<'de> Deserialize<'de> for Ink {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Point(Option<[f32; 2]>);
+        impl<'de> Deserialize<'de> for Point {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                struct Coordinates;
+                impl<'de> Visitor<'de> for Coordinates {
+                    type Value = Point;
+
+                    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        formatter.write_str("an [x, y] point")
+                    }
+
+                    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Point, A::Error> {
+                        let x = seq.next_element::<f64>()?;
+                        let y = seq.next_element::<f64>()?;
+                        while seq.next_element::<IgnoredAny>()?.is_some() {}
+                        Ok(Point(x.zip(y).map(|(x, y)| [x as f32, y as f32]).filter(
+                            |point| point.iter().all(|value| value.is_finite()),
+                        )))
+                    }
+                }
+                deserializer.deserialize_seq(Coordinates)
+            }
+        }
+
+        struct Stroke;
+        impl<'de> Visitor<'de> for Stroke {
+            type Value = Ink;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an array of points")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Ink, A::Error> {
+                let mut kept: Vec<[f32; 2]> = Vec::new();
+                while let Some(Point(point)) = seq.next_element()? {
+                    let Some(point) = point else { continue };
+                    if kept.len() == 2 * INK_POINTS {
+                        thin(&mut kept, INK_POINTS);
+                    }
+                    kept.push(point);
+                }
+                thin(&mut kept, INK_POINTS);
+                Ok(Ink(kept))
+            }
+        }
+        deserializer.deserialize_seq(Stroke)
+    }
+}
+
+/// Removes the points of a stroke that bend it least, one at a time, until `keep` remain. A
+/// point's bend is how far it lies from the segment between the points kept on either side of it,
+/// so a sharp turn or a narrow peak stays wherever it is, and so do the stroke's first and last
+/// points.
+fn thin(points: &mut Vec<[f32; 2]>, keep: usize) {
+    use std::{cmp::Reverse, collections::BinaryHeap};
+    let count = points.len();
+    if count <= keep.max(2) {
+        return;
+    }
+    // A distance is never negative, so its bits order as it does.
+    let bend = |a, p, b| off(a, p, b).to_bits();
+    // The points still kept, as a list linked both ways, and each one's current bend.
+    let mut before: Vec<usize> = (0..count).map(|index| index.saturating_sub(1)).collect();
+    let mut after: Vec<usize> = (1..=count).collect();
+    let mut bends = vec![0_u64; count];
+    let mut gone = vec![false; count];
+    let mut heap = BinaryHeap::with_capacity(count);
+    for index in 1..count - 1 {
+        bends[index] = bend(points[index - 1], points[index], points[index + 1]);
+        heap.push(Reverse((bends[index], index)));
+    }
+    let mut left = count;
+    while left > keep {
+        let Some(Reverse((bent, index))) = heap.pop() else {
+            break;
+        };
+        // An entry from before a neighbour went is stale.
+        if gone[index] || bent != bends[index] {
+            continue;
+        }
+        gone[index] = true;
+        left -= 1;
+        let (a, b) = (before[index], after[index]);
+        after[a] = b;
+        before[b] = a;
+        for neighbour in [a, b] {
+            if neighbour != 0 && neighbour != count - 1 {
+                bends[neighbour] = bend(
+                    points[before[neighbour]],
+                    points[neighbour],
+                    points[after[neighbour]],
+                );
+                heap.push(Reverse((bends[neighbour], neighbour)));
+            }
+        }
+    }
+    let mut index = 0;
+    points.retain(|_| {
+        index += 1;
+        !gone[index - 1]
+    });
+}
+
+fn ends(arrow: &Arrow) -> [Option<&End>; 2] {
+    [arrow.from.as_ref(), arrow.to.as_ref()]
+}
+
+/// `ParallelOffsets` as the host's drawing layer takes them (`DrawnRouting`): how far to the left
+/// of its way each arrow between the same two objects as another draws, by the index of its
+/// object, so that none draws on top of another. Every arrow between the two counts, `avoid` ones
+/// too, though those are routed apart by their search instead. Arrows with a free end have none.
+fn parallel_offsets(objects: &[BoardObject]) -> HashMap<usize, f64> {
+    let mut pairs: HashMap<[&str; 2], Vec<(&str, bool, usize)>> = HashMap::new();
+    for (index, object) in objects.iter().enumerate() {
+        let Some(arrow) = object.arrow.as_deref() else {
+            continue;
+        };
+        let (Some(End::Object { id: from, .. }), Some(End::Object { id: to, .. })) =
+            (&arrow.from, &arrow.to)
+        else {
+            continue;
+        };
+        if from == to {
+            continue;
+        }
+        let mut pair = [from.as_str(), to.as_str()];
+        pair.sort_unstable();
+        pairs
+            .entry(pair)
+            .or_default()
+            .push((&object.id, from < to, index));
+    }
+    let mut offsets = HashMap::new();
+    for mut arrows in pairs.into_values().filter(|arrows| arrows.len() > 1) {
+        arrows.sort_unstable_by_key(|&(id, ..)| id);
+        let middle = (arrows.len() - 1) as f64 / 2.;
+        for (rank, (_, forward, index)) in arrows.into_iter().enumerate() {
+            let shift = (rank as f64 - middle) * PARALLEL_SPACING;
+            offsets.insert(index, if forward { shift } else { -shift });
+        }
+    }
+    offsets
+}
+
+/// The board's groups as the host's router sees them: each with a frame and a list of members,
+/// its members with nested groups expanded, less any that are hidden, and its flow.
+fn regions(objects: &[BoardObject]) -> Vec<avoid::Region<'_>> {
+    let groups: Vec<(&BoardObject, &Group)> = objects
+        .iter()
+        .filter(|object| object.frame.w > 0. && object.frame.h > 0.)
+        .filter_map(|object| Some((object, object.group.as_deref()?)))
+        .collect();
+    if groups.is_empty() {
+        return Vec::new();
+    }
+    let by_id: HashMap<&str, &BoardObject> = objects
+        .iter()
+        .map(|object| (object.id.as_str(), object))
+        .collect();
+    groups
+        .into_iter()
+        .map(|(object, group)| {
+            let mut seen = HashSet::from([object.id.as_str()]);
+            let mut members = HashSet::new();
+            let mut queue = vec![group];
+            while let Some(group) = queue.pop() {
+                for id in &group.members {
+                    let Some(member) = by_id.get(id.as_str()).filter(|_| seen.insert(id)) else {
+                        continue;
+                    };
+                    match member.group.as_deref() {
+                        Some(nested) => queue.push(nested),
+                        None if member.kind == Kind::Group => {}
+                        None if !member.archived => {
+                            members.insert(id.as_str());
+                        }
+                        None => {}
+                    }
+                }
+            }
+            avoid::Region {
+                id: &object.id,
+                frame: object.frame,
+                members,
+                flow: group.flow,
+            }
+        })
+        .collect()
+}
+
+/// Gives each arrow the route the host draws between its ends, now that the scene has every
+/// object the arrows bind. As on the host, an arrow with an end that is malformed, or bound to an
+/// object that is gone or hidden, has no route.
+fn route_arrows(objects: &mut [BoardObject]) {
+    if objects.iter().all(|object| object.arrow.is_none()) {
+        return;
+    }
+    let bound: HashSet<&str> = objects
+        .iter()
+        .filter_map(|object| object.arrow.as_deref())
+        .flat_map(ends)
+        .filter_map(|end| match end? {
+            End::Object { id, .. } => Some(id.as_str()),
+            End::Point(_) => None,
+        })
+        .collect();
+    let targets: HashMap<&str, &BoardObject> = objects
+        .iter()
+        .filter(|object| bound.contains(object.id.as_str()))
+        .map(|object| (object.id.as_str(), object))
+        .collect();
+    let target = |end: Option<&End>| match end? {
+        End::Point(point) => Some(Target::Point(*point)),
+        End::Object { id, line } => targets.get(id.as_str())?.target(*line),
+    };
+    let offsets = parallel_offsets(objects);
+    let mut paths = Vec::new();
+    // The host routes its `avoid` arrows together, after the rest, and every arrow it can place
+    // sets the way the board reads.
+    let (mut avoids, mut avoiding, mut links) = (Vec::new(), Vec::new(), Vec::new());
+    for (index, object) in objects.iter().enumerate() {
+        let Some(arrow) = object.arrow.as_deref() else {
+            continue;
+        };
+        let [from, to] = ends(arrow);
+        let (Some(start), Some(end)) = (target(from), target(to)) else {
+            paths.push((index, Box::default()));
+            continue;
+        };
+        let binds = [from, to].map(|end| match end? {
+            End::Object { id, .. } => Some(id.as_str()),
+            End::Point(_) => None,
+        });
+        links.push(avoid::Link {
+            objects: binds,
+            aims: [start.aim(), end.aim()],
+        });
+        if arrow.route == RouteStyle::Avoid {
+            avoiding.push(index);
+            avoids.push(avoid::Avoid {
+                id: &object.id,
+                ends: [start, end],
+                objects: binds,
+                frame: object.frame,
+            });
+        } else {
+            let offset = offsets.get(&index).copied().unwrap_or(0.);
+            paths.push((index, route(object.frame, arrow.route, start, end, offset)));
+        }
+    }
+    if !avoids.is_empty() {
+        let obstacles: Vec<avoid::Obstacle> = objects
+            .iter()
+            .filter(|object| object.blocks_routes())
+            .map(|object| avoid::Obstacle {
+                id: &object.id,
+                rect: object.frame,
+            })
+            .collect();
+        let found = avoid::routes(&avoids, &links, &obstacles, || regions(objects));
+        for ((index, arrow), found) in avoiding.into_iter().zip(&avoids).zip(found) {
+            let [from, to] = arrow.ends;
+            // Where the host's search finds no way, it routes the arrow orthogonally.
+            let path =
+                found.unwrap_or_else(|| route(arrow.frame, RouteStyle::Orthogonal, from, to, 0.));
+            paths.push((index, path));
+        }
+    }
+    for (index, path) in paths {
+        if let Some(arrow) = objects[index].arrow.as_deref_mut() {
+            arrow.path = path;
         }
     }
 }
@@ -430,6 +2287,10 @@ impl Frame {
 
     pub fn contains(self, [x, y]: [f64; 2]) -> bool {
         self.x <= x && x < self.x + self.w && self.y <= y && y < self.y + self.h
+    }
+
+    fn middle(self) -> [f64; 2] {
+        [self.x + self.w / 2., self.y + self.h / 2.]
     }
 }
 
@@ -595,6 +2456,7 @@ impl Scene {
                 }
             })
             .collect::<Vec<_>>();
+        route_arrows(&mut objects);
         let context_ids: HashSet<_> = asks
             .iter()
             .flat_map(|ask| &ask.context)
@@ -610,11 +2472,7 @@ impl Scene {
                 .iter()
                 .filter(|object| context_ids.contains(object.id.as_str()))
                 .map(|object| {
-                    let frame = if object.archived {
-                        None
-                    } else {
-                        object.drawable_frame()
-                    };
+                    let frame = object.drawable_frame().filter(|_| object.drawn());
                     (
                         object.id.clone(),
                         ContextTarget {
@@ -625,7 +2483,7 @@ impl Scene {
                 })
                 .collect()
         };
-        objects.retain(|object| !object.archived && object.drawable_frame().is_some());
+        objects.retain(BoardObject::drawn);
         objects.sort_unstable_by(
             |a, b| match (a.kind == Kind::Group, b.kind == Kind::Group) {
                 (true, true) => a.id.cmp(&b.id),
@@ -755,7 +2613,8 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::validate_rfc3339;
+    use super::*;
+    use serde_json::json;
 
     #[test]
     fn expiry_requires_an_rfc3339_calendar_date_clock_and_zone() {
@@ -788,5 +2647,1616 @@ mod tests {
         ] {
             assert!(validate_rfc3339(invalid).is_none(), "{invalid:?}");
         }
+    }
+
+    fn scene(objects: Vec<Value>) -> Scene {
+        let objects: Vec<Value> = objects
+            .into_iter()
+            .enumerate()
+            .map(|(index, mut object)| {
+                object["z"] = json!(index);
+                object["rev"] = json!(1);
+                object
+            })
+            .collect();
+        let reply = json!({"board": "brd_t", "root": "/r", "revision": 1, "objects": objects});
+        Scene::from_snapshot(serde_json::from_str(&reply.to_string()).unwrap())
+    }
+
+    fn object(id: &str, kind: &str, frame: [f64; 4], props: Value) -> Value {
+        let [x, y, w, h] = frame;
+        json!({"id": id, "type": kind, "frame": {"x": x, "y": y, "w": w, "h": h}, "props": props})
+    }
+
+    fn find<'a>(scene: &'a Scene, id: &str) -> &'a BoardObject {
+        scene.objects.iter().find(|object| object.id == id).unwrap()
+    }
+
+    fn path(scene: &Scene, id: &str) -> Vec<[f64; 2]> {
+        find(scene, id).arrow().unwrap().path().to_vec()
+    }
+
+    /// Two tiles side by side, 200 apart, and one below the first.
+    fn tiles() -> Vec<Value> {
+        vec![
+            object(
+                "obj_a",
+                "note",
+                [0., 0., 100., 80.],
+                json!({"markdown": "a"}),
+            ),
+            object(
+                "obj_b",
+                "note",
+                [300., 100., 100., 80.],
+                json!({"markdown": "b"}),
+            ),
+            object(
+                "obj_c",
+                "note",
+                [0., 300., 100., 80.],
+                json!({"markdown": "c"}),
+            ),
+        ]
+    }
+
+    fn arrow(id: &str, frame: [f64; 4], from: Value, to: Value, extra: Value) -> Value {
+        let mut props = json!({"from": from, "to": to});
+        for (key, value) in extra.as_object().unwrap() {
+            props[key] = value.clone();
+        }
+        object(id, "arrow", frame, props)
+    }
+
+    #[test]
+    fn a_straight_arrow_runs_between_opposite_corners_of_its_frame_from_its_tail() {
+        let mut objects = tiles();
+        // From a to b, down and to the right; from b to a, up and to the left.
+        objects.push(arrow(
+            "obj_ab",
+            [100., 40., 200., 100.],
+            json!({"object": "obj_a"}),
+            json!({"object": "obj_b"}),
+            json!({}),
+        ));
+        objects.push(arrow(
+            "obj_ba",
+            [100., 40., 200., 100.],
+            json!({"object": "obj_b"}),
+            json!({"object": "obj_a"}),
+            json!({}),
+        ));
+        // Free ends: from the bottom left to the top right.
+        objects.push(arrow(
+            "obj_free",
+            [10., 500., 90., 60.],
+            json!({"point": [10, 560]}),
+            json!({"point": [100, 500]}),
+            json!({"route": "straight"}),
+        ));
+        let scene = scene(objects);
+        assert_eq!(path(&scene, "obj_ab"), [[100., 40.], [300., 140.]]);
+        assert_eq!(path(&scene, "obj_ba"), [[300., 140.], [100., 40.]]);
+        assert_eq!(path(&scene, "obj_free"), [[10., 560.], [100., 500.]]);
+        assert_eq!(
+            find(&scene, "obj_ab").arrow().unwrap().route(),
+            RouteStyle::Straight
+        );
+    }
+
+    #[test]
+    fn an_orthogonal_arrow_jogs_halfway_and_an_avoid_arrow_where_the_hosts_search_turns() {
+        let mut objects = tiles();
+        // a to b faces horizontally, a gap of 200 against 20.
+        objects.push(arrow(
+            "obj_o",
+            [100., 40., 200., 100.],
+            json!({"object": "obj_a"}),
+            json!({"object": "obj_b"}),
+            json!({"route": "orthogonal"}),
+        ));
+        // An avoid route's ends are where the host places them, 6 off each tile's facing side.
+        // With nothing in its way, it turns where the host's search does: in the middle of the
+        // channel between obj_d, below, and obj_b.
+        objects.push(arrow(
+            "obj_v",
+            [106., 40., 188., 100.],
+            json!({"object": "obj_a"}),
+            json!({"object": "obj_b"}),
+            json!({"route": "avoid"}),
+        ));
+        // a to c faces vertically.
+        objects.push(arrow(
+            "obj_down",
+            [30., 80., 40., 220.],
+            json!({"object": "obj_a"}),
+            json!({"object": "obj_c"}),
+            json!({"route": "orthogonal"}),
+        ));
+        // a to a tile that overlaps it has no sides to jog between.
+        objects.push(object("obj_d", "note", [50., 40., 100., 80.], json!({})));
+        objects.push(arrow(
+            "obj_near",
+            [50., 40., 50., 40.],
+            json!({"object": "obj_a"}),
+            json!({"object": "obj_d"}),
+            json!({"route": "orthogonal"}),
+        ));
+        // Level ends run straight.
+        objects.push(arrow(
+            "obj_level",
+            [100., 500., 200., 0.],
+            json!({"point": [100, 500]}),
+            json!({"point": [300, 500]}),
+            json!({"route": "orthogonal"}),
+        ));
+        let scene = scene(objects);
+        let jog = [[100., 40.], [200., 40.], [200., 140.], [300., 140.]];
+        assert_eq!(path(&scene, "obj_o"), jog);
+        assert_eq!(
+            path(&scene, "obj_v"),
+            [[106., 40.], [225., 40.], [225., 140.], [294., 140.]]
+        );
+        assert_eq!(
+            path(&scene, "obj_down"),
+            [[30., 80.], [30., 190.], [70., 190.], [70., 300.]]
+        );
+        assert_eq!(path(&scene, "obj_near").len(), 2);
+        assert_eq!(path(&scene, "obj_level"), [[100., 500.], [300., 500.]]);
+    }
+
+    #[test]
+    fn an_avoid_arrow_ends_on_the_sides_and_ports_the_hosts_search_picks() {
+        let note = |id, frame| object(id, "note", frame, json!({"markdown": id}));
+        let avoid = |id, frame, from, to| {
+            arrow(
+                id,
+                frame,
+                json!({"object": from}),
+                json!({"object": to}),
+                json!({"route": "avoid"}),
+            )
+        };
+        // A tile in the way of the facing sides: the host goes over it, into the top of the
+        // target, not its left side. Every route here is the one easld draws, as are the bounds.
+        let over = scene(vec![
+            note("obj_a", [0., 0., 100., 100.]),
+            note("obj_b", [300., 0., 100., 100.]),
+            note("obj_c", [240., -40., 52., 200.]),
+            avoid("obj_v", [106., -58., 244., 108.], "obj_a", "obj_b"),
+        ]);
+        assert_eq!(
+            path(&over, "obj_v"),
+            [
+                [106., 50.],
+                [170., 50.],
+                [170., -58.],
+                [350., -58.],
+                [350., -6.]
+            ]
+        );
+        // Two arrows that leave the same side spread along it, 20 apart around its middle.
+        let spread = scene(vec![
+            note("obj_a", [0., 0., 100., 100.]),
+            note("obj_b", [300., 0., 100., 100.]),
+            note("obj_c", [300., 200., 100., 100.]),
+            avoid("obj_v1", [106., 40., 188., 10.], "obj_a", "obj_b"),
+            avoid("obj_v2", [106., 60., 188., 190.], "obj_a", "obj_c"),
+        ]);
+        assert_eq!(
+            path(&spread, "obj_v1"),
+            [[106., 40.], [200., 40.], [200., 50.], [294., 50.]]
+        );
+        assert_eq!(
+            path(&spread, "obj_v2"),
+            [[106., 60.], [200., 60.], [200., 250.], [294., 250.]]
+        );
+        // A diagonal pair leaves by the side the board reads along: right, from the arrows
+        // themselves, or down, as their group's flow says.
+        let diagonal = |group: Option<Value>, frame| {
+            let mut objects = vec![
+                note("obj_a", [0., 0., 100., 100.]),
+                note("obj_b", [200., 200., 100., 100.]),
+                avoid("obj_v", frame, "obj_a", "obj_b"),
+            ];
+            objects.extend(
+                group.map(|props| object("obj_g", "group", [-24., -56., 348., 380.], props)),
+            );
+            path(&scene(objects), "obj_v")
+        };
+        assert_eq!(
+            diagonal(None, [106., 50., 88., 200.]),
+            [[106., 50.], [182., 50.], [182., 250.], [194., 250.]]
+        );
+        let down = json!({"members": ["obj_a", "obj_b"], "flow": "down", "title": "g"});
+        assert_eq!(
+            diagonal(Some(down), [50., 106., 200., 88.]),
+            [[50., 106.], [50., 182.], [250., 182.], [250., 194.]]
+        );
+    }
+
+    #[test]
+    fn an_avoid_route_never_moves_into_its_bounds_through_a_tile() {
+        // A wall between two tiles. The host's first search goes over it, but its search between
+        // the ports goes under it, as the wire's bounds say: so does this one.
+        let wall = |frame| {
+            let note = |id, frame| object(id, "note", frame, json!({"markdown": id}));
+            let scene = scene(vec![
+                note("obj_a", [0., -20., 40., 40.]),
+                note("obj_w", [120., -30., 20., 60.]),
+                note("obj_b", [300., -30., 80., 60.]),
+                arrow(
+                    "obj_v",
+                    frame,
+                    json!({"object": "obj_a"}),
+                    json!({"object": "obj_b"}),
+                    json!({"route": "avoid"}),
+                ),
+            ]);
+            path(&scene, "obj_v")
+        };
+        let under = [
+            [46., 0.],
+            [80., 0.],
+            [80., 48.],
+            [220., 48.],
+            [220., 0.],
+            [294., 0.],
+        ];
+        assert_eq!(wall([46., 0., 248., 48.]), under);
+        // Where the host routed around other arrows and passed over the wall, the route under it,
+        // moved inside the bounds, would run straight through it. A search inside them goes over.
+        assert_eq!(
+            wall([46., -48., 248., 48.]),
+            [
+                [46., 0.],
+                [80., 0.],
+                [80., -48.],
+                [220., -48.],
+                [220., 0.],
+                [294., 0.]
+            ]
+        );
+        // Bounds too narrow for any way past the wall: the host's route inside them runs through
+        // it, and so does this one, moved inside them.
+        assert_eq!(wall([46., -10., 248., 10.]), [[46., 0.], [294., 0.]]);
+        // A board whose tiles alone have more grid lines than the host searches is routed
+        // orthogonally between facing sides, as the host does, through the wall.
+        let mut crowded: Vec<Value> = (0..502)
+            .map(|index| {
+                let at = 10_000. + f64::from(index) * 40.;
+                object(
+                    &format!("obj_{index}"),
+                    "note",
+                    [at, at, 10., 10.],
+                    json!({}),
+                )
+            })
+            .collect();
+        crowded.extend([
+            object("obj_a", "note", [0., -20., 40., 40.], json!({})),
+            object("obj_w", "note", [120., -30., 20., 60.], json!({})),
+            object("obj_b", "note", [300., -30., 80., 60.], json!({})),
+            arrow(
+                "obj_v",
+                [46., 0., 248., 0.],
+                json!({"object": "obj_a"}),
+                json!({"object": "obj_b"}),
+                json!({"route": "avoid"}),
+            ),
+        ]);
+        assert_eq!(path(&scene(crowded), "obj_v"), [[46., 0.], [294., 0.]]);
+    }
+
+    fn note(id: &str, frame: [f64; 4]) -> Value {
+        object(id, "note", frame, json!({}))
+    }
+
+    fn avoid(id: &str, frame: [f64; 4], from: &str, to: &str) -> Value {
+        arrow(
+            id,
+            frame,
+            json!({"object": from}),
+            json!({"object": to}),
+            json!({"route": "avoid"}),
+        )
+    }
+
+    #[test]
+    fn an_avoid_route_takes_the_ports_inside_its_bounds_where_the_hosts_route_has_them() {
+        // Around the arrows before it, the host leaves t4 by its right side and enters t0 from
+        // above, all inside the bounds it reports. Alone, a search leaves t4 by its bottom and
+        // enters t0 from the left, far outside them: a search inside them, between the ports
+        // there, finds the host's route.
+        let ports = scene(vec![
+            note("obj_t0", [36., -20., 80., 72.]),
+            note("obj_t2", [144., 60., 60., 72.]),
+            note("obj_t3", [240., 10., 50., 63.]),
+            note("obj_t4", [72., 0., 100., 81.]),
+            avoid("obj_v0", [18., 6., 94., 100.], "obj_t0", "obj_t4"),
+            avoid("obj_v1", [94., -38., 96., 64.], "obj_t4", "obj_t0"),
+            avoid("obj_v2", [210., 31.5, 24., 54.5], "obj_t2", "obj_t3"),
+            avoid("obj_v5", [210., 51.5, 24., 54.5], "obj_t2", "obj_t3"),
+        ]);
+        assert_eq!(
+            path(&ports, "obj_v1"),
+            [
+                [178., 26.],
+                [190., 26.],
+                [190., -38.],
+                [94., -38.],
+                [94., -26.]
+            ]
+        );
+    }
+
+    #[test]
+    fn an_avoid_route_passes_no_tile_inside_its_bounds_that_the_hosts_route_passes_by() {
+        // t3 holds the middle of t2, so a search for v4 may cross it, and alone it does, at
+        // x = 137, inside the bounds. The host moved that segment off it, to x = 118, apart from
+        // v1 and v3. A route inside the bounds that passes t3 is drawn instead, between the same
+        // ports.
+        let (t3, bounds) = ([132., 60., 10., 72.], [66., 88., 96., 61.]);
+        let wall = scene(vec![
+            note("obj_t1", [48., 160., 60., 90.]),
+            note("obj_t2", [84., 70., 100., 36.]),
+            note("obj_t3", t3),
+            note("obj_t4", [168., 140., 80., 18.]),
+            note("obj_t5", [216., 120., 70., 54.]),
+            arrow(
+                "obj_v0",
+                [
+                    249.05943257416948,
+                    114.01035376095388,
+                    0.9405674258305226,
+                    15.989646239046124,
+                ],
+                json!({"point": [250, 130]}),
+                json!({"object": "obj_t5"}),
+                json!({"route": "avoid"}),
+            ),
+            avoid("obj_v1", [114., 149., 48., 56.], "obj_t4", "obj_t1"),
+            avoid("obj_v3", [148., 96., 14., 53.], "obj_t4", "obj_t3"),
+            avoid("obj_v4", bounds, "obj_t4", "obj_t2"),
+        ]);
+        let route = path(&wall, "obj_v4");
+        assert_eq!(
+            [route[0], route[route.len() - 1]],
+            [[162., 149.], [78., 88.]]
+        );
+        let [x, y, w, h] = bounds;
+        assert!(
+            route
+                .iter()
+                .all(|&[px, py]| px >= x && px <= x + w && py >= y && py <= y + h),
+            "{route:?}"
+        );
+        let [x, y, w, h] = t3;
+        assert!(
+            route.windows(2).all(|pair| {
+                let ([ax, ay], [bx, by]) = (pair[0], pair[1]);
+                ax.max(bx) <= x || ax.min(bx) >= x + w || ay.max(by) <= y || ay.min(by) >= y + h
+            }),
+            "{route:?} runs through t3"
+        );
+    }
+
+    #[test]
+    fn an_avoid_route_turns_before_a_stub_that_lies_in_a_tile_as_the_hosts_can() {
+        // t9's middle lies in t1, so v4 may cross t1, and its stub, 18 off t4 at x = 122, lies
+        // in t1, whose right edge is x = 123. Moved apart from v5, the host's route turns 10 off
+        // its port, at x = 124, and passes over t1 inside the bounds. So does this one, which
+        // turns before that stub rather than run through t1.
+        let board = scene(vec![
+            note("obj_t1", [60., 0., 63., 40.]),
+            note("obj_t2", [50., 40., 45., 32.]),
+            note("obj_t4", [140., 10., 36., 40.]),
+            note("obj_t6", [20., 40., 18., 40.]),
+            note("obj_t8", [140., 90., 36., 64.]),
+            note("obj_t9", [30., 30., 63., 16.]),
+            avoid("obj_v4", [51.5, -6., 82.5, 44.], "obj_t4", "obj_t9"),
+            avoid("obj_v5", [71.5, 14., 62.5, 108.], "obj_t8", "obj_t9"),
+        ]);
+        assert_eq!(
+            path(&board, "obj_v4"),
+            [
+                [134., 38.],
+                [124., 38.],
+                [124., -6.],
+                [51.5, -6.],
+                [51.5, 24.]
+            ]
+        );
+        // v5 crosses t1 wherever it runs inside its bounds, as the host's route does.
+        let route = path(&board, "obj_v5");
+        assert_eq!(
+            [route[0], route[route.len() - 1]],
+            [[134., 122.], [71.5, 24.]]
+        );
+    }
+
+    #[test]
+    fn an_avoid_route_leaves_no_port_whose_leg_runs_through_a_tile() {
+        // Alone, a search for v4 leaves t3 by its bottom and enters t0 from below, outside its
+        // bounds. Inside them, t3's left port, (54, 38), lies in t4, though its stub, 12 px out at
+        // x = 42, lies clear of it: a route from that port runs through t4 from its first point.
+        // It leaves t3 by a port whose leg runs through no tile, and crosses none, as easld's
+        // route does.
+        let notes = [
+            ("obj_t0", [10., 100., 36., 40.]),
+            ("obj_t1", [50., 90., 18., 56.]),
+            ("obj_t2", [120., 110., 72., 48.]),
+            ("obj_t3", [60., 30., 72., 16.]),
+            ("obj_t4", [50., 10., 27., 72.]),
+        ];
+        let bounds = [28., 0., 68., 94.];
+        let mut objects: Vec<Value> = notes.iter().map(|&(id, frame)| note(id, frame)).collect();
+        objects.extend([
+            avoid("obj_v2", [28., -20., 68., 114.], "obj_t3", "obj_t0"),
+            avoid("obj_v4", bounds, "obj_t3", "obj_t0"),
+            avoid("obj_v5", [74., 128., 40., 0.], "obj_t2", "obj_t1"),
+        ]);
+        let route = path(&scene(objects), "obj_v4");
+        assert_eq!(route[route.len() - 1], [28., 94.], "{route:?}");
+        let [x, y, w, h] = bounds;
+        assert!(
+            route
+                .iter()
+                .all(|&[px, py]| px >= x && px <= x + w && py >= y && py <= y + h),
+            "{route:?}"
+        );
+        for (id, [x, y, w, h]) in notes {
+            assert!(
+                route.windows(2).all(|pair| {
+                    let ([ax, ay], [bx, by]) = (pair[0], pair[1]);
+                    ax.max(bx) <= x || ax.min(bx) >= x + w || ay.max(by) <= y || ay.min(by) >= y + h
+                }),
+                "{route:?} runs through {id}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_avoid_route_that_turns_back_through_a_tile_is_searched_again() {
+        // t3's top port, (108.5, 74), lies in t4. Alone, the search for v2 leaves it up past
+        // t4's top port and turns back down into it: drawn, that is one segment from port to
+        // port, through t4. It runs through t4 whether drawn so or not, so a route inside its
+        // bounds is searched for, which leaves t3 by its right side, as easld's route does.
+        let board = scene(vec![
+            note("obj_t1", [130., 40., 36., 72.]),
+            note("obj_t3", [100., 80., 63., 32.]),
+            note("obj_t4", [90., 70., 27., 32.]),
+            avoid("obj_v2", [108.5, 52., 70.5, 39.], "obj_t3", "obj_t4"),
+        ]);
+        assert_eq!(
+            path(&board, "obj_v2"),
+            [
+                [169., 91.],
+                [179., 91.],
+                [179., 52.],
+                [108.5, 52.],
+                [108.5, 64.]
+            ]
+        );
+    }
+
+    #[test]
+    fn an_avoid_route_that_must_cross_the_tile_of_its_port_crosses_no_other_it_can_keep_out_of() {
+        let crosses = |route: &[[f64; 2]], [x, y, w, h]: [f64; 4]| {
+            route.windows(2).any(|pair| {
+                let ([ax, ay], [bx, by]) = (pair[0], pair[1]);
+                ax.max(bx) > x && ax.min(bx) < x + w && ay.max(by) > y && ay.min(by) < y + h
+            })
+        };
+        let within = |route: &[[f64; 2]], [x, y, w, h]: [f64; 4]| {
+            route
+                .iter()
+                .all(|&[px, py]| px >= x && px <= x + w && py >= y && py <= y + h)
+        };
+        // t3 holds the middle of t7, and t0 that of t1, so v3 may cross both. It enters t7 from
+        // above, through t3, which holds that port, and its stub, 18 above t7 at y = 102, lies in
+        // t0 too. The host's route turns 10 above the port, at y = 104, along t0's bottom edge,
+        // and so does this one, rather than run through t0 to the stub.
+        let notes = [
+            ("obj_t0", [80., 40., 81., 64.]),
+            ("obj_t1", [40., 20., 81., 56.]),
+            ("obj_t3", [130., 100., 63., 72.]),
+            ("obj_t5", [110., 10., 90., 64.]),
+            ("obj_t6", [60., 140., 72., 64.]),
+            ("obj_t7", [130., 120., 18., 56.]),
+        ];
+        let mut objects: Vec<Value> = notes.iter().map(|&(id, frame)| note(id, frame)).collect();
+        objects.extend([
+            avoid("obj_v3", [70.5, 82., 64., 32.], "obj_t1", "obj_t7"),
+            avoid("obj_v4", [90.5, 82., 53., 32.], "obj_t7", "obj_t1"),
+        ]);
+        let route = path(&scene(objects), "obj_v3");
+        assert_eq!(
+            route,
+            [[70.5, 82.], [70.5, 104.], [134.5, 104.], [134.5, 114.]]
+        );
+        // The same upright: t0 holds v2's head port on t1, and t4 the middle of t1, so v2 may
+        // cross both, but it must cross only t0. The host's route runs down at x = 84, right of
+        // t4, and this one does too, rather than at x = 72, through t4.
+        let notes = [
+            ("obj_t0", [10., 0., 90., 40.]),
+            ("obj_t1", [30., 10., 18., 48.]),
+            ("obj_t3", [140., 130., 63., 56.]),
+            ("obj_t4", [0., 30., 81., 32.]),
+            ("obj_t5", [90., 140., 72., 32.]),
+            ("obj_t6", [140., 30., 54., 48.]),
+        ];
+        let bounds = [54., 24., 112.25, 100.];
+        let mut objects: Vec<Value> = notes.iter().map(|&(id, frame)| note(id, frame)).collect();
+        objects.extend([
+            avoid("obj_v1", [40.5, 68., 115.25, 56.], "obj_t4", "obj_t3"),
+            avoid("obj_v2", bounds, "obj_t3", "obj_t1"),
+            avoid("obj_v3", [62., 98., 125.25, 58.], "obj_t3", "obj_t5"),
+            avoid("obj_v4", [54., 44., 122.75, 80.], "obj_t3", "obj_t1"),
+        ]);
+        let route = path(&scene(objects), "obj_v2");
+        assert!(within(&route, bounds), "{route:?}");
+        let crossed: Vec<&str> = notes
+            .iter()
+            .filter(|&&(_, frame)| crosses(&route, frame))
+            .map(|&(id, _)| id)
+            .collect();
+        assert_eq!(crossed, ["obj_t0"], "{route:?}");
+    }
+
+    #[test]
+    fn arrows_between_the_same_two_objects_draw_apart_as_on_the_host() {
+        let notes = |b: [f64; 4]| {
+            vec![
+                object("obj_a", "note", [0., 0., 100., 100.], json!({})),
+                object("obj_b", "note", b, json!({})),
+            ]
+        };
+        let between = |id, frame, from, to, route| {
+            arrow(
+                id,
+                frame,
+                json!({"object": from}),
+                json!({"object": to}),
+                json!({"route": route}),
+            )
+        };
+        // Two orthogonal arrows: each port moves 10 along its side and each jog 10 across, so one
+        // jog runs past the head, which still ends at its port, 6 left of b.
+        let mut objects = notes([119., 108., 100., 100.]);
+        objects.push(between(
+            "obj_p1",
+            [99.5, 60., 13.5, 108.],
+            "obj_a",
+            "obj_b",
+            "orthogonal",
+        ));
+        objects.push(between(
+            "obj_p2",
+            [106., 40., 13.5, 108.],
+            "obj_a",
+            "obj_b",
+            "orthogonal",
+        ));
+        let orthogonal = scene(objects);
+        assert_eq!(
+            path(&orthogonal, "obj_p1"),
+            [[106., 60.], [99.5, 60.], [99.5, 168.], [113., 168.]]
+        );
+        assert_eq!(
+            path(&orthogonal, "obj_p2"),
+            [[106., 40.], [119.5, 40.], [119.5, 148.], [113., 148.]]
+        );
+        // An `avoid` arrow between the same two objects counts too, as on the host's drawing
+        // layer: the orthogonal one takes the same offset as beside another orthogonal arrow.
+        let mut objects = notes([119., 108., 100., 100.]);
+        objects.push(between(
+            "obj_m1",
+            [99.5, 60., 13.5, 108.],
+            "obj_a",
+            "obj_b",
+            "orthogonal",
+        ));
+        objects.push(between(
+            "obj_m2",
+            [106., 50., 63., 52.],
+            "obj_a",
+            "obj_b",
+            "avoid",
+        ));
+        let mixed = scene(objects);
+        assert_eq!(
+            path(&mixed, "obj_m1"),
+            [[106., 60.], [99.5, 60.], [99.5, 168.], [113., 168.]]
+        );
+        assert_eq!(
+            path(&mixed, "obj_m2"),
+            [[106., 50.], [169., 50.], [169., 102.]]
+        );
+        // Straight ones each way are each 10 left of their own way, so they run apart.
+        let mut objects = notes([300., 40., 100., 100.]);
+        let (upper, lower) = (60.087720993173654, 79.91227900682634);
+        objects.push(between(
+            "obj_s1",
+            [106., lower, 188., 0.],
+            "obj_a",
+            "obj_b",
+            "straight",
+        ));
+        objects.push(between(
+            "obj_s2",
+            [106., upper, 188., 0.],
+            "obj_b",
+            "obj_a",
+            "straight",
+        ));
+        let straight = scene(objects);
+        let near = |a: Vec<[f64; 2]>, b: [[f64; 2]; 2]| {
+            a.len() == 2
+                && a.iter()
+                    .zip(b)
+                    .all(|(a, b)| (a[0] - b[0]).abs() < 1e-9 && (a[1] - b[1]).abs() < 1e-9)
+        };
+        assert!(near(
+            path(&straight, "obj_s1"),
+            [[106., lower], [294., lower]]
+        ));
+        assert!(near(
+            path(&straight, "obj_s2"),
+            [[294., upper], [106., upper]]
+        ));
+    }
+
+    #[test]
+    fn an_arrows_ends_are_where_its_bindings_put_them_not_where_its_bounds_suggest() {
+        let objects = vec![
+            // A tall code tile whose line 1 is at y = 84: under its title and header, and half a
+            // row down. Its line 3 is two rows further.
+            object(
+                "obj_code",
+                "code",
+                [200., 20., 300., 400.],
+                json!({"path": "a.rs"}),
+            ),
+            object(
+                "obj_box",
+                "shape",
+                [0., 300., 200., 100.],
+                json!({"kind": "rect"}),
+            ),
+            object(
+                "obj_tile",
+                "note",
+                [0., 100., 100., 60.],
+                json!({"markdown": "t"}),
+            ),
+            object(
+                "obj_far",
+                "note",
+                [600., 300., 100., 60.],
+                json!({"markdown": "f"}),
+            ),
+            // From a free point up to line 1, on the code tile's left edge, though the tile's
+            // middle is below the point.
+            arrow(
+                "obj_line",
+                [80., 84., 114., 66.],
+                json!({"point": [80, 150]}),
+                json!({"object": "obj_code", "lines": {"start": 1, "end": 1}}),
+                json!({}),
+            ),
+            // From line 3 on the right edge across to a tile, jogging halfway.
+            arrow(
+                "obj_call",
+                [506., 116., 88., 214.],
+                json!({"object": "obj_code", "lines": {"start": 3, "end": 4}}),
+                json!({"object": "obj_far"}),
+                json!({"route": "orthogonal"}),
+            ),
+            // From a free point right of a rectangle's middle out of its right side, and from the
+            // rectangle out of its left side to a point left of its middle.
+            arrow(
+                "obj_out",
+                [150., 350., 56., 0.],
+                json!({"point": [150, 350]}),
+                json!({"object": "obj_box"}),
+                json!({}),
+            ),
+            arrow(
+                "obj_in",
+                [-6., 350., 56., 0.],
+                json!({"object": "obj_box"}),
+                json!({"point": [50, 350]}),
+                json!({}),
+            ),
+            // An avoid arrow whose detour takes its bounds well below both of its ends.
+            arrow(
+                "obj_avoid",
+                [106., 130., 124., 83.],
+                json!({"object": "obj_tile"}),
+                json!({"point": [230, 145]}),
+                json!({"route": "avoid"}),
+            ),
+        ];
+        let scene = scene(objects);
+        assert_eq!(path(&scene, "obj_line"), [[80., 150.], [194., 84.]]);
+        assert_eq!(
+            path(&scene, "obj_call"),
+            [[506., 116.], [550., 116.], [550., 330.], [594., 330.]]
+        );
+        assert_eq!(path(&scene, "obj_out"), [[150., 350.], [206., 350.]]);
+        assert_eq!(path(&scene, "obj_in"), [[-6., 350.], [50., 350.]]);
+        assert_eq!(path(&scene, "obj_avoid"), [[106., 145.], [230., 145.]]);
+    }
+
+    #[test]
+    fn an_arrow_bound_to_an_archived_or_gone_object_draws_nothing_as_on_the_host() {
+        let objects = vec![
+            object(
+                "obj_q",
+                "question",
+                [0., 0., 200., 100.],
+                json!({"question": "Ship?", "status": "answered", "archived": true}),
+            ),
+            object(
+                "obj_open",
+                "question",
+                [0., 200., 200., 100.],
+                json!({"question": "Now?",
+                    "context": [{"object": "obj_hidden"}, {"object": "obj_shown"}]}),
+            ),
+            object(
+                "obj_n",
+                "note",
+                [500., 0., 200., 100.],
+                json!({"markdown": "n"}),
+            ),
+            arrow(
+                "obj_hidden",
+                [206., 50., 288., 0.],
+                json!({"object": "obj_q"}),
+                json!({"object": "obj_n"}),
+                json!({"label": "answers"}),
+            ),
+            arrow(
+                "obj_gone",
+                [206., 50., 288., 0.],
+                json!({"object": "obj_n"}),
+                json!({"object": "obj_missing"}),
+                json!({}),
+            ),
+            arrow(
+                "obj_shown",
+                [206., 250., 288., 0.],
+                json!({"object": "obj_open"}),
+                json!({"point": [494, 250]}),
+                json!({}),
+            ),
+        ];
+        let scene = scene(objects);
+        let ids: Vec<_> = scene
+            .objects
+            .iter()
+            .map(|object| object.id.as_str())
+            .collect();
+        assert_eq!(ids, ["obj_open", "obj_n", "obj_shown"]);
+        // Needs you still names the hidden arrow, but cannot take the camera to it.
+        assert_eq!(
+            scene.ask_context_target("obj_hidden"),
+            Some(("obj_hidden", None))
+        );
+        assert!(scene.ask_context_target("obj_shown").unwrap().1.is_some());
+    }
+
+    #[test]
+    fn a_route_stays_inside_its_frame_and_an_arrow_with_an_end_it_cannot_place_is_left_out() {
+        let mut objects = tiles();
+        let frames = [
+            [-50., -20., 0., 0.],
+            [10., 10., 0., 40.],
+            [10., 10., 40., 0.],
+            [1e30, -1e30, 1e6, 1e6],
+            [-300., 20., 120., 60.],
+        ];
+        for (index, frame) in frames.into_iter().enumerate() {
+            for (kind, route) in ["straight", "orthogonal", "avoid"].into_iter().enumerate() {
+                // Ends that disagree with the frame, then ends bound to nothing or malformed.
+                let ends = [
+                    (json!({"object": "obj_a"}), json!({"object": "obj_b"})),
+                    (json!({"point": [1e9, -1e9]}), json!({"object": "obj_c"})),
+                    (json!({"object": "obj_missing"}), json!({"point": [0, 0]})),
+                    (json!({}), json!(7)),
+                ];
+                for (end, (from, to)) in ends.into_iter().enumerate() {
+                    objects.push(arrow(
+                        &format!("obj_r{index}_{kind}_{end}"),
+                        frame,
+                        from,
+                        to,
+                        json!({"route": route}),
+                    ));
+                }
+            }
+        }
+        let scene = scene(objects);
+        let tiles: Vec<Frame> = scene
+            .objects
+            .iter()
+            .filter(|object| object.arrow().is_none())
+            .map(|tile| tile.frame)
+            .collect();
+        // Whether an orthogonal route runs through the inside of a tile.
+        let through_a_tile = |points: &[[f64; 2]]| {
+            points.windows(2).any(|pair| {
+                let ([ax, ay], [bx, by]) = (pair[0], pair[1]);
+                tiles.iter().any(|tile| {
+                    ax.max(bx) > tile.x
+                        && ax.min(bx) < tile.x + tile.w
+                        && ay.max(by) > tile.y
+                        && ay.min(by) < tile.y + tile.h
+                })
+            })
+        };
+        let mut checked = 0;
+        for object in &scene.objects {
+            let Some(arrow) = object.arrow() else {
+                continue;
+            };
+            assert!(
+                object.id.ends_with("_0") || object.id.ends_with("_1"),
+                "{} has an end it cannot place",
+                object.id
+            );
+            let [x, y, w, h] = [
+                object.frame.x,
+                object.frame.y,
+                object.frame.w,
+                object.frame.h,
+            ];
+            let points = arrow.path();
+            let inside = points
+                .iter()
+                .all(|[px, py]| (x..=x + w).contains(px) && (y..=y + h).contains(py));
+            if arrow.route() == RouteStyle::Avoid && !inside {
+                // Moved inside a frame that disagrees with its ends, an `avoid` route would run
+                // through a tile. It stays where the search put it, clear of every tile.
+                assert!(!through_a_tile(points), "{}: {points:?}", object.id);
+            } else {
+                assert!((2..=4).contains(&points.len()), "{}: {points:?}", object.id);
+                assert!(
+                    inside,
+                    "{}: {points:?} is outside {:?}",
+                    object.id, object.frame
+                );
+            }
+            checked += 1;
+        }
+        assert_eq!(checked, 5 * 3 * 2);
+    }
+
+    #[test]
+    fn an_arrows_caption_is_its_label_then_its_relation_and_an_empty_label_shows_none() {
+        let from = || json!({"point": [0, 0]});
+        let to = || json!({"point": [50, 50]});
+        let caption = |extra: Value| -> Option<String> {
+            let scene = scene(vec![arrow(
+                "obj_x",
+                [0., 0., 50., 50.],
+                from(),
+                to(),
+                extra,
+            )]);
+            find(&scene, "obj_x")
+                .arrow()
+                .unwrap()
+                .caption()
+                .map(str::to_owned)
+        };
+        assert_eq!(caption(json!({"label": "reads"})).as_deref(), Some("reads"));
+        assert_eq!(
+            caption(json!({"label": "reads", "relation": "calls"})).as_deref(),
+            Some("reads")
+        );
+        assert_eq!(
+            caption(json!({"relation": "calls"})).as_deref(),
+            Some("calls")
+        );
+        assert_eq!(caption(json!({"label": "", "relation": "calls"})), None);
+        assert_eq!(caption(json!({})), None);
+        // One line, cut to a bounded length; a malformed label falls back to the relation.
+        let long = format!("first line\nsecond\n{}", "x".repeat(1000));
+        assert_eq!(
+            caption(json!({"label": long})).as_deref(),
+            Some("first line")
+        );
+        let wide = caption(json!({"label": "y".repeat(1000)})).unwrap();
+        assert_eq!(wide.chars().count(), BODY_COLUMNS);
+        assert_eq!(
+            caption(json!({"label": {"text": "?"}, "relation": "calls"})).as_deref(),
+            Some("calls")
+        );
+    }
+
+    #[test]
+    fn shapes_decode_their_kind_fill_and_text_and_fall_back_to_a_rectangle() {
+        let shape = |props: Value| {
+            let scene = scene(vec![object("obj_s", "shape", [0., 0., 80., 40.], props)]);
+            let shape = find(&scene, "obj_s").shape().unwrap();
+            (shape.kind, shape.fill, shape.text.len(), shape.text_size)
+        };
+        use {Fill::*, ShapeKind::*};
+        assert_eq!(shape(json!({"kind": "rect"})), (Rect, None, 0, 1.));
+        assert_eq!(
+            shape(json!({"kind": "ellipse", "fill": "solid", "text": "a\n\nb"})),
+            (Ellipse, Solid, 2, 1.)
+        );
+        assert_eq!(
+            shape(json!({"kind": "text", "text": "hi", "textSize": 2.5, "fill": "semi"})),
+            (Text, Semi, 1, 2.5)
+        );
+        // A kind this viewer does not know, a fill it does not know, and a text size out of
+        // range or malformed do not fail the snapshot.
+        assert_eq!(
+            shape(json!({"kind": "diamond", "fill": "dots"})),
+            (Rect, None, 0, 1.)
+        );
+        assert_eq!(shape(json!({"kind": "text", "textSize": 1000})).3, 8.);
+        assert_eq!(shape(json!({"kind": "text", "textSize": 0})).3, 0.25);
+        assert_eq!(
+            shape(json!({"kind": "text", "textSize": "big", "text": 4})).3,
+            1.
+        );
+        let many = "line\n".repeat(1000);
+        assert_eq!(shape(json!({"kind": "rect", "text": many})).2, BODY_LINES);
+    }
+
+    #[test]
+    fn an_ink_stroke_is_thinned_to_a_bounded_number_of_points_that_keeps_its_ends_and_peaks() {
+        let stroke = |points: Value| -> Vec<[f32; 2]> {
+            let scene = scene(vec![object(
+                "obj_i",
+                "shape",
+                [0., 0., 100., 100.],
+                json!({"kind": "ink", "points": points}),
+            )]);
+            find(&scene, "obj_i").shape().unwrap().ink.points().to_vec()
+        };
+        let short = stroke(json!([[0, 0, 0.5], [1, 2], [3, 4, 0.1, "extra"]]));
+        assert_eq!(short, [[0., 0.], [1., 2.], [3., 4.]]);
+        assert_eq!(stroke(json!([[4, 4]])), [[4., 4.]]);
+        for count in [INK_POINTS, INK_POINTS + 1, 1000, 10_000, 12_345] {
+            let points: Vec<_> = (0..count).map(|n| json!([n, n * 2])).collect();
+            let kept = stroke(Value::Array(points));
+            assert_eq!(kept.len(), count.min(INK_POINTS), "{count}");
+            assert_eq!(kept[0], [0., 0.]);
+            assert_eq!(
+                *kept.last().unwrap(),
+                [(count - 1) as f32, ((count - 1) * 2) as f32]
+            );
+            assert!(
+                kept.windows(2).all(|pair| pair[0][0] < pair[1][0]),
+                "{count}: out of order"
+            );
+        }
+        // A peak one point wide on a flat stroke stays, however long the stroke.
+        for (count, at) in [
+            (INK_POINTS, 121),
+            (INK_POINTS + 1, 121),
+            (1000, 3),
+            (30_000, 12_345),
+            (30_000, 29_998),
+        ] {
+            let points: Vec<_> = (0..count)
+                .map(|n| json!([n, if n == at { 20 } else { 0 }]))
+                .collect();
+            let kept = stroke(Value::Array(points));
+            assert!(kept.len() <= INK_POINTS, "{count}: {}", kept.len());
+            assert!(
+                kept.contains(&[at as f32, 20.]),
+                "{count}: the peak at {at} is gone"
+            );
+            assert_eq!(
+                [kept[0], *kept.last().unwrap()],
+                [[0., 0.], [(count - 1) as f32, 0.]]
+            );
+            assert!(kept.windows(2).all(|pair| pair[0][0] < pair[1][0]));
+        }
+        // A point that is not a pair of finite numbers is skipped, a malformed stroke is none,
+        // and only an ink shape keeps points.
+        assert_eq!(stroke(json!([[0, 0], [1], [2, "x"], [3, 3]])).len(), 0);
+        assert_eq!(
+            stroke(json!([[0, 0], [1e39, 0], [3, 3]])),
+            [[0., 0.], [3., 3.]]
+        );
+        assert!(stroke(json!("scribble")).is_empty());
+        let scene = scene(vec![object(
+            "obj_r",
+            "shape",
+            [0., 0., 9., 9.],
+            json!({"kind": "rect", "points": [[0, 0], [1, 1]]}),
+        )]);
+        assert!(
+            find(&scene, "obj_r")
+                .shape()
+                .unwrap()
+                .ink
+                .points()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn an_ink_stroke_is_drawn_through_the_points_a_screen_pixel_needs_at_each_zoom() {
+        // A 129-point scribble across a 38 x 29 frame, its points under a third of a pixel apart.
+        let points: Vec<[f32; 2]> = (0..129)
+            .map(|n| {
+                let n = n as f32;
+                [n * 36. / 128., 14. + 11. * (n * 0.09 + 3.).sin()]
+            })
+            .collect();
+        let stroke = Stroke::new(points.clone());
+        for zoom in [1., 0.75, 0.5, 0.3, 0.25, 0.1, 0.004] {
+            let drawn = stroke.drawn(zoom);
+            let scale = zoom as f32;
+            let on_screen = |[x, y]: [f32; 2]| [x * scale, y * scale];
+            assert_eq!(
+                [drawn[0], drawn[drawn.len() - 1]],
+                [points[0], points[128]],
+                "{zoom}"
+            );
+            // Every point of the stroke stays within a quarter of a pixel of the line drawn.
+            for &point in &points {
+                let off_line = drawn
+                    .windows(2)
+                    .map(|pair| off(on_screen(pair[0]), on_screen(point), on_screen(pair[1])))
+                    .fold(f64::INFINITY, f64::min);
+                assert!(
+                    off_line <= 0.25 + 1e-6,
+                    "{zoom}: {point:?} is {off_line} px off"
+                );
+            }
+            assert!(drawn.len() < 64, "{zoom}: {} points", drawn.len());
+            // A pan, or another zoom in the same half, draws the very same points.
+            assert!(Arc::ptr_eq(&drawn, &stroke.drawn(zoom)));
+        }
+        assert!(Arc::ptr_eq(&stroke.drawn(0.6), &stroke.drawn(0.9)));
+        assert!(stroke.drawn(1.).len() > stroke.drawn(0.25).len());
+        // A stroke is a dot where every point is within half a screen pixel of its first.
+        let near = Stroke::new(vec![[1., 1.], [1.2, 1.1]]);
+        assert_eq!(near.dot(1.), Some([1., 1.]));
+        let apart = Stroke::new(vec![[0., 0.], [1., 0.]]);
+        assert_eq!(apart.dot(1.), None);
+        assert_eq!(apart.dot(0.4), Some([0., 0.]));
+        assert_eq!(Stroke::new(vec![[4., 4.]]).dot(1.), Some([4., 4.]));
+        assert_eq!(Stroke::default().dot(1.), None);
+        assert!(Stroke::default().drawn(1.).is_empty());
+    }
+
+    #[test]
+    fn a_tiles_body_keeps_bounded_lines_by_kind() {
+        let body = |kind: &str, props: Value| {
+            let scene = scene(vec![object("obj_t", kind, [0., 0., 300., 200.], props)]);
+            find(&scene, "obj_t").body().map(|body| {
+                (
+                    body.font,
+                    body.lines
+                        .iter()
+                        .map(|line| line.to_string())
+                        .collect::<Vec<_>>(),
+                    body.hint.as_deref().map(str::to_owned),
+                )
+            })
+        };
+        use BodyFont::*;
+        // A note reads as plain text: marks, fences, rules, and blank lines are dropped.
+        let note = "# Title\n\n> quoted\n```ts file=a.ts\nlet x;\n```\n---\n* item\n";
+        assert_eq!(
+            body("note", json!({"markdown": note})),
+            Some((
+                Prose,
+                ["Title", "quoted", "let x;", "* item"]
+                    .map(String::from)
+                    .to_vec(),
+                None
+            ))
+        );
+        // Fenced code stays as written, and only real heading and quote marks go: `#42` is not a
+        // heading, nor are seven marks, nor a line indented four columns.
+        let marked = "```c\n#include <stdio.h>\n  int x; // ---\n```\n#42 is an issue\n\
+            ####### seven\n## Heading ##\n# Title#\n> > nested\n# \n~~~\n```inside tildes\n~~~\n\
+            \x20   # indented\n````md\n```\nstill fenced\n````\nafter";
+        assert_eq!(
+            body("note", json!({"markdown": marked})).unwrap().1,
+            [
+                "#include <stdio.h>",
+                "  int x; // ---",
+                "#42 is an issue",
+                "####### seven",
+                "Heading",
+                "Title#",
+                "nested",
+                "```inside tildes",
+                "# indented",
+                "```",
+                "still fenced",
+                "after",
+            ]
+        );
+        // Quote marks come off before a fence is read, so a quote's fenced code stays as written,
+        // and the quote's end closes it. Fenced code keeps its blank lines, as written.
+        let quoted = "> Before\n> ```rust\n> # not a heading\n>\n>     indented\n> ```\n\
+            > # Heading\n\n```\nA\n\nB\n```\n\n> ~~~\n> code\n# Out";
+        assert_eq!(
+            body("note", json!({"markdown": quoted})).unwrap().1,
+            [
+                "Before",
+                "# not a heading",
+                "",
+                "    indented",
+                "Heading",
+                "A",
+                "",
+                "B",
+                "code",
+                "Out",
+            ]
+        );
+        // A tab after a quote mark reaches column 4, and the mark takes its first column, as it
+        // would a space: the fence is indented 2 columns, not 4, so it is a fence, as the same
+        // fence after a space is. Its lines lose those 2 columns of indentation, which the other
+        // fence does not have. A tab that leaves 4 or more makes indented code, and so do 4
+        // spaces before a second mark.
+        for (open, close, deeper) in [
+            (">\t```rust", ">\t```", "# deeper"),
+            ("> ```rust", "> ```", "  # deeper"),
+        ] {
+            let fenced = format!("{open}\n> # code\n>\n>\t# deeper\n> # second\n{close}\n# Out");
+            assert_eq!(
+                body("note", json!({"markdown": fenced})).unwrap().1,
+                ["# code", "", deeper, "# second", "Out"],
+                "{open:?}"
+            );
+        }
+        let indented = ">\t\tfoo\n>     > # literal\n  ```\n  a\n    b\nc\n  ```";
+        assert_eq!(
+            body("note", json!({"markdown": indented})).unwrap().1,
+            ["foo", "> # literal", "a", "  b", "c"]
+        );
+        // A note a line longer and a character wider than a body is cut to BODY_LINES of
+        // BODY_COLUMNS characters, not bytes. Its preview keeps the Markdown whole.
+        let long = format!("{}\n", "é".repeat(BODY_COLUMNS + 1)).repeat(BODY_LINES + 1);
+        let (_, lines, _) = body("note", json!({"markdown": long})).unwrap();
+        assert_eq!(lines.len(), BODY_LINES);
+        assert!(
+            lines
+                .iter()
+                .all(|line| line.chars().count() == BODY_COLUMNS)
+        );
+        let whole = scene(vec![object(
+            "obj_long",
+            "note",
+            [0., 0., 300., 200.],
+            json!({"markdown": long}),
+        )]);
+        assert_eq!(find(&whole, "obj_long").preview(), Some(long.as_str()));
+        // A thematic break is three or more of one of `-`, `_` and `*`: `===` and `-_*` are text.
+        // A line of only `=` or only `-` under a paragraph's line, in its quotes and list item,
+        // makes it a heading, and shows nothing; under a list item's line it cannot reach, it is
+        // text.
+        let lines = |markdown: &str| body("note", json!({ "markdown": markdown })).unwrap().1;
+        assert_eq!(lines("==="), ["==="]);
+        assert_eq!(lines("-_*"), ["-_*"]);
+        assert_eq!(lines("--- x"), ["--- x"]);
+        assert_eq!(lines("a\n\n* * *\n_ _ _\n- - -\n\nb"), ["a", "b"]);
+        assert_eq!(lines("Title\n===\nbody"), ["Title", "body"]);
+        assert_eq!(lines("Title\n---\nnext"), ["Title", "next"]);
+        assert_eq!(lines("=\n="), ["="]);
+        assert_eq!(lines("- a\n==="), ["- a", "==="]);
+        assert_eq!(lines("- a\n  ---"), ["- a"]);
+        assert_eq!(lines("> a\n==="), ["a", "==="]);
+        assert_eq!(lines("> a\n> ==="), ["a"]);
+        assert_eq!(lines("a\n    ==="), ["a", "==="]);
+        // Only spaces and tabs may follow a closing fence: after a no-break space it is code, and
+        // so is the line after it. Fenced lines keep their trailing spaces; a no-break space is
+        // not a heading's space either.
+        assert_eq!(
+            lines("```\ncode\n```\u{a0}\n# still code\n```"),
+            ["code", "```\u{a0}", "# still code"]
+        );
+        assert_eq!(lines("```\ncode  \n```  \t\n# head"), ["code  ", "head"]);
+        assert_eq!(lines("\u{a0}# x\n#\u{a0}y"), ["\u{a0}# x", "#\u{a0}y"]);
+        // Nothing to show, or nothing to say about the kind, leaves the body out.
+        assert_eq!(body("note", json!({"markdown": "  \n```\n"})), None);
+        assert_eq!(body("note", json!({"markdown": "```\n\n\n```"})), None);
+        for kind in ["html", "group", "video", "future"] {
+            assert_eq!(
+                body(kind, json!({"title": "t", "path": "p.mp4", "members": []})),
+                None
+            );
+        }
+        // A terminal shows its command and where it runs, in monospace.
+        assert_eq!(
+            body(
+                "terminal",
+                json!({"command": ["cargo", "test"], "cwd": "/w"})
+            ),
+            Some((Mono, vec!["$ cargo test".into(), "/w".into()], None))
+        );
+        // A code tile shows what the wire has of it: symbol, range, caption, and ref.
+        assert_eq!(
+            body(
+                "code",
+                json!({"path": "a.rs", "symbol": "fn a()", "range": {"start": 3, "end": 9},
+                    "caption": "why", "ref": "feat/x"})
+            ),
+            Some((
+                Mono,
+                ["fn a()", "lines 3-9", "why", "@ feat/x"]
+                    .map(String::from)
+                    .to_vec(),
+                None
+            ))
+        );
+        assert_eq!(
+            body(
+                "code",
+                json!({"path": "a.rs", "range": {"start": 7, "end": 7}})
+            )
+            .unwrap()
+            .1,
+            ["line 7"]
+        );
+        for range in [
+            json!({"start": 0, "end": 4}),
+            json!({"start": 9, "end": 3}),
+            json!("3-9"),
+        ] {
+            assert_eq!(body("code", json!({"path": "a.rs", "range": range})), None);
+        }
+        // A changes tile shows what it compares and its paths, up to a bound.
+        let paths: Vec<String> = (0..1000).map(|n| format!("src/file{n}.rs")).collect();
+        let (font, lines, _) = body(
+            "changes",
+            json!({"base": "main", "head": "feat", "paths": paths}),
+        )
+        .unwrap();
+        assert_eq!(font, Mono);
+        assert_eq!(lines.len(), BODY_LINES);
+        assert_eq!(
+            (lines[0].as_str(), lines[1].as_str()),
+            ("main...feat", "src/file0.rs")
+        );
+        assert_eq!(body("changes", json!({})).unwrap().1, ["vs HEAD"]);
+        assert_eq!(
+            body("changes", json!({"head": "feat"})).unwrap().1,
+            ["merge-base...feat"]
+        );
+        // A branch is the worktree that has it checked out, uncommitted work and all, not only
+        // its commits: it is named against its base, without a commit range.
+        assert_eq!(
+            body("changes", json!({"base": "HEAD", "ref": "topic"}))
+                .unwrap()
+                .1,
+            ["topic vs HEAD"]
+        );
+        assert_eq!(
+            body("changes", json!({"ref": "wip"})).unwrap().1,
+            ["wip vs merge-base"]
+        );
+        assert_eq!(
+            body(
+                "changes",
+                json!({"base": "main", "head": "feat", "ref": "wip"})
+            )
+            .unwrap()
+            .1,
+            ["main...feat"]
+        );
+        assert_eq!(
+            body("browser", json!({"url": "https://example.test/"}))
+                .unwrap()
+                .1,
+            ["https://example.test/"]
+        );
+        assert_eq!(
+            body("diagram", json!({"symbol": "run", "path": "a.rs"}))
+                .unwrap()
+                .1,
+            ["run", "a.rs"]
+        );
+    }
+
+    #[test]
+    fn a_fence_in_a_list_item_counts_its_indentation_from_the_items_text() {
+        let lines = |markdown: &str| -> Vec<String> {
+            let scene = scene(vec![object(
+                "obj_t",
+                "note",
+                [0., 0., 300., 200.],
+                json!({ "markdown": markdown }),
+            )]);
+            find(&scene, "obj_t")
+                .body()
+                .map(|body| body.lines.iter().map(|line| line.to_string()).collect())
+                .unwrap_or_default()
+        };
+        // A closing fence 2 columns into the item's text closes it, and the heading after it is
+        // one, as CommonMark reads them.
+        assert_eq!(
+            lines("- abc\n  ```\n  code\n    ```\n  # after"),
+            ["- abc", "code", "after"]
+        );
+        // 4 columns into the item's text, the run is code, and the fence stays open.
+        assert_eq!(
+            lines("- abc\n  ```\n  code\n      ```\n  # still"),
+            ["- abc", "code", "    ```", "# still"]
+        );
+        // A fence opens 0 to 3 columns into the item's text, and its lines lose as many of the
+        // columns past it; 4 columns in, the run goes on the item's paragraph.
+        for pad in 0..4 {
+            let space = " ".repeat(2 + pad);
+            assert_eq!(
+                lines(&format!(
+                    "- abc\n{space}```\n{space}  code\n{space}```\n# out"
+                )),
+                ["- abc", "  code", "out"],
+                "{pad}"
+            );
+        }
+        assert_eq!(lines("- abc\n      ```\n      x"), ["- abc", "```", "x"]);
+        // A line short of the item's text ends the item, and the fence in it; a blank one does
+        // not.
+        assert_eq!(
+            lines("- abc\n  ```\n  code\n# out"),
+            ["- abc", "code", "out"]
+        );
+        assert_eq!(
+            lines("- abc\n  ```\n  a\n\n  b\n  ```\n# out"),
+            ["- abc", "a", "", "b", "out"]
+        );
+        // In a nested item, and in a quote, the same.
+        assert_eq!(
+            lines("- a\n  - b\n    ```\n    x\n      ```\n    # y"),
+            ["- a", "- b", "x", "y"]
+        );
+        assert_eq!(
+            lines("> - abc\n>   ```\n>   # code\n>     ```\n>   # after"),
+            ["- abc", "# code", "after"]
+        );
+        assert_eq!(
+            lines("> - abc\n>   ~~~\n>   x\n> # out"),
+            ["- abc", "x", "out"]
+        );
+    }
+
+    #[test]
+    fn containers_come_off_a_line_in_the_order_they_nest_before_it_is_read() {
+        let lines = |markdown: &str| -> Vec<String> {
+            let scene = scene(vec![object(
+                "obj_t",
+                "note",
+                [0., 0., 300., 200.],
+                json!({ "markdown": markdown }),
+            )]);
+            find(&scene, "obj_t")
+                .body()
+                .map(|body| body.lines.iter().map(|line| line.to_string()).collect())
+                .unwrap_or_default()
+        };
+        // Whether they open on the same line or not: a list item that opens a fence, a quote in a
+        // list item, a list item in a quote, and deeper. Each fence's lines are kept as written,
+        // and each closing fence and heading is read inside its own containers, as CommonMark
+        // reads them.
+        assert_eq!(
+            lines("- ```\n  # raw\n  ```\n  # after"),
+            ["# raw", "after"]
+        );
+        assert_eq!(
+            lines("- first\n  - second\n    > ```\n    > # raw\n    > ```\n    # after"),
+            ["- first", "- second", "# raw", "after"]
+        );
+        assert_eq!(
+            lines("> - > ```\n>   > # raw\n>   > ```\n>   # after"),
+            ["# raw", "after"]
+        );
+        assert_eq!(
+            lines("1. > ~~~\n   > # raw\n   > ~~~\n   # after"),
+            ["# raw", "after"]
+        );
+        assert_eq!(
+            lines("> 1. ```\n>    # raw\n>    ```\n> # out"),
+            ["# raw", "out"]
+        );
+        assert_eq!(
+            lines("> -\tcode\n>    ```\n>    # raw\n>    ```\n>    # after"),
+            ["-\tcode", "# raw", "after"]
+        );
+        assert_eq!(
+            lines("- > quoted\n  > # heading\n- # Title"),
+            ["quoted", "heading", "Title"]
+        );
+        // A line short of its containers' marks goes on the paragraph in them, if it can.
+        assert_eq!(lines("> - a\nb\n# c"), ["- a", "b", "c"]);
+    }
+
+    #[test]
+    fn a_container_that_ends_takes_its_paragraph_and_its_empty_item_with_it() {
+        let lines = |markdown: &str| -> Vec<String> {
+            let scene = scene(vec![object(
+                "obj_t",
+                "note",
+                [0., 0., 300., 200.],
+                json!({ "markdown": markdown }),
+            )]);
+            find(&scene, "obj_t")
+                .body()
+                .map(|body| body.lines.iter().map(|line| line.to_string()).collect())
+                .unwrap_or_default()
+        };
+        // A line short of a container's marks that opens a list item ends the container and the
+        // paragraph in it, so it opens one that could not start under a paragraph too, as
+        // CommonMark reads it, and the fence in that item is one.
+        assert_eq!(
+            lines("> a\n2. ```\n   # raw\n   ```\n   # after"),
+            ["a", "# raw", "after"]
+        );
+        assert_eq!(
+            lines("- a\n2. ```\n   # raw\n   ```\n   # after"),
+            ["- a", "# raw", "after"]
+        );
+        assert_eq!(lines("> a\n-\n  # b"), ["a", "-", "b"]);
+        // A list item that holds nothing yet ends at a blank line, so a line indented four
+        // columns after it is code; one that holds something goes on past it.
+        assert_eq!(lines("-\n\n    # raw"), ["-", "# raw"]);
+        assert_eq!(lines("- a\n\n    # b"), ["- a", "b"]);
+        assert_eq!(lines("-\n  a\n\n    # b"), ["-", "a", "b"]);
+        // A line of a deep list is read once, however many items it is in: so is a blank line.
+        // The first line steps over the space after each of its 64,000 markers, each blank line
+        // is checked against its first item only, and each of the last two steps over its
+        // indentation twice, once to find where it ends and once into the items, and is checked
+        // against each item once: 768,000 steps, fewer than two for each byte of the note, where
+        // reading a line again for each item it is in takes more than 4,000,000,000.
+        let deep = format!(
+            "{}x\n{}{}```\n{}raw",
+            "- ".repeat(64_000),
+            "\n".repeat(64_000),
+            "  ".repeat(64_000),
+            "  ".repeat(64_000)
+        );
+        let steps = STEPS.get();
+        assert_eq!(lines(&deep)[1], "raw");
+        let steps = STEPS.get() - steps;
+        assert!(steps < 2 * deep.len(), "{steps} steps");
+    }
+
+    #[test]
+    fn fenced_code_keeps_its_tabs_and_a_carriage_return_ends_a_line() {
+        let lines = |markdown: &str| -> Vec<String> {
+            let scene = scene(vec![object(
+                "obj_t",
+                "note",
+                [0., 0., 300., 200.],
+                json!({ "markdown": markdown }),
+            )]);
+            find(&scene, "obj_t")
+                .body()
+                .map(|body| body.lines.iter().map(|line| line.to_string()).collect())
+                .unwrap_or_default()
+        };
+        assert_eq!(lines("~~~\n\tx\n~~~"), ["\tx"]);
+        let tabs = "\t".repeat(40) + "X";
+        assert_eq!(lines(&format!("~~~\n{tabs}\n~~~")), [tabs]);
+        // A fence indented 2 columns takes 2 of a tab's 4 from its lines, which leaves 2 as
+        // spaces, and the tab after them as written.
+        assert_eq!(lines("  ~~~\n\t\tx\n  ~~~"), ["  \tx"]);
+        assert_eq!(lines("> ~~~\n>\t\tx\n> ~~~"), ["  \tx"]);
+        // A carriage return ends a line, alone or before a line feed.
+        assert_eq!(lines("abc\r# after"), ["abc", "after"]);
+        assert_eq!(
+            lines("```\r\ncode\r\r\n```\n# done\r"),
+            ["code", "", "done"]
+        );
+    }
+
+    #[test]
+    fn a_questions_body_is_its_text_and_how_many_options_it_offers_or_how_it_closed() {
+        let ask = |props: Value| {
+            let scene = scene(vec![object(
+                "obj_q",
+                "question",
+                [0., 0., 300., 200.],
+                props,
+            )]);
+            let body = find(&scene, "obj_q").body().unwrap();
+            (
+                body.lines
+                    .iter()
+                    .map(|line| line.to_string())
+                    .collect::<Vec<_>>(),
+                body.hint.as_deref().unwrap_or_default().to_owned(),
+            )
+        };
+        let options = |count: usize| -> Vec<Value> {
+            (0..count)
+                .map(|n| json!({"id": format!("o{n}"), "label": format!("Option {n}")}))
+                .collect()
+        };
+        let open = |count: usize, extra: Value| {
+            let mut props = json!({"question": "Ship it?\nNow?", "options": options(count)});
+            for (key, value) in extra.as_object().unwrap() {
+                props[key] = value.clone();
+            }
+            ask(props)
+        };
+        assert_eq!(
+            open(3, json!({})),
+            (
+                vec!["Ship it?".into(), "Now?".into()],
+                "Open · 3 options".into()
+            )
+        );
+        assert_eq!(open(1, json!({})).1, "Open · 1 option");
+        assert_eq!(open(0, json!({})).1, "Open · answer with a note");
+        assert_eq!(
+            open(2, json!({"recommended": "o1"})).1,
+            "Open · 2 options · recommends Option 1"
+        );
+        // An unknown status leaves the question open, as the host does.
+        assert_eq!(open(2, json!({"status": "pending"})).1, "Open · 2 options");
+        for (status, hint) in [
+            ("answered", "Answered"),
+            ("cancelled", "Cancelled"),
+            ("expired", "Expired"),
+        ] {
+            assert_eq!(open(2, json!({"status": status})).1, hint);
+        }
+        let long = (0..50)
+            .map(|n| format!("line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            ask(json!({"question": long, "options": []})).0.len(),
+            QUESTION_LINES
+        );
+    }
+
+    #[test]
+    fn malformed_display_props_leave_the_drawing_out_without_failing_the_snapshot() {
+        let scene = scene(vec![
+            object(
+                "obj_code",
+                "code",
+                [0., 0., 99., 99.],
+                json!({"path": "a.rs", "symbol": 4, "range": "1-2", "caption": {"x": 1}, "ref": null}),
+            ),
+            object(
+                "obj_changes",
+                "changes",
+                [0., 0., 99., 99.],
+                json!({"paths": "all of them", "base": 9}),
+            ),
+            object(
+                "obj_route",
+                "arrow",
+                [0., 0., 9., 9.],
+                json!({"from": {"point": [0, 0]}, "to": {"point": [9, 9]}, "route": 3}),
+            ),
+            object(
+                "obj_arrow",
+                "arrow",
+                [0., 0., 9., 9.],
+                json!({"from": "a", "to": [1]}),
+            ),
+        ]);
+        assert_eq!(find(&scene, "obj_code").body(), None);
+        assert_eq!(
+            find(&scene, "obj_changes").body().unwrap().lines.as_ref(),
+            ["vs HEAD".into()]
+        );
+        // An unknown route is straight; an arrow without ends draws nothing, as on the host.
+        let arrow = find(&scene, "obj_route").arrow().unwrap();
+        assert_eq!(arrow.route(), RouteStyle::Straight);
+        assert_eq!(arrow.path(), [[0., 0.], [9., 9.]]);
+        assert!(scene.objects.iter().all(|object| object.id != "obj_arrow"));
     }
 }

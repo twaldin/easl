@@ -134,7 +134,13 @@ fn scene_matches_stack_order_and_preserves_host_frames_and_membership() {
         0.0,
         json!({"question": "Hidden?", "archived": true}),
     );
-    let mut arrow = object("obj_arrow", "arrow", 10.0, json!({}));
+    // A level arrow, between free points, has no height on the wire.
+    let mut arrow = object(
+        "obj_arrow",
+        "arrow",
+        10.0,
+        json!({"from": {"point": [-20, 0]}, "to": {"point": [80, 0]}}),
+    );
     arrow["frame"]["h"] = json!(0);
     let mut ink = object("obj_ink", "shape", 11.0, json!({"kind": "ink"}));
     ink["frame"]["w"] = json!(0);
