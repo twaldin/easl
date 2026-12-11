@@ -15,6 +15,7 @@ import (
 	"github.com/twaldin/easl/easld/internal/model"
 	"github.com/twaldin/easl/easld/internal/route"
 	"github.com/twaldin/easl/easld/internal/store"
+	"github.com/twaldin/easl/easld/internal/swiftjson"
 )
 
 // arrowBoardObjects is a seeded board of `tiles` notes, code tiles and filled and unfilled shapes
@@ -523,11 +524,21 @@ func openArrowBoard(tb testing.TB, objects []model.Object) (*Router, *board.Boar
 }
 
 func callOK(tb testing.TB, r *Router, method string, params map[string]any) map[string]any {
-	reply := r.HandleConn(map[string]any{"id": "r", "method": method, "params": params}, &conn{}).(map[string]any)
+	reply := decoded(r.HandleConn(map[string]any{"id": "r", "method": method, "params": params}, &conn{}).(map[string]any))
 	if reply["ok"] != true {
 		tb.Fatalf("%s: %v", method, reply["error"])
 	}
 	return reply["result"].(map[string]any)
+}
+
+// readBoard is a board.get as the server answers one: the reply, encoded as the line a viewer
+// reads.
+func readBoard(b *testing.B, r *Router, get map[string]any) {
+	b.Helper()
+	reply := r.HandleConn(map[string]any{"id": "r", "method": "board.get", "params": get}, &conn{})
+	if _, err := swiftjson.Encode(reply, false, true); err != nil {
+		b.Fatal(err)
+	}
 }
 
 // BenchmarkBoardGetArrows reads boards of 100, 200, 300 and 600 objects, one in 15 an arrow:
@@ -575,7 +586,7 @@ func BenchmarkBoardGetArrows(b *testing.B) {
 			b.Run("unchanged", func(b *testing.B) {
 				settle(b)
 				for b.Loop() {
-					callOK(b, r, "board.get", get)
+					readBoard(b, r, get)
 				}
 			})
 			b.Run("move", func(b *testing.B) {
@@ -585,7 +596,7 @@ func BenchmarkBoardGetArrows(b *testing.B) {
 					step = -step
 					tile.Frame.X += step
 					callOK(b, r, "object.update", map[string]any{"id": tile.ID, "frame": tile.Frame.JSON()})
-					callOK(b, r, "board.get", get)
+					readBoard(b, r, get)
 				}
 			})
 			b.Run("props", func(b *testing.B) {
@@ -594,7 +605,7 @@ func BenchmarkBoardGetArrows(b *testing.B) {
 				for b.Loop() {
 					edits++
 					callOK(b, r, "object.update", map[string]any{"id": note.ID, "props": map[string]any{"markdown": fmt.Sprintf("note %d", edits)}})
-					callOK(b, r, "board.get", get)
+					readBoard(b, r, get)
 				}
 			})
 		})

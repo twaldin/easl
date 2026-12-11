@@ -283,6 +283,7 @@ func nonFinite(v any) (swiftjson.NonFinite, bool) {
 			return nf, true
 		}
 		return nonFinite(x.Props)
+	case *swiftjson.Tape: // written to as the numbers in it are found: its Err is that
 	case []model.Object:
 		for _, o := range x {
 			if nf, bad := nonFinite(o); bad {

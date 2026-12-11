@@ -9,8 +9,11 @@ import (
 	"crypto/rand"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"time"
+
+	"github.com/twaldin/easl/easld/internal/swiftjson"
 )
 
 type (
@@ -331,6 +334,120 @@ func (o Object) FileJSON() map[string]any {
 		}
 	}
 	return m
+}
+
+// WriteAPI writes the object as Encode writes APIJSON, without building it: props are read as
+// they are, not copied, so w must be done with them before the object's props are changed.
+func (o Object) WriteAPI(w *swiftjson.Writer) { o.write(w, false) }
+
+// WriteFile writes the object as Encode writes FileJSON, unknown keys included, without building
+// it; props are read as WriteAPI reads them.
+func (o Object) WriteFile(w *swiftjson.Writer) { o.write(w, true) }
+
+// write is encode (and FileJSON's additions) with its keys in the order Encode sorts them.
+func (o Object) write(w *swiftjson.Writer, file bool) {
+	var unknown []string
+	if file {
+		for k := range o.Unknown {
+			if !ObjectKeys[k] {
+				unknown = append(unknown, k)
+			}
+		}
+		slices.Sort(unknown)
+	}
+	// key writes the keys of the object that sort before name, then name's.
+	key := func(name string) {
+		for len(unknown) > 0 && unknown[0] < name {
+			w.Key(unknown[0])
+			w.Any(o.Unknown[unknown[0]])
+			unknown = unknown[1:]
+		}
+		w.Key(name)
+	}
+	timeOf := func(t time.Time) {
+		if file {
+			w.String(FileTime(t))
+		} else {
+			w.Number(APITime(t))
+		}
+	}
+	w.BeginObject()
+	if file {
+		if o.ContentRev != 0 {
+			key("contentRev")
+			w.Number(float64(o.ContentRev))
+		}
+		if !o.ContentUpdatedAt.IsZero() {
+			key("contentUpdatedAt")
+			w.String(FileTime(o.ContentUpdatedAt))
+		}
+	}
+	key("createdAt")
+	timeOf(o.CreatedAt)
+	key("createdBy")
+	o.CreatedBy.write(w)
+	if o.Expires != nil {
+		key("expires")
+		w.String(o.Expires.UTC().Format(time.RFC3339Nano))
+	}
+	key("frame")
+	o.Frame.write(w)
+	key("id")
+	w.String(o.ID)
+	if o.Parent != "" {
+		key("parent")
+		w.String(o.Parent)
+	}
+	key("props")
+	if o.Props == nil {
+		w.BeginObject()
+		w.EndObject()
+	} else {
+		w.Any(o.Props)
+	}
+	key("rev")
+	w.Number(float64(o.Rev))
+	key("type")
+	w.String(string(o.Type))
+	key("updatedAt")
+	timeOf(o.UpdatedAt)
+	if o.UpdatedBy != nil {
+		key("updatedBy")
+		o.UpdatedBy.write(w)
+	}
+	key("z")
+	w.Number(o.Z)
+	for _, k := range unknown {
+		w.Key(k)
+		w.Any(o.Unknown[k])
+	}
+	w.EndObject()
+}
+
+func (f Frame) write(w *swiftjson.Writer) {
+	w.BeginObject()
+	w.Key("h")
+	w.Number(f.H)
+	w.Key("w")
+	w.Number(f.W)
+	w.Key("x")
+	w.Number(f.X)
+	w.Key("y")
+	w.Number(f.Y)
+	w.EndObject()
+}
+
+func (a Actor) write(w *swiftjson.Writer) {
+	w.BeginObject()
+	w.Key("kind")
+	if a.Kind == "agent" {
+		w.String("agent")
+		w.Key("tile")
+		w.String(a.Tile)
+	} else {
+		w.String("user")
+	}
+	w.EndObject()
 }
 
 // ObjectFromJSON decodes a stored (or API-shaped) object.
