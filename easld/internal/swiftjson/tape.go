@@ -222,8 +222,18 @@ func (t *Tape) WriteJSON(w *Writer) {
 		t.fail(ErrSelfRecording)
 		return
 	}
-	var si, ni int
-	for _, kind := range t.kinds {
+	if w.tape == nil && !w.e.pretty && w.e.limit <= 0 && uint64(w.e.left()) >= replayLeft {
+		if i, si, ni := t.replay(w); i < len(t.kinds) {
+			t.play(w, t.kinds[i:], si, ni)
+		}
+		return
+	}
+	t.play(w, t.kinds, 0, 0)
+}
+
+// play writes kinds, the tape's from its si-th string and ni-th number on, through w's methods.
+func (t *Tape) play(w *Writer, kinds []tokenKind, si, ni int) {
+	for _, kind := range kinds {
 		if w.failed() {
 			return
 		}
@@ -253,4 +263,95 @@ func (t *Tape) WriteJSON(w *Writer) {
 			w.Any(false)
 		}
 	}
+}
+
+const (
+	// replayLeft is the least left of what an int holds that a tape is replayed into: far more
+	// than a buffer in memory holds, which an int of 32 bits never leaves.
+	replayLeft = 1 << 62
+	// replayString is the longest string replayed: escaped, far within replayLeft.
+	replayString = 1 << 58
+)
+
+// replay is WriteJSON for a compact encoding with no limit, and at least replayLeft bytes left of
+// what an int holds, which a tape that holds no failure can't fail: what each Writer method does
+// of w's state (depth, comma, key) it does here on locals, in the order the method does, and
+// writes to the buffer without checking the room that is always there. It stops at a token the
+// Writer methods might not write as they are given it (a NaN or infinity, a string longer than
+// replayString, one the tape doesn't hold, a number it doesn't), and returns it, i, with the
+// strings and numbers before it, si and ni, for them to write from: they fail, or panic, as they
+// would have from the start. w's state is what the tokens left, however replay ends: where a
+// write panics (bytes.ErrTooLarge, where the buffer can't grow), what the token had done of it
+// before the write, as a Writer method that panics leaves it for a caller that recovers.
+func (t *Tape) replay(w *Writer) (i, si, ni int) {
+	e := w.e
+	depth, comma, key := w.depth, w.comma, w.key
+	defer func() { w.depth, w.comma, w.key = depth, comma, key }()
+	for ; i < len(t.kinds); i++ {
+		kind := t.kinds[i]
+		switch kind {
+		case tokEndObject:
+			depth--
+			e.buf.WriteByte('}')
+			comma = true
+			continue
+		case tokEndArray:
+			depth--
+			e.buf.WriteByte(']')
+			comma = true
+			continue
+		case tokKey, tokString:
+			if si >= len(t.strs) || uint64(len(t.strs[si])) > replayString {
+				return
+			}
+		case tokNumber:
+			if ni >= len(t.nums) || math.IsNaN(t.nums[ni]) || math.IsInf(t.nums[ni], 0) {
+				return
+			}
+		case tokBeginObject, tokBeginArray, tokNull, tokTrue, tokFalse:
+		default:
+			continue // what no tape records, which the Writer path writes nothing of
+		}
+		// Anything else is a key, or a value that isn't a key's: after the comma between the
+		// elements of an array or the keys of an object.
+		if key {
+			key = false
+		} else if comma && depth != w.base {
+			e.buf.WriteByte(',')
+		}
+		switch kind {
+		case tokBeginObject:
+			e.buf.WriteByte('{')
+			depth++
+			comma = false
+		case tokBeginArray:
+			e.buf.WriteByte('[')
+			depth++
+			comma = false
+		case tokKey:
+			e.write(t.strs[si])
+			si++
+			e.buf.WriteByte(':')
+			key = true
+		case tokString:
+			e.write(t.strs[si])
+			si++
+			comma = true
+		case tokNumber:
+			var scratch [32]byte
+			e.buf.Write(AppendNumber(scratch[:0], t.nums[ni]))
+			ni++
+			comma = true
+		case tokNull:
+			e.buf.WriteString("null")
+			comma = true
+		case tokTrue:
+			e.buf.WriteString("true")
+			comma = true
+		case tokFalse:
+			e.buf.WriteString("false")
+			comma = true
+		}
+	}
+	return
 }

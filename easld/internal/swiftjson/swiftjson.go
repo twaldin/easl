@@ -25,7 +25,7 @@ type encoder struct {
 	// limit, when positive, is the most bytes the output may take (EncodeWithin); otherwise
 	// what an int holds is.
 	limit int
-	buf   bytes.Buffer
+	buf   buffer
 	err   error
 	// keys is where a map's keys are sorted: the tail past what the maps being written hold,
 	// so no map allocates its own.
@@ -37,6 +37,103 @@ type encoder struct {
 	ancestors above
 	// writables is how many Writables are writing, one inside another.
 	writables int
+}
+
+// buffer is the output so far: appended to as a plain slice, which the compiler inlines where a
+// bytes.Buffer's methods are calls, and the escaped strings that dominate a board file's bytes
+// go out a run at a time. It grows as bytes.Buffer did: to twice what it holds, or what is
+// written if that is more, and to all the allocator rounds that up to, where append's gentler
+// growth would have an encoding that starts from nothing allocate several times what it writes,
+// and a buffer of just what was asked for would double for the next byte. It stops growing where
+// bytes.Buffer did, with bytes.ErrTooLarge, having written what bytes.Buffer had.
+type buffer []byte
+
+// minBuffer is what an empty buffer first holds, as bytes.Buffer's was: a short encoding takes one.
+const minBuffer = 64
+
+func (b *buffer) Len() int       { return len(*b) }
+func (b *buffer) Cap() int       { return cap(*b) }
+func (b *buffer) Bytes() []byte  { return *b }
+func (b *buffer) String() string { return string(*b) }
+func (b *buffer) Reset()         { *b = (*b)[:0] }
+
+// grow makes room for n more bytes.
+func (b *buffer) grow(n int) {
+	if cap(*b)-len(*b) < n {
+		b.expand(n)
+	}
+}
+
+// expand grows b for n more bytes as bytes.Buffer grew, and fails where it did, with
+// bytes.ErrTooLarge: where it is tooLarge, or the allocator can't make what it grows to.
+//
+//go:noinline
+func (b *buffer) expand(n int) {
+	if tooLarge(cap(*b), n) || !b.realloc(grown(cap(*b), len(*b)+n)) {
+		panic(bytes.ErrTooLarge)
+	}
+}
+
+// tooLarge is where bytes.Buffer stopped growing a buffer of c bytes that n more don't fit, with
+// ErrTooLarge: where twice c and n pass what an int holds.
+func tooLarge(c, n int) bool { return c > math.MaxInt-c-n }
+
+// grown is what a buffer of c bytes that must hold l grows to, short of tooLarge (which keeps it
+// within what an int holds): twice c, or l if that is more, rounded as far as rounded knows, which
+// realloc then allocates (or within the size classes a little more).
+func grown(c, l int) int { return rounded(max(2*c, l, minBuffer)) }
+
+// largestSizeClass and allocPage are the runtime's: what is allocated past the largest of its
+// size classes takes whole pages, and a power of two up to it is a size class.
+const (
+	largestSizeClass = 32 << 10
+	allocPage        = 8 << 10
+)
+
+// rounded is c rounded up as the allocator rounds it, where that is known without allocating: a
+// power of two is a size class, or whole pages, as it is, and past the size classes c takes whole
+// pages. Any other size's class only the allocator knows: it is c here.
+func rounded(c int) int {
+	if c&(c-1) != 0 && c > largestSizeClass && c <= math.MaxInt-allocPage {
+		return (c + allocPage - 1) &^ (allocPage - 1)
+	}
+	return c
+}
+
+// realloc moves what b holds to a buffer of at least c bytes, and of as many more as the
+// allocator rounds c up to, which are written before it grows again, as bytes.Buffer's were. A
+// size rounded knows the rounding of (a power of two, or one past the size classes) make
+// allocates once, even under the race detector, and clears pages a part at a time, where append
+// would clear them all at once, out of reach of the garbage collector's preemption. Any other
+// size's class append exposes. It is false, and b as it was, where the allocator can't make a
+// buffer that large, where bytes.Buffer failed with ErrTooLarge.
+func (b *buffer) realloc(c int) (ok bool) {
+	defer func() { ok = recover() == nil }()
+	var bigger buffer
+	if r := rounded(c); r&(r-1) == 0 || r > largestSizeClass {
+		bigger = make(buffer, len(*b), r)
+	} else {
+		bigger = append(buffer(nil), make(buffer, c)...)[:len(*b)]
+	}
+	copy(bigger, *b)
+	*b = bigger
+	return true
+}
+
+func (b *buffer) WriteByte(c byte) error {
+	b.grow(1)
+	*b = append(*b, c)
+	return nil
+}
+
+func (b *buffer) WriteString(s string) {
+	b.grow(len(s))
+	*b = append(*b, s...)
+}
+
+func (b *buffer) Write(p []byte) {
+	b.grow(len(p))
+	*b = append(*b, p...)
 }
 
 // Encode writes v (generic JSON values; a typed value that holds no Writable is written as
@@ -414,9 +511,16 @@ var plain, plainButSlash = func() (a, b [256]bool) {
 	return
 }()
 
-// escapes is how a byte of ASCII that isn't plain is written, but a control character without
-// a short escape: `\u00` and two hex digits.
-var escapes = [utf8.RuneSelf]string{'"': `\"`, '\\': `\\`, '/': `\/`, '\n': `\n`, '\r': `\r`, '\t': `\t`, '\b': `\b`, '\f': `\f`}
+// escapes is how a byte of ASCII that isn't plain is written: a control character without a
+// short escape as `\u00` and two hex digits.
+var escapes = func() (e [utf8.RuneSelf]string) {
+	const hex = "0123456789abcdef"
+	for c := range 0x20 {
+		e[c] = `\u00` + string(hex[c>>4]) + string(hex[c&0xf])
+	}
+	e['"'], e['\\'], e['/'], e['\n'], e['\r'], e['\t'], e['\b'], e['\f'] = `\"`, `\\`, `\/`, `\n`, `\r`, `\t`, `\b`, `\f`
+	return
+}()
 
 // fits is whether s can be written within the limit after extra more bytes (a separator, the
 // colon a key is followed by): it fails the encoding, before anything is written or s escaped
@@ -443,42 +547,244 @@ func (e *encoder) str(s string) {
 
 // write writes s, which fits.
 func (e *encoder) write(s string) {
-	const hex = "0123456789abcdef"
 	table := &plain
 	if e.escapeSlash {
 		table = &plainButSlash
 	}
-	e.buf.WriteByte('"')
-	// Bytes that are written as they are go out in runs.
+	// Bytes that are written as they are go out in runs, looked at in a loop of their own. A
+	// buffer that hasn't room for s a byte each and its quotes, or that s's escapes outgrow (at the
+	// first escape that what is left of it may not hold with the rest of s), has what is left of s
+	// written by finish.
+	buf := e.buf
+	if cap(buf)-len(buf) < len(s)+2 {
+		e.finish(buf, true, s, 0, 0, table)
+		return
+	}
+	buf = append(buf, '"')
 	run := 0
-	for i := 0; i < len(s); {
+	for i := 0; ; {
+		for i < len(s) && table[s[i]] {
+			i++
+		}
+		if i == len(s) {
+			break
+		}
+		c := s[i]
+		escape := string(utf8.RuneError) // a byte that isn't UTF-8
+		if c < utf8.RuneSelf {
+			escape = escapes[c]
+		} else if r, size := utf8.DecodeRuneInString(s[i:]); r != utf8.RuneError || size > 1 {
+			i += size
+			continue
+		}
+		// The run, the escape, and a byte at least for each byte after it and the closing quote.
+		if cap(buf)-len(buf) < len(s)-run+len(escape) {
+			e.finish(buf, false, s, run, i, table)
+			return
+		}
+		buf = append(buf, s[run:i]...)
+		buf = append(buf, escape...)
+		i++
+		run = i
+	}
+	buf = append(buf, s[run:]...)
+	e.buf = append(buf, '"')
+}
+
+// finish writes what is left of a string, s, to the buffer, buf, which hasn't room for it: its
+// opening quote if open, the run of bytes written as they are from run to i, s from i escaped, and
+// its closing quote. The buffer grows at once (reserve) to what it would have grown to as each of
+// those, and each run and escape of s from i, was written: not for s a byte each and then again,
+// doubled, for its escapes. The longest run counted for that, s[a:b], is copied without being
+// looked at again: a long run after an escape is looked at once. Where bytes.Buffer would have
+// stopped growing (with ErrTooLarge) before all of that was written, it is written as bytes.Buffer
+// wrote it (writeEach), so that it fails where bytes.Buffer did, having written what it had.
+//
+//go:noinline
+func (e *encoder) finish(buf buffer, open bool, s string, run, i int, table *[256]bool) {
+	buf, a, b, ok := reserve(buf, open, i-run, s[i:], table)
+	if !ok {
+		e.buf = buf
+		e.buf.writeEach(open, s, run, i, table)
+		return
+	}
+	if open {
+		buf = append(buf, '"')
+	}
+	buf = append(buf, s[run:i]...)
+	buf = appendEscaped(buf, s[i:i+a], table)
+	buf = append(buf, s[i+a:i+b]...)
+	buf = appendEscaped(buf, s[i+b:], table)
+	e.buf = append(buf, '"')
+}
+
+// reserve grows buf, which a string is being written to, for what is left of it: its opening
+// quote if open, a run of pending bytes, s escaped, and its closing quote. It counts what each of
+// those, and each of s's runs and escapes, would have grown the buffer to as it was written
+// (expand), and grows it to that at once, but through the sizes only the allocator knows
+// (outgrow), so that what it holds then, and the room past it, are as they would have been. It
+// returns the longest run in s of bytes written as they are, s[a:b]. It is not ok, having grown
+// buf no further than bytes.Buffer had by then, where bytes.Buffer would have stopped growing
+// before all of it was written: where one of those writes is tooLarge for what the buffer would
+// have held, found before any more of s is looked at (bytes.Buffer failed there, having read no
+// further), or the allocator can't make what it grows to. An escape bytes.Buffer was given in
+// parts (`\u00`, then each hex digit) is counted whole, which is tooLarge wherever a part is;
+// where only the whole is, what is left is written as bytes.Buffer wrote it all the same.
+func reserve(buf buffer, open bool, pending int, s string, table *[256]bool) (_ buffer, a, b int, ok bool) {
+	l, c := len(buf), cap(buf)
+	if open {
+		if l++; l > c {
+			c = buf.outgrow(c, l, 1)
+		}
+	}
+	if l += pending; l > c {
+		c = buf.outgrow(c, l, pending)
+	}
+	if c == math.MaxInt {
+		return buf, 0, 0, false
+	}
+	// What write writes of s, as its loop finds it, with the bytes of a run looked at in a loop of
+	// their own, which what grows the buffer (a call) is kept out of: table is checked for nil once
+	// before it, and i, never negative, compared unsigned, so that it checks each byte for nothing
+	// else.
+	run, i := 0, 0
+	_ = table[0]
+	for {
+		for uint(i) < uint(len(s)) && table[s[i]] {
+			i++
+		}
+		if i == len(s) {
+			break
+		}
+		// A byte that isn't UTF-8, which bytes.Buffer.WriteRune made room for as for any rune.
+		escape, room := string(utf8.RuneError), utf8.UTFMax
+		if ch := s[i]; ch < utf8.RuneSelf {
+			escape, room = escapes[ch], len(escapes[ch])
+		} else if r, size := utf8.DecodeRuneInString(s[i:]); r != utf8.RuneError || size > 1 {
+			i += size
+			continue
+		}
+		if i-run > b-a {
+			a, b = run, i
+		}
+		// The run, then the room for the escape: neither grows the buffer where both fit.
+		if l += i - run; l+room > c {
+			if l > c {
+				if c = buf.outgrow(c, l, i-run); c == math.MaxInt {
+					return buf, 0, 0, false
+				}
+			}
+			if l+room > c {
+				if c = buf.outgrow(c, l+room, room); c == math.MaxInt {
+					return buf, 0, 0, false
+				}
+			}
+		}
+		l += len(escape)
+		i++
+		run = i
+	}
+	if len(s)-run > b-a {
+		a, b = run, len(s)
+	}
+	if l += len(s) - run; l > c {
+		c = buf.outgrow(c, l, len(s)-run)
+	}
+	if l++; l > c {
+		c = buf.outgrow(c, l, 1)
+	}
+	if c == math.MaxInt || c > cap(buf) && !buf.realloc(c) {
+		return buf, 0, 0, false
+	}
+	return buf, a, b, true
+}
+
+// outgrow is what a buffer of c bytes, as far as reserve has counted its growth, grows to for n
+// more bytes that it must then hold l of (grown), or math.MaxInt (past which reserve counts, and
+// looks at, nothing more) where bytes.Buffer stopped growing, as it is tooLarge. One of the size
+// classes but a power of two only the allocator knows the size of, which it always makes: b is
+// grown to it then, as it would have been.
+func (b *buffer) outgrow(c, l, n int) int {
+	if tooLarge(c, n) {
+		return math.MaxInt
+	}
+	if c = grown(c, l); c > largestSizeClass || c&(c-1) == 0 {
+		return c
+	}
+	b.realloc(c)
+	return cap(*b)
+}
+
+// writeEach writes what finish does as bytes.Buffer wrote it, a call at a time, each growing the
+// buffer as bytes.Buffer did, or failing where it did: the opening quote if open, the run from run
+// to i, then each run of s from i and its escape (a short one whole, `\u00` and each of its hex
+// digits apart, a byte that isn't UTF-8 with WriteRune's room for any rune), and the closing
+// quote.
+func (b *buffer) writeEach(open bool, s string, run, i int, table *[256]bool) {
+	if open {
+		b.WriteByte('"')
+	}
+	for i < len(s) {
 		c := s[i]
 		if table[c] {
 			i++
 			continue
 		}
-		if c >= utf8.RuneSelf {
-			if r, size := utf8.DecodeRuneInString(s[i:]); r != utf8.RuneError || size > 1 {
-				i += size
-				continue
-			}
-			e.buf.WriteString(s[run:i])
-			e.buf.WriteRune(utf8.RuneError) // a byte that isn't UTF-8
-		} else {
-			e.buf.WriteString(s[run:i])
-			if escape := escapes[c]; escape != "" {
-				e.buf.WriteString(escape)
-			} else {
-				e.buf.WriteString(`\u00`)
-				e.buf.WriteByte(hex[c>>4])
-				e.buf.WriteByte(hex[c&0xf])
-			}
+		escape := string(utf8.RuneError) // a byte that isn't UTF-8
+		if c < utf8.RuneSelf {
+			escape = escapes[c]
+		} else if r, size := utf8.DecodeRuneInString(s[i:]); r != utf8.RuneError || size > 1 {
+			i += size
+			continue
+		}
+		b.WriteString(s[run:i])
+		switch {
+		case c >= utf8.RuneSelf:
+			b.grow(utf8.UTFMax)
+			*b = append(*b, escape...)
+		case len(escape) == 2:
+			b.WriteString(escape)
+		default:
+			b.WriteString(escape[:4])
+			b.WriteByte(escape[4])
+			b.WriteByte(escape[5])
 		}
 		i++
 		run = i
 	}
-	e.buf.WriteString(s[run:])
-	e.buf.WriteByte('"')
+	b.WriteString(s[run:])
+	b.WriteByte('"')
+}
+
+// appendEscaped appends s, escaped as write escapes it, to buf, which has room for it: its runs
+// looked at as reserve looks at them, and an escape that follows another (a string of NULs)
+// appended without an empty run before it.
+func appendEscaped(buf buffer, s string, table *[256]bool) buffer {
+	run := 0
+	_ = table[0]
+	for i := 0; ; {
+		for uint(i) < uint(len(s)) && table[s[i]] {
+			i++
+		}
+		if i == len(s) {
+			break
+		}
+		c := s[i]
+		escape := string(utf8.RuneError) // a byte that isn't UTF-8
+		if c < utf8.RuneSelf {
+			escape = escapes[c]
+		} else if r, size := utf8.DecodeRuneInString(s[i:]); r != utf8.RuneError || size > 1 {
+			i += size
+			continue
+		}
+		if run < i {
+			buf = append(buf, s[run:i]...)
+		}
+		buf = append(buf, escape...)
+		i++
+		run = i
+	}
+	return append(buf, s[run:]...)
 }
 
 // EscapedLen is the size of s escaped as str writes it, quotes left out, counted no further
