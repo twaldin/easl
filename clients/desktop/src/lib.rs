@@ -6,6 +6,6 @@ pub use model::{
     BodyFont, Camera, Fill, Frame, Kind, RouteStyle, Scene, Shape, ShapeKind, Stroke,
 };
 pub use transport::{
-    Answer, AnswerRequests, Answered, Answers, BoardUpdate, Follower, Link, Relay, TransportError,
-    answer_channel, decode_reply, follow_board, read_reply,
+    Answer, AnswerRequests, Answered, Answers, BoardTarget, BoardUpdate, Follower, Host, Link,
+    OpenBoard, Relay, TransportError, answer_channel, decode_reply, follow_board, read_reply,
 };

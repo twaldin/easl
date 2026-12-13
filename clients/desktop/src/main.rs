@@ -12,7 +12,7 @@ use gpui::{
 use std::{ffi::OsString, path::PathBuf, process::ExitCode};
 use viewer::Viewer;
 
-const USAGE: &str = "Usage: easl-desktop (--socket ABSOLUTE_PATH | --ssh TARGET [--host-socket PATH] | --relay COMMAND | --reply FILE) --board BOARD_ID";
+const USAGE: &str = "Usage: easl-desktop (--socket ABSOLUTE_PATH | --ssh TARGET [--host-socket PATH] | --relay COMMAND) [--board BOARD_ID]\n       easl-desktop --reply FILE --board BOARD_ID";
 const SOURCES: &str = "--socket, --ssh, --relay or --reply";
 
 #[derive(Debug, PartialEq)]
@@ -24,7 +24,7 @@ enum Source {
 #[derive(Debug, PartialEq)]
 struct Launch {
     source: Source,
-    board: String,
+    board: Option<String>,
 }
 
 impl Launch {
@@ -87,9 +87,12 @@ impl Launch {
             "--relay" => Source::Live(Link::Relay(Relay::command(&text(value, flag)?)?)),
             _ => Source::Reply(value.into()),
         };
+        if board.is_none() && matches!(source, Source::Reply(_)) {
+            return Err("--board is required with --reply".into());
+        }
         Ok(Self {
             source,
-            board: text(board.ok_or("--board is required")?, "--board")?,
+            board: board.map(|id| text(id, "--board")).transpose()?,
         })
     }
 }
@@ -173,7 +176,7 @@ mod tests {
             Launch {
                 source: Source::Live(link),
                 board,
-            } if board == "brd_x" => link,
+            } if board.as_deref() == Some("brd_x") => link,
             other => panic!("{args:?}: {other:?}"),
         }
     }
@@ -214,8 +217,23 @@ mod tests {
             parse(&["--reply", "board.ndjson", "--board", "brd_x"]),
             Ok(Launch {
                 source: Source::Reply("board.ndjson".into()),
-                board: "brd_x".into(),
+                board: Some("brd_x".into()),
             })
+        );
+    }
+
+    #[test]
+    fn discovers_on_a_live_host_but_not_from_a_capture() {
+        assert_eq!(
+            parse(&["--ssh", "deckbox"]),
+            Ok(Launch {
+                source: Source::Live(Link::Relay(Relay::ssh("ssh", "deckbox", None).unwrap())),
+                board: None,
+            })
+        );
+        assert_eq!(
+            parse(&["--reply", "board.ndjson"]).unwrap_err(),
+            "--board is required with --reply"
         );
     }
 
@@ -267,7 +285,6 @@ mod tests {
                 &["--ssh", "deckbox", "--board", "a", "--board", "b"],
                 "--board is given twice",
             ),
-            (&["--ssh", "deckbox"], "--board is required"),
             (&["--ssh", "deckbox", "--board"], "--board needs a value"),
             (
                 &["--ssh", "deckbox", "--board", "b", "--verbose"],

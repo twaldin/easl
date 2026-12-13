@@ -20,7 +20,7 @@ const READ_LIMIT: u64 = MAX_REPLY_BYTES as u64 + 1;
 mod live;
 #[path = "relay.rs"]
 mod relay;
-pub use live::{Follower, follow_board};
+pub use live::{Follower, Host, follow_board};
 pub use relay::Relay;
 
 /// How the viewer reaches the host's API.
@@ -34,8 +34,36 @@ pub enum Link {
     Relay(Relay),
 }
 
+/// Which board a [`Follower`] link follows as it starts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BoardTarget {
+    /// The first board the host lists as open.
+    Discover,
+    /// A board the user named (`--board`). It shows closed, and takes answers from a host that
+    /// does not name its openings, as a link that follows one board always has.
+    Explicit(String),
+    /// A board the host listed as open.
+    Listed(OpenBoard),
+}
+
+/// A board open on the host, as `board.list` names it: neither archived nor another host's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenBoard {
+    pub id: String,
+    /// The host's title for it, else the last part of its root, else its ID.
+    pub title: String,
+    /// How many objects it holds, if the host says.
+    pub objects: Option<u64>,
+}
+
 #[derive(Debug)]
 pub enum BoardUpdate {
+    /// The board the link follows from now on, before anything of it: the one discovery picked,
+    /// or one [`Host::switch`] asked for. None: the host has no open board.
+    Selected(Option<OpenBoard>),
+    /// The host refused to list its boards as the link started: it follows none, but stays up
+    /// for [`Host::list`] and [`Host::switch`].
+    DiscoveryFailed(TransportError),
     Sample(Scene),
     Revalidated,
     Closed,
@@ -71,6 +99,10 @@ pub enum TransportError {
     Unconfirmed,
     /// An answer names neither an option nor a note.
     EmptyAnswer,
+    /// An answer to a board picked from the host's listing, which never went: the host does not
+    /// name its openings of the board, so nothing keeps the answer to the board it was composed
+    /// on.
+    Unscoped,
     /// The link failed while a relay process carried it.
     RelayEnded {
         source: Box<TransportError>,
@@ -111,6 +143,9 @@ impl fmt::Display for TransportError {
                 write!(f, "host rejected request ({code}): {message}")
             }
             Self::Unsent => f.write_str("not connected to the host: the answer was not sent"),
+            Self::Unscoped => f.write_str(
+                "this host cannot keep an answer to the board it was composed on: it was not sent",
+            ),
             Self::Unconfirmed => f.write_str(
                 "the link ended before the host confirmed the answer, which it may have applied",
             ),
@@ -235,7 +270,8 @@ pub struct Answer {
     pub note: Option<String>,
     /// The [`Scene::epoch`] of the snapshot that showed the question: the opening of the board that
     /// the answer was composed in. The link writes nothing once the board has closed since, even
-    /// if it has reopened with a question of the same ID and revision.
+    /// if it has reopened with a question of the same ID and revision, nor once it has switched to
+    /// another board.
     pub epoch: u64,
 }
 
@@ -310,10 +346,11 @@ impl Answers {
     /// since `answer.rev`, `not_found` for one deleted, `too_large` for one the host could not
     /// send back. [`TransportError::Unsent`] means nothing reached the board: the link was down,
     /// ended before the answer's turn, failed before any of the request went out, or found that
-    /// the board had closed since the answer's [`Answer::epoch`], before the answer went or before
-    /// the host's refusal of it came. [`TransportError::Unconfirmed`] means the link failed once
-    /// some of the request was written. The future does no blocking work, so a caller may await it
-    /// on its UI thread.
+    /// the board had closed since the answer's [`Answer::epoch`], or that the link had switched
+    /// boards, before the answer went or before the host's refusal of it came.
+    /// [`TransportError::Unscoped`] means nothing went either. [`TransportError::Unconfirmed`]
+    /// means the link failed once some of the request was written. The future does no blocking
+    /// work, so a caller may await it on its UI thread.
     pub async fn submit(&self, answer: Answer) -> Result<Answered, TransportError> {
         if answer.option.is_none() && answer.note.is_none() {
             return Err(TransportError::EmptyAnswer);
