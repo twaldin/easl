@@ -91,11 +91,12 @@ func holdOf(tile string, m board.Message, wakeOnly bool) messageHold {
 // again, the recipient is checked again as ApiRouter.swift does: board open and not closing,
 // terminal still there, not restarting or exited, taking messages, in the same agent session.
 // A poll waiting for it takes the rendering made here. With an id (`message`) already queued
-// for the terminal it answers with that message and queues nothing: a sender whose call timed
-// out sends the same id again.
-func (r *Router) queueMessage(ctx context.Context, text string, terminal model.Object, b *board.Board, mentions []any, caller, label, when, id string) (any, error) {
+// for the terminal it answers with that message and queues nothing (duplicateMessage): a sender
+// whose call timed out sends the same id again. The message is queued as an API write
+// (Board.Sending) with its reply to request rid: one easld couldn't send queues nothing.
+func (r *Router) queueMessage(ctx context.Context, rid any, text string, terminal model.Object, b *board.Board, mentions []any, caller, label, when, id string) (any, error) {
 	if queued, ok := queuedMessage(b, terminal.ID, id); ok {
-		return r.messageResult(queued, terminal, b, true), nil
+		return r.duplicateMessage(rid, queued, terminal, b)
 	}
 	// The text and a label render as they are, so together longer than a batch nothing fits.
 	if len(text)+len(label) > board.InboxBytes {
@@ -151,7 +152,9 @@ func (r *Router) queueMessage(ctx context.Context, text string, terminal model.O
 					if ctx.Err() != nil {
 						return nil, errClosing
 					}
-					if err := b.QueueMessage(message, terminal.ID); err != nil {
+					if err := b.Sending(func() error { return b.QueueMessage(message, terminal.ID) }, func(bool) int {
+						return lineLen(okReply(rid, r.messageResult(message, terminal, b, false)))
+					}); err != nil {
 						return nil, err
 					}
 					r.prepared = map[messageHold]preparedItem{{terminal.ID, message.ID, holdOrdinary}: {item, itemBytes, true, false, false}}
@@ -193,7 +196,7 @@ func (r *Router) queueMessage(ctx context.Context, text string, terminal model.O
 		}
 		terminal = current
 		if queued, ok := queuedMessage(b, terminal.ID, id); ok {
-			return r.messageResult(queued, terminal, b, true), nil
+			return r.duplicateMessage(rid, queued, terminal, b)
 		}
 		if _, restarting := r.restarts[terminal.ID]; restarting {
 			return nil, restartingFailure(terminal.ID)
@@ -206,6 +209,18 @@ func (r *Router) queueMessage(ctx context.Context, text string, terminal model.O
 				"or another session took the terminal), so nothing was queued; agent.list shows what runs there now", terminal.ID)
 		}
 	}
+}
+
+// duplicateMessage is queueMessage's answer to request rid for a message already queued for
+// terminal with the sender's id: that message, measured as the first send's reply was, against
+// the terminal and its aliases as they are now and this request's id: one easld couldn't send
+// is refused (too_large), and nothing was queued either way.
+func (r *Router) duplicateMessage(rid any, queued board.Message, terminal model.Object, b *board.Board) (any, error) {
+	result := r.messageResult(queued, terminal, b, true)
+	if err := replyFits(b, rid, result); err != nil {
+		return nil, err
+	}
+	return result, nil
 }
 
 // errClosing refuses a prompt easld's shutdown (Router.Shutdown) overtook before it queued.
@@ -226,9 +241,11 @@ func queuedMessage(b *board.Board, terminal, id string) (board.Message, bool) {
 
 // noteIntegrationGone: the message integration in terminal tile reported a pid on this machine
 // (agent.report `pid`) that no longer runs, so it died without its release; it is ended
-// (Board.MessageIntegrationDied), and the request that found it is refused, whatever the tile
-// takes next. A pid that runs, none reported, or a hosted terminal's proves nothing. A signal-0
-// probe: no process starts, and nothing runs while terminals idle.
+// (Board.MessageIntegrationDied, as an API write: Board.Sending), and the request that found it
+// is refused, whatever the tile takes next. A pid that runs, none reported, or a hosted
+// terminal's proves nothing. A signal-0 probe: no process starts, and nothing runs while
+// terminals idle. An end easld couldn't send is left unwritten, to be found again by the next
+// request; this one is refused all the same.
 func (r *Router) noteIntegrationGone(b *board.Board, tile string) bool {
 	terminal, ok := b.Objects()[tile]
 	if !ok || !board.TakesMessages(terminal) || board.TerminalHost(terminal) != "" {
@@ -238,7 +255,10 @@ func (r *Router) noteIntegrationGone(b *board.Board, tile string) bool {
 	if !reported || pid < 1 || pid > math.MaxInt32 || processLives(pid) {
 		return false
 	}
-	b.MessageIntegrationDied(tile)
+	_ = b.Sending(func() error {
+		b.MessageIntegrationDied(tile)
+		return nil
+	}, nil)
 	return true
 }
 
@@ -885,7 +905,7 @@ func (r *Router) answerWoken(w *inboxWaiter, h holder, messages []board.Message)
 		r.letGo(messages, w.tile, h, w.wakeOnly)
 	}
 	if err != nil {
-		w.conn.Send(errorReply(w.id, asFailure(err)))
+		w.conn.Send(failureReply(w.id, err))
 		return
 	}
 	w.conn.Send(okReply(w.id, result))

@@ -1181,6 +1181,35 @@ final class ApiRouterTests {
         #expect(board.objects[note.id]?.frame.x == note.frame.x, "nothing moved")
     }
 
+    @Test(arguments: ["board", "opening"], [false, true])
+    func localUpdatesRejectUnsupportedScopeWithoutWriting(_ field: String, inBatch: Bool) async throws {
+        let client = try connect()
+        let note = board.create(type: .note, props: .object(["markdown": "original"]))
+        let revision = board.revision
+        var scope: JSONValue = "previous-opening"
+        if field == "board" {
+            let otherRoot = dir.appendingPathComponent("other")
+            try FileManager.default.createDirectory(at: otherRoot, withIntermediateDirectories: true)
+            scope = .string(try await registry.open(root: otherRoot).id)
+        }
+
+        func update(_ params: [String: JSONValue]) async throws -> JSONValue {
+            if !inBatch { return try await call(client, "object.update", params) }
+            return try await call(client, "object.batch", ["board": .string(board.id), "ops": .array([
+                .object(["method": "object.update", "params": .object(params)])
+            ])])
+        }
+
+        let refused = try await update(["id": .string(note.id), field: scope, "props": .object(["markdown": "scoped"])])
+        #expect(refused["error"]?["code"] == "invalid_params", "\(refused)")
+        #expect(board.objects[note.id]?.props["markdown"] == "original")
+        #expect(board.revision == revision)
+
+        let updated = try await update(["id": .string(note.id), "props": .object(["markdown": "unscoped"])])
+        #expect(updated["ok"] == .bool(true), "\(updated)")
+        #expect(board.objects[note.id]?.props["markdown"] == "unscoped")
+    }
+
     @Test func openingAUrlShowsItBesideTheCallerAndReusesTheTile() async throws {
         let caller = terminal()
         var shown: [(tile: ObjectID, source: ObjectID?)] = []

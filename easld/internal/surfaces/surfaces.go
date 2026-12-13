@@ -141,12 +141,13 @@ func (s *Registry) Open(lock sync.Locker, k Key, viewer Viewer, hears []string, 
 }
 
 // Forward is surface.ack, .progress, .input, .answer or .stop from viewer, with params unchanged, to the
-// link its stream was opened on, never another link of the same Mac; the result is the Mac's.
-// A stream viewer didn't open, or that ended, is not_found, as on a Mac host, and so is one the
-// Mac answers not_found for. A stop ends the stream before it is sent, so nothing the Mac
-// pushes afterwards reaches the viewer, and is {stopped: true} even when the Mac fails it: the
-// stop is sent again, until the Mac answers or its link closes.
-func (s *Registry) Forward(viewer Viewer, method string, params map[string]any) (any, error) {
+// link its stream was opened on, never another link of the same Mac; the result is the Mac's,
+// with the board the stream was opened on, whose line its caller answers within (nil for a stream
+// viewer didn't open). A stream viewer didn't open, or that ended, is not_found, as on a Mac
+// host, and so is one the Mac answers not_found for. A stop ends the stream before it is sent, so
+// nothing the Mac pushes afterwards reaches the viewer, and is {stopped: true} even when the Mac
+// fails it: the stop is sent again, until the Mac answers or its link closes.
+func (s *Registry) Forward(viewer Viewer, method string, params map[string]any) (any, *board.Board, error) {
 	id, _ := params["stream"].(string)
 	s.mu.Lock()
 	st := s.live[id]
@@ -156,17 +157,17 @@ func (s *Registry) Forward(viewer Viewer, method string, params map[string]any) 
 	}
 	s.mu.Unlock()
 	if !owned {
-		return nil, &clients.Failure{Code: api.CodeNotFound, Message: "stream " + id + " is not open on this connection"}
+		return nil, nil, &clients.Failure{Code: api.CodeNotFound, Message: "stream " + id + " is not open on this connection"}
 	}
 	result, failure := s.clients.Call(context.Background(), st.drawer, "", method, params, forwardDeadline)
 	switch {
 	case failure == nil:
-		return result, nil
+		return result, st.key.Board, nil
 	case method == "surface.stop":
 		if failure.Code != api.CodeNotFound {
 			go s.stop(st.drawer, st.key.Board.ID(), id)
 		}
-		return map[string]any{"stopped": true}, nil
+		return map[string]any{"stopped": true}, st.key.Board, nil
 	case failure.Code == api.CodeNotFound && method != "surface.answer":
 		s.mu.Lock()
 		if s.live[id] == st {
@@ -174,7 +175,7 @@ func (s *Registry) Forward(viewer Viewer, method string, params map[string]any) 
 		}
 		s.mu.Unlock()
 	}
-	return nil, failure
+	return nil, st.key.Board, failure
 }
 
 // Recheck ends the streams of board boardID that why no longer holds for. A live one's viewer

@@ -644,8 +644,8 @@ func indexesMatch(t *testing.T, b *Board, after string) {
 	for _, o := range b.objects {
 		fresh.reindexKey(o.ID, nil, o.Props)
 	}
-	if !reflect.DeepEqual(b.mentionIndex, fresh.mentionIndex) || !reflect.DeepEqual(b.names, fresh.names) || !reflect.DeepEqual(b.keyHolders, fresh.keyHolders) {
-		t.Fatalf("after %s the indexes are\n%+v\n%v\n%v\nnot\n%+v\n%v\n%v", after, b.mentionIndex, b.names, b.keyHolders, fresh.mentionIndex, fresh.names, fresh.keyHolders)
+	if !reflect.DeepEqual(b.mentionIndex, fresh.mentionIndex) || !reflect.DeepEqual(b.names, fresh.names) || !reflect.DeepEqual(b.keyHolders, fresh.keyHolders) || b.regionsLen != fresh.regionsLen {
+		t.Fatalf("after %s the indexes are\n%+v\n%v\n%v\n%d\nnot\n%+v\n%v\n%v\n%d", after, b.mentionIndex, b.names, b.keyHolders, b.regionsLen, fresh.mentionIndex, fresh.names, fresh.keyHolders, fresh.regionsLen)
 	}
 }
 
@@ -686,13 +686,13 @@ func TestTheIndexesFollowTheObjects(t *testing.T) {
 		}
 		indexesMatch(t, b, "deleting "+id)
 	}
-	if _, err := b.Update(peer.ID, nil, nil, nil, map[string]any{"key": "new"}, "", ""); err != nil {
+	if _, err := b.Update(peer.ID, nil, nil, nil, map[string]any{"key": "branch:new"}, "", ""); err != nil {
 		t.Fatal(err)
 	}
 	indexesMatch(t, b, "keying")
 	repeated := b.Snapshot()
 	again := peer
-	again.Props = map[string]any{"name": "x", "key": "old"}
+	again.Props = map[string]any{"name": "x", "key": "branch:old"}
 	repeated.Objects = append([]model.Object{again}, repeated.Objects...)
 	repeated.Objects = append(repeated.Objects, model.Object{ID: "obj_group", Type: model.Group, Frame: model.Frame{W: 1, H: 1}, Props: map[string]any{"members": []any{shape.ID}}})
 	indexesMatch(t, FromSnapshot(repeated), "loading")

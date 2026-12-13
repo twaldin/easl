@@ -5,7 +5,7 @@
 enum ApiParams {
     /// The schema's `version` and the hash of the file this was generated from (`client.attach`).
     static let schemaVersion = 2
-    static let schemaHash = "f5e2a02ca808a594"
+    static let schemaHash = "ceb18fe4f33009b3"
 
     static let methods: [String: (accepted: [String], required: [String])] = [
         "image.preview": (["id", "maxPixels"], ["id", "maxPixels"]),
@@ -32,7 +32,7 @@ enum ApiParams {
         "object.get": (["id", "as", "since"], ["id"]),
         "object.find": (["board", "key", "keyPrefix", "type", "status", "as"], []),
         "object.create": (["board", "type", "props", "frame", "overlap", "size", "parent", "group", "expires", "expiresIn", "allowTerminalExpiry", "viewer", "step", "caller"], ["type", "props"]),
-        "object.update": (["id", "rev", "frame", "overlap", "z", "size", "props", "expires", "expiresIn", "allowTerminalExpiry", "viewer", "step", "caller"], ["id"]),
+        "object.update": (["id", "board", "opening", "rev", "frame", "overlap", "z", "size", "props", "expires", "expiresIn", "allowTerminalExpiry", "viewer", "step", "caller"], ["id"]),
         "object.upsert": (["board", "key", "type", "props", "frame", "overlap", "size", "group", "expires", "expiresIn", "allowTerminalExpiry", "caller"], ["key", "type", "props"]),
         "object.delete": (["id", "viewer", "step", "caller"], ["id"]),
         "object.measure": (["board", "type", "props", "width", "caller"], ["type", "props"]),

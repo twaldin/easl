@@ -22,12 +22,26 @@ type Writable interface{ WriteJSON(w *Writer) }
 func EncodeCompact(write func(*Writer)) ([]byte, error) {
 	e := encoders.Get().(*encoder)
 	defer e.release()
-	e.pretty, e.escapeSlash, e.limit = false, true, 0
-	write(&Writer{e: e})
-	if e.err != nil {
-		return nil, e.err
+	if err := e.compact(write); err != nil {
+		return nil, err
 	}
 	return e.out(), nil
+}
+
+// CompactLen is the length of what EncodeCompact writes, without the output being kept.
+func CompactLen(write func(*Writer)) (int, error) {
+	e := encoders.Get().(*encoder)
+	defer e.release()
+	if err := e.compact(write); err != nil {
+		return 0, err
+	}
+	return e.buf.Len(), nil
+}
+
+func (e *encoder) compact(write func(*Writer)) error {
+	e.pretty, e.escapeSlash, e.limit = false, true, 0
+	write(&Writer{e: e})
+	return e.err
 }
 
 // Writer writes one JSON value in the layout of the encoding it belongs to (pretty or compact,

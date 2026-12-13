@@ -21,8 +21,8 @@ var updateParity = flag.Bool("update-parity", false, "rewrite testdata/board_get
 
 const parityFile = "testdata/board_get_parity.txt"
 
-// withoutVolatile: a board.get reply as JSON with what differs run to run left out: the board's id
-// and root (a temp dir) and every timestamp.
+// withoutVolatile: a board.get reply as JSON with what differs run to run left out: the board's id,
+// root (a temp dir) and opening (new each time easld opens it), and every timestamp.
 func withoutVolatile(tb testing.TB, reply map[string]any) string {
 	tb.Helper()
 	data, err := json.Marshal(reply)
@@ -38,7 +38,7 @@ func withoutVolatile(tb testing.TB, reply map[string]any) string {
 		switch v := v.(type) {
 		case map[string]any:
 			for key, child := range v {
-				if key == "board" || key == "root" || strings.HasSuffix(key, "At") {
+				if key == "board" || key == "root" || key == "opening" || strings.HasSuffix(key, "At") {
 					delete(v, key)
 					continue
 				}

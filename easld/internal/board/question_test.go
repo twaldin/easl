@@ -562,7 +562,7 @@ func TestQuestionsPastDueWhenABoardOpensExpireThen(t *testing.T) {
 	}
 	q := ask(t, first, expiring(time.Now().Add(300*time.Millisecond)), nil, "")
 	id := first.ID()
-	closeErr := reg.Close(id, nil)
+	closeErr := reg.Close(id, nil, nil)
 	reg.Mu.Unlock()
 	if closeErr != nil {
 		t.Fatal(closeErr)
@@ -863,7 +863,7 @@ func TestLoadArchivesOnlyDueClosedQuestionsWithoutChurn(t *testing.T) {
 	t.Cleanup(func() {
 		reg.Mu.Lock()
 		defer reg.Mu.Unlock()
-		_ = reg.Close(id, nil)
+		_ = reg.Close(id, nil, nil)
 	})
 	format := store.Format
 	old := time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
@@ -938,11 +938,11 @@ func TestLoadArchivesOnlyDueClosedQuestionsWithoutChurn(t *testing.T) {
 	if err != nil || disk == nil || disk.Revision != 19 {
 		t.Fatalf("disk: %v rev %v", err, disk)
 	}
-	if scrubDueQuestions(disk, time.Now()) {
-		t.Fatal("a second scrub changed normalized questions")
+	if due := FromSnapshot(disk).dueArchives(time.Now()); len(due) != 0 {
+		t.Fatalf("the saved board still holds questions due to archive: %v", due)
 	}
 	reg.Mu.Lock()
-	if err := reg.Close(id, nil); err != nil {
+	if err := reg.Close(id, nil, nil); err != nil {
 		reg.Mu.Unlock()
 		t.Fatal(err)
 	}
@@ -986,7 +986,7 @@ func TestAHostsDefaultDelayArchivesOnlyQuestionsThatNameNoDelayOfTheirOwn(t *tes
 	t.Cleanup(func() {
 		reg.Mu.Lock()
 		defer reg.Mu.Unlock()
-		_ = reg.Close(boardID, nil)
+		_ = reg.Close(boardID, nil, nil)
 	})
 	reg.Mu.Lock()
 	b, err := reg.Open(root)

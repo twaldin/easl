@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replay the read-only viewer against a synthetic easld board in a private Xvfb."""
+"""Replay the viewer against a synthetic easld board in a private Xvfb."""
 
 import argparse
 import atexit
@@ -46,6 +46,7 @@ COLORS = {
     "stale": (0xff, 0xb3, 0x40),
     "panel": (0x10, 0x10, 0x10),
     "focus": (0x2e, 0x2e, 0x2e),
+    "ring": (0x8a, 0x8a, 0x8a),
 }
 
 
@@ -228,8 +229,13 @@ def publish(path, value):
             raise
 
 
+def board_id(root):
+    """The ID that easld gives the board of `root`, a directory outside git."""
+    return "brd_" + hashlib.sha256(os.fsencode(root)).hexdigest()[:20]
+
+
 def seed(home, root, cards=CARDS, *, stored_root=None):
-    board = "brd_" + hashlib.sha256(os.fsencode(root)).hexdigest()[:20]
+    board = board_id(root)
     boards = home / "boards"
     boards.mkdir(exist_ok=True)
     objects = [dict(o, createdAt=STAMP, updatedAt=STAMP, createdBy={"kind": "user"}) for o in cards]
@@ -238,21 +244,38 @@ def seed(home, root, cards=CARDS, *, stored_root=None):
     return board
 
 
-def rpc(path, method, *, error=None, **params):
+def reply_to(path, method, **params):
+    """The host's reply to one request, or None if it ended the connection without one."""
     with socket.socket(socket.AF_UNIX) as client:
         client.settimeout(4)
         client.connect(str(path))
         client.sendall(json.dumps(dict(id=method, method=method, params=params)).encode() + b"\n")
         with client.makefile("rb") as wire:
             line = wire.readline(1 << 20)
+    if not line:
+        return None
     require(line.endswith(b"\n"), f"{method}: missing complete NDJSON reply")
     reply = json.loads(line)
     require(reply.get("id") == method, f"{method}: wrong reply ID")
+    return reply
+
+
+def rpc(path, method, *, error=None, **params):
+    reply = reply_to(path, method, **params)
+    require(reply is not None, f"{method}: the host ended the connection without a reply")
     if error is not None:
         require(reply.get("ok") is False and reply["error"]["code"] == error, f"{method}: {reply}")
         return
     require(reply.get("ok") is True, f"{method}: {reply}")
     return reply["result"]
+
+
+def object_on(path, board, id):
+    """Object `id` as open board `board` holds it, from its board.get: an object.get of the ID could name another
+    board's."""
+    objects = [o for o in rpc(path, "board.get", board=board)["objects"] if o["id"] == id]
+    require(len(objects) == 1, f"board {board} holds {len(objects)} objects {id}")
+    return objects[0]
 
 
 def fields(manifest):
@@ -269,7 +292,7 @@ def elapsed(since):
     return round((time.monotonic() - since) * 1000, 1)
 
 
-def until(label, proc, probe, timeout=10):
+def until(label, proc, probe, timeout=10, interval=0.08):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         require(proc.poll() is None, f"{label}: process exited with {proc.returncode}")
@@ -277,7 +300,7 @@ def until(label, proc, probe, timeout=10):
             return probe()
         except AssertionError as error:
             last = str(error)
-            time.sleep(0.08)
+            time.sleep(interval)
     raise AssertionError(f"{label}: {last}")
 
 
@@ -1523,7 +1546,8 @@ def prove_failures(box, display, viewer, endpoint, board, receipt):
 
 
 class LiveWire:
-    """Forward the viewer's NDJSON unchanged, except for one gated reply and labeled negative events."""
+    """Forward the viewer's NDJSON unchanged, except for one gated reply, labeled negative events, and the host's lines
+    held back in order while `hold_downstream` lasts."""
 
     def __init__(self, path, upstream):
         self.path, self.upstream = path, upstream
@@ -1534,6 +1558,9 @@ class LiveWire:
         self.client = None
         self.armed = False
         self.held = None
+        self.muted = False
+        # The host's lines for the viewer, in order, while they are held back; None while they go at once.
+        self.delayed = None
         self.failure = None
 
     def start(self, box, stack):
@@ -1609,8 +1636,10 @@ class LiveWire:
                             self.trace.append((self.connection, "request", payload))
                             upstream.sendall(line)
                         elif "event" in payload:
-                            client.sendall(line)
-                            self.trace.append((self.connection, "event", payload))
+                            if self.muted:
+                                self.trace.append((self.connection, "muted-event", payload))
+                            else:
+                                self.deliver(client, line, "event", payload)
                         else:
                             method = pending.pop(payload["id"])
                             if self.armed and method == "board.get":
@@ -1618,8 +1647,16 @@ class LiveWire:
                                 self.held = (line, payload)
                                 self.trace.append((self.connection, "held", payload))
                             else:
-                                client.sendall(line)
-                                self.trace.append((self.connection, "reply", payload))
+                                self.deliver(client, line, "reply", payload)
+
+    def deliver(self, client, line, kind, payload):
+        """Send the host's `line` on to the viewer, or hold it back after those held already. The caller holds the
+        lock."""
+        if self.delayed is not None:
+            self.delayed.append((line, kind, payload))
+            return
+        client.sendall(line)
+        self.trace.append((self.connection, kind, payload))
 
     def records(self):
         with self.lock:
@@ -1638,6 +1675,41 @@ class LiveWire:
             self.client.sendall(line)
             self.trace.append((self.connection, "reply", payload))
             self.held = None
+
+    def mute_events(self, muted):
+        """Keep the host's events from the viewer, which then shows a board the host has since changed."""
+        with self.lock:
+            self.muted = muted
+
+    def hold_downstream(self):
+        """Hold back everything the host says to the viewer, in order, and nothing the viewer says to the host."""
+        with self.lock:
+            require(self.delayed is None, "the host's lines are already held back")
+            self.delayed = []
+
+    def downstream_held(self):
+        """What the host has said to the viewer since `hold_downstream`, held back: each line's kind and payload, in
+        order."""
+        with self.lock:
+            require(self.delayed is not None, "the host's lines are not held back")
+            return [(kind, payload) for _, kind, payload in self.delayed]
+
+    def release_downstream(self):
+        """Send on what the host said to the viewer meanwhile, in the order it said it, and return each event's name,
+        or `reply`."""
+        with self.lock:
+            require(self.delayed is not None and self.client is not None, "nothing held back to send on")
+            delayed, self.delayed = self.delayed, None
+            for line, kind, payload in delayed:
+                self.client.sendall(line)
+                self.trace.append((self.connection, kind, payload))
+            return [payload["event"] if kind == "event" else kind for _, kind, payload in delayed]
+
+    def disconnect(self):
+        """End the viewer's connection from the host's side."""
+        with self.lock:
+            require(self.client is not None, "no viewer connection to end")
+            self.client.shutdown(socket.SHUT_RDWR)
 
     def inject_negative(self, label, event):
         with self.lock:
@@ -2189,9 +2261,9 @@ def capture_set(box, viewer, easld, out):
     return result
 
 
-def software_display(box, stack):
+def software_display(box, stack, screen=(1280, 880)):
     """A private display with software rendering, and the viewer's environment on it."""
-    display = dict(box.x11(stack), LIBGL_ALWAYS_SOFTWARE="1")
+    display = dict(box.x11(stack, screen), LIBGL_ALWAYS_SOFTWARE="1")
     if library_dir := os.environ.get("EASL_CAPTURE_VIEWER_LIB_DIR"):
         library_dir = Path(library_dir)
         require(library_dir.is_absolute() and library_dir.is_dir(),
@@ -2292,6 +2364,16 @@ def drawer_state(window, image):
             if y - run >= 16:
                 boxes.append((run, y))
             run = None
+    after_options = (boxes[-1][1] if boxes else top + 40) + 2
+    # Every proof that opens the drawer runs a live viewer, which ends the highlighted ask's boxes with its note: a line
+    # of muted placeholder until there is a note, and ringed while keys type into it.
+    note = None
+    if boxes:
+        y0, y1 = boxes.pop()
+        text = (left + 26, y0 + 2, width - 26, y1 - 2)
+        note = dict(top=y0, bottom=y1, ring=match(image.getpixel((left + 21, (y0 + y1) // 2)), "ring"),
+                    ink=sum(min(rgb) >= 0xc0 for rgb in image.crop(text).getdata()),
+                    placeholder=bright_pixels(image, text))
     options = []
     x0, x1 = left + 26, width - 26
     for y0, y1 in boxes:
@@ -2313,7 +2395,6 @@ def drawer_state(window, image):
         options.append(dict(top=y0, bottom=y1, recommended=outlined[0], lines=lines, badge_x=badge_x,
                             badge_ink=len(badge), label_ink=bright_pixels(image, (x0, label[0], badge_x - 4, label[1])),
                             why_ink=bright_pixels(image, (x0, lines[1][0], x1, lines[1][1])) if len(lines) > 1 else 0))
-    after_options = (boxes[-1][1] if boxes else top + 40) + 2
     chips, run = [], None
     for y in range(after_options, end):
         inside = match(image.getpixel((left + 25, y)), "header")
@@ -2329,7 +2410,7 @@ def drawer_state(window, image):
     expiry_end = chips[0]["bounds"][1] - 2 if chips else end - 4
     after = (left + 21, after_options, width - 22, expiry_end)
     return dict(rows=[[top, end] for top, end, _ in rows], focused=focused[0], question=list(question),
-                options=options, expiry_ink=bright_pixels(image, after) if after[1] < after[3] else 0,
+                options=options, note=note, expiry_ink=bright_pixels(image, after) if after[1] < after[3] else 0,
                 context=chips, expiry_box=list(after),
                 selected=[index for index, (top, end, _) in enumerate(rows)
                           if match(image.getpixel((left + 12, (top + end) // 2)), "selected")])
@@ -2788,6 +2869,10 @@ def prove_drawer(box, viewer, easld, receipt, save):
                     require(drawn["label_ink"] >= 10, f"{detail}: option label not drawn: {drawn}")
                     require(len(drawn["lines"]) == 1 + why and (drawn["why_ink"] >= 10) == why,
                             f"{detail}: option reason drawn wrong: {drawn}")
+                # Browsing shows the note to click into, as its placeholder, and nothing typing there.
+                note = state["note"]
+                require(note is not None and not note["ring"] and note["ink"] == 0 and note["placeholder"] >= 10,
+                        f"{detail}: the note's placeholder is not drawn: {note}")
                 require((state["expiry_ink"] >= 10) == expiry, f"{detail}: expiry drawn wrong: {state}")
                 expected_chips = [True, False, False, False] if detail in ("obj_ship", "obj_merge") else []
                 require(len(state["context"]) == len(expected_chips),
@@ -3129,6 +3214,1572 @@ def prove_ssh(box, viewer, easld, receipt, save):
                               host_revisions=[snapshot["revision"], edited["revision"], latest["revision"]],
                               board_unchanged_by_viewer=True, relays_reaped_before_the_next_started=True,
                               relays_reaped_before_their_viewer_exited=True)
+
+
+ANSWER_CARDS = [
+    card("obj_builder", "terminal", (0, 0, 360, 240), 1, 1, title="Builder",
+         agent={"kind": "fixture", "model": "fixture/model"}),
+    ask("obj_ship", (0, 300, 460, 244), "Ship the answer path?",
+        [("now", "Ship now", "The fix is small and green"), ("later", "After the freeze", None), ("never", "Never", None)],
+        "now", asker={"tile": "obj_builder"}),
+    ask("obj_badge", (0, 700, 460, 244), "Pick the badge color?",
+        [("accent", "Accent blue", None), ("muted", "Muted grey", None)], "muted", asker={"name": "cos", "host": "mini"}),
+    ask("obj_note", (0, 1100, 460, 194), "What should the release be called?", [], asker={"name": "Janitor"}),
+    ask("obj_both", (0, 1500, 460, 244), "Merge #31 before the freeze?",
+        [("yes", "Yes", None), ("no", "No", None)], asker={"name": "Reviewer"}),
+    ask("obj_cancelled", (0, 1900, 460, 244), "Archive the old tiles?",
+        [("archive", "Archive", None), ("keep", "Keep them", None)], asker={"name": "Janitor"}),
+    ask("obj_changed", (0, 2300, 460, 244), "Rename the lane?",
+        [("rename", "Rename it", None), ("same", "Keep the name", None)], asker={"name": "Queue"}),
+    ask("obj_last", (0, 2700, 460, 194), "Anything else?", [("no", "No", None)], asker={"name": "Queue"}),
+]
+ASKS = len(ANSWER_CARDS) - 1
+# Typed into a note. Every letter is a key that a shortcut would take (h the drawer, q quit, n the next ask, r retry, a
+# answer, j and k rows) and so are the digits, so only a note that keeps all its keys comes out whole.
+NOTE_TEXT = "quiet hat near ask: 1 2 jk r"
+READS = ["events.subscribe", "board.get"]
+
+
+def reddish(image, box):
+    """How many pixels in `box` are the red of an error line, which nothing else in the drawer uses. Its green and blue
+    stay level however its edges blend, where the edges of the amber notice keep their green well above their blue."""
+    return sum(r > 0xc0 and g < 0x90 and b < 0x90 and abs(g - b) < 0x20 for r, g, b in image.crop(box).getdata())
+
+
+def amber(image, box):
+    """How many pixels in `box` are the amber of the notice that an ask's question changed under its answer."""
+    return sum(match(rgb, "stale") for rgb in image.crop(box).getdata())
+
+
+class Answering:
+    """Drives the drawer's answer controls in a viewer window, and reads what the host and the wire recorded."""
+
+    def __init__(self, receipt, name, window, proc, endpoint, board, requests):
+        self.receipt, self.name, self.window, self.proc = receipt, name, window, proc
+        self.endpoint, self.board, self.requests = endpoint, board, requests
+        self.started = time.monotonic()
+        # Where the highlighted ask's options, note and controls start, relative to its row's top.
+        self.offsets, self.note, self.bottom = [], None, 34
+
+    # -- the host and the wire
+    def host(self, id):
+        """`id` as the board the viewer follows holds it, whatever other open board holds an object of that ID."""
+        return object_on(self.endpoint, self.board, id)
+
+    def updates(self):
+        return [request for request in self.requests() if request["method"] == "object.update"]
+
+    def await_updates(self, count):
+        def probe():
+            require(len(self.updates()) == count, f"{len(self.updates())} object.update requests, expected {count}")
+            return self.updates()
+        return until(f"{count} object.update requests", self.proc, probe)
+
+    def settled(self, count):
+        """After a pause no other answer has been sent: nothing sends twice."""
+        time.sleep(0.4)
+        require(len(self.updates()) == count, f"{len(self.updates())} object.update requests, expected {count}")
+
+    def only_reads(self):
+        kinds = [request["method"] for request in self.requests()]
+        require(set(kinds) == set(READS), f"the viewer wrote before any answer was confirmed: {kinds}")
+
+    def exact(self, update, id, rev, **answer):
+        """The request is exactly API v2's `object.update` that answers a question, on the board the viewer follows and
+        in the opening of it that the host reports now: no caller, no step."""
+        opening = rpc(self.endpoint, "board.get", board=self.board)["opening"]
+        require(update == dict(id="easl-viewer-answer", method="object.update",
+                               params=dict(id=id, board=self.board, opening=opening, rev=rev,
+                                           props=dict(status="answered", answer=answer))),
+                f"unexpected answer request: {update}")
+
+    def answered(self, id, **answer):
+        """The host recorded exactly `answer`, stamped as the user's."""
+        def probe():
+            props = self.host(id)["props"]
+            require(props["status"] == "answered", f"{id} is {props['status']}")
+            return props
+        stored = dict(until(f"{id} answered", self.proc, probe)["answer"])
+        require(stored.pop("by") == {"kind": "user"}, f"{id}: answer.by is not the user: {stored}")
+        require(re.fullmatch(r"\d{4}-\d\d-\d\dT[\d:.]+Z", stored.pop("at")), f"{id}: answer.at is not a timestamp")
+        require(stored == answer, f"{id}: host recorded {stored}, expected {answer}")
+
+    def unanswered(self, id, status):
+        props = self.host(id)["props"]
+        require(props["status"] == status and "answer" not in props, f"{id} was changed by an answer: {props}")
+
+    # -- the screen
+    def keys(self, *keys):
+        self.started = time.monotonic()
+        self.window.xdo("key", "--delay", 20, *keys)
+
+    def type(self, text):
+        self.started = time.monotonic()
+        self.window.xdo("type", "--delay", 25, text)
+
+    def hold(self, key, seconds):
+        """Hold `key` down for `seconds`, as long as X11 takes to repeat it, then let it up."""
+        self.started = time.monotonic()
+        self.window.xdo("keydown", key, "sleep", seconds, "keyup", key)
+
+    def click(self, x, y, repeat=1, delay=15):
+        """Click at (x, y), `repeat` times, `delay` ms apart: a double click if they are within 400 ms of each other."""
+        self.started = time.monotonic()
+        self.window.xdo("mousemove", "--window", self.window.id, x, y, "click", "--repeat", repeat, "--delay", delay, 1)
+
+    def left(self):
+        return self.window.width - 300
+
+    def look(self, name, rows, focused=0, picked=None, error=False, note=False, stale=False, typing=None,
+             written=None, review=False):
+        """Capture until the drawer shows `rows` asks with row `focused` highlighted, option `picked` ringed (none for
+        -1; None captures the ask as it is, with its controls' places), an error line or none, the notice that the
+        question changed or none, keys typing into the note or not and text written in it or not (None for either),
+        and a footer."""
+        def check(image):
+            try:
+                return examine(image)
+            except AssertionError:
+                image.save(self.window.sandbox.out / f"{self.name}-{name}-failed.png")
+                raise
+
+        def examine(image):
+            state = drawer_state(self.window, image)
+            require(state is not None, "drawer is closed")
+            require(len(state["rows"]) == rows and state["focused"] == focused,
+                    f"{len(state['rows'])} rows with row {state['focused']} highlighted, expected {rows} and {focused}")
+            left, (top, _), field = self.left(), state["rows"][state["focused"]], state["note"]
+            if picked is None:
+                self.offsets = [(option["top"] + option["bottom"]) // 2 - top for option in state["options"]]
+                self.note = (field["top"] + field["bottom"]) // 2 - top if field else None
+                self.bottom = max([box["bottom"] - top for box in [*state["options"], field] if box], default=34)
+            elif not note:
+                for index, offset in enumerate(self.offsets):
+                    ringed = match(image.getpixel((left + 21, top + offset)), "ring")
+                    require(ringed == (index == picked), f"option {index} ring is {ringed}, picked is {picked}")
+            if typing is not None:
+                require(field is not None and field["ring"] == typing, f"note typing expected {typing}: {field}")
+            if written is not None:
+                require(field is not None and (field["ink"] >= 10) == written, f"note text expected {written}: {field}")
+            area = (left, 0, self.window.width, self.window.canvas_height)
+            require((reddish(image, area) >= 10) == error, f"error line expected {error}: {reddish(image, area)}")
+            require((amber(image, area) >= 10) == review, f"question-updated notice expected {review}: "
+                                                           f"{amber(image, area)}")
+            return dict(rows=rows, focused=focused, picked=picked, error=error, review=review,
+                        **footer(self.window, image, stale))
+        return frame(self.window, self.receipt, f"{self.name}-{name}", check, self.started)
+
+    def click_row(self, index):
+        """Click row `index` on its question, away from any of its controls."""
+        state = drawer_state(self.window, self.window.capture())
+        self.click(self.left() + 60, state["rows"][index][0] + 12)
+
+    def click_note(self):
+        """Click the highlighted ask's note, where the last look that took its places found it."""
+        require(self.note is not None, "the highlighted ask shows no note to click")
+        self.click(self.left() + 60, self.row_top() + self.note)
+
+    def row_top(self):
+        state = drawer_state(self.window, self.window.capture())
+        return state["rows"][state["focused"]][0]
+
+    def option(self, index):
+        self.click(self.left() + 60, self.row_top() + self.offsets[index])
+
+    def buttons(self, image, below=None):
+        """The highlighted row's answer buttons in `image`: the top and bottom of their row, and the span of each,
+        Answer or Keep answer, then Cancel. They are the first raised run below `below`, which defaults to the bottom of
+        the options and note where the last look found them."""
+        state = drawer_state(self.window, image)
+        left, (top, end) = self.left(), state["rows"][state["focused"]]
+        run = None
+        for y in range(top + self.bottom + 2 if below is None else below, end):
+            raised = match(image.getpixel((left + 25, y)), "header")
+            if raised and run is None:
+                run = y
+            elif not raised and run is not None:
+                if y - run >= 16:
+                    break
+                run = None
+        else:
+            raise AssertionError("no answer buttons below the options")
+        spans, start = [], None
+        # Along the button's padding, above its label, which would cut the span.
+        for x in range(left + 22, self.window.width - 12):
+            inside = match(image.getpixel((x, run + 2)), "header")
+            if inside and start is None:
+                start = x
+            elif not inside and start is not None:
+                spans.append((start, x))
+                start = None
+        require(len(spans) == 2, f"expected Answer and Cancel buttons, found {spans}")
+        return run, y, spans
+
+    def press(self, which, repeat=1):
+        """Click a button of the highlighted row's answer: 0 is Answer, 1 is Cancel."""
+        top, bottom, spans = self.buttons(self.window.capture())
+        self.click((spans[which][0] + spans[which][1]) // 2, (top + bottom) // 2, repeat)
+
+
+ANSWER_SCREEN = (1280, 1400)
+ANSWER_HEIGHT = 1200
+
+
+def lengthen(window, height=ANSWER_HEIGHT):
+    """Make the window `height` tall, by default tall enough for every ask's row beside the open ask's answer, so that
+    the drawer's row count is the number of open asks."""
+    window.xdo("windowsize", "--sync", window.id, window.width, height)
+    window.height = height
+    window.canvas_height = height - 44
+    geometry = window.xdo("getwindowgeometry", "--shell", window.id)
+    require(int(re.search(rb"^HEIGHT=(\d+)$", geometry, re.M)[1]) == height, "viewer window did not take its height")
+
+
+def answer_basics(run, rows):
+    """Answer three asks by mouse, by keyboard and by typing, requiring each as the host recorded it. `rows` open asks
+    in the drawer, the first obj_ship; returns how many remain."""
+    run.keys("h")
+    run.look("01-drawer", rows)
+    run.only_reads()
+
+    # Browsing never writes: moving, selecting, and chords that are not the answer keys.
+    run.keys("Down", "Up", "Return", "n", "shift+n", "ctrl+a", "alt+a", "ctrl+Return", "shift+Return")
+    run.look("02-browsed", rows)
+    run.only_reads()
+
+    # `a` only composes: it picks the recommended option, sends nothing, and Esc drops it without closing the drawer.
+    run.keys("a")
+    run.look("03-a-picks-the-recommended", rows, picked=0)
+    run.only_reads()
+    run.keys("Escape")
+    run.look("04-escape-drops-the-draft", rows)
+    run.only_reads()
+
+    # A click picks, another unpicks, and only Answer sends: here clicked twice at once.
+    run.option(1)
+    run.look("05-click-picks", rows, picked=1)
+    run.option(1)
+    run.look("06-click-unpicks", rows, picked=-1)
+    run.option(1)
+    run.look("07-click-picks-again", rows, picked=1)
+    run.only_reads()
+    run.press(0, repeat=2)
+    (sent,) = run.await_updates(1)
+    run.exact(sent, "obj_ship", 1, option="later")
+    run.answered("obj_ship", option="later")
+    rows -= 1
+    run.look("08-answered-leaves-the-drawer", rows)
+    run.settled(1)
+
+    # By keyboard: `a` picks the recommended option, Up moves the pick and not the row, 2 picks, Enter sends. A second
+    # Enter at once sends nothing more.
+    run.keys("a")
+    run.look("09-a-picks-the-recommended", rows, picked=1)
+    run.keys("Up")
+    run.look("10-up-moves-the-pick", rows, picked=0)
+    run.keys("2")
+    run.look("11-a-digit-picks", rows, picked=1)
+    run.keys("Return", "Return")
+    run.answered("obj_badge", option="muted")
+    rows -= 1
+    run.look("12-enter-answers", rows)
+    run.settled(2)
+    run.exact(run.updates()[1], "obj_badge", 1, option="muted")
+
+    # An ask without options takes a note. All its keys are the note's while it types, shortcuts included, and a
+    # Control chord is not text.
+    before = run.window.capture()
+    run.keys("a")
+    run.look("13-a-asks-for-a-note", rows, picked=-1, note=True)
+    run.type(NOTE_TEXT)
+    run.keys("ctrl+q", "ctrl+h", "super+q", "shift+Return")
+    run.type("line two")
+    typed = run.look("14-note-typed", rows, picked=-1, note=True)
+    require(ImageChops.difference(before, typed).getbbox(), "the typed note did not change the drawer")
+    require(run.proc.poll() is None, "a chord typed into the note quit the viewer")
+    run.settled(2)
+    run.keys("Return")
+    run.answered("obj_note", note=NOTE_TEXT + "\nline two")
+    rows -= 1
+    run.look("15-the-note-answers", rows)
+    run.settled(3)
+    run.exact(run.updates()[2], "obj_note", 1, note=NOTE_TEXT + "\nline two")
+    return rows
+
+
+def prove_answers(box, viewer, easld, receipt, save, cases=None):
+    """Answer open asks from the drawer, over the host's socket and through `--ssh`, against a private easld: browsing
+    writes nothing, only a confirmed click or Enter sends the one `object.update`, the host records it, and the drawer
+    follows. Then the failures, over the socket: an ask the host closed first, an ask it changed, a retry after each,
+    and a dead link. Then each of ANSWER_CASES, in a fresh host and viewer of its own; `cases` runs only those."""
+    receipt["answers"] = {"cases": {}}
+    if not cases:
+        prove_answers_socket(box, viewer, easld, receipt)
+        save()
+        prove_answers_ssh(box, viewer, easld, receipt)
+        save()
+    for name in cases or ANSWER_CASES:
+        with ExitStack() as stack:
+            session = AnswerSession(box, viewer, easld, receipt, stack, name)
+            detail = ANSWER_CASES[name](session) or {}
+            if session.proc.poll() is None:
+                session.window.quit()
+            receipt["answers"]["cases"][name] = dict(
+                requests=[request["method"] for request in session.requests()], updates=session.run.updates(), **detail)
+        save()
+
+
+def reread_after(records, update):
+    """Whether the viewer asked for board.get after its `update`th object.update, before any event reached it."""
+    seen = 0
+    for _, kind, payload in records:
+        if kind == "request" and payload["method"] == "object.update":
+            seen += 1
+        elif seen == update and kind == "event":
+            return False
+        elif seen == update and kind == "request" and payload["method"] == "board.get":
+            return True
+    return False
+
+
+def open_answer_board(box, name, easld, stack, root, endpoint):
+    root.mkdir()
+    board = seed(box.home, root, ANSWER_CARDS)
+    box.identities[board] = f"<{name}-board>"
+    stack.enter_context(box.daemon(f"easld-{name}", easld, endpoint))
+    require(rpc(endpoint, "system.ping") == {"version": 2, "app": "easl"}, "expected easld API v2")
+    require(rpc(endpoint, "board.open", root=str(root))["board"] == board, "easld did not open the answer fixture")
+    return board
+
+
+def prove_answers_socket(box, viewer, easld, receipt):
+    with ExitStack() as stack:
+        endpoint = box.scratch / "socket-host.sock"
+        board = open_answer_board(box, "socket", easld, stack, box.scratch / "socket-board", endpoint)
+        proxy = box.scratch / "viewer.sock"
+        display, viewer_env = software_display(box, stack, ANSWER_SCREEN)
+        wire = LiveWire(proxy, endpoint).start(box, stack)
+        proc, log = stack.enter_context(box.child("socket-viewer", viewer, "--socket", proxy, "--board", board,
+                                                  env=viewer_env))
+        window = Window(box, display, proc)
+        lengthen(window)
+
+        def sent():
+            return [payload for _, kind, payload in wire.records() if kind == "request"]
+
+        run = Answering(receipt, "socket", window, proc, endpoint, board, sent)
+        rows = answer_basics(run, ASKS)
+
+        # An option with a note: Down picks the first option, Tab types the note, Enter sends both.
+        require(rows == 4, f"{rows} asks remain")
+        run.look("16-both", rows)
+        run.keys("a")
+        run.look("17-a-picks-nothing-to-recommend", rows, picked=-1)
+        run.keys("Down")
+        run.look("18-down-picks", rows, picked=0)
+        run.keys("Tab")
+        run.type("with a caveat")
+        run.keys("Return")
+        run.answered("obj_both", option="yes", note="with a caveat")
+        run.settled(4)
+        run.exact(run.updates()[3], "obj_both", 1, option="yes", note="with a caveat")
+        rows -= 1
+        run.look("19-both-answers", rows)
+
+        # An ask the host cancelled first. The viewer is kept from the host's events, so it still shows it open.
+        wire.mute_events(True)
+        rpc(endpoint, "object.update", id="obj_cancelled", props=dict(status="cancelled"))
+        run.look("20-stale-view-still-shows-the-ask", rows)
+        run.keys("a", "Down")
+        run.look("21-picked-on-a-stale-view", rows, picked=0)
+        run.keys("Return")
+        run.exact(run.await_updates(5)[4], "obj_cancelled", 1, option="archive")
+        run.unanswered("obj_cancelled", "cancelled")
+        # The refusal reads the board again, with no event to prompt it, and the ask leaves with its answer.
+        rows -= 1
+        run.look("22-already-cancelled-leaves", rows)
+        require(reread_after(wire.records(), 5), "the viewer did not read the board after the host refused it")
+
+        # An ask the host changed after the viewer last read it: a conflict, which reads the board again too, and so
+        # shows the question's new revision. The answer then waits for the user to review it.
+        rpc(endpoint, "object.update", id="obj_changed", frame=dict(x=1))
+        revision = run.host("obj_changed")["rev"]
+        require(revision == 2, f"obj_changed is at revision {revision}")
+        run.keys("a", "Down", "Return")
+        run.exact(run.await_updates(6)[5], "obj_changed", 1, option="rename")
+        run.look("23-conflict-asks-for-review", rows, picked=0, review=True)
+        require(reread_after(wire.records(), 6), "the viewer did not read the board after the conflict")
+        run.unanswered("obj_changed", "open")
+        wire.mute_events(False)
+        # Enter keeps the answer for the question as it is now, and sends nothing.
+        run.keys("Return")
+        run.look("24-reviewed", rows, picked=0)
+        run.settled(6)
+
+        # A dead link: the answer is not sent, and says so. R reconnects, and the draft is still there, composed on the
+        # board as the last connection read it: Enter keeps it for the board as this one reads it, then retries.
+        wire.disconnect()
+        until("viewer notices the closed link", proc, lambda: require(
+            "board stream failed" in log.read_text(), "not yet"))
+        run.look("25-disconnected", rows, picked=0, stale=True)
+        run.keys("Return")
+        run.look("26-nothing-sent-while-disconnected", rows, picked=0, error=True, stale=True)
+        run.settled(6)
+        run.keys("r")
+        run.look("27-reconnected-keeps-the-draft", rows, picked=0, review=True)
+        run.keys("Return")
+        run.look("27b-kept-for-the-board-read-again", rows, picked=0)
+        run.settled(6)
+        run.keys("Return")
+        run.answered("obj_changed", option="rename")
+        run.exact(run.await_updates(7)[6], "obj_changed", 2, option="rename")
+        rows -= 1
+        run.look("28-retry-answers", rows)
+        window.quit()
+
+        records = wire.records()
+        every = sent()
+        methods = [payload["method"] for payload in every]
+        require(set(methods) == {"events.subscribe", "board.get", "object.update"}, f"unexpected requests {methods}")
+        require(methods.count("object.update") == 7 and methods.count("events.subscribe") == 2,
+                f"unexpected request counts: {methods}")
+        require(all(payload["params"].get("board", board) == board for payload in every), "viewer named another board")
+        for update in run.updates():
+            require(set(update["params"]) == {"id", "board", "opening", "rev", "props"},
+                    f"the answer carries more or less than it needs: {update}")
+        require(len([1 for _, kind, _ in records if kind == "connect"]) == 2, "unexpected connection count")
+        for id in ("obj_ship", "obj_badge", "obj_note", "obj_both", "obj_changed"):
+            require(run.host(id)["props"]["status"] == "answered", f"{id} is not answered")
+        require(run.host("obj_last")["props"]["status"] == "open", "the viewer answered an ask it was never told to")
+        receipt["answers"]["socket"] = dict(requests=methods, updates=run.updates(),
+                                            refused=["obj_cancelled", "obj_changed"], connections=2)
+
+
+def prove_answers_ssh(box, viewer, easld, receipt):
+    """The same answers through `--ssh`: they travel on the one relay that follows the board."""
+    remote = box.scratch / "answers-remote"
+    endpoint = remote / ".local" / "state" / "easl" / "easl.sock"
+    endpoint.parent.mkdir(mode=0o700, parents=True)
+    bin_dir = box.scratch / "answers-bin"
+    bin_dir.mkdir(mode=0o700)
+    calls, traffic = box.scratch / "answers-ssh-calls.jsonl", box.scratch / "answers-ssh-traffic.jsonl"
+    save_json(bin_dir / "ssh.json", dict(calls=str(calls), traffic=str(traffic), home=str(remote), prefix=SSH_ARGS,
+                                         sockets={SSH_SOCKET_WORDS[None]: str(endpoint)}))
+    fake_ssh = bin_dir / "ssh"
+    fake_ssh.write_text(f"#!{sys.executable}{FAKE_SSH}", encoding="utf-8")
+    fake_ssh.chmod(0o700)
+
+    def requests():
+        return [json.loads(line)["request"] for line in traffic.read_text().splitlines()] if traffic.exists() else []
+
+    with ExitStack() as stack:
+        board = open_answer_board(box, "ssh", easld, stack, box.scratch / "ssh-board", endpoint)
+        display, viewer_env = software_display(box, stack, ANSWER_SCREEN)
+        env = dict(viewer_env, PATH=f"{bin_dir}:{os.defpath}")
+        with box.child("ssh-answer-viewer", viewer, "--ssh", SSH_TARGET, "--board", board, env=env) as (proc, log):
+            window = Window(box, display, proc)
+            lengthen(window)
+            run = Answering(receipt, "ssh", window, proc, endpoint, board, requests)
+            rows = answer_basics(run, ASKS)
+            require(rows == 4, f"{rows} asks remain")
+            window.quit()
+        relays = [json.loads(line) for line in calls.read_text().splitlines()]
+        require([call["args"] for call in relays] == [SSH_ARGS + [SSH_SOCKET_WORDS[None]]],
+                f"the viewer ran ssh as {[call['args'] for call in relays]}")
+        require(not Path(f"/proc/{relays[0]['pid']}").exists(), "the relay outlived its viewer")
+        methods = [request["method"] for request in requests()]
+        require(set(methods) == {"events.subscribe", "board.get", "object.update"} and methods.count("events.subscribe") == 1
+                and methods.count("object.update") == 3, f"unexpected requests over the relay: {methods}")
+        require({row["pid"] for row in map(json.loads, traffic.read_text().splitlines())} == {relays[0]["pid"]},
+                "answers did not use the one relay")
+        receipt["answers"]["ssh"] = dict(target=SSH_TARGET, relay=relays[0]["args"], requests=methods,
+                                         updates=[r for r in requests() if r["method"] == "object.update"],
+                                         relays=len(relays), relay_reaped_before_the_viewer_exited=True)
+
+
+class AnswerSession:
+    """One case's private easld with the answer fixture, the wire in front of it, and a viewer on a display of its own,
+    tall enough for every ask."""
+
+    def __init__(self, box, viewer, easld, receipt, stack, name):
+        self.box, self.easld, self.stack, self.name = box, easld, stack, name
+        self.endpoint, self.root = box.scratch / f"{name}-host.sock", box.scratch / f"{name}-board"
+        self.root.mkdir()
+        self.board = seed(box.home, self.root, ANSWER_CARDS)
+        box.identities[self.board] = f"<{name}-board>"
+        self.daemon = self.start_host(f"easld-{name}")
+        display, self.env = software_display(box, stack, ANSWER_SCREEN)
+        self.wire = LiveWire(box.scratch / f"{name}-viewer.sock", self.endpoint).start(box, stack)
+        self.proc, self.log = stack.enter_context(box.child(f"{name}-viewer", viewer, "--socket", self.wire.path,
+                                                            "--board", self.board, env=self.env))
+        self.window = Window(box, display, self.proc)
+        lengthen(self.window)
+        self.run = Answering(receipt, name, self.window, self.proc, self.endpoint, self.board, self.requests)
+
+    def start_host(self, name):
+        daemon = self.stack.enter_context(self.box.daemon(name, self.easld, self.endpoint))
+        require(rpc(self.endpoint, "system.ping") == {"version": 2, "app": "easl"}, "expected easld API v2")
+        require(rpc(self.endpoint, "board.open", root=str(self.root))["board"] == self.board,
+                "easld did not open the answer fixture")
+        return daemon
+
+    def requests(self):
+        return [payload for _, kind, payload in self.wire.records() if kind == "request"]
+
+    def hold_next_read(self):
+        """Hold the host's reply to the board.get that an edit elsewhere on the board prompts, so that an answer sent
+        now waits its turn behind it."""
+        self.wire.gate_next_snapshot()
+        rpc(self.endpoint, "object.update", id="obj_builder", frame=dict(x=40))
+        until("a board.get held at the wire", self.proc, lambda: require(
+            any(kind == "held" for _, kind, _ in self.wire.records()), "not yet"))
+
+
+def case_cancel(s):
+    """Keys typing for an ask that the host cancels go to no other ask, neither into the note of the draft that takes
+    its row nor as a shortcut, until Esc gives them back; only `A` gives that draft the keys."""
+    run = s.run
+    run.keys("h")
+    run.look("01-drawer", ASKS)
+    run.keys("Down", "a", "Tab")
+    run.type("badge")
+    run.look("02-badge-note", ASKS, focused=1, picked=-1, note=True, typing=True)
+    run.click_row(0)
+    run.look("03-a-click-highlights-the-ship", ASKS)
+    run.keys("a", "Tab")
+    run.type("ship")
+    run.look("04-ship-note", ASKS, picked=-1, note=True, typing=True)
+    rpc(s.endpoint, "object.update", id="obj_ship", props=dict(status="cancelled"))
+    run.look("05-ship-cancelled-mid-note", ASKS - 1, picked=-1, note=True)
+    # The rest of what was typed for the ship, its q and h too, and its Enter.
+    run.type(" private ship text qh")
+    run.keys("Return")
+    run.settled(0)
+    run.unanswered("obj_badge", "open")
+    run.look("06-the-keys-went-nowhere", ASKS - 1, picked=-1, note=True, typing=False)
+    # Tab takes a note's keys back to its options, but not out of a note whose ask has gone: `a` and Enter after it
+    # still answer nothing.
+    run.keys("Tab", "a", "Return")
+    run.settled(0)
+    run.unanswered("obj_badge", "open")
+    run.look("07-tab-a-enter-went-nowhere", ASKS - 1, picked=-1, note=True, typing=False)
+    run.keys("Escape", "a", "Return")
+    run.answered("obj_badge", option="muted", note="badge")
+    run.exact(run.await_updates(1)[0], "obj_badge", 1, option="muted", note="badge")
+
+
+def case_review(s):
+    """An answer composed for a question that the host then changes says so, and the first Enter only keeps it for the
+    question as it is now: the next sends it, with the new revision."""
+    run = s.run
+    run.keys("h")
+    run.look("01-drawer", ASKS)
+    run.keys("a")
+    run.look("02-composed", ASKS, picked=0)
+    # The host rewords the question and keeps its options, the one picked among them.
+    changed = rpc(s.endpoint, "object.update", id="obj_ship", props=dict(question="Cancel the shipment?"))["object"]
+    require(changed["rev"] == 2, f"obj_ship is at revision {changed['rev']}")
+    run.look("03-question-updated", ASKS, picked=0, review=True)
+    run.keys("Return")
+    run.look("04-kept-for-the-new-question", ASKS, picked=0)
+    run.settled(0)
+    run.keys("Return")
+    run.answered("obj_ship", option="now")
+    run.exact(run.await_updates(1)[0], "obj_ship", 2, option="now")
+
+
+# Longer than X11's delay before a held key repeats, which is 660 ms unless set otherwise.
+HOLD_S = 0.85
+
+
+def changed_under_its_answer(s):
+    """Start an answer to the ship, then have the host reword its question: the drawer asks for review."""
+    run = s.run
+    run.keys("h")
+    run.look("01-drawer", ASKS)
+    run.keys("a")
+    run.look("02-composed", ASKS, picked=0)
+    changed = rpc(s.endpoint, "object.update", id="obj_ship", props=dict(question="Cancel the shipment?"))["object"]
+    require(changed["rev"] == 2, f"obj_ship is at revision {changed['rev']}")
+    run.look("03-question-updated", ASKS, picked=0, review=True)
+
+
+def case_held(s):
+    """Return held down long enough to repeat, on an answer whose question changed, only keeps the answer for the
+    question as it is now: X11 reports each repeat as a press, but none of them sends. The next press does."""
+    run = s.run
+    changed_under_its_answer(s)
+    run.hold("Return", HOLD_S)
+    run.look("04-a-held-enter-only-kept-it", ASKS, picked=0)
+    run.settled(0)
+    run.keys("Return")
+    run.answered("obj_ship", option="now")
+    run.exact(run.await_updates(1)[0], "obj_ship", 2, option="now")
+
+
+def case_double(s):
+    """A double click on Keep answer keeps the answer once, sends nothing, and leaves the keys with it: the next Enter
+    sends it, with the new revision."""
+    run = s.run
+    changed_under_its_answer(s)
+    run.press(0, repeat=2)
+    run.look("04-a-double-click-kept-it", ASKS, picked=0)
+    run.settled(0)
+    run.keys("Return")
+    run.answered("obj_ship", option="now")
+    run.exact(run.await_updates(1)[0], "obj_ship", 2, option="now")
+
+
+def case_leave(s):
+    """Esc leaves a note on its way behind a held read, which goes on: then Esc closes the drawer, and `q` quits."""
+    run = s.run
+    run.keys("h")
+    run.look("01-drawer", ASKS)
+    run.keys("Down", "Down", "a")
+    run.look("02-note", ASKS, focused=2, picked=-1, note=True, typing=True, written=False)
+    run.type("on its way")
+    s.hold_next_read()
+    run.keys("Return")
+    run.look("03-sending-behind-a-read", ASKS, focused=2, picked=-1, note=True, typing=True, written=True)
+    run.settled(0)
+    run.keys("Escape")
+    run.look("04-escape-leaves-the-note", ASKS, focused=2, picked=-1, note=True, typing=False, written=True)
+    run.keys("Escape")
+    quitting = quit_ms(s.window)
+    require(quitting < STALLED_QUIT_MS, f"quit took {quitting} ms with a note on its way")
+    return dict(quit_ms=quitting)
+
+def case_queued(s):
+    """An answer waiting its turn behind a read when the link fails says it was not sent. Once reconnected, Return keeps
+    it for the board as the new connection reads it, and the next Return sends it."""
+    run = s.run
+    run.keys("h")
+    run.look("01-drawer", ASKS)
+    run.keys("a")
+    run.look("02-composed", ASKS, picked=0)
+    s.hold_next_read()
+    run.keys("Return")
+    run.look("03-sending-behind-a-read", ASKS, picked=0)
+    run.settled(0)
+    s.wire.disconnect()
+    run.look("04-unsent", ASKS, picked=0, error=True, stale=True)
+    run.keys("r")
+    run.look("05-reconnected", ASKS, picked=0, review=True)
+    run.keys("Return")
+    run.look("06-kept-for-the-board-read-again", ASKS, picked=0)
+    run.settled(0)
+    run.keys("Return")
+    run.answered("obj_ship", option="now")
+    run.exact(run.await_updates(1)[0], "obj_ship", 1, option="now")
+
+
+def case_closed(s):
+    """An answer waiting its turn when the host closes the board says at once that it was not sent, and is not written
+    once the read before it comes. Once the board reopens, Return keeps it for the board as it reopened, and the next
+    Return sends it."""
+    run = s.run
+    run.keys("h")
+    run.look("01-drawer", ASKS)
+    run.keys("a")
+    run.look("02-composed", ASKS, picked=0)
+    s.hold_next_read()
+    run.keys("Return")
+    run.look("03-sending-behind-a-read", ASKS, picked=0)
+    require(rpc(s.endpoint, "board.close", board=s.board)["board"] == s.board, "easld did not close the board")
+    run.look("04-unsent-once-the-board-closed", ASKS, picked=0, error=True, stale=True)
+    s.wire.release()
+    run.look("05-not-written-to-the-closed-board", ASKS, picked=0, error=True, stale=True)
+    run.settled(0)
+    require(rpc(s.endpoint, "board.open", root=str(s.root))["board"] == s.board, "easld did not reopen the board")
+    run.look("06-reopened", ASKS, picked=0, review=True)
+    run.keys("Return")
+    run.look("07-kept-for-the-reopened-board", ASKS, picked=0)
+    run.settled(0)
+    run.keys("Return")
+    run.answered("obj_ship", option="now")
+    run.exact(run.await_updates(1)[0], "obj_ship", 1, option="now")
+
+
+def case_conflict(s):
+    """A conflict reads the board again, with no event to prompt it, and the answer waits for review against the
+    question's new revision."""
+    run = s.run
+    run.keys("h")
+    run.look("01-drawer", ASKS)
+    s.wire.mute_events(True)
+    rpc(s.endpoint, "object.update", id="obj_ship", frame=dict(x=1))
+    run.keys("a", "Return")
+    run.exact(run.await_updates(1)[0], "obj_ship", 1, option="now")
+    until("a board.get after the refused answer", s.proc, lambda: require(
+        reread_after(s.wire.records(), 1), "no board.get since the host refused the answer"))
+    run.look("02-conflict-reads-the-board", ASKS, picked=0, review=True)
+    run.unanswered("obj_ship", "open")
+    run.keys("Return")
+    run.look("03-kept-for-the-new-revision", ASKS, picked=0)
+    run.settled(1)
+    run.keys("Return")
+    run.answered("obj_ship", option="now")
+    run.exact(run.await_updates(2)[1], "obj_ship", 2, option="now")
+
+
+def case_restored(s):
+    """An answer that the host recorded, on a board then restored with its ask open, can be sent again, once kept for
+    the board as restored."""
+    run = s.run
+    run.keys("h")
+    run.look("01-drawer", ASKS)
+    run.keys("a")
+    run.look("02-composed", ASKS, picked=0)
+    # The snapshot that would show the ask answered is held, so the drawer still shows it, sent.
+    s.wire.gate_next_snapshot()
+    run.keys("Return")
+    run.answered("obj_ship", option="now")
+    run.look("03-sent-waiting-for-the-board", ASKS, picked=0)
+    # The host dies, and comes back with the board as it was before the answer.
+    s.daemon.kill()
+    require(s.daemon.wait(timeout=4) == -signal.SIGKILL, "scratch easld did not exit uncleanly")
+    until("viewer notices the lost host", s.proc, lambda: require(
+        "board stream failed" in s.log.read_text(), "not yet"))
+    require(seed(s.box.home, s.root, ANSWER_CARDS) == s.board, "restored fixture changed the board ID")
+    s.daemon = s.start_host(f"easld-{s.name}-restored")
+    run.unanswered("obj_ship", "open")
+    run.keys("r")
+    run.look("04-the-restored-board-has-it-open", ASKS, picked=0, review=True)
+    run.keys("a", "Return")
+    run.look("05-kept-for-the-restored-board", ASKS, picked=0)
+    run.settled(1)
+    run.keys("Return")
+    run.answered("obj_ship", option="now")
+    run.exact(run.await_updates(2)[1], "obj_ship", 1, option="now")
+
+
+def close_and_reopen(s, cards):
+    """The host closes the board, restores it as `cards`, and opens it again: the viewer's connection stays up."""
+    require(rpc(s.endpoint, "board.close", board=s.board)["board"] == s.board, "easld did not close the board")
+    require(seed(s.box.home, s.root, cards) == s.board, "restored fixture changed the board ID")
+    require(rpc(s.endpoint, "board.open", root=str(s.root))["board"] == s.board, "easld did not reopen the board")
+
+
+def case_reopened(s):
+    """An answer waiting its turn when the host closes the board is not sent, even when the board opens again on the
+    same connection with another question of the same ID and revision before the wait is over."""
+    run = s.run
+    run.keys("h")
+    run.look("01-drawer", ASKS)
+    run.keys("a")
+    run.look("02-composed", ASKS, picked=0)
+    s.hold_next_read()
+    run.keys("Return")
+    run.look("03-sending-behind-a-read", ASKS, picked=0)
+    question = "Roll the answer path back?"
+    close_and_reopen(s, [dict(card, props=dict(card["props"], question=question)) if card["id"] == "obj_ship" else card
+                         for card in ANSWER_CARDS])
+    restored = run.host("obj_ship")
+    require((restored["rev"], restored["props"]["question"]) == (1, question), f"unexpected restored ask {restored}")
+    s.wire.release()
+    run.look("04-not-written-to-the-reopened-board", ASKS, picked=0, review=True)
+    run.settled(0)
+    run.unanswered("obj_ship", "open")
+    require(len([1 for _, kind, _ in s.wire.records() if kind == "connect"]) == 1, "the viewer reconnected")
+
+
+def case_reopened_sent(s):
+    """An answer that the host recorded, on a board that it then closed and opened again restored with the ask open,
+    can be sent again over the same connection, once kept for the board as it reopened."""
+    run = s.run
+    run.keys("h")
+    run.look("01-drawer", ASKS)
+    run.keys("a")
+    run.look("02-composed", ASKS, picked=0)
+    # The snapshot that would show the ask answered is held, so the drawer still shows it, sent.
+    s.wire.gate_next_snapshot()
+    run.keys("Return")
+    run.answered("obj_ship", option="now")
+    run.look("03-sent-waiting-for-the-board", ASKS, picked=0)
+    close_and_reopen(s, ANSWER_CARDS)
+    run.unanswered("obj_ship", "open")
+    s.wire.release()
+    run.look("04-the-reopened-board-has-it-open", ASKS, picked=0, review=True)
+    run.keys("a", "Return")
+    run.look("05-kept-for-the-reopened-board", ASKS, picked=0)
+    run.settled(1)
+    run.keys("Return")
+    run.answered("obj_ship", option="now")
+    run.exact(run.await_updates(2)[1], "obj_ship", 1, option="now")
+    require(len([1 for _, kind, _ in s.wire.records() if kind == "connect"]) == 1, "the viewer reconnected")
+
+
+def case_reopened_draft(s):
+    """A note composed for an ask, when the host closes the board and opens it again on the same connection with another
+    question of the same ID and revision, waits for review: the first Return sends nothing, and the second answers the
+    question as it is now."""
+    run = s.run
+    run.keys("h")
+    run.look("01-drawer", ASKS)
+    run.keys("a", "Tab")
+    run.type("for shipping only")
+    run.look("02-note", ASKS, picked=0, note=True, typing=True, written=True)
+    question = "Cancel the release instead?"
+    close_and_reopen(s, [dict(card, props=dict(card["props"], question=question)) if card["id"] == "obj_ship" else card
+                         for card in ANSWER_CARDS])
+    restored = run.host("obj_ship")
+    require((restored["rev"], restored["props"]["question"]) == (1, question), f"unexpected restored ask {restored}")
+    run.look("03-question-updated", ASKS, picked=0, note=True, typing=True, written=True, review=True)
+    run.keys("Return")
+    run.look("04-kept-for-the-new-question", ASKS, picked=0, note=True, typing=True, written=True)
+    run.settled(0)
+    run.unanswered("obj_ship", "open")
+    run.keys("Return")
+    run.answered("obj_ship", option="now", note="for shipping only")
+    run.exact(run.await_updates(1)[0], "obj_ship", 1, option="now", note="for shipping only")
+    require(len([1 for _, kind, _ in s.wire.records() if kind == "connect"]) == 1, "the viewer reconnected")
+
+
+def answer_reply(lines):
+    """The host's reply to the viewer's answer among `lines`, each a kind and a payload, once there is one."""
+    replies = [payload for kind, payload in lines if kind == "reply" and payload["id"] == "easl-viewer-answer"]
+    require(replies, "the host has not replied to the answer")
+    return replies[-1]
+
+
+def case_reopened_race(s):
+    """The review of the answer path held back what the host said to the viewer, in order, while the host closed the
+    board and opened it again with the opposite question at the same ID and revision: Return on the answer to the first
+    question answered the second. The answer names the opening of the board that it was composed in, so the host
+    refuses it, and the question as it reopened stays open. Once the viewer hears all of it, the answer waits for
+    review, and goes once kept."""
+    run = s.run
+    run.keys("h")
+    run.look("01-drawer", ASKS)
+    run.keys("a")
+    run.look("02-composed", ASKS, picked=0)
+    s.wire.hold_downstream()
+    question = "Roll the answer path back?"
+    close_and_reopen(s, [dict(card, props=dict(card["props"], question=question)) if card["id"] == "obj_ship" else card
+                         for card in ANSWER_CARDS])
+    reopened = run.host("obj_ship")
+    require((reopened["rev"], reopened["props"]["question"]) == (1, question), f"unexpected reopened ask {reopened}")
+    run.keys("Return")
+    run.await_updates(1)
+    reply = until("the host's reply to the answer, held back", s.proc,
+                  lambda: answer_reply(s.wire.downstream_held()))
+    props = run.host("obj_ship")["props"]
+    require(props["status"] == "open" and "answer" not in props,
+            f"the answer to the first question answered the second: {props}")
+    require(reply.get("ok") is False and reply["error"]["code"] == "conflict", f"the host took the answer: {reply}")
+    released = s.wire.release_downstream()
+    run.look("03-reopened-under-the-answer", ASKS, picked=0, review=True)
+    run.settled(1)
+    run.unanswered("obj_ship", "open")
+    run.keys("Return")
+    run.look("04-kept-for-the-reopened-board", ASKS, picked=0)
+    run.settled(1)
+    run.keys("Return")
+    run.answered("obj_ship", option="now")
+    first, second = run.await_updates(2)
+    require(first["params"]["opening"] != second["params"]["opening"], "both answers named the same opening")
+    run.exact(second, "obj_ship", 1, option="now")
+    require(len([1 for _, kind, _ in s.wire.records() if kind == "connect"]) == 1, "the viewer reconnected")
+    return dict(held_back=released, refused=reply["error"])
+
+
+def case_other_board(s):
+    """The review of the answer path opened a second board, whose ID sorts first, holding a copy of the ship's question
+    at the same revision, reworded: the answer to the ship answered the copy, and left the ship open. The answer names
+    the board that it is for, and goes there alone; and a bare ID that both boards hold is refused."""
+    run = s.run
+    n = 0
+    while board_id(root := s.box.scratch / f"{s.name}-other-{n}") >= s.board:
+        n += 1
+    root.mkdir()
+    copy = "Cancel the release instead?"
+    other = seed(s.box.home, root, [dict(card, props=dict(card["props"], question=copy))
+                                    for card in ANSWER_CARDS if card["id"] == "obj_ship"])
+    s.box.identities[other] = f"<{s.name}-other-board>"
+    require(rpc(s.endpoint, "board.open", root=str(root))["board"] == other, "easld did not open the other board")
+    require(object_on(s.endpoint, other, "obj_ship")["rev"] == run.host("obj_ship")["rev"] == 1,
+            "the copy is not at the ship's revision")
+    run.keys("h")
+    run.look("01-drawer", ASKS)
+    run.keys("a", "Return")
+    run.await_updates(1)
+    until("the host's reply to the answer", s.proc,
+          lambda: answer_reply([(kind, payload) for _, kind, payload in s.wire.records()]))
+    held = object_on(s.endpoint, other, "obj_ship")["props"]
+    require(held["status"] == "open" and "answer" not in held and held["question"] == copy,
+            f"the answer to the ship went to the copy on the other board: {held}")
+    run.answered("obj_ship", option="now")
+    run.exact(run.await_updates(1)[0], "obj_ship", 1, option="now")
+    rpc(s.endpoint, "object.update", error="invalid_params", id="obj_ship", props=dict(title="Either"))
+    require(object_on(s.endpoint, other, "obj_ship")["props"] == held, "the refused bare ID changed the copy")
+    return dict(other_board_sorts_first=other < s.board)
+
+
+def answer_buttons_at_the_end(s, name):
+    """Capture until the drawer shows the highlighted ask's answer buttons, and return the image, the buttons' top and
+    bottom, and their spans."""
+    def probe():
+        image = s.window.capture()
+        try:
+            note = drawer_state(s.window, image)["note"]
+            require(note is not None, "the highlighted ask shows no note")
+            top, bottom, spans = s.run.buttons(image, below=note["bottom"] + 2)
+        except AssertionError:
+            image.save(s.box.out / f"{s.name}-{name}-failed.png")
+            raise
+        return image, top, bottom, spans
+
+    image, top, bottom, spans = until(name, s.proc, probe)
+    image.save(s.box.out / f"{s.name}-{name}.png")
+    return image, top, bottom, spans
+
+
+# The window that the review of the answer path double-clicked Keep answer in: short enough that the drawer scrolls.
+SCROLLED_HEIGHT = 500
+# How far below the middle of Keep answer the double click lands, and the time between its two presses.
+DOUBLE_CLICK_BELOW = 5
+DOUBLE_CLICK_MS = 170
+
+
+def case_double_scrolled(s):
+    """In a 960×500 window, with the drawer scrolled to its end on the last ask, a double click on Keep answer keeps the
+    answer once: neither button moves when the notice that the question changed goes, the second press takes the keys
+    from nothing, and Return then sends the answer with the new revision."""
+    run, window = s.run, s.window
+    lengthen(window, SCROLLED_HEIGHT)
+    run.keys("h")
+    time.sleep(SETTLE_S)
+    # Up from the first ask wraps to the last, and scrolls the drawer to it.
+    run.keys("Up", "a")
+    gets = len([1 for request in s.requests() if request["method"] == "board.get"])
+    changed = rpc(s.endpoint, "object.update", id="obj_last", props=dict(question="Anything else at all?"))["object"]
+    require(changed["rev"] == 2, f"obj_last is at revision {changed['rev']}")
+    until("the board read again", s.proc, lambda: require(
+        len([1 for request in s.requests() if request["method"] == "board.get"]) > gets, "not yet"))
+    time.sleep(SETTLE_S)
+    # The notice grows the ask's row below the end of the drawer. Down picks the option, and scrolls the drawer to the
+    # end of the row, notice and all.
+    run.keys("Down")
+    time.sleep(SETTLE_S)
+    area = (run.left(), 0, window.width, window.canvas_height)
+    image, top, bottom, spans = answer_buttons_at_the_end(s, "01-scrolled-to-keep-answer")
+    require(amber(image, area) >= 10, "the notice that the question changed is not shown")
+    state = drawer_state(window, image)
+    rows = state["rows"]
+    require(len(rows) < ASKS and state["focused"] == len(rows) - 1 and rows[-1][1] >= window.canvas_height - 20,
+            f"the drawer is not scrolled to the end of the last ask: {rows}, row {state['focused']} highlighted")
+    x, y = sum(spans[0]) // 2, (top + bottom) // 2 + DOUBLE_CLICK_BELOW
+    run.click(x, y, repeat=2, delay=DOUBLE_CLICK_MS)
+    time.sleep(SETTLE_S)
+    image, kept_top, kept_bottom, kept_spans = answer_buttons_at_the_end(s, "02-double-clicked")
+    require(amber(image, area) < 10, "the double click did not keep the answer")
+    require((kept_top, kept_bottom) == (top, bottom),
+            f"Keep answer moved from y={top}–{bottom} to y={kept_top}–{kept_bottom} when the notice went")
+    require(kept_spans == spans, f"the buttons moved from x={spans} to x={kept_spans} when Keep answer became Answer")
+    run.settled(0)
+    run.keys("Return")
+    run.answered("obj_last", option="no")
+    run.exact(run.await_updates(1)[0], "obj_last", 2, option="no")
+    return dict(window=[window.width, window.height], double_click=dict(at=[x, y], apart_ms=DOUBLE_CLICK_MS),
+                buttons=dict(before=dict(y=[top, bottom], x=spans),
+                             after=dict(y=[kept_top, kept_bottom], x=kept_spans)))
+
+
+def case_cancel_context(s):
+    """The review of the answer path double-clicked Cancel, 170 ms apart: the first press dropped the answer, and the
+    second landed on the ask's context chip, which had moved up into Cancel's place, and selected and centered its
+    tile. The second press of a double click does nothing, wherever it lands, so the canvas does not change; a single
+    press there is the chip's."""
+    run, window = s.run, s.window
+    rpc(s.endpoint, "object.update", id="obj_ship", props=dict(context=[{"object": "obj_builder"}]))
+    run.keys("h")
+    run.look("01-drawer", ASKS)
+
+    def chip():
+        state = drawer_state(window, window.capture())
+        require(state is not None and len(state["context"]) == 1, "not yet")
+
+    until("the ship's context chip", s.proc, chip)
+    run.keys("a")
+    composed = run.look("02-composed", ASKS, picked=0)
+    top, bottom, spans = run.buttons(composed)
+    x, y = sum(spans[1]) // 2, (top + bottom) // 2
+    # The pointer rests on Cancel before the canvas is taken, so that nothing it hovered on the way changes it.
+    window.xdo("mousemove", "--window", window.id, x, y)
+    time.sleep(SETTLE_S)
+    canvas = (0, 0, run.left(), window.canvas_height)
+    before = window.capture()
+    run.click(x, y, repeat=2, delay=DOUBLE_CLICK_MS)
+    time.sleep(SETTLE_S)
+    after = window.capture()
+    after.save(s.box.out / f"{s.name}-03-double-clicked-cancel.png")
+    chips = drawer_state(window, after)["context"]
+    require(len(chips) == 1 and chips[0]["bounds"][1] <= y < chips[0]["bounds"][3],
+            f"the context chip is not where Cancel was, at y={y}: {chips}")
+    require(ImageChops.difference(before.crop(canvas), after.crop(canvas)).getbbox() is None,
+            "the second press of a double click on Cancel changed the canvas")
+    run.settled(0)
+    run.unanswered("obj_ship", "open")
+    # Past the double click's interval, a press there is the chip's, and selects its tile.
+    time.sleep(1)
+    run.click(x, y)
+    time.sleep(SETTLE_S)
+    single = window.capture()
+    single.save(s.box.out / f"{s.name}-04-a-single-press-on-the-chip.png")
+    require(ImageChops.difference(after.crop(canvas), single.crop(canvas)).getbbox() is not None,
+            "a single press on the context chip changed nothing")
+    return dict(double_click=dict(at=[x, y], apart_ms=DOUBLE_CLICK_MS), chip=chips[0]["bounds"])
+
+
+def footer_label(window, image):
+    """The bounds of the footer's `Needs you (N) · H`, the one accent text there."""
+    inked = [(x, y) for y in range(window.canvas_height, window.height) for x in range(window.width)
+             if match(image.getpixel((x, y)), "selected")]
+    require(len(inked) >= 20, "the footer shows no Needs you")
+    xs, ys = [x for x, _ in inked], [y for _, y in inked]
+    return [min(xs), min(ys), max(xs) + 1, max(ys) + 1]
+
+
+def case_footer(s):
+    """The review of the answer path double-clicked the footer's Needs you, 170 ms apart, with the drawer open: the
+    first press closed the drawer, and the second opened it again. A double click is one press there too, so the drawer
+    closes and stays closed; a single press later opens it."""
+    run, window = s.run, s.window
+    # The window runs past the bottom of the screen: at its top, the footer is where the pointer can reach.
+    window.xdo("windowmove", "--sync", window.id, 0, 0)
+    run.keys("h")
+    run.look("01-drawer", ASKS)
+    label = footer_label(window, window.capture())
+    x, y = (label[0] + label[2]) // 2, (label[1] + label[3]) // 2
+    run.click(x, y, repeat=2, delay=DOUBLE_CLICK_MS)
+    for name in ("02-double-clicked", "03-still-closed"):
+        time.sleep(SETTLE_S)
+        image = window.capture()
+        image.save(s.box.out / f"{s.name}-{name}.png")
+        require(drawer_state(window, image) is None, "a double click on Needs you left the drawer open")
+    require(footer_label(window, image) == label, "Needs you moved when the drawer closed")
+    # Past the double click's interval, a press there opens the drawer again.
+    time.sleep(1)
+    run.click(x, y)
+    run.look("04-a-single-press-opens-it", ASKS)
+    run.settled(0)
+    return dict(double_click=dict(at=[x, y], apart_ms=DOUBLE_CLICK_MS), label=label)
+
+
+# The review of the answer path found two of six such answers still waiting 450 ms after the close.
+CLOSED_UNSENT_MS = 300
+
+
+def case_closed_six(s):
+    """Six answers wait their turn behind a held board.get when the host closes the board: every one says at once that
+    it was not sent, while the read is still held, and none is written once it comes."""
+    run = s.run
+    run.keys("h")
+    run.look("01-drawer", ASKS)
+    s.hold_next_read()
+    # The ship and the badge with their recommended options, the note with a note, and the next three with their first
+    # options: each sent, and each waiting its turn behind the read.
+    run.keys("a", "Return", "Down", "a", "Return", "Down", "a")
+    run.type("n")
+    run.keys("Return", "Escape", *["Down", "a", "Down", "Return"] * 3)
+    time.sleep(SETTLE_S)
+    run.settled(0)
+    require(rpc(s.endpoint, "board.close", board=s.board)["board"] == s.board, "easld did not close the board")
+    # easld announces the close once it has saved the board durably, which the viewer can hear of no sooner: the time is
+    # the viewer's own, from the close's reply, polled finely.
+    closed = time.monotonic()
+
+    def unsent():
+        lines = [line for line in s.log.read_text().splitlines() if line.startswith("answer to obj_")]
+        require(len(lines) == 6, f"{len(lines)} of 6 answers said they were not sent: {lines}")
+        return lines
+
+    lines = until("every waiting answer unsent", s.proc, unsent, timeout=2, interval=0.005)
+    unsent_ms = elapsed(closed)
+    require(all(line.endswith("failed: not connected to the host: the answer was not sent") for line in lines),
+            f"unexpected outcomes: {lines}")
+    require(any(kind == "held" for _, kind, _ in s.wire.records()) and s.wire.held is not None,
+            "the read was not held while the answers resolved")
+    require(unsent_ms < CLOSED_UNSENT_MS, f"the answers took {unsent_ms} ms to say they were not sent")
+    s.wire.release()
+    run.settled(0)
+    return dict(answers=len(lines), unsent_ms=unsent_ms)
+
+
+CLIPBOARD_TEXT = "pasted words"
+# While the clipboard's owner stalls, a paste must leave the window's keys alone; GPUI's own X11 read holds them for 4 s.
+# Esc is timed to the first capture that shows it, and each capture and its check take a few hundred ms. Quit is timed
+# from `q` reaching the display to the viewer's exit, which no capture slows.
+STALLED_ESCAPE_MS = 1000
+STALLED_QUIT_MS = 50
+# How long the viewer's X11 read waits for the clipboard's owner, with some margin.
+CLIPBOARD_WAIT_S = 4.3
+# Pastes asked for at once against a stopped owner, and the threads and file descriptors they may add between them:
+# one read's thread and its X11 connection, so one more of each.
+RAPID_PASTES = 16
+PASTE_HANDLES = 1
+# What an idle viewer may take over and above its calm idle, in CPU ms and scheduling slices, per sample.
+IDLE_SLACK_MS = 3
+IDLE_SLACK_SLICES = 20
+# Long enough for a frame the viewer was asked for to be drawn, even on a busy machine.
+SETTLE_S = 0.3
+
+
+def quit_ms(window, *first):
+    """Milliseconds from `q` reaching the viewer's display until the viewer exits, which it must do cleanly. The keys
+    `first` go just before `q`, in the same dispatch, so that `q` waits behind whatever work they make."""
+    pidfd = os.pidfd_open(window.process.pid)
+    try:
+        window.xdo("key", "--delay", 1, *first, "q")
+        start = time.monotonic()
+        exited = select.select([pidfd], [], [], 5)[0]
+        elapsed = (time.monotonic() - start) * 1000
+    finally:
+        os.close(pidfd)
+    require(exited and window.process.wait(timeout=1) == 0, "viewer did not quit cleanly on q")
+    return round(elapsed, 1)
+
+
+def handles(pid):
+    """The process's threads and open file descriptors."""
+    return len(os.listdir(f"/proc/{pid}/task")), len(os.listdir(f"/proc/{pid}/fd"))
+
+
+def idle(pid, seconds=.75):
+    """The CPU ms and scheduling slices that the process's threads take over `seconds` while nothing is asked of it, from
+    /proc/<pid>/task/*/schedstat, over the threads alive at both ends."""
+    def sample():
+        stats = {}
+        for task in os.listdir(f"/proc/{pid}/task"):
+            try:
+                ns, _, slices = Path(f"/proc/{pid}/task/{task}/schedstat").read_text().split()
+            except FileNotFoundError:
+                continue
+            stats[task] = int(ns), int(slices)
+        return stats
+
+    start = sample()
+    time.sleep(seconds)
+    end = sample()
+    both = start.keys() & end.keys()
+    return dict(cpu_ms=round(sum(end[t][0] - start[t][0] for t in both) / 1e6, 3),
+                slices=sum(end[t][1] - start[t][1] for t in both))
+
+
+def clipboard_owner(s, text, name="clipboard"):
+    """`xclip` owning the clipboard with `text`, and a function that lets it go on once stopped, which the case's stack
+    calls too. `name` tells a case's owners apart."""
+    source = s.box.scratch / f"{s.name}-{name}.txt"
+    source.write_text(text, encoding="utf-8")
+    owner, _ = s.stack.enter_context(s.box.child(f"{s.name}-{name}", "xclip", "-quiet", "-selection", "clipboard",
+                                                 source, env=s.env))
+
+    def resume():
+        if owner.poll() is None:
+            os.kill(owner.pid, signal.SIGCONT)
+
+    s.stack.callback(resume)
+    owns(s, owner, text)
+    return owner, resume
+
+
+def owns(s, owner, text):
+    def holds():
+        try:
+            held = s.box.run("xclip", "-o", "-selection", "clipboard", env=s.env).stdout
+        except subprocess.TimeoutExpired:
+            # Asked of an owner that has stopped, before this one took the clipboard from it.
+            held = None
+        require(held == text.encode(), "not yet")
+
+    until("xclip owns the clipboard", owner, holds)
+
+
+def case_paste(s):
+    """A paste reads the clipboard off the UI thread. While the clipboard's owner stalls, Esc and quit take effect at
+    once, and the paste that resolves once the owner goes on lands only in the note it was made in, if it still types.
+    Pastes asked for at once share one read, and the viewer idles while they wait."""
+    run = s.run
+    owner, resume = clipboard_owner(s, CLIPBOARD_TEXT)
+    frames = run.receipt["frames"]
+    run.keys("h")
+    run.look("01-drawer", ASKS)
+    run.keys("Down", "Down", "a")
+    run.look("02-note", ASKS, focused=2, picked=-1, note=True, typing=True, written=False)
+    run.keys("ctrl+v")
+    run.look("03-pasted", ASKS, focused=2, picked=-1, note=True, typing=True, written=True)
+    run.keys("Return")
+    run.answered("obj_note", note=CLIPBOARD_TEXT)
+    rows = ASKS - 1
+    run.look("04-the-next-ask", rows, focused=2)
+
+    # Esc leaves a note with no paste waiting, then with one that waits on an owner that has stopped.
+    run.keys("a", "Tab")
+    run.look("05-typing", rows, focused=2, picked=-1, note=True, typing=True)
+    run.keys("Escape")
+    run.look("06-escape", rows, focused=2, picked=-1, note=True, typing=False)
+    run.keys("Tab")
+    run.look("07-typing-again", rows, focused=2, picked=-1, note=True, typing=True)
+    os.kill(owner.pid, signal.SIGSTOP)
+    run.keys("ctrl+v", "Escape")
+    run.look("08-escape-while-the-owner-stalls", rows, focused=2, picked=-1, note=True, typing=False)
+    calm, stalled = (frames[f"{s.name}-{name}"]["first_verified_capture_ms"]
+                     for name in ("06-escape", "08-escape-while-the-owner-stalls"))
+    require(stalled < STALLED_ESCAPE_MS, f"Esc took {stalled} ms behind a stalled paste, against {calm} ms without")
+    # Esc ended the stretch of typing that the paste was for, and its read with it. The owner goes on, and answers a
+    # read whose window has gone, which xclip takes for an error and exits on: its text lands nowhere, and another owner
+    # takes the clipboard. The note typed into again is the user's.
+    resume()
+    # Another text than the stopped owner's, so that owns() waits for this owner to take the clipboard.
+    owner, resume = clipboard_owner(s, CLIPBOARD_TEXT + " again", "clipboard-again")
+    time.sleep(0.4)
+    run.keys("Tab")
+    run.type("typed")
+    run.look("09-typed-without-the-late-paste", rows, focused=2, picked=-1, note=True, typing=True, written=True)
+    run.keys("Return")
+    run.answered("obj_both", note="typed")
+    run.exact(run.await_updates(2)[1], "obj_both", 1, note="typed")
+    run.look("10-the-next-ask", rows - 1, focused=2)
+
+    # Pastes at once against a stopped owner add one read's thread and connection between them, and the viewer idles as
+    # it did before, while they wait and once they give up.
+    run.keys("a", "Tab")
+    run.look("11-typing", rows - 1, focused=2, picked=-1, note=True, typing=True)
+    resting, before = idle(s.proc.pid), handles(s.proc.pid)
+    os.kill(owner.pid, signal.SIGSTOP)
+    asked = time.monotonic()
+    run.keys(*["ctrl+v"] * RAPID_PASTES)
+    # Each paste says that the note waits for it: idle starts once that is drawn.
+    time.sleep(SETTLE_S)
+    waiting, during = idle(s.proc.pid), handles(s.proc.pid)
+    require(all(now - then <= PASTE_HANDLES for now, then in zip(during, before)),
+            f"{RAPID_PASTES} pastes took threads and descriptors from {before} to {during}")
+    # The read gives up and its thread ends, and the note that no longer waits is drawn.
+    until("the pastes give up", s.proc, lambda: require(
+        time.monotonic() > asked + CLIPBOARD_WAIT_S and handles(s.proc.pid)[0] <= before[0], "not yet"))
+    time.sleep(SETTLE_S)
+    after, settled = handles(s.proc.pid), idle(s.proc.pid)
+    for name, sample in (("waiting", waiting), ("after", settled)):
+        require(sample["cpu_ms"] <= resting["cpu_ms"] + IDLE_SLACK_MS
+                and sample["slices"] <= 2 * resting["slices"] + IDLE_SLACK_SLICES,
+                f"idle {name} the pastes took {sample}, against {resting} before")
+
+    # Quit, with a paste waiting on the stopped owner.
+    run.keys("ctrl+v", "Escape", "Escape")
+    quitting = quit_ms(s.window)
+    require(quitting < STALLED_QUIT_MS, f"quit took {quitting} ms behind a stalled paste")
+    return dict(calm_escape_ms=calm, stalled_escape_ms=stalled, stalled_quit_ms=quitting,
+                rapid_pastes=dict(threads_fds_before=before, during=during, after=after),
+                idle=dict(before=resting, waiting=waiting, after=settled))
+
+
+def case_order(s):
+    """Pastes land where they were asked for in the note, in order, however long the clipboard takes: `A`, two pastes and
+    `B`, typed while the clipboard's owner has stopped, answer with `A`, the text twice, then `B`. Until the pastes land,
+    Enter sends nothing."""
+    run = s.run
+    owner, resume = clipboard_owner(s, "[P]")
+    run.keys("h")
+    run.look("01-drawer", ASKS)
+    run.keys("Down", "Down", "a")
+    run.look("02-note", ASKS, focused=2, picked=-1, note=True, typing=True, written=False)
+    os.kill(owner.pid, signal.SIGSTOP)
+    run.type("A")
+    run.keys("ctrl+v", "ctrl+v")
+    run.type("B")
+    run.keys("Return")
+    run.settled(0)
+    resume()
+    owns(s, owner, "[P]")
+    time.sleep(0.4)
+    run.look("03-pasted", ASKS, focused=2, picked=-1, note=True, typing=True, written=True)
+    run.keys("Return")
+    run.answered("obj_note", note="A[P][P]B")
+    run.exact(run.await_updates(1)[0], "obj_note", 1, note="A[P][P]B")
+
+
+# A paste of 128 KiB, in words, with nothing to trim at either end.
+LONG_PASTE = ("long paste " * (128 * 1024 // 11 + 1))[:128 * 1024 - 1] + "."
+
+
+def case_long_paste(s):
+    """A 128 KiB paste goes whole, and the window keeps up with it on screen: Esc, Esc and `q` with it in the drawer quit
+    within 50 ms."""
+    run = s.run
+    clipboard_owner(s, LONG_PASTE)
+    run.keys("h")
+    run.look("01-drawer", ASKS)
+    run.keys("Down", "Down", "a")
+    run.look("02-note", ASKS, focused=2, picked=-1, note=True, typing=True, written=False)
+    # No capture checks the drawer while the long note is in it: a drawer that drew it all would be too tall to.
+    run.keys("ctrl+v")
+    time.sleep(1)
+    s.window.capture().save(s.box.out / f"{s.name}-03-pasted.png")
+    run.keys("Return")
+    run.answered("obj_note", note=LONG_PASTE)
+    run.exact(run.await_updates(1)[0], "obj_note", 1, note=LONG_PASTE)
+    run.look("04-the-next-ask", ASKS - 1, focused=2)
+    run.keys("a", "Tab")
+    run.look("05-typing", ASKS - 1, focused=2, picked=-1, note=True, typing=True)
+    run.keys("ctrl+v")
+    time.sleep(1)
+    # A key that changes the note, so that the drawer must lay it out again, then Esc, Esc and `q`.
+    quitting = quit_ms(s.window, "x", "Escape", "Escape")
+    require(quitting < STALLED_QUIT_MS, f"quit took {quitting} ms with a 128 KiB note in the drawer")
+    return dict(paste_bytes=len(LONG_PASTE.encode()), quit_ms=quitting)
+
+
+# 40 MiB of one letter, as the review of the answer path pasted it four times before Enter: past the 1 MiB that a note
+# holds.
+HUGE_PASTE = "a" * (40 << 20)
+HUGE_PASTES = 4
+# What the window's thread may take, in CPU ms, for each paste to be refused, and for Enter until the answer is on the
+# wire or has said that it was not sent: each well inside the 50 ms that would be a stall. And how long Enter may take
+# to put the answer on the wire.
+HUGE_UI_MS = 25
+HUGE_WIRE_MS = 50
+
+
+def ui_cpu_ms(pid):
+    """The CPU ms that the viewer's window thread, its first, has taken so far, from its schedstat."""
+    return int(Path(f"/proc/{pid}/task/{pid}/schedstat").read_text().split()[0]) / 1e6
+
+
+def paste_readers(pid):
+    """How many of the process's threads read the clipboard for a paste: clipboard.rs names them easl-paste."""
+    readers = 0
+    for task in os.listdir(f"/proc/{pid}/task"):
+        try:
+            readers += Path(f"/proc/{pid}/task/{task}/comm").read_text().strip() == "easl-paste"
+        except FileNotFoundError:
+            continue
+    return readers
+
+
+def huge_pastes(s):
+    """Ctrl+V HUGE_PASTES times in the note that types, each once the case's xclip has handed all of HUGE_PASTE over to
+    the last paste's read and that read's thread has ended: the CPU ms that the window's thread took for each."""
+    pid, spent = s.proc.pid, []
+    log = s.box.scratch / f"{s.name}-clipboard.log"
+
+    def served():
+        """The requests that xclip has served: it says the number of the next one that it waits for."""
+        numbers = re.findall(rb"Waiting for selection request number (\d+)", log.read_bytes())
+        return int(numbers[-1]) - 1 if numbers else 0
+
+    for paste in range(1, HUGE_PASTES + 1):
+        asked, before = served(), ui_cpu_ms(pid)
+        s.run.keys("ctrl+v")
+        try:
+            until(f"paste {paste}: xclip hands all of it over", s.proc,
+                  lambda: require(served() > asked, "not yet"), timeout=CLIPBOARD_WAIT_S)
+            until(f"paste {paste}: its read's thread ends", s.proc, lambda: require(not paste_readers(pid), "not yet"))
+        except AssertionError:
+            s.window.capture().save(s.box.out / f"{s.name}-paste-{paste}-failed.png")
+            raise
+        time.sleep(SETTLE_S)
+        spent.append(round(ui_cpu_ms(pid) - before, 1))
+    return spent
+
+
+def case_huge_paste(s):
+    """The review of the answer path pasted 40 MiB of `a` four times and pressed Enter: the note took all of it, the
+    window's thread copied it, and the host kept an answer that it could not send back. A note holds at most 1 MiB:
+    each paste is refused, in a few ms of the window's thread, and says so, and Enter puts the note as typed on the
+    wire within 50 ms."""
+    run, pid = s.run, s.proc.pid
+    clipboard_owner(s, HUGE_PASTE)
+    run.keys("h")
+    run.look("01-drawer", ASKS)
+    run.keys("Down", "Down", "a")
+    run.look("02-note", ASKS, focused=2, picked=-1, note=True, typing=True, written=False)
+    run.type("kept")
+    spent = dict(pastes=huge_pastes(s))
+    require(max(spent["pastes"]) <= HUGE_UI_MS, f"the window's thread took {spent['pastes']} ms for 40 MiB pastes")
+    run.look("03-too-long-to-paste", ASKS, focused=2, picked=-1, note=True, typing=True, written=True, error=True)
+    before = ui_cpu_ms(pid)
+    pressed = time.monotonic()
+    s.window.xdo("key", "Return")
+    while not run.updates():
+        require(time.monotonic() < pressed + 5, "the answer never reached the wire")
+        time.sleep(0.001)
+    wire_ms = elapsed(pressed)
+    spent["enter"] = round(ui_cpu_ms(pid) - before, 1)
+    run.exact(run.updates()[0], "obj_note", 1, note="kept")
+    run.answered("obj_note", note="kept")
+    require(spent["enter"] <= HUGE_UI_MS, f"the window's thread took {spent['enter']} ms for Enter")
+    require(wire_ms <= HUGE_WIRE_MS, f"Enter took {wire_ms} ms to put the answer on the wire")
+    return dict(paste_bytes=len(HUGE_PASTE), pastes=HUGE_PASTES, ui_cpu_ms=spent, enter_to_wire_ms=wire_ms)
+
+
+def case_huge_paste_offline(s):
+    """As in huge_paste, once the connection has ended: the review of the answer path found Enter taking 80 ms of the
+    window's thread to copy four such pastes into an answer that could not go. Each paste is refused and Enter says
+    that nothing was sent, each in a few ms of the window's thread."""
+    run, pid = s.run, s.proc.pid
+    clipboard_owner(s, HUGE_PASTE)
+    run.keys("h")
+    run.look("01-drawer", ASKS)
+    run.keys("Down", "Down", "a")
+    run.look("02-note", ASKS, focused=2, picked=-1, note=True, typing=True, written=False)
+    run.type("offline")
+    s.wire.disconnect()
+    run.look("03-disconnected", ASKS, focused=2, picked=-1, note=True, typing=True, written=True, stale=True)
+    spent = dict(pastes=huge_pastes(s))
+    before = ui_cpu_ms(pid)
+    run.keys("Return")
+    time.sleep(SETTLE_S)
+    spent["enter"] = round(ui_cpu_ms(pid) - before, 1)
+    require(max(spent["pastes"]) <= HUGE_UI_MS and spent["enter"] <= HUGE_UI_MS,
+            f"the window's thread took {spent} ms for 40 MiB pastes and Enter, disconnected")
+    run.look("04-not-sent", ASKS, focused=2, picked=-1, note=True, typing=True, written=True, error=True, stale=True)
+    run.settled(0)
+    run.unanswered("obj_note", "open")
+    # Out of the note and the drawer, so that `q` quits.
+    run.keys("Escape", "Escape")
+    return dict(paste_bytes=len(HUGE_PASTE), pastes=HUGE_PASTES, ui_cpu_ms=spent)
+
+
+def case_too_large(s):
+    """The review of the answer path sent the host an answer with 40 MiB of note: it kept it, then ended the viewer's
+    connection rather than send it the question, and every read of the board after. The host refuses it with
+    `too_large` before it changes anything: the board is as it was, the viewer stays connected and reads it, and a
+    short note then answers the question."""
+    run = s.run
+    run.keys("h")
+    run.look("01-drawer", ASKS)
+    before = rpc(s.endpoint, "board.get", board=s.board)
+    reply = reply_to(s.endpoint, "object.update", id="obj_note", rev=1,
+                     props=dict(status="answered", answer=dict(note=HUGE_PASTE)))
+    require(reply is not None, "easld ended the connection rather than answer a 40 MiB note")
+    require(reply.get("ok") is False and reply["error"]["code"] == "too_large",
+            f"easld answered a 40 MiB note with {str(reply)[:400]}")
+    after = rpc(s.endpoint, "board.get", board=s.board)
+    require((after["revision"], after["objects"]) == (before["revision"], before["objects"]),
+            "the refused update changed the board")
+
+    def reads():
+        return len([1 for _, kind, payload in s.wire.records()
+                    if kind == "reply" and "objects" in payload.get("result", {})])
+
+    read = reads()
+    rpc(s.endpoint, "object.update", id="obj_builder", frame=dict(x=40))
+    until("the viewer reads the board again", s.proc, lambda: require(reads() > read, "not yet"))
+    run.look("02-still-connected", ASKS)
+    require(len([1 for _, kind, _ in s.wire.records() if kind == "connect"]) == 1, "the viewer reconnected")
+    run.keys("Down", "Down", "a")
+    run.type("short")
+    run.keys("Return")
+    run.answered("obj_note", note="short")
+    run.exact(run.await_updates(1)[0], "obj_note", 1, note="short")
+    return dict(refused=reply["error"])
+
+
+def case_abandoned_paste(s):
+    """A paste that waits on a stopped clipboard owner, in a note then left, gives up its read at once. Another ask's
+    paste, once another program owns the clipboard, reads it anew and lands that program's text at once; and the stopped
+    owner's text, when it goes on, lands nowhere."""
+    run, pid = s.run, s.proc.pid
+    old, resume = clipboard_owner(s, "old-selection", "old-owner")
+    run.keys("h")
+    run.look("01-drawer", ASKS)
+    run.keys("Down", "Down", "a")
+    run.look("02-note", ASKS, focused=2, picked=-1, note=True, typing=True, written=False)
+    before = handles(pid)
+    os.kill(old.pid, signal.SIGSTOP)
+    run.keys("ctrl+v")
+    time.sleep(SETTLE_S)
+    reading = handles(pid)
+    run.keys("Escape")
+    run.look("03-left-the-note", ASKS, focused=2, picked=-1, note=True, typing=False, written=False)
+    left = handles(pid)
+    run.keys("Down", "a", "Tab")
+    run.look("04-another-note", ASKS, focused=3, picked=-1, note=True, typing=True, written=False)
+    clipboard_owner(s, "new-selection", "new-owner")
+    asked = time.monotonic()
+    run.keys("ctrl+v")
+
+    def landed():
+        field = drawer_state(s.window, s.window.capture())["note"]
+        require(field is not None and field["ink"] >= 10, "not yet")
+        return elapsed(asked)
+
+    try:
+        landed_ms = until("the new owner's text", s.proc, landed, timeout=0.8)
+    except AssertionError:
+        landed_ms = None
+    # The stopped owner goes on, and hands its text to the read that was asked of it.
+    resume()
+    time.sleep(0.5)
+    run.look("05-pasted", ASKS, focused=3, picked=-1, note=True, typing=True, written=True)
+    run.keys("Return")
+    run.answered("obj_both", note="new-selection")
+    run.exact(run.await_updates(1)[0], "obj_both", 1, note="new-selection")
+    require(landed_ms is not None, "the new owner's text waited for the read asked of the stopped owner")
+    require(all(now - then <= PASTE_HANDLES for now, then in zip(reading, before)),
+            f"a paste took threads and descriptors from {before} to {reading}")
+    require(all(now <= then for now, then in zip(left, before)),
+            f"the read for the note that was left still held threads and descriptors: {left}, against {before}")
+    until("the new owner's read ends", s.proc, lambda: require(
+        all(now <= then for now, then in zip(handles(pid), before)), "not yet"))
+    return dict(landed_ms=landed_ms, threads_fds=dict(before=before, reading=reading, left=left, after=handles(pid)))
+
+
+def case_note(s):
+    """Before an answer starts, the highlighted ask shows its note, and a click there starts one that types into it:
+    an ask without options, and an ask with them, whose note alone answers it."""
+    run = s.run
+    run.keys("h")
+    run.look("01-drawer", ASKS)
+    run.keys("Down", "Down")
+    run.look("02-an-ask-without-options", ASKS, focused=2, typing=False, written=False)
+    run.click_note()
+    run.look("03-a-click-types-into-its-note", ASKS, focused=2, picked=-1, note=True, typing=True)
+    run.type("named by mouse")
+    run.keys("Return")
+    run.answered("obj_note", note="named by mouse")
+    run.look("04-an-ask-with-options", ASKS - 1, focused=2, typing=False, written=False)
+    run.click_note()
+    run.look("05-a-click-types-into-its-note", ASKS - 1, focused=2, picked=-1, note=True, typing=True)
+    run.type("just a note")
+    run.keys("Return")
+    run.answered("obj_both", note="just a note")
+    run.exact(run.await_updates(2)[1], "obj_both", 1, note="just a note")
+
+
+def case_digits(s):
+    """While an ask's options are chosen, every digit is the answer's: one past its last option neither picks nor
+    zooms."""
+    run = s.run
+    run.keys("h")
+    run.look("01-drawer", ASKS)
+    run.keys("Down")
+    run.look("02-badge", ASKS, focused=1)
+    run.keys("a")
+    before = run.look("03-a-picks-the-recommended", ASKS, focused=1, picked=1)
+    run.keys("3", "4", "9")
+    time.sleep(0.4)
+    after = run.look("04-digits-past-the-options", ASKS, focused=1, picked=1)
+    board_area = (0, 0, run.left(), s.window.canvas_height)
+    require(ImageChops.difference(before.crop(board_area), after.crop(board_area)).getbbox() is None,
+            "a digit past the options changed the board's zoom")
+    run.keys("1")
+    run.look("05-a-digit-picks", ASKS, focused=1, picked=0)
+    run.keys("Return")
+    run.answered("obj_badge", option="accent")
+    run.exact(run.await_updates(1)[0], "obj_badge", 1, option="accent")
+
+
+# A case for each finding of a review of the answer path, by the name `--answer-case` takes.
+ANSWER_CASES = dict(cancel=case_cancel, cancel_context=case_cancel_context, footer=case_footer, review=case_review,
+                    held=case_held, double=case_double, double_scrolled=case_double_scrolled, leave=case_leave,
+                    queued=case_queued, closed=case_closed, closed_six=case_closed_six, reopened=case_reopened,
+                    reopened_sent=case_reopened_sent, reopened_draft=case_reopened_draft,
+                    reopened_race=case_reopened_race, other_board=case_other_board, conflict=case_conflict,
+                    restored=case_restored, paste=case_paste, abandoned_paste=case_abandoned_paste, order=case_order,
+                    long_paste=case_long_paste, huge_paste=case_huge_paste,
+                    huge_paste_offline=case_huge_paste_offline, too_large=case_too_large, note=case_note,
+                    digits=case_digits)
 
 
 PERF_SEED = 600
@@ -3612,16 +5263,28 @@ def run():
     modes.add_argument("--drawer", action="store_true", help="replay the Needs-you drawer journey instead")
     modes.add_argument("--perf", action="store_true", help="measure a 600-object pan and zoom against its budget")
     modes.add_argument("--ssh", action="store_true", help="open the board with --ssh through a fake ssh relay instead")
+    modes.add_argument("--answer", action="store_true",
+                       help="answer open asks from the drawer, over a socket and over --ssh, instead")
+    parser.add_argument("--answer-case", action="append", choices=list(ANSWER_CASES),
+                        help="with --answer, run only this case, in its own host and viewer; repeatable")
     args = parser.parse_args()
     for flag in ("viewer", "easld", "out"):
         if not getattr(args, flag).is_absolute():
             parser.error(f"--{flag} must be an absolute path")
+    if args.answer_case and not args.answer:
+        parser.error("--answer-case goes only with --answer")
     isolate()
     if args.capture_set:
         run_capture_set(args)
         return
     if args.perf:
         record(args, prove_perf, "600-object pan and zoom budget", {"ok": False}, "manifest.json")
+        return
+    if args.answer:
+        def answers(*proof):
+            prove_answers(*proof, cases=args.answer_case)
+
+        record(args, answers, "drawer ask-answer journeys", {"ok": False, "frames": {}, "answers": {}}, "receipt.json")
         return
     proof, done = ((prove_drawer, "Needs-you drawer journey") if args.drawer
                    else (prove_ssh, "ssh relay journey") if args.ssh

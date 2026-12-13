@@ -2266,6 +2266,8 @@ func fromTerminal(messages []map[string]any) int {
 func TestConcurrentPollsOfManyLongLabelsAllAnswer(t *testing.T) {
 	f := newFixture(t)
 	other, _ := f.openBoard("other")
+	// Past what a board.get can carry, as only a board file written elsewhere brings it.
+	f.unlimited(other)
 	hosts := make([]string, 6)
 	for h := range hosts {
 		hosts[h] = f.namedTerminal("", "")
@@ -2360,6 +2362,8 @@ func TestHugeNamesDifferingAtTheEndAreToldApartOffTheLock(t *testing.T) {
 	host := f.namedTerminal("", "")
 	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
 	other, _ := f.openBoard("other")
+	// Past what a board.get can carry, as only a board file written elsewhere brings it.
+	f.unlimited(other)
 	name := func(i int) string {
 		suffix := ""
 		for bit := range 4 {
@@ -2462,6 +2466,8 @@ func TestASenderRenamedOnEveryReadStopsAtTheRetryLimit(t *testing.T) {
 // poll holds the lock under 20 ms.
 func TestDroppingOversizedMessagesNeverAddressesTheReceiver(t *testing.T) {
 	f := newFixture(t)
+	// Past what a board.get can carry, as only a board file written elsewhere brings it.
+	f.unlimited(f.board.ID())
 	host := f.namedTerminal("", "")
 	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
 	other, _ := f.openBoard("other")
@@ -3101,6 +3107,8 @@ func TestABranchCodeMentionsWorktreeIsReadOutsideTheRegistryLock(t *testing.T) {
 // under 20 ms.
 func TestAMentionedQuestionPastABatchIsDroppedUnbuilt(t *testing.T) {
 	f := newFixture(t)
+	// Past what a board.get can carry, as only a board file written elsewhere brings it.
+	f.unlimited(f.board.ID())
 	host := f.namedTerminal("", "")
 	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
 	asked := f.ask(nil)["id"].(string)
@@ -3349,7 +3357,10 @@ func TestAPeerReplacedOnEveryReadStopsAtTheRetryLimit(t *testing.T) {
 }
 
 // bigBoard opens a board named name holding objects, written as its board file first (made
-// one by one, they would take minutes), and is its id; the garbage that leaves is collected.
+// one by one, they would take minutes), and is its id; the garbage that leaves is collected. A
+// board past the line easld can send isn't opened (board.open refuses it): it opens with the
+// registry's line lifted, then holds its own line as easld's boards do, which a test that
+// measures a lock's hold lifts (unlimited).
 func bigBoard(f *fixture, name string, objects []model.Object) string {
 	f.t.Helper()
 	root := filepath.Join(f.t.TempDir(), name)
@@ -3368,7 +3379,15 @@ func bigBoard(f *fixture, name string, objects []model.Object) string {
 	if err := os.WriteFile(f.router.reg.Store.Path(id), data, 0o644); err != nil {
 		f.t.Fatal(err)
 	}
+	f.router.reg.Mu.Lock()
+	line := f.router.reg.MaxLine
+	f.router.reg.MaxLine = 0
+	f.router.reg.Mu.Unlock()
 	opened := f.result("board.open", map[string]any{"root": root})["board"].(string)
+	f.router.reg.Mu.Lock()
+	f.router.reg.MaxLine = line
+	f.router.reg.Mu.Unlock()
+	f.limited(opened, line)
 	// The file's decoding leaves garbage a collection would make a poll's lock hold wait out.
 	runtime.GC()
 	return opened
@@ -3410,6 +3429,9 @@ func TestASelectionRendersWithoutCopyingTheBoard(t *testing.T) {
 	}
 	shapes = append(shapes, model.Object{ID: "obj_host", Type: model.Terminal, Frame: model.Frame{W: 600, H: 400}, Props: map[string]any{}})
 	id := bigBoard(f, "shapes", shapes)
+	// Its board.get is a 54 MB line, past any easld can send, which the report grows: let through
+	// (Board.MaxLine), as what is measured here is the poll's hold of the lock.
+	f.unlimited(id)
 	f.result("agent.report", map[string]any{"tile": "obj_host", "kind": "omp", "state": "idle", "protocol": 1.0})
 	f.router.reg.Mu.Lock()
 	b, _ := f.router.reg.Board(id)

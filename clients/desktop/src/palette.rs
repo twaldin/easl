@@ -44,9 +44,10 @@ pub(crate) const MUTED: u32 = gray(0xa3);
 
 /// Selection, the recommended option, context that leads to a tile, and the Needs-you count.
 pub(crate) const ACCENT: u32 = 0xa4c9ff;
-/// A view that no longer follows the host.
+/// What no longer matches the host: a view that no longer follows it, and an answer composed for
+/// a question that it has since changed.
 pub(crate) const STALE: u32 = 0xffb340;
-/// A board that could not be read: the notice's title and edge.
+/// A board that could not be read, on its notice's title and edge, and an answer that failed.
 pub(crate) const ERROR: u32 = 0xff6961;
 /// Behind the notice for a board that could not be read.
 pub(crate) const ERROR_SURFACE: u32 = 0x2b1414;
@@ -125,7 +126,14 @@ mod tests {
         let pairs = surfaces
             .iter()
             .flat_map(|&surface| [INK, MUTED, ACCENT].map(|ink| (ink, surface)))
-            .chain([(STALE, PANEL), (ERROR, PANEL), (ERROR, ERROR_SURFACE)]);
+            .chain([
+                (STALE, PANEL),
+                // An answer's notice and failure sit on its highlighted row.
+                (STALE, HIGHLIGHT),
+                (ERROR, PANEL),
+                (ERROR, HIGHLIGHT),
+                (ERROR, ERROR_SURFACE),
+            ]);
         for (ink, surface) in pairs {
             let ratio = contrast(ink, surface);
             assert!(

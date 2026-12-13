@@ -1,6 +1,9 @@
 #![cfg(unix)]
 
-use easl_desktop::{BoardUpdate, Link, Scene, TransportError, follow_board};
+use easl_desktop::{
+    Answer, Answered, Answers, BoardUpdate, Link, Scene, TransportError, answer_channel,
+    follow_board,
+};
 use serde_json::{Value, json};
 use smol::{
     Task, Timer,
@@ -20,6 +23,7 @@ use std::{
 
 const BOARD: &str = "brd_live";
 const GET_ID: &str = "easl-viewer-board";
+const ANSWER_ID: &str = "easl-viewer-answer";
 
 struct SocketDir(PathBuf);
 
@@ -118,6 +122,28 @@ impl Peer {
         .await;
     }
 
+    /// The one `object.update` that writes an answer, as the host receives it.
+    async fn expect_answer(&mut self) -> Value {
+        let request = self.read().await;
+        assert_eq!(request["id"], ANSWER_ID);
+        assert_eq!(request["method"], "object.update");
+        request
+    }
+
+    async fn answered(&mut self, id: &str, rev: u64) {
+        self.send(json!({"id": ANSWER_ID, "ok": true, "result": {"object": {
+            "id": id, "type": "question", "rev": rev, "props": {"status": "answered"}
+        }}}))
+        .await;
+    }
+
+    async fn refuse_answer(&mut self, code: &str, message: &str) {
+        self.send(json!({"id": ANSWER_ID, "ok": false, "error": {
+            "code": code, "message": message
+        }}))
+        .await;
+    }
+
     async fn expect_quiet(&mut self) {
         future::or(
             async {
@@ -160,11 +186,26 @@ async fn follow(
     Receiver<BoardUpdate>,
     Task<Result<(), TransportError>>,
 ) {
+    let (peer, updates, _answers, worker) = follow_answering(listener, path).await;
+    (peer, updates, worker)
+}
+
+/// A link that can answer. [`follow`] drops its answers, as a viewer with nothing to answer would.
+async fn follow_answering(
+    listener: &UnixListener,
+    path: &Path,
+) -> (
+    Peer,
+    Receiver<BoardUpdate>,
+    Answers,
+    Task<Result<(), TransportError>>,
+) {
     let (tx, rx) = smol::channel::bounded(4);
+    let (answers, requests) = answer_channel();
     let link = Link::Socket(path.to_owned());
-    let worker = smol::spawn(async move { follow_board(&link, BOARD, tx).await });
+    let worker = smol::spawn(async move { follow_board(&link, BOARD, tx, requests).await });
     let (stream, _) = listener.accept().await.unwrap();
-    (Peer(BufReader::new(stream)), rx, worker)
+    (Peer(BufReader::new(stream)), rx, answers, worker)
 }
 
 fn within_deadline(scenario: impl Future<Output = ()>) {
@@ -452,8 +493,9 @@ fn rejects_a_snapshot_for_another_board_without_publishing_it() {
 #[test]
 fn rejects_an_empty_board_instead_of_subscribing_to_every_board() {
     let (tx, _rx) = smol::channel::bounded(1);
+    let (_answers, requests) = answer_channel();
     assert!(matches!(
-        smol::block_on(follow_board(&Link::Socket("/".into()), "", tx)),
+        smol::block_on(follow_board(&Link::Socket("/".into()), "", tx, requests)),
         Err(TransportError::InvalidBoard)
     ));
 }
@@ -511,6 +553,842 @@ fn each_sample_and_a_retry_rebuild_open_asks_without_extra_requests() {
         .await;
         assert_eq!(open_asks(&updates).await, ["obj_c"]);
         peer.expect_quiet().await;
+        drop(updates);
+        worker.await.unwrap();
+    });
+}
+
+fn ask(id: &str, rev: u64, status: &str) -> Value {
+    json!({"id": id, "type": "question", "frame": {"x": 0, "y": 0, "w": 460, "h": 244}, "z": 1,
+           "rev": rev, "props": {"question": "Ship it?", "status": status, "options": [
+               {"id": "now", "label": "Ship now"}, {"id": "later", "label": "Later"}]}})
+}
+
+async fn load_ask(peer: &mut Peer, updates: &Receiver<BoardUpdate>) {
+    peer.subscribe().await;
+    peer.expect_get().await;
+    peer.send(json!({"id": GET_ID, "ok": true, "result": {
+        "board": BOARD, "root": "/fixture", "revision": 5, "objects": [ask("obj_a", 3, "open")]
+    }}))
+    .await;
+    let scene = next_scene(updates).await;
+    assert_eq!(
+        scene
+            .asks
+            .iter()
+            .map(|ask| (&*ask.id, ask.rev))
+            .collect::<Vec<_>>(),
+        [("obj_a", 3)]
+    );
+}
+
+fn pick(option: &str) -> Answer {
+    Answer {
+        ask: "obj_a".into(),
+        rev: 3,
+        option: Some(option.into()),
+        note: None,
+        epoch: 0,
+    }
+}
+
+#[test]
+fn an_answer_is_one_object_update_that_the_board_then_shows() {
+    let (_dir, path, listener) = listen();
+    within_deadline(async {
+        let (mut peer, updates, answers, worker) = follow_answering(&listener, &path).await;
+        load_ask(&mut peer, &updates).await;
+        peer.expect_quiet().await;
+
+        let submitted = smol::spawn(async move { answers.submit(pick("later")).await });
+        // The exact API v2 request: the user is the host's default actor, so there is no caller,
+        // and a host that names no opening of the board is sent no board and no opening.
+        let request = peer.expect_answer().await;
+        assert_eq!(
+            request,
+            json!({"id": ANSWER_ID, "method": "object.update", "params": {
+                "id": "obj_a", "rev": 3,
+                "props": {"status": "answered", "answer": {"option": "later"}}
+            }})
+        );
+        // The host's event can precede its reply; both are read.
+        peer.event("object.updated", BOARD).await;
+        peer.answered("obj_a", 4).await;
+        assert_eq!(
+            submitted.await.unwrap(),
+            Answered {
+                ask: "obj_a".into(),
+                rev: 4
+            }
+        );
+        // One refresh for the event and the answer together, and the ask has left.
+        peer.expect_get().await;
+        peer.send(json!({"id": GET_ID, "ok": true, "result": {
+            "board": BOARD, "root": "/fixture", "revision": 6, "objects": [ask("obj_a", 4, "answered")]
+        }}))
+        .await;
+        assert!(next_scene(&updates).await.asks.is_empty());
+        peer.expect_quiet().await;
+        drop(updates);
+        worker.await.unwrap();
+    });
+}
+
+#[test]
+fn an_answer_reads_the_board_again_even_without_the_hosts_event() {
+    let (_dir, path, listener) = listen();
+    within_deadline(async {
+        let (mut peer, updates, answers, worker) = follow_answering(&listener, &path).await;
+        load_ask(&mut peer, &updates).await;
+        let submitted = smol::spawn(async move { answers.submit(pick("now")).await });
+        peer.expect_answer().await;
+        peer.answered("obj_a", 4).await;
+        submitted.await.unwrap();
+        peer.expect_get().await;
+        peer.snapshot("brd_live", 6, false).await;
+        assert!(next_scene(&updates).await.asks.is_empty());
+        drop(updates);
+        worker.await.unwrap();
+    });
+}
+
+#[test]
+fn a_note_and_an_option_travel_together_and_an_empty_answer_never_leaves() {
+    let (_dir, path, listener) = listen();
+    within_deadline(async {
+        let (mut peer, updates, answers, worker) = follow_answering(&listener, &path).await;
+        load_ask(&mut peer, &updates).await;
+
+        let nothing = Answer {
+            option: None,
+            note: None,
+            ..pick("")
+        };
+        assert!(matches!(
+            answers.submit(nothing).await,
+            Err(TransportError::EmptyAnswer)
+        ));
+        peer.expect_quiet().await;
+
+        let both = Answer {
+            note: Some("after the \"freeze\"\nplease".into()),
+            ..pick("later")
+        };
+        let note_only = Answer {
+            option: None,
+            note: Some("neither".into()),
+            ..pick("")
+        };
+        let first = smol::spawn({
+            let answers = answers.clone();
+            async move { answers.submit(both).await }
+        });
+        let request = peer.expect_answer().await;
+        assert_eq!(
+            request["params"]["props"],
+            json!({"status": "answered", "answer": {
+                "option": "later", "note": "after the \"freeze\"\nplease"
+            }})
+        );
+        peer.answered("obj_a", 4).await;
+        first.await.unwrap();
+        peer.expect_get().await;
+        peer.snapshot("brd_live", 6, false).await;
+        next_scene(&updates).await;
+
+        let second = smol::spawn(async move { answers.submit(note_only).await });
+        let request = peer.expect_answer().await;
+        assert_eq!(
+            request["params"]["props"],
+            json!({"status": "answered", "answer": {"note": "neither"}})
+        );
+        peer.answered("obj_a", 5).await;
+        second.await.unwrap();
+        drop(updates);
+        worker.await.unwrap();
+    });
+}
+
+#[test]
+fn a_host_refusal_reaches_the_answer_and_leaves_the_link_following() {
+    let (_dir, path, listener) = listen();
+    within_deadline(async {
+        let (mut peer, updates, answers, worker) = follow_answering(&listener, &path).await;
+        load_ask(&mut peer, &updates).await;
+        for (code, message, stale) in [
+            (
+                "invalid_params",
+                "question obj_a is answered: only archived, keep, and archiveAfter can change",
+                true,
+            ),
+            (
+                "invalid_params",
+                "question obj_a is expired: only archived, keep, and archiveAfter can change",
+                true,
+            ),
+            (
+                "conflict",
+                "rev mismatch on update; re-read and retry",
+                true,
+            ),
+            ("not_found", "object obj_a", true),
+            (
+                "invalid_params",
+                "answer.option \"nope\" is not an option (now, later)",
+                true,
+            ),
+            ("unavailable", "app not running", false),
+        ] {
+            let attempt = smol::spawn({
+                let answers = answers.clone();
+                async move { answers.submit(pick("now")).await }
+            });
+            peer.expect_answer().await;
+            peer.refuse_answer(code, message).await;
+            match attempt.await {
+                Err(TransportError::Server {
+                    code: got,
+                    message: said,
+                }) => assert_eq!((got.as_str(), said.as_str()), (code, message)),
+                other => panic!("expected the host's refusal, got {other:?}"),
+            }
+            // A refusal over the ask's state means the board it was answered from is not the
+            // host's, and the board is read again; the same board publishes nothing.
+            if stale {
+                peer.expect_get().await;
+                peer.snapshot("brd_live", 5, false).await;
+            }
+        }
+        // The same link still follows the board, and nothing else was written.
+        peer.event("object.updated", BOARD).await;
+        peer.expect_get().await;
+        peer.snapshot("brd_live", 6, false).await;
+        next_scene(&updates).await;
+        peer.expect_quiet().await;
+        drop(updates);
+        worker.await.unwrap();
+    });
+}
+
+#[test]
+fn a_stale_refusal_reads_the_board_again_and_the_retry_names_the_revision_it_shows() {
+    let (_dir, path, listener) = listen();
+    within_deadline(async {
+        let (mut peer, updates, answers, worker) = follow_answering(&listener, &path).await;
+        load_ask(&mut peer, &updates).await;
+        let first = smol::spawn({
+            let answers = answers.clone();
+            async move { answers.submit(pick("now")).await }
+        });
+        peer.expect_answer().await;
+        peer.refuse_answer("conflict", "rev mismatch on update; re-read and retry")
+            .await;
+        assert!(matches!(
+            first.await,
+            Err(TransportError::Server { code, .. }) if code == "conflict"
+        ));
+        // No event announced the edit that the host refused the answer over: the refusal itself
+        // reads the board, which shows the question's new revision.
+        peer.expect_get().await;
+        peer.send(json!({"id": GET_ID, "ok": true, "result": {
+            "board": BOARD, "root": "/fixture", "revision": 6, "objects": [ask("obj_a", 4, "open")]
+        }}))
+        .await;
+        assert_eq!(next_scene(&updates).await.asks[0].rev, 4);
+        let retry = smol::spawn(async move {
+            answers
+                .submit(Answer {
+                    rev: 4,
+                    ..pick("now")
+                })
+                .await
+        });
+        let request = peer.expect_answer().await;
+        assert_eq!(request["params"]["rev"], 4);
+        peer.answered("obj_a", 5).await;
+        assert_eq!(retry.await.unwrap().rev, 5);
+        drop(updates);
+        worker.await.unwrap();
+    });
+}
+
+#[test]
+fn answers_still_queued_when_the_link_ends_are_unsent_not_left_waiting() {
+    // The link fails, or the viewer drops it to reconnect.
+    for fails in [true, false] {
+        let (_dir, path, listener) = listen();
+        within_deadline(async {
+            let (mut peer, updates, answers, worker) = follow_answering(&listener, &path).await;
+            load_ask(&mut peer, &updates).await;
+            // A read is in flight, so the answer waits its turn behind it.
+            peer.event("object.updated", BOARD).await;
+            peer.expect_get().await;
+            let mut queued = Box::pin(answers.submit(pick("now")));
+            assert!(future::poll_once(&mut queued).await.is_none());
+            if fails {
+                drop(peer);
+                assert!(worker.await.is_err());
+            } else {
+                drop(updates);
+                worker.await.unwrap();
+            }
+            // A surviving sender keeps the queue open, and the answer resolves all the same.
+            assert!(matches!(queued.await, Err(TransportError::Unsent)));
+            assert!(matches!(
+                answers.submit(pick("now")).await,
+                Err(TransportError::Unsent)
+            ));
+        });
+    }
+}
+
+#[test]
+fn an_answer_waiting_its_turn_is_not_written_to_a_board_that_closed_meanwhile() {
+    let (_dir, path, listener) = listen();
+    within_deadline(async {
+        let (mut peer, updates, answers, worker) = follow_answering(&listener, &path).await;
+        load_ask(&mut peer, &updates).await;
+        peer.event("object.updated", BOARD).await;
+        peer.expect_get().await;
+        let mut queued = Box::pin(answers.submit(pick("now")));
+        assert!(future::poll_once(&mut queued).await.is_none());
+        // The host closes the board, then replies to the read it took before.
+        peer.event("board.closed", BOARD).await;
+        assert!(matches!(updates.recv().await.unwrap(), BoardUpdate::Closed));
+        peer.snapshot(BOARD, 6, false).await;
+        assert!(matches!(queued.await, Err(TransportError::Unsent)));
+        peer.expect_quiet().await;
+
+        // Once the board reopens, answers composed in it go out again.
+        peer.event("board.opened", BOARD).await;
+        peer.expect_get().await;
+        peer.send(json!({"id": GET_ID, "ok": true, "result": {
+            "board": BOARD, "root": "/fixture", "revision": 7, "objects": [ask("obj_a", 3, "open")]
+        }}))
+        .await;
+        let epoch = next_scene(&updates).await.epoch;
+        let retry = smol::spawn(async move {
+            answers
+                .submit(Answer {
+                    epoch,
+                    ..pick("now")
+                })
+                .await
+        });
+        peer.expect_answer().await;
+        peer.answered("obj_a", 4).await;
+        retry.await.unwrap();
+        drop(updates);
+        worker.await.unwrap();
+    });
+}
+
+#[test]
+fn every_answer_waiting_its_turn_when_the_board_closes_is_unsent_at_once() {
+    let (_dir, path, listener) = listen();
+    within_deadline(async {
+        let (mut peer, updates, answers, worker) = follow_answering(&listener, &path).await;
+        load_ask(&mut peer, &updates).await;
+        // A read is in flight, and the host holds its reply: six answers wait their turn behind it,
+        // more than a queue with room for four would take.
+        peer.event("object.updated", BOARD).await;
+        peer.expect_get().await;
+        let waiting: Vec<_> = (0..6)
+            .map(|n| {
+                let answers = answers.clone();
+                smol::spawn(async move {
+                    answers
+                        .submit(Answer {
+                            ask: format!("obj_{n}"),
+                            ..pick("now")
+                        })
+                        .await
+                })
+            })
+            .collect();
+        Timer::after(Duration::from_millis(50)).await;
+        // The host closes the board, and still holds the read.
+        peer.event("board.closed", BOARD).await;
+        assert!(matches!(updates.recv().await.unwrap(), BoardUpdate::Closed));
+        let closed = Instant::now();
+        for (n, answer) in waiting.into_iter().enumerate() {
+            let outcome = future::or(async { Some(answer.await) }, async {
+                Timer::at(closed + Duration::from_millis(250)).await;
+                None
+            })
+            .await;
+            assert!(
+                matches!(outcome, Some(Err(TransportError::Unsent))),
+                "answer {n} after the close: {outcome:?}"
+            );
+        }
+        // Once the read comes, nothing is written.
+        peer.snapshot(BOARD, 6, false).await;
+        peer.expect_quiet().await;
+        drop(updates);
+        worker.await.unwrap();
+    });
+}
+
+#[test]
+fn an_answer_from_before_the_board_closed_is_never_written_to_the_board_that_reopens() {
+    let (_dir, path, listener) = listen();
+    within_deadline(async {
+        let (mut peer, updates, answers, worker) = follow_answering(&listener, &path).await;
+        load_ask(&mut peer, &updates).await;
+        peer.event("object.updated", BOARD).await;
+        peer.expect_get().await;
+        let mut queued = Box::pin(answers.submit(pick("now")));
+        assert!(future::poll_once(&mut queued).await.is_none());
+        // The host closes the board, restores another question with the same ID and revision,
+        // and opens it again, all before it replies to the read it took first.
+        peer.event("board.closed", BOARD).await;
+        assert!(matches!(updates.recv().await.unwrap(), BoardUpdate::Closed));
+        peer.event("board.opened", BOARD).await;
+        peer.snapshot(BOARD, 6, false).await;
+        peer.expect_get().await;
+        peer.send(json!({"id": GET_ID, "ok": true, "result": {
+            "board": BOARD, "root": "/fixture", "revision": 2, "objects": [ask("obj_a", 3, "open")]
+        }}))
+        .await;
+        let reopened = next_scene(&updates).await;
+        assert_eq!(reopened.asks[0].rev, 3);
+        assert_ne!(
+            reopened.epoch, 0,
+            "the board that reopened is another opening"
+        );
+        // The answer that waited went unsent when the board closed, and nothing reaches the host.
+        peer.expect_quiet().await;
+        assert!(matches!(queued.await, Err(TransportError::Unsent)));
+        // Nor does one composed before the close that comes only now.
+        assert!(matches!(
+            answers.submit(pick("now")).await,
+            Err(TransportError::Unsent)
+        ));
+        peer.expect_quiet().await;
+        // One composed in the board as it reopened goes.
+        let epoch = reopened.epoch;
+        let retry = smol::spawn(async move {
+            answers
+                .submit(Answer {
+                    epoch,
+                    ..pick("now")
+                })
+                .await
+        });
+        peer.expect_answer().await;
+        peer.answered("obj_a", 4).await;
+        retry.await.unwrap();
+        drop(updates);
+        worker.await.unwrap();
+    });
+}
+
+/// The review of the answer path held the host's messages back from the viewer while the host
+/// closed the board and opened it again with the opposite question at the same ID and revision:
+/// the answer that went meanwhile answered that question. To a host that names its openings, an
+/// answer names the board and the opening that its snapshot came from, so the host itself refuses
+/// one that reaches it once the board has closed since; and that refusal, which reaches the link
+/// after the close, says that nothing was written.
+#[test]
+fn an_answer_names_its_board_and_opening_and_a_refusal_after_the_opening_ended_is_unsent() {
+    let (_dir, path, listener) = listen();
+    within_deadline(async {
+        let (mut peer, updates, answers, worker) = follow_answering(&listener, &path).await;
+        peer.subscribe().await;
+        peer.expect_get().await;
+        peer.send(json!({"id": GET_ID, "ok": true, "result": {
+            "board": BOARD, "root": "/fixture", "revision": 5, "opening": "first",
+            "objects": [ask("obj_a", 3, "open")]
+        }}))
+        .await;
+        next_scene(&updates).await;
+        let sent = smol::spawn({
+            let answers = answers.clone();
+            async move { answers.submit(pick("now")).await }
+        });
+        assert_eq!(
+            peer.expect_answer().await,
+            json!({"id": ANSWER_ID, "method": "object.update", "params": {
+                "id": "obj_a", "board": BOARD, "opening": "first", "rev": 3,
+                "props": {"status": "answered", "answer": {"option": "now"}}
+            }})
+        );
+        // The host had closed the board and opened it again before the answer reached it.
+        peer.event("board.closed", BOARD).await;
+        assert!(matches!(updates.recv().await.unwrap(), BoardUpdate::Closed));
+        peer.event("board.opened", BOARD).await;
+        peer.refuse_answer(
+            "conflict",
+            "board brd_live has closed and opened again since opening first: read it again",
+        )
+        .await;
+        assert!(matches!(sent.await, Err(TransportError::Unsent)));
+        // The board as it opened again names its new opening, which the next answer names.
+        peer.expect_get().await;
+        peer.send(json!({"id": GET_ID, "ok": true, "result": {
+            "board": BOARD, "root": "/fixture", "revision": 5, "opening": "second",
+            "objects": [ask("obj_a", 3, "open")]
+        }}))
+        .await;
+        let epoch = next_scene(&updates).await.epoch;
+        let again = smol::spawn(async move {
+            answers
+                .submit(Answer {
+                    epoch,
+                    ..pick("later")
+                })
+                .await
+        });
+        let request = peer.expect_answer().await;
+        assert_eq!(
+            (&request["params"]["board"], &request["params"]["opening"]),
+            (&json!(BOARD), &json!("second"))
+        );
+        peer.answered("obj_a", 4).await;
+        again.await.unwrap();
+        drop(updates);
+        worker.await.unwrap();
+    });
+}
+
+/// The review of the answer path held the host's lifecycle events back from the viewer while the
+/// host closed the board and opened it again: two snapshots named the openings `first` and
+/// `second`, both in the link's first opening, and an answer composed in `first` went out naming
+/// `second`. A snapshot that names another opening than the last is a new opening, whatever its
+/// revision and before the events that say so come: what was composed or queued in the last is
+/// unsent, and only an answer composed in it names it.
+#[test]
+fn a_snapshot_naming_another_opening_is_a_new_opening_before_its_events_come() {
+    let (_dir, path, listener) = listen();
+    within_deadline(async {
+        let (mut peer, updates, answers, worker) = follow_answering(&listener, &path).await;
+        let opening = |revision: u64, opening: &str| {
+            json!({"id": GET_ID, "ok": true, "result": {
+                "board": BOARD, "root": "/fixture", "revision": revision, "opening": opening,
+                "objects": [ask("obj_a", 3, "open")]
+            }})
+        };
+        peer.subscribe().await;
+        peer.expect_get().await;
+        peer.send(opening(5, "first")).await;
+        let first = next_scene(&updates).await.epoch;
+        // A read is in flight, and an answer composed in `first` waits its turn behind it.
+        peer.event("object.updated", BOARD).await;
+        peer.expect_get().await;
+        let mut queued = Box::pin(answers.submit(Answer {
+            epoch: first,
+            ..pick("now")
+        }));
+        assert!(future::poll_once(&mut queued).await.is_none());
+        // The host has closed the board and opened it again; its events have yet to come.
+        peer.send(opening(6, "second")).await;
+        let second = next_scene(&updates).await.epoch;
+        assert!(
+            second > first,
+            "the board as it opened again is another opening"
+        );
+        assert!(matches!(queued.await, Err(TransportError::Unsent)));
+        assert!(matches!(
+            answers
+                .submit(Answer {
+                    epoch: first,
+                    ..pick("now")
+                })
+                .await,
+            Err(TransportError::Unsent)
+        ));
+        peer.expect_quiet().await;
+        // An answer composed in `second` names it.
+        let sent = smol::spawn({
+            let answers = answers.clone();
+            async move {
+                answers
+                    .submit(Answer {
+                        epoch: second,
+                        ..pick("later")
+                    })
+                    .await
+            }
+        });
+        let request = peer.expect_answer().await;
+        assert_eq!(request["params"]["opening"], json!("second"));
+        peer.answered("obj_a", 4).await;
+        sent.await.unwrap();
+        // Another opening shows, though its revisions count from below the last's.
+        peer.expect_get().await;
+        peer.send(opening(2, "third")).await;
+        let third = next_scene(&updates).await;
+        assert!(third.epoch > second && third.revision == 2);
+        drop(updates);
+        worker.await.unwrap();
+    });
+}
+
+/// The review of the answer path found the link publishing the snapshot of a new opening of the
+/// board before it dropped every answer that waited its turn: an answer composed in that very
+/// snapshot, which the viewer can send as soon as it takes it, could be dropped with them as stale.
+/// Only the answers composed in an opening that has ended go unsent; one composed in the opening
+/// that the link publishes keeps its turn, and goes.
+#[test]
+fn an_answer_composed_in_the_opening_the_link_publishes_is_not_dropped_as_stale() {
+    let (_dir, path, listener) = listen();
+    within_deadline(async {
+        // A viewer that holds one update at a time, as the Follower's does.
+        let (tx, updates) = smol::channel::bounded(1);
+        let (answers, requests) = answer_channel();
+        let link = Link::Socket(path.clone());
+        let worker = smol::spawn(async move { follow_board(&link, BOARD, tx, requests).await });
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut peer = Peer(BufReader::new(stream));
+        let opening = |revision: u64, opening: &str| {
+            json!({"id": GET_ID, "ok": true, "result": {
+                "board": BOARD, "root": "/fixture", "revision": revision, "opening": opening,
+                "objects": [ask("obj_a", 3, "open")]
+            }})
+        };
+        peer.subscribe().await;
+        peer.expect_get().await;
+        peer.send(opening(5, "first")).await;
+        let first = next_scene(&updates).await.epoch;
+        // The viewer has yet to take the next snapshot of `first` when the host's snapshot of
+        // another opening comes, so the link waits to publish it.
+        peer.event("object.updated", BOARD).await;
+        peer.expect_get().await;
+        peer.send(opening(6, "first")).await;
+        peer.event("object.updated", BOARD).await;
+        peer.expect_get().await;
+        peer.send(opening(7, "second")).await;
+        Timer::after(Duration::from_millis(50)).await;
+        // An answer composed in `second` reaches the link as the viewer takes what came before it,
+        // and so as the link publishes `second`.
+        let mut sent = Box::pin(answers.submit(Answer {
+            epoch: first + 1,
+            ..pick("later")
+        }));
+        assert!(future::poll_once(&mut sent).await.is_none());
+        assert_eq!(next_scene(&updates).await.revision, 6);
+        let second = next_scene(&updates).await;
+        assert_eq!(
+            second.epoch,
+            first + 1,
+            "the board as it opened again is another opening"
+        );
+        let request = future::or(peer.expect_answer(), async {
+            panic!(
+                "the answer composed in the opening the link published was dropped: {:?}",
+                (&mut sent).await
+            )
+        })
+        .await;
+        assert_eq!(request["params"]["opening"], json!("second"));
+        peer.answered("obj_a", 4).await;
+        sent.await.unwrap();
+        drop(updates);
+        worker.await.unwrap();
+    });
+}
+
+#[test]
+fn each_opening_of_the_board_on_one_link_is_a_new_epoch() {
+    let (_dir, path, listener) = listen();
+    within_deadline(async {
+        let (mut peer, updates, answers, worker) = follow_answering(&listener, &path).await;
+        load_ask(&mut peer, &updates).await;
+        // An answer that the host records, before it closes the board and opens it restored.
+        let sent = smol::spawn({
+            let answers = answers.clone();
+            async move { answers.submit(pick("now")).await }
+        });
+        peer.expect_answer().await;
+        peer.answered("obj_a", 4).await;
+        sent.await.unwrap();
+        peer.expect_get().await;
+        peer.event("board.closed", BOARD).await;
+        assert!(matches!(updates.recv().await.unwrap(), BoardUpdate::Closed));
+        peer.event("board.opened", BOARD).await;
+        // The reply to the read that the answer asked for is from before the close: dropped.
+        peer.snapshot(BOARD, 6, false).await;
+        peer.expect_get().await;
+        peer.send(json!({"id": GET_ID, "ok": true, "result": {
+            "board": BOARD, "root": "/fixture", "revision": 5, "objects": [ask("obj_a", 3, "open")]
+        }}))
+        .await;
+        // The restored board has the ask open, in an epoch after the one the answer went in, which
+        // is how the viewer knows the answer never reached it; and it can be answered again.
+        let restored = next_scene(&updates).await;
+        assert!(restored.epoch > 0 && restored.asks[0].rev == 3);
+        let epoch = restored.epoch;
+        let again = smol::spawn(async move {
+            answers
+                .submit(Answer {
+                    epoch,
+                    ..pick("now")
+                })
+                .await
+        });
+        peer.expect_answer().await;
+        peer.answered("obj_a", 4).await;
+        again.await.unwrap();
+        drop(updates);
+        worker.await.unwrap();
+    });
+}
+
+#[test]
+fn an_answer_that_none_of_reaches_the_wire_is_unsent_not_unconfirmed() {
+    let (_dir, path, listener) = listen();
+    within_deadline(async {
+        let (mut peer, updates, answers, worker) = follow_answering(&listener, &path).await;
+        load_ask(&mut peer, &updates).await;
+        // The host stops reading: the answer's first write fails, with nothing on the wire.
+        peer.0.get_ref().shutdown(std::net::Shutdown::Read).unwrap();
+        let attempt = answers.submit(pick("now")).await;
+        assert!(
+            matches!(attempt, Err(TransportError::Unsent)),
+            "{attempt:?}"
+        );
+        assert!(matches!(
+            worker.await,
+            Err(TransportError::Io {
+                action: "object.update",
+                ..
+            })
+        ));
+    });
+}
+
+#[test]
+fn a_refusal_over_the_ask_reads_the_board_at_once_even_after_a_slow_read() {
+    let (_dir, path, listener) = listen();
+    within_deadline(async {
+        let (mut peer, updates, answers, worker) = follow_answering(&listener, &path).await;
+        peer.subscribe().await;
+        peer.expect_get().await;
+        // A slow read, after which the viewer rests a second before it reads again.
+        Timer::after(Duration::from_millis(400)).await;
+        peer.send(json!({"id": GET_ID, "ok": true, "result": {
+            "board": BOARD, "root": "/fixture", "revision": 5, "objects": [ask("obj_a", 3, "open")]
+        }}))
+        .await;
+        next_scene(&updates).await;
+        let attempt = smol::spawn(async move { answers.submit(pick("now")).await });
+        peer.expect_answer().await;
+        let refused = Instant::now();
+        peer.refuse_answer("conflict", "rev mismatch on update; re-read and retry")
+            .await;
+        // The user waits to see the ask as the host has it: the read does not rest.
+        peer.expect_get().await;
+        let waited = refused.elapsed();
+        assert!(waited < Duration::from_millis(150), "{waited:?}");
+        assert!(matches!(
+            attempt.await,
+            Err(TransportError::Server { code, .. }) if code == "conflict"
+        ));
+        drop(updates);
+        worker.await.unwrap();
+    });
+}
+
+#[test]
+fn a_link_that_fails_mid_answer_says_it_is_unconfirmed_and_ends() {
+    let (_dir, path, listener) = listen();
+    within_deadline(async {
+        let (mut peer, updates, answers, worker) = follow_answering(&listener, &path).await;
+        load_ask(&mut peer, &updates).await;
+        let attempt = smol::spawn({
+            let answers = answers.clone();
+            async move { answers.submit(pick("now")).await }
+        });
+        peer.expect_answer().await;
+        drop(peer);
+        assert!(matches!(attempt.await, Err(TransportError::Unconfirmed)));
+        assert!(worker.await.is_err());
+        // The worker is gone: nothing more is queued for a link that cannot carry it.
+        assert!(matches!(
+            answers.submit(pick("now")).await,
+            Err(TransportError::Unsent)
+        ));
+        assert!(updates.recv().await.is_err());
+    });
+}
+
+#[test]
+fn a_reply_for_another_object_or_an_unanswered_question_is_not_taken_for_the_answer() {
+    for reply in [
+        json!({"id": ANSWER_ID, "ok": true, "result": {"object": {
+            "id": "obj_other", "type": "question", "rev": 4, "props": {"status": "answered"}}}}),
+        json!({"id": ANSWER_ID, "ok": true, "result": {"object": {
+            "id": "obj_a", "type": "question", "rev": 4, "props": {"status": "open"}}}}),
+        json!({"id": ANSWER_ID, "ok": true, "result": {}}),
+        json!({"id": "another", "ok": true, "result": {}}),
+        json!({"id": ANSWER_ID, "ok": true}),
+    ] {
+        let (_dir, path, listener) = listen();
+        within_deadline(async {
+            let (mut peer, updates, answers, worker) = follow_answering(&listener, &path).await;
+            load_ask(&mut peer, &updates).await;
+            let attempt = smol::spawn(async move { answers.submit(pick("now")).await });
+            peer.expect_answer().await;
+            peer.send(reply.clone()).await;
+            assert!(
+                matches!(attempt.await, Err(TransportError::Unconfirmed)),
+                "{reply}"
+            );
+            assert!(matches!(
+                worker.await,
+                Err(TransportError::InvalidReply(_) | TransportError::Json(_))
+            ));
+        });
+    }
+}
+
+#[test]
+fn answers_queue_behind_each_other_and_each_gets_its_own_reply() {
+    let (_dir, path, listener) = listen();
+    within_deadline(async {
+        let (mut peer, updates, answers, worker) = follow_answering(&listener, &path).await;
+        load_ask(&mut peer, &updates).await;
+        let first = smol::spawn({
+            let answers = answers.clone();
+            async move { answers.submit(pick("now")).await }
+        });
+        let second = smol::spawn({
+            let answers = answers.clone();
+            async move {
+                answers
+                    .submit(Answer {
+                        ask: "obj_b".into(),
+                        rev: 7,
+                        ..pick("later")
+                    })
+                    .await
+            }
+        });
+        assert_eq!(peer.expect_answer().await["params"]["id"], "obj_a");
+        // The second waits for the first's verdict: nothing is written meanwhile.
+        peer.expect_quiet().await;
+        peer.refuse_answer("unavailable", "app not running").await;
+        assert!(matches!(first.await, Err(TransportError::Server { .. })));
+        assert_eq!(peer.expect_answer().await["params"]["id"], "obj_b");
+        peer.answered("obj_b", 8).await;
+        assert_eq!(second.await.unwrap().ask, "obj_b");
+        drop(updates);
+        worker.await.unwrap();
+    });
+}
+
+#[test]
+fn a_link_with_nobody_to_answer_keeps_following() {
+    // `follow` drops its answers, as the read-only paths do.
+    let (_dir, path, listener) = listen();
+    within_deadline(async {
+        let (mut peer, updates, worker) = follow(&listener, &path).await;
+        load_ask(&mut peer, &updates).await;
+        peer.event("object.updated", BOARD).await;
+        peer.expect_get().await;
+        peer.snapshot("brd_live", 6, false).await;
+        next_scene(&updates).await;
         drop(updates);
         worker.await.unwrap();
     });

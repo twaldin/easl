@@ -104,6 +104,33 @@ func (b *Board) deferringRefits(body func() error) error {
 	return body()
 }
 
+// refitStored fits each group to its members as a board file loads them: its frame alone, with
+// no revision, stamp or step, groups around groups after them, eight passes at most. Inside a
+// write running (Sending), each group it refits is kept to be put back.
+func (b *Board) refitStored() {
+	for range 8 {
+		changed := false
+		for _, id := range b.sortedIDs() {
+			g := b.objects[id]
+			if g.Type != model.Group {
+				continue
+			}
+			if f, ok := b.fittedFrame(g); ok && f != g.Frame && finite(f) {
+				b.touch(id)
+				was := g
+				g.Frame = f
+				b.indexed(&was, &g)
+				b.objects[id] = g
+				changed = true
+			}
+		}
+		if !changed {
+			break
+		}
+		b.edits++
+	}
+}
+
 // GroupsContaining is the groups (transitively) listing id, sorted.
 func (b *Board) GroupsContaining(id string) []string {
 	var found []string
@@ -151,9 +178,15 @@ func (b *Board) reindexKey(id string, old, new map[string]any) {
 		if len(b.keyHolders[before]) == 0 {
 			delete(b.keyHolders, before)
 		}
+		if strings.HasPrefix(before, branchKey) {
+			b.regionsLen -= valueLen(id) + 1
+		}
 	}
 	if hasAfter {
 		b.holders(after)[id] = true
+		if strings.HasPrefix(after, branchKey) {
+			b.regionsLen += valueLen(id) + 1
+		}
 	}
 }
 

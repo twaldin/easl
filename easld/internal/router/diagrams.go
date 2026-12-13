@@ -124,7 +124,7 @@ func (r *Router) awaitDiagram(w diagramWait) map[string]any {
 	defer r.reg.Mu.Unlock()
 	if !w.job.finishedAt.IsZero() && !w.job.finishedAt.After(w.until) {
 		if w.job.err != nil {
-			return errorReply(w.requestID, asFailure(w.job.err))
+			return failureReply(w.requestID, w.job.err)
 		}
 		return okReply(w.requestID, w.job.summary)
 	}
@@ -139,7 +139,8 @@ func (r *Router) computeDiagram(job *diagramJob) {
 		return
 	}
 	if failure != nil {
-		r.finishDiagram(job, failure)
+		// The client's own failure goes to the caller as await relays it, cut to the line (bounded).
+		r.finishDiagram(job, &bounded{failure, r.boardLine(job.board.ID())})
 		return
 	}
 	select {
@@ -169,7 +170,9 @@ func (r *Router) computeDiagram(job *diagramJob) {
 		r.finishDiagram(job, board.Conflict("diagram %s's computed graph has a different aim", job.id))
 		return
 	}
-	if err := b.WriteBookkeeping(job.id, map[string]any{"graph": answer["graph"]}); err != nil {
+	// Written as an API write (Board.Sending): a graph easld couldn't send is refused, and the
+	// job fails with that, its failure written in its place.
+	if err := b.Sending(func() error { return b.WriteBookkeeping(job.id, map[string]any{"graph": answer["graph"]}) }, nil); err != nil {
 		r.finishDiagram(job, err)
 		return
 	}
@@ -177,6 +180,10 @@ func (r *Router) computeDiagram(job *diagramJob) {
 	r.finishDiagram(job, nil)
 }
 
+// finishDiagram ends job with err, nil once its graph is written. A failure is written on the
+// diagram in its graph's place, as an API write (Board.Sending), while the diagram is as the job
+// read it; the caller is answered with the failure itself, a client's cut to the line (bounded),
+// whether or not its record fits: one easld couldn't send leaves the diagram as it was.
 func (r *Router) finishDiagram(job *diagramJob, err error) {
 	if r.diagrams[job.id] != job {
 		return
@@ -187,9 +194,7 @@ func (r *Router) finishDiagram(job *diagramJob, err error) {
 		object, live := job.board.Objects()[job.id]
 		if open && b == job.board && live && object.Type == model.Diagram && object.Rev == job.rev && job.spec.equal(diagramSpecOf(object.Props)) {
 			graph := failedDiagramGraph(job.spec.aim, object.Props["graph"], err.Error())
-			if writeErr := b.WriteBookkeeping(job.id, map[string]any{"graph": graph}); writeErr != nil {
-				err = writeErr
-			}
+			_ = b.Sending(func() error { return b.WriteBookkeeping(job.id, map[string]any{"graph": graph}) }, nil)
 		}
 	}
 	job.err = err

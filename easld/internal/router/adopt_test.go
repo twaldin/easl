@@ -1,6 +1,7 @@
 package router
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -10,6 +11,73 @@ import (
 
 	"github.com/twaldin/easl/easld/internal/store"
 )
+
+// The review of the repository board a merge writes found a repository board saved under another
+// name, with no file of its own and no folder board to take in, opened empty: object.create wrote
+// a new board at revision 1 to its own file, the board's note left behind in the other file, and
+// board.list listed both once the board closed. The board opens with what the other file holds,
+// at its revision, a write goes on from there, and board.list lists the board once, as its own
+// file holds it, the other file as it was.
+func TestARepositoryBoardInAnotherFileOpensWholeAndListsOnce(t *testing.T) {
+	f := newFixture(t)
+	repo := filepath.Join(t.TempDir(), "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	git(t, repo, "init", "-q", "-b", "main")
+	git(t, repo, "commit", "-q", "--allow-empty", "-m", "init")
+	commonDir := store.Containing(repo).CommonDir
+	id := store.RepoID(commonDir)
+	board, err := json.Marshal(map[string]any{"format": store.Format, "id": id, "root": store.CanonicalRoot(commonDir), "revision": 7,
+		"repo": map[string]any{"commonDir": commonDir, "worktrees": []any{}},
+		"objects": []any{map[string]any{"id": "obj_keep", "type": "note", "frame": map[string]any{"x": 0, "y": 0, "w": 200, "h": 100}, "z": 1, "rev": 4,
+			"createdBy": map[string]any{"kind": "user"}, "createdAt": "2026-10-01T12:00:00Z", "updatedAt": "2026-10-01T12:00:00Z",
+			"props": map[string]any{"markdown": "KEEP"}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	renamed := filepath.Join(f.router.reg.Store.Dir, "renamed.json")
+	if err := os.WriteFile(renamed, board, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := f.result("board.open", map[string]any{"root": repo})["board"]; got != id {
+		t.Fatalf("opened %v, want %s", got, id)
+	}
+	got := f.result("board.get", map[string]any{"board": id})
+	if objects := got["objects"].([]any); got["revision"] != 7.0 || len(objects) != 1 || objects[0].(map[string]any)["id"] != "obj_keep" {
+		t.Fatalf("board.get %v, want the renamed board's note at revision 7", got)
+	}
+	created := idOf(f.result("object.create", map[string]any{"board": id, "type": "note", "props": map[string]any{"markdown": "NEW"},
+		"frame": map[string]any{"x": 300.0, "y": 0.0, "w": 200.0, "h": 100.0}}))
+	f.result("board.close", map[string]any{"board": id})
+	f.router.reg.Flush()
+
+	var rows []any
+	for _, raw := range f.result("board.list", map[string]any{})["boards"].([]any) {
+		if raw.(map[string]any)["board"] == id {
+			rows = append(rows, raw.(map[string]any)["objects"])
+		}
+	}
+	if !reflect.DeepEqual(rows, []any{2.0}) {
+		t.Errorf("board.list lists the board with %v objects, want one row of 2", rows)
+	}
+	saved, err := f.router.reg.Store.Read(id)
+	if err != nil || saved == nil {
+		t.Fatalf("its own file: %v (%v)", saved, err)
+	}
+	var ids []string
+	for _, o := range saved.Objects {
+		ids = append(ids, o.ID)
+	}
+	slices.Sort(ids)
+	if want := []string{created, "obj_keep"}; saved.Revision != 8 || !slices.Equal(ids, slices.Sorted(slices.Values(want))) {
+		t.Errorf("its own file holds %v at revision %d, want %v at 8", ids, saved.Revision, want)
+	}
+	if data, err := os.ReadFile(renamed); err != nil || string(data) != string(board) {
+		t.Errorf("renamed.json holds %s (%v), want it as it was", data, err)
+	}
+}
 
 func TestAListedFolderBoardReopensAsTheRepositoryBoardThatTookItIn(t *testing.T) {
 	f, _ := restorable(t)

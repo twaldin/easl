@@ -78,6 +78,8 @@ type Board struct {
 	id     string
 	root   string
 	closed bool
+	// opening is this opening's name (Opening).
+	opening string
 
 	objects  map[string]model.Object
 	revision int
@@ -139,6 +141,11 @@ type Board struct {
 	restartingAgents map[string]bool
 	revHighWater     map[string]int
 	pinnedRevision   *int
+	// revisionSpent: a change found the board's revision, or an object's rev, at
+	// model.MaxRevision, the last a board file holds exactly, and left it there: the write running
+	// is refused (Sending).
+	revisionSpent bool
+	writesPaused  bool
 
 	history       *history
 	Activity      *ActivityLog
@@ -193,6 +200,12 @@ type Board struct {
 	expirySeq         int
 	composerExpiry    *time.Timer
 	composerExpirySeq int
+	// settleHeld are the objects whose deletion past their expires, and the asks whose expiry or
+	// archiving, easld couldn't send (settle, archiveDue), and when each is tried again;
+	// composerHeld, the terminals whose composer queue's expiry it couldn't send
+	// (ExpireComposerPrompts), and when it is tried again.
+	settleHeld   map[string]time.Time
+	composerHeld map[string]time.Time
 	// defaultQuestionArchiveAfter is the host delay for a new question that names none.
 	// The registry copies it on open; a standalone board is the historical 10. Not saved.
 	defaultQuestionArchiveAfter float64
@@ -200,6 +213,35 @@ type Board struct {
 	// mention renders, terminals by their agent names' length for addresses.
 	mentionIndex mention.Index
 	names        map[int]map[string]string
+	// MaxLine is the longest line easld sends, its newline included: an API write (Sending) that
+	// would leave an object's object.get, the board's board.get, its own reply or an event it
+	// announces longer is refused. The registry copies it onto each board it opens. 0: no limit.
+	MaxLine int
+	// tx is the API write running (Sending), nil when none is; journal, what the writes running
+	// (Sending, Atomically) changed beside the objects, nil when none is.
+	tx      *sending
+	journal *journal
+	// sized is what each object was last measured at, listedSum what they list as in board.get,
+	// laterSum how much of that they may yet grow by with no write asked of them (laterSlack), and
+	// unlisted the objects that have changed since (listedTotal); idsLen is what the objects' IDs
+	// take in a list, each with a comma, and regionsLen what the IDs of the objects keyed
+	// `branch:<name>` take so; attentionSum what board.get's attention markers take, each with a
+	// comma, -1 until counted (attentionListLen); receiptsLen what its composerReceipts take, and
+	// pendingReceiptsLen what they may come to with the receipts of the composer prompts queued,
+	// -1 once either changed (receiptsListLen).
+	// expiring is the objects with an expires (indexed), which easld deletes with no write asked
+	// of it (vanishes); moving, how many objects easld may yet delete, expire or archive so, which
+	// moves or hides them and routes the arrows anew (boardGetExact).
+	sized                     map[string]jsonSizes
+	listedSum, laterSum       int64
+	idsLen, regionsLen        int
+	unlisted                  map[string]bool
+	expiring                  map[string]bool
+	moving                    int
+	attentionSum, receiptsLen int
+	pendingReceiptsLen        int
+	// Clock is the time an object write stamps; nil is time.Now.
+	Clock func() time.Time
 }
 
 // routedFrom is what a steady routing was routed from: the objects as of Board.edits, and the
@@ -225,12 +267,54 @@ func New(id, root string) *Board {
 		workingDirectories: map[string]string{}, promptTarget: store.PromptTargetState{FocusOrder: []string{}}, viewers: map[string]*viewerHistory{},
 		defaultQuestionArchiveAfter: question.DefaultArchiveAfter,
 		mentionIndex:                mention.NewIndex(), names: map[int]map[string]string{},
+		sized: map[string]jsonSizes{}, unlisted: map[string]bool{}, attentionSum: -1, receiptsLen: -1,
 	}
 }
 
 // indexed keeps the board's indexes as an object changes from was (nil: new) to now (nil:
-// gone).
+// gone): the objects whose later slack the change may change are measured again
+// (unlistDependents), and the receipts its composer prompts may return counted again
+// (partialReturns).
 func (b *Board) indexed(was, now *model.Object) {
+	if now != nil {
+		b.unlist(now.ID, false)
+	} else if was != nil {
+		b.unlist(was.ID, true)
+	}
+	if was == nil && now != nil {
+		b.idsLen += valueLen(now.ID) + 1
+	} else if was != nil && now == nil {
+		b.idsLen -= valueLen(was.ID) + 1
+	}
+	if was != nil {
+		if was.Expires != nil {
+			delete(b.expiring, was.ID)
+		}
+		if moves(*was) {
+			b.moving--
+		}
+	}
+	if now != nil {
+		if now.Expires != nil {
+			if b.expiring == nil {
+				b.expiring = map[string]bool{}
+			}
+			b.expiring[now.ID] = true
+		}
+		if moves(*now) {
+			b.moving++
+		}
+	}
+	if reshapes(was, now) {
+		if now != nil {
+			b.unlistDependents(*now, was)
+		} else {
+			b.unlistDependents(*was, nil)
+		}
+		if len(b.composerPrompts) > 0 {
+			b.receiptsLen = -1
+		}
+	}
 	if was != nil {
 		b.mentionIndex.Remove(*was)
 		if name, named := AgentName(*was); named && was.Type == model.Terminal {
@@ -258,9 +342,22 @@ func (b *Board) MentionIndex() *mention.Index { return &b.mentionIndex }
 const TileTitleHeight = 26.0
 
 // FromSnapshot is a board as saved (Board.init(snapshot:)): stored frames and stacking migrated,
-// `props.scale` migrated, legacy group `name` → `title`, terminals saved working or blocked
-// marked `restored`, group frames refit, and what refers to missing objects dropped.
+// what refers to missing objects dropped, and its objects as a board file loads them
+// (normalizeStored): `props.scale` migrated, legacy group `name` → `title`, terminals saved working
+// or blocked marked `restored`, group frames refit.
 func FromSnapshot(s *store.Snapshot) *Board {
+	b := fromSnapshot(s)
+	b.normalizeStored()
+	return b
+}
+
+// fromSnapshot is FromSnapshot with what easld can't open a board without, and nothing else: its
+// format migrated, its asks' answers read anew (as the file was decoded, store.DecodeSnapshot),
+// its attention markers stamped and its terminals saved working or blocked marked `restored`
+// (MarkRestored), which keeps a prompt out of a dialog their agent may wait on until it reports
+// again. For the registry, which opens it only as far as easld can send it so (openable), and
+// normalizes the rest as far as easld can still send the board (loadStored).
+func fromSnapshot(s *store.Snapshot) *Board {
 	if s.Format == nil || *s.Format < store.Format {
 		migrated := *s
 		migrated.Objects = slices.Clone(s.Objects)
@@ -270,18 +367,7 @@ func FromSnapshot(s *store.Snapshot) *Board {
 	b := New(s.ID, s.Root)
 	b.revision = s.Revision
 	for _, o := range s.Objects {
-		o = MigratedZoom(o.Clone())
-		if o.Type == model.Question {
-			o.Props = question.Normalize(o.Props)
-		}
-		if o.Type == model.Group {
-			if name, ok := o.Props["name"]; ok {
-				delete(o.Props, "name")
-				if _, has := o.Props["title"]; !has {
-					o.Props["title"] = name
-				}
-			}
-		}
+		o = o.Clone()
 		MarkRestored(o)
 		// A record repeating an id replaces the one before it, in the indexes too.
 		var was map[string]any
@@ -294,25 +380,6 @@ func FromSnapshot(s *store.Snapshot) *Board {
 		b.reindexKey(o.ID, was, o.Props)
 		b.objects[o.ID] = o
 		b.changedAt[o.ID] = s.Revision
-	}
-	for range 8 {
-		changed := false
-		for _, id := range b.sortedIDs() {
-			g := b.objects[id]
-			if g.Type != model.Group {
-				continue
-			}
-			if f, ok := b.fittedFrame(g); ok && f != g.Frame && finite(f) {
-				was := g
-				g.Frame = f
-				b.indexed(&was, &g)
-				b.objects[id] = g
-				changed = true
-			}
-		}
-		if !changed {
-			break
-		}
 	}
 	b.tray = []model.Mention{}
 	for _, m := range s.Tray {
@@ -373,6 +440,112 @@ func FromSnapshot(s *store.Snapshot) *Board {
 	return b
 }
 
+// stored is o as a board file loads it (Board.init(snapshot:)), o itself left as it is: its
+// `props.scale` migrated (MigratedZoom), a question's answer normalized (question.Normalize), a
+// legacy group `name` its `title`, a terminal saved working or blocked marked restored
+// (MarkRestored); and whether that changes its props. Only an object any of that may change is
+// copied.
+func stored(o model.Object) (model.Object, bool) {
+	_, scaled := o.Props["scale"]
+	_, answered := o.Props["answer"].(map[string]any)
+	_, named := o.Props["name"]
+	_, lifecycle := o.Props["lifecycle"].(map[string]any)
+	if !scaled && !(o.Type == model.Question && answered) && !(o.Type == model.Group && named) && !(o.Type == model.Terminal && lifecycle) {
+		return o, false
+	}
+	n := MigratedZoom(o.Clone())
+	if n.Type == model.Question {
+		n.Props = question.Normalize(n.Props)
+	}
+	if n.Type == model.Group {
+		if name, ok := n.Props["name"]; ok {
+			delete(n.Props, "name")
+			if _, has := n.Props["title"]; !has {
+				n.Props["title"] = name
+			}
+		}
+	}
+	MarkRestored(n)
+	return n, !model.Equal(n.Props, o.Props)
+}
+
+// normalizeStored makes the board what a board file loads as (FromSnapshot): each object as it
+// loads (normalizeObject), then the groups refit around their members (refitStored), with no
+// revision, stamp or step. Inside a write running (Sending), what it changes is kept to be put
+// back. A board's close measures it so (reopening), and its opening as far as easld can still
+// send the board (loadStored).
+func (b *Board) normalizeStored() {
+	for _, id := range b.sortedIDs() {
+		b.normalizeObject(id)
+	}
+	b.refitStored()
+}
+
+// normalizeObject makes object id what a board file loads it as (stored), with no revision, stamp
+// or step; whether that changed it.
+func (b *Board) normalizeObject(id string) bool {
+	o := b.objects[id]
+	n, changed := stored(o)
+	if !changed {
+		return false
+	}
+	b.touch(id)
+	b.indexed(&o, &n)
+	b.reindexKey(id, o.Props, n.Props)
+	b.objects[id] = n
+	return true
+}
+
+// loadStored normalizes the board as its file loads it (normalizeStored) as API writes
+// (Sending), as far as easld can still send it: all at once, else each object that changes on its
+// own, then the refit. What would leave a line easld can't send stays as the file holds it, to be
+// normalized as the board next opens: a `props.scale`, a group's legacy `name`, a group's frame.
+// What easld can't open a board without is there as it opens, measured then (fromSnapshot,
+// openable): a board stored by an older easld, or by the app, never opens past the line.
+func (b *Board) loadStored() {
+	if b.Sending(func() error { b.normalizeStored(); return nil }, nil) == nil {
+		return
+	}
+	for _, id := range b.sortedIDs() {
+		if _, changes := stored(b.objects[id]); changes {
+			_ = b.Sending(func() error { b.normalizeObject(id); return nil }, nil)
+		}
+	}
+	_ = b.Sending(func() error { b.refitStored(); return nil }, nil)
+}
+
+// openable refuses to open the board, as its file loads it with what easld can't open it without
+// (fromSnapshot) and the opening it is named for, when easld couldn't send it so: when board.get,
+// or, of a board whose objects easld rewrote as it loaded them or may never have sent (rewritten:
+// an older format kept, which moves its tiles, folder boards taken in, or a repository board
+// found in another file of the store, store.Load.Adopted), an object's object.get, reads past
+// MaxLine. Measured as the lines read now, as they are at most and exactly once past it, as a
+// write measures them (sendable). A board refused so isn't opened, and its file is left as it is.
+func (b *Board) openable(rewritten bool) error {
+	limit := b.MaxLine
+	if limit <= 0 {
+		return nil
+	}
+	if _, now := b.boardGetLens(); now > limit {
+		if _, now = b.boardGetExact(b.routedFrames()); now > limit {
+			return tooLarge("board %s would open with a %d-byte board.get, past the %d-byte line that easld can send", b.id, now, limit)
+		}
+	}
+	if !rewritten {
+		return nil
+	}
+	for _, id := range b.sortedIDs() {
+		o := b.objects[id]
+		n := b.objectGetLen(o)
+		if now := n - b.sized[id].later; now > limit {
+			if _, now = b.objectGetExact(o, n); now > limit {
+				return tooLarge("board %s would open with a %d-byte object.get of %s, past the %d-byte line that easld can send", b.id, now, id, limit)
+			}
+		}
+	}
+	return nil
+}
+
 // MarkRestored marks saved working or blocked lifecycles as unconfirmed and fills legacy
 // failure health from the object's last update time (in place).
 func MarkRestored(o model.Object) {
@@ -380,21 +553,28 @@ func MarkRestored(o model.Object) {
 		return
 	}
 	if lc, ok := o.Props["lifecycle"].(map[string]any); ok {
-		if failure, _ := lc["error"].(string); strings.TrimSpace(failure) != "" {
-			lc["error"] = boundedTurnError(failure)
-			if lc["message"] == failure {
-				lc["message"] = lc["error"]
-			}
-			if count, _ := TruncInt(lc["errorCount"]); count < 1 {
-				lc["errorCount"] = 1.0
-			}
-			if since, _ := lc["errorSince"].(string); since == "" {
-				lc["errorSince"] = o.UpdatedAt.UTC().Format(time.RFC3339Nano)
-			}
+		restoredMarks(lc, o.UpdatedAt, func(k string, v any) { lc[k] = v })
+	}
+}
+
+// restoredMarks is what MarkRestored writes of lifecycle lc, saved at updatedAt, each key and its
+// value given to set: what restoredSlack measures, too.
+func restoredMarks(lc map[string]any, updatedAt time.Time, set func(k string, v any)) {
+	if failure, _ := lc["error"].(string); strings.TrimSpace(failure) != "" {
+		bounded := boundedTurnError(failure)
+		set("error", bounded)
+		if lc["message"] == failure {
+			set("message", bounded)
 		}
-		if st, _ := lc["state"].(string); st == "working" || st == "blocked" {
-			lc["restored"] = true
+		if count, _ := TruncInt(lc["errorCount"]); count < 1 {
+			set("errorCount", 1.0)
 		}
+		if since, _ := lc["errorSince"].(string); since == "" {
+			set("errorSince", updatedAt.UTC().Format(time.RFC3339Nano))
+		}
+	}
+	if st, _ := lc["state"].(string); st == "working" || st == "blocked" {
+		set("restored", true)
 	}
 }
 
@@ -512,6 +692,11 @@ func (b *Board) ID() string { return b.id }
 // Root is the directory the board is for (a repository board's canonical root).
 func (b *Board) Root() string { return b.root }
 
+// Opening names this opening of the board: the registry gives a board a new one each time it
+// opens it, so a write that names an earlier one is refused rather than applied to a board that
+// has closed and opened again since. "" for a board no registry opened.
+func (b *Board) Opening() string { return b.opening }
+
 // SetRoot follows a moved root (a renamed checkout keeps its board).
 func (b *Board) SetRoot(root string) { b.root = root }
 
@@ -565,16 +750,43 @@ func (b *Board) allExist(ids []string) bool {
 	return true
 }
 
+// emit announces an event; a write running (Sending) holds it until it is let go.
 func (b *Board) emit(name string, data any) {
+	if b.tx != nil {
+		b.tx.events = append(b.tx.events, heldEvent{Event: model.Event{Name: name, Data: data}})
+		return
+	}
 	if b.OnEvent != nil {
 		b.OnEvent(model.Event{Name: name, Data: data})
 	}
 }
 
+// emitObject announces o, as a write has just left it, created or updated: a write that measures
+// (Sending with MaxLine) counts its line from what o measures at (sizesOf), not by writing it.
+func (b *Board) emitObject(name string, o model.Object) {
+	b.emit(name, o.APIJSON())
+	if b.measuring() {
+		b.tx.events[len(b.tx.events)-1].line = b.eventLine(name, b.sizesOf(o).sent)
+	}
+}
+
+// changed has what the board saves saved (OnChange); a write running (Sending) once it is let go.
 func (b *Board) changed() {
+	if b.tx != nil {
+		b.tx.changed = true
+		return
+	}
 	if b.OnChange != nil {
 		b.OnChange()
 	}
+}
+
+// now is the time a write stamps.
+func (b *Board) now() time.Time {
+	if b.Clock != nil {
+		return b.Clock()
+	}
+	return time.Now()
 }
 
 // DefaultSize is the frame size a new object gets without one (Board.defaultSize).
@@ -622,7 +834,7 @@ func (b *Board) Create(typ model.ObjectType, props map[string]any, frame *model.
 	if typ == model.Terminal {
 		props = b.stampingWorktree(props)
 	}
-	now := time.Now()
+	now := b.now()
 	o := model.Object{ID: model.NewID("obj"), Type: typ, Z: z, Rev: 1, Parent: parent, CreatedBy: model.ActorFor(caller), CreatedAt: now, UpdatedAt: now, ContentUpdatedAt: now, ContentRev: 1, Props: props}
 	if len(expiry) > 0 && expiry[0].At != nil {
 		at := *expiry[0].At
@@ -642,13 +854,17 @@ func (b *Board) Create(typ model.ObjectType, props map[string]any, frame *model.
 		o.Frame = b.PlaceNew(typ, props, caller, true)
 	}
 	b.commit(o)
+	if b.measuring() {
+		b.wrote(o, b.measured(o))
+	}
 	b.countWrite(caller, "")
 	b.history.record(change{kind: changeCreated, object: o})
 	if typ == model.Terminal {
+		keepValue(b, &b.createdTerminals)
 		b.createdTerminals = append(b.createdTerminals, o.ID)
 	}
 	b.log(KindCreated, o, ActorFor(caller), "created "+Describe(o)+" at "+Position(b.ReportedOne(o).Frame), "", nil)
-	b.emit(EventObjectCreated, o.APIJSON())
+	b.emitObject(EventObjectCreated, o)
 	// A create opens no step of its own: outside one it is reported now.
 	b.flushTerminals()
 	return o, nil
@@ -738,9 +954,11 @@ func (b *Board) commitBookkeeping(before model.Object, props map[string]any) {
 	if model.Equal(anyMap(o.Props), anyMap(before.Props)) && o.Frame == before.Frame {
 		return
 	}
+	prev, known := b.sized[o.ID]
 	b.commit(o)
+	b.measuredWrite(before, o, prev, known, props)
 	metrics.Shared.Record("board.bookkeeping", 0, 0)
-	b.emit(EventObjectUpdated, o.APIJSON())
+	b.emitObject(EventObjectUpdated, o)
 }
 
 // write is update, re-bounding the groups that contain the object in the same step. refitting
@@ -752,6 +970,11 @@ func (b *Board) write(id string, rev *int, frame *model.Frame, z *float64, props
 	}
 	if rev != nil && *rev != before.Rev {
 		return before, Conflict("object %s is at rev %d, not %d", id, before.Rev, *rev)
+	}
+	// The rev the write would give it must be one a board file holds exactly (model.MaxRevision),
+	// as must every rev a reply or object.get reports.
+	if before.Rev >= model.MaxRevision {
+		return before, Conflict("object %s is at rev %d, the last a board file holds exactly: it takes no further write", id, before.Rev)
 	}
 	if err := b.CheckKey(props, id); err != nil {
 		return before, err
@@ -805,7 +1028,7 @@ func (b *Board) write(id string, rev *int, frame *model.Frame, z *float64, props
 	o.ContentUpdatedAt = before.ContentTime()
 	o.Rev++
 	o.ContentRev = o.Rev
-	o.UpdatedAt = time.Now()
+	o.UpdatedAt = b.now()
 	if props != nil && !sameAuthoredPatch(before, o, props) {
 		o.ContentUpdatedAt = o.UpdatedAt
 	}
@@ -824,17 +1047,18 @@ func (b *Board) write(id string, rev *int, frame *model.Frame, z *float64, props
 	if credited == "" {
 		credited = ActorFor(caller)
 	}
+	prev, known := b.sized[id]
 	b.history.begin()
 	defer b.endStep()
 	b.commit(o)
+	b.measuredWrite(before, o, prev, known, props, setsItself[o.Type]...)
 	b.countWrite(caller, cause)
 	b.history.record(change{kind: changeUpdated, before: before, object: o})
 	if changes, ok := Changes(before, o); ok {
 		b.log(KindUpdated, o, credited, Describe(o)+": "+changes, cause, &before)
 	}
 	b.markMentionsEdited(before, o)
-	data := o.APIJSON()
-	b.emit(EventObjectUpdated, data)
+	b.emitObject(EventObjectUpdated, o)
 	if o.Type == model.Question {
 		b.questionWritten(before, o)
 	}
@@ -876,6 +1100,7 @@ func (b *Board) delete(id, caller string, actor Actor) error {
 	if _, ok := b.objects[id]; !ok {
 		return NotFound("object %s", id)
 	}
+	b.touch(id)
 	b.history.begin()
 	defer b.endStep()
 	b.detachArrows(id, actor, caller)
@@ -902,6 +1127,7 @@ func (b *Board) delete(id, caller string, actor Actor) error {
 	}
 	b.history.record(change{kind: changeDeleted, object: removed})
 	if removed.Type == model.Terminal {
+		keepValue(b, &b.removedTerminals)
 		b.removedTerminals = append(b.removedTerminals, removed)
 	}
 	b.log(KindDeleted, removed, actor, "deleted "+Describe(removed), "", nil)
@@ -912,12 +1138,14 @@ func (b *Board) delete(id, caller string, actor Actor) error {
 			kept = append(kept, m)
 		}
 	}
-	b.tray = kept
+	if len(kept) != before {
+		b.keepTray()
+		b.tray = kept
+	}
 	b.forgetHandoffs(id)
 	b.ForgetComposerPrompts(id)
 	b.forgetMessages(removed)
-	_, marked := b.attention[id]
-	delete(b.attention, id)
+	marked := b.dropMarker(id)
 	b.changed()
 	b.ScheduleQuestionExpiry()
 	b.emit(EventObjectDeleted, map[string]any{"id": id})
@@ -938,7 +1166,9 @@ func (b *Board) delete(id, caller string, actor Actor) error {
 			}
 		}
 	} else if of, ok := removed.Props["followOf"].(string); ok {
-		if terminal, ok := b.objects[of]; ok && terminal.Props["follow"] != false {
+		// Only a terminal follows its follow tile: a tile that names another kind of object stops
+		// nothing, and that object is left as it is (unfollowSlack reserves a terminal's room only).
+		if terminal, ok := b.objects[of]; ok && terminal.Type == model.Terminal && terminal.Props["follow"] != false {
 			_, _ = b.write(terminal.ID, nil, nil, nil, map[string]any{"follow": false}, caller, actor, "its follow tile was closed", nil, false)
 		}
 	}
@@ -970,6 +1200,8 @@ func (b *Board) log(kind string, o model.Object, actor Actor, summary, cause str
 		return
 	}
 	if b.cascadeRev != b.revision {
+		keepValue(b, &b.cascades)
+		keepValue(b, &b.cascadeRev)
 		b.cascades = map[string]cascade{}
 		b.cascadeRev = b.revision
 	}
@@ -978,6 +1210,7 @@ func (b *Board) log(kind string, o model.Object, actor Actor, summary, cause str
 		changes, ok := Changes(earlier.before, o)
 		if !ok {
 			b.Activity.Remove(earlier.seq)
+			keep(b, b.cascades, o.ID)
 			delete(b.cascades, o.ID)
 			return
 		}
@@ -987,6 +1220,7 @@ func (b *Board) log(kind string, o model.Object, actor Actor, summary, cause str
 		first = earlier.before
 	}
 	b.Activity.Record(kind, actor, b.revision, o.ID, o.Type, summary, cause)
+	keep(b, b.cascades, o.ID)
 	b.cascades[o.ID] = cascade{seq: b.Activity.Cursor(), actor: actor, before: first}
 }
 
@@ -1002,7 +1236,13 @@ func (b *Board) restore(o model.Object, intentActor model.Actor) {
 	if o.Rev > high {
 		high = o.Rev
 	}
-	o.Rev = high + 1
+	if high < model.MaxRevision {
+		o.Rev = high + 1
+	} else {
+		// A board file holds no later rev: the object keeps its, and the write running is refused.
+		o.Rev = high
+		b.revisionSpent = true
+	}
 	o.ContentRev = o.Rev
 	if existed && o.Type == model.Browser && (!jsonEqualKey(previous.Props, o.Props, "url") || !jsonEqualKey(previous.Props, o.Props, "urlIntent")) {
 		if url, ok := o.Props["url"].(string); ok {
@@ -1018,17 +1258,18 @@ func (b *Board) restore(o model.Object, intentActor model.Actor) {
 			b.log(KindUpdated, o, b.replayActor, Describe(o)+": "+changes, "", nil)
 		}
 		b.markMentionsEdited(previous, o)
-		b.emit(EventObjectUpdated, o.APIJSON())
+		b.emitObject(EventObjectUpdated, o)
 		if o.Type == model.Question {
 			b.questionWritten(previous, o)
 		}
 	} else {
 		b.log(KindCreated, o, b.replayActor, "restored "+Describe(o)+" at "+Position(b.ReportedOne(o).Frame), "", nil)
-		b.emit(EventObjectCreated, o.APIJSON())
+		b.emitObject(EventObjectCreated, o)
 	}
 }
 
 func (b *Board) commit(o model.Object) {
+	b.touch(o.ID)
 	b.bumpRevision()
 	var old map[string]any
 	prev, existed := b.objects[o.ID]
@@ -1072,11 +1313,22 @@ func (b *Board) countWrite(caller, cause string) {
 }
 
 func (b *Board) bumpRevision() {
-	if b.pinnedRevision != nil {
+	switch {
+	case b.pinnedRevision != nil:
 		b.revision = *b.pinnedRevision
-	} else {
+	case b.revision < model.MaxRevision:
 		b.revision++
+	default:
+		// A board file holds no later revision: the board keeps its, and the write running is
+		// refused (Sending), never one wrapped round, or written as a double rounds it.
+		b.revisionSpent = true
 	}
+}
+
+// spentRevision is the error of a write that would take board b's revision, or an object's rev,
+// past model.MaxRevision: the board takes no such write.
+func spentRevision(b *Board) error {
+	return Conflict("board %s is at revision %d: the write would take it, or an object's rev, past %d, the last a board file holds exactly", b.id, b.revision, model.MaxRevision)
 }
 
 // endStep closes a step opened with history.begin; when the outermost one closes, the messages
@@ -1093,7 +1345,7 @@ func (b *Board) endStep() {
 // still there and those deleted since that are still gone, each once, in the order it happened.
 // A terminal created and deleted in the same step is neither: nothing started it.
 func (b *Board) flushTerminals() {
-	if b.history.isOpen() || (len(b.createdTerminals) == 0 && len(b.removedTerminals) == 0) {
+	if b.holding() || (len(b.createdTerminals) == 0 && len(b.removedTerminals) == 0) {
 		return
 	}
 	createdIDs, removed := b.createdTerminals, b.removedTerminals
@@ -1121,22 +1373,25 @@ func (b *Board) flushTerminals() {
 }
 
 // Atomically runs body as one step and one board revision; when it fails, every change it made
-// is reverted (announced as normal changes, logged as "reverted (batch failed)"), the hand-offs,
-// messages and aliases of terminals are put back as they were (an answer it handed off
-// withdrawn, the queue, mentions and old names a delete took restored), and the error returned.
+// is reverted (announced as normal changes, logged as "reverted (batch failed)"), the rest it
+// changed of the board is put back as it was (an answer it handed off withdrawn, the queue,
+// mentions, final answers and old names a delete took restored, the tray's mentions as staged
+// and edited before, a marker a delete took raised again and announced), and the error returned.
+// Inside an API write (Sending), the write puts back the rest, revisions too, unheard.
 func (b *Board) Atomically(body func() error) error {
 	outermost := b.pinnedRevision == nil
 	if outermost {
+		if b.revision >= model.MaxRevision {
+			return spentRevision(b)
+		}
 		pinned := b.revision + 1
 		b.pinnedRevision = &pinned
 	}
 	b.history.begin()
 	mark := b.history.mark()
-	handed, queued, named := maps.Clone(b.handoffs), maps.Clone(b.messages), maps.Clone(b.aliases)
-	pages, rates := maps.Clone(b.htmlMessages), maps.Clone(b.htmlSendRate)
-	exited, dropped := maps.Clone(b.exitedAgents), maps.Clone(b.droppedNotices)
-	prompts, notices := cloneComposerPrompts(b.composerPrompts), cloneComposerNotices(b.composerNotices)
+	b.journalBegin()
 	defer func() {
+		b.journalEnd()
 		b.endStep()
 		if outermost {
 			b.pinnedRevision = nil
@@ -1146,10 +1401,7 @@ func (b *Board) Atomically(body func() error) error {
 		b.replayVerb, b.replayActor = "reverted (batch failed)", SystemActor
 		b.revert(b.history.discard(mark))
 		b.replayVerb, b.replayActor = "", UserActor
-		b.handoffs, b.messages, b.aliases = handed, queued, named
-		b.htmlMessages, b.htmlSendRate = pages, rates
-		b.exitedAgents, b.droppedNotices = exited, dropped
-		b.composerPrompts, b.composerNotices = prompts, notices
+		b.putBackSince()
 		b.scheduleComposerExpiry()
 		return err
 	}
@@ -1341,6 +1593,8 @@ func (b *Board) drawnRouting(labels map[string]route.Size, settle bool) *route.R
 	}
 	drawn := route.Geometry{Objects: b.objects, LabelSizes: labels, Settled: b.settled}.DrawnRouting(nil)
 	if settle {
+		keepValue(b, &b.steady)
+		keepValue(b, &b.settled)
 		b.steady = nil
 		if drawn.Steady(b.settled) {
 			b.steady = &routedFrom{edits: b.edits, labels: labels}

@@ -1,5 +1,5 @@
 {
-  "description": "A scripted Mac client (client.attach) serves every delegated method: easld checks each call as before, forwards it as the same method (board and terminal resolved to ids), and relays the client's result or error; view.render is asked inline with no out, and a non-inline caller gets the image written on easld; agent.prompt's mentions stay easld's (queued, withdrawn when the client fails); text is measured by the client, so nothing is approximate. This records easld's protocol with a scripted client, not the app's drawing.",
+  "description": "A scripted Mac client (client.attach) serves every delegated method: easld checks each call as before, forwards it as the same method (board and terminal resolved to ids), and relays the client's result or error, but agent.prompt and agent.restart answer with easld's own reply, built and measured before the client is asked: the terminal's agent entry as easld has it with only the keyboard focus the client saw, a typed prompt's submittedAt as the client gave it in UTC to the second (an offset time checked to its exact UTC second, which the record keeps only as a time), and its waitable; a client's error keeps its code, its message cut only past the line easld can send; view.render is asked inline with no out, and a non-inline caller gets the image written on easld; agent.prompt's mentions stay easld's (queued, withdrawn when the client fails); text is measured by the client, so nothing is approximate. This records easld's protocol with a scripted client, not the app's drawing.",
   "steps": [
     {
       "call": "object.create",
@@ -45,7 +45,7 @@
           { "result": { "path": "/tmp/easl-snapshot.png", "viewport": { "rect": { "x": 0, "y": 0, "w": 1200, "h": 800 }, "zoom": 1 }, "scale": 2, "objects": [] } }
         ],
         "agent.prompt": [
-          { "result": { "agent": { "tile": "{{t.object.id}}", "board": "{{board}}", "root": "{{root}}", "kind": "omp", "lifecycle": { "state": "idle" } }, "submittedAt": "2026-10-05T12:00:00Z", "waitable": true } },
+          { "result": { "agent": { "tile": "{{t.object.id}}", "board": "{{board}}", "root": "{{root}}", "kind": "omp", "lifecycle": { "state": "idle" }, "focused": true }, "submittedAt": "2026-10-05T13:00:00+01:00", "waitable": true } },
           { "error": { "code": "conflict", "message": "{{t.object.id}}'s foreground program is vim, not omp: the text would go to it; force: true sends it anyway" } }
         ],
         "agent.read": [
@@ -79,7 +79,8 @@
     {
       "call": "agent.prompt",
       "params": { "target": "worker", "text": "hello", "mentions": [{ "object": "{{n.object.id}}" }] },
-      "note": "the target named, forwarded as its id; the mention queued by easld and not forwarded"
+      "note": "the target named, forwarded as its id; the mention queued by easld and not forwarded; the client's submittedAt, 13:00:00+01:00, answered as exactly 12:00:00Z (the record keeps only <time:iso>)",
+      "expect": { "response.ok": true, "response.result.submittedAt": "2026-10-05T12:00:00Z", "response.result.agent.focused": true }
     },
     {
       "call": "agent.prompt",

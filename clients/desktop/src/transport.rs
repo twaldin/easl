@@ -1,6 +1,7 @@
 use crate::model::{BoardSnapshot, Scene, parse_object};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
+use smol::channel::{Receiver, Sender};
 use std::{
     borrow::Cow,
     error::Error,
@@ -11,6 +12,7 @@ use std::{
 };
 
 const REQUEST_ID: &str = "easl-viewer-board";
+const ANSWER_ID: &str = "easl-viewer-answer";
 const MAX_REPLY_BYTES: usize = 32 * 1024 * 1024;
 const READ_LIMIT: u64 = MAX_REPLY_BYTES as u64 + 1;
 
@@ -62,6 +64,13 @@ pub enum TransportError {
         code: String,
         message: String,
     },
+    /// An answer that was never sent: the link was not up, or ended before it reached the wire.
+    Unsent,
+    /// The link failed after an answer was sent, before the host replied: the host may or may not
+    /// have applied it.
+    Unconfirmed,
+    /// An answer names neither an option nor a note.
+    EmptyAnswer,
     /// The link failed while a relay process carried it.
     RelayEnded {
         source: Box<TransportError>,
@@ -101,6 +110,11 @@ impl fmt::Display for TransportError {
             Self::Server { code, message } => {
                 write!(f, "host rejected request ({code}): {message}")
             }
+            Self::Unsent => f.write_str("not connected to the host: the answer was not sent"),
+            Self::Unconfirmed => f.write_str(
+                "the link ended before the host confirmed the answer, which it may have applied",
+            ),
+            Self::EmptyAnswer => f.write_str("an answer needs an option or a note"),
             Self::RelayEnded { source, exit, said } => {
                 write!(f, "{source}")?;
                 if let Some(exit) = exit {
@@ -170,9 +184,7 @@ impl<'a> Reply<'a> {
             if expected_id == REQUEST_ID {
                 return Err(TransportError::WrongId(self.id.0.into_owned()));
             }
-            return Err(TransportError::InvalidReply(
-                "unexpected events.subscribe reply id",
-            ));
+            return Err(TransportError::InvalidReply("unexpected reply id"));
         }
         match (self.ok, self.result, self.error) {
             (true, Some(result), None) => Ok(result),
@@ -203,6 +215,212 @@ fn decode_snapshot(reply: Reply<'_>, board: &str) -> Result<BoardSnapshot, Trans
         ));
     }
     Ok(snapshot)
+}
+
+/// A user's answer to an open ask: what API v2 writes with `object.update` on the question,
+/// `{"id", "rev", "props": {"status": "answered", "answer": {"option"?, "note"?}}}`, and, to a host
+/// that names its openings of the board (easld), `board` and `opening` too, so that it applies only
+/// to that board, and only while it is in the opening that the snapshot came from. The host stamps
+/// `answer.at` and `answer.by`, which is the user when no `caller` is sent, as it is here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Answer {
+    /// The question's object ID.
+    pub ask: String,
+    /// The question's revision in the snapshot that showed it. If the question changed since, the
+    /// host refuses with `conflict` rather than record an answer to something else.
+    pub rev: u64,
+    /// The picked option's ID.
+    pub option: Option<String>,
+    /// Free text, kept as given: the caller trims it and leaves out one that is empty.
+    pub note: Option<String>,
+    /// The [`Scene::epoch`] of the snapshot that showed the question: the opening of the board that
+    /// the answer was composed in. The link writes nothing once the board has closed since, even
+    /// if it has reopened with a question of the same ID and revision.
+    pub epoch: u64,
+}
+
+/// An answer the host recorded.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Answered {
+    pub ask: String,
+    /// The question's revision once answered.
+    pub rev: u64,
+}
+
+/// An answer on its way to the host, and whoever waits for the host's verdict on it. It resolves
+/// exactly once: if it is dropped first, as never sent, or, once any of its request has gone to
+/// the wire, as unconfirmed.
+struct Submission {
+    answer: Answer,
+    reply: Option<Sender<Result<Answered, TransportError>>>,
+    /// Some of its request has gone to the wire.
+    written: bool,
+}
+
+impl Submission {
+    fn resolve(&mut self, outcome: Result<Answered, TransportError>) {
+        if let Some(reply) = self.reply.take() {
+            // The reply holds one outcome, and this is its only one, so it is never full.
+            let _ = reply.try_send(outcome);
+        }
+    }
+}
+
+impl Drop for Submission {
+    fn drop(&mut self) {
+        self.resolve(Err(if self.written {
+            TransportError::Unconfirmed
+        } else {
+            TransportError::Unsent
+        }));
+    }
+}
+
+/// Sends answers over the link whose worker holds the matching [`AnswerRequests`]: through the
+/// same connection that follows the board, so over a relay no second process starts.
+#[derive(Clone, Debug)]
+pub struct Answers(Sender<Submission>);
+
+/// The worker's end of [`Answers`]. [`follow_board`] answers from it in order, between the host's
+/// messages.
+pub struct AnswerRequests(Receiver<Submission>);
+
+impl Drop for AnswerRequests {
+    /// The link is done: the answers still queued for it were never written, and say so now,
+    /// rather than wait in a queue that a surviving [`Answers`] keeps open.
+    fn drop(&mut self) {
+        self.0.close();
+        while self.0.try_recv().is_ok() {}
+    }
+}
+
+/// A pair for one link. Dropping every [`Answers`] only stops new answers. Every answer submitted
+/// is queued at once, with none left waiting for room, so that each one queued when its opening
+/// of the board ends resolves as unsent at once. The viewer has at most one answer on its way per
+/// open ask.
+pub fn answer_channel() -> (Answers, AnswerRequests) {
+    let (send, receive) = smol::channel::unbounded();
+    (Answers(send), AnswerRequests(receive))
+}
+
+impl Answers {
+    /// Answers an ask, resolving once the host replies. A host refusal is a
+    /// [`TransportError::Server`]: `invalid_params` for a question that is no longer open (its
+    /// message names whether it is answered, cancelled, or expired), `conflict` for one edited
+    /// since `answer.rev`, `not_found` for one deleted, `too_large` for one the host could not
+    /// send back. [`TransportError::Unsent`] means nothing reached the board: the link was down,
+    /// ended before the answer's turn, failed before any of the request went out, or found that
+    /// the board had closed since the answer's [`Answer::epoch`], before the answer went or before
+    /// the host's refusal of it came. [`TransportError::Unconfirmed`] means the link failed once
+    /// some of the request was written. The future does no blocking work, so a caller may await it
+    /// on its UI thread.
+    pub async fn submit(&self, answer: Answer) -> Result<Answered, TransportError> {
+        if answer.option.is_none() && answer.note.is_none() {
+            return Err(TransportError::EmptyAnswer);
+        }
+        let (reply, outcome) = smol::channel::bounded(1);
+        let submission = Submission {
+            answer,
+            reply: Some(reply),
+            written: false,
+        };
+        // Queued at once. A refused submission is dropped, and so resolves as unsent.
+        let _ = self.0.send(submission).await;
+        outcome.recv().await.unwrap_or(Err(TransportError::Unsent))
+    }
+}
+
+/// The `object.update` line that writes `answer`; to the board and its opening `scope`, if the host
+/// named the opening.
+fn answer_request(answer: &Answer, scope: Option<(&str, &str)>) -> Result<Vec<u8>, TransportError> {
+    #[derive(Serialize)]
+    struct Request<'a> {
+        id: &'a str,
+        method: &'a str,
+        params: Params<'a>,
+    }
+
+    #[derive(Serialize)]
+    struct Params<'a> {
+        id: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        board: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        opening: Option<&'a str>,
+        rev: u64,
+        props: Props<'a>,
+    }
+
+    #[derive(Serialize)]
+    struct Props<'a> {
+        status: &'a str,
+        answer: Body<'a>,
+    }
+
+    #[derive(Serialize)]
+    struct Body<'a> {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        option: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        note: Option<&'a str>,
+    }
+
+    let mut line = serde_json::to_vec(&Request {
+        id: ANSWER_ID,
+        method: "object.update",
+        params: Params {
+            id: &answer.ask,
+            board: scope.map(|(board, _)| board),
+            opening: scope.map(|(_, opening)| opening),
+            rev: answer.rev,
+            props: Props {
+                status: "answered",
+                answer: Body {
+                    option: answer.option.as_deref(),
+                    note: answer.note.as_deref(),
+                },
+            },
+        },
+    })
+    .map_err(TransportError::Json)?;
+    line.push(b'\n');
+    Ok(line)
+}
+
+fn decode_answered(reply: Reply<'_>, ask: &str) -> Result<Answered, TransportError> {
+    #[derive(Deserialize)]
+    struct Updated {
+        object: Object,
+    }
+
+    #[derive(Deserialize)]
+    struct Object {
+        id: String,
+        rev: u64,
+        props: Props,
+    }
+
+    #[derive(Deserialize)]
+    struct Props {
+        status: Option<String>,
+    }
+
+    let Updated { object } = parse_object(reply.rpc_result(ANSWER_ID)?.get().as_bytes())
+        .map_err(TransportError::Json)?;
+    if object.id != ask {
+        return Err(TransportError::InvalidReply(
+            "object.update answered another object",
+        ));
+    }
+    if object.props.status.as_deref() != Some("answered") {
+        return Err(TransportError::InvalidReply(
+            "object.update left the question unanswered",
+        ));
+    }
+    Ok(Answered {
+        ask: object.id,
+        rev: object.rev,
+    })
 }
 
 pub fn decode_reply(reader: impl BufRead, board: &str) -> Result<BoardSnapshot, TransportError> {

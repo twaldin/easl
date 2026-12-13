@@ -1,12 +1,11 @@
 package board
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
-	"maps"
 	"os"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -62,7 +61,11 @@ type Registry struct {
 	// copied onto each board as it opens. Not saved. Zero is a real delay, so this starts
 	// at the historical 10 rather than the zero value.
 	DefaultQuestionArchiveAfter float64
-	pid                         int
+	// MaxLine is the longest line easld sends, its newline included, which an API write
+	// (Board.Sending) may not leave an object's object.get, a board's board.get, its own reply or
+	// an event it announces past; copied onto each board as it opens. 0: no limit.
+	MaxLine int
+	pid     int
 }
 
 // NewRegistry opens a registry over the boards stored in dir, saving debounce after changes.
@@ -91,31 +94,39 @@ func (r *Registry) SortedBoards() []*Board {
 
 // Open is the board for a directory: its repository's board (rooted at the repository's
 // canonical root) when it is in git, tagged with the worktree it was opened from, else the
-// directory's own board. A board file easld can't read (store.Unreadable) isn't opened.
+// directory's own board. A board file easld can't read (store.Unreadable) isn't opened, nor one
+// easld couldn't send as its file loads (openable). What the opening writes, it writes once, as
+// its load commits (store.Load.Commit), the board as it opens in place of the board as its file
+// held it: a board opens, and counts as loaded, only once all of it is written.
 func (r *Registry) Open(root string) (*Board, error) {
 	root = store.Standardized(root)
 	id, worktree := store.Identify(root)
 	if existing, ok := r.boards[id]; ok {
-		if worktree != nil {
-			existing.OpenedFrom(*worktree)
+		if worktree != nil && existing.openedFrom(worktree) {
+			existing.changed()
 		}
 		return existing, nil
 	}
-	boardRoot, commonDir := root, ""
-	if worktree != nil {
-		boardRoot, commonDir = worktree.CanonicalRoot(), worktree.CommonDir
-	}
-	b, err := r.load(boardRoot, id, commonDir)
+	b, loaded, err := r.load(root, id, worktree)
 	if err != nil {
 		return nil, err
 	}
-	b.composerReceipts = r.closedComposerReceipts[id]
-	delete(r.closedComposerReceipts, id)
-	if worktree != nil {
-		b.OpenedFrom(*worktree)
+	if err := commit(loaded); err != nil {
+		b.StopQuestionExpiry()
+		b.StopComposerExpiry()
+		return nil, fmt.Errorf("save board %s as it opens: %w", id, err)
 	}
-	b.Texts = r.Texts
-	b.defaultQuestionArchiveAfter = r.DefaultQuestionArchiveAfter
+	b.OnChange = func() {
+		if !b.closed {
+			r.Store.ScheduleSave(b.id, func() *store.Snapshot {
+				if r.boards[b.id] != b {
+					return nil
+				}
+				return b.Snapshot()
+			})
+		}
+	}
+	delete(r.closedComposerReceipts, id)
 	b.OnEvent = func(e model.Event) {
 		if r.Hook != nil {
 			r.Hook(b, e)
@@ -144,8 +155,8 @@ func (r *Registry) Open(root string) (*Board, error) {
 	}
 	r.replayAgentReports(b)
 	b.ExpireObjects(time.Now())
-	// Questions that expired while the board was closed expire now. Closed ones already past
-	// their archive delay were archived while loading, with no revision change.
+	// Questions that expired while the board was closed expire now, and those archiveDue left
+	// archive once easld can send them.
 	b.ScheduleQuestionExpiry()
 	if r.Opened != nil {
 		r.Opened(b, root)
@@ -156,29 +167,43 @@ func (r *Registry) Open(root string) (*Board, error) {
 
 // load is BoardStore.load: the stored board (its root following the board's identity), else a
 // new one; a repository board records its common git directory. A repository board first takes
-// in the stored boards of folders that became part of it (store.Loading).
-func (r *Registry) load(root, id, commonDir string) (*Board, error) {
-	r.Store.Loading(id, commonDir, time.Now())
-	snap, err := r.Store.Read(id)
-	if err != nil {
-		return nil, err
+// in the stored boards of folders that became part of it (store.Loading), or, with no file of its
+// own, opens as the one other file of the store holding it holds it: either may hold objects
+// easld never sent (store.Load.Adopted), and is measured as a board of an older format is, each
+// object.get too. A board easld couldn't send as its file loads it (openable) is refused, its
+// file left as it is, even the anchors it would scrub (scrubSnapshotAnchors), and so are the
+// folder boards it would take in, the migration ledger and the board's own file it would write:
+// only a board that opens commits its load (Open), with its anchors scrubbed, the linked
+// worktree recorded and any asks due for archive archived (store.Load.Rewrite).
+func (r *Registry) load(root, id string, worktree *store.Worktree) (*Board, *store.Load, error) {
+	commonDir := ""
+	if worktree != nil {
+		root, commonDir = worktree.CanonicalRoot(), worktree.CommonDir
 	}
+	loaded, err := r.Store.Loading(id, commonDir, time.Now())
+	if err != nil {
+		return nil, nil, err
+	}
+	snap := loaded.Snapshot
 	var b *Board
+	scrubbed, rewritten := false, false
 	if snap != nil {
 		snap.Root = root
-		changed := scrubSnapshotAnchors(snap)
-		if scrubDueQuestions(snap, time.Now()) {
-			changed = true
-		}
-		if changed {
-			if err := r.Store.Write(snap); err != nil {
-				return nil, fmt.Errorf("save normalized board %s: %w", id, err)
-			}
-		}
-		b = FromSnapshot(snap)
+		scrubbed = scrubSnapshotAnchors(snap)
+		rewritten = loaded.Adopted || snap.Format == nil || *snap.Format < store.Format
+		b = fromSnapshot(snap)
 	} else {
 		b = New(id, root)
 	}
+	b.composerReceipts = r.closedComposerReceipts[id]
+	b.Texts, b.MaxLine = r.Texts, r.MaxLine
+	// Random, so that no later opening, in this easld or the next, names the board the same.
+	b.opening = rand.Text()
+	if err := b.openable(rewritten); err != nil {
+		return nil, nil, err
+	}
+	// A board easld wrote before boards had a repo, or its commonDir spelled otherwise (another
+	// repository's Loading refuses).
 	if commonDir != "" && (b.Repo == nil || b.Repo.CommonDir != commonDir) {
 		rec := &store.RepoRecord{CommonDir: commonDir, Worktrees: []store.WorktreeRecord{}}
 		if b.Repo != nil {
@@ -187,19 +212,21 @@ func (r *Registry) load(root, id, commonDir string) (*Board, error) {
 		}
 		b.Repo = rec
 	}
-	b.OnChange = func() {
-		if !b.closed {
-			r.Store.ScheduleSave(b.id, func() *store.Snapshot {
-				if r.boards[b.id] != b {
-					return nil
-				}
-				return b.Snapshot()
-			})
-		}
-	}
+	recorded := worktree != nil && b.openedFrom(worktree)
+	b.defaultQuestionArchiveAfter = r.DefaultQuestionArchiveAfter
 	b.Lock = &r.Mu
-	return b, nil
+	b.loadStored()
+	if b.archiveDue(time.Now()) || recorded {
+		loaded.Rewrite(b.Snapshot())
+	} else if scrubbed {
+		loaded.Rewrite(snap)
+	}
+	return b, loaded, nil
 }
+
+// commit is (*store.Load).Commit, which writes what an opening writes (Open): a test changes the
+// store as an opening commits, as another process can.
+var commit = (*store.Load).Commit
 
 // Board is the open board id names: its own, or a legacy board's id a repository board merged.
 func (r *Registry) Board(id string) (*Board, bool) {
@@ -225,11 +252,22 @@ func (r *Registry) Containing(id string) (*Board, bool) {
 }
 
 // Close saves the latest board, commits the caller's durable close state, then evicts it.
-// A failed save or commit leaves the board open. The caller holds Mu.
-func (r *Registry) Close(id string, persistClosed func() error) error {
+// A failed save or commit leaves the board open, as does a close that would leave a line easld
+// can't send, measured before anything is saved (Board.Trying): the composer prompts it returns,
+// the board as it opens again (reopening), and then as the archives due as it opens leave it
+// (closing), or reply, the close's own (nil for none). The caller holds Mu.
+func (r *Registry) Close(id string, persistClosed func() error, reply func(exact bool) int) error {
 	b, ok := r.Board(id)
 	if !ok {
 		return NotFound("board %s", id)
+	}
+	if err := b.Trying(b.reopening, reply); err != nil {
+		return err
+	}
+	if len(b.dueArchives(time.Now())) > 0 {
+		if err := b.Trying(b.closing, reply); err != nil {
+			return err
+		}
 	}
 	if err := r.Store.Write(b.Snapshot()); err != nil {
 		return err
@@ -243,9 +281,7 @@ func (r *Registry) Close(id string, persistClosed func() error) error {
 	b.closed = true
 	b.StopQuestionExpiry()
 	b.StopComposerExpiry()
-	for _, terminal := range slices.Sorted(maps.Keys(b.composerPrompts)) {
-		b.DropComposerPrompts(terminal)
-	}
+	b.returnComposerPrompts()
 	if len(b.composerReceipts) > 0 {
 		if r.closedComposerReceipts == nil {
 			r.closedComposerReceipts = map[string][]map[string]any{}
@@ -256,6 +292,7 @@ func (r *Registry) Close(id string, persistClosed func() error) error {
 	b.OnChange, b.OnEvent, b.OnMessagesBounced, b.OnTerminals, b.OnNoticesDropped = nil, nil, nil, nil, nil
 	b.Viewport, b.Texts = nil, nil
 	r.Store.Cancel(id)
+	r.Store.MarkClosed(id)
 	if r.Frontmost == id {
 		r.Frontmost = ""
 		if ids := r.SortedBoards(); len(ids) > 0 {
@@ -264,6 +301,40 @@ func (r *Registry) Close(id string, persistClosed func() error) error {
 	}
 	r.broadcast("board.closed", map[string]any{}, id)
 	return nil
+}
+
+// reopening is what a close and the board's next opening do to what its lines carry, as Trying
+// measures it: every composer prompt goes back to its viewer, its receipt kept for that opening,
+// and the board reads as its file loads (normalizeStored, as loadStored opens it): a terminal
+// saved working or blocked reads restored (MarkRestored), stamped to the second, as its board
+// file holds it (model.FileTime), a group's legacy `name` its `title`, and the groups refit as
+// the file loads them, eight passes over groups around groups.
+func (b *Board) reopening() {
+	b.returnComposerPrompts()
+	for _, id := range b.sortedIDs() {
+		o := b.objects[id]
+		if o.Type != model.Terminal {
+			continue
+		}
+		filed := o
+		filed.CreatedAt, filed.UpdatedAt = o.CreatedAt.Truncate(time.Second), o.UpdatedAt.Truncate(time.Second)
+		if n, changes := stored(filed); changes {
+			b.touch(id)
+			b.indexed(&o, &n)
+			b.objects[id] = n
+		}
+	}
+	b.normalizeStored()
+}
+
+// closing is reopening, and then each closed question already past its archive delay archived
+// as the board opens again, each refitting the groups around it (archiveDue).
+func (b *Board) closing() {
+	b.reopening()
+	for _, id := range b.dueArchives(time.Now()) {
+		b.archiveStored(id)
+		b.refitStored()
+	}
 }
 
 // Subscribe adds an event subscriber (board "" for all, events nil for all).

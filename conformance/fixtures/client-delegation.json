@@ -1,6 +1,6 @@
 {
   "scenario": "client-delegation",
-  "description": "A scripted Mac client (client.attach) serves every delegated method: easld checks each call as before, forwards it as the same method (board and terminal resolved to ids), and relays the client's result or error; view.render is asked inline with no out, and a non-inline caller gets the image written on easld; agent.prompt's mentions stay easld's (queued, withdrawn when the client fails); text is measured by the client, so nothing is approximate. This records easld's protocol with a scripted client, not the app's drawing.",
+  "description": "A scripted Mac client (client.attach) serves every delegated method: easld checks each call as before, forwards it as the same method (board and terminal resolved to ids), and relays the client's result or error, but agent.prompt and agent.restart answer with easld's own reply, built and measured before the client is asked: the terminal's agent entry as easld has it with only the keyboard focus the client saw, a typed prompt's submittedAt as the client gave it in UTC to the second (an offset time checked to its exact UTC second, which the record keeps only as a time), and its waitable; a client's error keeps its code, its message cut only past the line easld can send; view.render is asked inline with no out, and a non-inline caller gets the image written on easld; agent.prompt's mentions stay easld's (queued, withdrawn when the client fails); text is measured by the client, so nothing is approximate. This records easld's protocol with a scripted client, not the app's drawing.",
   "recordedOn": "scratch easld schema2 remote edits and composer receipts",
   "steps": [
     {
@@ -600,14 +600,21 @@
         "ok": true,
         "result": {
           "agent": {
+            "address": "worker@client-delegation",
             "board": "<board>",
+            "draft": false,
+            "focused": true,
             "kind": "omp",
             "lifecycle": {
+              "seen": false,
               "state": "idle"
             },
+            "name": "worker",
+            "open": true,
             "root": "<root>",
             "tile": "<obj:3>"
           },
+          "delivery": "typed",
           "mentions": [
             {
               "edited": false,
@@ -951,8 +958,10 @@
             "focused": false,
             "kind": "omp",
             "lifecycle": {
-              "state": "unknown"
+              "seen": false,
+              "state": "done"
             },
+            "name": "worker",
             "open": true,
             "root": "<root>",
             "tile": "<obj:3>"

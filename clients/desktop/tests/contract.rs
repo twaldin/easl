@@ -232,6 +232,7 @@ fn open(
     Ask {
         board: BOARD.into(),
         id: id.into(),
+        rev: 9,
         question: question.into(),
         asker: asker.map(Into::into),
         model: model.map(Into::into),
@@ -395,7 +396,8 @@ fn projects_ask_options_recommendation_context_and_expiry_from_board_get() {
     malformed["props"]["context"] = json!({"object": "obj_builder"});
     let scene = Scene::from_snapshot(decode(reply(vec![malformed, mixed, plain, asked])).unwrap());
 
-    let option = |label: &str, why: Option<&str>, recommended: bool| AskOption {
+    let option = |id: &str, label: &str, why: Option<&str>, recommended: bool| AskOption {
+        id: id.into(),
         label: label.into(),
         why: why.map(Into::into),
         recommended,
@@ -407,8 +409,8 @@ fn projects_ask_options_recommendation_context_and_expiry_from_board_get() {
     assert_eq!(
         asked.options,
         [
-            option("Ship now", Some("the fix is small"), true),
-            option("After #28", None, false),
+            option("now", "Ship now", Some("the fix is small"), true),
+            option("later", "After #28", None, false),
         ]
     );
     assert_eq!(asked.expires_at.as_deref(), Some("2999-01-01T00:00:00Z"));
@@ -432,8 +434,8 @@ fn projects_ask_options_recommendation_context_and_expiry_from_board_get() {
     assert_eq!(
         mixed.options,
         [
-            option("After #28", None, true),
-            option("Ship now", Some("the fix is small"), false),
+            option("later", "After #28", None, true),
+            option("now", "Ship now", Some("the fix is small"), false),
         ]
     );
     assert_eq!(mixed.expires_at, None);

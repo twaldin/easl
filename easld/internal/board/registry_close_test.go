@@ -50,7 +50,7 @@ func TestCloseInvalidatesASaveAlreadyWaitingToSnapshotTheOldBoard(t *testing.T) 
 		t.Fatal("the old board's save did not leave the debounce queue")
 	}
 	reg.Mu.Lock()
-	if err := reg.Close(old.ID(), nil); err != nil {
+	if err := reg.Close(old.ID(), nil, nil); err != nil {
 		reg.Mu.Unlock()
 		t.Fatal(err)
 	}

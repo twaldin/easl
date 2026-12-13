@@ -46,7 +46,7 @@ func TestViewSeenStaleMarkerAndRevisionKeepNewerState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stale, err := f.router.viewSeen(map[string]any{"id": note.ID, "marker": map[string]any{"id": note.ID, "raisedAt": first.Stamp}})
+	stale, err := f.router.viewSeen(nil, map[string]any{"id": note.ID, "marker": map[string]any{"id": note.ID, "raisedAt": first.Stamp}})
 	if err != nil {
 		t.Fatal(err)
 	}

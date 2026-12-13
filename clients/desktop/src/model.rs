@@ -23,6 +23,11 @@ pub struct BoardSnapshot {
     pub revision: u64,
     #[serde(default)]
     pub closed: bool,
+    /// The host's name for this opening of the board, if it reports one (easld does): an answer
+    /// that names it is refused once the board has closed since, rather than written to the board
+    /// as it opened again.
+    #[serde(default)]
+    pub opening: Option<String>,
     pub objects: Vec<BoardObject>,
 }
 
@@ -389,6 +394,7 @@ impl Props<'_> {
                         let option = option.as_object()?;
                         let id = option.get("id")?.as_str()?;
                         Some(AskOption {
+                            id: id.to_owned(),
                             label: text(option, "label")?,
                             why: text(option, "why"),
                             recommended: recommended.as_deref() == Some(id),
@@ -2300,6 +2306,9 @@ pub struct Scene {
     pub root: String,
     pub revision: u64,
     pub closed: bool,
+    /// Which opening of the board the snapshot shows, as the live link that read it counts them:
+    /// each time the host closes or opens the board starts another. Zero for a snapshot read alone.
+    pub epoch: u64,
     pub objects: Vec<BoardObject>,
     /// Open asks in reading order, including ones with nothing to draw.
     pub asks: Vec<Ask>,
@@ -2313,10 +2322,12 @@ struct ContextTarget {
 }
 
 /// An open question waiting on the user, identified by `(board, id)`.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Ask {
     pub board: String,
     pub id: String,
+    /// The question's revision in this snapshot: an answer to it names the revision it answers.
+    pub rev: u64,
     pub question: String,
     pub asker: Option<String>,
     pub model: Option<String>,
@@ -2331,8 +2342,10 @@ pub struct Ask {
 }
 
 /// One answer an ask offers.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct AskOption {
+    /// What `answer.option` names.
+    pub id: String,
     pub label: String,
     /// The asker's case for it.
     pub why: Option<String>,
@@ -2340,7 +2353,7 @@ pub struct AskOption {
 }
 
 /// A reference in the highlighted ask. Only an object ID can jump within the viewer.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum AskContext {
     Object(String),
     Text(String),
@@ -2415,6 +2428,7 @@ impl Scene {
             root,
             revision,
             closed,
+            opening: _,
             mut objects,
         } = snapshot;
         // The asks take what Needs you shows from the objects, which keep only what they draw.
@@ -2444,6 +2458,7 @@ impl Scene {
                 Ask {
                     board: board.clone(),
                     id: object.id.clone(),
+                    rev: object.rev,
                     question: object.preview().unwrap_or(object.title()).to_owned(),
                     asker: waiting
                         .name
@@ -2498,6 +2513,7 @@ impl Scene {
             root,
             revision,
             closed,
+            epoch: 0,
             objects,
             asks,
             context_targets,

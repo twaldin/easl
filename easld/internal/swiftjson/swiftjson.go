@@ -144,6 +144,11 @@ func Encode(v any, pretty, escapeSlashes bool) ([]byte, error) {
 	return EncodeWithin(v, pretty, escapeSlashes, 0)
 }
 
+// Raw is JSON that Encode writes as it is, where it is a generic value (v, or a value of a list
+// or a map): what easld keeps to the byte as it read it, such as the earlier runs of a migration
+// ledger. It must be one JSON value; it is neither checked nor indented.
+type Raw []byte
+
 // ErrTooLarge is EncodeWithin's failure once the output would pass its limit, and any
 // encoding's once it would pass what an int holds, or tape's once the base64 of a []byte would.
 var ErrTooLarge = errors.New("swiftjson: the output passes its limit")
@@ -255,6 +260,10 @@ func (e *encoder) value(v any, depth int) {
 		e.number(float64(x)) // Swift holds every JSON number as a Double
 	case string:
 		e.str(x)
+	case Raw:
+		if e.room(len(x)) {
+			e.buf.Write(x)
+		}
 	case *Tape:
 		if x == nil {
 			e.lit("null")

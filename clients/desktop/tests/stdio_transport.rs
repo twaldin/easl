@@ -3,7 +3,10 @@
 //! test needs a shell or another program. As a relay it reports its pid and arguments to the
 //! test, then carries its stdin and stdout to the test's host socket and back, like `nc -U -N`.
 
-use easl_desktop::{BoardUpdate, Follower, Link, Relay, Scene, TransportError, follow_board};
+use easl_desktop::{
+    Answer, Answers, BoardUpdate, Follower, Link, Relay, Scene, TransportError, answer_channel,
+    follow_board,
+};
 use serde_json::{Value, json};
 use smol::{
     Task, Timer,
@@ -26,6 +29,7 @@ use std::{
 
 const BOARD: &str = "brd_relay";
 const GET_ID: &str = "easl-viewer-board";
+const ANSWER_ID: &str = "easl-viewer-answer";
 /// The test's host, where a relay process connects.
 const RELAY_HOST: &str = "EASL_DESKTOP_TEST_RELAY_HOST";
 /// How long a `--linger` relay runs on after its host hangs up.
@@ -71,6 +75,18 @@ const TESTS: &[(&str, fn(&TcpListener))] = &[
     (
         "repeated_retries_start_one_replacement",
         repeated_retries_start_one_replacement,
+    ),
+    (
+        "answers_use_the_relays_one_connection_and_leave_no_second_process",
+        answers_use_the_relays_one_connection_and_leave_no_second_process,
+    ),
+    (
+        "an_answer_in_flight_when_the_relay_dies_is_unconfirmed_and_the_relay_reaped",
+        an_answer_in_flight_when_the_relay_dies_is_unconfirmed_and_the_relay_reaped,
+    ),
+    (
+        "an_answer_through_a_relay_that_cannot_start_is_unsent",
+        an_answer_through_a_relay_that_cannot_start_is_unsent,
     ),
 ];
 
@@ -253,11 +269,24 @@ async fn assert_reaped(pid: u32) {
 }
 
 fn follow(relay: &Relay) -> (Receiver<BoardUpdate>, Task<Result<(), TransportError>>) {
+    let (updates, _answers, worker) = follow_answering(relay);
+    (updates, worker)
+}
+
+fn follow_answering(
+    relay: &Relay,
+) -> (
+    Receiver<BoardUpdate>,
+    Answers,
+    Task<Result<(), TransportError>>,
+) {
     let (tx, rx) = smol::channel::bounded(4);
+    let (answers, requests) = answer_channel();
     let link = Link::Relay(relay.clone());
     (
         rx,
-        smol::spawn(async move { follow_board(&link, BOARD, tx).await }),
+        answers,
+        smol::spawn(async move { follow_board(&link, BOARD, tx, requests).await }),
     )
 }
 
@@ -267,7 +296,7 @@ fn follower(relay: Relay) -> Follower {
 
 /// What the viewer does for each link: it runs the worker to its end.
 fn start(follower: &mut Follower) -> (Receiver<BoardUpdate>, Task<()>) {
-    let (updates, worker) = follower.connect();
+    let (updates, _answers, worker) = follower.connect();
     (updates, smol::spawn(worker))
 }
 
@@ -489,11 +518,11 @@ fn repeated_retries_start_one_replacement(listener: &TcpListener) {
         peer.load(&updates, 1).await;
         let replaced = peer.pid;
         drop(updates);
-        let (updates, second) = follower.connect();
+        let (updates, _answers, second) = follower.connect();
         drop(updates);
-        let (updates, third) = follower.connect();
+        let (updates, _answers, third) = follower.connect();
         drop(updates);
-        let (updates, last) = follower.connect();
+        let (updates, _answers, last) = follower.connect();
         let workers = [second, third, last].map(smol::spawn);
 
         let mut peer = Peer::accept(listener).await;
@@ -518,5 +547,111 @@ fn repeated_retries_start_one_replacement(listener: &TcpListener) {
             worker.await;
         }
         peer.expect_gone().await;
+    });
+}
+
+fn question(status: &str, rev: u64) -> Value {
+    json!({"id": "obj_a", "type": "question", "frame": {"x": 0, "y": 0, "w": 460, "h": 244},
+           "z": 1, "rev": rev, "props": {"question": "Ship it?", "status": status,
+           "options": [{"id": "now", "label": "Ship now"}]}})
+}
+
+fn ship() -> Answer {
+    Answer {
+        ask: "obj_a".into(),
+        rev: 2,
+        option: Some("now".into()),
+        note: Some("go".into()),
+        epoch: 0,
+    }
+}
+
+impl Peer {
+    async fn load_ask(&mut self, updates: &Receiver<BoardUpdate>) {
+        self.subscribe().await;
+        self.expect_get().await;
+        self.send(json!({"id": GET_ID, "ok": true, "result": {
+            "board": BOARD, "root": "/fixture", "revision": 4, "objects": [question("open", 2)]
+        }}))
+        .await;
+        assert_eq!(next_scene(updates).await.asks.len(), 1);
+    }
+}
+
+fn answers_use_the_relays_one_connection_and_leave_no_second_process(listener: &TcpListener) {
+    within_deadline(async {
+        let (updates, answers, worker) = follow_answering(&helper(&["--hold"]));
+        let mut peer = Peer::accept(listener).await;
+        peer.load_ask(&updates).await;
+
+        let submitted = smol::spawn(async move { answers.submit(ship()).await });
+        let request = read(&mut peer.wire).await;
+        assert_eq!(
+            request,
+            json!({"id": ANSWER_ID, "method": "object.update", "params": {
+                "id": "obj_a", "rev": 2,
+                "props": {"status": "answered", "answer": {"option": "now", "note": "go"}}
+            }})
+        );
+        peer.send(json!({"id": ANSWER_ID, "ok": true, "result": {"object": {
+            "id": "obj_a", "type": "question", "rev": 3, "props": {"status": "answered"}}}}))
+            .await;
+        assert_eq!(submitted.await.unwrap().rev, 3);
+        peer.expect_get().await;
+        peer.send(json!({"id": GET_ID, "ok": true, "result": {
+            "board": BOARD, "root": "/fixture", "revision": 5, "objects": [question("answered", 3)]
+        }}))
+        .await;
+        assert!(next_scene(&updates).await.asks.is_empty());
+
+        // Neither the answer nor the refresh after it started another relay.
+        let second = future::or(
+            async {
+                Peer::accept(listener).await;
+                true
+            },
+            async {
+                Timer::after(Duration::from_millis(300)).await;
+                false
+            },
+        )
+        .await;
+        assert!(!second, "an answer started a second relay");
+        drop(updates);
+        worker.await.unwrap();
+        peer.expect_gone().await;
+    });
+}
+
+fn an_answer_in_flight_when_the_relay_dies_is_unconfirmed_and_the_relay_reaped(
+    listener: &TcpListener,
+) {
+    within_deadline(async {
+        let (updates, answers, worker) = follow_answering(&helper(&[]));
+        let mut peer = Peer::accept(listener).await;
+        peer.load_ask(&updates).await;
+        let submitted = smol::spawn(async move { answers.submit(ship()).await });
+        read(&mut peer.wire).await;
+        let pid = peer.pid;
+        drop(peer);
+        assert!(matches!(submitted.await, Err(TransportError::Unconfirmed)));
+        let error = worker.await.unwrap_err();
+        assert!(
+            matches!(&error, TransportError::RelayEnded { .. }),
+            "{error:?}"
+        );
+        assert_reaped(pid).await;
+    });
+}
+
+fn an_answer_through_a_relay_that_cannot_start_is_unsent(_: &TcpListener) {
+    within_deadline(async {
+        let (_updates, answers, worker) =
+            follow_answering(&Relay::command("easl-desktop-test-no-such-relay").unwrap());
+        worker.await.unwrap_err();
+        assert!(matches!(
+            answers.submit(ship()).await,
+            Err(TransportError::Unsent)
+        ));
     });
 }

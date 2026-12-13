@@ -94,7 +94,7 @@ func (r *Router) separateFrame(method string, p map[string]any) (map[string]any,
 		if err != nil {
 			return nil, false, err
 		}
-		b, err = r.boardForObject(id)
+		b, err = r.objectBoard(p, id)
 		if err != nil {
 			return nil, false, err
 		}

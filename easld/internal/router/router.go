@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/twaldin/easl/easld/internal/api"
 	"github.com/twaldin/easl/easld/internal/board"
@@ -44,6 +45,74 @@ func fail(code, format string, args ...any) error {
 }
 
 func invalid(format string, args ...any) error { return fail(api.CodeInvalidParams, format, args...) }
+
+// bounded is an error whose message easld writes in its reply only as far as line, the line it
+// can send (Board.MaxLine; 0: no limit), leaves room for under the request's id (failureReply): a
+// delegate's, relayed as the delegate wrote it (await), or a submission's, answered again from
+// its receipt.
+type bounded struct {
+	err  error
+	line int
+}
+
+func (e *bounded) Error() string { return e.err.Error() }
+func (e *bounded) Unwrap() error { return e.err }
+
+// failureReply is the error reply to request id for err: a bounded error cut so that the line
+// fits (cutFailure).
+func failureReply(id any, err error) map[string]any {
+	f := asFailure(err)
+	var b *bounded
+	if errors.As(err, &b) {
+		f = cutFailure(f, b.line, func(f *Failure) int { return lineLen(errorReply(id, f)) })
+	}
+	return errorReply(id, f)
+}
+
+// cutFailure is f as a line of at most limit bytes, newline included, carries it, lineOf being
+// the line that carries a failure: f itself when it already fits, or limit is 0; else f with its
+// message cut at a rune's edge, ending "…", what is left of it and the code as they were; but a
+// code that leaves no room even with no message goes as `internal`, saying so as far as the line
+// has room.
+func cutFailure(f *Failure, limit int, lineOf func(*Failure) int) *Failure {
+	if limit <= 0 {
+		return f
+	}
+	over := lineOf(f) - limit
+	if over <= 0 {
+		return f
+	}
+	cut := &Failure{f.Code, cutJSON(f.Message, over)}
+	if lineOf(cut) <= limit {
+		return cut
+	}
+	canonical := &Failure{api.CodeInternal, "the error's code is too long to send"}
+	if over := lineOf(canonical) - limit; over > 0 {
+		canonical.Message = cutJSON(canonical.Message, over)
+	}
+	return canonical
+}
+
+// cutJSON is s cut at a rune's edge, ending "…", so that its JSON is at least over bytes shorter;
+// "" when nothing of it is left so.
+func cutJSON(s string, over int) string {
+	const ellipsis = "…"
+	room := swiftjson.EscapedLen(s, true, math.MaxInt) - over - len(ellipsis)
+	n := 0
+	for i := 0; i < len(s); {
+		_, size := utf8.DecodeRuneInString(s[i:])
+		cost := swiftjson.EscapedLen(s[i:i+size], true, math.MaxInt)
+		if n+cost > room {
+			if i == 0 {
+				return ""
+			}
+			return s[:i] + ellipsis
+		}
+		n += cost
+		i += size
+	}
+	return s
+}
 
 // Conn is what the router needs of a connection.
 type Conn interface {
@@ -127,8 +196,10 @@ type Router struct {
 	startedSessions map[string]startedSession
 }
 
-// New is a router over reg; it observes every board's events (agent.wait), and measures the
-// text of reg's boards through its clients.
+// New is a router over reg; it observes every board's events (agent.wait), measures the text of
+// reg's boards through its clients, and keeps what an API write leaves of them within a line it
+// can send (Board.MaxLine): easld ends a connection rather than queue it a line longer than
+// server.MaxPendingOutput.
 func New(reg *board.Registry) *Router {
 	r := &Router{reg: reg, clients: clients.New(), pendingPrompts: map[string]time.Time{}, messageHolds: map[messageHold]holder{}, watched: map[Conn]bool{}, restarts: map[string]uint64{}, closing: map[string]*boardClose{}, typing: map[string]int{}, diagrams: map[string]*diagramJob{},
 		cmux: map[string]*cmuxSocket{}, adopted: map[string]int{},
@@ -146,7 +217,7 @@ func New(reg *board.Registry) *Router {
 	reg.NoticesDropped = r.noticesDropped
 	reg.Terminals = r.terminals
 	reg.Opened = r.opened
-	reg.Texts = r.clients
+	reg.Texts, reg.MaxLine = r.clients, server.MaxPendingOutput
 	r.clients.OnPresence(r.clientsChanged)
 	return r
 }
@@ -195,7 +266,7 @@ func (r *Router) HandleConn(req any, c Conn) any {
 	if read, ok := reply.(imagePreviewRead); ok {
 		result, err := read.run()
 		if err != nil {
-			return errorReply(read.requestID, asFailure(err))
+			return failureReply(read.requestID, err)
 		}
 		return okReply(read.requestID, result)
 	}
@@ -233,7 +304,7 @@ func (r *Router) handle(req any, c Conn, blankFrom bool) any {
 	}
 	result, err := r.call(id, method, params, c, blankFrom)
 	if err != nil {
-		return errorReply(id, asFailure(err))
+		return failureReply(id, err)
 	}
 	if result == nil {
 		return nil
@@ -307,7 +378,7 @@ func (r *Router) call(id any, method string, raw any, c Conn, blankFrom bool) (a
 	}
 	if method == "agent.prompt" {
 		p, _ := raw.(map[string]any)
-		return r.prompt(r.stopping, p, blankFrom)
+		return r.prompt(r.stopping, id, p, blankFrom)
 	}
 	if err := checkParams(method, raw); err != nil {
 		return nil, err
@@ -347,13 +418,13 @@ func (r *Router) call(id any, method string, raw any, c Conn, blankFrom bool) (a
 	case "agent.read":
 		return r.read(p)
 	case "agent.restart":
-		return r.restart(p)
+		return r.restart(id, p)
 	case "view.render":
 		return r.render(id, p)
 	case "view.snapshot":
 		return r.snapshot(p)
 	case "tray.drain":
-		return r.drain(p)
+		return r.drain(id, p)
 	case "object.get":
 		return r.get(p)
 	case "object.find":
@@ -363,17 +434,17 @@ func (r *Router) call(id any, method string, raw any, c Conn, blankFrom bool) (a
 	case "object.reload":
 		return r.reload(id, p)
 	case "object.batch":
-		return r.batch(p, c)
+		return r.batch(id, p, c)
 	case "layout.check":
 		return r.check(p)
 	case "object.create", "object.update", "object.upsert":
-		return r.write(method, p, c)
+		return r.write(id, method, p, c)
 	case "browser.call":
 		return r.browserCall(p)
 	case "browser.report":
-		return r.browserReport(p, c)
+		return r.browserReport(id, p, c)
 	}
-	return r.dispatch(method, p, c)
+	return r.dispatch(id, method, p, c)
 }
 
 func okReply(id, result any) map[string]any {
@@ -560,6 +631,59 @@ func (r *Router) boardForObject(id string) (*board.Board, error) {
 		return nil, board.NotFound("object %s", id)
 	}
 	return r.availableBoard(b)
+}
+
+// objectBoard is the open board whose object `id` a write with params p names: p's `board`, when
+// it gives one, else the one open board that holds such an object. Without `board`, an id that
+// more than one open board holds (a board restored from another's file) is ambiguous, rather
+// than whichever of them sorts first. With `opening` too, the board must still be in that
+// opening: one that has closed and opened again since is a conflict, whatever it now holds.
+func (r *Router) objectBoard(p map[string]any, id string) (*board.Board, error) {
+	opening, named := p["opening"]
+	raw, scoped := p["board"]
+	if !scoped {
+		if named {
+			return nil, invalid("opening needs board")
+		}
+		var holders []string
+		for _, b := range r.reg.SortedBoards() {
+			if _, ok := b.Objects()[id]; ok {
+				holders = append(holders, b.ID())
+			}
+		}
+		if len(holders) > 1 {
+			return nil, invalid("object %s is on more than one open board (%s): name its board", id, strings.Join(holders, ", "))
+		}
+		return r.boardForObject(id)
+	}
+	name, ok := raw.(string)
+	if !ok {
+		return nil, invalid("board must be a board id")
+	}
+	b, ok := r.reg.Board(name)
+	if !ok {
+		return nil, board.NotFound("board %s", name)
+	}
+	if named {
+		if opening, ok := opening.(string); !ok {
+			return nil, invalid("opening must be a string")
+		} else if opening != b.Opening() {
+			return nil, fail(api.CodeConflict, "board %s has closed and opened again since opening %s: read it again", b.ID(), opening)
+		}
+	}
+	if _, ok := b.Objects()[id]; !ok {
+		return nil, board.NotFound("object %s on board %s", id, b.ID())
+	}
+	return r.availableBoard(b)
+}
+
+// heldBoard is the open board an op on object id acts on: the board p names, as each op of a batch
+// names the batch's, else the one holding id.
+func (r *Router) heldBoard(p map[string]any, id string) (*board.Board, error) {
+	if _, scoped := p["board"]; scoped {
+		return r.objectBoard(p, id)
+	}
+	return r.boardForObject(id)
 }
 
 // callerOf honours a caller only when it is a terminal tile on an open board.

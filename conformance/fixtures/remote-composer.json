@@ -729,11 +729,17 @@
         "ok": true,
         "result": {
           "agent": {
+            "address": "worker@remote-composer",
             "board": "<board>",
+            "draft": false,
+            "focused": false,
             "kind": "omp",
             "lifecycle": {
+              "seen": false,
               "state": "idle"
             },
+            "name": "worker",
+            "open": true,
             "root": "<root>",
             "tile": "<obj:4>"
           },
@@ -982,11 +988,17 @@
         "ok": true,
         "result": {
           "agent": {
+            "address": "worker@remote-composer",
             "board": "<board>",
+            "draft": false,
+            "focused": false,
             "kind": "omp",
             "lifecycle": {
+              "seen": false,
               "state": "idle"
             },
+            "name": "worker",
+            "open": true,
             "root": "<root>",
             "tile": "<obj:4>"
           },
@@ -1330,11 +1342,17 @@
         "ok": true,
         "result": {
           "agent": {
+            "address": "worker@remote-composer",
             "board": "<board>",
+            "draft": false,
+            "focused": false,
             "kind": "omp",
             "lifecycle": {
+              "seen": false,
               "state": "idle"
             },
+            "name": "worker",
+            "open": true,
             "root": "<root>",
             "tile": "<obj:4>"
           },

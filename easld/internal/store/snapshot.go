@@ -383,6 +383,11 @@ func DecodeSnapshot(data []byte) (*Snapshot, error) {
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return nil, err
 	}
+	return decodeSnapshot(raw)
+}
+
+// decodeSnapshot is DecodeSnapshot of raw, the board file decoded as encoding/json decodes it.
+func decodeSnapshot(raw any) (*Snapshot, error) {
 	m, ok := raw.(map[string]any)
 	if !ok {
 		return nil, decodeError("not an object")
@@ -669,8 +674,15 @@ func decodeStringMap(m map[string]any, key string) (map[string]string, error) {
 	return out, nil
 }
 
-// intOf decodes an Int as JSONDecoder does: a number with no fractional part.
-func intOf(v any) (int, bool) { return model.Int(v) }
+// intOf decodes an Int as JSONDecoder does: a number with no fractional part, that an int holds
+// (Int(exactly:)), never one a conversion would wrap, as past 2^63 (2^31 where an int is 32 bits).
+func intOf(v any) (int, bool) {
+	f, ok := v.(float64)
+	if !ok || f < math.MinInt || f >= -math.MinInt {
+		return 0, false
+	}
+	return model.Int(f)
+}
 
 func decodeTime(v any) (time.Time, bool) {
 	s, ok := v.(string)
@@ -848,15 +860,17 @@ func decodeRepo(v any) (*RepoRecord, error) {
 		rec.Region, _ = w["region"].(string)
 		r.Worktrees = append(r.Worktrees, rec)
 	}
+	// The app's `[BoardID]?` reads a null list as none, but no element that isn't a board id, null
+	// included: such a board is refused, not read as one without it and written back so.
 	if v, present := m["merged"]; present && v != nil {
 		items, ok := v.([]any)
 		if !ok {
 			return nil, decodeError("repo.merged is not an array")
 		}
-		r.Merged = []string{}
-		for _, x := range items {
-			if s, ok := x.(string); ok {
-				r.Merged = append(r.Merged, s)
+		r.Merged = make([]string, len(items))
+		for i, x := range items {
+			if r.Merged[i], ok = x.(string); !ok {
+				return nil, decodeError("repo.merged[%d] isn't a board id: the app's [BoardID] decodes nothing else there, null included", i)
 			}
 		}
 	}

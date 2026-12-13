@@ -237,7 +237,8 @@ func ownedTerminals(b *board.Board) []model.Object {
 }
 
 // SweepComposerExits returns undrained composer mentions when an owned terminal
-// is back at its shell prompt. Native calls run outside the registry lock.
+// is back at its shell prompt. Native calls run outside the registry lock. Each return is an API
+// write (Board.Sending): one easld couldn't send stays queued for a later sweep.
 func (r *Router) SweepComposerExits() {
 	r.sweepComposerExits(session.ForegroundState)
 }
@@ -296,7 +297,10 @@ func (r *Router) sweepComposerExits(foreground func(int) (int, bool)) {
 			if exists && current.Rev == p.terminal.Rev && current.CreatedAt.Equal(p.terminal.CreatedAt) &&
 				model.Equal(current.Props["agent"], p.terminal.Props["agent"]) &&
 				b.HasComposerQueue(tile, p.token) && r.typing[tile] == 0 && !restarting && !b.AwaitsRelaunchedAgent(tile) {
-				b.DropComposerPrompts(tile)
+				_ = b.Sending(func() error {
+					b.DropComposerPrompts(tile)
+					return nil
+				}, nil)
 			}
 		}
 		r.reg.Mu.Unlock()

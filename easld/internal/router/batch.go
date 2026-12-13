@@ -1,6 +1,7 @@
 package router
 
 import (
+	"errors"
 	"sort"
 	"strings"
 	"time"
@@ -106,9 +107,11 @@ func (s *batchState) advance(method string, p map[string]any, size *fit, index i
 	return nil
 }
 
-// batch is object.batch: every op applies or none does, as one board revision.
-// Fits measure sequential planned state; `$n` names the object returned by op n.
-func (r *Router) batch(p map[string]any, from Conn) (any, error) {
+// batch is object.batch: every op applies or none does, as one board revision, and as one API
+// write (Board.Sending) replying to request rid: refused, with nothing changed, should it leave
+// an object or the board too long for object.get or board.get to send, or its reply too long to
+// send. Fits measure sequential planned state; `$n` names the object returned by op n.
+func (r *Router) batch(rid any, p map[string]any, from Conn) (any, error) {
 	ops, ok := p["ops"].([]any)
 	if !ok || len(ops) == 0 {
 		return nil, invalid("ops must be a non-empty array")
@@ -117,12 +120,14 @@ func (r *Router) batch(p map[string]any, from Conn) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The params that name the batch's board, for an object an op wrote.
+	scope := map[string]any{"board": b.ID()}
 	now := time.Now()
-	prepared := func(method string, raw any) map[string]any {
+	// Every op names the batch's board, so that what it names is that board's object, and not
+	// another open board's of the same ID.
+	prepared := func(raw any) map[string]any {
 		params := copyParams(asMap(raw))
-		if method == "object.create" || method == "object.upsert" {
-			params["board"] = b.ID()
-		}
+		params["board"] = b.ID()
 		if _, has := params["caller"]; !has {
 			if c, ok := p["caller"]; ok {
 				params["caller"] = c
@@ -176,7 +181,7 @@ func (r *Router) batch(p map[string]any, from Conn) (any, error) {
 				}
 				return nil, false, nil
 			})
-			raw := prepared(method, replaced)
+			raw := prepared(replaced)
 			raw, err := normalizedExpiry(raw, now)
 			if err != nil {
 				return err
@@ -279,13 +284,41 @@ func (r *Router) batch(p map[string]any, from Conn) (any, error) {
 			}
 		}
 	}
-	// A rollback publishes the attempted writes. Reject unsafe expiry changes before it can.
 	if err := checkBatchTerminalExpiry(b, resolvedOps, names); err != nil {
 		return nil, err
 	}
 	pre := overlapsBeforeBatch(b.Objects())
 	var results []map[string]any
-	err = b.Atomically(func() error {
+	var reply map[string]any
+	err = b.Sending(func() error {
+		var err error
+		if results, err = r.batchOps(b, resolvedOps, upserts, names, sizes, pre, prepared, from); err != nil {
+			return err
+		}
+		reply = r.batchReply(b, scope, results, sizes)
+		return nil
+	}, func(exact bool) int {
+		if exact {
+			return lineLen(okReply(rid, reply))
+		}
+		list := make([]any, len(results))
+		n := 0
+		for i, res := range results {
+			rest, more := carried(b, res)
+			list[i], n = rest, n+more
+		}
+		return lineLen(okReply(rid, map[string]any{"results": list, "revision": reply["revision"]})) + n
+	})
+	if err != nil {
+		return nil, err
+	}
+	return reply, nil
+}
+
+// batchOps applies a batch's resolved ops to b as one step (Board.Atomically): each op's result.
+func (r *Router) batchOps(b *board.Board, resolvedOps []map[string]any, upserts map[int]upsertPlan, names []string, sizes []*fit, pre overlapsBefore, prepared func(any) map[string]any, from Conn) ([]map[string]any, error) {
+	var results []map[string]any
+	err := b.Atomically(func() error {
 		last := map[string]geomOp{}
 		for index, op := range resolvedOps {
 			method := op["method"].(string)
@@ -294,7 +327,7 @@ func (r *Router) batch(p map[string]any, from Conn) (any, error) {
 				if err != nil {
 					return err
 				}
-				params := prepared(method, resolved)
+				params := prepared(resolved)
 				if u, ok := upserts[index]; ok {
 					planned := ""
 					if u.holder != "$"+itoa(index) {
@@ -346,7 +379,7 @@ func (r *Router) batch(p map[string]any, from Conn) (any, error) {
 				if err != nil {
 					return err
 				}
-				res, err := r.dispatch(method, fitted, from)
+				res, err := r.dispatch(nil, method, fitted, from)
 				if err != nil {
 					return err
 				}
@@ -379,12 +412,16 @@ func (r *Router) batch(p map[string]any, from Conn) (any, error) {
 		}
 		return r.settleOverlaps(b, results, last, pre)
 	})
-	if err != nil {
-		return nil, err
-	}
+	return results, err
+}
+
+// batchReply is a batch's reply once its ops are applied: each op's result, an object's overlaps
+// and its fit's approximation added, an arrow's frame as it routes; and then each code tile it
+// wrote re-anchored.
+func (r *Router) batchReply(b *board.Board, scope map[string]any, results []map[string]any, sizes []*fit) map[string]any {
 	for i := range results {
 		if sizes[i] != nil {
-			results[i] = withApproximate(r.withOverlaps(results[i], nil), sizes[i])
+			results[i] = withApproximate(r.withOverlaps(scope, results[i], nil), sizes[i])
 		}
 	}
 	var arrows []model.Object
@@ -426,9 +463,9 @@ func (r *Router) batch(p map[string]any, from Conn) (any, error) {
 	}
 	revision := float64(b.Revision())
 	for _, res := range results {
-		r.reanchorCode(asMap(res["object"])["id"])
+		r.reanchorCode(scope, asMap(res["object"])["id"])
 	}
-	return map[string]any{"results": list, "revision": revision}, nil
+	return map[string]any{"results": list, "revision": revision}
 }
 
 func checkBatchTerminalExpiry(b *board.Board, ops []map[string]any, names []string) error {
@@ -489,10 +526,16 @@ func checkBatchTerminalExpiry(b *board.Board, ops []map[string]any, names []stri
 	return nil
 }
 
-// labelled names the op a failure came from, with the code it would have had on its own.
+// labelled names the op a failure came from, with the code it would have had on its own; a
+// client's failure (bounded) is cut to the line all the same, label and all.
 func labelled(err error, index int, method string) error {
 	f := asFailure(err)
-	return &Failure{f.Code, "op " + itoa(index) + " (" + method + "): " + f.Message}
+	op := &Failure{f.Code, "op " + itoa(index) + " (" + method + "): " + f.Message}
+	var relayed *bounded
+	if errors.As(err, &relayed) {
+		return &bounded{op, relayed.line}
+	}
+	return op
 }
 
 // resolve replaces every "$n" in value with the id op n created (or an upsert updated).

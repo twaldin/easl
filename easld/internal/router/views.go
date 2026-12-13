@@ -369,9 +369,10 @@ func (r *Router) snapshot(p map[string]any) (any, error) {
 }
 
 // openURL is view.open_url: an http(s) address shown in a browser tile beside the caller's
-// terminal (Board.OpenLink), or the tile already showing it. Revealing the tile is the window's
+// terminal (Board.OpenLink), or the tile already showing it, an API write on its own
+// (Board.Sending) measured with its reply to request rid. Revealing the tile is the window's
 // (ApiRouter.showOpenedLink), and easld has none.
-func (r *Router) openURL(p map[string]any, from Conn) (any, error) {
+func (r *Router) openURL(rid any, p map[string]any, from Conn) (any, error) {
 	b, err := r.boardOf(p)
 	if err != nil {
 		return nil, err
@@ -396,8 +397,15 @@ func (r *Router) openURL(p map[string]any, from Conn) (any, error) {
 	if _, ok := extra["drawingMachine"]; !ok {
 		extra = nil
 	}
-	o, existing := b.OpenLink(url, source, caller, extra)
-	return map[string]any{"object": objectJSON(b.ReportedOne(o)), "existing": existing}, nil
+	var result map[string]any
+	if err := b.Sending(func() error {
+		o, existing := b.OpenLink(url, source, caller, extra)
+		result = map[string]any{"object": objectJSON(b.ReportedOne(o)), "existing": existing}
+		return nil
+	}, replyLine(rid, &result)); err != nil {
+		return nil, err
+	}
+	return result, nil
 }
 
 const reloadTimeoutMs = 15_000

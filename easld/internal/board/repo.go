@@ -10,28 +10,22 @@ import (
 	"github.com/twaldin/easl/easld/internal/store"
 )
 
-// OpenedFrom: the board was opened from worktree (RepoBoards.swift `opened(from:)`): a linked
-// worktree becomes the working worktree and is recorded; the main checkout clears it.
-func (b *Board) OpenedFrom(w store.Worktree) {
+// openedFrom sets the working worktree to a linked checkout and reports whether it added a
+// record. Opening from the main checkout clears the working worktree.
+func (b *Board) openedFrom(w *store.Worktree) bool {
 	if b.Repo == nil || b.Repo.CommonDir != w.CommonDir {
-		return
+		return false
 	}
 	if w.IsMain() {
 		b.workingWorktree = nil
-		return
+		return false
 	}
-	wt := w
-	b.workingWorktree = &wt
-	b.recordWorktree(w)
+	b.workingWorktree = w
+	return b.recordWorktree(*w)
 }
 
-func (b *Board) recordWorktree(w store.Worktree) {
-	if b.Repo == nil {
-		return
-	}
-	if b.Repo.Record(w.Toplevel, store.BranchOf(w)) {
-		b.changed()
-	}
+func (b *Board) recordWorktree(w store.Worktree) bool {
+	return b.Repo.Record(w.Toplevel, store.BranchOf(w))
 }
 
 // RegionFor is the region to show for the worktree the board was opened from.
@@ -71,8 +65,8 @@ func (b *Board) worktreeStamp(directory string) (map[string]any, bool) {
 	if w == nil || w.CommonDir != b.Repo.CommonDir {
 		return nil, false
 	}
-	if !w.IsMain() {
-		b.recordWorktree(*w)
+	if !w.IsMain() && b.recordWorktree(*w) {
+		b.changed()
 	}
 	var branch any
 	if name, ok := w.Branch(); ok {
@@ -81,11 +75,14 @@ func (b *Board) worktreeStamp(directory string) (map[string]any, bool) {
 	return map[string]any{"worktree": store.Normalized(w.Toplevel), "branch": branch}, true
 }
 
+// branchKey begins the key of a branch's region: `branch:<name>`.
+const branchKey = "branch:"
+
 // RegionsOfBranch is the groups keyed `branch:<name>`, by id.
 func (b *Board) RegionsOfBranch(name string) []string {
 	var out []string
 	for id, o := range b.objects {
-		if o.Type == model.Group && o.Props["key"] == "branch:"+name {
+		if o.Type == model.Group && o.Props["key"] == branchKey+name {
 			out = append(out, id)
 		}
 	}
@@ -94,55 +91,105 @@ func (b *Board) RegionsOfBranch(name string) []string {
 }
 
 // ObjectsOfBranch is board.get's `branch` filter: the branch's regions and what they hold,
-// objects whose ref is the branch, terminals that started on it, and arrows between those.
+// objects whose ref is the branch, terminals that started on it, and the arrows whose every bound
+// end is among those, arrows among them however arrows chain (branchIndex.scope).
 func (b *Board) ObjectsOfBranch(name string) map[string]bool {
-	found := map[string]bool{}
-	pending := b.RegionsOfBranch(name)
-	for _, id := range b.sortedIDs() {
-		o := b.objects[id]
-		if o.Props["ref"] == name || (o.Type == model.Terminal && o.Props["branch"] == name) {
-			pending = append(pending, id)
-		}
-	}
-	for len(pending) > 0 {
-		id := pending[len(pending)-1]
-		pending = pending[:len(pending)-1]
-		if found[id] {
-			continue
-		}
-		found[id] = true
-		if o, ok := b.objects[id]; ok && o.Type == model.Group {
-			pending = append(pending, groupMembers(o)...)
-		}
-	}
-	for _, a := range b.objects {
-		if a.Type != model.Arrow {
-			continue
-		}
-		var ends []string
-		for _, k := range []string{"from", "to"} {
-			if e, ok := a.Props[k].(map[string]any); ok {
-				if s, ok := e["object"].(string); ok {
-					ends = append(ends, s)
-				}
-			}
-		}
-		all := len(ends) > 0
-		for _, e := range ends {
-			if !found[e] {
-				all = false
-			}
-		}
-		if all {
-			found[a.ID] = true
-		}
-	}
-	for id := range found {
-		if _, ok := b.objects[id]; !ok {
-			delete(found, id)
+	scope := b.branchIndex().scope(name)
+	found := make(map[string]bool, len(scope))
+	for _, id := range scope {
+		if _, ok := b.objects[id]; ok {
+			found[id] = true
 		}
 	}
 	return found
+}
+
+// branchIndex is what board.get(branch:) reads of the board (ObjectsOfBranch), for every branch
+// at once, read in one pass over its objects.
+type branchIndex struct {
+	b *Board
+	// regions are, by branch, the groups keyed `branch:<name>`; refs, the objects whose ref is the
+	// branch and the terminals that started on it.
+	regions, refs map[string][]string
+	// arrows are, by object, the arrows with an end bound to it; ends, by arrow, its bound ends.
+	arrows, ends map[string][]string
+	// found holds, by object, the last scope (gen) that found it; stack and kept are what scope
+	// reads with, kept for the next.
+	found       map[string]int
+	gen         int
+	stack, kept []string
+}
+
+// branchIndex reads every branch of the board (branchIndex) in one pass over its objects.
+func (b *Board) branchIndex() *branchIndex {
+	x := &branchIndex{b: b, regions: map[string][]string{}, refs: map[string][]string{}, arrows: map[string][]string{}, ends: map[string][]string{}, found: map[string]int{}}
+	for id, o := range b.objects {
+		if key, ok := o.Props["key"].(string); ok && o.Type == model.Group && strings.HasPrefix(key, branchKey) {
+			name := key[len(branchKey):]
+			x.regions[name] = append(x.regions[name], id)
+		}
+		if ref, ok := o.Props["ref"].(string); ok {
+			x.refs[ref] = append(x.refs[ref], id)
+		}
+		if branch, ok := o.Props["branch"].(string); ok && o.Type == model.Terminal {
+			x.refs[branch] = append(x.refs[branch], id)
+		}
+		if o.Type != model.Arrow {
+			continue
+		}
+		for _, k := range []string{"from", "to"} {
+			if e, ok := o.Props[k].(map[string]any); ok {
+				if end, ok := e["object"].(string); ok {
+					x.ends[id] = append(x.ends[id], end)
+					x.arrows[end] = append(x.arrows[end], id)
+				}
+			}
+		}
+	}
+	return x
+}
+
+// scope is what board.get(branch: name) keeps, ids the board no longer holds among them (a
+// region's member that is gone): the branch's regions and refs and what its groups hold, then
+// each arrow whose every bound end (a free end is a point, anywhere) is kept, an arrow ending on
+// one kept so among them, until no more is. Whatever order the board is read in, a branch keeps
+// the same. Valid until scope is asked again.
+func (x *branchIndex) scope(name string) []string {
+	x.gen++
+	kept := x.kept[:0]
+	stack := append(append(x.stack[:0], x.regions[name]...), x.refs[name]...)
+	for len(stack) > 0 {
+		id := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if x.found[id] == x.gen {
+			continue
+		}
+		x.found[id] = x.gen
+		kept = append(kept, id)
+		if o, ok := x.b.objects[id]; ok && o.Type == model.Group {
+			stack = append(stack, groupMembers(o)...)
+		}
+	}
+	for i := 0; i < len(kept); i++ {
+		for _, a := range x.arrows[kept[i]] {
+			if x.found[a] != x.gen && x.bound(a) {
+				x.found[a] = x.gen
+				kept = append(kept, a)
+			}
+		}
+	}
+	x.stack, x.kept = stack, kept
+	return kept
+}
+
+// bound is whether the scope being read keeps every bound end of arrow a.
+func (x *branchIndex) bound(a string) bool {
+	for _, end := range x.ends[a] {
+		if x.found[end] != x.gen {
+			return false
+		}
+	}
+	return true
 }
 
 // --- link roots (LinkRoot.swift) ---

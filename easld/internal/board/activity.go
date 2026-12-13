@@ -1,7 +1,9 @@
 package board
 
 import (
+	"cmp"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -85,6 +87,60 @@ type ActivityLog struct {
 	ring     []Entry
 	head     int
 	cursor   int
+	// held is the log as an API write found it (hold), nil when none is running.
+	held *heldLog
+}
+
+// heldLog is what an ActivityLog held (hold) needs to be put back: its cursor, and the entries it
+// held then that have since been pushed out, amended or removed, as they were.
+type heldLog struct {
+	cursor int
+	lost   []Entry
+}
+
+// hold keeps what the log is now, for rollback.
+func (l *ActivityLog) hold() { l.held = &heldLog{cursor: l.cursor} }
+
+// release lets go of what hold kept: what was logged since stays.
+func (l *ActivityLog) release() { l.held = nil }
+
+// keep keeps e, an entry about to be pushed out, amended or removed, when the log held it.
+func (l *ActivityLog) keep(e Entry) {
+	if l.held != nil && e.Seq <= l.held.cursor {
+		l.held.lost = append(l.held.lost, e)
+	}
+}
+
+// rollback puts the log back as hold found it: what was logged since goes, and what was pushed
+// out, amended or removed comes back.
+func (l *ActivityLog) rollback() {
+	held := l.held
+	l.held = nil
+	if held == nil || l.cursor == held.cursor && len(held.lost) == 0 {
+		return
+	}
+	was := map[int]Entry{}
+	for _, e := range held.lost {
+		if _, first := was[e.Seq]; !first {
+			was[e.Seq] = e
+		}
+	}
+	var entries []Entry
+	for _, e := range l.Entries() {
+		if e.Seq > held.cursor {
+			continue
+		}
+		if orig, changed := was[e.Seq]; changed {
+			e = orig
+			delete(was, e.Seq)
+		}
+		entries = append(entries, e)
+	}
+	for _, e := range was {
+		entries = append(entries, e)
+	}
+	slices.SortFunc(entries, func(a, b Entry) int { return cmp.Compare(a.Seq, b.Seq) })
+	l.ring, l.head, l.cursor = entries, 0, held.cursor
 }
 
 const DefaultActivityCapacity = 2000
@@ -120,6 +176,7 @@ func (l *ActivityLog) append(e Entry) {
 	if len(l.ring) < l.capacity {
 		l.ring = append(l.ring, e)
 	} else {
+		l.keep(l.ring[l.head])
 		l.ring[l.head] = e
 		l.head = (l.head + 1) % l.capacity
 	}
@@ -131,15 +188,18 @@ func (l *ActivityLog) Amend(seq int, summary string) bool {
 	if !ok {
 		return false
 	}
+	l.keep(l.ring[i])
 	l.ring[i].Summary = summary
 	return true
 }
 
 // Remove drops a logged entry.
 func (l *ActivityLog) Remove(seq int) {
-	if _, ok := l.ringIndex(seq); !ok {
+	i, ok := l.ringIndex(seq)
+	if !ok {
 		return
 	}
+	l.keep(l.ring[i])
 	var kept []Entry
 	for _, e := range l.Entries() {
 		if e.Seq != seq {

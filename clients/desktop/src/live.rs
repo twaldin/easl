@@ -1,5 +1,6 @@
 use super::{
-    BoardUpdate, Link, READ_LIMIT, REQUEST_ID, Reply, TransportError, WireString, check_line,
+    AnswerRequests, Answers, BoardUpdate, Link, READ_LIMIT, REQUEST_ID, Reply, Submission,
+    TransportError, WireString, answer_channel, answer_request, check_line, decode_answered,
     decode_snapshot, io_error,
 };
 use crate::model::{BoardSnapshot, Scene, parse_object};
@@ -12,6 +13,7 @@ use smol::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
 };
 use std::{
+    collections::VecDeque,
     future::Future,
     io,
     time::{Duration, Instant},
@@ -39,12 +41,15 @@ const EVENTS: &[&str] = &[
 ];
 
 /// Follows `board` on the host `link` reaches, sending each change to `updates` until the link
-/// fails or `updates` closes. A relay process lives only as long as this future: it is ended and
-/// reaped before this returns, and killed if the future is dropped first.
+/// fails or `updates` closes. The link writes nothing but `events.subscribe` and `board.get`, and
+/// the answers that come in on `requests`, each an `object.update`. A relay process lives only as
+/// long as this future: it is ended and reaped before this returns, and killed if the future is
+/// dropped first.
 pub async fn follow_board(
     link: &Link,
     board: &str,
     updates: Sender<BoardUpdate>,
+    requests: AnswerRequests,
 ) -> Result<(), TransportError> {
     if board.is_empty() {
         return Err(TransportError::InvalidBoard);
@@ -82,7 +87,7 @@ pub async fn follow_board(
                             .map_err(io_error("connect to board socket"))
                     })
                     .await?;
-                follow_stream(stream, board, &updates, RPC_TIMEOUT).await
+                follow_stream(stream, board, &updates, &requests.0, RPC_TIMEOUT).await
             })
             .await
         }
@@ -91,7 +96,7 @@ pub async fn follow_board(
                 .run(|pipe| {
                     future::or(
                         cancel,
-                        follow_stream(pipe, board, &updates, RELAY_SUBSCRIBE_TIMEOUT),
+                        follow_stream(pipe, board, &updates, &requests.0, RELAY_SUBSCRIBE_TIMEOUT),
                     )
                 })
                 .await
@@ -117,17 +122,20 @@ impl Follower {
         }
     }
 
-    /// A new link: its updates, which end with [`BoardUpdate::Ended`] if the link fails, and the
-    /// worker that carries it. Run the worker to its end, since dropping it cannot wait for its
-    /// relay to be reaped. Dropping the updates ends the worker. A link whose updates are dropped
-    /// before the last link's worker ends never starts.
+    /// A new link: its updates, which end with [`BoardUpdate::Ended`] if the link fails, the
+    /// answers that go over it, and the worker that carries it. Run the worker to its end, since
+    /// dropping it cannot wait for its relay to be reaped. Dropping the updates ends the worker. A
+    /// link whose updates are dropped before the last link's worker ends never starts, and an
+    /// answer submitted to it is never sent.
     pub fn connect(
         &mut self,
     ) -> (
         Receiver<BoardUpdate>,
+        Answers,
         impl Future<Output = ()> + Send + use<>,
     ) {
         let (send, updates) = smol::channel::bounded(1);
+        let (answers, requests) = answer_channel();
         let (alive, ended) = smol::channel::bounded::<()>(1);
         let last = self.last.replace(ended);
         let (link, board) = (self.link.clone(), self.board.clone());
@@ -136,11 +144,11 @@ impl Follower {
             if let Some(last) = last {
                 let _ = last.recv().await;
             }
-            if let Err(error) = follow_board(&link, &board, send.clone()).await {
+            if let Err(error) = follow_board(&link, &board, send.clone(), requests).await {
                 let _ = send.send(BoardUpdate::Ended(error)).await;
             }
         };
-        (updates, worker)
+        (updates, answers, worker)
     }
 
     /// Resolves once the last link's worker has ended, after killing and reaping any relay it ran.
@@ -159,6 +167,7 @@ async fn follow_stream(
     stream: impl AsyncRead + AsyncWrite + Unpin,
     board: &str,
     updates: &Sender<BoardUpdate>,
+    requests: &Receiver<Submission>,
     subscribe_timeout: Duration,
 ) -> Result<(), TransportError> {
     let mut wire = Wire {
@@ -169,7 +178,11 @@ async fn follow_stream(
     let mut follow = Follow {
         board,
         updates,
+        requests,
+        kept: VecDeque::new(),
         status: Status::opened(),
+        epoch: 0,
+        opening: None,
     };
     let subscribe = request(SUBSCRIBE_ID, "events.subscribe", board, Some(EVENTS))?;
     follow
@@ -193,6 +206,11 @@ async fn follow_stream(
                 refresh: Refresh::Needed(at),
                 ..
             } => Some(at.max(next_read)),
+            // The user waits on this read: it does not rest.
+            Status::Tracking {
+                refresh: Refresh::Now,
+                ..
+            } => Some(Instant::now()),
             _ => None,
         };
         if let Status::Tracking { refresh, .. } = &mut follow.status
@@ -215,22 +233,37 @@ async fn follow_stream(
             follow.complete(snapshot, started).await?;
             continue;
         }
-        let message = match due {
-            Some(at) => {
-                future::or(async { wire.message(board).await.map(Some) }, async {
-                    Timer::at(at).await;
-                    Ok(None)
-                })
-                .await?
-            }
-            None => Some(wire.message(board).await?),
-        };
-        match message {
-            Some(Message::Event(event)) => follow.event(event).await,
-            Some(Message::Reply(_)) => {
+        // The host's messages come first, so a stream of answers cannot starve the board's events.
+        let kept = &mut follow.kept;
+        let next = future::or(
+            future::or(async { Next::Message(wire.message(board).await) }, async {
+                match due {
+                    Some(at) => drop(Timer::at(at).await),
+                    None => future::pending().await,
+                }
+                Next::Due
+            }),
+            async {
+                // What was kept as the opening changed was queued before anything still queued.
+                if let Some(submission) = kept.pop_front() {
+                    return Next::Answer(submission);
+                }
+                match requests.recv().await {
+                    Ok(submission) => Next::Answer(submission),
+                    // Nobody can answer any more; the board is still followed.
+                    Err(_) => future::pending().await,
+                }
+            },
+        )
+        .await;
+        match next {
+            Next::Message(Ok(Message::Event(event))) => follow.event(event).await,
+            Next::Message(Ok(Message::Reply(_))) => {
                 return Err(TransportError::InvalidReply("unsolicited reply"));
             }
-            None => {}
+            Next::Message(Err(error)) => return Err(error),
+            Next::Due => {}
+            Next::Answer(submission) => follow.answer(&mut wire, submission).await?,
         }
     }
 }
@@ -368,6 +401,12 @@ enum Message<'a> {
     Event(Event),
 }
 
+enum Next<'a> {
+    Message(Result<Message<'a>, TransportError>),
+    Due,
+    Answer(Submission),
+}
+
 enum Event {
     Changed,
     Closed,
@@ -378,7 +417,21 @@ enum Event {
 struct Follow<'a> {
     board: &'a str,
     updates: &'a Sender<BoardUpdate>,
+    /// The answers that wait their turn.
+    requests: &'a Receiver<Submission>,
+    /// Answers taken from `requests` as an opening ended, composed in the opening the link follows
+    /// since: their turn comes before any still in `requests`.
+    kept: VecDeque<Submission>,
     status: Status,
+    /// The opening of the board that the link follows: each time the host closes or opens the
+    /// board starts another, as does a snapshot that names another than the last, even before the
+    /// host's lifecycle events reach the link. Each snapshot carries it to the viewer, and an
+    /// answer composed in an earlier one is never written.
+    epoch: u64,
+    /// The host's name for the opening of the board that `epoch` counts, from its snapshots, if it
+    /// names them. An answer names it, so that the host itself refuses an answer that reaches it
+    /// once the board has closed, before the link hears so.
+    opening: Option<String>,
 }
 
 enum Status {
@@ -403,6 +456,8 @@ impl Status {
 enum Refresh {
     Clean,
     Needed(Instant),
+    /// Due at once, without the rest that follows the last read.
+    Now,
     InFlight,
     Trailing(Instant),
 }
@@ -416,13 +471,37 @@ impl Follow<'_> {
         timeout: Duration,
         decode: impl FnOnce(Reply<'_>) -> Result<T, TransportError>,
     ) -> Result<T, TransportError> {
+        self.exchange(wire, request, action, timeout, &mut false, decode)
+            .await
+    }
+
+    /// Writes `request` and reads the host's messages up to its reply, which `decode` takes.
+    /// `written` turns true once any of the request has gone to the wire, and not before.
+    async fn exchange<T>(
+        &mut self,
+        wire: &mut Wire<impl AsyncRead + AsyncWrite + Unpin>,
+        request: &[u8],
+        action: &'static str,
+        timeout: Duration,
+        written: &mut bool,
+        decode: impl FnOnce(Reply<'_>) -> Result<T, TransportError>,
+    ) -> Result<T, TransportError> {
         let deadline = Instant::now() + timeout;
         before_deadline(deadline, action, async {
-            wire.stream
-                .get_mut()
-                .write_all(request)
-                .await
-                .map_err(io_error(action))?;
+            let mut rest = request;
+            while !rest.is_empty() {
+                let sent = wire
+                    .stream
+                    .get_mut()
+                    .write(rest)
+                    .await
+                    .map_err(io_error(action))?;
+                if sent == 0 {
+                    return Err(io_error(action)(io::ErrorKind::WriteZero.into()));
+                }
+                *written = true;
+                rest = &rest[sent..];
+            }
             loop {
                 if Instant::now() >= deadline {
                     return Err(timed_out(action));
@@ -436,6 +515,117 @@ impl Follow<'_> {
         .await
     }
 
+    /// Writes an answer and waits for the host's verdict, which goes to whoever submitted it. A
+    /// refusal leaves the link as it was; a link that fails ends it, as for any other request.
+    async fn answer(
+        &mut self,
+        wire: &mut Wire<impl AsyncRead + AsyncWrite + Unpin>,
+        mut submission: Submission,
+    ) -> Result<(), TransportError> {
+        // The host can close the board while an answer waits its turn, and open it again with
+        // another question of the same ID and revision. What the host last said counts, not what
+        // the board was when the user sent it: nothing goes to a board that is closed, or that has
+        // closed since the answer was composed.
+        if !matches!(self.status, Status::Tracking { .. }) || submission.answer.epoch != self.epoch
+        {
+            submission.resolve(Err(TransportError::Unsent));
+            return Ok(());
+        }
+        let scope = self.opening.as_deref().map(|opening| (self.board, opening));
+        let request = match answer_request(&submission.answer, scope) {
+            Ok(request) => request,
+            Err(error) => {
+                submission.resolve(Err(error));
+                return Ok(());
+            }
+        };
+        let outcome = self
+            .exchange(
+                wire,
+                &request,
+                "object.update",
+                RPC_TIMEOUT,
+                &mut submission.written,
+                |reply| decode_answered(reply, &submission.answer.ask),
+            )
+            .await;
+        match outcome {
+            Ok(answered) => {
+                // The host announces what it changed, but the board must show an answer even if
+                // this connection's events do not carry the write that it made.
+                self.refresh_soon();
+                submission.resolve(Ok(answered));
+                Ok(())
+            }
+            // The host closed the board, and maybe opened it again, before the answer reached it,
+            // and refused it for the opening that it was composed in: nothing was written.
+            Err(TransportError::Server { .. }) if submission.answer.epoch != self.epoch => {
+                submission.resolve(Err(TransportError::Unsent));
+                Ok(())
+            }
+            Err(TransportError::Server { code, message }) => {
+                // The ask changed, closed or left since the snapshot it was answered from: show
+                // the host's board now, rather than when some other edit happens to announce it,
+                // or once the last read's rest is over.
+                if matches!(code.as_str(), "conflict" | "invalid_params" | "not_found") {
+                    self.refresh_now();
+                }
+                submission.resolve(Err(TransportError::Server { code, message }));
+                Ok(())
+            }
+            Err(failed) => {
+                // A link that failed before any of the request went out carried none of it.
+                submission.resolve(Err(if submission.written {
+                    TransportError::Unconfirmed
+                } else {
+                    TransportError::Unsent
+                }));
+                Err(failed)
+            }
+        }
+    }
+
+    /// Reads the board once the coalescing window passes, unless a read is already due.
+    fn refresh_soon(&mut self) {
+        if let Status::Tracking { refresh, .. } = &mut self.status
+            && matches!(refresh, Refresh::Clean)
+        {
+            *refresh = Refresh::Needed(Instant::now() + COALESCE);
+        }
+    }
+
+    /// Reads the board at once, unless a read is already in flight.
+    fn refresh_now(&mut self) {
+        if let Status::Tracking { refresh, .. } = &mut self.status
+            && matches!(refresh, Refresh::Clean | Refresh::Needed(_))
+        {
+            *refresh = Refresh::Now;
+        }
+    }
+
+    /// The host closed the board, or has none: its opening ends.
+    fn end_opening(&mut self) {
+        self.status = Status::WaitingForOpen;
+        self.epoch += 1;
+        self.opening = None;
+    }
+
+    /// An opening of the board has ended: the answers that wait their turn composed in another
+    /// opening than the one the link follows now go to no board, not even if it reopens. Each,
+    /// dropped, resolves as unsent at once, however long a read in flight takes. Once the update
+    /// that ends the opening is on its way, so that the viewer can say why; and an answer composed
+    /// in the snapshot it carries, which the viewer can send before this runs, keeps its turn.
+    fn unsend_queued(&mut self) {
+        let epoch = self.epoch;
+        self.kept
+            .retain(|submission| submission.answer.epoch == epoch);
+        while let Ok(submission) = self.requests.try_recv() {
+            if submission.answer.epoch == epoch {
+                self.kept.push_back(submission);
+            }
+        }
+    }
+
     async fn event(&mut self, event: Event) {
         match event {
             Event::Changed => {
@@ -444,15 +634,21 @@ impl Follow<'_> {
                     *refresh = match *refresh {
                         Refresh::Clean => Refresh::Needed(Instant::now() + COALESCE),
                         Refresh::InFlight => Refresh::Trailing(Instant::now() + COALESCE),
-                        Refresh::Needed(_) | Refresh::Trailing(_) => return,
+                        Refresh::Needed(_) | Refresh::Now | Refresh::Trailing(_) => return,
                     };
                 }
             }
             Event::Closed => {
-                self.status = Status::WaitingForOpen;
+                self.end_opening();
                 let _ = self.updates.send(BoardUpdate::Closed).await;
+                self.unsend_queued();
             }
-            Event::Opened => self.status = Status::opened(),
+            Event::Opened => {
+                self.epoch += 1;
+                self.opening = None;
+                self.status = Status::opened();
+                self.unsend_queued();
+            }
             Event::Ignore => {}
         }
     }
@@ -482,8 +678,17 @@ impl Follow<'_> {
         *refresh = match *refresh {
             Refresh::InFlight => Refresh::Clean,
             Refresh::Trailing(at) => Refresh::Needed(at),
-            Refresh::Needed(_) | Refresh::Clean => return Ok(()),
+            Refresh::Needed(_) | Refresh::Now | Refresh::Clean => return Ok(()),
         };
+        // A snapshot of another opening of the board than the last is a new opening, though the
+        // events that say so have yet to come: its revisions count anew, and what was composed in
+        // the last goes nowhere, not even naming this one.
+        let reopened = matches!(&result, Ok(snapshot) if !snapshot.closed
+            && self.opening.is_some() && snapshot.opening != self.opening);
+        if reopened {
+            self.epoch += 1;
+            *revision = None;
+        }
         let update = match result {
             Ok(snapshot) if revision.is_some_and(|last| snapshot.revision < last) => return Ok(()),
             Ok(snapshot) if !snapshot.closed && *revision == Some(snapshot.revision) => {
@@ -492,12 +697,13 @@ impl Follow<'_> {
                 }
                 BoardUpdate::Revalidated
             }
-            Ok(snapshot) => {
+            Ok(mut snapshot) => {
                 if snapshot.closed {
-                    self.status = Status::WaitingForOpen;
+                    self.end_opening();
                 } else {
                     *conflicted = false;
                     *revision = Some(snapshot.revision);
+                    self.opening = snapshot.opening.take();
                 }
                 eprintln!(
                     "board.get loaded board={} revision={} objects={} elapsed_ms={:.3}",
@@ -506,11 +712,13 @@ impl Follow<'_> {
                     snapshot.objects.len(),
                     started.elapsed().as_secs_f64() * 1000.,
                 );
-                BoardUpdate::Sample(Scene::from_snapshot(snapshot))
+                let mut scene = Scene::from_snapshot(snapshot);
+                scene.epoch = self.epoch;
+                BoardUpdate::Sample(scene)
             }
             Err((code, message)) => {
                 if code == "not_found" {
-                    self.status = Status::WaitingForOpen;
+                    self.end_opening();
                 } else {
                     if std::mem::replace(conflicted, true) {
                         return Ok(());
@@ -525,6 +733,9 @@ impl Follow<'_> {
             }
         };
         let _ = self.updates.send(update).await;
+        if reopened || matches!(self.status, Status::WaitingForOpen) {
+            self.unsend_queued();
+        }
         Ok(())
     }
 }
