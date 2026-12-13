@@ -1,7 +1,7 @@
 use super::{
-    AnswerRequests, Answers, BoardUpdate, Link, READ_LIMIT, REQUEST_ID, Reply, Submission,
-    TransportError, WireString, answer_channel, answer_request, check_line, decode_answered,
-    decode_snapshot, io_error,
+    AnswerRequests, Answers, BoardTarget, BoardUpdate, Link, OpenBoard, READ_LIMIT, REQUEST_ID,
+    Reply, Submission, TransportError, WireString, answer_channel, answer_request, check_line,
+    decode_answered, decode_snapshot, io_error,
 };
 use crate::model::{BoardSnapshot, Scene, parse_object};
 use serde::{Deserialize, Serialize, de::IgnoredAny};
@@ -20,6 +20,7 @@ use std::{
 };
 
 const SUBSCRIBE_ID: &str = "easl-viewer-events";
+const LIST_ID: &str = "easl-viewer-boards";
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 // ssh gives up on an unreachable host after 10 s; the rest is for its login and the host's first
 // reply.
@@ -41,17 +42,40 @@ const EVENTS: &[&str] = &[
 ];
 
 /// Follows `board` on the host `link` reaches, sending each change to `updates` until the link
-/// fails or `updates` closes. The link writes nothing but `events.subscribe` and `board.get`, and
-/// the answers that come in on `requests`, each an `object.update`. A relay process lives only as
-/// long as this future: it is ended and reaped before this returns, and killed if the future is
-/// dropped first.
+/// fails or `updates` closes. The link subscribes to `board`'s events alone, and writes nothing
+/// but `events.subscribe` and `board.get`, and the answers that come in on `requests`, each an
+/// `object.update`. A relay process lives only as long as this future: it is ended and reaped
+/// before this returns, and killed if the future is dropped first.
 pub async fn follow_board(
     link: &Link,
     board: &str,
     updates: Sender<BoardUpdate>,
     requests: AnswerRequests,
 ) -> Result<(), TransportError> {
-    if board.is_empty() {
+    follow_link(link, Follows::Board(board), updates, requests).await
+}
+
+/// What a link follows.
+enum Follows<'a> {
+    /// One board, whose events alone it subscribes to.
+    Board(&'a str),
+    /// The boards a [`Host`] picks, from `target` on, subscribing to every board's events once.
+    Host(BoardTarget, Receiver<Command>),
+}
+
+async fn follow_link(
+    link: &Link,
+    follows: Follows<'_>,
+    updates: Sender<BoardUpdate>,
+    requests: AnswerRequests,
+) -> Result<(), TransportError> {
+    let known = match &follows {
+        Follows::Board(board) => Some(*board),
+        Follows::Host(BoardTarget::Explicit(board), _) => Some(board.as_str()),
+        Follows::Host(BoardTarget::Listed(board), _) => Some(board.id.as_str()),
+        Follows::Host(BoardTarget::Discover, _) => None,
+    };
+    if known == Some("") {
         return Err(TransportError::InvalidBoard);
     }
     // Nobody is left to show the board, so there is nothing to connect for.
@@ -87,7 +111,7 @@ pub async fn follow_board(
                             .map_err(io_error("connect to board socket"))
                     })
                     .await?;
-                follow_stream(stream, board, &updates, &requests.0, RPC_TIMEOUT).await
+                follow_stream(stream, follows, &updates, requests, RPC_TIMEOUT).await
             })
             .await
         }
@@ -96,7 +120,7 @@ pub async fn follow_board(
                 .run(|pipe| {
                     future::or(
                         cancel,
-                        follow_stream(pipe, board, &updates, &requests.0, RELAY_SUBSCRIBE_TIMEOUT),
+                        follow_stream(pipe, follows, &updates, requests, RELAY_SUBSCRIBE_TIMEOUT),
                     )
                 })
                 .await
@@ -104,51 +128,53 @@ pub async fn follow_board(
     }
 }
 
-/// Follows one board on one host, a link at a time: each link starts only once the last one's
-/// worker has ended, after killing and reaping any relay process it ran.
+/// Follows a host's boards, a link at a time: each link starts only once the last one's worker
+/// has ended, after killing and reaping any relay process it ran.
 pub struct Follower {
     link: Link,
-    board: String,
     /// Closes when the last link's worker ends.
     last: Option<Receiver<()>>,
 }
 
 impl Follower {
-    pub fn new(link: Link, board: String) -> Self {
-        Self {
-            link,
-            board,
-            last: None,
-        }
+    pub fn new(link: Link) -> Self {
+        Self { link, last: None }
     }
 
-    /// A new link: its updates, which end with [`BoardUpdate::Ended`] if the link fails, the
-    /// answers that go over it, and the worker that carries it. Run the worker to its end, since
-    /// dropping it cannot wait for its relay to be reaped. Dropping the updates ends the worker. A
-    /// link whose updates are dropped before the last link's worker ends never starts, and an
-    /// answer submitted to it is never sent.
+    /// A new link, which follows `target` first: its updates, which end with
+    /// [`BoardUpdate::Ended`] if the link fails, the [`Host`] that lists the host's boards and
+    /// switches the link between them, the answers that go over it to the board it follows first,
+    /// and the worker that carries it. The link subscribes once to every board's events, and
+    /// passes on only those of the board it follows. Run the worker to its end, since dropping it
+    /// cannot wait for its relay to be reaped. Dropping the updates ends the worker. A link whose
+    /// updates are dropped before the last link's worker ends never starts, and an answer
+    /// submitted to it is never sent.
     pub fn connect(
         &mut self,
+        target: BoardTarget,
     ) -> (
         Receiver<BoardUpdate>,
+        Host,
         Answers,
         impl Future<Output = ()> + Send + use<>,
     ) {
         let (send, updates) = smol::channel::bounded(1);
         let (answers, requests) = answer_channel();
+        let (host, commands) = smol::channel::unbounded();
         let (alive, ended) = smol::channel::bounded::<()>(1);
         let last = self.last.replace(ended);
-        let (link, board) = (self.link.clone(), self.board.clone());
+        let link = self.link.clone();
         let worker = async move {
             let _alive = alive;
             if let Some(last) = last {
                 let _ = last.recv().await;
             }
-            if let Err(error) = follow_board(&link, &board, send.clone(), requests).await {
+            let follows = Follows::Host(target, commands);
+            if let Err(error) = follow_link(&link, follows, send.clone(), requests).await {
                 let _ = send.send(BoardUpdate::Ended(error)).await;
             }
         };
-        (updates, answers, worker)
+        (updates, Host(host), answers, worker)
     }
 
     /// Resolves once the last link's worker has ended, after killing and reaping any relay it ran.
@@ -163,11 +189,52 @@ impl Follower {
     }
 }
 
+/// The host a [`Follower`] link reaches: it lists the host's open boards and switches the link
+/// between them, each in its turn between the link's other requests, on its one connection.
+#[derive(Clone, Debug)]
+pub struct Host(Sender<Command>);
+
+enum Command {
+    List(Sender<Result<Vec<OpenBoard>, TransportError>>),
+    Switch(OpenBoard, AnswerRequests),
+}
+
+impl Host {
+    /// The boards open on the host, in its order. A refusal is a [`TransportError::Server`], and
+    /// leaves the link as it was.
+    pub async fn list(&self) -> Result<Vec<OpenBoard>, TransportError> {
+        let (reply, listed) = smol::channel::bounded(1);
+        let _ = self.0.send(Command::List(reply)).await;
+        listed
+            .recv()
+            .await
+            .unwrap_or_else(|_| Err(not_connected("list boards")))
+    }
+
+    /// Has the link follow `board` from its next turn, which [`BoardUpdate::Selected`] announces,
+    /// and returns the answers that go to it. Those of the board followed so far that have yet to
+    /// go never do, and resolve as unsent; one already on the wire still goes to that board.
+    pub fn switch(&self, board: OpenBoard) -> Result<Answers, TransportError> {
+        if board.id.is_empty() {
+            return Err(TransportError::InvalidBoard);
+        }
+        let (answers, requests) = answer_channel();
+        self.0
+            .try_send(Command::Switch(board, requests))
+            .map_err(|_| not_connected("switch board"))?;
+        Ok(answers)
+    }
+}
+
+fn not_connected(action: &'static str) -> TransportError {
+    io_error(action)(io::ErrorKind::NotConnected.into())
+}
+
 async fn follow_stream(
     stream: impl AsyncRead + AsyncWrite + Unpin,
-    board: &str,
+    follows: Follows<'_>,
     updates: &Sender<BoardUpdate>,
-    requests: &Receiver<Submission>,
+    requests: AnswerRequests,
     subscribe_timeout: Duration,
 ) -> Result<(), TransportError> {
     let mut wire = Wire {
@@ -176,29 +243,51 @@ async fn follow_stream(
         batch: 0,
     };
     let mut follow = Follow {
-        board,
+        board: None,
+        named: false,
+        get: Vec::new(),
         updates,
         requests,
         kept: VecDeque::new(),
-        status: Status::opened(),
+        status: Status::WaitingForOpen,
         epoch: 0,
         opening: None,
     };
-    let subscribe = request(SUBSCRIBE_ID, "events.subscribe", board, Some(EVENTS))?;
+    let (scope, target, commands) = match follows {
+        Follows::Board(board) => (Some(board), BoardTarget::Explicit(board.to_owned()), None),
+        Follows::Host(target, commands) => (None, target, Some(commands)),
+    };
+    // A board known from the start hears of its events from the first.
+    let discover = match target {
+        BoardTarget::Discover => true,
+        BoardTarget::Explicit(board) => {
+            follow.named = true;
+            follow.select(board)?;
+            false
+        }
+        BoardTarget::Listed(board) => {
+            follow.select(board.id)?;
+            false
+        }
+    };
+    let subscribe = request(SUBSCRIBE_ID, "events.subscribe", scope, Some(EVENTS))?;
     follow
         .rpc(
             &mut wire,
             &subscribe,
             "events.subscribe",
             subscribe_timeout,
-            |reply| {
+            |reply, _| {
                 parse_object::<IgnoredAny>(reply.rpc_result(SUBSCRIBE_ID)?.get().as_bytes())
                     .map_err(TransportError::Json)
             },
         )
         .await?;
+    // Subscribed first, so that no event of the board it picks goes unheard.
+    if discover {
+        follow.discover(&mut wire).await?;
+    }
 
-    let get = request(REQUEST_ID, "board.get", board, None)?;
     let mut next_read = Instant::now();
     loop {
         let due = match follow.status {
@@ -218,11 +307,13 @@ async fn follow_stream(
         {
             *refresh = Refresh::InFlight;
             let started = Instant::now();
+            // The board's request is lent for the read, which cannot change the board: a switch
+            // waits its turn. Taking it leaves an empty vector, which allocates nothing.
+            let get = std::mem::take(&mut follow.get);
             let snapshot = follow
-                .rpc(&mut wire, &get, "board.get", RPC_TIMEOUT, |reply| {
-                    decode_snapshot(reply, board)
-                })
+                .rpc(&mut wire, &get, "board.get", RPC_TIMEOUT, decode_snapshot)
                 .await;
+            follow.get = get;
             let rest = started.elapsed() * REST_PER_READ;
             next_read = Instant::now()
                 + if rest <= COALESCE {
@@ -233,16 +324,33 @@ async fn follow_stream(
             follow.complete(snapshot, started).await?;
             continue;
         }
-        // The host's messages come first, so a stream of answers cannot starve the board's events.
+        // A list or a switch comes first, since neither writes to the board: one waits for none of
+        // the host's messages, which the list's exchange still reads and a switch passes on only for
+        // the board it picks. Then the host's messages, so that a stream of answers cannot starve
+        // the board's events.
+        let board = follow.board.as_deref();
         let kept = &mut follow.kept;
+        let requests = &follow.requests.0;
         let next = future::or(
-            future::or(async { Next::Message(wire.message(board).await) }, async {
-                match due {
-                    Some(at) => drop(Timer::at(at).await),
-                    None => future::pending().await,
-                }
-                Next::Due
-            }),
+            future::or(
+                async {
+                    let Some(commands) = &commands else {
+                        return future::pending().await;
+                    };
+                    match commands.recv().await {
+                        Ok(command) => Next::Command(command),
+                        // Nobody can list or switch any more; the board is still followed.
+                        Err(_) => future::pending().await,
+                    }
+                },
+                future::or(async { Next::Message(wire.message(board).await) }, async {
+                    match due {
+                        Some(at) => drop(Timer::at(at).await),
+                        None => future::pending().await,
+                    }
+                    Next::Due
+                }),
+            ),
             async {
                 // What was kept as the opening changed was queued before anything still queued.
                 if let Some(submission) = kept.pop_front() {
@@ -264,6 +372,16 @@ async fn follow_stream(
             Next::Message(Err(error)) => return Err(error),
             Next::Due => {}
             Next::Answer(submission) => follow.answer(&mut wire, submission).await?,
+            Next::Command(Command::List(reply)) => match follow.list(&mut wire).await {
+                // A refusal goes to whoever asked, and the link goes on.
+                listed @ (Ok(_) | Err(TransportError::Server { .. })) => {
+                    let _ = reply.try_send(listed);
+                }
+                Err(error) => return Err(error),
+            },
+            Next::Command(Command::Switch(board, requests)) => {
+                follow.switch(board, requests).await?;
+            }
         }
     }
 }
@@ -271,7 +389,7 @@ async fn follow_stream(
 fn request(
     id: &str,
     method: &str,
-    board: &str,
+    board: Option<&str>,
     events: Option<&[&str]>,
 ) -> Result<Vec<u8>, TransportError> {
     #[derive(Serialize)]
@@ -283,7 +401,8 @@ fn request(
 
     #[derive(Serialize)]
     struct Params<'a> {
-        board: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        board: Option<&'a str>,
         #[serde(skip_serializing_if = "Option::is_none")]
         events: Option<&'a [&'a str]>,
     }
@@ -321,7 +440,8 @@ struct Wire<S> {
 }
 
 impl<S: AsyncRead + Unpin> Wire<S> {
-    async fn message(&mut self, board: &str) -> Result<Message<'_>, TransportError> {
+    /// The next message; an event of a board other than `board` as [`Event::Ignore`].
+    async fn message(&mut self, board: Option<&str>) -> Result<Message<'_>, TransportError> {
         // A stream of ready reads must still give the deadline and cancellation a poll.
         if self.batch == 64 {
             self.batch = 0;
@@ -373,7 +493,7 @@ impl<S: AsyncRead + Unpin> Wire<S> {
         let event_board = envelope
             .board
             .ok_or(TransportError::InvalidReply("missing event board"))?;
-        Ok(Message::Event(if event_board.0 == board {
+        Ok(Message::Event(if Some(&*event_board.0) == board {
             event
         } else {
             Event::Ignore
@@ -405,6 +525,7 @@ enum Next<'a> {
     Message(Result<Message<'a>, TransportError>),
     Due,
     Answer(Submission),
+    Command(Command),
 }
 
 enum Event {
@@ -415,18 +536,25 @@ enum Event {
 }
 
 struct Follow<'a> {
-    board: &'a str,
+    /// The board the link follows, if any: none until discovery picks one, nor once it has found
+    /// none.
+    board: Option<String>,
+    /// `board` is one the user named, not one picked from the host's listing. A snapshot of it
+    /// shows closed, and an answer goes to it even from a host that does not name its openings.
+    named: bool,
+    /// `board`'s `board.get`, written once for each board followed.
+    get: Vec<u8>,
     updates: &'a Sender<BoardUpdate>,
-    /// The answers that wait their turn.
-    requests: &'a Receiver<Submission>,
+    /// The answers to `board` that wait their turn.
+    requests: AnswerRequests,
     /// Answers taken from `requests` as an opening ended, composed in the opening the link follows
     /// since: their turn comes before any still in `requests`.
     kept: VecDeque<Submission>,
     status: Status,
     /// The opening of the board that the link follows: each time the host closes or opens the
     /// board starts another, as does a snapshot that names another than the last, even before the
-    /// host's lifecycle events reach the link. Each snapshot carries it to the viewer, and an
-    /// answer composed in an earlier one is never written.
+    /// host's lifecycle events reach the link, and a switch to another board. Each snapshot
+    /// carries it to the viewer, and an answer composed in an earlier one is never written.
     epoch: u64,
     /// The host's name for the opening of the board that `epoch` counts, from its snapshots, if it
     /// names them. An answer names it, so that the host itself refuses an answer that reaches it
@@ -469,14 +597,15 @@ impl Follow<'_> {
         request: &[u8],
         action: &'static str,
         timeout: Duration,
-        decode: impl FnOnce(Reply<'_>) -> Result<T, TransportError>,
+        decode: impl FnOnce(Reply<'_>, &str) -> Result<T, TransportError>,
     ) -> Result<T, TransportError> {
         self.exchange(wire, request, action, timeout, &mut false, decode)
             .await
     }
 
-    /// Writes `request` and reads the host's messages up to its reply, which `decode` takes.
-    /// `written` turns true once any of the request has gone to the wire, and not before.
+    /// Writes `request` and reads the host's messages up to its reply, which `decode` takes with the
+    /// board the link follows, empty if none. `written` turns true once any of the request has gone
+    /// to the wire, and not before.
     async fn exchange<T>(
         &mut self,
         wire: &mut Wire<impl AsyncRead + AsyncWrite + Unpin>,
@@ -484,7 +613,7 @@ impl Follow<'_> {
         action: &'static str,
         timeout: Duration,
         written: &mut bool,
-        decode: impl FnOnce(Reply<'_>) -> Result<T, TransportError>,
+        decode: impl FnOnce(Reply<'_>, &str) -> Result<T, TransportError>,
     ) -> Result<T, TransportError> {
         let deadline = Instant::now() + timeout;
         before_deadline(deadline, action, async {
@@ -506,8 +635,10 @@ impl Follow<'_> {
                 if Instant::now() >= deadline {
                     return Err(timed_out(action));
                 }
-                match wire.message(self.board).await? {
-                    Message::Reply(reply) => return decode(reply),
+                match wire.message(self.board.as_deref()).await? {
+                    Message::Reply(reply) => {
+                        return decode(reply, self.board.as_deref().unwrap_or_default());
+                    }
                     Message::Event(event) => self.event(event).await,
                 }
             }
@@ -531,7 +662,14 @@ impl Follow<'_> {
             submission.resolve(Err(TransportError::Unsent));
             return Ok(());
         }
-        let scope = self.opening.as_deref().map(|opening| (self.board, opening));
+        let scope = self.board.as_deref().zip(self.opening.as_deref());
+        // A host that does not name its openings of the board takes no board with an answer
+        // either, so nothing keeps it to the board it was composed on, once the link has switched.
+        // Only the board the user named takes such an answer.
+        if scope.is_none() && !self.named {
+            submission.resolve(Err(TransportError::Unscoped));
+            return Ok(());
+        }
         let request = match answer_request(&submission.answer, scope) {
             Ok(request) => request,
             Err(error) => {
@@ -546,7 +684,7 @@ impl Follow<'_> {
                 "object.update",
                 RPC_TIMEOUT,
                 &mut submission.written,
-                |reply| decode_answered(reply, &submission.answer.ask),
+                |reply, _| decode_answered(reply, &submission.answer.ask),
             )
             .await;
         match outcome {
@@ -619,11 +757,73 @@ impl Follow<'_> {
         let epoch = self.epoch;
         self.kept
             .retain(|submission| submission.answer.epoch == epoch);
-        while let Ok(submission) = self.requests.try_recv() {
+        while let Ok(submission) = self.requests.0.try_recv() {
             if submission.answer.epoch == epoch {
                 self.kept.push_back(submission);
             }
         }
+    }
+
+    /// Follows `board` from a read that is due at once: the user waits on it.
+    fn select(&mut self, board: String) -> Result<(), TransportError> {
+        self.get = request(REQUEST_ID, "board.get", Some(board.as_str()), None)?;
+        self.board = Some(board);
+        self.opening = None;
+        self.status = Status::Tracking {
+            revision: None,
+            refresh: Refresh::Now,
+            conflicted: false,
+        };
+        Ok(())
+    }
+
+    /// Follows `board` instead, as [`Host::switch`] asked, with the answers that go to it. Those
+    /// to the board followed so far that wait their turn go to no board, and resolve as unsent.
+    async fn switch(
+        &mut self,
+        board: OpenBoard,
+        requests: AnswerRequests,
+    ) -> Result<(), TransportError> {
+        self.requests = requests;
+        self.kept.clear();
+        self.named = false;
+        // An answer composed on the board left goes nowhere, even with the new answers.
+        self.epoch += 1;
+        self.select(board.id.clone())?;
+        let _ = self.updates.send(BoardUpdate::Selected(Some(board))).await;
+        Ok(())
+    }
+
+    /// Follows the first board the host lists as open, if any, and says which. A refusal leaves
+    /// the link up, following no board, for the board switcher or a retry to recover.
+    async fn discover(
+        &mut self,
+        wire: &mut Wire<impl AsyncRead + AsyncWrite + Unpin>,
+    ) -> Result<(), TransportError> {
+        let update = match self.list(wire).await {
+            Ok(boards) => {
+                let first = boards.into_iter().next();
+                if let Some(board) = &first {
+                    self.select(board.id.clone())?;
+                }
+                BoardUpdate::Selected(first)
+            }
+            Err(error @ TransportError::Server { .. }) => BoardUpdate::DiscoveryFailed(error),
+            Err(error) => return Err(error),
+        };
+        let _ = self.updates.send(update).await;
+        Ok(())
+    }
+
+    async fn list(
+        &mut self,
+        wire: &mut Wire<impl AsyncRead + AsyncWrite + Unpin>,
+    ) -> Result<Vec<OpenBoard>, TransportError> {
+        let list = request(LIST_ID, "board.list", None, None)?;
+        self.rpc(wire, &list, "board.list", RPC_TIMEOUT, |reply, _| {
+            decode_boards(reply)
+        })
+        .await
     }
 
     async fn event(&mut self, event: Event) {
@@ -697,6 +897,12 @@ impl Follow<'_> {
                 }
                 BoardUpdate::Revalidated
             }
+            // A board picked from the host's listing can have closed since: what it held then is
+            // nothing the user asked to see, as it is of a board they named.
+            Ok(snapshot) if snapshot.closed && !self.named => {
+                self.end_opening();
+                BoardUpdate::Closed
+            }
             Ok(mut snapshot) => {
                 if snapshot.closed {
                     self.end_opening();
@@ -738,4 +944,58 @@ impl Follow<'_> {
         }
         Ok(())
     }
+}
+
+/// The boards open on the host, in its order, from `board.list`, which also names closed ones,
+/// archived ones (whose root is gone), and other hosts' boards that the host shows.
+fn decode_boards(reply: Reply<'_>) -> Result<Vec<OpenBoard>, TransportError> {
+    #[derive(Deserialize)]
+    struct Listing {
+        boards: Vec<Listed>,
+    }
+
+    #[derive(Deserialize)]
+    struct Listed {
+        board: String,
+        title: Option<String>,
+        root: Option<String>,
+        objects: Option<u64>,
+        #[serde(default)]
+        open: bool,
+        #[serde(default)]
+        closed: bool,
+        #[serde(default)]
+        archived: bool,
+        #[serde(default)]
+        remote: bool,
+    }
+
+    let Listing { boards } = parse_object(reply.rpc_result(LIST_ID)?.get().as_bytes())
+        .map_err(TransportError::Json)?;
+    Ok(boards
+        .into_iter()
+        .filter(|listed| {
+            listed.open
+                && !listed.closed
+                && !listed.archived
+                && !listed.remote
+                && !listed.board.is_empty()
+        })
+        .map(|listed| {
+            let base = listed
+                .root
+                .as_deref()
+                .and_then(|root| root.trim_end_matches('/').rsplit('/').next());
+            let title = match (listed.title, base) {
+                (Some(title), _) if !title.is_empty() => title,
+                (_, Some(base)) if !base.is_empty() => base.to_owned(),
+                _ => listed.board.clone(),
+            };
+            OpenBoard {
+                id: listed.board,
+                title,
+                objects: listed.objects,
+            }
+        })
+        .collect())
 }

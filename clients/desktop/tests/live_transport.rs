@@ -1,8 +1,8 @@
 #![cfg(unix)]
 
 use easl_desktop::{
-    Answer, Answered, Answers, BoardUpdate, Link, Scene, TransportError, answer_channel,
-    follow_board,
+    Answer, Answered, Answers, BoardTarget, BoardUpdate, Follower, Host, Link, OpenBoard, Scene,
+    TransportError, answer_channel, follow_board,
 };
 use serde_json::{Value, json};
 use smol::{
@@ -22,6 +22,7 @@ use std::{
 };
 
 const BOARD: &str = "brd_live";
+const OTHER: &str = "brd_other";
 const GET_ID: &str = "easl-viewer-board";
 const ANSWER_ID: &str = "easl-viewer-answer";
 
@@ -63,9 +64,15 @@ impl Peer {
     }
 
     async fn expect_subscribe(&mut self) -> Value {
+        self.expect_subscription(json!(BOARD)).await
+    }
+
+    /// An `events.subscribe` to the events a link follows, of the board `board` names; null, as a
+    /// [`Follower`] link subscribes, of every board.
+    async fn expect_subscription(&mut self, board: Value) -> Value {
         let request = self.read().await;
         assert_eq!(request["method"], "events.subscribe");
-        assert_eq!(request["params"]["board"], BOARD);
+        assert_eq!(request["params"]["board"], board);
         let mut events: Vec<_> = request["params"]["events"]
             .as_array()
             .unwrap()
@@ -92,15 +99,38 @@ impl Peer {
         self.ack(id).await;
     }
 
+    /// A [`Follower`] link's one subscription, to every board's events.
+    async fn subscribe_host(&mut self) {
+        let id = self.expect_subscription(Value::Null).await;
+        self.ack(id).await;
+    }
+
+    async fn expect_list(&mut self) -> Value {
+        let request = self.read().await;
+        assert_eq!(request["method"], "board.list");
+        assert_eq!(request["params"], json!({}));
+        request["id"].clone()
+    }
+
+    async fn list(&mut self, boards: Value) {
+        let id = self.expect_list().await;
+        self.send(json!({"id": id, "ok": true, "result": {"boards": boards}}))
+            .await;
+    }
+
     async fn ack(&mut self, id: Value) {
         self.send(json!({"id": id, "ok": true, "result": {}})).await;
     }
 
     async fn expect_get(&mut self) {
+        self.expect_get_of(BOARD).await;
+    }
+
+    async fn expect_get_of(&mut self, board: &str) {
         let request = self.read().await;
         assert_eq!(request["id"], GET_ID);
         assert_eq!(request["method"], "board.get");
-        assert_eq!(request["params"], json!({"board": BOARD}));
+        assert_eq!(request["params"], json!({"board": board}));
     }
 
     async fn event(&mut self, event: &str, board: &str) {
@@ -1391,5 +1421,366 @@ fn a_link_with_nobody_to_answer_keeps_following() {
         next_scene(&updates).await;
         drop(updates);
         worker.await.unwrap();
+    });
+}
+
+/// A [`Follower`] link to `target` through `listener`, its worker run as the viewer runs it.
+async fn connect(
+    follower: &mut Follower,
+    listener: &UnixListener,
+    target: BoardTarget,
+) -> (Peer, Receiver<BoardUpdate>, Host, Answers, Task<()>) {
+    let (updates, host, answers, worker) = follower.connect(target);
+    let worker = smol::spawn(worker);
+    let (stream, _) = listener.accept().await.unwrap();
+    (Peer(BufReader::new(stream)), updates, host, answers, worker)
+}
+
+fn open_board(id: &str, title: &str, objects: Option<u64>) -> OpenBoard {
+    OpenBoard {
+        id: id.into(),
+        title: title.into(),
+        objects,
+    }
+}
+
+/// A `board.list` result as easld and the Mac app write it: the boards open on the host, among
+/// those a viewer cannot follow: stored but closed, closing, archived (their root is gone), or
+/// another host's that the Mac app shows.
+fn listing() -> Value {
+    json!([
+        {"board": "brd_remote", "root": "/remote/r", "title": "Remote", "open": true, "remote": true},
+        {"board": "brd_archived", "root": "/gone/a", "archived": true, "open": true, "objects": 2},
+        {"board": "brd_stored", "root": "/stored/s", "archived": false, "open": false, "objects": 4},
+        {"board": "brd_unsaid", "root": "/unsaid/u"},
+        {"board": "brd_closing", "root": "/closing/c", "open": true, "closed": true},
+        {"board": BOARD, "root": "/work/live/", "archived": false, "open": true, "objects": 7,
+         "updatedAt": "2026-12-13T00:00:00Z", "repo": "/work/.git", "worktrees": []},
+        {"board": OTHER, "root": "/work/other", "title": "Other", "open": true},
+        {"board": "brd_root", "root": "/", "open": true, "objects": 0},
+    ])
+}
+
+/// The boards of [`listing`] that a viewer can follow, in the host's order, each titled by its
+/// title, else the last part of its root, else its ID.
+fn open_boards() -> [OpenBoard; 3] {
+    [
+        open_board(BOARD, "live", Some(7)),
+        open_board(OTHER, "Other", None),
+        open_board("brd_root", "brd_root", Some(0)),
+    ]
+}
+
+/// Discovery lists the host's boards once the link has subscribed to every board's events, and
+/// follows the first open one; the switcher lists them again over the same connection.
+#[test]
+fn discovery_follows_the_first_open_board_and_the_switcher_lists_on_the_same_connection() {
+    let (_dir, path, listener) = listen();
+    within_deadline(async {
+        let mut follower = Follower::new(Link::Socket(path.clone()));
+        let (mut peer, updates, host, _answers, worker) =
+            connect(&mut follower, &listener, BoardTarget::Discover).await;
+        peer.subscribe_host().await;
+        peer.list(listing()).await;
+        assert!(matches!(
+            updates.recv().await.unwrap(),
+            BoardUpdate::Selected(Some(board)) if board == open_boards()[0]
+        ));
+        peer.expect_get().await;
+        peer.snapshot(BOARD, 3, false).await;
+        assert_eq!(next_scene(&updates).await.revision, 3);
+
+        // Every board's events reach the link, and only the board it follows is read again.
+        peer.event("object.updated", OTHER).await;
+        peer.event("board.closed", "brd_stored").await;
+        peer.expect_quiet().await;
+        peer.event("object.updated", BOARD).await;
+        peer.expect_get().await;
+        peer.snapshot(BOARD, 4, false).await;
+        assert_eq!(next_scene(&updates).await.revision, 4);
+
+        let listed = smol::spawn({
+            let host = host.clone();
+            async move { host.list().await }
+        });
+        peer.list(listing()).await;
+        assert_eq!(listed.await.unwrap(), open_boards());
+        future::or(
+            async {
+                listener.accept().await.unwrap();
+                panic!("the switcher opened a second connection");
+            },
+            peer.expect_quiet(),
+        )
+        .await;
+        drop(updates);
+        worker.await;
+        assert!(matches!(
+            host.list().await,
+            Err(TransportError::Io {
+                action: "list boards",
+                ..
+            })
+        ));
+    });
+}
+
+/// A host with no open board: the link follows none, and reads nothing for any board's events,
+/// until the switcher picks one. A refused listing, the switcher's or the one as the link starts,
+/// says so and leaves the link up.
+#[test]
+fn no_open_board_follows_none_and_a_refused_listing_leaves_the_link_up() {
+    let refusal = |id: Value| {
+        json!({"id": id, "ok": false, "error": {"code": "unavailable", "message": "busy"}})
+    };
+    let refused = |error: &TransportError| {
+        matches!(error, TransportError::Server { code, .. } if code == "unavailable")
+    };
+    let (_dir, path, listener) = listen();
+    within_deadline(async {
+        let mut follower = Follower::new(Link::Socket(path.clone()));
+        let (mut peer, updates, host, _answers, worker) =
+            connect(&mut follower, &listener, BoardTarget::Discover).await;
+        peer.subscribe_host().await;
+        peer.list(json!([{"board": BOARD, "root": "/work/live", "open": false}]))
+            .await;
+        assert!(matches!(
+            updates.recv().await.unwrap(),
+            BoardUpdate::Selected(None)
+        ));
+        peer.event("board.opened", BOARD).await;
+        peer.event("object.updated", BOARD).await;
+        peer.expect_quiet().await;
+
+        let listed = smol::spawn({
+            let host = host.clone();
+            async move { host.list().await }
+        });
+        let id = peer.expect_list().await;
+        peer.send(refusal(id)).await;
+        assert!(refused(&listed.await.unwrap_err()));
+        let _answers = host.switch(open_boards()[0].clone()).unwrap();
+        assert!(matches!(
+            updates.recv().await.unwrap(),
+            BoardUpdate::Selected(Some(board)) if board.id == BOARD
+        ));
+        peer.expect_get().await;
+        peer.snapshot(BOARD, 2, false).await;
+        assert_eq!(next_scene(&updates).await.revision, 2);
+        drop(updates);
+        worker.await;
+
+        let (mut peer, updates, host, _answers, worker) =
+            connect(&mut follower, &listener, BoardTarget::Discover).await;
+        peer.subscribe_host().await;
+        let id = peer.expect_list().await;
+        peer.send(refusal(id)).await;
+        assert!(matches!(
+            updates.recv().await.unwrap(),
+            BoardUpdate::DiscoveryFailed(error) if refused(&error)
+        ));
+        let listed = smol::spawn({
+            let host = host.clone();
+            async move { host.list().await }
+        });
+        peer.list(listing()).await;
+        assert_eq!(listed.await.unwrap(), open_boards());
+        drop(updates);
+        worker.await;
+    });
+}
+
+/// A switch reads the board picked, on the link's one subscription. The board it left is read no
+/// more, however its events come, and the switch starts another epoch. Only a switch is announced:
+/// neither the board named at launch nor one picked from a listing as the link starts is.
+#[test]
+fn a_switch_reads_the_board_picked_on_the_links_one_subscription() {
+    let (_dir, path, listener) = listen();
+    within_deadline(async {
+        let mut follower = Follower::new(Link::Socket(path.clone()));
+        let (mut peer, updates, host, _answers, worker) =
+            connect(&mut follower, &listener, BoardTarget::Explicit(BOARD.into())).await;
+        peer.subscribe_host().await;
+        peer.expect_get().await;
+        peer.snapshot(BOARD, 5, false).await;
+        let first = next_scene(&updates).await;
+        let _answers = host.switch(open_board(OTHER, "Other", None)).unwrap();
+        assert!(matches!(
+            updates.recv().await.unwrap(),
+            BoardUpdate::Selected(Some(board)) if board.id == OTHER
+        ));
+        peer.expect_get_of(OTHER).await;
+        peer.event("object.updated", BOARD).await;
+        peer.snapshot(OTHER, 2, false).await;
+        let second = next_scene(&updates).await;
+        assert_eq!((second.board.as_str(), second.revision), (OTHER, 2));
+        assert!(second.epoch > first.epoch);
+        peer.event("board.closed", BOARD).await;
+        peer.expect_quiet().await;
+        assert!(updates.is_empty(), "the board left still reached the viewer");
+        peer.event("object.created", OTHER).await;
+        peer.expect_get_of(OTHER).await;
+        peer.snapshot(OTHER, 3, false).await;
+        assert_eq!(next_scene(&updates).await.revision, 3);
+        drop(updates);
+        worker.await;
+
+        let (mut peer, updates, _host, _answers, worker) = connect(
+            &mut follower,
+            &listener,
+            BoardTarget::Listed(open_board(OTHER, "Other", None)),
+        )
+        .await;
+        peer.subscribe_host().await;
+        peer.expect_get_of(OTHER).await;
+        peer.snapshot(OTHER, 3, false).await;
+        assert_eq!(next_scene(&updates).await.board, OTHER);
+        drop(updates);
+        worker.await;
+    });
+}
+
+/// A board listed open can close before the link reads it. Its closed snapshot never shows, and
+/// the link writes nothing to open it again: it waits for the host to. From easld, the close's
+/// event comes first, and the read is refused.
+#[test]
+fn a_board_closed_since_it_was_listed_shows_nothing_until_it_opens() {
+    let (_dir, path, listener) = listen();
+    within_deadline(async {
+        let mut follower = Follower::new(Link::Socket(path.clone()));
+        let (mut peer, updates, host, _answers, worker) =
+            connect(&mut follower, &listener, BoardTarget::Discover).await;
+        peer.subscribe_host().await;
+        peer.list(listing()).await;
+        assert!(matches!(
+            updates.recv().await.unwrap(),
+            BoardUpdate::Selected(Some(_))
+        ));
+        peer.expect_get().await;
+        peer.snapshot(BOARD, 9, true).await;
+        assert!(matches!(updates.recv().await.unwrap(), BoardUpdate::Closed));
+        peer.event("object.updated", BOARD).await;
+        peer.expect_quiet().await;
+        peer.event("board.opened", BOARD).await;
+        peer.expect_get().await;
+        peer.snapshot(BOARD, 1, false).await;
+        assert!(!next_scene(&updates).await.closed);
+
+        let _answers = host.switch(open_board(OTHER, "Other", None)).unwrap();
+        assert!(matches!(
+            updates.recv().await.unwrap(),
+            BoardUpdate::Selected(Some(_))
+        ));
+        peer.expect_get_of(OTHER).await;
+        peer.event("board.closed", OTHER).await;
+        peer.reject_get("not_found").await;
+        assert!(matches!(updates.recv().await.unwrap(), BoardUpdate::Closed));
+        peer.expect_quiet().await;
+        assert!(updates.is_empty());
+        drop(updates);
+        worker.await;
+    });
+}
+
+/// A switch waits for the answer on the wire, which goes to the board it was composed on, and
+/// leaves every other answer to that board unsent: the one queued behind it, a later one, and one
+/// composed on it but sent with the new board's answers, even to an ask of the same ID and
+/// revision.
+#[test]
+fn a_switch_lets_the_answer_on_the_wire_finish_and_unsends_the_rest() {
+    let snapshot = |board: &str, opening: &str| {
+        json!({"id": GET_ID, "ok": true, "result": {
+            "board": board, "root": "/fixture", "revision": 5, "opening": opening,
+            "objects": [ask("obj_a", 3, "open")]
+        }})
+    };
+    let (_dir, path, listener) = listen();
+    within_deadline(async {
+        let mut follower = Follower::new(Link::Socket(path.clone()));
+        let (mut peer, updates, host, answers, worker) =
+            connect(&mut follower, &listener, BoardTarget::Explicit(BOARD.into())).await;
+        peer.subscribe_host().await;
+        peer.expect_get().await;
+        peer.send(snapshot(BOARD, "first")).await;
+        let left = next_scene(&updates).await.epoch;
+        let sent = smol::spawn({
+            let answers = answers.clone();
+            async move { answers.submit(pick("now")).await }
+        });
+        let request = peer.expect_answer().await;
+        assert_eq!(
+            (&request["params"]["board"], &request["params"]["opening"]),
+            (&json!(BOARD), &json!("first"))
+        );
+        let mut queued = Box::pin(answers.submit(pick("later")));
+        assert!(future::poll_once(&mut queued).await.is_none());
+        let switched = host.switch(open_board(OTHER, "Other", None)).unwrap();
+        peer.answered("obj_a", 4).await;
+        assert_eq!(sent.await.unwrap().rev, 4);
+        assert!(matches!(queued.await, Err(TransportError::Unsent)));
+        assert!(matches!(
+            updates.recv().await.unwrap(),
+            BoardUpdate::Selected(Some(board)) if board.id == OTHER
+        ));
+        assert!(matches!(
+            answers.submit(pick("now")).await,
+            Err(TransportError::Unsent)
+        ));
+
+        peer.expect_get_of(OTHER).await;
+        peer.send(snapshot(OTHER, "second")).await;
+        let epoch = next_scene(&updates).await.epoch;
+        assert!(epoch > left);
+        assert!(matches!(
+            switched
+                .submit(Answer {
+                    epoch: left,
+                    ..pick("now")
+                })
+                .await,
+            Err(TransportError::Unsent)
+        ));
+        peer.expect_quiet().await;
+        let again =
+            smol::spawn(async move { switched.submit(Answer { epoch, ..pick("later") }).await });
+        let request = peer.expect_answer().await;
+        assert_eq!(
+            (&request["params"]["board"], &request["params"]["opening"]),
+            (&json!(OTHER), &json!("second"))
+        );
+        peer.answered("obj_a", 4).await;
+        again.await.unwrap();
+        drop(updates);
+        worker.await;
+    });
+}
+
+/// A host that does not name its openings of a board (the Mac app) takes no board with an answer
+/// either: one to a board picked from its listing never goes, as nothing keeps it to that board.
+#[test]
+fn an_answer_to_a_listed_board_never_goes_without_the_hosts_opening() {
+    let (_dir, path, listener) = listen();
+    within_deadline(async {
+        let mut follower = Follower::new(Link::Socket(path.clone()));
+        let (mut peer, updates, _host, answers, worker) = connect(
+            &mut follower,
+            &listener,
+            BoardTarget::Listed(open_boards()[0].clone()),
+        )
+        .await;
+        peer.subscribe_host().await;
+        peer.expect_get().await;
+        peer.send(json!({"id": GET_ID, "ok": true, "result": {
+            "board": BOARD, "root": "/fixture", "revision": 5, "objects": [ask("obj_a", 3, "open")]
+        }}))
+        .await;
+        let epoch = next_scene(&updates).await.epoch;
+        assert!(matches!(
+            answers.submit(Answer { epoch, ..pick("now") }).await,
+            Err(TransportError::Unscoped)
+        ));
+        peer.expect_quiet().await;
+        drop(updates);
+        worker.await;
     });
 }

@@ -670,6 +670,17 @@ impl Answering {
         self.keys = Keys::Browse;
     }
 
+    pub fn leave_board(&mut self) -> Option<u64> {
+        self.release();
+        self.drafts.clear();
+        self.abandoned()
+    }
+
+    /// X11 can report a held Enter as another press. This latch also spans the switcher.
+    pub fn held(&mut self, stroke: &Keystroke, held: bool) -> bool {
+        held || (stroke.key == "enter" && std::mem::replace(&mut self.enter_down, true))
+    }
+
     /// A snapshot from `view` that shows these open `asks`. Drafts leave with their asks, and so
     /// do the keys, which no other ask inherits: keys that typed into a note that left do
     /// nothing until Esc. A draft composed in an earlier view waits for review before it can be
@@ -701,7 +712,7 @@ impl Answering {
     /// sends: Enter counts as held from its press until [`Self::key_up`] or [`Self::blur`], even
     /// when the platform reports a repeat as a press, as X11 does.
     pub fn key(&mut self, asks: &[Ask], stroke: &Keystroke, held: bool) -> Act {
-        let held = held || (stroke.key == "enter" && std::mem::replace(&mut self.enter_down, true));
+        let held = self.held(stroke, held);
         let (id, typing, session) = match &self.keys {
             Keys::Browse => return Act::Pass,
             Keys::Orphaned => {
@@ -1067,6 +1078,29 @@ mod tests {
                 Act::Changed
             );
         }
+    }
+
+    #[test]
+    fn leaving_a_board_drops_a_draft_and_its_pending_paste_even_if_the_ask_id_repeats() {
+        let mut answering = Answering::default();
+        let mut ask = [note_only()];
+        answering.install(&ask, (1, 0));
+        answering.begin(&ask[0]);
+        type_into(&mut answering, &ask, "for the first board");
+        let old_paste = paste_target(press(&mut answering, &ask, &["ctrl-v"]));
+
+        assert_eq!(answering.leave_board(), Some(old_paste.session()));
+        ask[0].board = "brd_other".into();
+        answering.install(&ask, (1, 0));
+        assert_eq!(press(&mut answering, &ask, &["enter"]), Act::Pass);
+        answering.begin(&ask[0]);
+        let new_paste = paste_target(press(&mut answering, &ask, &["ctrl-v"]));
+        assert!(!answering.paste(old_paste, pasted("wrong board")));
+        assert!(answering.paste(new_paste, pasted("right board")));
+        assert_eq!(
+            answering.answer(&ask[0]).unwrap().note.as_deref(),
+            Some("right board")
+        );
     }
 
     #[test]

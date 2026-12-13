@@ -4,8 +4,8 @@
 //! test, then carries its stdin and stdout to the test's host socket and back, like `nc -U -N`.
 
 use easl_desktop::{
-    Answer, Answers, BoardUpdate, Follower, Link, Relay, Scene, TransportError, answer_channel,
-    follow_board,
+    Answer, Answers, BoardTarget, BoardUpdate, Follower, Link, Relay, Scene, TransportError,
+    answer_channel, follow_board,
 };
 use serde_json::{Value, json};
 use smol::{
@@ -28,6 +28,7 @@ use std::{
 };
 
 const BOARD: &str = "brd_relay";
+const OTHER: &str = "brd_relay_other";
 const GET_ID: &str = "easl-viewer-board";
 const ANSWER_ID: &str = "easl-viewer-answer";
 /// The test's host, where a relay process connects.
@@ -87,6 +88,10 @@ const TESTS: &[(&str, fn(&TcpListener))] = &[
     (
         "an_answer_through_a_relay_that_cannot_start_is_unsent",
         an_answer_through_a_relay_that_cannot_start_is_unsent,
+    ),
+    (
+        "a_follower_lists_switches_and_answers_over_one_relay_reaped_before_a_retry",
+        a_follower_lists_switches_and_answers_over_one_relay_reaped_before_a_retry,
     ),
 ];
 
@@ -202,10 +207,23 @@ impl Peer {
     }
 
     async fn subscribe(&mut self) {
+        self.subscribe_to(json!(BOARD)).await;
+    }
+
+    /// An `events.subscribe` to the board `board` names; null, as a [`Follower`] link subscribes,
+    /// to every board.
+    async fn subscribe_to(&mut self, board: Value) {
         let request = read(&mut self.wire).await;
         assert_eq!(request["method"], "events.subscribe");
-        assert_eq!(request["params"]["board"], BOARD);
+        assert_eq!(request["params"]["board"], board);
         self.send(json!({"id": request["id"], "ok": true, "result": {}}))
+            .await;
+    }
+
+    async fn listing(&mut self, boards: &Value) {
+        let request = read(&mut self.wire).await;
+        assert_eq!(request["method"], "board.list");
+        self.send(json!({"id": request["id"], "ok": true, "result": {"boards": boards}}))
             .await;
     }
 
@@ -225,6 +243,14 @@ impl Peer {
 
     async fn load(&mut self, updates: &Receiver<BoardUpdate>, revision: u64) {
         self.subscribe().await;
+        self.expect_get().await;
+        self.snapshot(revision).await;
+        assert_eq!(next_scene(updates).await.revision, revision);
+    }
+
+    /// [`Self::load`] for a [`Follower`] link, whose one subscription is to every board's events.
+    async fn load_host(&mut self, updates: &Receiver<BoardUpdate>, revision: u64) {
+        self.subscribe_to(Value::Null).await;
         self.expect_get().await;
         self.snapshot(revision).await;
         assert_eq!(next_scene(updates).await.revision, revision);
@@ -291,12 +317,17 @@ fn follow_answering(
 }
 
 fn follower(relay: Relay) -> Follower {
-    Follower::new(Link::Relay(relay), BOARD.to_owned())
+    Follower::new(Link::Relay(relay))
 }
 
-/// What the viewer does for each link: it runs the worker to its end.
+fn launched() -> BoardTarget {
+    BoardTarget::Explicit(BOARD.to_owned())
+}
+
+/// What the viewer does for each link to the board it was launched with: it runs the worker to its
+/// end.
 fn start(follower: &mut Follower) -> (Receiver<BoardUpdate>, Task<()>) {
-    let (updates, _answers, worker) = follower.connect();
+    let (updates, _host, _answers, worker) = follower.connect(launched());
     (updates, smol::spawn(worker))
 }
 
@@ -462,7 +493,7 @@ fn stopping_kills_and_reaps_a_relay_that_ignores_the_end_of_its_input(listener: 
         let mut follower = follower(helper(&["--hold"]));
         let (updates, worker) = start(&mut follower);
         let mut peer = Peer::accept(listener).await;
-        peer.load(&updates, 1).await;
+        peer.load_host(&updates, 1).await;
         drop(updates);
         follower.stopped().await;
         assert!(reaped(peer.pid), "relay {} outlived its link", peer.pid);
@@ -476,7 +507,7 @@ fn a_new_link_waits_until_the_last_relay_is_reaped_however_late_it_exits(listene
         let mut follower = follower(helper(&["--linger"]));
         let (updates, worker) = start(&mut follower);
         let mut peer = Peer::accept(listener).await;
-        peer.load(&updates, 1).await;
+        peer.load_host(&updates, 1).await;
         // A reply nobody asked for fails the link, and the host hangs up. The relay runs on for
         // LINGER, and the link gives it that long to exit by itself and say why.
         peer.send(json!({"id": "unasked", "ok": true, "result": {}}))
@@ -501,7 +532,7 @@ fn a_new_link_waits_until_the_last_relay_is_reaped_however_late_it_exits(listene
             Ok(BoardUpdate::Ended(TransportError::RelayEnded { .. }))
         ));
         worker.await;
-        peer.load(&next_updates, 2).await;
+        peer.load_host(&next_updates, 2).await;
         drop(next_updates);
         next_worker.await;
         peer.expect_gone().await;
@@ -515,14 +546,14 @@ fn repeated_retries_start_one_replacement(listener: &TcpListener) {
         let mut follower = follower(helper(&["--hold"]));
         let (updates, first) = start(&mut follower);
         let mut peer = Peer::accept(listener).await;
-        peer.load(&updates, 1).await;
+        peer.load_host(&updates, 1).await;
         let replaced = peer.pid;
         drop(updates);
-        let (updates, _answers, second) = follower.connect();
+        let (updates, _host, _answers, second) = follower.connect(launched());
         drop(updates);
-        let (updates, _answers, third) = follower.connect();
+        let (updates, _host, _answers, third) = follower.connect(launched());
         drop(updates);
-        let (updates, _answers, last) = follower.connect();
+        let (updates, _host, _answers, last) = follower.connect(launched());
         let workers = [second, third, last].map(smol::spawn);
 
         let mut peer = Peer::accept(listener).await;
@@ -530,7 +561,7 @@ fn repeated_retries_start_one_replacement(listener: &TcpListener) {
             reaped(replaced),
             "relay {replaced} was not reaped before its replacement started"
         );
-        peer.load(&updates, 2).await;
+        peer.load_host(&updates, 2).await;
         future::or(
             async {
                 listener.accept().await.unwrap();
@@ -653,5 +684,101 @@ fn an_answer_through_a_relay_that_cannot_start_is_unsent(_: &TcpListener) {
             answers.submit(ship()).await,
             Err(TransportError::Unsent)
         ));
+    });
+}
+
+/// The board switcher over a relay: discovery, a listing, a switch and an answer to the board
+/// picked all go over the one process that the link started, and a retry starts the next only once
+/// that one is reaped.
+fn a_follower_lists_switches_and_answers_over_one_relay_reaped_before_a_retry(
+    listener: &TcpListener,
+) {
+    within_deadline(async {
+        let mut follower = follower(helper(&["--hold"]));
+        let (updates, host, _answers, worker) = follower.connect(BoardTarget::Discover);
+        let worker = smol::spawn(worker);
+        let mut peer = Peer::accept(listener).await;
+        peer.subscribe_to(Value::Null).await;
+        let boards = json!([
+            {"board": "brd_remote", "root": "/r", "open": true, "remote": true},
+            {"board": "brd_archived", "root": "/a", "open": true, "archived": true},
+            {"board": BOARD, "root": "/work/relay", "open": true, "objects": 0},
+            {"board": OTHER, "root": "/work/other", "open": true},
+        ]);
+        peer.listing(&boards).await;
+        assert!(matches!(
+            updates.recv().await.unwrap(),
+            BoardUpdate::Selected(Some(board)) if board.id == BOARD && board.title == "relay"
+        ));
+        peer.expect_get().await;
+        peer.snapshot(1).await;
+        assert_eq!(next_scene(&updates).await.revision, 1);
+
+        let listed = smol::spawn({
+            let host = host.clone();
+            async move { host.list().await }
+        });
+        peer.listing(&boards).await;
+        let other = listed.await.unwrap().pop().unwrap();
+        assert_eq!(other.id, OTHER);
+        let answers = host.switch(other.clone()).unwrap();
+        assert!(matches!(
+            updates.recv().await.unwrap(),
+            BoardUpdate::Selected(Some(board)) if board == other
+        ));
+        let request = read(&mut peer.wire).await;
+        assert_eq!(request["params"], json!({"board": OTHER}));
+        peer.send(json!({"id": GET_ID, "ok": true, "result": {
+            "board": OTHER, "root": "/work/other", "revision": 4, "opening": "o1",
+            "objects": [question("open", 2)]
+        }}))
+        .await;
+        let epoch = next_scene(&updates).await.epoch;
+        let submitted = smol::spawn(async move { answers.submit(Answer { epoch, ..ship() }).await });
+        let request = read(&mut peer.wire).await;
+        assert_eq!(
+            (&request["params"]["board"], &request["params"]["opening"]),
+            (&json!(OTHER), &json!("o1"))
+        );
+        peer.send(json!({"id": ANSWER_ID, "ok": true, "result": {"object": {
+            "id": "obj_a", "type": "question", "rev": 3, "props": {"status": "answered"}}}}))
+            .await;
+        assert_eq!(submitted.await.unwrap().rev, 3);
+        let second = future::or(
+            async {
+                Peer::accept(listener).await;
+                true
+            },
+            async {
+                Timer::after(Duration::from_millis(300)).await;
+                false
+            },
+        )
+        .await;
+        assert!(!second, "the board switcher started a second relay");
+
+        // R: the viewer drops the link's updates and follows the board it shows again.
+        let replaced = peer.pid;
+        drop(updates);
+        let (updates, _host, _answers, next) = follower.connect(BoardTarget::Listed(other));
+        let next = smol::spawn(next);
+        let mut peer = Peer::accept(listener).await;
+        assert!(
+            reaped(replaced),
+            "relay {replaced} was not reaped before its replacement started"
+        );
+        worker.await;
+        peer.subscribe_to(Value::Null).await;
+        let request = read(&mut peer.wire).await;
+        assert_eq!(request["params"], json!({"board": OTHER}));
+        peer.send(json!({"id": GET_ID, "ok": true, "result": {
+            "board": OTHER, "root": "/work/other", "revision": 5, "objects": []
+        }}))
+        .await;
+        // A board known as the link starts is not announced as selected.
+        assert_eq!(next_scene(&updates).await.revision, 5);
+        drop(updates);
+        next.await;
+        peer.expect_gone().await;
     });
 }

@@ -190,12 +190,12 @@ atexit.register(remove_scratch_dirs_at_exit)
 
 
 @contextmanager
-def scratch_dir():
-    """A new private directory in /tmp, removed with its contents when the block ends, or else when the proof exits. A
-    signal waits while the directory is made, so that it is on the list from the moment it exists. The one signal
-    that stops the proof can interrupt only one of the two removals, so the other still runs."""
+def scratch_dir(parent):
+    """A new private directory in `parent`, removed with its contents when the block ends, or else when the proof
+    exits. A signal waits while the directory is made, so that it is on the list from the moment it exists. The one
+    signal that stops the proof can interrupt only one of the two removals, so the other still runs."""
     with interrupts:
-        path = Path(tempfile.mkdtemp(prefix="easl-viewer-proof-", dir="/tmp"))
+        path = Path(tempfile.mkdtemp(prefix="easl-viewer-proof-", dir=parent))
         scratch_dirs.append(path)
     try:
         yield path
@@ -376,7 +376,8 @@ class Sandbox:
     @contextmanager
     def daemon(self, name, easld, endpoint):
         with self.child(name, easld, "--home", self.home, "--socket", endpoint,
-                        "--own-terminals=false", "--zmx", self.home / "disabled-zmx") as (proc, log):
+                        "--own-terminals=false", "--zmx", self.home / "disabled-zmx",
+                        env=dict(self.env, EASL_HOME=str(self.home))) as (proc, log):
             def serving():
                 require(endpoint.is_socket() and "easld: serving " in log.read_text(), "daemon socket not ready")
 
@@ -1733,6 +1734,15 @@ def footer(window, image, stale=False):
                 stale_ink_pixels=stale_ink)
 
 
+def scoped(request, board):
+    """Whether `request` is scoped as the viewer scopes what it sends for the board it follows: its one subscription
+    takes the whole host's events, which it filters itself, and each read and answer names `board`."""
+    params = request["params"]
+    if request["method"] == "events.subscribe":
+        return "board" not in params
+    return params.get("board") == board
+
+
 def prove_live(box, display, viewer, easld, endpoint, daemon, manifest, receipt):
     board, root = manifest["board"], manifest["root"]
     proxy = box.scratch / "viewer.sock"
@@ -1973,7 +1983,10 @@ def prove_live(box, display, viewer, easld, endpoint, daemon, manifest, receipt)
             require(rpc(endpoint, "board.open", root=root) == dict(board=board, root=root, objects=len(deleted["objects"])),
                     "writer did not reopen the exact board after restart")
             restored = rpc(endpoint, "board.get", board=board)
-            require(restored == manifest, "restarted daemon did not load the older fixture")
+            require(restored["opening"] and restored["opening"] != manifest["opening"],
+                    "restarted daemon reused a board opening")
+            require(restored == dict(manifest, opening=restored["opening"]),
+                    "restarted daemon did not load the older fixture")
             require(rpc(endpoint, "board.get")["board"] == other, "restarted host has no competing default board")
             note = rpc(endpoint, "object.create", board=board, type="note", frame=at(offline),
                        props={"markdown": "Created while viewer disconnected"})["object"]
@@ -1997,10 +2010,10 @@ def prove_live(box, display, viewer, easld, endpoint, daemon, manifest, receipt)
         by_connection = {}
         for connection, _, request in requests(records):
             method, params = request["method"], request["params"]
-            require(method in {"events.subscribe", "board.get"} and params["board"] == board,
+            require(method in {"events.subscribe", "board.get"} and scoped(request, board),
                     f"viewer sent an unauthorized or non-explicit request: {request}")
             if method == "events.subscribe":
-                require(set(params) == {"board", "events"} and len(params["events"]) == len(events) and
+                require(set(params) == {"events"} and len(params["events"]) == len(events) and
                         set(params["events"]) == events, "viewer did not subscribe to exactly the live board events")
             else:
                 require(params == {"board": board}, "board.get did not name only the exact board")
@@ -2014,10 +2027,12 @@ def prove_live(box, display, viewer, easld, endpoint, daemon, manifest, receipt)
                     opening[2][1]["id"] == opening[1][1]["id"] and opening[2][1]["ok"] is True,
                     "viewer did not wait for the real subscription ACK before snapshot")
         host_events = [(connection, payload) for connection, kind, payload in records if kind == "event"]
-        require(all(connection == 1 and payload["board"] == board for connection, payload in host_events),
-                "host subscription delivered unrelated or unexpected events")
-        require([payload["event"] for _, payload in host_events] == [
-            "object.created", *(["object.updated"] * 7), "object.deleted", "board.closed", "board.opened",
+        require(all(connection == 1 for connection, _ in host_events), "host subscription delivered unexpected events")
+        # The one subscription hears the whole host: the other board's opening and note reach the viewer too, which
+        # reads nothing for them.
+        require([(payload["event"], payload["board"]) for _, payload in host_events] == [
+            ("object.created", board), *([("object.updated", board)] * 7), ("object.deleted", board),
+            ("board.opened", other), ("object.created", other), ("board.closed", board), ("board.opened", board),
         ], "missing or unexpected genuine host object/lifecycle events")
         live.update(requests_by_connection=by_connection,
                     genuine_host_events=[payload["event"] for _, payload in host_events],
@@ -2082,7 +2097,8 @@ def prove(box, viewer, easld, receipt, save):
                               actual=json.loads(box.normalize(json.dumps(actual))))
         require(expected == actual, "board.get differs from the synthetic fixture; see receipt.json")
         # Room for the window at the largest of DEVICE_SCALES.
-        display = box.x11(stack, screen=(round(960 * max(DEVICE_SCALES)), round(660 * max(DEVICE_SCALES))))
+        _, display = software_display(box, stack, screen=(round(960 * max(DEVICE_SCALES)),
+                                                          round(660 * max(DEVICE_SCALES))))
         receipt["isolation"] = {"private_x11_auth_required": True, "lavapipe": True, "owned_terminals": False}
         stats = receipt["viewers"]["board"] = {"expected_failures": 0}
         start = time.monotonic()
@@ -2250,7 +2266,7 @@ def capture_set(box, viewer, easld, out):
         requests = []
         for link, kind, payload in wire.records():
             if kind == "request":
-                require(payload["params"]["board"] == board, "viewer request did not name the synthetic board")
+                require(scoped(payload, board), "viewer request was not scoped to the synthetic board")
                 requests.append((link, payload["method"]))
         require(requests == [(1, "events.subscribe"), (1, "board.get"), (1, "board.get"),
                              (2, "events.subscribe"), (2, "board.get")],
@@ -2956,7 +2972,7 @@ def prove_drawer(box, viewer, easld, receipt, save):
         step("12-shift-n-previous", drawer(1, "obj_badge", selected=[1], outline=115), "shift+n")
         # Down moves off the selected ask, so a chord that selects, moves, closes or quits shows.
         step("13-down-chords-ignored", drawer(2, "obj_archive", selected=[1], same_canvas_as="12-shift-n-previous"),
-             "Down", "ctrl+n", "alt+n", "ctrl+shift+n", "alt+Down", "ctrl+j", "super+k", "ctrl+Return", "alt+h",
+             "Down", "ctrl+n", "alt+n", "ctrl+shift+n", "alt+Down", "ctrl+j", "super+j", "ctrl+Return", "alt+h",
              "ctrl+Escape", "super+q", "shift+Down", "shift+j", "shift+Return", "shift+h", "shift+Escape",
              "shift+q", "shift+Home", "shift+3")
         settled("13-down-chords-ignored")
@@ -2978,7 +2994,7 @@ def prove_drawer(box, viewer, easld, receipt, save):
         requests = [payload for _, kind, payload in wire.records() if kind == "request"]
         methods = [payload["method"] for payload in requests]
         require(methods == ["events.subscribe"] + ["board.get"] * len(revisions), f"unexpected viewer requests: {methods}")
-        require(all(payload["params"]["board"] == board for payload in requests), "viewer named another board")
+        require(all(scoped(payload, board) for payload in requests), "viewer named another board")
         require(rpc(endpoint, "board.get", board=board) == last, "viewer changed the board")
         require(not any((box.home / "zmx").glob("*")), "drawer journey created terminal session files")
         receipt["drawer"] = dict(viewer_requests=methods, host_revisions=revisions, board_unchanged_by_viewer=True)
@@ -3207,7 +3223,7 @@ def prove_ssh(box, viewer, easld, receipt, save):
         require(methods == [(1, "events.subscribe"), (1, "board.get"), (1, "board.get"),
                             *((link, method) for link in range(2, 6) for method in ("events.subscribe", "board.get"))],
                 f"expected only explicit read-only traffic on each relay: {methods}")
-        require([row["request"]["params"]["board"] for row in requests] == [board] * 7 + [MISSING_BOARD] * 4,
+        require(all(scoped(row["request"], board if index < 7 else MISSING_BOARD) for index, row in enumerate(requests)),
                 "viewer named another board")
         require(rpc(endpoint, "board.get", board=board) == latest, "viewer changed the board")
         receipt["ssh"] = dict(target=SSH_TARGET, relays=[call["args"] for call in every], requests=methods,
@@ -5187,10 +5203,606 @@ def prove_perf(box, viewer, easld, manifest, save):
     require(not problems, "; ".join(problems))
 
 
+# The board switcher as src/switcher.rs draws it: a panel at most SWITCHER_WIDTH wide, centered, with its top edge
+# SWITCHER_TOP below the window's, over a scrim that darkens the rest of the window, the footer included.
+SWITCHER_TOP = 56
+SWITCHER_WIDTH = 480
+# Two boards with the same ask, obj_ship, at the same revision, each recommending another option. Their layouts differ,
+# so that a capture shows which board the viewer draws, and under which camera.
+SWITCHER_CARDS = {
+    "alpha": [
+        card("obj_alpha", "note", (0, 0, 420, 260), 1, 1, title="Alpha", markdown="The first board"),
+        ask("obj_ship", (520, 0, 460, 260), "Ship from alpha?", [("now", "Ship now", None), ("later", "Later", None)],
+            "now", title="Ship", asker={"name": "Switcher"}),
+    ],
+    "beta": [
+        card("obj_beta", "note", (0, 0, 300, 700), 1, 1, title="Beta", markdown="The second board"),
+        ask("obj_ship", (400, 440, 460, 260), "Ship from beta?", [("now", "Ship now", None), ("later", "Later", None)],
+            "later", title="Ship", asker={"name": "Switcher"}),
+    ],
+}
+# Boards that open late in the journey, enough that the switcher's list scrolls.
+SWITCHER_FILLERS = 10
+# All that the viewer may send while it browses and switches boards, and the events of the whole host that its one
+# subscription asks for.
+SWITCHER_READS = {"events.subscribe", "board.list", "board.get"}
+SWITCHER_EVENTS = {"object.created", "object.updated", "object.deleted", "board.closed", "board.opened"}
+# Where `message` in src/viewer.rs draws the canvas's notice, such as the empty host's.
+NOTICE = (24, 24, 600, 116)
+
+
+def scrimmed(window, image):
+    """Whether the switcher's scrim darkens the window: the footer's lower left corner, otherwise its panel color."""
+    return max(image.getpixel((4, window.height - 4))) <= COLORS["panel"][0] - 4
+
+
+def switcher_state(window, image):
+    """The open board switcher's panel, its filter, and its rows top to bottom as drawn, with the row the cursor is on
+    and those that say Active; None when it is closed.
+
+    Down a column 16 px in from the panel's left edge, the filter is the first run of tile color 20 px or taller, and
+    each row after it is a run of tile color, or of the highlight on the cursor's row. A row that the scrolled list cuts
+    to under 20 px is left out. Active is the one text at a row's right end brighter than muted text.
+    """
+    if not scrimmed(window, image):
+        return None
+    # In the panel's top padding, below its rounded corners.
+    center, y = window.width // 2, SWITCHER_TOP + 11
+
+    def edge(x, y, dx, dy):
+        """The first point from (x, y) along (dx, dy) that is not the panel's fill."""
+        while 0 < x < window.width - 1 and 0 < y < window.height - 1 and match(image.getpixel((x, y)), "panel"):
+            x, y = x + dx, y + dy
+        return x, y
+
+    require(match(image.getpixel((center, y)), "panel"), f"no switcher panel at {(center, y)}")
+    left, right, top = edge(center, y, -1, 0)[0], edge(center, y, 1, 0)[0], edge(center, y, 0, -1)[1]
+    # Clear of the rounded corner and left of the panel's content.
+    bottom = edge(left + 11, y, 0, 1)[1]
+    for point in ((left, y), (right, y), (center, top), (left + 11, bottom)):
+        require(match(image.getpixel(point), "edge"), f"the switcher's edge at {point} is {image.getpixel(point)}")
+    require(abs((left + right + 1) / 2 - window.width / 2) <= 1.5 and right + 1 - left <= SWITCHER_WIDTH and
+            abs(top - SWITCHER_TOP) <= 1, f"the switcher's panel spans {(left, top, right, bottom)}")
+    runs, start, kind = [], None, None
+    for row in range(top + 1, bottom + 1):
+        rgb = image.getpixel((left + 16, row))
+        now = next((name for name in ("body", "focus") if match(rgb, name)), None)
+        if now != kind:
+            if kind is not None and row - start >= 20:
+                runs.append((start, row, kind))
+            start, kind = row, now
+    require(runs and runs[0][2] == "body" and 26 <= runs[0][1] - runs[0][0] <= 34,
+            f"the switcher shows no filter under its heading: {runs}")
+    rows = runs[1:]
+    focused = [index for index, (_, _, kind) in enumerate(rows) if kind == "focus"]
+    require(len(focused) <= 1, f"more than one row is highlighted: {rows}")
+    lit = [sum(min(rgb) >= 0xc0 for rgb in image.crop((right - 77, row_top, right - 13, row_bottom)).getdata())
+           for row_top, row_bottom, _ in rows]
+    return dict(panel=[left, top, right + 1, bottom + 1], filter=list(runs[0][:2]),
+                rows=[[row_top, row_bottom] for row_top, row_bottom, _ in rows],
+                focused=focused[0] if focused else None, active=[index for index, ink in enumerate(lit) if ink >= 4],
+                active_ink=lit)
+
+
+def board_pill(window, image):
+    """The bounds of the footer's board pill: the raised chip, lit while the pointer is on it, that starts the footer's
+    first line. Each of its rows is a run of its color from its rounded left end, cut short only by its title."""
+    def chip(x, y):
+        rgb = image.getpixel((x, y))
+        return match(rgb, "header") or match(rgb, "focus")
+
+    rows = []
+    for y in range(window.canvas_height + 1, window.canvas_height + 28):
+        start = next((x for x in range(8, 24) if chip(x, y)), None)
+        if start is None:
+            continue
+        end = start
+        while end < window.width and chip(end, y):
+            end += 1
+        if end - start >= 6:
+            rows.append((y, start, end))
+    require(rows, "the footer shows no board pill")
+    bounds = [min(start for _, start, _ in rows), rows[0][0], max(end for _, _, end in rows), rows[-1][0] + 1]
+    require(abs(bounds[0] - 12) <= 2 and bounds[3] - bounds[1] >= 12 and bounds[2] - bounds[0] >= 24,
+            f"the board pill is at {bounds}")
+    return bounds
+
+
+def status_ink(window, image, pill):
+    """Pixels of the footer's first line right of the board pill as bright as the status's ink, and as bright as muted
+    text at least."""
+    pixels = list(image.crop((pill[2] + 4, window.canvas_height + 1, window.width - 8, pill[3])).getdata())
+    return sum(min(rgb) >= 0xc0 for rgb in pixels), sum(min(rgb) >= 0x80 for rgb in pixels)
+
+
+def identical(a, b):
+    return a.size == b.size and ImageChops.difference(a, b).getbbox() is None
+
+
+def switcher_reads(requests, boards):
+    """Require that `requests` are only the switcher's reads, scoped as the viewer scopes them: a subscription to the
+    whole host's live events, board lists without parameters, and each board.get naming one of `boards`."""
+    for request in requests:
+        method, params = request["method"], request.get("params") or {}
+        require(method in SWITCHER_READS, f"the viewer sent more than reads: {request}")
+        if method == "events.subscribe":
+            require(set(params) == {"events"} and sorted(params["events"]) == sorted(SWITCHER_EVENTS),
+                    f"the viewer did not subscribe to the whole host's live events: {request}")
+        elif method == "board.list":
+            require(not params, f"the viewer's board list carries parameters: {request}")
+        else:
+            require(set(params) == {"board"} and params["board"] in boards, f"the viewer read another board: {request}")
+
+
+def listing(rows):
+    """The boards of a board.list that the switcher may list, in the host's order: open, local, and not archived."""
+    return [row["board"] for row in rows
+            if row.get("open") and not row.get("archived") and not row.get("remote") and not row.get("closed")]
+
+
+def prove_switcher(box, viewer, easld, receipt, save):
+    """Start the viewer without --board on a host with no open board, then switch among the boards that open there from
+    the board switcher, in the same window: the empty host's neutral notice and R on it, discovery by another viewer
+    once boards are open, the footer's pill, B and Ctrl+K, filters by title and ID, keys and clicks that move the
+    cursor, switch, dismiss, or do neither, each board's camera kept, a list long enough to scroll, an edit on the
+    board shown and one on the other, and keys that a draft answer keeps. A closed board and an archived one are never
+    listed. Every switch goes over the one connection that R made, and the viewer sends nothing but events.subscribe,
+    board.list and board.get: it changes no board, not even the ask of one ID on both boards that it composed an
+    answer to on one of them before it left."""
+    endpoint, proxy = box.scratch / "easl.sock", box.scratch / "viewer.sock"
+    boards, roots, snapshots = {}, {}, {}
+
+    def board_at(name, root, cards):
+        root.mkdir()
+        roots[name], boards[name] = root, seed(box.home, root, cards)
+        box.identities[boards[name]] = f"<{name}>"
+
+    for name, cards in SWITCHER_CARDS.items():
+        board_at(name, box.scratch / name, cards)
+    alpha, beta = boards["alpha"], boards["beta"]
+    # A closed board and an archived one whose IDs sort before alpha's and beta's, so that the host lists them first.
+    for name in ("closed", "archived"):
+        n = 0
+        while board_id(root := box.scratch / f"{name}-{n}") >= min(alpha, beta):
+            n += 1
+        board_at(name, root, [card(f"obj_{name}", "note", (0, 0, 300, 200), 1, 1, title=name)])
+    fillers = [f"filler-{n}" for n in range(SWITCHER_FILLERS)]
+    for name in fillers:
+        board_at(name, box.scratch / name, [card("obj_filler", "note", (0, 0, 300, 200), 1, 1, title="Filler")])
+
+    def catalog():
+        return [(row["board"], row["open"], row["archived"], row["objects"])
+                for row in rpc(endpoint, "board.list")["boards"]]
+
+    with ExitStack() as stack:
+        stack.enter_context(box.daemon("easld", easld, endpoint))
+        require(rpc(endpoint, "system.ping") == {"version": 2, "app": "easl"}, "expected easld API v2")
+        require(not listing(rpc(endpoint, "board.list")["boards"]), "the host has an open board before the journey")
+        display, viewer_env = software_display(box, stack)
+        wire = LiveWire(proxy, endpoint).start(box, stack)
+        stats = receipt["viewers"]["switcher"] = {"expected_failures": 0}
+        started = time.monotonic()
+        proc, log = stack.enter_context(box.child("switcher-viewer", viewer, "--socket", proxy, env=viewer_env))
+        window = Window(box, display, proc)
+        # The board lists the viewer has asked for: one as each connection begins, and one each time the switcher opens.
+        lists = 1
+
+        def requests(method=None):
+            return [(link, payload) for link, kind, payload in wire.records()
+                    if kind == "request" and method in (None, payload["method"])]
+
+        def answered(method):
+            """The host's reply to each of the viewer's `method` requests so far, in order."""
+            pending, found = {}, []
+            for link, kind, payload in wire.records():
+                if kind == "request":
+                    pending[link, payload["id"]] = payload["method"]
+                elif kind == "reply" and pending.pop((link, payload["id"])) == method:
+                    found.append(payload)
+            return found
+
+        def connections():
+            return sum(kind == "connect" for _, kind, _ in wire.records())
+
+        def linked(link):
+            """Once the viewer's connection `link` has subscribed and listed the host's boards."""
+            until(f"connection {link}", proc, lambda: require(
+                sorted(payload["method"] for at, payload in requests() if at == link) ==
+                ["board.list", "events.subscribe"], f"connection {link} sent {requests()}"))
+
+        def quiet(label, count):
+            time.sleep(0.55)
+            require(len(requests()) == count, f"{label}: unexpected viewer traffic")
+
+        def act(*args):
+            nonlocal started
+            started = time.monotonic()
+            window.xdo(*args)
+
+        def press(*keys):
+            act("key", "--delay", 20, *keys)
+
+        def typed(text):
+            act("type", "--delay", 25, text)
+
+        def click(point, repeat=1):
+            act("mousemove", "--window", window.id, *point, "click", "--repeat", repeat, "--delay", DOUBLE_CLICK_MS, 1)
+
+        def park():
+            """Rest the pointer on the canvas's corner, away from anything it lights."""
+            window.xdo("mousemove", "--window", window.id, 4, 4)
+
+        def open_by(*args):
+            nonlocal lists
+            park()
+            act(*args)
+            lists += 1
+
+        def pill_click():
+            pill = board_pill(window, window.capture())
+            open_by("mousemove", "--window", window.id, pill[0] + 12, (pill[1] + pill[3]) // 2, "click", 1)
+
+        def row_click(state, row, repeat=1):
+            top, bottom = state["rows"][row]
+            click((state["panel"][0] + 60, (top + bottom) // 2), repeat)
+            park()
+
+        def empty(notice=None):
+            """The check of a viewer that follows a host with no open board, its notice as in `notice` if given."""
+            def check(image):
+                replies = answered("board.list")
+                require(len(replies) == lists, f"{len(replies)} of {lists} board lists answered")
+                require(not listing(replies[-1]["result"]["boards"]), "the host listed an open board")
+                require(not requests("board.get"), "the viewer read a board on an empty host")
+                require(not scrimmed(window, image), "the switcher is open")
+                rgb = image.getpixel((40, 34))
+                require(match(rgb, "body"), f"expected the neutral notice of an empty host, got {rgb}")
+                heading, detail = bright_pixels(image, (39, 40, 600, 62)), bright_pixels(image, (39, 62, 600, 116))
+                require(heading >= 12 and detail >= 12, f"the empty host's notice says nothing: {heading}, {detail}")
+                pill = board_pill(window, image)
+                # Muted, where the status says Opening… in ink while the viewer looks for a board.
+                bright, muted = status_ink(window, image, pill)
+                require(bright == 0 and muted >= 10, f"the status does not say, muted, that no board is open: "
+                                                     f"{bright} bright and {muted} muted pixels")
+                status_line = image.crop((8, window.canvas_height, window.width - 8, window.canvas_height + 23))
+                require(not any(match(rgb, "stale") for rgb in status_line.getdata()), "stale status ink in the footer")
+                if notice is not None:
+                    require(identical(image.crop(NOTICE), notice.crop(NOTICE)), "the empty host's notice changed")
+                return dict(notice_rgb=rgb, heading_ink=heading, detail_ink=detail, status_ink=[bright, muted],
+                            pill=pill)
+            return check
+
+        def switcher(name, rows=None, focused=None, active=None):
+            """Capture until the host has answered every board list asked for and the switcher shows `rows` rows, or
+            any number for None, the cursor on row `focused`, and only row `active` saying Active; return what it
+            shows."""
+            def check(image):
+                replies = answered("board.list")
+                require(len(replies) == lists, f"{len(replies)} of {lists} board lists answered")
+                state = switcher_state(window, image)
+                require(state is not None, "the switcher is closed")
+                require(rows is None or len(state["rows"]) == rows, f"{len(state['rows'])} rows, expected {rows}")
+                require(state["focused"] == focused, f"the cursor is on row {state['focused']}, expected {focused}")
+                require(state["active"] == ([] if active is None else [active]),
+                        f"rows {state['active']} say Active, expected {active}")
+                return state
+
+            frame(window, receipt, name, check, started)
+            return receipt["frames"][name]
+
+        def view(name, board, camera):
+            """Capture until the window shows the host's latest snapshot of `board`, which the viewer loaded, under
+            `camera`, with nothing selected and the switcher closed; return its board pill."""
+            snapshot = snapshots[board]
+            layout = PerfBoard(snapshot["objects"])
+
+            def probe():
+                require(re.search(rf"^board\.get loaded board={board} revision={snapshot['revision']} ",
+                                  log.read_text(), re.M),
+                        f"the viewer has not loaded revision {snapshot['revision']} of {box.normalize(board)}")
+                image = layout.check(window, camera)
+                require(not scrimmed(window, image), "the switcher is open")
+                require(canvas_outline(image, window.width, window.canvas_height) is None, "an object is selected")
+                return image, dict(board=box.normalize(board), revision=snapshot["revision"], camera=camera,
+                                   pill=board_pill(window, image), **footer(window, image))
+
+            image, observations = until(name, proc, probe)
+            receipt["frames"][name] = dict(first_verified_capture_ms=elapsed(started), **observations)
+            image.save(box.out / f"{name}.png")
+            return image.crop(observations["pill"])
+
+        # An empty host: a neutral notice, and nothing read but the list of its boards.
+        first = frame(window, receipt, "switcher-01-empty-host", empty(), started)
+        linked(1)
+        quiet("idle on an empty host", 2)
+        # R lists them again over a new link, which starts once the last one has ended.
+        press("r")
+        lists += 1
+        frame(window, receipt, "switcher-02-r-on-an-empty-host", empty(first), started)
+        linked(2)
+        require(connections() == 2, f"R made {connections() - 1} connections, not one")
+        open_by("key", "b")
+        switcher("switcher-03-b-lists-no-board", rows=0)
+        press("Escape")
+        frame(window, receipt, "switcher-04-escape-dismisses", empty(first), started)
+
+        # Boards open elsewhere on the host, and one of them closes. The viewer's subscription hears it all, and the
+        # viewer reads nothing.
+        count = len(requests())
+        for name in ("alpha", "beta", "closed", "archived"):
+            require(rpc(endpoint, "board.open", root=str(roots[name]))["board"] == boards[name],
+                    f"easld did not open {name}")
+        require(rpc(endpoint, "board.close", board=boards["closed"])["board"] == boards["closed"],
+                "easld did not close a board")
+        # The host archives an open board whose root is gone.
+        roots["archived"].rmdir()
+        hosted = rpc(endpoint, "board.list")["boards"]
+        order, row = listing(hosted), {row["board"]: row for row in hosted}
+        require(set(order) == {alpha, beta} and row[boards["closed"]]["open"] is False and
+                row[boards["archived"]]["open"] is True and row[boards["archived"]]["archived"] is True,
+                f"unexpected host listing: {box.normalize(json.dumps(hosted))}")
+        discovered = order[0]
+        ahead = [row["board"] for row in hosted[:[row["board"] for row in hosted].index(discovered)]]
+        require({boards["closed"], boards["archived"]} <= set(ahead), "the closed and archived boards are not listed first")
+        until("the host's events", proc, lambda: require(
+            {("board.opened", alpha), ("board.opened", beta), ("board.closed", boards["closed"])} <=
+            {(payload["event"], payload["board"]) for _, kind, payload in wire.records() if kind == "event"},
+            "the viewer's subscription has not heard the boards open"))
+        quiet("boards opening on the host", count)
+        frame(window, receipt, "switcher-05-boards-open-elsewhere", empty(first), started)
+        for board in (alpha, beta):
+            snapshots[board] = rpc(endpoint, "board.get", board=board)
+
+        # Another viewer, started without --board now, opens the first board that the host lists as open, local and
+        # not archived, past the closed and archived ones listed before it.
+        found = LiveWire(box.scratch / "discover.sock", endpoint).start(box, stack)
+        discovery = receipt["viewers"]["switcher-discover"] = {"expected_failures": 0}
+        started = time.monotonic()
+        with box.child("switcher-discover", viewer, "--socket", found.path, env=viewer_env) as (other, other_log):
+            other_window = Window(box, display, other)
+            layout = PerfBoard(snapshots[discovered]["objects"])
+
+            def opened():
+                require(f"board.get loaded board={discovered} revision={REVISION} " in other_log.read_text(),
+                        "the viewer has not loaded the first open board")
+                return layout.check(other_window, layout.fit(other_window))
+
+            until("switcher-06-discovered", other, opened).save(box.out / "switcher-06-discovered.png")
+            receipt["frames"]["switcher-06-discovered"] = dict(first_verified_capture_ms=elapsed(started),
+                                                               board=box.normalize(discovered))
+            other_window.quit()
+            loads, failures = status(other_log, discovery)
+            require(len(loads) == 1 and not failures, f"unexpected diagnostics of discovery: {loads + failures}")
+        asked = [payload for _, kind, payload in found.records() if kind == "request"]
+        require(sorted(payload["method"] for payload in asked) == sorted(SWITCHER_READS) and
+                sum(kind == "connect" for _, kind, _ in found.records()) == 1,
+                f"discovery sent {[payload['method'] for payload in asked]}")
+        switcher_reads(asked, {discovered})
+        window.xdo("windowfocus", "--sync", window.id)
+
+        # The switcher lists alpha and beta in the host's order, and filters them by title or ID; it lists no closed or
+        # archived board. With no board shown, none says Active.
+        a, b = order.index(alpha), order.index(beta)
+        open_by("key", "b")
+        switcher("switcher-07-b-lists-the-open-boards", rows=2, focused=0)
+
+        def filtered(name, text, rows):
+            typed(text)
+            switcher(name, rows=rows, focused=0 if rows else None)
+            press(*["BackSpace"] * len(text))
+            switcher(f"{name}-cleared", rows=2, focused=0)
+
+        filtered("switcher-08-closed-not-listed", roots["closed"].name, 0)
+        filtered("switcher-09-archived-not-listed", roots["archived"].name, 0)
+        filtered("switcher-10-filter-by-title", "beta", 1)
+        names = [*boards.values(), *(root.name for root in roots.values())]
+        typed(next(alpha[i:i + 8] for i in range(4, len(alpha) - 7)
+                   if not any(alpha[i:i + 8] in name for name in names if name != alpha)))
+        switcher("switcher-11-filter-by-id", rows=1, focused=0)
+        press("Return")
+        layout_a = PerfBoard(snapshots[alpha]["objects"])
+        a_fit = layout_a.fit(window)
+        pill_alpha = view("switcher-12-enter-opens-alpha-fitted", alpha, a_fit)
+
+        # On alpha: a camera of its own, and the keys and clicks that switch nothing.
+        press("4", "Right")
+        a_camera = layout_a.after(window, layout_a.after(window, a_fit, "4"), (-64, 0))
+        view("switcher-13-alpha-at-100-panned", alpha, a_camera)
+        open_by("key", "ctrl+k")
+        switcher("switcher-14-ctrl-k-starts-on-alpha", rows=2, focused=a, active=a)
+        for step, (key, row) in enumerate((("j", b), ("k", a), ("ctrl+n", b), ("Up", a), ("Down", b), ("ctrl+p", a))):
+            press(key)
+            switcher(f"switcher-15{'abcdef'[step]}-{key.replace('+', '-')}", rows=2, focused=row, active=a)
+        reads = len(requests("board.get"))
+        press("Return")
+        view("switcher-16-enter-on-alpha-stays", alpha, a_camera)
+        open_by("key", "b")
+        switcher("switcher-17-b-starts-on-alpha", rows=2, focused=a, active=a)
+        # Keys go to the filter, where a 1 would zoom and a q quit.
+        typed("1qz")
+        switcher("switcher-18-nothing-matches", rows=0)
+        press("Return")
+        time.sleep(SETTLE_S)
+        switcher("switcher-19-enter-without-a-row-stays", rows=0)
+        press("Escape")
+        view("switcher-20-escape-keeps-the-camera", alpha, a_camera)
+        open_by("key", "super+k")
+        state = switcher("switcher-21-super-k-starts-on-alpha", rows=2, focused=a, active=a)
+        # Outside the panel, on alpha's note, which a press that reached the canvas would select.
+        note = (round(210 * a_camera[0] + a_camera[1]), round(130 * a_camera[0] + a_camera[2]))
+        require(note[0] < state["panel"][0], f"alpha's note at {note} is under the panel")
+        click(note)
+        park()
+        view("switcher-22-click-outside-dismisses", alpha, a_camera)
+        require(len(requests("board.get")) == reads, "the switcher read a board without switching")
+
+        # The footer's pill opens the switcher, and a double click on beta's row switches once: its second press, on
+        # the canvas, selects nothing. Beta's first view is fitted.
+        pill_click()
+        row_click(switcher("switcher-23-the-pill-opens-it", rows=2, focused=a, active=a), b, repeat=2)
+        layout_b = PerfBoard(snapshots[beta]["objects"])
+        b_fit = layout_b.fit(window)
+        pill_beta = view("switcher-24-double-click-opens-beta-fitted", beta, b_fit)
+        require(not identical(pill_alpha, pill_beta), "the pill shows the same board on alpha and beta")
+        press("2")
+        b_camera = layout_b.after(window, b_fit, "2")
+        view("switcher-25-beta-at-25", beta, b_camera)
+
+        # An edit on beta, which the viewer shows, reaches it under beta's camera. One on alpha reaches the viewer's
+        # subscription too, and the viewer reads nothing for it.
+        made = rpc(endpoint, "object.create", board=beta, type="note", frame=dict(x=-300, y=0, w=200, h=300),
+                   props={"title": "Live", "markdown": "Made while beta shows"})["object"]
+        box.identities[made["id"]] = "<beta-live-note>"
+        snapshots[beta] = rpc(endpoint, "board.get", board=beta)
+        started = time.monotonic()
+        view("switcher-26-an-edit-on-beta-shows", beta, b_camera)
+        count = len(requests())
+        made = rpc(endpoint, "object.create", board=alpha, type="note", frame=dict(x=0, y=300, w=420, h=100),
+                   props={"title": "Away", "markdown": "Made while beta shows"})["object"]
+        box.identities[made["id"]] = "<alpha-away-note>"
+        snapshots[alpha] = rpc(endpoint, "board.get", board=alpha)
+        until("alpha's edit on the viewer's subscription", proc, lambda: require(any(
+            kind == "event" and payload["board"] == alpha and payload["event"] == "object.created"
+            for _, kind, payload in wire.records()), "not yet"))
+        quiet("an edit on alpha while beta shows", count)
+        view("switcher-27-an-edit-on-alpha-does-not", beta, b_camera)
+
+        # Back to alpha by keys, at its camera and its latest revision; back to beta by clicks, at beta's camera.
+        open_by("key", "b")
+        switcher("switcher-28-b-starts-on-beta", rows=2, focused=b, active=b)
+        press("j")
+        switcher("switcher-29-j", rows=2, focused=a, active=b)
+        press("Return")
+        require(identical(view("switcher-30-alpha-keeps-its-camera", alpha, a_camera), pill_alpha),
+                "alpha's pill changed")
+        pill_click()
+        row_click(switcher("switcher-31-the-pill-on-alpha", rows=2, focused=a, active=a), b)
+        require(identical(view("switcher-32-beta-keeps-its-camera", beta, b_camera), pill_beta), "beta's pill changed")
+
+        # More boards open, and the list scrolls: whichever row Down moves the cursor to is in view.
+        count = len(requests())
+        for name in fillers:
+            require(rpc(endpoint, "board.open", root=str(roots[name]))["board"] == boards[name],
+                    f"easld did not open {name}")
+        order = listing(rpc(endpoint, "board.list")["boards"])
+        require(len(order) == 2 + len(fillers), f"the host lists {len(order)} open boards")
+        catalogued = catalog()
+        quiet("boards opening on the host", count)
+        open_by("key", "b")
+        previous = None
+        for step in range(len(order) + 1):
+            def scrolled(image):
+                replies = answered("board.list")
+                require(len(replies) == lists and listing(replies[-1]["result"]["boards"]) == order,
+                        f"{len(replies)} of {lists} board lists answered, the last without every open board")
+                state = switcher_state(window, image)
+                require(state is not None, "the switcher is closed")
+                rows, focused = state["rows"], state["focused"]
+                heights = [bottom - top for top, bottom in rows]
+                require(len(rows) < len(order), f"all {len(order)} rows show: the list does not scroll")
+                require(focused is not None and heights[focused] >= max(heights) - 1, "the cursor's row is out of view")
+                if step in (0, len(order)):
+                    require(state["active"] == [focused], f"the cursor is not on beta, which says Active: {state}")
+                if previous is not None:
+                    require(not identical(image.crop(state["panel"]), previous.crop(state["panel"])),
+                            "Down did not move the cursor")
+                return state
+
+            previous = frame(window, receipt, f"switcher-33-scroll-{step:02d}", scrolled, started)
+            if step < len(order):
+                press("Down")
+        press("Escape")
+        view("switcher-34-a-long-list-dismissed", beta, b_camera)
+
+        # The ask obj_ship, at one revision on both boards. A draft on alpha's keeps B and Ctrl+K, and its note types
+        # the B, but a click on the pill still opens the switcher. Beta's ask shows no draft, nor does alpha's once the
+        # viewer comes back, and Return, which would send one, selects the ask.
+        def sent():
+            return [payload for _, payload in requests()]
+
+        open_by("key", "b")
+        typed("alpha")
+        switcher("switcher-35-filter-alpha", rows=1, focused=0)
+        press("Return")
+        view("switcher-36-alpha-again", alpha, a_camera)
+        composer = Answering(receipt, "switcher-37-alpha-draft", window, proc, endpoint, alpha, sent)
+        composer.keys("h")
+        composer.look("01-drawer", 1, typing=False, written=False)
+        composer.keys("a")
+        composer.look("02-a-picks-the-recommended", 1, picked=0)
+        composer.keys("b", "ctrl+k", "super+k")
+        composer.look("03-switcher-shortcuts-stay-with-the-draft", 1, picked=0)
+        composer.keys("Tab")
+        composer.type("board b")
+        composer.keys("ctrl+k", "super+k")
+        composer.look("04-the-note-types-b", 1, typing=True, written=True)
+        time.sleep(SETTLE_S)
+        require(len(requests("board.list")) == lists, "a key that the draft keeps opened the switcher")
+        pill_click()
+        typed("beta")
+        switcher("switcher-38-the-pill-opens-it-from-the-draft", rows=1, focused=0)
+        press("Return")
+        view("switcher-39-beta-again", beta, b_camera)
+        clean = Answering(receipt, "switcher-40-beta-same-ask", window, proc, endpoint, beta, sent)
+        clean.keys("h")
+        clean.look("01-drawer", 1, typing=False, written=False)
+        clean.look("02-no-draft-from-alpha", 1, picked=-1, typing=False, written=False)
+        clean.keys("Return")
+        clean.settled(0)
+        open_by("key", "b")
+        typed("alpha")
+        switcher("switcher-41-filter-alpha", rows=1, focused=0)
+        press("Return")
+        view("switcher-42-alpha-last", alpha, a_camera)
+        dropped = Answering(receipt, "switcher-43-alpha-draft-dropped", window, proc, endpoint, alpha, sent)
+        dropped.keys("h")
+        dropped.look("01-drawer", 1, typing=False, written=False)
+        dropped.look("02-the-draft-left-with-alpha", 1, picked=-1, typing=False, written=False)
+        dropped.keys("Return")
+        dropped.settled(0)
+        window.quit()
+
+        # One link before R and one after it, which every switch shared, and nothing sent but the three reads.
+        records, asked = wire.records(), requests()
+        switcher_reads([payload for _, payload in asked], {alpha, beta})
+        require(connections() == 2, f"the viewer made {connections()} connections, not 2")
+        by_link = {link: [payload["method"] for at, payload in asked if at == link] for link in (1, 2)}
+        require(sorted(by_link[1]) == ["board.list", "events.subscribe"] and by_link[2].count("events.subscribe") == 1
+                and by_link[2].count("board.list") == lists - 1 == len(answered("board.list")) - 1,
+                f"unexpected requests by connection: {by_link}")
+        gets = [payload["params"]["board"] for _, payload in requests("board.get")]
+        shown = [board for board, _ in groupby(gets)]
+        require(shown == [alpha, beta] * 3 + [alpha] and len(gets) == len(shown) + 1,
+                f"the viewer read {box.normalize(json.dumps(gets))}, not once for each switch and once for beta's edit")
+        heard = [(link, payload["event"], payload["board"]) for link, kind, payload in records if kind == "event"]
+        require(heard == [(2, event, board) for event, board in (
+            ("board.opened", alpha), ("board.opened", beta), ("board.opened", boards["closed"]),
+            ("board.opened", boards["archived"]), ("board.closed", boards["closed"]), ("object.created", beta),
+            ("object.created", alpha), *(("board.opened", boards[name]) for name in fillers))],
+                f"the viewer's subscription heard {box.normalize(json.dumps(heard))}")
+        loads, failures = status(log, stats)
+        require([re.search(r" board=(\S+) ", line)[1] for line in loads] == gets and not failures,
+                f"unexpected viewer diagnostics: {loads + failures}")
+        # The viewer changed no board, nor which are open: both asks are open, unanswered.
+        for board in (alpha, beta):
+            require(rpc(endpoint, "board.get", board=board) == snapshots[board],
+                    f"the viewer changed {box.normalize(board)}")
+            ship = object_on(endpoint, board, "obj_ship")["props"]
+            require(ship["status"] == "open" and "answer" not in ship,
+                    f"the viewer changed {box.normalize(board)}'s ask: {ship}")
+        require(catalog() == catalogued, "the viewer opened, closed or changed a board")
+        rpc(endpoint, "board.get", board=boards["closed"], error="not_found")
+        require(not any((box.home / "zmx").glob("*")), "the switcher journey created terminal session files")
+        receipt["switcher"] = json.loads(box.normalize(json.dumps(dict(
+            discovered=discovered, listed=order, requests_by_connection=by_link, board_gets=gets, boards_shown=shown,
+            host_events=heard, board_lists=lists, connections=connections(), asks_unanswered=True,
+            boards_unchanged=True))))
+
+
 def run_capture_set(args):
     box = None
     try:
-        with scratch_dir() as temp, Sandbox(temp, None) as box:
+        with scratch_dir(args.scratch_parent) as temp, Sandbox(temp, None) as box:
             viewer, easld = (path.resolve(strict=True) for path in (args.viewer, args.easld))
             for path in (viewer, easld):
                 require(path.is_file() and os.access(path, os.X_OK), f"not an executable file: {path}")
@@ -5221,7 +5833,7 @@ def record(args, proof, done, receipt, name):
             args.out.mkdir(mode=0o700)
             created = True
             save()
-        with scratch_dir() as temp, Sandbox(temp, args.out) as box:
+        with scratch_dir(args.scratch_parent) as temp, Sandbox(temp, args.out) as box:
             proof(box, args.viewer.resolve(strict=True), args.easld.resolve(strict=True), receipt, save)
         # A print that fails or is interrupted fails the proof, so `ok` is true only once PASS is out.
         say(f"PASS: {done} in {args.out}")
@@ -5265,14 +5877,20 @@ def run():
     modes.add_argument("--ssh", action="store_true", help="open the board with --ssh through a fake ssh relay instead")
     modes.add_argument("--answer", action="store_true",
                        help="answer open asks from the drawer, over a socket and over --ssh, instead")
+    modes.add_argument("--switcher", action="store_true",
+                       help="start without --board on an empty host, then switch its open boards from the switcher")
     parser.add_argument("--answer-case", action="append", choices=list(ANSWER_CASES),
                         help="with --answer, run only this case, in its own host and viewer; repeatable")
+    parser.add_argument("--scratch-parent", type=Path, default=Path("/tmp"),
+                        help="the existing directory to make the private scratch directory in; default /tmp")
     args = parser.parse_args()
     for flag in ("viewer", "easld", "out"):
         if not getattr(args, flag).is_absolute():
             parser.error(f"--{flag} must be an absolute path")
     if args.answer_case and not args.answer:
         parser.error("--answer-case goes only with --answer")
+    if not (args.scratch_parent.is_absolute() and args.scratch_parent.is_dir()):
+        parser.error("--scratch-parent must be the absolute path of an existing directory")
     isolate()
     if args.capture_set:
         run_capture_set(args)
@@ -5288,6 +5906,7 @@ def run():
         return
     proof, done = ((prove_drawer, "Needs-you drawer journey") if args.drawer
                    else (prove_ssh, "ssh relay journey") if args.ssh
+                   else (prove_switcher, "board switcher journey") if args.switcher
                    else (prove, "native X11 screenshots and API receipt"))
     record(args, proof, done, {"ok": False, "frames": {}, "viewers": {}, "timing": {
         "first_verified_capture_ms": "viewer launch or input dispatch to first matching X11 window capture; includes capture and retry overhead",

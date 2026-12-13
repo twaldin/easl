@@ -6,16 +6,20 @@ use crate::palette::{
     PANEL, RAISED, STALE, TILE,
 };
 use crate::{Launch, Source};
+#[path = "switcher.rs"]
+mod switcher;
+use switcher::Switcher;
 use easl_desktop::{
-    Answers, Ask, AskContext, BoardObject, BoardUpdate, BodyFont, Camera, Fill, Follower, Frame,
-    Kind, Scene, ShapeKind, TransportError, read_reply,
+    Answers, Ask, AskContext, BoardObject, BoardTarget, BoardUpdate, BodyFont, Camera, Fill,
+    Follower, Frame, Host, Kind, Scene, ShapeKind, TransportError, read_reply,
 };
 use gpui::{
     AnyElement, App, Bounds, Canvas, Context, Corners, Div, Edges, Entity, FocusHandle,
     MouseButton, PathBuilder, Pixels, Point, Render, RenderImage, ScrollHandle, Subscription, Task,
     Window, div, prelude::*, px, rgb,
 };
-use std::path::{Path, PathBuf};
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 const FOOTER: f64 = 44.;
@@ -59,12 +63,17 @@ pub(crate) struct Viewer {
     scene: Option<Scene>,
     availability: Availability,
     live: Option<Follower>,
+    target: BoardTarget,
+    host: Option<Host>,
+    switcher: Option<Switcher>,
+    switcher_click: bool,
     /// Sends the answers that the user confirms, over the live link.
     answers: Option<Answers>,
     /// Counts the links the viewer has made, so that an answer knows which link it went over.
     link: u64,
     updates: Option<Task<()>>,
     camera: Camera,
+    cameras: HashMap<String, Camera>,
     selection: Option<String>,
     drawer: bool,
     drawer_cursor: Option<String>,
@@ -83,6 +92,8 @@ pub(crate) struct Viewer {
 
 enum Availability {
     Connecting,
+    Switching,
+    EmptyHost,
     Captured,
     Live,
     Closed,
@@ -96,6 +107,8 @@ impl Availability {
         match self {
             Self::Connecting if scene.is_some() => ("Stale: reconnecting…", STALE),
             Self::Connecting => ("Opening…", INK),
+            Self::Switching => ("Switching…", INK),
+            Self::EmptyHost => ("No open boards", MUTED),
             Self::Captured if scene.is_some_and(|scene| scene.closed) => {
                 ("Captured snapshot (host closed board)", INK)
             }
@@ -130,10 +143,15 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
             scene: None,
             availability: Availability::Connecting,
             live: None,
+            target: BoardTarget::Discover,
+            host: None,
+            switcher: None,
+            switcher_click: false,
             answers: None,
             link: 0,
             updates: None,
             camera: Camera::default(),
+            cameras: HashMap::new(),
             selection: None,
             drawer: false,
             drawer_cursor: None,
@@ -149,11 +167,15 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
         };
         match launch.source {
             Source::Live(link) => {
-                viewer.live = Some(Follower::new(link, launch.board));
+                viewer.live = Some(Follower::new(link));
+                if let Some(id) = launch.board {
+                    viewer.target = BoardTarget::Explicit(id);
+                }
                 viewer.connect(window, cx);
             }
             Source::Reply(path) => {
-                viewer.updates = Some(Viewer::load_capture(path, launch.board, window, cx));
+                let id = launch.board.expect("--reply requires --board");
+                viewer.updates = Some(Viewer::load_capture(path, id, window, cx));
             }
         }
         viewer
@@ -1540,7 +1562,8 @@ impl Viewer {
         self.availability = Availability::Connecting;
         // Closes the last link's updates, which ends its worker; the next link waits for that.
         self.updates = None;
-        let (receive, answers, worker) = live.connect();
+        let (receive, host, answers, worker) = live.connect(self.target.clone());
+        self.host = Some(host);
         self.link += 1;
         self.answers = Some(answers);
         // Detached, so that each worker reaches its end, where it reaps any relay it ran.
@@ -1549,6 +1572,11 @@ impl Viewer {
             while let Ok(update) = receive.recv().await {
                 if this
                     .update_in(cx, |viewer, window, cx| {
+                        if matches!(viewer.availability, Availability::Switching)
+                            && !matches!(&update, BoardUpdate::Selected(_) | BoardUpdate::Ended(_))
+                        {
+                            return;
+                        }
                         viewer.availability = match update {
                             BoardUpdate::Sample(scene) => {
                                 let closed = scene.closed;
@@ -1564,7 +1592,22 @@ impl Viewer {
                             BoardUpdate::Unavailable(err) => {
                                 Availability::Unavailable(err.to_string())
                             }
+                            BoardUpdate::Selected(board) => {
+                                if let Some(board) = board {
+                                    viewer.target = BoardTarget::Listed(board);
+                                    Availability::Connecting
+                                } else {
+                                    Availability::EmptyHost
+                                }
+                            }
+                            BoardUpdate::DiscoveryFailed(err) => {
+                                Availability::Unavailable(err.to_string())
+                            }
                             BoardUpdate::Ended(err) => {
+                                viewer.host = None;
+                                if let Some(switcher) = &mut viewer.switcher {
+                                    switcher.fail_loading(err.to_string());
+                                }
                                 eprintln!("board stream failed: {err}");
                                 Availability::Disconnected(err.to_string())
                             }
@@ -1607,7 +1650,10 @@ impl Viewer {
         self.answering
             .install(&scene.asks, (self.link, scene.epoch));
         let old_focus = ask_index(self.open_asks(), self.drawer_cursor.as_deref());
-        let first_load = self.scene.replace(scene).is_none();
+        if self.scene.is_none() {
+            self.camera = Self::arriving_camera(&mut self.cameras, &scene, viewport);
+        }
+        self.scene = Some(scene);
         self.generation += 1;
         if self.drawer {
             let asks = self.open_asks();
@@ -1618,9 +1664,6 @@ impl Viewer {
             {
                 self.focus_drawer(focus);
             }
-        }
-        if first_load {
-            self.fit_board(viewport);
         }
     }
 
@@ -1843,6 +1886,11 @@ impl Viewer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.switcher.is_some() {
+            let held = self.answering.held(&event.keystroke, event.is_held);
+            self.switcher_key(&event.keystroke, held, cx);
+            return;
+        }
         let asks = self.scene.as_ref().map_or(&[][..], |scene| &scene.asks);
         match self.answering.key(asks, &event.keystroke, event.is_held) {
             Act::Pass => {}
@@ -1865,6 +1913,12 @@ impl Viewer {
                 cx.notify();
                 return;
             }
+        }
+        if switcher::opens(&event.keystroke) {
+            if !event.is_held && matches!(self.answering.keys(), Keys::Browse) {
+                self.open_switcher(window, cx);
+            }
+            return;
         }
         let Some(key) = shortcut(&event.keystroke) else {
             return;
@@ -1913,7 +1967,7 @@ impl Viewer {
             "r" if !event.is_held
                 && matches!(
                     self.availability,
-                    Availability::Disconnected(_) | Availability::Unavailable(_)
+                    Availability::Disconnected(_) | Availability::Unavailable(_) | Availability::EmptyHost
                 ) =>
             {
                 self.connect(window, cx);
@@ -1941,9 +1995,20 @@ impl Viewer {
     }
 
     fn fit_board(&mut self, viewport: Frame) {
-        let Some(scene) = &self.scene else {
-            return;
-        };
+        if let Some(scene) = &self.scene {
+            Self::fit_camera(&mut self.camera, scene, viewport);
+        }
+    }
+
+    fn arriving_camera(cameras: &mut HashMap<String, Camera>, scene: &Scene, viewport: Frame) -> Camera {
+        cameras.remove(&scene.board).unwrap_or_else(|| {
+            let mut camera = Camera::default();
+            Self::fit_camera(&mut camera, scene, viewport);
+            camera
+        })
+    }
+
+    fn fit_camera(camera: &mut Camera, scene: &Scene, viewport: Frame) {
         let mut frames = scene.objects.iter().filter_map(BoardObject::drawable_frame);
         let Some(first) = frames.next() else {
             return;
@@ -1959,7 +2024,7 @@ impl Viewer {
                 ]
             },
         );
-        self.camera.fit(
+        camera.fit(
             Frame {
                 x: left,
                 y: top,
@@ -1975,6 +2040,12 @@ impl Viewer {
         let scene = div().relative().flex_1().overflow_hidden().bg(rgb(BOARD));
         let Some(board) = &self.scene else {
             let notice = match &self.availability {
+                Availability::EmptyHost => {
+                    message("No open boards", "B: Browse boards   ·   R: Retry", false)
+                }
+                Availability::Connecting if matches!(self.target, BoardTarget::Discover) => {
+                    message("Finding open boards…", "Reading the host's board list", false)
+                }
                 Availability::Unavailable(err)
                 | Availability::Disconnected(err)
                 | Availability::Failed(err) => message("Could not read board", err, true),
@@ -1983,7 +2054,7 @@ impl Viewer {
                 }
                 _ => message("Opening board…", "Reading its snapshot", false),
             };
-            return (scene.child(notice), format!("Board   ·   {label}"));
+            return (scene.child(notice), label.to_owned());
         };
         let zoom = self.camera.zoom();
         let paints = paints_in(self.camera, viewport);
@@ -2014,10 +2085,6 @@ impl Viewer {
         if board.objects.is_empty() {
             scene = scene.child(message("Board is empty", "No objects to preview", false));
         }
-        let title = Path::new(&board.root)
-            .file_name()
-            .and_then(|part| part.to_str())
-            .unwrap_or(&board.board);
         let percent = zoom * 100.;
         let (limit, decimals) = if percent < 0.1 {
             ("<", 1)
@@ -2028,9 +2095,7 @@ impl Viewer {
         };
         let percent = percent.max(0.1);
         let mut status = format!(
-            "Board   ·   {}   ·   {}   ·   Rev {}   ·   {limit}{percent:.decimals$}%   ·   {} of {} in view",
-            label,
-            short_line(title),
+            "{label}   ·   Rev {}   ·   {limit}{percent:.decimals$}%   ·   {} of {} in view",
             board.revision,
             in_view,
             board.objects.len()
@@ -2227,7 +2292,10 @@ impl Render for Viewer {
             }
             None => Vec::new(),
         };
-        let (mut board, status) = self.draw_board(viewport, label, ink);
+        let (mut board, mut status) = self.draw_board(viewport, label, ink);
+        if self.live.is_none() {
+            status = format!("{}   ·   {status}", short_line(self.board_title()));
+        }
         let mut status = div()
             .truncate()
             .text_size(px(13.))
@@ -2237,6 +2305,11 @@ impl Render for Viewer {
         if self.drawer {
             let width = drawer_width(window.viewport_size().width.into());
             board = board.child(self.needs_you(width, cx));
+        }
+        if self.live.is_some() {
+            status = div().flex().items_center().gap_2()
+                .child(self.board_pill(cx))
+                .child(status.flex_1());
         }
         // With no open asks and the drawer closed, the footer stays as it was.
         if asks > 0 || self.drawer {
@@ -2263,6 +2336,7 @@ impl Render for Viewer {
         }
         div()
             .size_full()
+            .relative()
             .flex()
             .flex_col()
             .font_family(".SystemUIFont")
@@ -2281,6 +2355,10 @@ impl Render for Viewer {
                 }
             }))
             .on_mouse_down(MouseButton::Left, cx.listener(|viewer, event: &gpui::MouseDownEvent, window, cx| {
+                let switcher_click = std::mem::take(&mut viewer.switcher_click);
+                if viewer.switcher.is_some() || (switcher_click && event.click_count > 1) {
+                    return;
+                }
                 viewer.keyboard.focus(window, cx);
                 let position = xy(event.position);
                 if !viewer.viewport(window).contains(position) {
@@ -2306,6 +2384,9 @@ impl Render for Viewer {
                 }
             }))
             .on_scroll(cx.listener(|viewer, event: &gpui::ScrollEvent, window, cx| {
+                if viewer.switcher.is_some() {
+                    return;
+                }
                 let anchor = xy(event.position);
                 if !viewer.viewport(window).contains(anchor) {
                     return;
@@ -2374,6 +2455,7 @@ impl Render for Viewer {
                             }),
                     ),
             )
+            .children(self.switcher.as_ref().map(|switcher| switcher.render(self.active_board(), cx)))
     }
 }
 
@@ -2383,6 +2465,39 @@ mod tests {
 
     use easl_desktop::BoardSnapshot;
     use serde_json::json;
+
+    #[test]
+    fn first_visit_fits_each_board_and_returning_restores_its_camera() {
+        let fixture = |id| {
+            let snapshot = json!({
+                "board": id, "root": "/fixture", "revision": 1,
+                "objects": [{
+                    "id": "obj_note", "type": "note", "rev": 1, "z": 0,
+                    "frame": {"x": 200, "y": 300, "w": 1000, "h": 600},
+                    "props": {"text": "fixture"}
+                }]
+            });
+            Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap())
+        };
+        let (a, b) = (fixture("brd_a"), fixture("brd_b"));
+        let viewport = canvas(960., 660., false);
+        let mut cameras = HashMap::new();
+        let mut on_a = Viewer::arriving_camera(&mut cameras, &a, viewport);
+        assert_eq!(on_a.zoom(), 0.5);
+        on_a.zoom_to(0.25, [10., 20.]);
+        on_a.pan([64., -32.]);
+        cameras.insert(a.board.clone(), on_a);
+
+        let mut on_b = Viewer::arriving_camera(&mut cameras, &b, viewport);
+        assert_eq!(on_b.zoom(), 0.5);
+        on_b.pan([-100., 40.]);
+        cameras.insert(b.board.clone(), on_b);
+
+        let back = Viewer::arriving_camera(&mut cameras, &a, viewport);
+        assert_eq!((back.zoom(), back.offset), (on_a.zoom(), on_a.offset));
+        let back = Viewer::arriving_camera(&mut cameras, &b, viewport);
+        assert_eq!((back.zoom(), back.offset), (on_b.zoom(), on_b.offset));
+    }
 
     #[test]
     fn a_tile_without_its_title_shows_an_edge_at_3_to_1_on_any_ground() {
