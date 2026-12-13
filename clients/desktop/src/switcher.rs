@@ -1,9 +1,9 @@
-use super::{Availability, Viewer, short_line};
-use crate::palette::{FOCUS_RING, HAIRLINE, HIGHLIGHT, INK, MUTED, PANEL, RAISED, TILE};
+use super::{Availability, Viewer, field, heading, list_row, modal, no_rows, short_line};
+use crate::palette::{HIGHLIGHT, INK, MUTED, RAISED};
 use easl_desktop::{BoardTarget, OpenBoard};
 use gpui::{
     Context, Div, Keystroke, MouseButton, MouseDownEvent, ScrollHandle, Task, Window, div,
-    prelude::*, px, rgb, rgba,
+    prelude::*, px, rgb,
 };
 use std::path::Path;
 
@@ -80,49 +80,8 @@ impl Switcher {
 
     pub(super) fn render(&self, active: Option<&str>, cx: &Context<Viewer>) -> Div {
         let title = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .child(
-                div()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child("Switch boards"),
-            )
-            .child(
-                div()
-                    .text_size(px(11.))
-                    .text_color(rgb(MUTED))
-                    .child("Esc to dismiss"),
-            );
-        let filter = div()
-            .h(px(32.))
-            .flex_none()
-            .px_2()
-            .flex()
-            .items_center()
-            .rounded(px(6.))
-            .border_1()
-            .border_color(rgb(FOCUS_RING))
-            .bg(rgb(TILE))
-            .text_size(px(13.))
-            .child(
-                div()
-                    .truncate()
-                    .text_color(rgb(if self.filter.is_empty() { MUTED } else { INK }))
-                    .child(if self.filter.is_empty() {
-                        "Filter by title or ID".into()
-                    } else {
-                        self.filter.clone()
-                    }),
-            );
-        let no_rows = |text: String| {
-            div()
-                .p_2()
-                .text_size(px(13.))
-                .text_color(rgb(MUTED))
-                .child(text)
-        };
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .child("Switch boards");
         let rows = match &self.list {
             List::Loading => vec![no_rows("Listing boards…".into())],
             List::Failed(error) => vec![no_rows(format!("Could not list boards: {error}"))],
@@ -135,23 +94,7 @@ impl Switcher {
                 .map(|(row, &index)| {
                     let board = &boards[index];
                     let current = active == Some(board.id.as_str());
-                    div()
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .px_2()
-                        .h(px(42.))
-                        .rounded(px(6.))
-                        .border_1()
-                        .border_color(rgb(if row == self.cursor {
-                            FOCUS_RING
-                        } else {
-                            HAIRLINE
-                        }))
-                        .bg(rgb(if row == self.cursor { HIGHLIGHT } else { TILE }))
-                        .hover(|row| row.bg(rgb(HIGHLIGHT)))
-                        .cursor_pointer()
+                    list_row(row == self.cursor)
                         .child(
                             div()
                                 .flex_1()
@@ -187,64 +130,30 @@ impl Switcher {
                                 if event.click_count == 1 {
                                     viewer.choose_board(row, cx);
                                     // The second press may now hit the canvas instead of the row.
-                                    viewer.switcher_click = viewer.switcher.is_none();
+                                    viewer.overlay_click = viewer.switcher.is_none();
                                 }
                             }),
                         )
                 })
                 .collect::<Vec<_>>(),
         };
-        div()
-            .absolute()
-            .inset_0()
-            .occlude()
-            .flex()
-            .justify_center()
-            .items_start()
-            .px_3()
-            .pt(px(56.))
-            .pb_3()
-            .bg(rgba(0x00000088))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|viewer, event: &MouseDownEvent, _, cx| {
-                    cx.stop_propagation();
-                    if event.click_count == 1 {
-                        viewer.switcher = None;
-                        viewer.switcher_click = true;
-                        cx.notify();
-                    }
-                }),
-            )
+        let panel = div()
+            .max_w(px(480.))
+            .child(heading(title, "Esc to dismiss"))
+            .child(field(&self.filter, "Filter by title or ID"))
             .child(
                 div()
-                    .w_full()
-                    .max_w(px(480.))
-                    .max_h_full()
+                    .id("open-boards")
+                    .min_h_0()
+                    .max_h(px(336.))
                     .flex()
                     .flex_col()
-                    .gap_2()
-                    .p_3()
-                    .rounded(px(10.))
-                    .border_1()
-                    .border_color(rgb(HAIRLINE))
-                    .bg(rgb(PANEL))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(title)
-                    .child(filter)
-                    .child(
-                        div()
-                            .id("open-boards")
-                            .min_h_0()
-                            .max_h(px(336.))
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.scroll)
-                            .children(rows),
-                    ),
-            )
+                    .gap_1()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .children(rows),
+            );
+        modal(panel, 56., cx, |viewer| viewer.switcher = None)
     }
 }
 
@@ -320,7 +229,7 @@ impl Viewer {
         self.space_down = false;
         self.drag = None;
         self.zoom_scroll = 0.;
-        self.switcher_click = false;
+        self.overlay_click = false;
         self.switcher = Some(Switcher {
             list: List::Loading,
             filter: String::new(),
@@ -420,6 +329,9 @@ impl Viewer {
             self.cameras.insert(scene.board, self.camera);
         }
         self.selection = None;
+        // What Find lists and what the inspector shows are the board's that the viewer leaves.
+        self.find = None;
+        self.inspector = None;
         self.set_drawer(false);
         if let Some(session) = self.answering.leave_board() {
             crate::clipboard::abandon(session);

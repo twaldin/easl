@@ -54,13 +54,17 @@ pub struct BoardObject {
     preview: Option<String>,
     archived: bool,
     ink: bool,
-    /// Set only while a question waits on the user.
+    /// A question's asker, options and expiry: an open one's until `Scene` takes them for its ask.
     ask: Option<Waiting>,
     /// A terminal agent's model.
     model: Option<String>,
     /// What a tile shows under its header, cut to `BODY_LINES` lines of `BODY_COLUMNS` characters.
-    /// `preview` keeps the prop it comes from whole.
+    /// `full_text` has all of it.
     body: Option<Box<Body>>,
+    /// For a kind other than a note or a question, whose `preview` keeps its text whole: a
+    /// shape's text, an arrow's caption, a link's URL, or an image's caption as its props have
+    /// it, else each line of its body whole, one a line.
+    whole: Option<Box<str>>,
     arrow: Option<Box<Arrow>>,
     shape: Option<Box<Shape>>,
     /// Where a code tile shows its lines, for an arrow bound to one.
@@ -76,13 +80,17 @@ struct Group {
     flow: Option<usize>,
 }
 
-/// What Needs you shows of an open question beyond its text.
+/// Who asks a question, what it offers, and until when, as its props have them; for an open
+/// question, what Needs you shows of it beyond its text.
 #[derive(Debug)]
 struct Waiting {
+    /// Whether it still waits on the user.
+    open: bool,
     tile: Option<String>,
     /// `name@host` or `name`.
     name: Option<String>,
     options: Vec<AskOption>,
+    /// Only an open question's, which Needs you shows.
     context: Vec<AskContext>,
     expires_at: Option<String>,
 }
@@ -94,6 +102,11 @@ impl BoardObject {
 
     pub fn preview(&self) -> Option<&str> {
         self.preview.as_deref()
+    }
+
+    /// Whether the host hides it: an archived question, which is still on the board.
+    pub fn archived(&self) -> bool {
+        self.archived
     }
 
     pub fn drawable_frame(&self) -> Option<Frame> {
@@ -117,6 +130,52 @@ impl BoardObject {
     /// The lines a tile shows under its header, if its props give any.
     pub fn body(&self) -> Option<&Body> {
         self.body.as_deref()
+    }
+
+    /// All of the text that its tile, its shape, or its arrow cuts, as its props have it: a note's
+    /// Markdown, a question's text, a shape's text, an arrow's caption, a link's URL, or an
+    /// image's caption. Else, for a body made of several props, each line of it whole, one a line.
+    pub fn full_text(&self) -> Option<&str> {
+        match self.kind {
+            Kind::Note | Kind::Question => self.preview.as_deref(),
+            _ => self.whole.as_deref(),
+        }
+    }
+
+    /// The lines of the start of `full_text` as far as `bytes` of it reach, as its tile shows them
+    /// but uncut: a note's Markdown as plain text, and a question's text without its blank lines.
+    /// The start ends on a whole line, or on the last character that fits if its first line is
+    /// longer, and nothing past it is read. What the lines hold, a line feed between each two, is
+    /// at most `bytes` too, though plain text can be longer than the Markdown it comes from, as
+    /// when the spaces of a tab replace it: the line that would pass them ends on its last
+    /// character that fits, and none after it shows. Also how many bytes of `full_text` the lines
+    /// show, all of those read unless one ends early.
+    pub fn full_body(&self, bytes: usize) -> Option<(Body, usize)> {
+        let text = start(self.full_text()?, bytes);
+        let (lines, shown) = match self.kind {
+            Kind::Note => fitted(text, shown_lines(text, true), bytes),
+            Kind::Question => fitted(text, shown_lines(text, false), bytes),
+            _ => fitted(text, lines(text).map(|line| (0, line)), bytes),
+        };
+        let body = self.body.as_deref();
+        let body = Body {
+            font: body.map_or(BodyFont::Prose, |body| body.font),
+            lines: lines.into(),
+            hint: body.and_then(|body| body.hint.clone()),
+        };
+        Some((body, shown))
+    }
+
+    /// A terminal agent's model.
+    pub fn model(&self) -> Option<&str> {
+        self.model.as_deref()
+    }
+
+    /// A group's members, by ID, as its props list them.
+    pub fn members(&self) -> &[String] {
+        self.group
+            .as_deref()
+            .map_or(&[], |group| &group.members[..])
     }
 
     /// An arrow's route, ends, and caption.
@@ -213,11 +272,17 @@ impl<'de> Deserialize<'de> for BoardObject {
             .display(&kind)
             .map_err(<D::Error as de::Error>::custom)?;
         let (ask, model) = props.needs_you(&kind, archived);
-        let body = props
-            .body(&kind, preview.as_deref(), ask.as_ref())
-            .map(Box::new);
-        let arrow = (kind == Kind::Arrow).then(|| Box::new(props.arrow()));
-        let shape = (kind == Kind::Shape).then(|| Box::new(props.shape()));
+        let (body, mut whole) = props.body(&kind, preview.as_deref(), ask.as_ref());
+        let arrow = (kind == Kind::Arrow).then(|| {
+            let (arrow, caption) = props.arrow();
+            whole = caption;
+            Box::new(arrow)
+        });
+        let shape = (kind == Kind::Shape).then(|| {
+            let (shape, text) = props.shape();
+            whole = text;
+            Box::new(shape)
+        });
         let rows = (kind == Kind::Code).then(|| Box::new(props.code_rows()));
         let group = (kind == Kind::Group)
             .then(|| props.group().map(Box::new))
@@ -235,7 +300,8 @@ impl<'de> Deserialize<'de> for BoardObject {
             ink,
             ask,
             model,
-            body,
+            body: body.map(Box::new),
+            whole,
             arrow,
             shape,
             rows,
@@ -363,23 +429,22 @@ impl Props<'_> {
         ))
     }
 
-    /// A waiting question's details or a terminal agent's model, for Needs you.
+    /// A question's asker, options and expiry, open or not, or a terminal agent's model.
     /// A malformed value is left out and never fails the snapshot.
     fn needs_you(&self, kind: &Kind, archived: bool) -> (Option<Waiting>, Option<String>) {
         fn text(object: &Map<String, Value>, key: &str) -> Option<String> {
             object.get(key)?.as_str().map(str::to_owned)
         }
 
-        let status: Option<String> = parse(self.status);
         match kind {
-            // As in easld, a status it does not know leaves a question open.
-            Kind::Question
-                if !archived
+            Kind::Question => {
+                let status: Option<String> = parse(self.status);
+                // As in easld, a status it does not know leaves a question open.
+                let open = !archived
                     && !matches!(
                         status.as_deref(),
                         Some("answered" | "cancelled" | "expired")
-                    ) =>
-            {
+                    );
                 let asker: Map<String, Value> = parse(self.asker).unwrap_or_default();
                 let name = text(&asker, "name").map(|name| match text(&asker, "host") {
                     Some(host) => format!("{name}@{host}"),
@@ -402,14 +467,19 @@ impl Props<'_> {
                     })
                     .collect();
                 let waiting = Waiting {
+                    open,
                     tile: text(&asker, "tile"),
                     name,
                     options,
-                    context: parse::<Vec<Value>>(self.context)
-                        .unwrap_or_default()
-                        .into_iter()
-                        .filter_map(AskContext::from_value)
-                        .collect(),
+                    context: if open {
+                        parse::<Vec<Value>>(self.context)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter_map(AskContext::from_value)
+                            .collect()
+                    } else {
+                        Vec::new()
+                    },
                     expires_at: parse::<String>(self.expires_at)
                         .filter(|text| validate_rfc3339(text).is_some()),
                 };
@@ -425,9 +495,9 @@ impl Props<'_> {
 }
 
 /// The most lines of a tile's body that a snapshot keeps, and the most characters of each, so
-/// that no tile grows the time to paint it. A path list is cut as it decodes. A note's or a
-/// question's body is cut from its text, which the tile's `preview` keeps whole: the host sends a
-/// live note's Markdown cut to 400 characters, and a reply is at most 32 MiB.
+/// that no tile grows the time to paint it. A note's or a question's body is cut from its text,
+/// which the tile's `preview` keeps whole: the host sends a live note's Markdown cut to 400
+/// characters, and a reply is at most 32 MiB. Other kinds keep their lines whole in `whole`.
 pub const BODY_LINES: usize = 24;
 pub const BODY_COLUMNS: usize = 160;
 /// The most points of an ink stroke that a snapshot keeps.
@@ -450,29 +520,90 @@ fn clip(line: &str) -> Box<str> {
     line.chars().take(BODY_COLUMNS).collect::<String>().into()
 }
 
-/// Up to `keep` lines of `text` that show something, each clipped. With `markdown`, a line is
-/// read as plain text, and a blank line inside fenced code is kept as written: see `plain`.
-fn text_lines(text: &str, markdown: bool, keep: usize) -> Vec<Box<str>> {
-    let mut blocks = Blocks::default();
-    lines(text)
-        .filter_map(|line| {
-            let ((indent, line), fenced) = if markdown {
-                let fenced = blocks.fence.is_some();
-                let line = plain(line, &mut blocks)?;
-                (line, fenced && blocks.fence.is_some())
-            } else {
-                ((0, line.trim()), false)
-            };
-            (fenced || !line.is_empty()).then(|| {
-                std::iter::repeat_n(' ', indent)
-                    .chain(line.chars())
-                    .take(BODY_COLUMNS)
-                    .collect::<String>()
-                    .into()
-            })
-        })
-        .take(keep)
+/// The first `BODY_LINES` of `lines`, each cut to `BODY_COLUMNS` characters, as a tile shows them.
+fn cut(lines: &[Box<str>]) -> Vec<Box<str>> {
+    lines
+        .iter()
+        .take(BODY_LINES)
+        .map(|line| clip(line))
         .collect()
+}
+
+/// `lines` one after another, a line each, if there are any.
+fn joined(lines: &[Box<str>]) -> Option<Box<str>> {
+    (!lines.is_empty()).then(|| lines.join("\n").into())
+}
+
+/// `text` on its whole lines as far as `bytes` of it reach, or as far as the last character that
+/// fits if its first line is longer.
+fn start(text: &str, bytes: usize) -> &str {
+    if text.len() <= bytes {
+        return text;
+    }
+    let text = &text[..text.floor_char_boundary(bytes)];
+    text.rfind(['\n', '\r']).map_or(text, |end| &text[..end])
+}
+
+/// Up to `keep` lines of `text` that show something, each clipped to `columns` characters. With
+/// `markdown`, a line is read as plain text, and a blank line inside fenced code is kept as written:
+/// see `plain`.
+fn text_lines(text: &str, markdown: bool, keep: usize, columns: usize) -> Vec<Box<str>> {
+    shown_lines(text, markdown)
+        .take(keep)
+        .map(|(indent, line)| {
+            std::iter::repeat_n(' ', indent)
+                .chain(line.chars())
+                .take(columns)
+                .collect::<String>()
+                .into()
+        })
+        .collect()
+}
+
+/// The lines of `text` that show something, each as how many columns of spaces it starts with and
+/// the rest of it, a slice of `text`: as `text_lines` reads them, but uncut.
+fn shown_lines(text: &str, markdown: bool) -> impl Iterator<Item = (usize, &str)> {
+    let mut blocks = Blocks::default();
+    lines(text).filter_map(move |line| {
+        let ((indent, line), fenced) = if markdown {
+            let fenced = blocks.fence.is_some();
+            let line = plain(line, &mut blocks)?;
+            (line, fenced && blocks.fence.is_some())
+        } else {
+            ((0, line.trim()), false)
+        };
+        (fenced || !line.is_empty()).then_some((indent, line))
+    })
+}
+
+/// `parts` of `text`, each a line of as many spaces as it says and then its slice of `text`, as far
+/// as `bytes` of them reach with a line feed between each two: the line that would pass them ends
+/// on its last character that fits, and none after it shows. Also how many bytes of `text` the
+/// lines show: up to where the slice of that line ends early, or all of them.
+fn fitted<'a>(
+    text: &'a str,
+    parts: impl Iterator<Item = (usize, &'a str)>,
+    bytes: usize,
+) -> (Vec<Box<str>>, usize) {
+    let (mut lines, mut room) = (Vec::new(), bytes);
+    for (indent, part) in parts {
+        // Every part is a slice of `text`: where it starts there.
+        let at = part.as_ptr() as usize - text.as_ptr() as usize;
+        let gap = usize::from(!lines.is_empty());
+        if gap + indent + part.len() <= room {
+            room -= gap + indent + part.len();
+            lines.push(format!("{:indent$}{part}", "").into());
+            continue;
+        }
+        let Some(room) = room.checked_sub(gap).filter(|&room| room > 0) else {
+            return (lines, at);
+        };
+        let spaces = indent.min(room);
+        let end = part.floor_char_boundary(room - spaces);
+        lines.push(format!("{:spaces$}{}", "", &part[..end]).into());
+        return (lines, at + end);
+    }
+    (lines, text.len())
 }
 
 /// The lines of `text`, each ended by a line feed, a carriage return, or both, as CommonMark ends
@@ -902,13 +1033,26 @@ fn heading(text: &str) -> Option<&str> {
     })
 }
 
-fn lines_of(lines: impl IntoIterator<Item = Option<String>>) -> Vec<Box<str>> {
-    lines
+/// The parts that say something, each trimmed, a line each.
+fn lines_of<S: AsRef<str>>(parts: impl IntoIterator<Item = Option<S>>) -> Vec<Box<str>> {
+    parts
         .into_iter()
         .flatten()
-        .map(|line| clip(line.trim()))
-        .filter(|line| !line.is_empty())
+        .filter_map(|part| {
+            let line = part.as_ref().trim();
+            (!line.is_empty()).then(|| line.into())
+        })
         .collect()
+}
+
+/// A body of `lines`, unless none of them shows anything: a note's fenced code keeps its blank
+/// lines, but a body of blank lines shows nothing.
+fn shows(font: BodyFont, lines: Vec<Box<str>>, hint: Option<Box<str>>) -> Option<Body> {
+    lines.iter().any(|line| !line.is_empty()).then(|| Body {
+        font,
+        lines: lines.into(),
+        hint,
+    })
 }
 
 /// How a tile's body lines are set.
@@ -947,35 +1091,6 @@ impl LineSpan {
     }
 }
 
-/// A sequence that keeps its first `BODY_LINES` items and skips the rest as it reads them.
-struct Few<T>(Vec<T>);
-
-impl<'de, T: Deserialize<'de>> Deserialize<'de> for Few<T> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Items<T>(PhantomData<T>);
-        impl<'de, T: Deserialize<'de>> Visitor<'de> for Items<T> {
-            type Value = Few<T>;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("an array")
-            }
-
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Few<T>, A::Error> {
-                let mut items = Vec::new();
-                while items.len() < BODY_LINES {
-                    match seq.next_element::<T>()? {
-                        Some(item) => items.push(item),
-                        None => return Ok(Few(items)),
-                    }
-                }
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
-                Ok(Few(items))
-            }
-        }
-        deserializer.deserialize_seq(Items(PhantomData))
-    }
-}
-
 impl Waiting {
     fn hint(&self) -> Box<str> {
         let mut hint = match self.options.len() {
@@ -992,15 +1107,28 @@ impl Waiting {
 }
 
 impl Props<'_> {
-    /// The lines a tile shows under its header, from what its props give.
-    fn body(&self, kind: &Kind, preview: Option<&str>, ask: Option<&Waiting>) -> Option<Body> {
-        let mut hint = None;
+    /// The lines a tile shows under its header, from what its props give, and for a kind other
+    /// than a note or a question, its full text: the one prop's as written if one prop gives the
+    /// lines, else each of those lines whole, one a line.
+    fn body(
+        &self,
+        kind: &Kind,
+        preview: Option<&str>,
+        ask: Option<&Waiting>,
+    ) -> (Option<Body>, Option<Box<str>>) {
+        // The prop that gives all of the lines, as written, if one does.
+        let mut written = None;
         let (font, lines) = match kind {
-            Kind::Note => (BodyFont::Prose, text_lines(preview?, true, BODY_LINES)),
+            Kind::Note => {
+                let lines = preview.map_or_else(Vec::new, |text| {
+                    text_lines(text, true, BODY_LINES, BODY_COLUMNS)
+                });
+                return (shows(BodyFont::Prose, lines, None), None);
+            }
             Kind::Question => {
-                hint = match ask {
-                    Some(waiting) => Some(waiting.hint()),
-                    None => text(self.status)
+                let hint = match ask {
+                    Some(waiting) if waiting.open => Some(waiting.hint()),
+                    _ => text(self.status)
                         .and_then(|status| match status.as_str() {
                             "answered" => Some("Answered"),
                             "cancelled" => Some("Cancelled"),
@@ -1009,17 +1137,18 @@ impl Props<'_> {
                         })
                         .map(Box::from),
                 };
-                (BodyFont::Prose, text_lines(preview?, false, QUESTION_LINES))
-            }
-            Kind::Terminal => {
-                let command = preview.map(|command| {
-                    "$ ".chars()
-                        .chain(command.chars())
-                        .take(BODY_COLUMNS)
-                        .collect()
+                let lines = preview.map_or_else(Vec::new, |text| {
+                    text_lines(text, false, QUESTION_LINES, BODY_COLUMNS)
                 });
-                (BodyFont::Mono, lines_of([command, text(self.cwd)]))
+                return (shows(BodyFont::Prose, lines, hint), None);
             }
+            Kind::Terminal => (
+                BodyFont::Mono,
+                lines_of([
+                    preview.map(|command| format!("$ {command}")),
+                    text(self.cwd),
+                ]),
+            ),
             Kind::Code => {
                 let range = parse::<LineSpan>(self.range).and_then(LineSpan::label);
                 let git_ref = text(self.git_ref).map(|name| format!("@ {name}"));
@@ -1042,33 +1171,36 @@ impl Props<'_> {
                     }
                     (None, None) => format!("vs {}", base.as_deref().unwrap_or("HEAD")),
                 };
-                let paths = parse::<Few<String>>(self.paths).map_or_else(Vec::new, |few| few.0);
+                let paths = parse::<Vec<String>>(self.paths).unwrap_or_default();
                 (
                     BodyFont::Mono,
-                    lines_of(
-                        std::iter::once(Some(against))
-                            .chain(paths.into_iter().map(Some))
-                            .take(BODY_LINES),
-                    ),
+                    lines_of(std::iter::once(Some(against)).chain(paths.into_iter().map(Some))),
                 )
             }
-            Kind::Browser => (BodyFont::Mono, lines_of([text(self.url)])),
-            Kind::Image => (BodyFont::Prose, lines_of([text(self.caption)])),
+            Kind::Browser => {
+                written = text(self.url);
+                (BodyFont::Mono, lines_of([written.as_deref()]))
+            }
+            Kind::Image => {
+                written = text(self.caption);
+                (BodyFont::Prose, lines_of([written.as_deref()]))
+            }
             Kind::Diagram => (
                 BodyFont::Mono,
                 lines_of([text(self.symbol), text(self.path)]),
             ),
-            _ => return None,
+            _ => return (None, None),
         };
-        // A note's fenced code keeps its blank lines, but a body of blank lines shows nothing.
-        lines.iter().any(|line| !line.is_empty()).then(|| Body {
-            font,
-            lines: lines.into(),
-            hint,
-        })
+        let whole = match written {
+            Some(written) if !written.is_empty() => Some(written.into()),
+            _ => joined(&lines),
+        };
+        (shows(font, cut(&lines), None), whole)
     }
 
-    fn arrow(&self) -> Arrow {
+    /// The arrow, and its caption as written, unless it is empty: one of nothing but spaces and
+    /// line ends shows none, but Copy takes it.
+    fn arrow(&self) -> (Arrow, Option<Box<str>>) {
         let end = |value| parse::<EndWire>(value).and_then(EndWire::end);
         let style = match text(self.route).as_deref() {
             Some("orthogonal") => RouteStyle::Orthogonal,
@@ -1076,20 +1208,27 @@ impl Props<'_> {
             _ => RouteStyle::Straight,
         };
         // As on the host, the label is the caption, and an empty one shows none. Without a label,
-        // the relation is.
-        let caption = text(self.label)
-            .or_else(|| text(self.relation))
-            .and_then(|caption| text_lines(&caption, false, 1).pop());
-        Arrow {
+        // the relation is. The arrow shows the caption's first line that says something.
+        let caption = text(self.label).or_else(|| text(self.relation));
+        let shown = caption.as_deref().and_then(|caption| {
+            text_lines(caption, false, 1, BODY_COLUMNS)
+                .into_iter()
+                .next()
+        });
+        let caption = caption.filter(|caption| !caption.is_empty()).map(Box::from);
+        let arrow = Arrow {
             from: end(self.from),
             to: end(self.to),
             route: style,
-            caption,
+            caption: shown,
             path: Box::default(),
-        }
+        };
+        (arrow, caption)
     }
 
-    fn shape(&self) -> Shape {
+    /// The shape, and its text as written, unless it is empty: text of nothing but spaces and line
+    /// ends shows none, but Copy takes it.
+    fn shape(&self) -> (Shape, Option<Box<str>>) {
         let named = text(self.kind);
         let kind = match named.as_deref() {
             Some("ellipse") => ShapeKind::Ellipse,
@@ -1109,8 +1248,10 @@ impl Props<'_> {
             Some("rect" | "ellipse") => fill != Fill::None,
             _ => false,
         };
-        let words =
-            text(self.text).map_or_else(Vec::new, |words| text_lines(&words, false, BODY_LINES));
+        let words = text(self.text);
+        let lines = words.as_deref().map_or_else(Vec::new, |words| {
+            text_lines(words, false, BODY_LINES, BODY_COLUMNS)
+        });
         let ink = match kind {
             ShapeKind::Ink => parse::<Ink>(self.points).map_or_else(Vec::new, |ink| ink.0),
             _ => Vec::new(),
@@ -1118,14 +1259,16 @@ impl Props<'_> {
         let text_size = parse::<f64>(self.text_size)
             .filter(|size| size.is_finite())
             .map_or(1., |size| size.clamp(0.25, 8.));
-        Shape {
+        let shape = Shape {
             kind,
             fill,
-            text: words.into(),
+            text: lines.into(),
             ink: Stroke::new(ink),
             text_size,
             blocks,
-        }
+        };
+        let words = words.filter(|words| !words.is_empty()).map(Box::from);
+        (shape, words)
     }
 
     /// A group's members and flow, if it has a list of members, as the host requires of a group.
@@ -2309,7 +2452,11 @@ pub struct Scene {
     /// Which opening of the board the snapshot shows, as the live link that read it counts them:
     /// each time the host closes or opens the board starts another. Zero for a snapshot read alone.
     pub epoch: u64,
+    /// The objects it draws, groups first, then by z.
     pub objects: Vec<BoardObject>,
+    /// The snapshot's other objects, which it does not draw: hidden, without a frame to draw in, or
+    /// an arrow without a route. They are still on the board.
+    undrawn: Vec<BoardObject>,
     /// Open asks in reading order, including ones with nothing to draw.
     pub asks: Vec<Ask>,
     context_targets: HashMap<String, ContextTarget>,
@@ -2350,6 +2497,30 @@ pub struct AskOption {
     /// The asker's case for it.
     pub why: Option<String>,
     pub recommended: bool,
+}
+
+/// Who asks a question, what it offers, and until when: an open one's as its ask has them, a
+/// closed one's as its props do.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Asked<'a> {
+    pub asker: Option<&'a str>,
+    pub model: Option<&'a str>,
+    pub options: &'a [AskOption],
+    pub expires_at: Option<&'a str>,
+    /// Whether it still waits on the user, who can answer it.
+    pub open: bool,
+}
+
+impl<'a> From<&'a Ask> for Asked<'a> {
+    fn from(ask: &'a Ask) -> Self {
+        Self {
+            asker: ask.asker.as_deref(),
+            model: ask.model.as_deref(),
+            options: &ask.options,
+            expires_at: ask.expires_at.as_deref(),
+            open: true,
+        }
+    }
 }
 
 /// A reference in the highlighted ask. Only an object ID can jump within the viewer.
@@ -2422,6 +2593,46 @@ impl Scene {
         Some((target.title.as_deref().unwrap_or(id), target.frame))
     }
 
+    /// The object `id` on the board, whether the scene draws it or not.
+    pub fn object(&self, id: &str) -> Option<&BoardObject> {
+        self.on_board().find(|object| object.id == id)
+    }
+
+    /// Every object on the board: those the scene draws, then the others.
+    pub fn on_board(&self) -> impl Iterator<Item = &BoardObject> {
+        self.objects.iter().chain(&self.undrawn)
+    }
+
+    /// Who asks the question `object`, what it offers, and until when, open or not: an open one's
+    /// as its ask has them, and an answered, cancelled, expired or archived one's as its props do.
+    pub fn asked<'a>(&'a self, object: &'a BoardObject) -> Option<Asked<'a>> {
+        if object.kind != Kind::Question {
+            return None;
+        }
+        let Some(kept) = &object.ask else {
+            return self
+                .asks
+                .iter()
+                .find(|ask| ask.id == object.id)
+                .map(Asked::from);
+        };
+        // Only the terminal it names may label it or lend it a model, as for an open one.
+        let terminal = kept.tile.as_deref().and_then(|tile| {
+            self.on_board()
+                .find(|other| other.kind == Kind::Terminal && other.id == tile)
+        });
+        Some(Asked {
+            asker: kept
+                .name
+                .as_deref()
+                .or_else(|| terminal.and_then(|terminal| terminal.title.as_deref())),
+            model: terminal.and_then(|terminal| terminal.model()),
+            options: &kept.options,
+            expires_at: kept.expires_at.as_deref(),
+            open: kept.open,
+        })
+    }
+
     pub fn from_snapshot(snapshot: BoardSnapshot) -> Self {
         let BoardSnapshot {
             board,
@@ -2431,11 +2642,12 @@ impl Scene {
             opening: _,
             mut objects,
         } = snapshot;
-        // The asks take what Needs you shows from the objects, which keep only what they draw.
+        // The asks take what Needs you shows from the open questions, which keep only what they
+        // draw. A closed question keeps who asked it and what it offered.
         let mut waiting: Vec<_> = objects
             .iter_mut()
             .enumerate()
-            .filter_map(|(index, object)| Some((index, object.ask.take()?)))
+            .filter_map(|(index, object)| Some((index, object.ask.take_if(|ask| ask.open)?)))
             .collect();
         waiting.sort_unstable_by(|(a, _), (b, _)| {
             let (a, b) = (&objects[*a], &objects[*b]);
@@ -2498,7 +2710,7 @@ impl Scene {
                 })
                 .collect()
         };
-        objects.retain(BoardObject::drawn);
+        let undrawn = objects.extract_if(.., |object| !object.drawn()).collect();
         objects.sort_unstable_by(
             |a, b| match (a.kind == Kind::Group, b.kind == Kind::Group) {
                 (true, true) => a.id.cmp(&b.id),
@@ -2515,6 +2727,7 @@ impl Scene {
             closed,
             epoch: 0,
             objects,
+            undrawn,
             asks,
             context_targets,
         }
@@ -4274,5 +4487,356 @@ mod tests {
         assert_eq!(arrow.route(), RouteStyle::Straight);
         assert_eq!(arrow.path(), [[0., 0.], [9., 9.]]);
         assert!(scene.objects.iter().all(|object| object.id != "obj_arrow"));
+    }
+
+    #[test]
+    fn a_full_body_keeps_every_line_whole_that_the_tile_cuts() {
+        let long = "x".repeat(BODY_COLUMNS + 40);
+        let markdown = (0..BODY_LINES + 6)
+            .map(|line| format!("line {line}"))
+            .chain(["```".into(), "\tcode".into(), String::new(), "```".into()])
+            .chain([long.clone()])
+            .collect::<Vec<_>>()
+            .join("\n");
+        let question = (0..QUESTION_LINES + 2)
+            .map(|line| format!("why {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        // A URL longer than a tile's line, which only its end tells apart from another.
+        let url = format!(
+            "https://example.test/{}?variant=blue",
+            "segment/".repeat(28)
+        );
+        let paths: Vec<String> = (0..BODY_LINES + 10)
+            .map(|n| format!("src/{n}/{long}.rs"))
+            .collect();
+        let caption = format!("why\n{long}");
+        let scene = scene(vec![
+            object(
+                "obj_note",
+                "note",
+                [0., 0., 100., 80.],
+                json!({"markdown": markdown}),
+            ),
+            object(
+                "obj_ask",
+                "question",
+                [0., 100., 100., 80.],
+                json!({"question": question, "status": "answered"}),
+            ),
+            object(
+                "obj_term",
+                "terminal",
+                [0., 200., 100., 80.],
+                json!({"command": ["run", long], "cwd": format!("/work/{long}")}),
+            ),
+            object(
+                "obj_url",
+                "browser",
+                [0., 300., 100., 80.],
+                json!({"url": url}),
+            ),
+            object(
+                "obj_changes",
+                "changes",
+                [0., 400., 100., 80.],
+                json!({"base": "main", "head": "feat", "paths": paths}),
+            ),
+            object(
+                "obj_code",
+                "code",
+                [0., 500., 100., 80.],
+                json!({"path": "a.rs", "symbol": long, "caption": long}),
+            ),
+            object(
+                "obj_shape",
+                "shape",
+                [0., 600., 100., 80.],
+                json!({"kind": "text", "text": caption}),
+            ),
+            object(
+                "obj_arrow",
+                "arrow",
+                [0., 0., 9., 9.],
+                json!({"from": {"point": [0, 0]}, "to": {"point": [9, 9]}, "label": caption}),
+            ),
+        ]);
+        let note = find(&scene, "obj_note");
+        assert_eq!(note.body().unwrap().lines.len(), BODY_LINES);
+        assert_eq!(note.full_text(), Some(markdown.as_str()));
+        let (full, read) = note.full_body(usize::MAX).unwrap();
+        assert_eq!((full.font, read), (BodyFont::Prose, markdown.len()));
+        // Every line, fenced code as written, its blank line too, and the long line whole.
+        assert_eq!(full.lines.len(), BODY_LINES + 6 + 3);
+        assert_eq!(full.lines[BODY_LINES + 5].as_ref(), "line 29");
+        assert_eq!(
+            full.lines[BODY_LINES + 6..]
+                .iter()
+                .map(AsRef::as_ref)
+                .collect::<Vec<_>>(),
+            ["\tcode", "", long.as_str()]
+        );
+        // Only the start that `bytes` reach is read, on whole lines, or on a character if the
+        // first line is longer.
+        let (head, read) = note.full_body(10).unwrap();
+        assert_eq!((&*head.lines, read), (&[Box::<str>::from("line 0")][..], 6));
+        assert_eq!(start("é".repeat(9).as_str(), 5), "éé");
+        assert_eq!(start("a\rb\rc", 4), "a\rb");
+        let (ask, _) = find(&scene, "obj_ask").full_body(usize::MAX).unwrap();
+        assert_eq!(ask.lines.len(), QUESTION_LINES + 2);
+        assert_eq!(ask.hint.as_deref(), Some("Answered"));
+        let (term, _) = find(&scene, "obj_term").full_body(usize::MAX).unwrap();
+        assert_eq!(term.font, BodyFont::Mono);
+        assert_eq!(
+            term.lines.iter().map(AsRef::as_ref).collect::<Vec<_>>(),
+            [format!("$ run {long}"), format!("/work/{long}")]
+        );
+        // Every other kind's tile cuts its lines, and its full text keeps each whole.
+        let link = find(&scene, "obj_url");
+        assert_eq!(link.body().unwrap().lines[0].chars().count(), BODY_COLUMNS);
+        assert_eq!(link.full_text(), Some(url.as_str()));
+        let changes = find(&scene, "obj_changes");
+        assert_eq!(changes.body().unwrap().lines.len(), BODY_LINES);
+        let compared = ["main...feat".to_owned()].into_iter().chain(paths);
+        assert_eq!(
+            changes.full_text(),
+            Some(compared.collect::<Vec<_>>().join("\n").as_str())
+        );
+        let code = find(&scene, "obj_code");
+        assert_eq!(code.full_text(), Some(format!("{long}\n{long}").as_str()));
+        let shape = find(&scene, "obj_shape");
+        assert_eq!(shape.shape().unwrap().text[1].chars().count(), BODY_COLUMNS);
+        assert_eq!(shape.full_text(), Some(caption.as_str()));
+        let (text, _) = shape.full_body(usize::MAX).unwrap();
+        assert_eq!(
+            &*text.lines,
+            [Box::<str>::from("why"), Box::from(long.as_str())]
+        );
+        let arrow = find(&scene, "obj_arrow");
+        assert_eq!(arrow.arrow().unwrap().caption(), Some("why"));
+        assert_eq!(arrow.full_text(), Some(caption.as_str()));
+    }
+
+    #[test]
+    fn a_text_that_one_prop_holds_is_its_full_text_as_written() {
+        // Indented, with a blank line, CRLF line ends, and a line end last: a tile, a shape, and
+        // an arrow show the lines that say something, trimmed, and the full text is the prop's.
+        let written = "  Indented first line\r\n\r\n    deeper second line \r\nthird line\n";
+        let scene = scene(vec![
+            object(
+                "obj_shape",
+                "shape",
+                [0., 0., 100., 80.],
+                json!({"kind": "text", "text": written}),
+            ),
+            object(
+                "obj_label",
+                "arrow",
+                [0., 0., 9., 9.],
+                json!({"from": {"point": [0, 0]}, "to": {"point": [9, 9]}, "label": written}),
+            ),
+            object(
+                "obj_relation",
+                "arrow",
+                [0., 20., 9., 9.],
+                json!({"from": {"point": [0, 20]}, "to": {"point": [9, 29]}, "relation": written}),
+            ),
+            object(
+                "obj_link",
+                "browser",
+                [0., 100., 100., 80.],
+                json!({"url": " https://example.test/a b\n"}),
+            ),
+            object(
+                "obj_image",
+                "image",
+                [0., 200., 100., 80.],
+                json!({"caption": written}),
+            ),
+            object(
+                "obj_blank",
+                "shape",
+                [0., 300., 100., 80.],
+                json!({"kind": "rect", "text": BLANK_TEXT}),
+            ),
+            object(
+                "obj_blank_label",
+                "arrow",
+                [0., 60., 9., 9.],
+                json!({"from": {"point": [0, 60]}, "to": {"point": [9, 69]}, "label": BLANK_TEXT}),
+            ),
+            object(
+                "obj_blank_url",
+                "browser",
+                [0., 400., 100., 80.],
+                json!({"url": BLANK_TEXT}),
+            ),
+            object(
+                "obj_unlabeled",
+                "arrow",
+                [0., 40., 9., 9.],
+                json!({"from": {"point": [0, 40]}, "to": {"point": [9, 49]}, "label": "", "relation": "feeds"}),
+            ),
+        ]);
+        let trimmed: [Box<str>; 3] = [
+            "Indented first line".into(),
+            "deeper second line".into(),
+            "third line".into(),
+        ];
+        let shape = find(&scene, "obj_shape");
+        assert_eq!(*shape.shape().unwrap().text, trimmed);
+        assert_eq!(shape.full_text(), Some(written));
+        // The inspector shows each of its lines as written, the blank one too.
+        let (lines, read) = shape.full_body(usize::MAX).unwrap();
+        assert_eq!(
+            (&*lines.lines, read),
+            (
+                &[
+                    "  Indented first line",
+                    "",
+                    "    deeper second line ",
+                    "third line"
+                ]
+                .map(Box::<str>::from)[..],
+                written.len()
+            )
+        );
+        for id in ["obj_label", "obj_relation"] {
+            let arrow = find(&scene, id);
+            assert_eq!(
+                arrow.arrow().unwrap().caption(),
+                Some("Indented first line")
+            );
+            assert_eq!(arrow.full_text(), Some(written));
+        }
+        let image = find(&scene, "obj_image");
+        assert_eq!(image.full_text(), Some(written));
+        let link = find(&scene, "obj_link");
+        assert_eq!(
+            link.body().unwrap().lines[0].as_ref(),
+            "https://example.test/a b"
+        );
+        assert_eq!(link.full_text(), Some(" https://example.test/a b\n"));
+        // A text that says nothing shows none, as on the tile, but its full text is still the
+        // prop's, byte for byte, which Copy takes; an empty label shows none, and hides the
+        // relation.
+        let blank = find(&scene, "obj_blank");
+        assert!(blank.shape().unwrap().text.is_empty());
+        assert_eq!(blank.full_text(), Some(BLANK_TEXT));
+        let blank = find(&scene, "obj_blank_label");
+        assert_eq!(blank.arrow().unwrap().caption(), None);
+        assert_eq!(blank.full_text(), Some(BLANK_TEXT));
+        let blank = find(&scene, "obj_blank_url");
+        assert!(blank.body().is_none());
+        assert_eq!(blank.full_text(), Some(BLANK_TEXT));
+        let unlabeled = find(&scene, "obj_unlabeled");
+        assert_eq!(
+            (unlabeled.arrow().unwrap().caption(), unlabeled.full_text()),
+            (None, None)
+        );
+    }
+
+    /// Spaces, CRLF line ends, a blank line, and a tab: 8 bytes that say nothing.
+    const BLANK_TEXT: &str = "  \r\n\r\n\t\n";
+
+    #[test]
+    fn a_full_body_holds_at_most_the_bytes_it_reads_once_tabs_are_spaces() {
+        // As the review found it: a note of 32 KiB, code fenced one column in, whose every line's
+        // tab shows as the three columns of spaces left of it, 54,599 bytes of plain text.
+        let tabbed = format!(" ```\n{}```", "\tX\n".repeat(10_920));
+        assert_eq!(tabbed.len(), 32 * 1024);
+        let wide = format!(" ```\n{}", "\téé\n".repeat(6));
+        let notes = scene(vec![
+            object(
+                "obj_tabbed",
+                "note",
+                [0., 0., 100., 80.],
+                json!({"markdown": tabbed}),
+            ),
+            object(
+                "obj_wide",
+                "note",
+                [0., 100., 100., 80.],
+                json!({"markdown": wide}),
+            ),
+        ]);
+        let note = find(&notes, "obj_tabbed");
+        let shown = |bytes| {
+            let (body, read) = note.full_body(bytes).unwrap();
+            (body.lines.join("\n"), read)
+        };
+        let (whole, read) = shown(usize::MAX);
+        assert_eq!((whole.len(), read), (54_599, tabbed.len()));
+        // Read in 32 KiB, it shows 32 KiB: the lines that fit, and the start of the next, which
+        // ends where the bytes do. They show the Markdown up to that line's `X`.
+        let (start, read) = shown(32 * 1024);
+        assert_eq!(start, whole[..32 * 1024]);
+        assert_eq!(read, " ```\n".len() + 6_553 * "\tX\n".len() + "\t".len());
+        // The line that would pass the bytes ends on a character, in the spaces of its tab too.
+        let wide = find(&notes, "obj_wide");
+        for (bytes, last, read) in [
+            (47, "   éé", 41),
+            (45, "   é", 38),
+            (44, "   ", 36),
+            (41, " ", 36),
+        ] {
+            let (body, shown) = wide.full_body(bytes).unwrap();
+            assert!(body.lines.join("\n").len() <= bytes);
+            assert_eq!(body.lines.len(), 6);
+            assert!(body.lines[..5].iter().all(|line| &**line == "   éé"));
+            assert_eq!((&*body.lines[5], shown), (last, read));
+        }
+    }
+
+    #[test]
+    fn a_scene_keeps_what_it_does_not_draw_on_the_board() {
+        // As the review found it: an open ask resized to no width is still on the board, though
+        // the scene draws only what has a frame to draw in.
+        let scene = scene(vec![
+            object(
+                "obj_n",
+                "note",
+                [0., 0., 200., 100.],
+                json!({"markdown": "n"}),
+            ),
+            object(
+                "obj_ask",
+                "question",
+                [0., 200., 0., 100.],
+                json!({"question": "Ship?", "status": "open"}),
+            ),
+            object(
+                "obj_flat",
+                "note",
+                [0., 400., 200., 0.],
+                json!({"markdown": "flat"}),
+            ),
+            object(
+                "obj_hidden",
+                "question",
+                [500., 0., 200., 100.],
+                json!({"question": "Shipped?", "status": "answered", "archived": true}),
+            ),
+        ]);
+        let drawn: Vec<_> = scene
+            .objects
+            .iter()
+            .map(|object| object.id.as_str())
+            .collect();
+        assert_eq!(drawn, ["obj_n"]);
+        let on_board: Vec<_> = scene.on_board().map(|object| object.id.as_str()).collect();
+        assert_eq!(on_board, ["obj_n", "obj_ask", "obj_flat", "obj_hidden"]);
+        for id in on_board {
+            assert_eq!(scene.object(id).unwrap().id, id);
+        }
+        assert!(scene.object("obj_gone").is_none());
+        // The host hides only the archived question.
+        let hidden: Vec<_> = scene
+            .on_board()
+            .filter(|object| object.archived())
+            .map(|object| object.id.as_str())
+            .collect();
+        assert_eq!(hidden, ["obj_hidden"]);
+        assert_eq!((scene.asks.len(), scene.asks[0].frame), (1, None));
     }
 }

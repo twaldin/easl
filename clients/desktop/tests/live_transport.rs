@@ -1530,12 +1530,8 @@ fn discovery_follows_the_first_open_board_and_the_switcher_lists_on_the_same_con
 /// says so and leaves the link up.
 #[test]
 fn no_open_board_follows_none_and_a_refused_listing_leaves_the_link_up() {
-    let refusal = |id: Value| {
-        json!({"id": id, "ok": false, "error": {"code": "unavailable", "message": "busy"}})
-    };
-    let refused = |error: &TransportError| {
-        matches!(error, TransportError::Server { code, .. } if code == "unavailable")
-    };
+    let refusal = |id: Value| json!({"id": id, "ok": false, "error": {"code": "unavailable", "message": "busy"}});
+    let refused = |error: &TransportError| matches!(error, TransportError::Server { code, .. } if code == "unavailable");
     let (_dir, path, listener) = listen();
     within_deadline(async {
         let mut follower = Follower::new(Link::Socket(path.clone()));
@@ -1598,8 +1594,12 @@ fn a_switch_reads_the_board_picked_on_the_links_one_subscription() {
     let (_dir, path, listener) = listen();
     within_deadline(async {
         let mut follower = Follower::new(Link::Socket(path.clone()));
-        let (mut peer, updates, host, _answers, worker) =
-            connect(&mut follower, &listener, BoardTarget::Explicit(BOARD.into())).await;
+        let (mut peer, updates, host, _answers, worker) = connect(
+            &mut follower,
+            &listener,
+            BoardTarget::Explicit(BOARD.into()),
+        )
+        .await;
         peer.subscribe_host().await;
         peer.expect_get().await;
         peer.snapshot(BOARD, 5, false).await;
@@ -1617,7 +1617,10 @@ fn a_switch_reads_the_board_picked_on_the_links_one_subscription() {
         assert!(second.epoch > first.epoch);
         peer.event("board.closed", BOARD).await;
         peer.expect_quiet().await;
-        assert!(updates.is_empty(), "the board left still reached the viewer");
+        assert!(
+            updates.is_empty(),
+            "the board left still reached the viewer"
+        );
         peer.event("object.created", OTHER).await;
         peer.expect_get_of(OTHER).await;
         peer.snapshot(OTHER, 3, false).await;
@@ -1697,8 +1700,12 @@ fn a_switch_lets_the_answer_on_the_wire_finish_and_unsends_the_rest() {
     let (_dir, path, listener) = listen();
     within_deadline(async {
         let mut follower = Follower::new(Link::Socket(path.clone()));
-        let (mut peer, updates, host, answers, worker) =
-            connect(&mut follower, &listener, BoardTarget::Explicit(BOARD.into())).await;
+        let (mut peer, updates, host, answers, worker) = connect(
+            &mut follower,
+            &listener,
+            BoardTarget::Explicit(BOARD.into()),
+        )
+        .await;
         peer.subscribe_host().await;
         peer.expect_get().await;
         peer.send(snapshot(BOARD, "first")).await;
@@ -1741,8 +1748,14 @@ fn a_switch_lets_the_answer_on_the_wire_finish_and_unsends_the_rest() {
             Err(TransportError::Unsent)
         ));
         peer.expect_quiet().await;
-        let again =
-            smol::spawn(async move { switched.submit(Answer { epoch, ..pick("later") }).await });
+        let again = smol::spawn(async move {
+            switched
+                .submit(Answer {
+                    epoch,
+                    ..pick("later")
+                })
+                .await
+        });
         let request = peer.expect_answer().await;
         assert_eq!(
             (&request["params"]["board"], &request["params"]["opening"]),
@@ -1776,7 +1789,12 @@ fn an_answer_to_a_listed_board_never_goes_without_the_hosts_opening() {
         .await;
         let epoch = next_scene(&updates).await.epoch;
         assert!(matches!(
-            answers.submit(Answer { epoch, ..pick("now") }).await,
+            answers
+                .submit(Answer {
+                    epoch,
+                    ..pick("now")
+                })
+                .await,
             Err(TransportError::Unscoped)
         ));
         peer.expect_quiet().await;

@@ -10,7 +10,7 @@ publish = false
 
 [features]
 default = ["viewer"]
-viewer = ["dep:gpui", "dep:gpui_platform", "dep:image", "dep:x11rb", "dep:rustix"]
+viewer = ["dep:gpui", "dep:gpui_platform", "dep:image", "dep:x11rb", "dep:xkbcommon", "dep:raw-window-handle", "dep:rustix"]
 
 [[bin]]
 name = "easl-desktop"
@@ -32,8 +32,14 @@ image = { version = "0.25", default-features = false, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "d62d34e7670e83f6972ce583a54530bab66e8d9e", default-features = false, optional = true, features = ["wayland", "x11"] }
-# A paste's own X11 connection, which waits for the clipboard's owner off the UI thread; gpui's.
-x11rb = { version = "0.13", optional = true }
+# A paste's own X11 connection, which waits for the clipboard's owner off the UI thread; the
+# window's own record of its keys and clicks, on a connection of its own; and detectable auto-repeat
+# on GPUI's connection, which the window's display handle gives; gpui's.
+x11rb = { version = "0.13", features = ["allow-unsafe-code", "xinput", "xkb"], optional = true }
+# Which keys are modifiers, by the keysym that GPUI reads from the keymap at the level a key types
+# now; gpui's.
+xkbcommon = { version = "0.8", default-features = false, features = ["x11"], optional = true }
+raw-window-handle = { version = "0.6", optional = true }
 rustix = { version = "1", default-features = false, features = ["std", "event", "net"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]

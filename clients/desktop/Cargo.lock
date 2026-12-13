@@ -1142,11 +1142,13 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "image",
+ "raw-window-handle",
  "rustix",
  "serde",
  "serde_json",
  "smol",
  "x11rb",
+ "xkbcommon",
 ]
 
 [[package]]

@@ -1,6 +1,8 @@
 mod answering;
 mod clipboard;
 mod ink;
+#[cfg(target_os = "linux")]
+mod keyboard;
 mod palette;
 mod viewer;
 

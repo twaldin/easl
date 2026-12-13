@@ -970,8 +970,8 @@ fn decode_boards(reply: Reply<'_>) -> Result<Vec<OpenBoard>, TransportError> {
         remote: bool,
     }
 
-    let Listing { boards } = parse_object(reply.rpc_result(LIST_ID)?.get().as_bytes())
-        .map_err(TransportError::Json)?;
+    let Listing { boards } =
+        parse_object(reply.rpc_result(LIST_ID)?.get().as_bytes()).map_err(TransportError::Json)?;
     Ok(boards
         .into_iter()
         .filter(|listed| {

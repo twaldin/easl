@@ -485,9 +485,12 @@ pub(crate) struct Answering {
     pastes: Vec<Paste>,
     /// The last paste's ID.
     pasted: u64,
-    /// Enter went down and has not come up since. Enter acts once a press: X11 reports a held
-    /// key's repeats as presses of their own, and only its release tells them apart.
-    enter_down: bool,
+    /// The key that went down last and has not come up since, as [`Keystroke::key`] names it: a
+    /// press of it now repeats it. X11 reports a held key's repeats as presses of their own, and
+    /// only its release tells them apart. Only the key pressed last repeats.
+    down: Option<String>,
+    /// That key's press opened or closed a dialog, which its repeats must not reach.
+    latched: bool,
     /// The view of the board as it shows now: answers started now are composed in it.
     view: View,
 }
@@ -676,9 +679,36 @@ impl Answering {
         self.abandoned()
     }
 
-    /// X11 can report a held Enter as another press. This latch also spans the switcher.
+    /// Whether `stroke` repeats the key held down, as the platform says if `held`, or else as the
+    /// latch on the key pressed last does: from its press until [`Self::key_up`], another key's
+    /// press, or [`Self::blur`]. A press that does not repeat is the key down now. The latch spans
+    /// the switcher, Find, and the inspector too.
     pub fn held(&mut self, stroke: &Keystroke, held: bool) -> bool {
-        held || (stroke.key == "enter" && std::mem::replace(&mut self.enter_down, true))
+        if held || self.repeats(stroke) {
+            return true;
+        }
+        self.down = Some(stroke.key.clone());
+        self.latched = false;
+        false
+    }
+
+    /// Whether `stroke` repeats the key held down, without taking it as a press.
+    pub fn repeats(&self, stroke: &Keystroke) -> bool {
+        self.down.as_deref() == Some(stroke.key.as_str())
+    }
+
+    /// The key held down opened or closed a dialog: until it comes up, its repeats do nothing. On
+    /// X11 the window's own record of its keys latches the key by its keycode too, which Shift does
+    /// not change as it changes the key's name; this latch, by the name, is for a press that the
+    /// record lacks, and for the platforms that tell a repeat themselves.
+    pub fn latch(&mut self) {
+        self.latched = self.down.is_some();
+    }
+
+    /// Whether `stroke` repeats a key held down since its press opened or closed a dialog, by the
+    /// key's name.
+    pub fn latched(&self, stroke: &Keystroke) -> bool {
+        self.latched && self.repeats(stroke)
     }
 
     /// A snapshot from `view` that shows these open `asks`. Drafts leave with their asks, and so
@@ -709,8 +739,8 @@ impl Answering {
     }
 
     /// What `stroke` does to the answers, given the open `asks`. A held key repeats, and never
-    /// sends: Enter counts as held from its press until [`Self::key_up`] or [`Self::blur`], even
-    /// when the platform reports a repeat as a press, as X11 does.
+    /// sends: a key counts as held from its press until it comes up, as [`Self::held`] has it,
+    /// even when the platform reports a repeat as a press, as X11 does.
     pub fn key(&mut self, asks: &[Ask], stroke: &Keystroke, held: bool) -> Act {
         let held = self.held(stroke, held);
         let (id, typing, session) = match &self.keys {
@@ -810,16 +840,29 @@ impl Answering {
         Act::Changed
     }
 
-    /// A key came up: Enter, once up, can act again.
+    /// A key came up: once up, it can act again.
     pub fn key_up(&mut self, stroke: &Keystroke) {
-        if stroke.key == "enter" {
-            self.enter_down = false;
+        if self.repeats(stroke) {
+            self.down = None;
+            self.latched = false;
         }
     }
 
-    /// The window lost the keyboard, which takes the release of any key held down meanwhile.
+    /// The window lost the keyboard, which takes the release of any key held down meanwhile: X11
+    /// gives it to the window that has the keyboard then. So once the window has the keyboard back,
+    /// a key's next press acts, as one let go in the other window must, even queued right behind
+    /// the keyboard's return. GPUI tells an X11 repeat from a press neither then nor by the key it
+    /// names: there the window's own record of its keys, which X11 tells the keys still down as the
+    /// keyboard comes back, keeps a key held down all along held, and latched.
     pub fn blur(&mut self) {
-        self.enter_down = false;
+        self.lift();
+    }
+
+    /// The key held down came up, or another key went down, as the platform says apart from its
+    /// key-up events, of which GPUI drops some on X11: the key's next press acts.
+    pub fn lift(&mut self) {
+        self.down = None;
+        self.latched = false;
     }
 
     /// The clipboard answered the paste `target` asked for, with `pasted`, or with nothing. The
@@ -1357,7 +1400,8 @@ mod tests {
         );
 
         // X11 reports each repeat of a held Enter as a press of its own. Until Enter comes up, or
-        // the window loses the keyboard, none of them is a press: one held Enter only reviews.
+        // the window loses the keyboard, which takes its release, none of them is a press: one
+        // held Enter only reviews.
         let enter = typed("enter");
         let releases: [fn(&mut Answering, &Keystroke); 2] = [
             Answering::key_up,
@@ -1855,5 +1899,52 @@ mod tests {
             press(&mut answering, &asks, &["enter"]),
             Act::Send("obj_note".into())
         );
+    }
+
+    #[test]
+    fn a_key_that_opened_a_dialog_does_nothing_until_it_comes_up() {
+        let mut answering = Answering::default();
+        let (slash, i) = (types("/", "/", false), types("i", "i", false));
+        // `/` opens Find. X11 repeats it as presses of its own, which do nothing at all, until it
+        // comes up; then `/` is a press again, and types itself.
+        assert!(!answering.held(&slash, false));
+        answering.latch();
+        for _ in 0..20 {
+            assert!(answering.latched(&slash) && answering.held(&slash, false));
+        }
+        assert!(!answering.latched(&i));
+        answering.key_up(&i);
+        assert!(answering.latched(&slash));
+        answering.key_up(&slash);
+        assert!(!answering.latched(&slash) && !answering.held(&slash, false));
+        // A key held down that opened nothing repeats, and is not latched: Find types its repeats.
+        assert!(answering.held(&slash, false) && !answering.latched(&slash));
+        answering.key_up(&slash);
+        // Another key's press ends the latch too: only the key pressed last repeats.
+        assert!(!answering.held(&i, false));
+        answering.latch();
+        assert!(answering.latched(&i));
+        assert!(!answering.held(&typed("escape"), false));
+        assert!(!answering.latched(&i) && !answering.held(&i, false));
+    }
+
+    #[test]
+    fn a_press_once_the_window_has_the_keyboard_back_acts() {
+        // `/` opens Find, `i` the inspector, and the window loses the keyboard with the key down.
+        // Let go in the other window, the key comes up there, and the window gets the keyboard back
+        // without its release: its next press, queued right behind the keyboard's return, as when
+        // the window's thread was busy, still acts, and its repeats do too, as Find's typing does.
+        let mut answering = Answering::default();
+        for key in [types("/", "/", false), types("i", "i", false)] {
+            assert!(!answering.held(&key, false));
+            answering.latch();
+            for _ in 0..5 {
+                assert!(answering.latched(&key) && answering.held(&key, false));
+            }
+            answering.blur();
+            assert!(!answering.latched(&key) && !answering.held(&key, false));
+            assert!(!answering.latched(&key) && answering.held(&key, false));
+            answering.key_up(&key);
+        }
     }
 }

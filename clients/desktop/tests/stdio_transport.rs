@@ -734,7 +734,8 @@ fn a_follower_lists_switches_and_answers_over_one_relay_reaped_before_a_retry(
         }}))
         .await;
         let epoch = next_scene(&updates).await.epoch;
-        let submitted = smol::spawn(async move { answers.submit(Answer { epoch, ..ship() }).await });
+        let submitted =
+            smol::spawn(async move { answers.submit(Answer { epoch, ..ship() }).await });
         let request = read(&mut peer.wire).await;
         assert_eq!(
             (&request["params"]["board"], &request["params"]["opening"]),

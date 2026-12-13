@@ -2,8 +2,8 @@ mod model;
 mod transport;
 
 pub use model::{
-    Arrow, Ask, AskContext, AskOption, BODY_COLUMNS, BODY_LINES, BoardObject, BoardSnapshot, Body,
-    BodyFont, Camera, Fill, Frame, Kind, RouteStyle, Scene, Shape, ShapeKind, Stroke,
+    Arrow, Ask, AskContext, AskOption, Asked, BODY_COLUMNS, BODY_LINES, BoardObject, BoardSnapshot,
+    Body, BodyFont, Camera, Fill, Frame, Kind, RouteStyle, Scene, Shape, ShapeKind, Stroke,
 };
 pub use transport::{
     Answer, AnswerRequests, Answered, Answers, BoardTarget, BoardUpdate, Follower, Host, Link,

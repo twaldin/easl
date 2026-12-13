@@ -1,26 +1,36 @@
 use crate::answering::{Act, Answering, Draft, Keys, PasteTarget, Phase, View, byte_size, explain};
 use crate::clipboard;
 use crate::ink::{self, InkTiles, ink_mark, tiny};
+#[cfg(target_os = "linux")]
+use crate::keyboard::X11Keys;
 use crate::palette::{
     ACCENT, BOARD, ERROR, ERROR_SURFACE, FOCUS_RING, HAIRLINE, HIGHLIGHT, INK, MUTED, OUTLINE,
     PANEL, RAISED, STALE, TILE,
 };
 use crate::{Launch, Source};
+#[cfg(target_os = "linux")]
+use x11rb::errors::ConnectionError;
+#[path = "find.rs"]
+mod find;
+#[path = "inspector.rs"]
+mod inspector;
 #[path = "switcher.rs"]
 mod switcher;
-use switcher::Switcher;
 use easl_desktop::{
     Answers, Ask, AskContext, BoardObject, BoardTarget, BoardUpdate, BodyFont, Camera, Fill,
     Follower, Frame, Host, Kind, Scene, ShapeKind, TransportError, read_reply,
 };
+use find::Find;
 use gpui::{
     AnyElement, App, Bounds, Canvas, Context, Corners, Div, Edges, Entity, FocusHandle,
-    MouseButton, PathBuilder, Pixels, Point, Render, RenderImage, ScrollHandle, Subscription, Task,
-    Window, div, prelude::*, px, rgb,
+    MouseButton, MouseDownEvent, PathBuilder, Pixels, Point, Render, RenderImage, ScrollHandle,
+    Subscription, Task, Window, div, prelude::*, px, rgb, rgba,
 };
+use inspector::Inspector;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use switcher::Switcher;
 
 const FOOTER: f64 = 44.;
 const DRAWER_WIDTH: f64 = 300.;
@@ -66,7 +76,11 @@ pub(crate) struct Viewer {
     target: BoardTarget,
     host: Option<Host>,
     switcher: Option<Switcher>,
-    switcher_click: bool,
+    find: Option<Find>,
+    inspector: Option<Inspector>,
+    /// A press dismissed a dialog or chose from it: the second press of its double click, which
+    /// may land on the board, does nothing.
+    overlay_click: bool,
     /// Sends the answers that the user confirms, over the live link.
     answers: Option<Answers>,
     /// Counts the links the viewer has made, so that an answer knows which link it went over.
@@ -88,6 +102,13 @@ pub(crate) struct Viewer {
     /// How many scenes the viewer has shown: the ink's tiles are each scene's own.
     generation: u64,
     _activation: Subscription,
+    /// The window's own record of its keys, on X11 with detectable auto-repeat: [`X11Keys`].
+    #[cfg(target_os = "linux")]
+    keys: Option<X11Keys>,
+    /// Space's keycode while `keys` has it down: Space comes up there even when GPUI drops its
+    /// release.
+    #[cfg(target_os = "linux")]
+    space_key: Option<u8>,
 }
 
 enum Availability {
@@ -128,11 +149,16 @@ impl Availability {
 }
 
 pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<Viewer> {
+    #[cfg(target_os = "linux")]
+    let keys = X11Keys::open(window);
     cx.new(|cx: &mut Context<Viewer>| {
         let keyboard = cx.focus_handle();
         keyboard.focus(window, cx);
         let activation = cx.observe_window_activation(window, |viewer, window, _| {
-            if !window.is_window_active() {
+            let active = window.is_window_active();
+            #[cfg(target_os = "linux")]
+            viewer.follow_keys(|keys| keys.focus(active));
+            if !active {
                 viewer.space_down = false;
                 viewer.drag = None;
                 viewer.zoom_scroll = 0.;
@@ -146,7 +172,9 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
             target: BoardTarget::Discover,
             host: None,
             switcher: None,
-            switcher_click: false,
+            find: None,
+            inspector: None,
+            overlay_click: false,
             answers: None,
             link: 0,
             updates: None,
@@ -164,6 +192,10 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
             ink: InkTiles::default(),
             generation: 0,
             _activation: activation,
+            #[cfg(target_os = "linux")]
+            keys,
+            #[cfg(target_os = "linux")]
+            space_key: None,
         };
         match launch.source {
             Source::Live(link) => {
@@ -371,6 +403,160 @@ fn shortcut(keystroke: &gpui::Keystroke) -> Option<&str> {
     } = keystroke.modifiers;
     let key = keystroke.key.as_str();
     (!control && !alt && !platform && (!shift || key == "n")).then_some(key)
+}
+
+/// What a key opens from the board.
+#[derive(Debug, PartialEq)]
+enum Opens {
+    Find,
+    Inspector,
+}
+
+/// What `keystroke` opens from the board, if anything: `/`, Ctrl+F or Cmd+F open Find, and `i`, or
+/// Enter while the drawer is closed, inspect the selection. A key that `repeats` one held down
+/// opens nothing.
+fn opens(keystroke: &gpui::Keystroke, repeats: bool, drawer: bool) -> Option<Opens> {
+    if repeats {
+        return None;
+    }
+    if find::opens(keystroke) {
+        return Some(Opens::Find);
+    }
+    match shortcut(keystroke)? {
+        "i" => Some(Opens::Inspector),
+        "enter" if !drawer => Some(Opens::Inspector),
+        _ => None,
+    }
+}
+
+/// Brings `frame` into `viewport` for a jump: centered at the zoom the camera has if all of it
+/// fits there with its title showing, else fitted as Home fits the board, to 100% at most.
+fn focus(camera: &mut Camera, frame: Frame, viewport: Frame) {
+    let zoom = camera.zoom();
+    let screen = Frame {
+        w: frame.w * zoom,
+        h: frame.h * zoom,
+        ..frame
+    };
+    // As `Camera::fit` leaves a margin.
+    let room = |extent: f64| extent - 48_f64.min(extent / 2.);
+    if titled(screen, zoom) && screen.w <= room(viewport.w) && screen.h <= room(viewport.h) {
+        camera.center_on(frame, viewport);
+    } else {
+        camera.fit(frame, viewport);
+    }
+}
+
+/// A dialog over the dimmed window, as the board switcher is: `panel`, from `top` px down, on
+/// near-black. A press outside it calls `dismiss`.
+fn modal(panel: Div, top: f32, cx: &Context<Viewer>, dismiss: fn(&mut Viewer)) -> Div {
+    div()
+        .absolute()
+        .inset_0()
+        .occlude()
+        .flex()
+        .justify_center()
+        .items_start()
+        .px_3()
+        .pt(px(top))
+        .pb_3()
+        .bg(rgba(0x00000088))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |viewer, event: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                if event.click_count == 1 {
+                    dismiss(viewer);
+                    viewer.overlay_click = true;
+                    cx.notify();
+                }
+            }),
+        )
+        .child(
+            panel
+                .w_full()
+                .max_h_full()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_3()
+                .rounded(px(10.))
+                .border_1()
+                .border_color(rgb(HAIRLINE))
+                .bg(rgb(PANEL))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
+        )
+}
+
+/// A dialog's first line: its `title`, and how to dismiss it.
+fn heading(title: impl IntoElement, hint: &'static str) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(title)
+        .child(
+            div()
+                .flex_none()
+                .text_size(px(11.))
+                .text_color(rgb(MUTED))
+                .child(hint),
+        )
+}
+
+/// A dialog's filter: what is typed, or else `placeholder`.
+fn field(text: &str, placeholder: &'static str) -> Div {
+    div()
+        .h(px(32.))
+        .flex_none()
+        .px_2()
+        .flex()
+        .items_center()
+        .rounded(px(6.))
+        .border_1()
+        .border_color(rgb(FOCUS_RING))
+        .bg(rgb(TILE))
+        .text_size(px(13.))
+        .child(
+            div()
+                .truncate()
+                .text_color(rgb(if text.is_empty() { MUTED } else { INK }))
+                .child(if text.is_empty() {
+                    placeholder.to_owned()
+                } else {
+                    text.to_owned()
+                }),
+        )
+}
+
+/// The height of a row of a dialog's list.
+const LIST_ROW: f32 = 42.;
+
+/// A row of a dialog's list, lit where the keyboard's cursor is.
+fn list_row(cursor: bool) -> Div {
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap_2()
+        .px_2()
+        .h(px(LIST_ROW))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(rgb(if cursor { FOCUS_RING } else { HAIRLINE }))
+        .bg(rgb(if cursor { HIGHLIGHT } else { TILE }))
+        .hover(|row| row.bg(rgb(HIGHLIGHT)))
+        .cursor_pointer()
+}
+
+/// What a dialog's list says in place of rows.
+fn no_rows(text: String) -> Div {
+    div()
+        .p_2()
+        .text_size(px(13.))
+        .text_color(rgb(MUTED))
+        .child(text)
 }
 
 fn pixels(value: f64) -> Pixels {
@@ -1608,6 +1794,8 @@ impl Viewer {
                                 if let Some(switcher) = &mut viewer.switcher {
                                     switcher.fail_loading(err.to_string());
                                 }
+                                // Find lists the board as it was: it goes with the link.
+                                viewer.find = None;
                                 eprintln!("board stream failed: {err}");
                                 Availability::Disconnected(err.to_string())
                             }
@@ -1622,8 +1810,14 @@ impl Viewer {
         }));
     }
 
-    /// Ends the live link, if any: resolves once its worker has killed and reaped any relay it ran.
+    /// Ends the live link, if any, and the window's own record of its keys: resolves once its
+    /// worker has killed and reaped any relay it ran.
     pub(crate) fn stop(&mut self, _: &mut Context<Self>) -> impl Future<Output = ()> + use<> {
+        // The window has closed, so no key is its, and the application quits once this ends.
+        #[cfg(target_os = "linux")]
+        {
+            self.keys = None;
+        }
         self.updates = None;
         self.answers = None;
         let stopped = self.live.take().map(|live| live.stopped());
@@ -1640,20 +1834,39 @@ impl Viewer {
     }
 
     fn install(&mut self, scene: Scene, viewport: Frame) {
-        if self.selection.as_ref().is_some_and(|selected| {
-            !scene.objects.iter().any(|object| &object.id == selected)
-                && !scene.asks.iter().any(|ask| &ask.id == selected)
-        }) {
+        // The selection lasts while its object is on the board, drawn or not, unless the host hides
+        // it.
+        if self
+            .selection
+            .as_ref()
+            .is_some_and(|selected| scene.object(selected).is_none_or(BoardObject::archived))
+        {
             self.selection = None;
         }
         // An answer outlives its ask only until the snapshot that shows the ask gone.
         self.answering
             .install(&scene.asks, (self.link, scene.epoch));
         let old_focus = ask_index(self.open_asks(), self.drawer_cursor.as_deref());
+        // Find keeps its cursor on the object that it was on, if that still matches.
+        let found = self
+            .find
+            .as_ref()
+            .zip(self.scene.as_ref())
+            .and_then(|(find, old)| Some(find.current(old)?.id.clone()));
         if self.scene.is_none() {
             self.camera = Self::arriving_camera(&mut self.cameras, &scene, viewport);
         }
-        self.scene = Some(scene);
+        let scene = self.scene.insert(scene);
+        if let Some(find) = &mut self.find {
+            find.reindex(scene, found.as_deref());
+        }
+        if self
+            .inspector
+            .as_mut()
+            .is_some_and(|inspector| !inspector.refresh(scene))
+        {
+            self.inspector = None;
+        }
         self.generation += 1;
         if self.drawer {
             let asks = self.open_asks();
@@ -1880,19 +2093,171 @@ impl Viewer {
         .detach();
     }
 
+    /// A key that opened or closed a dialog does nothing more until it comes up, though X11
+    /// reports its repeats as presses of their own: a held `i`, `/`, `b`, or Enter opens once,
+    /// and neither closes what it opened nor types into it.
     fn key_down(
         &mut self,
         event: &gpui::KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(held) = self.held(event) else {
+            return;
+        };
+        let dialogs = self.dialogs();
+        self.take_key(event, held, window, cx);
+        if self.dialogs() != dialogs {
+            self.answering.latch();
+            #[cfg(target_os = "linux")]
+            if let Some(keys) = &mut self.keys {
+                keys.latch();
+            }
+        }
+    }
+
+    /// Whether `event` repeats a key held down, or None if it repeats one whose press opened or
+    /// closed a dialog. X11 reports a repeat as a press, and GPUI drops some releases, so there
+    /// the window's own record of its keys says, by keycode ([`X11Keys`]), and a press that
+    /// repeats nothing lifts the answers' latch from the key that it held: that key came up, or
+    /// another went down. Elsewhere, and for a press that the record lacks, the platform and the
+    /// answers' latch, by the key's name, say.
+    fn held(&mut self, event: &gpui::KeyDownEvent) -> Option<bool> {
+        #[cfg(target_os = "linux")]
+        if self.keys.is_some() {
+            use crate::keyboard::KeyDown;
+
+            match self.with_keys(|keys| keys.press(&event.keystroke)) {
+                // A true overflow has already applied the dropped prefix, including releases.
+                // Don't route an unpaired callback as a fresh shortcut.
+                Some(KeyDown::Overflow) => return None,
+                Some(KeyDown::Observed(press)) => {
+                    if event.keystroke.key == "space" {
+                        self.space_key = Some(press.code);
+                    }
+                    if press.latched {
+                        return None;
+                    }
+                    if !press.repeat {
+                        self.answering.lift();
+                    }
+                    return Some(press.repeat);
+                }
+                _ if event.keystroke.key == "space" => self.space_key = None,
+                _ => {}
+            }
+        }
+        (!self.answering.latched(&event.keystroke)).then_some(event.is_held)
+    }
+
+    /// Takes the releases that the window's own record of its keys has before its next press or
+    /// click, once GPUI has reported a key going up or the modifiers changing, which every release
+    /// that GPUI drops is followed by: Space comes up there even when GPUI drops its release.
+    fn settle_keys(&mut self) {
+        #[cfg(target_os = "linux")]
+        self.follow_keys(X11Keys::settle);
+    }
+
+    /// Follows the window's own record of its keys with `follow`: Space comes up there, as of
+    /// what it has taken, even when GPUI drops its release.
+    #[cfg(target_os = "linux")]
+    fn follow_keys(&mut self, follow: impl FnOnce(&mut X11Keys) -> Result<(), ConnectionError>) {
+        let space = self.space_key;
+        let up = self.with_keys(|keys| {
+            follow(keys)?;
+            Ok(space.is_some_and(|code| !keys.is_down(code)))
+        });
+        if up == Some(true) {
+            self.space_key = None;
+            self.space_down = false;
+        }
+    }
+
+    /// `f` of the window's own record of its keys, if it has one. One whose connection fails is
+    /// dropped, and keys then act as GPUI reports them.
+    #[cfg(target_os = "linux")]
+    fn with_keys<T>(
+        &mut self,
+        f: impl FnOnce(&mut X11Keys) -> Result<T, ConnectionError>,
+    ) -> Option<T> {
+        match f(self.keys.as_mut()?) {
+            Ok(value) => Some(value),
+            Err(error) => {
+                eprintln!(
+                    "X11 stopped sending the window's keys to the viewer's own connection \
+                     ({error}): GPUI can drop a release read with another key's"
+                );
+                self.keys = None;
+                self.space_key = None;
+                None
+            }
+        }
+    }
+
+    /// Takes the window's own record of its keys to each click before anything else takes the
+    /// click, a dialog included, and reads what came there on each scroll: Space held down over a
+    /// drag is down for it, though it comes up before GPUI reports the click.
+    #[cfg(target_os = "linux")]
+    fn follow_clicks(cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let click = cx.listener(|viewer, _: &MouseDownEvent, _, _| {
+            viewer.follow_keys(X11Keys::click);
+        });
+        let scroll = cx.listener(|viewer, _: &gpui::ScrollEvent, _, _| {
+            viewer.with_keys(X11Keys::drain);
+        });
+        gpui::canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                    if phase == gpui::DispatchPhase::Capture {
+                        click(event, window, cx);
+                    }
+                });
+                window.on_mouse_event(move |event: &gpui::ScrollEvent, phase, window, cx| {
+                    if phase == gpui::DispatchPhase::Capture {
+                        scroll(event, window, cx);
+                    }
+                });
+            },
+        )
+        .absolute()
+    }
+
+    /// Which dialogs are open: the switcher, Find, and the inspector.
+    fn dialogs(&self) -> [bool; 3] {
+        [
+            self.switcher.is_some(),
+            self.find.is_some(),
+            self.inspector.is_some(),
+        ]
+    }
+
+    fn take_key(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        held: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.switcher.is_some() {
-            let held = self.answering.held(&event.keystroke, event.is_held);
+            let held = self.answering.held(&event.keystroke, held);
             self.switcher_key(&event.keystroke, held, cx);
             return;
         }
+        if self.find.is_some() {
+            let held = self.answering.held(&event.keystroke, held);
+            self.find_key(&event.keystroke, held, window, cx);
+            return;
+        }
+        if self.inspector.is_some() {
+            let held = self.answering.held(&event.keystroke, held);
+            self.inspector_key(&event.keystroke, held, window, cx);
+            return;
+        }
+        // X11 reports a key held down as presses of its own, which the answers' latch tells apart.
+        let repeats = held || self.answering.repeats(&event.keystroke);
         let asks = self.scene.as_ref().map_or(&[][..], |scene| &scene.asks);
-        match self.answering.key(asks, &event.keystroke, event.is_held) {
+        match self.answering.key(asks, &event.keystroke, held) {
             Act::Pass => {}
             Act::Kept => return,
             Act::Changed => {
@@ -1915,8 +2280,23 @@ impl Viewer {
             }
         }
         if switcher::opens(&event.keystroke) {
-            if !event.is_held && matches!(self.answering.keys(), Keys::Browse) {
+            if !repeats && matches!(self.answering.keys(), Keys::Browse) {
                 self.open_switcher(window, cx);
+            }
+            return;
+        }
+        if let Some(open) = opens(&event.keystroke, repeats, self.drawer) {
+            // Neither takes the keys from an answer being composed.
+            if matches!(self.answering.keys(), Keys::Browse) {
+                match open {
+                    Opens::Find => self.open_find(window, cx),
+                    Opens::Inspector => {
+                        if let Some(id) = self.selection.clone() {
+                            self.inspect(&id);
+                        }
+                    }
+                }
+                cx.notify();
             }
             return;
         }
@@ -1930,7 +2310,7 @@ impl Viewer {
         }
         let viewport = self.viewport(window);
         match key {
-            "a" if self.drawer && !event.is_held => self.begin_answer(),
+            "a" if self.drawer && !repeats => self.begin_answer(),
             key @ ("1" | "2" | "3" | "4") => {
                 self.camera.zoom_to(
                     Camera::ZOOM_PRESETS[usize::from(key.as_bytes()[0] - b'1')],
@@ -1963,11 +2343,13 @@ impl Viewer {
             }
             "escape" if self.drawer => self.set_drawer(false),
             "escape" => self.selection = None,
-            "h" if !event.is_held => self.set_drawer(!self.drawer),
-            "r" if !event.is_held
+            "h" if !repeats => self.set_drawer(!self.drawer),
+            "r" if !repeats
                 && matches!(
                     self.availability,
-                    Availability::Disconnected(_) | Availability::Unavailable(_) | Availability::EmptyHost
+                    Availability::Disconnected(_)
+                        | Availability::Unavailable(_)
+                        | Availability::EmptyHost
                 ) =>
             {
                 self.connect(window, cx);
@@ -2000,7 +2382,11 @@ impl Viewer {
         }
     }
 
-    fn arriving_camera(cameras: &mut HashMap<String, Camera>, scene: &Scene, viewport: Frame) -> Camera {
+    fn arriving_camera(
+        cameras: &mut HashMap<String, Camera>,
+        scene: &Scene,
+        viewport: Frame,
+    ) -> Camera {
         cameras.remove(&scene.board).unwrap_or_else(|| {
             let mut camera = Camera::default();
             Self::fit_camera(&mut camera, scene, viewport);
@@ -2044,7 +2430,11 @@ impl Viewer {
                     message("No open boards", "B: Browse boards   ·   R: Retry", false)
                 }
                 Availability::Connecting if matches!(self.target, BoardTarget::Discover) => {
-                    message("Finding open boards…", "Reading the host's board list", false)
+                    message(
+                        "Finding open boards…",
+                        "Reading the host's board list",
+                        false,
+                    )
                 }
                 Availability::Unavailable(err)
                 | Availability::Disconnected(err)
@@ -2307,7 +2697,10 @@ impl Render for Viewer {
             board = board.child(self.needs_you(width, cx));
         }
         if self.live.is_some() {
-            status = div().flex().items_center().gap_2()
+            status = div()
+                .flex()
+                .items_center()
+                .gap_2()
                 .child(self.board_pill(cx))
                 .child(status.flex_1());
         }
@@ -2334,7 +2727,7 @@ impl Render for Viewer {
                     ),
             );
         }
-        div()
+        let root = div()
             .size_full()
             .relative()
             .flex()
@@ -2348,15 +2741,21 @@ impl Render for Viewer {
                 if event.keystroke.key == "space" {
                     viewer.space_down = false;
                 }
+                viewer.settle_keys();
             }))
             .on_modifiers_changed(cx.listener(|viewer, event: &gpui::ModifiersChangedEvent, _, cx| {
+                viewer.settle_keys();
                 if !event.modifiers.secondary(cx) {
                     viewer.zoom_scroll = 0.;
                 }
             }))
             .on_mouse_down(MouseButton::Left, cx.listener(|viewer, event: &gpui::MouseDownEvent, window, cx| {
-                let switcher_click = std::mem::take(&mut viewer.switcher_click);
-                if viewer.switcher.is_some() || (switcher_click && event.click_count > 1) {
+                let overlay_click = std::mem::take(&mut viewer.overlay_click);
+                if viewer.switcher.is_some()
+                    || viewer.find.is_some()
+                    || viewer.inspector.is_some()
+                    || (overlay_click && event.click_count > 1)
+                {
                     return;
                 }
                 viewer.keyboard.focus(window, cx);
@@ -2367,7 +2766,12 @@ impl Render for Viewer {
                 if viewer.space_down {
                     viewer.drag = Some(position);
                 } else {
-                    viewer.selection = viewer.object_at(position).map(|object| object.id.clone());
+                    let hit = viewer.object_at(position).map(|object| object.id.clone());
+                    // The second press of a double click on a tile inspects it.
+                    if event.click_count == 2 && hit.is_some() && hit == viewer.selection {
+                        viewer.inspect(hit.as_deref().unwrap_or_default());
+                    }
+                    viewer.selection = hit;
                     cx.notify();
                 }
             }))
@@ -2384,7 +2788,7 @@ impl Render for Viewer {
                 }
             }))
             .on_scroll(cx.listener(|viewer, event: &gpui::ScrollEvent, window, cx| {
-                if viewer.switcher.is_some() {
+                if viewer.switcher.is_some() || viewer.find.is_some() || viewer.inspector.is_some() {
                     return;
                 }
                 let anchor = xy(event.position);
@@ -2449,13 +2853,18 @@ impl Render for Viewer {
                             .child(if let Some(hint) = drawer_hint(self.drawer, asks > 0, self.answer_mode()) {
                                 hint
                             } else if cfg!(target_os = "macos") {
-                                "1–4 or ⌘ + scroll: Zoom   ·   Scroll or Space + drag: Pan   ·   Home: Fit   ·   Esc: Clear selection"
+                                "1–4 or ⌘ + scroll: Zoom   ·   Scroll or Space + drag: Pan   ·   Home: Fit   ·   /: Find   ·   Enter: Inspect   ·   Esc: Clear selection"
                             } else {
-                                "1–4 or Ctrl + scroll: Zoom   ·   Scroll or Space + drag: Pan   ·   Home: Fit   ·   Esc: Clear selection"
+                                "1–4 or Ctrl + scroll: Zoom   ·   Scroll or Space + drag: Pan   ·   Home: Fit   ·   /: Find   ·   Enter: Inspect   ·   Esc: Clear selection"
                             }),
                     ),
             )
-            .children(self.switcher.as_ref().map(|switcher| switcher.render(self.active_board(), cx)))
+            .children(self.inspector.as_ref().map(|inspector| inspector.render(self.can_answer(), f32::from(window.viewport_size().width), cx)))
+            .children(self.find.as_ref().zip(self.scene.as_ref()).map(|(find, scene)| find.render(scene, cx)))
+            .children(self.switcher.as_ref().map(|switcher| switcher.render(self.active_board(), cx)));
+        #[cfg(target_os = "linux")]
+        let root = root.child(Self::follow_clicks(cx));
+        root
     }
 }
 
@@ -3235,5 +3644,71 @@ mod tests {
         assert!(shape_label(&text, at([0., 0., 22., 100.]), true).is_none());
         assert!(shape_label(&text, at([0., 0., 90., 100.]), true).is_some());
         assert!(shape_label(&text, at([0., 0., f64::MAX, f64::MAX]), false).is_some());
+    }
+
+    #[test]
+    fn slash_and_ctrl_f_open_find_and_i_or_enter_inspect_unless_held() {
+        let key = |text| gpui::Keystroke::parse(text).unwrap();
+        for (text, drawer, opened) in [
+            ("/", false, Some(Opens::Find)),
+            ("/", true, Some(Opens::Find)),
+            ("ctrl-f", false, Some(Opens::Find)),
+            ("cmd-f", true, Some(Opens::Find)),
+            ("i", false, Some(Opens::Inspector)),
+            ("i", true, Some(Opens::Inspector)),
+            ("enter", false, Some(Opens::Inspector)),
+            // With the drawer open, Enter selects its highlighted ask.
+            ("enter", true, None),
+            ("shift-i", false, None),
+            ("ctrl-i", false, None),
+            ("alt-enter", false, None),
+            ("shift-enter", false, None),
+            ("f", false, None),
+            ("shift-/", false, None),
+            ("b", false, None),
+        ] {
+            assert_eq!(opens(&key(text), false, drawer), opened, "{text}");
+            // A key held down, or Enter that X11 repeats as a press, opens nothing.
+            assert_eq!(opens(&key(text), true, drawer), None, "{text} held");
+        }
+    }
+
+    #[test]
+    fn a_jump_centers_what_shows_its_title_and_fits_what_does_not() {
+        let viewport = canvas(960., 660., true);
+        let centered = |camera: Camera, frame| {
+            let [x, y] = center(camera.screen_frame(frame));
+            let [cx, cy] = center(viewport);
+            (x - cx).abs() < 1e-6 && (y - cy).abs() < 1e-6
+        };
+        let tile = Frame {
+            x: 4000.,
+            y: 3000.,
+            w: 300.,
+            h: 200.,
+        };
+        // Too small for its title at 10%, the tile is fitted, at 100% at most.
+        let mut camera = Camera::default();
+        camera.zoom_to(0.1, [0., 0.]);
+        focus(&mut camera, tile, viewport);
+        assert_eq!(camera.zoom(), 1.);
+        assert!(centered(camera, tile));
+        // At 50% it shows its title and fits: the jump keeps the zoom.
+        camera.zoom_to(0.5, [0., 0.]);
+        camera.pan([-900., 700.]);
+        focus(&mut camera, tile, viewport);
+        assert_eq!(camera.zoom(), 0.5);
+        assert!(centered(camera, tile));
+        // A group too wide for the canvas left of the drawer at 100% is fitted to a preset.
+        let group = Frame {
+            x: 0.,
+            y: 0.,
+            w: 3000.,
+            h: 1200.,
+        };
+        camera.zoom_to(1., [0., 0.]);
+        focus(&mut camera, group, viewport);
+        assert_eq!(camera.zoom(), 0.1);
+        assert!(centered(camera, group));
     }
 }

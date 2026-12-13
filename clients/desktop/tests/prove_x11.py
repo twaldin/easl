@@ -189,13 +189,21 @@ def remove_scratch_dirs_at_exit():
 atexit.register(remove_scratch_dirs_at_exit)
 
 
+SCRATCH_PREFIX = "easl-viewer-proof-"
+# The longest path of a socket that a proof binds or easld serves, after the parent of the scratch directory, which
+# mkdtemp names with 8 random characters: the --answer journey's host under its --ssh home.
+LONGEST_SOCKET = f"/{SCRATCH_PREFIX}XXXXXXXX/answers-remote/.local/state/easl/easl.sock"
+# A Unix socket's path holds at most 107 bytes before its terminating NUL, and easld's Go runtime takes no more.
+SOCKET_PATH_MAX = 107
+
+
 @contextmanager
 def scratch_dir(parent):
     """A new private directory in `parent`, removed with its contents when the block ends, or else when the proof
     exits. A signal waits while the directory is made, so that it is on the list from the moment it exists. The one
     signal that stops the proof can interrupt only one of the two removals, so the other still runs."""
     with interrupts:
-        path = Path(tempfile.mkdtemp(prefix="easl-viewer-proof-", dir=parent))
+        path = Path(tempfile.mkdtemp(prefix=SCRATCH_PREFIX, dir=parent))
         scratch_dirs.append(path)
     try:
         yield path
@@ -5798,6 +5806,1348 @@ def prove_switcher(box, viewer, easld, receipt, save):
             host_events=heard, board_lists=lists, connections=connections(), asks_unanswered=True,
             boards_unchanged=True))))
 
+# The find-and-inspect journey's board. A group holds a note with more lines than its tile shows, in few enough
+# characters that the host lists all of them, a terminal, and an ask from it; another note lies far from all three.
+FIND_NOTE = "# Deploy\n" + "\n".join(f"step {n:02d}" for n in range(1, 49))
+FIND_CARDS = [
+    card("obj_train", "group", (40, 40, 680, 440), 1, 1, title="Release train",
+         members=["obj_checklist", "obj_builder", "obj_ship"]),
+    card("obj_checklist", "note", (64, 88, 300, 360), 2, 1, title="Deploy checklist", markdown=FIND_NOTE),
+    card("obj_builder", "terminal", (388, 88, 300, 160), 3, 1, title="Builder",
+         command=["cargo", "build", "--release"], cwd="/work/app", agent={"model": "opus-ink"}),
+    ask("obj_ship", (388, 272, 300, 176), "Ship the release train?",
+        [("now", "Ship now", "Checks are green"), ("later", "Later", None)], "now",
+        asker={"name": "Builder", "tile": "obj_builder"}),
+    card("obj_far", "note", (4000, 3000, 300, 200), 5, 1, title="Faraway notes", markdown="zebra crossing ahead"),
+]
+# Another window, a viewer of a saved reply, which takes the keyboard from the viewer while a key is held down there.
+OTHER_BOARD = "brd_07e40000000000000000"
+OTHER_CARDS = [card("obj_other", "note", (40, 40, 300, 160), 1, 1, title="Another window", markdown="It takes keys.")]
+# The inspector as src/inspector.rs draws it: a panel INSPECTOR_WIDTH wide, or the window's width less its 12 px margins
+# if that is less, centered, with its top edge INSPECTOR_TOP below the window's, over the scrim of the switcher and of
+# Find, which draws its panel as the switcher does.
+INSPECTOR_TOP = 40
+INSPECTOR_WIDTH = 640
+# All that the viewer may send while it finds, inspects, copies, and switches boards.
+FIND_READS = {"events.subscribe", "board.list", "board.get"}
+# What the window's thread may take, in CPU ms, to open Find on the 600-object board, and for Find to take each key
+# there, each with the frame it draws, the board under the scrim included: inside the 50 ms that would be a stall.
+FIND_UI_MS = 50
+FIND_QUERY = "glyph"
+# A saved reply with what a tile cuts and the inspector must not, as the reviews of the inspector found it: a URL longer
+# than a tile's 160-character line, which only its end tells apart; a title far too long for the heading's two lines;
+# a note of 21.8 MB; a shape's text and an arrow's caption that a tile trims, which Copy takes as written, and text of
+# nothing but spaces and line ends, which the sheet shows as none and Copy takes as written too; an ask whose option's
+# case is a log of 3,000 lines; one whose case passes what Copy takes; a group of 3,000 members; a note of 32 KiB whose
+# plain text is 54,599 bytes, as code fenced one column in shows each line's tab as three spaces; and an ask whose
+# asker's name is 256 KiB. The sheet reads the first 32 KiB of all it shows, and lays out as much of it at most once
+# it is plain text, and Copy takes the first COPY_BYTES of all it copies, as src/inspector.rs has them: GPUI's X11
+# clipboard hands text over in one request, and a larger one never arrives.
+SAVED_BOARD = "brd_5a7ed000000000000000"
+SAVED_URL = "https://example.test/docs/" + "/".join(f"section-{n:02d}" for n in range(1, 20)) + "?variant=blue"
+SAVED_TITLE = "Long heading word " * 360
+SAVED_HEADING_NOTE = "Under the long heading"
+SAVED_NOTE = f"{'A line of the saved reply.':<49}\n" * 436_000
+COPY_BYTES = 4 * 1024 * 1024
+# Indented, with a blank line, CRLF line ends, and a line end last.
+WRITTEN = "  Indented first line, as written\r\n\r\n    a deeper second line, a space after it \r\nthe third line\n"
+LOG_WHY = "".join(f"[{n:04d}] compiled crate-{n:04d} ".ljust(84, ".") + "\n" for n in range(2999)) + \
+    "[2999] compiled crate-2999 ".ljust(95, ".")
+LOG_COPY = f"Ship with the build log?\n\n1. Ship it   ·   Recommended\n    {LOG_WHY}\n2. Hold"
+# After an odd number of bytes, two-byte characters past COPY_BYTES: Copy ends on the last character that fits.
+VAST_WHY = "é" * (COPY_BYTES // 2 + 1000)
+VAST_COPY = f"Ship the vast log?\n\n1. Ship it!   ·   Recommended\n    {VAST_WHY}"
+CROWD = [f"obj_gone_{n:04d}" for n in range(3000)]
+BLANK = "  \r\n\r\n\t\n"
+TABBED_NOTE = " ```\n" + "\tX\n" * 10_920 + "```"
+VAST_ASKER = "Asker " + "n" * (256 * 1024 - 6)
+NAMED_COPY = "Who asks at such length?\n\n1. Go"
+# As the review of the inspector found it: a title of 48 bytes, which the heading's two lines hold in a window 960 px
+# wide but not in one NARROW_WIDTH px wide, where it shows above the text, over a note of 32 KiB whose last line is 64
+# Ms. The sheet counts the title toward the 32 KiB it shows where it shows it, so that the narrow window drops the Ms.
+NARROW_TITLE = "Forty-eight bytes of title, too long when narrow"
+NARROW_NOTE = "x\n" * ((32 * 1024 - 64) // 2) + "M" * 64
+NARROW_WIDTH = 360
+# As the review of Find found it: Amberlane and Cobaltlane both list Mooring, which Find matched by the first group that
+# listed it only. It matches by each group's title, and by both at once.
+LANE_CARDS = [
+    card("obj_amberlane", "group", (40, 660, 700, 360), 11, 1, title="Amberlane", members=["obj_mooring"]),
+    card("obj_cobaltlane", "group", (80, 700, 700, 360), 12, 1, title="Cobaltlane", members=["obj_mooring"]),
+    card("obj_mooring", "note", (120, 760, 300, 160), 13, 1, title="Mooring", markdown="Berth four"),
+]
+LANE_QUERIES = ("amberlane mooring", "cobaltlane mooring", "amberlane cobaltlane")
+# As the review of the inspector found it: an ask of 32,768 bytes, its question, its recommended option and the case for
+# it, under which the sheet showed the ask's state, 38 bytes more, and did not say that it showed only the start. The
+# sheet counts the state toward the 32 KiB it shows, says that it shows only the start at any width, and Copy takes all
+# of it.
+TIMETABLE_QUESTION = "Review the timetable?"
+TIMETABLE_HEAD = f"{TIMETABLE_QUESTION}\n\n1. Saffron   ·   Recommended\n    "
+TIMETABLE_WHY = ("Use the main route. " * 2000)[:32 * 1024 - len(TIMETABLE_HEAD.encode())]
+TIMETABLE_COPY = TIMETABLE_HEAD + TIMETABLE_WHY
+TIMETABLE_WIDTHS = (NARROW_WIDTH, 505, 506)
+SAVED_CARDS = [
+    card("obj_link", "browser", (40, 40, 300, 160), 1, 1, title="Long link", url=SAVED_URL),
+    card("obj_heading", "note", (380, 40, 300, 160), 2, 1, title=SAVED_TITLE, markdown=SAVED_HEADING_NOTE),
+    card("obj_saved", "note", (40, 240, 640, 360), 3, 1, title="Saved reply", markdown=SAVED_NOTE),
+    card("obj_written_shape", "shape", (720, 40, 300, 120), 4, 1, kind="text", text=WRITTEN),
+    card("obj_written_arrow", "arrow", (720, 200, 300, 0), 5, 1,
+         **{"from": dict(point=[720, 200]), "to": dict(point=[1020, 200])}, label=WRITTEN),
+    ask("obj_log_ask", (720, 240, 300, 176), "Ship with the build log?",
+        [("ship", "Ship it", LOG_WHY), ("hold", "Hold", None)], "ship"),
+    ask("obj_vast_ask", (1060, 240, 300, 176), "Ship the vast log?", [("ship", "Ship it!", VAST_WHY)], "ship"),
+    card("obj_crowd", "group", (1060, 440, 300, 160), 6, 1, title="Crowd of gone members", members=CROWD),
+    card("obj_tabbed", "note", (1400, 40, 300, 160), 7, 1, title="Tabbed code", markdown=TABBED_NOTE),
+    card("obj_blank_shape", "shape", (380, 205, 280, 30), 8, 1, kind="text", text=BLANK),
+    card("obj_blank_arrow", "arrow", (1060, 220, 300, 0), 9, 1,
+         **{"from": dict(point=[1060, 220]), "to": dict(point=[1360, 220])}, label=BLANK),
+    ask("obj_named_ask", (1400, 440, 300, 160), "Who asks at such length?", [("go", "Go", None)],
+        asker=dict(name=VAST_ASKER)),
+    card("obj_narrow", "note", (1740, 40, 300, 160), 10, 1, title=NARROW_TITLE, markdown=NARROW_NOTE),
+    *LANE_CARDS,
+    ask("obj_timetable", (1060, 680, 300, 176), TIMETABLE_QUESTION, [("saffron", "Saffron", TIMETABLE_WHY)],
+        "saffron", asker=dict(name="Astra")),
+]
+# What the window's thread may take, in CPU ms, to inspect the 21.8 MB note and to copy it, and to inspect each ask,
+# the group, and the tabbed note, each with the frame it draws.
+INSPECT_UI_MS = 25
+# A group of 599 members whose title is 128 KiB, its last word the one Find matches its members by, as the review of
+# Find found it: Find copied the title into each member's entry, and the viewer's resident memory grew by 80 MiB as
+# Find opened. It may grow by FIND_RSS_KIB at most, from the board as the viewer draws it once it has taken a key. The
+# first key a viewer takes, which GPUI draws twice for as its input turns to the keyboard, grows the viewer's resident
+# memory by some 4.5 MiB even when it changes nothing on screen, as Home does: lavapipe pages in a third window-sized
+# buffer, 2,476 KiB of shared memory, and some 1.6 MiB of anonymous memory. Home takes that key and draws the board the
+# same.
+CONVOY_BOARD = "brd_c0ffee00000000000000"
+CONVOY_TITLE = "W" * (128 * 1024) + " convoy"
+CONVOY_MEMBERS = [f"obj_m{n:03d}" for n in range(599)]
+CONVOY_CARDS = [
+    card("obj_convoy", "group", (-40, -40, 12_000, 6_000), 0, 1, title=CONVOY_TITLE, members=CONVOY_MEMBERS),
+    *(card(id, "note", (n % 30 * 400, n // 30 * 300, 300, 200), n + 1, 1, title=f"member {n}")
+      for n, id in enumerate(CONVOY_MEMBERS)),
+]
+FIND_RSS_KIB = 4 * 1024
+# As the review of Find found it: 599 cancelled asks that name one terminal, whose name is 128 KiB, by `asker.tile`, and
+# no name of their own. Find copied the terminal's name into each ask's entry, and the viewer's resident memory grew by
+# 78 MiB as Find opened. It may grow by FIND_RSS_KIB at most here too. Each ask is 10 px taller than the one before it,
+# by tens, so that the selection ring's height tells which one Enter selects once Page Down and Page Up have moved the
+# cursor FIND_PAGE rows at a time, the rows that Find's list shows whole, as src/find.rs has it: 336 px of 46 px rows.
+VOYAGER_BOARD = "brd_5a11ed00000000000000"
+VOYAGER_NAME = "W" * (128 * 1024) + " voyager"
+VOYAGER_CARDS = [
+    card("obj_voyager", "terminal", (0, 0, 360, 240), 0, 1, title=VOYAGER_NAME,
+         agent={"kind": "fixture", "model": "fixture/model"}),
+    *(card(f"obj_a{n:03d}", "question", (n % 30 * 400, 300 + n // 30 * 300, 300, 150 + n % 10 * 10), n + 1, 1,
+           question=f"Ask {n}?", status="cancelled", asker={"tile": "obj_voyager"})
+      for n in range(599)),
+]
+FIND_PAGE = 7
+# As the review of the inspector found it: once the host cancelled and archived an ask under the sheet, the sheet lost
+# who asked it, and Copy took only its question, though board.get still had its asker, option and reason. The sheet
+# keeps them, and only the answer goes.
+TICKET_CARDS = [ask("obj_ticket", (40, 40, 320, 200), TIMETABLE_QUESTION, [("saffron", "Saffron", "Use the main route")],
+                    "saffron", asker=dict(name="Astra"))]
+TICKET_COPY = f"{TIMETABLE_HEAD}Use the main route"
+# As the review of Find found it: past a match inside a word, Find looked for the next one only after it, and missed
+# the `go go` that overlaps it and starts a word in `2 mango go go`, which must come before `1 tango go`, above it; and
+# it read back over every mark before each match, so that U+0301 typed into Find, with a title of `a` and 8,192 of
+# them, took 147 to 165 ms of the window thread's CPU.
+OVERLAP_BOARD = "brd_60600000000000000000"
+OVERLAP_CARDS = [
+    card("obj_tango", "note", (0, 0, 300, 200), 1, 1, title="1 tango go"),
+    card("obj_mango", "note", (0, 300, 320, 180), 2, 1, title="2 mango go go"),
+    card("obj_marks", "note", (400, 0, 300, 200), 3, 1, title="a" + "\u0301" * 8192),
+    card("obj_plain", "note", (400, 300, 300, 200), 4, 1, title="Plain note", markdown="nothing here"),
+    card("obj_still", "note", (800, 0, 300, 200), 5, 1, title="Other note", markdown="still nothing"),
+]
+
+
+def sheet_lines(image, state):
+    """How many lines of text the open inspector shows above its text box: its heading, what the object is, and any
+    notice. A line is a run of rows that hold text, 3 rows or more from the next."""
+    left, top, right, _ = state["panel"]
+    rows = image.crop((left + 13, top + 2, right - 13, state["text"][1] - 2))
+    lines, last = 0, None
+    for y in range(rows.height):
+        if any(min(rgb) >= 0x50 for rgb in rows.crop((0, y, rows.width, y + 1)).getdata()):
+            lines += last is None or y - last > 3
+            last = y
+    return lines
+
+
+def typed_ink(image, state):
+    """How many pixels of the filter of open Find or the switcher are brighter than its muted placeholder ever is: those
+    of typed text."""
+    left, _, right, _ = state["panel"]
+    top, bottom = state["filter"]
+    return sum(min(rgb) >= 0xc0 for rgb in image.crop((left + 14, top + 2, right - 14, bottom - 2)).getdata())
+
+
+def inked_columns(image, box):
+    """How many columns of `box` hold a pixel of text, as bright_pixels counts them."""
+    crop = image.crop(box)
+    return sum(any(min(crop.getpixel((x, y))) >= 125 for y in range(crop.height)) for x in range(crop.width))
+
+
+def rss_kib(pid):
+    """The process's resident memory, in KiB."""
+    return int(re.search(r"^VmRSS:\s+(\d+) kB$", Path(f"/proc/{pid}/status").read_text(), re.M)[1])
+
+
+def inspector_state(window, image):
+    """The open inspector's panel, the box of its text inside its edge, and how many of the panel's pixels are amber
+    or tinted; None while it is closed."""
+    if not scrimmed(window, image):
+        return None
+    center, y = window.width // 2, INSPECTOR_TOP + 11
+
+    def edge(x, y, dx, dy):
+        """The first point from (x, y) along (dx, dy) that is not the panel's fill."""
+        while 0 < x < window.width - 1 and 0 < y < window.height - 1 and match(image.getpixel((x, y)), "panel"):
+            x, y = x + dx, y + dy
+        return x, y
+
+    if not match(image.getpixel((center, y)), "panel"):
+        return None
+    left, right, top = edge(center, y, -1, 0)[0], edge(center, y, 1, 0)[0], edge(center, y, 0, -1)[1]
+    # Clear of the rounded corner and left of the panel's content.
+    bottom = edge(left + 11, y, 0, 1)[1]
+    for point in ((left, y), (right, y), (center, top), (left + 11, bottom)):
+        require(match(image.getpixel(point), "edge"), f"the inspector's edge at {point} is {image.getpixel(point)}")
+    require(abs((left + right + 1) / 2 - window.width / 2) <= 1.5 and
+            abs(right + 1 - left - min(INSPECTOR_WIDTH, window.width - 24)) <= 1 and
+            abs(top - INSPECTOR_TOP) <= 1 and bottom <= window.height - 12,
+            f"the inspector's panel spans {(left, top, right, bottom)}")
+    # Down a column 16 px in from the panel's left edge, the text's box is the one run of tile color 24 px or taller:
+    # one line of text and its padding at least.
+    runs, start = [], None
+    for row in range(top + 1, bottom + 1):
+        inside = match(image.getpixel((left + 16, row)), "body")
+        if inside and start is None:
+            start = row
+        elif not inside and start is not None:
+            if row - start >= 24:
+                runs.append((start, row))
+            start = None
+    require(len(runs) == 1, f"the inspector shows {len(runs)} text boxes: {runs}")
+    panel = (left, top, right + 1, bottom + 1)
+    # Its heading, left of how to close it.
+    title = bright_pixels(image, (left + 13, top + 12, right - 100, top + 34))
+    require(title >= 20, f"the inspector shows no title: {title} bright pixels")
+    return dict(panel=list(panel), text=[left + 14, runs[0][0], right - 13, runs[0][1]], title_ink=title,
+                amber=sum(match(rgb, "stale") for rgb in image.crop(panel).getdata()), tinted=tinted(image, panel))
+
+
+def copy_button(window, image):
+    """A point inside the open inspector's Copy button, the first in its footer: the run of raised gray up from the
+    panel's bottom padding, 6 px in from the button's left edge, clear of its rounded corners and of its label."""
+    state = inspector_state(window, image)
+    require(state is not None, "the inspector is closed")
+    left, bottom = state["panel"][0], state["panel"][3] - 1
+    x = left + 13 + 6
+    rows = [y for y in range(bottom - 14, bottom - 60, -1) if match(image.getpixel((x, y)), "header")]
+    require(len(rows) >= 12, f"no Copy button over the panel's bottom {bottom} at x={x}: {len(rows)} raised rows")
+    return x + 4, (rows[0] + rows[-1]) // 2
+
+
+def prove_find_inspect(box, viewer, easld, receipt, save):
+    """Find and the inspector on a private easld: `/` and Ctrl+F open Find over the board, typing narrows its rows, ↑/↓,
+    Tab and Ctrl+N move its cursor, and Enter, held down past X11's repeat, jumps to and selects one object only once
+    and opens nothing more. A held `/`, `i` or `b` opens Find, the inspector or the switcher once, and its repeats
+    neither type into it nor close it; let go while another window has the keyboard, the key acts again at its next
+    press once the viewer has the keyboard back, also when that press waits in the viewer's queue right behind the
+    keyboard's return. Keys let go while the viewer's thread is stopped come up all the same: `f` just before Ctrl, `/`
+    5 ms before it goes down again, and Space just before `x`, and so do `f`, `/`, `b` and Space when the keyboard
+    comes back from another window while the thread is stopped, right before them; Ctrl let go while `f` repeats types
+    none of them into Find, and `x` held there repeats. Held as the keyboard leaves and comes back, live or with its
+    return queued, `/`, Ctrl+F and `b` open their dialog once and type nothing into it, and Enter jumps once; so does `/`
+    held while Shift goes down, or once Caps Lock, Escape when the viewer started, is mapped back and tapped, or Shift
+    and the Caps Lock key are tapped under `caps:escape_shifted_capslock`; and Space held over a drag, behind `x` tapped,
+    pans the board, live or queued. Enter or `i` then inspects the selection, a double click
+    inspects an ask, and the inspector's text scrolls, copies onto the clipboard, follows a host edit, and shows the
+    object deleted. An ask that the host resizes to no width under the sheet stays live in it, neutral, and `i` closes
+    and opens it again. `A` takes an open ask to the Needs-you drawer, Esc closes each, the link's end closes Find, and
+    a board switch from the inspector closes it. On the 600-object board, the window's thread takes at most FIND_UI_MS
+    of CPU to open Find and for each key it types. The viewer sends nothing but events.subscribe, board.list and
+    board.get. On a board of its own, an ask that the host cancels and archives under the sheet still shows who asked
+    it, copies with its option and reason, and `A` does nothing. From a saved reply, a 21.8 MB note opens and copies
+    inside INSPECT_UI_MS each, and the clipboard gets its first COPY_BYTES; a long URL copies whole; a title far too
+    long for the heading leaves the text and Copy in view; a shape's text and an arrow's caption copy as written, byte
+    for byte, and so do a shape's text and an arrow's caption of nothing but spaces and line ends; a 32 KiB note under
+    a 48-byte title shows at most 32 KiB in all, its title counted, as the window narrows past where the heading holds
+    the title, widens, and narrows again; a note in two groups is found by each group's title and by both; an ask of
+    32 KiB says the sheet shows only the start, its state counted, at each width of TIMETABLE_WIDTHS and wide, and
+    copies whole; and an ask with a 3,000-line case, an ask with a case past COPY_BYTES, a group of 3,000 members, and
+    a 32 KiB note whose plain text is longer each open inside INSPECT_UI_MS, say the sheet shows only the start, and
+    copy all of it, or its first COPY_BYTES, cut on a character; an ask whose asker's name is 256 KiB opens inside
+    INSPECT_UI_MS, with the start of the name on one line. On a group of 599 members whose title is 128 KiB, Find
+    matches every member by that title, and opening it grows the viewer's resident memory by at most FIND_RSS_KIB from
+    the board as drawn once Home has taken the viewer's first key; and so on 599 cancelled asks that name one terminal
+    whose name is 128 KiB, which Find matches by the name, where Page Down twice and Page Up move its cursor FIND_PAGE
+    rows at a time, keeping it in view, and Enter selects the ask on its row. `go go` finds the overlapping match that
+    starts a word first, and Find takes each U+0301 typed into it inside FIND_UI_MS, though a title is `a` and 8,192
+    of them."""
+    endpoint, proxy = box.scratch / "easl.sock", box.scratch / "viewer.sock"
+    roots, boards = {}, {}
+    for name, cards in (("find", FIND_CARDS), ("perf", perf_cards())):
+        roots[name] = box.scratch / name
+        roots[name].mkdir()
+        boards[name] = seed(box.home, roots[name], cards)
+        box.identities[boards[name]] = f"<{name}>"
+    find_board, perf_board = boards["find"], boards["perf"]
+    with ExitStack() as stack:
+        stack.enter_context(box.daemon("easld", easld, endpoint))
+        require(rpc(endpoint, "system.ping") == {"version": 2, "app": "easl"}, "expected easld API v2")
+        for name, board in boards.items():
+            require(rpc(endpoint, "board.open", root=str(roots[name]))["board"] == board, f"easld did not open {name}")
+        perf_snapshot = rpc(endpoint, "board.get", board=perf_board)
+        display, viewer_env = software_display(box, stack)
+
+        def options(*names):
+            """Replace the keyboard's XKB options with `names`."""
+            result = box.run("setxkbmap", "-option", "", *(part for name in names for part in ("-option", name)),
+                             env=display)
+            require(result.returncode == 0, f"setxkbmap failed: {result.stderr.decode(errors='replace')}")
+
+        # The viewer starts with Caps Lock as Escape, which a step below maps back.
+        options("caps:escape")
+        wire = LiveWire(proxy, endpoint).start(box, stack)
+        stats = receipt["viewers"]["find-inspect"] = {"expected_failures": 1}
+        started = time.monotonic()
+        proc, log = stack.enter_context(box.child("viewer", viewer, "--socket", proxy, "--board", find_board,
+                                                  env=viewer_env))
+        window = Window(box, display, proc)
+        pid = proc.pid
+
+        def act(*args):
+            nonlocal started
+            started = time.monotonic()
+            window.xdo(*args)
+
+        def shot(name, check):
+            """`frame`, and if no capture passes `check` in time, the last one saved for review."""
+            try:
+                return frame(window, receipt, name, check, started)
+            except AssertionError:
+                window.capture().save(box.out / f"{name}-failed.png")
+                raise
+
+        def press(*keys):
+            act("key", "--delay", 20, *keys)
+
+        def typed(text):
+            act("type", "--delay", 25, text)
+
+        def requests():
+            return [payload for _, kind, payload in wire.records() if kind == "request"]
+
+        def loads(board):
+            return len(re.findall(rf"^board\.get loaded board={board} ", log.read_text(), re.M))
+
+        def board_view(name, selected=None, stale=False, offset=(0, 0)):
+            """Capture until no dialog is open and the canvas shows `selected`: no selection ring for None, one
+            centered on the canvas, or `offset` px from its center, for "centered", one (w, h) px and so centered for a
+            pair, or any for "any"."""
+            def check(image):
+                require(not scrimmed(window, image), "a dialog is open")
+                ring = canvas_outline(image, window.width, window.canvas_height)
+                if selected is None:
+                    require(ring is None, f"something is selected at {ring}")
+                else:
+                    require(ring is not None, "nothing is selected")
+                    left, top, right, bottom = ring
+                    if selected != "any":
+                        require(abs((left + right) / 2 - window.width / 2 - offset[0]) <= 2 and
+                                abs((top + bottom) / 2 - window.canvas_height / 2 - offset[1]) <= 2,
+                                f"the selection ring {ring} is not {offset} px from the canvas's center")
+                    if isinstance(selected, tuple):
+                        require(abs(right - left - selected[0]) <= 4 and abs(bottom - top - selected[1]) <= 4,
+                                f"the selection ring {ring} is not {selected[0]}×{selected[1]}")
+                return dict(ring=list(ring) if ring else None, **footer(window, image, stale))
+            return shot(name, check)
+
+        def finding(name, rows, focused=0, filtered=None):
+            """Capture until Find shows `rows` rows, or any number for None, with the cursor on row `focused`, on a
+            neutral panel, and with typed text in its filter if `filtered`, or none if it is False."""
+            def check(image):
+                state = switcher_state(window, image)
+                require(state is not None, "Find is closed")
+                require(rows is None or len(state["rows"]) == rows, f"{len(state['rows'])} rows, expected {rows}")
+                require(state["focused"] == focused, f"the cursor is on row {state['focused']}, expected {focused}")
+                panel = tuple(state["panel"])
+                require(tinted(image, panel) == 0, "Find's panel is tinted")
+                require(inspector_state(window, image) is None, "the inspector is open under Find")
+                ink = typed_ink(image, state)
+                require(filtered is None or (ink > 0) == filtered, f"Find's filter has {ink} pixels of typed text")
+                return dict(panel=state["panel"], field=state["filter"], rows=state["rows"], focused=state["focused"],
+                            typed_ink=ink)
+            return shot(name, check)
+
+        def listed(rows, filtered=None):
+            """The check of a switcher that lists `rows` boards, with typed text in its filter if `filtered`, or none
+            if it is False."""
+            def check(image):
+                state = switcher_state(window, image)
+                require(state is not None and len(state["rows"]) == rows, f"the switcher does not list {rows} boards")
+                ink = typed_ink(image, state)
+                require(filtered is None or (ink > 0) == filtered, f"the switcher's filter has {ink} pixels of typed text")
+                return dict(panel=state["panel"], rows=state["rows"], typed_ink=ink)
+            return check
+
+        def inspecting(name, amber=False, same_text=None, other_text=None):
+            """Capture until the inspector is open: with an amber notice if `amber`, else neutral, and its text box
+            showing as in `same_text`, or otherwise than in `other_text`, if given. Return the text box's pixels."""
+            def check(image):
+                state = inspector_state(window, image)
+                require(state is not None, "the inspector is closed")
+                if amber:
+                    require(state["amber"] >= 8, f"no amber notice: {state['amber']} amber pixels")
+                else:
+                    require(state["tinted"] == 0, f"the inspector's panel is tinted: {state['tinted']} pixels")
+                text = image.crop(tuple(state["text"]))
+                require(bright_pixels(image, tuple(state["text"])) >= 40, "the inspector's text box is empty")
+                if same_text is not None:
+                    # From its top: a notice above the box moves it down and makes it shorter, and the text that
+                    # reaches its padding is cut off where its end now is.
+                    w, h = min(text.width, same_text.width), min(text.height, same_text.height) - 10
+                    require(identical(text.crop((0, 0, w, h)), same_text.crop((0, 0, w, h))),
+                            "the inspector's text moved")
+                if other_text is not None:
+                    require(not identical(text, other_text), "the inspector's text did not change")
+                return dict(state, crop=text)
+            image = shot(name, lambda image: {key: value for key, value in check(image).items() if key != "crop"})
+            return check(image)["crop"]
+
+        def clipboard_bytes():
+            """The clipboard's bytes, as xclip reads them."""
+            return box.run("xclip", "-o", "-selection", "clipboard", env=display).stdout
+
+        def clipboard():
+            return clipboard_bytes().decode()
+
+        # Fitted on open: the far note is a speck, and nothing is selected.
+        until("the find board's first load", proc, lambda: require(loads(find_board) == 1, "not yet"))
+        board_view("find-01-fit")
+        # `/` lists every object; typing narrows to the far note, whose text alone holds the word.
+        press("slash")
+        finding("find-02-slash-lists-every-object", rows=len(FIND_CARDS))
+        typed("zebra")
+        finding("find-03-zebra", rows=1)
+        # Enter held past X11's repeat jumps once: to the far note at 100%, centered and selected, and its repeats
+        # neither inspect it nor reach the board.
+        act("keydown", "Return", "sleep", HOLD_S, "keyup", "Return")
+        board_view("find-04-held-enter-jumps-once", selected=(300, 200))
+        time.sleep(SETTLE_S)
+        board_view("find-05-and-opens-nothing-more", selected=(300, 200))
+        # Enter, pressed again, inspects the selection; Esc closes the inspector and keeps the selection.
+        press("Return")
+        inspecting("find-06-enter-inspects-the-far-note")
+        press("Escape")
+        board_view("find-07-escape-closes-the-inspector", selected=(300, 200))
+        # `/` held past X11's repeat opens Find once and types none of its repeats; pressed again, it types itself, which
+        # only the terminal's working directory holds.
+        act("keydown", "slash", "sleep", HOLD_S, "keyup", "slash")
+        finding("find-07a-held-slash-opens-find-once", rows=len(FIND_CARDS))
+        time.sleep(SETTLE_S)
+        finding("find-07b-and-types-none-of-its-repeats", rows=len(FIND_CARDS))
+        press("slash")
+        finding("find-07c-slash-again-types-itself", rows=1)
+        press("Escape")
+        # `i` held inspects the selection once, and its repeats leave the inspector open; pressed again, it closes it.
+        act("keydown", "i", "sleep", HOLD_S, "keyup", "i")
+        inspecting("find-07d-held-i-inspects-once")
+        time.sleep(SETTLE_S)
+        inspecting("find-07e-and-its-repeats-leave-it-open")
+        press("i")
+        board_view("find-07f-i-again-closes-it", selected=(300, 200))
+
+        # Another window takes the keyboard while `/`, `i` or `b` is held down in the viewer, and the key is let go
+        # there: X11 gives its release to the other window, so once the viewer has the keyboard back, the key acts at
+        # its next press, also when the viewer's thread is stopped while the keyboard comes back and the key goes down
+        # again, so that both wait in its queue, as the review found it.
+        other_reply = box.scratch / "other.ndjson"
+        other_reply.write_text(json.dumps(dict(id="easl-viewer-board", ok=True, result=dict(
+            board=OTHER_BOARD, root="/synthetic", revision=1, objects=OTHER_CARDS))) + "\n", encoding="utf-8")
+        other_proc, _ = stack.enter_context(box.child("other-viewer", viewer, "--reply", other_reply,
+                                                      "--board", OTHER_BOARD, env=viewer_env))
+        other = Window(box, display, other_proc)
+        window.xdo("windowraise", window.id, "windowfocus", "--sync", window.id)
+
+        def away(key):
+            """Hold `key` down in the viewer, give the keyboard to the other window, and let go of `key` there."""
+            act("keydown", key, "sleep", 0.3, "windowfocus", "--sync", other.id, "sleep", 0.3, "keyup", key,
+                "sleep", 0.1)
+
+        def back(key, paused=False):
+            """Give the keyboard back to the viewer and press `key`. With `paused`, the viewer's thread is stopped while
+            the keyboard comes back and `key` goes down, and goes on while `key` is still down."""
+            if not paused:
+                act("windowfocus", "--sync", window.id, "sleep", 0.1, "key", key)
+                return
+            os.kill(pid, signal.SIGSTOP)
+            try:
+                act("windowfocus", "--sync", window.id, "sleep", 0.1, "keydown", key, "sleep", 0.1)
+            finally:
+                os.kill(pid, signal.SIGCONT)
+            act("sleep", 0.2, "keyup", key)
+
+        away("slash")
+        back("slash")
+        finding("find-07g-slash-let-go-while-away-types-itself-pressed-again", rows=1, filtered=True)
+        press("Escape")
+        away("slash")
+        finding("find-07h-slash-held-before-away-opened-find", rows=len(FIND_CARDS), filtered=False)
+        back("slash", paused=True)
+        finding("find-07i-and-types-itself-pressed-again-behind-the-keyboards-return", rows=1, filtered=True)
+        press("Escape")
+        away("i")
+        inspecting("find-07j-i-held-before-away-inspects")
+        back("i", paused=True)
+        board_view("find-07k-and-closes-it-pressed-again-behind-the-keyboards-return", selected=(300, 200))
+        away("i")
+        back("i")
+        board_view("find-07l-i-let-go-while-away-closes-it-pressed-again", selected=(300, 200))
+
+        # As the review found it: of the keys that wait for the viewer's thread, which GPUI reads together, it dropped a
+        # release that another release followed, or that the same key's press followed within 20 ms. Let go while the
+        # thread is stopped, `f` 40 ms before Ctrl, after Ctrl+F opened Find, left Find taking `f` pressed again for a
+        # repeat of it; `/` let go and pressed again 5 ms later did the same; and Space let go just before `x` left the
+        # next click dragging the board. Each acts now. Ctrl let go while `f` repeats types none of them into Find, and
+        # `x` held in Find repeats into it.
+        def paused(*args):
+            """Run xdotool with `args` while the viewer's thread is stopped: what they send waits in its queue."""
+            os.kill(pid, signal.SIGSTOP)
+            try:
+                act(*args)
+            finally:
+                os.kill(pid, signal.SIGCONT)
+
+        def refocused(*args):
+            """Give the keyboard to the other window, then, while the viewer's thread is stopped, back to the viewer, and
+            run xdotool with `args`: the keyboard's return waits in its queue, and what `args` send right behind it."""
+            act("windowfocus", "--sync", other.id, "sleep", 0.2)
+            paused("windowfocus", "--sync", window.id, "sleep", 0.1, *args)
+
+        def held_across(key, name, check, way):
+            """Hold `key` down, give the keyboard to the other window and back while it repeats, with the viewer's thread
+            stopped while it comes back if `way` is "queued", and let `key` go: `check` the window then as `name`, and
+            again SETTLE_S later."""
+            act("keydown", key, "sleep", 0.3, "windowfocus", "--sync", other.id, "sleep", 0.3)
+            (paused if way == "queued" else act)("windowfocus", "--sync", window.id, "sleep", HOLD_S)
+            act("keyup", key)
+            check(name)
+            time.sleep(SETTLE_S)
+            check(f"{name}-settled")
+
+        act("keydown", "ctrl+f")
+        finding("find-07m-ctrl-f-held-opens-find", rows=len(FIND_CARDS), filtered=False)
+        paused("keyup", "f", "sleep", 0.04, "keyup", "ctrl")
+        act("sleep", 0.4, "key", "f")
+        finding("find-07n-f-let-go-just-before-ctrl-types-itself-pressed-again", rows=1, filtered=True)
+        press("Escape")
+        act("keydown", "slash")
+        finding("find-07o-slash-held-opens-find", rows=len(FIND_CARDS), filtered=False)
+        paused("keyup", "slash", "sleep", 0.005, "keydown", "slash")
+        act("sleep", 0.1, "keyup", "slash")
+        finding("find-07p-slash-let-go-and-pressed-again-5-ms-later-types-itself", rows=1, filtered=True)
+        press("Escape")
+        act("keydown", "ctrl+f", "sleep", 0.2, "keyup", "ctrl", "sleep", HOLD_S, "keyup", "f")
+        finding("find-07q-ctrl-let-go-while-f-repeats-opens-find", rows=len(FIND_CARDS), filtered=False)
+        time.sleep(SETTLE_S)
+        finding("find-07r-and-types-none-of-its-repeats", rows=len(FIND_CARDS), filtered=False)
+        press("x")
+        finding("find-07s-x-types-itself", rows=0, focused=None, filtered=True)
+        press("BackSpace")
+        act("keydown", "x", "sleep", HOLD_S, "keyup", "x")
+        quiet(proc)
+        finding("find-07t-x-held-repeats-into-find", rows=0, focused=None, filtered=True)
+        once, held = (receipt["frames"][name]["typed_ink"] for name in ("find-07s-x-types-itself",
+                                                                          "find-07t-x-held-repeats-into-find"))
+        require(held >= 3 * once, f"x held types {held} pixels into Find, and x once {once}")
+        press("Escape")
+        act("keydown", "space", "keydown", "x")
+        paused("keyup", "space", "keyup", "x")
+        act("mousemove", "--window", window.id, 20, 20, "click", 1)
+        board_view("find-07u-space-let-go-just-before-x-a-click-selects-nothing")
+        # As the review found it next: with the keyboard's return in the same queue, which GPUI reads together. `f` let go
+        # 40 ms before Ctrl, after Ctrl+F opened Find, left Find taking `f` pressed again for a repeat of it, and `/` let
+        # go and pressed again 5 ms later did the same. Each acts now, and Space comes up, let go 20 ms before `a` goes
+        # down, or just before `x` or Ctrl comes up, which left the next click dragging the board.
+        refocused("keydown", "ctrl+f", "keyup", "f", "sleep", 0.04, "keyup", "ctrl")
+        act("sleep", 0.4, "key", "f")
+        finding("find-07v-f-let-go-before-ctrl-behind-the-keyboards-return-types-itself-pressed-again", rows=1,
+                filtered=True)
+        press("Escape")
+        refocused("keydown", "slash", "keyup", "slash", "sleep", 0.005, "keydown", "slash")
+        act("sleep", 0.1, "keyup", "slash")
+        finding("find-07w-slash-let-go-and-pressed-again-behind-the-keyboards-return-types-itself", rows=1,
+                filtered=True)
+        press("Escape")
+        act("mousemove", "--window", window.id, window.width // 2, window.canvas_height // 2, "click", 1)
+        board_view("find-07x-a-click-selects-the-far-note", selected=(300, 200))
+        refocused("keydown", "space", "keyup", "space", "sleep", 0.02, "key", "a")
+        act("mousemove", "--window", window.id, 20, 20, "click", 1)
+        board_view("find-07y-space-let-go-before-a-behind-the-keyboards-return-a-click-selects-nothing")
+        act("mousemove", "--window", window.id, window.width // 2, window.canvas_height // 2, "click", 1)
+        board_view("find-07z-a-click-selects-the-far-note-again", selected=(300, 200))
+        refocused("keydown", "space", "keydown", "x", "keyup", "space", "keyup", "x")
+        act("mousemove", "--window", window.id, 20, 20, "click", 1)
+        board_view("find-07za-space-let-go-before-x-behind-the-keyboards-return-a-click-selects-nothing")
+        act("mousemove", "--window", window.id, window.width // 2, window.canvas_height // 2, "click", 1)
+        board_view("find-07zb-a-click-selects-the-far-note-once-more", selected=(300, 200))
+        refocused("keydown", "space", "keydown", "ctrl", "keyup", "space", "keyup", "ctrl")
+        act("mousemove", "--window", window.id, 20, 20, "click", 1)
+        board_view("find-07zc-space-let-go-before-ctrl-behind-the-keyboards-return-a-click-selects-nothing")
+
+        # As the review found it next. A key held down as the keyboard leaves and comes back is down still, and X11
+        # repeats it into the viewer once back, but the viewer took its first repeat there for a press: `/` and Ctrl+F
+        # opened Find, then typed into it, and Enter, which had jumped from Find, inspected what it jumped to. X11 reports
+        # the keys down as the keyboard comes back, and each acts once now, live or with the keyboard's return queued
+        # behind the viewer's stopped thread; and so does `/` held while Shift goes down, though its repeats are `?`.
+        def find_open(name):
+            finding(name, rows=len(FIND_CARDS), filtered=False)
+
+        for way in ("live", "queued"):
+            held_across("slash", f"find-07zd-slash-held-as-the-keyboard-leaves-and-comes-back-{way}", find_open, way)
+            press("Escape")
+            held_across("ctrl+f", f"find-07ze-ctrl-f-held-as-the-keyboard-leaves-and-comes-back-{way}", find_open, way)
+            press("Escape", "slash")
+            typed("zebra")
+            finding(f"find-07zf-zebra-{way}", rows=1)
+            held_across("Return", f"find-07zg-enter-held-as-the-keyboard-leaves-and-comes-back-jumps-once-{way}",
+                        lambda name: board_view(name, selected=(300, 200)), way)
+        act("keydown", "slash", "sleep", 0.15, "keydown", "shift", "sleep", HOLD_S, "keyup", "slash", "keyup", "shift")
+        find_open("find-07zh-slash-held-with-shift-pressed-before-it-repeats-opens-find-once")
+        time.sleep(SETTLE_S)
+        find_open("find-07zi-and-types-none-of-its-repeats")
+        press("Escape")
+
+        # As the review found it next: the viewer told a modifier, whose press GPUI reports as no key-down event, by the
+        # keysym that its key types alone, as the server mapped keys when the viewer started. It started with Caps Lock as
+        # Escape, and once Caps Lock was Caps Lock again, a tap of it put the record a press ahead of GPUI's key-down
+        # events, as Shift and Caps Lock did with `caps:escape_shifted_capslock`, where Caps Lock alone is Escape: `/`
+        # held after either typed its repeats into Find. The record reads the keymap anew when it changes, and tells a
+        # modifier as GPUI does, by the keysym at the level that the modifiers down, latched and locked pick.
+        options()
+        press("Caps_Lock")
+        act("keydown", "slash", "sleep", HOLD_S, "keyup", "slash")
+        find_open("find-07zj-caps-lock-mapped-anew-and-tapped-then-slash-held-opens-find-once")
+        press("Escape", "Caps_Lock")
+        options("caps:escape_shifted_capslock")
+        # Shift and the Caps Lock key, whose keysym alone is Escape then: Caps Lock.
+        act("keydown", "shift", "key", "66", "keyup", "shift")
+        act("keydown", "slash", "sleep", HOLD_S, "keyup", "slash")
+        find_open("find-07zk-shift-and-the-caps-lock-key-then-slash-held-opens-find-once")
+        press("Escape")
+        act("keydown", "shift", "key", "66", "keyup", "shift")
+        options()
+
+        # As the review found it next: Space held over a drag, behind `x` tapped, came up with `x` when all of it waited
+        # behind the viewer's stopped thread, before the click, which then selected instead of panning. The record has
+        # the click too now, and a release after it waits for it. Live, then queued, each drag pans the far note by
+        # (85, 35) px, there and back.
+        x, y = window.width // 2, window.canvas_height // 2
+        act("mousemove", "--window", window.id, x, y, "click", 1)
+        board_view("find-07zl-a-click-selects-the-far-note", selected=(300, 200))
+
+        def drag(dx, dy):
+            """Space down, `x` tapped, a drag by (dx, dy) from the canvas's center, and Space up."""
+            return ("mousemove", "--window", window.id, x, y, "keydown", "space", "keydown", "x", "keyup", "x",
+                    "mousedown", 1, "mousemove", "--window", window.id, x + dx, y + dy, "mouseup", 1, "keyup", "space")
+
+        act(*drag(85, 35))
+        board_view("find-07zm-space-held-over-a-drag-behind-x-pans", selected=(300, 200), offset=(85, 35))
+        act("mousemove", "--window", window.id, x, y)
+        paused(*drag(-85, -35)[5:])
+        board_view("find-07zn-and-so-behind-the-viewers-stopped-thread", selected=(300, 200))
+
+        # Ctrl+F: "release" names the group, which comes first, then its members by reading order.
+        press("ctrl+f")
+        finding("find-08-ctrl-f", rows=len(FIND_CARDS))
+        typed("release")
+        finding("find-09-release", rows=4)
+        for step, (key, row) in enumerate((("Down", 1), ("Tab", 2), ("shift+Tab", 1), ("Up", 0), ("ctrl+n", 1))):
+            press(key)
+            finding(f"find-10{'abcde'[step]}-{key.replace('+', '-').lower()}", rows=4, focused=row)
+        press("Return")
+        board_view("find-11-enter-jumps-to-the-checklist", selected=(300, 360))
+
+        # `i` inspects it: its 49 lines scroll, from the top to the end and back.
+        press("i")
+        top = inspecting("find-12-i-inspects-the-checklist")
+        press("Down", "Down", "Down")
+        inspecting("find-13-down-scrolls", other_text=top)
+        press("End")
+        end = inspecting("find-14-end", other_text=top)
+        press("End")
+        inspecting("find-15-end-again-stays", same_text=end)
+        press("Home")
+        inspecting("find-16-home", same_text=top)
+        # C copies the note's Markdown whole, through the clipboard that GPUI serves off the window's thread.
+        press("c")
+        until("the copied note on the clipboard", proc, lambda: require(clipboard() == FIND_NOTE, "not yet"))
+        # The host edits the note under the inspector, which follows it, then deletes it, which it shows in amber.
+        checklist = object_on(endpoint, find_board, "obj_checklist")
+        rpc(endpoint, "object.update", id="obj_checklist", rev=checklist["rev"],
+            props={"markdown": FIND_NOTE.replace("# Deploy", "# Deploy today")})
+        edited = inspecting("find-17-a-host-edit-shows", other_text=top)
+        require(rpc(endpoint, "object.delete", id="obj_checklist") == {}, "easld did not delete the checklist")
+        started = time.monotonic()
+        inspecting("find-18-deleted-shows-in-amber", amber=True, same_text=edited)
+        press("Escape")
+        board_view("find-19-escape-with-nothing-selected")
+
+        # Find the ask, then double click it: the inspector offers its answer, and A takes it to the drawer, where the
+        # recommended option is picked and nothing is sent.
+        press("slash")
+        typed("ship")
+        finding("find-20-ship", rows=1)
+        press("Return")
+        board_view("find-21-enter-jumps-to-the-ask", selected=(300, 176))
+        act("mousemove", "--window", window.id, window.width // 2, window.canvas_height // 2,
+            "click", "--repeat", 2, "--delay", DOUBLE_CLICK_MS, 1)
+        inspecting("find-22-double-click-inspects-the-ask")
+        press("a")
+
+        def drawer_answering(image):
+            state = drawer_state(window, image)
+            require(state is not None, "the drawer is closed")
+            require(state["focused"] == 0 and state["selected"] == [0], f"the ask is not highlighted: {state}")
+            # An option that the answer picks is ringed, where the recommended one is ringed in accent until then.
+            top, end = state["rows"][0]
+            ringed = sum(match(image.getpixel((window.width - 300 + 21, y)), "ring") for y in range(top, end))
+            require(ringed >= 10, f"A did not pick an option: {ringed} ringed pixels")
+            require(not scrimmed(window, image), "a dialog is open")
+            return dict(focused=state["focused"], selected=state["selected"])
+
+        shot("find-23-a-answers-in-the-drawer", drawer_answering)
+        press("Escape", "Escape")
+        board_view("find-24-escape-twice-closes-the-drawer", selected="any")
+        require("object.update" not in {request["method"] for request in requests()}, "the viewer sent an answer")
+
+        # As the review found it: the host resizes the inspected ask to no width, which leaves it on the board, open, at
+        # a new revision, with nothing to draw. The sheet follows it, neutral, without saying it is deleted, and `i`
+        # closes it and, the ask still selected, opens it again as it is. With its width back, it shows selected.
+        def sheet_head(image):
+            """The open inspector's state, and its lines above its text box: its heading, what the object is, and any
+            notice."""
+            state = inspector_state(window, image)
+            require(state is not None, "the inspector is closed")
+            left, top, right, _ = state["panel"]
+            return state, image.crop((left + 13, top + 2, right - 13, state["text"][1] - 2))
+
+        def live_ask(name, other_head=None, same_head=None):
+            """Capture until the inspector is open and neutral, its lines above its text box showing otherwise than in
+            `other_head`, or as in `same_head`, if given. Return those lines' pixels."""
+            def check(image):
+                state, head = sheet_head(image)
+                require(state["amber"] == 0 and state["tinted"] == 0,
+                        f"the sheet is not neutral: {state['amber']} amber and {state['tinted']} tinted pixels")
+                require(other_head is None or not identical(head, other_head), "the sheet did not follow the ask")
+                require(same_head is None or identical(head, same_head), "the sheet shows the ask otherwise")
+                return state
+            return sheet_head(shot(name, check))[1]
+
+        press("i")
+        head = live_ask("find-24a-i-inspects-the-selected-ask")
+        ship = object_on(endpoint, find_board, "obj_ship")
+        rpc(endpoint, "object.update", id="obj_ship", rev=ship["rev"], frame=dict(w=0))
+        flat = object_on(endpoint, find_board, "obj_ship")
+        require(flat["rev"] == ship["rev"] + 1 and flat["frame"]["w"] == 0 and flat["props"]["status"] == "open",
+                f"easld did not keep the resized ask open on the board: {box.normalize(json.dumps(flat))}")
+        started = time.monotonic()
+        flat_head = live_ask("find-24b-the-sheet-follows-the-ask-resized-to-no-width", other_head=head)
+        press("i")
+        board_view("find-24c-i-closes-it")
+        press("i")
+        live_ask("find-24d-i-opens-it-again", same_head=flat_head)
+        press("Escape")
+        rpc(endpoint, "object.update", id="obj_ship", rev=flat["rev"], frame=dict(w=ship["frame"]["w"]))
+        started = time.monotonic()
+        board_view("find-24e-its-width-back-it-shows-selected", selected="any")
+
+        # The link ends with Find open: Find closes, and the view stays, stale, until R.
+        press("slash")
+        finding("find-25-find-before-the-link-ends", rows=len(FIND_CARDS) - 1)
+        started = time.monotonic()
+        wire.disconnect()
+        board_view("find-26-the-links-end-closes-find", selected="any", stale=True)
+        press("r")
+        until("the find board after R", proc, lambda: require(loads(find_board) >= 2, "not yet"))
+        board_view("find-27-r-reconnects", selected="any")
+
+        # A board switch from the inspector closes it.
+        press("slash")
+        typed("builder")
+        finding("find-28-builder", rows=2)
+        press("Return")
+        board_view("find-29-the-builder", selected=(300, 160))
+        press("i")
+        inspecting("find-30-i-inspects-the-builder")
+        # `b` held opens the switcher once, and types none of its repeats into its filter.
+        act("keydown", "b", "sleep", HOLD_S, "keyup", "b")
+        shot("find-31-held-b-opens-the-switcher-over-the-inspector", listed(2))
+        time.sleep(SETTLE_S)
+        shot("find-31a-and-types-none-of-its-repeats", listed(2, filtered=False))
+        # Let go while another window has the keyboard, its next press once back types itself, which every board's ID
+        # holds, also behind the keyboard's return while the viewer's thread is stopped.
+        press("Escape")
+        away("b")
+        shot("find-31b-b-held-before-away-opens-the-switcher", listed(2, filtered=False))
+        back("b", paused=True)
+        shot("find-31c-and-types-itself-pressed-again-behind-the-keyboards-return", listed(2, filtered=True))
+        press("BackSpace", "Escape")
+        away("b")
+        back("b")
+        shot("find-31d-b-let-go-while-away-types-itself-pressed-again", listed(2, filtered=True))
+        press("BackSpace", "Escape")
+        refocused("keydown", "b", "keyup", "b", "sleep", 0.005, "keydown", "b")
+        act("sleep", 0.1, "keyup", "b")
+        shot("find-31e-b-let-go-and-pressed-again-behind-the-keyboards-return-types-itself", listed(2, filtered=True))
+        press("BackSpace")
+        shot("find-31f-backspace-empties-the-filter", listed(2, filtered=False))
+        # As the review found it next, `b` held as the keyboard leaves and comes back typed its repeats once back into the
+        # switcher that it had opened: it opens it once, live or queued.
+        for way in ("live", "queued"):
+            press("Escape")
+            held_across("b", f"find-31g-b-held-as-the-keyboard-leaves-and-comes-back-{way}",
+                        lambda name: shot(name, listed(2, filtered=False)), way)
+        box.stop(other_proc)
+        typed("perf")
+        shot("find-32-perf", listed(1))
+        press("Return")
+        layout = PerfBoard(perf_snapshot["objects"])
+
+        def switched():
+            require(loads(perf_board) == 1, "the perf board has not loaded")
+            image = layout.check(window, layout.fit(window))
+            require(not scrimmed(window, image), "a dialog is open")
+            return image
+
+        until("find-33-the-switch-closes-the-inspector", proc, switched).save(
+            box.out / "find-33-the-switch-closes-the-inspector.png")
+        receipt["frames"]["find-33-the-switch-closes-the-inspector"] = dict(
+            first_verified_capture_ms=elapsed(started), camera=layout.fit(window))
+
+        # On the 600-object board, fitted with every tile in view: what the window's thread takes to open Find and
+        # for each key typed into it, each until the viewer is idle again.
+        quiet(proc)
+        before = ui_cpu_ms(pid)
+        press("slash")
+        quiet(proc)
+        opened = round(ui_cpu_ms(pid) - before, 1)
+        keys = []
+        for key in FIND_QUERY:
+            before = ui_cpu_ms(pid)
+            press(key)
+            quiet(proc)
+            keys.append(round(ui_cpu_ms(pid) - before, 1))
+        matching = sum(FIND_QUERY in o["props"].get("title", "").lower() for o in perf_snapshot["objects"])
+        finding("find-34-glyph-on-600-objects", rows=None)
+        require(max([opened, *keys]) <= FIND_UI_MS,
+                f"Find took {opened} ms of the window thread's CPU to open and {keys} ms for its keys, over {FIND_UI_MS}")
+        press("Return")
+        board_view("find-35-enter-jumps-on-600-objects", selected="centered")
+        window.quit()
+
+        # The viewer only read, over the link it made and the one R made, and changed no board.
+        methods = [request["method"] for request in requests()]
+        require(set(methods) <= FIND_READS, f"the viewer sent more than reads: {sorted(set(methods))}")
+        require(methods.count("events.subscribe") == 2, f"the viewer subscribed {methods.count('events.subscribe')} times")
+        ship = object_on(endpoint, find_board, "obj_ship")["props"]
+        require(ship["status"] == "open" and "answer" not in ship, f"the viewer changed the ask: {ship}")
+        require(rpc(endpoint, "board.get", board=perf_board) == perf_snapshot, "the viewer changed the perf board")
+        _, failures = status(log, stats)
+        require(len(failures) == 1 and failures[0].startswith("board stream failed:"),
+                f"unexpected viewer diagnostics: {failures}")
+
+        # As the review found it: once the host cancelled and archived an ask under the sheet, the sheet lost who asked
+        # it, and Copy took only its question, though board.get still had its asker, option and reason. On a board of
+        # its own, opened now, a viewer straight on easld inspects the open ask: its heading, what it is, where, and who
+        # asks it. The host cancels it, then archives it, and the sheet follows each, still neutral and naming who
+        # asked it; Copy takes the question, the option and its reason; and `A` neither takes it to Needs you nor
+        # closes the sheet, as the ask no longer waits on the user. The viewer changes nothing on the host.
+        roots["ticket"] = box.scratch / "ticket"
+        roots["ticket"].mkdir()
+        ticket_board = boards["ticket"] = seed(box.home, roots["ticket"], TICKET_CARDS)
+        box.identities[ticket_board] = "<ticket>"
+        require(rpc(endpoint, "board.open", root=str(roots["ticket"]))["board"] == ticket_board,
+                "easld did not open the ticket board")
+        ticket_stats = receipt["viewers"]["find-inspect-ticket"] = {"expected_failures": 0}
+        started = time.monotonic()
+        proc, log = stack.enter_context(box.child("ticket-viewer", viewer, "--socket", endpoint, "--board",
+                                                  ticket_board, env=viewer_env))
+        window = Window(box, display, proc)
+        pid = proc.pid
+        until("the ticket board's first load", proc, lambda: require(loads(ticket_board) == 1, "not yet"))
+        board_view("find-80-the-ticket-board")
+        press("slash")
+        typed("timetable")
+        finding("find-81-timetable", rows=1)
+        press("Return")
+        board_view("find-82-the-ticket", selected="centered")
+        press("i")
+
+        def asked_by(name):
+            """Capture until the inspector shows, above its neutral text, its heading, what the object is, where, and
+            who asks it: four lines."""
+            def check(image):
+                state = inspector_state(window, image)
+                require(state is not None and state["tinted"] == 0, "no neutral inspector")
+                above = sheet_lines(image, state)
+                require(above == 4, f"the sheet shows {above} lines above its text, not 4")
+                return dict(state, lines_above_text=above)
+            return shot(name, check)
+
+        asked_by("find-83-i-inspects-the-open-ticket")
+        ticket = object_on(endpoint, ticket_board, "obj_ticket")
+        for step, (props, state) in enumerate(((dict(status="cancelled"), "cancelled"),
+                                               (dict(archived=True), "archived"))):
+            started = time.monotonic()
+            ticket = rpc(endpoint, "object.update", id="obj_ticket", rev=ticket["rev"], props=props)["object"]
+            revision = rpc(endpoint, "board.get", board=ticket_board)["revision"]
+            until(f"the viewer loads the {state} ticket", proc, lambda: require(
+                f"board.get loaded board={ticket_board} revision={revision} " in log.read_text(), "not yet"))
+            asked_by(f"find-8{4 + step}-the-{state}-ticket-names-who-asked-it")
+        require(ticket["props"]["status"] == "cancelled" and ticket["props"]["archived"] is True,
+                f"easld did not cancel and archive the ticket: {ticket['props']}")
+        press("c")
+        until("the closed ticket on the clipboard", proc, lambda: require(clipboard() == TICKET_COPY, "not yet"))
+        press("a")
+        quiet(proc)
+        asked_by("find-86-a-does-not-answer-the-closed-ticket")
+        press("Escape")
+        board_view("find-87-the-ticket-closed")
+        window.quit()
+        kept = object_on(endpoint, ticket_board, "obj_ticket")
+        require((kept["rev"], kept["props"]) == (ticket["rev"], ticket["props"]), "the viewer changed the closed ticket")
+        _, failures = status(log, ticket_stats)
+        require(not failures, f"unexpected viewer diagnostics: {failures}")
+
+        # A saved reply, read from a file: the 21.8 MB note opens and copies inside INSPECT_UI_MS of the window thread's
+        # CPU each, and the clipboard gets its first COPY_BYTES whole, as the sheet says. GPUI's clipboard still copies
+        # afterwards: a URL longer than a tile's line, whole. A title too long for the heading leaves the text, which
+        # scrolls, and Copy in view, and Copy takes a click. Its two-byte characters are written as UTF-8, so that the
+        # reply stays inside the 32 MiB a viewer reads.
+        saved = box.scratch / "saved.ndjson"
+        saved.write_text(json.dumps(dict(id="easl-viewer-board", ok=True, result=dict(
+            board=SAVED_BOARD, root="/synthetic", revision=1, objects=SAVED_CARDS)), ensure_ascii=False) + "\n",
+            encoding="utf-8")
+        require(saved.stat().st_size < 32 * 1024 * 1024, f"the saved reply is {saved.stat().st_size} bytes")
+        saved_stats = receipt["viewers"]["find-inspect-saved"] = {"expected_failures": 0}
+        started = time.monotonic()
+        proc, log = stack.enter_context(box.child("saved-viewer", viewer, "--reply", saved, "--board", SAVED_BOARD,
+                                                  env=viewer_env))
+        window = Window(box, display, proc)
+        pid = proc.pid
+
+        def saved_board(image):
+            headers = sum(match(rgb, "header") for rgb in image.crop((0, 0, window.width, window.canvas_height))
+                          .reduce(4).getdata())
+            require(headers >= 200, f"the saved board shows {headers} sampled header pixels")
+            return dict(header_samples=headers, **footer(window, image))
+
+        shot("find-36-a-saved-reply", saved_board)
+        press("slash")
+        typed("saved reply")
+        finding("find-37-saved-reply", rows=1)
+        press("Return")
+        board_view("find-38-the-saved-reply", selected="centered")
+        quiet(proc)
+        before = ui_cpu_ms(pid)
+        press("i")
+        quiet(proc)
+        inspect_ms = {"open": round(ui_cpu_ms(pid) - before, 1)}
+        inspecting("find-39-i-inspects-21-8-mb")
+        quiet(proc)
+        before = ui_cpu_ms(pid)
+        copied = time.monotonic()
+        press("c")
+        quiet(proc)
+        inspect_ms["copy"] = round(ui_cpu_ms(pid) - before, 1)
+        until("the first COPY_BYTES of the 21.8 MB note on the clipboard", proc,
+              lambda: require(clipboard() == SAVED_NOTE[:COPY_BYTES], "not yet"))
+        clipboard_ms = elapsed(copied)
+        require(max(inspect_ms.values()) <= INSPECT_UI_MS,
+                f"the window's thread took {inspect_ms} ms to inspect and copy 21.8 MB, over {INSPECT_UI_MS}")
+        inspecting("find-39a-c-copies-its-first-4-mib")
+        press("Escape")
+
+        press("slash")
+        typed("long link")
+        finding("find-40-long-link", rows=1)
+        press("Return")
+        board_view("find-41-the-long-link", selected="centered")
+        press("i")
+        inspecting("find-42-i-inspects-the-long-link")
+        press("c")
+        until("the whole URL on the clipboard", proc, lambda: require(clipboard() == SAVED_URL, "not yet"))
+        press("Escape")
+
+        press("slash")
+        typed("heading word")
+        finding("find-43-heading-word", rows=1)
+        press("Return")
+        board_view("find-44-the-long-title", selected="centered")
+        press("i")
+        top = inspecting("find-45-a-long-title-keeps-the-text-and-copy-in-view")
+        left, top_edge, right, bottom = inspector_state(window, window.capture())["text"]
+        act("mousemove", "--window", window.id, (left + right) // 2, (top_edge + bottom) // 2,
+            "click", "--repeat", 3, "--delay", 30, 5)
+        inspecting("find-46-the-wheel-scrolls-its-text", other_text=top)
+        copy = copy_button(window, window.capture())
+        act("mousemove", "--window", window.id, *copy, "click", 1)
+        until("the note under the long title on the clipboard", proc,
+              lambda: require(clipboard() == SAVED_HEADING_NOTE, "not yet"))
+        inspecting("find-47-a-click-on-copy-copies")
+        press("Escape")
+
+        # Copy takes a shape's text and an arrow's caption as written, which their tiles trim: their indentation, blank
+        # line, CRLF line ends, and line end last, and also text of nothing but those, which the sheet shows as none.
+        for step, (name, text) in enumerate((("written_shape", WRITTEN), ("written_arrow", WRITTEN),
+                                              ("blank_shape", BLANK), ("blank_arrow", BLANK))):
+            label = name.replace("_", "-")
+            press("slash")
+            typed(f"obj_{name}")
+            finding(f"find-48{'abcd'[step]}-the-{label}", rows=1)
+            press("Return", "i")
+            inspecting(f"find-49{'abcd'[step]}-i-inspects-the-{label}")
+            press("c")
+            until(f"the {label}'s text as written on the clipboard", proc,
+                  lambda: require(clipboard_bytes() == text.encode(), "not yet"))
+            press("Escape")
+
+        # As the review found it: in a window NARROW_WIDTH px wide, a title of 48 bytes, which the heading's two lines
+        # no longer hold, showed above all of a 32 KiB note, 32,816 bytes in all. Wide, the heading holds the title, and
+        # the text box shows the whole note, down to its last line of 64 Ms. Narrow, the box shows the title above the
+        # text and counts it toward the 32 KiB it shows, so that the Ms go: at most 48 + 32,703 bytes. So it goes as the
+        # window narrows, widens and narrows again, and Copy takes the whole note at any width.
+        def resize(name, width):
+            """Make the window `width` px wide, and capture until the open inspector's panel fits it, laid out anew."""
+            window.xdo("windowsize", "--sync", window.id, width, window.height)
+            window.width = width
+            geometry = window.xdo("getwindowgeometry", "--shell", window.id)
+            require(int(re.search(rb"^WIDTH=(\d+)$", geometry, re.M)[1]) == width,
+                    f"the viewer window did not take a width of {width}")
+
+            def fits(image):
+                state = inspector_state(window, image)
+                require(state is not None, "the inspector is closed")
+                return dict(panel=state["panel"])
+
+            shot(name, fits)
+
+        def text_ends(step, titled):
+            """Home, then End, in the open inspector: its text box shows the title above the text at its top if
+            `titled`, else a line of the note, and the note's Ms at its bottom unless `titled`. Return how many columns
+            of the box's first line, and of its last two, hold text."""
+            seen = {}
+            for key, end, shows in (("Home", "top", titled), ("End", "bottom", not titled)):
+                press(key)
+
+                def check(image):
+                    state = inspector_state(window, image)
+                    require(state is not None and state["tinted"] == 0, "no neutral inspector")
+                    left, top, right, bottom = state["text"]
+                    # Inside the box's 8 px padding.
+                    lines = (left, top + 8, right, top + 26) if end == "top" else (left, bottom - 44, right, bottom - 8)
+                    columns = inked_columns(image, lines)
+                    require(columns >= 100 if shows else columns <= 20,
+                            f"{window.width} px wide, {columns} columns of the text box's {end} hold text")
+                    return dict(state, columns=columns)
+
+                seen[end] = check(shot(f"{step}-{key.lower()}", check))["columns"]
+            return seen
+
+        wide = window.width
+        press("slash")
+        typed("narrow")
+        finding("find-50-narrow", rows=1)
+        press("Return")
+        board_view("find-50a-the-narrow-note", selected="centered")
+        press("i")
+        narrow = [dict(width=wide, **text_ends("find-51-wide", titled=False))]
+        for step, width in enumerate((NARROW_WIDTH, wide, NARROW_WIDTH)):
+            name = f"find-5{2 + step}-{'narrow' if width == NARROW_WIDTH else 'wide'}"
+            resize(f"{name}-{width}-px", width)
+            narrow.append(dict(width=width, **text_ends(name, titled=width == NARROW_WIDTH)))
+        press("c")
+        until("the narrow note on the clipboard", proc, lambda: require(clipboard() == NARROW_NOTE, "not yet"))
+        resize(f"find-54c-wide-again-{wide}-px", wide)
+        press("Escape")
+
+        # As the review found it: Amberlane and Cobaltlane both list Mooring, which Find matched by the first group that
+        # listed it only. Each of LANE_QUERIES lists Mooring alone, by each group's title and by both at once, and Enter
+        # jumps to it. Home then fits the board again, so that no tile lies under where the next capture looks for
+        # the inspector's panel.
+        for step, query in enumerate(LANE_QUERIES):
+            press("slash")
+            typed(query)
+            finding(f"find-64{'abc'[step]}-{query.replace(' ', '-')}", rows=1)
+            press("Return")
+            board_view(f"find-65{'abc'[step]}-{query.replace(' ', '-')}-jumps-to-mooring", selected="centered")
+            press("Home")
+
+        # As the review found it: under an ask of 32,768 bytes, its question, its recommended option and the case for it,
+        # the sheet showed the ask's state, 38 bytes more, and did not say that it showed only the start. The sheet
+        # counts the state toward the 32 KiB it shows: wide, at each of TIMETABLE_WIDTHS px wide, and wide again, it
+        # says above its text that it shows only the start, under its heading, what the ask is, where, and who asks it,
+        # and End shows the state on the last line of its text. Copy takes all 32,768 bytes.
+        press("slash")
+        typed("timetable")
+        finding("find-66-timetable", rows=1)
+        press("Return", "i")
+        timetable = []
+        for step, width in enumerate((wide, *TIMETABLE_WIDTHS, wide)):
+            if width != window.width:
+                resize(f"find-67{'abcde'[step]}-timetable-{width}-px", width)
+            press("End")
+
+            def says_and_ends_on_its_state(image):
+                state = inspector_state(window, image)
+                require(state is not None and state["tinted"] == 0, "no neutral inspector")
+                above = sheet_lines(image, state)
+                require(above == 5, f"{window.width} px wide, the sheet shows {above} lines above its text, not 5")
+                left, _, right, bottom = state["text"]
+                # Inside the box's 8 px padding: its last line.
+                columns = inked_columns(image, (left, bottom - 26, right, bottom - 8))
+                require(columns >= 40, f"{window.width} px wide, the text box's last line has {columns} columns of text")
+                return dict(state, lines_above_text=above, last_line_columns=columns)
+
+            seen = says_and_ends_on_its_state(shot(f"find-68{'abcde'[step]}-timetable-end-{width}-px",
+                                                   says_and_ends_on_its_state))
+            timetable.append(dict(width=width, lines_above_text=seen["lines_above_text"],
+                                  last_line_columns=seen["last_line_columns"]))
+        press("c")
+        until("the whole timetable ask on the clipboard", proc,
+              lambda: require(clipboard_bytes() == TIMETABLE_COPY.encode(), "not yet"))
+        press("Escape")
+
+        # The sheet lays out the first 32 KiB of all it shows, options and members too, and says so. An ask whose
+        # option's case is a 3,000-line log, as the review found it, and a group of 3,000 members open inside
+        # INSPECT_UI_MS and copy whole; an ask whose case passes COPY_BYTES copies its first COPY_BYTES, cut on a
+        # character. A note of 32 KiB whose plain text is 54,599 bytes shows its first 32 KiB, and says so. Above its
+        # text, the sheet shows its heading, what the object is, and the notice. An ask whose asker's name is 256 KiB
+        # opens inside INSPECT_UI_MS too, with the start of the name on one line.
+        vast = VAST_COPY.encode()
+        cut = next(end for end in range(COPY_BYTES, 0, -1) if vast[end] & 0xc0 != 0x80)
+        heavy = {}
+        for step, (name, query, lines, whole, says) in enumerate((
+                ("log-ask", "build log", 5, LOG_COPY.encode(), "says-it-shows-the-start"),
+                ("vast-ask", "vast log", 5, vast[:cut], "says-it-shows-the-start"),
+                ("tabbed-note", "tabbed code", 4, TABBED_NOTE.encode(), "says-it-shows-the-start"),
+                ("named-ask", "obj_named_ask", 4, NAMED_COPY.encode(), "shows-the-start-of-who-asks"),
+                ("crowd", "crowd", 4, "\n".join(CROWD).encode(), "says-it-shows-the-start"))):
+            press("slash")
+            typed(query)
+            finding(f"find-5{5 + step}-{name}", rows=1)
+            press("Return")
+            quiet(proc)
+            before = ui_cpu_ms(pid)
+            press("i")
+            quiet(proc)
+            heavy[name] = round(ui_cpu_ms(pid) - before, 1)
+
+            def lines_above_its_text(image):
+                state = inspector_state(window, image)
+                require(state is not None and state["tinted"] == 0, "no neutral inspector")
+                above = sheet_lines(image, state)
+                require(above == lines, f"the sheet shows {above} lines above its text, not {lines}")
+                return dict(state, lines_above_text=above)
+
+            shot(f"find-5{5 + step}a-i-inspects-the-{name}-and-{says}", lines_above_its_text)
+            press("c")
+            until(f"the {name}'s copy on the clipboard", proc, lambda: require(clipboard_bytes() == whole, "not yet"))
+            press("Escape")
+        require(max(heavy.values()) <= INSPECT_UI_MS,
+                f"the window's thread took {heavy} ms to inspect the asks, the group and the note, over {INSPECT_UI_MS}")
+        window.quit()
+        _, failures = status(log, saved_stats)
+        require(not failures, f"unexpected viewer diagnostics: {failures}")
+
+        # On a group of 599 members whose title is 128 KiB, Find holds the title once: the viewer's resident memory grows
+        # by at most FIND_RSS_KIB as Find opens and as the title's last word matches the group and every member, and the
+        # window's thread takes at most FIND_UI_MS of CPU to open Find and for each key. Enter on the second row jumps to
+        # a member.
+        convoy = box.scratch / "convoy.ndjson"
+        convoy.write_text(json.dumps(dict(id="easl-viewer-board", ok=True, result=dict(
+            board=CONVOY_BOARD, root="/synthetic", revision=1, objects=CONVOY_CARDS))) + "\n", encoding="utf-8")
+        convoy_stats = receipt["viewers"]["find-inspect-convoy"] = {"expected_failures": 0}
+        started = time.monotonic()
+        proc, log = stack.enter_context(box.child("convoy-viewer", viewer, "--reply", convoy, "--board", CONVOY_BOARD,
+                                                  env=viewer_env))
+        window = Window(box, display, proc)
+        pid = proc.pid
+        board_view("find-60-a-group-of-599-members")
+        quiet(proc)
+        rss = {"started": rss_kib(pid)}
+        press("Home")
+        board_view("find-60a-home-takes-the-first-key-and-draws-it-the-same")
+        quiet(proc)
+        rss["board"] = rss_kib(pid)
+        before = ui_cpu_ms(pid)
+        press("slash")
+        quiet(proc)
+        convoy_ms = {"open": round(ui_cpu_ms(pid) - before, 1), "keys": []}
+        rss["open"] = rss_kib(pid)
+        finding("find-61-find-on-599-members", rows=None, filtered=False)
+        for key in "convoy":
+            before = ui_cpu_ms(pid)
+            press(key)
+            quiet(proc)
+            convoy_ms["keys"].append(round(ui_cpu_ms(pid) - before, 1))
+        rss["typed"] = rss_kib(pid)
+
+        def every_member(image):
+            """Find lists the group and, after it, the members that only its title matches."""
+            state = switcher_state(window, image)
+            require(state is not None and len(state["rows"]) >= 5 and typed_ink(image, state) > 0,
+                    "Find does not list the group's members by its title")
+            return dict(panel=state["panel"], rows=state["rows"], focused=state["focused"])
+
+        shot("find-62-convoy-lists-the-group-and-its-members", every_member)
+        grown = max(rss["open"], rss["typed"]) - rss["board"]
+        require(grown <= FIND_RSS_KIB, f"the viewer's resident memory grew by {grown} KiB with Find open: {rss}")
+        require(max([convoy_ms["open"], *convoy_ms["keys"]]) <= FIND_UI_MS,
+                f"Find took {convoy_ms} ms of the window thread's CPU on 599 members, over {FIND_UI_MS}")
+        press("Down", "Return")
+        board_view("find-63-enter-jumps-to-a-member", selected=(300, 200))
+        window.quit()
+        _, failures = status(log, convoy_stats)
+        require(not failures, f"unexpected viewer diagnostics: {failures}")
+
+        # On 599 cancelled asks that name one terminal whose name is 128 KiB, Find holds the name once: the viewer's
+        # resident memory grows by at most FIND_RSS_KIB as Find opens and as the name's last word matches the terminal and
+        # every ask, and the window's thread takes at most FIND_UI_MS of CPU to open Find and for each key. Page Down
+        # twice and Page Up move the cursor FIND_PAGE rows at a time, to the last row in view, then the first, and Enter
+        # selects the ask on its row, the terminal's being the first.
+        voyager = box.scratch / "voyager.ndjson"
+        voyager.write_text(json.dumps(dict(id="easl-viewer-board", ok=True, result=dict(
+            board=VOYAGER_BOARD, root="/synthetic", revision=1, objects=VOYAGER_CARDS))) + "\n", encoding="utf-8")
+        voyager_stats = receipt["viewers"]["find-inspect-voyager"] = {"expected_failures": 0}
+        started = time.monotonic()
+        proc, log = stack.enter_context(box.child("voyager-viewer", viewer, "--reply", voyager, "--board", VOYAGER_BOARD,
+                                                  env=viewer_env))
+        window = Window(box, display, proc)
+        pid = proc.pid
+        board_view("find-70-599-asks-of-one-terminal")
+        quiet(proc)
+        voyager_rss = {"started": rss_kib(pid)}
+        press("Home")
+        board_view("find-70a-home-takes-the-first-key-and-draws-it-the-same")
+        quiet(proc)
+        voyager_rss["board"] = rss_kib(pid)
+        before = ui_cpu_ms(pid)
+        press("slash")
+        quiet(proc)
+        voyager_ms = {"open": round(ui_cpu_ms(pid) - before, 1), "keys": []}
+        voyager_rss["open"] = rss_kib(pid)
+        finding("find-71-find-on-599-asks", rows=None, filtered=False)
+        for key in "voyager":
+            before = ui_cpu_ms(pid)
+            press(key)
+            quiet(proc)
+            voyager_ms["keys"].append(round(ui_cpu_ms(pid) - before, 1))
+        voyager_rss["typed"] = rss_kib(pid)
+
+        def paged(row):
+            """Find lists more rows than it shows, with typed text, and the cursor on the row in view of index `row`,
+            -1 for the last."""
+            def check(image):
+                state = switcher_state(window, image)
+                require(state is not None and len(state["rows"]) >= FIND_PAGE and typed_ink(image, state) > 0,
+                        "Find does not list the terminal's asks by its name")
+                focused = range(len(state["rows"]))[row]
+                require(state["focused"] == focused, f"the cursor is on row {state['focused']}, expected {focused}")
+                return dict(panel=state["panel"], rows=state["rows"], focused=state["focused"])
+            return check
+
+        shot("find-72-voyager-lists-the-terminal-and-its-asks", paged(0))
+        voyager_grown = max(voyager_rss["open"], voyager_rss["typed"]) - voyager_rss["board"]
+        require(voyager_grown <= FIND_RSS_KIB,
+                f"the viewer's resident memory grew by {voyager_grown} KiB with Find open on 599 asks: {voyager_rss}")
+        require(max([voyager_ms["open"], *voyager_ms["keys"]]) <= FIND_UI_MS,
+                f"Find took {voyager_ms} ms of the window thread's CPU on 599 asks, over {FIND_UI_MS}")
+        press("Page_Down")
+        shot("find-73-page-down-moves-a-page", paged(-1))
+        press("Page_Down")
+        shot("find-73a-page-down-moves-another-page", paged(-1))
+        press("Page_Up")
+        shot("find-73b-page-up-moves-a-page-back", paged(0))
+        press("Return")
+        # Row FIND_PAGE, after the terminal's, is ask FIND_PAGE - 1's.
+        board_view("find-74-enter-selects-the-ask-on-the-paged-row", selected=(300, 150 + (FIND_PAGE - 1) % 10 * 10))
+        window.quit()
+        _, failures = status(log, voyager_stats)
+        require(not failures, f"unexpected viewer diagnostics: {failures}")
+
+        # On OVERLAP_CARDS, `go go` finds `2 mango go go` first, and Enter selects it, 320 × 180 at 50%; and the
+        # window's thread takes at most FIND_UI_MS of CPU for each of five U+0301 typed into Find, which a title holds.
+        overlap = box.scratch / "overlap.ndjson"
+        overlap.write_text(json.dumps(dict(id="easl-viewer-board", ok=True, result=dict(
+            board=OVERLAP_BOARD, root="/synthetic", revision=1, objects=OVERLAP_CARDS))) + "\n", encoding="utf-8")
+        overlap_stats = receipt["viewers"]["find-inspect-overlap"] = {"expected_failures": 0}
+        started = time.monotonic()
+        proc, log = stack.enter_context(box.child("overlap-viewer", viewer, "--reply", overlap, "--board",
+                                                  OVERLAP_BOARD, env=viewer_env))
+        window = Window(box, display, proc)
+        pid = proc.pid
+        board_view("find-90-overlaps-and-marks")
+        press("slash")
+        typed("go go")
+        finding("find-91-go-go", rows=2)
+        press("Return")
+        board_view("find-92-enter-selects-2-mango-go-go", selected=(160, 90))
+        press("slash")
+        finding("find-93-find-over-the-marks", rows=len(OVERLAP_CARDS), filtered=False)
+        marks_ms = []
+        for step in range(5):
+            quiet(proc)
+            before = ui_cpu_ms(pid)
+            press("U0301")
+            quiet(proc)
+            marks_ms.append(round(ui_cpu_ms(pid) - before, 1))
+            finding(f"find-94{'abcde'[step]}-u0301-finds-the-title-of-marks", rows=1)
+            press("BackSpace")
+        require(max(marks_ms) <= FIND_UI_MS,
+                f"Find took {marks_ms} ms of the window thread's CPU for U+0301 over 8,192 marks, over {FIND_UI_MS}")
+        press("Escape")
+        window.quit()
+        _, failures = status(log, overlap_stats)
+        require(not failures, f"unexpected viewer diagnostics: {failures}")
+        receipt["find_inspect"] = json.loads(box.normalize(json.dumps(dict(
+            requests={method: methods.count(method) for method in sorted(set(methods))}, writes=0,
+            clipboard_bytes=len(FIND_NOTE.encode()), perf_objects=len(perf_snapshot["objects"]),
+            perf_matching_titles=matching, find_ui_ms=dict(open=opened, keys=keys, budget=FIND_UI_MS),
+            resized_ask=dict(rev=flat["rev"], width=flat["frame"]["w"], status=flat["props"]["status"],
+                             amber_pixels=0, reopened_by_i=True),
+            saved_reply=dict(note_bytes=len(SAVED_NOTE), clipboard_bytes=COPY_BYTES, clipboard_ms=clipboard_ms,
+                             url_chars=len(SAVED_URL), title_chars=len(SAVED_TITLE),
+                             inspect_ui_ms=dict(inspect_ms, budget=INSPECT_UI_MS),
+                             written_bytes=len(WRITTEN.encode()), blank_bytes=len(BLANK.encode()),
+                             log_ask=dict(why_bytes=len(LOG_WHY), why_lines=LOG_WHY.count("\n") + 1,
+                                          clipboard_bytes=len(LOG_COPY.encode())),
+                             vast_ask=dict(why_bytes=len(VAST_WHY.encode()), clipboard_bytes=cut),
+                             crowd=dict(members=len(CROWD), clipboard_bytes=len("\n".join(CROWD))),
+                             tabbed_note=dict(markdown_bytes=len(TABBED_NOTE), plain_bytes=10_920 * 5 - 1),
+                             named_ask=dict(asker_bytes=len(VAST_ASKER)),
+                             heavy_inspect_ui_ms=dict(heavy, budget=INSPECT_UI_MS),
+                             narrow=dict(title_bytes=len(NARROW_TITLE), note_bytes=len(NARROW_NOTE),
+                                         shown_bytes_at_most=len(NARROW_TITLE) + len(NARROW_NOTE) - 65,
+                                         text_box_columns=narrow),
+                             lanes=dict(queries=list(LANE_QUERIES), rows_each=1),
+                             timetable=dict(copy_bytes=len(TIMETABLE_COPY.encode()), widths=timetable)),
+            ticket=dict(rev=ticket["rev"], status=ticket["props"]["status"], archived=ticket["props"]["archived"],
+                        lines_above_text=4, clipboard_bytes=len(TICKET_COPY.encode()), answered=False),
+            convoy=dict(members=len(CONVOY_MEMBERS), title_bytes=len(CONVOY_TITLE), rss_kib=rss,
+                        first_key_kib=rss["board"] - rss["started"], grown_kib=grown, budget_kib=FIND_RSS_KIB,
+                        find_ui_ms=dict(convoy_ms, budget=FIND_UI_MS)),
+            voyager=dict(asks=len(VOYAGER_CARDS) - 1, name_bytes=len(VOYAGER_NAME), rss_kib=voyager_rss,
+                         first_key_kib=voyager_rss["board"] - voyager_rss["started"], grown_kib=voyager_grown,
+                         budget_kib=FIND_RSS_KIB, find_ui_ms=dict(voyager_ms, budget=FIND_UI_MS),
+                         page_rows=FIND_PAGE, page_keys=["Page_Down", "Page_Down", "Page_Up", "Return"],
+                         selected=f"obj_a{FIND_PAGE - 1:03d}"),
+            overlap=dict(go_go_selects="obj_mango", marks=8192, find_ui_ms=dict(keys=marks_ms, budget=FIND_UI_MS))))))
+
 
 def run_capture_set(args):
     box = None
@@ -5879,6 +7229,8 @@ def run():
                        help="answer open asks from the drawer, over a socket and over --ssh, instead")
     modes.add_argument("--switcher", action="store_true",
                        help="start without --board on an empty host, then switch its open boards from the switcher")
+    modes.add_argument("--find-inspect", action="store_true",
+                       help="find and jump to objects, and inspect them read-only, on a board and a 600-object one")
     parser.add_argument("--answer-case", action="append", choices=list(ANSWER_CASES),
                         help="with --answer, run only this case, in its own host and viewer; repeatable")
     parser.add_argument("--scratch-parent", type=Path, default=Path("/tmp"),
@@ -5891,6 +7243,11 @@ def run():
         parser.error("--answer-case goes only with --answer")
     if not (args.scratch_parent.is_absolute() and args.scratch_parent.is_dir()):
         parser.error("--scratch-parent must be the absolute path of an existing directory")
+    room = SOCKET_PATH_MAX - len(LONGEST_SOCKET)
+    if (length := len(os.fsencode(args.scratch_parent))) > room:
+        parser.error(f"--scratch-parent is {length} bytes long, and the proof's sockets under it would pass the "
+                     f"{SOCKET_PATH_MAX} bytes that a Unix socket's path holds: name a directory of at most {room} "
+                     "bytes, such as /tmp")
     isolate()
     if args.capture_set:
         run_capture_set(args)
@@ -5907,6 +7264,7 @@ def run():
     proof, done = ((prove_drawer, "Needs-you drawer journey") if args.drawer
                    else (prove_ssh, "ssh relay journey") if args.ssh
                    else (prove_switcher, "board switcher journey") if args.switcher
+                   else (prove_find_inspect, "find and inspector journey") if args.find_inspect
                    else (prove, "native X11 screenshots and API receipt"))
     record(args, proof, done, {"ok": False, "frames": {}, "viewers": {}, "timing": {
         "first_verified_capture_ms": "viewer launch or input dispatch to first matching X11 window capture; includes capture and retry overhead",
