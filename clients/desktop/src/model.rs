@@ -1469,6 +1469,15 @@ impl Arrow {
     pub fn path(&self) -> &[[f64; 2]] {
         &self.path
     }
+
+    /// Whether both its ends are points, so that a move carries it whole, as the host translates
+    /// it. An end bound to an object follows that object instead.
+    pub fn free(&self) -> bool {
+        matches!(
+            (&self.from, &self.to),
+            (Some(End::Point(_)), Some(End::Point(_)))
+        )
+    }
 }
 
 /// The space between a bound arrow end and the outline it attaches to, as on the host.

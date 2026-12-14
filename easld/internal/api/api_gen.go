@@ -6,7 +6,7 @@ package api
 const SchemaVersion = 2
 
 // SchemaHash is the first 16 hex digits of the SHA-256 of the schema file this build was generated from (client.attach `schema`).
-const SchemaHash = "3ff9c8395d23662b"
+const SchemaHash = "395d230b294447d2"
 
 // Error codes of a failed response's `error.code`, with what each means.
 const (
@@ -129,7 +129,7 @@ var Methods = map[string]ParamSpec{
 		Required: nil,
 	},
 	"object.get": {
-		Accepted: []string{"id", "as", "since"},
+		Accepted: []string{"id", "board", "as", "since"},
 		Required: []string{"id"},
 	},
 	"object.find": {

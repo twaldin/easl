@@ -1,7 +1,9 @@
 //! Find: a palette over the board that lists the objects whose title, kind, ID, group, agent, or
 //! text holds what is typed, best first, and jumps to the one chosen.
 
-use super::{LIST_ROW, Viewer, field, focus, heading, list_row, modal, no_rows, short_line};
+use super::{
+    LIST_ROW, Viewer, field, focus, heading, list_row, modal, no_rows, short_line, text_input,
+};
 use crate::palette::MUTED;
 use easl_desktop::{Ask, Asked, BoardObject, Scene};
 use gpui::{
@@ -80,6 +82,17 @@ impl<'a> Askers<'a> {
         self.by_place.insert(place, at);
         at
     }
+}
+
+/// What a key does in Find beyond what it changes there.
+#[derive(Debug, PartialEq, Eq)]
+enum FindKey {
+    Changed,
+    /// A key that types: the platform commits its text to [`Viewer::find_text`], a dead key's only
+    /// once the next key composes a character with it.
+    Input,
+    Close,
+    Choose(usize),
 }
 
 pub(super) struct Find {
@@ -409,6 +422,57 @@ impl Find {
         }
     }
 
+    /// What is typed.
+    pub(super) fn query(&self) -> &str {
+        &self.query
+    }
+
+    /// Types `text`, as the platform commits it, at the end of the query.
+    fn type_text(&mut self, scene: &Scene, text: &str) -> bool {
+        if text.is_empty() || text.chars().any(char::is_control) {
+            return false;
+        }
+        self.query.push_str(text);
+        self.refilter(scene, None);
+        true
+    }
+
+    /// What `stroke` does in Find, if it is Find's: it moves the cursor, or closes Find or chooses
+    /// the cursor's row, or it types. Ctrl+P and Ctrl+N move, as in a terminal.
+    fn key(&mut self, scene: &Scene, stroke: &Keystroke) -> Option<FindKey> {
+        let mods = stroke.modifiers;
+        let key = stroke.key.as_str();
+        if mods.control && !mods.platform && !mods.alt && !mods.shift {
+            match key {
+                "p" => self.step(true),
+                "n" => self.step(false),
+                _ => return None,
+            }
+        } else if !mods.control && !mods.platform {
+            match key {
+                "up" | "down" if !mods.alt && !mods.shift => self.step(key == "up"),
+                "pageup" | "pagedown" if !mods.alt && !mods.shift => self.page(key == "pageup"),
+                "tab" if !mods.alt => self.step(mods.shift),
+                "escape" if !mods.alt && !mods.shift => return Some(FindKey::Close),
+                "enter" if !mods.alt && !mods.shift => return Some(FindKey::Choose(self.cursor)),
+                "backspace" if !mods.alt => {
+                    self.query.pop();
+                    self.refilter(scene, None);
+                }
+                _ => {
+                    stroke
+                        .key_char
+                        .as_deref()
+                        .filter(|text| !text.chars().any(char::is_control))?;
+                    return Some(FindKey::Input);
+                }
+            }
+        } else {
+            return None;
+        }
+        Some(FindKey::Changed)
+    }
+
     fn step(&mut self, previous: bool) {
         let count = self.matches.len();
         if count != 0 {
@@ -547,7 +611,9 @@ impl Find {
                 field(&self.query, "Title, kind, group, agent or text")
                     .justify_between()
                     .gap_2()
-                    .child(count),
+                    .child(count)
+                    .relative()
+                    .child(text_input(cx)),
             )
             .child(rows);
         modal(panel, 56., cx, |viewer| viewer.find = None)
@@ -577,46 +643,32 @@ impl Viewer {
         let (Some(find), Some(scene)) = (&mut self.find, &self.scene) else {
             return;
         };
-        let mods = stroke.modifiers;
-        let key = stroke.key.as_str();
-        if mods.control && !mods.platform && !mods.alt && !mods.shift {
-            match key {
-                "p" => find.step(true),
-                "n" => find.step(false),
-                _ => return,
-            }
-        } else if !mods.control && !mods.platform {
-            match key {
-                "up" | "down" if !mods.alt && !mods.shift => find.step(key == "up"),
-                "pageup" | "pagedown" if !mods.alt && !mods.shift => find.page(key == "pageup"),
-                "tab" if !mods.alt => find.step(mods.shift),
-                "escape" if !mods.alt && !mods.shift => self.find = None,
-                "enter" if !mods.alt && !mods.shift => {
-                    let row = find.cursor;
-                    if !held {
-                        self.choose_found(row, window);
-                    }
-                }
-                "backspace" if !mods.alt => {
-                    find.query.pop();
-                    find.refilter(scene, None);
-                }
-                _ => {
-                    let Some(text) = stroke
-                        .key_char
-                        .as_deref()
-                        .filter(|text| !text.chars().any(char::is_control))
-                    else {
-                        return;
-                    };
-                    find.query.push_str(text);
-                    find.refilter(scene, None);
-                }
-            }
-        } else {
+        let Some(key) = find.key(scene, stroke).filter(|key| *key != FindKey::Input) else {
+            // Not Find's, or text, which the platform commits to `find_text`.
             return;
+        };
+        // What Find takes types nothing besides.
+        cx.stop_propagation();
+        match key {
+            FindKey::Changed | FindKey::Input => {}
+            FindKey::Close => self.find = None,
+            FindKey::Choose(row) => {
+                if !held {
+                    self.choose_found(row, window);
+                }
+            }
         }
         cx.notify();
+    }
+
+    /// Text the platform commits while Find has the keys: what a key typed, AltGr's character and
+    /// the one a dead key composes with the next key among them, or an input method's. Returns
+    /// whether what shows changed.
+    pub(super) fn find_text(&mut self, text: &str) -> bool {
+        match (&mut self.find, &self.scene) {
+            (Some(find), Some(scene)) => find.type_text(scene, text),
+            _ => false,
+        }
     }
 
     /// Brings the object on Find's row `row` into view, selects it, and closes Find.
@@ -950,6 +1002,86 @@ mod tests {
             "cmd-ctrl-f",
         ] {
             assert!(!opens(&Keystroke::parse(key).unwrap()), "{key}");
+        }
+    }
+
+    #[test]
+    fn keys_type_into_the_query_altgr_included_and_ctrl_alt_chords_are_not_finds() {
+        let scene = fixture();
+        let mut find = Find::new(&scene);
+        let types = |text: &str| Keystroke {
+            modifiers: Default::default(),
+            key: text.into(),
+            key_char: Some(text.into()),
+        };
+        let altgr = |key: &str, text: &str| gpui::KeyDownEvent {
+            keystroke: Keystroke {
+                modifiers: gpui::Modifiers {
+                    control: true,
+                    alt: true,
+                    ..Default::default()
+                },
+                key: key.into(),
+                key_char: Some(text.into()),
+            },
+            is_held: false,
+            prefer_character_input: true,
+        };
+        // A key that types leaves its text to the platform, which commits it.
+        for c in ["d", "e", "p", "l", "o"] {
+            assert_eq!(find.key(&scene, &types(c)), Some(FindKey::Input));
+            assert!(find.type_text(&scene, c));
+        }
+        assert_eq!(titles(&find, &scene)[0], "Deploy checklist");
+        assert_eq!(
+            find.key(&scene, &Keystroke::parse("ctrl-n").unwrap()),
+            Some(FindKey::Changed)
+        );
+        assert_eq!(find.cursor, 1);
+        // As GPUI reports it, AltGr is a Ctrl+Alt chord, which Find leaves alone; as a field takes
+        // it, a key that types. Neither moves as Ctrl+P does.
+        let event = altgr("p", "¶");
+        assert_eq!(find.key(&scene, &event.keystroke), None);
+        assert_eq!(
+            find.key(&scene, &crate::answering::typed_key(&event)),
+            Some(FindKey::Input)
+        );
+        assert_eq!((find.query.as_str(), find.cursor), ("deplo", 1));
+        assert!(find.type_text(&scene, "¶"));
+        assert_eq!(find.query, "deplo¶");
+        assert!(titles(&find, &scene).is_empty());
+        // A control character is no text.
+        assert!(!find.type_text(&scene, "\r"));
+        assert_eq!(
+            find.key(&scene, &Keystroke::parse("backspace").unwrap()),
+            Some(FindKey::Changed)
+        );
+        assert_eq!(find.query, "deplo");
+        assert_eq!(
+            find.key(&scene, &Keystroke::parse("enter").unwrap()),
+            Some(FindKey::Choose(0))
+        );
+        assert_eq!(
+            find.key(&scene, &Keystroke::parse("escape").unwrap()),
+            Some(FindKey::Close)
+        );
+    }
+
+    #[test]
+    fn find_types_what_the_platform_commits_for_altgr_and_a_dead_key() {
+        let scene = fixture();
+        for keys in crate::answering::altgr_and_dead_keys() {
+            let mut find = Find::new(&scene);
+            for (event, commits) in keys {
+                let key = find.key(&scene, &crate::answering::typed_key(&event));
+                // Only a key that Find takes goes no further.
+                if matches!(key, None | Some(FindKey::Input))
+                    && let Some(text) = commits
+                {
+                    assert!(find.type_text(&scene, text));
+                }
+            }
+            assert_eq!(find.query, "@€ñ");
         }
     }
 

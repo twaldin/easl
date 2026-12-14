@@ -1,8 +1,8 @@
 #![cfg(unix)]
 
 use easl_desktop::{
-    Answer, Answered, Answers, BoardTarget, BoardUpdate, Follower, Host, Link, OpenBoard, Scene,
-    TransportError, answer_channel, follow_board,
+    Answer, Answered, Answers, BoardTarget, BoardUpdate, Follower, Host, Link, NoteText, OpenBoard,
+    Scene, TransportError, answer_channel, follow_board,
 };
 use serde_json::{Value, json};
 use smol::{
@@ -25,6 +25,7 @@ const BOARD: &str = "brd_live";
 const OTHER: &str = "brd_other";
 const GET_ID: &str = "easl-viewer-board";
 const ANSWER_ID: &str = "easl-viewer-answer";
+const NOTE_ID: &str = "easl-viewer-note";
 
 struct SocketDir(PathBuf);
 
@@ -171,6 +172,26 @@ impl Peer {
         self.send(json!({"id": ANSWER_ID, "ok": false, "error": {
             "code": code, "message": message
         }}))
+        .await;
+    }
+
+    /// The `object.get` that reads note `id` whole, as the host receives it: of `board` alone, if
+    /// it names one.
+    async fn expect_note_read(&mut self, id: &str, board: Option<&str>) {
+        let mut params = json!({"id": id});
+        if let Some(board) = board {
+            params["board"] = json!(board);
+        }
+        assert_eq!(
+            self.read().await,
+            json!({"id": NOTE_ID, "method": "object.get", "params": params})
+        );
+    }
+
+    async fn note(&mut self, id: &str, rev: u64, markdown: &str) {
+        self.send(json!({"id": NOTE_ID, "ok": true, "result": {"object": {
+            "id": id, "type": "note", "rev": rev, "props": {"markdown": markdown}
+        }}}))
         .await;
     }
 
@@ -1522,6 +1543,257 @@ fn discovery_follows_the_first_open_board_and_the_switcher_lists_on_the_same_con
                 ..
             })
         ));
+    });
+}
+
+/// The note editor reads a long note whole with `object.get`, on the link's one connection: the
+/// note as the host holds it, untitled or not, a refusal, and an object that is not that note each
+/// reach whoever asked, and the link goes on following its board, events heard meanwhile included.
+#[test]
+fn a_note_is_read_whole_on_the_same_connection_and_a_failed_read_leaves_the_link_up() {
+    let (_dir, path, listener) = listen();
+    within_deadline(async {
+        let mut follower = Follower::new(Link::Socket(path.clone()));
+        let (mut peer, updates, host, _answers, worker) = connect(
+            &mut follower,
+            &listener,
+            BoardTarget::Explicit(BOARD.into()),
+        )
+        .await;
+        peer.subscribe_host().await;
+        peer.expect_get().await;
+        peer.snapshot(BOARD, 3, false).await;
+        let scene = next_scene(&updates).await;
+        assert_eq!(scene.revision, 3);
+        let epoch = scene.epoch;
+
+        let read = |id: &str| {
+            let (host, id) = (host.clone(), id.to_owned());
+            smol::spawn(async move { host.note(epoch, id).await })
+        };
+        async fn expect_read(peer: &mut Peer, id: &str) {
+            peer.expect_note_read(id, Some(BOARD)).await;
+        }
+        let markdown = "word ".repeat(400);
+        let long = read("obj_long");
+        expect_read(&mut peer, "obj_long").await;
+        // An event before the reply is heard, and the board is read again after it.
+        peer.event("object.updated", BOARD).await;
+        peer.send(json!({"id": NOTE_ID, "ok": true, "result": {"object": {
+            "id": "obj_long", "type": "note", "rev": 9, "z": 1,
+            "frame": {"x": 0, "y": 0, "w": 280, "h": 160},
+            "props": {"title": "Plan", "markdown": markdown, "color": "yellow"}
+        }, "fences": []}}))
+            .await;
+        assert_eq!(
+            long.await.unwrap(),
+            NoteText {
+                id: "obj_long".into(),
+                rev: 9,
+                title: "Plan".into(),
+                markdown: markdown.clone(),
+            }
+        );
+        peer.expect_get().await;
+        peer.snapshot(BOARD, 4, false).await;
+        assert_eq!(next_scene(&updates).await.revision, 4);
+
+        let untitled = read("obj_untitled");
+        expect_read(&mut peer, "obj_untitled").await;
+        peer.send(json!({"id": NOTE_ID, "ok": true, "result": {"object": {
+            "id": "obj_untitled", "type": "note", "rev": 2, "props": {"title": null, "markdown": 7}
+        }}}))
+        .await;
+        assert_eq!(
+            untitled.await.unwrap(),
+            NoteText {
+                id: "obj_untitled".into(),
+                rev: 2,
+                title: String::new(),
+                markdown: String::new(),
+            }
+        );
+
+        let gone = read("obj_gone");
+        expect_read(&mut peer, "obj_gone").await;
+        peer.send(json!({"id": NOTE_ID, "ok": false, "error": {
+            "code": "not_found", "message": "object obj_gone"
+        }}))
+        .await;
+        assert!(matches!(
+            gone.await,
+            Err(TransportError::Server { code, .. }) if code == "not_found"
+        ));
+
+        for object in [
+            json!({"id": "obj_shape", "type": "shape", "rev": 2, "props": {"markdown": "no"}}),
+            json!({"id": "obj_other", "type": "note", "rev": 2, "props": {"markdown": "no"}}),
+        ] {
+            let other = read("obj_shape");
+            expect_read(&mut peer, "obj_shape").await;
+            peer.send(json!({"id": NOTE_ID, "ok": true, "result": {"object": object}}))
+                .await;
+            assert!(matches!(other.await, Err(TransportError::InvalidReply(_))));
+        }
+
+        peer.event("object.updated", BOARD).await;
+        peer.expect_get().await;
+        peer.snapshot(BOARD, 5, false).await;
+        assert_eq!(next_scene(&updates).await.revision, 5);
+        drop(updates);
+        worker.await;
+        assert!(matches!(
+            host.note(epoch, "obj_long".into()).await,
+            Err(TransportError::Io {
+                action: "read note",
+                ..
+            })
+        ));
+    });
+}
+
+/// Two open boards hold a note of one ID and revision whose first 400 characters, all that
+/// `board.get` lists of it, agree, and whose tails differ, as a board restored from another's file
+/// does. A read names the board the link follows, so a host that takes a board reads that board's
+/// note. A host that takes none is asked by ID alone only while it lists that board as its one open
+/// board, archived ones included, before the read and after it, and the link hears of no other
+/// board opening meanwhile: else the read fails as ambiguous, and the other board's tail never
+/// reaches the editor.
+#[test]
+fn a_note_id_two_open_boards_hold_is_read_from_the_followed_board_alone() {
+    let prefix = "p".repeat(400);
+    let text = |board: &str| format!("{prefix} and the tail of {board}");
+    // A host that takes no board with `object.get`, as API v2 hosts before scoped reads.
+    async fn refuse_board(peer: &mut Peer) {
+        peer.expect_note_read("obj_dup", Some(BOARD)).await;
+        peer.send(json!({"id": NOTE_ID, "ok": false, "error": {
+            "code": "invalid_params",
+            "message": "unknown param board; object.get takes id (required), as, since"
+        }}))
+        .await;
+    }
+    let both = json!([
+        {"board": OTHER, "root": "/gone/other", "archived": true, "open": true},
+        {"board": BOARD, "root": "/work/live", "open": true},
+    ]);
+    let alone = json!([
+        {"board": OTHER, "root": "/work/other", "open": false},
+        {"board": BOARD, "root": "/work/live", "open": true},
+    ]);
+    let (_dir, path, listener) = listen();
+    within_deadline(async {
+        let mut follower = Follower::new(Link::Socket(path.clone()));
+        let (mut peer, updates, host, _answers, worker) = connect(
+            &mut follower,
+            &listener,
+            BoardTarget::Explicit(BOARD.into()),
+        )
+        .await;
+        peer.subscribe_host().await;
+        peer.expect_get().await;
+        peer.snapshot(BOARD, 3, false).await;
+        let epoch = next_scene(&updates).await.epoch;
+        let read = || {
+            let host = host.clone();
+            smol::spawn(async move { host.note(epoch, "obj_dup".into()).await })
+        };
+
+        let scoped = read();
+        peer.expect_note_read("obj_dup", Some(BOARD)).await;
+        peer.note("obj_dup", 7, &text(BOARD)).await;
+        assert_eq!(scoped.await.unwrap().markdown, text(BOARD));
+
+        // Each refusal below is the next read's alone: no read by ID alone went out before it.
+        let ambiguous = read();
+        refuse_board(&mut peer).await;
+        peer.list(both.clone()).await;
+        assert!(matches!(
+            ambiguous.await,
+            Err(TransportError::AmbiguousNote)
+        ));
+
+        let legacy = read();
+        refuse_board(&mut peer).await;
+        peer.list(alone.clone()).await;
+        peer.expect_note_read("obj_dup", None).await;
+        peer.note("obj_dup", 7, &text(BOARD)).await;
+        peer.list(alone.clone()).await;
+        assert_eq!(legacy.await.unwrap().markdown, text(BOARD));
+
+        // The other board opens as the read goes, and has closed again by the second listing.
+        let raced = read();
+        refuse_board(&mut peer).await;
+        peer.list(alone.clone()).await;
+        peer.expect_note_read("obj_dup", None).await;
+        peer.event("board.opened", OTHER).await;
+        peer.note("obj_dup", 7, &text(OTHER)).await;
+        peer.event("board.closed", OTHER).await;
+        peer.list(alone.clone()).await;
+        assert!(matches!(raced.await, Err(TransportError::AmbiguousNote)));
+
+        // The other board is open by the second listing, though its event has yet to come.
+        let opened = read();
+        refuse_board(&mut peer).await;
+        peer.list(alone).await;
+        peer.expect_note_read("obj_dup", None).await;
+        peer.note("obj_dup", 7, &text(OTHER)).await;
+        peer.list(both).await;
+        assert!(matches!(opened.await, Err(TransportError::AmbiguousNote)));
+
+        drop(updates);
+        worker.await;
+    });
+}
+
+/// A read is of the opening it was asked in. One on its way as the board closes and opens again
+/// with the note restored, of the same ID and revision but another text, is unsent, though the
+/// host replies with the text of the opening that ended; one asked in that opening once it has
+/// ended never goes. The opening the link follows now reads its own note.
+#[test]
+fn a_note_read_of_an_opening_that_ended_never_reaches_the_editor() {
+    let (_dir, path, listener) = listen();
+    within_deadline(async {
+        let mut follower = Follower::new(Link::Socket(path.clone()));
+        let (mut peer, updates, host, _answers, worker) = connect(
+            &mut follower,
+            &listener,
+            BoardTarget::Explicit(BOARD.into()),
+        )
+        .await;
+        peer.subscribe_host().await;
+        peer.expect_get().await;
+        peer.snapshot(BOARD, 3, false).await;
+        let first = next_scene(&updates).await.epoch;
+        let read = |epoch: u64| {
+            let host = host.clone();
+            smol::spawn(async move { host.note(epoch, "obj_note".into()).await })
+        };
+
+        let held = read(first);
+        peer.expect_note_read("obj_note", Some(BOARD)).await;
+        peer.event("board.closed", BOARD).await;
+        assert!(matches!(updates.recv().await.unwrap(), BoardUpdate::Closed));
+        peer.event("board.opened", BOARD).await;
+        peer.note("obj_note", 7, "the text of the opening that ended")
+            .await;
+        assert!(matches!(held.await, Err(TransportError::Unsent)));
+        peer.expect_get().await;
+        peer.snapshot(BOARD, 7, false).await;
+        let second = next_scene(&updates).await.epoch;
+        assert!(
+            second > first,
+            "the board as it opened again is another opening"
+        );
+
+        // The next line on the wire is the read asked in `second`: none went for `first`.
+        assert!(matches!(read(first).await, Err(TransportError::Unsent)));
+        let restored = read(second);
+        peer.expect_note_read("obj_note", Some(BOARD)).await;
+        peer.note("obj_note", 7, "the restored text").await;
+        assert_eq!(restored.await.unwrap().markdown, "the restored text");
+
+        drop(updates);
+        worker.await;
     });
 }
 

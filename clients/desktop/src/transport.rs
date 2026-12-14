@@ -16,6 +16,7 @@ use std::{
 const REQUEST_ID: &str = "easl-viewer-board";
 const ANSWER_ID: &str = "easl-viewer-answer";
 const EDIT_ID: &str = "easl-viewer-edit";
+const NOTE_ID: &str = "easl-viewer-note";
 const MAX_REPLY_BYTES: usize = 32 * 1024 * 1024;
 const READ_LIMIT: u64 = MAX_REPLY_BYTES as u64 + 1;
 
@@ -57,6 +58,16 @@ pub struct OpenBoard {
     pub title: String,
     /// How many objects it holds, if the host says.
     pub objects: Option<u64>,
+}
+
+/// A note whole, as `object.get` reads it: `board.get` lists only the start of a long note.
+#[derive(Debug, PartialEq, Eq)]
+pub struct NoteText {
+    pub id: String,
+    pub rev: u64,
+    /// Empty without a title.
+    pub title: String,
+    pub markdown: String,
 }
 
 /// A canvas edit or replay, composed in the opening named by [`Scene::epoch`].
@@ -171,6 +182,8 @@ pub enum TransportError {
     EmptyAnswer,
     /// The host does not name the opening needed to scope this answer or edit.
     Unscoped,
+    /// The host reads by ID alone and could not prove this note's board was the only one open.
+    AmbiguousNote,
     /// The link failed while a relay process carried it.
     RelayEnded {
         source: Box<TransportError>,
@@ -218,6 +231,9 @@ impl fmt::Display for TransportError {
                 "the link ended before the host confirmed the answer, which it may have applied",
             ),
             Self::EmptyAnswer => f.write_str("an answer needs an option or a note"),
+            Self::AmbiguousNote => f.write_str(
+                "this host can safely read the whole note only while its board is the only one open",
+            ),
             Self::RelayEnded { source, exit, said } => {
                 write!(f, "{source}")?;
                 if let Some(exit) = exit {
@@ -526,6 +542,88 @@ fn decode_answered(reply: Reply<'_>, ask: &str) -> Result<Answered, TransportErr
         ask: object.id,
         rev: object.rev,
     })
+}
+
+/// The `object.get` line that reads object `id` whole: of `board` alone, if given.
+fn note_request(id: &str, board: Option<&str>) -> Result<Vec<u8>, TransportError> {
+    #[derive(Serialize)]
+    struct Request<'a> {
+        id: &'static str,
+        method: &'static str,
+        params: Params<'a>,
+    }
+
+    #[derive(Serialize)]
+    struct Params<'a> {
+        id: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        board: Option<&'a str>,
+    }
+
+    let mut line = serde_json::to_vec(&Request {
+        id: NOTE_ID,
+        method: "object.get",
+        params: Params { id, board },
+    })
+    .map_err(TransportError::Json)?;
+    line.push(b'\n');
+    Ok(line)
+}
+
+/// Note `id` whole from `object.get`'s reply. The host's refusal, or an object that is not that
+/// note, is the read's own failure, inside, and the link goes on; a reply it cannot read ends it.
+fn decode_note(
+    reply: Reply<'_>,
+    id: &str,
+) -> Result<Result<NoteText, TransportError>, TransportError> {
+    #[derive(Deserialize)]
+    struct Read<'a> {
+        #[serde(borrow)]
+        object: Object<'a>,
+    }
+
+    #[derive(Deserialize)]
+    struct Object<'a> {
+        #[serde(borrow)]
+        id: WireString<'a>,
+        #[serde(rename = "type", borrow)]
+        kind: WireString<'a>,
+        rev: u64,
+        #[serde(default, borrow)]
+        props: Props<'a>,
+    }
+
+    #[derive(Default, Deserialize)]
+    struct Props<'a> {
+        #[serde(borrow)]
+        title: Option<&'a RawValue>,
+        #[serde(borrow)]
+        markdown: Option<&'a RawValue>,
+    }
+
+    let result = match reply.rpc_result(NOTE_ID) {
+        Ok(result) => result,
+        Err(refused @ TransportError::Server { .. }) => return Ok(Err(refused)),
+        Err(error) => return Err(error),
+    };
+    let Read { object } = parse_object(result.get().as_bytes()).map_err(TransportError::Json)?;
+    if object.id.0 != id || object.kind.0 != "note" {
+        return Ok(Err(TransportError::InvalidReply(
+            "object.get read another object than the note",
+        )));
+    }
+    // As in a snapshot, a prop that is not text is no text.
+    let text = |value: Option<&RawValue>| {
+        value
+            .and_then(|value| serde_json::from_str::<String>(value.get()).ok())
+            .unwrap_or_default()
+    };
+    Ok(Ok(NoteText {
+        id: object.id.0.into_owned(),
+        rev: object.rev,
+        title: text(object.props.title),
+        markdown: text(object.props.markdown),
+    }))
 }
 
 fn edit_request(

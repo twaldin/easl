@@ -1468,6 +1468,8 @@ export type BoardExportResult = {
 
 export type ObjectGetParams = {
   id: Id;
+  /** the open board the object is on (`not_found` if it isn't, never another board's object at the same id); never filled from this terminal's board. Without it, an open board that holds `id` */
+  board?: Id;
   as?: "raw" | "graph";
   /** browser tiles: `page.cursor` from an earlier call; `page.entries` then holds only what the page reported after it (everything, with `reloaded: true`, when the page has loaded again since) */
   since?: string;

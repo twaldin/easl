@@ -1,0 +1,44 @@
+{
+  "description": "object.get with board reads the object on that open board alone. Two open boards each hold a note at revision 1 with the same 400-character prefix, all board.get lists, and distinct tails: a scoped read returns that board's note whole, with its graph, and a board that lacks the id, isn't open or is empty is not_found, never the other board's note. A board that isn't a string is invalid_params. Without board, the read is unchanged.",
+  "files": { "other/.keep": "" },
+  "steps": [
+    { "call": "board.open", "params": { "root": "{{root}}/other" }, "save": "other" },
+    {
+      "call": "object.create",
+      "params": { "board": "{{board}}", "type": "note", "props": { "markdown": "Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long the tail on this board" }, "frame": { "x": 0, "y": 0, "w": 280, "h": 200 } },
+      "save": "own"
+    },
+    {
+      "call": "object.create",
+      "params": { "board": "{{other.board}}", "type": "note", "props": { "markdown": "Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long the other board's tail" }, "frame": { "x": 0, "y": 0, "w": 280, "h": 200 } },
+      "save": "twin"
+    },
+    {
+      "call": "board.get", "params": { "board": "{{board}}" },
+      "expect": { "response.result.objects.0.props.markdown": "Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long…", "response.result.objects.0.rev": "{{twin.object.rev}}" }
+    },
+    {
+      "call": "board.get", "params": { "board": "{{other.board}}" },
+      "expect": { "response.result.objects.0.props.markdown": "Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long note. Long…", "response.result.objects.0.rev": "{{own.object.rev}}" }
+    },
+    {
+      "call": "object.get", "params": { "id": "{{own.object.id}}", "board": "{{board}}" },
+      "expect": { "response.result.object.props.markdown": "{{own.object.props.markdown}}" }
+    },
+    {
+      "call": "object.get", "params": { "id": "{{twin.object.id}}", "board": "{{other.board}}", "as": "graph" },
+      "expect": { "response.result.object.props.markdown": "{{twin.object.props.markdown}}" }
+    },
+    { "call": "object.get", "params": { "id": "{{twin.object.id}}", "board": "{{board}}" }, "expect": { "response.error.code": "not_found" } },
+    { "call": "object.get", "params": { "id": "{{own.object.id}}", "board": "{{other.board}}", "as": "graph" }, "expect": { "response.error.code": "not_found" } },
+    { "call": "object.get", "params": { "id": "{{own.object.id}}", "board": "brd_missing" }, "expect": { "response.error.code": "not_found" } },
+    { "call": "object.get", "params": { "id": "{{own.object.id}}", "board": "" }, "expect": { "response.error.code": "not_found" } },
+    { "call": "object.get", "params": { "id": "{{own.object.id}}", "board": 42 }, "expect": { "response.error.code": "invalid_params" } },
+    { "call": "object.get", "params": { "id": "{{own.object.id}}", "board": null }, "expect": { "response.error.code": "invalid_params" } },
+    { "call": "object.get", "params": { "id": "{{own.object.id}}", "board": { "id": "{{board}}" } }, "expect": { "response.error.code": "invalid_params" } },
+    {
+      "call": "object.get", "params": { "id": "{{twin.object.id}}" },
+      "expect": { "response.result.object.props.markdown": "{{twin.object.props.markdown}}" }
+    }
+  ]
+}

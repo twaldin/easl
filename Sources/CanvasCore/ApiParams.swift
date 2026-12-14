@@ -5,7 +5,7 @@
 enum ApiParams {
     /// The schema's `version` and the hash of the file this was generated from (`client.attach`).
     static let schemaVersion = 2
-    static let schemaHash = "3ff9c8395d23662b"
+    static let schemaHash = "395d230b294447d2"
 
     static let methods: [String: (accepted: [String], required: [String])] = [
         "image.preview": (["id", "maxPixels"], ["id", "maxPixels"]),
@@ -29,7 +29,7 @@ enum ApiParams {
         "board.open_remote": (["host", "board", "select"], ["host", "board"]),
         "board.close": (["board", "endSessions"], []),
         "board.export": (["board", "path"], []),
-        "object.get": (["id", "as", "since"], ["id"]),
+        "object.get": (["id", "board", "as", "since"], ["id"]),
         "object.find": (["board", "key", "keyPrefix", "type", "status", "as"], []),
         "object.create": (["board", "opening", "type", "props", "frame", "overlap", "size", "parent", "group", "expires", "expiresIn", "allowTerminalExpiry", "viewer", "step", "caller"], ["type", "props"]),
         "object.update": (["id", "board", "opening", "rev", "frame", "overlap", "z", "size", "props", "expires", "expiresIn", "allowTerminalExpiry", "viewer", "step", "caller"], ["id"]),

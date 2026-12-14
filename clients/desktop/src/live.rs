@@ -1,8 +1,8 @@
 use super::{
-    AnswerRequests, Answers, BoardTarget, BoardUpdate, Edit, EditOutcome, Link, OpenBoard,
-    READ_LIMIT, REQUEST_ID, Reply, Submission, TransportError, WireString, answer_channel,
-    answer_request, check_line, decode_answered, decode_edit, decode_snapshot, edit_request,
-    io_error,
+    AnswerRequests, Answers, BoardTarget, BoardUpdate, Edit, EditOutcome, Link, NoteText,
+    OpenBoard, READ_LIMIT, REQUEST_ID, Reply, Submission, TransportError, WireString,
+    answer_channel, answer_request, check_line, decode_answered, decode_edit, decode_note,
+    decode_snapshot, edit_request, io_error, note_request,
 };
 use crate::model::{BoardSnapshot, Scene, parse_object};
 use serde::{Deserialize, Serialize, de::IgnoredAny};
@@ -213,6 +213,7 @@ pub struct Host {
 enum Command {
     List(Sender<Result<Vec<OpenBoard>, TransportError>>),
     Switch(OpenBoard, AnswerRequests),
+    Note(u64, String, Sender<Result<NoteText, TransportError>>),
 }
 
 impl Host {
@@ -225,6 +226,22 @@ impl Host {
             .recv()
             .await
             .unwrap_or_else(|_| Err(not_connected("list boards")))
+    }
+
+    /// Note `id` whole, as `object.get` reads it from the board the link follows, in the opening
+    /// `epoch` counts ([`Scene::epoch`]), in its turn between the link's other requests:
+    /// `board.get` lists only the start of a long note. A read for another opening than the link
+    /// follows, or one that ends before the host replies, is [`TransportError::Unsent`]. A host that
+    /// takes no board with `object.get` is asked by ID alone only while it lists that board as the
+    /// one open, before and after the read, and hears of no other opening meanwhile: else
+    /// [`TransportError::AmbiguousNote`]. A refusal is a [`TransportError::Server`], and, like an
+    /// object that is not that note, leaves the link as it was.
+    pub async fn note(&self, epoch: u64, id: String) -> Result<NoteText, TransportError> {
+        let (reply, read) = smol::channel::bounded(1);
+        let _ = self.commands.send(Command::Note(epoch, id, reply)).await;
+        read.recv()
+            .await
+            .unwrap_or_else(|_| Err(not_connected("read note")))
     }
 
     /// Has the link follow `board` from its next turn, which [`BoardUpdate::Selected`] announces,
@@ -300,6 +317,7 @@ async fn follow_stream(
         status: Status::WaitingForOpen,
         epoch: 0,
         opening: None,
+        others_opened: 0,
     };
     // A board known from the start hears of its events from the first.
     let discover = match target {
@@ -422,6 +440,10 @@ async fn follow_stream(
             Next::Command(Command::Switch(board, requests)) => {
                 follow.switch(board, requests).await?;
             }
+            Next::Command(Command::Note(epoch, id, reply)) => {
+                let read = follow.note(&mut wire, epoch, &id).await?;
+                let _ = reply.try_send(read);
+            }
         }
     }
 }
@@ -480,7 +502,8 @@ struct Wire<S> {
 }
 
 impl<S: AsyncRead + Unpin> Wire<S> {
-    /// The next message; an event of a board other than `board` as [`Event::Ignore`].
+    /// The next message; an event of a board other than `board` as [`Event::Ignore`], but for its
+    /// opening, [`Event::OpenedElsewhere`].
     async fn message(&mut self, board: Option<&str>) -> Result<Message<'_>, TransportError> {
         // A stream of ready reads must still give the deadline and cancellation a poll.
         if self.batch == 64 {
@@ -535,6 +558,8 @@ impl<S: AsyncRead + Unpin> Wire<S> {
             .ok_or(TransportError::InvalidReply("missing event board"))?;
         Ok(Message::Event(if Some(&*event_board.0) == board {
             event
+        } else if matches!(event, Event::Opened) {
+            Event::OpenedElsewhere
         } else {
             Event::Ignore
         }))
@@ -573,6 +598,7 @@ enum Event {
     Changed,
     Closed,
     Opened,
+    OpenedElsewhere,
     Ignore,
 }
 
@@ -602,6 +628,8 @@ struct Follow<'a> {
     /// names them. An answer names it, so that the host itself refuses an answer that reaches it
     /// once the board has closed, before the link hears so.
     opening: Option<String>,
+    /// How many times the link has heard of another board opening than the one it follows.
+    others_opened: u64,
 }
 
 enum Status {
@@ -996,6 +1024,98 @@ impl Follow<'_> {
         .await
     }
 
+    /// Note `id` of the board the link follows, read in the opening `epoch` counts: the read's
+    /// own failure inside, the link's outside.
+    async fn note(
+        &mut self,
+        wire: &mut Wire<impl AsyncRead + AsyncWrite + Unpin>,
+        epoch: u64,
+        id: &str,
+    ) -> Result<Result<NoteText, TransportError>, TransportError> {
+        let (Some(board), Status::Tracking { .. }) = (&self.board, &self.status) else {
+            return Ok(Err(TransportError::Unsent));
+        };
+        if epoch != self.epoch {
+            return Ok(Err(TransportError::Unsent));
+        }
+        let request = note_request(id, Some(board))?;
+        let read = match self
+            .rpc(wire, &request, "object.get", RPC_TIMEOUT, |got, _| {
+                decode_note(got, id)
+            })
+            .await?
+        {
+            // A host that takes no board with `object.get` refuses one.
+            Err(TransportError::Server { code, .. })
+                if code == "invalid_params" && self.epoch == epoch =>
+            {
+                self.unscoped_note(wire, epoch, id).await?
+            }
+            read => read,
+        };
+        // What the host read then may not be the note of the opening the user sees now.
+        if epoch != self.epoch {
+            return Ok(Err(TransportError::Unsent));
+        }
+        Ok(read)
+    }
+
+    /// Note `id` read by ID alone, from whichever open board holds one: only while the host lists
+    /// the board the link follows as its one open board, before the read and after it, and the
+    /// link hears of no other board opening meanwhile, which the host would announce before its
+    /// reply to the second listing.
+    async fn unscoped_note(
+        &mut self,
+        wire: &mut Wire<impl AsyncRead + AsyncWrite + Unpin>,
+        epoch: u64,
+        id: &str,
+    ) -> Result<Result<NoteText, TransportError>, TransportError> {
+        let opened = self.others_opened;
+        if let Err(refused) = self.alone(wire).await? {
+            return Ok(Err(refused));
+        }
+        if self.epoch != epoch {
+            return Ok(Err(TransportError::Unsent));
+        }
+        if self.others_opened != opened {
+            return Ok(Err(TransportError::AmbiguousNote));
+        }
+        let request = note_request(id, None)?;
+        let note = match self
+            .rpc(wire, &request, "object.get", RPC_TIMEOUT, |got, _| {
+                decode_note(got, id)
+            })
+            .await?
+        {
+            Ok(note) => note,
+            failed => return Ok(failed),
+        };
+        if let Err(refused) = self.alone(wire).await? {
+            return Ok(Err(refused));
+        }
+        if self.others_opened != opened {
+            return Ok(Err(TransportError::AmbiguousNote));
+        }
+        Ok(Ok(note))
+    }
+
+    /// Whether the host lists the board the link follows as its one open board; a refusal, inside.
+    async fn alone(
+        &mut self,
+        wire: &mut Wire<impl AsyncRead + AsyncWrite + Unpin>,
+    ) -> Result<Result<(), TransportError>, TransportError> {
+        let list = request(LIST_ID, "board.list", None, None)?;
+        match self
+            .rpc(wire, &list, "board.list", RPC_TIMEOUT, decode_alone)
+            .await
+        {
+            Ok(true) => Ok(Ok(())),
+            Ok(false) => Ok(Err(TransportError::AmbiguousNote)),
+            Err(refused @ TransportError::Server { .. }) => Ok(Err(refused)),
+            Err(error) => Err(error),
+        }
+    }
+
     async fn event(&mut self, event: Event) {
         match event {
             Event::Changed => {
@@ -1019,6 +1139,7 @@ impl Follow<'_> {
                 self.status = Status::opened();
                 self.unsend_queued();
             }
+            Event::OpenedElsewhere => self.others_opened += 1,
             Event::Ignore => {}
         }
     }
@@ -1183,4 +1304,27 @@ fn decode_boards(reply: Reply<'_>) -> Result<Vec<OpenBoard>, TransportError> {
             }
         })
         .collect())
+}
+
+/// Whether `board.list` lists `board` as the one board open on the host. Any open board counts,
+/// archived or another host's, as `object.get` by ID alone may read from it.
+fn decode_alone(reply: Reply<'_>, board: &str) -> Result<bool, TransportError> {
+    #[derive(Deserialize)]
+    struct Listing<'a> {
+        #[serde(borrow)]
+        boards: Vec<Listed<'a>>,
+    }
+
+    #[derive(Deserialize)]
+    struct Listed<'a> {
+        #[serde(borrow)]
+        board: WireString<'a>,
+        #[serde(default)]
+        open: bool,
+    }
+
+    let Listing { boards } =
+        parse_object(reply.rpc_result(LIST_ID)?.get().as_bytes()).map_err(TransportError::Json)?;
+    let mut open = boards.into_iter().filter(|listed| listed.open);
+    Ok(open.next().is_some_and(|listed| listed.board.0 == board) && open.next().is_none())
 }

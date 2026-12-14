@@ -7,6 +7,6 @@ pub use model::{
 };
 pub use transport::{
     Answer, AnswerRequests, Answered, Answers, BatchEdit, BoardTarget, BoardUpdate, Edit,
-    EditAction, EditOutcome, Follower, Host, Link, OpenBoard, Relay, TransportError,
+    EditAction, EditOutcome, Follower, Host, Link, NoteText, OpenBoard, Relay, TransportError,
     answer_channel, decode_reply, follow_board, read_reply,
 };

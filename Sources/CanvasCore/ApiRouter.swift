@@ -1867,7 +1867,7 @@ public final class ApiRouter {
 
         case "object.get":
             let id = try string(p, "id")
-            let board = try board(forObject: id)
+            let board = try board(forObject: id, in: p)
             let object = try board.object(id)
             var result: [String: JSONValue] = ["object": JSONValue(board.reported(object))]
             switch p["as"]?.string ?? "raw" {
@@ -2252,7 +2252,7 @@ public final class ApiRouter {
     /// tile shows); a code tile showing a range it anchors adds `rangeStatus`, the same for its range.
     private func get(_ p: JSONValue) async throws -> JSONValue {
         let result = try dispatch("object.get", p)
-        guard let id = p["id"]?.string, let board = registry.board(containing: id), let object = board.objects[id] else { return result }
+        guard let id = p["id"]?.string, let board = try? self.board(forObject: id, in: p), let object = board.objects[id] else { return result }
         if object.type == .browser, let pageReport {
             let since = try p["since"]?.string.map { text in
                 guard let cursor = PageLog.Cursor(text) else { throw Failure("invalid_params", "since must be a page cursor (`page.cursor` of an earlier object.get)") }
@@ -2307,7 +2307,7 @@ public final class ApiRouter {
         if status != nil, type == nil { throw Failure("invalid_params", "object.find takes status only with type (e.g. type question, status open)") }
         if let key {
             guard let object = try board.holder(ofKey: key) else { throw BoardError.notFound("no object on board \(board.id) has key \"\(key)\"") }
-            var params: [String: JSONValue] = ["id": .string(object.id)]
+            var params: [String: JSONValue] = ["id": .string(object.id), "board": .string(board.id)]
             if let view = p["as"] { params["as"] = view }
             return try await get(.object(params))
         }
@@ -3207,6 +3207,16 @@ public final class ApiRouter {
 
     func board(forObject id: ObjectID) throws -> Board {
         guard let board = registry.board(containing: id) else { throw BoardError.notFound("object \(id)") }
+        return try available(board)
+    }
+
+    /// The board `object.get` reads `id` on: p's `board` alone when given (an open board of this
+    /// host, never another holding a copy at the same id), else an open board that holds it.
+    func board(forObject id: ObjectID, in p: JSONValue) throws -> Board {
+        guard let value = p["board"] else { return try board(forObject: id) }
+        guard let name = value.string else { throw Failure("invalid_params", "board must be a board id") }
+        guard let board = registry.board(id: name) else { throw BoardError.notFound("board \(name)") }
+        guard board.objects[id] != nil else { throw BoardError.notFound("object \(id) on board \(board.id)") }
         return try available(board)
     }
 

@@ -1,4 +1,6 @@
-use crate::answering::{Act, Answering, Draft, Keys, PasteTarget, Phase, View, byte_size, explain};
+use crate::answering::{
+    Act, Answering, Draft, Keys, PasteTarget, Phase, View, byte_size, explain, typed_key,
+};
 use crate::clipboard;
 use crate::ink::{self, InkTiles, ink_mark, tiny};
 #[cfg(target_os = "linux")]
@@ -34,7 +36,7 @@ use gpui::{
     ScrollHandle, SharedString, Subscription, Task, Window, div, prelude::*, px, rgb, rgba,
 };
 use inspector::Inspection;
-use note_editor::NoteEditor;
+use note_editor::{NoteEditor, text_input};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -44,6 +46,8 @@ const FOOTER: f64 = 44.;
 const DRAWER_WIDTH: f64 = 300.;
 /// A tile header's height in screen pixels: the height of a tile's title bar on macOS.
 const TILE_HEADER: f64 = 26.;
+/// A group's title band, in board units: the group's to click, drag, or draw a marquee across.
+const GROUP_HEADER: f64 = 32.;
 /// The space above a tile's preview, and the height of its one line, in screen pixels.
 const PREVIEW_GAP: f64 = 6.;
 const PREVIEW_LINE: f64 = 16.;
@@ -293,7 +297,21 @@ fn shows(object: &BoardObject, frame: Frame, zoom: f64, paints: impl Fn(Frame) -
     paints(frame) || chip_bounds(object, zoom).is_some_and(&paints)
 }
 
+/// Whether a marquee over the screen `area` selects `object`, on its screen `frame`. A marquee
+/// selects what it touches, but a group only by its header or whole: one drawn over its members
+/// inside it selects them alone.
 fn marquee_hits(area: Frame, object: &BoardObject, frame: Frame, camera: Camera) -> bool {
+    if object.kind == Kind::Group {
+        let header = Frame {
+            h: frame.h.min(GROUP_HEADER * camera.zoom()),
+            ..frame
+        };
+        return area.intersects(header)
+            || (area.x <= frame.x
+                && area.y <= frame.y
+                && frame.x + frame.w <= area.x + area.w
+                && frame.y + frame.h <= area.y + area.h);
+    }
     let frame = if drawing(&object.kind) {
         Frame {
             w: frame.w.max(1.),
@@ -871,7 +889,7 @@ fn card(object: &BoardObject, frame: Frame, zoom: f64, selected: bool) -> Div {
             // As on macOS, the title band scales with the board. Its text scales too, but never
             // below a tile title's size.
             div()
-                .h(pixels(32. * zoom))
+                .h(pixels(GROUP_HEADER * zoom))
                 .px(pixels(14. * zoom))
                 .flex()
                 .items_center()
@@ -1649,6 +1667,9 @@ impl Viewer {
                 field.cursor(gpui::CursorStyle::IBeam)
             })
             .child(text.whitespace_normal())
+            .when(typing && !draft.is_some_and(Draft::busy), |field| {
+                field.relative().child(text_input(cx))
+            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |viewer, event: &gpui::MouseDownEvent, _, cx| {
@@ -2173,7 +2194,11 @@ impl Viewer {
         cx: &mut Context<Self>,
     ) {
         let Some(held) = self.held(event) else {
-            if self.editor.is_some() {
+            if self.editor.is_some()
+                || self.find.is_some()
+                || self.switcher.is_some()
+                || self.answering.typing_note().is_some()
+            {
                 cx.stop_propagation();
             }
             return;
@@ -2318,20 +2343,22 @@ impl Viewer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // The note editor takes every key, so that typing never reaches the board.
+        // The note editor takes every key, so that typing never reaches the board. A field takes
+        // AltGr's character as typed text, never as a Ctrl chord.
+        let typed = typed_key(event);
         if self.editor.is_some() {
             let held = self.answering.held(&event.keystroke, held);
-            self.editor_key(&event.keystroke, held, window, cx);
+            self.editor_key(&typed, held, window, cx);
             return;
         }
         if self.switcher.is_some() {
             let held = self.answering.held(&event.keystroke, held);
-            self.switcher_key(&event.keystroke, held, cx);
+            self.switcher_key(&typed, held, cx);
             return;
         }
         if self.find.is_some() {
             let held = self.answering.held(&event.keystroke, held);
-            self.find_key(&event.keystroke, held, window, cx);
+            self.find_key(&typed, held, window, cx);
             return;
         }
         if self.inspector.is_some() {
@@ -2342,10 +2369,11 @@ impl Viewer {
         // X11 reports a key held down as presses of its own, which the answers' latch tells apart.
         let repeats = held || self.answering.repeats(&event.keystroke);
         let asks = self.scene.as_ref().map_or(&[][..], |scene| &scene.asks);
-        match self.answering.key(asks, &event.keystroke, held) {
+        match self.answering.key(asks, &typed, held) {
             Act::Pass => {}
-            Act::Kept => return,
+            Act::Input | Act::Kept => return,
             Act::Changed => {
+                cx.stop_propagation();
                 if let Some(id) = self.drawer_cursor.clone() {
                     self.reveal(&id);
                 }
@@ -2353,24 +2381,28 @@ impl Viewer {
                 return;
             }
             Act::Send(id) => {
+                cx.stop_propagation();
                 self.submit(&id, window, cx);
                 self.reveal(&id);
                 cx.notify();
                 return;
             }
             Act::Paste(target) => {
+                cx.stop_propagation();
                 self.paste(target, cx);
                 cx.notify();
                 return;
             }
         }
         if switcher::opens(&event.keystroke) {
+            cx.stop_propagation();
             if !repeats && matches!(self.answering.keys(), Keys::Browse) {
                 self.open_switcher(window, cx);
             }
             return;
         }
         if let Some(open) = opens(&event.keystroke, repeats, self.drawer) {
+            cx.stop_propagation();
             // Neither takes the keys from an answer being composed.
             if matches!(self.answering.keys(), Keys::Browse) {
                 match open {
@@ -2512,7 +2544,8 @@ impl Viewer {
                 let frame = camera.screen_frame(frame);
                 let group = object.kind == Kind::Group;
                 let zoom = camera.zoom();
-                in_card(frame, group, zoom, point) && (!group || point[1] < frame.y + 32. * zoom)
+                in_card(frame, group, zoom, point)
+                    && (!group || point[1] < frame.y + GROUP_HEADER * zoom)
             })
             .or_else(|| {
                 shapes.then_some(())?;
@@ -3056,6 +3089,9 @@ impl Render for Viewer {
         if let Some(session) = self.answering.abandoned() {
             clipboard::abandon(session);
         }
+        // Whatever left the note editor wanting a long note whole asked for this frame too: a read
+        // of it starts, in the link's turn.
+        self.read_editor(cx);
         let (label, status_color) = self.availability.badge(self.scene.as_ref());
         let viewport = self.viewport(window);
         let scale = window.scale_factor();
@@ -3307,6 +3343,58 @@ mod tests {
             drag.is_none(),
             "releasing after cancellation cannot change the selection"
         );
+    }
+
+    #[test]
+    fn a_marquee_inside_a_group_selects_its_members_and_only_its_header_or_all_of_it_the_group() {
+        let object = |id, kind, [x, y, w, h]: [i32; 4]| {
+            let props = if kind == "group" {
+                json!({"members": ["obj_a", "obj_b"]})
+            } else {
+                json!({})
+            };
+            json!({
+                "id": id, "type": kind, "rev": 1, "z": 0,
+                "frame": {"x": x, "y": y, "w": w, "h": h}, "props": props,
+            })
+        };
+        let snapshot = json!({
+            "board": "brd_edit", "root": "/edit", "revision": 1,
+            "objects": [object("grp", "group", [100, 100, 300, 200]),
+                        object("obj_a", "note", [130, 160, 80, 60]),
+                        object("obj_b", "note", [250, 180, 80, 60])],
+        });
+        let scene = Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap());
+        let hits = |camera: Camera, [x, y, w, h]: [f64; 4]| -> Vec<&str> {
+            let area = Frame { x, y, w, h };
+            scene
+                .objects
+                .iter()
+                .filter(|object| {
+                    let frame = camera.screen_frame(object.drawable_frame().unwrap());
+                    marquee_hits(area, object, frame, camera)
+                })
+                .map(|object| object.id.as_str())
+                .collect()
+        };
+        let at_100 = Camera::default();
+        // Over the members, below the 32-unit header: the members alone.
+        assert_eq!(hits(at_100, [120., 133., 230., 110.]), ["obj_a", "obj_b"]);
+        // Over the group's lower edge, but not all of it: still not the group.
+        assert_eq!(hits(at_100, [90., 200., 400., 150.]), ["obj_a", "obj_b"]);
+        // Across the header: the group, with what else it touches.
+        assert_eq!(hits(at_100, [120., 120., 50., 60.]), ["grp", "obj_a"]);
+        assert_eq!(hits(at_100, [380., 90., 40., 12.]), ["grp"]);
+        // Around all of it.
+        assert_eq!(
+            hits(at_100, [100., 100., 300., 200.]),
+            ["grp", "obj_a", "obj_b"]
+        );
+        // At 50% the header is 16 screen pixels.
+        let mut at_50 = Camera::default();
+        at_50.zoom_to(0.5, [0., 0.]);
+        assert_eq!(hits(at_50, [60., 67., 120., 60.]), ["obj_a", "obj_b"]);
+        assert_eq!(hits(at_50, [60., 60., 10., 10.]), ["grp"]);
     }
 
     #[test]

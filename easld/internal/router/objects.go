@@ -663,12 +663,14 @@ func (r *Router) withOverlaps(p, result map[string]any, before map[string]bool) 
 
 // --- object.get / find ---
 
+// objectGet reads object `id` on the board heldBoard names: p's `board` alone when given (not
+// another open board holding a copy at the same id), else the open board holding it.
 func (r *Router) objectGet(p map[string]any) (any, error) {
 	id, err := str(p, "id")
 	if err != nil {
 		return nil, err
 	}
-	b, err := r.boardForObject(id)
+	b, err := r.heldBoard(p, id)
 	if err != nil {
 		return nil, err
 	}
@@ -703,8 +705,9 @@ func (r *Router) get(p map[string]any) (any, error) {
 	}
 	result := res.(map[string]any)
 	id, _ := optStr(p, "id")
-	b, ok := r.reg.Containing(id)
-	if !ok {
+	// What is added describes the object read, on the board objectGet read it on.
+	b, err := r.heldBoard(p, id)
+	if err != nil {
 		return result, nil
 	}
 	o := b.Objects()[id]
@@ -770,7 +773,7 @@ func (r *Router) find(p map[string]any) (any, error) {
 		if !ok {
 			return nil, board.NotFound("no object on board %s has key \"%s\"", b.ID(), key)
 		}
-		params := map[string]any{"id": o.ID}
+		params := map[string]any{"id": o.ID, "board": b.ID()}
 		if view, present := p["as"]; present {
 			params["as"] = view
 		}

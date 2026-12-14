@@ -1,4 +1,6 @@
-use super::{Availability, Viewer, field, heading, list_row, modal, no_rows, short_line};
+use super::{
+    Availability, Viewer, field, heading, list_row, modal, no_rows, short_line, text_input,
+};
 use crate::palette::{HIGHLIGHT, INK, MUTED, RAISED};
 use easl_desktop::{BoardTarget, OpenBoard};
 use gpui::{
@@ -20,6 +22,17 @@ pub(super) struct Switcher {
     cursor: usize,
     scroll: ScrollHandle,
     _load: Task<()>,
+}
+
+/// What a key does in the switcher beyond what it changes there.
+#[derive(Debug, PartialEq, Eq)]
+enum SwitcherKey {
+    Changed,
+    /// A key that types: the platform commits its text to [`Viewer::switcher_text`], a dead key's
+    /// only once the next key composes a character with it.
+    Input,
+    Close,
+    Choose(usize),
 }
 
 pub(super) fn opens(stroke: &Keystroke) -> bool {
@@ -76,6 +89,66 @@ impl Switcher {
             self.cursor = (self.cursor + if previous { count - 1 } else { 1 }) % count;
             self.scroll.scroll_to_item(self.cursor);
         }
+    }
+
+    /// What is typed.
+    pub(super) fn filter(&self) -> &str {
+        &self.filter
+    }
+
+    /// Types `text`, as the platform commits it, at the end of the filter.
+    fn type_text(&mut self, text: &str) -> bool {
+        if text.is_empty() || text.chars().any(char::is_control) {
+            return false;
+        }
+        self.filter.push_str(text);
+        self.refilter(None);
+        true
+    }
+
+    /// What `stroke` does in the switcher, if it is the switcher's: it moves the cursor, or closes
+    /// the switcher or chooses the cursor's row, or it types. With an empty filter, `k` and `j` move
+    /// too, unless they type another character, as AltGr does on X11.
+    fn key(&mut self, stroke: &Keystroke) -> Option<SwitcherKey> {
+        let mods = stroke.modifiers;
+        let key = stroke.key.as_str();
+        if mods.control && !mods.platform && !mods.alt && !mods.shift {
+            match key {
+                "p" => self.step(true),
+                "n" => self.step(false),
+                _ => return None,
+            }
+        } else if !mods.control && !mods.platform {
+            match key {
+                "up" | "down" if !mods.alt && !mods.shift => self.step(key == "up"),
+                "k" | "j"
+                    if self.filter.is_empty()
+                        && !mods.alt
+                        && !mods.shift
+                        && stroke.key_char.as_deref().is_none_or(|text| text == key) =>
+                {
+                    self.step(key == "k")
+                }
+                "escape" if !mods.alt && !mods.shift => return Some(SwitcherKey::Close),
+                "enter" if !mods.alt && !mods.shift => {
+                    return Some(SwitcherKey::Choose(self.cursor));
+                }
+                "backspace" if !mods.alt => {
+                    self.filter.pop();
+                    self.refilter(None);
+                }
+                _ => {
+                    stroke
+                        .key_char
+                        .as_deref()
+                        .filter(|text| !text.chars().any(char::is_control))?;
+                    return Some(SwitcherKey::Input);
+                }
+            }
+        } else {
+            return None;
+        }
+        Some(SwitcherKey::Changed)
     }
 
     pub(super) fn render(&self, active: Option<&str>, cx: &Context<Viewer>) -> Div {
@@ -140,7 +213,11 @@ impl Switcher {
         let panel = div()
             .max_w(px(480.))
             .child(heading(title, "Esc to dismiss"))
-            .child(field(&self.filter, "Filter by title or ID"))
+            .child(
+                field(&self.filter, "Filter by title or ID")
+                    .relative()
+                    .child(text_input(cx)),
+            )
             .child(
                 div()
                     .id("open-boards")
@@ -260,45 +337,35 @@ impl Viewer {
         let Some(switcher) = &mut self.switcher else {
             return;
         };
-        let mods = stroke.modifiers;
-        let key = stroke.key.as_str();
-        if mods.control && !mods.platform && !mods.alt && !mods.shift {
-            match key {
-                "p" => switcher.step(true),
-                "n" => switcher.step(false),
-                _ => return,
-            }
-        } else if !mods.control && !mods.platform {
-            match key {
-                "up" | "down" if !mods.alt && !mods.shift => switcher.step(key == "up"),
-                "k" | "j" if switcher.filter.is_empty() && !mods.alt && !mods.shift => {
-                    switcher.step(key == "k")
+        let Some(key) = switcher
+            .key(stroke)
+            .filter(|key| *key != SwitcherKey::Input)
+        else {
+            // Not the switcher's, or text, which the platform commits to `switcher_text`.
+            return;
+        };
+        // What the switcher takes types nothing besides.
+        cx.stop_propagation();
+        match key {
+            SwitcherKey::Changed | SwitcherKey::Input => {}
+            SwitcherKey::Close => self.switcher = None,
+            SwitcherKey::Choose(row) => {
+                if !held {
+                    self.choose_board(row, cx);
                 }
-                "escape" if !mods.alt && !mods.shift => self.switcher = None,
-                "enter" if !mods.alt && !mods.shift => {
-                    let row = switcher.cursor;
-                    if !held {
-                        self.choose_board(row, cx);
-                    }
-                    return;
-                }
-                "backspace" if !mods.alt => {
-                    switcher.filter.pop();
-                    switcher.refilter(None);
-                }
-                _ => {
-                    if let Some(text) = stroke
-                        .key_char
-                        .as_deref()
-                        .filter(|text| !text.chars().any(char::is_control))
-                    {
-                        switcher.filter.push_str(text);
-                        switcher.refilter(None);
-                    }
-                }
+                return;
             }
         }
         cx.notify();
+    }
+
+    /// Text the platform commits while the switcher has the keys: what a key typed, AltGr's
+    /// character and the one a dead key composes with the next key among them, or an input
+    /// method's. Returns whether what shows changed.
+    pub(super) fn switcher_text(&mut self, text: &str) -> bool {
+        self.switcher
+            .as_mut()
+            .is_some_and(|switcher| switcher.type_text(text))
     }
 
     fn choose_board(&mut self, row: usize, cx: &mut Context<Self>) {
@@ -326,6 +393,10 @@ impl Viewer {
             return;
         };
         self.edits.notice = None;
+        // A draft never goes from one board to another.
+        if self.editor.is_some() {
+            self.close_editor();
+        }
         self.reset_edits("Board switched");
         if let Some(scene) = self.scene.take() {
             self.cameras.insert(scene.board, self.camera);
@@ -396,5 +467,97 @@ mod tests {
         switcher.refilter(None);
         switcher.step(false);
         assert!(switcher.board(switcher.cursor).is_none());
+    }
+
+    fn board(id: &str, title: &str) -> OpenBoard {
+        OpenBoard {
+            id: id.into(),
+            title: title.into(),
+            objects: None,
+        }
+    }
+
+    fn listing(boards: Vec<OpenBoard>) -> Switcher {
+        let mut switcher = Switcher {
+            list: List::Ready(boards),
+            filter: String::new(),
+            matches: Vec::new(),
+            cursor: 0,
+            scroll: ScrollHandle::new(),
+            _load: Task::ready(()),
+        };
+        switcher.refilter(None);
+        switcher
+    }
+
+    #[test]
+    fn keys_type_into_the_filter_altgr_included_and_k_moves_only_when_typed_alone() {
+        let mut switcher = listing(vec![board("brd_a", "Plans"), board("brd_b", "Ĳssel ĸ")]);
+        let altgr = |key: &str, text: &str| gpui::KeyDownEvent {
+            keystroke: Keystroke {
+                modifiers: gpui::Modifiers {
+                    control: true,
+                    alt: true,
+                    ..Default::default()
+                },
+                key: key.into(),
+                key_char: Some(text.into()),
+            },
+            is_held: false,
+            prefer_character_input: true,
+        };
+        assert_eq!(
+            switcher.key(&Keystroke::parse("j").unwrap()),
+            Some(SwitcherKey::Changed)
+        );
+        assert_eq!(switcher.cursor, 1);
+        // AltGr+K types "ĸ" on some layouts. On Windows GPUI reports a Ctrl+Alt chord, which does
+        // nothing here, and as a field takes it, a key that types; on X11, a `k` that types "ĸ".
+        // Neither moves, though `k` alone would.
+        let event = altgr("k", "ĸ");
+        assert_eq!(switcher.key(&event.keystroke), None);
+        let windows = crate::answering::typed_key(&event);
+        let x11 = Keystroke {
+            modifiers: Default::default(),
+            key: "k".into(),
+            key_char: Some("ĸ".into()),
+        };
+        for stroke in [&*windows, &x11] {
+            assert_eq!(switcher.key(stroke), Some(SwitcherKey::Input));
+        }
+        assert_eq!(switcher.cursor, 1);
+        assert!(switcher.type_text("ĸ"));
+        assert_eq!(switcher.filter, "ĸ");
+        assert_eq!(switcher.board(0).unwrap().id, "brd_b");
+        assert!(switcher.board(1).is_none());
+        assert_eq!(
+            switcher.key(&Keystroke::parse("enter").unwrap()),
+            Some(SwitcherKey::Choose(0))
+        );
+        assert_eq!(
+            switcher.key(&Keystroke::parse("escape").unwrap()),
+            Some(SwitcherKey::Close)
+        );
+    }
+
+    #[test]
+    fn the_filter_types_what_the_platform_commits_for_altgr_and_a_dead_key() {
+        for keys in crate::answering::altgr_and_dead_keys() {
+            let mut switcher = listing(vec![board("brd_a", "Plans")]);
+            for (event, commits) in keys {
+                let key = switcher.key(&crate::answering::typed_key(&event));
+                // Only a key that the switcher takes goes no further.
+                if matches!(key, None | Some(SwitcherKey::Input))
+                    && let Some(text) = commits
+                {
+                    assert!(switcher.type_text(text));
+                }
+            }
+            assert_eq!(switcher.filter, "@€ñ");
+        }
+        // A control character is no text.
+        let mut switcher = listing(vec![board("brd_a", "Plans")]);
+        assert!(!switcher.type_text("\r"));
+        assert_eq!(switcher.filter, "");
     }
 }

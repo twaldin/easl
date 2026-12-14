@@ -112,7 +112,7 @@
       "response": {
         "error": {
           "code": "invalid_params",
-          "message": "missing id; object.get takes id (required), as, since"
+          "message": "missing id; object.get takes id (required), board, as, since"
         },
         "id": "r4",
         "ok": false
@@ -129,7 +129,7 @@
       "response": {
         "error": {
           "code": "invalid_params",
-          "message": "unknown params bogus, other; object.get takes id (required), as, since"
+          "message": "unknown params bogus, other; object.get takes id (required), board, as, since"
         },
         "id": "r5",
         "ok": false
