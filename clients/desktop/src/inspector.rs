@@ -5,7 +5,7 @@
 use super::{MONO, Viewer, ask_index, heading, modal, short_line, shortcut, switcher};
 use crate::answering::byte_size;
 use crate::palette::{HAIRLINE, INK, MUTED, RAISED, STALE, TILE};
-use easl_desktop::{AskOption, BoardObject, BodyFont, Frame, Kind, Scene};
+use easl_desktop::{AskOption, BoardObject, BodyFont, Frame, Scene};
 use gpui::{
     ClipboardItem, Context, Div, Keystroke, MouseButton, MouseDownEvent, ScrollHandle,
     SharedString, Window, div, point, prelude::*, px, rgb,
@@ -346,13 +346,7 @@ impl Inspected {
             copy_whole: copy.cut().then_some(copy.whole),
             copy: copy.text,
             open_ask: asked.is_some_and(|asked| asked.open),
-            // The host cuts a long note's Markdown to its first 400 characters, and adds an ellipsis.
-            listed_start: object.kind == Kind::Note
-                && object.preview().is_some_and(|markdown| {
-                    markdown.len() <= 401 * 4
-                        && markdown.ends_with('…')
-                        && markdown.chars().count() == 401
-                }),
+            listed_start: object.listed_start(),
         }
     }
 

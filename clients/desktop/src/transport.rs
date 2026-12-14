@@ -1,5 +1,5 @@
 use crate::model::{BoardSnapshot, Frame, Scene, parse_object};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::IgnoredAny};
 use serde_json::value::RawValue;
 use smol::channel::{Receiver, Sender};
 use std::{
@@ -67,16 +67,39 @@ pub struct Edit {
     pub action: EditAction,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub enum EditAction {
-    Frame { id: String, rev: u64, frame: Frame },
+    Frame {
+        id: String,
+        rev: u64,
+        frame: Frame,
+    },
+    /// A new note at `frame`, without a title if `title` is empty.
+    CreateNote {
+        frame: Frame,
+        title: String,
+        markdown: String,
+    },
+    /// A note's title and text, each only if it changed: an empty title removes it.
+    Note {
+        id: String,
+        rev: u64,
+        title: Option<String>,
+        markdown: Option<String>,
+    },
+    Delete {
+        id: String,
+    },
     Undo,
     Redo,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum EditOutcome {
-    Moved,
+    Updated,
+    /// The ID of the note the host created.
+    Created(String),
+    Deleted,
     Replayed {
         step: Option<u64>,
         pushed: bool,
@@ -522,21 +545,72 @@ fn edit_request(
         overlap: &'static str,
     }
 
+    #[derive(Serialize)]
+    struct Create<'a> {
+        #[serde(flatten)]
+        replay: Replay<'a>,
+        opening: &'a str,
+        #[serde(rename = "type")]
+        kind: &'static str,
+        props: Text<'a>,
+        frame: &'a Frame,
+    }
+
+    #[derive(Serialize)]
+    struct Write<'a> {
+        #[serde(flatten)]
+        replay: Replay<'a>,
+        id: &'a str,
+        opening: &'a str,
+        rev: u64,
+        props: Text<'a>,
+    }
+
+    /// A note's props: a title of None is null, which removes it.
+    #[derive(Serialize)]
+    struct Text<'a> {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        title: Option<Option<&'a str>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        markdown: Option<&'a str>,
+    }
+
+    #[derive(Serialize)]
+    struct Delete<'a> {
+        #[serde(flatten)]
+        replay: Replay<'a>,
+        id: &'a str,
+        opening: &'a str,
+    }
+
+    fn encode<P: Serialize>(method: &'static str, params: P) -> serde_json::Result<Vec<u8>> {
+        serde_json::to_vec(&Request {
+            id: EDIT_ID,
+            method,
+            params,
+        })
+    }
+
+    fn titled(title: &str) -> Option<&str> {
+        (!title.is_empty()).then_some(title)
+    }
+
     let params = Replay {
         board,
         viewer: &edit.viewer,
         step: edit.step,
     };
     let method = match edit.action {
-        EditAction::Frame { .. } => "object.update",
+        EditAction::Frame { .. } | EditAction::Note { .. } => "object.update",
+        EditAction::CreateNote { .. } => "object.create",
+        EditAction::Delete { .. } => "object.delete",
         EditAction::Undo => "board.undo",
         EditAction::Redo => "board.redo",
     };
     let mut line = match &edit.action {
-        EditAction::Frame { id, rev, frame } => serde_json::to_vec(&Request {
-            id: EDIT_ID,
+        EditAction::Frame { id, rev, frame } => encode(
             method,
-            params: Move {
+            Move {
                 replay: params,
                 id,
                 opening,
@@ -544,12 +618,51 @@ fn edit_request(
                 frame,
                 overlap: "allow",
             },
-        }),
-        EditAction::Undo | EditAction::Redo => serde_json::to_vec(&Request {
-            id: EDIT_ID,
+        ),
+        EditAction::CreateNote {
+            frame,
+            title,
+            markdown,
+        } => encode(
             method,
-            params,
-        }),
+            Create {
+                replay: params,
+                opening,
+                kind: "note",
+                props: Text {
+                    title: titled(title).map(Some),
+                    markdown: Some(markdown),
+                },
+                frame,
+            },
+        ),
+        EditAction::Note {
+            id,
+            rev,
+            title,
+            markdown,
+        } => encode(
+            method,
+            Write {
+                replay: params,
+                id,
+                opening,
+                rev: *rev,
+                props: Text {
+                    title: title.as_deref().map(titled),
+                    markdown: markdown.as_deref(),
+                },
+            },
+        ),
+        EditAction::Delete { id } => encode(
+            method,
+            Delete {
+                replay: params,
+                id,
+                opening,
+            },
+        ),
+        EditAction::Undo | EditAction::Redo => encode(method, params),
     }
     .map_err(TransportError::Json)?;
     line.push(b'\n');
@@ -567,23 +680,42 @@ struct EditObject<'a> {
 }
 
 fn decode_edit(reply: Reply<'_>, edit: &Edit) -> Result<EditOutcome, TransportError> {
-    let result = reply.rpc_result(EDIT_ID)?.get().as_bytes();
-    if let EditAction::Frame { id, rev, .. } = &edit.action {
+    fn written(result: &[u8]) -> Result<EditObject<'_>, TransportError> {
         #[derive(Deserialize)]
-        struct Moved<'a> {
+        struct Written<'a> {
             #[serde(borrow)]
             object: &'a RawValue,
         }
 
-        let reply: Moved<'_> = parse_object(result).map_err(TransportError::Json)?;
-        let object: EditObject<'_> =
-            parse_object(reply.object.get().as_bytes()).map_err(TransportError::Json)?;
-        if object.id.0 != id.as_str() || object.rev.get() < *rev {
-            return Err(TransportError::InvalidReply(
-                "object.update acknowledged the wrong object or revision",
-            ));
+        let reply: Written<'_> = parse_object(result).map_err(TransportError::Json)?;
+        parse_object(reply.object.get().as_bytes()).map_err(TransportError::Json)
+    }
+
+    let result = reply.rpc_result(EDIT_ID)?.get().as_bytes();
+    match &edit.action {
+        EditAction::Frame { id, rev, .. } | EditAction::Note { id, rev, .. } => {
+            let object = written(result)?;
+            if object.id.0 != id.as_str() || object.rev.get() < *rev {
+                return Err(TransportError::InvalidReply(
+                    "object.update acknowledged the wrong object or revision",
+                ));
+            }
+            return Ok(EditOutcome::Updated);
         }
-        return Ok(EditOutcome::Moved);
+        EditAction::CreateNote { .. } => {
+            let object = written(result)?;
+            if object.id.0.is_empty() {
+                return Err(TransportError::InvalidReply(
+                    "object.create acknowledged an object without an id",
+                ));
+            }
+            return Ok(EditOutcome::Created(object.id.0.into_owned()));
+        }
+        EditAction::Delete { .. } => {
+            parse_object::<IgnoredAny>(result).map_err(TransportError::Json)?;
+            return Ok(EditOutcome::Deleted);
+        }
+        EditAction::Undo | EditAction::Redo => {}
     }
 
     fn replay_step<'de, D: serde::Deserializer<'de>>(

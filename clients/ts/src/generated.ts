@@ -1587,6 +1587,8 @@ export type ObjectFindResult = {
 
 export type ObjectCreateParams = {
   board?: Id;
+  /** easld only (the Mac app refuses it), with `board`: the board.get `opening` the create is for. Once easld has closed the board and opened it again since, the create is `conflict`, with nothing created */
+  opening?: string;
   type: ObjectType;
   /** the type's props: TerminalProps, BrowserProps, CodeProps, NoteProps, HtmlProps, ChangesProps, ImageProps, VideoProps, DiagramProps, QuestionProps, ShapeProps, ArrowProps, or GroupProps (`easl methods <Name>` lists one). `scale` is invalid_params (a tile's content zoom is `zoom`, a text shape's font `textSize`) */
   props: Record<string, unknown>;
@@ -1707,6 +1709,10 @@ export type ObjectUpsertResult = {
 
 export type ObjectDeleteParams = {
   id: Id;
+  /** easld only: the open board the object is on (`not_found` if it isn't); never filled from this terminal's board. Without it, an open board that holds `id` */
+  board?: Id;
+  /** easld only, with `board`: the board.get `opening` the delete is for. Once easld has closed the board and opened it again since, the delete is `conflict`, with nothing deleted */
+  opening?: string;
   /** With step, record this remote window's edit for board.undo. Both fields are required together and forbidden inside object.batch. */
   viewer?: ViewerId;
   /** The viewer's gesture id; writes with the same id form one undo step. */

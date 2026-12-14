@@ -16,12 +16,14 @@ mod canvas_edit;
 mod find;
 #[path = "inspector.rs"]
 mod inspector;
+#[path = "note_editor.rs"]
+mod note_editor;
 #[path = "switcher.rs"]
 mod switcher;
 use canvas_edit::{Drag, Edits, Gesture, Handle, Replay, movable, resizable};
 use easl_desktop::{
-    Answers, Ask, AskContext, BoardObject, BoardTarget, BoardUpdate, BodyFont, Camera, Edit, Fill,
-    Follower, Frame, Host, Kind, Scene, ShapeKind, TransportError, read_reply,
+    Answers, Ask, AskContext, BoardObject, BoardTarget, BoardUpdate, BodyFont, Camera, Edit,
+    EditAction, Fill, Follower, Frame, Host, Kind, Scene, ShapeKind, TransportError, read_reply,
 };
 use find::Find;
 use gpui::{
@@ -30,6 +32,7 @@ use gpui::{
     ScrollHandle, SharedString, Subscription, Task, Window, div, prelude::*, px, rgb, rgba,
 };
 use inspector::Inspector;
+use note_editor::NoteEditor;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -81,6 +84,7 @@ pub(crate) struct Viewer {
     switcher: Option<Switcher>,
     find: Option<Find>,
     inspector: Option<Inspector>,
+    editor: Option<NoteEditor>,
     /// A press dismissed a dialog or chose from it: the second press of its double click, which
     /// may land on the board, does nothing.
     overlay_click: bool,
@@ -150,6 +154,14 @@ impl Availability {
             Self::Failed(_) => ("No board loaded", ERROR),
         }
     }
+
+    /// Whether R tries the link again: it ended, or the host has no board to show.
+    fn retries(&self) -> bool {
+        matches!(
+            self,
+            Self::Disconnected(_) | Self::Unavailable(_) | Self::EmptyHost
+        )
+    }
 }
 
 pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<Viewer> {
@@ -180,6 +192,7 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
             switcher: None,
             find: None,
             inspector: None,
+            editor: None,
             overlay_click: false,
             answers: None,
             link: 0,
@@ -280,6 +293,14 @@ fn shows(object: &BoardObject, frame: Frame, zoom: f64, paints: impl Fn(Frame) -
 
 fn center(frame: Frame) -> [f64; 2] {
     [frame.x + frame.w / 2., frame.y + frame.h / 2.]
+}
+
+/// The scene a canvas edit can go to: a live board whose host names its opening.
+fn editable<'a>(availability: &Availability, scene: &'a Option<Scene>) -> Option<&'a Scene> {
+    if !matches!(availability, Availability::Live) {
+        return None;
+    }
+    scene.as_ref().filter(|scene| scene.opening.is_some())
 }
 
 /// How much of a long note its field shows: at most its last characters, and of those its last
@@ -398,7 +419,7 @@ fn select_ask(ask: &Ask, selection: &mut Option<String>, camera: &mut Camera, vi
     }
 }
 
-/// The viewer's shortcuts are bare keys, and Shift only reverses `n`: a chord such as Ctrl+N,
+/// The viewer's shortcuts are bare keys, and Shift only reverses `n`: a chord such as Ctrl+H,
 /// Alt+R, Cmd+Q or Shift+Q is not one of them.
 fn shortcut(keystroke: &gpui::Keystroke) -> Option<&str> {
     let gpui::Modifiers {
@@ -1748,6 +1769,9 @@ impl Viewer {
 
     fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.reset_edits("Connection changed");
+        if let Some(editor) = &mut self.editor {
+            editor.forget_save();
+        }
         let Some(live) = &mut self.live else {
             return;
         };
@@ -1811,12 +1835,15 @@ impl Viewer {
                                 Availability::Disconnected(err.to_string())
                             }
                             BoardUpdate::Edited { epoch, result } => {
-                                if viewer
+                                let current = viewer
                                     .scene
                                     .as_ref()
-                                    .is_some_and(|scene| scene.epoch == epoch)
-                                {
-                                    viewer.edits.finish(result);
+                                    .is_some_and(|scene| scene.epoch == epoch);
+                                if current && viewer.edits.busy() {
+                                    let finished = viewer.edits.finish(result);
+                                    viewer.finish_edit(finished);
+                                    cx.notify();
+                                } else if viewer.late_save(epoch, &result) {
                                     cx.notify();
                                 }
                                 return;
@@ -2141,16 +2168,24 @@ impl Viewer {
         cx: &mut Context<Self>,
     ) {
         let Some(held) = self.held(event) else {
+            if self.editor.is_some() {
+                cx.stop_propagation();
+            }
             return;
         };
         let dialogs = self.dialogs();
         self.take_key(event, held, window, cx);
         if self.dialogs() != dialogs {
-            self.answering.latch();
-            #[cfg(target_os = "linux")]
-            if let Some(keys) = &mut self.keys {
-                keys.latch();
-            }
+            self.latch_key();
+        }
+    }
+
+    /// The key last pressed opened or closed a dialog: until it comes up, its repeats do nothing.
+    fn latch_key(&mut self) {
+        self.answering.latch();
+        #[cfg(target_os = "linux")]
+        if let Some(keys) = &mut self.keys {
+            keys.latch();
         }
     }
 
@@ -2261,12 +2296,13 @@ impl Viewer {
         .absolute()
     }
 
-    /// Which dialogs are open: the switcher, Find, and the inspector.
-    fn dialogs(&self) -> [bool; 3] {
+    /// Which dialogs are open: the switcher, Find, the inspector, and the note editor.
+    fn dialogs(&self) -> [bool; 4] {
         [
             self.switcher.is_some(),
             self.find.is_some(),
             self.inspector.is_some(),
+            self.editor.is_some(),
         ]
     }
 
@@ -2277,6 +2313,12 @@ impl Viewer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The note editor takes every key, so that typing never reaches the board.
+        if self.editor.is_some() {
+            let held = self.answering.held(&event.keystroke, held);
+            self.editor_key(&event.keystroke, held, window, cx);
+            return;
+        }
         if self.switcher.is_some() {
             let held = self.answering.held(&event.keystroke, held);
             self.switcher_key(&event.keystroke, held, cx);
@@ -2356,6 +2398,18 @@ impl Viewer {
             }
             return;
         }
+        if note_editor::opens(&event.keystroke) {
+            if !repeats
+                && !self.drawer
+                && self.keyboard.is_focused(window)
+                && matches!(self.answering.keys(), Keys::Browse)
+                && !matches!(self.drag, Some(Drag::Object(_)))
+            {
+                self.new_note(window);
+                cx.notify();
+            }
+            return;
+        }
         let Some(key) = shortcut(&event.keystroke) else {
             return;
         };
@@ -2412,18 +2466,13 @@ impl Viewer {
                 self.activate_ask(index, viewport);
             }
             "escape" if self.drawer => self.set_drawer(false),
+            "e" if !self.drawer && !repeats => self.edit_note(),
+            "delete" | "backspace" if !self.drawer && !repeats && self.drag.is_none() => {
+                self.delete_selection();
+            }
             "escape" if !repeats => self.selection = None,
             "h" if !repeats => self.set_drawer(!self.drawer),
-            "r" if !repeats
-                && matches!(
-                    self.availability,
-                    Availability::Disconnected(_)
-                        | Availability::Unavailable(_)
-                        | Availability::EmptyHost
-                ) =>
-            {
-                self.connect(window, cx);
-            }
+            "r" if !repeats && self.availability.retries() => self.connect(window, cx),
             "q" => window.remove_window(),
             _ => return,
         }
@@ -2459,13 +2508,10 @@ impl Viewer {
     }
 
     fn edit_scene(&self) -> Option<&Scene> {
-        if self.drawer
-            || self.dialogs().into_iter().any(|open| open)
-            || !matches!(self.availability, Availability::Live)
-        {
+        if self.drawer || self.dialogs().into_iter().any(|open| open) {
             return None;
         }
-        self.scene.as_ref().filter(|scene| scene.opening.is_some())
+        editable(&self.availability, &self.scene)
     }
 
     fn reset_edits(&mut self, reason: &str) {
@@ -2473,7 +2519,11 @@ impl Viewer {
             self.drag = None;
             self.edits.notice = Some(format!("{reason}. Drag canceled.").into());
         }
+        let saving = self.edits.saving();
         self.edits.reset(reason);
+        if saving {
+            self.keep_draft();
+        }
     }
 
     fn send_edit(&mut self, edit: Edit) {
@@ -2483,7 +2533,36 @@ impl Viewer {
             .ok_or(TransportError::Unsent)
             .and_then(|host| host.edit(edit));
         if let Err(error) = result {
-            self.edits.finish(Err(error));
+            let finished = self.edits.finish(Err(error));
+            self.finish_edit(finished);
+        }
+    }
+
+    /// Delete or Backspace: deletes the selected object as one undoable step. A terminal stays:
+    /// deleting it would end its session.
+    fn delete_selection(&mut self) {
+        let Some(id) = self.selection.clone() else {
+            return;
+        };
+        let Some(scene) = self.edit_scene() else {
+            self.edits.notice = Some("Board editing is unavailable.".into());
+            return;
+        };
+        let epoch = scene.epoch;
+        match scene
+            .object(&id)
+            .map(|object| object.kind == Kind::Terminal)
+        {
+            None => {}
+            Some(true) => {
+                self.edits.notice =
+                    Some("Terminals are not deleted here: their sessions stay.".into());
+            }
+            Some(false) if self.edits.busy() => {}
+            Some(false) => {
+                let edit = self.edits.author(epoch, EditAction::Delete { id });
+                self.send_edit(edit);
+            }
         }
     }
 
@@ -2946,9 +3025,7 @@ impl Render for Viewer {
             }))
             .on_mouse_down(MouseButton::Left, cx.listener(|viewer, event: &gpui::MouseDownEvent, window, cx| {
                 let overlay_click = std::mem::take(&mut viewer.overlay_click);
-                if viewer.switcher.is_some()
-                    || viewer.find.is_some()
-                    || viewer.inspector.is_some()
+                if viewer.dialogs().into_iter().any(|open| open)
                     || (overlay_click && event.click_count > 1)
                 {
                     return;
@@ -3045,7 +3122,8 @@ impl Render for Viewer {
             )
             .children(self.inspector.as_ref().map(|inspector| inspector.render(self.can_answer(), f32::from(window.viewport_size().width), cx)))
             .children(self.find.as_ref().zip(self.scene.as_ref()).map(|(find, scene)| find.render(scene, cx)))
-            .children(self.switcher.as_ref().map(|switcher| switcher.render(self.active_board(), cx)));
+            .children(self.switcher.as_ref().map(|switcher| switcher.render(self.active_board(), cx)))
+            .children(self.note_editor(cx));
         #[cfg(target_os = "linux")]
         let root = root.child(Self::follow_clicks(cx));
         root

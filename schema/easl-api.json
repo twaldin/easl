@@ -1691,6 +1691,7 @@
         "required": ["type", "props"],
         "properties": {
           "board": { "$ref": "#/definitions/Id" },
+          "opening": { "type": "string", "description": "easld only (the Mac app refuses it), with `board`: the board.get `opening` the create is for. Once easld has closed the board and opened it again since, the create is `conflict`, with nothing created" },
           "type": { "$ref": "#/definitions/ObjectType" },
           "props": { "type": "object", "description": "the type's props: TerminalProps, BrowserProps, CodeProps, NoteProps, HtmlProps, ChangesProps, ImageProps, VideoProps, DiagramProps, QuestionProps, ShapeProps, ArrowProps, or GroupProps (`easl methods <Name>` lists one). `scale` is invalid_params (a tile's content zoom is `zoom`, a text shape's font `textSize`)" },
           "frame": { "oneOf": [{ "$ref": "#/definitions/Frame" }, { "$ref": "#/definitions/FitFrame" }, { "$ref": "#/definitions/SizeFrame" }] },
@@ -1761,11 +1762,14 @@
     },
     "object.delete": {
       "description": "Delete an object (and remove it from any staged mentions). Arrows bound to it keep their drawn route: that end becomes a free `point` where it last attached.",
+      "unfilled": ["board"],
       "params": {
         "type": "object",
         "required": ["id"],
         "properties": {
           "id": { "$ref": "#/definitions/Id" },
+          "board": { "$ref": "#/definitions/Id", "description": "easld only: the open board the object is on (`not_found` if it isn't); never filled from this terminal's board. Without it, an open board that holds `id`" },
+          "opening": { "type": "string", "description": "easld only, with `board`: the board.get `opening` the delete is for. Once easld has closed the board and opened it again since, the delete is `conflict`, with nothing deleted" },
           "viewer": { "$ref": "#/definitions/ViewerId", "description": "With step, record this remote window's edit for board.undo. Both fields are required together and forbidden inside object.batch." },
           "step": { "type": "integer", "minimum": 1, "description": "The viewer's gesture id; writes with the same id form one undo step." },
           "caller": { "$ref": "#/definitions/Id" }

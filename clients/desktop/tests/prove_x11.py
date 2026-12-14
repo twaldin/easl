@@ -2965,7 +2965,7 @@ def prove_drawer(box, viewer, easld, receipt, save):
         step("02-closed-25", zoomed, "2")
         # Chords are not shortcuts: none of them may open the drawer, select, move the camera or quit.
         step("03-chords-ignored-h-opens", drawer(0, "obj_ship", same_canvas_as="02-closed-25"),
-             "ctrl+h", "ctrl+n", "alt+n", "super+q", "ctrl+q", "alt+Home", "ctrl+1", "alt+Right",
+             "ctrl+h", "ctrl+alt+n", "alt+n", "super+q", "ctrl+q", "alt+Home", "ctrl+1", "alt+Right",
              "shift+h", "shift+q", "shift+Home", "shift+3", "shift+Right", "shift+Down", "h")
         settled("03-chords-ignored-h-opens")
 
@@ -7207,10 +7207,10 @@ def near_frame(frame, rect):
 
 
 class CanvasEdits:
-    def __init__(self, name, receipt, window, endpoint, board, requests):
+    def __init__(self, name, receipt, window, endpoint, board, requests, section="edit"):
         self.name, self.receipt, self.window = name, receipt, window
         self.endpoint, self.board, self.requests = endpoint, board, requests
-        self.detail = receipt["edit"][name] = {"checkpoints": {}}
+        self.detail = receipt[section][name] = {"checkpoints": {}}
         self.proc = window.process
         self.started = time.monotonic()
         self.count = 0
@@ -7666,6 +7666,383 @@ def prove_edit(box, viewer, easld, receipt, save):
         run.detail["relay"] = dict(args=relays[0]["args"], writes=run.count, reaped=True, reconnects=1)
 
 
+NOTES_KEEP = "obj_notes_keep"
+NOTES_KEEP_FRAME = (60, 60, 180, 110)
+# A new note is 280 × 160, centered in the fitted canvas: board (400, 260) is its middle, at 100%.
+NOTES_NEW_FRAME = (260, 180, 280, 160)
+NOTES_CARDS = [
+    card(NOTES_KEEP, "note", NOTES_KEEP_FRAME, 2, 1, title="Keep", markdown="keep this"),
+    card("obj_fit_origin", "note", (0, 0, 40, 40), 2, 1, title="Fit origin", markdown=""),
+    card("obj_fit_extent", "note", (760, 480, 40, 40), 2, 1, title="Fit extent", markdown=""),
+]
+NOTES_UI_MS = 50
+
+
+class NoteEdits(CanvasEdits):
+    """Drives the note editor and Delete in a viewer window, and reads what the host and the wire recorded."""
+
+    def __init__(self, name, receipt, window, endpoint, board, requests):
+        super().__init__(name, receipt, window, endpoint, board, requests, section="notes")
+        self.detail["perf"] = dict(ui_budget_ms=NOTES_UI_MS, ui_ms={})
+
+    def note(self, id):
+        """Note `id` as the host holds it, or None while it holds none."""
+        return next((row for row in self.snapshot()["objects"] if row["id"] == id), None)
+
+    def checkpoint(self, label, **detail):
+        self.detail["checkpoints"][label] = dict(writes=self.count, host_after_ms=elapsed(self.started), **detail)
+
+    def holds(self, label, id, **props):
+        """Waits until the host holds note `id` with each of `props`."""
+        def probe():
+            row = self.note(id)
+            require(row is not None, f"{label}: {id} is not on the board")
+            seen = {key: row["props"].get(key) for key in props}
+            require(seen == props, f"{label}: {id} has {seen}, expected {props}")
+            return row
+
+        row = until(label, self.proc, probe)
+        self.checkpoint(label, rev=row["rev"])
+        return row
+
+    def gone(self, label, id):
+        def probe():
+            require(self.note(id) is None, f"{label}: {id} is still on the board")
+
+        until(label, self.proc, probe)
+        self.checkpoint(label)
+
+    def arrived(self, label, before):
+        """The one object the host holds now that `before` lacked."""
+        known = {row["id"] for row in before["objects"]}
+
+        def probe():
+            fresh = [row for row in self.snapshot()["objects"] if row["id"] not in known]
+            require(len(fresh) == 1, f"{label}: {len(fresh)} new objects")
+            return fresh[0]
+
+        row = until(label, self.proc, probe)
+        self.checkpoint(label, id=row["id"], rev=row["rev"])
+        return row
+
+    def editor(self, label):
+        def check(image):
+            require(scrimmed(self.window, image), "the note editor is not open")
+            return dict(editor=True)
+
+        frame(self.window, self.receipt, f"notes-{self.name}-{label}", check, self.started)
+
+    def typed(self, text):
+        self.act("type", "--delay", 25, text)
+
+    def timed(self, label, keys, settle):
+        """Presses `keys`, then `settle`s: the viewer's window thread must spend under NOTES_UI_MS on both."""
+        before = ui_cpu_ms(self.proc.pid)
+        self.act("key", "--delay", 20, *keys)
+        result = settle()
+        spent = ui_cpu_ms(self.proc.pid) - before
+        self.detail["perf"]["ui_ms"][label] = round(spent, 1)
+        require(spent < NOTES_UI_MS, f"{label} used {spent:.1f} ms of viewer UI CPU")
+        return result
+
+    def create(self, before, title, text):
+        """The request and the note that saving a new note with `title` and `text` wrote."""
+        def settle():
+            request = self.sent("object.create")
+            note = self.arrived(f"create {title}", before)
+            self.look(f"created-{title}", NOTES_NEW_FRAME)
+            return request, note
+
+        request, note = self.timed(f"create {title}", ["ctrl+Return"], settle)
+        params = request["params"]
+        require(set(params) == {"board", "opening", "viewer", "step", "type", "props", "frame"}
+                and params["board"] == self.board and params["opening"] == before["opening"]
+                and params["type"] == "note" and params["props"] == dict(title=title, markdown=text)
+                and near_frame(params["frame"], NOTES_NEW_FRAME), f"unexpected create: {request}")
+        require(isinstance(params["viewer"], str) and type(params["step"]) is int and params["step"] > 0,
+                f"create did not name a viewer step: {request}")
+        require(note["type"] == "note" and note["props"].get("title") == title and note["props"]["markdown"] == text
+                and near_frame(note["frame"], NOTES_NEW_FRAME), f"the host holds {note}")
+        return params, note
+
+    def save(self, label, note, opening, **props):
+        """The request that saving the editor's `props` over `note` wrote, once the host holds them."""
+        def settle():
+            request = self.sent("object.update")
+            self.holds(label, note["id"], **props)
+            return request
+
+        request = self.timed(label, ["ctrl+Return"], settle)
+        params = request["params"]
+        require({key: params.get(key) for key in ("board", "opening", "id", "rev", "props")} ==
+                dict(board=self.board, opening=opening, id=note["id"], rev=note["rev"],
+                     props=props) and
+                set(params) == {"board", "opening", "id", "rev", "props", "viewer", "step"},
+                f"unexpected note update: {request}")
+        return params
+
+    def delete(self, label, key, id, opening):
+        def settle():
+            request = self.sent("object.delete")
+            self.gone(label, id)
+            return request
+
+        params = self.timed(label, [key], settle)["params"]
+        require(set(params) == {"board", "opening", "id", "viewer", "step"} and params["id"] == id
+                and params["board"] == self.board and params["opening"] == opening, f"unexpected delete: {params}")
+        return params
+
+    def undo(self, label, chord, action, step, settle):
+        def done():
+            self.replay(action, step)
+            return settle()
+
+        return self.timed(label, [chord], done)
+
+
+def notes_history(run, create, edit, delete, id, created, edited):
+    """Undo the delete, the edit, and the create, then redo them, each one step on the host."""
+    run.undo("undo delete", "ctrl+z", "undo", delete, lambda: run.holds("undo delete", id, markdown=edited))
+    run.look("undo-delete-restores", NOTES_NEW_FRAME, selected=False)
+    run.undo("undo edit", "ctrl+z", "undo", edit, lambda: run.holds("undo edit", id, markdown=created))
+    run.undo("undo create", "ctrl+z", "undo", create, lambda: run.gone("undo create", id))
+    run.look("undo-create-removes", NOTES_KEEP_FRAME, selected=False)
+    run.undo("redo create", "ctrl+shift+z", "redo", create, lambda: run.holds("redo create", id, markdown=created))
+    run.undo("redo edit", "ctrl+y", "redo", edit, lambda: run.holds("redo edit", id, markdown=edited))
+    run.undo("redo delete", "ctrl+shift+z", "redo", delete, lambda: run.gone("redo delete", id))
+
+
+def prove_notes_socket(run, wire, root):
+    current = run.snapshot()
+    opening = current.get("opening")
+    require(opening, "the notes fixture has no named opening")
+    pid = run.proc.pid
+    perf = run.detail["perf"]
+    run.look("01-fit", NOTES_KEEP_FRAME, selected=False)
+    calm = perf["calm_idle"] = idle(pid)
+
+    # Board shortcuts type into the editor or do nothing there, and Esc leaves it without a write.
+    run.act("key", "ctrl+n")
+    run.editor("02-new-note-editor")
+    keys = ["Tab", "Delete", "BackSpace", "Home", "space", "ctrl+z", "ctrl+shift+z", "ctrl+y", "ctrl+n", "ctrl+f",
+            "slash", "b", "q", "e", "r", "1", "h", "i", "Return"]
+    before = ui_cpu_ms(pid)
+    run.typed("q b r 1 h")
+    run.act("key", "--delay", 20, *keys)
+    # Software rendering may still be drawing the typed keys: the editor is idle once that ends.
+    quiet(run.proc)
+    spent = ui_cpu_ms(pid) - before
+    perf["typing_ui_ms_per_key"] = round(spent / (len("q b r 1 h") + len(keys)), 2)
+    require(perf["typing_ui_ms_per_key"] < NOTES_UI_MS, f"typing took {perf['typing_ui_ms_per_key']} ms a key")
+    run.editor("03-board-keys-stay-in-the-editor")
+    editing = perf["editor_idle"] = idle(pid)
+    require(editing["cpu_ms"] <= calm["cpu_ms"] + IDLE_SLACK_MS
+            and editing["slices"] <= 2 * calm["slices"] + IDLE_SLACK_SLICES,
+            f"an idle editor took {editing}, against {calm} before it opened")
+    run.unchanged("typing in the editor", current)
+    run.act("key", "Escape")
+    run.look("04-escape-discards-the-new-note", NOTES_KEEP_FRAME, selected=False)
+    run.unchanged("escape a new note", current)
+
+    run.act("key", "ctrl+n")
+    run.editor("05-new-note")
+    run.typed("Groceries")
+    run.act("key", "Return")
+    run.typed("milk q")
+    run.act("key", "shift+Return")
+    run.typed("eggs")
+    run.unchanged("composing a new note", current)
+    created_text, edited_text = "milk q\neggs", "milk q\nbread"
+    create, note = run.create(current, "Groceries", created_text)
+    id = note["id"]
+
+    run.act("key", "e")
+    run.editor("06-edit-note")
+    run.act("key", "--delay", 20, *["BackSpace"] * 4)
+    run.typed("bread")
+    edit = run.save("edit", note, opening, markdown=edited_text)
+    require(edit["viewer"] == create["viewer"] and edit["step"] > create["step"], "edits did not build one history")
+    run.look("07-edited-note-stays-selected", NOTES_NEW_FRAME)
+
+    for label, keys in (("escape an edit", ["e", "z", "z", "Escape"]), ("save no change", ["e", "ctrl+Return"])):
+        before = run.snapshot()
+        run.act("key", "--delay", 20, *keys)
+        run.look(f"08-{label.replace(' ', '-')}", NOTES_NEW_FRAME)
+        run.unchanged(label, before)
+
+    delete = run.delete("delete", "Delete", id, opening)
+    run.look("09-deleted-and-deselected", NOTES_KEEP_FRAME, selected=False)
+    notes_history(run, create, edit, delete, id, created_text, edited_text)
+
+    # An agent's edit while the editor is open: the host refuses the stale save, the viewer reads the board again,
+    # and the draft stays until Esc.
+    run.mouse(run.point(NOTES_KEEP_FRAME, 60, 70), "click", 1)
+    keep = run.holds("keep before the agent", NOTES_KEEP, markdown="keep this")
+    run.look("10-keep-selected", NOTES_KEEP_FRAME)
+    run.act("key", "e")
+    run.editor("11-editing-keep")
+    run.typed(" mine")
+    wire.mute_events(True)
+    rpc(run.endpoint, "object.update", board=run.board, id=NOTES_KEEP, props=dict(markdown="the agent's"))
+    reads = sum(1 for _, kind, p in wire.records() if kind == "request" and p["method"] == "board.get")
+    run.act("key", "ctrl+Return")
+    refused = run.sent("object.update")
+    require(refused["params"]["rev"] == keep["rev"] and refused["params"]["props"] == dict(markdown="keep this mine"),
+            f"unexpected stale save: {refused}")
+
+    def refusal():
+        replies = [p for _, kind, p in wire.records() if kind == "reply" and p["id"] == refused["id"]]
+        require(replies and replies[-1].get("ok") is False and replies[-1]["error"]["code"] == "conflict",
+                f"the host has not refused the stale save: {replies[-1:]}")
+        again = sum(1 for _, kind, p in wire.records() if kind == "request" and p["method"] == "board.get")
+        require(again > reads, "the viewer did not read the board again after the refusal")
+
+    until("stale save refused", run.proc, refusal)
+    wire.mute_events(False)
+    run.editor("12-refused-save-keeps-the-draft")
+    run.holds("agent's text kept", NOTES_KEEP, markdown="the agent's")
+    run.act("key", "Escape")
+    run.look("13-escape-after-refusal", NOTES_KEEP_FRAME)
+    run.unchanged("escape after the refusal", run.snapshot())
+    run.detail["refusal"] = dict(method=refused["method"], code="conflict")
+
+    gone = run.delete("backspace", "BackSpace", NOTES_KEEP, opening)
+    run.undo("undo backspace", "ctrl+z", "undo", gone, lambda: run.holds("undo backspace", NOTES_KEEP,
+                                                                        markdown="the agent's"))
+
+    # A board the host closes keeps the draft, sends nothing, and takes it once it reopens.
+    run.act("key", "ctrl+n")
+    run.editor("14-draft-before-close")
+    run.typed("Offline")
+    rpc(run.endpoint, "board.close", board=run.board)
+    until("board closed", run.proc, lambda: require(any(
+        kind == "event" and p.get("event") == "board.closed" for _, kind, p in wire.records()), "no board.closed yet"))
+    run.act("key", "ctrl+Return")
+    run.unchanged("save on a closed board")
+    run.editor("15-closed-board-keeps-the-draft")
+    require(rpc(run.endpoint, "board.open", root=str(root))["board"] == run.board, "easld did not reopen the board")
+    reopened = run.snapshot()
+    require(reopened["opening"] != opening, "the board reopened in the same opening")
+    until("reopened board read", run.proc, lambda: require(any(
+        kind == "reply" and isinstance(p.get("result"), dict) and p["result"].get("opening") == reopened["opening"]
+        for _, kind, p in wire.records()), "the viewer has not read the reopened board"))
+    later, note = run.create(reopened, "Offline", "")
+    run.undo("undo create after reopen", "ctrl+z", "undo", later, lambda: run.gone("undo reopened create", note["id"]))
+    return create["viewer"]
+
+
+def prove_notes(box, viewer, easld, receipt, save):
+    root = box.scratch / "notes-board"
+    root.mkdir()
+    board = seed(box.home, root, NOTES_CARDS)
+    box.identities[board] = "<notes-board>"
+    remote = box.scratch / "notes-remote"
+    endpoint = remote / ".local" / "state" / "easl" / "easl.sock"
+    endpoint.parent.mkdir(mode=0o700, parents=True)
+    bin_dir = box.scratch / "notes-bin"
+    bin_dir.mkdir(mode=0o700)
+    calls, traffic = box.scratch / "notes-calls.jsonl", box.scratch / "notes-traffic.jsonl"
+    save_json(bin_dir / "ssh.json", dict(calls=str(calls), traffic=str(traffic), home=str(remote), prefix=SSH_ARGS,
+                                         sockets={SSH_SOCKET_WORDS[None]: str(endpoint)}))
+    fake_ssh = bin_dir / "ssh"
+    fake_ssh.write_text(f"#!{sys.executable}{FAKE_SSH}", encoding="utf-8")
+    fake_ssh.chmod(0o700)
+    with ExitStack() as stack:
+        stack.enter_context(box.daemon("notes-easld", easld, endpoint))
+        require(rpc(endpoint, "board.open", root=str(root))["board"] == board, "easld did not open the notes board")
+        display, env = software_display(box, stack)
+        proxy = box.scratch / "notes.sock"
+        wire = LiveWire(proxy, endpoint).start(box, stack)
+        with box.child("notes-socket", viewer, "--socket", proxy, "--board", board, env=env) as (proc, _):
+            run = NoteEdits("socket", receipt, Window(box, display, proc), endpoint, board,
+                            lambda: [p for _, kind, p in wire.records() if kind == "request"])
+            socket_viewer = prove_notes_socket(run, wire, root)
+            run.window.quit()
+            run.detail["writes"] = run.writes()
+        save()
+
+        def relay_traffic():
+            return [json.loads(line) for line in traffic.read_text().splitlines()] if traffic.exists() else []
+
+        env = dict(env, PATH=f"{bin_dir}:{os.defpath}")
+        with box.child("notes-ssh", viewer, "--ssh", SSH_TARGET, "--board", board, env=env) as (proc, _):
+            run = NoteEdits("ssh", receipt, Window(box, display, proc), endpoint, board,
+                            lambda: [row["request"] for row in relay_traffic()])
+            current = run.snapshot()
+            run.look("01-fit-after-the-socket-notes", NOTES_KEEP_FRAME, selected=False)
+            run.act("key", "ctrl+z")
+            run.unchanged("a new viewer cannot undo the socket's notes", current)
+            run.act("key", "ctrl+n")
+            run.editor("02-relay-editor")
+            run.typed("q b")
+            run.act("key", "ctrl+z", "Escape")
+            run.unchanged("escape over the relay", current)
+            run.act("key", "ctrl+n")
+            run.typed("Relay")
+            run.act("key", "Tab")
+            run.typed("via ssh")
+            create, note = run.create(current, "Relay", "via ssh")
+            require(create["viewer"] != socket_viewer, "the socket and ssh windows used the same viewer history")
+            run.act("key", "e")
+            run.editor("03-relay-edit")
+            run.typed(" too")
+            edit = run.save("relay edit", note, current["opening"], markdown="via ssh too")
+            delete = run.delete("relay delete", "Delete", note["id"], current["opening"])
+            notes_history(run, create, edit, delete, note["id"], "via ssh", "via ssh too")
+
+            run.act("key", "ctrl+n")
+            run.typed("Lost")
+            run.editor("04-draft-before-the-relay-stops")
+            calls_before_retry = [json.loads(line) for line in calls.read_text().splitlines()]
+            require(len(calls_before_retry) == 1, "expected a single relay before retry")
+            os.kill(calls_before_retry[0]["pid"], signal.SIGKILL)
+            time.sleep(SETTLE_S)
+            run.act("key", "ctrl+Return")
+            run.unchanged("save after the relay stopped")
+            run.editor("05-disconnected-editor-keeps-the-draft")
+            # Ctrl+R reconnects from the editor, which keeps the draft for the new link to save.
+            run.act("key", "ctrl+r")
+
+            def reread():
+                relays = [json.loads(line) for line in calls.read_text().splitlines()]
+                require(len(relays) == 2 and any(row["pid"] == relays[1]["pid"] and row["request"]["method"] == "board.get"
+                                                 for row in relay_traffic()), "the viewer has not read the board again")
+
+            until("reconnect from the editor", run.proc, reread)
+            time.sleep(SETTLE_S)
+            run.editor("06-reconnected-editor-keeps-the-draft")
+            later, lost = run.create(run.snapshot(), "Lost", "")
+            run.undo("undo the save after reconnect", "ctrl+z", "undo", later,
+                     lambda: run.gone("undo the save after reconnect", lost["id"]))
+            run.act("key", "ctrl+z")
+            run.unchanged("reconnect clears the viewer's earlier history", run.snapshot())
+            run.look("07-reconnected", NOTES_KEEP_FRAME, selected=False)
+            run.window.quit()
+            run.detail["writes"] = run.writes()
+        relays = [json.loads(line) for line in calls.read_text().splitlines()]
+        require([call["args"] for call in relays] == [SSH_ARGS + [SSH_SOCKET_WORDS[None]]] * 2, f"relay calls: {relays}")
+        retried = [row["request"]["method"] for row in relay_traffic()
+                   if row["pid"] == relays[1]["pid"] and row["request"]["method"] not in (*READS, "board.list")]
+        require(retried == ["object.create", "board.undo"], f"the retry sent writes of its own: {retried}")
+        require(all(not Path(f"/proc/{relay['pid']}").exists() for relay in relays), "a relay outlived its viewer")
+        run.detail["relay"] = dict(args=relays[0]["args"], writes=run.count, reaped=True, reconnects=1,
+                                   retried=retried)
+
+        # A capture has no host: the editor does not open, and nothing is deleted.
+        captured = box.scratch / "notes-capture.ndjson"
+        captured.write_text(json.dumps(dict(id="easl-viewer-board", ok=True, result=run.snapshot())) + "\n",
+                            encoding="utf-8")
+        with box.child("notes-capture", viewer, "--reply", captured, "--board", board, env=env) as (proc, _):
+            run = NoteEdits("capture", receipt, Window(box, display, proc), endpoint, board, list)
+            run.look("00-capture-ready", NOTES_KEEP_FRAME, selected=False)
+            run.mouse(run.point(NOTES_KEEP_FRAME, 60, 70), "click", 1)
+            run.look("01-capture-selects", NOTES_KEEP_FRAME)
+            run.act("key", "--delay", 20, "ctrl+n", "e", "Delete", "BackSpace", "ctrl+z")
+            time.sleep(SETTLE_S)
+            run.look("02-capture-opens-no-editor-and-deletes-nothing", NOTES_KEEP_FRAME)
+            run.window.quit()
+
+
 def run_capture_set(args):
     box = None
     try:
@@ -7750,6 +8127,8 @@ def run():
                        help="find and jump to objects, and inspect them read-only, on a board and a 600-object one")
     modes.add_argument("--edit", action="store_true",
                        help="move and resize canvas objects, and undo and redo, over a socket and over --ssh")
+    modes.add_argument("--notes", action="store_true",
+                       help="create, edit and delete notes, and undo and redo, over a socket and over --ssh")
     parser.add_argument("--answer-case", action="append", choices=list(ANSWER_CASES),
                         help="with --answer, run only this case, in its own host and viewer; repeatable")
     parser.add_argument("--scratch-parent", type=Path, default=Path("/tmp"),
@@ -7777,6 +8156,10 @@ def run():
     if args.edit:
         record(args, prove_edit, "canvas move, resize, undo and redo journeys",
                {"ok": False, "frames": {}, "edit": {}}, "receipt.json")
+        return
+    if args.notes:
+        record(args, prove_notes, "note create, edit, delete, undo and redo journeys",
+               {"ok": False, "frames": {}, "notes": {}}, "receipt.json")
         return
     if args.answer:
         def answers(*proof):

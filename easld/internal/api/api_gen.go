@@ -6,7 +6,7 @@ package api
 const SchemaVersion = 2
 
 // SchemaHash is the first 16 hex digits of the SHA-256 of the schema file this build was generated from (client.attach `schema`).
-const SchemaHash = "7b3ae5ecb28ccdda"
+const SchemaHash = "870188c8ceabf874"
 
 // Error codes of a failed response's `error.code`, with what each means.
 const (
@@ -137,7 +137,7 @@ var Methods = map[string]ParamSpec{
 		Required: nil,
 	},
 	"object.create": {
-		Accepted: []string{"board", "type", "props", "frame", "overlap", "size", "parent", "group", "expires", "expiresIn", "allowTerminalExpiry", "viewer", "step", "caller"},
+		Accepted: []string{"board", "opening", "type", "props", "frame", "overlap", "size", "parent", "group", "expires", "expiresIn", "allowTerminalExpiry", "viewer", "step", "caller"},
 		Required: []string{"type", "props"},
 	},
 	"object.update": {
@@ -149,7 +149,7 @@ var Methods = map[string]ParamSpec{
 		Required: []string{"key", "type", "props"},
 	},
 	"object.delete": {
-		Accepted: []string{"id", "viewer", "step", "caller"},
+		Accepted: []string{"id", "board", "opening", "viewer", "step", "caller"},
 		Required: []string{"id"},
 	},
 	"object.measure": {

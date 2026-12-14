@@ -605,14 +605,21 @@ func strings_(list any) []string {
 	return out
 }
 
-// boardOf is the target board: explicit board, else the caller tile's, else the frontmost.
+// boardOf is the target board: explicit board, else the caller tile's, else the frontmost. An
+// `opening` needs the explicit board, and that board still in it (inOpening).
 func (r *Router) boardOf(p map[string]any) (*board.Board, error) {
 	if id, ok := p["board"].(string); ok {
 		b, ok := r.reg.Board(id)
 		if !ok {
 			return nil, board.NotFound("board %s", id)
 		}
+		if err := inOpening(b, p); err != nil {
+			return nil, err
+		}
 		return r.availableBoard(b)
+	}
+	if _, named := p["opening"]; named {
+		return nil, invalid("opening needs board")
 	}
 	if caller, ok := p["caller"].(string); ok {
 		if b, ok := r.reg.Containing(caller); ok {
@@ -637,9 +644,9 @@ func (r *Router) boardForObject(id string) (*board.Board, error) {
 // it gives one, else the one open board that holds such an object. Without `board`, an id that
 // more than one open board holds (a board restored from another's file) is ambiguous, rather
 // than whichever of them sorts first. With `opening` too, the board must still be in that
-// opening: one that has closed and opened again since is a conflict, whatever it now holds.
+// opening (inOpening).
 func (r *Router) objectBoard(p map[string]any, id string) (*board.Board, error) {
-	opening, named := p["opening"]
+	_, named := p["opening"]
 	raw, scoped := p["board"]
 	if !scoped {
 		if named {
@@ -664,12 +671,8 @@ func (r *Router) objectBoard(p map[string]any, id string) (*board.Board, error) 
 	if !ok {
 		return nil, board.NotFound("board %s", name)
 	}
-	if named {
-		if opening, ok := opening.(string); !ok {
-			return nil, invalid("opening must be a string")
-		} else if opening != b.Opening() {
-			return nil, fail(api.CodeConflict, "board %s has closed and opened again since opening %s: read it again", b.ID(), opening)
-		}
+	if err := inOpening(b, p); err != nil {
+		return nil, err
 	}
 	if _, ok := b.Objects()[id]; !ok {
 		return nil, board.NotFound("object %s on board %s", id, b.ID())
@@ -677,10 +680,26 @@ func (r *Router) objectBoard(p map[string]any, id string) (*board.Board, error) 
 	return r.availableBoard(b)
 }
 
-// heldBoard is the open board an op on object id acts on: the board p names, as each op of a batch
-// names the batch's, else the one holding id.
+// inOpening refuses params p that name an `opening` of b other than the one b is in now: b has
+// closed and opened again since, which is a conflict whatever it now holds.
+func inOpening(b *board.Board, p map[string]any) error {
+	opening, named := p["opening"]
+	if !named {
+		return nil
+	}
+	if opening, ok := opening.(string); !ok {
+		return invalid("opening must be a string")
+	} else if opening != b.Opening() {
+		return fail(api.CodeConflict, "board %s has closed and opened again since opening %s: read it again", b.ID(), opening)
+	}
+	return nil
+}
+
+// heldBoard is the open board an op on object id acts on: the board p names, in the opening it
+// names, as each op of a batch names the batch's, else the one holding id.
 func (r *Router) heldBoard(p map[string]any, id string) (*board.Board, error) {
-	if _, scoped := p["board"]; scoped {
+	_, scoped := p["board"]
+	if _, named := p["opening"]; scoped || named {
 		return r.objectBoard(p, id)
 	}
 	return r.boardForObject(id)

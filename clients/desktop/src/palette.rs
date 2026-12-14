@@ -44,10 +44,11 @@ pub(crate) const MUTED: u32 = gray(0xa3);
 
 /// Selection, the recommended option, context that leads to a tile, and the Needs-you count.
 pub(crate) const ACCENT: u32 = 0xa4c9ff;
-/// What no longer matches the host: a view that no longer follows it, and an answer composed for
-/// a question that it has since changed.
+/// What no longer matches the host: a view that no longer follows it, and an answer or a note
+/// composed for what it has since changed.
 pub(crate) const STALE: u32 = 0xffb340;
-/// A board that could not be read, on its notice's title and edge, and an answer that failed.
+/// A board that could not be read, on its notice's title and edge, and an answer or a note save
+/// that failed.
 pub(crate) const ERROR: u32 = 0xff6961;
 /// Behind the notice for a board that could not be read.
 pub(crate) const ERROR_SURFACE: u32 = 0x2b1414;

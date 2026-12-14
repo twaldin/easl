@@ -100,6 +100,14 @@ const TESTS: &[(&str, fn(&TcpListener))] = &[
         edits_and_replays_refresh_before_reporting_their_verdicts,
     ),
     (
+        "notes_are_created_saved_and_deleted_as_viewer_steps",
+        notes_are_created_saved_and_deleted_as_viewer_steps,
+    ),
+    (
+        "a_refused_create_names_its_opening_and_saves_again_in_the_reopened_one",
+        a_refused_create_names_its_opening_and_saves_again_in_the_reopened_one,
+    ),
+    (
         "refused_edits_refresh_and_unavailable_edits_stay_unsent",
         refused_edits_refresh_and_unavailable_edits_stay_unsent,
     ),
@@ -931,7 +939,7 @@ fn edits_and_replays_refresh_before_reporting_their_verdicts(listener: &TcpListe
         assert_eq!(scene.objects[0].rev, 3);
         assert_eq!(
             next_edit(&updates, epoch).await.unwrap(),
-            EditOutcome::Moved
+            EditOutcome::Updated
         );
 
         host.edit(stroke(epoch, 2, EditAction::Undo)).unwrap();
@@ -1031,6 +1039,163 @@ fn edits_and_replays_refresh_before_reporting_their_verdicts(listener: &TcpListe
             updates.recv().await.unwrap(),
             BoardUpdate::Ended(_)
         ));
+        worker.await;
+        peer.expect_gone().await;
+    });
+}
+
+fn notes_are_created_saved_and_deleted_as_viewer_steps(listener: &TcpListener) {
+    within_deadline(async {
+        let (updates, host, worker, mut peer, epoch) = start_editing(listener).await;
+        let frame = json!({"x": 360.0, "y": 220.0, "w": 280.0, "h": 160.0});
+        let note = |rev: u64, markdown: &str| {
+            json!({
+                "id": "obj_n", "type": "note", "z": 3, "rev": rev, "frame": frame,
+                "props": {"markdown": markdown}
+            })
+        };
+        let create = EditAction::CreateNote {
+            frame: Frame {
+                x: 360.0,
+                y: 220.0,
+                w: 280.0,
+                h: 160.0,
+            },
+            title: String::new(),
+            markdown: "hi".into(),
+        };
+        host.edit(stroke(epoch, 1, create)).unwrap();
+        peer.expect_edit(
+            "object.create",
+            json!({
+                "board": BOARD, "opening": "o1", "viewer": VIEWER, "step": 1, "type": "note",
+                "props": {"markdown": "hi"}, "frame": frame
+            }),
+        )
+        .await;
+        peer.edit_reply(json!({"object": note(1, "hi")})).await;
+        peer.expect_get().await;
+        peer.edit_snapshot(BOARD, "o1", 5, note(1, "hi")).await;
+        assert_eq!(next_scene(&updates).await.objects[0].id, "obj_n");
+        assert_eq!(
+            next_edit(&updates, epoch).await.unwrap(),
+            EditOutcome::Created("obj_n".into())
+        );
+
+        let save = EditAction::Note {
+            id: "obj_n".into(),
+            rev: 1,
+            title: Some(String::new()),
+            markdown: Some("hi!".into()),
+        };
+        host.edit(stroke(epoch, 2, save)).unwrap();
+        peer.expect_edit(
+            "object.update",
+            json!({
+                "board": BOARD, "opening": "o1", "viewer": VIEWER, "step": 2,
+                "id": "obj_n", "rev": 1, "props": {"title": null, "markdown": "hi!"}
+            }),
+        )
+        .await;
+        peer.edit_reply(json!({"object": note(2, "hi!")})).await;
+        peer.expect_get().await;
+        peer.edit_snapshot(BOARD, "o1", 6, note(2, "hi!")).await;
+        assert_eq!(next_scene(&updates).await.objects[0].rev, 2);
+        assert_eq!(
+            next_edit(&updates, epoch).await.unwrap(),
+            EditOutcome::Updated
+        );
+
+        let delete = EditAction::Delete { id: "obj_n".into() };
+        host.edit(stroke(epoch, 3, delete)).unwrap();
+        peer.expect_edit(
+            "object.delete",
+            json!({"board": BOARD, "opening": "o1", "id": "obj_n", "viewer": VIEWER, "step": 3}),
+        )
+        .await;
+        peer.edit_reply(json!({})).await;
+        peer.expect_get().await;
+        peer.edit_snapshot(BOARD, "o1", 7, question("open", 2))
+            .await;
+        assert_eq!(next_scene(&updates).await.objects[0].id, "obj_a");
+        assert_eq!(
+            next_edit(&updates, epoch).await.unwrap(),
+            EditOutcome::Deleted
+        );
+
+        drop(updates);
+        worker.await;
+        peer.expect_gone().await;
+    });
+}
+
+/// easld closed and reopened the board while a new note was on its way: the create named the
+/// opening it was composed in, so the host refused it, and the viewer read the reopened board
+/// before saying so. The same save from the old opening never goes; saved again in the new one,
+/// the note goes with the opening the viewer now shows.
+fn a_refused_create_names_its_opening_and_saves_again_in_the_reopened_one(listener: &TcpListener) {
+    within_deadline(async {
+        let (updates, host, worker, mut peer, epoch) = start_editing(listener).await;
+        let frame = json!({"x": 360.0, "y": 220.0, "w": 280.0, "h": 160.0});
+        let props = json!({"title": "Groceries", "markdown": "eggs"});
+        let create = |epoch: u64, step: u64| {
+            stroke(
+                epoch,
+                step,
+                EditAction::CreateNote {
+                    frame: Frame {
+                        x: 360.0,
+                        y: 220.0,
+                        w: 280.0,
+                        h: 160.0,
+                    },
+                    title: "Groceries".into(),
+                    markdown: "eggs".into(),
+                },
+            )
+        };
+        let params = |opening: &str, step: u64| {
+            json!({
+                "board": BOARD, "opening": opening, "viewer": VIEWER, "step": step,
+                "type": "note", "props": props, "frame": frame
+            })
+        };
+
+        host.edit(create(epoch, 1)).unwrap();
+        peer.expect_edit("object.create", params("o1", 1)).await;
+        peer.refuse(EDIT_ID, "conflict").await;
+        peer.expect_get().await;
+        peer.edit_snapshot(BOARD, "o2", 1, question("open", 2))
+            .await;
+        let reopened = next_scene(&updates).await;
+        assert_ne!(reopened.epoch, epoch);
+        assert_eq!(reopened.opening.as_deref(), Some("o2"));
+        assert!(matches!(
+            next_edit(&updates, epoch).await,
+            Err(TransportError::Server { code, .. }) if code == "conflict"
+        ));
+
+        host.edit(create(epoch, 2)).unwrap();
+        assert!(matches!(
+            next_edit(&updates, epoch).await,
+            Err(TransportError::Unsent)
+        ));
+
+        host.edit(create(reopened.epoch, 2)).unwrap();
+        peer.expect_edit("object.create", params("o2", 2)).await;
+        let note = json!({
+            "id": "obj_n", "type": "note", "z": 3, "rev": 1, "frame": frame, "props": props
+        });
+        peer.edit_reply(json!({"object": note})).await;
+        peer.expect_get().await;
+        peer.edit_snapshot(BOARD, "o2", 2, note).await;
+        assert_eq!(next_scene(&updates).await.objects[0].id, "obj_n");
+        assert_eq!(
+            next_edit(&updates, reopened.epoch).await.unwrap(),
+            EditOutcome::Created("obj_n".into())
+        );
+
+        drop(updates);
         worker.await;
         peer.expect_gone().await;
     });
@@ -1159,7 +1324,7 @@ fn an_in_flight_edit_is_reported_after_the_reopened_board(listener: &TcpListener
         assert_eq!(reopened.opening.as_deref(), Some("o2"));
         assert_eq!(
             next_edit(&updates, epoch).await.unwrap(),
-            EditOutcome::Moved
+            EditOutcome::Updated
         );
 
         drop(updates);

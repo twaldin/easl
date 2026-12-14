@@ -267,12 +267,37 @@ struct Pending {
 
 enum PendingAction {
     Frame(Gesture),
+    /// The note editor's new note or text.
+    Note,
+    Delete,
     Replay(Replay),
+}
+
+/// What a finished edit means for the note editor.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Finished {
+    /// Not the editor's: a frame, a deletion, or a replay, which only the notice reports.
+    Edit,
+    /// The editor's write landed: the ID of the note it created, if it created one.
+    Saved(Option<String>),
+    /// The editor's write did not land, as the notice says.
+    Unsaved,
 }
 
 impl Edits {
     pub fn busy(&self) -> bool {
         self.pending.is_some()
+    }
+
+    /// The note editor's write is on its way.
+    pub fn saving(&self) -> bool {
+        matches!(
+            self.pending,
+            Some(Pending {
+                action: PendingAction::Note,
+                ..
+            })
+        )
     }
 
     pub fn reset(&mut self, reason: &str) {
@@ -338,6 +363,17 @@ impl Edits {
         Some(self.request(epoch, self.next, action, PendingAction::Frame(gesture)))
     }
 
+    /// The note editor's new note or text, or a deletion: a step of its own.
+    pub fn author(&mut self, epoch: u64, action: EditAction) -> Edit {
+        self.next += 1;
+        let pending = if matches!(action, EditAction::Delete { .. }) {
+            PendingAction::Delete
+        } else {
+            PendingAction::Note
+        };
+        self.request(epoch, self.next, action, pending)
+    }
+
     pub fn replay(&mut self, epoch: u64, direction: Replay) -> Option<Edit> {
         if self.busy() {
             return None;
@@ -360,19 +396,39 @@ impl Edits {
         self.undo.push_back(step);
     }
 
-    pub fn finish(&mut self, result: Result<EditOutcome, TransportError>) {
+    fn landed(&mut self, step: u64) {
+        self.redo.clear();
+        self.push_undo(step);
+    }
+
+    pub fn finish(&mut self, result: Result<EditOutcome, TransportError>) -> Finished {
         let Some(pending) = self.pending.take() else {
-            return;
+            return Finished::Edit;
         };
+        let note = matches!(pending.action, PendingAction::Note);
+        let mut saved = None;
         let text = match (pending.action, result) {
-            (PendingAction::Frame(gesture), Ok(EditOutcome::Moved)) => {
-                self.redo.clear();
-                self.push_undo(pending.step);
+            (PendingAction::Frame(gesture), Ok(EditOutcome::Updated)) => {
+                self.landed(pending.step);
                 if gesture.handle.is_some() {
                     "Resized."
                 } else {
                     "Moved."
                 }
+            }
+            (PendingAction::Note, Ok(EditOutcome::Created(id))) => {
+                self.landed(pending.step);
+                saved = Some(Some(id));
+                "Note created."
+            }
+            (PendingAction::Note, Ok(EditOutcome::Updated)) => {
+                self.landed(pending.step);
+                saved = Some(None);
+                "Note saved."
+            }
+            (PendingAction::Delete, Ok(EditOutcome::Deleted)) => {
+                self.landed(pending.step);
+                "Deleted."
             }
             (
                 PendingAction::Replay(direction),
@@ -423,11 +479,20 @@ impl Edits {
             (_, Err(TransportError::Unconfirmed)) => "Connection lost. Host edit outcome unknown.",
             (_, Err(error)) => {
                 self.notice = Some(format!("Host refused edit: {error}").into());
-                return;
+                return if note {
+                    Finished::Unsaved
+                } else {
+                    Finished::Edit
+                };
             }
             _ => unreachable!("edit response type follows its request"),
         };
         self.notice = Some(text.into());
+        match (note, saved) {
+            (false, _) => Finished::Edit,
+            (true, Some(created)) => Finished::Saved(created),
+            (true, None) => Finished::Unsaved,
+        }
     }
 }
 
@@ -531,7 +596,7 @@ mod tests {
         assert!(edits.preview().is_none());
         assert!(edits.busy());
         edits.reset("Board closed");
-        edits.finish(Ok(EditOutcome::Moved));
+        edits.finish(Ok(EditOutcome::Updated));
         assert!(edits.replay(2, Replay::Undo).is_none());
     }
 
@@ -546,9 +611,9 @@ mod tests {
             edits.finish(result);
             sent
         };
-        let first = move_once(&mut edits, Ok(EditOutcome::Moved));
+        let first = move_once(&mut edits, Ok(EditOutcome::Updated));
         let _ = move_once(&mut edits, Err(TransportError::Unsent));
-        let second = move_once(&mut edits, Ok(EditOutcome::Moved));
+        let second = move_once(&mut edits, Ok(EditOutcome::Updated));
         let undo = edits.replay(1, Replay::Undo).unwrap();
         assert_eq!(undo.step, second.step);
         assert!(edits.replay(1, Replay::Undo).is_none());
@@ -572,9 +637,75 @@ mod tests {
         assert_eq!(edits.replay(1, Replay::Undo).unwrap().step, first.step);
         edits.reset("Disconnected");
         assert!(edits.replay(2, Replay::Undo).is_none());
-        let reconnected = move_once(&mut edits, Ok(EditOutcome::Moved));
+        let reconnected = move_once(&mut edits, Ok(EditOutcome::Updated));
         assert_ne!(reconnected.viewer, first.viewer);
         assert_eq!(reconnected.step, 1);
+    }
+
+    #[test]
+    fn note_and_delete_steps_join_history_and_only_the_editors_report_to_it() {
+        let mut edits = Edits::default();
+        let created = edits.author(
+            1,
+            EditAction::CreateNote {
+                frame: Frame {
+                    x: 0.,
+                    y: 0.,
+                    w: 280.,
+                    h: 160.,
+                },
+                title: String::new(),
+                markdown: "hi".into(),
+            },
+        );
+        assert!(edits.saving() && edits.replay(1, Replay::Undo).is_none());
+        assert_eq!(
+            edits.finish(Ok(EditOutcome::Created("obj_new".into()))),
+            Finished::Saved(Some("obj_new".into()))
+        );
+        let note = || EditAction::Note {
+            id: "obj_new".into(),
+            rev: 1,
+            title: None,
+            markdown: Some("hi!".into()),
+        };
+        let _ = edits.author(1, note());
+        let conflict = TransportError::Server {
+            code: "conflict".into(),
+            message: "stale".into(),
+        };
+        assert_eq!(edits.finish(Err(conflict)), Finished::Unsaved);
+        let deleted = edits.author(
+            1,
+            EditAction::Delete {
+                id: "obj_new".into(),
+            },
+        );
+        assert!(edits.busy() && !edits.saving());
+        assert_eq!(edits.finish(Ok(EditOutcome::Deleted)), Finished::Edit);
+        assert_eq!(edits.notice.as_deref(), Some("Deleted."));
+        assert_eq!(edits.replay(1, Replay::Undo).unwrap().step, deleted.step);
+        edits.finish(Ok(EditOutcome::Replayed {
+            step: Some(deleted.step),
+            pushed: true,
+            retired: false,
+            kept: false,
+        }));
+        let undo = edits.replay(1, Replay::Undo).unwrap();
+        assert_eq!(undo.step, created.step, "the refused save left no step");
+        edits.finish(Ok(EditOutcome::Replayed {
+            step: Some(created.step),
+            pushed: true,
+            retired: false,
+            kept: false,
+        }));
+        let _ = edits.author(1, note());
+        edits.reset("Board closed");
+        assert!(!edits.saving());
+        assert_eq!(
+            edits.notice.as_deref(),
+            Some("Board closed. Pending edit outcome unknown.")
+        );
     }
 
     #[test]
