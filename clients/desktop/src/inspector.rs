@@ -4,14 +4,16 @@
 
 use super::{MONO, Viewer, ask_index, heading, modal, short_line, shortcut, switcher};
 use crate::answering::byte_size;
+use crate::clipboard;
 use crate::palette::{HAIRLINE, INK, MUTED, RAISED, STALE, TILE};
 use easl_desktop::{AskOption, BoardObject, BodyFont, Frame, Scene};
 use gpui::{
-    ClipboardItem, Context, Div, Keystroke, MouseButton, MouseDownEvent, ScrollHandle,
-    SharedString, Window, div, point, prelude::*, px, rgb,
+    Context, Div, Keystroke, MouseButton, MouseDownEvent, ScrollHandle, SharedString, Window, div,
+    point, prelude::*, px, rgb,
 };
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The most of all that the sheet shows of an object, in bytes, that it reads and lays out: a
 /// title too long for its heading, the text, a group's members or an ask's options, and a
@@ -19,10 +21,9 @@ use std::collections::HashMap;
 /// characters, and pages of anything longer.
 const SHOWN_BYTES: usize = 32 * 1024;
 /// The most that Copy puts on the clipboard, in bytes: of the text, a group's members, and an
-/// ask's options, all told. GPUI's X11 clipboard hands the text over in one request, without
-/// INCR, and an X server takes at most 16 MiB in one, with BIG-REQUESTS: more never arrives, and
-/// stops GPUI's clipboard for good. 4 MiB is well inside that, and quick to copy on the window's
-/// thread.
+/// ask's options, all told. The viewer's own hold on the X11 clipboard hands the text over in one
+/// request, without INCR, and an X server takes at most 16 MiB in one, with BIG-REQUESTS: the
+/// hold refuses more. 4 MiB is well inside that, and quick to copy on the window's thread.
 const COPY_BYTES: usize = 4 * 1024 * 1024;
 /// The text's line height, and how far ↑ and ↓ scroll it: three of its lines.
 const LINE: f32 = 18.;
@@ -439,13 +440,29 @@ impl Inspection {
     }
 }
 
+/// How far Copy has got with the text shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Copied {
+    /// Not asked for since the text shown last changed.
+    Not,
+    /// On its way to the clipboard: the number of the Copy that asked for it.
+    Asked(u64),
+    /// The clipboard took it.
+    Took,
+    /// The clipboard did not take it.
+    Refused,
+}
+
+/// The number of the last Copy asked for, in any inspector: a Copy hears of its own text alone.
+static COPIES: AtomicU64 = AtomicU64::new(0);
+
 pub(super) struct Inspector {
     board: String,
     id: String,
     shown: Inspected,
     /// The latest snapshot no longer has the object: it shows as it last was.
     gone: bool,
-    copied: bool,
+    copied: Copied,
     scroll: ScrollHandle,
 }
 
@@ -456,9 +473,27 @@ impl Inspector {
             id: object.id.clone(),
             shown: Inspected::of(scene, object),
             gone: false,
-            copied: false,
+            copied: Copied::Not,
             scroll: ScrollHandle::new(),
         }
+    }
+
+    /// A Copy of the text shown is on its way to the clipboard: its number, which it hears with.
+    fn copy(&mut self) -> u64 {
+        let asked = COPIES.fetch_add(1, Ordering::Relaxed) + 1;
+        self.copied = Copied::Asked(asked);
+        asked
+    }
+
+    /// The Copy `asked` heard whether the clipboard `took` its text: the sheet says so, unless the
+    /// text shown changed, or another Copy came, since it was asked for. Whether that changed what
+    /// the sheet says.
+    fn heard(&mut self, asked: u64, took: bool) -> bool {
+        if self.copied != Copied::Asked(asked) {
+            return false;
+        }
+        self.copied = if took { Copied::Took } else { Copied::Refused };
+        true
     }
 
     /// A new snapshot of the board: the object as it has it, drawn or not, or as it last was if the
@@ -473,7 +508,7 @@ impl Inspector {
                 let shown = Inspected::of(scene, object);
                 if shown != self.shown {
                     self.shown = shown;
-                    self.copied = false;
+                    self.copied = Copied::Not;
                 }
                 self.gone = false;
             }
@@ -647,10 +682,13 @@ impl Inspector {
                             .text_right()
                             .text_size(px(11.))
                             .text_color(rgb(MUTED))
-                            .child(if self.copied {
-                                SharedString::from(shown.copied_label())
-                            } else {
-                                SharedString::from("↑/↓ or Page Up/Down: Scroll")
+                            .child(match self.copied {
+                                Copied::Not => SharedString::from("↑/↓ or Page Up/Down: Scroll"),
+                                Copied::Asked(_) => SharedString::from("Copying…"),
+                                Copied::Took => SharedString::from(shown.copied_label()),
+                                Copied::Refused => {
+                                    SharedString::from("Not copied: the clipboard did not take it")
+                                }
                             }),
                     ),
             );
@@ -729,13 +767,25 @@ impl Viewer {
         cx.notify();
     }
 
-    /// Puts what Copy takes of the inspected object on the clipboard, at most `COPY_BYTES`, which
-    /// GPUI serves off the window's thread.
+    /// Puts what Copy takes of the inspected object on the clipboard, at most `COPY_BYTES`, off
+    /// the window's thread: the sheet says Copied only once the clipboard took it.
     fn copy_inspected(&mut self, cx: &mut Context<Self>) {
-        if let Some(Inspection::Object(inspector)) = &mut self.inspector {
-            cx.write_to_clipboard(ClipboardItem::new_string(inspector.shown.copy.clone()));
-            inspector.copied = true;
-        }
+        let Some(Inspection::Object(inspector)) = &mut self.inspector else {
+            return;
+        };
+        let written = clipboard::write(cx, inspector.shown.copy.clone());
+        let asked = inspector.copy();
+        cx.spawn(async move |this, cx| {
+            let took = written.await;
+            let _ = this.update(cx, |viewer, cx| {
+                if let Some(Inspection::Object(inspector)) = &mut viewer.inspector
+                    && inspector.heard(asked, took)
+                {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Takes the inspected ask to the Needs-you drawer, highlighted and selected, and starts an
@@ -881,10 +931,10 @@ mod tests {
     #[test]
     fn follows_its_object_through_snapshots_and_shows_it_as_it_was_once_deleted() {
         let mut inspector = inspector(&train(vec![note(1, "first")]), "obj_note");
-        inspector.copied = true;
+        inspector.copied = Copied::Took;
         // A snapshot that leaves it as it was keeps Copied.
         assert!(inspector.refresh(&train(vec![note(1, "first")])));
-        assert!(inspector.copied);
+        assert_eq!(inspector.copied, Copied::Took);
         assert!(inspector.refresh(&train(vec![note(2, "second")])));
         assert_eq!(
             (
@@ -892,7 +942,7 @@ mod tests {
                 inspector.gone,
                 inspector.copied
             ),
-            ("second", false, false)
+            ("second", false, Copied::Not)
         );
         assert!(inspector.refresh(&train(vec![])));
         assert!(inspector.gone);
@@ -904,6 +954,26 @@ mod tests {
         );
         // Another board's snapshot, even with an object of the same ID, closes it.
         assert!(!inspector.refresh(&board("brd_two", vec![note(3, "back")])));
+    }
+
+    /// The sheet says Copied only once the clipboard took the text, says so when it did not, and
+    /// hears nothing of a Copy that another Copy, or new text, came after.
+    #[test]
+    fn says_copied_only_once_the_clipboard_took_the_text_and_of_the_last_copy_alone() {
+        let mut inspector = inspector(&train(vec![note(1, "first")]), "obj_note");
+        let refused = inspector.copy();
+        assert!(inspector.heard(refused, false));
+        assert_eq!(inspector.copied, Copied::Refused);
+        let earlier = inspector.copy();
+        let later = inspector.copy();
+        assert!(!inspector.heard(earlier, true));
+        assert_eq!(inspector.copied, Copied::Asked(later));
+        assert!(inspector.heard(later, true));
+        assert_eq!(inspector.copied, Copied::Took);
+        let stale = inspector.copy();
+        assert!(inspector.refresh(&train(vec![note(2, "second")])));
+        assert!(!inspector.heard(stale, true));
+        assert_eq!(inspector.copied, Copied::Not);
     }
 
     #[test]

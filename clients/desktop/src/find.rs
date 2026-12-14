@@ -1,10 +1,11 @@
 //! Find: a palette over the board that lists the objects whose title, kind, ID, group, agent, or
 //! text holds what is typed, best first, and jumps to the one chosen.
 
-use super::{
-    LIST_ROW, Viewer, field, focus, heading, list_row, modal, no_rows, short_line, text_input,
-};
+use super::{LIST_ROW, Viewer, field, focus, heading, list_row, modal, no_rows, short_line};
+use crate::answering::Pasted;
+use crate::clipboard;
 use crate::palette::MUTED;
+use crate::text_input::{Commit, Composition, Edit, Key, LINE, TextInput, Waiting};
 use easl_desktop::{Ask, Asked, BoardObject, Scene};
 use gpui::{
     AnyElement, Context, Div, Keystroke, MouseButton, MouseDownEvent, ScrollStrategy,
@@ -92,11 +93,26 @@ enum FindKey {
     /// once the next key composes a character with it.
     Input,
     Close,
-    Choose(usize),
+    /// Enter, which chooses the cursor's row ([`Find::choose`]).
+    Choose,
+    /// Copy: this text goes on the clipboard.
+    Copy(String),
+    /// Cut: this text goes on the clipboard, or else back to the query where it waits as this
+    /// paste ([`Find::paste`]).
+    Cut(String, u64),
+    /// Ctrl+V or Cmd+V, which reads the clipboard for this paste.
+    Paste(u64),
 }
 
 pub(super) struct Find {
-    query: String,
+    query: TextInput,
+    /// The pastes that wait for the clipboard to land in the query, and the Cuts that wait to hear
+    /// whether it took their text.
+    waiting: Waiting<TextInput>,
+    /// What an input method composes in the query, which goes into it only once it commits.
+    composition: Composition,
+    /// The stretch of typing that a read of the clipboard for its pastes is for.
+    session: u64,
     /// One for each of the scene's objects, in the same order.
     entries: Vec<Entry>,
     /// Each entry's groups in turn, by their indices among the scene's objects.
@@ -108,7 +124,17 @@ pub(super) struct Find {
     /// How many objects match in all.
     found: usize,
     cursor: usize,
+    /// Enter chose the cursor's row while a paste, or a Cut's text, waited to land in the query,
+    /// which may change what matches: the row is chosen once nothing waits ([`Self::chosen`]).
+    choosing: bool,
     scroll: UniformListScrollHandle,
+}
+
+/// Find closed: a read of the clipboard that waits for its paste stops.
+impl Drop for Find {
+    fn drop(&mut self) {
+        clipboard::abandon(self.session);
+    }
 }
 
 /// What Find matches each of `scene`'s objects by: its title, and its kind, ID, agent, body, a
@@ -322,13 +348,17 @@ impl Find {
     pub(super) fn new(scene: &Scene) -> Self {
         let (entries, groups, askers) = entries(scene);
         let mut find = Self {
-            query: String::new(),
+            query: TextInput::new(String::new(), LINE),
+            waiting: Waiting::default(),
+            composition: Composition::default(),
+            session: 0,
             entries,
             groups,
             askers,
             matches: Vec::new(),
             found: 0,
             cursor: 0,
+            choosing: false,
             scroll: UniformListScrollHandle::new(),
         };
         find.refilter(scene, None);
@@ -357,7 +387,7 @@ impl Find {
     /// Matches the query: with none, every object, in reading order.
     fn refilter(&mut self, scene: &Scene, keep: Option<&str>) {
         let objects = &scene.objects;
-        let query = fold(self.query.trim());
+        let query = fold(self.query.text().trim());
         // Which of the query's words each group's title holds, for all of its members, and each
         // asker and model, for all the questions that name it.
         let mut holds: HashMap<u32, Vec<bool>> = HashMap::new();
@@ -423,52 +453,167 @@ impl Find {
     }
 
     /// What is typed.
-    pub(super) fn query(&self) -> &str {
+    pub(super) fn query(&self) -> &TextInput {
         &self.query
     }
 
-    /// Types `text`, as the platform commits it, at the end of the query.
-    fn type_text(&mut self, scene: &Scene, text: &str) -> bool {
-        if text.is_empty() || text.chars().any(char::is_control) {
-            return false;
-        }
-        self.query.push_str(text);
+    /// What an input method composes in the query.
+    pub(super) fn composition(&self) -> &Composition {
+        &self.composition
+    }
+
+    /// Text the platform commits, over `range` of the query as it shows, with what an input method
+    /// composes, in UTF-16 units, if it names one, or else over what it composed, or what the
+    /// query selects ([`Composition::commit`]). Typing takes back an Enter that waits for the
+    /// query; a commit that types nothing, as an input method's cancelling does, leaves it.
+    /// Returns whether what shows changed.
+    fn type_text(&mut self, scene: &Scene, range: Option<Range<usize>>, text: &str) -> bool {
+        let commit = self.composition.commit(&self.query, range, text);
+        self.take(scene, commit)
+    }
+
+    fn take(&mut self, scene: &Scene, commit: Commit) -> bool {
+        let Commit::Type(at, text) = commit else {
+            return commit == Commit::Kept(true);
+        };
+        self.choosing = false;
+        self.waiting.type_text(&mut self.query, at, &text);
         self.refilter(scene, None);
         true
     }
 
+    /// What an input method composes now in the query ([`Composition::mark`]), as AppKit counts
+    /// the range it names on macOS. Composing takes back an Enter that waits for the query, as
+    /// typing does. Returns whether what shows changed.
+    fn compose(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        selected: Option<Range<usize>>,
+    ) -> bool {
+        let relative = cfg!(target_os = "macos");
+        let changed = self
+            .composition
+            .mark(&self.query, range, text, selected, relative);
+        if changed && !self.composition.is_empty() {
+            self.choosing = false;
+        }
+        changed
+    }
+
+    /// The input method stopped composing: what it composed stays if `accept`, as AppKit's
+    /// `unmarkText` has it, or else goes. Returns whether what shows changed.
+    fn uncompose(&mut self, scene: &Scene, accept: bool) -> bool {
+        if !accept {
+            return self.composition.unmark();
+        }
+        let commit = self.composition.accept(&self.query);
+        self.take(scene, commit)
+    }
+
+    /// The clipboard answered paste `id` with `pasted`, the first line of what it holds, or with
+    /// nothing; or it refused the text of Cut `id`, `pasted`, or took it. What an input method
+    /// composes stays in place of what it replaces. Returns whether what shows changed: the query,
+    /// which Find filters by anew, or only where what is composed shows in it.
+    fn paste(&mut self, scene: &Scene, id: u64, pasted: Option<String>) -> bool {
+        let mut keep = self.composition.held();
+        let changed = self
+            .waiting
+            .came(&mut self.query, id, pasted, keep.as_mut_slice())
+            .is_some_and(|heard| heard.changed);
+        let moved = self.composition.moved(&self.query, keep);
+        if changed {
+            self.refilter(scene, None);
+        }
+        changed || moved
+    }
+
+    /// Enter: the cursor's row, unless a paste, or a Cut's text, waits to land in the query,
+    /// which may change what matches: then Find waits for it, and chooses the cursor's row of what
+    /// matches once nothing waits ([`Self::chosen`]), unless another key comes first.
+    fn choose(&mut self, latch: impl FnOnce()) -> Option<usize> {
+        self.choosing = !self.waiting.is_empty();
+        if self.choosing {
+            latch();
+            None
+        } else {
+            Some(self.cursor)
+        }
+    }
+
+    /// The row that an Enter which waited for the query chooses, now that nothing waits to land
+    /// in it, if one waited.
+    fn chosen(&mut self) -> Option<usize> {
+        if !self.choosing || !self.waiting.is_empty() {
+            return None;
+        }
+        self.choosing = false;
+        Some(self.cursor)
+    }
+
     /// What `stroke` does in Find, if it is Find's: it moves the cursor, or closes Find or chooses
-    /// the cursor's row, or it types. Ctrl+P and Ctrl+N move, as in a terminal.
+    /// the cursor's row ([`Self::choose`]), or it edits the query, or it types. Ctrl+P and Ctrl+N
+    /// move, as in a terminal. Any key but Enter takes back an Enter that waits for the query.
     fn key(&mut self, scene: &Scene, stroke: &Keystroke) -> Option<FindKey> {
         let mods = stroke.modifiers;
         let key = stroke.key.as_str();
-        if mods.control && !mods.platform && !mods.alt && !mods.shift {
-            match key {
-                "p" => self.step(true),
-                "n" => self.step(false),
-                _ => return None,
+        let (list, plain) = (!mods.control && !mods.platform, !mods.alt && !mods.shift);
+        if !(key == "enter" && list && plain) {
+            self.choosing = false;
+        }
+        match key {
+            "p" | "n" if mods.control && !mods.platform && plain => self.step(key == "p"),
+            "up" | "down" if list && plain => self.step(key == "up"),
+            "pageup" | "pagedown" if list && plain => self.page(key == "pageup"),
+            "tab" if list && !mods.alt => self.step(mods.shift),
+            "escape" if list && plain => return Some(FindKey::Close),
+            "enter" if list && plain => {
+                self.composition.unmark();
+                return Some(FindKey::Choose);
             }
-        } else if !mods.control && !mods.platform {
-            match key {
-                "up" | "down" if !mods.alt && !mods.shift => self.step(key == "up"),
-                "pageup" | "pagedown" if !mods.alt && !mods.shift => self.page(key == "pageup"),
-                "tab" if !mods.alt => self.step(mods.shift),
-                "escape" if !mods.alt && !mods.shift => return Some(FindKey::Close),
-                "enter" if !mods.alt && !mods.shift => return Some(FindKey::Choose(self.cursor)),
-                "backspace" if !mods.alt => {
-                    self.query.pop();
-                    self.refilter(scene, None);
-                }
-                _ => {
-                    stroke
-                        .key_char
-                        .as_deref()
-                        .filter(|text| !text.chars().any(char::is_control))?;
-                    return Some(FindKey::Input);
-                }
+            _ => {
+                let edit = match self.query.key(stroke) {
+                    Some(Key::Edit(edit)) => {
+                        // A key that moves ends what an input method composes, which stays out of
+                        // the query; one that erases ends it alone.
+                        if self.composition.unmark() && matches!(edit, Edit::Erase(_)) {
+                            return Some(FindKey::Changed);
+                        }
+                        if !self.waiting.edit(&mut self.query, edit) {
+                            return Some(FindKey::Changed);
+                        }
+                        FindKey::Changed
+                    }
+                    Some(Key::Kept) => return Some(FindKey::Changed),
+                    // What it replaces goes at once.
+                    Some(Key::Paste) => {
+                        // What an input method composes goes first: its place would not follow.
+                        self.composition.unmark();
+                        let replaces = !self.query.selection().is_empty();
+                        let id = self.waiting.paste(&mut self.query);
+                        if !replaces {
+                            return Some(FindKey::Paste(id));
+                        }
+                        FindKey::Paste(id)
+                    }
+                    Some(Key::Copy) => return Some(FindKey::Copy(self.query.selected().into())),
+                    Some(Key::Cut) => {
+                        self.composition.unmark();
+                        let cut = self.query.selected().into();
+                        FindKey::Cut(cut, self.waiting.cut(&mut self.query))
+                    }
+                    None if list => {
+                        stroke
+                            .key_char
+                            .as_deref()
+                            .filter(|text| !text.chars().any(char::is_control))?;
+                        return Some(FindKey::Input);
+                    }
+                    None => return None,
+                };
+                self.refilter(scene, None);
+                return Some(edit);
             }
-        } else {
-            return None;
         }
         Some(FindKey::Changed)
     }
@@ -608,12 +753,15 @@ impl Find {
                 "Esc to dismiss",
             ))
             .child(
-                field(&self.query, "Title, kind, group, agent or text")
-                    .justify_between()
-                    .gap_2()
-                    .child(count)
-                    .relative()
-                    .child(text_input(cx)),
+                field(
+                    &self.query,
+                    self.composition.composing(),
+                    "Title, kind, group, agent or text",
+                    cx,
+                )
+                .justify_between()
+                .gap_2()
+                .child(count),
             )
             .child(rows);
         modal(panel, 56., cx, |viewer| viewer.find = None)
@@ -625,7 +773,9 @@ impl Viewer {
         let Some(scene) = &self.scene else {
             return;
         };
-        self.find = Some(Find::new(scene));
+        let mut find = Find::new(scene);
+        find.session = self.answering.stretch();
+        self.find = Some(find);
         self.keyboard.focus(window, cx);
         self.space_down = false;
         self.drag = None;
@@ -647,27 +797,107 @@ impl Viewer {
             // Not Find's, or text, which the platform commits to `find_text`.
             return;
         };
+        let session = find.session;
         // What Find takes types nothing besides.
         cx.stop_propagation();
         match key {
             FindKey::Changed | FindKey::Input => {}
             FindKey::Close => self.find = None,
-            FindKey::Choose(row) => {
+            FindKey::Choose => {
                 if !held {
-                    self.choose_found(row, window);
+                    let row = find.choose(|| {
+                        Self::latch_keys(
+                            &mut self.answering,
+                            #[cfg(target_os = "linux")]
+                            &mut self.keys,
+                        );
+                    });
+                    if let Some(row) = row {
+                        self.choose_found(row, window);
+                    }
                 }
             }
+            FindKey::Copy(text) => clipboard::write(cx, text).detach(),
+            FindKey::Cut(text, id) => {
+                Self::cut(window, cx, text, move |viewer, back, window, _| {
+                    let landed = match (&mut viewer.find, &viewer.scene) {
+                        (Some(find), Some(scene)) if find.session == session => {
+                            find.paste(scene, id, back)
+                        }
+                        _ => return false,
+                    };
+                    let chose = viewer.found_settled(window);
+                    landed || chose
+                })
+            }
+            FindKey::Paste(id) => self.paste_found(session, id, window, cx),
         }
         cx.notify();
     }
 
+    /// Ctrl+V in Find: what the clipboard holds lands in the query once it is read, if Find is
+    /// still open.
+    fn paste_found(&self, session: u64, id: u64, window: &Window, cx: &mut Context<Self>) {
+        let pasted = clipboard::text(cx, session, id);
+        cx.spawn_in(window, async move |this, cx| {
+            let pasted = pasted.await.map(Pasted::into_line);
+            let _ = this.update_in(cx, |viewer, window, cx| {
+                let landed = match (&mut viewer.find, &viewer.scene) {
+                    (Some(find), Some(scene)) if find.session == session => {
+                        find.paste(scene, id, pasted)
+                    }
+                    _ => return,
+                };
+                let chose = viewer.found_settled(window);
+                if landed || chose {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// What waited to land in Find's query landed, or never will: an Enter that waited for it
+    /// chooses the cursor's row now, of what matches. Returns whether it did.
+    fn found_settled(&mut self, window: &Window) -> bool {
+        let Some(row) = self.find.as_mut().and_then(Find::chosen) else {
+            return false;
+        };
+        self.choose_found(row, window);
+        true
+    }
+
     /// Text the platform commits while Find has the keys: what a key typed, AltGr's character and
-    /// the one a dead key composes with the next key among them, or an input method's. Returns
-    /// whether what shows changed.
-    pub(super) fn find_text(&mut self, text: &str) -> bool {
+    /// the one a dead key composes with the next key among them, or an input method's, over
+    /// `range` of the query as it shows in UTF-16 units if it names one ([`Find::type_text`]).
+    /// Returns whether what shows changed.
+    pub(super) fn find_text(&mut self, range: Option<Range<usize>>, text: &str) -> bool {
         match (&mut self.find, &self.scene) {
-            (Some(find), Some(scene)) => find.type_text(scene, text),
+            (Some(find), Some(scene)) => find.type_text(scene, range, text),
             _ => false,
+        }
+    }
+
+    /// What an input method composes while Find has the keys ([`Find::compose`]). Returns
+    /// whether what shows changed.
+    pub(super) fn find_compose(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        selected: Option<Range<usize>>,
+    ) -> bool {
+        self.find
+            .as_mut()
+            .is_some_and(|find| find.compose(range, text, selected))
+    }
+
+    /// The input method stopped composing in Find's query: what it composed stays if `accept`,
+    /// or else goes. Returns whether what shows changed.
+    pub(super) fn find_uncompose(&mut self, accept: bool) -> bool {
+        match (&mut self.find, &self.scene) {
+            (Some(find), Some(scene)) => find.uncompose(scene, accept),
+            (Some(find), None) => find.composition.unmark(),
+            (None, _) => false,
         }
     }
 
@@ -900,6 +1130,7 @@ const MARKS: &[u32] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::answering::NOTE_BYTES;
     use easl_desktop::Kind;
     use serde_json::{Value, json};
 
@@ -983,7 +1214,7 @@ mod tests {
     }
 
     fn typed(find: &mut Find, scene: &Scene, query: &str) {
-        find.query = query.into();
+        find.query.set(query.into());
         find.refilter(scene, None);
     }
 
@@ -1030,7 +1261,7 @@ mod tests {
         // A key that types leaves its text to the platform, which commits it.
         for c in ["d", "e", "p", "l", "o"] {
             assert_eq!(find.key(&scene, &types(c)), Some(FindKey::Input));
-            assert!(find.type_text(&scene, c));
+            assert!(find.type_text(&scene, None, c));
         }
         assert_eq!(titles(&find, &scene)[0], "Deploy checklist");
         assert_eq!(
@@ -1046,25 +1277,144 @@ mod tests {
             find.key(&scene, &crate::answering::typed_key(&event)),
             Some(FindKey::Input)
         );
-        assert_eq!((find.query.as_str(), find.cursor), ("deplo", 1));
-        assert!(find.type_text(&scene, "¶"));
-        assert_eq!(find.query, "deplo¶");
+        assert_eq!((find.query.text(), find.cursor), ("deplo", 1));
+        assert!(find.type_text(&scene, None, "¶"));
+        assert_eq!(find.query.text(), "deplo¶");
         assert!(titles(&find, &scene).is_empty());
         // A control character is no text.
-        assert!(!find.type_text(&scene, "\r"));
+        assert!(!find.type_text(&scene, None, "\r"));
         assert_eq!(
             find.key(&scene, &Keystroke::parse("backspace").unwrap()),
             Some(FindKey::Changed)
         );
-        assert_eq!(find.query, "deplo");
+        assert_eq!(find.query.text(), "deplo");
         assert_eq!(
             find.key(&scene, &Keystroke::parse("enter").unwrap()),
-            Some(FindKey::Choose(0))
+            Some(FindKey::Choose)
         );
         assert_eq!(
             find.key(&scene, &Keystroke::parse("escape").unwrap()),
             Some(FindKey::Close)
         );
+    }
+
+    #[test]
+    fn the_query_edits_at_its_caret_copies_cuts_and_pastes_its_first_line() {
+        let scene = fixture();
+        let mut find = Find::new(&scene);
+        let key = |find: &mut Find, chord: &'static str| {
+            find.key(&scene, &Keystroke::parse(chord).unwrap())
+        };
+        typed(&mut find, &scene, "zebra");
+        assert_eq!(key(&mut find, "home"), Some(FindKey::Changed));
+        assert!(find.type_text(&scene, None, "x"));
+        assert!(titles(&find, &scene).is_empty());
+        assert_eq!(key(&mut find, "backspace"), Some(FindKey::Changed));
+        assert_eq!(find.current(&scene).unwrap().id, "obj_box");
+        assert_eq!(key(&mut find, "up"), Some(FindKey::Changed));
+        assert_eq!(find.query.text(), "zebra", "Up moves through the list");
+        assert_eq!(key(&mut find, "ctrl-a"), Some(FindKey::Changed));
+        assert_eq!(
+            key(&mut find, "ctrl-c"),
+            Some(FindKey::Copy("zebra".into()))
+        );
+        let Some(FindKey::Cut(text, cut)) = key(&mut find, "ctrl-x") else {
+            panic!("Ctrl+X cuts");
+        };
+        assert_eq!(text, "zebra");
+        assert_eq!((find.query.text(), find.found), ("", scene.objects.len()));
+        assert!(!find.paste(&scene, cut, None), "the clipboard took the cut");
+        let paste = |find: &mut Find| match key(find, "ctrl-v") {
+            Some(FindKey::Paste(id)) => id,
+            key => panic!("Ctrl+V did {key:?}"),
+        };
+        let id = paste(&mut find);
+        assert!(find.paste(&scene, id, Some("deploy\nchecklist".into())));
+        assert_eq!(find.query.text(), "deploy");
+        assert_eq!(titles(&find, &scene)[0], "Deploy checklist");
+        assert_eq!(key(&mut find, "shift-home"), Some(FindKey::Changed));
+        let id = paste(&mut find);
+        assert!(find.paste(&scene, id, Some("zebra\r\n".into())));
+        assert_eq!(
+            find.query.text(),
+            "zebra",
+            "a paste replaces what is selected"
+        );
+        let id = paste(&mut find);
+        assert!(
+            !find.paste(&scene, id, Some("\nzebra".into())),
+            "an empty first line brings nothing"
+        );
+        // A paste too long to read whole still brings the start of its first line.
+        key(&mut find, "ctrl-a");
+        let id = paste(&mut find);
+        let huge = Pasted::new(format!("deploy\n{}", "x".repeat(NOTE_BYTES)));
+        assert!(find.paste(&scene, id, Some(huge.into_text())));
+        assert_eq!(find.query.text(), "deploy");
+    }
+
+    /// `A|B`, Ctrl+V while the clipboard's owner is slow, then `!`: the paste lands where it was
+    /// asked for, `AX!B`. A Cut whose text the clipboard does not take comes back where it was cut
+    /// from, as though it had been refused at once: Right, then `?`, goes after it; and typing
+    /// what is selected goes past it.
+    #[test]
+    fn a_late_paste_lands_where_it_was_asked_for_and_a_refused_cut_comes_back() {
+        let scene = fixture();
+        let mut find = Find::new(&scene);
+        let key = |find: &mut Find, chord: &'static str| {
+            find.key(&scene, &Keystroke::parse(chord).unwrap())
+        };
+        typed(&mut find, &scene, "AB");
+        key(&mut find, "left");
+        let Some(FindKey::Paste(paste)) = key(&mut find, "ctrl-v") else {
+            panic!("Ctrl+V pastes");
+        };
+        assert!(find.type_text(&scene, None, "!"));
+        assert!(find.paste(&scene, paste, Some("X".into())));
+        assert_eq!(find.query.text(), "AX!B");
+        key(&mut find, "shift-left");
+        key(&mut find, "shift-left");
+        let Some(FindKey::Cut(text, cut)) = key(&mut find, "ctrl-x") else {
+            panic!("Ctrl+X cuts");
+        };
+        assert_eq!((text.as_str(), find.query.text()), ("X!", "AB"));
+        key(&mut find, "right");
+        assert!(find.type_text(&scene, None, "?"));
+        assert_eq!(find.query.text(), "AB?");
+        assert!(
+            find.paste(&scene, cut, Some(text)),
+            "the clipboard did not take it"
+        );
+        assert_eq!(find.query.text(), "AX!?B");
+        key(&mut find, "shift-left");
+        assert!(find.type_text(&scene, None, "?") && find.type_text(&scene, None, "."));
+        assert_eq!(find.query.text(), "AX!?.B");
+        // A Cut's text comes back whole, longer than a paste brings; Cuts made from right to
+        // left come back in the order of the text, whichever the clipboard refuses first.
+        typed(&mut find, &scene, &"q".repeat(1400));
+        key(&mut find, "ctrl-a");
+        let Some(FindKey::Cut(text, cut)) = key(&mut find, "ctrl-x") else {
+            panic!("Ctrl+X cuts");
+        };
+        assert!(find.paste(&scene, cut, Some(text)));
+        assert_eq!(find.query.len(), 1400);
+        for refused in [[0, 1], [1, 0]] {
+            typed(&mut find, &scene, "abc");
+            let cuts: Vec<_> = (0..2)
+                .map(|_| {
+                    key(&mut find, "shift-left");
+                    match key(&mut find, "ctrl-x") {
+                        Some(FindKey::Cut(text, cut)) => (text, cut),
+                        key => panic!("Ctrl+X did {key:?}"),
+                    }
+                })
+                .collect();
+            for index in refused {
+                let (text, cut) = cuts[index].clone();
+                find.paste(&scene, cut, Some(text));
+            }
+            assert_eq!(find.query.text(), "abc", "{refused:?}");
+        }
     }
 
     #[test]
@@ -1078,10 +1428,10 @@ mod tests {
                 if matches!(key, None | Some(FindKey::Input))
                     && let Some(text) = commits
                 {
-                    assert!(find.type_text(&scene, text));
+                    assert!(find.type_text(&scene, None, text));
                 }
             }
-            assert_eq!(find.query, "@€ñ");
+            assert_eq!(find.query.text(), "@€ñ");
         }
     }
 
@@ -1737,5 +2087,202 @@ mod tests {
         {
             assert_eq!(starts_word(&text, query), starts, "case {case}");
         }
+    }
+
+    /// Nothing committed over no range, as Windows' Japanese input method commits when it cancels
+    /// a composition, deletes nothing: the query and what it selects stay. Nothing over a range
+    /// that the platform names deletes it.
+    #[test]
+    fn nothing_committed_over_no_range_deletes_nothing() {
+        let scene = fixture();
+        let mut find = Find::new(&scene);
+        assert!(find.type_text(&scene, None, "deploy"));
+        for _ in 0..2 {
+            find.key(&scene, &Keystroke::parse("shift-left").unwrap());
+        }
+        assert!(!find.type_text(&scene, None, ""));
+        assert_eq!(
+            (find.query.text(), find.query.selection()),
+            ("deploy", 4..6)
+        );
+        assert!(find.type_text(&scene, Some(4..6), ""));
+        assert_eq!(find.query.text(), "depl");
+    }
+
+    /// As the review found it: `zebra` found, Ctrl+A and a paste of `Redeploy` that waits, then
+    /// Enter, which chose the zebra crossing before the paste matched anew. Enter waits for what
+    /// lands in the query, then chooses from what matches it, the note it names; it waits for a
+    /// paste that brings nothing too, and for a Cut's text, and another key takes it back.
+    #[test]
+    fn enter_waits_for_a_paste_into_the_query_and_chooses_from_what_it_then_matches() {
+        let scene = fixture();
+        let mut find = Find::new(&scene);
+        let key = |find: &mut Find, chord: &'static str| {
+            find.key(&scene, &Keystroke::parse(chord).unwrap())
+        };
+        let paste = |find: &mut Find| match key(find, "ctrl-v") {
+            Some(FindKey::Paste(paste)) => paste,
+            key => panic!("Ctrl+V did {key:?}"),
+        };
+        let current = |find: &Find| find.current(&scene).map(|object| object.id.clone());
+        typed(&mut find, &scene, "zebra");
+        key(&mut find, "ctrl-a");
+        let redeploy = paste(&mut find);
+        assert_eq!(key(&mut find, "enter"), Some(FindKey::Choose));
+        let enter = Keystroke::parse("enter").unwrap();
+        let mut keys = crate::answering::Answering::default();
+        assert!(!keys.held(&enter, false));
+        assert_eq!(
+            find.choose(|| Viewer::latch_keys(
+                &mut keys,
+                #[cfg(target_os = "linux")]
+                &mut None,
+            )),
+            None,
+            "Enter waits for the paste"
+        );
+        assert_eq!(
+            find.query.text(),
+            "",
+            "what the paste replaces goes at once"
+        );
+        assert_eq!(find.chosen(), None);
+        assert!(find.paste(&scene, redeploy, Some("Redeploy".into())));
+        assert_eq!(find.chosen(), Some(0));
+        assert_eq!(current(&find).as_deref(), Some("obj_redeploy"));
+        assert_eq!(find.chosen(), None, "it chooses once");
+        assert!(
+            keys.latched(&enter),
+            "the held Return cannot reach the drawer"
+        );
+        keys.key_up(&enter);
+        assert!(!keys.latched(&enter), "a fresh Return reaches the drawer");
+
+        // Another key takes Enter back.
+        key(&mut find, "ctrl-a");
+        let zebra = paste(&mut find);
+        key(&mut find, "enter");
+        assert_eq!(find.choose(|| {}), None);
+        key(&mut find, "down");
+        assert!(find.paste(&scene, zebra, Some("zebra".into())));
+        assert_eq!(find.chosen(), None, "Down took Enter back");
+        // A paste that brings nothing: Enter chooses from the query as it is, once it hears so.
+        let nothing = paste(&mut find);
+        key(&mut find, "enter");
+        assert_eq!(find.choose(|| {}), None);
+        assert!(!find.paste(&scene, nothing, None));
+        assert_eq!(find.chosen(), Some(0));
+        // A Cut's text, which may come back, as Find hears once the clipboard takes it or not.
+        key(&mut find, "ctrl-a");
+        let Some(FindKey::Cut(_, cut)) = key(&mut find, "ctrl-x") else {
+            panic!("Ctrl+X cuts");
+        };
+        key(&mut find, "enter");
+        assert_eq!(find.choose(|| {}), None);
+        assert!(find.paste(&scene, cut, Some("zebra".into())));
+        assert_eq!(find.chosen(), Some(0));
+        assert_eq!(current(&find).as_deref(), Some("obj_box"));
+        // With nothing waiting, Enter chooses at once.
+        assert_eq!(
+            find.choose(|| panic!("immediate Enter must not defer")),
+            Some(0)
+        );
+    }
+
+    /// As the review found it, with a paste between: `zeb` found, Ctrl+V at its end, whose answer
+    /// is slow, then Ctrl+A and Ctrl+V over all of it, answered with `Redeploy`. The second
+    /// replaced all that the first could bring, so the first waits no more, though it is never
+    /// answered: Enter chooses what `Redeploy` names at once, and the first's late answer lands
+    /// nowhere.
+    #[test]
+    fn a_paste_that_a_later_paste_replaced_waits_no_more() {
+        let scene = fixture();
+        let mut find = Find::new(&scene);
+        typed(&mut find, &scene, "zeb");
+        let key = |find: &mut Find, chord: &'static str| {
+            find.key(&scene, &Keystroke::parse(chord).unwrap())
+        };
+        let Some(FindKey::Paste(stalled)) = key(&mut find, "ctrl-v") else {
+            panic!("Ctrl+V did not request a paste");
+        };
+        key(&mut find, "ctrl-a");
+        let Some(FindKey::Paste(paste)) = key(&mut find, "ctrl-v") else {
+            panic!("Ctrl+V did not request a paste");
+        };
+        assert!(find.paste(&scene, paste, Some("Redeploy".into())));
+        assert_eq!(find.query.text(), "Redeploy");
+        assert_eq!(find.choose(|| panic!("Enter waits for nothing")), Some(0));
+        assert_eq!(
+            find.current(&scene).map(|object| object.id.as_str()),
+            Some("obj_redeploy")
+        );
+        assert!(!find.paste(&scene, stalled, Some("late".into())));
+        assert_eq!(find.query.text(), "Redeploy");
+    }
+
+    /// As the review found it (r10): Find let go of what an input method composed, so a commit
+    /// that names part of it, as Windows' and macOS' input methods name what they convert, went
+    /// over the query's own text; and a commit of nothing over no range, as an input method's
+    /// cancelling, took back an Enter that waited for a paste. The query keeps what is composed
+    /// until it commits, all of it, and only what types takes back the Enter.
+    #[test]
+    fn the_query_keeps_what_is_composed_and_only_typing_takes_back_a_waiting_enter() {
+        let scene = fixture();
+        let mut find = Find::new(&scene);
+        typed(&mut find, &scene, "ab");
+        assert!(find.compose(None, "かな", None));
+        assert_eq!(find.composition.visible(&find.query), "abかな");
+        assert_eq!(find.composition.range(&find.query), Some(2..4));
+        assert!(find.type_text(&scene, Some(3..4), "奈"));
+        assert_eq!(find.query.text(), "abか奈");
+        assert!(find.composition.is_empty());
+
+        find.key(&scene, &Keystroke::parse("ctrl-a").unwrap());
+        let Some(FindKey::Paste(paste)) = find.key(&scene, &Keystroke::parse("ctrl-v").unwrap())
+        else {
+            panic!("Ctrl+V pastes");
+        };
+        assert_eq!(find.choose(|| {}), None, "Enter waits for the paste");
+        assert!(!find.type_text(&scene, None, ""), "a cancel types nothing");
+        assert!(!find.compose(None, "", None), "nor does composing nothing");
+        assert!(find.paste(&scene, paste, Some("Redeploy".into())));
+        assert_eq!(find.chosen(), Some(0), "and Enter still waited");
+        assert_eq!(
+            find.current(&scene).map(|object| object.id.as_str()),
+            Some("obj_redeploy")
+        );
+    }
+
+    /// As a review of r11 found it: `語語語`, a paste of `語` asked for at its start, then Home,
+    /// Right, Right, Shift+End and Delete, which show `語語`, and an input method that composes
+    /// `好` over the first of them, a range it names. The paste lands `語` before what is composed
+    /// over, which then shows second, `語好`, though the query and its caret are as they were:
+    /// what shows changed, which Find says so that it is drawn again, without filtering anew.
+    #[test]
+    fn a_paste_that_moves_only_what_is_composed_says_what_shows_changed() {
+        let scene = fixture();
+        let mut find = Find::new(&scene);
+        typed(&mut find, &scene, "語語語");
+        let key = |find: &mut Find, chord: &'static str| {
+            find.key(&scene, &Keystroke::parse(chord).unwrap())
+        };
+        key(&mut find, "home");
+        let Some(FindKey::Paste(paste)) = key(&mut find, "ctrl-v") else {
+            panic!("Ctrl+V pastes");
+        };
+        for chord in ["home", "right", "right", "shift-end", "delete"] {
+            key(&mut find, chord);
+        }
+        assert_eq!(find.query.text(), "語語");
+        assert!(find.compose(Some(0..1), "好", None));
+        assert_eq!(find.composition.visible(&find.query), "好語");
+        let caret = find.query.caret();
+        assert!(find.paste(&scene, paste, Some("語".into())));
+        assert_eq!(
+            (find.query.text(), find.query.caret()),
+            ("語語", caret),
+            "the query and its caret are as they were"
+        );
+        assert_eq!(find.composition.visible(&find.query), "語好");
     }
 }

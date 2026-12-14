@@ -1247,10 +1247,11 @@ impl Props<'_> {
     fn shape(&self) -> (Shape, Option<Box<str>>) {
         let named = text(self.kind);
         let kind = match named.as_deref() {
+            Some("rect") => ShapeKind::Rect,
             Some("ellipse") => ShapeKind::Ellipse,
             Some("text") => ShapeKind::Text,
             Some("ink") => ShapeKind::Ink,
-            _ => ShapeKind::Rect,
+            _ => ShapeKind::Unknown,
         };
         let fill = match text(self.fill).as_deref() {
             Some("semi") => Fill::Semi,
@@ -1857,12 +1858,13 @@ fn simplified(points: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
 /// What a shape draws.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShapeKind {
-    /// Also a kind this viewer does not know, drawn as its bounds.
     Rect,
     Ellipse,
     /// Text alone, without an outline.
     Text,
     Ink,
+    /// An unrecognized wire kind, drawn like a rectangle.
+    Unknown,
 }
 
 /// How much of a rectangle's or ellipse's interior a shape covers.
@@ -3835,7 +3837,7 @@ mod tests {
     }
 
     #[test]
-    fn shapes_decode_their_kind_fill_and_text_and_fall_back_to_a_rectangle() {
+    fn shapes_decode_their_kind_fill_and_text_and_accept_unknown_kinds() {
         let shape = |props: Value| {
             let scene = scene(vec![object("obj_s", "shape", [0., 0., 80., 40.], props)]);
             let shape = find(&scene, "obj_s").shape().unwrap();
@@ -3855,7 +3857,7 @@ mod tests {
         // range or malformed do not fail the snapshot.
         assert_eq!(
             shape(json!({"kind": "diamond", "fill": "dots"})),
-            (Rect, None, 0, 1.)
+            (Unknown, None, 0, 1.)
         );
         assert_eq!(shape(json!({"kind": "text", "textSize": 1000})).3, 8.);
         assert_eq!(shape(json!({"kind": "text", "textSize": 0})).3, 0.25);

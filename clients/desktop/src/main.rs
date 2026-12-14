@@ -4,6 +4,7 @@ mod ink;
 #[cfg(target_os = "linux")]
 mod keyboard;
 mod palette;
+mod text_input;
 mod viewer;
 
 use easl_desktop::{Link, Relay};
@@ -110,6 +111,10 @@ fn socket(_: OsString) -> Result<Source, String> {
 }
 
 fn main() -> ExitCode {
+    #[cfg(target_os = "macos")]
+    if let Some(code) = clipboard::pasteboard_child() {
+        return code;
+    }
     let mut args = std::env::args_os().skip(1).peekable();
     if args
         .peek()
@@ -146,6 +151,7 @@ fn main() -> ExitCode {
                 std::process::exit(1);
             }
         };
+        clipboard::watch(cx);
         let viewer = window
             .update(cx, |_, _, cx| cx.entity())
             .expect("the viewer window is open");

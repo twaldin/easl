@@ -104,6 +104,10 @@ const TESTS: &[(&str, fn(&TcpListener))] = &[
         notes_are_created_saved_and_deleted_as_viewer_steps,
     ),
     (
+        "group_titles_and_shape_text_are_saved_as_viewer_steps",
+        group_titles_and_shape_text_are_saved_as_viewer_steps,
+    ),
+    (
         "batch_gestures_name_one_step_and_refresh_before_their_verdicts",
         batch_gestures_name_one_step_and_refresh_before_their_verdicts,
     ),
@@ -1139,6 +1143,68 @@ fn notes_are_created_saved_and_deleted_as_viewer_steps(listener: &TcpListener) {
             next_edit(&updates, epoch).await.unwrap(),
             EditOutcome::Deleted
         );
+
+        drop(updates);
+        worker.await;
+        peer.expect_gone().await;
+    });
+}
+
+fn group_titles_and_shape_text_are_saved_as_viewer_steps(listener: &TcpListener) {
+    within_deadline(async {
+        let (updates, host, worker, mut peer, epoch) = start_editing(listener).await;
+        let frame = json!({"x": 10.0, "y": 20.0, "w": 120.0, "h": 60.0});
+        // A title and a text, and an empty text, which removes the shape's.
+        let labels = [
+            (
+                "obj_g",
+                "group",
+                "title",
+                "Plans",
+                json!({"members": [], "title": "Plans"}),
+            ),
+            (
+                "obj_s",
+                "shape",
+                "text",
+                "Box",
+                json!({"kind": "rect", "text": "Box"}),
+            ),
+            ("obj_s", "shape", "text", "", json!({"kind": "rect"})),
+        ];
+        for (step, (id, kind, prop, text, props)) in (1..).zip(labels) {
+            let save = EditAction::Label {
+                id: id.into(),
+                rev: step,
+                prop,
+                text: text.into(),
+            };
+            host.edit(stroke(epoch, step, save)).unwrap();
+            let written = if text.is_empty() {
+                Value::Null
+            } else {
+                json!(text)
+            };
+            peer.expect_edit(
+                "object.update",
+                json!({
+                    "board": BOARD, "opening": "o1", "viewer": VIEWER, "step": step,
+                    "id": id, "rev": step, "props": {prop: written}
+                }),
+            )
+            .await;
+            let object = json!({
+                "id": id, "type": kind, "z": 1, "rev": step + 1, "frame": frame, "props": props
+            });
+            peer.edit_reply(json!({"object": object})).await;
+            peer.expect_get().await;
+            peer.edit_snapshot(BOARD, "o1", 4 + step, object).await;
+            assert_eq!(next_scene(&updates).await.objects[0].rev, step + 1);
+            assert_eq!(
+                next_edit(&updates, epoch).await.unwrap(),
+                EditOutcome::Updated
+            );
+        }
 
         drop(updates);
         worker.await;
