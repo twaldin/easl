@@ -52,6 +52,29 @@ func groupMembers(o model.Object) []string {
 	return spec.Members
 }
 
+// MoveGroup translates a group's members and any group frames that cannot be derived from them.
+func (b *Board) MoveGroup(group model.Object, rev *int, frame model.Frame, caller string) (model.Object, error) {
+	if err := checkWriteRevision(group, rev); err != nil {
+		return group, err
+	}
+	dx, dy := frame.X-group.Frame.X, frame.Y-group.Frame.Y
+	if dx == 0 && dy == 0 {
+		return group, nil
+	}
+	moved := group
+	err := b.Atomically(func() error {
+		if _, err := b.Translate([]string{group.ID}, dx, dy, caller); err != nil {
+			return err
+		}
+		moved = b.objects[group.ID]
+		if moved.Frame.X == group.Frame.X && moved.Frame.Y == group.Frame.Y {
+			return Conflict("group %s did not move after refitting its members", group.ID)
+		}
+		return nil
+	})
+	return moved, err
+}
+
 // refitGroups re-bounds every group listing id, recursively, as part of the caller's change.
 func (b *Board) refitGroups(id string, actor Actor, caller string, visited map[string]bool) {
 	if b.history.replaying {

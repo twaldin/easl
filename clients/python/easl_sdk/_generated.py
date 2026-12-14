@@ -341,7 +341,7 @@ Binding = Union[dict[str, Any], dict[str, Any]]
 ArrowProps = TypedDict("ArrowProps", {"from": Required["Binding"], "to": Required["Binding"], "relation": NotRequired[str], "label": NotRequired[str], "color": NotRequired[str], "route": NotRequired[Literal["straight", "orthogonal", "avoid"]], "key": NotRequired["ObjectKey"]})
 
 class GroupProps(TypedDict):
-    """A group is a region: its frame is always its members' bounds plus `padding`, with a 32 pt title band on top, kept current as members move, resize, or go away (a `frame` passed for a group is ignored). `object.get --as graph` encloses what lies inside that frame."""
+    """A group fits its visible members' bounds (excluding arrows) plus `padding` and a 32 pt title band, refitting as members change. On easld, a position-only `object.update` marked with `viewer` and `step` translates the group and its members in one undo step. Other `object.update` requests ignore a group's `frame`. `object.get --as graph` encloses what lies inside the frame."""
     members: Required[list["Id"]]
     title: NotRequired[str]
     color: NotRequired[str]

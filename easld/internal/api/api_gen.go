@@ -6,7 +6,7 @@ package api
 const SchemaVersion = 2
 
 // SchemaHash is the first 16 hex digits of the SHA-256 of the schema file this build was generated from (client.attach `schema`).
-const SchemaHash = "ceb18fe4f33009b3"
+const SchemaHash = "7b3ae5ecb28ccdda"
 
 // Error codes of a failed response's `error.code`, with what each means.
 const (
@@ -977,7 +977,7 @@ type ArrowProps struct {
 	Key   *ObjectKey `json:"key,omitempty"`
 }
 
-// GroupProps: A group is a region: its frame is always its members' bounds plus `padding`, with a 32 pt title band on top, kept current as members move, resize, or go away (a `frame` passed for a group is ignored). `object.get --as graph` encloses what lies inside that frame.
+// GroupProps: A group fits its visible members' bounds (excluding arrows) plus `padding` and a 32 pt title band, refitting as members change. On easld, a position-only `object.update` marked with `viewer` and `step` translates the group and its members in one undo step. Other `object.update` requests ignore a group's `frame`. `object.get --as graph` encloses what lies inside the frame.
 type GroupProps struct {
 	Members []Id `json:"members"`
 	// shown in the title band; the band is the group's drag handle

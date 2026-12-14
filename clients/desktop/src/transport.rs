@@ -1,4 +1,4 @@
-use crate::model::{BoardSnapshot, Scene, parse_object};
+use crate::model::{BoardSnapshot, Frame, Scene, parse_object};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use smol::channel::{Receiver, Sender};
@@ -7,12 +7,14 @@ use std::{
     error::Error,
     fmt, fs,
     io::{self, BufRead, BufReader},
+    num::NonZeroU64,
     path::Path,
     process::ExitStatus,
 };
 
 const REQUEST_ID: &str = "easl-viewer-board";
 const ANSWER_ID: &str = "easl-viewer-answer";
+const EDIT_ID: &str = "easl-viewer-edit";
 const MAX_REPLY_BYTES: usize = 32 * 1024 * 1024;
 const READ_LIMIT: u64 = MAX_REPLY_BYTES as u64 + 1;
 
@@ -56,6 +58,33 @@ pub struct OpenBoard {
     pub objects: Option<u64>,
 }
 
+/// A canvas edit or replay, composed in the opening named by [`Scene::epoch`].
+#[derive(Debug)]
+pub struct Edit {
+    pub epoch: u64,
+    pub viewer: String,
+    pub step: u64,
+    pub action: EditAction,
+}
+
+#[derive(Debug)]
+pub enum EditAction {
+    Frame { id: String, rev: u64, frame: Frame },
+    Undo,
+    Redo,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum EditOutcome {
+    Moved,
+    Replayed {
+        step: Option<u64>,
+        pushed: bool,
+        retired: bool,
+        kept: bool,
+    },
+}
+
 #[derive(Debug)]
 pub enum BoardUpdate {
     /// The board the link follows from now on, before anything of it: the one discovery picked,
@@ -68,6 +97,11 @@ pub enum BoardUpdate {
     Revalidated,
     Closed,
     Unavailable(TransportError),
+    /// An edit's verdict, after any authoritative board update needed to use it.
+    Edited {
+        epoch: u64,
+        result: Result<EditOutcome, TransportError>,
+    },
     /// The link failed. A [`Follower`] link's last update.
     Ended(TransportError),
 }
@@ -92,16 +126,14 @@ pub enum TransportError {
         code: String,
         message: String,
     },
-    /// An answer that was never sent: the link was not up, or ended before it reached the wire.
+    /// An answer or edit that never reached the wire.
     Unsent,
-    /// The link failed after an answer was sent, before the host replied: the host may or may not
-    /// have applied it.
+    /// The link failed after an answer or edit went to the wire but before confirmation:
+    /// the host may or may not have applied it.
     Unconfirmed,
     /// An answer names neither an option nor a note.
     EmptyAnswer,
-    /// An answer to a board picked from the host's listing, which never went: the host does not
-    /// name its openings of the board, so nothing keeps the answer to the board it was composed
-    /// on.
+    /// The host does not name the opening needed to scope this answer or edit.
     Unscoped,
     /// The link failed while a relay process carried it.
     RelayEnded {
@@ -457,6 +489,157 @@ fn decode_answered(reply: Reply<'_>, ask: &str) -> Result<Answered, TransportErr
     Ok(Answered {
         ask: object.id,
         rev: object.rev,
+    })
+}
+
+fn edit_request(
+    edit: &Edit,
+    board: &str,
+    opening: &str,
+) -> Result<(&'static str, Vec<u8>), TransportError> {
+    #[derive(Serialize)]
+    struct Request<P> {
+        id: &'static str,
+        method: &'static str,
+        params: P,
+    }
+
+    #[derive(Serialize)]
+    struct Replay<'a> {
+        board: &'a str,
+        viewer: &'a str,
+        step: u64,
+    }
+
+    #[derive(Serialize)]
+    struct Move<'a> {
+        #[serde(flatten)]
+        replay: Replay<'a>,
+        id: &'a str,
+        opening: &'a str,
+        rev: u64,
+        frame: &'a Frame,
+        overlap: &'static str,
+    }
+
+    let params = Replay {
+        board,
+        viewer: &edit.viewer,
+        step: edit.step,
+    };
+    let method = match edit.action {
+        EditAction::Frame { .. } => "object.update",
+        EditAction::Undo => "board.undo",
+        EditAction::Redo => "board.redo",
+    };
+    let mut line = match &edit.action {
+        EditAction::Frame { id, rev, frame } => serde_json::to_vec(&Request {
+            id: EDIT_ID,
+            method,
+            params: Move {
+                replay: params,
+                id,
+                opening,
+                rev: *rev,
+                frame,
+                overlap: "allow",
+            },
+        }),
+        EditAction::Undo | EditAction::Redo => serde_json::to_vec(&Request {
+            id: EDIT_ID,
+            method,
+            params,
+        }),
+    }
+    .map_err(TransportError::Json)?;
+    line.push(b'\n');
+    Ok((method, line))
+}
+
+// These objects only acknowledge a write; they are never installed in the scene.
+#[derive(Deserialize)]
+struct EditObject<'a> {
+    #[serde(borrow)]
+    id: WireString<'a>,
+    rev: NonZeroU64,
+    #[serde(rename = "frame")]
+    _frame: Frame,
+}
+
+fn decode_edit(reply: Reply<'_>, edit: &Edit) -> Result<EditOutcome, TransportError> {
+    let result = reply.rpc_result(EDIT_ID)?.get().as_bytes();
+    if let EditAction::Frame { id, rev, .. } = &edit.action {
+        #[derive(Deserialize)]
+        struct Moved<'a> {
+            #[serde(borrow)]
+            object: &'a RawValue,
+        }
+
+        let reply: Moved<'_> = parse_object(result).map_err(TransportError::Json)?;
+        let object: EditObject<'_> =
+            parse_object(reply.object.get().as_bytes()).map_err(TransportError::Json)?;
+        if object.id.0 != id.as_str() || object.rev.get() < *rev {
+            return Err(TransportError::InvalidReply(
+                "object.update acknowledged the wrong object or revision",
+            ));
+        }
+        return Ok(EditOutcome::Moved);
+    }
+
+    fn replay_step<'de, D: serde::Deserializer<'de>>(
+        de: D,
+    ) -> Result<Option<NonZeroU64>, D::Error> {
+        NonZeroU64::deserialize(de).map(Some)
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Replayed<'a> {
+        #[serde(default, deserialize_with = "replay_step")]
+        step: Option<NonZeroU64>,
+        pushed: bool,
+        #[serde(default)]
+        retired: bool,
+        #[serde(borrow)]
+        changed: Vec<&'a RawValue>,
+        #[serde(borrow)]
+        deleted: Vec<WireString<'a>>,
+        #[serde(borrow)]
+        kept: Vec<WireString<'a>>,
+    }
+
+    let replay: Replayed<'_> = parse_object(result).map_err(TransportError::Json)?;
+    let step = replay.step.map(NonZeroU64::get);
+    let kept = !replay.kept.is_empty();
+    let inactive = replay.retired || step.is_none();
+    if step.is_some_and(|step| {
+        step > edit.step
+            || ((matches!(edit.action, EditAction::Redo) || replay.retired) && step != edit.step)
+    }) || (replay.retired && step.is_none())
+        || (inactive
+            && (replay.pushed || kept || !replay.changed.is_empty() || !replay.deleted.is_empty()))
+        || replay
+            .deleted
+            .iter()
+            .chain(&replay.kept)
+            .any(|id| id.0.is_empty())
+    {
+        return Err(TransportError::InvalidReply("inconsistent viewer replay"));
+    }
+    for object in replay.changed {
+        let object: EditObject<'_> =
+            parse_object(object.get().as_bytes()).map_err(TransportError::Json)?;
+        if object.id.0.is_empty() {
+            return Err(TransportError::InvalidReply(
+                "viewer replay has an empty object id",
+            ));
+        }
+    }
+    Ok(EditOutcome::Replayed {
+        step,
+        pushed: replay.pushed,
+        retired: replay.retired,
+        kept,
     })
 }
 

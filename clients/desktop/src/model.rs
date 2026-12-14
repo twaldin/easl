@@ -2399,7 +2399,7 @@ impl Kind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, serde::Serialize)]
 pub struct Frame {
     pub x: f64,
     pub y: f64,
@@ -2449,6 +2449,8 @@ pub struct Scene {
     pub root: String,
     pub revision: u64,
     pub closed: bool,
+    /// The host's opening token, absent on hosts that cannot guard a canvas edit.
+    pub opening: Option<String>,
     /// Which opening of the board the snapshot shows, as the live link that read it counts them:
     /// each time the host closes or opens the board starts another. Zero for a snapshot read alone.
     pub epoch: u64,
@@ -2639,7 +2641,7 @@ impl Scene {
             root,
             revision,
             closed,
-            opening: _,
+            opening,
             mut objects,
         } = snapshot;
         // The asks take what Needs you shows from the open questions, which keep only what they
@@ -2724,6 +2726,7 @@ impl Scene {
             board,
             root,
             revision,
+            opening,
             closed,
             epoch: 0,
             objects,

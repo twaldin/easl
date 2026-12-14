@@ -1,7 +1,8 @@
 use super::{
-    AnswerRequests, Answers, BoardTarget, BoardUpdate, Link, OpenBoard, READ_LIMIT, REQUEST_ID,
-    Reply, Submission, TransportError, WireString, answer_channel, answer_request, check_line,
-    decode_answered, decode_snapshot, io_error,
+    AnswerRequests, Answers, BoardTarget, BoardUpdate, Edit, EditOutcome, Link, OpenBoard,
+    READ_LIMIT, REQUEST_ID, Reply, Submission, TransportError, WireString, answer_channel,
+    answer_request, check_line, decode_answered, decode_edit, decode_snapshot, edit_request,
+    io_error,
 };
 use crate::model::{BoardSnapshot, Scene, parse_object};
 use serde::{Deserialize, Serialize, de::IgnoredAny};
@@ -60,7 +61,7 @@ enum Follows<'a> {
     /// One board, whose events alone it subscribes to.
     Board(&'a str),
     /// The boards a [`Host`] picks, from `target` on, subscribing to every board's events once.
-    Host(BoardTarget, Receiver<Command>),
+    Host(BoardTarget, Receiver<Command>, &'a Receiver<Edit>),
 }
 
 async fn follow_link(
@@ -71,9 +72,9 @@ async fn follow_link(
 ) -> Result<(), TransportError> {
     let known = match &follows {
         Follows::Board(board) => Some(*board),
-        Follows::Host(BoardTarget::Explicit(board), _) => Some(board.as_str()),
-        Follows::Host(BoardTarget::Listed(board), _) => Some(board.id.as_str()),
-        Follows::Host(BoardTarget::Discover, _) => None,
+        Follows::Host(BoardTarget::Explicit(board), ..) => Some(board.as_str()),
+        Follows::Host(BoardTarget::Listed(board), ..) => Some(board.id.as_str()),
+        Follows::Host(BoardTarget::Discover, ..) => None,
     };
     if known == Some("") {
         return Err(TransportError::InvalidBoard);
@@ -161,6 +162,7 @@ impl Follower {
         let (send, updates) = smol::channel::bounded(1);
         let (answers, requests) = answer_channel();
         let (host, commands) = smol::channel::unbounded();
+        let (send_edits, edits) = smol::channel::unbounded();
         let (alive, ended) = smol::channel::bounded::<()>(1);
         let last = self.last.replace(ended);
         let link = self.link.clone();
@@ -169,12 +171,23 @@ impl Follower {
             if let Some(last) = last {
                 let _ = last.recv().await;
             }
-            let follows = Follows::Host(target, commands);
-            if let Err(error) = follow_link(&link, follows, send.clone(), requests).await {
+            let follows = Follows::Host(target, commands, &edits);
+            let result = follow_link(&link, follows, send.clone(), requests).await;
+            edits.close();
+            reject_edits(&send, &edits).await;
+            if let Err(error) = result {
                 let _ = send.send(BoardUpdate::Ended(error)).await;
             }
         };
-        (updates, Host(host), answers, worker)
+        (
+            updates,
+            Host {
+                commands: host,
+                edits: send_edits,
+            },
+            answers,
+            worker,
+        )
     }
 
     /// Resolves once the last link's worker has ended, after killing and reaping any relay it ran.
@@ -192,7 +205,10 @@ impl Follower {
 /// The host a [`Follower`] link reaches: it lists the host's open boards and switches the link
 /// between them, each in its turn between the link's other requests, on its one connection.
 #[derive(Clone, Debug)]
-pub struct Host(Sender<Command>);
+pub struct Host {
+    commands: Sender<Command>,
+    edits: Sender<Edit>,
+}
 
 enum Command {
     List(Sender<Result<Vec<OpenBoard>, TransportError>>),
@@ -204,7 +220,7 @@ impl Host {
     /// leaves the link as it was.
     pub async fn list(&self) -> Result<Vec<OpenBoard>, TransportError> {
         let (reply, listed) = smol::channel::bounded(1);
-        let _ = self.0.send(Command::List(reply)).await;
+        let _ = self.commands.send(Command::List(reply)).await;
         listed
             .recv()
             .await
@@ -219,15 +235,37 @@ impl Host {
             return Err(TransportError::InvalidBoard);
         }
         let (answers, requests) = answer_channel();
-        self.0
+        self.commands
             .try_send(Command::Switch(board, requests))
             .map_err(|_| not_connected("switch board"))?;
         Ok(answers)
+    }
+
+    /// Queues `edit` without waiting or doing I/O. The link reports its verdict on the
+    /// [`BoardUpdate::Edited`] stream; a closed queue returns [`TransportError::Unsent`].
+    pub fn edit(&self, edit: Edit) -> Result<(), TransportError> {
+        self.edits
+            .try_send(edit)
+            .map_err(|_| TransportError::Unsent)
     }
 }
 
 fn not_connected(action: &'static str) -> TransportError {
     io_error(action)(io::ErrorKind::NotConnected.into())
+}
+
+async fn report_edit(
+    updates: &Sender<BoardUpdate>,
+    epoch: u64,
+    result: Result<EditOutcome, TransportError>,
+) {
+    let _ = updates.send(BoardUpdate::Edited { epoch, result }).await;
+}
+
+async fn reject_edits(updates: &Sender<BoardUpdate>, edits: &Receiver<Edit>) {
+    while let Ok(edit) = edits.try_recv() {
+        report_edit(updates, edit.epoch, Err(TransportError::Unsent)).await;
+    }
 }
 
 async fn follow_stream(
@@ -242,20 +280,26 @@ async fn follow_stream(
         line: Vec::new(),
         batch: 0,
     };
+    let (scope, target, commands, edits) = match follows {
+        Follows::Board(board) => (
+            Some(board),
+            BoardTarget::Explicit(board.to_owned()),
+            None,
+            None,
+        ),
+        Follows::Host(target, commands, edits) => (None, target, Some(commands), Some(edits)),
+    };
     let mut follow = Follow {
         board: None,
         named: false,
         get: Vec::new(),
         updates,
         requests,
+        edits,
         kept: VecDeque::new(),
         status: Status::WaitingForOpen,
         epoch: 0,
         opening: None,
-    };
-    let (scope, target, commands) = match follows {
-        Follows::Board(board) => (Some(board), BoardTarget::Explicit(board.to_owned()), None),
-        Follows::Host(target, commands) => (None, target, Some(commands)),
     };
     // A board known from the start hears of its events from the first.
     let discover = match target {
@@ -302,32 +346,17 @@ async fn follow_stream(
             } => Some(Instant::now()),
             _ => None,
         };
-        if let Status::Tracking { refresh, .. } = &mut follow.status
-            && due.is_some_and(|at| at <= Instant::now())
-        {
-            *refresh = Refresh::InFlight;
-            let started = Instant::now();
-            // The board's request is lent for the read, which cannot change the board: a switch
-            // waits its turn. Taking it leaves an empty vector, which allocates nothing.
-            let get = std::mem::take(&mut follow.get);
-            let snapshot = follow
-                .rpc(&mut wire, &get, "board.get", RPC_TIMEOUT, decode_snapshot)
-                .await;
-            follow.get = get;
-            let rest = started.elapsed() * REST_PER_READ;
-            next_read = Instant::now()
-                + if rest <= COALESCE {
-                    Duration::ZERO
-                } else {
-                    rest.min(MAX_REST)
-                };
-            follow.complete(snapshot, started).await?;
+        if due.is_some_and(|at| at <= Instant::now()) {
+            follow.read(&mut wire, &mut next_read).await?;
             continue;
         }
-        // A list or a switch comes first, since neither writes to the board: one waits for none of
-        // the host's messages, which the list's exchange still reads and a switch passes on only for
-        // the board it picks. Then the host's messages, so that a stream of answers cannot starve
-        // the board's events.
+        // A cooperative yield in message() must not give edits priority over buffered events.
+        if wire.batch == 64 {
+            wire.batch = 0;
+            future::yield_now().await;
+        }
+        // Switches precede edits even if queued later; readable lifecycle events and EOF
+        // precede writes. Keep the list and answer ordering otherwise unchanged.
         let board = follow.board.as_deref();
         let kept = &mut follow.kept;
         let requests = &follow.requests.0;
@@ -351,17 +380,27 @@ async fn follow_stream(
                     Next::Due
                 }),
             ),
-            async {
-                // What was kept as the opening changed was queued before anything still queued.
-                if let Some(submission) = kept.pop_front() {
-                    return Next::Answer(submission);
-                }
-                match requests.recv().await {
-                    Ok(submission) => Next::Answer(submission),
-                    // Nobody can answer any more; the board is still followed.
-                    Err(_) => future::pending().await,
-                }
-            },
+            future::or(
+                async {
+                    // What was kept as the opening changed was queued before anything still queued.
+                    if let Some(submission) = kept.pop_front() {
+                        return Next::Answer(submission);
+                    }
+                    match requests.recv().await {
+                        Ok(submission) => Next::Answer(submission),
+                        // Nobody can answer any more; the board is still followed.
+                        Err(_) => future::pending().await,
+                    }
+                },
+                async {
+                    if let Some(edits) = edits
+                        && let Ok(edit) = edits.recv().await
+                    {
+                        return Next::Edit(edit);
+                    }
+                    future::pending().await
+                },
+            ),
         )
         .await;
         match next {
@@ -372,6 +411,7 @@ async fn follow_stream(
             Next::Message(Err(error)) => return Err(error),
             Next::Due => {}
             Next::Answer(submission) => follow.answer(&mut wire, submission).await?,
+            Next::Edit(edit) => follow.edit(&mut wire, edit, &mut next_read).await?,
             Next::Command(Command::List(reply)) => match follow.list(&mut wire).await {
                 // A refusal goes to whoever asked, and the link goes on.
                 listed @ (Ok(_) | Err(TransportError::Server { .. })) => {
@@ -525,6 +565,7 @@ enum Next<'a> {
     Message(Result<Message<'a>, TransportError>),
     Due,
     Answer(Submission),
+    Edit(Edit),
     Command(Command),
 }
 
@@ -547,6 +588,7 @@ struct Follow<'a> {
     updates: &'a Sender<BoardUpdate>,
     /// The answers to `board` that wait their turn.
     requests: AnswerRequests,
+    edits: Option<&'a Receiver<Edit>>,
     /// Answers taken from `requests` as an opening ended, composed in the opening the link follows
     /// since: their turn comes before any still in `requests`.
     kept: VecDeque<Submission>,
@@ -723,6 +765,132 @@ impl Follow<'_> {
         }
     }
 
+    async fn edit(
+        &mut self,
+        wire: &mut Wire<impl AsyncRead + AsyncWrite + Unpin>,
+        edit: Edit,
+        next_read: &mut Instant,
+    ) -> Result<(), TransportError> {
+        let epoch = edit.epoch;
+        if epoch != self.epoch
+            || !matches!(
+                self.status,
+                Status::Tracking {
+                    revision: Some(_),
+                    conflicted: false,
+                    ..
+                }
+            )
+        {
+            report_edit(self.updates, epoch, Err(TransportError::Unsent)).await;
+            return Ok(());
+        }
+        let Some((board, opening)) = self.board.as_deref().zip(self.opening.as_deref()) else {
+            report_edit(self.updates, epoch, Err(TransportError::Unscoped)).await;
+            return Ok(());
+        };
+        let (method, request) = match edit_request(&edit, board, opening) {
+            Ok(request) => request,
+            Err(error) => {
+                report_edit(self.updates, epoch, Err(error)).await;
+                return Ok(());
+            }
+        };
+        let mut written = false;
+        let outcome = self
+            .exchange(
+                wire,
+                &request,
+                method,
+                RPC_TIMEOUT,
+                &mut written,
+                |reply, _| decode_edit(reply, &edit),
+            )
+            .await;
+        let refresh = match &outcome {
+            Ok(
+                EditOutcome::Moved
+                | EditOutcome::Replayed {
+                    step: Some(_),
+                    retired: false,
+                    ..
+                },
+            ) => true,
+            Ok(EditOutcome::Replayed { .. }) => false,
+            Err(TransportError::Server { code, .. }) => {
+                matches!(code.as_str(), "conflict" | "not_found")
+            }
+            Err(_) => {
+                let error = if written {
+                    TransportError::Unconfirmed
+                } else {
+                    TransportError::Unsent
+                };
+                report_edit(self.updates, epoch, Err(error)).await;
+                return outcome.map(|_| ());
+            }
+        };
+        if refresh && epoch == self.epoch {
+            self.refresh_now();
+        }
+        let read = loop {
+            // If lifecycle events interrupted the edit or its refresh, publish the new opening
+            // before handing back a verdict for the old one.
+            if epoch != self.epoch
+                && matches!(
+                    self.status,
+                    Status::Tracking {
+                        revision: None,
+                        conflicted: false,
+                        ..
+                    }
+                )
+            {
+                self.refresh_now();
+            }
+            if !matches!(
+                self.status,
+                Status::Tracking {
+                    refresh: Refresh::Now,
+                    ..
+                }
+            ) {
+                break Ok(());
+            }
+            if let Err(error) = self.read(wire, next_read).await {
+                break Err(error);
+            }
+        };
+        report_edit(self.updates, epoch, outcome).await;
+        read
+    }
+
+    async fn read(
+        &mut self,
+        wire: &mut Wire<impl AsyncRead + AsyncWrite + Unpin>,
+        next_read: &mut Instant,
+    ) -> Result<(), TransportError> {
+        let Status::Tracking { refresh, .. } = &mut self.status else {
+            unreachable!("board.get only runs while tracking");
+        };
+        *refresh = Refresh::InFlight;
+        let started = Instant::now();
+        // A switch waits its turn, so this request can be lent out to the exchange.
+        let get = std::mem::take(&mut self.get);
+        let snapshot = self
+            .rpc(wire, &get, "board.get", RPC_TIMEOUT, decode_snapshot)
+            .await;
+        self.get = get;
+        let rest = started.elapsed() * REST_PER_READ;
+        *next_read = Instant::now()
+            + if rest <= COALESCE {
+                Duration::ZERO
+            } else {
+                rest.min(MAX_REST)
+            };
+        self.complete(snapshot, started).await
+    }
+
     /// Reads the board once the coalescing window passes, unless a read is already due.
     fn refresh_soon(&mut self) {
         if let Status::Tracking { refresh, .. } = &mut self.status
@@ -880,6 +1048,7 @@ impl Follow<'_> {
             Refresh::Trailing(at) => Refresh::Needed(at),
             Refresh::Needed(_) | Refresh::Now | Refresh::Clean => return Ok(()),
         };
+        let recovering = *conflicted;
         // A snapshot of another opening of the board than the last is a new opening, though the
         // events that say so have yet to come: its revisions count anew, and what was composed in
         // the last goes nowhere, not even naming this one.
@@ -903,13 +1072,13 @@ impl Follow<'_> {
                 self.end_opening();
                 BoardUpdate::Closed
             }
-            Ok(mut snapshot) => {
+            Ok(snapshot) => {
                 if snapshot.closed {
                     self.end_opening();
                 } else {
                     *conflicted = false;
                     *revision = Some(snapshot.revision);
-                    self.opening = snapshot.opening.take();
+                    self.opening = snapshot.opening.clone();
                 }
                 eprintln!(
                     "board.get loaded board={} revision={} objects={} elapsed_ms={:.3}",
@@ -938,6 +1107,20 @@ impl Follow<'_> {
                 BoardUpdate::Unavailable(TransportError::Server { code, message })
             }
         };
+        // Edits queued during unavailability must not slip through the same epoch once it
+        // revalidates. Discard them before the viewer can compose on the recovered board.
+        if recovering
+            && matches!(
+                self.status,
+                Status::Tracking {
+                    conflicted: false,
+                    ..
+                }
+            )
+            && let Some(edits) = self.edits
+        {
+            reject_edits(self.updates, edits).await;
+        }
         let _ = self.updates.send(update).await;
         if reopened || matches!(self.status, Status::WaitingForOpen) {
             self.unsend_queued();

@@ -715,7 +715,7 @@ export type ArrowProps = {
   key?: ObjectKey;
 };
 
-/** A group is a region: its frame is always its members' bounds plus `padding`, with a 32 pt title band on top, kept current as members move, resize, or go away (a `frame` passed for a group is ignored). `object.get --as graph` encloses what lies inside that frame. */
+/** A group fits its visible members' bounds (excluding arrows) plus `padding` and a 32 pt title band, refitting as members change. On easld, a position-only `object.update` marked with `viewer` and `step` translates the group and its members in one undo step. Other `object.update` requests ignore a group's `frame`. `object.get --as graph` encloses what lies inside the frame. */
 export type GroupProps = {
   members: Id[];
   /** shown in the title band; the band is the group's drag handle */
