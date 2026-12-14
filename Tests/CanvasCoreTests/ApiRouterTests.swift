@@ -1210,6 +1210,42 @@ final class ApiRouterTests {
         #expect(board.objects[note.id]?.props["markdown"] == "unscoped")
     }
 
+    @Test(arguments: [false, true])
+    func localDeletesAndCreatesRejectUnsupportedScopeWithoutWriting(inBatch: Bool) async throws {
+        let client = try connect()
+        let note = board.create(type: .note, props: .object(["markdown": "kept"]))
+        let count = board.objects.count
+        let revision = board.revision
+
+        func write(_ method: String, _ params: [String: JSONValue]) async throws -> JSONValue {
+            if !inBatch { return try await call(client, method, params) }
+            return try await call(client, "object.batch", ["board": .string(board.id), "ops": .array([
+                .object(["method": .string(method), "params": .object(params)])
+            ])])
+        }
+
+        let create: [String: JSONValue] = ["type": "note", "props": .object(["markdown": "new"])]
+        let scoped: [(String, [String: JSONValue])] = [
+            ("object.delete", ["id": .string(note.id), "board": .string(board.id)]),
+            ("object.delete", ["id": .string(note.id), "opening": "previous-opening"]),
+            ("object.create", create.merging(["opening": "previous-opening"]) { $1 }),
+            ("object.create", create.merging(["board": .string(board.id), "opening": "previous-opening"]) { $1 }),
+        ]
+        for (method, params) in scoped {
+            let refused = try await write(method, params)
+            #expect(refused["error"]?["code"] == "invalid_params", "\(method) \(params): \(refused)")
+        }
+        #expect(board.objects.count == count)
+        #expect(board.revision == revision)
+
+        let created = try await write("object.create", create)
+        #expect(created["ok"] == .bool(true), "\(created)")
+        #expect(board.objects.count == count + 1)
+        let deleted = try await write("object.delete", ["id": .string(note.id)])
+        #expect(deleted["ok"] == .bool(true), "\(deleted)")
+        #expect(board.objects[note.id] == nil)
+    }
+
     @Test func openingAUrlShowsItBesideTheCallerAndReusesTheTile() async throws {
         let caller = terminal()
         var shown: [(tile: ObjectID, source: ObjectID?)] = []

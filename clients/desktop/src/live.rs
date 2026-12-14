@@ -809,7 +809,9 @@ impl Follow<'_> {
             .await;
         let refresh = match &outcome {
             Ok(
-                EditOutcome::Moved
+                EditOutcome::Updated
+                | EditOutcome::Created(_)
+                | EditOutcome::Deleted
                 | EditOutcome::Replayed {
                     step: Some(_),
                     retired: false,

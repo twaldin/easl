@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/twaldin/easl/easld/internal/model"
+	"github.com/twaldin/easl/easld/internal/route"
 )
 
 const (
@@ -243,9 +244,10 @@ func (h *viewerHistory) answer(r viewerReceipt, b *Board) ViewerReplay {
 // ReplayViewer is board.undo (redo false) or board.redo for remote viewer: an undo replays its
 // latest step at or before step (a step whose writes never reached the host has nothing here),
 // a redo exactly step, dropping the steps undone after it. Only what is still as the step left
-// it goes back; what someone changed since stays, named in Kept. A retry of the same request
-// answers what the first did, as things are now, and replays nothing. Inside a write running
-// (Sending), the viewer's history moves once that write is let go, and not should it be refused.
+// it goes back; what someone changed since stays, named in Kept, as does what couldn't hold to
+// the board as the replay leaves it. A retry of the same request answers what the first did, as
+// things are now, and replays nothing. Inside a write running (Sending), the viewer's history
+// moves once that write is let go, and not should it be refused.
 func (b *Board) ReplayViewer(viewer string, step int, redo bool) (ViewerReplay, error) {
 	if b.history.isOpen() {
 		return ViewerReplay{}, InvalidParams("board.undo and board.redo replay a remote window's own step; they aren't allowed inside another step")
@@ -353,6 +355,10 @@ type fieldPatch struct {
 	expiry []Expiry
 }
 
+func (p fieldPatch) empty() bool {
+	return p.frame == nil && p.z == nil && p.props == nil && len(p.expiry) == 0
+}
+
 func guardedInverse(step []change, b *Board) inversePlan {
 	type net struct {
 		before, after      *model.Object
@@ -397,7 +403,9 @@ func guardedInverse(step []change, b *Board) inversePlan {
 			if !exists {
 				break
 			}
-			if current.Type == model.Group {
+			// A group's frame fit to its members moves with theirs, their own changes; one fit to
+			// none is the group's own.
+			if fitted, _ := b.fittedFrame(current); fitted.H != 0 {
 				current.Frame = n.after.Frame
 			}
 			if sameContent(current, *n.after) {
@@ -418,7 +426,7 @@ func guardedInverse(step []change, b *Board) inversePlan {
 			if changedSince {
 				keep(id)
 			}
-			if patch.frame != nil || patch.z != nil || patch.props != nil || len(patch.expiry) > 0 {
+			if !patch.empty() {
 				plan.patches = append(plan.patches, patch)
 			}
 		}
@@ -428,8 +436,63 @@ func guardedInverse(step []change, b *Board) inversePlan {
 	for _, o := range plan.recreates {
 		back[o.ID] = true
 	}
+	for _, id := range plan.removes {
+		back[id] = false
+	}
+	there := func(id string) bool {
+		if exists, planned := back[id]; planned {
+			return exists
+		}
+		_, here := b.objects[id]
+		return here
+	}
+	// What goes back holds only to what is there once the replay is done: a follow tile to its
+	// terminal, followed by no other tile, and an arrow end to its object. A follow tile or an
+	// arrow that can't stays gone, and an arrow end that can't stays free, each named kept.
+	followed := map[string]bool{}
+	plan.recreates = slices.DeleteFunc(plan.recreates, func(o model.Object) bool {
+		of, follows := o.Props["followOf"].(string)
+		if !follows || o.Type != model.Code {
+			return false
+		}
+		if there(of) && !followed[of] && len(b.FollowTiles(of)) == 0 {
+			followed[of] = true
+			return false
+		}
+		delete(back, o.ID)
+		keep(o.ID)
+		return true
+	})
+	unbound := func(end any) bool {
+		binding, ok := route.ParseBinding(end)
+		return ok && !binding.IsPoint() && !there(binding.Object)
+	}
+	plan.recreates = slices.DeleteFunc(plan.recreates, func(o model.Object) bool {
+		if o.Type != model.Arrow || !(unbound(o.Props["from"]) || unbound(o.Props["to"])) {
+			return false
+		}
+		delete(back, o.ID)
+		keep(o.ID)
+		return true
+	})
+	for i := range plan.patches {
+		p := &plan.patches[i]
+		if b.objects[p.id].Type != model.Arrow {
+			continue
+		}
+		for _, end := range []string{"from", "to"} {
+			if unbound(p.props[end]) {
+				delete(p.props, end)
+				keep(p.id)
+			}
+		}
+		if len(p.props) == 0 {
+			p.props = nil
+		}
+	}
+	plan.patches = slices.DeleteFunc(plan.patches, fieldPatch.empty)
 	for i, o := range plan.recreates {
-		if _, here := b.objects[o.Parent]; o.Parent != "" && !here && !back[o.Parent] {
+		if o.Parent != "" && !there(o.Parent) {
 			plan.recreates[i].Parent = ""
 		}
 	}
@@ -448,6 +511,8 @@ func fieldsBack(before, after, current model.Object, b *Board, explicitGroupFram
 	if explicitGroupFrame {
 		fitted, _ := b.fittedFrame(current)
 		replayFrame = fitted.H == 0
+		// A member added since fits the group: its moved frame stays, as someone else's change.
+		changedSince = !replayFrame
 	}
 	if replayFrame {
 		frame, framed := current.Frame, false
@@ -573,6 +638,10 @@ func (b *Board) applyInverse(plan inversePlan) error {
 func (b *Board) recreate(o model.Object) {
 	// A copy: restore writes its props, which a board as it was (mention.Context) may share.
 	o = o.Clone()
+	// A group comes back around its members as they are now, before the groups around it refit.
+	if fitted, ok := b.fittedFrame(o); ok && finite(fitted) {
+		o.Frame = fitted
+	}
 	intentActor := o.CreatedBy
 	if o.UpdatedBy != nil {
 		intentActor = *o.UpdatedBy

@@ -558,3 +558,173 @@ func TestEvictingAStepRetiresItsReceiptAliasButItsOwnIDStillConflicts(t *testing
 		t.Fatalf("latest live undo left x %v, want 201", x)
 	}
 }
+
+// An agent saved the text a viewer's draft holds, so the desktop sends no save and counts no step:
+// an undo naming a step the host never filed replays the viewer's edit before it. Sent anyway, the
+// update changes nothing and files nothing: the viewer's redo stays, and its undo and redo are
+// still of its own edit before, leaving the agent's text.
+func TestAViewerSaveOfTextTheHostHoldsIsNoStep(t *testing.T) {
+	b := New("brd", "/r")
+	n, _ := b.Create(model.Note, map[string]any{"title": "Plan", "markdown": "plan"}, frame(0, 0, 200, 100), "", "")
+	aside, _ := b.Create(model.Note, map[string]any{"markdown": "aside"}, frame(0, 200, 200, 100), "", "")
+	viewerMove(t, b, viewerA, 1, aside.ID, frame(300, 200, 200, 100))
+	replayOf(t, b, viewerA, 1, false)
+	agentWrite(t, b, n.ID, nil, map[string]any{"markdown": "plan v2"})
+	viewerWrite(t, b, viewerA, 2, func() error {
+		_, err := b.Update(n.ID, nil, nil, nil, map[string]any{"markdown": "plan v2"}, "", "")
+		return err
+	})
+	moved := replayed{step: 1, changed: []string{aside.ID}, deleted: []string{}, kept: []string{}, pushed: true}
+	for _, tc := range []struct {
+		redo bool
+		x    float64
+	}{{true, 300}, {false, 0}} {
+		if got := replayOf(t, b, viewerA, 1, tc.redo); !reflect.DeepEqual(got, moved) {
+			t.Fatalf("redo %v after the save that changed nothing: %+v, want %+v", tc.redo, got, moved)
+		}
+		if x := b.Objects()[aside.ID].Frame.X; x != tc.x {
+			t.Fatalf("redo %v left the other note at x %v, want %v", tc.redo, x, tc.x)
+		}
+	}
+	if got := b.Objects()[n.ID].Props; got["markdown"] != "plan v2" || got["title"] != "Plan" {
+		t.Fatalf("the saved note holds %v", got)
+	}
+}
+
+// A viewer deleted a group, which left its members, and an agent then moved one: undo brings the
+// group back around its members where they are now, not where they were, and the group around it
+// refits to it; redo takes it again.
+func TestViewerUndoFitsARestoredGroupToItsMembersAsTheyAreNow(t *testing.T) {
+	b := New("brd", "/r")
+	a, _ := b.Create(model.Note, map[string]any{"markdown": "a"}, frame(0, 0, 200, 100), "", "")
+	c, _ := b.Create(model.Note, map[string]any{"markdown": "c"}, frame(300, 0, 200, 100), "", "")
+	group, _ := b.Create(model.Group, map[string]any{"members": []any{a.ID, c.ID}}, nil, "", "")
+	outer, _ := b.Create(model.Group, map[string]any{"members": []any{group.ID}}, nil, "", "")
+	viewerWrite(t, b, viewerA, 1, func() error { return b.Delete(group.ID, "") })
+	agentWrite(t, b, a.ID, frame(900, 0, 200, 100), nil)
+	if got, want := replayOf(t, b, viewerA, 1, false), (replayed{step: 1, changed: []string{group.ID, outer.ID}, deleted: []string{}, kept: []string{}, pushed: true}); !reflect.DeepEqual(got, want) {
+		t.Fatalf("undo %+v, want %+v", got, want)
+	}
+	objects := b.Objects()
+	restored := objects[group.ID]
+	if fitted, _ := b.fittedFrame(restored); restored.Frame != fitted || restored.Frame == group.Frame {
+		t.Fatalf("restored the group at %v, want %v around its members now (it was at %v)", restored.Frame, fitted, group.Frame)
+	}
+	if fitted, _ := b.fittedFrame(objects[outer.ID]); objects[outer.ID].Frame != fitted {
+		t.Fatalf("the outer group stayed at %v, want %v around the restored group", objects[outer.ID].Frame, fitted)
+	}
+	if got, want := replayOf(t, b, viewerA, 1, true), (replayed{step: 1, changed: []string{}, deleted: []string{group.ID}, kept: []string{}, pushed: true}); !reflect.DeepEqual(got, want) {
+		t.Fatalf("redo %+v, want %+v", got, want)
+	}
+}
+
+// A viewer deleted an empty group and undid that, and an agent then moved the group: with no
+// members to fit, its frame is its own, so redo keeps the group where the agent put it.
+func TestViewerRedoKeepsARestoredEmptyGroupMovedSince(t *testing.T) {
+	b := New("brd", "/r")
+	group, _ := b.Create(model.Group, map[string]any{"members": []any{}}, frame(200, 300, 160, 100), "", "")
+	viewerWrite(t, b, viewerA, 1, func() error { return b.Delete(group.ID, "") })
+	if got, want := replayOf(t, b, viewerA, 1, false), (replayed{step: 1, changed: []string{group.ID}, deleted: []string{}, kept: []string{}, pushed: true}); !reflect.DeepEqual(got, want) {
+		t.Fatalf("undo %+v, want %+v", got, want)
+	}
+	agentWrite(t, b, group.ID, frame(500, 300, 160, 100), nil)
+	if got, want := replayOf(t, b, viewerA, 1, true), (replayed{step: 1, changed: []string{}, deleted: []string{}, kept: []string{group.ID}, pushed: false}); !reflect.DeepEqual(got, want) {
+		t.Fatalf("redo %+v, want %+v", got, want)
+	}
+	if got, ok := b.Objects()[group.ID]; !ok || got.Frame != (model.Frame{X: 500, Y: 300, W: 160, H: 100}) {
+		t.Fatalf("redo left the group at %v (there: %v)", got.Frame, ok)
+	}
+}
+
+// A viewer deleted a keyed note an arrow pointed at, and an agent then gave another note its key:
+// undo can't bring the note back, so the arrow's end stays free where the delete left it, not
+// bound to a note that isn't there. An arrow the viewer deleted, whose end an agent deleted since,
+// stays gone.
+func TestViewerUndoBindsNoArrowEndToAnObjectThatCannotComeBack(t *testing.T) {
+	b := New("brd", "/r")
+	source, _ := b.Create(model.Shape, map[string]any{"kind": "rect"}, frame(0, 0, 160, 100), "", "")
+	release, _ := b.Create(model.Note, map[string]any{"markdown": "release", "key": "REL-1"}, frame(400, 0, 200, 100), "", "")
+	arrow, _ := b.Create(model.Arrow, map[string]any{"from": map[string]any{"object": source.ID}, "to": map[string]any{"object": release.ID}}, frame(0, 0, 0, 0), "", "")
+	viewerWrite(t, b, viewerA, 1, func() error { return b.Delete(release.ID, "") })
+	freed := b.Objects()[arrow.ID].Props["to"]
+	if _, free := freed.(map[string]any)["point"]; !free {
+		t.Fatalf("the delete left the arrow's end %v", freed)
+	}
+	b.Create(model.Note, map[string]any{"markdown": "another", "key": "REL-1"}, frame(400, 300, 200, 100), "", agentTile)
+	if got, want := replayOf(t, b, viewerA, 1, false), (replayed{step: 1, changed: []string{}, deleted: []string{}, kept: []string{release.ID, arrow.ID}, pushed: false}); !reflect.DeepEqual(got, want) {
+		t.Fatalf("undo %+v, want %+v", got, want)
+	}
+	if _, back := b.Objects()[release.ID]; back {
+		t.Fatal("recreated while another note holds its key")
+	}
+	if props := b.Objects()[arrow.ID].Props; !reflect.DeepEqual(props["to"], freed) || !reflect.DeepEqual(props["from"], map[string]any{"object": source.ID}) {
+		t.Fatalf("arrow ends from %v to %v, want from %s to the free end %v", props["from"], props["to"], source.ID, freed)
+	}
+
+	gone := New("brd", "/r")
+	start, _ := gone.Create(model.Shape, map[string]any{"kind": "rect"}, frame(0, 0, 160, 100), "", "")
+	end, _ := gone.Create(model.Shape, map[string]any{"kind": "rect"}, frame(400, 0, 160, 100), "", "")
+	link, _ := gone.Create(model.Arrow, map[string]any{"from": map[string]any{"object": start.ID}, "to": map[string]any{"object": end.ID}}, frame(0, 0, 0, 0), "", "")
+	viewerWrite(t, gone, viewerA, 1, func() error { return gone.Delete(link.ID, "") })
+	if err := gone.Delete(end.ID, agentTile); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := replayOf(t, gone, viewerA, 1, false), (replayed{step: 1, changed: []string{}, deleted: []string{}, kept: []string{link.ID}, pushed: false}); !reflect.DeepEqual(got, want) {
+		t.Fatalf("undo with the arrow's end gone %+v, want %+v", got, want)
+	}
+	if _, back := gone.Objects()[link.ID]; back {
+		t.Fatal("recreated the arrow bound to an object that is gone")
+	}
+}
+
+// A viewer closed a terminal's follow tile: undo brings it back and the terminal follows again,
+// unless the terminal has gone since or follows another tile now. Then the old tile stays closed,
+// kept, so no terminal ends up with two follow tiles and no follow tile without its terminal.
+func TestViewerUndoBringsBackAFollowTileOnlyToItsTerminalWithNoOther(t *testing.T) {
+	closed := func() (*Board, model.Object, model.Object) {
+		b := New("brd", "/r")
+		term, _ := b.Create(model.Terminal, map[string]any{"follow": true}, frame(0, 0, 600, 400), "", "")
+		follow, _ := b.Create(model.Code, map[string]any{"path": "a.go", "followOf": term.ID}, frame(0, 600, 600, 400), "", "")
+		viewerWrite(t, b, viewerA, 1, func() error { return b.Delete(follow.ID, "") })
+		if got := b.Objects()[term.ID].Props["follow"]; got != false {
+			t.Fatalf("closing the follow tile left the terminal's follow %v", got)
+		}
+		return b, term, follow
+	}
+	followers := func(b *Board, term string) []string {
+		ids := []string{}
+		for _, o := range b.FollowTiles(term) {
+			ids = append(ids, o.ID)
+		}
+		return ids
+	}
+
+	b, term, follow := closed()
+	if got, want := replayOf(t, b, viewerA, 1, false), (replayed{step: 1, changed: []string{follow.ID, term.ID}, deleted: []string{}, kept: []string{}, pushed: true}); !reflect.DeepEqual(got, want) {
+		t.Fatalf("undo %+v, want %+v", got, want)
+	}
+	if got := followers(b, term.ID); !reflect.DeepEqual(got, []string{follow.ID}) || b.Objects()[term.ID].Props["follow"] != true {
+		t.Fatalf("undo left follow tiles %v and follow %v", got, b.Objects()[term.ID].Props["follow"])
+	}
+
+	replaced, term, follow := closed()
+	agentWrite(t, replaced, term.ID, nil, map[string]any{"follow": true})
+	replacement, _ := replaced.Create(model.Code, map[string]any{"path": "b.go", "followOf": term.ID}, frame(700, 600, 600, 400), "", term.ID)
+	if got, want := replayOf(t, replaced, viewerA, 1, false), (replayed{step: 1, changed: []string{}, deleted: []string{}, kept: []string{term.ID, follow.ID}, pushed: false}); !reflect.DeepEqual(got, want) {
+		t.Fatalf("undo with another follow tile %+v, want %+v", got, want)
+	}
+	if got := followers(replaced, term.ID); !reflect.DeepEqual(got, []string{replacement.ID}) {
+		t.Fatalf("follow tiles %v, want only %s", got, replacement.ID)
+	}
+
+	ended, term, follow := closed()
+	if err := ended.Delete(term.ID, agentTile); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := replayOf(t, ended, viewerA, 1, false), (replayed{step: 1, changed: []string{}, deleted: []string{}, kept: []string{term.ID, follow.ID}, pushed: false}); !reflect.DeepEqual(got, want) {
+		t.Fatalf("undo with the terminal gone %+v, want %+v", got, want)
+	}
+	if _, back := ended.Objects()[follow.ID]; back {
+		t.Fatal("recreated a follow tile whose terminal is gone")
+	}
+}

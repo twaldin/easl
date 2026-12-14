@@ -100,6 +100,22 @@ impl BoardObject {
         self.title.as_deref().unwrap_or_else(|| self.kind.as_str())
     }
 
+    /// The title its props give it, if any, without the kind that `title` falls back to.
+    pub fn own_title(&self) -> Option<&str> {
+        self.title.as_deref()
+    }
+
+    /// Whether the host listed only the start of this note: it cuts a long note's Markdown to its
+    /// first 400 characters, and adds an ellipsis.
+    pub fn listed_start(&self) -> bool {
+        self.kind == Kind::Note
+            && self.preview().is_some_and(|markdown| {
+                markdown.len() <= 401 * 4
+                    && markdown.ends_with('…')
+                    && markdown.chars().count() == 401
+            })
+    }
+
     pub fn preview(&self) -> Option<&str> {
         self.preview.as_deref()
     }

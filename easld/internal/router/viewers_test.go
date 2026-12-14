@@ -370,3 +370,154 @@ func TestViewerGroupMoveWithoutFittedLeaves(t *testing.T) {
 		})
 	}
 }
+
+// A viewer moved an empty group, then an agent gave it a member that fits it: undo leaves the fitted
+// frame and names the group kept, as it does any field someone changed since.
+func TestViewerUndoKeepsAMovedEmptyGroupThatAMemberNowFits(t *testing.T) {
+	f := newFixture(t)
+	group := idOf(f.result("object.create", map[string]any{
+		"type": "group", "props": map[string]any{"members": []any{}},
+		"frame": model.Frame{X: 200, Y: 300, W: 160, H: 100}.JSON(),
+	}))
+	f.result("object.update", map[string]any{"id": group, "frame": map[string]any{"x": 290.0, "y": 240.0}, "viewer": testViewer, "step": 1.0})
+	member := idOf(f.result("object.create", note(1000, map[string]any{"markdown": "joins"})))
+	f.result("object.update", map[string]any{"id": group, "props": map[string]any{"members": []any{member}}})
+	fitted := f.board.Objects()[group].Frame
+	got := f.result("board.undo", map[string]any{"viewer": testViewer, "step": 1.0})
+	if got["step"] != 1.0 || got["pushed"] != false || !reflect.DeepEqual(got["kept"], []any{group}) {
+		t.Fatalf("undo of a move a member now overrides: %v", got)
+	}
+	if now := f.board.Objects()[group].Frame; now != fitted {
+		t.Fatalf("undo moved the fitted group to %v, want %v", now, fitted)
+	}
+}
+
+// A viewer's delete of a group leaves its members; undo brings the group back around them.
+func TestViewerDeleteOfAGroupKeepsItsMembersAndUndoRestoresIt(t *testing.T) {
+	f := newFixture(t)
+	a := idOf(f.result("object.create", note(0, map[string]any{"markdown": "a"})))
+	b := idOf(f.result("object.create", note(300, map[string]any{"markdown": "b"})))
+	group := idOf(f.result("object.create", map[string]any{"type": "group", "props": map[string]any{"title": "pair", "members": []any{a, b}}}))
+	frame := f.board.Objects()[group].Frame
+	step := map[string]any{"viewer": testViewer, "step": 1.0}
+	f.result("object.delete", map[string]any{"id": group, "viewer": testViewer, "step": 1.0})
+	objects := f.board.Objects()
+	if _, left := objects[group]; left || objects[a].ID != a || objects[b].ID != b {
+		t.Fatalf("delete left the group or took a member: %v", objects)
+	}
+	if undone := f.result("board.undo", step); undone["pushed"] != true || len(undone["changed"].([]any)) != 1 {
+		t.Fatalf("undo of the group delete: %v", undone)
+	}
+	restored, back := f.board.Objects()[group]
+	if !back || restored.Frame != frame || !reflect.DeepEqual(restored.Props["members"], []any{a, b}) {
+		t.Fatalf("undo restored %v, want the group at %v around %s and %s", restored, frame, a, b)
+	}
+	if redone := f.result("board.redo", step); !reflect.DeepEqual(redone["deleted"], []any{group}) {
+		t.Fatalf("redo of the group delete: %v", redone)
+	}
+}
+
+// A viewer's note edit as the desktop viewer sends it, scoped to the opening and revision, with a
+// null title that removes it: undo puts back both title and text, and redo takes them again.
+func TestViewerNoteEditUndoRestoresItsTitleAndText(t *testing.T) {
+	f := newFixture(t)
+	id := idOf(f.result("object.create", note(0, map[string]any{"markdown": "plan", "title": "Plan"})))
+	boardID := f.board.ID()
+	f.result("object.update", map[string]any{
+		"id": id, "board": boardID, "opening": f.openOn(boardID), "rev": float64(f.board.Objects()[id].Rev),
+		"props": map[string]any{"title": nil, "markdown": "plan v2"}, "viewer": testViewer, "step": 1.0,
+	})
+	text := func() (any, any) {
+		props := f.board.Objects()[id].Props
+		return props["title"], props["markdown"]
+	}
+	step := map[string]any{"board": boardID, "viewer": testViewer, "step": 1.0}
+	for _, want := range []struct {
+		method          string
+		title, markdown any
+	}{{"", nil, "plan v2"}, {"board.undo", "Plan", "plan"}, {"board.redo", nil, "plan v2"}} {
+		if want.method != "" {
+			f.result(want.method, step)
+		}
+		if title, markdown := text(); title != want.title || markdown != want.markdown {
+			t.Fatalf("after %q: title %v, markdown %v", want.method, title, markdown)
+		}
+	}
+}
+
+// A viewer's delete names the board and the opening it chose the object in, as its note edits do:
+// once easld has closed the board and opened it again, the delete is a conflict and the object
+// stays; in the current opening it is deleted as an undoable step.
+func TestViewerDeleteForAnEarlierOpeningOfItsBoardDeletesNothing(t *testing.T) {
+	f := newFixture(t)
+	id := idOf(f.result("object.create", note(0, map[string]any{"markdown": "plan"})))
+	board, root := f.board.ID(), f.board.Root()
+	first := f.openOn(board)
+	f.result("board.close", map[string]any{"board": board})
+	f.result("board.open", map[string]any{"root": root})
+	second := f.openOn(board)
+
+	stale := map[string]any{"id": id, "board": board, "opening": first, "viewer": testViewer, "step": 1.0}
+	if code, message := errorOf(f.call("object.delete", stale)); code != "conflict" || !strings.Contains(message, first) {
+		t.Fatalf("a delete for the closed opening answered %s: %s", code, message)
+	}
+	if message := f.refused("object.delete", map[string]any{"id": id, "opening": second}); message != "opening needs board" {
+		t.Errorf("opening without board: %s", message)
+	}
+	f.questionOn(board, id)
+
+	step := map[string]any{"board": board, "viewer": testViewer, "step": 1.0}
+	f.result("object.delete", map[string]any{"id": id, "board": board, "opening": second, "viewer": testViewer, "step": 1.0})
+	if code, _ := errorOf(f.call("object.get", map[string]any{"id": id})); code != "not_found" {
+		t.Fatalf("the current opening's delete left %s: %s", id, code)
+	}
+	if undone := f.result("board.undo", step); undone["pushed"] != true {
+		t.Fatalf("undo of the scoped delete: %v", undone)
+	}
+	if restored := f.questionOn(board, id); restored.Props["markdown"] != "plan" {
+		t.Fatalf("undo restored %v", restored.Props)
+	}
+}
+
+// A viewer saves a new note naming the board and the opening it was composed in, as its edits and
+// deletes do: once easld has closed the board and opened it again, the create is a conflict and
+// nothing is made; saved again in the opening board.get reports now, it is made as an undoable step.
+func TestViewerCreateForAnEarlierOpeningOfItsBoardMakesNothing(t *testing.T) {
+	f := newFixture(t)
+	board, root := f.board.ID(), f.board.Root()
+	first := f.openOn(board)
+	f.result("board.close", map[string]any{"board": board})
+	f.result("board.open", map[string]any{"root": root})
+	second := f.openOn(board)
+	reopened, _ := f.router.reg.Board(board)
+	count, revision := len(reopened.Objects()), reopened.Revision()
+	save := func(scope map[string]any) map[string]any {
+		params := note(0, map[string]any{"markdown": "groceries"})
+		params["viewer"], params["step"] = testViewer, 1.0
+		for k, v := range scope {
+			params[k] = v
+		}
+		return params
+	}
+
+	if code, message := errorOf(f.call("object.create", save(map[string]any{"board": board, "opening": first}))); code != "conflict" || !strings.Contains(message, first) {
+		t.Fatalf("a create for the closed opening answered %s: %s", code, message)
+	}
+	if message := f.refused("object.create", save(map[string]any{"opening": second})); message != "opening needs board" {
+		t.Errorf("opening without board: %s", message)
+	}
+	if message := f.refused("object.create", save(map[string]any{"board": board, "opening": 7.0})); message != "opening must be a string" {
+		t.Errorf("a numeric opening: %s", message)
+	}
+	if len(reopened.Objects()) != count || reopened.Revision() != revision {
+		t.Fatalf("the refused creates changed the board: %d objects at revision %d, want %d at %d", len(reopened.Objects()), reopened.Revision(), count, revision)
+	}
+
+	id := idOf(f.result("object.create", save(map[string]any{"board": board, "opening": second})))
+	if made := f.questionOn(board, id); made.Props["markdown"] != "groceries" {
+		t.Fatalf("the current opening's create made %v", made.Props)
+	}
+	if undone := f.result("board.undo", map[string]any{"board": board, "viewer": testViewer, "step": 1.0}); !reflect.DeepEqual(undone["deleted"], []any{id}) {
+		t.Fatalf("undo of the scoped create: %v", undone)
+	}
+}
