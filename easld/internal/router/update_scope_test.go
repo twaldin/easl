@@ -448,3 +448,91 @@ func TestAnUpsertReanchorsTheCodeTileOnTheBoardItResolved(t *testing.T) {
 		t.Fatalf("the upsert to %s changed the copy on %s: %v", own, copied, copy.Props)
 	}
 }
+
+// The desktop editor reads a long note whole with object.get, as board.get lists only its first
+// 400 characters, while a board restored from its board's file holds a copy at the same ID and
+// revision whose listing matches: the bare ID read whichever board sorted first. A read that names
+// its board reads the note there alone, with that note's fences and graph, as object.find by key
+// does; a board that lacks the ID or isn't open is not_found, never the copy.
+func TestAnObjectGetReadsOnlyTheOpenBoardItNames(t *testing.T) {
+	f := newFixture(t)
+	prefix := strings.Repeat("Long note. ", 40)[:400]
+	tails := map[string]string{}
+	id := idOf(f.result("object.create", note(0, map[string]any{"markdown": prefix + " the first tail", "key": "long"})))
+	target := idOf(f.result("object.create", note(500, map[string]any{"markdown": "target"})))
+	arrow := idOf(f.result("object.create", map[string]any{"type": "arrow", "props": map[string]any{
+		"from": map[string]any{"object": id}, "to": map[string]any{"object": target},
+	}}))
+	own := f.board.ID()
+	tails[own] = " the first tail"
+	other := filepath.Join(t.TempDir(), "restored")
+	if err := os.MkdirAll(other, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	twin := f.questionOn(own, id)
+	twin.Props = model.Merge(twin.Props, map[string]any{"markdown": prefix + " the copy's tail\n\n```rs file=inside.rs#L1\n```\n"}).(map[string]any)
+	copied := f.copyOn(other, twin)
+	tails[copied] = " the copy's tail\n\n```rs file=inside.rs#L1\n```\n"
+	f.result("board.open", map[string]any{"root": other})
+	if a, b := f.questionOn(own, id), f.questionOn(copied, id); a.Rev != b.Rev || b.Props["markdown"] != prefix+tails[copied] {
+		t.Fatalf("the copy on %s: rev %d (own %d), markdown %q", copied, b.Rev, a.Rev, b.Props["markdown"])
+	}
+	listed := func(board string) any {
+		for _, o := range f.result("board.get", map[string]any{"board": board})["objects"].([]any) {
+			if o := o.(map[string]any); o["id"] == id {
+				return propsOf(o)["markdown"]
+			}
+		}
+		return nil
+	}
+	if a, b := listed(own), listed(copied); a != prefix+"…" || b != a {
+		t.Fatalf("the listings differ past the prefix: %q and %q", a, b)
+	}
+
+	for board, tail := range tails {
+		for _, as := range []string{"raw", "graph"} {
+			got := f.result("object.get", map[string]any{"id": id, "board": board, "as": as})
+			if markdown := propsOf(got["object"].(map[string]any))["markdown"]; markdown != prefix+tail {
+				t.Fatalf("object.get on %s read %q", board, markdown)
+			}
+			if fences, _ := got["fences"].([]any); len(fences) != map[string]int{own: 0, copied: 1}[board] {
+				t.Fatalf("object.get on %s: the fences of another note: %v", board, fences)
+			}
+			if as == "graph" {
+				out, _ := got["graph"].(map[string]any)["arrowsOut"].([]any)
+				if want := map[string]int{own: 1, copied: 0}[board]; len(out) != want || (want == 1 && out[0].(map[string]any)["arrow"] != arrow) {
+					t.Fatalf("object.get on %s: the graph of another board: %v", board, out)
+				}
+			}
+		}
+		found := f.result("object.find", map[string]any{"board": board, "key": "long"})
+		if markdown := propsOf(found["object"].(map[string]any))["markdown"]; markdown != prefix+tail {
+			t.Fatalf("object.find on %s read %q", board, markdown)
+		}
+		if fences, _ := found["fences"].([]any); len(fences) != map[string]int{own: 0, copied: 1}[board] {
+			t.Fatalf("object.find on %s: the fences of another note: %v", board, fences)
+		}
+	}
+
+	// Without board, the read is what it always was: the open board that sorts first.
+	first, _ := f.router.reg.Containing(id)
+	if markdown := propsOf(f.result("object.get", map[string]any{"id": id})["object"].(map[string]any))["markdown"]; markdown != prefix+tails[first.ID()] {
+		t.Fatalf("a bare object.get read %q, not the note on %s", markdown, first.ID())
+	}
+
+	only := idOf(f.result("object.create", map[string]any{"board": copied, "type": "note", "props": map[string]any{"markdown": "only on the copy"}}))
+	for _, params := range []map[string]any{
+		{"id": only, "board": own},
+		{"id": id, "board": "brd_notopen"},
+		{"id": id, "board": ""},
+	} {
+		if code, message := errorOf(f.call("object.get", params)); code != "not_found" || !strings.Contains(message, "board") {
+			t.Fatalf("object.get %v: %s: %s", params, code, message)
+		}
+	}
+	for _, board := range []any{42.0, nil, true, map[string]any{"id": own}} {
+		if message := f.refused("object.get", map[string]any{"id": id, "board": board}); message != "board must be a board id" {
+			t.Fatalf("object.get with board %v: %s", board, message)
+		}
+	}
+}

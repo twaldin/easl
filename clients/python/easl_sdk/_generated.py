@@ -738,9 +738,9 @@ class ObjectApi:
     def __init__(self, call: Callable[[str, dict[str, Any], list[str]], Any]) -> None:
         self._call = call
 
-    def get(self, *, id: "Id", as_: Literal["raw", "graph"] | None = None, since: str | None = None) -> dict[str, Any]:
+    def get(self, *, id: "Id", board: "Id" | None = None, as_: Literal["raw", "graph"] | None = None, since: str | None = None) -> dict[str, Any]:
         """Read one object. `as: graph` adds structural relations: encloses, enclosedBy, overlaps, arrowsIn/arrowsOut (arrows bound to it), arrows (arrows drawn inside it, with from/to bindings), and from/to for an arrow. A changes tile adds `changes`: its files and hunks as git has them now (what the user kept), each hunk with its unified `lines`, next to `props.reviewed` (what they staged or discarded, with the patches). A terminal adds `lastCommand` once its shell finished one. A browser tile adds `page`: the console messages, uncaught errors and failed requests its page reported since it loaded (recorded from the first line of the page on), its error and warning counts, and web vitals; pass `page.cursor` back as `since` to read only what came after. A note adds `fences`: each anchored fence's state (live, relocated, stale, applied, missing), resolved range and reason, resolved against disk now; a code tile showing a range adds `rangeStatus`, the same for its range. To look at an object, `view.render` it."""
-        params = {"id": id, "as": as_, "since": since}
+        params = {"id": id, "board": board, "as": as_, "since": since}
         return self._call("object.get", params, [])
 
     def find(self, *, board: "Id" | None = None, key: str | None = None, key_prefix: str | None = None, type: "ObjectType" | None = None, status: str | None = None, as_: Literal["raw", "graph"] | None = None) -> dict[str, Any]:

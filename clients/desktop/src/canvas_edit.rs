@@ -1,5 +1,5 @@
 use easl_desktop::{
-    BatchEdit, BoardObject, Edit, EditAction, EditOutcome, Frame, Kind, Scene, ShapeKind,
+    Arrow, BatchEdit, BoardObject, Edit, EditAction, EditOutcome, Frame, Kind, Scene, ShapeKind,
     TransportError,
 };
 use gpui::{Keystroke, SharedString};
@@ -71,16 +71,20 @@ impl Handle {
     }
 }
 
+/// Whether a drag moves it: a tile, a group, a shape other than an ink stroke, or an arrow with
+/// both ends free, which the host carries whole. An arrow bound to an object follows its object.
 pub(super) fn movable(object: &BoardObject) -> bool {
-    object.kind != Kind::Arrow
-        && object
-            .shape()
-            .is_none_or(|shape| shape.kind != ShapeKind::Ink)
-        && object.drawable_frame().is_some()
+    object.drawable_frame().is_some()
+        && match object.kind {
+            Kind::Arrow => object.arrow().is_some_and(Arrow::free),
+            _ => object
+                .shape()
+                .is_none_or(|shape| shape.kind != ShapeKind::Ink),
+        }
 }
 
 pub(super) fn resizable(object: &BoardObject) -> bool {
-    object.kind != Kind::Group && movable(object)
+    !matches!(object.kind, Kind::Group | Kind::Arrow) && movable(object)
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -459,21 +463,24 @@ impl Gesture {
         unchanged != self.members.len()
     }
 
+    /// Where `object` shows on its board `frame` while the gesture previews: moved with it, as
+    /// the host moves it, unless it is an arrow bound to an object, which the host routes again
+    /// once its ends have moved.
     pub fn shown(&self, object: &BoardObject, frame: Frame) -> Frame {
-        match self.preview {
-            Some(Preview::Frame(preview)) if self.id == object.id => preview,
-            Some(Preview::Frame(preview))
-                if object.kind != Kind::Arrow && self.members.contains_key(&object.id) =>
-            {
+        let Some(preview) = self.preview else {
+            return frame;
+        };
+        if (self.id != object.id && !self.members.contains_key(&object.id))
+            || object.arrow().is_some_and(|arrow| !arrow.free())
+        {
+            return frame;
+        }
+        match preview {
+            Preview::Frame(preview) if self.id == object.id => preview,
+            Preview::Frame(preview) => {
                 translated(frame, [preview.x - self.frame.x, preview.y - self.frame.y])
             }
-            Some(Preview::Translate(delta))
-                if object.kind != Kind::Arrow
-                    && (self.id == object.id || self.members.contains_key(&object.id)) =>
-            {
-                translated(frame, delta)
-            }
-            _ => frame,
+            Preview::Translate(delta) => translated(frame, delta),
         }
     }
 
@@ -904,6 +911,82 @@ mod tests {
             "a drag back to the start isn't a plain click"
         );
         assert!(Edits::default().frame(1, back).is_none());
+    }
+
+    #[test]
+    fn a_selected_free_arrow_moves_with_the_selection_in_one_step_and_a_bound_one_follows_its_ends()
+    {
+        let object = |id: &str, kind: &str, z, frame: [i32; 4], props| {
+            let [x, y, w, h] = frame;
+            json!({
+                "id": id, "type": kind, "z": z, "rev": 3,
+                "frame": {"x": x, "y": y, "w": w, "h": h}, "props": props,
+            })
+        };
+        let snapshot = json!({
+            "board": "brd_edit", "root": "/edit", "revision": 21,
+            "objects": [
+                object("grp_arrows", "group", 1, [380, 30, 140, 100],
+                       json!({"members": ["obj_free", "obj_bound"]})),
+                object("obj_note", "note", 2, [100, 50, 80, 60], json!({})),
+                object("obj_term", "terminal", 3, [260, 50, 80, 60], json!({})),
+                object("obj_free", "arrow", 4, [400, 50, 80, 60], json!({
+                    "from": {"point": [400, 50]}, "to": {"point": [480, 110]},
+                })),
+                object("obj_bound", "arrow", 5, [186, 74, 68, 12], json!({
+                    "from": {"object": "obj_note"}, "to": {"object": "obj_term"},
+                })),
+                object("obj_half", "arrow", 6, [186, 110, 120, 40], json!({
+                    "from": {"object": "obj_note"}, "to": {"point": [300, 150]},
+                })),
+            ],
+        });
+        let scene = Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap());
+        let get = |id| scene.object(id).unwrap();
+        assert!(movable(get("obj_free")) && !resizable(get("obj_free")));
+        assert!(!movable(get("obj_bound")) && !movable(get("obj_half")));
+
+        let mut selection = Selection::default();
+        selection.replace(["obj_note", "obj_free", "obj_bound", "obj_half"].into_iter());
+        let mut gesture = Gesture::multi(&scene, &selection, get("obj_note"), [100., 50.], 0.5);
+        gesture.motion([104., 56.]);
+        let moved = |gesture: &Gesture, id| {
+            let object = get(id);
+            let shown = gesture.shown(object, object.frame);
+            (shown.x - object.frame.x, shown.y - object.frame.y)
+        };
+        // The preview moves what the host moves: the free arrow whole, and no bound end.
+        assert_eq!(moved(&gesture, "obj_note"), (8., 12.));
+        assert_eq!(moved(&gesture, "obj_free"), (8., 12.));
+        assert_eq!(moved(&gesture, "obj_bound"), (0., 0.));
+        assert_eq!(moved(&gesture, "obj_half"), (0., 0.));
+        let mut edits = Edits::default();
+        let edit = edits.frame(1, gesture).unwrap();
+        assert_eq!(
+            edit.action,
+            EditAction::Batch {
+                rev: 21,
+                edit: BatchEdit::Move {
+                    ids: vec!["obj_note".into(), "obj_free".into()],
+                    dx: 8.,
+                    dy: 12.
+                }
+            }
+        );
+        assert_eq!(
+            moved(edits.preview().unwrap(), "obj_free"),
+            (8., 12.),
+            "the preview holds until the host's snapshot"
+        );
+        assert_eq!(edits.finish(Ok(EditOutcome::Updated)), Finished::Edit);
+        let undo = edits.replay(1, Replay::Undo).unwrap();
+        assert_eq!((undo.action, undo.step), (EditAction::Undo, edit.step));
+
+        // A group carries its free arrow, and its bound one follows the ends.
+        let mut group = Gesture::new(&scene, get("grp_arrows"), [400., 40.], 1., None);
+        group.motion([410., 45.]);
+        assert_eq!(moved(&group, "obj_free"), (10., 5.));
+        assert_eq!(moved(&group, "obj_bound"), (0., 0.));
     }
 
     #[test]

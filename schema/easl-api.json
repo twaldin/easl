@@ -1566,11 +1566,13 @@
     },
     "object.get": {
       "description": "Read one object. `as: graph` adds structural relations: encloses, enclosedBy, overlaps, arrowsIn/arrowsOut (arrows bound to it), arrows (arrows drawn inside it, with from/to bindings), and from/to for an arrow. A changes tile adds `changes`: its files and hunks as git has them now (what the user kept), each hunk with its unified `lines`, next to `props.reviewed` (what they staged or discarded, with the patches). A terminal adds `lastCommand` once its shell finished one. A browser tile adds `page`: the console messages, uncaught errors and failed requests its page reported since it loaded (recorded from the first line of the page on), its error and warning counts, and web vitals; pass `page.cursor` back as `since` to read only what came after. A note adds `fences`: each anchored fence's state (live, relocated, stale, applied, missing), resolved range and reason, resolved against disk now; a code tile showing a range adds `rangeStatus`, the same for its range. To look at an object, `view.render` it.",
+      "unfilled": ["board"],
       "params": {
         "type": "object",
         "required": ["id"],
         "properties": {
           "id": { "$ref": "#/definitions/Id" },
+          "board": { "$ref": "#/definitions/Id", "description": "the open board the object is on (`not_found` if it isn't, never another board's object at the same id); never filled from this terminal's board. Without it, an open board that holds `id`" },
           "as": { "enum": ["raw", "graph"], "default": "raw" },
           "since": { "type": "string", "description": "browser tiles: `page.cursor` from an earlier call; `page.entries` then holds only what the page reported after it (everything, with `reloaded: true`, when the page has loaded again since)" }
         },

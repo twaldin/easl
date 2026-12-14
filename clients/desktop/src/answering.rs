@@ -3,8 +3,8 @@
 //! user confirms a draft, with Enter or the Answer button.
 
 use easl_desktop::{Answer, Ask, TransportError};
-use gpui::{Keystroke, Task};
-use std::{collections::HashMap, ops::Range};
+use gpui::{KeyDownEvent, Keystroke, Task};
+use std::{borrow::Cow, collections::HashMap, ops::Range};
 
 pub(crate) enum Phase {
     /// Being composed, or ready to send again.
@@ -128,6 +128,20 @@ impl Draft {
     fn edited(&mut self) {
         if matches!(self.phase, Phase::Failed(_)) {
             self.phase = Phase::Ready;
+        }
+    }
+
+    /// Types `text` at the end of the note, unless it would take the note past [`NOTE_BYTES`]:
+    /// then nothing changes, and the draft says so.
+    fn type_text(&mut self, text: &str) {
+        if self.note.fits(text.len()) {
+            self.note.push_str(text);
+            self.edited();
+        } else {
+            self.phase = Phase::Failed(format!(
+                "The note is full: it holds at most {}.",
+                byte_size(NOTE_BYTES)
+            ));
         }
     }
 
@@ -364,6 +378,8 @@ pub(crate) struct Pasted {
     gaps: Vec<Range<usize>>,
     /// Its length in bytes. A paste longer than a note holds keeps none of its text.
     len: usize,
+    /// The clipboard held more than a note can take, so `len` is only a lower bound.
+    cut: bool,
 }
 
 impl Pasted {
@@ -382,6 +398,7 @@ impl Pasted {
                 words: None,
                 gaps: Vec::new(),
                 len,
+                cut: false,
             };
         }
         let (mut words, mut gaps, mut space) = (None, Vec::new(), 0);
@@ -403,11 +420,38 @@ impl Pasted {
             words,
             gaps,
             len,
+            cut: false,
+        }
+    }
+
+    /// A paste refused after reading `len` bytes, without counting any remaining text.
+    pub fn cut(len: usize) -> Self {
+        Self {
+            text: String::new(),
+            words: None,
+            gaps: Vec::new(),
+            len,
+            cut: true,
         }
     }
 
     pub fn len(&self) -> usize {
         self.len
+    }
+
+    /// Its length, as a refused paste says it.
+    pub fn size(&self) -> String {
+        let size = byte_size(self.len);
+        if self.cut {
+            format!("at least {size}")
+        } else {
+            size
+        }
+    }
+
+    /// Its text: none if it was longer than a note holds.
+    pub fn into_text(self) -> String {
+        self.text
     }
 }
 
@@ -471,6 +515,9 @@ pub(crate) enum Act {
     /// Read the clipboard off the UI thread, then hand its text to [`Answering::paste`]. The
     /// note shows that it waits for it.
     Paste(PasteTarget),
+    /// A key that may type into the note: it goes on to the platform, which commits the text it
+    /// types, if any, to [`Answering::commit_text`].
+    Input,
 }
 
 /// The drafts, by ask, and where the keys that compose them go.
@@ -524,6 +571,42 @@ impl Answering {
         matches!(&self.keys, Keys::Compose { ask: id, typing: true, .. } if id == ask)
     }
 
+    /// The note that keys type into, unless it is on its way: where the platform commits text.
+    pub fn typing_note(&self) -> Option<&str> {
+        let Keys::Compose {
+            ask, typing: true, ..
+        } = &self.keys
+        else {
+            return None;
+        };
+        self.drafts
+            .get(ask)
+            .filter(|draft| !draft.busy())
+            .map(|draft| draft.note.as_str())
+    }
+
+    /// Text the platform commits while keys type into a note that is not on its way: what a key
+    /// typed, AltGr's character and the one a dead key composes with the next key among them, or
+    /// an input method's. Returns whether what shows changed.
+    pub fn commit_text(&mut self, text: &str) -> bool {
+        if text.is_empty() || text.chars().any(char::is_control) {
+            return false;
+        }
+        let Keys::Compose {
+            ask, typing: true, ..
+        } = &self.keys
+        else {
+            return false;
+        };
+        match self.drafts.get_mut(ask) {
+            Some(draft) if !draft.busy() => {
+                draft.type_text(text);
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// A paste into `ask`'s note waits for the clipboard: the note is not whole until it lands.
     pub fn pasting(&self, ask: &str) -> bool {
         match &self.keys {
@@ -552,12 +635,18 @@ impl Answering {
     }
 
     fn compose(&mut self, ask: &str, typing: bool) {
-        self.sessions += 1;
         self.keys = Keys::Compose {
             ask: ask.to_owned(),
             typing,
-            session: self.sessions,
+            session: self.stretch(),
         };
+    }
+
+    /// A new stretch of typing that no answer's shares, as the note editor's is: a read of the
+    /// clipboard for its pastes serves no other.
+    pub fn stretch(&mut self) -> u64 {
+        self.sessions += 1;
+        self.sessions
     }
 
     /// `A`: starts an answer to `ask`, or takes up the one in progress, and gives it the keys. An
@@ -805,13 +894,11 @@ impl Answering {
                 }
                 NoteKey::Send if held => Act::Kept,
                 NoteKey::Send => self.confirm(ask),
-                NoteKey::Full => {
-                    draft.phase = Phase::Failed(format!(
-                        "The note is full: it holds at most {}.",
-                        byte_size(NOTE_BYTES)
-                    ));
+                NoteKey::Newline => {
+                    draft.type_text("\n");
                     Act::Changed
                 }
+                NoteKey::Input => Act::Input,
                 NoteKey::Ignored => Act::Kept,
             };
         }
@@ -896,7 +983,7 @@ impl Answering {
             // It lands nowhere, and the note says why.
             draft.phase = Phase::Failed(format!(
                 "Too long to paste: {}. A note holds at most {}.",
-                byte_size(length),
+                pasted.size(),
                 byte_size(NOTE_BYTES)
             ));
             return true;
@@ -931,6 +1018,66 @@ fn bare(stroke: &Keystroke) -> bool {
     !(modifiers.control || modifiers.alt || modifiers.shift || modifiers.platform)
 }
 
+/// `event`'s key as a field takes it. AltGr on Windows types its character with Ctrl and Alt down,
+/// and GPUI marks such a key to prefer as text: without its Ctrl, it reads as Option does on macOS,
+/// a character typed with Alt, which every field lets go on to the platform to commit as text and
+/// no Ctrl shortcut takes.
+pub(crate) fn typed_key(event: &KeyDownEvent) -> Cow<'_, Keystroke> {
+    let stroke = &event.keystroke;
+    let m = stroke.modifiers;
+    if event.prefer_character_input
+        && m.control
+        && m.alt
+        && !m.platform
+        && stroke
+            .key_char
+            .as_deref()
+            .is_some_and(|text| !text.is_empty() && !text.chars().any(char::is_control))
+    {
+        let mut stroke = stroke.clone();
+        stroke.modifiers.control = false;
+        return Cow::Owned(stroke);
+    }
+    Cow::Borrowed(stroke)
+}
+
+/// Keys as GPUI reports them on Windows, then on X11 or Wayland, each with the text that the
+/// platform commits to the input handler of a field that lets the key go on to it: "@" and "€",
+/// typed with AltGr, then a dead `~` and an `n`, which type "ñ" together. On Windows AltGr comes
+/// as Ctrl+Alt, marked to prefer as text; the dead key comes with its spacing accent but commits
+/// nothing, and the `n` commits the "ñ" the two compose. On X11 and Wayland AltGr is no modifier
+/// that GPUI names, and the dead key comes without text.
+#[cfg(test)]
+pub(crate) fn altgr_and_dead_keys() -> [[(KeyDownEvent, Option<&'static str>); 4]; 2] {
+    let key = |altgr: bool, key: &str, text: Option<&str>, prefer: bool| KeyDownEvent {
+        keystroke: Keystroke {
+            modifiers: gpui::Modifiers {
+                control: altgr,
+                alt: altgr,
+                ..Default::default()
+            },
+            key: key.into(),
+            key_char: text.map(Into::into),
+        },
+        is_held: false,
+        prefer_character_input: prefer,
+    };
+    [
+        [
+            (key(true, "q", Some("@"), true), Some("@")),
+            (key(true, "e", Some("€"), true), Some("€")),
+            (key(false, "~", Some("~"), true), None),
+            (key(false, "n", Some("ñ"), false), Some("ñ")),
+        ],
+        [
+            (key(false, "@", Some("@"), false), Some("@")),
+            (key(false, "e", Some("€"), false), Some("€")),
+            (key(false, "~", None, false), None),
+            (key(false, "ntilde", Some("ñ"), false), Some("ñ")),
+        ],
+    ]
+}
+
 /// Esc or Tab, which take the keys from a note back to its answer's options. Control and Command
 /// chords stay with the platform.
 fn leaves_note(stroke: &Keystroke) -> bool {
@@ -943,17 +1090,20 @@ fn leaves_note(stroke: &Keystroke) -> bool {
 enum NoteKey {
     /// It changed the text.
     Edited,
+    /// Shift+Enter: a new line.
+    Newline,
+    /// A key that types: the platform commits its text to [`Answering::commit_text`], a dead key's
+    /// only once the next key composes a character with it.
+    Input,
     Send,
     /// Esc: back to the options.
     Leave,
     Paste,
-    /// Text that would take the note past [`NOTE_BYTES`]: nothing changed.
-    Full,
     /// Not the note's: a chord the platform or the window may own, or a key that types nothing.
     Ignored,
 }
 
-/// Applies `stroke` to `note`. Control and Command chords are never text: only paste is theirs,
+/// What `stroke` does to `note`. Control and Command chords are never text: only paste is theirs,
 /// and the rest stay with the platform.
 fn note_key(note: &mut Note, stroke: &Keystroke) -> NoteKey {
     let modifiers = stroke.modifiers;
@@ -967,26 +1117,16 @@ fn note_key(note: &mut Note, stroke: &Keystroke) -> NoteKey {
     if leaves_note(stroke) {
         return NoteKey::Leave;
     }
-    let text = match stroke.key.as_str() {
-        "enter" if modifiers.shift => "\n",
-        "enter" => return NoteKey::Send,
-        "backspace" => {
-            return if note.pop().is_some() {
-                NoteKey::Edited
-            } else {
-                NoteKey::Ignored
-            };
-        }
+    match stroke.key.as_str() {
+        "enter" if modifiers.shift => NoteKey::Newline,
+        "enter" => NoteKey::Send,
+        "backspace" if note.pop().is_some() => NoteKey::Edited,
+        "backspace" => NoteKey::Ignored,
         _ => match stroke.key_char.as_deref() {
-            Some(text) if !text.is_empty() && !text.chars().any(char::is_control) => text,
-            _ => return NoteKey::Ignored,
+            Some(text) if !text.is_empty() && !text.chars().any(char::is_control) => NoteKey::Input,
+            _ => NoteKey::Ignored,
         },
-    };
-    if !note.fits(text.len()) {
-        return NoteKey::Full;
     }
-    note.push_str(text);
-    NoteKey::Edited
 }
 
 /// The words the drawer shows for a failed answer.
@@ -1069,7 +1209,8 @@ mod tests {
     }
 
     /// Presses and releases each key of `keys`, as `Keystroke::parse` names it, or types it if it
-    /// is a character, and returns what the last one did.
+    /// is a character, and returns what the last one did. A key that the note lets go on to the
+    /// platform has its character committed to the note, as X11 commits it: it did what that did.
     fn press(answering: &mut Answering, asks: &[Ask], keys: &[&'static str]) -> Act {
         let mut act = Act::Pass;
         for key in keys {
@@ -1078,6 +1219,13 @@ mod tests {
                 _ => types(key, key, false),
             };
             act = answering.key(asks, &stroke, false);
+            if act == Act::Input {
+                let committed = stroke
+                    .key_char
+                    .as_deref()
+                    .is_some_and(|text| answering.commit_text(text));
+                act = if committed { Act::Changed } else { Act::Kept };
+            }
             answering.key_up(&stroke);
         }
         act
@@ -1113,13 +1261,16 @@ mod tests {
         named("obj_note", vec![])
     }
 
+    /// Types `text` into the note a character at a time: each key goes on to the platform, which
+    /// commits its character.
     fn type_into(answering: &mut Answering, asks: &[Ask], text: &str) {
         for c in text.chars() {
             let c = c.to_string();
             assert_eq!(
                 answering.key(asks, &types(&c, &c, false), false),
-                Act::Changed
+                Act::Input
             );
+            assert!(answering.commit_text(&c));
         }
     }
 
@@ -1271,38 +1422,125 @@ mod tests {
         }
         // A printable key the platform gave no character for is not guessed at.
         assert_eq!(key("q"), NoteKey::Ignored);
-
-        let mut note = Note::default();
-        for (stroke, expected) in [
-            (types("a", "a", false), "a"),
-            (types("a", "A", true), "aA"),
-            (types("space", " ", false), "aA "),
-            (types("é", "é", false), "aA é"),
-            (
-                Keystroke {
-                    modifiers: gpui::Modifiers {
-                        shift: true,
-                        ..Default::default()
-                    },
-                    key: "enter".into(),
-                    key_char: None,
-                },
-                "aA é\n",
-            ),
-        ] {
-            assert_eq!(note_key(&mut note, &stroke), NoteKey::Edited);
-            assert_eq!(note.as_str(), expected);
-        }
-        assert_eq!(note_key(&mut note, &typed("backspace")), NoteKey::Edited);
-        assert_eq!(note.as_str(), "aA é");
-        let mut empty = Note::default();
-        assert_eq!(note_key(&mut empty, &typed("backspace")), NoteKey::Ignored);
         // A control character is not text.
         assert_eq!(
-            note_key(&mut empty, &types("a", "\u{1}", false)),
+            note_key(&mut Note::default(), &types("a", "\u{1}", false)),
             NoteKey::Ignored
         );
-        assert!(empty.as_str().is_empty());
+
+        // A key that types changes nothing itself: the platform commits its text.
+        let mut note = Note::default();
+        for stroke in [
+            types("a", "a", false),
+            types("a", "A", true),
+            types("space", " ", false),
+            types("é", "é", false),
+        ] {
+            assert_eq!(note_key(&mut note, &stroke), NoteKey::Input);
+        }
+        assert!(note.as_str().is_empty());
+        assert_eq!(note_key(&mut note, &typed("shift-enter")), NoteKey::Newline);
+        note.push_str("aé");
+        assert_eq!(note_key(&mut note, &typed("backspace")), NoteKey::Edited);
+        assert_eq!(note.as_str(), "a");
+        let mut empty = Note::default();
+        assert_eq!(note_key(&mut empty, &typed("backspace")), NoteKey::Ignored);
+    }
+
+    #[test]
+    fn a_note_types_what_the_platform_commits_for_altgr_and_a_dead_key() {
+        for keys in altgr_and_dead_keys() {
+            let asks = [note_only()];
+            let mut answering = Answering::default();
+            answering.begin(&asks[0]);
+            for (event, commits) in keys {
+                let act = answering.key(&asks, &typed_key(&event), false);
+                answering.key_up(&event.keystroke);
+                // Only a key that the answers take goes no further.
+                if matches!(act, Act::Pass | Act::Kept | Act::Input)
+                    && let Some(text) = commits
+                {
+                    assert!(answering.commit_text(text));
+                }
+            }
+            assert_eq!(answering.typing_note(), Some("@€ñ"));
+        }
+        // A control character is no text the note takes.
+        let asks = [note_only()];
+        let mut answering = Answering::default();
+        answering.begin(&asks[0]);
+        assert!(!answering.commit_text("\r"));
+        assert_eq!(answering.typing_note(), Some(""));
+    }
+
+    /// AltGr on Windows as GPUI reports it: Ctrl and Alt down, the character it types, and, as
+    /// `prefer`, the mark that prefers the key as text.
+    fn altgr(key: &str, text: &str, prefer: bool) -> KeyDownEvent {
+        KeyDownEvent {
+            keystroke: Keystroke {
+                modifiers: gpui::Modifiers {
+                    control: true,
+                    alt: true,
+                    ..Default::default()
+                },
+                key: key.into(),
+                key_char: Some(text.into()),
+            },
+            is_held: false,
+            prefer_character_input: prefer,
+        }
+    }
+
+    #[test]
+    fn altgr_types_its_character_into_a_note_and_only_gpuis_mark_makes_ctrl_alt_text() {
+        let event = altgr("e", "€", true);
+        let typed = typed_key(&event);
+        let m = typed.modifiers;
+        assert_eq!(
+            (m.control, m.alt, m.shift, typed.key.as_str()),
+            (false, true, false, "e")
+        );
+        assert_eq!(typed.key_char.as_deref(), Some("€"));
+        let mut shifted = altgr("e", "Ë", true);
+        shifted.keystroke.modifiers.shift = true;
+        assert!(typed_key(&shifted).modifiers.shift);
+        // Ctrl+Alt+1 types "1" on X11 without the mark, a control character is no text, and Cmd
+        // is always a chord: each stays as it came, and so does a key typed alone.
+        let mut cmd = altgr("e", "€", true);
+        cmd.keystroke.modifiers.platform = true;
+        let plain = KeyDownEvent {
+            keystroke: types("a", "a", false),
+            is_held: false,
+            prefer_character_input: false,
+        };
+        for event in [
+            altgr("1", "1", false),
+            altgr("enter", "\r", true),
+            cmd,
+            plain,
+        ] {
+            assert!(
+                matches!(typed_key(&event), Cow::Borrowed(stroke) if *stroke == event.keystroke),
+                "{event:?}"
+            );
+        }
+
+        let asks = [badge()];
+        let mut answering = Answering::default();
+        answering.install(&asks, (1, 0));
+        answering.begin(&asks[0]);
+        press(&mut answering, &asks, &["tab"]);
+        let raw = altgr("e", "€", true);
+        assert_eq!(answering.key(&asks, &raw.keystroke, false), Act::Kept);
+        answering.key_up(&raw.keystroke);
+        // AltGr+V and AltGr+Q type "@" on German layouts: text, not a paste.
+        for (key, text) in [("e", "€"), ("v", "@"), ("q", "@")] {
+            let event = altgr(key, text, true);
+            assert_eq!(answering.key(&asks, &typed_key(&event), false), Act::Input);
+            answering.key_up(&event.keystroke);
+            assert!(answering.commit_text(text));
+        }
+        assert_eq!(answering.draft("obj_badge").unwrap().note.as_str(), "€@@");
     }
 
     #[test]
@@ -1563,10 +1801,13 @@ mod tests {
             Act::Send("obj_note".into())
         );
         answering.sending("obj_note", Task::ready(()));
-        // The note is final: its keys type nothing, and send nothing.
+        // The note is final: its keys type nothing, and send nothing, and the platform commits
+        // nothing to it.
         for key in ["a", "q", "enter", "backspace", "ctrl-v"] {
             assert_eq!(press(&mut answering, &asks, &[key]), Act::Kept, "{key}");
         }
+        assert!(!answering.commit_text("a"));
+        assert_eq!(answering.typing_note(), None);
         // Esc leaves it; then Esc and `q` are the drawer's and the viewer's.
         assert_eq!(press(&mut answering, &asks, &["escape"]), Act::Changed);
         assert!(answering.composing("obj_note") && !answering.typing("obj_note"));

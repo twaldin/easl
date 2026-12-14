@@ -6,7 +6,7 @@ import atexit
 from contextlib import ExitStack, contextmanager
 import ctypes
 import hashlib
-from itertools import groupby
+from itertools import count, groupby
 import json
 import math
 import os
@@ -23,6 +23,7 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 
 from PIL import Image, ImageChops, ImageDraw
 
@@ -1565,7 +1566,7 @@ class LiveWire:
         self.trace = []
         self.connection = 0
         self.client = None
-        self.armed = False
+        self.armed = None
         self.held = None
         self.muted = False
         # The host's lines for the viewer, in order, while they are held back; None while they go at once.
@@ -1651,8 +1652,8 @@ class LiveWire:
                                 self.deliver(client, line, "event", payload)
                         else:
                             method = pending.pop(payload["id"])
-                            if self.armed and method == "board.get":
-                                self.armed = False
+                            if method == self.armed:
+                                self.armed = None
                                 self.held = (line, payload)
                                 self.trace.append((self.connection, "held", payload))
                             else:
@@ -1672,10 +1673,11 @@ class LiveWire:
             require(self.failure is None, f"private forwarder: {self.failure}")
             return self.trace[:]
 
-    def gate_next_snapshot(self):
+    def gate_next_reply(self, method="board.get"):
+        """Hold back the host's next reply to `method`, a snapshot unless said otherwise, until `release`."""
         with self.lock:
-            require(not self.armed and self.held is None, "snapshot gate already in use")
-            self.armed = True
+            require(self.armed is None and self.held is None, "reply gate already in use")
+            self.armed = method
 
     def release(self):
         with self.lock:
@@ -1869,7 +1871,7 @@ def prove_live(box, display, viewer, easld, endpoint, daemon, manifest, receipt)
 
         started = time.monotonic()
         race_start = len(wire.records())
-        wire.gate_next_snapshot()
+        wire.gate_next_reply()
         tile = move(tile, intermediate)
         head = sample("held_move", created, tile)
 
@@ -3768,7 +3770,7 @@ class AnswerSession:
     def hold_next_read(self):
         """Hold the host's reply to the board.get that an edit elsewhere on the board prompts, so that an answer sent
         now waits its turn behind it."""
-        self.wire.gate_next_snapshot()
+        self.wire.gate_next_reply()
         rpc(self.endpoint, "object.update", id="obj_builder", frame=dict(x=40))
         until("a board.get held at the wire", self.proc, lambda: require(
             any(kind == "held" for _, kind, _ in self.wire.records()), "not yet"))
@@ -3970,7 +3972,7 @@ def case_restored(s):
     run.keys("a")
     run.look("02-composed", ASKS, picked=0)
     # The snapshot that would show the ask answered is held, so the drawer still shows it, sent.
-    s.wire.gate_next_snapshot()
+    s.wire.gate_next_reply()
     run.keys("Return")
     run.answered("obj_ship", option="now")
     run.look("03-sent-waiting-for-the-board", ASKS, picked=0)
@@ -4031,7 +4033,7 @@ def case_reopened_sent(s):
     run.keys("a")
     run.look("02-composed", ASKS, picked=0)
     # The snapshot that would show the ask answered is held, so the drawer still shows it, sent.
-    s.wire.gate_next_snapshot()
+    s.wire.gate_next_reply()
     run.keys("Return")
     run.answered("obj_ship", option="now")
     run.look("03-sent-waiting-for-the-board", ASKS, picked=0)
@@ -7219,7 +7221,8 @@ class CanvasEdits:
         return rpc(self.endpoint, "board.get", board=self.board)
 
     def writes(self):
-        return [req for req in self.requests() if req["method"] not in (*READS, "board.list")]
+        # The note editor reads a long note whole with object.get, which writes nothing.
+        return [req for req in self.requests() if req["method"] not in (*READS, "board.list", "object.get")]
 
     def unchanged(self, label, before=None):
         time.sleep(SETTLE_S)
@@ -7670,8 +7673,19 @@ NOTES_KEEP = "obj_notes_keep"
 NOTES_KEEP_FRAME = (60, 60, 180, 110)
 # A new note is 280 × 160, centered in the fitted canvas: board (400, 260) is its middle, at 100%.
 NOTES_NEW_FRAME = (260, 180, 280, 160)
+# A note longer than the 400 characters of it that board.get lists, and the text that a paste brings into it.
+NOTES_LONG = "obj_notes_long"
+NOTES_LONG_FRAME = (580, 60, 180, 110)
+NOTES_LONG_TEXT = "".join(f"Line {n:02d} of a note the host lists only the start of.\n" for n in range(14)) + "End é."
+NOTES_PASTED = " [pasted\nfrom the clipboard]"
+# The long note as another open board holds it, which sorts first by ID: the same ID, revision and listed start, but
+# another tail, which no read or save of this board's note may take.
+NOTES_FOREIGN_TEXT = NOTES_LONG_TEXT[:400] + "Another board's tail."
+# The long note's tail that its board's restored file holds, at the revision that the host held before it closed.
+NOTES_RESTORED_TEXT = NOTES_LONG_TEXT[:400] + "A restored tail."
 NOTES_CARDS = [
     card(NOTES_KEEP, "note", NOTES_KEEP_FRAME, 2, 1, title="Keep", markdown="keep this"),
+    card(NOTES_LONG, "note", NOTES_LONG_FRAME, 2, 1, title="Long", markdown=NOTES_LONG_TEXT),
     card("obj_fit_origin", "note", (0, 0, 40, 40), 2, 1, title="Fit origin", markdown=""),
     card("obj_fit_extent", "note", (760, 480, 40, 40), 2, 1, title="Fit extent", markdown=""),
 ]
@@ -7705,6 +7719,32 @@ class NoteEdits(CanvasEdits):
         self.checkpoint(label, rev=row["rev"])
         return row
 
+    def whole(self, label, id, markdown):
+        """Waits until the host holds note `id` with all of `markdown`, as object.get reads it in this board: board.get
+        lists only the start of a long note, and another board can hold a note with the same ID."""
+        def probe():
+            held = rpc(self.endpoint, "object.get", board=self.board, id=id)["object"]["props"].get("markdown") or ""
+            require(held == markdown, f"{label}: {id} holds {len(held)} characters, not the {len(markdown)} expected")
+
+        until(label, self.proc, probe)
+        self.checkpoint(label, characters=len(markdown))
+
+    def save_whole(self, label, note, opening, markdown, keys=("ctrl+Return",)):
+        """The request that saving all of `markdown` over long note `note` wrote, once the host holds it whole: after
+        `keys`, or after what the caller did if none."""
+        def settle():
+            request = self.sent("object.update")
+            self.whole(label, note["id"], markdown)
+            return request
+
+        params = self.timed(label, keys, settle)["params"]
+        require({key: params.get(key) for key in ("board", "opening", "id", "rev")} ==
+                dict(board=self.board, opening=opening, id=note["id"], rev=note["rev"]) and
+                params.get("props") == dict(markdown=markdown) and
+                set(params) == {"board", "opening", "id", "rev", "props", "viewer", "step"},
+                f"unexpected long note update: {dict(params, props=sorted(params.get('props', {})))}")
+        return params
+
     def gone(self, label, id):
         def probe():
             require(self.note(id) is None, f"{label}: {id} is still on the board")
@@ -7736,9 +7776,10 @@ class NoteEdits(CanvasEdits):
         self.act("type", "--delay", 25, text)
 
     def timed(self, label, keys, settle):
-        """Presses `keys`, then `settle`s: the viewer's window thread must spend under NOTES_UI_MS on both."""
+        """Presses `keys`, if any, then `settle`s: the viewer's window thread must spend under NOTES_UI_MS on both."""
         before = ui_cpu_ms(self.proc.pid)
-        self.act("key", "--delay", 20, *keys)
+        if keys:
+            self.act("key", "--delay", 20, *keys)
         result = settle()
         spent = ui_cpu_ms(self.proc.pid) - before
         self.detail["perf"]["ui_ms"][label] = round(spent, 1)
@@ -7812,7 +7853,7 @@ def notes_history(run, create, edit, delete, id, created, edited):
     run.undo("redo delete", "ctrl+shift+z", "redo", delete, lambda: run.gone("redo delete", id))
 
 
-def prove_notes_socket(run, wire, root):
+def prove_notes_socket(run, wire, root, clipboard):
     current = run.snapshot()
     opening = current.get("opening")
     require(opening, "the notes fixture has no named opening")
@@ -7874,6 +7915,102 @@ def prove_notes_socket(run, wire, root):
     run.look("09-deleted-and-deselected", NOTES_KEEP_FRAME, selected=False)
     notes_history(run, create, edit, delete, id, created_text, edited_text)
 
+    # A long note, which the host lists only the start of, and another board holds with the same ID, revision and
+    # start: `e` reads this board's whole with object.get, and Save writes the whole note back with what was typed and
+    # pasted, in one undoable step. A paste waits on a stalled clipboard owner without holding up typing, and a Save
+    # pressed meanwhile goes on once the paste lands.
+    def reads():
+        return [p for _, kind, p in wire.records() if kind == "request" and p["method"] == "object.get"]
+
+    def read_whole(label, before, markdown):
+        """Waits for the viewer's next object.get after `before` of them, and the host's reply with all of `markdown`."""
+        def probe():
+            asked = reads()
+            require(len(asked) == before + 1, f"{label}: {len(asked) - before} object.get reads")
+            require(asked[-1]["params"] == dict(board=run.board, id=NOTES_LONG),
+                    f"{label}: unexpected read {asked[-1]}")
+            replies = [p for _, kind, p in wire.records() if kind == "reply" and p["id"] == asked[-1]["id"]]
+            require(len(replies) == before + 1 and replies[-1].get("ok") is True
+                    and replies[-1]["result"]["object"]["props"]["markdown"] == markdown, f"{label}: no whole reply yet")
+
+        until(label, run.proc, probe)
+        run.checkpoint(label, reads=before + 1)
+        # The reply on the wire has yet to reach the editor, which takes no typing until it has.
+        time.sleep(SETTLE_S)
+
+    listed = run.note(NOTES_LONG)
+    require(listed["props"]["markdown"] == NOTES_LONG_TEXT[:400] + "…",
+            f"the host lists {len(listed['props']['markdown'])} characters of the long note")
+    owner, resume = clipboard_owner(clipboard, NOTES_PASTED)
+    run.mouse(run.point(NOTES_LONG_FRAME, 60, 70), "click", 1)
+    run.look("long-01-selected", NOTES_LONG_FRAME)
+    before = run.snapshot()
+    asked = len(reads())
+    run.act("key", "e")
+    read_whole("long note read whole", asked, NOTES_LONG_TEXT)
+    run.editor("long-02-editor")
+    run.typed(" typed")
+    os.kill(owner.pid, signal.SIGSTOP)
+    run.act("key", "ctrl+v")
+    run.typed(" more")
+    run.act("key", "ctrl+Return")
+    run.editor("long-03-save-waits-for-a-stalled-paste")
+    run.unchanged("save waits for the paste", before)
+    # That one Save goes on by itself once the paste lands, and saves once.
+    resume()
+    edited = NOTES_LONG_TEXT + " typed" + NOTES_PASTED + " more"
+    long_edit = run.save_whole("long note edit", listed, opening, edited, keys=())
+    run.unchanged("one save after the paste")
+    run.look("long-04-saved", NOTES_LONG_FRAME)
+    run.undo("undo long note edit", "ctrl+z", "undo", long_edit,
+             lambda: run.whole("undo long note edit", NOTES_LONG, NOTES_LONG_TEXT))
+    run.undo("redo long note edit", "ctrl+shift+z", "redo", long_edit,
+             lambda: run.whole("redo long note edit", NOTES_LONG, edited))
+    require(len(reads()) == asked + 1, "saving and replaying the long note read it again")
+
+    # The host changes the long note under the editor: Save reads it again and writes nothing over the agent's text,
+    # which the next Save replaces with the user's.
+    asked = len(reads())
+    run.act("key", "e")
+    read_whole("long note read again", asked, edited)
+    run.editor("long-05-editor-again")
+    run.typed("!")
+    agents = edited + " (agent)"
+    rpc(run.endpoint, "object.update", board=run.board, id=NOTES_LONG, props=dict(markdown=agents))
+    changed = run.note(NOTES_LONG)
+    until("the viewer reads the agent's revision", run.proc, lambda: require(any(
+        kind == "reply" and isinstance(p.get("result"), dict) and any(
+            row["id"] == NOTES_LONG and row["rev"] == changed["rev"] for row in p["result"].get("objects", ()))
+        for _, kind, p in wire.records()), "not yet"))
+    before = run.snapshot()
+    run.act("key", "ctrl+Return")
+    read_whole("changed long note read again", asked + 1, agents)
+    run.editor("long-06-changed-on-the-host-keeps-the-draft")
+    run.unchanged("save over a changed long note", before)
+    run.save_whole("replace the changed long note", changed, opening, edited + "!")
+    run.look("long-07-replaced", NOTES_LONG_FRAME)
+
+    # A paste goes where it was asked for, however the text before it changes while it waits: `ab`, a paste, two
+    # Backspaces and `XY` save the pasted text, then `XY`.
+    snow, resume = clipboard_owner(clipboard, "⛄", "snowman")
+    os.kill(snow.pid, signal.SIGSTOP)
+    before = run.snapshot()
+    run.act("key", "ctrl+n")
+    run.editor("snow-01-new-note")
+    run.typed("Snow")
+    run.act("key", "Return")
+    run.typed("ab")
+    run.act("key", "ctrl+v")
+    run.act("key", "--delay", 20, "BackSpace", "BackSpace")
+    run.typed("XY")
+    run.editor("snow-02-the-paste-waits")
+    run.unchanged("typing around a stalled paste", before)
+    resume()
+    owns(clipboard, snow, "⛄")
+    time.sleep(0.4)
+    snowed, note = run.create(before, "Snow", "⛄XY")
+    run.undo("undo snow", "ctrl+z", "undo", snowed, lambda: run.gone("undo snow", note["id"]))
+
     # An agent's edit while the editor is open: the host refuses the stale save, the viewer reads the board again,
     # and the draft stays until Esc.
     run.mouse(run.point(NOTES_KEEP_FRAME, 60, 70), "click", 1)
@@ -7928,6 +8065,122 @@ def prove_notes_socket(run, wire, root):
         for _, kind, p in wire.records()), "the viewer has not read the reopened board"))
     later, note = run.create(reopened, "Offline", "")
     run.undo("undo create after reopen", "ctrl+z", "undo", later, lambda: run.gone("undo reopened create", note["id"]))
+
+    def held_since(label, mark):
+        """The host's reply that the wire holds back since `mark` in its records, once it does."""
+        def probe():
+            held = [p for _, kind, p in wire.records()[mark:] if kind == "held"]
+            require(held, f"{label}: nothing held yet")
+            return held[0]
+
+        return until(label, run.proc, probe)
+
+    def delivered(label, mark, event):
+        """Waits until the viewer has had the host's `event` of its board since `mark` in the wire's records."""
+        until(label, run.proc, lambda: require(any(
+            kind == "event" and p.get("event") == event and p.get("board") == run.board
+            for _, kind, p in wire.records()[mark:]), f"{label}: no {event} yet"))
+
+    def read_since(label, mark, id, opening, markdown, reads=1):
+        """Waits until the viewer has read note `id` of its board `reads` times since `mark` in the wire's records, the
+        last once it had read the board's `opening`, and the host's reply to that holds all of `markdown`. Returns the
+        replies that reached the viewer."""
+        def probe():
+            records = wire.records()[mark:]
+            opened = [i for i, (_, kind, p) in enumerate(records) if kind == "reply"
+                      and isinstance(p.get("result"), dict) and p["result"].get("opening") == opening]
+            asked = [(i, p) for i, (_, kind, p) in enumerate(records)
+                     if kind == "request" and p["method"] == "object.get"]
+            require(len(asked) == reads and all(p["params"] == dict(board=run.board, id=id) for _, p in asked),
+                    f"{label}: object.get reads {[p['params'] for _, p in asked]}")
+            require(opened and asked[-1][0] > opened[0], f"{label}: no read since the viewer read the opening")
+            replies = [p for _, kind, p in records if kind == "reply" and p["id"] == asked[-1][1]["id"]]
+            require(len(replies) == reads and replies[-1].get("ok") is True
+                    and replies[-1]["result"]["object"]["props"]["markdown"] == markdown,
+                    f"{label}: no whole reply yet")
+            return replies
+
+        replies = until(label, run.proc, probe)
+        run.checkpoint(label, reads=reads)
+        # The reply on the wire has yet to reach the editor, which takes no keys for the note until it has.
+        time.sleep(SETTLE_S)
+        return replies
+
+    # A Save's verdict that reaches the viewer after the host closed the board, while a paste waits: the editor stays
+    # for the paste, reads the note again once the board reopens, and the next Save writes what the paste brought.
+    late, resume = clipboard_owner(clipboard, " pasted late", "late")
+    run.mouse(run.point(NOTES_KEEP_FRAME, 60, 70), "click", 1)
+    keep = run.holds("keep before the late verdict", NOTES_KEEP, markdown="the agent's")
+    run.look("late-01-keep-selected", NOTES_KEEP_FRAME)
+    run.act("key", "e")
+    run.editor("late-02-editing-keep")
+    run.typed(" saved")
+    os.kill(late.pid, signal.SIGSTOP)
+    mark = len(wire.records())
+    wire.gate_next_reply("object.update")
+    run.act("key", "ctrl+Return")
+    saving = run.sent("object.update")
+    require(saving["params"]["rev"] == keep["rev"] and saving["params"]["props"] == dict(markdown="the agent's saved"),
+            f"unexpected save before the late verdict: {saving}")
+    verdict = held_since("the save's verdict held", mark)
+    require(verdict["id"] == saving["id"] and verdict.get("ok") is True, f"the host did not take the save: {verdict}")
+    rpc(run.endpoint, "board.close", board=run.board)
+    delivered("board closed under the save", mark, "board.closed")
+    # The viewer stops waiting for the Save, and the editor takes keys again.
+    time.sleep(SETTLE_S)
+    run.act("key", "ctrl+v")
+    time.sleep(SETTLE_S)
+    wire.release()
+    time.sleep(SETTLE_S)
+    run.editor("late-03-the-saved-verdict-keeps-the-editor-for-the-paste")
+    resume()
+    owns(clipboard, late, " pasted late")
+    time.sleep(0.4)
+    run.unchanged("the late verdict and the paste write nothing")
+    require(rpc(run.endpoint, "board.open", root=str(root))["board"] == run.board, "easld did not reopen the board")
+    again = run.snapshot()
+    saved = run.holds("the save before the late verdict", NOTES_KEEP, markdown="the agent's saved")
+    read_since("keep read again on the reopened board", mark, NOTES_KEEP, again["opening"], "the agent's saved")
+    run.editor("late-04-the-draft-stays-on-the-reopened-board")
+    run.save("save the late paste", saved, again["opening"], markdown="the agent's saved pasted late")
+    run.unchanged("one save of the late paste")
+
+    # A read from an opening that has ended goes nowhere: the long note's first read waits at the wire while the host
+    # closes the board, the board's file is restored with another tail at the note's revision, and the board reopens.
+    # The editor reads the note again from the new opening, and Save writes over the restored tail.
+    run.mouse(run.point(NOTES_LONG_FRAME, 60, 70), "click", 1)
+    run.look("restored-01-long-selected", NOTES_LONG_FRAME)
+    listed = run.note(NOTES_LONG)
+    old = rpc(run.endpoint, "object.get", board=run.board, id=NOTES_LONG)["object"]["props"]["markdown"]
+    mark = len(wire.records())
+    wire.gate_next_reply("object.get")
+    run.act("key", "e")
+    held_since("the long note's first read held", mark)
+    rpc(run.endpoint, "board.close", board=run.board)
+    delivered("board closed under the read", mark, "board.closed")
+    path = clipboard.box.home / "boards" / f"{run.board}.json"
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    note = next(row for row in stored["objects"] if row["id"] == NOTES_LONG)
+    require(note["rev"] == listed["rev"] and note["props"]["markdown"] == old,
+            f"the closed board's file holds the long note at revision {note['rev']}, not {listed['rev']}")
+    note["props"]["markdown"] = NOTES_RESTORED_TEXT
+    publish(path, stored)
+    require(rpc(run.endpoint, "board.open", root=str(root))["board"] == run.board, "easld did not reopen the board")
+    restored = run.snapshot()
+    row = next(row for row in restored["objects"] if row["id"] == NOTES_LONG)
+    require(row["rev"] == listed["rev"] and row["props"] == listed["props"],
+            f"the restored long note is not listed as before, at the same revision: {row}")
+    delivered("board reopened under the read", mark, "board.opened")
+    wire.release()
+    replies = read_since("restored long note read again", mark, NOTES_LONG, restored["opening"], NOTES_RESTORED_TEXT,
+                         reads=2)
+    require(replies[0]["result"]["object"]["props"]["markdown"] == old, "the held read did not carry the old tail")
+    run.unchanged("a read from the closed opening writes nothing")
+    run.editor("restored-02-read-again-from-the-new-opening")
+    run.typed("!")
+    run.save_whole("save over the restored note", row, restored["opening"], NOTES_RESTORED_TEXT + "!")
+    run.look("restored-03-saved", NOTES_LONG_FRAME)
+    run.unchanged("one save over the restored note")
     return create["viewer"]
 
 
@@ -7936,6 +8189,14 @@ def prove_notes(box, viewer, easld, receipt, save):
     root.mkdir()
     board = seed(box.home, root, NOTES_CARDS)
     box.identities[board] = "<notes-board>"
+    # Another board holds the long note too, at the same revision with the same start but another tail, and sorts first
+    # by ID, as the host looks for an object.get's ID without a board.
+    foreign_root = next(path for path in (box.scratch / f"notes-foreign-{n}" for n in count())
+                        if board_id(path) < board)
+    foreign_root.mkdir()
+    foreign = seed(box.home, foreign_root, [card(NOTES_LONG, "note", NOTES_LONG_FRAME, 2, 1, title="Long",
+                                                 markdown=NOTES_FOREIGN_TEXT)])
+    box.identities[foreign] = "<notes-foreign-board>"
     remote = box.scratch / "notes-remote"
     endpoint = remote / ".local" / "state" / "easl" / "easl.sock"
     endpoint.parent.mkdir(mode=0o700, parents=True)
@@ -7950,15 +8211,30 @@ def prove_notes(box, viewer, easld, receipt, save):
     with ExitStack() as stack:
         stack.enter_context(box.daemon("notes-easld", easld, endpoint))
         require(rpc(endpoint, "board.open", root=str(root))["board"] == board, "easld did not open the notes board")
+        require(rpc(endpoint, "board.open", root=str(foreign_root))["board"] == foreign,
+                "easld did not open the foreign board")
+        ours, theirs = (object_on(endpoint, id, NOTES_LONG) for id in (board, foreign))
+        require(theirs["rev"] == ours["rev"] and theirs["props"] == ours["props"],
+                "the two boards list their long notes apart")
+        foreign_note = rpc(endpoint, "object.get", board=foreign, id=NOTES_LONG)["object"]
+        require(foreign_note["props"]["markdown"] == NOTES_FOREIGN_TEXT, "the foreign board's long note is not whole")
         display, env = software_display(box, stack)
         proxy = box.scratch / "notes.sock"
         wire = LiveWire(proxy, endpoint).start(box, stack)
         with box.child("notes-socket", viewer, "--socket", proxy, "--board", board, env=env) as (proc, _):
             run = NoteEdits("socket", receipt, Window(box, display, proc), endpoint, board,
                             lambda: [p for _, kind, p in wire.records() if kind == "request"])
-            socket_viewer = prove_notes_socket(run, wire, root)
+            # The clipboard's owners live as long as the notes' display, as an answer case's do.
+            clipboard = SimpleNamespace(box=box, name="notes", stack=stack, env=env)
+            socket_viewer = prove_notes_socket(run, wire, root, clipboard)
             run.window.quit()
             run.detail["writes"] = run.writes()
+        # The viewer named no other board, whose long note is as it was.
+        require(all(p["params"].get("board") != foreign for _, kind, p in wire.records() if kind == "request"),
+                "the viewer named the foreign board")
+        require(rpc(endpoint, "object.get", board=foreign, id=NOTES_LONG)["object"] == foreign_note,
+                "the foreign board's long note changed")
+        run.detail["foreign"] = dict(id=NOTES_LONG, rev=foreign_note["rev"], characters=len(NOTES_FOREIGN_TEXT))
         save()
 
         def relay_traffic():
@@ -8045,12 +8321,27 @@ def prove_notes(box, viewer, easld, receipt, save):
 
 MULTI_LEFT, MULTI_RIGHT, MULTI_TERMINAL = "obj_multi_left", "obj_multi_right", "obj_multi_terminal"
 MULTI_FRAMES = ((120, 110, 124, 100), (296, 144, 128, 96), (560, 116, 144, 110))
+# A group whose frame fits its two members, with its 32-unit header above them, below the notes that the journey groups;
+# a note to carry, and an arrow whose ends are both free points, beside it.
+MULTI_GROUP, MULTI_INNER = "obj_multi_group", ("obj_multi_inner_a", "obj_multi_inner_b")
+MULTI_INNER_FRAMES = ((150, 386, 100, 64), (290, 394, 100, 64))
+MULTI_GROUP_FRAME = (126, 330, 288, 152)
+MULTI_CARRIER, MULTI_ARROW = "obj_multi_carrier", "obj_multi_arrow"
+MULTI_CARRIER_FRAME = (560, 260, 100, 60)
+MULTI_ARROW_POINTS = ((520, 360), (660, 440))
+MULTI_ARROW_FRAME = (520, 360, 140, 80)
 MULTI_CARDS = [
     card(MULTI_LEFT, "note", MULTI_FRAMES[0], 2, 1, title="Left", markdown="Keep this text"),
     card(MULTI_RIGHT, "note", MULTI_FRAMES[1], 3, 1, title="Right", markdown="Keep this too"),
     card(MULTI_TERMINAL, "terminal", MULTI_FRAMES[2], 4, 1, title="Protected"),
     card("obj_fit_origin", "note", (0, 0, 40, 40), 2, 1, title="Fit origin"),
     card("obj_fit_extent", "note", (760, 480, 40, 40), 2, 1, title="Fit extent"),
+    card(MULTI_GROUP, "group", MULTI_GROUP_FRAME, 0, 1, title="Inside", members=list(MULTI_INNER), padding=24),
+    *(card(id, "note", rect, 2, 1, title=f"Inner {id[-1].upper()}", markdown="")
+      for id, rect in zip(MULTI_INNER, MULTI_INNER_FRAMES)),
+    card(MULTI_CARRIER, "note", MULTI_CARRIER_FRAME, 2, 1, title="Carrier", markdown="Moves with the arrow"),
+    card(MULTI_ARROW, "arrow", MULTI_ARROW_FRAME, 3, 1,
+         **dict(zip(("from", "to"), (dict(point=list(point)) for point in MULTI_ARROW_POINTS)))),
 ]
 
 
@@ -8116,6 +8407,17 @@ def prove_multiselect_socket(run, wire):
                 and sample["slices"] <= 2 * baseline["slices"] + IDLE_SLACK_SLICES,
                 f"{label}: {sample} at idle, against {baseline} before selection")
 
+    def near(got, want):
+        """`got` is `want`, but for numbers within 0.05: X11's scaled pointer need not land on whole board units, and a
+        free arrow's ends move with its frame."""
+        if isinstance(want, (int, float)) and not isinstance(want, bool):
+            return isinstance(got, (int, float)) and abs(got - want) < 0.05
+        if isinstance(want, dict):
+            return isinstance(got, dict) and got.keys() == want.keys() and all(near(got[k], want[k]) for k in want)
+        if isinstance(want, (list, tuple)):
+            return isinstance(got, (list, tuple)) and len(got) == len(want) and all(map(near, got, want))
+        return got == want
+
     def persisted(label, expected):
         nonlocal current
 
@@ -8125,7 +8427,7 @@ def prove_multiselect_socket(run, wire):
                     f"{label}: expected one board revision after {current['revision']}, got {after['revision']}")
             seen = layout(after)
             require(seen.keys() == expected.keys() and all(
-                seen[id][1:] == (kind, props) and all(abs(got - want) < 0.05 for got, want in zip(seen[id][0], rect))
+                seen[id][1] == kind and near(seen[id][2], props) and near(seen[id][0], rect)
                 for id, (rect, kind, props) in expected.items()), f"{label}: host holds {seen}, expected {expected}")
             return after
 
@@ -8318,6 +8620,43 @@ def prove_multiselect_socket(run, wire):
     rings("protected-terminal-remains", survivors, MULTI_TERMINAL)
     run.act("key", "Delete")
     run.unchanged("terminal alone cannot be deleted", current)
+
+    # A marquee over the members inside a group selects them alone; one across the group's header, or around all of it,
+    # selects the group too.
+    def sweep(label, a, b, *selected):
+        def select():
+            run.mouse(run.point(a, 0, 0), "mousedown", 1, "mousemove", "--window", run.window.id,
+                      *run.point(b, 0, 0), "mouseup", 1)
+
+        measured(label, select, lambda: rings(label.replace(" ", "-"), survivors, *selected))
+
+    gx, gy, gw, gh = MULTI_GROUP_FRAME
+    sweep("marquee inside a group", (gx + 10, gy + 40), (gx + gw - 10, gy + gh - 10), *MULTI_INNER)
+    sweep("marquee across its header", (gx + 20, gy - 12), (gx + 60, gy + 12), MULTI_GROUP)
+    sweep("marquee around the group", (gx - 10, gy - 10), (gx + gw + 10, gy + gh + 10), MULTI_GROUP, *MULTI_INNER)
+    run.unchanged("marquees in and around a group", current)
+
+    # A selected free arrow moves with the note it is selected with, in the preview and in one layout.translate, and
+    # undo and redo move it back and forth with its ends.
+    carrier = MULTI_CARRIER_FRAME
+    sweep("marquee over a note and a free arrow", (700, 470), (600, 300), MULTI_CARRIER, MULTI_ARROW)
+    delta = (-40, 30)
+    carried = translated_layout(survivors, (MULTI_CARRIER, MULTI_ARROW), delta)
+    rect, kind, props = carried[MULTI_ARROW]
+    carried[MULTI_ARROW] = (rect, kind, dict(props, **{end: dict(point=[x + delta[0], y + delta[1]])
+                                                        for end, (x, y) in zip(("from", "to"), MULTI_ARROW_POINTS)}))
+    run.mouse(run.point(carrier, 22, 30), "mousedown", 1)
+    measured("free arrow move preview", lambda: run.mouse(run.point(carried[MULTI_CARRIER][0], 22, 30)),
+             lambda: rings("free-arrow-move-preview", carried, MULTI_CARRIER, MULTI_ARROW))
+    run.unchanged("free arrow move preview", current)
+    carry, _ = batch("free arrow move", lambda: run.act("mouseup", 1),
+                     op("layout.translate", ids=sorted((MULTI_CARRIER, MULTI_ARROW)), dx=delta[0], dy=delta[1]))
+    persisted("free arrow move", carried)
+    rings("free-arrow-move-committed", carried, MULTI_CARRIER, MULTI_ARROW)
+    at_rest = (run.point(carrier, carrier[2] - 8, carrier[3] - 16), "body")
+    moved_body = (run.point(carried[MULTI_CARRIER][0], 8, carrier[3] - 16), "body")
+    replay("undo free arrow move", "undo", carry, survivors, [at_rest])
+    replay("redo free arrow move", "redo", carry, carried, [moved_body, (at_rest[0], "background")])
 
 
 def prove_multiselect(box, viewer, easld, receipt, save):

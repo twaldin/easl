@@ -1,11 +1,16 @@
 //! The note editor: a new note's title and text, or a note's own, typed in a dialog over the board.
 //! It writes nothing until Save, which sends one undoable step, and Esc leaves it without writing.
+//! The host lists only the start of a long note, so the editor reads such a note whole first, with
+//! `object.get`, and again once the host changes it, before Save goes over it.
 
 use super::canvas_edit::Finished;
 use super::{Availability, Viewer, center, editable, heading, modal, note_tail};
-use crate::answering::byte_size;
+use crate::answering::{NOTE_BYTES, Pasted, View, byte_size};
+use crate::clipboard;
 use crate::palette::{ERROR, FOCUS_RING, HAIRLINE, INK, MUTED, RAISED, STALE, TILE};
-use easl_desktop::{BoardObject, EditAction, EditOutcome, Frame, Kind, Scene, TransportError};
+use easl_desktop::{
+    BoardObject, EditAction, EditOutcome, Frame, Kind, NoteText, Scene, TransportError,
+};
 use gpui::{
     Bounds, ClipboardItem, Context, CursorStyle, Div, ElementInputHandler, EntityInputHandler,
     Keystroke, MouseButton, MouseDownEvent, Pixels, Point, SharedString, UTF16Selection, Window,
@@ -17,7 +22,9 @@ use std::ops::Range;
 /// A new note's size, in board units.
 const NEW_NOTE: [f64; 2] = [280., 160.];
 const GONE: &str = "This note is gone from the host. Esc discards your text.";
-const CUT: &str = "The host lists only the start of this note, so it can't be edited here.";
+const CHANGED: &str = "The note changed on the host. Save again to replace it with your text.";
+/// A long note that changed on the host: the editor reads it whole again.
+const REREAD: &str = "The note changed on the host: reading it again.";
 
 /// Ctrl+N, or Cmd+N on macOS, as the Mac app's New Note: `n` alone selects the next open ask.
 pub(super) fn opens(stroke: &Keystroke) -> bool {
@@ -36,19 +43,38 @@ enum Field {
     Text,
 }
 
+/// A read of the whole note, with `object.get`: wanted, until the viewer starts it, then on its way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Read {
+    Idle,
+    Wanted,
+    Reading(View),
+}
+
+/// A paste that waits for the clipboard. Its text goes where its field ended when it was asked
+/// for, before what was typed since.
+#[derive(Debug, PartialEq, Eq)]
+struct Paste {
+    id: u64,
+    field: Field,
+    at: usize,
+}
+
 /// The note as the editor last took it from the board: what Save writes over.
 #[derive(Debug, PartialEq, Eq)]
 struct Base {
     id: String,
+    view: View,
     rev: u64,
     title: String,
     text: String,
 }
 
 impl Base {
-    fn of(note: &BoardObject) -> Self {
+    fn of(note: &BoardObject, view: View) -> Self {
         Self {
             id: note.id.clone(),
+            view,
             rev: note.rev,
             title: note.own_title().unwrap_or_default().to_owned(),
             text: note.preview().unwrap_or_default().to_owned(),
@@ -62,6 +88,7 @@ enum Typed {
     Changed,
     Input,
     Kept,
+    Paste,
     Save,
     Cancel,
 }
@@ -77,7 +104,7 @@ enum Save {
 }
 
 struct Submitted {
-    epoch: u64,
+    view: View,
     draft_version: u64,
     title: Option<String>,
     text: Option<String>,
@@ -100,44 +127,77 @@ pub(super) struct NoteEditor {
     notice: Option<(SharedString, u32)>,
     /// Only the verdict for this submitted draft may close the editor.
     sent: Option<Submitted>,
+    /// This editor's stretch of typing: its pastes and its reads of the note are its own.
+    session: u64,
+    view: View,
+    /// Whether the editor holds the note's whole title and text, which it reads first for a note
+    /// that the host lists only the start of. Until it does, nothing is typed or saved.
+    whole: bool,
+    read: Read,
+    /// A Save waits for the read: it goes on once the note is read, unless the note changed.
+    resave: bool,
+    /// The pastes that wait for the clipboard, in the order they were asked for.
+    pastes: Vec<Paste>,
+    pending_save: bool,
+    /// The last paste's ID.
+    pasted: u64,
 }
 
 impl NoteEditor {
-    /// A new note centered on `[x, y]` on the board.
-    fn create([x, y]: [f64; 2]) -> Self {
-        let [w, h] = NEW_NOTE;
+    fn new(base: Option<Base>, frame: Frame) -> Self {
+        let (title, text) = base
+            .as_ref()
+            .map(|base| (base.title.clone(), base.text.clone()))
+            .unwrap_or_default();
         Self {
-            base: None,
-            opened: Default::default(),
-            frame: Frame {
-                x: (x - w / 2.).round(),
-                y: (y - h / 2.).round(),
-                w,
-                h,
+            view: base.as_ref().map_or((0, 0), |base| base.view),
+            field: if base.is_some() {
+                Field::Text
+            } else {
+                Field::Title
             },
-            title: String::new(),
-            text: String::new(),
+            opened: (title.clone(), text.clone()),
+            title,
+            text,
+            base,
+            frame,
             draft_version: 0,
             marked: String::new(),
-            field: Field::Title,
             notice: None,
             sent: None,
+            session: 0,
+            whole: true,
+            read: Read::Idle,
+            resave: false,
+            pastes: Vec::new(),
+            pending_save: false,
+            pasted: 0,
         }
     }
 
-    fn edit(note: &BoardObject) -> Self {
-        let base = Base::of(note);
+    /// A new note centered on `[x, y]` on the board.
+    fn create([x, y]: [f64; 2]) -> Self {
+        let [w, h] = NEW_NOTE;
+        let frame = Frame {
+            x: (x - w / 2.).round(),
+            y: (y - h / 2.).round(),
+            w,
+            h,
+        };
+        Self::new(None, frame)
+    }
+
+    /// `note`'s editor. One that the host lists only the start of is read whole first.
+    fn edit(note: &BoardObject, view: View) -> Self {
+        let mut base = Base::of(note, view);
+        let whole = !note.listed_start();
+        if !whole {
+            base.text.clear();
+        }
         Self {
-            opened: (base.title.clone(), base.text.clone()),
-            title: base.title.clone(),
-            text: base.text.clone(),
-            draft_version: 0,
-            marked: String::new(),
-            base: Some(base),
-            frame: note.frame,
-            field: Field::Text,
-            notice: None,
-            sent: None,
+            whole,
+            read: if whole { Read::Idle } else { Read::Wanted },
+            ..Self::new(Some(base), note.frame)
         }
     }
 
@@ -149,7 +209,8 @@ impl NoteEditor {
         match key {
             "escape" if !chord => return Typed::Cancel,
             "enter" if chord && !m.alt => return Typed::Save,
-            _ if saving || chord => return Typed::Kept,
+            "v" if chord && !m.alt && !m.function && !saving && self.whole => return Typed::Paste,
+            _ if saving || chord || !self.whole => return Typed::Kept,
             "tab" if held => return Typed::Kept,
             "tab" => {
                 self.select(match self.field {
@@ -167,21 +228,24 @@ impl NoteEditor {
         match key {
             "enter" => {
                 self.marked.clear();
-                self.active_mut().push('\n');
+                let end = self.active().len();
+                self.replace(end..end, "\n");
             }
             "backspace" => {
                 if !self.marked.is_empty() {
                     self.marked.clear();
+                    self.pending_save = false;
                     return Typed::Changed;
                 }
-                if self.active_mut().pop().is_none() {
+                let text = self.active();
+                let Some((start, _)) = text.char_indices().next_back() else {
                     return Typed::Kept;
-                }
+                };
+                self.replace(start..text.len(), "");
             }
             // GPUI delivers both ordinary text and IME commits to the input handler.
             _ => return Typed::Input,
         }
-        self.draft_version += 1;
         Typed::Changed
     }
 
@@ -192,6 +256,13 @@ impl NoteEditor {
         }
     }
 
+    fn field_mut(&mut self, field: Field) -> &mut String {
+        match field {
+            Field::Title => &mut self.title,
+            Field::Text => &mut self.text,
+        }
+    }
+
     fn active(&self) -> &str {
         match self.field {
             Field::Title => &self.title,
@@ -199,11 +270,25 @@ impl NoteEditor {
         }
     }
 
-    fn active_mut(&mut self) -> &mut String {
-        match self.field {
-            Field::Title => &mut self.title,
-            Field::Text => &mut self.text,
+    fn replace(&mut self, range: Range<usize>, text: &str) {
+        self.field_mut(self.field)
+            .replace_range(range.clone(), text);
+        for paste in self
+            .pastes
+            .iter_mut()
+            .filter(|paste| paste.field == self.field)
+        {
+            if paste.at > range.start {
+                paste.at = if paste.at < range.end {
+                    range.start
+                } else {
+                    paste.at - range.len() + text.len()
+                };
+            }
         }
+        self.pending_save = false;
+        self.resave = false;
+        self.draft_version += 1;
     }
 
     fn visible_input(&self) -> Cow<'_, str> {
@@ -220,39 +305,261 @@ impl NoteEditor {
         if text.chars().any(char::is_control) {
             return was_marked;
         }
-        let field = self.active_mut();
+        let field = self.active();
         let range = range.map_or(field.len()..field.len(), |range| utf16_bytes(field, range));
         if field[range.clone()] == *text {
             return was_marked;
         }
-        field.replace_range(range, text);
-        self.draft_version += 1;
+        self.replace(range, text);
         true
     }
 
-    /// Why the draft cannot go over its note as `scene` shows it, if it cannot: the note left, the
-    /// host lists only its start, or it changed since the editor took it, which the editor takes up
-    /// now, so that the next Save replaces it.
+    /// Why the draft cannot go over its note as `scene` shows it, if it cannot: the note left, or
+    /// it changed since the editor took it, which the editor takes up now, so that the next Save
+    /// replaces it, or reads again first if the host lists only its start.
     fn stale(&mut self, scene: &Scene) -> Option<&'static str> {
-        let base = self.base.as_mut()?;
+        let base = self.base.as_ref()?;
         let Some(note) = scene
             .object(&base.id)
             .filter(|object| object.kind == Kind::Note)
         else {
             return Some(GONE);
         };
-        if note.listed_start() {
-            return Some(CUT);
+        if base.view != self.view {
+            return Some(REREAD);
         }
-        let now = Base::of(note);
+        // Its revision alone says whether it changed since the editor read it whole. A snapshot
+        // older than that read shows an older one.
+        if note.listed_start() {
+            return (note.rev > base.rev).then_some(REREAD);
+        }
+        self.adopt(Base::of(note, self.view))
+    }
+
+    /// Takes up `now`, the note as the host holds it, as what Save writes over. Why the draft cannot
+    /// go over it unchanged, if it changed since the editor took it.
+    fn adopt(&mut self, now: Base) -> Option<&'static str> {
+        let base = self.base.as_mut()?;
         if now == *base {
             return None;
         }
         // A late verdict has content but no current snapshot revision. Adopt the revision if
         // those fields still match; otherwise the next save needs the usual conflict check.
-        let saved = base.rev == 0 && now.title == base.title && now.text == base.text;
+        let saved = (base.rev == 0 || base.view != now.view)
+            && now.title == base.title
+            && now.text == base.text;
         *base = now;
-        (!saved).then_some("The note changed on the host. Save again to replace it with your text.")
+        (!saved).then_some(CHANGED)
+    }
+
+    fn observe_opening(&mut self, view: View) {
+        if self.view == view {
+            return;
+        }
+        self.view = view;
+        self.resave = false;
+        self.pending_save = false;
+        if self.base.is_some() {
+            self.read = Read::Wanted;
+            self.notice = None;
+        }
+    }
+
+    /// Has the note read whole again, before Save goes over it. With `resave`, Save goes on once
+    /// it is, unless the note changed.
+    fn reread(&mut self, resave: bool) {
+        if self.read == Read::Idle {
+            self.read = Read::Wanted;
+        }
+        self.resave |= resave;
+        self.notice = None;
+    }
+
+    /// The read to start, with the editor session and board opening it belongs to.
+    fn start_read(&mut self) -> Option<(u64, View, String)> {
+        if self.read != Read::Wanted {
+            return None;
+        }
+        let id = self.base.as_ref()?.id.clone();
+        self.read = Read::Reading(self.view);
+        Some((self.session, self.view, id))
+    }
+
+    /// The note as `object.get` read it, or why it could not be read. The first read opens the
+    /// note whole; a later one is what Save writes over from now on. Returns whether a Save waits
+    /// on the read and can go on now.
+    fn finish_read(&mut self, view: View, read: Result<NoteText, TransportError>) -> bool {
+        if self.read != Read::Reading(view) {
+            return false;
+        }
+        self.read = Read::Idle;
+        let resave = std::mem::take(&mut self.resave);
+        let note = match read {
+            Ok(note) => note,
+            Err(TransportError::Server { code, .. }) if code == "not_found" => {
+                self.pending_save = false;
+                self.notice = Some((GONE.into(), STALE));
+                return false;
+            }
+            Err(TransportError::AmbiguousNote) => {
+                self.pending_save = false;
+                self.notice = Some((
+                    "Close other boards on this host, then Save to read this note.".into(),
+                    STALE,
+                ));
+                return false;
+            }
+            Err(error) => {
+                self.pending_save = false;
+                self.notice = Some((
+                    format!("Could not read the whole note ({error}). Save tries again.").into(),
+                    ERROR,
+                ));
+                return false;
+            }
+        };
+        let now = Base {
+            id: note.id,
+            view,
+            rev: note.rev,
+            title: note.title,
+            text: note.markdown,
+        };
+        self.notice = None;
+        if !self.whole {
+            self.whole = true;
+            self.opened = (now.title.clone(), now.text.clone());
+            self.title.clone_from(&now.title);
+            self.text.clone_from(&now.text);
+            self.base = Some(now);
+            return false;
+        }
+        if self.base.as_ref().is_some_and(|base| base.view != view) {
+            // Untouched fields follow the restored note; fields with user work stay in the draft.
+            let untouched = |field| {
+                (self.marked.is_empty() || self.field != field)
+                    && !self.pastes.iter().any(|paste| paste.field == field)
+            };
+            let title = self.title == self.opened.0 && untouched(Field::Title);
+            let text = self.text == self.opened.1 && untouched(Field::Text);
+            if title {
+                self.opened.0.clone_from(&now.title);
+                self.title.clone_from(&now.title);
+            }
+            if text {
+                self.opened.1.clone_from(&now.text);
+                self.text.clone_from(&now.text);
+            }
+            if title && text {
+                self.base = Some(now);
+                return false;
+            }
+        }
+        match self.adopt(now) {
+            Some(problem) => {
+                self.pending_save = false;
+                self.notice = Some((problem.into(), STALE));
+                false
+            }
+            None => resave,
+        }
+    }
+
+    /// The reply to the read started for `view`, with `now` the opening an edit goes to now: none
+    /// while the board cannot take one. A reply that comes while the board cannot take an edit, or
+    /// for another opening, is let go, and the read it answers is wanted again, so that it starts
+    /// anew once the board is back as it was. Returns whether a Save waits on the read and can go
+    /// on now.
+    fn read_reply(
+        &mut self,
+        now: Option<View>,
+        view: View,
+        read: Result<NoteText, TransportError>,
+    ) -> bool {
+        if now == Some(view) {
+            return self.finish_read(view, read);
+        }
+        // A later read, for the opening the board has now, is not this one's to stop.
+        if self.read == Read::Reading(view) {
+            self.read = Read::Wanted;
+        }
+        false
+    }
+
+    /// Ctrl+V: a paste where the keys type now, which waits for the clipboard. Returns its ID.
+    fn paste(&mut self) -> u64 {
+        self.pending_save = false;
+        self.pasted += 1;
+        self.pastes.push(Paste {
+            id: self.pasted,
+            field: self.field,
+            at: self.active().len(),
+        });
+        self.pasted
+    }
+
+    /// The clipboard answered paste `id` with `pasted`, or with nothing. Its text goes where it was
+    /// asked for, as one change of the draft, unless it would take its field past what a note
+    /// holds. Returns whether what shows changed.
+    fn pasted(&mut self, id: u64, pasted: Option<Pasted>) -> bool {
+        let Some(index) = self.pastes.iter().position(|paste| paste.id == id) else {
+            return false;
+        };
+        let paste = self.pastes.remove(index);
+        let Some(pasted) = pasted.filter(|pasted| pasted.len() != 0) else {
+            if std::mem::take(&mut self.pending_save) {
+                self.notice = Some(("No clipboard text. Save was not sent.".into(), STALE));
+            }
+            return true;
+        };
+        let length = pasted.len();
+        let field = self.field_mut(paste.field);
+        if field.len() + length > NOTE_BYTES {
+            self.pending_save = false;
+            self.notice = Some((
+                format!(
+                    "Too long to paste: {}. A note holds at most {}.",
+                    pasted.size(),
+                    byte_size(NOTE_BYTES)
+                )
+                .into(),
+                STALE,
+            ));
+            return true;
+        }
+        field.insert_str(paste.at, &pasted.into_text());
+        // The pastes asked for after it, at or after it in its field, go after its text.
+        for later in &mut self.pastes[index..] {
+            if later.field == paste.field && later.at >= paste.at {
+                later.at += length;
+            }
+        }
+        self.draft_version += 1;
+        true
+    }
+
+    /// Save waits: for the note's read, or for the clipboard.
+    fn waits(&self) -> bool {
+        self.read != Read::Idle || !self.pastes.is_empty()
+    }
+
+    fn defer_save(&mut self) -> bool {
+        if self.pastes.is_empty() {
+            return false;
+        }
+        self.pending_save = true;
+        true
+    }
+
+    fn paste_save_ready(&self) -> bool {
+        self.pending_save && self.sent.is_none() && !self.waits()
+    }
+
+    /// Save found no board that can take an edit, which the editor says: it sends nothing, and a
+    /// Save that waited for a paste is over, so that once the board is back the editor neither says
+    /// that it saves nor saves unasked.
+    fn unsent(&mut self) {
+        self.pending_save = false;
     }
 
     fn save(&mut self, scene: &Scene) -> Save {
@@ -262,7 +569,7 @@ impl NoteEditor {
             return Save::Unchanged;
         }
         let stale = self.stale(scene);
-        if let Some(problem @ (GONE | CUT)) = stale {
+        if let Some(problem @ (GONE | REREAD)) = stale {
             return Save::Stale(problem);
         }
         let Some(base) = &self.base else {
@@ -288,7 +595,7 @@ impl NoteEditor {
         })
     }
 
-    fn submit(&mut self, epoch: u64, action: &EditAction) {
+    fn submit(&mut self, action: &EditAction) {
         let (title, text) = match action {
             EditAction::CreateNote {
                 title, markdown, ..
@@ -299,7 +606,7 @@ impl NoteEditor {
             _ => unreachable!("only the editor's writes are submitted here"),
         };
         self.sent = Some(Submitted {
-            epoch,
+            view: self.view,
             draft_version: self.draft_version,
             title,
             text,
@@ -315,7 +622,7 @@ impl NoteEditor {
         epoch: u64,
         result: &Result<EditOutcome, TransportError>,
     ) -> Option<Finished> {
-        self.sent.as_ref().filter(|sent| sent.epoch == epoch)?;
+        self.sent.as_ref().filter(|sent| sent.view.1 == epoch)?;
         Some(match result {
             Ok(EditOutcome::Created(id)) => Finished::Saved(Some(id.clone())),
             Ok(EditOutcome::Updated) => Finished::Saved(None),
@@ -328,18 +635,24 @@ impl NoteEditor {
         let Some(sent) = self.sent.take() else {
             return false;
         };
-        if sent.draft_version == self.draft_version && self.marked.is_empty() {
+        if sent.draft_version == self.draft_version
+            && self.marked.is_empty()
+            && self.pastes.is_empty()
+        {
             return true;
         }
         if let Some(id) = created {
             self.base = Some(Base {
                 id: id.into(),
+                view: sent.view,
                 rev: 0,
                 title: String::new(),
                 text: String::new(),
             });
         }
-        if let Some(base) = &mut self.base {
+        if let Some(base) = &mut self.base
+            && base.view == sent.view
+        {
             base.rev = 0;
             if let Some(title) = sent.title {
                 base.title.clone_from(&title);
@@ -349,6 +662,9 @@ impl NoteEditor {
                 base.text.clone_from(&text);
                 self.opened.1 = text;
             }
+        }
+        if created.is_some() && sent.view != self.view {
+            self.reread(false);
         }
         self.notice = Some((
             "Earlier draft saved. Your newer changes are still here.".into(),
@@ -367,6 +683,12 @@ impl NoteEditor {
             ("Saving…".into(), MUTED)
         } else if editable(availability, scene).is_none() {
             (offline(availability).into(), STALE)
+        } else if self.read != Read::Idle {
+            ("Reading the whole note from the host…".into(), MUTED)
+        } else if self.pending_save {
+            ("Saving after paste…".into(), MUTED)
+        } else if !self.pastes.is_empty() {
+            ("Pasting…".into(), MUTED)
         } else if let Some(notice) = &self.notice {
             notice.clone()
         } else if cfg!(target_os = "macos") {
@@ -391,9 +713,31 @@ fn utf16_bytes(text: &str, range: Range<usize>) -> Range<usize> {
     boundary(range.start)..boundary(range.end.max(range.start))
 }
 
+impl Viewer {
+    fn input_text(&self) -> Option<Cow<'_, str>> {
+        if let Some(editor) = &self.editor {
+            Some(editor.visible_input())
+        } else if let Some(switcher) = &self.switcher {
+            Some(Cow::Borrowed(switcher.filter()))
+        } else if let Some(find) = &self.find {
+            Some(Cow::Borrowed(find.query()))
+        } else if self.inspector.is_none() {
+            self.answering.typing_note().map(Cow::Borrowed)
+        } else {
+            None
+        }
+    }
+}
+
 impl EntityInputHandler for Viewer {
     fn accepts_text_input(&self, _: &mut Window, _: &mut Context<Self>) -> bool {
-        self.editor.is_some() && !self.edits.saving()
+        if let Some(editor) = &self.editor {
+            editor.whole && !self.edits.saving()
+        } else {
+            self.switcher.is_some()
+                || self.find.is_some()
+                || (self.inspector.is_none() && self.answering.typing_note().is_some())
+        }
     }
 
     fn text_for_range(
@@ -403,7 +747,7 @@ impl EntityInputHandler for Viewer {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<String> {
-        let text = self.editor.as_ref()?.visible_input();
+        let text = self.input_text()?;
         let bytes = utf16_bytes(&text, range);
         let start = text[..bytes.start].encode_utf16().count();
         let slice = &text[bytes];
@@ -420,8 +764,11 @@ impl EntityInputHandler for Viewer {
         if !ignore_disabled && !self.accepts_text_input(window, cx) {
             return None;
         }
-        let editor = self.editor.as_ref()?;
-        let end = editor.active().encode_utf16().count() + editor.marked.encode_utf16().count();
+        let end = if let Some(editor) = &self.editor {
+            editor.active().encode_utf16().count() + editor.marked.encode_utf16().count()
+        } else {
+            self.input_text()?.encode_utf16().count()
+        };
         Some(UTF16Selection {
             range: end..end,
             reversed: false,
@@ -455,10 +802,21 @@ impl EntityInputHandler for Viewer {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.edits.saving()
-            && let Some(editor) = &mut self.editor
-            && editor.commit_text(range, text)
-        {
+        let changed = if let Some(editor) = &mut self.editor {
+            !self.edits.saving() && editor.whole && editor.commit_text(range, text)
+        } else if self.switcher.is_some() {
+            self.switcher_text(text)
+        } else if self.find.is_some() {
+            self.find_text(text)
+        } else if self.inspector.is_none() && self.answering.commit_text(text) {
+            if let Some(id) = &self.drawer_cursor {
+                self.reveal(id);
+            }
+            true
+        } else {
+            false
+        };
+        if changed {
             cx.notify();
         }
     }
@@ -472,11 +830,12 @@ impl EntityInputHandler for Viewer {
         cx: &mut Context<Self>,
     ) {
         if !self.edits.saving()
-            && let Some(editor) = &mut self.editor
+            && let Some(editor) = self.editor.as_mut().filter(|editor| editor.whole)
             && editor.marked != text
         {
             editor.marked.clear();
             editor.marked.push_str(text);
+            editor.pending_save = false;
             cx.notify();
         }
     }
@@ -501,8 +860,23 @@ impl EntityInputHandler for Viewer {
     }
 }
 
+pub(super) fn text_input(cx: &Context<Viewer>) -> impl IntoElement {
+    let viewer = cx.entity();
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, cx| {
+            let focus = viewer.read(cx).keyboard.clone();
+            window.handle_input(&focus, ElementInputHandler::new(bounds, viewer), cx);
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
 /// A field: the end of its text, where typing goes, with a caret while it has the keys.
-fn text_box(viewer: &Viewer, editor: &NoteEditor, field: Field, cx: &Context<Viewer>) -> Div {
+fn text_box(editor: &NoteEditor, field: Field, cx: &Context<Viewer>) -> Div {
     let (text, placeholder) = match field {
         Field::Title => (&editor.title, "Title"),
         Field::Text => (&editor.text, "Text"),
@@ -535,22 +909,7 @@ fn text_box(viewer: &Viewer, editor: &NoteEditor, field: Field, cx: &Context<Vie
                 .text_color(rgb(INK))
                 .child(format!("{tail}{marked}{caret}"))
         })
-        .when(focused, |field| {
-            let focus = viewer.keyboard.clone();
-            let entity = cx.entity();
-            field.relative().child(
-                canvas(
-                    |_, _, _| {},
-                    move |bounds, _, window, cx| {
-                        window.handle_input(&focus, ElementInputHandler::new(bounds, entity), cx);
-                    },
-                )
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full(),
-            )
-        })
+        .when(focused, |field| field.relative().child(text_input(cx)))
 }
 
 /// Why Save sends nothing while the board is not live and named.
@@ -577,7 +936,8 @@ impl Viewer {
         }
     }
 
-    /// `e`: the editor for the selected note.
+    /// `e`: the editor for the selected note. The host lists only the start of a long note, which
+    /// the editor reads whole before anything is typed into it.
     pub(super) fn edit_note(&mut self) {
         let Some(scene) = self.edit_scene() else {
             self.edits.notice = Some("Board editing is unavailable.".into());
@@ -587,8 +947,7 @@ impl Viewer {
             return;
         };
         let editor = match object.kind {
-            Kind::Note if object.listed_start() => Err(CUT),
-            Kind::Note => Ok(NoteEditor::edit(object)),
+            Kind::Note => Ok(NoteEditor::edit(object, (self.link, scene.epoch))),
             _ => Err("Only notes can be edited here."),
         };
         match editor {
@@ -598,13 +957,76 @@ impl Viewer {
         }
     }
 
-    fn open_editor(&mut self, editor: NoteEditor) {
+    fn open_editor(&mut self, mut editor: NoteEditor) {
+        editor.session = self.answering.stretch();
         self.editor = Some(editor);
         self.answering.release();
         self.space_down = false;
         self.drag = None;
         self.zoom_scroll = 0.;
         self.overlay_click = false;
+    }
+
+    pub(super) fn read_editor(&mut self, cx: &mut Context<Self>) {
+        let Some(scene) = editable(&self.availability, &self.scene) else {
+            return;
+        };
+        let Some(editor) = &mut self.editor else {
+            return;
+        };
+        editor.observe_opening((self.link, scene.epoch));
+        let Some((session, view, id)) = editor.start_read() else {
+            return;
+        };
+        let host = self.host.clone();
+        cx.spawn(async move |this, cx| {
+            let read = match host {
+                Some(host) => host.note(view.1, id).await,
+                None => Err(TransportError::Unsent),
+            };
+            let _ = this.update(cx, |viewer, cx| {
+                let now = editable(&viewer.availability, &viewer.scene)
+                    .map(|scene| (viewer.link, scene.epoch));
+                let Some(editor) = viewer
+                    .editor
+                    .as_mut()
+                    .filter(|editor| editor.session == session)
+                else {
+                    return;
+                };
+                if editor.read_reply(now, view, read) {
+                    viewer.save_note();
+                }
+                viewer.resume_paste_save();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Ctrl+V: the clipboard's text where the editor's keys type, read off the UI thread as an
+    /// answer's paste is. Pastes do not wait for each other: each lands where it was asked for.
+    fn paste_note(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = &mut self.editor else {
+            return;
+        };
+        let (session, id) = (editor.session, editor.paste());
+        let pasted = clipboard::text(cx, session);
+        cx.spawn(async move |this, cx| {
+            let pasted = pasted.await;
+            let _ = this.update(cx, |viewer, cx| {
+                if viewer
+                    .editor
+                    .as_mut()
+                    .filter(|editor| editor.session == session)
+                    .is_some_and(|editor| editor.pasted(id, pasted))
+                {
+                    viewer.resume_paste_save();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn editor_key(
@@ -637,6 +1059,7 @@ impl Viewer {
             Typed::Input => unreachable!(),
             Typed::Changed => window.notify_text_input_changed(&self.keyboard),
             Typed::Kept => return,
+            Typed::Paste => self.paste_note(cx),
             Typed::Save if held => return,
             Typed::Save => self.save_note(),
             Typed::Cancel if held => return,
@@ -645,31 +1068,57 @@ impl Viewer {
         cx.notify();
     }
 
-    /// Closes the editor. A key still held down from typing into it does nothing more until it
-    /// comes up, though the editor closed without a key, so that it never acts on the board.
-    fn close_editor(&mut self) {
-        self.editor = None;
+    /// Closes the editor, and stops a read of the clipboard for its pastes. A key still held down
+    /// from typing into it does nothing more until it comes up, though the editor closed without a
+    /// key, so that it never acts on the board.
+    pub(super) fn close_editor(&mut self) {
+        if let Some(editor) = self.editor.take()
+            && !editor.pastes.is_empty()
+        {
+            clipboard::abandon(editor.session);
+        }
         self.latch_key();
     }
 
-    /// Save: one write, which the editor waits for, if the board is live and the note as the
-    /// editor took it. An edit that changes nothing writes nothing and closes the editor.
-    fn save_note(&mut self) {
-        let Some(editor) = self
+    fn resume_paste_save(&mut self) {
+        if self
             .editor
-            .as_mut()
-            .filter(|editor| !self.edits.busy() && editor.sent.is_none())
-        else {
+            .as_ref()
+            .is_some_and(NoteEditor::paste_save_ready)
+        {
+            self.save_note();
+        }
+    }
+
+    /// Save: one write, which the editor waits for, if the board is live and the note as the
+    /// editor took it. An edit that changes nothing writes nothing and closes the editor. Save
+    /// waits for a paste or a read of the note, and reads a long note again that changed on the
+    /// host, or that could not be read, before it writes.
+    fn save_note(&mut self) {
+        let Some(editor) = self.editor.as_mut() else {
             return;
         };
         let Some(scene) = editable(&self.availability, &self.scene) else {
+            editor.unsent();
             return;
         };
+        editor.observe_opening((self.link, scene.epoch));
+        if editor.defer_save() {
+            return;
+        }
+        if self.edits.busy() || editor.sent.is_some() || editor.read != Read::Idle {
+            return;
+        }
+        editor.pending_save = false;
+        if !editor.whole {
+            editor.reread(false);
+            return;
+        }
         match editor.save(scene) {
             Save::Write(action) => {
                 editor.notice = None;
                 editor.marked.clear();
-                editor.submit(scene.epoch, &action);
+                editor.submit(&action);
                 let edit = self.edits.author(scene.epoch, action);
                 self.send_edit(edit);
             }
@@ -677,6 +1126,7 @@ impl Viewer {
                 self.close_editor();
                 self.edits.notice = Some("No changes to save.".into());
             }
+            Save::Stale(REREAD) => editor.reread(true),
             Save::Stale(problem) => editor.notice = Some((problem.into(), STALE)),
         }
     }
@@ -704,10 +1154,12 @@ impl Viewer {
                 if let Some(id) = created {
                     self.selection.select(&id);
                 }
+                self.resume_paste_save();
             }
             Finished::Unsaved => {
                 if let Some(editor) = &mut self.editor {
                     editor.sent = None;
+                    editor.pending_save = false;
                 }
                 self.keep_draft();
             }
@@ -719,6 +1171,7 @@ impl Viewer {
     pub(super) fn keep_draft(&mut self) {
         if let (Some(editor), Some(scene)) = (&mut self.editor, &self.scene) {
             editor.notice = match editor.stale(scene) {
+                Some(REREAD) => return editor.reread(false),
                 Some(problem) => Some((problem.into(), STALE)),
                 None => self.edits.notice.clone().map(|notice| (notice, ERROR)),
             };
@@ -791,11 +1244,11 @@ impl Viewer {
                 "Esc to cancel",
             ))
             .child(
-                text_box(self, editor, Field::Title, cx)
+                text_box(editor, Field::Title, cx)
                     .on_mouse_down(MouseButton::Left, field(Field::Title)),
             )
             .child(
-                text_box(self, editor, Field::Text, cx)
+                text_box(editor, Field::Text, cx)
                     .min_h(px(128.))
                     .on_mouse_down(MouseButton::Left, field(Field::Text)),
             )
@@ -821,7 +1274,7 @@ impl Viewer {
                             } else {
                                 "Ctrl+Enter"
                             },
-                            !saving && editor.sent.is_none(),
+                            !saving && editor.sent.is_none() && !editor.waits(),
                         )
                         .on_mouse_down(
                             MouseButton::Left,
@@ -856,6 +1309,12 @@ impl Viewer {
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+
+    const FIRST: View = (1, 7);
+
+    fn edit(board: &Scene) -> NoteEditor {
+        NoteEditor::edit(board.object("obj_note").unwrap(), FIRST)
+    }
 
     fn scene(objects: Vec<Value>) -> Scene {
         let snapshot = json!({
@@ -945,7 +1404,6 @@ mod tests {
                 "ctrl-shift-z",
                 "ctrl-y",
                 "cmd-z",
-                "ctrl-v",
                 "ctrl-k",
                 "enter",
                 "q",
@@ -972,6 +1430,11 @@ mod tests {
         assert_eq!(editor.key(&stroke("escape"), false, true), Typed::Cancel);
         assert_eq!(editor.key(&stroke("tab"), true, false), Typed::Kept);
         assert_eq!(editor.title, "neqbr14h");
+        for paste in ["ctrl-v", "cmd-v", "ctrl-shift-v"] {
+            assert_eq!(press(&mut editor, &[paste]), [Typed::Paste], "{paste}");
+        }
+        assert_eq!(editor.key(&stroke("ctrl-v"), false, true), Typed::Kept);
+        assert_eq!(press(&mut editor, &["ctrl-alt-v"]), [Typed::Kept]);
     }
 
     #[test]
@@ -996,7 +1459,7 @@ mod tests {
     #[test]
     fn an_edit_writes_only_what_changed_and_nothing_if_nothing_did() {
         let board = scene(vec![note(3, Some("Plan"), "first")]);
-        let mut editor = NoteEditor::edit(board.object("obj_note").unwrap());
+        let mut editor = edit(&board);
         assert_eq!((editor.title.as_str(), editor.field), ("Plan", Field::Text));
         assert_eq!(editor.save(&board), Save::Unchanged);
         press(&mut editor, &["x", "backspace"]);
@@ -1018,11 +1481,7 @@ mod tests {
 
     #[test]
     fn a_host_change_or_deletion_refuses_the_save_and_keeps_the_text() {
-        let mut editor = NoteEditor::edit(
-            scene(vec![note(3, None, "first")])
-                .object("obj_note")
-                .unwrap(),
-        );
+        let mut editor = edit(&scene(vec![note(3, None, "first")]));
         press(&mut editor, &["!"]);
         let changed = scene(vec![note(4, None, "agent's")]);
         assert!(
@@ -1040,14 +1499,15 @@ mod tests {
             "the second Save replaces the host's text"
         );
         assert_eq!(editor.save(&scene(vec![])), Save::Stale(GONE));
+        // The host now lists only the start of a newer revision: the editor reads it again.
         let long = format!("{}…", "a".repeat(400));
         assert_eq!(
             editor.save(&scene(vec![note(5, None, &long)])),
-            Save::Stale(CUT)
+            Save::Stale(REREAD)
         );
         assert_eq!(
             editor.save(&scene(vec![note(5, None, &long)])),
-            Save::Stale(CUT)
+            Save::Stale(REREAD)
         );
         assert_eq!(editor.text, "first!");
     }
@@ -1055,7 +1515,7 @@ mod tests {
     #[test]
     fn a_save_after_a_host_edit_writes_only_what_the_user_changed() {
         let opened = scene(vec![note(3, Some("Plan"), "first")]);
-        let mut editor = NoteEditor::edit(opened.object("obj_note").unwrap());
+        let mut editor = edit(&opened);
         let renamed = scene(vec![note(4, Some("Agent's plan"), "first")]);
         assert_eq!(
             editor.save(&renamed),
@@ -1083,7 +1543,7 @@ mod tests {
         let Save::Write(action) = editor.save(&scene(vec![])) else {
             panic!("new note should write");
         };
-        editor.submit(7, &action);
+        editor.submit(&action);
         editor.commit_text(None, " EXTRA");
         let reopened = scene(vec![note(4, Some("old draft"), "")]);
         assert!(!editor.saved(Some("obj_note")));
@@ -1102,12 +1562,12 @@ mod tests {
     #[test]
     fn late_update_keeps_newer_typing_but_unchanged_submission_closes() {
         let board = scene(vec![note(3, None, "old")]);
-        let mut editor = NoteEditor::edit(board.object("obj_note").unwrap());
+        let mut editor = edit(&board);
         editor.commit_text(None, " draft");
         let Save::Write(action) = editor.save(&board) else {
             panic!("changed note should write");
         };
-        editor.submit(7, &action);
+        editor.submit(&action);
         editor.commit_text(None, " EXTRA");
         let refreshed = scene(vec![note(4, None, "old draft")]);
         assert_eq!(editor.late_verdict(6, &Ok(EditOutcome::Updated)), None);
@@ -1123,14 +1583,14 @@ mod tests {
         assert!(
             matches!(&action, EditAction::Note { rev: 4, markdown: Some(text), .. } if text == "old draft EXTRA")
         );
-        editor.submit(8, &action);
+        editor.submit(&action);
         assert!(editor.saved(None));
     }
 
     #[test]
     fn conflict_retry_drops_fields_already_saved_by_the_host() {
         let original = scene(vec![note(3, Some("Plan"), "first")]);
-        let mut editor = NoteEditor::edit(original.object("obj_note").unwrap());
+        let mut editor = edit(&original);
         editor.commit_text(None, "!");
         editor.select(Field::Title);
         editor.commit_text(None, " A");
@@ -1182,6 +1642,432 @@ mod tests {
                 .status(false, &Availability::Live, &board)
                 .0
                 .starts_with("Tab:")
+        );
+    }
+
+    /// `markdown` as the host lists it: a long note's first 400 characters, then an ellipsis.
+    fn listed(markdown: &str) -> String {
+        let cut: String = markdown.chars().take(400).collect();
+        if cut.len() == markdown.len() {
+            cut
+        } else {
+            cut + "…"
+        }
+    }
+
+    fn whole(rev: u64, title: &str, markdown: &str) -> Result<NoteText, TransportError> {
+        Ok(NoteText {
+            id: "obj_note".into(),
+            rev,
+            title: title.into(),
+            markdown: markdown.into(),
+        })
+    }
+
+    #[test]
+    fn a_long_note_is_read_whole_before_anything_is_typed_and_saved_whole() {
+        let long = "Ünïcödé line of a long note.\n".repeat(40);
+        let board = scene(vec![note(5, Some("Plan"), &listed(&long))]);
+        let mut editor = edit(&board);
+        assert!(!editor.whole && editor.text.is_empty() && editor.waits());
+        assert_eq!(editor.key(&stroke("x"), false, false), Typed::Kept);
+        assert_eq!(editor.key(&stroke("ctrl-v"), false, false), Typed::Kept);
+        assert_eq!(editor.key(&stroke("escape"), false, false), Typed::Cancel);
+        assert_eq!(editor.start_read(), Some((0, FIRST, "obj_note".into())));
+        assert_eq!(editor.start_read(), None, "one read at a time");
+        assert!(!editor.finish_read(FIRST, whole(5, "Plan", &long)));
+        assert!(editor.whole && !editor.waits());
+        assert_eq!(
+            (editor.title.as_str(), editor.text.as_str()),
+            ("Plan", long.as_str())
+        );
+        assert_eq!(editor.save(&board), Save::Unchanged);
+        assert_eq!(press(&mut editor, &["!"]), [Typed::Changed]);
+        assert_eq!(
+            editor.save(&board),
+            Save::Write(EditAction::Note {
+                id: "obj_note".into(),
+                rev: 5,
+                title: None,
+                markdown: Some(long.clone() + "!"),
+            }),
+            "Save writes the whole note, not the start the host lists"
+        );
+        // A snapshot older than the read changes nothing.
+        let older = scene(vec![note(4, Some("Plan"), &listed(&long))]);
+        assert!(matches!(
+            editor.save(&older),
+            Save::Write(EditAction::Note { rev: 5, .. })
+        ));
+    }
+
+    #[test]
+    fn a_long_note_that_could_not_be_read_takes_no_typing_and_save_reads_it_again() {
+        let long = "z".repeat(900);
+        let board = scene(vec![note(5, None, &listed(&long))]);
+        let mut editor = edit(&board);
+        editor.start_read();
+        assert!(!editor.finish_read(FIRST, Err(TransportError::Unsent)));
+        assert!(!editor.whole && !editor.waits());
+        assert_eq!(editor.notice.as_ref().map(|notice| notice.1), Some(ERROR));
+        assert_eq!(editor.key(&stroke("x"), false, false), Typed::Kept);
+        editor.reread(false);
+        assert_eq!(editor.start_read(), Some((0, FIRST, "obj_note".into())));
+        let refused = Err(TransportError::Server {
+            code: "not_found".into(),
+            message: "object obj_note".into(),
+        });
+        assert!(!editor.finish_read(FIRST, refused));
+        assert_eq!(
+            editor.notice.as_ref().map(|notice| notice.0.as_ref()),
+            Some(GONE)
+        );
+    }
+
+    #[test]
+    fn a_long_note_that_changes_on_the_host_is_read_again_before_save_goes_over_it() {
+        let (first, agents) = ("a".repeat(500), "b".repeat(500));
+        let board = scene(vec![note(5, None, &listed(&first))]);
+        let mut editor = edit(&board);
+        editor.start_read();
+        editor.finish_read(FIRST, whole(5, "", &first));
+        press(&mut editor, &["!"]);
+        let changed = scene(vec![note(6, None, &listed(&agents))]);
+        assert_eq!(editor.save(&changed), Save::Stale(REREAD));
+        editor.reread(true);
+        assert!(editor.waits(), "Save waits for the read");
+        editor.start_read();
+        assert!(
+            !editor.finish_read(FIRST, whole(6, "", &agents)),
+            "a changed note waits for the user to save again"
+        );
+        assert_eq!(
+            editor.notice.as_ref().map(|notice| notice.0.as_ref()),
+            Some(CHANGED)
+        );
+        assert_eq!(editor.text, first.clone() + "!");
+        assert_eq!(
+            editor.save(&changed),
+            Save::Write(EditAction::Note {
+                id: "obj_note".into(),
+                rev: 6,
+                title: None,
+                markdown: Some(first + "!"),
+            })
+        );
+    }
+
+    #[test]
+    fn a_late_save_of_a_long_note_is_read_back_and_the_newer_draft_saves_at_once() {
+        let long = "c".repeat(450);
+        let board = scene(vec![note(5, None, &listed(&long))]);
+        let mut editor = edit(&board);
+        editor.start_read();
+        editor.finish_read(FIRST, whole(5, "", &long));
+        editor.commit_text(None, " old");
+        let Save::Write(action) = editor.save(&board) else {
+            panic!("changed note should write");
+        };
+        editor.submit(&action);
+        editor.commit_text(None, " new");
+        assert!(!editor.saved(None), "the newer draft stays");
+        let saved = scene(vec![note(6, None, &listed(&(long.clone() + " old")))]);
+        assert_eq!(editor.save(&saved), Save::Stale(REREAD));
+        editor.reread(true);
+        editor.start_read();
+        assert!(
+            editor.finish_read(FIRST, whole(6, "", &(long.clone() + " old"))),
+            "the host holds what the earlier save wrote: Save goes on"
+        );
+        assert_eq!(
+            editor.save(&saved),
+            Save::Write(EditAction::Note {
+                id: "obj_note".into(),
+                rev: 6,
+                title: None,
+                markdown: Some(long + " old new"),
+            })
+        );
+    }
+
+    #[test]
+    fn a_delayed_read_cannot_supply_the_tail_of_a_restored_note() {
+        let prefix = "x".repeat(400);
+        let (old, restored) = (prefix.clone() + " old", prefix + " restored");
+        let board = scene(vec![note(5, None, &listed(&restored))]);
+        for reopened in [(FIRST.0, FIRST.1 + 1), (FIRST.0 + 1, FIRST.1)] {
+            let mut editor = edit(&board);
+            editor.start_read().unwrap();
+            editor.observe_opening(reopened);
+            editor.start_read().unwrap();
+            editor.finish_read(FIRST, whole(5, "", &old));
+            assert_eq!(editor.key(&stroke("x"), false, false), Typed::Kept);
+            editor.finish_read(reopened, whole(5, "", &restored));
+            editor.commit_text(None, "!");
+            assert_eq!(
+                editor.save(&board),
+                Save::Write(EditAction::Note {
+                    id: "obj_note".into(),
+                    rev: 5,
+                    title: None,
+                    markdown: Some(restored.clone() + "!"),
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn an_edited_draft_is_not_written_over_a_restored_same_revision_without_review() {
+        let prefix = "x".repeat(400);
+        let (old, restored) = (prefix.clone() + " old", prefix + " restored");
+        let board = scene(vec![note(5, None, &listed(&restored))]);
+        let mut editor = edit(&board);
+        editor.start_read().unwrap();
+        editor.finish_read(FIRST, whole(5, "", &old));
+        editor.commit_text(None, "!");
+        let reopened = (FIRST.0, FIRST.1 + 1);
+        editor.observe_opening(reopened);
+        assert_eq!(editor.save(&board), Save::Stale(REREAD));
+        editor.reread(true);
+        editor.start_read().unwrap();
+        assert!(!editor.finish_read(reopened, whole(5, "", &restored)));
+        assert_eq!(
+            editor.notice.as_ref().map(|notice| notice.0.as_ref()),
+            Some(CHANGED)
+        );
+        assert_eq!(editor.text, old + "!");
+    }
+
+    #[test]
+    fn a_late_save_verdict_keeps_a_paste_that_has_not_landed() {
+        let board = scene(vec![note(3, None, "old")]);
+        let mut editor = edit(&board);
+        editor.commit_text(None, " draft");
+        let Save::Write(action) = editor.save(&board) else {
+            panic!("changed note should write");
+        };
+        editor.submit(&action);
+        let paste = editor.paste();
+        assert!(!editor.saved(None));
+        editor.pasted(paste, Some(Pasted::new(" ⛄".into())));
+        let saved = scene(vec![note(4, None, "old draft")]);
+        assert_eq!(
+            editor.save(&saved),
+            Save::Write(EditAction::Note {
+                id: "obj_note".into(),
+                rev: 4,
+                title: None,
+                markdown: Some("old draft ⛄".into()),
+            })
+        );
+    }
+
+    #[test]
+    fn a_pending_paste_stays_before_text_typed_after_deleting_its_prefix() {
+        let mut editor = NoteEditor::create([0., 0.]);
+        editor.commit_text(None, "ab");
+        let paste = editor.paste();
+        press(&mut editor, &["backspace", "backspace"]);
+        editor.commit_text(None, "XY");
+        editor.pasted(paste, Some(Pasted::new("⛄".into())));
+        assert_eq!(editor.title, "⛄XY");
+
+        let mut editor = NoteEditor::create([0., 0.]);
+        editor.commit_text(None, "a😀");
+        let paste = editor.paste();
+        editor.commit_text(None, "z");
+        editor.commit_text(Some(1..3), "ñ");
+        editor.pasted(paste, Some(Pasted::new("⛄".into())));
+        assert_eq!(editor.title, "añ⛄z");
+    }
+
+    #[test]
+    fn deferred_save_requires_a_successful_paste_and_no_intervening_edit() {
+        let board = scene(vec![]);
+        let mut editor = NoteEditor::create([0., 0.]);
+        let paste = editor.paste();
+        assert!(editor.defer_save());
+        assert!(!editor.paste_save_ready());
+        editor.pasted(paste, Some(Pasted::new("yes".into())));
+        assert!(editor.paste_save_ready());
+        assert!(
+            matches!(editor.save(&board), Save::Write(EditAction::CreateNote { title, .. }) if title == "yes")
+        );
+
+        for text in [None, Some("x".repeat(NOTE_BYTES + 1))] {
+            let paste = editor.paste();
+            assert!(editor.defer_save());
+            editor.pasted(paste, text.map(Pasted::new));
+            assert!(!editor.paste_save_ready());
+            assert_eq!(editor.title, "yes");
+        }
+
+        let paste = editor.paste();
+        assert!(editor.defer_save());
+        editor.commit_text(None, "!");
+        editor.pasted(paste, Some(Pasted::new("?".into())));
+        assert!(!editor.paste_save_ready());
+        assert_eq!(editor.title, "yes?!");
+    }
+
+    #[test]
+    fn a_paste_lands_where_it_was_asked_for_as_one_change() {
+        let mut editor = NoteEditor::create([0., 0.]);
+        editor.commit_text(None, "ab");
+        let first = editor.paste();
+        assert!(editor.waits(), "Save waits for the clipboard");
+        editor.commit_text(None, "cd");
+        let version = editor.draft_version;
+        assert!(editor.pasted(first, Some(Pasted::new("X\r\nY".into()))));
+        assert_eq!(editor.title, "abX\nYcd");
+        assert_eq!(editor.draft_version, version + 1);
+        assert!(!editor.waits());
+        assert!(!editor.pasted(first, Some(Pasted::new("again".into()))));
+
+        // Two pastes in the text land in the order asked for, whichever the clipboard answers first.
+        press(&mut editor, &["tab"]);
+        let (one, two) = (editor.paste(), editor.paste());
+        editor.commit_text(None, "!");
+        assert!(editor.pasted(two, Some(Pasted::new("2".into()))));
+        assert!(editor.pasted(one, Some(Pasted::new("1".into()))));
+        assert_eq!(editor.text, "12!");
+        assert_eq!(editor.title, "abX\nYcd");
+
+        // An empty clipboard brings nothing; Backspace past a paste's place puts it at the end.
+        let empty = editor.paste();
+        assert!(editor.pasted(empty, None));
+        let late = editor.paste();
+        press(&mut editor, &["backspace", "backspace"]);
+        assert!(editor.pasted(late, Some(Pasted::new("é".into()))));
+        assert_eq!(editor.text, "1é");
+    }
+
+    #[test]
+    fn a_paste_past_what_a_note_holds_is_refused_and_says_why() {
+        let mut editor = NoteEditor::create([0., 0.]);
+        editor.commit_text(None, "keep");
+        let paste = editor.paste();
+        assert!(editor.pasted(paste, Some(Pasted::new("x".repeat(NOTE_BYTES)))));
+        assert_eq!(editor.title, "keep");
+        assert!(
+            editor
+                .notice
+                .as_ref()
+                .is_some_and(|notice| notice.0.starts_with("Too long to paste"))
+        );
+        let paste = editor.paste();
+        assert!(editor.pasted(paste, Some(Pasted::new("y".repeat(NOTE_BYTES + 1)))));
+        assert_eq!(editor.title, "keep");
+        let paste = editor.paste();
+        assert!(editor.pasted(paste, Some(Pasted::new("y".repeat(NOTE_BYTES - 4)))));
+        assert_eq!(editor.title.len(), NOTE_BYTES);
+    }
+
+    #[test]
+    fn altgr_types_its_character_and_a_ctrl_alt_chord_stays_kept() {
+        let altgr = |key: &str, text: &str| gpui::KeyDownEvent {
+            keystroke: Keystroke {
+                modifiers: gpui::Modifiers {
+                    control: true,
+                    alt: true,
+                    ..Default::default()
+                },
+                key: key.into(),
+                key_char: Some(text.into()),
+            },
+            is_held: false,
+            prefer_character_input: true,
+        };
+        let mut editor = NoteEditor::create([0., 0.]);
+        for (key, text) in [("e", "€"), ("q", "@"), ("v", "@"), ("enter", "\r")] {
+            let event = altgr(key, text);
+            assert_eq!(
+                editor.key(&event.keystroke, false, false),
+                Typed::Kept,
+                "{key}"
+            );
+            let typed = crate::answering::typed_key(&event);
+            let expected = if key == "enter" {
+                Typed::Kept
+            } else {
+                Typed::Input
+            };
+            assert_eq!(editor.key(&typed, false, false), expected, "{key}");
+        }
+        assert!(editor.commit_text(None, "€@"));
+        assert_eq!(editor.title, "€@");
+    }
+
+    /// The reply to a long note's read comes while the board is briefly unavailable, and the
+    /// board comes back, revalidated, at the same opening, which asks for no read of its own. The
+    /// read is not left on its way: it starts again, and the note opens whole.
+    #[test]
+    fn a_read_whose_reply_comes_while_the_board_is_unavailable_starts_again_once_it_is_back() {
+        let long = "Ünïcödé line of a long note.\n".repeat(30);
+        let mut board = scene(vec![note(5, Some("Plan"), &listed(&long))]);
+        board.epoch = FIRST.1;
+        let board = Some(board);
+        // The opening an edit goes to, as the viewer finds it for a read's reply.
+        let now = |availability: &Availability| {
+            editable(availability, &board).map(|scene| (FIRST.0, scene.epoch))
+        };
+        let live = Availability::Live;
+        let unavailable = Availability::Unavailable("board unavailable".into());
+        let mut editor = edit(board.as_ref().unwrap());
+        assert_eq!(now(&live), Some(FIRST));
+        assert_eq!(editor.start_read(), Some((0, FIRST, "obj_note".into())));
+        assert!(!editor.read_reply(now(&unavailable), FIRST, whole(5, "Plan", &long)));
+        assert_eq!(editor.read, Read::Wanted);
+        assert!(!editor.whole && editor.waits());
+        // Unavailable, then Revalidated, then Live, at the same opening.
+        editor.observe_opening(now(&live).unwrap());
+        assert_eq!(
+            editor.start_read(),
+            Some((0, FIRST, "obj_note".into())),
+            "the read starts again"
+        );
+        assert!(!editor.read_reply(now(&live), FIRST, whole(5, "Plan", &long)));
+        assert!(editor.whole && !editor.waits());
+        assert_eq!(
+            (editor.title.as_str(), editor.text.as_str()),
+            ("Plan", long.as_str())
+        );
+
+        // A reply for an earlier opening leaves the read for the board's opening now alone.
+        let reopened = (FIRST.0 + 1, FIRST.1);
+        editor.reread(false);
+        editor.start_read().unwrap();
+        editor.observe_opening(reopened);
+        assert_eq!(editor.start_read(), Some((0, reopened, "obj_note".into())));
+        assert!(!editor.read_reply(Some(reopened), FIRST, whole(5, "Plan", &long)));
+        assert_eq!(editor.read, Read::Reading(reopened));
+    }
+
+    /// Save pressed while a paste waits, whose paste lands while the board is briefly unavailable,
+    /// sends nothing and is over: once the board is back, the editor does not say that it saves
+    /// after the paste, and a read or a verdict that comes in does not save unasked.
+    #[test]
+    fn a_save_after_a_paste_that_lands_while_the_board_is_unavailable_is_over() {
+        let board = Some(scene(vec![]));
+        let unavailable = Availability::Unavailable("board unavailable".into());
+        let mut editor = NoteEditor::create([0., 0.]);
+        let paste = editor.paste();
+        assert!(editor.defer_save());
+        assert_eq!(
+            editor.status(false, &Availability::Live, &board).0,
+            "Saving after paste…"
+        );
+        assert!(editor.pasted(paste, Some(Pasted::new("yes".into()))));
+        assert!(editor.paste_save_ready());
+        // The viewer's Save finds no board that can take an edit.
+        assert!(editable(&unavailable, &board).is_none());
+        editor.unsent();
+        assert!(!editor.paste_save_ready());
+        let (status, _) = editor.status(false, &Availability::Live, &board);
+        assert!(status.starts_with("Tab:"), "{status}");
+        assert!(
+            matches!(editor.save(board.as_ref().unwrap()), Save::Write(EditAction::CreateNote { title, .. }) if title == "yes"),
+            "Save is the user's again"
         );
     }
 }
