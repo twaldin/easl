@@ -1151,16 +1151,29 @@ type original struct {
 // file holds exactly, is refused with conflict, put back as it was (bumpRevision, restore); one
 // that writes nothing goes on. A Sending inside another is part of it.
 func (b *Board) Sending(body func() error, reply func(exact bool) int) error {
-	return b.sending(body, reply, false)
+	return b.sending(body, reply, sendWrite)
+}
+
+// SendingOrRollback is Sending without publishing failed writes or their reversals.
+func (b *Board) SendingOrRollback(body func() error, reply func(exact bool) int) error {
+	return b.sending(body, reply, sendSuccessfulWrite)
 }
 
 // CheckWrite runs the same checks as Sending but always rolls back, including on boards
 // without a line limit.
 func (b *Board) CheckWrite(body func() error, reply func(exact bool) int) error {
-	return b.sending(body, reply, true)
+	return b.sending(body, reply, checkWrite)
 }
 
-func (b *Board) sending(body func() error, reply func(exact bool) int, check bool) error {
+type writeMode uint8
+
+const (
+	sendWrite writeMode = iota
+	sendSuccessfulWrite
+	checkWrite
+)
+
+func (b *Board) sending(body func() error, reply func(exact bool) int, mode writeMode) error {
 	if b.writesPaused {
 		return Conflict("board %s is closing", b.id)
 	}
@@ -1177,6 +1190,9 @@ func (b *Board) sending(body func() error, reply func(exact bool) int, check boo
 		}
 	}()
 	err := body()
+	if err != nil && mode == sendSuccessfulWrite {
+		return err
+	}
 	var refused error
 	switch {
 	case b.revisionSpent:
@@ -1192,7 +1208,7 @@ func (b *Board) sending(body func() error, reply func(exact bool) int, check boo
 		refused = b.audible(tx)
 	}
 	done = true
-	if check || refused != nil {
+	if mode == checkWrite || refused != nil {
 		b.rollback(tx)
 		if err == nil {
 			err = refused

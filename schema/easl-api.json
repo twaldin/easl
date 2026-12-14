@@ -1386,7 +1386,7 @@
           "root": { "type": "string" },
           "merged": { "type": "array", "items": { "$ref": "#/definitions/Id" }, "description": "board ids this repository board took in (`repo.merged`), omitted when empty. A terminal session may still carry one of these original board labels; an attaching client accepts it only when its home and tile labels also match. Absent: only this board's current id owns its terminals" },
           "closed": { "type": "boolean", "description": "True when the Mac host closed this board's tab by hand but keeps its agents running. Omitted while its tab is open and by easld. Remote viewers keep the last seen board read-only until board.opened or a later board.get without closed:true." },
-          "opening": { "type": "string", "description": "easld only (the Mac app omits it): this opening of the board, a new value each time easld opens it. An object.update that passes it with `board` applies only while the board is still in this opening" },
+          "opening": { "type": "string", "description": "easld only (the Mac app omits it): this opening of the board, a new value each time easld opens it. `object.create`, `object.update`, `object.delete`, and scoped `object.batch` reject writes for an earlier opening." },
           "revision": { "type": "integer" },
           "objects": { "type": "array", "items": { "$ref": "#/definitions/CanvasObject" } },
           "attention": { "type": "array", "items": { "$ref": "#/definitions/AttentionMarker" }, "description": "Unseen markers on the returned objects, sorted by id; omitted when none. A reread replaces the viewer's marker snapshot." },
@@ -1832,23 +1832,43 @@
       }
     },
     "object.batch": {
-      "description": "Apply several changes atomically: one board revision and one undo step, and if any op fails nothing changes (the error names the op). On easld the batch is `too_large` when it would leave an object or its board, or its own reply or any event it announces, longer than the line easld can send: then not even a revision, event or log entry is left of it. Ops are object.create/update/upsert/delete and layout.place/stack/translate/grid with their usual params, each on the batch's board: an id names the object there, whatever other open board holds one with that id; the string \"$n\" anywhere in an op's params stands for the id op n created (or, an upsert, created or updated) (e.g. an arrow from \"$0\" to \"$1\", a group with members [\"$0\", \"$1\"], a grid cell {\"id\": \"$2\", \"row\": 0, \"col\": 1}). New overlaps on created or frame-updated tiles are checked only after all ops, and an adjusted op returns the actual frame and `placement: \"moved\"`. Use `overlap: \"allow\"` on the op that sets an intentional overlap.",
+      "description": "Apply several changes atomically: one board revision and one undo step. If any op fails, the error names the op and nothing changes. An unscoped batch accepts object.create/update/upsert/delete and layout.place/stack/translate/grid. A scoped batch is easld-only. If any of `opening`, `viewer`, `step`, or `rev` is present, all four and `board` are required. The scope uses the `opening` and `revision` from board.get. A stale opening or board revision is `conflict`; no objects, revision, or undo history change. The Mac app refuses any of the four scope fields with `invalid_params`. A scoped batch accepts only layout.translate, object.delete of a non-terminal, and object.create of a group. Create a group with props such as {\"title\": \"Group\", \"members\": [\"obj_a\", \"obj_b\"]}; no frame is needed. Deleting a group ungroups it without deleting its members. All scoped ops belong to one viewer undo step. No op may take `viewer` or `step` in its own params. IDs name objects on the batch's board. The string \"$n\" anywhere in an op's params stands for the id that earlier op n created or upserted. New overlaps on created or frame-updated tiles are checked after all ops. An adjusted op returns the actual frame and `placement: \"moved\"`. Use `overlap: \"allow\"` on the op that sets an intentional overlap. On easld, if the batch would leave an object, the board, the reply, or an event longer than the line limit, it returns `too_large` and leaves no revision, event, or log entry.",
       "params": {
         "type": "object",
         "required": ["ops"],
         "properties": {
           "board": { "$ref": "#/definitions/Id" },
+          "opening": { "type": "string", "description": "The opening returned by board.get for this board. Scope fields are easld-only and required together with board." },
+          "viewer": { "$ref": "#/definitions/ViewerId", "description": "The remote window whose undo history receives the batch." },
+          "step": { "type": "integer", "minimum": 1, "description": "The viewer's gesture id." },
+          "rev": { "type": "integer", "minimum": 0, "description": "The board revision returned by board.get, not an individual object revision." },
           "ops": {
             "type": "array",
             "minItems": 1,
             "items": {
               "type": "object",
               "required": ["method", "params"],
-              "properties": { "method": { "enum": ["object.create", "object.update", "object.upsert", "object.delete", "layout.place", "layout.stack", "layout.translate", "layout.grid"] }, "params": { "type": "object" } },
+              "properties": {
+                "method": { "enum": ["object.create", "object.update", "object.upsert", "object.delete", "layout.place", "layout.stack", "layout.translate", "layout.grid"] },
+                "params": { "type": "object", "not": { "anyOf": [{ "required": ["viewer"] }, { "required": ["step"] }] } }
+              },
               "additionalProperties": false
             }
           },
           "caller": { "$ref": "#/definitions/Id" }
+        },
+        "if": { "anyOf": [{ "required": ["opening"] }, { "required": ["viewer"] }, { "required": ["step"] }, { "required": ["rev"] }] },
+        "then": {
+          "required": ["board", "opening", "viewer", "step", "rev"],
+          "properties": {
+            "ops": {
+              "items": {
+                "properties": { "method": { "enum": ["layout.translate", "object.delete", "object.create"] } },
+                "if": { "properties": { "method": { "const": "object.create" } } },
+                "then": { "properties": { "params": { "required": ["type"], "properties": { "type": { "const": "group" } } } } }
+              }
+            }
+          }
         },
         "additionalProperties": false
       },

@@ -4,8 +4,8 @@
 //! test, then carries its stdin and stdout to the test's host socket and back, like `nc -U -N`.
 
 use easl_desktop::{
-    Answer, Answers, BoardTarget, BoardUpdate, Edit, EditAction, EditOutcome, Follower, Frame,
-    Host, Link, OpenBoard, Relay, Scene, TransportError, answer_channel, follow_board,
+    Answer, Answers, BatchEdit, BoardTarget, BoardUpdate, Edit, EditAction, EditOutcome, Follower,
+    Frame, Host, Link, OpenBoard, Relay, Scene, TransportError, answer_channel, follow_board,
 };
 use serde_json::{Value, json};
 use smol::{
@@ -102,6 +102,10 @@ const TESTS: &[(&str, fn(&TcpListener))] = &[
     (
         "notes_are_created_saved_and_deleted_as_viewer_steps",
         notes_are_created_saved_and_deleted_as_viewer_steps,
+    ),
+    (
+        "batch_gestures_name_one_step_and_refresh_before_their_verdicts",
+        batch_gestures_name_one_step_and_refresh_before_their_verdicts,
     ),
     (
         "a_refused_create_names_its_opening_and_saves_again_in_the_reopened_one",
@@ -854,6 +858,19 @@ fn frame_edit(epoch: u64) -> Edit {
     )
 }
 
+fn batch_delete(epoch: u64) -> Edit {
+    stroke(
+        epoch,
+        1,
+        EditAction::Batch {
+            rev: 4,
+            edit: BatchEdit::Delete {
+                ids: vec!["obj_a".into(), "obj_b".into()],
+            },
+        },
+    )
+}
+
 async fn next_edit(
     updates: &Receiver<BoardUpdate>,
     expected_epoch: u64,
@@ -1129,6 +1146,101 @@ fn notes_are_created_saved_and_deleted_as_viewer_steps(listener: &TcpListener) {
     });
 }
 
+fn batch_gestures_name_one_step_and_refresh_before_their_verdicts(listener: &TcpListener) {
+    within_deadline(async {
+        let (updates, host, worker, mut peer, epoch) = start_editing(listener).await;
+        let ids = || vec!["obj_a".into(), "obj_b".into()];
+        let frame = json!({"x": 80.0, "y": 12.0, "w": 280.0, "h": 160.0});
+        let group = json!({
+            "id": "obj_g", "type": "group", "rev": 1, "frame": frame, "z": 1,
+            "props": {"title": "Group", "members": ids()}
+        });
+        let moved = json!({"obj_a": frame, "obj_b": frame});
+        let gestures = [
+            (
+                BatchEdit::Move {
+                    ids: ids(),
+                    dx: 14.,
+                    dy: -8.,
+                },
+                json!([{"method": "layout.translate", "params": {"ids": ids(), "dx": 14., "dy": -8.}}]),
+                json!([{"frames": moved}]),
+                EditOutcome::Updated,
+            ),
+            (
+                BatchEdit::Group { members: ids() },
+                json!([{"method": "object.create", "params": {
+                    "type": "group", "props": {"title": "Group", "members": ids()}
+                }}]),
+                json!([{"object": group}]),
+                EditOutcome::Created("obj_g".into()),
+            ),
+            (
+                BatchEdit::Delete {
+                    ids: vec!["obj_g".into()],
+                },
+                json!([{"method": "object.delete", "params": {"id": "obj_g"}}]),
+                json!([{}]),
+                EditOutcome::Deleted,
+            ),
+            (
+                BatchEdit::Delete { ids: ids() },
+                json!([
+                    {"method": "object.delete", "params": {"id": "obj_a"}},
+                    {"method": "object.delete", "params": {"id": "obj_b"}}
+                ]),
+                json!([{}, {}]),
+                EditOutcome::Deleted,
+            ),
+        ];
+        for (i, (edit, ops, results, outcome)) in gestures.into_iter().enumerate() {
+            let step = i as u64 + 1;
+            let rev = step + 3;
+            host.edit(stroke(epoch, step, EditAction::Batch { rev, edit }))
+                .unwrap();
+            peer.expect_edit(
+                "object.batch",
+                json!({
+                    "board": BOARD, "opening": "o1", "viewer": VIEWER, "step": step,
+                    "rev": rev, "ops": ops
+                }),
+            )
+            .await;
+            peer.edit_reply(json!({"results": results, "revision": rev + 1}))
+                .await;
+            peer.expect_get().await;
+            peer.edit_snapshot(BOARD, "o1", rev + 1, question("open", rev + 1))
+                .await;
+            assert_eq!(next_scene(&updates).await.revision, rev + 1);
+            assert_eq!(next_edit(&updates, epoch).await.unwrap(), outcome);
+        }
+
+        host.edit(batch_delete(epoch)).unwrap();
+        let request = read(&mut peer.wire).await;
+        assert_eq!(request["method"], "object.batch");
+        assert_eq!(request["params"]["opening"], "o1");
+        assert_eq!(request["params"]["rev"], 4);
+        peer.refuse(EDIT_ID, "conflict").await;
+        peer.expect_get().await;
+        peer.edit_snapshot(BOARD, "o2", 1, question("open", 2))
+            .await;
+        assert_ne!(next_scene(&updates).await.epoch, epoch);
+        assert!(matches!(
+            next_edit(&updates, epoch).await,
+            Err(TransportError::Server { code, .. }) if code == "conflict"
+        ));
+        host.edit(batch_delete(epoch)).unwrap();
+        assert!(matches!(
+            next_edit(&updates, epoch).await,
+            Err(TransportError::Unsent)
+        ));
+
+        drop(updates);
+        worker.await;
+        peer.expect_gone().await;
+    });
+}
+
 /// easld closed and reopened the board while a new note was on its way: the create named the
 /// opening it was composed in, so the host refused it, and the viewer read the reopened board
 /// before saying so. The same save from the old opening never goes; saved again in the new one,
@@ -1336,8 +1448,8 @@ fn an_in_flight_edit_is_reported_after_the_reopened_board(listener: &TcpListener
 fn a_disconnected_edit_is_unconfirmed_and_queued_edits_unsent(listener: &TcpListener) {
     within_deadline(async {
         let (updates, host, worker, mut peer, epoch) = start_editing(listener).await;
-        host.edit(frame_edit(epoch)).unwrap();
-        assert_eq!(read(&mut peer.wire).await["method"], "object.update");
+        host.edit(batch_delete(epoch)).unwrap();
+        assert_eq!(read(&mut peer.wire).await["method"], "object.batch");
         host.edit(stroke(epoch, 1, EditAction::Undo)).unwrap();
         let pid = peer.pid;
         drop(peer);

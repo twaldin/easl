@@ -583,7 +583,7 @@ impl Viewer {
             self.edits.notice = Some("Board editing is unavailable.".into());
             return;
         };
-        let Some(object) = self.selection.as_deref().and_then(|id| scene.object(id)) else {
+        let Some(object) = self.selection.single().and_then(|id| scene.object(id)) else {
             return;
         };
         let editor = match object.kind {
@@ -685,6 +685,13 @@ impl Viewer {
     /// created, and keeps its text, saying why, if the write did not land.
     pub(super) fn finish_edit(&mut self, finished: Finished) {
         match finished {
+            Finished::Grouped(id) => self.selection.select(&id),
+            Finished::Ungrouped(members) => {
+                self.selection = members;
+                if let Some(scene) = &self.scene {
+                    self.selection.install(scene);
+                }
+            }
             Finished::Edit => {}
             Finished::Saved(created) => {
                 if self
@@ -695,7 +702,7 @@ impl Viewer {
                     self.close_editor();
                 }
                 if let Some(id) = created {
-                    self.selection = Some(id);
+                    self.selection.select(&id);
                 }
             }
             Finished::Unsaved => {

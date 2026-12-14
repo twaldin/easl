@@ -635,9 +635,7 @@ impl Viewer {
         if let Some(frame) = object.drawable_frame() {
             focus(&mut self.camera, frame, viewport);
         }
-        if self.selection.as_ref() != Some(&object.id) {
-            self.selection = Some(object.id.clone());
-        }
+        self.selection.select(&object.id);
         self.find = None;
     }
 }

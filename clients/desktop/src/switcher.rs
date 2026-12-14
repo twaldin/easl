@@ -330,7 +330,7 @@ impl Viewer {
         if let Some(scene) = self.scene.take() {
             self.cameras.insert(scene.board, self.camera);
         }
-        self.selection = None;
+        self.selection.clear();
         // What Find lists and what the inspector shows are the board's that the viewer leaves.
         self.find = None;
         self.inspector = None;

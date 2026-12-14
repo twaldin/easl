@@ -227,9 +227,6 @@ func RunScenario(s Scenario, o Options) ([]Record, error) {
 			if step.Call == "board.history" {
 				dropClientEntries(params, resp)
 			}
-			if step.Call == "board.get" {
-				dropOpening(resp)
-			}
 			if err := keep(resp, step.Keep, vars); err != nil {
 				return nil, fmt.Errorf("step %d (%s): %w", i, step.Label(), err)
 			}
@@ -376,11 +373,13 @@ func (r rawRecord) normalized(norm *normalizer, scenarioIgnore map[string]string
 		rec.Request = norm.value(r.request, "", false)
 	}
 	if r.response != nil {
-		resp := map[string]any{}
-		for k, v := range r.response {
-			resp[k] = v
+		resp := norm.value(r.response, "", false).(map[string]any)
+		if r.step.Call == "board.get" {
+			// Saved results retain easld's opening for templates, but it varies by run.
+			result, _ := resp["result"].(map[string]any)
+			delete(result, "opening")
 		}
-		rec.Response = norm.value(resp, "", false)
+		rec.Response = resp
 	}
 	for _, e := range r.events {
 		rec.Events = append(rec.Events, norm.value(e, "", false))
@@ -719,15 +718,6 @@ func keep(resp map[string]any, rules map[string]map[string]any, vars map[string]
 		m[parts[len(parts)-1]] = kept
 	}
 	return nil
-}
-
-// dropOpening leaves out board.get's `opening`: easld's alone (the Mac app, which the suite is
-// recorded on, reports none), and a new value each time easld opens the board, so no answer to
-// compare. easld's own tests check it.
-func dropOpening(resp map[string]any) {
-	if result, _ := resp["result"].(map[string]any); result != nil {
-		delete(result, "opening")
-	}
 }
 
 // clientKinds are activity entries the Mac client causes on its own schedule: where the user's

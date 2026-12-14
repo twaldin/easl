@@ -1,0 +1,24 @@
+{
+  "description": "Both hosts refuse a partial object.batch scope without deleting anything, advancing the board revision, or publishing events.",
+  "ignore": { "response.error.message": "Mac refuses any scope fields; easld requires the full scope." },
+  "steps": [
+    {
+      "call": "object.create",
+      "params": { "board": "{{board}}", "type": "shape", "props": { "kind": "rect" }, "frame": { "x": 0, "y": 0, "w": 160, "h": 100 } },
+      "save": "shape"
+    },
+    { "call": "board.get", "params": { "board": "{{board}}" }, "save": "before" },
+    {
+      "call": "object.batch",
+      "params": {
+        "board": "{{board}}", "viewer": "vw_multiselect1",
+        "ops": [{ "method": "object.delete", "params": { "id": "{{shape.object.id}}" } }]
+      },
+      "expect": { "response.error.code": "invalid_params", "eventCount": 0 }
+    },
+    {
+      "call": "board.get", "params": { "board": "{{board}}" },
+      "expect": { "response.result.revision": "{{before.revision}}", "response.result.objects": "{{before.objects}}", "eventCount": 0 }
+    }
+  ]
+}

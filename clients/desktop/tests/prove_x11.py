@@ -8043,6 +8043,307 @@ def prove_notes(box, viewer, easld, receipt, save):
             run.window.quit()
 
 
+MULTI_LEFT, MULTI_RIGHT, MULTI_TERMINAL = "obj_multi_left", "obj_multi_right", "obj_multi_terminal"
+MULTI_FRAMES = ((120, 110, 124, 100), (296, 144, 128, 96), (560, 116, 144, 110))
+MULTI_CARDS = [
+    card(MULTI_LEFT, "note", MULTI_FRAMES[0], 2, 1, title="Left", markdown="Keep this text"),
+    card(MULTI_RIGHT, "note", MULTI_FRAMES[1], 3, 1, title="Right", markdown="Keep this too"),
+    card(MULTI_TERMINAL, "terminal", MULTI_FRAMES[2], 4, 1, title="Protected"),
+    card("obj_fit_origin", "note", (0, 0, 40, 40), 2, 1, title="Fit origin"),
+    card("obj_fit_extent", "note", (760, 480, 40, 40), 2, 1, title="Fit extent"),
+]
+
+
+def prove_multiselect_socket(run, wire):
+    def layout(snapshot):
+        return {o["id"]: (tuple(o["frame"][axis] for axis in "xywh"), o["type"], o["props"])
+                for o in snapshot["objects"]}
+
+    def translated_layout(scene, ids, delta):
+        return {id: (translated(rect, delta) if id in ids else rect, kind, props)
+                for id, (rect, kind, props) in scene.items()}
+
+    def click(rect, shift=False):
+        chord = ("keydown", "Shift_L", "click", 1, "keyup", "Shift_L") if shift else ("click", 1)
+        run.mouse(run.point(rect, 22, 48), *chord)
+
+    def rings(label, scene, *selected):
+        def check(image):
+            require(not scrimmed(run.window, image), "a modal is open")
+            samples = {}
+            for id, ((x, y, w, h), _, _) in scene.items():
+                x, y = run.point((x, y), 0, 0)
+                # Sample each edge away from corners, handles, and any members inside a group's frame.
+                across = range(x + w // 4, x + w // 4 + 8)
+                down = range(y + h // 4, y + h // 4 + 8)
+                edges = [
+                    max(sum(match(image.getpixel((col, row)), "selected") for col in across)
+                        for row in range(edge - 2, edge + 3)) for edge in (y, y + h)
+                ] + [
+                    max(sum(match(image.getpixel((col, row)), "selected") for row in down)
+                        for col in range(edge - 2, edge + 3)) for edge in (x, x + w)
+                ]
+                require(all(n >= 7 if id in selected else n == 0 for n in edges),
+                        f"{label}: {id} has accent on {edges} of 8 pixels per edge, expected selection {selected}")
+                samples[id] = edges
+            return dict(selected=selected, ring_pixels=samples)
+
+        return frame(run.window, run.receipt, f"multiselect-{label}", check, run.started)
+
+    current = run.snapshot()
+    require(current.get("opening"), "the multiselect fixture has no named opening")
+    original = layout(current)
+    left, right, terminal = MULTI_FRAMES
+    members = (MULTI_LEFT, MULTI_RIGHT)
+    run.look("multiselect-fit", left, selected=False)
+    run.unchanged("initial fit", current)
+    perf = run.detail["perf"] = dict(ui_budget_ms=50, ui_ms={}, idle=idle(run.proc.pid))
+    run.detail["initial"] = dict(fields(current), opening=current["opening"])
+
+    def measured(label, action, check):
+        start = ui_cpu_ms(run.proc.pid)
+        action()
+        result = check()
+        spent = ui_cpu_ms(run.proc.pid) - start
+        perf["ui_ms"][label] = round(spent, 3)
+        require(spent < perf["ui_budget_ms"], f"{label} used {spent:.1f} ms of viewer UI CPU")
+        return result
+
+    def resting(label):
+        sample = perf[label] = idle(run.proc.pid)
+        baseline = perf["idle"]
+        require(sample["cpu_ms"] <= baseline["cpu_ms"] + IDLE_SLACK_MS
+                and sample["slices"] <= 2 * baseline["slices"] + IDLE_SLACK_SLICES,
+                f"{label}: {sample} at idle, against {baseline} before selection")
+
+    def persisted(label, expected):
+        nonlocal current
+
+        def probe():
+            after = run.snapshot()
+            require(after["opening"] == current["opening"] and after["revision"] == current["revision"] + 1,
+                    f"{label}: expected one board revision after {current['revision']}, got {after['revision']}")
+            seen = layout(after)
+            require(seen.keys() == expected.keys() and all(
+                seen[id][1:] == (kind, props) and all(abs(got - want) < 0.05 for got, want in zip(seen[id][0], rect))
+                for id, (rect, kind, props) in expected.items()), f"{label}: host holds {seen}, expected {expected}")
+            return after
+
+        current = until(label, run.proc, probe)
+        run.detail["checkpoints"][label] = dict(fields(current), opening=current["opening"], writes=run.count)
+
+    def op(method, **params):
+        return dict(method=method, params=params)
+
+    def ordered(ops):
+        return sorted(ops, key=lambda o: (o["method"], o["params"].get("id", "")))
+
+    def batch(label, action, *expected):
+        def ack():
+            nonlocal last
+            request = run.sent("object.batch")
+            p = request["params"]
+            require(p.keys() == {"board", "opening", "rev", "viewer", "step", "ops"}
+                    and p["board"] == run.board and p["opening"] == current["opening"]
+                    and type(p["rev"]) is int and p["rev"] == current["revision"]
+                    and isinstance(p["viewer"], str) and p["viewer"]
+                    and type(p["step"]) is int and p["step"] > 0
+                    and (last is None or (last["viewer"] == p["viewer"] and last["step"] < p["step"])),
+                    f"{label}: wrong batch scope {request}")
+            normalized = []
+            for operation in p["ops"]:
+                q = operation["params"]
+                if operation["method"] == "layout.translate":
+                    # Fit can be just below 100% even when the footer rounds it to 100%.
+                    operation = dict(operation, params=dict(q, ids=sorted(q["ids"]),
+                                                            dx=round(q["dx"], 2), dy=round(q["dy"], 2)))
+                elif operation["method"] == "object.create":
+                    props = q["props"]
+                    operation = dict(operation, params=dict(q, props=dict(props, members=sorted(props["members"]))))
+                normalized.append(operation)
+            require(ordered(normalized) == ordered(expected), f"{label}: wrong batch ops {p['ops']}")
+
+            request_index = next(i for i, (_, kind, payload) in enumerate(wire.records())
+                                 if kind == "request" and payload is request)
+
+            def response():
+                replies = [p for _, kind, p in wire.records()[request_index + 1:]
+                           if kind == "reply" and p["id"] == request["id"]]
+                require(len(replies) == 1, f"{label}: no batch reply")
+                return replies[0]
+
+            reply = until(label, run.proc, response)
+            require(reply.get("ok") is True, f"{label}: host refused the batch: {reply}")
+            result = reply["result"]
+            require(result.keys() == {"results", "revision"} and len(result["results"]) == len(expected)
+                    and result["revision"] == current["revision"] + 1, f"{label}: unexpected batch result {result}")
+            last = p
+            return p, result["results"]
+
+        return measured(label, action, ack)
+
+    def painted(label, samples):
+        def check(image):
+            for point, color in samples:
+                rgb = image.getpixel(point)
+                require(match(rgb, color), f"{label}: at {point} got {rgb}, expected {color}")
+            return dict(samples=samples)
+
+        frame(run.window, run.receipt, f"multiselect-{label}", check, run.started)
+
+    def note_pixels(scene, color="body", trailing=False):
+        return [(run.point(rect, rect[2] - 8 if trailing else 8, rect[3] - 16), color)
+                for rect in (scene[id][0] for id in members)]
+
+    def replay(label, action, step, scene, samples):
+        def finish():
+            run.replay(action, step)
+            persisted(label, scene)
+            painted(label.replace(" ", "-"), samples)
+
+        measured(label, lambda: run.act("key", "ctrl+z" if action == "undo" else "ctrl+shift+z"), finish)
+        run.unchanged(label + " settles", current)
+
+    start = run.point((100, 76), 0, 0)
+    end = run.point((376, 224), 0, 0)
+
+    def marquee(image):
+        x, y = start
+        line = [image.getpixel((i, py)) for py in range(y - 2, y + 3) for i in range(x + 8, x + 88)]
+        require(all(max(rgb) - min(rgb) <= 2 for rgb in line) and sum(min(rgb) >= 32 for rgb in line) >= 40,
+                "drag on empty canvas did not draw a neutral marquee edge")
+        return dict(start=start, end=end)
+
+    last = None
+    run.mouse(start, "mousedown", 1)
+    measured("marquee preview", lambda: run.mouse(end),
+             lambda: frame(run.window, run.receipt, "multiselect-marquee", marquee, run.started))
+    run.unchanged("marquee preview", current)
+    resting("marquee_idle")
+    measured("marquee release", lambda: run.act("mouseup", 1), lambda: rings("marquee-rings", original, *members))
+    measured("shift removes", lambda: click(right, shift=True), lambda: rings("shift-off", original, MULTI_LEFT))
+    measured("shift adds", lambda: click(right, shift=True), lambda: rings("shift-on", original, *members))
+
+    def summary(image):
+        require(scrimmed(run.window, image), "Enter did not open the selection summary")
+        return dict(open=True)
+
+    run.act("key", "Return")
+    frame(run.window, run.receipt, "multiselect-inspector", summary, run.started)
+    run.act("key", "Delete")
+    run.unchanged("selection inspector is read-only", current)
+    run.act("key", "Escape")
+    rings("inspector-escape-keeps-selection", original, *members)
+
+    click(left)
+    rings("plain-click-replaces-selection", original, MULTI_LEFT)
+    click(right, shift=True)
+    rings("both-selected-before-escape", original, *members)
+    run.act("key", "Escape")
+    rings("escape-clears-multi-selection", original)
+    run.mouse(start, "mousedown", 1, "mousemove", "--window", run.window.id, *end, "mouseup", 1)
+    rings("reselect-with-marquee", original, *members)
+    run.unchanged("marquee and Shift selection", current)
+
+    delta = (40, 36)
+    moved = translated_layout(original, members, delta)
+    run.mouse(run.point(left, 22, 48), "mousedown", 1)
+    measured("move preview", lambda: run.mouse(run.point(moved[MULTI_LEFT][0], 22, 48)),
+             lambda: rings("move-preview", moved, *members))
+    run.unchanged("move preview", current)
+    resting("move_idle")
+    move, _ = batch("batch move", lambda: run.act("mouseup", 1),
+                    op("layout.translate", ids=sorted(members), dx=delta[0], dy=delta[1]))
+    persisted("batch move", moved)
+    rings("move-committed", moved, *members)
+    replay("undo batch move", "undo", move, original, note_pixels(original))
+    replay("redo batch move", "redo", move, moved, note_pixels(moved, trailing=True))
+
+    left, right = (moved[id][0] for id in members)
+    click(left)
+    rings("left-selected-before-group", moved, MULTI_LEFT)
+    click(right, shift=True)
+    rings("members-before-group", moved, *members)
+    props = dict(title="Group", members=sorted(members))
+    group_step, results = batch("group", lambda: run.act("key", "ctrl+g"), op("object.create", type="group", props=props))
+    group = results[0]["object"]["id"]
+    group_rect = (136, 90, 352, 210)
+    grouped = dict(moved)
+    grouped[group] = (group_rect, "group", results[0]["object"]["props"])
+    require(grouped[group][2]["title"] == "Group" and sorted(grouped[group][2]["members"]) == sorted(members),
+            f"host did not create Group with both members: {results}")
+    persisted("group", grouped)
+    rings("group-selected", grouped, group)
+    group_pixel = run.point(group_rect, 8, 40)
+    replay("undo group", "undo", group_step, moved, [(group_pixel, "background")])
+    replay("redo group", "redo", group_step, grouped, [(group_pixel, "group")])
+
+    header = run.point(group_rect, 22, 16)
+    run.mouse(header, "click", 1)
+    click(left, shift=True)
+    rings("group-and-member-selected", grouped, group, MULTI_LEFT)
+    delta = (24, 24)
+    deduped = translated_layout(grouped, (*members, group), delta)
+    dedup, _ = batch("group and member move", lambda: run.drag(run.point(left, 22, 48), *delta),
+                     op("layout.translate", ids=sorted((group, MULTI_LEFT)), dx=delta[0], dy=delta[1]))
+    persisted("group and member move", deduped)
+    painted("group-and-member-move-committed", note_pixels(deduped, trailing=True)
+            + [(run.point(deduped[group][0], group_rect[2] - 8, 40), "group")])
+    replay("undo group and member move", "undo", dedup, grouped, note_pixels(grouped) + [(group_pixel, "group")])
+
+    run.mouse(header, "click", 1)
+    rings("group-before-ungroup", grouped, group)
+    ungroup, _ = batch("ungroup", lambda: run.act("key", "ctrl+shift+g"), op("object.delete", id=group))
+    persisted("ungroup", moved)
+    rings("former-members-selected", moved, *members)
+    run.mouse(start, "click", 1)
+    rings("empty-click-clears-selection", moved)
+    run.unchanged("empty click", current)
+    replay("undo ungroup", "undo", ungroup, grouped, [(group_pixel, "group")])
+    replay("redo ungroup", "redo", ungroup, moved, [(group_pixel, "background")])
+
+    click(left)
+    click(right, shift=True)
+    click(terminal, shift=True)
+    rings("notes-and-terminal-selected", moved, *members, MULTI_TERMINAL)
+    delete, _ = batch("batch delete", lambda: run.act("key", "Delete"),
+                      *(op("object.delete", id=id) for id in members))
+    survivors = {id: row for id, row in moved.items() if id not in members}
+    persisted("batch delete", survivors)
+    empty_pixels = note_pixels(moved, color="background")
+    painted("batch-delete-committed", empty_pixels)
+    replay("undo batch delete", "undo", delete, moved, note_pixels(moved))
+    replay("redo batch delete", "redo", delete, survivors, empty_pixels)
+    click(terminal)
+    rings("protected-terminal-remains", survivors, MULTI_TERMINAL)
+    run.act("key", "Delete")
+    run.unchanged("terminal alone cannot be deleted", current)
+
+
+def prove_multiselect(box, viewer, easld, receipt, save):
+    root = box.scratch / "multi-board"
+    root.mkdir()
+    board = seed(box.home, root, MULTI_CARDS)
+    box.identities[board] = "<multi-board>"
+    endpoint, proxy = (box.scratch / name for name in ("multi-host.sock", "multi.sock"))
+    with ExitStack() as stack:
+        stack.enter_context(box.daemon("multi-easld", easld, endpoint))
+        require(rpc(endpoint, "board.open", root=str(root))["board"] == board, "easld did not open the multiselect board")
+        display, env = software_display(box, stack)
+        wire = LiveWire(proxy, endpoint).start(box, stack)
+        with box.child("multi-viewer", viewer, "--socket", proxy, "--board", board, env=env) as (proc, _):
+            run = CanvasEdits("socket", receipt, Window(box, display, proc), endpoint, board,
+                              lambda: [p for _, kind, p in wire.records() if kind == "request"], section="multiselect")
+            try:
+                prove_multiselect_socket(run, wire)
+                run.window.quit()
+            finally:
+                writes = run.detail["writes"] = run.writes()
+                ids = {req["id"] for req in writes}
+                run.detail["replies"] = [p for _, kind, p in wire.records() if kind == "reply" and p["id"] in ids]
+                save()
+
+
 def run_capture_set(args):
     box = None
     try:
@@ -8129,6 +8430,8 @@ def run():
                        help="move and resize canvas objects, and undo and redo, over a socket and over --ssh")
     modes.add_argument("--notes", action="store_true",
                        help="create, edit and delete notes, and undo and redo, over a socket and over --ssh")
+    modes.add_argument("--multiselect", action="store_true",
+                       help="replay marquee, batch move and delete, and group and ungroup against a private easld")
     parser.add_argument("--answer-case", action="append", choices=list(ANSWER_CASES),
                         help="with --answer, run only this case, in its own host and viewer; repeatable")
     parser.add_argument("--scratch-parent", type=Path, default=Path("/tmp"),
@@ -8160,6 +8463,10 @@ def run():
     if args.notes:
         record(args, prove_notes, "note create, edit, delete, undo and redo journeys",
                {"ok": False, "frames": {}, "notes": {}}, "receipt.json")
+        return
+    if args.multiselect:
+        record(args, prove_multiselect, "multiselect, batch editing and groups journey",
+               {"ok": False, "frames": {}, "multiselect": {}}, "receipt.json")
         return
     if args.answer:
         def answers(*proof):

@@ -1,0 +1,98 @@
+{
+  "description": "easld only. A viewer scopes multi-move, group, ungroup, and multi-delete to the board opening and revision it read. One undo restores both deleted tiles.",
+  "ignore": { "request.opening": "Each run sends its own opening from board.get." },
+  "unordered": { "events": "A gesture publishes its changes together; tile events have no required order." },
+  "steps": [
+    {
+      "call": "object.create",
+      "params": { "board": "{{board}}", "type": "shape", "props": { "kind": "rect" }, "frame": { "x": 0, "y": 0, "w": 160, "h": 100 } },
+      "save": "a"
+    },
+    {
+      "call": "object.create",
+      "params": { "board": "{{board}}", "type": "shape", "props": { "kind": "rect" }, "frame": { "x": 400, "y": 0, "w": 160, "h": 100 } },
+      "save": "b"
+    },
+    { "call": "board.get", "params": { "board": "{{board}}" }, "save": "start" },
+    {
+      "call": "object.batch",
+      "params": {
+        "board": "{{board}}", "opening": "{{start.opening}}", "viewer": "vw_multiselect1", "step": 1, "rev": "{{start.revision}}",
+        "ops": [{ "method": "layout.translate", "params": { "ids": ["{{a.object.id}}", "{{b.object.id}}"], "dx": 100, "dy": 50 } }]
+      },
+      "save": "move",
+      "expect": { "response.ok": true }
+    },
+    {
+      "call": "board.get", "params": { "board": "{{board}}" }, "save": "moved",
+      "expect": { "response.result.revision": "{{move.revision}}" }
+    },
+    {
+      "call": "object.batch",
+      "params": {
+        "board": "{{board}}", "opening": "{{moved.opening}}", "viewer": "vw_multiselect1", "step": 2, "rev": "{{moved.revision}}",
+        "ops": [{ "method": "object.create", "params": { "type": "group", "props": { "title": "Group", "members": ["{{a.object.id}}", "{{b.object.id}}"] } } }]
+      },
+      "save": "group",
+      "expect": { "response.result.results.0.object.type": "group", "response.result.results.0.object.props.members": ["{{a.object.id}}", "{{b.object.id}}"] }
+    },
+    {
+      "call": "board.get", "params": { "board": "{{board}}" }, "save": "grouped",
+      "expect": { "response.result.revision": "{{group.revision}}" }
+    },
+    {
+      "call": "object.batch",
+      "params": {
+        "board": "{{board}}", "opening": "{{grouped.opening}}", "viewer": "vw_multiselect1", "step": 3, "rev": "{{grouped.revision}}",
+        "ops": [{ "method": "object.delete", "params": { "id": "{{group.results.0.object.id}}" } }]
+      },
+      "save": "ungroup",
+      "expect": { "response.ok": true }
+    },
+    {
+      "call": "object.get", "params": { "id": "{{group.results.0.object.id}}" },
+      "expect": { "response.error.code": "not_found" }
+    },
+    {
+      "call": "object.get", "params": { "id": "{{a.object.id}}" },
+      "expect": { "response.result.object.frame": { "x": 100, "y": 50, "w": 160, "h": 100 } }
+    },
+    {
+      "call": "object.get", "params": { "id": "{{b.object.id}}" },
+      "expect": { "response.result.object.frame": { "x": 500, "y": 50, "w": 160, "h": 100 } }
+    },
+    {
+      "call": "board.get", "params": { "board": "{{board}}" }, "save": "ungrouped",
+      "expect": { "response.result.revision": "{{ungroup.revision}}" }
+    },
+    {
+      "call": "object.batch",
+      "params": {
+        "board": "{{board}}", "opening": "{{ungrouped.opening}}", "viewer": "vw_multiselect1", "step": 4, "rev": "{{ungrouped.revision}}",
+        "ops": [
+          { "method": "object.delete", "params": { "id": "{{a.object.id}}" } },
+          { "method": "object.delete", "params": { "id": "{{b.object.id}}" } }
+        ]
+      },
+      "save": "delete",
+      "expect": { "response.ok": true }
+    },
+    {
+      "call": "board.get", "params": { "board": "{{board}}" },
+      "expect": { "response.result.revision": "{{delete.revision}}", "response.result.objects": [] }
+    },
+    {
+      "call": "board.undo", "params": { "board": "{{board}}", "viewer": "vw_multiselect1", "step": 4 },
+      "unordered": { "response.result.changed": "Undo restores both tiles; the ids form a set." },
+      "expect": { "response.result.step": 4, "response.result.kept": [] }
+    },
+    {
+      "call": "object.get", "params": { "id": "{{a.object.id}}" },
+      "expect": { "response.result.object.frame": { "x": 100, "y": 50, "w": 160, "h": 100 } }
+    },
+    {
+      "call": "object.get", "params": { "id": "{{b.object.id}}" },
+      "expect": { "response.result.object.frame": { "x": 500, "y": 50, "w": 160, "h": 100 } }
+    }
+  ]
+}

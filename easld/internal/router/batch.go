@@ -2,6 +2,7 @@ package router
 
 import (
 	"errors"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -107,6 +108,40 @@ func (s *batchState) advance(method string, p map[string]any, size *fit, index i
 	return nil
 }
 
+type batchEdit struct {
+	viewer   *board.ViewerEdit
+	revision float64
+}
+
+func parseBatchEdit(p map[string]any) (batchEdit, error) {
+	_, opening := p["opening"]
+	_, viewer := p["viewer"]
+	_, step := p["step"]
+	_, revision := p["rev"]
+	if !opening && !viewer && !step && !revision {
+		return batchEdit{}, nil
+	}
+	if _, named := p["board"].(string); !named || !opening || !viewer || !step || !revision {
+		return batchEdit{}, invalid("a scoped batch needs board, opening, viewer, step, and rev")
+	}
+	edit, err := board.ParseViewerEdit(p)
+	if err != nil {
+		return batchEdit{}, err
+	}
+	rev, ok := num(p, "rev")
+	if !ok || rev < 0 || rev != math.Trunc(rev) || math.IsInf(rev, 1) {
+		return batchEdit{}, invalid("rev must be a non-negative integer")
+	}
+	return batchEdit{viewer: edit, revision: rev}, nil
+}
+
+func (e batchEdit) checkRevision(b *board.Board) error {
+	if rev := b.Revision(); float64(rev) != e.revision {
+		return board.Conflict("board %s has revision %d, not %g: read it again", b.ID(), rev, e.revision)
+	}
+	return nil
+}
+
 // batch is object.batch: every op applies or none does, as one board revision, and as one API
 // write (Board.Sending) replying to request rid: refused, with nothing changed, should it leave
 // an object or the board too long for object.get or board.get to send, or its reply too long to
@@ -116,9 +151,19 @@ func (r *Router) batch(rid any, p map[string]any, from Conn) (any, error) {
 	if !ok || len(ops) == 0 {
 		return nil, invalid("ops must be a non-empty array")
 	}
+	edit, err := parseBatchEdit(p)
+	if err != nil {
+		return nil, err
+	}
 	b, err := r.boardOf(p)
 	if err != nil {
 		return nil, err
+	}
+	scoped := edit.viewer != nil
+	if scoped {
+		if err := edit.checkRevision(b); err != nil {
+			return nil, err
+		}
 	}
 	// The params that name the batch's board, for an object an op wrote.
 	scope := map[string]any{"board": b.ID()}
@@ -162,6 +207,17 @@ func (r *Router) batch(rid any, p map[string]any, from Conn) (any, error) {
 			return nil, invalid("op %d: method must be one of %s", index, strings.Join(batchMethods, ", "))
 		}
 		var params map[string]any
+		if scoped {
+			switch method {
+			case "layout.translate", "object.delete":
+			case "object.create":
+				if asMap(asMap(op)["params"])["type"] != string(model.Group) {
+					return nil, labelled(invalid("a scoped batch can only create groups"), index, method)
+				}
+			default:
+				return nil, labelled(invalid("a scoped batch only accepts layout.translate, object.delete, and object.create of groups"), index, method)
+			}
+		}
 		err := func() error {
 			opParams, present := asMap(op)["params"]
 			if !present || opParams == nil {
@@ -284,15 +340,33 @@ func (r *Router) batch(rid any, p map[string]any, from Conn) (any, error) {
 			}
 		}
 	}
-	if err := checkBatchTerminalExpiry(b, resolvedOps, names); err != nil {
-		return nil, err
+	var pre overlapsBefore
+	send := b.Sending
+	if !scoped {
+		if err := checkBatchTerminalExpiry(b, resolvedOps, names); err != nil {
+			return nil, err
+		}
+		pre = overlapsBeforeBatch(b.Objects())
+	} else {
+		send = b.SendingOrRollback
 	}
-	pre := overlapsBeforeBatch(b.Objects())
 	var results []map[string]any
 	var reply map[string]any
-	err = b.Sending(func() error {
-		var err error
-		if results, err = r.batchOps(b, resolvedOps, upserts, names, sizes, pre, prepared, from); err != nil {
+	err = send(func() error {
+		if scoped {
+			// A fit can release the registry lock. Check the opening and revision at commit.
+			if current, ok := r.reg.Board(stringOf(p["board"])); !ok || current != b {
+				return board.Conflict("board %s closed or reopened while the batch was prepared: read it again", b.ID())
+			}
+			if err := edit.checkRevision(b); err != nil {
+				return err
+			}
+		}
+		if err := b.AsViewerEdit(edit.viewer, func() error {
+			var err error
+			results, err = r.batchOps(b, resolvedOps, upserts, names, sizes, pre, prepared, from, scoped)
+			return err
+		}); err != nil {
 			return err
 		}
 		reply = r.batchReply(b, scope, results, sizes)
@@ -316,10 +390,13 @@ func (r *Router) batch(rid any, p map[string]any, from Conn) (any, error) {
 }
 
 // batchOps applies a batch's resolved ops to b as one step (Board.Atomically): each op's result.
-func (r *Router) batchOps(b *board.Board, resolvedOps []map[string]any, upserts map[int]upsertPlan, names []string, sizes []*fit, pre overlapsBefore, prepared func(any) map[string]any, from Conn) ([]map[string]any, error) {
+func (r *Router) batchOps(b *board.Board, resolvedOps []map[string]any, upserts map[int]upsertPlan, names []string, sizes []*fit, pre overlapsBefore, prepared func(any) map[string]any, from Conn, scoped bool) ([]map[string]any, error) {
 	var results []map[string]any
 	err := b.Atomically(func() error {
-		last := map[string]geomOp{}
+		var last map[string]geomOp
+		if !scoped {
+			last = map[string]geomOp{}
+		}
 		for index, op := range resolvedOps {
 			method := op["method"].(string)
 			err := func() error {
@@ -375,6 +452,9 @@ func (r *Router) batchOps(b *board.Board, resolvedOps []map[string]any, upserts 
 						return board.NotFound("object %s on board %s", id, b.ID())
 					}
 				}
+				if scoped && method == "object.delete" && b.Objects()[stringOf(params["id"])].Type == model.Terminal {
+					return invalid("a scoped batch cannot delete terminals")
+				}
 				fitted, err := r.fitted(method, params, sizes[index])
 				if err != nil {
 					return err
@@ -388,6 +468,9 @@ func (r *Router) batchOps(b *board.Board, resolvedOps []map[string]any, upserts 
 					result["created"] = method == "object.create"
 				}
 				results = append(results, result)
+				if scoped {
+					return nil
+				}
 				if frames, ok := result["frames"].(map[string]any); ok {
 					for id := range frames {
 						last[id] = geomOp{index: index, hold: true}
@@ -409,6 +492,9 @@ func (r *Router) batchOps(b *board.Board, resolvedOps []map[string]any, upserts 
 			if err != nil {
 				return labelled(err, index, names[index])
 			}
+		}
+		if scoped {
+			return nil
 		}
 		return r.settleOverlaps(b, results, last, pre)
 	})
