@@ -325,6 +325,8 @@ impl Viewer {
             cx.notify();
             return;
         };
+        self.edits.notice = None;
+        self.reset_edits("Board switched");
         if let Some(scene) = self.scene.take() {
             self.cameras.insert(scene.board, self.camera);
         }

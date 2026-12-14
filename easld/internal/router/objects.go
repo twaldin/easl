@@ -500,6 +500,13 @@ func (r *Router) update(p map[string]any) (any, error) {
 	if err := b.AsViewerEdit(edit, func() error {
 		var err error
 		o, err = writeInGroup(b, group, caller, func() (model.Object, error) {
+			if current.Type == model.Group {
+				if edit != nil && frame != nil && !hasProps && z == nil && group == "" && len(expiry) == 0 &&
+					frame.W == current.Frame.W && frame.H == current.Frame.H && (frame.X != current.Frame.X || frame.Y != current.Frame.Y) {
+					return b.MoveGroup(current, rev, *frame, caller)
+				}
+				frame = nil
+			}
 			return b.Update(id, rev, frame, z, written, caller, "", expiry...)
 		})
 		return err

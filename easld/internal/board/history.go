@@ -21,10 +21,11 @@ type placedMention struct {
 }
 
 type change struct {
-	kind     changeKind
-	object   model.Object // created/deleted; updated: after
-	before   model.Object // updated
-	unstaged []placedMention
+	kind               changeKind
+	object             model.Object // created/deleted; updated: after
+	before             model.Object // updated
+	unstaged           []placedMention
+	explicitGroupFrame bool
 }
 
 var terminalBookkeeping = map[string]bool{"lifecycle": true, "agent": true, "title": true}

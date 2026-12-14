@@ -870,9 +870,9 @@ func (b *Board) Create(typ model.ObjectType, props map[string]any, frame *model.
 	return o, nil
 }
 
-// Update patches an object (Board.update); a group's frame is never taken from frame. actor
-// credits the activity log entry to someone other than the caller ("" for the caller); the
-// system's writes are never recorded.
+// Update patches an object (Board.update); a group with visible members derives its frame.
+// actor credits the activity log entry to someone other than the caller ("" for the caller);
+// the system's writes are never recorded.
 func (b *Board) Update(id string, rev *int, frame *model.Frame, z *float64, props map[string]any, caller string, actor Actor, expiry ...Expiry) (model.Object, error) {
 	return b.update(id, rev, frame, z, props, caller, actor, false, expiry...)
 }
@@ -961,6 +961,16 @@ func (b *Board) commitBookkeeping(before model.Object, props map[string]any) {
 	b.emitObject(EventObjectUpdated, o)
 }
 
+func checkWriteRevision(o model.Object, rev *int) error {
+	if rev != nil && *rev != o.Rev {
+		return Conflict("object %s is at rev %d, not %d", o.ID, o.Rev, *rev)
+	}
+	if o.Rev >= model.MaxRevision {
+		return Conflict("object %s is at rev %d, the last a board file holds exactly: it takes no further write", o.ID, o.Rev)
+	}
+	return nil
+}
+
 // write is update, re-bounding the groups that contain the object in the same step. refitting
 // holds the groups already being re-bounded; cause marks a cascade of another change.
 func (b *Board) write(id string, rev *int, frame *model.Frame, z *float64, props map[string]any, caller string, actor Actor, cause string, refitting map[string]bool, observedURL bool, expiry ...Expiry) (model.Object, error) {
@@ -968,13 +978,8 @@ func (b *Board) write(id string, rev *int, frame *model.Frame, z *float64, props
 	if err != nil {
 		return before, err
 	}
-	if rev != nil && *rev != before.Rev {
-		return before, Conflict("object %s is at rev %d, not %d", id, before.Rev, *rev)
-	}
-	// The rev the write would give it must be one a board file holds exactly (model.MaxRevision),
-	// as must every rev a reply or object.get reports.
-	if before.Rev >= model.MaxRevision {
-		return before, Conflict("object %s is at rev %d, the last a board file holds exactly: it takes no further write", id, before.Rev)
+	if err := checkWriteRevision(before, rev); err != nil {
+		return before, err
 	}
 	if err := b.CheckKey(props, id); err != nil {
 		return before, err
@@ -1016,7 +1021,8 @@ func (b *Board) write(id string, rev *int, frame *model.Frame, z *float64, props
 			return before, InvalidParams("terminal %s runs on %s: a terminal's host can't change (create a terminal on %s instead)", id, hostName(was), hostName(now))
 		}
 	}
-	if fitted, ok := b.fittedFrame(o); ok {
+	fitted, fits := b.fittedFrame(o)
+	if fits {
 		// A group around members that reach past the float range has no frame a board file
 		// holds. The write that would give it one is refused: a member joining fails with it, and
 		// a member's own move (refitGroups) leaves the group the frame it had.
@@ -1053,7 +1059,8 @@ func (b *Board) write(id string, rev *int, frame *model.Frame, z *float64, props
 	b.commit(o)
 	b.measuredWrite(before, o, prev, known, props, setsItself[o.Type]...)
 	b.countWrite(caller, cause)
-	b.history.record(change{kind: changeUpdated, before: before, object: o})
+	b.history.record(change{kind: changeUpdated, before: before, object: o,
+		explicitGroupFrame: o.Type == model.Group && frame != nil && fitted.H == 0 && before.Frame != o.Frame})
 	if changes, ok := Changes(before, o); ok {
 		b.log(KindUpdated, o, credited, Describe(o)+": "+changes, cause, &before)
 	}

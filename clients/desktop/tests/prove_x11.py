@@ -1793,14 +1793,16 @@ def prove_live(box, display, viewer, easld, endpoint, daemon, manifest, receipt)
                 points.extend(((x + width // 2, y + height // 2), "background") for y in gaps)
                 if tile_y is not None:
                     mid_x, mid_y = x + width // 2, tile_y + height // 2
+                    side_y = mid_y + 8 / zoom
+                    bottom_x = mid_x + 8 / zoom
                     step = 1 if zoom == 1 else 4
                     # At 100% the border samples land on the tile's 1 px edge, and at 50% inside it.
                     border = "selected" if selected else "edge" if step == 1 else "body"
                     points.extend([
-                        ((x - step, mid_y), "background"), ((x + step - 1, mid_y), border),
-                        ((mid_x, tile_y + height - 12), "body"), ((x + width - step, mid_y), border),
-                        ((x + width + step - 1, mid_y), "background"),
-                        ((mid_x, tile_y + height + step - 1), "background"),
+                        ((x - step, side_y), "background"), ((x + step - 1, side_y), border),
+                        ((mid_x, tile_y + height - 12), "body"), ((x + width - step, side_y), border),
+                        ((x + width + step - 1, side_y), "background"),
+                        ((bottom_x, tile_y + height + step - 1), "background"),
                     ])
                     outline = 0
                     if zoom == 1:
@@ -2687,8 +2689,7 @@ def prove_device_pixels(box, display, viewer, endpoint, receipt):
             window.xdo("key", "Escape")
             shows("Escape clears the selection", lambda image: not any(accent(image, frame) for frame in pair))
 
-            # A tile with a long, many-row body: its interior is the same pixel for pixel selected or not, no text
-            # reaches its side padding, and nothing shows past its rounded corners.
+            # Selecting a tile adds only the ring and handles. Its text and rounded corners stay in place.
             body = at("obj_body")
             x, y, w, h = body
             window.xdo("mousemove", "--window", window.id, math.floor((x + w / 2) * scale),
@@ -2701,10 +2702,22 @@ def prove_device_pixels(box, display, viewer, endpoint, receipt):
                 save(plain, "body-cleared")
                 left, top, right, bottom = device_box(body, ring)
                 corner = math.ceil(8 * scale)
+                centers = [(round((x + w * i / 2) * scale), round((y + h * j / 2) * scale))
+                           for i in range(3) for j in range(3) if (i, j) != (1, 1)]
+                reach = math.ceil(4 * scale) + 1
+                for center in centers:
+                    rgb = picked.getpixel(center)
+                    if max(rgb) - min(rgb) > 2 or min(rgb) < 0x58:
+                        problems.append(f"{scale:g}x: expected a neutral resize handle at {center}, got {rgb}")
                 for crop in ((left + corner, top, right - corner, bottom), (left, top + corner, right, bottom - corner)):
-                    if moved := ImageChops.difference(picked.crop(crop), plain.crop(crop)).getbbox():
-                        problems.append(f"{scale:g}x: selecting the body tile changed what is inside its ring, at "
-                                        f"{moved} in {crop}")
+                    difference = ImageChops.difference(picked.crop(crop), plain.crop(crop))
+                    mask = ImageDraw.Draw(difference)
+                    for cx, cy in centers:
+                        dx, dy = cx - crop[0], cy - crop[1]
+                        mask.rectangle((dx - reach, dy - reach, dx + reach, dy + reach), fill=0)
+                    if moved := difference.getbbox():
+                        problems.append(f"{scale:g}x: selecting the body tile changed pixels away from the handles, "
+                                        f"at {moved} in {crop}")
                 left, top, right, bottom = device_frame(body, scale)
                 slots, gap = body_slots(plain.crop((left + math.ceil(9 * scale), top + math.ceil(27 * scale),
                                                     right - math.ceil(9 * scale), bottom - math.ceil(1 * scale))), scale)
@@ -2724,7 +2737,9 @@ def prove_device_pixels(box, display, viewer, endpoint, receipt):
                     outside = [(i, j) for i in range(left - 2, right + 2) for j in range(top - 2, bottom + 2)
                                if math.hypot(radius - min(i + .5 - left, right - i - .5, radius),
                                              radius - min(j + .5 - top, bottom - j - .5, radius)) > radius + 1.5
-                               and not match(image.getpixel((i, j)), "background")]
+                               and not match(image.getpixel((i, j)), "background")
+                               and not (label == "selected" and any(abs(i - cx) <= reach and abs(j - cy) <= reach
+                                                                    for cx, cy in centers))]
                     if outside:
                         problems.append(f"{scale:g}x: the {label} body tile paints {len(outside)} pixels outside its "
                                         f"corners, such as {outside[:3]}")
@@ -7149,6 +7164,508 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
             overlap=dict(go_go_selects="obj_mango", marks=8192, find_ui_ms=dict(keys=marks_ms, budget=FIND_UI_MS))))))
 
 
+EDIT_TILE = "obj_edit"
+EDIT_GROUP = "obj_edit_group"
+EDIT_MEMBERS = ("obj_edit_left", "obj_edit_right")
+EDIT_FRAME = (120, 100, 144, 120)
+EDIT_GROUP_FRAME = (404, 176, 220, 216)
+EDIT_MEMBER_FRAMES = ((428, 232, 104, 72), (536, 300, 64, 68))
+EDIT_SMALL = (352, 436, 30, 28)
+EDIT_SHAPE = "obj_edit_shape"
+EDIT_SHAPE_FRAME = (432, 70, 104, 58)
+EDIT_EMPTY_GROUP = "obj_edit_empty_group"
+EDIT_EMPTY_FRAME = (70, 372, 120, 88)
+EDIT_ARROW_GROUP = "obj_edit_arrow_group"
+EDIT_ARROW_GROUP_FRAME = (678, 290, 108, 114)
+EDIT_ARROW = "obj_edit_arrow"
+EDIT_ARROW_POINTS = ((692, 352), (752, 386))
+EDIT_CARDS = [
+    card(EDIT_TILE, "note", EDIT_FRAME, 5, 1, title="Move and resize", markdown=""),
+    card(EDIT_GROUP, "group", EDIT_GROUP_FRAME, 0, 1, title="Move us together", members=list(EDIT_MEMBERS), padding=24),
+    *(card(id, "note", rect, 2, 1, title=id.removeprefix("obj_edit_"), markdown="")
+      for id, rect in zip(EDIT_MEMBERS, EDIT_MEMBER_FRAMES)),
+    card("obj_fit_origin", "note", (0, 0, 40, 40), 2, 1, title="Fit origin", markdown=""),
+    card("obj_fit_extent", "note", (760, 480, 40, 40), 2, 1, title="Fit extent", markdown=""),
+    card("obj_edit_small", "note", EDIT_SMALL, 2, 1, title="Small", markdown=""),
+    card(EDIT_SHAPE, "shape", EDIT_SHAPE_FRAME, 8, 1, kind="rect", fill="solid"),
+    ask("obj_edit_ask", (652, 96, 128, 110), "Keep the drawer open?", [("keep", "Keep it open", None)]),
+    card(EDIT_EMPTY_GROUP, "group", EDIT_EMPTY_FRAME, 0, 1, title="Empty group", members=[]),
+    card(EDIT_ARROW_GROUP, "group", EDIT_ARROW_GROUP_FRAME, 0, 1, title="Arrow only", members=[EDIT_ARROW]),
+    card(EDIT_ARROW, "arrow", (692, 352, 60, 34), 1, 1,
+         **dict(zip(("from", "to"), (dict(point=point) for point in EDIT_ARROW_POINTS)))),
+]
+
+
+def translated(rect, delta):
+    x, y, w, h = rect
+    return x + delta[0], y + delta[1], w, h
+
+
+def near_frame(frame, rect):
+    # X11's scaled pointer coordinates need not land on integer board coordinates.
+    return set(frame) == set("xywh") and all(abs(frame[key] - value) < 0.05 for key, value in zip("xywh", rect))
+
+
+class CanvasEdits:
+    def __init__(self, name, receipt, window, endpoint, board, requests):
+        self.name, self.receipt, self.window = name, receipt, window
+        self.endpoint, self.board, self.requests = endpoint, board, requests
+        self.detail = receipt["edit"][name] = {"checkpoints": {}}
+        self.proc = window.process
+        self.started = time.monotonic()
+        self.count = 0
+
+    def snapshot(self):
+        return rpc(self.endpoint, "board.get", board=self.board)
+
+    def writes(self):
+        return [req for req in self.requests() if req["method"] not in (*READS, "board.list")]
+
+    def unchanged(self, label, before=None):
+        time.sleep(SETTLE_S)
+        require(len(self.writes()) == self.count, f"{label}: unexpected viewer writes {self.writes()[self.count:]}")
+        if before is not None:
+            require(self.snapshot() == before, f"{label}: authoritative snapshot changed")
+        self.detail["checkpoints"][label] = dict(writes=self.count, revision=before["revision"] if before else None)
+
+    def sent(self, method):
+        self.count += 1
+
+        def probe():
+            writes = self.writes()
+            require(len(writes) == self.count and writes[-1]["method"] == method,
+                    f"expected write {self.count} to be {method}, got {[r['method'] for r in writes]}")
+            return writes[-1]
+
+        return until(f"{self.name} {method}", self.proc, probe)
+
+    def changed(self, label, before, expected):
+        frames = {row["id"]: row["frame"] for row in before["objects"]}
+        untouched = frames.keys() - expected.keys()
+
+        def probe():
+            after = self.snapshot()
+            require(after["opening"] == before["opening"] and after["revision"] > before["revision"],
+                    f"{label}: no new revision on the same opening")
+            seen = {row["id"]: row["frame"] for row in after["objects"]}
+            require(seen.keys() == frames.keys() and all(seen[id] == frames[id] for id in untouched)
+                    and all(near_frame(seen[id], rect) for id, rect in expected.items()),
+                    f"{label}: wrong frames {seen}, expected edits {expected}")
+            return after
+
+        after = until(label, self.proc, probe)
+        self.detail["checkpoints"][label] = dict(writes=self.count, revision=after["revision"],
+                                                 host_after_ms=elapsed(self.started), changed=expected)
+        return after
+
+    def update(self, before, id, rect):
+        req = self.sent("object.update")
+        params = req["params"]
+        row = next(row for row in before["objects"] if row["id"] == id)
+        require({key: params.get(key) for key in ("board", "opening", "id", "rev")} ==
+                dict(board=self.board, opening=before["opening"], id=id, rev=row["rev"]),
+                f"edit was not scoped to the gesture's starting object: {req}")
+        require(set(params) == {"board", "opening", "id", "rev", "frame", "overlap", "viewer", "step"}
+                and params["overlap"] == "allow" and near_frame(params["frame"], rect),
+                f"edit did not request the gesture's frame: {req}")
+        require(isinstance(params.get("viewer"), str) and params["viewer"] and
+                type(params.get("step")) is int and params["step"] > 0, f"edit did not name a viewer step: {req}")
+        return req
+
+    def replay(self, action, step):
+        req = self.sent(f"board.{action}")
+        require(req["params"] == dict(board=self.board, viewer=step["viewer"], step=step["step"]),
+                f"{action} did not replay the intended step: {req}")
+
+    def act(self, *args):
+        self.started = time.monotonic()
+        self.window.xdo(*args)
+
+    def mouse(self, point, *args):
+        self.act("mousemove", "--window", self.window.id, *point, *args)
+
+    def drag(self, point, dx, dy):
+        x, y = point
+        self.mouse(point, "mousedown", 1, "mousemove", "--window", self.window.id, x + dx, y + dy, "mouseup", 1)
+
+    @staticmethod
+    def point(rect, dx, dy):
+        return 80 + rect[0] + dx, 48 + rect[1] + dy
+
+    def look(self, label, rect, *, selected=True, knobs=None, drawer=False, stale=None, members=()):
+        x, y = self.point(rect, 0, 0)
+        w, h = rect[2:]
+
+        def check(image):
+            require(not scrimmed(self.window, image), "a modal is open")
+            width = self.window.width - (300 if drawer else 0)
+            ring = canvas_outline(image, width, self.window.canvas_height)
+            if selected:
+                require(ring is not None and max(abs(a - b) for a, b in zip(ring, (x, y, x + w, y + h))) <= 2,
+                        f"selection {ring} does not outline {(x, y, w, h)}")
+            else:
+                require(ring is None, f"unexpected selection at {ring}")
+            if not selected or members:
+                for tile in members or (rect,):
+                    at = self.point(tile, tile[2] // 2, tile[3] - 8)
+                    require(any(match(image.getpixel(at), color) for color in ("body", "header")),
+                            f"tile body not drawn at {at}")
+            if drawer:
+                require(drawer_state(self.window, image) is not None, "drawer is closed")
+            else:
+                require(match(image.getpixel((self.window.width - 12, self.window.canvas_height - 8)), "background"),
+                        "drawer is open")
+            samples = []
+            if knobs is not None:
+                for ix in (0, w // 2, w):
+                    for iy in (0, h // 2, h):
+                        if (ix, iy) == (w // 2, h // 2):
+                            continue
+                        cx, cy = x + ix, y + iy
+                        dx = -1 if ix == 0 else 1 if ix == w else 0
+                        dy = -1 if iy == 0 else 1 if iy == h else 0
+                        if knobs:
+                            rgb = image.getpixel((cx, cy))
+                            require(max(rgb) - min(rgb) <= 2 and min(rgb) >= 0x58,
+                                    f"not a neutral handle at {(cx, cy)}: {rgb}")
+                            face = image.crop((cx - 2, cy - 2, cx + 3, cy + 3))
+                            require(all(max(abs(a - b) for a, b in zip(pixel, rgb)) <= 4 for pixel in face.getdata()),
+                                    f"handle at {(cx, cy)} has no square face")
+                            for px, py in ((cx - 3, cy), (cx + 3, cy), (cx, cy - 3), (cx, cy + 3)):
+                                require(match(image.getpixel((px, py)), "background"),
+                                        f"handle has no neutral border at {(px, py)}")
+                            if not dx or not dy:
+                                edge = ((cx - 4, cy - (dy > 0)), (cx + 4, cy - (dy > 0))) if not dx else (
+                                    (cx - (dx > 0), cy - 4), (cx - (dx > 0), cy + 4))
+                                require(all(match(image.getpixel(p), "selected") for p in edge),
+                                        f"handle does not interrupt the selection for exactly 7 px at {(cx, cy)}")
+                            samples.append(dict(point=(cx, cy), rgb=rgb))
+                        else:
+                            outside = image.getpixel((cx + 2 * dx, cy + 2 * dy))
+                            require(match(outside, "background"), f"unexpected handle at {(cx, cy)}: {outside}")
+            return dict(rect=(x, y, w, h), selection=ring, handles=samples, drawer=drawer,
+                        **(footer(self.window, image, stale) if stale is not None else {}))
+
+        return frame(self.window, self.receipt, f"edit-{self.name}-{label}", check, self.started)
+
+    def modal(self, label, kind):
+        def check(image):
+            state = switcher_state(self.window, image) if kind == "Find" else inspector_state(self.window, image)
+            require(state is not None, f"{kind} did not open")
+            return dict(modal=kind)
+
+        frame(self.window, self.receipt, f"edit-{self.name}-{label}", check, self.started)
+
+
+def prove_unfitted_group_moves(run, current):
+    delta = (12, 18)
+    for label, id, original in (("empty group", EDIT_EMPTY_GROUP, EDIT_EMPTY_FRAME),
+                                ("arrow-only group", EDIT_ARROW_GROUP, EDIT_ARROW_GROUP_FRAME)):
+        moved = translated(original, delta)
+        before = {id: original}
+        after = {id: moved}
+        if id == EDIT_ARROW_GROUP:
+            arrow = next(row for row in current["objects"] if row["id"] == EDIT_ARROW)
+            before[EDIT_ARROW] = tuple(arrow["frame"][key] for key in "xywh")
+            after[EDIT_ARROW] = translated(before[EDIT_ARROW], delta)
+
+        def check_arrow(snapshot, offset):
+            if id == EDIT_ARROW_GROUP:
+                arrow = next(row for row in snapshot["objects"] if row["id"] == EDIT_ARROW)
+                for name, (x, y) in zip(("from", "to"), EDIT_ARROW_POINTS):
+                    point = arrow["props"][name]["point"]
+                    require(abs(point[0] - x - offset[0]) < 0.05 and abs(point[1] - y - offset[1]) < 0.05,
+                            f"{label}: {name} end at {point}, expected {(x + offset[0], y + offset[1])}")
+
+        run.drag(run.point(original, 32, 18), *delta)
+        step = run.update(current, id, moved)["params"]
+        current = run.changed(f"{label} move", current, after)
+        check_arrow(current, delta)
+        run.look(f"{id}-moved", moved)
+        run.act("key", "ctrl+z")
+        run.replay("undo", step)
+        current = run.changed(f"{label} undo", current, before)
+        check_arrow(current, (0, 0))
+        run.look(f"{id}-restored", original)
+    return current
+
+
+def prove_edit_socket(run, wire, root):
+    current = run.snapshot()
+    require(current.get("opening"), "the edit fixture has no named opening")
+    original = EDIT_FRAME
+    pid = run.proc.pid
+    perf = run.detail["perf"] = dict(ui_budget_ms=50, preview_ui_ms={})
+
+    def preview(label, rect, point):
+        before = ui_cpu_ms(pid)
+        run.mouse(point)
+        run.look(label, rect)
+        spent = ui_cpu_ms(pid) - before
+        perf["preview_ui_ms"][label] = round(spent, 1)
+        require(spent < perf["ui_budget_ms"], f"{label} used {spent:.1f} ms of viewer UI CPU")
+
+    run.look("01-fit", original, selected=False, knobs=False)
+    run.mouse(run.point(original, 38, 64), "click", 1)
+    run.look("02-click-selects-with-handles", original, knobs=True)
+    run.unchanged("click", current)
+    resting = perf["calm_idle"] = idle(pid)
+
+    midpoint = run.point(original, 38, 64)
+    run.started = time.monotonic()
+    run.window.drag(midpoint, (midpoint[0] + 52, midpoint[1] - 26))
+    run.look("03-space-pans", translated(original, (52, -26)), knobs=True)
+    run.unchanged("space drag", current)
+    run.act("key", "Home")
+    fitted = run.look("04-fit-again", original)
+
+    run.mouse(midpoint, "mousedown", 1)
+    run.mouse((midpoint[0] + 2, midpoint[1]))
+    run.unchanged("under threshold", current)
+    under = run.look("05-under-threshold", original)
+    canvas = (0, 0, run.window.width, run.window.canvas_height)
+    require(ImageChops.difference(fitted.crop(canvas), under.crop(canvas)).getbbox() is None,
+            "the drag moved the selection before crossing the threshold")
+    moved = translated(original, (48, 36))
+    preview("06-provisional-move", moved, run.point(moved, 38, 64))
+    time.sleep(SETTLE_S)
+    resting_preview = perf["preview_idle"] = idle(pid)
+    require(resting_preview["cpu_ms"] <= resting["cpu_ms"] + IDLE_SLACK_MS
+            and resting_preview["slices"] <= 2 * resting["slices"] + IDLE_SLACK_SLICES,
+            f"stationary preview took {resting_preview} at idle, against {resting} before the drag")
+    run.unchanged("provisional move", current)
+    run.act("mouseup", 1)
+    move = run.update(current, EDIT_TILE, moved)["params"]
+    current = run.changed("move", current, {EDIT_TILE: moved})
+    run.look("07-move-persisted", moved, knobs=True)
+
+    candidate = translated(moved, (-64, 66))
+    run.mouse(run.point(moved, 38, 64), "mousedown", 1)
+    run.mouse(run.point(candidate, 38, 64))
+    run.look("08-before-escape", candidate)
+    run.act("key", "Escape")
+    run.look("09-escape-restores-selection", moved, knobs=True)
+    run.act("mouseup", 1)
+    run.unchanged("escape", current)
+
+    x, y, w, h = moved
+    grown = (x, y, w + 36, h + 24)
+    run.mouse(run.point(moved, w, h), "mousedown", 1)
+    preview("09a-provisional-resize", grown, run.point(grown, grown[2], grown[3]))
+    run.unchanged("provisional resize", current)
+    run.act("key", "Escape")
+    run.act("mouseup", 1)
+    run.look("09b-escape-restores-size", moved, knobs=True)
+    run.unchanged("escape resize", current)
+    run.drag(run.point(moved, w, h), 36, 24)
+    run.update(current, EDIT_TILE, grown)
+    current = run.changed("corner resize", current, {EDIT_TILE: grown})
+    run.look("10-bottom-right-resize", grown, knobs=True)
+    x, y, w, h = grown
+    narrowed = (x + 28, y, w - 28, h)
+    run.drag(run.point(grown, -4, h // 2), 28, 0)
+    run.update(current, EDIT_TILE, narrowed)
+    current = run.changed("left edge resize", current, {EDIT_TILE: narrowed})
+    run.look("11-left-edge-resize-from-hit-radius", narrowed, knobs=True)
+    x, y, w, h = narrowed
+    clamped = (x, y, 32, 24)
+    run.drag(run.point(narrowed, w, h), -w - 6, -h - 6)
+    clamp = run.update(current, EDIT_TILE, clamped)["params"]
+    require(clamp["step"] > move["step"] and clamp["viewer"] == move["viewer"], "edits did not build one viewer history")
+    current = run.changed("minimum size", current, {EDIT_TILE: clamped})
+    run.look("12-clamped-and-no-handles-below-28px", clamped, knobs=False)
+
+    run.act("keydown", "Control_L", "keydown", "z")
+    run.replay("undo", clamp)
+    current = run.changed("held undo exactly once", current, {EDIT_TILE: narrowed})
+    run.look("13-held-undo-one-step", narrowed, knobs=True)
+    run.window.xdo("sleep", HOLD_S, "keyup", "z", "keyup", "Control_L")
+    run.unchanged("held undo", current)
+
+    run.act("key", "slash")
+    run.modal("14-find-open", "Find")
+    run.act("key", "ctrl+z", "ctrl+shift+z")
+    run.unchanged("find shortcuts", current)
+    run.act("key", "Escape", "i")
+    run.modal("15-inspector-open", "inspector")
+    run.act("key", "ctrl+z", "ctrl+shift+z")
+    run.unchanged("inspector shortcuts", current)
+    run.act("key", "Escape", "h")
+    run.look("16-drawer-no-handles", narrowed, knobs=False, drawer=True)
+    run.drag(run.point(narrowed, 38, 64), 50, -46)
+    run.drag(run.point(narrowed, w - 4, h // 2), 30, 28)
+    run.act("key", "ctrl+z", "ctrl+shift+z")
+    run.look("17-drawer-blocks-gestures", narrowed, knobs=False, drawer=True)
+    run.unchanged("drawer gestures and shortcuts", current)
+    run.act("key", "Escape")
+    run.look("18-back-on-canvas", narrowed, knobs=True)
+    run.act("key", "ctrl+shift+z")
+    run.replay("redo", clamp)
+    current = run.changed("redo", current, {EDIT_TILE: clamped})
+    run.look("19-redo", clamped, knobs=False)
+
+    run.mouse(run.point(EDIT_SMALL, 15, 14), "click", 1)
+    run.look("19a-handles-at-28px", EDIT_SMALL, knobs=True)
+    x, y, w, h = EDIT_SMALL
+    grown_small = (x, y, w, h + 36)
+    run.drag(run.point(EDIT_SMALL, w, h), -16, 36)
+    run.update(current, "obj_edit_small", grown_small)
+    current = run.changed("preserve initially smaller width", current, {"obj_edit_small": grown_small})
+    run.look("19b-small-width-preserved", grown_small, knobs=True)
+
+    delta = (36, 24)
+    group = translated(EDIT_GROUP_FRAME, delta)
+    members = tuple(translated(rect, delta) for rect in EDIT_MEMBER_FRAMES)
+    run.mouse(run.point(EDIT_GROUP_FRAME, 32, 18), "mousedown", 1)
+    run.mouse(run.point(group, 32, 18))
+    run.look("20-provisional-group-and-members", group, members=members)
+    run.unchanged("provisional group", current)
+    run.act("mouseup", 1)
+    grouped = run.update(current, EDIT_GROUP, group)["params"]
+    current = run.changed("group move", current, {EDIT_GROUP: group, **dict(zip(EDIT_MEMBERS, members))})
+    run.look("21-group-move-persisted", group, members=members)
+    run.act("key", "ctrl+z")
+    run.replay("undo", grouped)
+    current = run.changed("group undo", current, {EDIT_GROUP: EDIT_GROUP_FRAME,
+                                                  **dict(zip(EDIT_MEMBERS, EDIT_MEMBER_FRAMES))})
+    run.look("22-group-undo-is-one-step", EDIT_GROUP_FRAME, members=EDIT_MEMBER_FRAMES)
+
+    delta = (52, 19)
+    shape = translated(EDIT_SHAPE_FRAME, delta)
+    run.drag(run.point(EDIT_SHAPE_FRAME, 28, 30), *delta)
+    run.update(current, EDIT_SHAPE, shape)
+    current = run.changed("drag an exposed shape", current, {EDIT_SHAPE: shape})
+    run.look("22a-shape-moved", shape, knobs=True)
+    current = prove_unfitted_group_moves(run, current)
+
+    candidate = translated(clamped, (-74, 54))
+    authoritative = translated(clamped, (26, -52))
+    run.mouse(run.point(clamped, 16, 12), "mousedown", 1)
+    run.mouse(run.point(candidate, 16, 12))
+    run.look("23-drag-before-host-edit", candidate)
+    rpc(run.endpoint, "object.update", board=run.board, id=EDIT_TILE, frame=dict(zip("xywh", authoritative)))
+    current = run.changed("external move", current, {EDIT_TILE: authoritative})
+    run.look("24-host-edit-cancels-drag", authoritative)
+    run.act("mouseup", 1)
+    run.unchanged("conflict observed during drag", current)
+
+    candidate = translated(authoritative, (-80, 50))
+    run.mouse(run.point(authoritative, 16, 12), "mousedown", 1)
+    run.mouse(run.point(candidate, 16, 12))
+    run.look("25-drag-before-host-reopens", candidate)
+    wire.hold_downstream()
+    rpc(run.endpoint, "board.close", board=run.board)
+    require(rpc(run.endpoint, "board.open", root=str(root))["board"] == run.board, "easld did not reopen the edit board")
+    reopened = run.snapshot()
+    require(reopened["opening"] != current["opening"] and fields(reopened) == fields(current),
+            "reopen did not preserve the objects with a new opening")
+
+    run.act("mouseup", 1)
+    refused = run.update(current, EDIT_TILE, candidate)
+
+    def refusal():
+        replies = [payload for kind, payload in wire.downstream_held()
+                   if kind == "reply" and payload["id"] == refused["id"]]
+        require(len(replies) == 1, "the host has not replied to the gesture")
+        return replies[0]
+
+    reply = until("old-opening release refused", run.proc, refusal)
+    require(reply.get("ok") is False and reply["error"]["code"] == "conflict", f"host took a stale gesture: {reply}")
+    wire.release_downstream()
+    run.look("26-stale-commit-rolls-back", authoritative)
+    run.unchanged("conflict at commit", reopened)
+    run.detail["refusal"] = dict(method=refused["method"], code=reply["error"]["code"])
+    delta = (18, 12)
+    final = translated(authoritative, delta)
+    run.drag(run.point(authoritative, 16, 12), *delta)
+    step = run.update(reopened, EDIT_TILE, final)["params"]
+    current = run.changed("move in reopened board", reopened, {EDIT_TILE: final})
+    run.look("27-editing-in-the-new-opening", final)
+    run.unchanged("accepted after reopen", current)
+    return final, step["viewer"]
+
+
+def prove_edit(box, viewer, easld, receipt, save):
+    root = box.scratch / "edit-board"
+    root.mkdir()
+    board = seed(box.home, root, EDIT_CARDS)
+    box.identities[board] = "<edit-board>"
+    remote = box.scratch / "edit-remote"
+    endpoint = remote / ".local" / "state" / "easl" / "easl.sock"
+    endpoint.parent.mkdir(mode=0o700, parents=True)
+    bin_dir = box.scratch / "edit-bin"
+    bin_dir.mkdir(mode=0o700)
+    calls, traffic = box.scratch / "edit-calls.jsonl", box.scratch / "edit-traffic.jsonl"
+    save_json(bin_dir / "ssh.json", dict(calls=str(calls), traffic=str(traffic), home=str(remote), prefix=SSH_ARGS,
+                                         sockets={SSH_SOCKET_WORDS[None]: str(endpoint)}))
+    fake_ssh = bin_dir / "ssh"
+    fake_ssh.write_text(f"#!{sys.executable}{FAKE_SSH}", encoding="utf-8")
+    fake_ssh.chmod(0o700)
+    with ExitStack() as stack:
+        stack.enter_context(box.daemon("edit-easld", easld, endpoint))
+        require(rpc(endpoint, "board.open", root=str(root))["board"] == board, "easld did not open the edit board")
+        display, env = software_display(box, stack)
+        proxy = box.scratch / "edit.sock"
+        wire = LiveWire(proxy, endpoint).start(box, stack)
+        with box.child("edit-socket", viewer, "--socket", proxy, "--board", board, env=env) as (proc, _):
+            run = CanvasEdits("socket", receipt, Window(box, display, proc), endpoint, board,
+                              lambda: [p for _, kind, p in wire.records() if kind == "request"])
+            original, socket_viewer = prove_edit_socket(run, wire, root)
+            run.window.quit()
+            run.detail["writes"] = run.writes()
+        save()
+
+        def relay_traffic():
+            return [json.loads(line) for line in traffic.read_text().splitlines()] if traffic.exists() else []
+
+        env = dict(env, PATH=f"{bin_dir}:{os.defpath}")
+        with box.child("edit-ssh", viewer, "--ssh", SSH_TARGET, "--board", board, env=env) as (proc, _):
+            run = CanvasEdits("ssh", receipt, Window(box, display, proc), endpoint, board,
+                              lambda: [row["request"] for row in relay_traffic()])
+            current = run.snapshot()
+            run.look("01-fit-from-persisted-socket-edits", original, selected=False, knobs=False)
+            run.act("key", "ctrl+z")
+            run.unchanged("new viewer cannot undo socket edit", current)
+            delta = (64, 54)
+            moved = translated(original, delta)
+            run.drag(run.point(original, 16, 12), *delta)
+            step = run.update(current, EDIT_TILE, moved)["params"]
+            require(step["viewer"] != socket_viewer, "the socket and ssh windows used the same viewer history")
+            current = run.changed("relay move", current, {EDIT_TILE: moved})
+            run.look("02-moved-through-relay", moved)
+            run.act("key", "ctrl+z")
+            run.replay("undo", step)
+            current = run.changed("relay undo", current, {EDIT_TILE: original})
+            run.look("03-undone-through-relay", original)
+            run.act("key", "ctrl+shift+z")
+            run.replay("redo", step)
+            current = run.changed("relay redo", current, {EDIT_TILE: moved})
+            run.look("04-redone-through-relay", moved)
+
+            candidate = translated(moved, (-72, 48))
+            run.mouse(run.point(moved, 16, 12), "mousedown", 1)
+            run.mouse(run.point(candidate, 16, 12))
+            run.look("05-drag-before-relay-stops", candidate)
+            calls_before_retry = [json.loads(line) for line in calls.read_text().splitlines()]
+            require(len(calls_before_retry) == 1, "expected a single relay before retry")
+            os.kill(calls_before_retry[0]["pid"], signal.SIGKILL)
+            run.look("06-lost-link-rolls-back", moved, stale=True, knobs=False)
+            run.act("mouseup", 1, "key", "ctrl+z")
+            run.unchanged("disconnected drag and undo", current)
+            run.act("key", "r")
+            run.look("07-reconnect-keeps-host-geometry", moved, stale=False, knobs=False)
+            run.act("key", "ctrl+z")
+            run.unchanged("reconnect clears viewer history", current)
+            run.window.quit()
+            run.detail["writes"] = run.writes()
+        relays = [json.loads(line) for line in calls.read_text().splitlines()]
+        require([call["args"] for call in relays] == [SSH_ARGS + [SSH_SOCKET_WORDS[None]]] * 2, f"relay calls: {relays}")
+        write_pids = {row["pid"] for row in relay_traffic() if row["request"]["method"] not in (*READS, "board.list")}
+        require(write_pids == {relays[0]["pid"]}, "a retry sent edits or started an extra relay")
+        require(all(not Path(f"/proc/{relay['pid']}").exists() for relay in relays), "a relay outlived its viewer")
+        run.detail["relay"] = dict(args=relays[0]["args"], writes=run.count, reaped=True, reconnects=1)
+
+
 def run_capture_set(args):
     box = None
     try:
@@ -7231,6 +7748,8 @@ def run():
                        help="start without --board on an empty host, then switch its open boards from the switcher")
     modes.add_argument("--find-inspect", action="store_true",
                        help="find and jump to objects, and inspect them read-only, on a board and a 600-object one")
+    modes.add_argument("--edit", action="store_true",
+                       help="move and resize canvas objects, and undo and redo, over a socket and over --ssh")
     parser.add_argument("--answer-case", action="append", choices=list(ANSWER_CASES),
                         help="with --answer, run only this case, in its own host and viewer; repeatable")
     parser.add_argument("--scratch-parent", type=Path, default=Path("/tmp"),
@@ -7254,6 +7773,10 @@ def run():
         return
     if args.perf:
         record(args, prove_perf, "600-object pan and zoom budget", {"ok": False}, "manifest.json")
+        return
+    if args.edit:
+        record(args, prove_edit, "canvas move, resize, undo and redo journeys",
+               {"ok": False, "frames": {}, "edit": {}}, "receipt.json")
         return
     if args.answer:
         def answers(*proof):

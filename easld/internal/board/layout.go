@@ -287,30 +287,46 @@ type move struct {
 	dx, dy float64
 }
 
-// shift moves each object by its offset as one step and one revision and returns the moved
-// objects' frames. A group moves its members (re-fit once, after every member moved); an
-// object reached twice with the same offset moves once. Arrows carry free ends.
+// shift moves each object by its offset as one step and one revision. Groups refit after their
+// members move, or carry their own origin when there are no bounds to derive it from. An object
+// reached twice with the same offset moves once. Arrows carry free ends.
 func (b *Board) shift(moves []move, caller string) (map[string]model.Frame, error) {
 	offsets := map[string][2]float64{}
 	var order []string
+	var add func(model.Object, move) error
+	add = func(o model.Object, m move) error {
+		offset := [2]float64{m.dx, m.dy}
+		if earlier, ok := offsets[o.ID]; ok {
+			if earlier != offset {
+				return InvalidParams("%s would move twice: %s and a group containing it are both listed", o.ID, m.id)
+			}
+			return nil
+		}
+		offsets[o.ID] = offset
+		if o.Type == model.Group {
+			// Without visible bounds, a fit either fails or keeps the group's origin.
+			if fitted, _ := b.fittedFrame(o); fitted.H == 0 {
+				order = append(order, o.ID)
+			}
+			for _, id := range groupMembers(o) {
+				if member, ok := b.objects[id]; ok {
+					if err := add(member, m); err != nil {
+						return err
+					}
+				}
+			}
+		} else {
+			order = append(order, o.ID)
+		}
+		return nil
+	}
 	for _, m := range moves {
 		o, err := b.Object(m.id)
 		if err != nil {
 			return nil, err
 		}
-		targets := []string{m.id}
-		if o.Type == model.Group {
-			targets = route.LeafMembers(m.id, b.objects)
-		}
-		for _, t := range targets {
-			if earlier, ok := offsets[t]; ok {
-				if earlier != [2]float64{m.dx, m.dy} {
-					return nil, InvalidParams("%s would move twice: %s and a group containing it are both listed", t, m.id)
-				}
-				continue
-			}
-			offsets[t] = [2]float64{m.dx, m.dy}
-			order = append(order, t)
+		if err := add(o, m); err != nil {
+			return nil, err
 		}
 	}
 	result := map[string]model.Frame{}

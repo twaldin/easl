@@ -354,7 +354,10 @@ type fieldPatch struct {
 }
 
 func guardedInverse(step []change, b *Board) inversePlan {
-	type net struct{ before, after *model.Object }
+	type net struct {
+		before, after      *model.Object
+		explicitGroupFrame bool
+	}
 	var order []string
 	nets := map[string]*net{}
 	var unstaged []placedMention
@@ -373,9 +376,10 @@ func guardedInverse(step []change, b *Board) inversePlan {
 		}
 		if n, ok := nets[c.object.ID]; ok {
 			n.after = after
+			n.explicitGroupFrame = n.explicitGroupFrame || c.explicitGroupFrame
 		} else {
 			order = append(order, c.object.ID)
-			nets[c.object.ID] = &net{before, after}
+			nets[c.object.ID] = &net{before, after, c.explicitGroupFrame}
 		}
 	}
 	var plan inversePlan
@@ -410,7 +414,7 @@ func guardedInverse(step []change, b *Board) inversePlan {
 		case !exists:
 			keep(id)
 		default:
-			patch, changedSince := fieldsBack(*n.before, *n.after, current, b)
+			patch, changedSince := fieldsBack(*n.before, *n.after, current, b, n.explicitGroupFrame)
 			if changedSince {
 				keep(id)
 			}
@@ -437,10 +441,15 @@ func guardedInverse(step []change, b *Board) inversePlan {
 	return plan
 }
 
-func fieldsBack(before, after, current model.Object, b *Board) (fieldPatch, bool) {
+func fieldsBack(before, after, current model.Object, b *Board, explicitGroupFrame bool) (fieldPatch, bool) {
 	patch := fieldPatch{id: current.ID}
 	changedSince := false
-	if current.Type != model.Group {
+	replayFrame := current.Type != model.Group
+	if explicitGroupFrame {
+		fitted, _ := b.fittedFrame(current)
+		replayFrame = fitted.H == 0
+	}
+	if replayFrame {
 		frame, framed := current.Frame, false
 		for _, side := range []struct {
 			before, after, current float64

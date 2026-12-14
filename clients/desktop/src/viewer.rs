@@ -10,21 +10,24 @@ use crate::palette::{
 use crate::{Launch, Source};
 #[cfg(target_os = "linux")]
 use x11rb::errors::ConnectionError;
+#[path = "canvas_edit.rs"]
+mod canvas_edit;
 #[path = "find.rs"]
 mod find;
 #[path = "inspector.rs"]
 mod inspector;
 #[path = "switcher.rs"]
 mod switcher;
+use canvas_edit::{Drag, Edits, Gesture, Handle, Replay, movable, resizable};
 use easl_desktop::{
-    Answers, Ask, AskContext, BoardObject, BoardTarget, BoardUpdate, BodyFont, Camera, Fill,
+    Answers, Ask, AskContext, BoardObject, BoardTarget, BoardUpdate, BodyFont, Camera, Edit, Fill,
     Follower, Frame, Host, Kind, Scene, ShapeKind, TransportError, read_reply,
 };
 use find::Find;
 use gpui::{
     AnyElement, App, Bounds, Canvas, Context, Corners, Div, Edges, Entity, FocusHandle,
-    MouseButton, MouseDownEvent, PathBuilder, Pixels, Point, Render, RenderImage, ScrollHandle,
-    Subscription, Task, Window, div, prelude::*, px, rgb, rgba,
+    MouseButton, MouseDownEvent, MouseUpEvent, PathBuilder, Pixels, Point, Render, RenderImage,
+    ScrollHandle, SharedString, Subscription, Task, Window, div, prelude::*, px, rgb, rgba,
 };
 use inspector::Inspector;
 use std::collections::HashMap;
@@ -96,7 +99,8 @@ pub(crate) struct Viewer {
     answering: Answering,
     keyboard: FocusHandle,
     space_down: bool,
-    drag: Option<[f64; 2]>,
+    drag: Option<Drag>,
+    edits: Edits,
     zoom_scroll: f64,
     ink: InkTiles<Arc<RenderImage>>,
     /// How many scenes the viewer has shown: the ink's tiles are each scene's own.
@@ -154,13 +158,15 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
     cx.new(|cx: &mut Context<Viewer>| {
         let keyboard = cx.focus_handle();
         keyboard.focus(window, cx);
-        let activation = cx.observe_window_activation(window, |viewer, window, _| {
+        let activation = cx.observe_window_activation(window, |viewer, window, cx| {
             let active = window.is_window_active();
             #[cfg(target_os = "linux")]
             viewer.follow_keys(|keys| keys.focus(active));
             if !active {
                 viewer.space_down = false;
-                viewer.drag = None;
+                if matches!(viewer.drag.take(), Some(Drag::Object(_))) {
+                    cx.notify();
+                }
                 viewer.zoom_scroll = 0.;
                 viewer.answering.blur();
             }
@@ -188,6 +194,7 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
             keyboard,
             space_down: false,
             drag: None,
+            edits: Edits::default(),
             zoom_scroll: 0.,
             ink: InkTiles::default(),
             generation: 0,
@@ -1241,10 +1248,8 @@ fn shape_label(lines: &[Box<str>], frame: Frame, ellipse: bool) -> Option<Div> {
     })
 }
 
-/// A shape or arrow, on its frame. Arrows and shapes draw what they are, and a click goes
-/// through them to what lies beneath. Selected, the frame takes the 2 px accent ring of a
-/// selected tile, which the drawing inside it never moves. An ink stroke's dot or line is drawn
-/// with the rest of its layer: see `ink`.
+/// A shape or arrow on its frame. Selection adds the same 2 px accent ring as on a tile.
+/// Ink strokes are drawn with the rest of their layer in `ink`.
 fn drawn(object: &BoardObject, frame: Frame, zoom: f64, selected: bool) -> Div {
     let mut bounds = div()
         .absolute()
@@ -1742,6 +1747,7 @@ impl Viewer {
     }
 
     fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reset_edits("Connection changed");
         let Some(live) = &mut self.live else {
             return;
         };
@@ -1774,8 +1780,12 @@ impl Viewer {
                                 }
                             }
                             BoardUpdate::Revalidated => Availability::Live,
-                            BoardUpdate::Closed => Availability::Closed,
+                            BoardUpdate::Closed => {
+                                viewer.reset_edits("Board closed");
+                                Availability::Closed
+                            }
                             BoardUpdate::Unavailable(err) => {
+                                viewer.reset_edits("Board unavailable");
                                 Availability::Unavailable(err.to_string())
                             }
                             BoardUpdate::Selected(board) => {
@@ -1790,6 +1800,7 @@ impl Viewer {
                                 Availability::Unavailable(err.to_string())
                             }
                             BoardUpdate::Ended(err) => {
+                                viewer.reset_edits("Disconnected");
                                 viewer.host = None;
                                 if let Some(switcher) = &mut viewer.switcher {
                                     switcher.fail_loading(err.to_string());
@@ -1798,6 +1809,17 @@ impl Viewer {
                                 viewer.find = None;
                                 eprintln!("board stream failed: {err}");
                                 Availability::Disconnected(err.to_string())
+                            }
+                            BoardUpdate::Edited { epoch, result } => {
+                                if viewer
+                                    .scene
+                                    .as_ref()
+                                    .is_some_and(|scene| scene.epoch == epoch)
+                                {
+                                    viewer.edits.finish(result);
+                                    cx.notify();
+                                }
+                                return;
                             }
                         };
                         cx.notify();
@@ -1834,6 +1856,19 @@ impl Viewer {
     }
 
     fn install(&mut self, scene: Scene, viewport: Frame) {
+        if scene.closed {
+            self.reset_edits("Board closed");
+        } else if self
+            .scene
+            .as_ref()
+            .is_some_and(|old| old.epoch != scene.epoch)
+        {
+            self.reset_edits("Board reopened");
+        } else if matches!(&self.drag, Some(Drag::Object(gesture)) if gesture.changed(&scene)) {
+            self.drag = None;
+            self.edits.notice = Some("Object changed on the host. Drag canceled.".into());
+        }
+        self.edits.install(&scene);
         // The selection lasts while its object is on the board, drawn or not, unless the host hides
         // it.
         if self
@@ -1886,6 +1921,9 @@ impl Viewer {
 
     fn set_drawer(&mut self, open: bool) {
         self.drawer = open;
+        if open {
+            self.drag = None;
+        }
         if !open {
             // A drawer that opens again must not find the keyboard typing into a note.
             self.answering.release();
@@ -2300,12 +2338,44 @@ impl Viewer {
             }
             return;
         }
+        if let Some(direction) = Replay::shortcut(&event.keystroke) {
+            if !repeats
+                && !self.drawer
+                && self.keyboard.is_focused(window)
+                && matches!(self.answering.keys(), Keys::Browse)
+                && !matches!(self.drag, Some(Drag::Object(_)))
+            {
+                if let Some(epoch) = self.edit_scene().map(|scene| scene.epoch) {
+                    if let Some(edit) = self.edits.replay(epoch, direction) {
+                        self.send_edit(edit);
+                    }
+                } else {
+                    self.edits.notice = Some("Board editing is unavailable.".into());
+                }
+                cx.notify();
+            }
+            return;
+        }
         let Some(key) = shortcut(&event.keystroke) else {
             return;
         };
         if key == "space" {
-            // Pressing Space only changes how the next drag behaves.
+            if let Some(at) = Drag::cancel_object(&mut self.drag) {
+                self.drag = Some(Drag::Pan(at));
+                cx.notify();
+            }
             self.space_down = true;
+            return;
+        }
+        if matches!(self.drag, Some(Drag::Object(_))) {
+            if key == "escape" {
+                Drag::cancel_object(&mut self.drag);
+                self.edits.notice = Some("Drag canceled.".into());
+                cx.notify();
+            } else if key == "h" && !repeats {
+                self.set_drawer(true);
+                cx.notify();
+            }
             return;
         }
         let viewport = self.viewport(window);
@@ -2342,7 +2412,7 @@ impl Viewer {
                 self.activate_ask(index, viewport);
             }
             "escape" if self.drawer => self.set_drawer(false),
-            "escape" => self.selection = None,
+            "escape" if !repeats => self.selection = None,
             "h" if !repeats => self.set_drawer(!self.drawer),
             "r" if !repeats
                 && matches!(
@@ -2362,18 +2432,122 @@ impl Viewer {
 
     fn object_at(&self, point: [f64; 2]) -> Option<&BoardObject> {
         let scene = self.scene.as_ref()?;
-        scene.objects.iter().rev().find(|object| {
-            if drawing(&object.kind) {
-                return false;
+        scene
+            .objects
+            .iter()
+            .rev()
+            .find(|object| {
+                if drawing(&object.kind) {
+                    return false;
+                }
+                let Some(frame) = object.drawable_frame() else {
+                    return false;
+                };
+                let frame = self.camera.screen_frame(frame);
+                let group = object.kind == Kind::Group;
+                let zoom = self.camera.zoom();
+                in_card(frame, group, zoom, point) && (!group || point[1] < frame.y + 32. * zoom)
+            })
+            .or_else(|| {
+                self.edit_scene()?;
+                scene.objects.iter().rev().find(|object| {
+                    object.kind == Kind::Shape
+                        && movable(object)
+                        && self.camera.screen_frame(object.frame).contains(point)
+                })
+            })
+    }
+
+    fn edit_scene(&self) -> Option<&Scene> {
+        if self.drawer
+            || self.dialogs().into_iter().any(|open| open)
+            || !matches!(self.availability, Availability::Live)
+        {
+            return None;
+        }
+        self.scene.as_ref().filter(|scene| scene.opening.is_some())
+    }
+
+    fn reset_edits(&mut self, reason: &str) {
+        if matches!(self.drag, Some(Drag::Object(_))) {
+            self.drag = None;
+            self.edits.notice = Some(format!("{reason}. Drag canceled.").into());
+        }
+        self.edits.reset(reason);
+    }
+
+    fn send_edit(&mut self, edit: Edit) {
+        let result = self
+            .host
+            .as_ref()
+            .ok_or(TransportError::Unsent)
+            .and_then(|host| host.edit(edit));
+        if let Err(error) = result {
+            self.edits.finish(Err(error));
+        }
+    }
+
+    fn pick_edit(&mut self, position: [f64; 2], clicks: usize) -> Option<Gesture> {
+        let scene = self.edit_scene().filter(|_| !self.edits.busy());
+        let zoom = self.camera.zoom();
+        if let Some(scene) = scene
+            && let Some(object) = self.selection.as_deref().and_then(|id| scene.object(id))
+            && resizable(object)
+            && !object.archived()
+            && let Some(handle) = Handle::at(self.camera.screen_frame(object.frame), position)
+        {
+            return Some(Gesture::new(scene, object, position, zoom, Some(handle)));
+        }
+        let hit = self.object_at(position);
+        let selection = hit.map(|object| object.id.clone());
+        if clicks == 2 && selection.is_some() && selection == self.selection {
+            if let Some(id) = selection.as_deref() {
+                self.inspect(id);
             }
-            let Some(frame) = object.drawable_frame() else {
-                return false;
-            };
-            let frame = self.camera.screen_frame(frame);
-            let group = object.kind == Kind::Group;
-            let zoom = self.camera.zoom();
-            in_card(frame, group, zoom, point) && (!group || point[1] < frame.y + 32. * zoom)
-        })
+            return None;
+        }
+        let edit = scene
+            .zip(hit)
+            .filter(|(_, object)| movable(object))
+            .map(|(scene, object)| Gesture::new(scene, object, position, zoom, None));
+        self.selection = selection;
+        edit
+    }
+
+    fn release_drag(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(Drag::Object(mut gesture)) = self.drag.take() else {
+            return;
+        };
+        gesture.motion(xy(event.position));
+        if let Some(epoch) = self.edit_scene().map(|scene| scene.epoch)
+            && let Some(edit) = self.edits.frame(epoch, gesture)
+        {
+            self.send_edit(edit);
+        }
+        cx.notify();
+    }
+
+    fn move_drag(&mut self, event: &gpui::MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if !event.dragging() {
+            if matches!(self.drag.take(), Some(Drag::Object(_))) {
+                cx.notify();
+            }
+            return;
+        }
+        let end = xy(event.position);
+        match &mut self.drag {
+            Some(Drag::Pan(start)) if *start != end => {
+                self.camera.pan([end[0] - start[0], end[1] - start[1]]);
+                *start = end;
+            }
+            Some(Drag::Object(gesture)) => {
+                if !gesture.motion(end) {
+                    return;
+                }
+            }
+            _ => return,
+        }
+        cx.notify();
     }
 
     fn fit_board(&mut self, viewport: Frame) {
@@ -2450,6 +2624,11 @@ impl Viewer {
         let paints = paints_in(self.camera, viewport);
         let mut in_view = 0;
         let mut selected = None;
+        let mut handles = None;
+        let preview = match &self.drag {
+            Some(Drag::Object(gesture)) => gesture.preview(),
+            _ => self.edits.preview(),
+        };
         let mut layers = ink.into_iter().peekable();
         let mut children: Vec<AnyElement> = Vec::with_capacity(board.objects.len());
         for (index, object) in board.objects.iter().enumerate() {
@@ -2464,14 +2643,30 @@ impl Viewer {
             let Some(frame) = object.drawable_frame() else {
                 continue;
             };
+            let frame = preview.map_or(frame, |gesture| gesture.shown(object, frame));
             if !shows(object, frame, zoom, &paints) {
                 continue;
             }
             let frame = self.camera.screen_frame(frame);
+            if is_selected && self.edit_scene().is_some() && resizable(object) {
+                handles = Some(frame);
+            }
             in_view += usize::from(viewport.intersects(frame));
             children.push(card(object, frame, zoom, is_selected).into_any_element());
         }
         let mut scene = scene.children(children);
+        if let Some(frame) = handles {
+            scene = scene.children(Handle::points(frame).map(|(_, [x, y])| {
+                div()
+                    .absolute()
+                    .left(pixels(x.round() - 3.))
+                    .top(pixels(y.round() - 3.))
+                    .size(px(7.))
+                    .bg(rgb(INK))
+                    .border_1()
+                    .border_color(rgb(BOARD))
+            }));
+        }
         if board.objects.is_empty() {
             scene = scene.child(message("Board is empty", "No objects to preview", false));
         }
@@ -2763,32 +2958,19 @@ impl Render for Viewer {
                 if !viewer.viewport(window).contains(position) {
                     return;
                 }
-                if viewer.space_down {
-                    viewer.drag = Some(position);
-                } else {
-                    let hit = viewer.object_at(position).map(|object| object.id.clone());
-                    // The second press of a double click on a tile inspects it.
-                    if event.click_count == 2 && hit.is_some() && hit == viewer.selection {
-                        viewer.inspect(hit.as_deref().unwrap_or_default());
-                    }
-                    viewer.selection = hit;
+                let pan = viewer.space_down;
+                viewer.drag = Drag::press(pan, position, || viewer.pick_edit(position, event.click_count));
+                if !pan {
                     cx.notify();
                 }
             }))
-            .on_mouse_up(MouseButton::Left, cx.listener(|viewer, _, _, _| viewer.drag = None))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(|viewer, _, _, _| viewer.drag = None))
-            .on_mouse_move(cx.listener(|viewer, event: &gpui::MouseMoveEvent, _, cx| {
-                if !event.dragging() {
-                    viewer.drag = None;
-                } else if let Some(start) = viewer.drag {
-                    let end = xy(event.position);
-                    viewer.camera.pan([end[0] - start[0], end[1] - start[1]]);
-                    viewer.drag = Some(end);
-                    cx.notify();
-                }
-            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::release_drag))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::release_drag))
+            .on_mouse_move(cx.listener(Self::move_drag))
             .on_scroll(cx.listener(|viewer, event: &gpui::ScrollEvent, window, cx| {
-                if viewer.switcher.is_some() || viewer.find.is_some() || viewer.inspector.is_some() {
+                if viewer.dialogs().into_iter().any(|open| open)
+                    || matches!(viewer.drag, Some(Drag::Object(_)))
+                {
                     return;
                 }
                 let anchor = xy(event.position);
@@ -2851,11 +3033,13 @@ impl Render for Viewer {
                             .text_size(px(11.))
                             .text_color(rgb(MUTED))
                             .child(if let Some(hint) = drawer_hint(self.drawer, asks > 0, self.answer_mode()) {
-                                hint
+                                SharedString::from(hint)
+                            } else if let Some(notice) = &self.edits.notice {
+                                notice.clone()
                             } else if cfg!(target_os = "macos") {
-                                "1–4 or ⌘ + scroll: Zoom   ·   Scroll or Space + drag: Pan   ·   Home: Fit   ·   /: Find   ·   Enter: Inspect   ·   Esc: Clear selection"
+                                "1–4 or ⌘ + scroll: Zoom   ·   Scroll or Space + drag: Pan   ·   Home: Fit   ·   /: Find   ·   Enter: Inspect   ·   Esc: Clear selection".into()
                             } else {
-                                "1–4 or Ctrl + scroll: Zoom   ·   Scroll or Space + drag: Pan   ·   Home: Fit   ·   /: Find   ·   Enter: Inspect   ·   Esc: Clear selection"
+                                "1–4 or Ctrl + scroll: Zoom   ·   Scroll or Space + drag: Pan   ·   Home: Fit   ·   /: Find   ·   Enter: Inspect   ·   Esc: Clear selection".into()
                             }),
                     ),
             )

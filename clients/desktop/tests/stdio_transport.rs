@@ -4,8 +4,8 @@
 //! test, then carries its stdin and stdout to the test's host socket and back, like `nc -U -N`.
 
 use easl_desktop::{
-    Answer, Answers, BoardTarget, BoardUpdate, Follower, Link, Relay, Scene, TransportError,
-    answer_channel, follow_board,
+    Answer, Answers, BoardTarget, BoardUpdate, Edit, EditAction, EditOutcome, Follower, Frame,
+    Host, Link, OpenBoard, Relay, Scene, TransportError, answer_channel, follow_board,
 };
 use serde_json::{Value, json};
 use smol::{
@@ -31,6 +31,8 @@ const BOARD: &str = "brd_relay";
 const OTHER: &str = "brd_relay_other";
 const GET_ID: &str = "easl-viewer-board";
 const ANSWER_ID: &str = "easl-viewer-answer";
+const EDIT_ID: &str = "easl-viewer-edit";
+const VIEWER: &str = "vw_stdio_edit";
 /// The test's host, where a relay process connects.
 const RELAY_HOST: &str = "EASL_DESKTOP_TEST_RELAY_HOST";
 /// How long a `--linger` relay runs on after its host hangs up.
@@ -92,6 +94,30 @@ const TESTS: &[(&str, fn(&TcpListener))] = &[
     (
         "a_follower_lists_switches_and_answers_over_one_relay_reaped_before_a_retry",
         a_follower_lists_switches_and_answers_over_one_relay_reaped_before_a_retry,
+    ),
+    (
+        "edits_and_replays_refresh_before_reporting_their_verdicts",
+        edits_and_replays_refresh_before_reporting_their_verdicts,
+    ),
+    (
+        "refused_edits_refresh_and_unavailable_edits_stay_unsent",
+        refused_edits_refresh_and_unavailable_edits_stay_unsent,
+    ),
+    (
+        "opening_replacement_and_switch_retire_queued_edits",
+        opening_replacement_and_switch_retire_queued_edits,
+    ),
+    (
+        "an_in_flight_edit_is_reported_after_the_reopened_board",
+        an_in_flight_edit_is_reported_after_the_reopened_board,
+    ),
+    (
+        "a_disconnected_edit_is_unconfirmed_and_queued_edits_unsent",
+        a_disconnected_edit_is_unconfirmed_and_queued_edits_unsent,
+    ),
+    (
+        "edits_require_a_named_opening",
+        edits_require_a_named_opening,
     ),
 ];
 
@@ -216,6 +242,16 @@ impl Peer {
         let request = read(&mut self.wire).await;
         assert_eq!(request["method"], "events.subscribe");
         assert_eq!(request["params"]["board"], board);
+        assert_eq!(
+            request["params"]["events"],
+            json!([
+                "object.created",
+                "object.updated",
+                "object.deleted",
+                "board.closed",
+                "board.opened"
+            ])
+        );
         self.send(json!({"id": request["id"], "ok": true, "result": {}}))
             .await;
     }
@@ -780,6 +816,404 @@ fn a_follower_lists_switches_and_answers_over_one_relay_reaped_before_a_retry(
         assert_eq!(next_scene(&updates).await.revision, 5);
         drop(updates);
         next.await;
+        peer.expect_gone().await;
+    });
+}
+
+fn stroke(epoch: u64, step: u64, action: EditAction) -> Edit {
+    Edit {
+        epoch,
+        viewer: VIEWER.into(),
+        step,
+        action,
+    }
+}
+
+fn frame_edit(epoch: u64) -> Edit {
+    stroke(
+        epoch,
+        1,
+        EditAction::Frame {
+            id: "obj_a".into(),
+            rev: 2,
+            frame: Frame {
+                x: 80.0,
+                y: 12.0,
+                w: 600.0,
+                h: 320.0,
+            },
+        },
+    )
+}
+
+async fn next_edit(
+    updates: &Receiver<BoardUpdate>,
+    expected_epoch: u64,
+) -> Result<EditOutcome, TransportError> {
+    match updates.recv().await.unwrap() {
+        BoardUpdate::Edited { epoch, result } => {
+            assert_eq!(epoch, expected_epoch);
+            result
+        }
+        other => panic!("expected an edit verdict, got {other:?}"),
+    }
+}
+
+impl Peer {
+    async fn edit_snapshot(&mut self, board: &str, opening: &str, revision: u64, object: Value) {
+        self.send(json!({"id": GET_ID, "ok": true, "result": {
+            "board": board, "root": "/fixture", "revision": revision,
+            "opening": opening, "objects": [object]
+        }}))
+        .await;
+    }
+
+    async fn expect_edit(&mut self, method: &str, params: Value) {
+        assert_eq!(
+            read(&mut self.wire).await,
+            json!({
+                "id": EDIT_ID, "method": method, "params": params
+            })
+        );
+    }
+
+    async fn edit_reply(&mut self, result: Value) {
+        self.send(json!({"id": EDIT_ID, "ok": true, "result": result}))
+            .await;
+    }
+
+    async fn refuse(&mut self, id: &str, code: &str) {
+        self.send(json!({"id": id, "ok": false, "error": {"code": code, "message": "refused"}}))
+            .await;
+    }
+
+    async fn board_event(&mut self, event: &str) {
+        self.send(json!({"event": event, "board": BOARD})).await;
+    }
+}
+
+async fn start_editing(
+    listener: &TcpListener,
+) -> (Receiver<BoardUpdate>, Host, Task<()>, Peer, u64) {
+    let mut follower = follower(helper(&[]));
+    let (updates, host, _answers, worker) = follower.connect(launched());
+    let worker = smol::spawn(worker);
+    let mut peer = Peer::accept(listener).await;
+    peer.subscribe_to(Value::Null).await;
+    peer.expect_get().await;
+    peer.edit_snapshot(BOARD, "o1", 4, question("open", 2))
+        .await;
+    let scene = next_scene(&updates).await;
+    assert_eq!(scene.opening.as_deref(), Some("o1"));
+    (updates, host, worker, peer, scene.epoch)
+}
+
+fn edits_and_replays_refresh_before_reporting_their_verdicts(listener: &TcpListener) {
+    within_deadline(async {
+        let (updates, host, worker, mut peer, epoch) = start_editing(listener).await;
+        let frame = json!({"x": 80.0, "y": 12.0, "w": 600.0, "h": 320.0});
+        host.edit(frame_edit(epoch)).unwrap();
+        peer.expect_edit(
+            "object.update",
+            json!({
+                "board": BOARD, "opening": "o1", "viewer": VIEWER, "step": 1,
+                "id": "obj_a", "rev": 2, "frame": frame, "overlap": "allow"
+            }),
+        )
+        .await;
+        let mut moved = question("open", 3);
+        moved["frame"] = frame;
+        peer.edit_reply(json!({"object": moved})).await;
+        peer.expect_get().await;
+        peer.edit_snapshot(BOARD, "o1", 5, moved).await;
+        let scene = next_scene(&updates).await;
+        assert_eq!(scene.objects[0].frame.x, 80.0);
+        assert_eq!(scene.objects[0].rev, 3);
+        assert_eq!(
+            next_edit(&updates, epoch).await.unwrap(),
+            EditOutcome::Moved
+        );
+
+        host.edit(stroke(epoch, 2, EditAction::Undo)).unwrap();
+        peer.expect_edit(
+            "board.undo",
+            json!({"board": BOARD, "viewer": VIEWER, "step": 2}),
+        )
+        .await;
+        let reverted = question("open", 4);
+        peer.edit_reply(json!({
+            "step": 1, "changed": [reverted], "deleted": [], "kept": ["obj_a"], "pushed": true
+        }))
+        .await;
+        peer.expect_get().await;
+        peer.edit_snapshot(BOARD, "o1", 6, reverted).await;
+        assert_eq!(next_scene(&updates).await.objects[0].frame.x, 0.0);
+        assert_eq!(
+            next_edit(&updates, epoch).await.unwrap(),
+            EditOutcome::Replayed {
+                step: Some(1),
+                pushed: true,
+                retired: false,
+                kept: true,
+            }
+        );
+
+        host.edit(stroke(epoch, 1, EditAction::Redo)).unwrap();
+        peer.expect_edit(
+            "board.redo",
+            json!({"board": BOARD, "viewer": VIEWER, "step": 1}),
+        )
+        .await;
+        let mut redone = question("open", 5);
+        redone["frame"]["x"] = json!(80.0);
+        peer.edit_reply(json!({
+            "step": 1, "changed": [redone], "deleted": [], "kept": [], "pushed": true
+        }))
+        .await;
+        peer.expect_get().await;
+        peer.edit_snapshot(BOARD, "o1", 7, redone).await;
+        assert_eq!(next_scene(&updates).await.objects[0].frame.x, 80.0);
+        assert_eq!(
+            next_edit(&updates, epoch).await.unwrap(),
+            EditOutcome::Replayed {
+                step: Some(1),
+                pushed: true,
+                retired: false,
+                kept: false
+            }
+        );
+
+        for (retired, step, result) in [
+            (
+                true,
+                Some(1),
+                json!({
+                    "step": 1, "changed": [], "deleted": [], "kept": [], "pushed": false, "retired": true
+                }),
+            ),
+            (
+                false,
+                None,
+                json!({"changed": [], "deleted": [], "kept": [], "pushed": false}),
+            ),
+        ] {
+            host.edit(stroke(epoch, 1, EditAction::Redo)).unwrap();
+            peer.expect_edit(
+                "board.redo",
+                json!({"board": BOARD, "viewer": VIEWER, "step": 1}),
+            )
+            .await;
+            peer.edit_reply(result).await;
+            assert_eq!(
+                next_edit(&updates, epoch).await.unwrap(),
+                EditOutcome::Replayed {
+                    step,
+                    pushed: false,
+                    retired,
+                    kept: false,
+                }
+            );
+        }
+
+        host.edit(stroke(epoch, 1, EditAction::Undo)).unwrap();
+        peer.expect_edit(
+            "board.undo",
+            json!({"board": BOARD, "viewer": VIEWER, "step": 1}),
+        )
+        .await;
+        peer.edit_reply(json!({"step": 1, "changed": [], "deleted": [], "kept": []}))
+            .await;
+        assert!(matches!(
+            next_edit(&updates, epoch).await,
+            Err(TransportError::Unconfirmed)
+        ));
+        assert!(matches!(
+            updates.recv().await.unwrap(),
+            BoardUpdate::Ended(_)
+        ));
+        worker.await;
+        peer.expect_gone().await;
+    });
+}
+
+fn refused_edits_refresh_and_unavailable_edits_stay_unsent(listener: &TcpListener) {
+    within_deadline(async {
+        let (updates, host, worker, mut peer, epoch) = start_editing(listener).await;
+        host.edit(frame_edit(epoch)).unwrap();
+        assert_eq!(read(&mut peer.wire).await["method"], "object.update");
+        peer.refuse(EDIT_ID, "conflict").await;
+        peer.expect_get().await;
+        peer.edit_snapshot(BOARD, "o1", 5, question("open", 3))
+            .await;
+        assert_eq!(next_scene(&updates).await.objects[0].rev, 3);
+        assert!(matches!(
+            next_edit(&updates, epoch).await,
+            Err(TransportError::Server { code, .. }) if code == "conflict"
+        ));
+
+        host.edit(stroke(epoch, 1, EditAction::Undo)).unwrap();
+        assert_eq!(read(&mut peer.wire).await["method"], "board.undo");
+        peer.refuse(EDIT_ID, "not_found").await;
+        peer.expect_get().await;
+        host.edit(frame_edit(epoch)).unwrap();
+        peer.refuse(GET_ID, "conflict").await;
+        assert!(matches!(
+            updates.recv().await.unwrap(),
+            BoardUpdate::Unavailable(_)
+        ));
+        assert!(matches!(
+            next_edit(&updates, epoch).await,
+            Err(TransportError::Server { code, .. }) if code == "not_found"
+        ));
+
+        // A queued replay cannot survive a conflicting read's revalidation of the same epoch.
+        peer.expect_get().await;
+        host.edit(stroke(epoch, 1, EditAction::Redo)).unwrap();
+        peer.edit_snapshot(BOARD, "o1", 5, question("open", 3))
+            .await;
+        assert!(matches!(
+            next_edit(&updates, epoch).await,
+            Err(TransportError::Unsent)
+        ));
+        assert!(matches!(
+            next_edit(&updates, epoch).await,
+            Err(TransportError::Unsent)
+        ));
+        assert!(matches!(
+            updates.recv().await.unwrap(),
+            BoardUpdate::Revalidated
+        ));
+
+        drop(updates);
+        worker.await;
+        peer.expect_gone().await;
+    });
+}
+
+fn opening_replacement_and_switch_retire_queued_edits(listener: &TcpListener) {
+    within_deadline(async {
+        let (updates, host, worker, mut peer, epoch) = start_editing(listener).await;
+        peer.board_event("object.updated").await;
+        peer.expect_get().await;
+        host.edit(frame_edit(epoch)).unwrap();
+        peer.edit_snapshot(BOARD, "o2", 1, question("open", 2))
+            .await;
+        let reopened = next_scene(&updates).await;
+        assert_ne!(reopened.epoch, epoch);
+        assert_eq!(reopened.opening.as_deref(), Some("o2"));
+        assert!(matches!(
+            next_edit(&updates, epoch).await,
+            Err(TransportError::Unsent)
+        ));
+
+        peer.board_event("object.updated").await;
+        peer.expect_get().await;
+        host.edit(stroke(reopened.epoch, 1, EditAction::Undo))
+            .unwrap();
+        host.switch(OpenBoard {
+            id: OTHER.into(),
+            title: "Other".into(),
+            objects: None,
+        })
+        .unwrap();
+        peer.edit_snapshot(BOARD, "o2", 1, question("open", 2))
+            .await;
+        assert!(matches!(
+            updates.recv().await.unwrap(),
+            BoardUpdate::Selected(Some(board)) if board.id == OTHER
+        ));
+        let request = read(&mut peer.wire).await;
+        assert_eq!(request["method"], "board.get");
+        assert_eq!(request["params"], json!({"board": OTHER}));
+        peer.edit_snapshot(OTHER, "o3", 1, question("open", 2))
+            .await;
+        let switched = next_scene(&updates).await;
+        assert_eq!(switched.board, OTHER);
+        assert_ne!(switched.epoch, reopened.epoch);
+        assert!(matches!(
+            next_edit(&updates, reopened.epoch).await,
+            Err(TransportError::Unsent)
+        ));
+
+        drop(updates);
+        worker.await;
+        peer.expect_gone().await;
+    });
+}
+
+fn an_in_flight_edit_is_reported_after_the_reopened_board(listener: &TcpListener) {
+    within_deadline(async {
+        let (updates, host, worker, mut peer, epoch) = start_editing(listener).await;
+        host.edit(frame_edit(epoch)).unwrap();
+        assert_eq!(read(&mut peer.wire).await["method"], "object.update");
+        peer.board_event("board.closed").await;
+        peer.board_event("board.opened").await;
+        peer.edit_reply(json!({"object": question("open", 3)}))
+            .await;
+        assert!(matches!(updates.recv().await.unwrap(), BoardUpdate::Closed));
+        peer.expect_get().await;
+        peer.edit_snapshot(BOARD, "o2", 1, question("open", 2))
+            .await;
+        let reopened = next_scene(&updates).await;
+        assert_ne!(reopened.epoch, epoch);
+        assert_eq!(reopened.opening.as_deref(), Some("o2"));
+        assert_eq!(
+            next_edit(&updates, epoch).await.unwrap(),
+            EditOutcome::Moved
+        );
+
+        drop(updates);
+        worker.await;
+        peer.expect_gone().await;
+    });
+}
+
+fn a_disconnected_edit_is_unconfirmed_and_queued_edits_unsent(listener: &TcpListener) {
+    within_deadline(async {
+        let (updates, host, worker, mut peer, epoch) = start_editing(listener).await;
+        host.edit(frame_edit(epoch)).unwrap();
+        assert_eq!(read(&mut peer.wire).await["method"], "object.update");
+        host.edit(stroke(epoch, 1, EditAction::Undo)).unwrap();
+        let pid = peer.pid;
+        drop(peer);
+        assert!(matches!(
+            next_edit(&updates, epoch).await,
+            Err(TransportError::Unconfirmed)
+        ));
+        assert!(matches!(
+            next_edit(&updates, epoch).await,
+            Err(TransportError::Unsent)
+        ));
+        assert!(matches!(
+            updates.recv().await.unwrap(),
+            BoardUpdate::Ended(_)
+        ));
+        assert!(matches!(
+            host.edit(frame_edit(epoch)),
+            Err(TransportError::Unsent)
+        ));
+        worker.await;
+        assert_reaped(pid).await;
+    });
+}
+
+fn edits_require_a_named_opening(listener: &TcpListener) {
+    within_deadline(async {
+        let mut follower = follower(helper(&[]));
+        let (updates, host, _answers, worker) = follower.connect(launched());
+        let worker = smol::spawn(worker);
+        let mut peer = Peer::accept(listener).await;
+        peer.load_host(&updates, 4).await;
+        host.edit(frame_edit(0)).unwrap();
+        host.edit(stroke(0, 1, EditAction::Undo)).unwrap();
+        for _ in 0..2 {
+            assert!(matches!(
+                next_edit(&updates, 0).await,
+                Err(TransportError::Unscoped)
+            ));
+        }
+        drop(updates);
+        worker.await;
         peer.expect_gone().await;
     });
 }

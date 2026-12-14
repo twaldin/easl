@@ -2,6 +2,7 @@ package router
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/twaldin/easl/easld/internal/model"
@@ -121,5 +122,251 @@ func TestARetiredViewerReplayNamesOnlyTheRequestedStepAndLeavesLiveEditsAlone(t 
 	}
 	if x := f.board.Objects()[id].Frame.X; x != 0 {
 		t.Fatalf("live undo left x %v, want 0", x)
+	}
+}
+
+func TestViewerGroupMoveReplaysNestedMembersAsOneStep(t *testing.T) {
+	f := newFixture(t)
+	createNote := func(x float64, label string) string {
+		return idOf(f.result("object.create", note(x, map[string]any{"markdown": label})))
+	}
+	createGroup := func(members ...any) string {
+		return idOf(f.result("object.create", map[string]any{"type": "group", "props": map[string]any{"members": members}}))
+	}
+	get := func(id string) map[string]any {
+		return asMap(f.result("object.get", map[string]any{"id": id})["object"])
+	}
+	a, b, obstacle := createNote(0, "a"), createNote(300, "b"), createNote(1000, "obstacle")
+	inner := createGroup(a, b)
+	outer := createGroup(inner, a)
+	original := map[string]model.Frame{
+		a:     {W: 200, H: 100},
+		b:     {X: 300, W: 200, H: 100},
+		inner: {X: -24, Y: -56, W: 548, H: 180},
+		outer: {X: -48, Y: -112, W: 596, H: 260},
+	}
+	translated := make(map[string]model.Frame, len(original))
+	for id, frame := range original {
+		frame.X += 1000
+		frame.Y += 40
+		translated[id] = frame
+	}
+	obstacleFrame := model.Frame{X: 1000, W: 200, H: 100}
+	checkFrames := func(want map[string]model.Frame) {
+		t.Helper()
+		for id, frame := range want {
+			if got := get(id)["frame"]; !reflect.DeepEqual(got, frame.JSON()) {
+				t.Errorf("%s: frame %v, want %v", id, got, frame)
+			}
+		}
+		if got := get(obstacle)["frame"]; !reflect.DeepEqual(got, obstacleFrame.JSON()) {
+			t.Errorf("non-member obstacle moved to %v", got)
+		}
+	}
+
+	boardID := f.board.ID()
+	previousOpening := f.openOn(boardID)
+	f.result("board.close", map[string]any{"board": boardID})
+	f.result("board.open", map[string]any{"root": f.board.Root()})
+	opening := f.openOn(boardID)
+	rev := get(outer)["rev"].(float64)
+	request := map[string]any{
+		"id": outer, "board": boardID, "opening": previousOpening, "rev": rev,
+		"frame": map[string]any{"x": 952.0, "y": -72.0}, "viewer": testViewer, "step": 1.0,
+	}
+	before := f.result("board.get", map[string]any{"board": boardID})
+	for _, guard := range []struct {
+		opening string
+		rev     float64
+	}{
+		{previousOpening, rev},
+		{opening, rev - 1},
+		{opening, rev + 1},
+	} {
+		request["opening"], request["rev"] = guard.opening, guard.rev
+		if code, message := errorOf(f.call("object.update", request)); code != "conflict" {
+			t.Fatalf("opening %q rev %v: %s: %s", guard.opening, guard.rev, code, message)
+		}
+	}
+	request["opening"], request["rev"] = opening, rev
+	limit := f.boardLine(boardID) + 200
+	f.limited(boardID, limit)
+	tooLong := f.router.HandleConn(map[string]any{
+		"id": strings.Repeat("r", limit), "method": "object.update", "params": request,
+	}, f.conn).(map[string]any)
+	if code, message := errorOf(tooLong); code != "too_large" {
+		t.Fatalf("move with an unsendable reply: %s: %s", code, message)
+	}
+	f.unlimited(boardID)
+
+	if after := f.result("board.get", map[string]any{"board": boardID}); !reflect.DeepEqual(after, before) {
+		t.Fatal("a refused move changed the board")
+	}
+	checkFrames(original)
+
+	request["step"] = 2.0
+	got := f.result("object.update", request)
+	if idOf(got) != outer || !reflect.DeepEqual(got["object"], get(outer)) || got["placement"] != nil {
+		t.Fatalf("group move result: %v", got)
+	}
+	checkFrames(translated)
+	if after := f.result("board.get", map[string]any{"board": boardID}); after["revision"] != before["revision"].(float64)+1 {
+		t.Fatalf("group moved from board revision %v to %v, want one revision", before["revision"], after["revision"])
+	}
+
+	replay := func(method string, want map[string]model.Frame) {
+		t.Helper()
+		got := f.result(method, map[string]any{"board": boardID, "viewer": testViewer, "step": 2.0})
+		changed := make(map[string]any)
+		for _, value := range got["changed"].([]any) {
+			o := asMap(value)
+			changed[o["id"].(string)] = o["frame"]
+		}
+		if got["step"] != 2.0 || got["pushed"] != true || len(changed) != len(want) ||
+			len(got["deleted"].([]any)) != 0 || len(got["kept"].([]any)) != 0 {
+			t.Fatalf("%s: %v", method, got)
+		}
+		for id, frame := range want {
+			if !reflect.DeepEqual(changed[id], frame.JSON()) {
+				t.Errorf("%s reports %s at %v, want %v", method, id, changed[id], frame)
+			}
+		}
+		checkFrames(want)
+	}
+	replay("board.undo", original)
+	if got := f.result("board.undo", map[string]any{"board": boardID, "viewer": testViewer, "step": 1.0}); got["step"] != nil {
+		t.Fatalf("refused edits left a viewer step: %v", got)
+	}
+	replay("board.redo", translated)
+
+	f.result("object.update", map[string]any{"id": b, "frame": map[string]any{"x": 1600.0}})
+	replayParams := map[string]any{"board": boardID, "viewer": testViewer, "step": 2.0}
+	if got := f.result("board.undo", replayParams); got["pushed"] != true || !reflect.DeepEqual(got["kept"], []any{b}) {
+		t.Fatalf("undo over an agent's move: %v", got)
+	}
+	checkFrames(map[string]model.Frame{
+		a: original[a], b: {X: 1600, W: 200, H: 100},
+		inner: {X: -24, Y: -56, W: 1848, H: 180},
+		outer: {X: -48, Y: -112, W: 1896, H: 260},
+	})
+	if got := f.result("board.redo", replayParams); got["pushed"] != true || len(got["kept"].([]any)) != 0 {
+		t.Fatalf("redo over an agent's move: %v", got)
+	}
+	detached := model.Frame{X: 952, Y: -72, W: 896, H: 260}
+	checkFrames(map[string]model.Frame{
+		a: translated[a], b: {X: 1600, Y: 40, W: 200, H: 100},
+		inner: {X: 976, Y: -16, W: 848, H: 180},
+		outer: detached,
+	})
+
+	f.result("object.update", map[string]any{"id": outer, "props": map[string]any{"members": []any{}}})
+	f.result("board.undo", replayParams)
+	checkFrames(map[string]model.Frame{a: original[a], outer: detached})
+}
+
+func TestViewerGroupMoveWithoutFittedLeaves(t *testing.T) {
+	for _, kind := range []string{"empty", "arrow-only", "empty-subgroup", "sized-empty-subgroup"} {
+		t.Run(kind, func(t *testing.T) {
+			f := newFixture(t)
+			groupFrame := model.Frame{X: 200, Y: 300, W: 160, H: 100}
+			createGroup := func(frame model.Frame, members ...any) string {
+				if members == nil {
+					members = []any{}
+				}
+				return idOf(f.result("object.create", map[string]any{
+					"type": "group", "props": map[string]any{"members": members}, "frame": frame.JSON(),
+				}))
+			}
+			frames := map[string]model.Frame{}
+			members := []any{}
+			var arrow string
+			points := func(dx, dy float64) map[string]any {
+				return map[string]any{
+					"from": map[string]any{"point": []any{220 + dx, 350 + dy}},
+					"to":   map[string]any{"point": []any{330 + dx, 380 + dy}},
+				}
+			}
+			switch kind {
+			case "arrow-only":
+				arrow = idOf(f.result("object.create", map[string]any{"type": "arrow", "props": points(0, 0)}))
+				members = append(members, arrow)
+			case "empty-subgroup", "sized-empty-subgroup":
+				leaf := model.Frame{X: 230, Y: 365}
+				if kind == "sized-empty-subgroup" {
+					leaf.W, leaf.H = 100, 70
+				}
+				inner := createGroup(leaf)
+				middle := createGroup(model.Frame{X: 210, Y: 330}, inner)
+				members = append(members, middle)
+				frames[inner], frames[middle] = leaf, f.board.Objects()[middle].Frame
+			}
+			group := createGroup(groupFrame, members...)
+			frames[group] = f.board.Objects()[group].Frame
+
+			f.result("object.update", map[string]any{"id": group, "frame": map[string]any{"x": 999.0}})
+			if got := f.board.Objects()[group].Frame; got != frames[group] {
+				t.Fatalf("agent frame update moved group to %v", got)
+			}
+			const dx, dy = 90.0, -60.0
+			check := func(dx, dy float64) {
+				t.Helper()
+				for id, want := range frames {
+					want.X, want.Y = want.X+dx, want.Y+dy
+					if got := f.board.Objects()[id].Frame; got != want {
+						t.Errorf("%s at %v, want %v", id, got, want)
+					}
+				}
+				if arrow != "" {
+					props := f.board.Objects()[arrow].Props
+					for end, want := range points(dx, dy) {
+						if !reflect.DeepEqual(props[end], want) {
+							t.Errorf("arrow %s at %v, want %v", end, props[end], want)
+						}
+					}
+				}
+			}
+			rev, boardRev := f.board.Objects()[group].Rev, f.board.Revision()
+			replay := map[string]any{"viewer": testViewer, "step": 1.0}
+			request := map[string]any{
+				"id": group, "rev": float64(rev), "viewer": testViewer, "step": 1.0,
+				"frame": map[string]any{"x": frames[group].X + dx, "y": frames[group].Y + dy},
+			}
+			updated := asMap(f.result("object.update", request)["object"])
+			if updated["rev"].(float64) <= float64(rev) || f.board.Revision() != boardRev+1 {
+				t.Fatalf("move did not advance the group revision in one board step: %v", updated)
+			}
+			check(dx, dy)
+			if code, message := errorOf(f.call("object.update", request)); code != "conflict" {
+				t.Fatalf("retry: %s: %s", code, message)
+			}
+			if f.board.Revision() != boardRev+1 {
+				t.Fatal("refused retry changed the board")
+			}
+			check(dx, dy)
+
+			for _, method := range []string{"board.undo", "board.redo"} {
+				got := f.result(method, replay)
+				changed := map[string]bool{}
+				for _, o := range got["changed"].([]any) {
+					changed[asMap(o)["id"].(string)] = true
+				}
+				if got["step"] != 1.0 || got["pushed"] != true || len(got["kept"].([]any)) != 0 || len(got["deleted"].([]any)) != 0 {
+					t.Fatalf("%s: %v", method, got)
+				}
+				for id := range frames {
+					if !changed[id] {
+						t.Errorf("%s did not report the restored group %s", method, id)
+					}
+				}
+				if arrow != "" && !changed[arrow] {
+					t.Errorf("%s did not report the restored arrow", method)
+				}
+				if method == "board.undo" {
+					check(0, 0)
+				} else {
+					check(dx, dy)
+				}
+			}
+		})
 	}
 }
