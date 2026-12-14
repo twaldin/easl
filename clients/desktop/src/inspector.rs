@@ -408,6 +408,37 @@ fn part_of(part: usize, whole: usize) -> String {
     format!("{} of {} bytes", grouped(part), grouped(whole))
 }
 
+pub(super) enum Inspection {
+    Object(Inspector),
+    Selection,
+}
+
+impl Inspection {
+    pub fn refresh(&mut self, scene: &Scene) -> bool {
+        match self {
+            Self::Object(inspector) => inspector.refresh(scene),
+            Self::Selection => true,
+        }
+    }
+
+    pub fn render(&self, count: usize, can_answer: bool, width: f32, cx: &Context<Viewer>) -> Div {
+        match self {
+            Self::Object(inspector) => inspector.render(can_answer, width, cx),
+            Self::Selection => {
+                let panel = div().max_w(px(PANEL_WIDTH)).child(heading(
+                    div()
+                        .flex_1()
+                        .text_size(px(TITLE_SIZE))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(format!("{count} selected")),
+                    "Esc to close",
+                ));
+                modal(panel, 40., cx, |viewer| viewer.inspector = None)
+            }
+        }
+    }
+}
+
 pub(super) struct Inspector {
     board: String,
     id: String,
@@ -628,6 +659,14 @@ impl Inspector {
 }
 
 impl Viewer {
+    pub(super) fn inspect_selection(&mut self) {
+        if let Some(id) = self.selection.single().map(str::to_owned) {
+            self.inspect(&id);
+        } else if self.selection.len() > 1 {
+            self.open_inspector(Inspection::Selection);
+        }
+    }
+
     /// Opens the inspector on `id`, an object on the board shown, drawn or not.
     pub(super) fn inspect(&mut self, id: &str) {
         let Some(scene) = &self.scene else {
@@ -636,7 +675,11 @@ impl Viewer {
         let Some(object) = scene.object(id) else {
             return;
         };
-        self.inspector = Some(Inspector::new(scene, object));
+        self.open_inspector(Inspection::Object(Inspector::new(scene, object)));
+    }
+
+    fn open_inspector(&mut self, inspector: Inspection) {
+        self.inspector = Some(inspector);
         // A double click can reach a tile from the composer. It releases the keys but sends nothing.
         self.answering.release();
         self.space_down = false;
@@ -659,25 +702,29 @@ impl Viewer {
             }
             return;
         }
-        let Some(inspector) = &self.inspector else {
-            return;
-        };
         let Some(key) = shortcut(stroke) else {
             return;
         };
         match key {
             "escape" => self.inspector = None,
             "i" if !held => self.inspector = None,
-            "up" | "k" => inspector.scroll_by(-STEP),
-            "down" | "j" => inspector.scroll_by(STEP),
-            "pageup" => inspector.scroll_by(-inspector.page()),
-            "pagedown" | "space" => inspector.scroll_by(inspector.page()),
-            "home" => inspector.scroll_by(f32::NEG_INFINITY),
-            "end" => inspector.scroll_by(f32::INFINITY),
-            "c" if !held => self.copy_inspected(cx),
-            "a" if !held => self.answer_inspected(window),
             "q" => window.remove_window(),
-            _ => return,
+            _ => {
+                let Some(Inspection::Object(inspector)) = &self.inspector else {
+                    return;
+                };
+                match key {
+                    "up" | "k" => inspector.scroll_by(-STEP),
+                    "down" | "j" => inspector.scroll_by(STEP),
+                    "pageup" => inspector.scroll_by(-inspector.page()),
+                    "pagedown" | "space" => inspector.scroll_by(inspector.page()),
+                    "home" => inspector.scroll_by(f32::NEG_INFINITY),
+                    "end" => inspector.scroll_by(f32::INFINITY),
+                    "c" if !held => self.copy_inspected(cx),
+                    "a" if !held => self.answer_inspected(window),
+                    _ => return,
+                }
+            }
         }
         cx.notify();
     }
@@ -685,7 +732,7 @@ impl Viewer {
     /// Puts what Copy takes of the inspected object on the clipboard, at most `COPY_BYTES`, which
     /// GPUI serves off the window's thread.
     fn copy_inspected(&mut self, cx: &mut Context<Self>) {
-        if let Some(inspector) = &mut self.inspector {
+        if let Some(Inspection::Object(inspector)) = &mut self.inspector {
             cx.write_to_clipboard(ClipboardItem::new_string(inspector.shown.copy.clone()));
             inspector.copied = true;
         }
@@ -697,8 +744,12 @@ impl Viewer {
         let Some(id) = self
             .inspector
             .as_ref()
-            .filter(|inspector| inspector.shown.open_ask && !inspector.gone)
-            .map(|inspector| inspector.id.clone())
+            .and_then(|inspector| match inspector {
+                Inspection::Object(object) if object.shown.open_ask && !object.gone => {
+                    Some(object.id.clone())
+                }
+                _ => None,
+            })
         else {
             return;
         };
@@ -706,7 +757,7 @@ impl Viewer {
             return;
         };
         self.inspector = None;
-        self.selection = Some(id);
+        self.selection.select(&id);
         if !self.drawer {
             self.set_drawer(true);
         }

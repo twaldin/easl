@@ -1321,7 +1321,7 @@ export type BoardGetResult = {
   merged?: Id[];
   /** True when the Mac host closed this board's tab by hand but keeps its agents running. Omitted while its tab is open and by easld. Remote viewers keep the last seen board read-only until board.opened or a later board.get without closed:true. */
   closed?: boolean;
-  /** easld only (the Mac app omits it): this opening of the board, a new value each time easld opens it. An object.update that passes it with `board` applies only while the board is still in this opening */
+  /** easld only (the Mac app omits it): this opening of the board, a new value each time easld opens it. `object.create`, `object.update`, `object.delete`, and scoped `object.batch` reject writes for an earlier opening. */
   opening?: string;
   revision: number;
   objects: CanvasObject[];
@@ -1765,6 +1765,14 @@ export type ObjectReloadResult = {
 
 export type ObjectBatchParams = {
   board?: Id;
+  /** The opening returned by board.get for this board. Scope fields are easld-only and required together with board. */
+  opening?: string;
+  /** The remote window whose undo history receives the batch. */
+  viewer?: ViewerId;
+  /** The viewer's gesture id. */
+  step?: number;
+  /** The board revision returned by board.get, not an individual object revision. */
+  rev?: number;
   ops: ({
     method: "object.create" | "object.update" | "object.upsert" | "object.delete" | "layout.place" | "layout.stack" | "layout.translate" | "layout.grid";
     params: Record<string, unknown>;
@@ -2572,7 +2580,7 @@ export interface CanvasApi {
     measure(params: ObjectMeasureParams): Promise<ObjectMeasureResult>;
     /** Load a browser tile's page again, as its reload button does (the same address, Back history untouched; a failed load is retried): any browser tile, including one the user or `object.create` made. Waits until the page has loaded or `timeoutMs` passes, so an `easl get <tile> --since <cursor>` right after reads the new page's log (`reloaded: true`). The page changes that follow are credited to `caller` in `board.history`. A calls diagram tile is computed again from the code (its nodes re-resolved by symbol; gone ones badged stale), waiting up to `timeoutMs` (default 60000: a language server's first answers in a project take a while); the result counts nodes and names the stale ones, and `object.get` has the graph (`props.graph`). A kind graph diagram reads only `props.knowledge` and reload is a no-op success. Only browser and diagram tiles reload: code, note and changes tiles follow their files by themselves. */
     reload(params: ObjectReloadParams): Promise<ObjectReloadResult>;
-    /** Apply several changes atomically: one board revision and one undo step, and if any op fails nothing changes (the error names the op). On easld the batch is `too_large` when it would leave an object or its board, or its own reply or any event it announces, longer than the line easld can send: then not even a revision, event or log entry is left of it. Ops are object.create/update/upsert/delete and layout.place/stack/translate/grid with their usual params, each on the batch's board: an id names the object there, whatever other open board holds one with that id; the string "$n" anywhere in an op's params stands for the id op n created (or, an upsert, created or updated) (e.g. an arrow from "$0" to "$1", a group with members ["$0", "$1"], a grid cell {"id": "$2", "row": 0, "col": 1}). New overlaps on created or frame-updated tiles are checked only after all ops, and an adjusted op returns the actual frame and `placement: "moved"`. Use `overlap: "allow"` on the op that sets an intentional overlap. */
+    /** Apply several changes atomically: one board revision and one undo step. If any op fails, the error names the op and nothing changes. An unscoped batch accepts object.create/update/upsert/delete and layout.place/stack/translate/grid. A scoped batch is easld-only. If any of `opening`, `viewer`, `step`, or `rev` is present, all four and `board` are required. The scope uses the `opening` and `revision` from board.get. A stale opening or board revision is `conflict`; no objects, revision, or undo history change. The Mac app refuses any of the four scope fields with `invalid_params`. A scoped batch accepts only layout.translate, object.delete of a non-terminal, and object.create of a group. Create a group with props such as {"title": "Group", "members": ["obj_a", "obj_b"]}; no frame is needed. Deleting a group ungroups it without deleting its members. All scoped ops belong to one viewer undo step. No op may take `viewer` or `step` in its own params. IDs name objects on the batch's board. The string "$n" anywhere in an op's params stands for the id that earlier op n created or upserted. New overlaps on created or frame-updated tiles are checked after all ops. An adjusted op returns the actual frame and `placement: "moved"`. Use `overlap: "allow"` on the op that sets an intentional overlap. On easld, if the batch would leave an object, the board, the reply, or an event longer than the line limit, it returns `too_large` and leaves no revision, event, or log entry. */
     batch(params: ObjectBatchParams): Promise<ObjectBatchResult>;
   };
   layout: {

@@ -20,10 +20,12 @@ mod inspector;
 mod note_editor;
 #[path = "switcher.rs"]
 mod switcher;
-use canvas_edit::{Drag, Edits, Gesture, Handle, Replay, movable, resizable};
+use canvas_edit::{
+    Drag, Edits, Gesture, GroupCommand, Handle, Pointer, Replay, Selection, movable, resizable,
+};
 use easl_desktop::{
-    Answers, Ask, AskContext, BoardObject, BoardTarget, BoardUpdate, BodyFont, Camera, Edit,
-    EditAction, Fill, Follower, Frame, Host, Kind, Scene, ShapeKind, TransportError, read_reply,
+    Answers, Ask, AskContext, BoardObject, BoardTarget, BoardUpdate, BodyFont, Camera, Edit, Fill,
+    Follower, Frame, Host, Kind, Scene, ShapeKind, TransportError, read_reply,
 };
 use find::Find;
 use gpui::{
@@ -31,7 +33,7 @@ use gpui::{
     MouseButton, MouseDownEvent, MouseUpEvent, PathBuilder, Pixels, Point, Render, RenderImage,
     ScrollHandle, SharedString, Subscription, Task, Window, div, prelude::*, px, rgb, rgba,
 };
-use inspector::Inspector;
+use inspector::Inspection;
 use note_editor::NoteEditor;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -83,7 +85,7 @@ pub(crate) struct Viewer {
     host: Option<Host>,
     switcher: Option<Switcher>,
     find: Option<Find>,
-    inspector: Option<Inspector>,
+    inspector: Option<Inspection>,
     editor: Option<NoteEditor>,
     /// A press dismissed a dialog or chose from it: the second press of its double click, which
     /// may land on the board, does nothing.
@@ -95,7 +97,7 @@ pub(crate) struct Viewer {
     updates: Option<Task<()>>,
     camera: Camera,
     cameras: HashMap<String, Camera>,
-    selection: Option<String>,
+    selection: Selection,
     drawer: bool,
     drawer_cursor: Option<String>,
     drawer_scroll: ScrollHandle,
@@ -176,7 +178,7 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
             viewer.follow_keys(|keys| keys.focus(active));
             if !active {
                 viewer.space_down = false;
-                if matches!(viewer.drag.take(), Some(Drag::Object(_))) {
+                if viewer.drag.take().is_some_and(|drag| drag.canvas()) {
                     cx.notify();
                 }
                 viewer.zoom_scroll = 0.;
@@ -199,7 +201,7 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
             updates: None,
             camera: Camera::default(),
             cameras: HashMap::new(),
-            selection: None,
+            selection: Selection::default(),
             drawer: false,
             drawer_cursor: None,
             drawer_scroll: ScrollHandle::new(),
@@ -289,6 +291,21 @@ pub(crate) fn chip_bounds(object: &BoardObject, zoom: f64) -> Option<Frame> {
 /// its frame, with the room `paints` leaves for an arrow's head, or on an arrow's caption chip.
 fn shows(object: &BoardObject, frame: Frame, zoom: f64, paints: impl Fn(Frame) -> bool) -> bool {
     paints(frame) || chip_bounds(object, zoom).is_some_and(&paints)
+}
+
+fn marquee_hits(area: Frame, object: &BoardObject, frame: Frame, camera: Camera) -> bool {
+    let frame = if drawing(&object.kind) {
+        Frame {
+            w: frame.w.max(1.),
+            h: frame.h.max(1.),
+            ..frame
+        }
+    } else {
+        frame
+    };
+    area.intersects(frame)
+        || chip_bounds(object, camera.zoom())
+            .is_some_and(|chip| area.intersects(camera.screen_frame(chip)))
 }
 
 fn center(frame: Frame) -> [f64; 2] {
@@ -410,10 +427,8 @@ fn step_ask(asks: &[Ask], from: Option<&str>, previous: bool) -> Option<usize> {
     })
 }
 
-fn select_ask(ask: &Ask, selection: &mut Option<String>, camera: &mut Camera, viewport: Frame) {
-    if selection.as_ref() != Some(&ask.id) {
-        *selection = Some(ask.id.clone());
-    }
+fn select_ask(ask: &Ask, selection: &mut Selection, camera: &mut Camera, viewport: Frame) {
+    selection.select(&ask.id);
     if let Some(frame) = ask.frame {
         camera.center_on(frame, viewport);
     }
@@ -1567,9 +1582,7 @@ impl Viewer {
                             .as_ref()
                             .and_then(|id| Some((id, viewer.context_frame(id)?)))
                         {
-                            if viewer.selection.as_ref() != Some(id) {
-                                viewer.selection = Some(id.clone());
-                            }
+                            viewer.selection.select(id);
                             viewer.camera.center_on(frame, viewer.viewport(window));
                             cx.notify();
                         }
@@ -1896,15 +1909,7 @@ impl Viewer {
             self.edits.notice = Some("Object changed on the host. Drag canceled.".into());
         }
         self.edits.install(&scene);
-        // The selection lasts while its object is on the board, drawn or not, unless the host hides
-        // it.
-        if self
-            .selection
-            .as_ref()
-            .is_some_and(|selected| scene.object(selected).is_none_or(BoardObject::archived))
-        {
-            self.selection = None;
-        }
+        self.selection.install(&scene);
         // An answer outlives its ask only until the snapshot that shows the ask gone.
         self.answering
             .install(&scene.asks, (self.link, scene.epoch));
@@ -1956,7 +1961,7 @@ impl Viewer {
             self.answering.release();
         }
         let focus = if open {
-            drawer_index(self.open_asks(), self.selection.as_deref(), 0)
+            drawer_index(self.open_asks(), self.selection.single(), 0)
         } else {
             None
         };
@@ -2370,11 +2375,7 @@ impl Viewer {
             if matches!(self.answering.keys(), Keys::Browse) {
                 match open {
                     Opens::Find => self.open_find(window, cx),
-                    Opens::Inspector => {
-                        if let Some(id) = self.selection.clone() {
-                            self.inspect(&id);
-                        }
-                    }
+                    Opens::Inspector => self.inspect_selection(),
                 }
                 cx.notify();
             }
@@ -2385,7 +2386,7 @@ impl Viewer {
                 && !self.drawer
                 && self.keyboard.is_focused(window)
                 && matches!(self.answering.keys(), Keys::Browse)
-                && !matches!(self.drag, Some(Drag::Object(_)))
+                && !self.drag.as_ref().is_some_and(Drag::canvas)
             {
                 if let Some(epoch) = self.edit_scene().map(|scene| scene.epoch) {
                     if let Some(edit) = self.edits.replay(epoch, direction) {
@@ -2394,6 +2395,18 @@ impl Viewer {
                 } else {
                     self.edits.notice = Some("Board editing is unavailable.".into());
                 }
+                cx.notify();
+            }
+            return;
+        }
+        if let Some(command) = GroupCommand::shortcut(&event.keystroke) {
+            if !repeats
+                && !self.drawer
+                && self.keyboard.is_focused(window)
+                && matches!(self.answering.keys(), Keys::Browse)
+                && self.drag.is_none()
+            {
+                self.group_selection(command);
                 cx.notify();
             }
             return;
@@ -2414,16 +2427,16 @@ impl Viewer {
             return;
         };
         if key == "space" {
-            if let Some(at) = Drag::cancel_object(&mut self.drag) {
+            if let Some(at) = Drag::cancel_canvas(&mut self.drag) {
                 self.drag = Some(Drag::Pan(at));
                 cx.notify();
             }
             self.space_down = true;
             return;
         }
-        if matches!(self.drag, Some(Drag::Object(_))) {
+        if self.drag.as_ref().is_some_and(Drag::canvas) {
             if key == "escape" {
-                Drag::cancel_object(&mut self.drag);
+                Drag::cancel_canvas(&mut self.drag);
                 self.edits.notice = Some("Drag canceled.".into());
                 cx.notify();
             } else if key == "h" && !repeats {
@@ -2459,7 +2472,7 @@ impl Viewer {
             }
             "n" => {
                 let previous = event.keystroke.modifiers.shift;
-                let Some(index) = step_ask(self.open_asks(), self.selection.as_deref(), previous)
+                let Some(index) = step_ask(self.open_asks(), self.selection.single(), previous)
                 else {
                     return;
                 };
@@ -2470,7 +2483,7 @@ impl Viewer {
             "delete" | "backspace" if !self.drawer && !repeats && self.drag.is_none() => {
                 self.delete_selection();
             }
-            "escape" if !repeats => self.selection = None,
+            "escape" if !repeats => self.selection.clear(),
             "h" if !repeats => self.set_drawer(!self.drawer),
             "r" if !repeats && self.availability.retries() => self.connect(window, cx),
             "q" => window.remove_window(),
@@ -2479,8 +2492,12 @@ impl Viewer {
         cx.notify();
     }
 
-    fn object_at(&self, point: [f64; 2]) -> Option<&BoardObject> {
-        let scene = self.scene.as_ref()?;
+    fn object_at(
+        scene: &Scene,
+        camera: Camera,
+        shapes: bool,
+        point: [f64; 2],
+    ) -> Option<&BoardObject> {
         scene
             .objects
             .iter()
@@ -2492,17 +2509,17 @@ impl Viewer {
                 let Some(frame) = object.drawable_frame() else {
                     return false;
                 };
-                let frame = self.camera.screen_frame(frame);
+                let frame = camera.screen_frame(frame);
                 let group = object.kind == Kind::Group;
-                let zoom = self.camera.zoom();
+                let zoom = camera.zoom();
                 in_card(frame, group, zoom, point) && (!group || point[1] < frame.y + 32. * zoom)
             })
             .or_else(|| {
-                self.edit_scene()?;
+                shapes.then_some(())?;
                 scene.objects.iter().rev().find(|object| {
                     object.kind == Kind::Shape
                         && movable(object)
-                        && self.camera.screen_frame(object.frame).contains(point)
+                        && camera.screen_frame(object.frame).contains(point)
                 })
             })
     }
@@ -2515,8 +2532,7 @@ impl Viewer {
     }
 
     fn reset_edits(&mut self, reason: &str) {
-        if matches!(self.drag, Some(Drag::Object(_))) {
-            self.drag = None;
+        if self.drag.take().is_some_and(|drag| drag.canvas()) {
             self.edits.notice = Some(format!("{reason}. Drag canceled.").into());
         }
         let saving = self.edits.saving();
@@ -2538,77 +2554,151 @@ impl Viewer {
         }
     }
 
-    /// Delete or Backspace: deletes the selected object as one undoable step. A terminal stays:
-    /// deleting it would end its session.
     fn delete_selection(&mut self) {
-        let Some(id) = self.selection.clone() else {
+        if self.selection.len() == 0 || self.edits.busy() {
             return;
-        };
+        }
         let Some(scene) = self.edit_scene() else {
             self.edits.notice = Some("Board editing is unavailable.".into());
             return;
         };
         let epoch = scene.epoch;
-        match scene
-            .object(&id)
-            .map(|object| object.kind == Kind::Terminal)
-        {
-            None => {}
-            Some(true) => {
-                self.edits.notice =
-                    Some("Terminals are not deleted here: their sessions stay.".into());
-            }
-            Some(false) if self.edits.busy() => {}
-            Some(false) => {
-                let edit = self.edits.author(epoch, EditAction::Delete { id });
+        match self.selection.delete(scene) {
+            Ok(Some(action)) => {
+                let edit = self.edits.author(epoch, action);
                 self.send_edit(edit);
             }
+            Ok(None) => {}
+            Err(notice) => self.edits.notice = Some(notice.into()),
         }
     }
 
-    fn pick_edit(&mut self, position: [f64; 2], clicks: usize) -> Option<Gesture> {
-        let scene = self.edit_scene().filter(|_| !self.edits.busy());
+    fn group_selection(&mut self, command: GroupCommand) {
+        if self.edits.busy() {
+            return;
+        }
+        let Some(scene) = self.edit_scene() else {
+            self.edits.notice = Some("Board editing is unavailable.".into());
+            return;
+        };
+        let epoch = scene.epoch;
+        match command.action(&self.selection, scene) {
+            Ok(group) => {
+                let edit = self.edits.group(epoch, group);
+                self.send_edit(edit);
+            }
+            Err(notice) => self.edits.notice = Some(notice.into()),
+        }
+    }
+
+    fn pick_drag(&mut self, position: [f64; 2], clicks: usize, shift: bool) -> Option<Drag> {
+        let board = self.scene.as_ref()?;
+        let browse = matches!(self.answering.keys(), Keys::Browse);
+        let shift = shift && browse;
+        let editable = self.edit_scene();
+        let scene = editable.filter(|_| !self.edits.busy());
         let zoom = self.camera.zoom();
-        if let Some(scene) = scene
-            && let Some(object) = self.selection.as_deref().and_then(|id| scene.object(id))
+        if !shift
+            && let Some(scene) = scene
+            && let Some(object) = self.selection.single().and_then(|id| scene.object(id))
             && resizable(object)
             && !object.archived()
             && let Some(handle) = Handle::at(self.camera.screen_frame(object.frame), position)
         {
-            return Some(Gesture::new(scene, object, position, zoom, Some(handle)));
+            return Some(Drag::Object(Gesture::new(
+                scene,
+                object,
+                position,
+                zoom,
+                Some(handle),
+            )));
         }
-        let hit = self.object_at(position);
-        let selection = hit.map(|object| object.id.clone());
-        if clicks == 2 && selection.is_some() && selection == self.selection {
-            if let Some(id) = selection.as_deref() {
-                self.inspect(id);
+        let hit = Self::object_at(board, self.camera, editable.is_some(), position);
+        if shift {
+            if let Some(object) = hit {
+                self.selection.toggle(&object.id);
             }
             return None;
         }
-        let edit = scene
-            .zip(hit)
-            .filter(|(_, object)| movable(object))
-            .map(|(scene, object)| Gesture::new(scene, object, position, zoom, None));
-        self.selection = selection;
-        edit
+        let Some(object) = hit else {
+            if browse {
+                return Some(Drag::Marquee(Pointer::new(position)));
+            }
+            self.selection.clear();
+            return None;
+        };
+        if self.selection.single() == Some(object.id.as_str()) && clicks == 2 {
+            self.inspect(&object.id.clone());
+            return None;
+        }
+        let writable = scene.filter(|_| movable(object));
+        if browse && self.selection.len() > 1 && self.selection.contains(&object.id) {
+            return Some(match writable {
+                Some(scene) => Drag::Object(Gesture::multi(
+                    scene,
+                    &self.selection,
+                    object,
+                    position,
+                    zoom,
+                )),
+                None => Drag::Click(Pointer::new(position), object.id.clone()),
+            });
+        }
+        let drag =
+            writable.map(|scene| Drag::Object(Gesture::new(scene, object, position, zoom, None)));
+        self.selection.select(&object.id);
+        drag
     }
 
-    fn release_drag(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(Drag::Object(mut gesture)) = self.drag.take() else {
-            return;
-        };
-        gesture.motion(xy(event.position));
-        if let Some(epoch) = self.edit_scene().map(|scene| scene.epoch)
-            && let Some(edit) = self.edits.frame(epoch, gesture)
-        {
-            self.send_edit(edit);
+    fn release_drag(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let at = xy(event.position);
+        match self.drag.take() {
+            Some(Drag::Object(mut gesture)) => {
+                gesture.motion(at);
+                if let Some(id) = gesture.clicked() {
+                    self.selection.select(id);
+                } else if let Some(scene) = self.edit_scene() {
+                    if gesture.changed(scene) {
+                        self.edits.notice =
+                            Some("Object changed on the host. Drag canceled.".into());
+                    } else if let Some(edit) = self.edits.frame(scene.epoch, gesture) {
+                        self.send_edit(edit);
+                    }
+                }
+            }
+            Some(Drag::Click(mut pointer, id)) => {
+                pointer.motion(at);
+                if pointer.clicked() && self.selection.contains(&id) {
+                    self.selection.select(&id);
+                }
+            }
+            Some(Drag::Marquee(mut pointer)) => {
+                pointer.motion(at);
+                if let Some(area) = pointer.bounds(self.viewport(window))
+                    && let Some(scene) = &self.scene
+                {
+                    let camera = self.camera;
+                    let preview = self.edits.preview();
+                    self.selection
+                        .replace(scene.objects.iter().filter_map(|object| {
+                            let frame = object.drawable_frame()?;
+                            let frame =
+                                preview.map_or(frame, |gesture| gesture.shown(object, frame));
+                            marquee_hits(area, object, camera.screen_frame(frame), camera)
+                                .then_some(object.id.as_str())
+                        }));
+                } else {
+                    self.selection.clear();
+                }
+            }
+            _ => return,
         }
         cx.notify();
     }
 
     fn move_drag(&mut self, event: &gpui::MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
         if !event.dragging() {
-            if matches!(self.drag.take(), Some(Drag::Object(_))) {
+            if self.drag.take().is_some_and(|drag| drag.canvas()) {
                 cx.notify();
             }
             return;
@@ -2623,6 +2713,15 @@ impl Viewer {
                 if !gesture.motion(end) {
                     return;
                 }
+            }
+            Some(Drag::Marquee(pointer)) => {
+                if !pointer.motion(end) {
+                    return;
+                }
+            }
+            Some(Drag::Click(pointer, _)) => {
+                pointer.motion(end);
+                return;
             }
             _ => return,
         }
@@ -2704,6 +2803,12 @@ impl Viewer {
         let mut in_view = 0;
         let mut selected = None;
         let mut handles = None;
+        let marquee = match &self.drag {
+            Some(Drag::Marquee(pointer)) => pointer.bounds(viewport),
+            _ => None,
+        };
+        let mut selected_count = marquee.map_or(self.selection.len(), |_| 0);
+        let resize = marquee.is_none() && selected_count == 1 && self.edit_scene().is_some();
         let preview = match &self.drag {
             Some(Drag::Object(gesture)) => gesture.preview(),
             _ => self.edits.preview(),
@@ -2715,8 +2820,8 @@ impl Viewer {
             if let Some((_, tiles)) = layers.next_if(|(at, _)| *at == index) {
                 children.push(ink_layer(tiles).into_any_element());
             }
-            let is_selected = self.selection.as_deref() == Some(object.id.as_str());
-            if is_selected {
+            let was_selected = self.selection.contains(&object.id);
+            if marquee.is_none() && was_selected {
                 selected = Some(object);
             }
             let Some(frame) = object.drawable_frame() else {
@@ -2727,7 +2832,17 @@ impl Viewer {
                 continue;
             }
             let frame = self.camera.screen_frame(frame);
-            if is_selected && self.edit_scene().is_some() && resizable(object) {
+            let is_selected = if let Some(area) = marquee {
+                let hit = marquee_hits(area, object, frame, self.camera);
+                if hit {
+                    selected = Some(object);
+                    selected_count += 1;
+                }
+                hit
+            } else {
+                was_selected
+            };
+            if is_selected && resize && resizable(object) {
                 handles = Some(frame);
             }
             in_view += usize::from(viewport.intersects(frame));
@@ -2745,6 +2860,19 @@ impl Viewer {
                     .border_1()
                     .border_color(rgb(BOARD))
             }));
+        }
+        if let Some(area) = marquee {
+            scene = scene.child(
+                div()
+                    .absolute()
+                    .left(pixels(area.x))
+                    .top(pixels(area.y))
+                    .w(pixels(area.w.max(1.)))
+                    .h(pixels(area.h.max(1.)))
+                    .border_1()
+                    .border_color(rgb(MUTED))
+                    .bg(rgba((MUTED << 8) | 0x20)),
+            );
         }
         if board.objects.is_empty() {
             scene = scene.child(message("Board is empty", "No objects to preview", false));
@@ -2764,8 +2892,10 @@ impl Viewer {
             in_view,
             board.objects.len()
         );
-        if let Some(object) = selected {
-            use std::fmt::Write;
+        use std::fmt::Write;
+        if selected_count > 1 {
+            let _ = write!(status, "   ·   {selected_count} selected");
+        } else if let Some(object) = selected {
             let _ = write!(
                 status,
                 "   ·   Selected: {} ({})",
@@ -2781,7 +2911,7 @@ impl Viewer {
         let rows = asks.iter().map(|ask| {
             let id = ask.id.clone();
             let focused = self.drawer_cursor.as_ref() == Some(&ask.id);
-            let selected = self.selection.as_ref() == Some(&ask.id);
+            let selected = self.selection.contains(&ask.id);
             div()
                 .p_2()
                 .rounded(px(8.))
@@ -3036,7 +3166,9 @@ impl Render for Viewer {
                     return;
                 }
                 let pan = viewer.space_down;
-                viewer.drag = Drag::press(pan, position, || viewer.pick_edit(position, event.click_count));
+                viewer.drag = Drag::press(pan, position, || {
+                    viewer.pick_drag(position, event.click_count, event.modifiers.shift)
+                });
                 if !pan {
                     cx.notify();
                 }
@@ -3046,7 +3178,7 @@ impl Render for Viewer {
             .on_mouse_move(cx.listener(Self::move_drag))
             .on_scroll(cx.listener(|viewer, event: &gpui::ScrollEvent, window, cx| {
                 if viewer.dialogs().into_iter().any(|open| open)
-                    || matches!(viewer.drag, Some(Drag::Object(_)))
+                    || viewer.drag.as_ref().is_some_and(Drag::canvas)
                 {
                     return;
                 }
@@ -3120,7 +3252,7 @@ impl Render for Viewer {
                             }),
                     ),
             )
-            .children(self.inspector.as_ref().map(|inspector| inspector.render(self.can_answer(), f32::from(window.viewport_size().width), cx)))
+            .children(self.inspector.as_ref().map(|inspector| inspector.render(self.selection.len(), self.can_answer(), f32::from(window.viewport_size().width), cx)))
             .children(self.find.as_ref().zip(self.scene.as_ref()).map(|(find, scene)| find.render(scene, cx)))
             .children(self.switcher.as_ref().map(|switcher| switcher.render(self.active_board(), cx)))
             .children(self.note_editor(cx));
@@ -3136,6 +3268,46 @@ mod tests {
 
     use easl_desktop::BoardSnapshot;
     use serde_json::json;
+
+    #[test]
+    fn marquee_starts_at_four_pixels_and_selects_intersections_only_inside_the_canvas() {
+        let viewport = canvas(180., 144., false);
+        let camera = Camera::default();
+        let mut marquee = Pointer::new([80., 10.]);
+        assert!(!marquee.motion([83., 12.]));
+        assert!(marquee.bounds(viewport).is_none());
+        assert!(marquee.motion([84., 10.]));
+        assert!(marquee.bounds(viewport).is_some());
+        marquee.motion([-30., 150.]);
+        let area = marquee.bounds(viewport).unwrap();
+        let note = |id, x, y, w| {
+            json!({
+                "id": id, "type": "note", "rev": 1, "z": 0,
+                "frame": {"x": x, "y": y, "w": w, "h": 20}, "props": {},
+            })
+        };
+        let snapshot = json!({
+            "board": "brd_edit", "root": "/edit", "revision": 1,
+            "objects": [note("obj_edge", 70, 90, 30), note("obj_footer", 10, 120, 30),
+                        note("obj_off_canvas", 10, 60, 0), note("obj_outside", 90, 60, 30)],
+        });
+        let scene = Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap());
+        let hits: Vec<_> = scene
+            .objects
+            .iter()
+            .filter_map(|object| {
+                let frame = camera.screen_frame(object.drawable_frame()?);
+                marquee_hits(area, object, frame, camera).then_some(object.id.as_str())
+            })
+            .collect();
+        assert_eq!(hits, ["obj_edge"]);
+        let mut drag = Some(Drag::Marquee(marquee));
+        assert_eq!(Drag::cancel_canvas(&mut drag), Some([-30., 150.]));
+        assert!(
+            drag.is_none(),
+            "releasing after cancellation cannot change the selection"
+        );
+    }
 
     #[test]
     fn first_visit_fits_each_board_and_returning_restores_its_camera() {
@@ -3561,25 +3733,26 @@ mod tests {
             h: 300.,
         };
         let asks = [ask("drawable", Some(frame)), ask("off-canvas", None)];
-        let mut selection = Some("not-an-ask".to_owned());
+        let mut selection = Selection::default();
+        selection.select("not-an-ask");
         let mut camera = Camera::default();
-        assert_eq!(step_ask(&[], selection.as_deref(), false), None);
-        assert_eq!(step_ask(&[], selection.as_deref(), true), None);
-        assert_eq!(step_ask(&asks, selection.as_deref(), true), Some(1));
+        assert_eq!(step_ask(&[], selection.single(), false), None);
+        assert_eq!(step_ask(&[], selection.single(), true), None);
+        assert_eq!(step_ask(&asks, selection.single(), true), Some(1));
 
         // Next selects the first ask, then the off-canvas one; previous jumps back.
         for drawer in [false, true] {
-            selection = None;
+            selection.clear();
             let viewport = canvas(960., 660., drawer);
             for (previous, expected) in [
                 (false, "drawable"),
                 (false, "off-canvas"),
                 (true, "drawable"),
             ] {
-                let index = step_ask(&asks, selection.as_deref(), previous).unwrap();
+                let index = step_ask(&asks, selection.single(), previous).unwrap();
                 let offset = camera.offset;
                 select_ask(&asks[index], &mut selection, &mut camera, viewport);
-                assert_eq!(selection.as_deref(), Some(expected));
+                assert_eq!(selection.single(), Some(expected));
                 if expected == "drawable" {
                     assert_eq!(center(camera.screen_frame(frame)), center(viewport));
                 } else {
@@ -3655,7 +3828,12 @@ mod tests {
         };
         let mut camera = Camera::default();
         camera.fit(frame, visible);
-        select_ask(&ask("narrow", Some(frame)), &mut None, &mut camera, visible);
+        select_ask(
+            &ask("narrow", Some(frame)),
+            &mut Selection::default(),
+            &mut camera,
+            visible,
+        );
         assert_eq!(camera.zoom(), 1.);
         assert_eq!(center(camera.screen_frame(frame)), [0., 308.]);
     }

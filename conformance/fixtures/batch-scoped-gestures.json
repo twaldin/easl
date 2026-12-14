@@ -1,0 +1,1086 @@
+{
+  "scenario": "batch-scoped-gestures",
+  "description": "easld only. A viewer scopes multi-move, group, ungroup, and multi-delete to the board opening and revision it read. One undo restores both deleted tiles.",
+  "recordedOn": "P9 scope on a private easld",
+  "steps": [
+    {
+      "step": "board.open",
+      "method": "board.open",
+      "request": {
+        "root": "<root>"
+      },
+      "response": {
+        "id": "r1",
+        "ok": true,
+        "result": {
+          "board": "<board>",
+          "objects": 0,
+          "root": "<root>"
+        }
+      },
+      "ignored": {
+        "request.opening": "Each run sends its own opening from board.get."
+      }
+    },
+    {
+      "step": "events.subscribe",
+      "method": "events.subscribe",
+      "conn": "events",
+      "request": {
+        "board": "<board>"
+      },
+      "response": {
+        "id": "r1",
+        "ok": true,
+        "result": {}
+      },
+      "ignored": {
+        "request.opening": "Each run sends its own opening from board.get."
+      }
+    },
+    {
+      "step": "object.create",
+      "method": "object.create",
+      "request": {
+        "board": "<board>",
+        "frame": {
+          "h": 100,
+          "w": 160,
+          "x": 0,
+          "y": 0
+        },
+        "props": {
+          "kind": "rect"
+        },
+        "type": "shape"
+      },
+      "response": {
+        "id": "r2",
+        "ok": true,
+        "result": {
+          "object": {
+            "createdAt": "<time:number>",
+            "createdBy": {
+              "kind": "user"
+            },
+            "frame": {
+              "h": 100,
+              "w": 160,
+              "x": 0,
+              "y": 0
+            },
+            "id": "<obj:1>",
+            "props": {
+              "kind": "rect"
+            },
+            "rev": "<rev:1>",
+            "type": "shape",
+            "updatedAt": "<time:number>",
+            "z": 1
+          }
+        }
+      },
+      "events": [
+        {
+          "board": "<board>",
+          "data": {
+            "createdAt": "<time:number>",
+            "createdBy": {
+              "kind": "user"
+            },
+            "frame": {
+              "h": 100,
+              "w": 160,
+              "x": 0,
+              "y": 0
+            },
+            "id": "<obj:1>",
+            "props": {
+              "kind": "rect"
+            },
+            "rev": "<rev:1>",
+            "type": "shape",
+            "updatedAt": "<time:number>",
+            "z": 1
+          },
+          "event": "object.created"
+        }
+      ],
+      "ignored": {
+        "request.opening": "Each run sends its own opening from board.get."
+      }
+    },
+    {
+      "step": "object.create",
+      "method": "object.create",
+      "request": {
+        "board": "<board>",
+        "frame": {
+          "h": 100,
+          "w": 160,
+          "x": 400,
+          "y": 0
+        },
+        "props": {
+          "kind": "rect"
+        },
+        "type": "shape"
+      },
+      "response": {
+        "id": "r3",
+        "ok": true,
+        "result": {
+          "object": {
+            "createdAt": "<time:number>",
+            "createdBy": {
+              "kind": "user"
+            },
+            "frame": {
+              "h": 100,
+              "w": 160,
+              "x": 400,
+              "y": 0
+            },
+            "id": "<obj:2>",
+            "props": {
+              "kind": "rect"
+            },
+            "rev": "<rev:1>",
+            "type": "shape",
+            "updatedAt": "<time:number>",
+            "z": 2
+          }
+        }
+      },
+      "events": [
+        {
+          "board": "<board>",
+          "data": {
+            "createdAt": "<time:number>",
+            "createdBy": {
+              "kind": "user"
+            },
+            "frame": {
+              "h": 100,
+              "w": 160,
+              "x": 400,
+              "y": 0
+            },
+            "id": "<obj:2>",
+            "props": {
+              "kind": "rect"
+            },
+            "rev": "<rev:1>",
+            "type": "shape",
+            "updatedAt": "<time:number>",
+            "z": 2
+          },
+          "event": "object.created"
+        }
+      ],
+      "ignored": {
+        "request.opening": "Each run sends its own opening from board.get."
+      }
+    },
+    {
+      "step": "board.get",
+      "method": "board.get",
+      "request": {
+        "board": "<board>"
+      },
+      "response": {
+        "id": "r4",
+        "ok": true,
+        "result": {
+          "board": "<board>",
+          "objects": [
+            {
+              "createdAt": "<time:number>",
+              "createdBy": {
+                "kind": "user"
+              },
+              "frame": {
+                "h": 100,
+                "w": 160,
+                "x": 0,
+                "y": 0
+              },
+              "id": "<obj:1>",
+              "props": {
+                "kind": "rect"
+              },
+              "rev": "<rev:1>",
+              "type": "shape",
+              "updatedAt": "<time:number>",
+              "z": 1
+            },
+            {
+              "createdAt": "<time:number>",
+              "createdBy": {
+                "kind": "user"
+              },
+              "frame": {
+                "h": 100,
+                "w": 160,
+                "x": 400,
+                "y": 0
+              },
+              "id": "<obj:2>",
+              "props": {
+                "kind": "rect"
+              },
+              "rev": "<rev:1>",
+              "type": "shape",
+              "updatedAt": "<time:number>",
+              "z": 2
+            }
+          ],
+          "revision": "<board:1>",
+          "root": "<root>"
+        }
+      },
+      "ignored": {
+        "request.opening": "Each run sends its own opening from board.get."
+      }
+    },
+    {
+      "step": "object.batch",
+      "method": "object.batch",
+      "request": {
+        "board": "<board>",
+        "ops": [
+          {
+            "method": "layout.translate",
+            "params": {
+              "dx": 100,
+              "dy": 50,
+              "ids": [
+                "<obj:1>",
+                "<obj:2>"
+              ]
+            }
+          }
+        ],
+        "rev": "<rev:2>",
+        "step": 1,
+        "viewer": "vw_multiselect1"
+      },
+      "response": {
+        "id": "r5",
+        "ok": true,
+        "result": {
+          "results": [
+            {
+              "frames": {
+                "<obj:1>": {
+                  "h": 100,
+                  "w": 160,
+                  "x": 100,
+                  "y": 50
+                },
+                "<obj:2>": {
+                  "h": 100,
+                  "w": 160,
+                  "x": 500,
+                  "y": 50
+                }
+              }
+            }
+          ],
+          "revision": "<board:2>"
+        }
+      },
+      "events": [
+        {
+          "board": "<board>",
+          "data": {
+            "createdAt": "<time:number>",
+            "createdBy": {
+              "kind": "user"
+            },
+            "frame": {
+              "h": 100,
+              "w": 160,
+              "x": 100,
+              "y": 50
+            },
+            "id": "<obj:1>",
+            "props": {
+              "kind": "rect"
+            },
+            "rev": "<rev:2>",
+            "type": "shape",
+            "updatedAt": "<time:number>",
+            "updatedBy": {
+              "kind": "user"
+            },
+            "z": 1
+          },
+          "event": "object.updated"
+        },
+        {
+          "board": "<board>",
+          "data": {
+            "createdAt": "<time:number>",
+            "createdBy": {
+              "kind": "user"
+            },
+            "frame": {
+              "h": 100,
+              "w": 160,
+              "x": 500,
+              "y": 50
+            },
+            "id": "<obj:2>",
+            "props": {
+              "kind": "rect"
+            },
+            "rev": "<rev:2>",
+            "type": "shape",
+            "updatedAt": "<time:number>",
+            "updatedBy": {
+              "kind": "user"
+            },
+            "z": 2
+          },
+          "event": "object.updated"
+        }
+      ],
+      "ignored": {
+        "request.opening": "Each run sends its own opening from board.get."
+      }
+    },
+    {
+      "step": "board.get",
+      "method": "board.get",
+      "request": {
+        "board": "<board>"
+      },
+      "response": {
+        "id": "r6",
+        "ok": true,
+        "result": {
+          "board": "<board>",
+          "objects": [
+            {
+              "createdAt": "<time:number>",
+              "createdBy": {
+                "kind": "user"
+              },
+              "frame": {
+                "h": 100,
+                "w": 160,
+                "x": 100,
+                "y": 50
+              },
+              "id": "<obj:1>",
+              "props": {
+                "kind": "rect"
+              },
+              "rev": "<rev:2>",
+              "type": "shape",
+              "updatedAt": "<time:number>",
+              "updatedBy": {
+                "kind": "user"
+              },
+              "z": 1
+            },
+            {
+              "createdAt": "<time:number>",
+              "createdBy": {
+                "kind": "user"
+              },
+              "frame": {
+                "h": 100,
+                "w": 160,
+                "x": 500,
+                "y": 50
+              },
+              "id": "<obj:2>",
+              "props": {
+                "kind": "rect"
+              },
+              "rev": "<rev:2>",
+              "type": "shape",
+              "updatedAt": "<time:number>",
+              "updatedBy": {
+                "kind": "user"
+              },
+              "z": 2
+            }
+          ],
+          "revision": "<board:2>",
+          "root": "<root>"
+        }
+      },
+      "ignored": {
+        "request.opening": "Each run sends its own opening from board.get."
+      }
+    },
+    {
+      "step": "object.batch",
+      "method": "object.batch",
+      "request": {
+        "board": "<board>",
+        "ops": [
+          {
+            "method": "object.create",
+            "params": {
+              "props": {
+                "members": [
+                  "<obj:1>",
+                  "<obj:2>"
+                ],
+                "title": "Group"
+              },
+              "type": "group"
+            }
+          }
+        ],
+        "rev": "<rev:3>",
+        "step": 2,
+        "viewer": "vw_multiselect1"
+      },
+      "response": {
+        "id": "r7",
+        "ok": true,
+        "result": {
+          "results": [
+            {
+              "object": {
+                "createdAt": "<time:number>",
+                "createdBy": {
+                  "kind": "user"
+                },
+                "frame": {
+                  "h": 180,
+                  "w": 608,
+                  "x": 76,
+                  "y": -6
+                },
+                "id": "<obj:3>",
+                "props": {
+                  "members": [
+                    "<obj:1>",
+                    "<obj:2>"
+                  ],
+                  "title": "Group"
+                },
+                "rev": "<rev:1>",
+                "type": "group",
+                "updatedAt": "<time:number>",
+                "z": 3
+              }
+            }
+          ],
+          "revision": "<board:3>"
+        }
+      },
+      "events": [
+        {
+          "board": "<board>",
+          "data": {
+            "createdAt": "<time:number>",
+            "createdBy": {
+              "kind": "user"
+            },
+            "frame": {
+              "h": 180,
+              "w": 608,
+              "x": 76,
+              "y": -6
+            },
+            "id": "<obj:3>",
+            "props": {
+              "members": [
+                "<obj:1>",
+                "<obj:2>"
+              ],
+              "title": "Group"
+            },
+            "rev": "<rev:1>",
+            "type": "group",
+            "updatedAt": "<time:number>",
+            "z": 3
+          },
+          "event": "object.created"
+        }
+      ],
+      "ignored": {
+        "request.opening": "Each run sends its own opening from board.get."
+      }
+    },
+    {
+      "step": "board.get",
+      "method": "board.get",
+      "request": {
+        "board": "<board>"
+      },
+      "response": {
+        "id": "r8",
+        "ok": true,
+        "result": {
+          "board": "<board>",
+          "objects": [
+            {
+              "createdAt": "<time:number>",
+              "createdBy": {
+                "kind": "user"
+              },
+              "frame": {
+                "h": 100,
+                "w": 160,
+                "x": 100,
+                "y": 50
+              },
+              "id": "<obj:1>",
+              "props": {
+                "kind": "rect"
+              },
+              "rev": "<rev:2>",
+              "type": "shape",
+              "updatedAt": "<time:number>",
+              "updatedBy": {
+                "kind": "user"
+              },
+              "z": 1
+            },
+            {
+              "createdAt": "<time:number>",
+              "createdBy": {
+                "kind": "user"
+              },
+              "frame": {
+                "h": 100,
+                "w": 160,
+                "x": 500,
+                "y": 50
+              },
+              "id": "<obj:2>",
+              "props": {
+                "kind": "rect"
+              },
+              "rev": "<rev:2>",
+              "type": "shape",
+              "updatedAt": "<time:number>",
+              "updatedBy": {
+                "kind": "user"
+              },
+              "z": 2
+            },
+            {
+              "createdAt": "<time:number>",
+              "createdBy": {
+                "kind": "user"
+              },
+              "frame": {
+                "h": 180,
+                "w": 608,
+                "x": 76,
+                "y": -6
+              },
+              "id": "<obj:3>",
+              "props": {
+                "members": [
+                  "<obj:1>",
+                  "<obj:2>"
+                ],
+                "title": "Group"
+              },
+              "rev": "<rev:1>",
+              "type": "group",
+              "updatedAt": "<time:number>",
+              "z": 3
+            }
+          ],
+          "revision": "<board:3>",
+          "root": "<root>"
+        }
+      },
+      "ignored": {
+        "request.opening": "Each run sends its own opening from board.get."
+      }
+    },
+    {
+      "step": "object.batch",
+      "method": "object.batch",
+      "request": {
+        "board": "<board>",
+        "ops": [
+          {
+            "method": "object.delete",
+            "params": {
+              "id": "<obj:3>"
+            }
+          }
+        ],
+        "rev": "<rev:4>",
+        "step": 3,
+        "viewer": "vw_multiselect1"
+      },
+      "response": {
+        "id": "r9",
+        "ok": true,
+        "result": {
+          "results": [
+            {}
+          ],
+          "revision": "<board:4>"
+        }
+      },
+      "events": [
+        {
+          "board": "<board>",
+          "data": {
+            "id": "<obj:3>"
+          },
+          "event": "object.deleted"
+        }
+      ],
+      "ignored": {
+        "request.opening": "Each run sends its own opening from board.get."
+      }
+    },
+    {
+      "step": "object.get",
+      "method": "object.get",
+      "request": {
+        "id": "<obj:3>"
+      },
+      "response": {
+        "error": {
+          "code": "not_found",
+          "message": "object <obj:3>"
+        },
+        "id": "r10",
+        "ok": false
+      },
+      "ignored": {
+        "request.opening": "Each run sends its own opening from board.get."
+      }
+    },
+    {
+      "step": "object.get",
+      "method": "object.get",
+      "request": {
+        "id": "<obj:1>"
+      },
+      "response": {
+        "id": "r11",
+        "ok": true,
+        "result": {
+          "object": {
+            "createdAt": "<time:number>",
+            "createdBy": {
+              "kind": "user"
+            },
+            "frame": {
+              "h": 100,
+              "w": 160,
+              "x": 100,
+              "y": 50
+            },
+            "id": "<obj:1>",
+            "props": {
+              "kind": "rect"
+            },
+            "rev": "<rev:2>",
+            "type": "shape",
+            "updatedAt": "<time:number>",
+            "updatedBy": {
+              "kind": "user"
+            },
+            "z": 1
+          }
+        }
+      },
+      "ignored": {
+        "request.opening": "Each run sends its own opening from board.get."
+      }
+    },
+    {
+      "step": "object.get",
+      "method": "object.get",
+      "request": {
+        "id": "<obj:2>"
+      },
+      "response": {
+        "id": "r12",
+        "ok": true,
+        "result": {
+          "object": {
+            "createdAt": "<time:number>",
+            "createdBy": {
+              "kind": "user"
+            },
+            "frame": {
+              "h": 100,
+              "w": 160,
+              "x": 500,
+              "y": 50
+            },
+            "id": "<obj:2>",
+            "props": {
+              "kind": "rect"
+            },
+            "rev": "<rev:2>",
+            "type": "shape",
+            "updatedAt": "<time:number>",
+            "updatedBy": {
+              "kind": "user"
+            },
+            "z": 2
+          }
+        }
+      },
+      "ignored": {
+        "request.opening": "Each run sends its own opening from board.get."
+      }
+    },
+    {
+      "step": "board.get",
+      "method": "board.get",
+      "request": {
+        "board": "<board>"
+      },
+      "response": {
+        "id": "r13",
+        "ok": true,
+        "result": {
+          "board": "<board>",
+          "objects": [
+            {
+              "createdAt": "<time:number>",
+              "createdBy": {
+                "kind": "user"
+              },
+              "frame": {
+                "h": 100,
+                "w": 160,
+                "x": 100,
+                "y": 50
+              },
+              "id": "<obj:1>",
+              "props": {
+                "kind": "rect"
+              },
+              "rev": "<rev:2>",
+              "type": "shape",
+              "updatedAt": "<time:number>",
+              "updatedBy": {
+                "kind": "user"
+              },
+              "z": 1
+            },
+            {
+              "createdAt": "<time:number>",
+              "createdBy": {
+                "kind": "user"
+              },
+              "frame": {
+                "h": 100,
+                "w": 160,
+                "x": 500,
+                "y": 50
+              },
+              "id": "<obj:2>",
+              "props": {
+                "kind": "rect"
+              },
+              "rev": "<rev:2>",
+              "type": "shape",
+              "updatedAt": "<time:number>",
+              "updatedBy": {
+                "kind": "user"
+              },
+              "z": 2
+            }
+          ],
+          "revision": "<board:4>",
+          "root": "<root>"
+        }
+      },
+      "ignored": {
+        "request.opening": "Each run sends its own opening from board.get."
+      }
+    },
+    {
+      "step": "object.batch",
+      "method": "object.batch",
+      "request": {
+        "board": "<board>",
+        "ops": [
+          {
+            "method": "object.delete",
+            "params": {
+              "id": "<obj:1>"
+            }
+          },
+          {
+            "method": "object.delete",
+            "params": {
+              "id": "<obj:2>"
+            }
+          }
+        ],
+        "rev": "<rev:5>",
+        "step": 4,
+        "viewer": "vw_multiselect1"
+      },
+      "response": {
+        "id": "r14",
+        "ok": true,
+        "result": {
+          "results": [
+            {},
+            {}
+          ],
+          "revision": "<board:5>"
+        }
+      },
+      "events": [
+        {
+          "board": "<board>",
+          "data": {
+            "id": "<obj:1>"
+          },
+          "event": "object.deleted"
+        },
+        {
+          "board": "<board>",
+          "data": {
+            "id": "<obj:2>"
+          },
+          "event": "object.deleted"
+        }
+      ],
+      "ignored": {
+        "request.opening": "Each run sends its own opening from board.get."
+      }
+    },
+    {
+      "step": "board.get",
+      "method": "board.get",
+      "request": {
+        "board": "<board>"
+      },
+      "response": {
+        "id": "r15",
+        "ok": true,
+        "result": {
+          "board": "<board>",
+          "objects": [],
+          "revision": "<board:5>",
+          "root": "<root>"
+        }
+      },
+      "ignored": {
+        "request.opening": "Each run sends its own opening from board.get."
+      }
+    },
+    {
+      "step": "board.undo",
+      "method": "board.undo",
+      "request": {
+        "board": "<board>",
+        "step": 4,
+        "viewer": "vw_multiselect1"
+      },
+      "response": {
+        "id": "r16",
+        "ok": true,
+        "result": {
+          "changed": [
+            {
+              "createdAt": "<time:number>",
+              "createdBy": {
+                "kind": "user"
+              },
+              "frame": {
+                "h": 100,
+                "w": 160,
+                "x": 100,
+                "y": 50
+              },
+              "id": "<obj:1>",
+              "props": {
+                "kind": "rect"
+              },
+              "rev": "<rev:3>",
+              "type": "shape",
+              "updatedAt": "<time:number>",
+              "updatedBy": {
+                "kind": "user"
+              },
+              "z": 1
+            },
+            {
+              "createdAt": "<time:number>",
+              "createdBy": {
+                "kind": "user"
+              },
+              "frame": {
+                "h": 100,
+                "w": 160,
+                "x": 500,
+                "y": 50
+              },
+              "id": "<obj:2>",
+              "props": {
+                "kind": "rect"
+              },
+              "rev": "<rev:3>",
+              "type": "shape",
+              "updatedAt": "<time:number>",
+              "updatedBy": {
+                "kind": "user"
+              },
+              "z": 2
+            }
+          ],
+          "deleted": [],
+          "kept": [],
+          "pushed": true,
+          "step": 4
+        }
+      },
+      "events": [
+        {
+          "board": "<board>",
+          "data": {
+            "createdAt": "<time:number>",
+            "createdBy": {
+              "kind": "user"
+            },
+            "frame": {
+              "h": 100,
+              "w": 160,
+              "x": 100,
+              "y": 50
+            },
+            "id": "<obj:1>",
+            "props": {
+              "kind": "rect"
+            },
+            "rev": "<rev:3>",
+            "type": "shape",
+            "updatedAt": "<time:number>",
+            "updatedBy": {
+              "kind": "user"
+            },
+            "z": 1
+          },
+          "event": "object.created"
+        },
+        {
+          "board": "<board>",
+          "data": {
+            "createdAt": "<time:number>",
+            "createdBy": {
+              "kind": "user"
+            },
+            "frame": {
+              "h": 100,
+              "w": 160,
+              "x": 500,
+              "y": 50
+            },
+            "id": "<obj:2>",
+            "props": {
+              "kind": "rect"
+            },
+            "rev": "<rev:3>",
+            "type": "shape",
+            "updatedAt": "<time:number>",
+            "updatedBy": {
+              "kind": "user"
+            },
+            "z": 2
+          },
+          "event": "object.created"
+        }
+      ],
+      "ignored": {
+        "request.opening": "Each run sends its own opening from board.get."
+      }
+    },
+    {
+      "step": "object.get",
+      "method": "object.get",
+      "request": {
+        "id": "<obj:1>"
+      },
+      "response": {
+        "id": "r17",
+        "ok": true,
+        "result": {
+          "object": {
+            "createdAt": "<time:number>",
+            "createdBy": {
+              "kind": "user"
+            },
+            "frame": {
+              "h": 100,
+              "w": 160,
+              "x": 100,
+              "y": 50
+            },
+            "id": "<obj:1>",
+            "props": {
+              "kind": "rect"
+            },
+            "rev": "<rev:3>",
+            "type": "shape",
+            "updatedAt": "<time:number>",
+            "updatedBy": {
+              "kind": "user"
+            },
+            "z": 1
+          }
+        }
+      },
+      "ignored": {
+        "request.opening": "Each run sends its own opening from board.get."
+      }
+    },
+    {
+      "step": "object.get",
+      "method": "object.get",
+      "request": {
+        "id": "<obj:2>"
+      },
+      "response": {
+        "id": "r18",
+        "ok": true,
+        "result": {
+          "object": {
+            "createdAt": "<time:number>",
+            "createdBy": {
+              "kind": "user"
+            },
+            "frame": {
+              "h": 100,
+              "w": 160,
+              "x": 500,
+              "y": 50
+            },
+            "id": "<obj:2>",
+            "props": {
+              "kind": "rect"
+            },
+            "rev": "<rev:3>",
+            "type": "shape",
+            "updatedAt": "<time:number>",
+            "updatedBy": {
+              "kind": "user"
+            },
+            "z": 2
+          }
+        }
+      },
+      "ignored": {
+        "request.opening": "Each run sends its own opening from board.get."
+      }
+    }
+  ]
+}

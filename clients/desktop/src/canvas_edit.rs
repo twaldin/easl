@@ -1,9 +1,10 @@
 use easl_desktop::{
-    BoardObject, Edit, EditAction, EditOutcome, Frame, Kind, Scene, ShapeKind, TransportError,
+    BatchEdit, BoardObject, Edit, EditAction, EditOutcome, Frame, Kind, Scene, ShapeKind,
+    TransportError,
 };
 use gpui::{Keystroke, SharedString};
 use std::{
-    collections::{HashMap, VecDeque, hash_map::RandomState},
+    collections::{HashMap, HashSet, VecDeque, hash_map::RandomState},
     hash::BuildHasher,
 };
 
@@ -82,32 +83,230 @@ pub(super) fn resizable(object: &BoardObject) -> bool {
     object.kind != Kind::Group && movable(object)
 }
 
-pub(super) enum Drag {
-    Pan([f64; 2]),
-    Object(Gesture),
-}
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Selection(HashSet<String>);
 
-impl Drag {
-    pub fn press(
-        space: bool,
-        at: [f64; 2],
-        pick: impl FnOnce() -> Option<Gesture>,
-    ) -> Option<Self> {
-        if space {
-            Some(Self::Pan(at))
-        } else {
-            pick().map(Self::Object)
+impl Selection {
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn single(&self) -> Option<&str> {
+        (self.len() == 1).then(|| self.0.iter().next().unwrap().as_str())
+    }
+
+    pub fn contains(&self, id: &str) -> bool {
+        self.0.contains(id)
+    }
+
+    pub fn select(&mut self, id: &str) {
+        if self.single() != Some(id) {
+            self.0.clear();
+            self.0.insert(id.to_owned());
         }
     }
 
-    pub fn cancel_object(drag: &mut Option<Self>) -> Option<[f64; 2]> {
-        match drag {
-            Some(Self::Object(gesture)) => {
-                let at = gesture.at;
-                *drag = None;
-                Some(at)
+    pub fn toggle(&mut self, id: &str) {
+        if !self.0.remove(id) {
+            self.0.insert(id.to_owned());
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    pub fn replace<'a>(&mut self, ids: impl Iterator<Item = &'a str>) {
+        self.clear();
+        self.0.extend(ids.map(str::to_owned));
+    }
+
+    fn objects<'a>(&'a self, scene: &'a Scene) -> impl Iterator<Item = &'a BoardObject> {
+        scene
+            .on_board()
+            .filter(|object| !object.archived() && self.contains(&object.id))
+    }
+
+    pub fn install(&mut self, scene: &Scene) {
+        match self.len() {
+            0 => {}
+            1 => {
+                if self.objects(scene).next().is_none() {
+                    self.clear();
+                }
             }
-            _ => None,
+            len if self.objects(scene).take(len).count() != len => {
+                self.0 = self
+                    .objects(scene)
+                    .map(|object| object.id.clone())
+                    .collect();
+            }
+            _ => {}
+        }
+    }
+
+    pub fn delete(&self, scene: &Scene) -> Result<Option<EditAction>, &'static str> {
+        if let Some(id) = self.single() {
+            return match scene.object(id) {
+                Some(object) if object.kind == Kind::Terminal => Err(TERMINALS_STAY),
+                Some(_) => Ok(Some(EditAction::Delete { id: id.to_owned() })),
+                None => Ok(None),
+            };
+        }
+        let ids: Vec<_> = self
+            .objects(scene)
+            .filter(|object| object.kind != Kind::Terminal)
+            .map(|object| object.id.clone())
+            .collect();
+        if ids.is_empty() {
+            if self.len() == 0 {
+                Ok(None)
+            } else {
+                Err(TERMINALS_STAY)
+            }
+        } else {
+            Ok(Some(EditAction::Batch {
+                rev: scene.revision,
+                edit: BatchEdit::Delete { ids },
+            }))
+        }
+    }
+}
+
+const TERMINALS_STAY: &str = "Terminals are not deleted here: their sessions stay.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GroupCommand {
+    Group,
+    Ungroup,
+}
+
+impl GroupCommand {
+    pub fn shortcut(key: &Keystroke) -> Option<Self> {
+        let m = key.modifiers;
+        (!m.alt && !m.function && m.control != m.platform && key.key == "g").then_some(if m.shift {
+            Self::Ungroup
+        } else {
+            Self::Group
+        })
+    }
+
+    pub fn action(self, selection: &Selection, scene: &Scene) -> Result<GroupEdit, &'static str> {
+        let (edit, pending) = match self {
+            Self::Group => {
+                let members: Vec<_> = selection
+                    .objects(scene)
+                    .filter(|object| !matches!(object.kind, Kind::Group | Kind::Arrow))
+                    .map(|object| object.id.clone())
+                    .collect();
+                if members.len() < 2 {
+                    return Err("Select at least two objects to group.");
+                }
+                (BatchEdit::Group { members }, PendingAction::Group)
+            }
+            Self::Ungroup => {
+                let Some(group) = selection
+                    .single()
+                    .and_then(|id| scene.object(id))
+                    .filter(|object| object.kind == Kind::Group)
+                else {
+                    return Err("Select one group to ungroup.");
+                };
+                (
+                    BatchEdit::Delete {
+                        ids: vec![group.id.clone()],
+                    },
+                    PendingAction::Ungroup(Selection(group.members().iter().cloned().collect())),
+                )
+            }
+        };
+        Ok(GroupEdit {
+            action: EditAction::Batch {
+                rev: scene.revision,
+                edit,
+            },
+            pending,
+        })
+    }
+}
+
+pub(super) struct GroupEdit {
+    action: EditAction,
+    pending: PendingAction,
+}
+
+pub(super) struct Pointer {
+    start: [f64; 2],
+    at: [f64; 2],
+    crossed: bool,
+}
+
+impl Pointer {
+    pub fn new(at: [f64; 2]) -> Self {
+        Self {
+            start: at,
+            at,
+            crossed: false,
+        }
+    }
+
+    pub fn motion(&mut self, at: [f64; 2]) -> bool {
+        let moved = self.at != at;
+        self.at = at;
+        let [dx, dy] = self.delta();
+        self.crossed |= dx * dx + dy * dy >= DRAG_DISTANCE * DRAG_DISTANCE;
+        self.crossed && moved
+    }
+
+    fn delta(&self) -> [f64; 2] {
+        [self.at[0] - self.start[0], self.at[1] - self.start[1]]
+    }
+
+    pub fn bounds(&self, viewport: Frame) -> Option<Frame> {
+        self.crossed.then(|| {
+            let x = |x: f64| x.clamp(viewport.x, viewport.x + viewport.w);
+            let y = |y: f64| y.clamp(viewport.y, viewport.y + viewport.h);
+            let [x1, x2] = [x(self.start[0]), x(self.at[0])];
+            let [y1, y2] = [y(self.start[1]), y(self.at[1])];
+            Frame {
+                x: x1.min(x2),
+                y: y1.min(y2),
+                w: (x1 - x2).abs(),
+                h: (y1 - y2).abs(),
+            }
+        })
+    }
+
+    pub fn clicked(&self) -> bool {
+        !self.crossed
+    }
+}
+
+pub(super) enum Drag {
+    Pan([f64; 2]),
+    Object(Gesture),
+    Click(Pointer, String),
+    Marquee(Pointer),
+}
+
+impl Drag {
+    pub fn press(space: bool, at: [f64; 2], pick: impl FnOnce() -> Option<Self>) -> Option<Self> {
+        if space { Some(Self::Pan(at)) } else { pick() }
+    }
+
+    pub fn canvas(&self) -> bool {
+        !matches!(self, Self::Pan(_))
+    }
+
+    pub fn cancel_canvas(drag: &mut Option<Self>) -> Option<[f64; 2]> {
+        if drag.as_ref().is_some_and(Self::canvas) {
+            match drag.take().unwrap() {
+                Self::Object(gesture) => Some(gesture.pointer.at),
+                Self::Click(pointer, _) | Self::Marquee(pointer) => Some(pointer.at),
+                Self::Pan(_) => unreachable!(),
+            }
+        } else {
+            None
         }
     }
 }
@@ -116,14 +315,19 @@ pub(super) struct Gesture {
     id: String,
     rev: u64,
     frame: Frame,
-    start: [f64; 2],
-    at: [f64; 2],
+    pointer: Pointer,
     zoom: f64,
     handle: Option<Handle>,
-    preview: Option<Frame>,
-    crossed: bool,
+    preview: Option<Preview>,
+    batch: Option<(u64, Vec<String>)>,
     // Shared descendants of nested groups translate once, as on the host.
     members: HashMap<String, u64>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Preview {
+    Frame(Frame),
+    Translate([f64; 2]),
 }
 
 impl Gesture {
@@ -134,10 +338,54 @@ impl Gesture {
         zoom: f64,
         handle: Option<Handle>,
     ) -> Self {
+        Self::start(scene, object, at, zoom, handle, None)
+    }
+
+    pub fn multi(
+        scene: &Scene,
+        selection: &Selection,
+        object: &BoardObject,
+        at: [f64; 2],
+        zoom: f64,
+    ) -> Self {
+        Self::start(scene, object, at, zoom, None, Some(selection))
+    }
+
+    fn start(
+        scene: &Scene,
+        object: &BoardObject,
+        at: [f64; 2],
+        zoom: f64,
+        handle: Option<Handle>,
+        selection: Option<&Selection>,
+    ) -> Self {
         let mut members = HashMap::new();
-        if !object.members().is_empty() {
+        let roots = selection
+            .into_iter()
+            .flat_map(|selection| selection.objects(scene))
+            .filter(|object| movable(object));
+        let mut groups = Vec::new();
+        let batch = if selection.is_some() {
+            let ids = roots
+                .map(|root| {
+                    if !root.members().is_empty() {
+                        groups.push(root);
+                    }
+                    if root.id != object.id {
+                        members.insert(root.id.clone(), root.rev);
+                    }
+                    root.id.clone()
+                })
+                .collect();
+            Some((scene.revision, ids))
+        } else {
+            if !object.members().is_empty() {
+                groups.push(object);
+            }
+            None
+        };
+        if !groups.is_empty() {
             let by_id: HashMap<_, _> = scene.on_board().map(|o| (o.id.as_str(), o)).collect();
-            let mut groups = vec![object];
             while let Some(group) = groups.pop() {
                 for id in group.members() {
                     if id != &object.id
@@ -145,7 +393,7 @@ impl Gesture {
                         && let Some(member) = by_id.get(id.as_str())
                     {
                         members.insert(id.clone(), member.rev);
-                        if member.kind == Kind::Group {
+                        if !member.members().is_empty() {
                             groups.push(member);
                         }
                     }
@@ -156,37 +404,41 @@ impl Gesture {
             id: object.id.clone(),
             rev: object.rev,
             frame: object.frame,
-            start: at,
-            at,
+            pointer: Pointer::new(at),
             zoom,
             handle,
             preview: None,
-            crossed: false,
             members,
+            batch,
         }
     }
 
     pub fn motion(&mut self, at: [f64; 2]) -> bool {
-        self.at = at;
-        let [dx, dy] = [at[0] - self.start[0], at[1] - self.start[1]];
-        self.crossed |= dx * dx + dy * dy >= DRAG_DISTANCE * DRAG_DISTANCE;
-        let old = self.preview;
-        if self.crossed {
-            let [dx, dy] = [dx / self.zoom, dy / self.zoom];
-            let frame = self.handle.map_or_else(
-                || Frame {
-                    x: self.frame.x + dx,
-                    y: self.frame.y + dy,
-                    ..self.frame
-                },
-                |handle| handle.resize(self.frame, [dx, dy]),
-            );
-            self.preview = (frame != self.frame).then_some(frame);
+        if !self.pointer.motion(at) {
+            return false;
         }
+        let delta = self.pointer.delta().map(|distance| distance / self.zoom);
+        let old = self.preview;
+        self.preview = if self.batch.is_some() {
+            (delta != [0., 0.]).then_some(Preview::Translate(delta))
+        } else {
+            let frame = self.handle.map_or_else(
+                || translated(self.frame, delta),
+                |handle| handle.resize(self.frame, delta),
+            );
+            (frame != self.frame).then_some(Preview::Frame(frame))
+        };
         old != self.preview
     }
 
+    pub fn clicked(&self) -> Option<&str> {
+        (self.batch.is_some() && self.pointer.clicked()).then_some(self.id.as_str())
+    }
+
     pub fn changed(&self, scene: &Scene) -> bool {
+        if let Some((rev, _)) = &self.batch {
+            return scene.revision != *rev;
+        }
         if scene.object(&self.id).is_none_or(|object| {
             object.rev != self.rev || object.archived() || object.frame != self.frame
         }) {
@@ -208,24 +460,33 @@ impl Gesture {
     }
 
     pub fn shown(&self, object: &BoardObject, frame: Frame) -> Frame {
-        let Some(preview) = self.preview else {
-            return frame;
-        };
-        if self.id == object.id {
-            preview
-        } else if object.kind != Kind::Arrow && self.members.contains_key(&object.id) {
-            Frame {
-                x: frame.x + (preview.x - self.frame.x),
-                y: frame.y + (preview.y - self.frame.y),
-                ..frame
+        match self.preview {
+            Some(Preview::Frame(preview)) if self.id == object.id => preview,
+            Some(Preview::Frame(preview))
+                if object.kind != Kind::Arrow && self.members.contains_key(&object.id) =>
+            {
+                translated(frame, [preview.x - self.frame.x, preview.y - self.frame.y])
             }
-        } else {
-            frame
+            Some(Preview::Translate(delta))
+                if object.kind != Kind::Arrow
+                    && (self.id == object.id || self.members.contains_key(&object.id)) =>
+            {
+                translated(frame, delta)
+            }
+            _ => frame,
         }
     }
 
     pub fn preview(&self) -> Option<&Self> {
         self.preview.map(|_| self)
+    }
+}
+
+fn translated(frame: Frame, [dx, dy]: [f64; 2]) -> Frame {
+    Frame {
+        x: frame.x + dx,
+        y: frame.y + dy,
+        ..frame
     }
 }
 
@@ -270,14 +531,18 @@ enum PendingAction {
     /// The note editor's new note or text.
     Note,
     Delete,
+    Group,
+    Ungroup(Selection),
     Replay(Replay),
 }
 
-/// What a finished edit means for the note editor.
+/// Selection and editor effects of an edit's verdict.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Finished {
     /// Not the editor's: a frame, a deletion, or a replay, which only the notice reports.
     Edit,
+    Grouped(String),
+    Ungrouped(Selection),
     /// The editor's write landed: the ID of the note it created, if it created one.
     Saved(Option<String>),
     /// The editor's write did not land, as the notice says.
@@ -352,26 +617,45 @@ impl Edits {
         }
     }
 
-    pub fn frame(&mut self, epoch: u64, gesture: Gesture) -> Option<Edit> {
-        let frame = gesture.preview?;
-        self.next += 1;
-        let action = EditAction::Frame {
-            id: gesture.id.clone(),
-            rev: gesture.rev,
-            frame,
+    pub fn frame(&mut self, epoch: u64, mut gesture: Gesture) -> Option<Edit> {
+        let action = match gesture.preview? {
+            Preview::Frame(frame) => EditAction::Frame {
+                id: gesture.id.clone(),
+                rev: gesture.rev,
+                frame,
+            },
+            Preview::Translate([dx, dy]) => {
+                let (rev, ids) = gesture.batch.as_mut().unwrap();
+                EditAction::Batch {
+                    rev: *rev,
+                    edit: BatchEdit::Move {
+                        ids: std::mem::take(ids),
+                        dx,
+                        dy,
+                    },
+                }
+            }
         };
+        self.next += 1;
         Some(self.request(epoch, self.next, action, PendingAction::Frame(gesture)))
     }
-
     /// The note editor's new note or text, or a deletion: a step of its own.
     pub fn author(&mut self, epoch: u64, action: EditAction) -> Edit {
         self.next += 1;
-        let pending = if matches!(action, EditAction::Delete { .. }) {
-            PendingAction::Delete
-        } else {
-            PendingAction::Note
+        let pending = match action {
+            EditAction::Delete { .. }
+            | EditAction::Batch {
+                edit: BatchEdit::Delete { .. },
+                ..
+            } => PendingAction::Delete,
+            _ => PendingAction::Note,
         };
         self.request(epoch, self.next, action, pending)
+    }
+
+    pub fn group(&mut self, epoch: u64, edit: GroupEdit) -> Edit {
+        self.next += 1;
+        self.request(epoch, self.next, edit.action, edit.pending)
     }
 
     pub fn replay(&mut self, epoch: u64, direction: Replay) -> Option<Edit> {
@@ -429,6 +713,16 @@ impl Edits {
             (PendingAction::Delete, Ok(EditOutcome::Deleted)) => {
                 self.landed(pending.step);
                 "Deleted."
+            }
+            (PendingAction::Ungroup(members), Ok(EditOutcome::Deleted)) => {
+                self.landed(pending.step);
+                self.notice = Some("Ungrouped.".into());
+                return Finished::Ungrouped(members);
+            }
+            (PendingAction::Group, Ok(EditOutcome::Created(id))) => {
+                self.landed(pending.step);
+                self.notice = Some("Grouped.".into());
+                return Finished::Grouped(id);
             }
             (
                 PendingAction::Replay(direction),
@@ -520,6 +814,259 @@ mod tests {
         Gesture::new(scene, &scene.objects[0], [100., 50.], 0.5, handle)
     }
 
+    fn many(revision: u64) -> Scene {
+        let object = |id: &str, kind: &str, z, x, props| {
+            json!({
+                "id": id, "type": kind, "z": z, "rev": 7,
+                "frame": {"x": x, "y": 50, "w": 80, "h": 60}, "props": props,
+            })
+        };
+        let snapshot = json!({
+            "board": "brd_edit", "root": "/edit", "revision": revision,
+            "objects": [
+                object("grp_outer", "group", 1, 50, json!({"members": ["grp_inner", "obj_note"]})),
+                object("grp_inner", "group", 2, 80, json!({"members": ["obj_note", "obj_term"]})),
+                object("obj_note", "note", 3, 100, json!({})),
+                object("obj_term", "terminal", 4, 200, json!({})),
+                object("obj_other_term", "terminal", 5, 300, json!({})),
+                object("obj_arrow", "arrow", 6, 400, json!({
+                    "from": {"point": [400, 50]}, "to": {"point": [480, 110]},
+                })),
+            ],
+        });
+        Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap())
+    }
+
+    #[test]
+    fn clicking_replaces_shift_toggles_and_removed_ids_leave_the_selection() {
+        let mut selection = Selection::default();
+        selection.select("obj_note");
+        selection.toggle("obj_term");
+        assert!(selection.contains("obj_note") && selection.contains("obj_term"));
+        selection.toggle("obj_note");
+        assert_eq!(selection.single(), Some("obj_term"));
+        selection.toggle("obj_note");
+        selection.select("obj_note");
+        assert_eq!(selection.single(), Some("obj_note"));
+        assert!(!selection.contains("obj_term"));
+
+        selection.toggle("obj_term");
+        selection.install(&scene(8, true));
+        assert_eq!(selection.single(), Some("obj_note"));
+        selection.install(&scene(9, false));
+        assert_eq!(selection.len(), 0);
+    }
+
+    #[test]
+    fn dragging_a_selected_group_and_member_translates_shared_descendants_once() {
+        let scene = many(17);
+        let mut selection = Selection::default();
+        selection.replace(["grp_outer", "obj_note"].into_iter());
+        let group = scene.object("grp_outer").unwrap();
+        let start = || Gesture::multi(&scene, &selection, group, [100., 50.], 0.5);
+        let mut tap = start();
+        tap.motion([103., 52.]);
+        assert_eq!(tap.clicked(), Some("grp_outer"));
+        assert!(Edits::default().frame(1, tap).is_none());
+
+        let mut gesture = start();
+        gesture.motion([104., 56.]);
+        for id in ["grp_outer", "grp_inner", "obj_note", "obj_term"] {
+            let object = scene.object(id).unwrap();
+            let shown = gesture.shown(object, object.frame);
+            assert_eq!(
+                (shown.x - object.frame.x, shown.y - object.frame.y),
+                (8., 12.),
+                "{id}"
+            );
+        }
+        let other = scene.object("obj_other_term").unwrap();
+        assert_eq!(gesture.shown(other, other.frame), other.frame);
+        assert_eq!(gesture.clicked(), None);
+        assert_eq!(
+            Edits::default().frame(1, gesture).unwrap().action,
+            EditAction::Batch {
+                rev: 17,
+                edit: BatchEdit::Move {
+                    ids: vec!["grp_outer".into(), "obj_note".into()],
+                    dx: 8.,
+                    dy: 12.
+                }
+            }
+        );
+
+        let mut back = start();
+        back.motion([104., 50.]);
+        back.motion([100., 50.]);
+        assert_eq!(
+            back.clicked(),
+            None,
+            "a drag back to the start isn't a plain click"
+        );
+        assert!(Edits::default().frame(1, back).is_none());
+    }
+
+    #[test]
+    fn a_multi_drag_is_stale_on_any_new_board_revision_even_if_its_objects_are_unchanged() {
+        let scene = many(17);
+        let mut selection = Selection::default();
+        selection.replace(["obj_note", "obj_term"].into_iter());
+        let mut gesture = Gesture::multi(
+            &scene,
+            &selection,
+            scene.object("obj_note").unwrap(),
+            [100., 50.],
+            1.,
+        );
+        gesture.motion([110., 60.]);
+        assert!(!gesture.changed(&scene));
+        let mut edits = Edits::default();
+        edits.frame(1, gesture).unwrap();
+        let next = many(18);
+        assert!(edits.preview().unwrap().changed(&next));
+        edits.install(&next);
+        assert!(
+            edits.preview().is_none(),
+            "show the new host snapshot, not stale offsets"
+        );
+    }
+
+    #[test]
+    fn deleting_one_tile_uses_the_old_wire_but_a_mixed_selection_stays_scoped() {
+        let scene = many(17);
+        let mut selection = Selection::default();
+        selection.select("obj_note");
+        assert_eq!(
+            selection.delete(&scene),
+            Ok(Some(EditAction::Delete {
+                id: "obj_note".into()
+            }))
+        );
+        selection.toggle("obj_term");
+        assert_eq!(
+            selection.delete(&scene),
+            Ok(Some(EditAction::Batch {
+                rev: 17,
+                edit: BatchEdit::Delete {
+                    ids: vec!["obj_note".into()]
+                }
+            })),
+        );
+        selection.toggle("obj_note");
+        assert_eq!(selection.delete(&scene), Err(TERMINALS_STAY));
+        selection.toggle("obj_other_term");
+        assert_eq!(selection.delete(&scene), Err(TERMINALS_STAY));
+    }
+
+    #[test]
+    fn group_ignores_groups_and_arrows_but_accepts_terminals_and_ungroup_deletes_only_the_group() {
+        let scene = many(17);
+        let mut selection = Selection::default();
+        selection.replace(["grp_outer", "obj_note", "obj_arrow"].into_iter());
+        assert!(GroupCommand::Group.action(&selection, &scene).is_err());
+        assert!(GroupCommand::Ungroup.action(&selection, &scene).is_err());
+        selection.toggle("obj_term");
+        assert_eq!(
+            GroupCommand::Group
+                .action(&selection, &scene)
+                .map(|group| group.action),
+            Ok(EditAction::Batch {
+                rev: 17,
+                edit: BatchEdit::Group {
+                    members: vec!["obj_note".into(), "obj_term".into()]
+                }
+            })
+        );
+        selection.select("grp_outer");
+        let mut edits = Edits::default();
+        let ungroup = GroupCommand::Ungroup.action(&selection, &scene).unwrap();
+        assert_eq!(
+            edits.group(1, ungroup).action,
+            EditAction::Batch {
+                rev: 17,
+                edit: BatchEdit::Delete {
+                    ids: vec!["grp_outer".into()]
+                }
+            }
+        );
+        let Finished::Ungrouped(selected) = edits.finish(Ok(EditOutcome::Deleted)) else {
+            panic!("ungroup did not select the former members");
+        };
+        assert_eq!(selected.len(), 2);
+        assert!(selected.contains("obj_note") && selected.contains("grp_inner"));
+    }
+
+    #[test]
+    fn accepted_batches_are_single_history_steps_and_a_refused_batch_adds_none() {
+        let scene = many(17);
+        let mut selection = Selection::default();
+        selection.replace(["obj_note", "obj_term"].into_iter());
+        let motion = || {
+            let mut gesture = Gesture::multi(
+                &scene,
+                &selection,
+                scene.object("obj_note").unwrap(),
+                [100., 50.],
+                1.,
+            );
+            gesture.motion([110., 50.]);
+            gesture
+        };
+        let mut edits = Edits::default();
+        let moved = edits.frame(1, motion()).unwrap();
+        edits.finish(Ok(EditOutcome::Updated));
+        let del = selection.delete(&scene).unwrap().unwrap();
+        edits.author(1, del);
+        edits.finish(Err(TransportError::Server {
+            code: "conflict".into(),
+            message: "stale".into(),
+        }));
+        let group = GroupCommand::Group.action(&selection, &scene).unwrap();
+        let grouped = edits.group(1, group);
+        assert_eq!(
+            edits.finish(Ok(EditOutcome::Created("grp_new".into()))),
+            Finished::Grouped("grp_new".into())
+        );
+
+        assert_eq!(edits.replay(1, Replay::Undo).unwrap().step, grouped.step);
+        edits.finish(Ok(EditOutcome::Replayed {
+            step: Some(grouped.step),
+            pushed: true,
+            retired: false,
+            kept: false,
+        }));
+        assert_eq!(edits.replay(1, Replay::Undo).unwrap().step, moved.step);
+        edits.finish(Ok(EditOutcome::Replayed {
+            step: Some(moved.step),
+            pushed: true,
+            retired: false,
+            kept: false,
+        }));
+        assert!(edits.replay(1, Replay::Undo).is_none());
+        assert_eq!(edits.replay(1, Replay::Redo).unwrap().step, moved.step);
+    }
+
+    #[test]
+    fn grouping_shortcuts_require_one_command_modifier_with_optional_shift() {
+        for (chord, expected) in [
+            ("ctrl-g", Some(GroupCommand::Group)),
+            ("cmd-g", Some(GroupCommand::Group)),
+            ("ctrl-shift-g", Some(GroupCommand::Ungroup)),
+            ("cmd-shift-g", Some(GroupCommand::Ungroup)),
+            ("g", None),
+            ("shift-g", None),
+            ("ctrl-cmd-g", None),
+            ("ctrl-alt-g", None),
+            ("ctrl-fn-g", None),
+        ] {
+            assert_eq!(
+                GroupCommand::shortcut(&Keystroke::parse(chord).unwrap()),
+                expected,
+                "{chord}"
+            );
+        }
+    }
+
     #[test]
     fn a_click_or_subthreshold_motion_never_becomes_an_edit() {
         let scene = scene(1, true);
@@ -577,7 +1124,7 @@ mod tests {
         let mut gesture = start(&scene, Some(Handle(1, 1)));
         assert!(gesture.motion([117., 70.]));
         let mut drag = Some(Drag::Object(gesture));
-        assert_eq!(Drag::cancel_object(&mut drag), Some([117., 70.]));
+        assert_eq!(Drag::cancel_canvas(&mut drag), Some([117., 70.]));
         assert!(drag.is_none(), "mouse release has no geometry to send");
     }
 

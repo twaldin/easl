@@ -4,6 +4,7 @@ use serde_json::value::RawValue;
 use smol::channel::{Receiver, Sender};
 use std::{
     borrow::Cow,
+    collections::HashMap,
     error::Error,
     fmt, fs,
     io::{self, BufRead, BufReader},
@@ -90,14 +91,26 @@ pub enum EditAction {
     Delete {
         id: String,
     },
+    Batch {
+        rev: u64,
+        edit: BatchEdit,
+    },
     Undo,
     Redo,
+}
+
+/// A gesture at one board revision, including any group members the host moves or refits.
+#[derive(Debug, PartialEq)]
+pub enum BatchEdit {
+    Move { ids: Vec<String>, dx: f64, dy: f64 },
+    Delete { ids: Vec<String> },
+    Group { members: Vec<String> },
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum EditOutcome {
     Updated,
-    /// The ID of the note the host created.
+    /// The ID of the note or group the host created.
     Created(String),
     Deleted,
     Replayed {
@@ -583,6 +596,35 @@ fn edit_request(
         opening: &'a str,
     }
 
+    #[derive(Serialize)]
+    struct Batch<'a> {
+        #[serde(flatten)]
+        replay: Replay<'a>,
+        opening: &'a str,
+        rev: u64,
+        ops: &'a [BatchOp<'a>],
+    }
+
+    #[derive(Serialize)]
+    #[serde(tag = "method", content = "params")]
+    enum BatchOp<'a> {
+        #[serde(rename = "layout.translate")]
+        Move { ids: &'a [String], dx: f64, dy: f64 },
+        #[serde(rename = "object.delete")]
+        Delete { id: &'a str },
+        #[serde(rename = "object.create")]
+        Group {
+            #[serde(rename = "type")]
+            kind: &'static str,
+            props: GroupProps<'a>,
+        },
+    }
+
+    #[derive(Serialize)]
+    struct GroupProps<'a> {
+        title: &'static str,
+        members: &'a [String],
+    }
     fn encode<P: Serialize>(method: &'static str, params: P) -> serde_json::Result<Vec<u8>> {
         serde_json::to_vec(&Request {
             id: EDIT_ID,
@@ -604,6 +646,7 @@ fn edit_request(
         EditAction::Frame { .. } | EditAction::Note { .. } => "object.update",
         EditAction::CreateNote { .. } => "object.create",
         EditAction::Delete { .. } => "object.delete",
+        EditAction::Batch { .. } => "object.batch",
         EditAction::Undo => "board.undo",
         EditAction::Redo => "board.redo",
     };
@@ -662,6 +705,37 @@ fn edit_request(
                 opening,
             },
         ),
+        EditAction::Batch { rev, edit } => {
+            let send = |ops: &[BatchOp<'_>]| {
+                encode(
+                    method,
+                    Batch {
+                        replay: params,
+                        opening,
+                        rev: *rev,
+                        ops,
+                    },
+                )
+            };
+            match edit {
+                BatchEdit::Move { ids, dx, dy } => send(&[BatchOp::Move {
+                    ids,
+                    dx: *dx,
+                    dy: *dy,
+                }]),
+                BatchEdit::Delete { ids } => {
+                    let ops: Vec<_> = ids.iter().map(|id| BatchOp::Delete { id }).collect();
+                    send(&ops)
+                }
+                BatchEdit::Group { members } => send(&[BatchOp::Group {
+                    kind: "group",
+                    props: GroupProps {
+                        title: "Group",
+                        members,
+                    },
+                }]),
+            }
+        }
         EditAction::Undo | EditAction::Redo => encode(method, params),
     }
     .map_err(TransportError::Json)?;
@@ -714,6 +788,56 @@ fn decode_edit(reply: Reply<'_>, edit: &Edit) -> Result<EditOutcome, TransportEr
         EditAction::Delete { .. } => {
             parse_object::<IgnoredAny>(result).map_err(TransportError::Json)?;
             return Ok(EditOutcome::Deleted);
+        }
+        EditAction::Batch { rev, edit } => {
+            #[derive(Deserialize)]
+            struct Applied<'a> {
+                revision: u64,
+                #[serde(borrow)]
+                results: Vec<&'a RawValue>,
+            }
+            #[derive(Deserialize)]
+            struct Translated {
+                frames: HashMap<String, Frame>,
+            }
+            let applied: Applied<'_> = parse_object(result).map_err(TransportError::Json)?;
+            let expected = match edit {
+                BatchEdit::Delete { ids } => ids.len(),
+                _ => 1,
+            };
+            if applied.revision < *rev || applied.results.len() != expected {
+                return Err(TransportError::InvalidReply("inconsistent viewer batch"));
+            }
+            return match edit {
+                BatchEdit::Move { ids, .. } => {
+                    let translated: Translated = parse_object(applied.results[0].get().as_bytes())
+                        .map_err(TransportError::Json)?;
+                    if translated.frames.len() != ids.len()
+                        || !ids.iter().all(|id| translated.frames.contains_key(id))
+                    {
+                        return Err(TransportError::InvalidReply(
+                            "layout.translate acknowledged the wrong objects",
+                        ));
+                    }
+                    Ok(EditOutcome::Updated)
+                }
+                BatchEdit::Delete { .. } => {
+                    for result in applied.results {
+                        parse_object::<IgnoredAny>(result.get().as_bytes())
+                            .map_err(TransportError::Json)?;
+                    }
+                    Ok(EditOutcome::Deleted)
+                }
+                BatchEdit::Group { .. } => {
+                    let object = written(applied.results[0].get().as_bytes())?;
+                    if object.id.0.is_empty() {
+                        return Err(TransportError::InvalidReply(
+                            "object.batch acknowledged a group without an id",
+                        ));
+                    }
+                    Ok(EditOutcome::Created(object.id.0.into_owned()))
+                }
+            };
         }
         EditAction::Undo | EditAction::Redo => {}
     }

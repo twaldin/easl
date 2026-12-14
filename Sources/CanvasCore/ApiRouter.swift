@@ -639,6 +639,10 @@ public final class ApiRouter {
         if method == "object.create", given["opening"] != nil {
             throw Failure("invalid_params", "object.create on the Mac host does not accept opening")
         }
+        if method == "object.batch",
+           given["opening"] != nil || given["viewer"] != nil || given["step"] != nil || given["rev"] != nil {
+            throw Failure("invalid_params", "object.batch on the Mac host does not accept opening, viewer, step, or rev")
+        }
         let unknown = given.keys.filter { !spec.accepted.contains($0) }.sorted()
         let missing = spec.required.filter { given[$0] == nil || given[$0] == .null }
         if spec.accepted.contains("overlap"), let overlap = given["overlap"], overlap != .string("allow") {

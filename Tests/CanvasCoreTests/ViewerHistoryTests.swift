@@ -254,6 +254,27 @@ final class ViewerHistoryTests {
         #expect(try await undo(1)["step"] == nil)
     }
 
+    @Test func macRefusesCompleteAndPartialBatchScopesWithoutWrites() async throws {
+        let moved = note("moved")
+        let boardID: JSONValue = .string(board.id)
+        let before = try await call("board.get", ["board": boardID])
+        let scope: [String: JSONValue] = ["opening": "test-opening", "viewer": .string(viewer), "step": 1, "rev": try #require(before["revision"])]
+        let batch: [String: JSONValue] = ["board": boardID, "ops": .array([
+            .object(["method": "layout.translate", "params": .object(["ids": .array([.string(moved.id)]), "dx": 100, "dy": 0])]),
+        ])]
+        for fields in [scope] + scope.map({ [$0.key: $0.value] }) + [["rev": .null]] {
+            let answer = try await reply("object.batch", batch.merging(fields) { $1 })
+            #expect(answer["error"]?["code"] == "invalid_params", "scope: \(fields)")
+        }
+        let after = try await call("board.get", ["board": boardID])
+        #expect(after["objects"] == before["objects"])
+        #expect(after["revision"] == before["revision"])
+        #expect(try await undo(1)["step"] == nil)
+
+        let unscoped = try await call("object.batch", batch)
+        #expect(unscoped["results"]?.array?.first?["frames"]?[moved.id]?["x"] == 100)
+    }
+
     @Test func pastSixteenViewersTheLeastRecentlyUsedIsForgotten() async throws {
         let moved = note("moved")
         let viewers = (0..<17).map { "vw_window\(String(format: "%04d", $0))" }
