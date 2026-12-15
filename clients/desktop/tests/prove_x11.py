@@ -11306,6 +11306,42 @@ def prove_draw_tools_socket(run, wire, log):
 
         return show(label, check)
 
+    hint_box = (0, window.canvas_height + 27, window.width, window.height)
+
+    def ink_bounds(crop):
+        background = Image.new("RGB", crop.size, crop.getpixel((0, 0)))
+        bounds = ImageChops.difference(crop, background).getbbox()
+        require(bounds, "footer hint line is blank")
+        return bounds
+
+    def capture_hint(label, check):
+        def probe(image):
+            crop = image.crop(hint_box)
+            bounds = ink_bounds(crop)
+            check(crop, bounds)
+            return dict(hint_ink_bounds=bounds)
+
+        return show(label, probe).crop(hint_box)
+
+    def move_notice(label, disarm):
+        armed_right = ink_bounds(move_hint)[2]
+
+        def combined(crop, bounds):
+            prefix = (0, 0, armed_right, crop.height)
+            require(identical(crop.crop(prefix), move_hint.crop(prefix)) and bounds[2] > armed_right,
+                    f"{label}: expected the Move hint followed by an edit notice")
+
+        armed = capture_hint(f"{label}-while-armed", combined)
+        run.act("key", disarm)
+
+        def notice_only(crop, bounds):
+            # The added ink is the same notice, shifted right by the hint and separator.
+            separator = ink_bounds(armed)[2] - armed_right - (bounds[2] - bounds[0])
+            require(0 < separator <= 24 and not identical(crop, armed) and not identical(crop, select_hint),
+                    f"{label}: {disarm} should leave just the edit notice in Select")
+
+        capture_hint(f"{label}-after-{disarm}", notice_only)
+
     def point(world):
         return run.point(world, 0, 0)
 
@@ -11372,7 +11408,13 @@ def prove_draw_tools_socket(run, wire, log):
         history.append((label, params, before, after))
         return id
 
-    run.look("draw-ready", DRAW_LEFT_FRAME, selected=False, stale=False)
+    select_hint = run.look("draw-ready", DRAW_LEFT_FRAME, selected=False, stale=False).crop(hint_box)
+    run.act("key", "o")
+    ellipse_hint = capture_hint("ellipse-hint-before-edits", lambda crop, _: require(
+        not identical(crop, select_hint), "Ellipse did not arm"))
+    run.act("key", "m")
+    move_hint = capture_hint("move-hint-before-edits", lambda crop, _: require(
+        not identical(crop, select_hint) and not identical(crop, ellipse_hint), "Move did not arm"))
     rect, ellipse, text = (120, 234, 108, 70), (610, 365, 100, 80), (460, 202, 172, 46)
     run.act("key", "r")
     run.started = time.monotonic()
@@ -11395,8 +11437,12 @@ def prove_draw_tools_socket(run, wire, log):
     gesture((228, 304), rect[:2])
     rectangle = create("rectangle", "shape", rect, dict(kind="rect", color="grey", fill="semi"))
     run.look("draw-rectangle-selected", rect)
+    capture_hint("rectangle-created-notice", lambda crop, _: require(
+        not identical(crop, select_hint) and not identical(crop, ellipse_hint), "drawing notice did not show"))
 
     run.act("key", "o")
+    capture_hint("ellipse-hint-after-drawing", lambda crop, _: require(
+        identical(crop, ellipse_hint), "stale edit notice survived arming Ellipse"))
     gesture(ellipse[:2], (710, 445))
     shape_preview("ellipse-preview", ellipse, ellipse=True)
     run.unchanged("ellipse preview", current)
@@ -11505,6 +11551,9 @@ def prove_draw_tools_socket(run, wire, log):
         run.look(f"draw-move-{id}-committed", DRAW_LEFT_FRAME)
         pixels(f"move-{id}-committed-position", sample, *member_samples,
                (run.point(old, 10, old[3] - 12), "background"))
+        if id == DRAW_TILE:
+            move_notice("move-finished", "Escape")
+            run.look("draw-move-finished-in-select", DRAW_LEFT_FRAME, knobs=True)
         if members:
             for direction, key, want in (("undo", "ctrl+z", before), ("redo", "ctrl+shift+z", after)):
                 run.act("key", key)
@@ -11552,13 +11601,11 @@ def prove_draw_tools_socket(run, wire, log):
         wire.mute_events(False)
     run.mouse(run.point(agent_frame, 30, 50), "click", 1)
     run.look("draw-refused-move-still-armed", DRAW_LEFT_FRAME)
-    armed = pixels("refused-move-while-armed", (rejected_spot, "background"),
-                   (run.point(agent_frame, w - 10, h - 12), "body"))
-    hint = (0, window.canvas_height + 23, window.width, window.height)
-    run.act("key", "v")
+    pixels("refused-move-refreshed", (rejected_spot, "background"),
+           (run.point(agent_frame, w - 10, h - 12), "body"))
+    move_notice("refused-move", "v")
     run.mouse(run.point(agent_frame, 30, 50), "click", 1)
-    disarmed = run.look("draw-refused-move-disarmed", agent_frame)
-    require(identical(disarmed.crop(hint), armed.crop(hint)), "Move hint hid the refusal while Move was armed")
+    run.look("draw-refused-move-disarmed", agent_frame, knobs=True)
     run.detail["refused_move"]["notice_visible_while_armed"] = True
     run.unchanged("refusal notice survives disarming Move", current)
 

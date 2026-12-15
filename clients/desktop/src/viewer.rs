@@ -411,7 +411,11 @@ fn drawer_hint(drawer: bool, has_asks: bool, mode: AnswerMode) -> Option<&'stati
 }
 
 fn edit_hint(notice: Option<&SharedString>, tool: Tool) -> Option<SharedString> {
-    notice.cloned().or_else(|| tool.hint().map(Into::into))
+    match (tool.hint(), notice) {
+        (Some(hint), Some(notice)) => Some(format!("{hint} · {notice}").into()),
+        (Some(hint), None) => Some(hint.into()),
+        (None, notice) => notice.cloned(),
+    }
 }
 
 fn ask_index(asks: &[Ask], id: Option<&str>) -> Option<usize> {
@@ -2606,6 +2610,9 @@ impl Viewer {
 
     fn set_tool(&mut self, tool: Tool) -> bool {
         self.tool = tool;
+        if tool != Tool::Select {
+            self.edits.notice = None;
+        }
         Drag::cancel_canvas(&mut self.drag).is_some()
     }
 
@@ -3830,7 +3837,7 @@ mod tests {
     }
 
     #[test]
-    fn footer_shows_a_refused_move_while_move_stays_armed() {
+    fn footer_shows_move_and_its_outcome_until_disarmed() {
         let snapshot = json!({
             "board": "brd_move", "root": "/move", "revision": 1, "opening": "o1",
             "objects": [{
@@ -3839,27 +3846,87 @@ mod tests {
             }],
         });
         let scene = Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap());
-        let mut drag = Gesture::new(
-            &scene,
-            scene.object("obj_note").unwrap(),
-            [40., 60.],
-            1.,
-            None,
-        );
-        drag.motion([60., 80.]);
-        let mut edits = Edits::default();
-        let _sent = edits.frame(scene.epoch, drag).unwrap();
-        assert_eq!(
-            edit_hint(edits.notice.as_ref(), Tool::Move).as_deref(),
-            Some("Move · Esc")
-        );
-        edits.finish(Err(TransportError::Server {
+        let refusal = TransportError::Server {
             code: "conflict".into(),
             message: "object revision changed".into(),
-        }));
-        let shown = edit_hint(edits.notice.as_ref(), Tool::Move).unwrap();
-        assert!(shown.starts_with("Host refused edit:"));
-        assert!(shown.contains("object revision changed"));
+        };
+        for (result, notice, combined) in [
+            (
+                Ok(easl_desktop::EditOutcome::Updated),
+                "Moved.",
+                "Move · Esc · Moved.",
+            ),
+            (
+                Err(refusal),
+                "Host refused edit: host rejected request (conflict): object revision changed",
+                "Move · Esc · Host refused edit: host rejected request (conflict): object revision changed",
+            ),
+        ] {
+            let mut drag = Gesture::new(
+                &scene,
+                scene.object("obj_note").unwrap(),
+                [40., 60.],
+                1.,
+                None,
+            );
+            drag.motion([60., 80.]);
+            let mut edits = Edits::default();
+            let _sent = edits.frame(scene.epoch, drag).unwrap();
+            assert_eq!(
+                edit_hint(edits.notice.as_ref(), Tool::Move).as_deref(),
+                Some("Move · Esc")
+            );
+            edits.finish(result);
+            assert_eq!(
+                edit_hint(edits.notice.as_ref(), Tool::Move).as_deref(),
+                Some(combined)
+            );
+            assert_eq!(
+                edit_hint(edits.notice.as_ref(), Tool::Select).as_deref(),
+                Some(notice)
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn arming_a_tool_replaces_a_stale_edit_notice_with_its_hint() {
+        gpui_platform::headless().run(|cx| {
+            let launch = Launch {
+                source: Source::Reply(Default::default()),
+                board: Some("brd_tools".into()),
+            };
+            let window = cx
+                .open_window(gpui::WindowOptions::default(), |window, cx| {
+                    open(launch, window, cx)
+                })
+                .unwrap();
+            window
+                .update(cx, |viewer, _, _| {
+                    for (tool, hint) in [
+                        (Tool::Shape(ShapeTool::Rect), "Rectangle · Esc"),
+                        (Tool::Shape(ShapeTool::Ellipse), "Ellipse · Esc"),
+                        (Tool::Shape(ShapeTool::Text), "Text · Esc"),
+                        (Tool::Arrow, "Arrow · Esc"),
+                        (Tool::Move, "Move · Esc"),
+                    ] {
+                        viewer.edits.notice = Some("Drawing created.".into());
+                        viewer.set_tool(tool);
+                        assert_eq!(
+                            edit_hint(viewer.edits.notice.as_ref(), viewer.tool).as_deref(),
+                            Some(hint)
+                        );
+                    }
+                    viewer.edits.notice = Some("Moved.".into());
+                    viewer.set_tool(Tool::Select);
+                    assert_eq!(
+                        edit_hint(viewer.edits.notice.as_ref(), viewer.tool).as_deref(),
+                        Some("Moved.")
+                    );
+                })
+                .unwrap();
+            cx.spawn(async |cx| cx.update(|cx| cx.quit())).detach();
+        });
     }
 
     #[test]
