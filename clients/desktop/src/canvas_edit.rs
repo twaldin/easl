@@ -535,12 +535,23 @@ struct Pending {
 
 enum PendingAction {
     Frame(Gesture),
-    /// The note editor's new note or text.
-    Note,
+    /// The note editor's new note, or its text, a group's title or a shape's text, with what the
+    /// notice says once the host takes it.
+    Note(&'static str),
     Delete,
     Group,
     Ungroup(Selection),
     Replay(Replay),
+}
+
+/// What the notice says once the host takes the note editor's `action`.
+pub(super) fn saved(action: &EditAction) -> &'static str {
+    match action {
+        EditAction::CreateNote { .. } => "Note created.",
+        EditAction::Label { prop: "title", .. } => "Group renamed.",
+        EditAction::Label { .. } => "Text saved.",
+        _ => "Note saved.",
+    }
 }
 
 /// Selection and editor effects of an edit's verdict.
@@ -566,7 +577,7 @@ impl Edits {
         matches!(
             self.pending,
             Some(Pending {
-                action: PendingAction::Note,
+                action: PendingAction::Note(_),
                 ..
             })
         )
@@ -646,7 +657,8 @@ impl Edits {
         self.next += 1;
         Some(self.request(epoch, self.next, action, PendingAction::Frame(gesture)))
     }
-    /// The note editor's new note or text, or a deletion: a step of its own.
+    /// The note editor's new note, its text, a group's title or a shape's text, or a deletion: a
+    /// step of its own.
     pub fn author(&mut self, epoch: u64, action: EditAction) -> Edit {
         self.next += 1;
         let pending = match action {
@@ -655,7 +667,7 @@ impl Edits {
                 edit: BatchEdit::Delete { .. },
                 ..
             } => PendingAction::Delete,
-            _ => PendingAction::Note,
+            _ => PendingAction::Note(saved(&action)),
         };
         self.request(epoch, self.next, action, pending)
     }
@@ -696,7 +708,7 @@ impl Edits {
         let Some(pending) = self.pending.take() else {
             return Finished::Edit;
         };
-        let note = matches!(pending.action, PendingAction::Note);
+        let note = matches!(pending.action, PendingAction::Note(_));
         let mut saved = None;
         let text = match (pending.action, result) {
             (PendingAction::Frame(gesture), Ok(EditOutcome::Updated)) => {
@@ -707,15 +719,15 @@ impl Edits {
                     "Moved."
                 }
             }
-            (PendingAction::Note, Ok(EditOutcome::Created(id))) => {
+            (PendingAction::Note(done), Ok(EditOutcome::Created(id))) => {
                 self.landed(pending.step);
                 saved = Some(Some(id));
-                "Note created."
+                done
             }
-            (PendingAction::Note, Ok(EditOutcome::Updated)) => {
+            (PendingAction::Note(done), Ok(EditOutcome::Updated)) => {
                 self.landed(pending.step);
                 saved = Some(None);
-                "Note saved."
+                done
             }
             (PendingAction::Delete, Ok(EditOutcome::Deleted)) => {
                 self.landed(pending.step);
@@ -1336,6 +1348,42 @@ mod tests {
             edits.notice.as_deref(),
             Some("Board closed. Pending edit outcome unknown.")
         );
+    }
+
+    #[test]
+    fn a_group_title_or_a_shape_text_is_an_undoable_step_that_says_what_it_saved() {
+        let mut edits = Edits::default();
+        let replayed = |step| {
+            Ok(EditOutcome::Replayed {
+                step: Some(step),
+                pushed: true,
+                retired: false,
+                kept: false,
+            })
+        };
+        for (prop, notice) in [("title", "Group renamed."), ("text", "Text saved.")] {
+            let label = EditAction::Label {
+                id: "obj_x".into(),
+                rev: 1,
+                prop,
+                text: "x".into(),
+            };
+            let edit = edits.author(1, label);
+            assert!(edits.saving(), "{prop}");
+            assert_eq!(
+                edits.finish(Ok(EditOutcome::Updated)),
+                Finished::Saved(None)
+            );
+            assert_eq!(edits.notice.as_deref(), Some(notice));
+            let undo = edits.replay(1, Replay::Undo).unwrap();
+            assert_eq!((undo.action, undo.step), (EditAction::Undo, edit.step));
+            edits.finish(replayed(edit.step));
+            assert_eq!(edits.notice.as_deref(), Some("Undone."));
+            let redo = edits.replay(1, Replay::Redo).unwrap();
+            assert_eq!((redo.action, redo.step), (EditAction::Redo, edit.step));
+            edits.finish(replayed(edit.step));
+            assert_eq!(edits.notice.as_deref(), Some("Redone."));
+        }
     }
 
     #[test]

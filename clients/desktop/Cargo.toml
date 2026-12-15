@@ -10,7 +10,7 @@ publish = false
 
 [features]
 default = ["viewer"]
-viewer = ["dep:gpui", "dep:gpui_platform", "dep:image", "dep:x11rb", "dep:xkbcommon", "dep:raw-window-handle", "dep:rustix"]
+viewer = ["dep:gpui", "dep:gpui_platform", "dep:image", "dep:unicode-segmentation", "dep:x11rb", "dep:xkbcommon", "dep:raw-window-handle", "dep:rustix", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation"]
 
 [[bin]]
 name = "easl-desktop"
@@ -29,6 +29,9 @@ gpui = { git = "https://github.com/zed-industries/zed", rev = "d62d34e7670e83f69
 gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "d62d34e7670e83f6972ce583a54530bab66e8d9e", default-features = false, optional = true }
 # The pixel buffer of the tiles that ink is drawn in; gpui's own.
 image = { version = "0.25", default-features = false, optional = true }
+# Where a character as a reader sees it, an extended grapheme cluster, starts and ends, which the
+# caret steps over, and Backspace and Delete erase, whole; gpui's.
+unicode-segmentation = { version = "1.13", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "d62d34e7670e83f6972ce583a54530bab66e8d9e", default-features = false, optional = true, features = ["wayland", "x11"] }
@@ -44,3 +47,8 @@ rustix = { version = "1", default-features = false, features = ["std", "event", 
 
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "d62d34e7670e83f6972ce583a54530bab66e8d9e", default-features = false, optional = true, features = ["font-kit", "runtime_shaders"] }
+# Copy's and Cut's text on the pasteboard as plain text alone, which `pbcopy` would publish as RTF
+# or EPS when it starts as either does; gpui's.
+objc2 = { version = "0.6", default-features = false, features = ["std"], optional = true }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSPasteboard"], optional = true }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString"], optional = true }

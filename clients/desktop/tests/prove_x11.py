@@ -260,7 +260,8 @@ def reply_to(path, method, **params):
         client.connect(str(path))
         client.sendall(json.dumps(dict(id=method, method=method, params=params)).encode() + b"\n")
         with client.makefile("rb") as wire:
-            line = wire.readline(1 << 20)
+            # Room for a note of the 1 MiB that a note holds, as JSON escapes it, in its reply.
+            line = wire.readline(8 << 20)
     if not line:
         return None
     require(line.endswith(b"\n"), f"{method}: missing complete NDJSON reply")
@@ -393,8 +394,8 @@ class Sandbox:
             until("daemon startup", proc, serving)
             yield proc
 
-    def x11(self, stack, screen=(1280, 880)):
-        server_auth, client_auth = (self.scratch / name for name in ("server.auth", "client.auth"))
+    def x11(self, stack, screen=(1280, 880), *, name="xvfb", options=()):
+        server_auth, client_auth = (self.scratch / f"{name}-{side}.auth" for side in ("server", "client"))
         cookie = os.urandom(16).hex()
 
         def auth(path, display):
@@ -408,9 +409,9 @@ class Sandbox:
         with os.fdopen(read_fd, "rb", buffering=0) as ready, interrupts:
             try:
                 # With -displayfd, Xvfb makes no lock file. Without the unix listener, its one socket is abstract.
-                stack.enter_context(self.child("xvfb", "Xvfb", "-displayfd", str(write_fd),
+                stack.enter_context(self.child(name, "Xvfb", "-displayfd", str(write_fd),
                                                "-screen", "0", "{}x{}x24".format(*screen), "-dpi", str(DPI), "-noreset",
-                                               "-nolisten", "unix", "-nolisten", "tcp", "-auth", server_auth,
+                                               "-nolisten", "unix", "-nolisten", "tcp", "-auth", server_auth, *options,
                                                pass_fds=(write_fd,)))
             finally:
                 os.close(write_fd)
@@ -457,7 +458,12 @@ class Window:
         self.xdo("windowfocus", "--sync", self.id)
 
     def xdo(self, *args):
-        return self.sandbox.run("xdotool", *map(str, args), env=self.env, check=True).stdout
+        result = self.sandbox.run("xdotool", *map(str, args), env=self.env)
+        if result.returncode:
+            # Its stderr says why, as when the display is gone.
+            raise subprocess.SubprocessError(f"xdotool {' '.join(map(str, args))} exited {result.returncode}: "
+                                             f"{result.stderr.decode(errors='replace').strip()}")
+        return result.stdout
 
     def capture(self):
         shot = self.sandbox.run(
@@ -2289,9 +2295,10 @@ def capture_set(box, viewer, easld, out):
     return result
 
 
-def software_display(box, stack, screen=(1280, 880)):
-    """A private display with software rendering, and the viewer's environment on it."""
-    display = dict(box.x11(stack, screen), LIBGL_ALWAYS_SOFTWARE="1")
+def software_display(box, stack, screen=(1280, 880), **xvfb):
+    """A private display with software rendering, and the viewer's environment on it. `xvfb` names its Xvfb and adds
+    to its options ([`Sandbox.x11`])."""
+    display = dict(box.x11(stack, screen, **xvfb), LIBGL_ALWAYS_SOFTWARE="1")
     if library_dir := os.environ.get("EASL_CAPTURE_VIEWER_LIB_DIR"):
         library_dir = Path(library_dir)
         require(library_dir.is_absolute() and library_dir.is_dir(),
@@ -3750,9 +3757,11 @@ class AnswerSession:
         box.identities[self.board] = f"<{name}-board>"
         self.daemon = self.start_host(f"easld-{name}")
         display, self.env = software_display(box, stack, ANSWER_SCREEN)
+        # The viewer's own auth file, which `read_back_waits` holds up without holding up the case's own clients.
+        self.viewer_env = own_auth(box, self.env, f"{name}-viewer")
         self.wire = LiveWire(box.scratch / f"{name}-viewer.sock", self.endpoint).start(box, stack)
         self.proc, self.log = stack.enter_context(box.child(f"{name}-viewer", viewer, "--socket", self.wire.path,
-                                                            "--board", self.board, env=self.env))
+                                                            "--board", self.board, env=self.viewer_env))
         self.window = Window(box, display, self.proc)
         lengthen(self.window)
         self.run = Answering(receipt, name, self.window, self.proc, self.endpoint, self.board, self.requests)
@@ -4350,15 +4359,21 @@ def case_closed_six(s):
 CLIPBOARD_TEXT = "pasted words"
 # While the clipboard's owner stalls, a paste must leave the window's keys alone; GPUI's own X11 read holds them for 4 s.
 # Esc is timed to the first capture that shows it, and each capture and its check take a few hundred ms. Quit is timed
-# from `q` reaching the display to the viewer's exit, which no capture slows.
+# after xdotool returns until the viewer exits, with no capture in the way.
 STALLED_ESCAPE_MS = 1000
 STALLED_QUIT_MS = 50
 # How long the viewer's X11 read waits for the clipboard's owner, with some margin.
 CLIPBOARD_WAIT_S = 4.3
-# Pastes asked for at once against a stopped owner, and the threads and file descriptors they may add between them:
-# one read's thread and its X11 connection, so one more of each.
+# How soon, from the first of several pastes that wait on a clipboard owner that has stopped, and that typing then goes
+# over, another owner, which answers, takes the clipboard, and a paste of its text and the Save after it reach the host:
+# well inside the 4 s that the stopped owner's read may wait from that first paste.
+PROMPT_PASTE_S = 2
+# How long the viewer takes to hear that the clipboard never took a Cut's text, from an owner that never answers its
+# read back: the 2 s that a write has, with some margin.
+CUT_REFUSED_S = 2.8
+# One data worker, its X connection and its cancellation bell. The ownership watcher is already in the idle baseline.
 RAPID_PASTES = 16
-PASTE_HANDLES = 1
+PASTE_HANDLES = (1, 2)
 # What an idle viewer may take over and above its calm idle, in CPU ms and scheduling slices, per sample.
 IDLE_SLACK_MS = 3
 IDLE_SLACK_SLICES = 20
@@ -4367,8 +4382,8 @@ SETTLE_S = 0.3
 
 
 def quit_ms(window, *first):
-    """Milliseconds from `q` reaching the viewer's display until the viewer exits, which it must do cleanly. The keys
-    `first` go just before `q`, in the same dispatch, so that `q` waits behind whatever work they make."""
+    """Milliseconds from xdotool returning after dispatching `q` until the viewer exits cleanly. The keys `first` go
+    just before `q`, in the same dispatch."""
     pidfd = os.pidfd_open(window.process.pid)
     try:
         window.xdo("key", "--delay", 1, *first, "q")
@@ -4384,6 +4399,19 @@ def quit_ms(window, *first):
 def handles(pid):
     """The process's threads and open file descriptors."""
     return len(os.listdir(f"/proc/{pid}/task")), len(os.listdir(f"/proc/{pid}/fd"))
+
+
+def reading_threads(pid):
+    """The process's threads, less its one search of the X11 auth file, which outlives the reads that wait for it while
+    `read_back_waits` holds the file."""
+    names = []
+    for task in os.listdir(f"/proc/{pid}/task"):
+        try:
+            names.append(Path(f"/proc/{pid}/task/{task}/comm").read_text().strip())
+        except (FileNotFoundError, ProcessLookupError):
+            pass
+    require(names.count("easl-x11-auth") <= 1, f"{names.count('easl-x11-auth')} searches of the auth file at once")
+    return len(names) - names.count("easl-x11-auth")
 
 
 def idle(pid, seconds=.75):
@@ -4407,11 +4435,46 @@ def idle(pid, seconds=.75):
                 slices=sum(end[t][1] - start[t][1] for t in both))
 
 
+# Prints the window that owns the clipboard, as the X server names it, which asks no owner for anything: an owner that
+# has stopped holds it up no more than any other. With a window as `argv[1]`, it first waits, asking every 5 ms, until
+# another window owns the clipboard, and fails if none does within 3 s.
+SELECTION_OWNER = r"""
+import ctypes, sys, time
+x = ctypes.CDLL("libX11.so.6")
+x.XOpenDisplay.restype, x.XOpenDisplay.argtypes = ctypes.c_void_p, [ctypes.c_char_p]
+x.XInternAtom.restype, x.XInternAtom.argtypes = ctypes.c_ulong, [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+x.XGetSelectionOwner.restype, x.XGetSelectionOwner.argtypes = ctypes.c_ulong, [ctypes.c_void_p, ctypes.c_ulong]
+display = x.XOpenDisplay(None)
+if not display:
+    sys.exit("no display")
+clipboard = x.XInternAtom(display, b"CLIPBOARD", 0)
+owner = x.XGetSelectionOwner(display, clipboard)
+if len(sys.argv) > 1:
+    deadline = time.monotonic() + 3
+    while owner in (0, int(sys.argv[1])):
+        if time.monotonic() > deadline:
+            sys.exit(f"no other window took the clipboard from {sys.argv[1]} within 3 s")
+        time.sleep(0.005)
+        owner = x.XGetSelectionOwner(display, clipboard)
+print(owner)
+"""
+
+
+def selection_owner(s, other=None):
+    """The window that owns the clipboard, as SELECTION_OWNER tells it; with `other`, once another window owns it."""
+    result = s.box.run(sys.executable, "-c", SELECTION_OWNER, *([] if other is None else [str(other)]), env=s.env)
+    require(result.returncode == 0, f"the clipboard's owner: {result.stderr.decode(errors='replace').strip()}")
+    return int(result.stdout)
+
+
 def clipboard_owner(s, text, name="clipboard"):
     """`xclip` owning the clipboard with `text`, and a function that lets it go on once stopped, which the case's stack
-    calls too. `name` tells a case's owners apart."""
+    calls too. `name` tells a case's owners apart. It owns the clipboard once the X server names another window than the
+    one that owned it before, which asks no owner for anything, so that an owner that has stopped, which may own it till
+    then, holds up nothing; only then is its text read back, from it."""
     source = s.box.scratch / f"{s.name}-{name}.txt"
     source.write_text(text, encoding="utf-8")
+    before = selection_owner(s)
     owner, _ = s.stack.enter_context(s.box.child(f"{s.name}-{name}", "xclip", "-quiet", "-selection", "clipboard",
                                                  source, env=s.env))
 
@@ -4420,6 +4483,7 @@ def clipboard_owner(s, text, name="clipboard"):
             os.kill(owner.pid, signal.SIGCONT)
 
     s.stack.callback(resume)
+    selection_owner(s, before)
     owns(s, owner, text)
     return owner, resume
 
@@ -4434,6 +4498,584 @@ def owns(s, owner, text):
         require(held == text.encode(), "not yet")
 
     until("xclip owns the clipboard", owner, holds)
+
+
+# A client that takes the clipboard, takes it back at once each time another client takes it, and touches `argv[1]` once
+# it holds the clipboard, and adds a line to `argv[1]` with `.cleared` after it each time another client took it. How it
+# answers a read of the clipboard is `argv[2]`: `silent` never answers, so that whatever the viewer then puts on the
+# clipboard, the clipboard does not take, as when a write fails; `refuse` says at once that it holds no such text, with a
+# SelectionNotify that names no property; `late` hands over `argv[3]`, which may be what the viewer wrote, then holds
+# the X server for `argv[4]` seconds before anything else, so that the reader hears that the text is there in time, but
+# the reply to its request for it, the read's last, comes only once the hold ends. `again` holds `argv[3]`, and keeps
+# the first read's request without an answer, touching `argv[1]` with `.asked` after it once it has it; once there is a
+# file `argv[1]` with `.again` after it, the same window takes the clipboard anew, for `argv[4]`, and once there is one
+# with `.answer` after it, it hands `argv[3]` over to that first request. Any other read it answers at once, with
+# what it holds then.
+CLIPBOARD_TAKER = r"""
+import ctypes, os, select, sys, time
+x = ctypes.CDLL("libX11.so.6")
+x.XOpenDisplay.restype, x.XOpenDisplay.argtypes = ctypes.c_void_p, [ctypes.c_char_p]
+x.XDefaultRootWindow.restype, x.XDefaultRootWindow.argtypes = ctypes.c_ulong, [ctypes.c_void_p]
+x.XCreateSimpleWindow.restype = ctypes.c_ulong
+x.XCreateSimpleWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_int, ctypes.c_uint,
+                                  ctypes.c_uint, ctypes.c_uint, ctypes.c_ulong, ctypes.c_ulong]
+x.XInternAtom.restype, x.XInternAtom.argtypes = ctypes.c_ulong, [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+x.XSetSelectionOwner.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+x.XGetSelectionOwner.restype, x.XGetSelectionOwner.argtypes = ctypes.c_ulong, [ctypes.c_void_p, ctypes.c_ulong]
+x.XChangeProperty.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_int,
+                              ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+x.XSendEvent.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_long, ctypes.c_void_p]
+x.XNextEvent.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+for call in (x.XFlush, x.XGrabServer, x.XUngrabServer, x.XPending, x.XConnectionNumber):
+    call.argtypes = [ctypes.c_void_p]
+
+
+class Selection(ctypes.Structure):
+    # XSelectionRequestEvent, as far as SelectionNotify's XSelectionEvent shares it, `owner` aside.
+    _fields_ = [("type", ctypes.c_int), ("serial", ctypes.c_ulong), ("send_event", ctypes.c_int),
+                ("display", ctypes.c_void_p), ("owner", ctypes.c_ulong), ("requestor", ctypes.c_ulong),
+                ("selection", ctypes.c_ulong), ("target", ctypes.c_ulong), ("property", ctypes.c_ulong),
+                ("time", ctypes.c_ulong)]
+
+
+class Notify(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_int), ("serial", ctypes.c_ulong), ("send_event", ctypes.c_int),
+                ("display", ctypes.c_void_p), ("requestor", ctypes.c_ulong), ("selection", ctypes.c_ulong),
+                ("target", ctypes.c_ulong), ("property", ctypes.c_ulong), ("time", ctypes.c_ulong)]
+
+
+display = x.XOpenDisplay(None)
+if not display:
+    sys.exit("no display")
+window = x.XCreateSimpleWindow(display, x.XDefaultRootWindow(display), 0, 0, 1, 1, 0, 0, 0)
+clipboard = x.XInternAtom(display, b"CLIPBOARD", 0)
+mode = sys.argv[2]
+# With `again`: what it holds, and the first read's request while it keeps it without an answer.
+held, kept, asked = sys.argv[3] if mode == "again" else None, None, False
+
+
+def take():
+    x.XSetSelectionOwner(display, clipboard, window, 0)
+    x.XFlush(display)
+
+
+def answer(request, text=None):
+    # With `text`, it hands that over; without, it says that it holds no such text.
+    notify = Notify(type=31, send_event=1, display=display, requestor=request.requestor,
+                    selection=request.selection, target=request.target, property=0, time=request.time)
+    if text is not None:
+        text = text.encode()
+        # PropModeReplace, 8-bit items of the type the reader asked for.
+        x.XChangeProperty(display, request.requestor, request.property, request.target, 8, 0, text, len(text))
+        notify.property = request.property
+    x.XSendEvent(display, request.requestor, 0, 0, ctypes.byref(notify))
+    if mode == "late":
+        # In the same flush as the event: the server takes nothing from the reader until the hold ends.
+        x.XGrabServer(display)
+    x.XFlush(display)
+    if mode == "late":
+        time.sleep(float(sys.argv[4]))
+        x.XUngrabServer(display)
+        x.XFlush(display)
+
+
+def triggered():
+    # With `again`, what the files that it looks for ask of it, each once.
+    global held, kept
+    if held != sys.argv[4] and os.path.exists(sys.argv[1] + ".again"):
+        held = sys.argv[4]
+        take()
+    if kept is not None and os.path.exists(sys.argv[1] + ".answer"):
+        answer(kept, sys.argv[3])
+        kept = None
+
+
+take()
+if x.XGetSelectionOwner(display, clipboard) != window:
+    sys.exit("could not take the clipboard")
+open(sys.argv[1], "w").close()
+event = (ctypes.c_long * 24)()
+while True:
+    while mode == "again" and not x.XPending(display):
+        triggered()
+        select.select([x.XConnectionNumber(display)], [], [], 0.005)
+    x.XNextEvent(display, event)
+    kind = ctypes.c_int.from_buffer(event).value
+    # SelectionClear: another client took the clipboard.
+    if kind == 29:
+        with open(sys.argv[1] + ".cleared", "a") as cleared:
+            cleared.write("taken\n")
+        take()
+    # SelectionRequest: a client reads the clipboard.
+    elif kind == 30 and mode != "silent":
+        request = Selection.from_buffer_copy(event)
+        if mode == "again" and not asked:
+            kept, asked = request, True
+            open(sys.argv[1] + ".asked", "w").close()
+        else:
+            answer(request, sys.argv[3] if mode == "late" else held)
+"""
+
+
+def clipboard_taker(s, name, mode, *args):
+    """CLIPBOARD_TAKER in `mode`, with `args`, holding the clipboard, and a function that ends it, which the case's stack
+    calls too."""
+    ready = s.box.scratch / f"{s.name}-{name}.ready"
+    taker, _ = s.stack.enter_context(s.box.child(f"{s.name}-{name}", sys.executable, "-c", CLIPBOARD_TAKER, ready,
+                                                 mode, *args, env=s.env))
+    until(f"{name} takes the clipboard", taker, lambda: require(ready.exists(), "not yet"))
+    return lambda: s.box.stop(taker)
+
+
+def clipboard_thief(s, name="thief"):
+    """A CLIPBOARD_TAKER that never answers a read: a Cut whose read back asks it waits for the 2 s that a write has,
+    whether the thief is still there or not."""
+    return clipboard_taker(s, name, "silent")
+
+
+# A clipboard manager, as freedesktop.org's spec has one: it owns CLIPBOARD_MANAGER, then touches `argv[1]`. Asked to
+# keep the clipboard's text, as a client that owns it converts CLIPBOARD_MANAGER to SAVE_TARGETS on its way out, it asks
+# that client for the text with MULTIPLE, as managers do, naming UTF8_STRING and a property of its own in a property of
+# ATOM_PAIRs; it writes what it got, if the answer names its pairs back unrefused, to `argv[1]` with `.saved` after it,
+# takes the clipboard, which it serves that text from as UTF8_STRING, and 5 ms later tells the client that it is done,
+# naming back the property that the client named, so that the client hears that the clipboard is taken first: long
+# after a hold that ended as the clipboard was taken would have dropped its window, and well inside the 20 ms that the
+# viewer's close gives its hold. With `argv[2]` `early`, it tells the client that it is done as soon as it is asked, as
+# some managers do, then another client of its own reads the clipboard as UTF8_STRING, which it writes to `argv[1]`
+# with `.read` after it, and only once that read has its answer does the manager ask with MULTIPLE. With `plasma`, it
+# does as with `early`, but tells the client that it is done naming None, as Plasma's manager does before it asks for
+# anything, though it goes on to ask with MULTIPLE and take the clipboard all the same. Either way it writes the
+# property it named, which says that it kept the text where None would say it did not, to `argv[1]` with `.told` after
+# it. It writes each of those files only once it has taken the clipboard and said that it is done, so that no wait on
+# the disk holds up the hand-over: a write in the middle of it, held up 37 ms by a busy disk, once outlasted the 20 ms
+# that the viewer's close gives it. Xlib's own handler ends it on any X error, as when it tells a client that is gone.
+CLIPBOARD_MANAGER = r"""
+import ctypes, select, sys, time
+x = ctypes.CDLL("libX11.so.6")
+x.XOpenDisplay.restype, x.XOpenDisplay.argtypes = ctypes.c_void_p, [ctypes.c_char_p]
+x.XDefaultRootWindow.restype, x.XDefaultRootWindow.argtypes = ctypes.c_ulong, [ctypes.c_void_p]
+x.XCreateSimpleWindow.restype = ctypes.c_ulong
+x.XCreateSimpleWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_int, ctypes.c_uint,
+                                  ctypes.c_uint, ctypes.c_uint, ctypes.c_ulong, ctypes.c_ulong]
+x.XInternAtom.restype, x.XInternAtom.argtypes = ctypes.c_ulong, [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+x.XSetSelectionOwner.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+x.XGetSelectionOwner.restype, x.XGetSelectionOwner.argtypes = ctypes.c_ulong, [ctypes.c_void_p, ctypes.c_ulong]
+x.XConvertSelection.argtypes = [ctypes.c_void_p] + [ctypes.c_ulong] * 5
+x.XChangeProperty.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_int,
+                              ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+x.XGetWindowProperty.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_long, ctypes.c_long,
+                                 ctypes.c_int, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong),
+                                 ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_ulong),
+                                 ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_void_p)]
+x.XFree.argtypes = [ctypes.c_void_p]
+x.XSendEvent.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_long, ctypes.c_void_p]
+x.XNextEvent.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+x.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+for call in (x.XFlush, x.XPending, x.XConnectionNumber):
+    call.argtypes = [ctypes.c_void_p]
+
+
+class Request(ctypes.Structure):
+    # XSelectionRequestEvent.
+    _fields_ = [("type", ctypes.c_int), ("serial", ctypes.c_ulong), ("send_event", ctypes.c_int),
+                ("display", ctypes.c_void_p), ("owner", ctypes.c_ulong), ("requestor", ctypes.c_ulong),
+                ("selection", ctypes.c_ulong), ("target", ctypes.c_ulong), ("property", ctypes.c_ulong),
+                ("time", ctypes.c_ulong)]
+
+
+class Notify(ctypes.Structure):
+    # XSelectionEvent.
+    _fields_ = [("type", ctypes.c_int), ("serial", ctypes.c_ulong), ("send_event", ctypes.c_int),
+                ("display", ctypes.c_void_p), ("requestor", ctypes.c_ulong), ("selection", ctypes.c_ulong),
+                ("target", ctypes.c_ulong), ("property", ctypes.c_ulong), ("time", ctypes.c_ulong)]
+
+
+display = x.XOpenDisplay(None)
+if not display:
+    sys.exit("no display")
+window = x.XCreateSimpleWindow(display, x.XDefaultRootWindow(display), 0, 0, 1, 1, 0, 0, 0)
+atom = lambda name: x.XInternAtom(display, name.encode(), 0)
+manager, clipboard, save_targets, multiple = map(atom, ["CLIPBOARD_MANAGER", "CLIPBOARD", "SAVE_TARGETS", "MULTIPLE"])
+atom_pair, utf8, targets = map(atom, ["ATOM_PAIR", "UTF8_STRING", "TARGETS"])
+pairs, saved = atom("EASL_MANAGER_PAIRS"), atom("EASL_MANAGER_SAVED")
+ATOM = 4
+mode = sys.argv[2:]
+# Plasma's manager tells as soon as it is asked, as an early one does, but names None.
+early = mode in (["early"], ["plasma"])
+if early:
+    reader = x.XOpenDisplay(None)
+    if not reader:
+        sys.exit("no display for the reader")
+    reader_window = x.XCreateSimpleWindow(reader, x.XDefaultRootWindow(reader), 0, 0, 1, 1, 0, 0, 0)
+    read = atom("EASL_READER_TEXT")
+
+
+def get(property, client=display, at=window):
+    # The window's `property`, which goes: a list of atoms, or bytes; None if it has none.
+    kind, form, count, after, data = ctypes.c_ulong(), ctypes.c_int(), ctypes.c_ulong(), ctypes.c_ulong(), ctypes.c_void_p()
+    if x.XGetWindowProperty(client, at, property, 0, 1 << 20, 1, 0, ctypes.byref(kind), ctypes.byref(form),
+                            ctypes.byref(count), ctypes.byref(after), ctypes.byref(data)) != 0 or not data.value:
+        return None
+    try:
+        if form.value == 32:
+            return list((ctypes.c_ulong * count.value).from_address(data.value))
+        return ctypes.string_at(data.value, count.value)
+    finally:
+        x.XFree(data)
+
+
+def notify(request, property):
+    told = Notify(type=31, send_event=1, display=display, requestor=request.requestor, selection=request.selection,
+                  target=request.target, property=property, time=request.time)
+    x.XSendEvent(display, request.requestor, 0, 0, ctypes.byref(told))
+    x.XFlush(display)
+
+
+# What the manager writes to `argv[1]` with each suffix after it, once it has taken the clipboard.
+records = {}
+
+
+def done(request, property):
+    notify(request, property)
+    x.XSync(display, 0)
+    records[".told"] = str(property).encode()
+
+
+def record():
+    # In this order: the proof reads `.read` once `.saved` is there.
+    for suffix in (".told", ".read", ".saved"):
+        if suffix in records:
+            with open(sys.argv[1] + suffix, "wb") as out:
+                out.write(records.pop(suffix))
+
+
+def read_clipboard():
+    # The reader's answer, b"" if refused or not within 1 s.
+    x.XConvertSelection(reader, clipboard, utf8, read, reader_window, 0)
+    x.XFlush(reader)
+    deadline = time.monotonic() + 1
+    answer = (ctypes.c_long * 24)()
+    while True:
+        while not x.XPending(reader):
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return b""
+            select.select([x.XConnectionNumber(reader)], [], [], left)
+        x.XNextEvent(reader, answer)
+        if ctypes.c_int.from_buffer(answer).value == 31:
+            told = Notify.from_buffer_copy(answer)
+            return (get(read, reader, reader_window) or b"") if told.property else b""
+
+
+x.XSetSelectionOwner(display, manager, window, 0)
+if x.XGetSelectionOwner(display, manager) != window:
+    sys.exit("could not take CLIPBOARD_MANAGER")
+open(sys.argv[1], "w").close()
+kept, asked = None, None
+event = (ctypes.c_long * 24)()
+while True:
+    x.XNextEvent(display, event)
+    kind = ctypes.c_int.from_buffer(event).value
+    # SelectionRequest.
+    if kind == 30:
+        request = Request.from_buffer_copy(event)
+        if request.selection == manager and request.target == save_targets:
+            asked = request
+            if early:
+                done(request, 0 if mode == ["plasma"] else request.property)
+                records[".read"] = read_clipboard()
+            wanted = (ctypes.c_ulong * 2)(utf8, saved)
+            x.XChangeProperty(display, window, pairs, atom_pair, 32, 0, wanted, 2)
+            x.XConvertSelection(display, clipboard, multiple, pairs, window, request.time)
+            x.XFlush(display)
+        elif request.selection == clipboard and kept is not None and request.target in (utf8, targets):
+            if request.target == utf8:
+                given = ctypes.create_string_buffer(kept, len(kept))
+                x.XChangeProperty(display, request.requestor, request.property, utf8, 8, 0, given, len(kept))
+            else:
+                offered = (ctypes.c_ulong * 2)(targets, utf8)
+                x.XChangeProperty(display, request.requestor, request.property, ATOM, 32, 0, offered, 2)
+            notify(request, request.property)
+        else:
+            notify(request, 0)
+    # SelectionNotify: the answer to MULTIPLE.
+    elif kind == 31 and asked is not None:
+        answer = Notify.from_buffer_copy(event)
+        if answer.selection != clipboard or answer.target != multiple:
+            continue
+        named = get(pairs) if answer.property == pairs else None
+        kept = (get(saved) or b"") if named == [utf8, saved] else b""
+        records[".saved"] = kept
+        x.XSetSelectionOwner(display, clipboard, window, 0)
+        x.XFlush(display)
+        if not early:
+            time.sleep(0.005)
+            done(asked, asked.property)
+        asked = None
+        record()
+"""
+
+
+# A client that reads the clipboard's TARGETS, TIMESTAMP and SAVE_TARGETS one at a time, then UTF8_STRING and a target
+# that no owner offers with MULTIPLE, each into a property of its own, and prints, as JSON, what each answer left in its
+# property: its type, format and value, with atoms by name, or null where the answer named no property. Then, at the
+# time the owner took the clipboard less one, and at that time, it reads UTF8_STRING; and with MULTIPLE it reads one word
+# of type ATOM_PAIR, a pair of type ATOM, pairs of which one names a property that is no atom, and pairs of which one
+# names the property that holds the pairs, whose atoms it prints as numbers, with the numbers the owner should name back.
+# Then it reads UTF8_STRING a day past the server's time, which it learns from the PropertyNotify of appending nothing
+# to a property of its own, at that time, and at CurrentTime; and with MULTIPLE, 65 pairs and 200 pairs, each of
+# UTF8_STRING into a property of its own but for one of the 200, which names the property that holds the pairs. With a
+# target as `argv[1]`, it only reads that target while it holds the X server for 2.15 s, past the 2 s that the owner has
+# to answer, for the server's time just before, which the owner has yet to hear: the owner hears the request at once,
+# but the server takes nothing of the owner's until the hold ends. With `current` as `argv[2]`, it reads at CurrentTime
+# instead; with `two`, it reads twice, into a property for each, in one request after the other under the one hold. It
+# prints what each read got, in the order asked. Then it reads UTF8_STRING for the server's time again.
+CLIPBOARD_REQUESTOR = r"""
+import ctypes, json, select, sys, time
+x = ctypes.CDLL("libX11.so.6")
+x.XOpenDisplay.restype, x.XOpenDisplay.argtypes = ctypes.c_void_p, [ctypes.c_char_p]
+x.XDefaultRootWindow.restype, x.XDefaultRootWindow.argtypes = ctypes.c_ulong, [ctypes.c_void_p]
+x.XCreateSimpleWindow.restype = ctypes.c_ulong
+x.XCreateSimpleWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_int, ctypes.c_uint,
+                                  ctypes.c_uint, ctypes.c_uint, ctypes.c_ulong, ctypes.c_ulong]
+x.XInternAtom.restype, x.XInternAtom.argtypes = ctypes.c_ulong, [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+x.XGetAtomName.restype, x.XGetAtomName.argtypes = ctypes.c_void_p, [ctypes.c_void_p, ctypes.c_ulong]
+x.XConvertSelection.argtypes = [ctypes.c_void_p] + [ctypes.c_ulong] * 5
+x.XChangeProperty.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_int,
+                              ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+x.XGetWindowProperty.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_long, ctypes.c_long,
+                                 ctypes.c_int, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong),
+                                 ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_ulong),
+                                 ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_void_p)]
+x.XFree.argtypes = [ctypes.c_void_p]
+x.XNextEvent.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+x.XSelectInput.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_long]
+for call in (x.XFlush, x.XPending, x.XConnectionNumber, x.XGrabServer, x.XUngrabServer):
+    call.argtypes = [ctypes.c_void_p]
+
+
+class Notify(ctypes.Structure):
+    # XSelectionEvent.
+    _fields_ = [("type", ctypes.c_int), ("serial", ctypes.c_ulong), ("send_event", ctypes.c_int),
+                ("display", ctypes.c_void_p), ("requestor", ctypes.c_ulong), ("selection", ctypes.c_ulong),
+                ("target", ctypes.c_ulong), ("property", ctypes.c_ulong), ("time", ctypes.c_ulong)]
+
+
+class Property(ctypes.Structure):
+    # XPropertyEvent.
+    _fields_ = [("type", ctypes.c_int), ("serial", ctypes.c_ulong), ("send_event", ctypes.c_int),
+                ("display", ctypes.c_void_p), ("window", ctypes.c_ulong), ("atom", ctypes.c_ulong),
+                ("time", ctypes.c_ulong), ("state", ctypes.c_int)]
+
+
+display = x.XOpenDisplay(None)
+if not display:
+    sys.exit("no display")
+window = x.XCreateSimpleWindow(display, x.XDefaultRootWindow(display), 0, 0, 1, 1, 0, 0, 0)
+atom = lambda name: x.XInternAtom(display, name.encode(), 0)
+clipboard, multiple, atom_pair, utf8 = map(atom, ["CLIPBOARD", "MULTIPLE", "ATOM_PAIR", "UTF8_STRING"])
+ATOM = 4
+event = (ctypes.c_long * 24)()
+
+
+def name(value):
+    if not value:
+        return None
+    text = x.XGetAtomName(display, value)
+    try:
+        return ctypes.string_at(text).decode()
+    finally:
+        x.XFree(text)
+
+
+def get(property, raw=False):
+    kind, form, count, after = ctypes.c_ulong(), ctypes.c_int(), ctypes.c_ulong(), ctypes.c_ulong()
+    data = ctypes.c_void_p()
+    if x.XGetWindowProperty(display, window, property, 0, 1 << 20, 1, 0, ctypes.byref(kind), ctypes.byref(form),
+                            ctypes.byref(count), ctypes.byref(after), ctypes.byref(data)) != 0:
+        sys.exit(f"cannot read {name(property)}")
+    try:
+        if form.value == 32:
+            words = (ctypes.c_ulong * count.value).from_address(data.value) if count.value else ()
+            value = [word & 0xffffffff for word in words]
+            if kind.value in (ATOM, atom_pair) and not raw:
+                value = [name(item) for item in value]
+        else:
+            value = ctypes.string_at(data.value, count.value).decode() if count.value else ""
+    finally:
+        if data.value:
+            x.XFree(data)
+    return dict(type=name(kind.value), format=form.value, value=value)
+
+
+def convert(target, property, at=0, raw=False):
+    x.XConvertSelection(display, clipboard, target, property, window, at)
+    x.XFlush(display)
+    deadline = time.monotonic() + 2
+    while True:
+        while not x.XPending(display):
+            left = deadline - time.monotonic()
+            if left <= 0:
+                sys.exit(f"no answer to {name(target)}")
+            select.select([x.XConnectionNumber(display)], [], [], left)
+        x.XNextEvent(display, event)
+        if ctypes.c_int.from_buffer(event).value == 31:
+            told = Notify.from_buffer_copy(event)
+            if told.target == target:
+                return get(property, raw) if told.property else None
+
+
+def paused(target, at, count):
+    # `count` reads of `target` for the time `at`, asked at once while the server takes nothing from any other client
+    # for 2.15 s: what each got, in the order asked, None where it was refused. Each must have its answer within 1 s
+    # after the hold, which ends any wait in the owner that ran out of time while the server was held.
+    properties = [atom(f"EASL_PROBE_PAUSED_{n}") for n in range(count)]
+    x.XGrabServer(display)
+    for property in properties:
+        x.XConvertSelection(display, clipboard, target, property, window, at)
+    x.XFlush(display)
+    time.sleep(2.15)
+    x.XUngrabServer(display)
+    x.XFlush(display)
+    told = []
+    deadline = time.monotonic() + 1
+    while len(told) < count:
+        while not x.XPending(display):
+            left = deadline - time.monotonic()
+            if left <= 0:
+                sys.exit(f"{count - len(told)} of {count} reads of {name(target)} while the server was held had no "
+                         "answer")
+            select.select([x.XConnectionNumber(display)], [], [], left)
+        x.XNextEvent(display, event)
+        if ctypes.c_int.from_buffer(event).value == 31:
+            notify = Notify.from_buffer_copy(event)
+            if notify.target == target:
+                told.append(notify.property)
+    return [get(property) if property else None for property in told]
+
+
+def server_time():
+    # The server's time now: that of the PropertyNotify for appending nothing to a property of the window.
+    clock = atom("EASL_PROBE_CLOCK")
+    # PropertyChangeMask, for as long as this takes.
+    x.XSelectInput(display, window, 1 << 22)
+    # STRING, PropModeAppend.
+    x.XChangeProperty(display, window, clock, 31, 8, 2, b"", 0)
+    x.XFlush(display)
+    deadline = time.monotonic() + 2
+    try:
+        while True:
+            while not x.XPending(display):
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    sys.exit("no PropertyNotify to tell the server's time")
+                select.select([x.XConnectionNumber(display)], [], [], left)
+            x.XNextEvent(display, event)
+            if ctypes.c_int.from_buffer(event).value == 28:
+                told = Property.from_buffer_copy(event)
+                if told.atom == clock:
+                    return told.time & 0xffffffff
+    finally:
+        x.XSelectInput(display, window, 0)
+
+
+def many(count, alias_at=None):
+    # MULTIPLE with `count` pairs, each of UTF8_STRING into a property of its own but for the one at `alias_at`, if
+    # any, which names the property that holds the pairs: what the answer left there, as numbers, the numbers that the
+    # owner should name back, with None over that one pair's target, and what each of the other properties holds.
+    pairs = atom(f"EASL_PROBE_MANY_{count}")
+    properties = [pairs if i == alias_at else atom(f"EASL_PROBE_MANY_{count}_{i}") for i in range(count)]
+    asked = [word for property in properties for word in (utf8, property)]
+    x.XChangeProperty(display, window, pairs, atom_pair, 32, 0, (ctypes.c_ulong * len(asked))(*asked), len(asked))
+    named = convert(multiple, pairs, raw=True)
+    named_back = [0 if alias_at is not None and i == 2 * alias_at else word for i, word in enumerate(asked)]
+    return dict(named=named, named_back=named_back,
+                texts=[get(property) for property in properties if property != pairs])
+
+
+if len(sys.argv) > 1:
+    # A time past any that the owner heard: the server's clock counts in ms.
+    time.sleep(0.05)
+    how = sys.argv[2] if len(sys.argv) > 2 else None
+    got = paused(atom(sys.argv[1]), 0 if how == "current" else server_time(), 2 if how == "two" else 1)
+    time.sleep(0.05)
+    after = convert(utf8, atom("EASL_PROBE_AFTER_PAUSE"), server_time())
+    print(json.dumps(dict(paused=got, after=after)))
+    sys.exit()
+
+
+seen = {target: convert(atom(target), atom(f"EASL_PROBE_{target}"))
+        for target in ("TARGETS", "TIMESTAMP", "SAVE_TARGETS")}
+text, refused, pairs = atom("EASL_PROBE_TEXT"), atom("EASL_PROBE_REFUSED"), atom("EASL_PROBE_PAIRS")
+asked = (ctypes.c_ulong * 4)(utf8, text, atom("EASL_PROBE_UNOFFERED"), refused)
+x.XChangeProperty(display, window, pairs, atom_pair, 32, 0, asked, 4)
+seen["MULTIPLE"] = convert(multiple, pairs)
+seen["text"] = get(text)
+stamp = seen["TIMESTAMP"]["value"][0] if seen["TIMESTAMP"] else 1
+seen["stale"] = convert(utf8, atom("EASL_PROBE_STALE"), stamp - 1)
+seen["on_time"] = convert(utf8, atom("EASL_PROBE_ON_TIME"), stamp)
+odd = atom("EASL_PROBE_ODD")
+x.XChangeProperty(display, window, odd, atom_pair, 32, 0, (ctypes.c_ulong * 1)(utf8), 1)
+seen["odd"] = convert(multiple, odd)
+typed, typed_text = atom("EASL_PROBE_TYPED"), atom("EASL_PROBE_TYPED_TEXT")
+x.XChangeProperty(display, window, typed, ATOM, 32, 0, (ctypes.c_ulong * 2)(utf8, typed_text), 2)
+seen["typed"] = convert(multiple, typed)
+seen["typed_text"] = get(typed_text)
+# Atoms count up from 1 and the server makes far fewer than this; it is under the 29 bits an atom has.
+no_atom = 0x1ffffff0
+bad, bad_text = atom("EASL_PROBE_BAD"), atom("EASL_PROBE_BAD_TEXT")
+x.XChangeProperty(display, window, bad, atom_pair, 32, 0, (ctypes.c_ulong * 4)(utf8, no_atom, utf8, bad_text), 4)
+seen["bad"] = convert(multiple, bad, raw=True)
+seen["bad_named_back"] = [0, no_atom, utf8, bad_text]
+seen["bad_text"] = get(bad_text)
+alias, alias_text = atom("EASL_PROBE_ALIAS"), atom("EASL_PROBE_ALIAS_TEXT")
+x.XChangeProperty(display, window, alias, atom_pair, 32, 0, (ctypes.c_ulong * 4)(utf8, alias, utf8, alias_text), 4)
+seen["alias"] = convert(multiple, alias, raw=True)
+seen["alias_named_back"] = [0, alias, utf8, alias_text]
+seen["alias_text"] = get(alias_text)
+now = server_time()
+seen["server_time"] = now
+# A day of ms past it, on the server's clock, which wraps at 32 bits.
+seen["future"] = convert(utf8, atom("EASL_PROBE_FUTURE"), (now + 86_400_000) & 0xffffffff)
+seen["now"] = convert(utf8, atom("EASL_PROBE_NOW"), now)
+seen["current_time"] = convert(utf8, atom("EASL_PROBE_CURRENT_TIME"), 0)
+seen["many_65"] = many(65)
+seen["many_200"] = many(200, alias_at=130)
+print(json.dumps(seen))
+"""
+
+
+def own_auth(box, env, name):
+    """`env` for one viewer, with an X11 auth file of its own, a copy of the display's, which `read_back_waits` holds up
+    without holding up the other clients on the display."""
+    auth = box.scratch / f"{name}.auth"
+    shutil.copyfile(env["XAUTHORITY"], auth)
+    return dict(env, XAUTHORITY=str(auth))
+
+
+@contextmanager
+def read_back_waits(env):
+    """While in the block, each X11 connection that the viewer with `env`, from `own_auth`, sets up waits to read its auth
+    file: a connection's setup stalls, as on a host whose auth file is slow to read. The read back of the clipboard
+    after a Copy or Cut sets one up, and so does a paste's read. Held past the 2 s that a write has, the read back's
+    setup gives up at that deadline, and the viewer hears that the clipboard did not take the text: so a Cut's text
+    comes back, whichever client holds the clipboard. Held briefly, it only makes the read back ask later, once another
+    client has taken the clipboard back. The connections go on once the block ends: the first to read gets the cookie."""
+    auth = Path(env["XAUTHORITY"])
+    cookie = auth.read_bytes()
+    fifo = auth.with_name(f"{auth.name}.fifo")
+    os.mkfifo(fifo, 0o600)
+    # Both of its ends, so that a connection opens the file at once and waits in reading it until the cookie is in it.
+    held = os.open(fifo, os.O_RDWR)
+    try:
+        os.replace(fifo, auth)
+        yield
+    finally:
+        spare = auth.with_name(f"{auth.name}.spare")
+        spare.write_bytes(cookie)
+        os.replace(spare, auth)
+        os.write(held, cookie)
+        os.close(held)
 
 
 def case_paste(s):
@@ -4482,8 +5124,8 @@ def case_paste(s):
     run.exact(run.await_updates(2)[1], "obj_both", 1, note="typed")
     run.look("10-the-next-ask", rows - 1, focused=2)
 
-    # Pastes at once against a stopped owner add one read's thread and connection between them, and the viewer idles as
-    # it did before, while they wait and once they give up.
+    # Concurrent pastes share one data worker while the owner is stopped. The viewer stays idle while they wait and
+    # after they give up.
     run.keys("a", "Tab")
     run.look("11-typing", rows - 1, focused=2, picked=-1, note=True, typing=True)
     resting, before = idle(s.proc.pid), handles(s.proc.pid)
@@ -4493,7 +5135,7 @@ def case_paste(s):
     # Each paste says that the note waits for it: idle starts once that is drawn.
     time.sleep(SETTLE_S)
     waiting, during = idle(s.proc.pid), handles(s.proc.pid)
-    require(all(now - then <= PASTE_HANDLES for now, then in zip(during, before)),
+    require(all(now - then <= most for now, then, most in zip(during, before, PASTE_HANDLES)),
             f"{RAPID_PASTES} pastes took threads and descriptors from {before} to {during}")
     # The read gives up and its thread ends, and the note that no longer waits is drawn.
     until("the pastes give up", s.proc, lambda: require(
@@ -4537,6 +5179,81 @@ def case_order(s):
     run.keys("Return")
     run.answered("obj_note", note="A[P][P]B")
     run.exact(run.await_updates(1)[0], "obj_note", 1, note="A[P][P]B")
+
+
+def case_leading_edge(s):
+    """Text typed at the start of what a waiting paste replaces stays before what the paste brings: `Team`, with `am`
+    selected, Ctrl+V while the clipboard's owner has stopped, Left, and `!`. Return sends nothing until the paste lands,
+    then answers `Te!X`."""
+    run = s.run
+    owner, resume = clipboard_owner(s, "X")
+    run.keys("h")
+    run.look("01-drawer", ASKS)
+    run.keys("Down", "Down", "a")
+    run.look("02-note", ASKS, focused=2, picked=-1, note=True, typing=True, written=False)
+    run.type("Team")
+    run.keys("shift+Left", "shift+Left")
+    os.kill(owner.pid, signal.SIGSTOP)
+    run.keys("ctrl+v", "Left")
+    run.type("!")
+    run.keys("Return")
+    run.settled(0)
+    resume()
+    owns(s, owner, "X")
+    time.sleep(0.4)
+    run.look("03-pasted", ASKS, focused=2, picked=-1, note=True, typing=True, written=True)
+    run.keys("Return")
+    run.answered("obj_note", note="Te!X")
+    run.exact(run.await_updates(1)[0], "obj_note", 1, note="Te!X")
+
+
+def case_cut_waits(s):
+    """A Cut keeps its draft waiting until the clipboard says whether it took the text, whatever has the keys: `keep!`,
+    `!` cut while the read back that would confirm the write cannot set up its connection, then Tab out of the note and
+    Return, which sends nothing. The read back gives up at the 2 s that a write has, so `!` comes back to the note, and
+    Return answers `keep!`."""
+    run = s.run
+    run.keys("h")
+    run.look("01-drawer", ASKS)
+    run.keys("Down", "Down", "a")
+    run.look("02-note", ASKS, focused=2, picked=-1, note=True, typing=True, written=False)
+    run.type("keep!")
+    with read_back_waits(s.viewer_env):
+        run.keys("shift+Left", "ctrl+x")
+        time.sleep(0.5)
+        run.keys("Tab", "Return")
+        run.settled(0)
+        time.sleep(CUT_REFUSED_S)
+    run.look("03-the-cut-came-back", ASKS, focused=2, picked=-1, note=True, typing=False, written=True)
+    run.keys("Return")
+    run.answered("obj_note", note="keep!")
+    run.exact(run.await_updates(1)[0], "obj_note", 1, note="keep!")
+
+
+def case_abandoned_answered(s):
+    """A paste whose stretch of typing ends never lands: `B`, Ctrl+V at its start while the clipboard's owner has
+    stopped, `B` copied, and Ctrl+V at the start again, which reads what was copied at once and lands at once, as though
+    the first had landed when it was asked for. Tab ends the stretch of typing before the owner goes on: the first paste
+    never lands, and Return answers `BB`, never with the owner's `Z`."""
+    run = s.run
+    owner, resume = clipboard_owner(s, "Z")
+    run.keys("h")
+    run.look("01-drawer", ASKS)
+    run.keys("Down", "Down", "a")
+    run.look("02-note", ASKS, focused=2, picked=-1, note=True, typing=True, written=False)
+    run.type("B")
+    os.kill(owner.pid, signal.SIGSTOP)
+    run.keys("Home", "ctrl+v", "shift+End", "ctrl+c", "Home", "ctrl+v")
+    # The second paste's read waits for the copy's write, then hands it `B`, which shows at once.
+    time.sleep(1)
+    run.keys("Tab")
+    time.sleep(SETTLE_S)
+    resume()
+    time.sleep(0.6)
+    run.look("03-the-stalled-paste-never-landed", ASKS, focused=2, picked=-1, note=True, typing=False, written=True)
+    run.keys("Return")
+    run.answered("obj_note", note="BB")
+    run.exact(run.await_updates(1)[0], "obj_note", 1, note="BB")
 
 
 # A paste of 128 KiB, in words, with nothing to trim at either end.
@@ -4586,15 +5303,24 @@ def ui_cpu_ms(pid):
     return int(Path(f"/proc/{pid}/task/{pid}/schedstat").read_text().split()[0]) / 1e6
 
 
-def paste_readers(pid):
-    """How many of the process's threads read the clipboard for a paste: clipboard.rs names them easl-paste."""
-    readers = 0
+def threads_named(pid, name):
+    """How many of the process's threads clipboard.rs named `name`."""
+    named = 0
     for task in os.listdir(f"/proc/{pid}/task"):
         try:
-            readers += Path(f"/proc/{pid}/task/{task}/comm").read_text().strip() == "easl-paste"
-        except FileNotFoundError:
+            named += Path(f"/proc/{pid}/task/{task}/comm").read_text().strip() == name
+        except (FileNotFoundError, ProcessLookupError):
             continue
-    return readers
+    return named
+
+
+def paste_readers(pid):
+    """How many of the process's threads read the clipboard for a paste: clipboard.rs names them easl-paste."""
+    return threads_named(pid, "easl-paste")
+
+
+def require_paste_reader(pid, before):
+    require(paste_readers(pid) > before, "no data read is in flight")
 
 
 def huge_pastes(s):
@@ -4681,6 +5407,31 @@ def case_huge_paste_offline(s):
     return dict(paste_bytes=len(HUGE_PASTE), pastes=HUGE_PASTES, ui_cpu_ms=spent)
 
 
+# A line break, then 1 MiB: past what a note holds, though the start that a paste too long to read whole keeps of it,
+# its first line, is empty.
+BLANK_LINE_PASTE = "\n" + "B" * (1 << 20)
+
+
+def case_blank_line_paste(s):
+    """As the review of r10 found it: a paste of a line break and then 1 MiB, past what a note holds, whose first line,
+    all of its start that the read of a paste so long keeps, is empty. The note took it for a paste that brought
+    nothing, and said nothing. It says in red that the paste is too long, keeps what was typed, and Enter answers
+    that."""
+    run = s.run
+    clipboard_owner(s, BLANK_LINE_PASTE)
+    run.keys("h")
+    run.look("01-drawer", ASKS)
+    run.keys("Down", "Down", "a")
+    run.look("02-note", ASKS, focused=2, picked=-1, note=True, typing=True, written=False)
+    run.type("kept")
+    run.keys("ctrl+v")
+    run.look("03-too-long-to-paste", ASKS, focused=2, picked=-1, note=True, typing=True, written=True, error=True)
+    run.keys("Return")
+    run.answered("obj_note", note="kept")
+    run.exact(run.await_updates(1)[0], "obj_note", 1, note="kept")
+    return dict(paste_bytes=len(BLANK_LINE_PASTE))
+
+
 def case_too_large(s):
     """The review of the answer path sent the host an answer with 40 MiB of note: it kept it, then ended the viewer's
     connection rather than send it the question, and every read of the board after. The host refuses it with
@@ -4757,7 +5508,7 @@ def case_abandoned_paste(s):
     run.answered("obj_both", note="new-selection")
     run.exact(run.await_updates(1)[0], "obj_both", 1, note="new-selection")
     require(landed_ms is not None, "the new owner's text waited for the read asked of the stopped owner")
-    require(all(now - then <= PASTE_HANDLES for now, then in zip(reading, before)),
+    require(all(now - then <= most for now, then, most in zip(reading, before, PASTE_HANDLES)),
             f"a paste took threads and descriptors from {before} to {reading}")
     require(all(now <= then for now, then in zip(left, before)),
             f"the read for the note that was left still held threads and descriptors: {left}, against {before}")
@@ -4811,6 +5562,62 @@ def case_digits(s):
     run.exact(run.await_updates(1)[0], "obj_badge", 1, option="accent")
 
 
+def case_crlf_paste(s):
+    """Replace `X` in an answer's `a\\rX\\nb` with a delayed `Y`, then type `!` after it lands.
+    Removing `X` briefly joins CR and LF. That temporary line break must not move the caret."""
+    run = s.run
+    clipboard_owner(s, "a\rX\nb", "note")
+    run.keys("h")
+    run.look("01-drawer", ASKS)
+    run.keys("Down", "Down", "a")
+    run.look("02-note", ASKS, focused=2, picked=-1, note=True, typing=True, written=False)
+    run.keys("ctrl+v")
+    run.look("03-pasted", ASKS, focused=2, picked=-1, note=True, typing=True, written=True)
+    owner, resume = clipboard_owner(s, "Y", "late-y")
+    os.kill(owner.pid, signal.SIGSTOP)
+    run.keys("Left", "Left", "shift+Left", "ctrl+v")
+    until("the replacement paste is waiting", s.proc,
+          lambda: require(paste_readers(s.proc.pid) == 1, "not yet"))
+    resume()
+    owns(s, owner, "Y")
+    until("the replacement paste has arrived", s.proc,
+          lambda: require(paste_readers(s.proc.pid) == 0, "not yet"))
+    quiet(s.proc)
+    run.type("!")
+    run.keys("Return")
+    run.answered("obj_note", note="a\rY!\nb")
+    run.exact(run.await_updates(1)[0], "obj_note", 1, note="a\rY!\nb")
+    return dict(note="a\rY!\nb")
+
+
+def case_held_find_paste(s):
+    """As the review found it: the drawer open on the ship's ask, then `/`, Ctrl+A and Ctrl+V of `badge` over Find's
+    query while the clipboard's owner has stopped, and Return held down until well past the paste. The paste landed,
+    Find chose the badge's ask and closed, and Return's repeats activated the ship's ask under the drawer's cursor.
+    Return stays latched until it comes up: the badge's ask stays selected, the cursor stays on the ship's, and nothing
+    is sent."""
+    run = s.run
+    owner, resume = clipboard_owner(s, "badge", "find-paste")
+    run.keys("h")
+    run.look("01-drawer", ASKS)
+    os.kill(owner.pid, signal.SIGSTOP)
+    run.keys("slash")
+    run.type("zzz")
+    run.keys("ctrl+a", "ctrl+v")
+    run.window.xdo("keydown", "Return")
+    time.sleep(SETTLE_S)
+    resume()
+    owns(s, owner, "badge")
+    run.window.xdo("sleep", HOLD_S, "keyup", "Return")
+    run.look("02-find-chose-the-badge", ASKS)
+    time.sleep(SETTLE_S)
+    state = drawer_state(run.window, run.window.capture())
+    require(state["focused"] == 0 and state["selected"] == [1],
+            f"held Return reached the drawer once Find closed: cursor {state['focused']}, selected {state['selected']}")
+    run.settled(0)
+    return dict(focused=state["focused"], selected=state["selected"])
+
+
 # A case for each finding of a review of the answer path, by the name `--answer-case` takes.
 ANSWER_CASES = dict(cancel=case_cancel, cancel_context=case_cancel_context, footer=case_footer, review=case_review,
                     held=case_held, double=case_double, double_scrolled=case_double_scrolled, leave=case_leave,
@@ -4818,9 +5625,11 @@ ANSWER_CASES = dict(cancel=case_cancel, cancel_context=case_cancel_context, foot
                     reopened_sent=case_reopened_sent, reopened_draft=case_reopened_draft,
                     reopened_race=case_reopened_race, other_board=case_other_board, conflict=case_conflict,
                     restored=case_restored, paste=case_paste, abandoned_paste=case_abandoned_paste, order=case_order,
-                    long_paste=case_long_paste, huge_paste=case_huge_paste,
-                    huge_paste_offline=case_huge_paste_offline, too_large=case_too_large, note=case_note,
-                    digits=case_digits)
+                    leading_edge=case_leading_edge, cut_waits=case_cut_waits,
+                    abandoned_answered=case_abandoned_answered, long_paste=case_long_paste, huge_paste=case_huge_paste,
+                    huge_paste_offline=case_huge_paste_offline, blank_line_paste=case_blank_line_paste,
+                    too_large=case_too_large, note=case_note,
+                    digits=case_digits, crlf_paste=case_crlf_paste, held_find_paste=case_held_find_paste)
 
 
 PERF_SEED = 600
@@ -5373,7 +6182,8 @@ def prove_switcher(box, viewer, easld, receipt, save):
     board shown and one on the other, and keys that a draft answer keeps. A closed board and an archived one are never
     listed. Every switch goes over the one connection that R made, and the viewer sends nothing but events.subscribe,
     board.list and board.get: it changes no board, not even the ask of one ID on both boards that it composed an
-    answer to on one of them before it left."""
+    answer to on one of them before it left. Return after a paste into the filter waits for it, then switches to the
+    board that the pasted filter matches, also when the paste lands before the host has listed its boards."""
     endpoint, proxy = box.scratch / "easl.sock", box.scratch / "viewer.sock"
     boards, roots, snapshots = {}, {}, {}
 
@@ -5774,10 +6584,34 @@ def prove_switcher(box, viewer, easld, receipt, save):
         clean.look("02-no-draft-from-alpha", 1, picked=-1, typing=False, written=False)
         clean.keys("Return")
         clean.settled(0)
+        press("Escape", "Escape", "Home")
+        b_refitted = PerfBoard(snapshots[beta]["objects"]).fit(window)
+        # As the review found it: `beta`, Ctrl+A, a paste of `alpha` while `xclip` is stopped, and Return, which chose
+        # beta before the paste matched anew. What the paste replaces goes at once, so the empty filter lists every
+        # board while it waits. Return waits for the paste, the switcher still open, then switches to alpha, which the
+        # filter matches once the paste lands.
+        filter_paste = SimpleNamespace(box=box, name="switcher", stack=stack, env=viewer_env)
+        owner, resume = clipboard_owner(filter_paste, "alpha", "filter-paste-return")
+        os.kill(owner.pid, signal.SIGSTOP)
         open_by("key", "b")
-        typed("alpha")
-        switcher("switcher-41-filter-alpha", rows=1, focused=0)
-        press("Return")
+        typed("beta")
+        switcher("switcher-41-filter-beta", rows=1, focused=0, active=0)
+        beta_row = order.index(beta)
+        press("ctrl+a", "ctrl+v", "Return")
+        time.sleep(SETTLE_S)
+        def open_while_the_paste_waits(image):
+            state = switcher_state(window, image)
+            require(state is not None, "the switcher is closed")
+            require(len(state["rows"]) > 1, f"{len(state['rows'])} rows: the filter still holds what the paste replaces")
+            require_paste_reader(proc.pid, 0)
+            active = [beta_row] if beta_row < len(state["rows"]) else []
+            require(state["focused"] == 0 and state["active"] == active,
+                    f"the cursor is on row {state['focused']}, and rows {state['active']} say Active, expected {active}")
+            return state
+
+        frame(window, receipt, "switcher-41b-return-waits-for-the-paste", open_while_the_paste_waits, started)
+        resume()
+        owns(filter_paste, owner, "alpha")
         view("switcher-42-alpha-last", alpha, a_camera)
         dropped = Answering(receipt, "switcher-43-alpha-draft-dropped", window, proc, endpoint, alpha, sent)
         dropped.keys("h")
@@ -5785,6 +6619,33 @@ def prove_switcher(box, viewer, easld, receipt, save):
         dropped.look("02-the-draft-left-with-alpha", 1, picked=-1, typing=False, written=False)
         dropped.keys("Return")
         dropped.settled(0)
+        # As the review found it: the switcher opened while the host had not yet answered its board.list, a paste of
+        # `beta` that lands before the list does, and Return, which the switcher took while it listed no rows, so that
+        # the viewer never read beta. Return waits for the list, then switches to beta, which the pasted filter
+        # matches, with one board.get of beta.
+        press("Escape", "Escape")
+        reads = len(requests("board.get"))
+        owner, resume = clipboard_owner(filter_paste, "beta", "filter-paste-loading")
+        os.kill(owner.pid, signal.SIGSTOP)
+        wire.gate_next_reply("board.list")
+        open_by("key", "b")
+        until("the switcher's board.list held at the wire", proc, lambda: require(
+            any(kind == "held" for _, kind, _ in wire.records()), "not yet"))
+        press("ctrl+v", "Return")
+        until("the switcher's clipboard read is waiting", proc,
+              lambda: require(paste_readers(proc.pid) == 1, "not yet"))
+        resume()
+        owns(filter_paste, owner, "beta")
+        until("the switcher's clipboard read completed before board.list", proc,
+              lambda: require(paste_readers(proc.pid) == 0, "not yet"))
+        time.sleep(SETTLE_S)
+        require(len(requests("board.get")) == reads and scrimmed(window, window.capture()),
+                "return closed the switcher, or switched, before its board.list was answered")
+        wire.release()
+        view("switcher-44-return-waits-for-the-list-then-beta", beta, b_refitted)
+        time.sleep(SETTLE_S)
+        loaded = [payload["params"]["board"] for _, payload in requests("board.get")][reads:]
+        require(loaded == [beta], f"return after the list came read {box.normalize(json.dumps(loaded))}, not beta once")
         window.quit()
 
         # One link before R and one after it, which every switch shared, and nothing sent but the three reads.
@@ -5797,7 +6658,7 @@ def prove_switcher(box, viewer, easld, receipt, save):
                 f"unexpected requests by connection: {by_link}")
         gets = [payload["params"]["board"] for _, payload in requests("board.get")]
         shown = [board for board, _ in groupby(gets)]
-        require(shown == [alpha, beta] * 3 + [alpha] and len(gets) == len(shown) + 1,
+        require(shown == [alpha, beta] * 4 and len(gets) == len(shown) + 1,
                 f"the viewer read {box.normalize(json.dumps(gets))}, not once for each switch and once for beta's edit")
         heard = [(link, payload["event"], payload["board"]) for link, kind, payload in records if kind == "event"]
         require(heard == [(2, event, board) for event, board in (
@@ -5885,6 +6746,9 @@ NAMED_COPY = "Who asks at such length?\n\n1. Go"
 NARROW_TITLE = "Forty-eight bytes of title, too long when narrow"
 NARROW_NOTE = "x\n" * ((32 * 1024 - 64) // 2) + "M" * 64
 NARROW_WIDTH = 360
+# As the review of text fields found it: in a window QUERY_WIDTH px wide, an X typed into Find after 46 Ws, which ran
+# past the end of its field, changed no pixel.
+QUERY_WIDTH = 320
 # As the review of Find found it: Amberlane and Cobaltlane both list Mooring, which Find matched by the first group that
 # listed it only. It matches by each group's title, and by both at once.
 LANE_CARDS = [
@@ -6066,6 +6930,99 @@ def copy_button(window, image):
     return x + 4, (rows[0] + rows[-1]) // 2
 
 
+def inspector_label_width(window, image):
+    """How wide the open inspector's footer label is, in px: on the Copy button's row, the run of columns other than
+    the panel's fill that ends at the panel's right padding, its words less than 16 px apart."""
+    state = inspector_state(window, image)
+    require(state is not None, "the inspector is closed")
+    _, y = copy_button(window, image)
+    left, right = state["panel"][0] + 3, state["panel"][2] - 3
+    inked = [x for x in range(left, right) if any(not match(image.getpixel((x, row)), "panel")
+                                                  for row in range(y - 6, y + 7))]
+    require(inked, "the inspector's footer is empty")
+    start = inked[-1]
+    for x in reversed(inked):
+        if start - x > 16:
+            break
+        start = x
+    return inked[-1] + 1 - start
+
+
+def prove_request_limit(box, stack, viewer, saved, receipt):
+    """As the review found it: on an X server that takes requests of at most 4,194,300 bytes, as Xvfb does with
+    `-maxbigreqsize 1`, a Copy longer than one request carries took the clipboard from its owner, then handed nothing
+    over. On such a display, the inspector's Copy of the first COPY_BYTES of the 21.8 MB note from the saved reply leaves
+    the clipboard to its owner, which still hands over its text once the 2 s that a write has are past; a long URL then
+    copies whole."""
+    display, env = software_display(box, stack, name="xvfb-tight", options=("-maxbigreqsize", "1"))
+    info = box.run("xdpyinfo", env=display)
+    limit = re.search(rb"^maximum request size:\s+(\d+) bytes", info.stdout, re.M)
+    require(info.returncode == 0 and limit and int(limit[1]) == 4_194_300,
+            f"the tight display takes requests of {limit and int(limit[1])} bytes, not 4,194,300")
+    kept = "Kept by the owner"
+    source = box.scratch / "tight-owner.txt"
+    source.write_text(kept, encoding="utf-8")
+    owner, _ = stack.enter_context(box.child("tight-owner", "xclip", "-quiet", "-selection", "clipboard", source,
+                                            env=display))
+
+    def clipboard():
+        try:
+            return box.run("xclip", "-o", "-selection", "clipboard", env=display).stdout
+        except subprocess.TimeoutExpired:
+            return None
+
+    until("xclip owns the tight display's clipboard", owner, lambda: require(clipboard() == kept.encode(), "not yet"))
+    started = time.monotonic()
+    proc, log = stack.enter_context(box.child("tight-viewer", viewer, "--reply", saved, "--board", SAVED_BOARD,
+                                              env=env))
+    window = Window(box, display, proc)
+
+    def shown(name, check):
+        frame(window, receipt, name, check, started)
+
+    def board(image):
+        require(not scrimmed(window, image), "a dialog is open")
+        headers = sum(match(rgb, "header") for rgb in image.crop((0, 0, window.width, window.canvas_height))
+                      .reduce(4).getdata())
+        require(headers >= 200, f"the saved board shows {headers} sampled header pixels")
+        return dict(header_samples=headers)
+
+    def found(image):
+        state = switcher_state(window, image)
+        require(state is not None and len(state["rows"]) == 1, "Find does not show one row")
+        return dict(rows=state["rows"])
+
+    def inspecting(image):
+        state = inspector_state(window, image)
+        require(state is not None, "the inspector is closed")
+        return dict(panel=state["panel"])
+
+    def inspect(query, name):
+        window.xdo("key", "slash")
+        window.xdo("type", "--delay", 25, query)
+        shown(f"tight-{name}-found", found)
+        window.xdo("key", "Return")
+        shown(f"tight-{name}-selected", board)
+        window.xdo("key", "i")
+        shown(f"tight-{name}-inspected", inspecting)
+        window.xdo("key", "c")
+
+    shown("tight-00-saved-reply", board)
+    inspect("saved reply", "01-note")
+    copied = time.monotonic()
+    time.sleep(2.5)
+    held = clipboard()
+    require(owner.poll() is None and held == kept.encode(),
+            f"a Copy past what a request carries took the clipboard: it holds {held[:64] if held else held!r}")
+    window.xdo("key", "Escape")
+    inspect("long link", "02-link")
+    until("the whole URL on the tight display's clipboard", proc,
+          lambda: require(clipboard() == SAVED_URL.encode(), "not yet"))
+    window.quit()
+    receipt["request_limit"] = dict(max_request_bytes=int(limit[1]), copy_bytes=COPY_BYTES,
+                                    owner_kept_s=round(time.monotonic() - copied, 1), url_chars=len(SAVED_URL))
+
+
 def prove_find_inspect(box, viewer, easld, receipt, save):
     """Find and the inspector on a private easld: `/` and Ctrl+F open Find over the board, typing narrows its rows, ↑/↓,
     Tab and Ctrl+N move its cursor, and Enter, held down past X11's repeat, jumps to and selects one object only once
@@ -6091,7 +7048,8 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
     long for the heading leaves the text and Copy in view; a shape's text and an arrow's caption copy as written, byte
     for byte, and so do a shape's text and an arrow's caption of nothing but spaces and line ends; a 32 KiB note under
     a 48-byte title shows at most 32 KiB in all, its title counted, as the window narrows past where the heading holds
-    the title, widens, and narrows again; a note in two groups is found by each group's title and by both; an ask of
+    the title, widens, and narrows again; in a window QUERY_WIDTH px wide, an X typed into Find after 46 Ws, past its
+    field's end, shows there with the caret; a note in two groups is found by each group's title and by both; an ask of
     32 KiB says the sheet shows only the start, its state counted, at each width of TIMETABLE_WIDTHS and wide, and
     copies whole; and an ask with a 3,000-line case, an ask with a case past COPY_BYTES, a group of 3,000 members, and
     a 32 KiB note whose plain text is longer each open inside INSPECT_UI_MS, say the sheet shows only the start, and
@@ -6838,13 +7796,17 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
         # the text box shows the whole note, down to its last line of 64 Ms. Narrow, the box shows the title above the
         # text and counts it toward the 32 KiB it shows, so that the Ms go: at most 48 + 32,703 bytes. So it goes as the
         # window narrows, widens and narrows again, and Copy takes the whole note at any width.
-        def resize(name, width):
-            """Make the window `width` px wide, and capture until the open inspector's panel fits it, laid out anew."""
+        def size_to(width):
+            """Make the window `width` px wide."""
             window.xdo("windowsize", "--sync", window.id, width, window.height)
             window.width = width
             geometry = window.xdo("getwindowgeometry", "--shell", window.id)
             require(int(re.search(rb"^WIDTH=(\d+)$", geometry, re.M)[1]) == width,
                     f"the viewer window did not take a width of {width}")
+
+        def resize(name, width):
+            """Make the window `width` px wide, and capture until the open inspector's panel fits it, laid out anew."""
+            size_to(width)
 
             def fits(image):
                 state = inspector_state(window, image)
@@ -6891,6 +7853,65 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
         until("the narrow note on the clipboard", proc, lambda: require(clipboard() == NARROW_NOTE, "not yet"))
         resize(f"find-54c-wide-again-{wide}-px", wide)
         press("Escape")
+
+        # As the review found it: in a window QUERY_WIDTH px wide, an X typed into Find after 46 Ws changed no pixel.
+        # The field showed its query by characters, not pixels, so the Ws ran past its right end, and the X and the
+        # caret after them. The field moves its line left just so far that the caret shows at its end, and the X
+        # typed at it.
+        def query_end(name, before=None):
+            """Capture until open Find's filter is the same in two captures in a row and shows the caret, a column of
+            the ring's color as tall as a line of text, at the right end of where its text may show, with typed text
+            right up to it; and, given `before`, the filter's pixels before the last key, other pixels next to the
+            caret. Return the filter's pixels."""
+            last = {}
+
+            def check(image):
+                state = switcher_state(window, image)
+                require(state is not None, "Find is closed")
+                left, _, right, _ = state["panel"]
+                top, bottom = state["filter"]
+                # The field's edge, the ring's color, then its 8 px padding, along its middle.
+                ring = [x for x in range(left, right) if match(image.getpixel((x, (top + bottom) // 2)), "ring")]
+                require(len(ring) >= 2, "Find's filter has no edge")
+                area = (ring[0] + 9, top, ring[-1] - 8, bottom)
+                crop = image.crop(area)
+                previous, last["crop"] = last.get("crop"), crop
+                require(previous is not None and identical(previous, crop), "the filter is still changing")
+                columns = [[crop.getpixel((x, y)) for y in range(crop.height)] for x in range(crop.width)]
+                caret = [x for x, column in enumerate(columns) if sum(match(rgb, "ring") for rgb in column) >= 15]
+                require(caret, "no caret shows in Find's filter")
+                # Where its text may show ends at the field's padding, or 8 px before what follows the text in the
+                # field: Find's count.
+                count = [x for x in range(caret[-1] + 1, crop.width) if max(map(min, columns[x])) >= 0x40]
+                end = count[0] - 8 if count else crop.width
+                require(end - 3 <= caret[-1] + 1 <= end,
+                        f"the caret ends at column {caret[-1]}, not where the filter's text may show up to, {end}")
+                ink = [x for x in range(caret[0]) if any(min(rgb) >= 0xc0 for rgb in columns[x])]
+                require(ink and caret[0] - ink[-1] <= 6,
+                        f"typed text ends at column {ink[-1] if ink else None}, short of the caret at {caret[0]}")
+                seen = dict(area=list(area), text_end=end, caret=[caret[0], caret[-1]], last_ink=ink[-1],
+                            inked_columns=len(ink), crop=crop)
+                if before is not None:
+                    require(before.size == crop.size, f"the filter is {crop.size}, not {before.size} as before")
+                    diff = ImageChops.difference(before, crop)
+                    changed = [x for x in range(crop.width) if diff.crop((x, 0, x + 1, crop.height)).getbbox()]
+                    near = [x for x in changed if x >= caret[0] - 16]
+                    require(near, f"none of the 16 columns before the caret changed, {len(changed)} others did")
+                    seen.update(changed_columns=len(changed), changed_next_to_caret=len(near))
+                return seen
+
+            image = shot(name, lambda image: {key: value for key, value in check(image).items() if key != "crop"})
+            return check(image)["crop"]
+
+        size_to(QUERY_WIDTH)
+        press("slash")
+        finding(f"find-54d-find-{QUERY_WIDTH}-px-wide", rows=None, filtered=False)
+        typed("W" * 46)
+        ws = query_end(f"find-54e-{QUERY_WIDTH}-px-46-w")
+        typed("X")
+        query_end(f"find-54f-{QUERY_WIDTH}-px-46-w-then-x", before=ws)
+        press("Escape")
+        size_to(wide)
 
         # As the review found it: Amberlane and Cobaltlane both list Mooring, which Find matched by the first group that
         # listed it only. Each of LANE_QUERIES lists Mooring alone, by each group's title and by both at once, and Enter
@@ -7131,6 +8152,7 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
         window.quit()
         _, failures = status(log, overlap_stats)
         require(not failures, f"unexpected viewer diagnostics: {failures}")
+        prove_request_limit(box, stack, viewer, saved, receipt)
         receipt["find_inspect"] = json.loads(box.normalize(json.dumps(dict(
             requests={method: methods.count(method) for method in sorted(set(methods))}, writes=0,
             clipboard_bytes=len(FIND_NOTE.encode()), perf_objects=len(perf_snapshot["objects"]),
@@ -7806,14 +8828,14 @@ class NoteEdits(CanvasEdits):
                 and near_frame(note["frame"], NOTES_NEW_FRAME), f"the host holds {note}")
         return params, note
 
-    def save(self, label, note, opening, **props):
-        """The request that saving the editor's `props` over `note` wrote, once the host holds them."""
+    def save(self, label, note, opening, keys=("ctrl+Return",), **props):
+        """The request that saving the editor's `props` over `note` with `keys` wrote, once the host holds them."""
         def settle():
             request = self.sent("object.update")
             self.holds(label, note["id"], **props)
             return request
 
-        request = self.timed(label, ["ctrl+Return"], settle)
+        request = self.timed(label, list(keys), settle)
         params = request["params"]
         require({key: params.get(key) for key in ("board", "opening", "id", "rev", "props")} ==
                 dict(board=self.board, opening=opening, id=note["id"], rev=note["rev"],
@@ -7990,8 +9012,9 @@ def prove_notes_socket(run, wire, root, clipboard):
     run.save_whole("replace the changed long note", changed, opening, edited + "!")
     run.look("long-07-replaced", NOTES_LONG_FRAME)
 
-    # A paste goes where it was asked for, however the text before it changes while it waits: `ab`, a paste, two
-    # Backspaces and `XY` save the pasted text, then `XY`.
+    # Keys typed while a paste waits act as if it had landed when Ctrl+V was pressed: `ab`, a paste of `⛄`, two
+    # Backspaces, which take `⛄` and `b` once it lands, though they showed `ab` going while it waited, and `XY` save
+    # `aXY`.
     snow, resume = clipboard_owner(clipboard, "⛄", "snowman")
     os.kill(snow.pid, signal.SIGSTOP)
     before = run.snapshot()
@@ -8008,7 +9031,7 @@ def prove_notes_socket(run, wire, root, clipboard):
     resume()
     owns(clipboard, snow, "⛄")
     time.sleep(0.4)
-    snowed, note = run.create(before, "Snow", "⛄XY")
+    snowed, note = run.create(before, "Snow", "aXY")
     run.undo("undo snow", "ctrl+z", "undo", snowed, lambda: run.gone("undo snow", note["id"]))
 
     # An agent's edit while the editor is open: the host refuses the stale save, the viewer reads the board again,
@@ -8184,6 +9207,1554 @@ def prove_notes_socket(run, wire, root, clipboard):
     return create["viewer"]
 
 
+# A note, a group, and a rectangle and a text shape, whose text `e` edits at the caret, a note whose text another
+# client wrote with a CRLF line break, one with a `\r` and a `\n` an `X` apart, one whose letters are cut, one that a
+# paste waits for while its read cannot set up its connection, one longer than typing may make a note, one exactly as
+# long as it may, one whose letter is cut as each way a write can fail does, an empty note, one of `A` and one of
+# `keep`, which pastes and Ctrl+Shift+X edit, and a shape of a kind that the wire does not name, between the notes that
+# fit the canvas at 100%.
+TEXT_NOTE, TEXT_GROUP, TEXT_MEMBER = "obj_text_note", "obj_text_group", "obj_text_member"
+TEXT_BOX, TEXT_PLAIN, TEXT_CRLF = "obj_text_box", "obj_text_plain", "obj_text_crlf"
+TEXT_CR, TEXT_CUTS = "obj_text_cr", "obj_text_cuts"
+TEXT_SLOW, TEXT_FULL, TEXT_REFUSALS = "obj_text_slow", "obj_text_full", "obj_text_refusals"
+TEXT_SWAP, TEXT_BANG, TEXT_KEEP = "obj_text_swap", "obj_text_bang", "obj_text_keep"
+TEXT_DIAMOND, TEXT_BRIM = "obj_text_diamond", "obj_text_brim"
+TEXT_NOTE_FRAME = (60, 60, 240, 140)
+TEXT_MEMBER_FRAME = (380, 116, 120, 64)
+# The group fits its member with its padding of 24, and its 32-unit title band above.
+TEXT_GROUP_FRAME = (356, 60, 168, 144)
+TEXT_BOX_FRAME = (60, 300, 200, 100)
+TEXT_PLAIN_FRAME = (380, 300, 200, 60)
+TEXT_CRLF_FRAME = (600, 60, 160, 100)
+TEXT_CR_FRAME = (600, 190, 160, 70)
+TEXT_CUTS_FRAME = (600, 290, 160, 70)
+TEXT_SLOW_FRAME = (380, 390, 100, 70)
+TEXT_FULL_FRAME = (490, 390, 100, 70)
+TEXT_REFUSALS_FRAME = (600, 390, 160, 70)
+TEXT_DIAMOND_FRAME = (60, 420, 120, 60)
+TEXT_SWAP_FRAME = (60, 215, 110, 70)
+TEXT_BANG_FRAME = (190, 215, 110, 70)
+TEXT_KEEP_FRAME = (380, 215, 120, 70)
+TEXT_BRIM_FRAME = (200, 420, 100, 60)
+TEXT_NOTE_TEXT = "àlpha gamma\nsecond liné"
+TEXT_CRLF_TEXT = "one\r\ntwo"
+TEXT_CR_TEXT = "one\rX\ntwo"
+# A byte past the 1 MiB that typing or a paste may take a note to, as another client may write one.
+TEXT_FULL_TEXT = "x" * ((1 << 20) + 1)
+# A paste of two lines, the second past the 1 KiB that a title takes of one.
+TEXT_TWO_LINES = "first\n" + "x" * 1100
+# A paste of two lines past the 1 MiB that a note holds, of which the read keeps only how long it is and the start.
+TEXT_HUGE_TWO_LINES = "short\n" + "x" * (1 << 20)
+# Two pastes of it make Find's query 1,400 bytes long, past the 1 KiB that a field of one line takes of one paste.
+TEXT_SEVEN_HUNDRED = "0123456789" * 70
+# A first line of 1,023 bytes, one short of the 1 KiB that a title takes, its CRLF, and a second line past 1 MiB.
+TEXT_CRLF_TITLE_PASTE = "a" * 1023 + "\r\n" + "x" * ((1 << 20) + 1)
+# A note's text of 900 KiB, in lines, which the review of r10 typed over while four pastes waited.
+TEXT_900_KIB = "abcdefg\n" * (900 * 1024 // 8)
+# A note's text of the 1 MiB that typing or a paste may take a note to, to the byte.
+TEXT_BRIM_TEXT = "x" * (1 << 20)
+TEXT_CARDS = [
+    card(TEXT_NOTE, "note", TEXT_NOTE_FRAME, 2, 1, title="Caret", markdown=TEXT_NOTE_TEXT),
+    card(TEXT_GROUP, "group", TEXT_GROUP_FRAME, 0, 1, title="Team", members=[TEXT_MEMBER], padding=24),
+    card(TEXT_MEMBER, "note", TEXT_MEMBER_FRAME, 2, 1, title="Member", markdown=""),
+    card(TEXT_BOX, "shape", TEXT_BOX_FRAME, 3, 1, kind="rect", text="Box label"),
+    card(TEXT_PLAIN, "shape", TEXT_PLAIN_FRAME, 3, 1, kind="text", text="Plain text"),
+    card(TEXT_CRLF, "note", TEXT_CRLF_FRAME, 2, 1, title="Team", markdown=TEXT_CRLF_TEXT),
+    card(TEXT_CR, "note", TEXT_CR_FRAME, 2, 1, title="Lone", markdown=TEXT_CR_TEXT),
+    card(TEXT_CUTS, "note", TEXT_CUTS_FRAME, 2, 1, title="Cuts", markdown="abc"),
+    card(TEXT_SLOW, "note", TEXT_SLOW_FRAME, 2, 1, title="Slow", markdown="hold"),
+    card(TEXT_FULL, "note", TEXT_FULL_FRAME, 2, 1, title="Full", markdown=TEXT_FULL_TEXT),
+    card(TEXT_REFUSALS, "note", TEXT_REFUSALS_FRAME, 2, 1, title="Refusals", markdown="xyz"),
+    card(TEXT_SWAP, "note", TEXT_SWAP_FRAME, 2, 1, title="Swap", markdown=""),
+    card(TEXT_BANG, "note", TEXT_BANG_FRAME, 2, 1, title="Bang", markdown="A"),
+    card(TEXT_KEEP, "note", TEXT_KEEP_FRAME, 2, 1, title="Keep", markdown="keep"),
+    card(TEXT_DIAMOND, "shape", TEXT_DIAMOND_FRAME, 3, 1, kind="diamond", text="Diamond"),
+    card(TEXT_BRIM, "note", TEXT_BRIM_FRAME, 2, 1, title="Brim", markdown=TEXT_BRIM_TEXT),
+    card("obj_fit_origin", "note", (0, 0, 40, 40), 2, 1, title="Fit origin", markdown=""),
+    card("obj_fit_extent", "note", (760, 480, 40, 40), 2, 1, title="Fit extent", markdown=""),
+]
+# The viewer's palette color for selected text.
+SELECTED_TEXT = (0x43, 0x4E, 0x5E)
+
+
+def prove_text_editing(box, viewer, endpoint, receipt, stack, display, env):
+    """`e` on a note, a group, and a rectangle and a text shape: keys move the caret, select, and edit in the middle of
+    the text, Copy and Cut reach the clipboard and Paste brings it back, and each Save writes only the title or the text
+    as one undoable step. A group's title takes a paste's first line only, also the start of one far past what a note
+    holds, and of one whose first line of 1,023 bytes ends in a CRLF; a vowel sign typed at the left edge of its field,
+    which joins the letter before it, shows that letter with it. `e` on a shape of a kind the wire does not name
+    edits nothing. On a note with a CRLF line break, End stops before it, typing what is selected goes past it, and text
+    typed at the start of what a waiting paste replaces stays; a dead key's accent composed over a selection, which X11
+    deletes as the window loses the keyboard, leaves the selection as it was. Keys typed while a paste waits act as if
+    it had landed when Ctrl+V was pressed: Backspace after one takes what it brings, and the `X` that it took from
+    between a `\\r` and a `\\n` while the paste waited comes back there, as does the `X` cut from between them. Cuts
+    that the clipboard never takes come back whole, in the order of the text, `b` in its place in the text of `ac` cut
+    after it, one whose write a later Cut takes the place of at once, and a Save asked for after a refused Cut, while
+    a paste waits, writes what the paste brings once it lands. A paste that typing replaced while it waits on an owner
+    that has stopped holds up neither the next paste, which reads the clipboard anew, nor the Save after it, and that
+    owner's late answer writes nothing; a paste that a later paste replaced stays replaced though text typed before the
+    later one parts them; and Ctrl+Shift+X cuts nothing. A paste after the window that owns the clipboard takes it anew
+    reads the new text, and a paste past four reads that wait on stopped owners reads its own owner's text at once, the
+    oldest giving way. In an empty note, a waiting paste of `AB` stays under Home, Ctrl+Shift+Home and Delete, which
+    take its `A`; Backspace while a paste waits takes back the Save that waited for it, but not a Save after it, nor one
+    that it erases nothing for once the paste lands; keys step over and erase an `e` and its combining acute whole; and
+    Ctrl+A and a key in 900 KiB while four pastes wait take well under 50 ms of the window's thread, and let go of the
+    pastes, whose read stops. The inspector says Copied only once the clipboard took its text. Find's query edits at
+    its caret too, and in it and the switcher's filter a waiting paste lands where it was
+    asked for; in Find, a paste after a copy reads what was copied, while the one before it still waits for the owner
+    that has stopped, and they land in the order asked for; Ctrl+A and Ctrl+V after a waiting paste over the query's
+    start, end or all of it replaces what that paste brings; Ctrl+A after a Cut that the clipboard refuses selects its
+    text too; and a Cut of all of a query of 1,400 bytes that the clipboard never takes brings all of it back. A Cut's
+    text comes back whichever way its write fails: the clipboard's owner refuses it, the read back cannot set up its
+    connection, or the read back's last reply comes past the 2 s that a write has. A paste whose read cannot set up its
+    connection gives up within its 4 s, and the Save that waited for it is not sent. A note longer than typing may make
+    one, all cut, shows no `!` while its text may come back, and takes `!` in place of all of it once the text is back.
+    A paste of `!` that waits under Ctrl+A over a title of `言葉` 30 times lands without splitting a character, and
+    Ctrl+A in an empty title takes in what a waiting paste
+    brings. A note's text with a `\\r` on its own, cut and pasted back, keeps it, as does a paste past 1 MiB that comes
+    a piece at a time, whose `\\r\\n` become `\\n` across its pages. In Find, text typed inside what a waiting paste
+    replaces stays after what it brings, also when another paste waited inside it, and Home and Delete after it then
+    take what the paste brings; text typed over all of an empty query with a paste waiting in it replaces what the
+    paste brings; a lone `\\r` at the end of a paste's first line stays; and Return after a paste waits for it, then
+    chooses from what it matches. The viewer's hold answers TARGETS with TIMESTAMP and SAVE_TARGETS, converts both, and
+    writes None over the target it does not offer in a MULTIPLE, and over that of a pair that names the MULTIPLE's own
+    property; it refuses a read for a time past the server's, serves one at the server's time and at CurrentTime, and
+    keeps the clipboard through reads at CurrentTime, and two at once, while another client holds the X server; and it
+    converts each of 65 and of 200 pairs of a MULTIPLE. A clipboard manager that asks a quitting viewer for a Cut's
+    text with MULTIPLE keeps it, also one that says it is done at once and asks only once another client has read the
+    text, and one that says None first, as Plasma's does, then asks and takes the clipboard; and a viewer quits in time
+    though the clipboard manager it would hand its text to has stopped."""
+    root = box.scratch / "text-board"
+    root.mkdir()
+    board = seed(box.home, root, TEXT_CARDS)
+    box.identities[board] = "<text-board>"
+    require(rpc(endpoint, "board.open", root=str(root))["board"] == board, "easld did not open the text board")
+    wire = LiveWire(box.scratch / "text.sock", endpoint).start(box, stack)
+    viewer_env = own_auth(box, env, "notes-text")
+    with box.child("notes-text", viewer, "--socket", box.scratch / "text.sock", "--board", board,
+                   env=viewer_env) as (proc, _):
+        run = NoteEdits("text", receipt, Window(box, display, proc), endpoint, board,
+                        lambda: [p for _, kind, p in wire.records() if kind == "request"])
+        current = run.snapshot()
+        opening = current["opening"]
+        rows = {row["id"]: row for row in current["objects"]}
+        # The clipboard's owners live as long as the text board's viewer.
+        clipboard = SimpleNamespace(box=box, name="text", stack=stack, env=env)
+
+        def stalled_paste(name, text):
+            """`xclip` owning the clipboard with `text`, stopped, and a function that lets it go on and waits until it
+            has answered the pastes asked of it, then for them to land."""
+            owner, resume = clipboard_owner(clipboard, text, name)
+            os.kill(owner.pid, signal.SIGSTOP)
+
+            def answered():
+                # A paste that typing replaced while it waited lets its read go, and xclip, answering into the window
+                # that read had, takes it for an error and exits: no paste waits for it then.
+                if owner.poll() is not None:
+                    return
+                try:
+                    held = box.run("xclip", "-o", "-selection", "clipboard", env=env).stdout
+                except subprocess.TimeoutExpired:
+                    held = None
+                require(held == text.encode(), "not yet")
+
+            def landed():
+                resume()
+                until(f"{name}: xclip answers the paste", run.proc, answered)
+                time.sleep(0.4)
+
+            return landed
+
+        def clipboard_holds(label, text):
+            def probe():
+                held = box.run("xclip", "-o", "-selection", "clipboard", env=env).stdout
+                require(held == text.encode(), f"{label}: the clipboard holds {held[:80]!r}")
+
+            until(label, run.proc, probe)
+            run.checkpoint(label, characters=len(text))
+
+        def keyboard(*layout):
+            """Lay the keyboard out as `layout` says, for the viewer, which reads the new layout before the next key."""
+            result = box.run("setxkbmap", *layout, env=env)
+            require(result.returncode == 0, f"setxkbmap failed: {result.stderr.decode(errors='replace')}")
+            time.sleep(SETTLE_S)
+
+        def inspector_footer(label, check):
+            """The inspector's footer label once `check` holds of its width."""
+            widths = []
+
+            def probe(image):
+                width = inspector_label_width(run.window, image)
+                require(check(width), f"the inspector's footer label is {width} px wide")
+                widths.append(width)
+                return dict(footer_label_px=width)
+
+            frame(run.window, run.receipt, f"notes-text-{label}", probe, run.started)
+            return widths[-1]
+
+        def lit(label, base=None, over=None):
+            """How many pixels of the open editor are the color of selected text: at least 40 more than `base`, if
+            given, once a selection is lit; at least 40 fewer than `over`, if given, once what was lit is not."""
+            seen = []
+
+            def check(image):
+                require(scrimmed(run.window, image), "the editor is not open")
+                count = sum(n for n, color in image.getcolors(1 << 24)
+                            if all(abs(a - b) <= 3 for a, b in zip(color, SELECTED_TEXT)))
+                require(base is None or count >= base + 40, f"{count} pixels lit as selected text, {base} before")
+                require(over is None or count + 40 <= over, f"{count} pixels lit as selected text, {over} before")
+                seen.append(count)
+                return dict(lit=count)
+
+            frame(run.window, run.receipt, f"notes-text-{label}", check, run.started)
+            return seen[-1]
+
+        run.look("01-fit", TEXT_NOTE_FRAME, selected=False)
+        # Before any Copy or Cut: the viewer holds no clipboard yet.
+        calm = run.detail["perf"]["calm_idle"] = idle(run.proc.pid)
+        run.mouse(run.point(TEXT_NOTE_FRAME, 60, 70), "click", 1)
+        run.look("02-note-selected", TEXT_NOTE_FRAME)
+        # Up keeps the column, Ctrl+Left goes to the start of a word, Home to the start of the line, Shift selects,
+        # what is typed replaces the selection, Delete takes the character after the caret, and Ctrl+Backspace the word
+        # before it.
+        run.act("key", "e")
+        unlit = lit("03-note-editor")
+        run.act("key", "--delay", 20, "Up", "ctrl+Left")
+        run.typed("big ")
+        run.act("key", "--delay", 20, "Home", *["shift+Right"] * 5)
+        lit("04-five-characters-selected", unlit)
+        run.typed("x")
+        run.act("key", "--delay", 20, "Delete", "Down", "End", "ctrl+BackSpace")
+        run.unchanged("editing in the middle of the text", current)
+        # Ctrl+A and Ctrl+C copy the whole text, Ctrl+X cuts the last word, and Ctrl+V brings it back at the start,
+        # before what is typed after it.
+        run.act("key", "--delay", 20, "ctrl+a", "ctrl+c")
+        clipboard_holds("copy the whole text", "xbig gamma\nsecond ")
+        run.act("key", "--delay", 20, "ctrl+End", "ctrl+shift+Left", "ctrl+x")
+        clipboard_holds("cut the last word", "second ")
+        run.act("key", "--delay", 20, "ctrl+Home", "ctrl+v")
+        run.typed("ok ")
+        run.act("key", "--delay", 20, "Tab", "shift+Home")
+        run.typed("Edited")
+        run.editor("05-note-edited")
+        run.unchanged("copy, cut and paste", current)
+        edited = dict(title="Edited", markdown="second ok xbig gamma\n")
+        note = run.save("save the edited note", rows[TEXT_NOTE], opening, **edited)
+        run.undo("undo the edited note", "ctrl+z", "undo", note,
+                 lambda: run.holds("undo the edited note", TEXT_NOTE, title="Caret", markdown=TEXT_NOTE_TEXT))
+        run.undo("redo the edited note", "ctrl+shift+z", "redo", note,
+                 lambda: run.holds("redo the edited note", TEXT_NOTE, **edited))
+
+        # `e` on a group renames it: Enter saves, and writes nothing while the title is as it was.
+        run.mouse(run.point(TEXT_GROUP_FRAME, 20, 10), "click", 1)
+        before = run.snapshot()
+        run.act("key", "e")
+        run.editor("06-rename-group")
+        run.act("key", "Return")
+        run.unchanged("enter on an unchanged title", before)
+        run.act("key", "e")
+        unlit = lit("07-rename-group-again")
+        run.act("key", "shift+Home")
+        lit("08-group-title-selected", unlit)
+        run.typed("Crew")
+        rename = run.save("rename the group", rows[TEXT_GROUP], opening, keys=("Return",), title="Crew")
+        run.undo("undo the rename", "ctrl+z", "undo", rename,
+                 lambda: run.holds("undo the rename", TEXT_GROUP, title="Team"))
+        run.undo("redo the rename", "ctrl+y", "redo", rename,
+                 lambda: run.holds("redo the rename", TEXT_GROUP, title="Crew"))
+        # Two pastes of two lines over all of the title, asked for while the clipboard's owner has stopped, each land
+        # only the first line, and Enter saves just that.
+        landed = stalled_paste("two-lines", TEXT_TWO_LINES)
+        run.act("key", "e")
+        run.editor("08a-rename-group-by-paste")
+        run.act("key", "--delay", 20, "ctrl+a", "ctrl+v", "ctrl+v")
+        landed()
+        pasted = run.save("rename the group by pasting two lines", run.note(TEXT_GROUP), opening, keys=("Return",),
+                          title="firstfirst")
+        run.undo("undo the pasted rename", "ctrl+z", "undo", pasted,
+                 lambda: run.holds("undo the pasted rename", TEXT_GROUP, title="Crew"))
+        # A paste far past what a note holds, `short` and a line of 1 MiB, brings the title the start of its first line,
+        # as a field of one line takes it, though the read keeps no more than that of it.
+        landed = stalled_paste("huge-two-lines", TEXT_HUGE_TWO_LINES)
+        run.act("key", "e")
+        run.editor("08b-rename-group-by-huge-paste")
+        run.act("key", "--delay", 20, "ctrl+a", "ctrl+v")
+        landed()
+        huge = run.save("rename the group by pasting past what a note holds", run.note(TEXT_GROUP), opening,
+                        keys=("Return",), title="short")
+        run.undo("undo the huge pasted rename", "ctrl+z", "undo", huge,
+                 lambda: run.holds("undo the huge pasted rename", TEXT_GROUP, title="Crew"))
+        # As the review found it: a paste of 1,023 `a`s, a CRLF, and a second line past 1 MiB brought the title a
+        # 1,024th byte, the `\r`, as the read kept too little of the paste to see the `\n` after it. The title takes the
+        # 1,023 `a`s alone.
+        landed = stalled_paste("crlf-title", TEXT_CRLF_TITLE_PASTE)
+        run.act("key", "e")
+        run.editor("08b2-rename-group-by-crlf-paste")
+        run.act("key", "--delay", 20, "ctrl+a", "ctrl+v")
+        landed()
+        crlf_title = run.save("rename the group by pasting 1,023 a and a crlf", run.note(TEXT_GROUP), opening,
+                              keys=("Return",), title="a" * 1023)
+        run.undo("undo the crlf pasted rename", "ctrl+z", "undo", crlf_title,
+                 lambda: run.holds("undo the crlf pasted rename", TEXT_GROUP, title="Crew"))
+        # As the review of r12 found it: a title of 60 `क`, the caret at its end, then Left 48 times, to the first
+        # character that the field shows, after its `…`, and `ा` (U+093E), a vowel sign that joins the `क` before it
+        # into one character, `का`. The field went on showing from where it had, now inside `का`: its left edge showed
+        # the sign on its own, which the font draws on a dotted circle. The field shows from the start of a character:
+        # it shows the title just as Left and Right show the same title, `का` and all, at the same caret, from the left
+        # edge; so does `ख` typed there in place of the sign, which joins nothing; and Enter saves all 183 bytes of the
+        # title.
+        def group_title(label, title, *keys):
+            """The editor of the group's title, opened anew, once `title`, pasted over all of it, and `keys` show."""
+            clipboard_owner(clipboard, title, label)
+            run.act("key", "e")
+            run.act("key", "--delay", 20, "ctrl+a", "ctrl+v")
+            time.sleep(0.6)
+            run.act("key", "--delay", 20, *keys)
+            time.sleep(SETTLE_S)
+
+            def check(image):
+                require(scrimmed(run.window, image), "the editor is not open")
+                return dict(editor=True)
+
+            return frame(run.window, run.receipt, f"notes-text-{label}", check, run.started)
+
+        def apart(a, b, box):
+            """How many pixels in `box` differ by more than 32 in a channel between images `a` and `b`."""
+            red, green, blue = ImageChops.difference(a.crop(box), b.crop(box)).split()
+            most = ImageChops.lighter(ImageChops.lighter(red, green), blue)
+            return most.point(lambda value: 255 if value > 32 else 0).histogram()[255]
+
+        ka, kha, aa = "\u0915", "\u0916", "\u093e"
+        shown = {}
+        # The field shows 48 characters, code points as it counts them: Left 48 times from the end of 60 `क` reaches the
+        # first that it shows. Right from Home, to 48 code points past the start of `का`, or of `ख`, has the field show
+        # from that start on, and Left takes the caret back to just after it.
+        for name, title, right, left in (("ka-aa", ka * 12 + aa + ka * 48, 58, 46),
+                                         ("kha", ka * 12 + kha + ka * 48, 60, 47)):
+            shown[name] = group_title(f"08b3-{name}-at-the-left-edge-by-left-and-right", title, "Home",
+                                      *["Right"] * right, *["Left"] * left)
+            run.act("key", "Escape")
+        for name, key in (("kha", "U0916"), ("ka-aa", "U093E")):
+            shown[f"typed-{name}"] = group_title(f"08b3-{name}-typed-at-the-left-edge", ka * 60, "End",
+                                                 *["Left"] * 48, key)
+            if name == "kha":
+                run.act("key", "Escape")
+        run.unchanged("titles shown but for the last are not saved")
+        # The title's row from where the two titles shown by Left and Right part, at their first character.
+        parted = ImageChops.difference(shown["ka-aa"], shown["kha"]).getbbox()
+        require(parted is not None, "titles with ka-aa and kha at the field's left edge look the same")
+        row = (parted[0] - 2, parted[1] - 2, parted[2] + 2, parted[3] + 2)
+        seen = dict(row=row, ka_aa_from_kha=apart(shown["ka-aa"], shown["kha"], row),
+                    typed_ka_aa=apart(shown["typed-ka-aa"], shown["ka-aa"], row),
+                    typed_kha=apart(shown["typed-kha"], shown["kha"], row))
+        run.checkpoint("the title field shows whole characters from its left edge", **seen)
+        require(seen["ka_aa_from_kha"] >= 40 and not seen["typed_ka_aa"] and not seen["typed_kha"],
+                f"the title field, by how many pixels apart: {seen}")
+        title = ka * 12 + aa + ka * 48
+        signed = run.save("rename the group with a vowel sign typed at the field's left edge", run.note(TEXT_GROUP),
+                          opening, keys=("Return",), title=title)
+        require(len(title.encode()) == 183, "the title is not 183 bytes")
+        run.undo("undo the rename with a vowel sign", "ctrl+z", "undo", signed,
+                 lambda: run.holds("undo the rename with a vowel sign", TEXT_GROUP, title="Crew"))
+
+        # As the review found it: a title of `言葉` 30 times, a paste of `!` that waits at its start, then Ctrl+A, which
+        # shows the title's end, before `!` lands. A scroll before the title was whole again split `葉`, and the viewer
+        # ended; now it goes on, the selection holding `!` too, which Ctrl+C copies with the rest. Esc writes nothing.
+        multibyte = "言葉" * 30
+        clipboard_owner(clipboard, multibyte, "multibyte-title")
+        run.act("key", "e")
+        run.editor("08c-multibyte-title")
+        run.act("key", "--delay", 20, "ctrl+a", "ctrl+v")
+        time.sleep(0.6)
+        run.act("key", "--delay", 20, "ctrl+a", "ctrl+c")
+        clipboard_holds("a title of 30 times 言葉 by paste", multibyte)
+        landed = stalled_paste("multibyte-bang", "!")
+        run.act("key", "--delay", 20, "Home", "ctrl+v", "ctrl+a")
+        landed()
+        require(run.proc.poll() is None, f"the viewer ended with {run.proc.poll()} as `!` landed under the selection")
+        run.act("key", "ctrl+c")
+        clipboard_holds("a paste that lands under a selection of all of a multibyte title splits nothing", "!" + multibyte)
+        run.act("key", "Escape")
+        run.unchanged("the multibyte title is not saved")
+        # As the review found it: a new note's empty title, a paste of `P` that waits, then Ctrl+A and Ctrl+V, which
+        # brought `PP`. All of the title, chosen as such, holds what the first paste brings, which the second replaces:
+        # `P`, then `!` typed after it.
+        landed = stalled_paste("empty-title", "P")
+        run.act("key", "ctrl+n")
+        run.editor("08d-empty-title")
+        run.act("key", "--delay", 20, "ctrl+v", "ctrl+a", "ctrl+v")
+        landed()
+        run.act("key", "End")
+        run.typed("!")
+        run.act("key", "--delay", 20, "ctrl+a", "ctrl+c")
+        clipboard_holds("select all of an empty title holds what a waiting paste brings", "P!")
+        run.act("key", "Escape")
+        run.unchanged("the new note is not saved")
+
+        # `e` on a rectangle and on a text shape edits its text, over lines of its own.
+        run.mouse(run.point(TEXT_BOX_FRAME, 100, 50), "click", 1)
+        run.act("key", "e")
+        unlit = lit("09-box-text")
+        run.act("key", "--delay", 20, "ctrl+Left", "ctrl+shift+Right")
+        lit("10-box-word-selected", unlit)
+        run.typed("text")
+        run.act("key", "Return")
+        run.typed("two")
+        boxed = run.save("save the box's text", rows[TEXT_BOX], opening, text="Box text\ntwo")
+        run.undo("undo the box's text", "ctrl+z", "undo", boxed,
+                 lambda: run.holds("undo the box's text", TEXT_BOX, text="Box label"))
+        run.undo("redo the box's text", "ctrl+shift+z", "redo", boxed,
+                 lambda: run.holds("redo the box's text", TEXT_BOX, text="Box text\ntwo"))
+        run.mouse(run.point(TEXT_PLAIN_FRAME, 100, 30), "click", 1)
+        run.act("key", "e")
+        run.editor("11-plain-text")
+        run.act("key", "ctrl+Home")
+        run.typed("My ")
+        plain = run.save("save the text shape", rows[TEXT_PLAIN], opening, text="My Plain text")
+        run.undo("undo the text shape", "ctrl+z", "undo", plain,
+                 lambda: run.holds("undo the text shape", TEXT_PLAIN, text="Plain text"))
+        run.undo("redo the text shape", "ctrl+shift+z", "redo", plain,
+                 lambda: run.holds("redo the text shape", TEXT_PLAIN, text="My Plain text"))
+        # As the review found it: `e` on a shape of a kind the wire does not name, a diamond, which the viewer draws as
+        # a rectangle, opened the editor on its text, and a save wrote what was typed. `e` opens nothing, and nothing
+        # the keys do after it writes.
+        before = run.snapshot()
+        run.mouse(run.point(TEXT_DIAMOND_FRAME, 60, 30), "click", 1)
+        run.look("11a-diamond-selected", TEXT_DIAMOND_FRAME)
+        run.act("key", "e")
+        time.sleep(SETTLE_S)
+        run.look("11b-e-on-a-diamond-opens-no-editor", TEXT_DIAMOND_FRAME)
+        run.typed("new")
+        run.act("key", "--delay", 20, "ctrl+Return", "Escape", "Escape")
+        run.unchanged("e on a diamond edits nothing", before)
+
+        # `one\r\ntwo`: End on its first line stops before the line break, so `!` goes at that line's end; `!` typed
+        # over the selected `!` goes past it, with `?` after it; and in the title, `!` typed at the start of `am`, which
+        # a stalled paste waits to replace, stays before what the paste brings.
+        run.mouse(run.point(TEXT_CRLF_FRAME, 80, 70), "click", 1)
+        run.act("key", "e")
+        unlit = lit("12-crlf-note")
+        # In the title, a dead key composes its accent over `am`, selected: what is composed shows in place of `am`, so
+        # nothing shows lit while it does. The window loses the keyboard, and X11 deletes what was composed: `am` stays,
+        # lit again, for Ctrl+C to copy once the keyboard is back.
+        root = re.search(rb"Window id: (0x[0-9a-f]+)", box.run("xwininfo", "-root", env=env).stdout)[1].decode()
+        run.act("key", "--delay", 20, "Tab", "shift+Left", "shift+Left")
+        selected = lit("12a-am-selected", unlit)
+        keyboard("-layout", "us", "-variant", "intl")
+        run.act("key", "dead_acute")
+        lit("12a-dead-key-composes-over-am", over=selected)
+        run.act("windowfocus", "--sync", root)
+        time.sleep(SETTLE_S)
+        run.act("windowfocus", "--sync", run.window.id)
+        keyboard("-layout", "us")
+        lit("12a-composition-cancelled-am-lit-again", unlit)
+        run.act("key", "ctrl+c")
+        clipboard_holds("a composition cancelled as the keyboard leaves keeps its selection", "am")
+        # `m` selected, a dead key, which composes over it, then Ctrl+X: X11 commits the accent as the chord's key comes,
+        # before that key reaches the editor, which ends the composition instead, so Ctrl+X cuts `m`, not the accent
+        # typed over it. Ctrl+V puts `m` back, and the title is `Team` again, with no accent.
+        keyboard("-layout", "us", "-variant", "intl")
+        run.act("key", "--delay", 20, "End", "shift+Left")
+        selected = lit("12b-m-selected", unlit)
+        run.act("key", "dead_acute")
+        lit("12b-dead-key-composes-over-m", over=selected)
+        run.act("key", "ctrl+x")
+        keyboard("-layout", "us")
+        clipboard_holds("ctrl+x after a dead key cuts what is selected", "m")
+        run.act("key", "ctrl+v")
+        time.sleep(SETTLE_S)
+        run.act("key", "--delay", 20, "ctrl+a", "ctrl+c")
+        clipboard_holds("the cut m pasted back leaves the title with no accent", "Team")
+        run.act("key", "--delay", 20, "Tab", "ctrl+Home", "End")
+        run.typed("!")
+        run.act("key", "shift+Left")
+        run.typed("!?")
+        run.act("key", "--delay", 20, "Tab", "End", "shift+Left", "shift+Left")
+        landed = stalled_paste("late-x", "X")
+        run.act("key", "--delay", 20, "ctrl+v", "Left")
+        run.typed("!")
+        run.editor("13-crlf-note-paste-waits")
+        landed()
+        crlf = run.save("save the crlf note", rows[TEXT_CRLF], opening, title="Te!X", markdown="one!?\r\ntwo")
+        run.undo("undo the crlf note", "ctrl+z", "undo", crlf,
+                 lambda: run.holds("undo the crlf note", TEXT_CRLF, title="Team", markdown=TEXT_CRLF_TEXT))
+
+        # `one\rX\ntwo`: `X` cut while the read back that would confirm the write cannot set up its connection before the
+        # 2 s that a write has run out. The clipboard did not take `X`, as far as the viewer hears, and it goes back
+        # exactly where it was, between the `\r` and the `\n`, where the caret never stops: the note is as it was.
+        run.mouse(run.point(TEXT_CR_FRAME, 80, 50), "click", 1)
+        run.act("key", "e")
+        run.editor("13a-lone-cr-note-cut")
+        with read_back_waits(viewer_env):
+            run.act("key", "--delay", 20, "ctrl+Home", "End", "shift+Left", "ctrl+x")
+            time.sleep(CUT_REFUSED_S)
+        time.sleep(SETTLE_S)
+        run.act("key", "--delay", 20, "ctrl+a", "ctrl+c")
+        clipboard_holds("the refused cut of the x between a cr and its lf comes back between them", TEXT_CR_TEXT)
+        run.act("key", "Escape")
+        run.unchanged("the note that the refused cut of x came back to is as it was")
+        # As the review found it: `one\rX\ntwo` cut, which the clipboard takes, and pasted back lost its `\r`, as a paste
+        # took every `\r` out. A paste makes only `\r\n` the note's `\n`: the `\r` on its own comes back too, in each of
+        # two pastes of it, which Ctrl+C copies whole.
+        run.mouse(run.point(TEXT_CR_FRAME, 80, 50), "click", 1)
+        run.act("key", "e")
+        run.editor("13a-lone-cr-note-round-trip")
+        run.act("key", "--delay", 20, "ctrl+a", "ctrl+x")
+        clipboard_holds("the cut of one\\rX\\ntwo reaches the clipboard whole", TEXT_CR_TEXT)
+        time.sleep(SETTLE_S)
+        run.act("key", "--delay", 20, "ctrl+v", "ctrl+v")
+        time.sleep(0.6)
+        run.act("key", "--delay", 20, "ctrl+a", "ctrl+c")
+        clipboard_holds("the cut text pasted back keeps its lone cr", TEXT_CR_TEXT * 2)
+        run.act("key", "Escape")
+        run.unchanged("the note whose text was cut and pasted back twice is not saved")
+        # A paste of `x\ry\r\n` over and over, past 1 MiB as `xclip` hands it over, INCR, a piece at a time, and read in
+        # pages of 256 KiB: one page ends between a `\r` and its `\n`, another on a `\r` on its own. Each `\r\n` is the
+        # note's `\n` and it fits; each `\r` on its own stays, which Ctrl+C copies whole.
+        paged = 262_000
+        clipboard_owner(clipboard, "x\ry\r\n" * paged, "paged-cr")
+        run.mouse(run.point(TEXT_CR_FRAME, 80, 50), "click", 1)
+        run.act("key", "e")
+        run.editor("13a-lone-cr-note-paged-paste")
+        run.act("key", "--delay", 20, "ctrl+a", "ctrl+v")
+        time.sleep(2)
+        run.act("key", "--delay", 20, "ctrl+a", "ctrl+c")
+        clipboard_holds("a paged paste makes each cr lf one lf and keeps each lone cr", "x\ry\n" * paged)
+        run.act("key", "Escape")
+        run.unchanged("the note that the paged paste landed in is not saved")
+        # Ctrl+V after the `X`, while the clipboard's owner has stopped, then Backspace, which, while the paste waits,
+        # takes the `X` and puts the `\r` and the `\n` together. Keys act as if the paste had landed when Ctrl+V was
+        # pressed: once it lands, Backspace takes its `P`, and the `X` is back between the `\r` and the `\n`, so the
+        # note is as it was and Save writes nothing.
+        run.mouse(run.point(TEXT_CR_FRAME, 80, 50), "click", 1)
+        run.act("key", "e")
+        run.editor("13a-lone-cr-note")
+        landed = stalled_paste("lone-cr", "P")
+        run.act("key", "--delay", 20, "ctrl+Home", "End", "ctrl+v", "BackSpace")
+        landed()
+        run.act("key", "ctrl+Return")
+        run.unchanged("backspace after a waiting paste takes what it brings, leaving the lone cr note as it was")
+
+        # `abc`: `b` cut, then `ac`, while the read back that would confirm each write cannot set up its connection in
+        # time. The clipboard takes neither, and `abc` comes back, `b` in its place in the text of `ac`.
+        run.mouse(run.point(TEXT_CUTS_FRAME, 80, 50), "click", 1)
+        run.act("key", "e")
+        run.editor("13b-cuts-note-b-then-ac")
+        with read_back_waits(viewer_env):
+            run.act("key", "--delay", 40, "ctrl+End", "Left", "shift+Left", "ctrl+x", "ctrl+a", "ctrl+x")
+            time.sleep(CUT_REFUSED_S)
+        time.sleep(SETTLE_S)
+        run.act("key", "--delay", 20, "ctrl+a", "ctrl+c")
+        clipboard_holds("refused cuts of b, then of ac, bring abc back", "abc")
+        run.act("key", "Escape")
+        run.unchanged("the note that the refused cuts of b and ac came back to is as it was")
+        # `c` and `b` cut from the right while another client takes the clipboard back each time and never hands its
+        # text over, so that the Cut of `c` waits to hear whether the clipboard took it, and that of `b` waits behind it.
+        # That client goes, and `a` is cut: its write takes the place of the one of `b`, which hears at once that its
+        # text never reached the clipboard and comes back. The clipboard never took `c` either, which comes back after
+        # `b`, in the order of the text, once its 2 s run out, and then takes `a`.
+        run.mouse(run.point(TEXT_CUTS_FRAME, 80, 50), "click", 1)
+        run.act("key", "e")
+        run.editor("13b-cuts-note")
+        end_thief = clipboard_thief(clipboard, "cut-thief")
+        cleared = box.scratch / f"{clipboard.name}-cut-thief.ready.cleared"
+        # Held only until the thief has taken the clipboard back from the Cut of `c`, so that its read back asks the
+        # thief, never the viewer itself.
+        with read_back_waits(viewer_env):
+            run.act("key", "--delay", 40, "ctrl+End", "shift+Left", "ctrl+x", "shift+Left", "ctrl+x")
+            time.sleep(0.3)
+        time.sleep(0.2)
+        # The Cut of `c` took the clipboard from the thief once; that of `b`, which waits behind it while the thief never
+        # answers its read back, has not yet: a Cut's text reaches the clipboard only in its turn.
+        takes = len(cleared.read_text().splitlines()) if cleared.exists() else 0
+        require(takes == 1, f"the cuts of c and b took the clipboard {takes} times while the cut of c waited to hear")
+        run.checkpoint("a cut waiting behind another has not reached the clipboard", taken_from_thief=takes)
+        end_thief()
+        run.act("key", "--delay", 40, "shift+Left", "ctrl+x")
+        clipboard_holds("the last cut reaches the clipboard once the client that took it back is gone", "a")
+        time.sleep(CUT_REFUSED_S)
+        # Once the read back of `c` has heard nothing, `c` and `b` are back.
+        time.sleep(SETTLE_S)
+        run.save("save the note the refused cuts came back to", rows[TEXT_CUTS], opening, markdown="bc")
+        # `bc`: Ctrl+V after `b` while the clipboard's owner has stopped, then `c` cut while another client takes the
+        # clipboard back and says at once that it holds no such text, then Save, which waits for the paste. A refused
+        # Cut acts as if Ctrl+X had done nothing, so `c` is back at once, before Save is pressed: once the owner goes
+        # on, the paste lands and the Save that waited for it writes `bPc`.
+        owner, resume = clipboard_owner(clipboard, "P", "save-waits")
+        os.kill(owner.pid, signal.SIGSTOP)
+        run.mouse(run.point(TEXT_CUTS_FRAME, 80, 50), "click", 1)
+        run.act("key", "e")
+        run.editor("13b-cuts-note-save-waits")
+        run.act("key", "--delay", 20, "ctrl+End", "Left", "ctrl+v")
+        end_refuser = clipboard_taker(clipboard, "save-waits-refuser", "refuse")
+        # Held only until the refuser has taken the clipboard back from the Cut, so that its read back asks the refuser.
+        with read_back_waits(viewer_env):
+            run.act("key", "--delay", 20, "shift+End", "ctrl+x")
+            time.sleep(0.3)
+        time.sleep(0.5)
+        run.act("key", "ctrl+Return")
+        end_refuser()
+        run.unchanged("a save waits for the paste")
+        cuts = run.note(TEXT_CUTS)
+        # The owner answers the paste, which it was asked for before it lost the clipboard, then exits.
+        resume()
+        run.save("the save that waited for the paste after a refused cut writes it", cuts, opening, keys=(),
+                 markdown="bPc")
+        time.sleep(0.6)
+        run.unchanged("one save of the paste after a refused cut")
+
+        # As the review found it: in an empty note, a paste while the clipboard's owner, which holds `OLD`, has
+        # stopped, then Ctrl+A and `X`, which leave that paste nothing to change; another owner, which answers, then
+        # takes the clipboard with `NEW`. A paste of it, and Save, waited for the read of the stopped owner that the
+        # paste `X` replaced still held, and once that owner went on saved `XOLD`; and with five such pastes, past four
+        # that wait (r10), it still did. Those pastes stop waiting at once, however many: the next reads the clipboard
+        # anew, Save writes `XNEW` well inside the 4 s that the stopped owner's read may take, and that owner's answer,
+        # once it goes on, writes nothing. The new owner is known to hold the clipboard without a read that may reach
+        # the stopped one: as a review of r11 found, a timer started only after such a read, which waited out those
+        # 4 s, passed the broken build. And as a review of r12 found, so did a timer started from Ctrl+A, once the
+        # driver was held up past those 4 s between the pastes and Ctrl+A: the pastes had given up by then, and the
+        # read of `NEW` waited for nothing. The time runs from just before the first paste, a read of the stopped owner
+        # must still be in flight as Ctrl+A goes over the pastes, and all of it, to the host holding `XNEW`, must end
+        # inside PROMPT_PASTE_S.
+        old_owner, resume_old = clipboard_owner(clipboard, "OLD", "superseded-old")
+        os.kill(old_owner.pid, signal.SIGSTOP)
+        run.mouse(run.point(TEXT_SWAP_FRAME, 50, 40), "click", 1)
+        run.act("key", "e")
+        run.editor("13b2-paste-that-typing-replaced")
+
+        def still_reading(label, asked, threads):
+            """Wait within the paste deadline for a new data worker, not just an owner lookup."""
+            until(label, run.proc, lambda: require_paste_reader(run.proc.pid, threads),
+                  timeout=max(0.02, asked + PROMPT_PASTE_S - time.monotonic()), interval=0.02)
+
+        def saved():
+            require(len(run.writes()) > run.count, "not yet")
+
+        threads = paste_readers(run.proc.pid)
+        asked = time.monotonic()
+        run.act("key", "--delay", 20, *["ctrl+v"] * 5)
+        still_reading("a read waits for the stopped owner of OLD as ctrl+a goes over the five pastes", asked, threads)
+        run.act("key", "ctrl+a")
+        run.typed("X")
+        clipboard_owner(clipboard, "NEW", "superseded-new")
+        run.act("key", "--delay", 20, "ctrl+v", "ctrl+Return")
+        try:
+            until("save after a paste of NEW", run.proc, saved,
+                  timeout=max(0.02, asked + PROMPT_PASTE_S - time.monotonic()), interval=0.02)
+        except AssertionError:
+            # What the viewer writes once the stopped owner goes on, as the review saw it.
+            resume_old()
+            time.sleep(1)
+            late = [request["params"].get("props") for request in run.writes()[run.count:]]
+            raise AssertionError(f"a paste of NEW and Save wrote nothing within {PROMPT_PASTE_S} s of the first of the "
+                                 f"pastes that waited for the stopped owner of OLD; once it went on, the viewer wrote "
+                                 f"{late}")
+        run.save("a paste after one that typing replaced saves xnew", rows[TEXT_SWAP], opening, keys=(),
+                 markdown="XNEW")
+        save_ms = elapsed(asked)
+        require(save_ms <= PROMPT_PASTE_S * 1000,
+                f"the host held XNEW {save_ms} ms from the first of the pastes that waited for the stopped owner of "
+                f"OLD, past {PROMPT_PASTE_S} s")
+        resume_old()
+        until("the owner of OLD goes on, answers and exits", run.proc,
+              lambda: require(old_owner.poll() is not None, "not yet"), timeout=4)
+        time.sleep(SETTLE_S)
+        run.unchanged("the late answer of OLD writes nothing")
+        run.holds("the note keeps xnew once the owner of OLD answered", TEXT_SWAP, markdown="XNEW")
+        run.checkpoint("a paste that typing replaced holds up no later paste", save_ms=save_ms)
+        # As the review found it: `A`, a paste at its start while the clipboard's owner has stopped, Ctrl+A, another
+        # paste, Left and `!`, then both pastes answer `P`: the first came back once `!` parted it from the second, and
+        # Save wrote `P!P`. Had the first landed at once, the second would replace all of `PA`, with `!` typed before
+        # it: `!P`.
+        landed = stalled_paste("replaced-by-a-paste", "P")
+        run.mouse(run.point(TEXT_BANG_FRAME, 50, 40), "click", 1)
+        run.act("key", "e")
+        run.editor("13b3-paste-that-a-paste-replaced")
+        run.act("key", "--delay", 20, "Home", "ctrl+v", "ctrl+a", "ctrl+v", "Left")
+        run.typed("!")
+        landed()
+        run.save("a paste that a later paste replaced stays replaced", rows[TEXT_BANG], opening, markdown="!P")
+        # As the review found it: Ctrl+Shift+X cut `keep`, as Ctrl+X does, and Save wrote an empty note. It is no chord
+        # of the field: the clipboard keeps what another client put there, and the note keeps `keep`, which Save
+        # leaves as it was.
+        clipboard_owner(clipboard, "not keep", "shift-x")
+        run.mouse(run.point(TEXT_KEEP_FRAME, 50, 40), "click", 1)
+        run.act("key", "e")
+        run.editor("13b4-ctrl-shift-x")
+        run.act("key", "--delay", 20, "ctrl+a", "ctrl+shift+x")
+        time.sleep(2 * SETTLE_S)
+        held = box.run("xclip", "-o", "-selection", "clipboard", env=env).stdout
+        require(held == b"not keep", f"ctrl+shift+x over keep put {held!r} on the clipboard")
+        run.act("key", "ctrl+Return")
+        run.unchanged("ctrl+shift+x leaves keep in the note, which save writes nothing over")
+        run.checkpoint("ctrl+shift+x cuts nothing", clipboard=held.decode())
+
+        def pasted(label):
+            """Waits until the reads of the clipboard for the pastes asked for so far have ended, and they landed."""
+            time.sleep(SETTLE_S)
+            until(label, run.proc, lambda: require(not paste_readers(run.proc.pid), "not yet"))
+            time.sleep(SETTLE_S)
+
+        # As the review of r10 found it: in an empty note, a paste of `AB` while the clipboard's owner has stopped, then
+        # Home, Ctrl+Shift+Home, Delete and `!`. Had `AB` landed at once, Home would go to its start and Delete take
+        # `A`: `!B`. The paste stopped waiting as though nothing it brought could change the note, and Save wrote `!`.
+        # It waits until a step leaves the note the same whatever it brings: Save writes `!B`.
+        landed = stalled_paste("home-delete", "AB")
+        run.mouse(run.point(TEXT_SWAP_FRAME, 50, 40), "click", 1)
+        run.act("key", "e")
+        run.editor("13b5-paste-under-home-and-delete")
+        run.act("key", "--delay", 20, "ctrl+a", "Delete", "ctrl+v", "Home", "ctrl+shift+Home", "Delete")
+        run.typed("!")
+        landed()
+        run.save("a waiting paste stays under home and delete", run.note(TEXT_SWAP), opening, markdown="!B")
+        # As the review of r10 found it: in an empty note, a paste of `AB` while the owner has stopped, Save, then
+        # Backspace, which shows nothing to erase while the paste waits. Once `AB` landed, the Save that waited wrote
+        # `A`, which no Save was pressed for. An erase while a paste waits takes that Save back: nothing is written once
+        # the paste lands, and the next Save writes `A`.
+        landed = stalled_paste("save-then-backspace", "AB")
+        run.mouse(run.point(TEXT_SWAP_FRAME, 50, 40), "click", 1)
+        run.act("key", "e")
+        run.editor("13b6-save-then-backspace")
+        run.act("key", "--delay", 20, "ctrl+a", "Delete", "ctrl+v", "ctrl+Return", "BackSpace")
+        landed()
+        run.unchanged("backspace while a paste waits takes back the save that waited for it")
+        run.save("save after backspace writes what the paste left", run.note(TEXT_SWAP), opening, markdown="A")
+        # As the review of r10 found it: Backspace after `e` and a combining acute, which show as one `é`, left a bare
+        # `e`. Keys step over and erase what shows as one character whole: `é!é` pasted at the end of `keep`, then
+        # Backspace takes the last `é`, Left steps over `!`, and over the first `é`, which Delete takes: `keep!`.
+        clipboard_owner(clipboard, "e\u0301!e\u0301", "graphemes")
+        run.mouse(run.point(TEXT_KEEP_FRAME, 50, 40), "click", 1)
+        run.act("key", "e")
+        run.editor("13b7-graphemes")
+        run.act("key", "--delay", 20, "ctrl+End", "ctrl+v")
+        pasted("the paste of e, a combining acute, ! and the same again lands")
+        run.act("key", "--delay", 20, "BackSpace", "Left", "Left", "Delete")
+        run.save("keys step over and erase e and its combining acute whole", run.note(TEXT_KEEP), opening,
+                 markdown="keep!")
+        # As the review of r10 found it: in a note of 900 KiB, four pastes while the clipboard's owner has stopped, then
+        # Ctrl+A and `!`, held the window's thread 85 ms and more, as each paste was tried against what the others might
+        # bring, with the text copied each time. Typing over all of the text leaves the note the same however they come
+        # out, which the editor knows at once: the window's thread takes well under NOTES_UI_MS, the pastes stop waiting
+        # and their read stops, and Save writes `!`.
+        clipboard_owner(clipboard, TEXT_900_KIB, "900-kib")
+        run.mouse(run.point(TEXT_SWAP_FRAME, 50, 40), "click", 1)
+        run.act("key", "e")
+        run.editor("13b8-900-kib")
+        run.act("key", "--delay", 20, "ctrl+a", "ctrl+v")
+        pasted("900 KiB lands in the note")
+        landed = stalled_paste("900-kib-stalled", "P")
+        run.act("key", "--delay", 20, *["Left", "ctrl+v"] * 4)
+        time.sleep(SETTLE_S)
+        require(paste_readers(run.proc.pid), "no read waits for the stopped owner for the four pastes")
+        label = "ctrl+a and ! in 900 KiB while four pastes wait"
+        before = ui_cpu_ms(run.proc.pid)
+        run.act("key", "ctrl+a")
+        run.typed("!")
+        time.sleep(SETTLE_S)
+        spent = run.detail["perf"]["ui_ms"][label] = round(ui_cpu_ms(run.proc.pid) - before, 1)
+        require(spent < NOTES_UI_MS, f"{label} used {spent} ms of viewer UI CPU")
+        until("the read for the four pastes stops", run.proc,
+              lambda: require(not paste_readers(run.proc.pid), "not yet"), timeout=2)
+        landed()
+        run.save("typing over 900 KiB while four pastes wait saves !", run.note(TEXT_SWAP), opening, markdown="!")
+        run.checkpoint("typing over 900 KiB lets four waiting pastes go", ui_ms=spent, characters=len(TEXT_900_KIB))
+        # As the review of r11 found it: `keep`, a paste at its end while the clipboard's owner has stopped, Save, then
+        # Ctrl+Home, Right, Left and Backspace, which is at the start of the note however the paste comes out. The
+        # Backspace took back the Save, which the paste landing never sent. An erase while a Save waits leaves it to the
+        # answers to say whether it erased anything: this one erased nothing, so the Save that waited writes `keepP` once
+        # the paste lands, without another Save.
+        landed = stalled_paste("backspace-at-start", "P")
+        run.mouse(run.point(TEXT_SWAP_FRAME, 50, 40), "click", 1)
+        run.act("key", "e")
+        run.editor("13b9-backspace-at-the-start")
+        run.act("key", "--delay", 20, "ctrl+a", "Delete")
+        run.typed("keep")
+        run.act("key", "--delay", 20, "ctrl+v", "ctrl+Return", "ctrl+Home", "Right", "Left", "BackSpace")
+        run.unchanged("a save waits for the paste under a backspace at the start")
+        note = run.note(TEXT_SWAP)
+        landed()
+        run.save("a backspace at the start leaves the save that waited for the paste to write keepP", note, opening,
+                 keys=(), markdown="keepP")
+        # As the review of r11 found it: a note full to the byte, its first byte selected, a paste of `XX` over it while
+        # the clipboard's owner has stopped, Ctrl+Shift+End, which selects all of the note only because that paste has
+        # no room, another paste of `XX`, and Save. Once the owner went on, the Save wrote `XX` over the whole note. The
+        # second paste went over all of it only because the first had no room, which the editor says, so the Save that
+        # waited writes nothing.
+        landed = stalled_paste("brim", "XX")
+        reads = sum(request["method"] == "object.get" for request in run.requests())
+        run.mouse(run.point(TEXT_BRIM_FRAME, 50, 30), "click", 1)
+        run.act("key", "e")
+        until("the editor reads the full note whole", run.proc, lambda: require(
+            sum(request["method"] == "object.get" for request in run.requests()) > reads, "not yet"))
+        time.sleep(1)
+        run.editor("13b10-full-note-two-pastes")
+        run.act("key", "--delay", 20, "ctrl+Home", "shift+Right", "ctrl+v", "ctrl+shift+End", "ctrl+v",
+                "ctrl+Return")
+        landed()
+        time.sleep(1)
+        run.unchanged("a save after a paste over all of the note that only the first paste's refusal made sends nothing")
+        run.whole("the full note keeps its text", TEXT_BRIM, TEXT_BRIM_TEXT)
+        run.act("key", "Escape")
+        time.sleep(SETTLE_S)
+        # As the review of r11 found it: an empty note, a paste while the clipboard's owner, which holds `OLD`, has
+        # stopped, `-`, then another owner takes the clipboard with `NEW`, a paste of it, and Save. The second paste
+        # shared the first's read of the stopped owner, and once that went on, Save wrote `OLD-OLD`. A paste shares no
+        # read of another owner: the second reads `NEW` from its owner, and once the first owner goes on, the Save that
+        # waited writes `OLD-NEW`.
+        old_owner, resume_old = clipboard_owner(clipboard, "OLD", "owner-change-old")
+        os.kill(old_owner.pid, signal.SIGSTOP)
+        run.mouse(run.point(TEXT_SWAP_FRAME, 50, 40), "click", 1)
+        run.act("key", "e")
+        run.editor("13b11-pastes-from-two-owners")
+        run.act("key", "--delay", 20, "ctrl+a", "Delete", "ctrl+v")
+        run.typed("-")
+        clipboard_owner(clipboard, "NEW", "owner-change-new")
+        run.act("key", "--delay", 20, "ctrl+v", "ctrl+Return")
+        run.unchanged("a save waits for the paste from the stopped owner")
+        note = run.note(TEXT_SWAP)
+        resume_old()
+        run.save("pastes from two owners save old-new", note, opening, keys=(), markdown="OLD-NEW")
+        # As the review of r11 found it: `draft`, five pastes at its end while the clipboard's owner, which holds `OLD`,
+        # has stopped, then Shift+Left and Backspace, which leave the caret at the end however the pastes come out, and
+        # Ctrl+Shift+Home and `X`, which go over all of the note. The five still waited, and once the first owner went
+        # on, a paste of `NEW` from the next owner and Save saved `XOLD`. They stop waiting at `X`: Save writes `XNEW`
+        # well inside the 4 s that the stopped owner's read may take, and that owner's answer writes nothing. As with
+        # the five pastes above, which a review of r12 found the same of, the time runs from just before the first
+        # paste, a read of the stopped owner must still be in flight as `X` goes over them, and all of it, to the host
+        # holding `XNEW`, must end inside PROMPT_PASTE_S.
+        old_owner, resume_old = clipboard_owner(clipboard, "OLD", "erased-suffix-old")
+        os.kill(old_owner.pid, signal.SIGSTOP)
+        run.mouse(run.point(TEXT_SWAP_FRAME, 50, 40), "click", 1)
+        run.act("key", "e")
+        run.editor("13b12-erased-suffix-then-over-all")
+        run.act("key", "--delay", 20, "ctrl+a", "Delete")
+        run.typed("draft")
+        threads = paste_readers(run.proc.pid)
+        asked = time.monotonic()
+        run.act("key", "--delay", 20, *["ctrl+v"] * 5, "shift+Left", "BackSpace", "ctrl+shift+Home")
+        still_reading("a read waits for the stopped owner of OLD as x goes over the five pastes", asked, threads)
+        run.typed("X")
+        clipboard_owner(clipboard, "NEW", "erased-suffix-new")
+        note = run.note(TEXT_SWAP)
+        run.act("key", "--delay", 20, "ctrl+v", "ctrl+Return")
+        try:
+            until("save after x over an erased suffix", run.proc, saved,
+                  timeout=max(0.02, asked + PROMPT_PASTE_S - time.monotonic()), interval=0.02)
+        except AssertionError:
+            resume_old()
+            time.sleep(1)
+            late = [request["params"].get("props") for request in run.writes()[run.count:]]
+            raise AssertionError(f"a paste of NEW and Save wrote nothing within {PROMPT_PASTE_S} s of the first of the "
+                                 f"pastes that X went over after an erased suffix; once the owner of OLD went on, the "
+                                 f"viewer wrote {late}")
+        run.save("x over all after an erased suffix saves xnew", note, opening, keys=(), markdown="XNEW")
+        suffix_ms = elapsed(asked)
+        require(suffix_ms <= PROMPT_PASTE_S * 1000,
+                f"the host held XNEW {suffix_ms} ms from the first of the pastes that X went over after an erased "
+                f"suffix, past {PROMPT_PASTE_S} s")
+        resume_old()
+        until("the owner of OLD goes on and exits", run.proc,
+              lambda: require(old_owner.poll() is not None, "not yet"), timeout=4)
+        run.unchanged("the late answer of OLD under the erased suffix writes nothing")
+        run.checkpoint("an erased suffix leaves the caret at the end for x over all", save_ms=suffix_ms)
+        # As the review of r11 found it: `abc`, a paste while the clipboard's owner, which holds more than a note may,
+        # has stopped, then another owner, which holds `N`, stops too, and Ctrl+A, a paste of `N`, and Save. Answered
+        # first, the paste too long to land took back the Save, though `N` goes over all of the note whatever it
+        # brings. It is no matter in either order: the Save that waited writes `N`, once; and in the other order, with
+        # `M` in place of `N`, since a Save that changes nothing writes nothing, `M`.
+        for first, n in (("too-long", "N"), ("n", "M")):
+            long_owner, resume_long = clipboard_owner(clipboard, TEXT_FULL_TEXT, f"under-n-{first}-long")
+            os.kill(long_owner.pid, signal.SIGSTOP)
+            run.mouse(run.point(TEXT_SWAP_FRAME, 50, 40), "click", 1)
+            run.act("key", "e")
+            run.editor(f"13b13-too-long-under-n-{first}-first")
+            run.act("key", "--delay", 20, "ctrl+a", "Delete")
+            run.typed("abc")
+            run.act("key", "ctrl+v")
+            n_owner, resume_n = clipboard_owner(clipboard, n, f"under-n-{first}-n")
+            os.kill(n_owner.pid, signal.SIGSTOP)
+            run.act("key", "--delay", 20, "ctrl+a", "ctrl+v", "ctrl+Return")
+            run.unchanged(f"{first} first: a save waits for both pastes")
+            require(paste_readers(run.proc.pid) == 2, f"{first} first: the pastes do not wait on a read of each owner")
+            note = run.note(TEXT_SWAP)
+            if first == "too-long":
+                resume_long()
+                until("the read of the long text ends", run.proc,
+                      lambda: require(paste_readers(run.proc.pid) == 1, "not yet"), timeout=4)
+                run.unchanged("the paste too long to land leaves the save waiting for n")
+                resume_n()
+                run.save("a save under a paste too long to land writes n", note, opening, keys=(), markdown=n)
+            else:
+                resume_n()
+                run.save("n over all saves before the paste under it answers", note, opening, keys=(), markdown=n)
+                until("the read of the long text stops", run.proc,
+                      lambda: require(not paste_readers(run.proc.pid), "not yet"), timeout=PROMPT_PASTE_S)
+                resume_long()
+                time.sleep(1)
+                run.unchanged("the late paste too long to land writes nothing")
+        # As the review of r12 found it: in an empty note, a paste from an owner that has the read's request for `OLD`
+        # but holds its answer back, then `-`; then the same window takes the clipboard anew, for `NEW`, which it serves
+        # at once, as another client's read shows, and a paste, and Save. The second paste shared the first's read, as
+        # the same window owned the clipboard, and once `OLD` came, Save wrote `OLD-OLD`. A window that takes the
+        # clipboard anew is a new owner, whose text no read from before can bring: the second paste reads `NEW`, and
+        # once `OLD` comes, the Save that waited writes `OLD-NEW`, once.
+        end_again = clipboard_taker(clipboard, "same-window", "again", "OLD", "NEW")
+        again = box.scratch / f"{clipboard.name}-same-window.ready"
+        run.mouse(run.point(TEXT_SWAP_FRAME, 50, 40), "click", 1)
+        run.act("key", "e")
+        run.editor("13b14-the-same-window-owns-the-clipboard-anew")
+        run.act("key", "--delay", 20, "ctrl+a", "Delete", "ctrl+v")
+        until("the owner of OLD has the paste's request", run.proc,
+              lambda: require(Path(f"{again}.asked").exists(), "not yet"))
+        run.typed("-")
+        Path(f"{again}.again").touch()
+
+        def serves_new():
+            held = box.run("xclip", "-o", "-selection", "clipboard", env=env).stdout
+            require(held == b"NEW", f"the clipboard holds {held!r}")
+
+        until("the same window serves NEW", run.proc, serves_new)
+        run.act("key", "--delay", 20, "ctrl+v", "ctrl+Return")
+        run.unchanged("a save waits for the answer that the owner of OLD holds back")
+        note = run.note(TEXT_SWAP)
+        Path(f"{again}.answer").touch()
+        run.save("pastes of old, then of new from the same window, save old-new", note, opening, keys=(),
+                 markdown="OLD-NEW")
+        time.sleep(SETTLE_S)
+        run.unchanged("one save of old-new from the same window")
+        end_again()
+        # As the review of r12 found it: in an empty note, a paste from each of four owners in turn, `1` to `4`, each
+        # stopped before its paste, so that four reads wait, with `-` typed after each; then a paste from a fifth owner,
+        # which answers, of `FIFTH`, a sixth owner taking the clipboard with `SIXTH` 300 ms later, Save, and the four
+        # going on. With four reads waiting, the fifth paste waited for one of them to end before it looked who owned
+        # the clipboard, and so read `SIXTH`, which the clipboard held only after the paste: Save wrote
+        # `1-2-3-4-SIXTH`. The fifth paste looks at once, and as it would be a fifth read, the oldest gives way, and
+        # its paste brings nothing: the fifth reads `FIFTH` from its owner, no write ever holds `SIXTH`, and the Save
+        # that waited writes `-2-3-4-FIFTH`.
+        run.mouse(run.point(TEXT_SWAP_FRAME, 50, 40), "click", 1)
+        run.act("key", "e")
+        run.editor("13b15-four-waiting-owners-a-fifth-and-a-sixth")
+        run.act("key", "--delay", 20, "ctrl+a", "Delete")
+        since = run.count
+        resumes = []
+        for n in "1234":
+            owner, resume = clipboard_owner(clipboard, n, f"waiting-{n}")
+            os.kill(owner.pid, signal.SIGSTOP)
+            resumes.append(resume)
+            run.act("key", "ctrl+v")
+            run.typed("-")
+        until("four reads wait for the four stopped owners", run.proc,
+              lambda: require(paste_readers(run.proc.pid) == 4, "not yet"), timeout=1)
+        clipboard_owner(clipboard, "FIFTH", "waiting-fifth")
+        run.act("key", "ctrl+v")
+        time.sleep(0.3)
+        clipboard_owner(clipboard, "SIXTH", "waiting-sixth")
+        run.act("key", "ctrl+Return")
+        note = run.note(TEXT_SWAP)
+        for resume in resumes:
+            resume()
+        time.sleep(1)
+        written = [request["params"].get("props") for request in run.writes()[since:]]
+        require(not any("SIXTH" in json.dumps(props) for props in written),
+                f"a paste from the fifth owner, with four reads waiting, and save wrote {written}")
+        run.save("a paste past four waiting reads saves fifth, the oldest bringing nothing", note, opening, keys=(),
+                 markdown="-2-3-4-FIFTH")
+        time.sleep(SETTLE_S)
+        run.unchanged("one save of -2-3-4-fifth")
+        # As the review of r12 found it: a new note titled `T`, a paste of `AB` in its empty text while the clipboard's
+        # owner has stopped, Save, Backspace, which takes the paste's `B` and so that Save back, and Save again; then
+        # Ctrl+Home, Right, Left and Backspace, at the start of the text however the paste comes out, which erases
+        # nothing. Once `AB` landed, that last Backspace had taken back the second Save as well, and the host had no
+        # note until a third Save. An erase that erases something once the paste lands takes back the Saves before it,
+        # and one that erases nothing takes back none: the second Save makes the note, with `A`, once the paste lands,
+        # and nothing more is sent.
+        landed = stalled_paste("saved-again", "AB")
+        before = run.snapshot()
+        run.act("key", "ctrl+n")
+        run.editor("13b16-a-new-note-saved-again-after-backspace")
+        run.typed("T")
+        run.act("key", "--delay", 20, "Tab", "ctrl+v", "ctrl+Return", "BackSpace", "ctrl+Return", "ctrl+Home", "Right",
+                "Left", "BackSpace")
+        run.unchanged("the saves of the new note wait for the paste of ab")
+        landed()
+        try:
+            create = run.sent("object.create")["params"]
+        except AssertionError as error:
+            raise AssertionError(f"once the paste of AB landed, no save made the new note: {error}") from None
+        made = run.arrived("the second save makes the new note", before)
+        require(create["props"] == dict(title="T", markdown="A") and
+                {key: made["props"].get(key) for key in ("title", "markdown")} == create["props"],
+                f"the second save made {create['props']}, and the host holds {made['props']}")
+        run.unchanged("the new note is made once")
+        run.undo("undo the new note", "ctrl+z", "undo", create, lambda: run.gone("undo the new note", made["id"]))
+        # As the review of r12 found it: `abc`, a paste of `X`, a line break and `Z` at its start while the clipboard's
+        # owner has stopped, Save, then Home, Left, End, Left and Backspace. On `abc`, as the note showed while the
+        # paste waited, Backspace took `b`, and that took the Save back. But with the paste in place, Home goes to the
+        # start of its second line, Left to the end of its first, which End keeps, Left to the start of the note, and
+        # Backspace there erases nothing, as the same keys after the paste landed show: once it lands, the Save that
+        # waited writes `X\nZabc`. And `abc`, a paste of `X` at its start, Save, then Delete, which takes `a` however
+        # the paste comes out: that takes the Save back, and the next Save writes `Xbc`.
+        landed = stalled_paste("erases-nothing", "X\nZ")
+        run.mouse(run.point(TEXT_SWAP_FRAME, 50, 40), "click", 1)
+        run.act("key", "e")
+        run.editor("13b17-a-shown-erase-that-erases-nothing")
+        run.act("key", "--delay", 20, "ctrl+a", "Delete")
+        run.typed("abc")
+        run.act("key", "--delay", 20, "ctrl+Home", "ctrl+v", "ctrl+Return", "Home", "Left", "End", "Left", "BackSpace")
+        run.unchanged("a save waits for the paste of x, a line break and z")
+        note = run.note(TEXT_SWAP)
+        landed()
+        try:
+            run.save("backspace at the start once the paste lands leaves the save to write it", note, opening,
+                     keys=(), markdown="X\nZabc")
+        except AssertionError as error:
+            raise AssertionError(f"once the paste of X, a line break and Z landed, the save that waited for it did not "
+                                 f"write X, a line break and Zabc: {error}") from None
+        time.sleep(SETTLE_S)
+        run.unchanged("one save of x, a line break and zabc")
+        landed = stalled_paste("erases-a", "X")
+        run.mouse(run.point(TEXT_SWAP_FRAME, 50, 40), "click", 1)
+        run.act("key", "e")
+        run.editor("13b18-delete-after-a-waiting-paste")
+        run.act("key", "--delay", 20, "ctrl+a", "Delete")
+        run.typed("abc")
+        run.act("key", "--delay", 20, "ctrl+Home", "ctrl+v", "ctrl+Return", "Delete")
+        landed()
+        run.unchanged("delete after a waiting paste takes back the save that waited for it")
+        run.save("save after delete writes xbc", run.note(TEXT_SWAP), opening, markdown="Xbc")
+
+        # The inspector says Copied only once the clipboard took its text: while the read back that would confirm its
+        # write cannot set up its connection in time, it says that the copy did not take, in a label wider than the one
+        # that tells how to scroll; once the read back can, Copy says Copied, in a narrower one.
+        run.mouse(run.point(TEXT_NOTE_FRAME, 60, 70), "click", 1)
+        run.act("key", "i")
+        hint = inspector_footer("13c-inspector", lambda width: width > 0)
+        with read_back_waits(viewer_env):
+            run.act("key", "c")
+            time.sleep(CUT_REFUSED_S)
+        refused = inspector_footer("13d-inspector-copy-refused", lambda width: width > hint + 40)
+        run.act("key", "c")
+        until("the inspector's copy reaches the clipboard", run.proc, lambda: require(
+            b"second ok xbig gamma" in box.run("xclip", "-o", "-selection", "clipboard", env=env).stdout, "not yet"))
+        time.sleep(SETTLE_S)
+        copied = inspector_footer("13e-inspector-copied", lambda width: width < hint - 40)
+        run.checkpoint("the inspector says copied only once the clipboard took it", hint_px=hint, refused_px=refused,
+                       copied_px=copied)
+        run.act("key", "Escape")
+
+        # Find's query types at its caret, and Ctrl+A and Ctrl+C copy it.
+        before = run.snapshot()
+        run.act("key", "slash")
+        run.typed("text")
+        run.act("key", "Home")
+        run.typed("Box ")
+        run.act("key", "--delay", 20, "ctrl+a", "ctrl+c")
+        clipboard_holds("copy find's query", "Box text")
+        # As the review found it: the viewer's hold offered neither TIMESTAMP nor SAVE_TARGETS among its TARGETS, and
+        # converted neither, and a MULTIPLE that named a target it does not offer got that target back in its pairs.
+        # Another client asks for each: TARGETS names both; TIMESTAMP is an INTEGER, the time the hold took the
+        # clipboard; SAVE_TARGETS, a marker, is an empty property of type NULL; and MULTIPLE hands the text over for
+        # UTF8_STRING and writes None over the target it does not offer, keeping that pair's property.
+        probe = box.run(sys.executable, "-c", CLIPBOARD_REQUESTOR, env=env)
+        require(probe.returncode == 0, f"the clipboard requestor failed: {probe.stderr.decode(errors='replace')}")
+        seen = json.loads(probe.stdout)
+        offered, stamp = seen["TARGETS"], seen["TIMESTAMP"]
+        require(offered is not None and offered["type"] == "ATOM" and
+                {"TARGETS", "TIMESTAMP", "SAVE_TARGETS", "MULTIPLE", "UTF8_STRING"} <= set(offered["value"]),
+                f"TARGETS: {offered}")
+        require(stamp is not None and stamp["type"] == "INTEGER" and stamp["format"] == 32 and
+                len(stamp["value"]) == 1 and stamp["value"][0] > 0, f"TIMESTAMP: {stamp}")
+        require(seen["SAVE_TARGETS"] == dict(type="NULL", format=32, value=[]), f"SAVE_TARGETS: {seen['SAVE_TARGETS']}")
+        pairs = ["UTF8_STRING", "EASL_PROBE_TEXT", None, "EASL_PROBE_REFUSED"]
+        require(seen["MULTIPLE"] == dict(type="ATOM_PAIR", format=32, value=pairs), f"MULTIPLE: {seen['MULTIPLE']}")
+        require(seen["text"] == dict(type="UTF8_STRING", format=8, value="Box text"),
+                f"MULTIPLE's text: {seen['text']}")
+        # As the review after found it: a read for a time before the hold took the clipboard got its text; MULTIPLE
+        # with one word of pairs, which names no property, heard that it was converted; and a pair whose property the
+        # server did not write kept its target. The hold refuses a read from before it held the clipboard, and serves
+        # one from then on; it refuses MULTIPLE whole unless its pairs are whole pairs of type ATOM_PAIR; and it writes
+        # None over the target of a pair whose property the server refused to write, and hands over the rest.
+        text = dict(type="UTF8_STRING", format=8, value="Box text")
+        require(seen["stale"] is None, f"a read from before the hold took the clipboard got {seen['stale']}")
+        require(seen["on_time"] == text, f"a read from when the hold took the clipboard got {seen['on_time']}")
+        require(seen["odd"] is None, f"MULTIPLE with one word of pairs got {seen['odd']}")
+        require(seen["typed"] is None and seen["typed_text"]["type"] is None,
+                f"MULTIPLE with pairs of type ATOM got {seen['typed']} and wrote {seen['typed_text']}")
+        require(seen["bad"] == dict(type="ATOM_PAIR", format=32, value=seen["bad_named_back"]),
+                f"MULTIPLE with a pair whose property is no atom: {seen['bad']}")
+        require(seen["bad_text"] == text, f"the pair after the one refused got {seen['bad_text']}")
+        # As the review after that found it: MULTIPLE whose pairs named the property that holds them, as one pair's
+        # property, heard that it was converted, though the text written there took the place of the pairs. The hold
+        # writes None over the target of that pair, leaving the pairs in their property, and hands over the rest.
+        require(seen["alias"] == dict(type="ATOM_PAIR", format=32, value=seen["alias_named_back"]),
+                f"MULTIPLE with a pair whose property holds the pairs: {seen['alias']}")
+        require(seen["alias_text"] == text, f"the pair after the one that names the pairs got {seen['alias_text']}")
+        # As the review after that found it: a read for a time one day past the server's got the text, as the hold
+        # took any time after it took the clipboard. It serves from then until the server's time now, both included,
+        # and at CurrentTime.
+        require(seen["future"] is None,
+                f"a read for a day past the server's time {seen['server_time']} got {seen['future']}")
+        require(seen["now"] == text, f"a read at the server's time {seen['server_time']} got {seen['now']}")
+        require(seen["current_time"] == text, f"a read at CurrentTime got {seen['current_time']}")
+        # And MULTIPLE with 64 pairs converted each, while with 65 the hold, which read no more than 64, took the rest
+        # for a malformed request and refused all of them. Each of 65, and of 200, is converted, but for the one of the
+        # 200 that names the property that holds the pairs, whose target alone becomes None.
+        many = {}
+        for size in (65, 200):
+            answer = seen[f"many_{size}"]
+            converted = sum(got == text for got in answer["texts"])
+            named = answer["named"] == dict(type="ATOM_PAIR", format=32, value=answer["named_back"])
+            require(converted == len(answer["texts"]) and named,
+                    f"MULTIPLE with {size} pairs converted {converted} of {len(answer['texts'])}, and "
+                    f"{'named its pairs back' if named else 'named back ' + str(answer['named'])[:200]}")
+            many[size] = converted
+        run.checkpoint("the clipboard's owner answers timestamp, save targets and multiple as icccm has it",
+                       targets=offered["value"], timestamp=stamp["value"][0], multiple=seen["MULTIPLE"]["value"],
+                       stale_read=seen["stale"], on_time_read=seen["on_time"]["value"], odd_pairs=seen["odd"],
+                       atom_typed_pairs=seen["typed"], unwritten_pair=seen["bad"]["value"],
+                       aliased_pair=seen["alias"]["value"], server_time=seen["server_time"],
+                       future_read=seen["future"], now_read=seen["now"]["value"],
+                       current_time_read=seen["current_time"]["value"], many_converted=many)
+        # As the review of r11 found it: while another client held the X server past the 2 s that the hold has to answer,
+        # a read of STRING, which the hold never offers, for a server time that the hold had yet to hear, made it ask the
+        # server for its time, which timed out: the hold took that for a lost connection and let go of the clipboard and
+        # its text. The hold refuses a target that it never offers before it asks anything, and a time that it cannot
+        # hear in time refuses only that read, if any: once the server goes on, a read of UTF8_STRING gets the text.
+        paused_reads = {}
+        for target in ("STRING", "UTF8_STRING"):
+            probe = box.run(sys.executable, "-c", CLIPBOARD_REQUESTOR, target, env=env)
+            require(probe.returncode == 0, f"the clipboard requestor that held the server for {target} failed: "
+                                           f"{probe.stderr.decode(errors='replace')}")
+            paused = json.loads(probe.stdout)
+            [got] = paused["paused"]
+            require(got in ((None,) if target == "STRING" else (None, text)),
+                    f"a read of {target} while the server was held got {got}")
+            require(paused["after"] == text,
+                    f"after a read of {target} while the server was held, a read of UTF8_STRING got {paused['after']}")
+            paused_reads[target] = got and got["value"]
+        clipboard_holds("the hold keeps the clipboard through a held server", "Box text")
+        run.checkpoint("a held x server leaves the clipboard with its owner", paused_reads=paused_reads)
+        run.act("key", "Escape")
+        # As the review of r12 found it: `Team ⭐` copied, all eight of its bytes on the clipboard, then a read of
+        # UTF8_STRING at CurrentTime while another client held the X server past the 2 s that the hold has to answer.
+        # The hold's check of the property it wrote for that read ran out of time, which it took for a lost
+        # connection: it let go of the clipboard and its text, and the next read had nothing. TARGETS at CurrentTime
+        # did the same, and two reads of UTF8_STRING at once, for the server's time, now and then ended the hold's
+        # thread. A wait that runs out while the server is held ends that read at most, whatever its time and however
+        # many come at once: after each, the hold's thread runs on, the same window owns the clipboard, and a read has
+        # all eight bytes.
+        star = "Team \u2b50"
+        run.mouse(run.point(TEXT_CRLF_FRAME, 80, 70), "click", 1)
+        run.act("key", "e")
+        run.editor("13f-copy-team-star")
+        run.act("key", "--delay", 20, "Tab", "End", "space", "U2B50", "ctrl+a", "ctrl+c")
+        clipboard_holds("the title team and a star, eight bytes, copied", star)
+        run.act("key", "Escape")
+        run.unchanged("the note whose title was copied with a star is not saved")
+        holder = selection_owner(clipboard)
+        starred = dict(type="UTF8_STRING", format=8, value=star)
+        held_reads = {}
+        for target, how in (("UTF8_STRING", "current"), ("TARGETS", "current"), ("UTF8_STRING", "two")):
+            case = f"{target} {'at CurrentTime' if how == 'current' else 'for the server time, twice at once'}"
+            probe = box.run(sys.executable, "-c", CLIPBOARD_REQUESTOR, target, how, env=env)
+            holds = threads_named(run.proc.pid, "easl-clipboard")
+            owner = selection_owner(clipboard)
+            read = box.run("xclip", "-o", "-selection", "clipboard", env=env)
+            require(holds == 1 and owner == holder and read.returncode == 0 and read.stdout == star.encode(),
+                    f"after a read of {case} while the server was held: {holds} hold threads, the clipboard's owner "
+                    f"{owner} where it was {holder}, and a read of it got {read.stdout!r}, exit {read.returncode}")
+            require(probe.returncode == 0, f"the clipboard requestor that held the server for {case} failed: "
+                                           f"{probe.stderr.decode(errors='replace')}")
+            paused = json.loads(probe.stdout)
+
+            def fits(got):
+                # None where the hold refused the read.
+                if target == "TARGETS":
+                    return got is None or got["type"] == "ATOM" and "UTF8_STRING" in got["value"]
+                return got in (None, starred)
+
+            require(all(map(fits, paused["paused"])),
+                    f"a read of {case} while the server was held got {paused['paused']}")
+            require(paused["after"] == starred,
+                    f"after a read of {case} while the server was held, a read of UTF8_STRING got {paused['after']}")
+            held_reads[case] = [got and got["value"] for got in paused["paused"]]
+        run.checkpoint("reads at currenttime, and two at once, while the server is held leave the clipboard as it was",
+                       owner=holder, bytes=len(star.encode()), paused_reads=held_reads)
+        # `A|B`, Ctrl+V while the clipboard's owner has stopped, then `!`: the paste lands where it was asked for, in
+        # Find's query and in the switcher's filter.
+        for name, opens, text in (("find", "slash", "F"), ("switcher", "b", "S")):
+            run.act("key", opens)
+            run.typed("AB")
+            landed = stalled_paste(f"{name}-late", text)
+            run.act("key", "--delay", 20, "Left", "ctrl+v")
+            run.typed("!")
+            landed()
+            run.act("key", "--delay", 20, "ctrl+a", "ctrl+c")
+            clipboard_holds(f"{name}'s stalled paste", f"A{text}!B")
+            run.act("key", "Escape")
+        # `A|B` in Find, Ctrl+V while the clipboard's owner has stopped, then `A` copied and Ctrl+V again at the same
+        # place: the second paste reads what was copied, not what the stopped owner brings once it goes on, while the
+        # first still waits for that, and they land in the order asked for.
+        run.act("key", "slash")
+        run.typed("AB")
+        owner, resume = clipboard_owner(clipboard, "P", "find-copied-between")
+        os.kill(owner.pid, signal.SIGSTOP)
+        run.act("key", "--delay", 20, "Left", "ctrl+v", "shift+Home", "ctrl+c", "Right", "ctrl+v")
+        time.sleep(SETTLE_S)
+        # The owner answers the first paste, then exits: the clipboard is the viewer's since the copy.
+        resume()
+        time.sleep(0.6)
+        run.act("key", "--delay", 20, "ctrl+a", "ctrl+c")
+        clipboard_holds("find's pastes around a copy land in the order asked for", "APAB")
+        run.act("key", "Escape")
+        # `abcd` in Find, a paste over its start, its end, or all of it, while the clipboard's owner has stopped, then
+        # Ctrl+A and Ctrl+V: had the first landed at once, the second would replace what it brought, and so it does once
+        # both land, `P`. Ctrl+A and Ctrl+V twice, with no key between, land one after the other, `PP`.
+        for name, keys, pasted in (("start", ["Home", "shift+Right", "shift+Right", "ctrl+v", "ctrl+a"], "P"),
+                                   ("end", ["shift+Left", "shift+Left", "ctrl+v", "ctrl+a"], "P"),
+                                   ("all", ["ctrl+a", "ctrl+v", "ctrl+a"], "P"),
+                                   ("all-twice", ["ctrl+a", "ctrl+v"], "PP")):
+            run.act("key", "slash")
+            run.typed("abcd")
+            landed = stalled_paste(f"find-over-{name}", "P")
+            run.act("key", "--delay", 20, *keys, "ctrl+v")
+            landed()
+            run.act("key", "--delay", 20, "ctrl+a", "ctrl+c")
+            clipboard_holds(f"find's waiting paste over {name}, then ctrl+a and ctrl+v", pasted)
+            run.act("key", "Escape")
+        # `abcd` in Find, a paste at its start while the clipboard's owner has stopped, then Ctrl+A, and the owner goes on
+        # before the second Ctrl+V: the selection, chosen anew over where the first paste lands, holds what it brings, as
+        # it would had that landed at once, so the second paste replaces it all, `P`, not `PP`.
+        run.act("key", "slash")
+        run.typed("abcd")
+        landed = stalled_paste("find-released-between", "P")
+        run.act("key", "--delay", 20, "Home", "ctrl+v", "ctrl+a")
+        landed()
+        run.act("key", "ctrl+v")
+        time.sleep(0.6)
+        run.act("key", "--delay", 20, "ctrl+a", "ctrl+c")
+        clipboard_holds("find's paste that lands between ctrl+a and ctrl+v, then ctrl+v", "P")
+        run.act("key", "Escape")
+        # `abc` in Find: `b` cut while another client takes the clipboard back and hands over `P` instead, so that the
+        # clipboard never takes `b`, then Ctrl+A over `ac` and Ctrl+V of that `P`. A refused Cut acts as if Ctrl+X had
+        # done nothing, so Ctrl+A selects all of `abc`, which the paste replaces: `P`, where `b` came back after it
+        # before.
+        end_owner = clipboard_taker(clipboard, "find-cut-inside-paste", "late", "P", "0")
+        run.act("key", "slash")
+        run.typed("abc")
+        # Held only until that client has taken the clipboard back from the Cut, so that its read back asks that client.
+        with read_back_waits(viewer_env):
+            run.act("key", "--delay", 20, "Left", "shift+Left", "ctrl+x", "ctrl+a")
+            clipboard_holds("the external owner has P before Paste", "P")
+            time.sleep(SETTLE_S)
+            run.act("key", "ctrl+v")
+        time.sleep(0.6)
+        end_owner()
+        run.act("key", "--delay", 20, "ctrl+a", "ctrl+c")
+        clipboard_holds("ctrl+a after a cut that the clipboard refuses selects its text too", "P")
+        run.act("key", "Escape")
+        # As the review found it: `AB` in Find, all of it selected, a paste of `P` that waits over it, then `!` typed
+        # between `A` and `B` while they still showed, which the paste took in and replaced. A waiting paste takes what
+        # it replaces away at once, and keys act as if it had landed: Home and Right go past `P`, so `!` stays, `P!`.
+        run.act("key", "slash")
+        run.typed("AB")
+        landed = stalled_paste("find-typed-inside", "P")
+        run.act("key", "--delay", 20, "ctrl+a", "ctrl+v", "Home", "Right")
+        run.typed("!")
+        landed()
+        run.act("key", "--delay", 20, "ctrl+a", "ctrl+c")
+        clipboard_holds("text typed inside what a waiting paste replaces stays", "P!")
+        run.act("key", "Escape")
+        # An empty query, and two pastes with no Ctrl+A between them: both land, `PP`, then `!` typed after them.
+        run.act("key", "slash")
+        landed = stalled_paste("find-empty-twice", "P")
+        run.act("key", "--delay", 20, "ctrl+v", "ctrl+v")
+        landed()
+        run.typed("!")
+        run.act("key", "--delay", 20, "ctrl+a", "ctrl+c")
+        clipboard_holds("two pastes into an empty query with no select all between both land", "PP!")
+        run.act("key", "Escape")
+        # As the review found each: in an empty query, a paste of `P` that waits, then Ctrl+A and `X`, which kept the
+        # paste before it, `PX`; in `AB`, a paste of `P` between the letters that waits, Ctrl+A, another paste of `P`,
+        # and `!` typed between the letters, which kept the first paste too, `PP!`; and in `AB`, all of it under a paste
+        # of `P` that waits, `!` typed between the letters, then `A` deleted, which put the paste after `!`, `!P`. Text
+        # typed over all of what a waiting paste brings replaces it, `X`, and text typed inside stays after it, `P!`.
+        # Keys act as if the paste had landed when Ctrl+V was pressed, so Home and Delete after `!` take its `P`: `!`.
+        # And as the review after found it: in `AB`, a paste of `P` that waits, then Ctrl+A, Backspace and `X`, which
+        # kept the paste, `PX`: Backspace over all of what it brings takes it too, `X`.
+        for name, start, keys, typed, after, expected in (
+                ("find-empty-all-typed-over", "", ["ctrl+v", "ctrl+a"], "X", [], "X"),
+                ("find-pastes-between-and-over-all", "AB", ["Left", "ctrl+v", "ctrl+a", "ctrl+v", "Home", "Right"],
+                 "!", [], "P!"),
+                ("find-typed-inside-then-start-deleted", "AB", ["ctrl+a", "ctrl+v", "Home", "Right"], "!",
+                 ["Home", "Delete"], "!"),
+                ("find-all-erased-then-typed", "AB", ["ctrl+v", "ctrl+a", "BackSpace"], "X", [], "X")):
+            run.act("key", "slash")
+            if start:
+                run.typed(start)
+            landed = stalled_paste(name, "P")
+            run.act("key", "--delay", 20, *keys)
+            run.typed(typed)
+            if after:
+                run.act("key", "--delay", 20, *after)
+            landed()
+            run.act("key", "--delay", 20, "ctrl+a", "ctrl+c")
+            clipboard_holds(f"{name}: what lands is as if the paste had landed at once", expected)
+            run.checkpoint(name, copied=expected)
+            run.act("key", "Escape")
+        # As the review found it: a paste of `A\r\r\nB` into Find, whose first line is `A\r`, kept `A`: the `\r` left on
+        # its own once `\r\n` became `\n` went too. Find takes `A\r`, which Ctrl+C copies.
+        clipboard_owner(clipboard, "A\r\r\nB", "find-lone-cr")
+        run.act("key", "slash")
+        run.act("key", "ctrl+v")
+        time.sleep(0.6)
+        run.act("key", "--delay", 20, "ctrl+a", "ctrl+c")
+        clipboard_holds("a paste of a, cr, cr lf and b into find keeps the lone cr", "A\r")
+        run.checkpoint("find-lone-cr", copied="A\r")
+        run.act("key", "Escape")
+        # As the review found it: `Team` in Find, then Ctrl+A, a paste of `Refusals` that waits, and Return, which chose
+        # the Team note before the paste matched anew. Return waits for the paste, then chooses the Refusals note, whose
+        # text `e` edits: `xyz`. Home fits the board again, the Refusals note selected.
+        run.act("key", "slash")
+        run.typed("Team")
+        landed = stalled_paste("find-paste-return", "Refusals")
+        run.act("key", "--delay", 20, "ctrl+a", "ctrl+v", "Return")
+        time.sleep(SETTLE_S)
+        landed()
+        run.act("key", "e")
+        run.editor("13h-find-paste-return-chose")
+        run.act("key", "--delay", 20, "ctrl+a", "ctrl+c")
+        clipboard_holds("return after a paste into find chooses from what the paste matches", "xyz")
+        run.act("key", "--delay", 20, "Escape", "Home")
+        run.look("13i-find-paste-return-fit", TEXT_REFUSALS_FRAME)
+        run.unchanged("choosing in find writes nothing")
+        # Find's query, 1,400 bytes from two pastes, all cut while the read back that would confirm the write cannot set
+        # up its connection in time: all of it comes back, though a field of one line takes at most 1 KiB of a paste.
+        clipboard_owner(clipboard, TEXT_SEVEN_HUNDRED, "find-seven-hundred")
+        run.act("key", "slash")
+        run.act("key", "--delay", 20, "ctrl+v", "ctrl+v")
+        time.sleep(0.6)
+        with read_back_waits(viewer_env):
+            run.act("key", "--delay", 20, "ctrl+a", "ctrl+x")
+            time.sleep(CUT_REFUSED_S)
+        time.sleep(SETTLE_S)
+        run.act("key", "--delay", 20, "ctrl+a", "ctrl+c")
+        clipboard_holds("a refused cut brings all of find's query back", TEXT_SEVEN_HUNDRED * 2)
+        run.act("key", "Escape")
+        run.unchanged("find writes nothing", before)
+
+        def cut_z(label):
+            """Opens the editor on `xyz`, with the caret at its end."""
+            run.mouse(run.point(TEXT_REFUSALS_FRAME, 80, 40), "click", 1)
+            run.act("key", "e")
+            run.editor(label)
+
+        def back_by(label, asked, by):
+            """Ctrl+A and Ctrl+C `by` seconds after `asked`: the cut `z` must be back by then."""
+            wait = asked + by - time.monotonic()
+            require(wait > 0, f"{label}: the check came {-wait:.2f} s late")
+            time.sleep(wait)
+            run.act("key", "--delay", 20, "ctrl+a", "ctrl+c")
+            clipboard_holds(label, "xyz")
+
+        # Each way that a Cut's write fails on X11, on its own, each cutting `z` from `xyz`. Another client takes the
+        # clipboard back and says at once that it holds no such text: `z` is back well within the 2 s that a write has.
+        cut_z("14a-refused-at-once")
+        end_refuser = clipboard_taker(clipboard, "refuser", "refuse")
+        # Held only until the refuser has taken the clipboard back from the Cut, so that its read back asks the refuser,
+        # which stays until it has surely answered: a request that reaches it as it ends is never answered.
+        with read_back_waits(viewer_env):
+            asked = time.monotonic()
+            run.act("key", "--delay", 20, "ctrl+End", "shift+Left", "ctrl+x")
+            time.sleep(0.3)
+        time.sleep(max(0, asked + 0.9 - time.monotonic()))
+        end_refuser()
+        back_by("a cut that the clipboard's owner refuses comes back at once", asked, 1.2)
+        run.act("key", "Escape")
+        # The read back cannot set up its connection: it gives up at the 2 s that a write has, long before the 4 s after
+        # which a Cut hears no more of its write, and `z` is back by then, while the setup still stalls.
+        cut_z("14b-read-back-setup-stalls")
+        with read_back_waits(viewer_env):
+            asked = time.monotonic()
+            run.act("key", "--delay", 20, "ctrl+End", "shift+Left", "ctrl+x")
+            back_by("a cut whose read back cannot set up its connection comes back at its 2 s", asked, 2.6)
+        run.act("key", "Escape")
+        # Another client takes the clipboard back and hands `z` over, but holds the X server for 2.4 s first, so that the
+        # read back's last reply, with `z`, comes past its 2 s: the write did not take in time, and `z` is back.
+        cut_z("14c-read-back-reply-late")
+        end_late = clipboard_taker(clipboard, "late-owner", "late", "z", "2.4")
+        with read_back_waits(viewer_env):
+            asked = time.monotonic()
+            run.act("key", "--delay", 20, "ctrl+End", "shift+Left", "ctrl+x")
+            time.sleep(0.3)
+        time.sleep(max(0, asked + 3.2 - time.monotonic()))
+        end_late()
+        back_by("a cut whose read back hears its text only past its 2 s comes back", asked, 3.6)
+        run.act("key", "Escape")
+        run.unchanged("the note whose letter each failed write brought back is as it was")
+
+        # `hold`: Ctrl+V, then Save, while the paste's read cannot set up its connection. The read gives up at its 4 s,
+        # and its thread ends, and the Save that waited for it is not sent, not even once the read could have gone on.
+        # Then a paste lands, and Save writes it.
+        clipboard_owner(clipboard, "pasted", "slow-paste")
+        run.mouse(run.point(TEXT_SLOW_FRAME, 50, 40), "click", 1)
+        run.act("key", "e")
+        run.editor("15-slow-paste")
+        threads = reading_threads(run.proc.pid)
+        with read_back_waits(viewer_env):
+            asked = time.monotonic()
+            run.act("key", "--delay", 20, "ctrl+End", "ctrl+v", "ctrl+Return")
+            until("the paste's read starts", run.proc, lambda: require(reading_threads(run.proc.pid) > threads, "not yet"))
+            until("the paste's read gives up", run.proc,
+                  lambda: require(reading_threads(run.proc.pid) <= threads, "not yet"))
+            gave_up = time.monotonic() - asked
+            require(gave_up <= CLIPBOARD_WAIT_S, f"the paste's read went on {gave_up:.2f} s, past its 4 s")
+            time.sleep(max(0, asked + 5.5 - time.monotonic()))
+        time.sleep(1)
+        run.unchanged("a save that waited for a paste whose read gave up sends nothing")
+        run.checkpoint("a paste whose read cannot set up its connection gives up in time", gave_up_s=round(gave_up, 2))
+        run.act("key", "ctrl+v")
+        time.sleep(0.6)
+        run.save("save the slow note once a paste lands", rows[TEXT_SLOW], opening, markdown="holdpasted")
+
+        # A note that the host holds longer than typing may make one, all cut while the read back that would confirm
+        # the write cannot set up its connection in time, then `!`: while the Cut's text may come back, `!` shows no
+        # room, and says nothing, as whether it has room is for the Cut's answer to settle. Once the text is back, after
+        # the 4 s after which a Cut hears no more of its write, `!` goes in place of all of it, as it would had the
+        # refusal come at once (r10), and Save writes `!`.
+        reads = sum(request["method"] == "object.get" for request in run.requests())
+        run.mouse(run.point(TEXT_FULL_FRAME, 50, 40), "click", 1)
+        run.act("key", "e")
+        until("the editor reads the long note whole", run.proc, lambda: require(
+            sum(request["method"] == "object.get" for request in run.requests()) > reads, "not yet"))
+        time.sleep(1)
+        run.editor("16-full-note")
+        with read_back_waits(viewer_env):
+            asked = time.monotonic()
+            run.act("key", "--delay", 20, "ctrl+a", "ctrl+x")
+            time.sleep(0.3)
+            run.typed("!")
+            time.sleep(CUT_REFUSED_S)
+        time.sleep(max(0, asked + CLIPBOARD_WAIT_S + SETTLE_S - time.monotonic()))
+        run.save("a note longer than typing makes takes ! over all of its cut text once that comes back",
+                 rows[TEXT_FULL], opening, markdown="!")
+        # The viewer's own hold on the clipboard, which has the cut note's text, takes no turns of its own while nothing
+        # is asked of it, as the viewer idled before it held anything; and the viewer quits at once with it, as no
+        # clipboard manager runs for it to hand the text over to.
+        quiet(run.proc)
+        holding = run.detail["perf"]["holding_idle"] = idle(run.proc.pid)
+        require(holding["cpu_ms"] <= calm["cpu_ms"] + IDLE_SLACK_MS
+                and holding["slices"] <= 2 * calm["slices"] + IDLE_SLACK_SLICES,
+                f"the viewer holding the clipboard idled at {holding}, against {calm} before it held it")
+        quitting = run.detail["perf"]["holding_quit_ms"] = quit_ms(run.window)
+        require(quitting < STALLED_QUIT_MS, f"quit took {quitting} ms while the viewer held the clipboard")
+        run.detail["writes"] = run.writes()
+
+    # As the review found it: `Team` cut, then the viewer quit while a clipboard manager asked for the text with
+    # MULTIPLE, naming UTF8_STRING and a property of its own in a property of pairs. The hold refused it, the manager
+    # kept nothing, and the text went with the viewer. The hold names MULTIPLE among what it offers and hands the text
+    # over in the property named: the manager keeps `Team` once the viewer has quit, cleanly and in time, and another
+    # client pastes it from the manager. As the next review found it: a manager that says it is done as soon as it is
+    # asked, while another client reads `Team` before the manager asks with MULTIPLE. The hold took that read for the
+    # hand-over and ended, and the manager kept nothing; it serves until the manager has the text itself. As the review
+    # after found it: a manager that takes the clipboard, then says some ms later that it is done. The hold ended as the
+    # clipboard was taken, the manager told a window that was gone, and Xlib ended it, with `Team`. The hold's window
+    # stays until the manager has both taken the clipboard and said that it kept the text, in either order, which it
+    # says naming the property that the hold named, not None; and the viewer still quits inside STALLED_QUIT_MS. As the
+    # review after that found it: a manager that says it is done naming None as soon as it is asked, as Plasma's does,
+    # before another client reads `Team` and it asks with MULTIPLE and takes the clipboard. The hold took None for the
+    # end of the hand-over and ended, and the manager kept nothing; None ends it no sooner, and the manager keeps `Team`.
+    for name, mode in (("text-manager", ()), ("text-manager-early", ("early",)),
+                       ("text-manager-plasma", ("plasma",))):
+        plasma = mode == ("plasma",)
+        ready = box.scratch / f"{name}.ready"
+        manager, _ = stack.enter_context(box.child(name, sys.executable, "-c", CLIPBOARD_MANAGER, ready, *mode,
+                                                   env=env))
+        until("the clipboard manager runs", manager, lambda: require(ready.exists(), "not yet"))
+        with box.child(f"notes-{name}", viewer, "--socket", box.scratch / "text.sock", "--board", board,
+                       env=env) as (proc, _):
+            run = NoteEdits(name, receipt, Window(box, display, proc), endpoint, board,
+                            lambda: [p for _, kind, p in wire.records() if kind == "request"])
+            # The wire holds what the earlier text viewers wrote too.
+            run.count = len(run.writes())
+            run.look("01-fit", TEXT_NOTE_FRAME, selected=False)
+            run.mouse(run.point(TEXT_CRLF_FRAME, 80, 70), "click", 1)
+            run.act("key", "e")
+            run.editor("02-crlf-note")
+            run.act("key", "--delay", 20, "Tab", "ctrl+a", "ctrl+x")
+            clipboard_holds("the cut title is on the clipboard", "Team")
+            time.sleep(SETTLE_S)
+            run.act("key", "Escape")
+            run.unchanged("the note whose title was cut is not saved")
+            perf = "plasma_manager_quit_ms" if plasma else "manager_quit_ms"
+            quitting = run.detail["perf"][perf] = quit_ms(run.window)
+        told = Path(f"{ready}.told")
+        until(f"{name}: the clipboard manager says it is done", manager,
+              lambda: require(told.exists() and told.read_text(), "not yet"))
+        told_in = int(told.read_text())
+        if plasma:
+            require(told_in == 0, f"{name}: the clipboard manager said it kept the text in {told_in}, not None")
+        else:
+            require(told_in != 0, f"{name}: the clipboard manager said it kept nothing")
+        saved = Path(f"{ready}.saved")
+        # An early manager asks with MULTIPLE only once its reader has the text, which may be once the viewer is gone.
+        until(f"{name}: the clipboard manager hears the answer to MULTIPLE", manager,
+              lambda: require(saved.exists(), "not yet"))
+        kept = saved.read_bytes()
+        require(kept == b"Team", f"{name}: the clipboard manager kept {kept!r} of the cut title")
+        detail = dict(quit_ms=quitting, kept=kept.decode(), told_in=told_in,
+                      order="done first, naming None" if plasma else "done first" if mode
+                      else "taken first, done 5 ms later")
+        if mode:
+            read = Path(f"{ready}.read")
+            read = read.read_bytes() if read.exists() else None
+            require(read == b"Team", f"{name}: the client that read before the manager asked got {read!r}")
+            detail.update(read_before_the_manager=read.decode())
+
+        def pasted():
+            paste = box.run("xclip", "-o", "-selection", "clipboard", env=env)
+            require(paste.returncode == 0 and paste.stdout == b"Team",
+                    f"{name}: a paste once the viewer quit brought {paste.stdout!r}, exit {paste.returncode}")
+
+        until(f"{name}: a paste from the clipboard manager", manager, pasted)
+        require(manager.poll() is None, f"{name}: the clipboard manager ended, exit {manager.returncode}")
+        require(quitting < STALLED_QUIT_MS, f"{name}: quit took {quitting} ms while handing the clipboard over")
+        run.checkpoint("the clipboard manager keeps the cut title once the viewer quits", **detail)
+        box.stop(manager)
+
+    # As the review after that found it: a clipboard manager that has stopped, which owns CLIPBOARD_MANAGER but answers
+    # nothing, held the quitting viewer for all of the 100 ms that its hold gave the hand-over, twice what a quit may
+    # take. The viewer's close gives the hold one deadline, 20 ms after it begins, past which nothing holds the viewer:
+    # it quits inside STALLED_QUIT_MS, and the text that the manager never asked for goes with it.
+    name = "text-manager-stalled"
+    ready = box.scratch / f"{name}.ready"
+    manager, _ = stack.enter_context(box.child(name, sys.executable, "-c", CLIPBOARD_MANAGER, ready, env=env))
+    until("the clipboard manager runs", manager, lambda: require(ready.exists(), "not yet"))
+    with box.child(f"notes-{name}", viewer, "--socket", box.scratch / "text.sock", "--board", board,
+                   env=env) as (proc, _):
+        run = NoteEdits(name, receipt, Window(box, display, proc), endpoint, board,
+                        lambda: [p for _, kind, p in wire.records() if kind == "request"])
+        run.count = len(run.writes())
+        run.look("01-fit", TEXT_NOTE_FRAME, selected=False)
+        run.mouse(run.point(TEXT_CRLF_FRAME, 80, 70), "click", 1)
+        run.act("key", "e")
+        run.editor("02-crlf-note")
+        run.act("key", "--delay", 20, "Tab", "ctrl+a", "ctrl+x")
+        clipboard_holds("the cut title is on the clipboard", "Team")
+        time.sleep(SETTLE_S)
+        run.act("key", "Escape")
+        run.unchanged("the note whose title was cut is not saved")
+        os.kill(manager.pid, signal.SIGSTOP)
+        try:
+            quitting = run.detail["perf"]["stalled_manager_quit_ms"] = quit_ms(run.window)
+        finally:
+            # Stopped, it would take no SIGTERM.
+            manager.kill()
+    require(quitting < STALLED_QUIT_MS, f"{name}: quit took {quitting} ms while the clipboard manager had stopped")
+    run.checkpoint("the viewer quits in time though the clipboard manager has stopped", quit_ms=quitting)
+    box.stop(manager)
+
+
 def prove_notes(box, viewer, easld, receipt, save):
     root = box.scratch / "notes-board"
     root.mkdir()
@@ -8235,6 +10806,8 @@ def prove_notes(box, viewer, easld, receipt, save):
         require(rpc(endpoint, "object.get", board=foreign, id=NOTES_LONG)["object"] == foreign_note,
                 "the foreign board's long note changed")
         run.detail["foreign"] = dict(id=NOTES_LONG, rev=foreign_note["rev"], characters=len(NOTES_FOREIGN_TEXT))
+        save()
+        prove_text_editing(box, viewer, endpoint, receipt, stack, display, env)
         save()
 
         def relay_traffic():

@@ -99,6 +99,14 @@ pub enum EditAction {
         title: Option<String>,
         markdown: Option<String>,
     },
+    /// A group's title or a shape's text, as `prop` names it, `title` or `text`: an empty one
+    /// removes it.
+    Label {
+        id: String,
+        rev: u64,
+        prop: &'static str,
+        text: String,
+    },
     Delete {
         id: String,
     },
@@ -668,13 +676,13 @@ fn edit_request(
     }
 
     #[derive(Serialize)]
-    struct Write<'a> {
+    struct Write<'a, P> {
         #[serde(flatten)]
         replay: Replay<'a>,
         id: &'a str,
         opening: &'a str,
         rev: u64,
-        props: Text<'a>,
+        props: P,
     }
 
     /// A note's props: a title of None is null, which removes it.
@@ -741,7 +749,9 @@ fn edit_request(
         step: edit.step,
     };
     let method = match edit.action {
-        EditAction::Frame { .. } | EditAction::Note { .. } => "object.update",
+        EditAction::Frame { .. } | EditAction::Note { .. } | EditAction::Label { .. } => {
+            "object.update"
+        }
         EditAction::CreateNote { .. } => "object.create",
         EditAction::Delete { .. } => "object.delete",
         EditAction::Batch { .. } => "object.batch",
@@ -793,6 +803,21 @@ fn edit_request(
                     title: title.as_deref().map(titled),
                     markdown: markdown.as_deref(),
                 },
+            },
+        ),
+        EditAction::Label {
+            id,
+            rev,
+            prop,
+            text,
+        } => encode(
+            method,
+            Write {
+                replay: params,
+                id,
+                opening,
+                rev: *rev,
+                props: HashMap::from([(*prop, titled(text))]),
             },
         ),
         EditAction::Delete { id } => encode(
@@ -865,7 +890,9 @@ fn decode_edit(reply: Reply<'_>, edit: &Edit) -> Result<EditOutcome, TransportEr
 
     let result = reply.rpc_result(EDIT_ID)?.get().as_bytes();
     match &edit.action {
-        EditAction::Frame { id, rev, .. } | EditAction::Note { id, rev, .. } => {
+        EditAction::Frame { id, rev, .. }
+        | EditAction::Note { id, rev, .. }
+        | EditAction::Label { id, rev, .. } => {
             let object = written(result)?;
             if object.id.0 != id.as_str() || object.rev.get() < *rev {
                 return Err(TransportError::InvalidReply(

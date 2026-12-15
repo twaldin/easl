@@ -1,5 +1,5 @@
 use crate::answering::{
-    Act, Answering, Draft, Keys, PasteTarget, Phase, View, byte_size, explain, typed_key,
+    Act, Answering, Draft, Keys, PasteTarget, Pasted, Phase, View, explain, typed_key,
 };
 use crate::clipboard;
 use crate::ink::{self, InkTiles, ink_mark, tiny};
@@ -9,6 +9,7 @@ use crate::palette::{
     ACCENT, BOARD, ERROR, ERROR_SURFACE, FOCUS_RING, HAIRLINE, HIGHLIGHT, INK, MUTED, OUTLINE,
     PANEL, RAISED, STALE, TILE,
 };
+use crate::text_input::{self, Composing, LINES, TextInput};
 use crate::{Launch, Source};
 #[cfg(target_os = "linux")]
 use x11rb::errors::ConnectionError;
@@ -36,7 +37,7 @@ use gpui::{
     ScrollHandle, SharedString, Subscription, Task, Window, div, prelude::*, px, rgb, rgba,
 };
 use inspector::Inspection;
-use note_editor::{NoteEditor, text_input};
+use note_editor::{NoteEditor, input_handler};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -338,29 +339,6 @@ fn editable<'a>(availability: &Availability, scene: &'a Option<Scene>) -> Option
     scene.as_ref().filter(|scene| scene.opening.is_some())
 }
 
-/// How much of a long note its field shows: at most its last characters, and of those its last
-/// lines.
-const NOTE_TAIL_CHARS: usize = 320;
-const NOTE_TAIL_LINES: usize = 6;
-
-/// The end of `note` that its field shows, and whether that leaves some out. It reads no more of
-/// the note than it shows.
-fn note_tail(note: &str) -> (&str, bool) {
-    let mut lines = 1;
-    for (count, (index, c)) in note.char_indices().rev().enumerate() {
-        if count == NOTE_TAIL_CHARS {
-            return (&note[index + c.len_utf8()..], true);
-        }
-        if c == '\n' {
-            if lines == NOTE_TAIL_LINES {
-                return (&note[index + 1..], true);
-            }
-            lines += 1;
-        }
-    }
-    (note, false)
-}
-
 /// What the keyboard does in the drawer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AnswerMode {
@@ -566,8 +544,14 @@ fn heading(title: impl IntoElement, hint: &'static str) -> Div {
         )
 }
 
-/// A dialog's filter: what is typed, or else `placeholder`.
-fn field(text: &str, placeholder: &'static str) -> Div {
+/// A dialog's filter, which has the keys: what is typed, with its caret, and what an input method
+/// is `composing` in it, or else `placeholder`.
+fn field(
+    input: &TextInput,
+    composing: Option<Composing>,
+    placeholder: &'static str,
+    cx: &Context<Viewer>,
+) -> Div {
     div()
         .h(px(32.))
         .flex_none()
@@ -579,16 +563,9 @@ fn field(text: &str, placeholder: &'static str) -> Div {
         .border_color(rgb(FOCUS_RING))
         .bg(rgb(TILE))
         .text_size(px(13.))
-        .child(
-            div()
-                .truncate()
-                .text_color(rgb(if text.is_empty() { MUTED } else { INK }))
-                .child(if text.is_empty() {
-                    placeholder.to_owned()
-                } else {
-                    text.to_owned()
-                }),
-        )
+        .relative()
+        .child(text_input::render(input, composing, true, placeholder))
+        .child(input_handler(cx))
 }
 
 /// The height of a row of a dialog's list.
@@ -1336,7 +1313,7 @@ fn drawn(object: &BoardObject, frame: Frame, zoom: f64, selected: bool) -> Div {
         }
     } else if let Some(shape) = object.shape().filter(|_| !tiny || mark.is_some()) {
         match shape.kind {
-            ShapeKind::Rect => {
+            ShapeKind::Rect | ShapeKind::Unknown => {
                 if let Some(fill) = interior(shape.fill) {
                     bounds = bounds.bg(rgb(fill));
                 }
@@ -1630,35 +1607,25 @@ impl Viewer {
     /// so a note alone can answer by mouse too.
     fn note_field(&self, ask: &Ask, draft: Option<&Draft>, cx: &Context<Self>) -> Div {
         let typing = self.answering.typing(&ask.id);
-        let note = draft.map_or("", |draft| draft.note.as_str());
-        let text = if note.is_empty() {
-            div()
-                .text_color(rgb(MUTED))
-                .child(if ask.options.is_empty() {
-                    "Type your answer"
-                } else {
-                    "Add a note (optional)"
-                })
+        let none = TextInput::new(String::new(), LINES);
+        let note = draft.map_or(&none, |draft| draft.note.input());
+        let placeholder = if ask.options.is_empty() {
+            "Type your answer"
         } else {
-            // Only its end, where typing goes: laying out the whole of a long paste on every
-            // frame would hold up the window. The answer takes all of it.
-            let (tail, cut) = note_tail(note);
-            div()
-                .flex()
-                .flex_col()
-                .children(cut.then(|| {
-                    div()
-                        .text_color(rgb(MUTED))
-                        .child(format!("… ({})", byte_size(note.len())))
-                }))
-                .child(div().child(format!("{tail}{}", if typing { "\u{258f}" } else { "" })))
+            "Add a note (optional)"
         };
+        // Only what shows around the caret: laying out the whole of a long paste on every frame
+        // would hold up the window. The answer takes all of it.
+        let composing = (typing && draft.is_some_and(|draft| !draft.busy()))
+            .then(|| self.answering.composition().composing())
+            .flatten();
+        let text = text_input::render(note, composing, typing, placeholder);
         let id = ask.id.clone();
         div()
             .px_2()
             .py_1()
             // A box to write in once it is written in, a line until then.
-            .when(typing || !note.is_empty(), |field| field.min_h(px(44.)))
+            .when(typing || note.len() != 0, |field| field.min_h(px(44.)))
             .rounded(px(6.))
             .border_1()
             .border_color(rgb(if typing { FOCUS_RING } else { HAIRLINE }))
@@ -1666,9 +1633,9 @@ impl Viewer {
             .when(!draft.is_some_and(Draft::busy), |field| {
                 field.cursor(gpui::CursorStyle::IBeam)
             })
-            .child(text.whitespace_normal())
+            .child(text)
             .when(typing && !draft.is_some_and(Draft::busy), |field| {
-                field.relative().child(text_input(cx))
+                field.relative().child(input_handler(cx))
             })
             .on_mouse_down(
                 MouseButton::Left,
@@ -1893,9 +1860,11 @@ impl Viewer {
         }));
     }
 
-    /// Ends the live link, if any, and the window's own record of its keys: resolves once its
-    /// worker has killed and reaped any relay it ran.
-    pub(crate) fn stop(&mut self, _: &mut Context<Self>) -> impl Future<Output = ()> + use<> {
+    /// Ends the live link, if any, the window's own record of its keys, and the clipboard's reads
+    /// and write: resolves once its worker has killed and reaped any relay it ran, and the
+    /// clipboard has reaped the helpers it ran and handed its text over, within its own short
+    /// time to close ([`clipboard::stop`]).
+    pub(crate) fn stop(&mut self, cx: &mut Context<Self>) -> impl Future<Output = ()> + use<> {
         // The window has closed, so no key is its, and the application quits once this ends.
         #[cfg(target_os = "linux")]
         {
@@ -1904,10 +1873,12 @@ impl Viewer {
         self.updates = None;
         self.answers = None;
         let stopped = self.live.take().map(|live| live.stopped());
+        let clipboard = clipboard::stop(cx);
         async move {
             if let Some(stopped) = stopped {
                 stopped.await;
             }
+            clipboard.await;
         }
     }
 
@@ -2172,11 +2143,33 @@ impl Viewer {
     /// ready off the UI thread too, to [`Answering::paste`], which places it in the note that
     /// asked for it. Pastes do not wait for each other: each lands where it was asked for.
     fn paste(&mut self, target: PasteTarget, cx: &mut Context<Self>) {
-        let pasted = clipboard::text(cx, target.session());
+        let pasted = clipboard::text(cx, target.session(), target.id());
         cx.spawn(async move |this, cx| {
             let pasted = pasted.await;
             let _ = this.update(cx, |viewer, cx| {
                 if viewer.answering.paste(target, pasted) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Puts `text`, which a Cut took from a field, on the clipboard off the UI thread. If the
+    /// clipboard does not take it in time, `back` hands it back to the field, where the Cut keeps
+    /// its place, else it says that the clipboard took it with None, in `window`. `back` returns
+    /// whether what shows changed.
+    pub(super) fn cut(
+        window: &Window,
+        cx: &mut Context<Self>,
+        text: String,
+        back: impl FnOnce(&mut Self, Option<String>, &mut Window, &mut Context<Self>) -> bool + 'static,
+    ) {
+        let written = clipboard::write(cx, text.clone());
+        cx.spawn_in(window, async move |this, cx| {
+            let lost = (!written.await).then_some(text);
+            let _ = this.update_in(cx, |viewer, window, cx| {
+                if back(viewer, lost, window, cx) {
                     cx.notify();
                 }
             });
@@ -2210,11 +2203,22 @@ impl Viewer {
         }
     }
 
-    /// The key last pressed opened or closed a dialog: until it comes up, its repeats do nothing.
+    /// A key opened or closed a dialog, or armed a deferred choice. Ignore it until key-up.
     fn latch_key(&mut self) {
-        self.answering.latch();
+        Self::latch_keys(
+            &mut self.answering,
+            #[cfg(target_os = "linux")]
+            &mut self.keys,
+        );
+    }
+
+    fn latch_keys(
+        answering: &mut Answering,
+        #[cfg(target_os = "linux")] keys: &mut Option<X11Keys>,
+    ) {
+        answering.latch();
         #[cfg(target_os = "linux")]
-        if let Some(keys) = &mut self.keys {
+        if let Some(keys) = keys {
             keys.latch();
         }
     }
@@ -2353,7 +2357,7 @@ impl Viewer {
         }
         if self.switcher.is_some() {
             let held = self.answering.held(&event.keystroke, held);
-            self.switcher_key(&typed, held, cx);
+            self.switcher_key(&typed, held, window, cx);
             return;
         }
         if self.find.is_some() {
@@ -2390,6 +2394,20 @@ impl Viewer {
             Act::Paste(target) => {
                 cx.stop_propagation();
                 self.paste(target, cx);
+                cx.notify();
+                return;
+            }
+            Act::Copy(text) => {
+                cx.stop_propagation();
+                clipboard::write(cx, text).detach();
+                cx.notify();
+                return;
+            }
+            Act::Cut(text, target) => {
+                cx.stop_propagation();
+                Self::cut(window, cx, text, move |viewer, lost, _, _| {
+                    viewer.answering.paste(target, lost.map(Pasted::exact))
+                });
                 cx.notify();
                 return;
             }
@@ -2511,7 +2529,7 @@ impl Viewer {
                 self.activate_ask(index, viewport);
             }
             "escape" if self.drawer => self.set_drawer(false),
-            "e" if !self.drawer && !repeats => self.edit_note(),
+            "e" if !self.drawer && !repeats => self.edit_selected(),
             "delete" | "backspace" if !self.drawer && !repeats && self.drag.is_none() => {
                 self.delete_selection();
             }
@@ -3084,9 +3102,9 @@ fn message(title: &'static str, detail: &str, failed: bool) -> Div {
 
 impl Render for Viewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Whatever ended a stretch of typing asked for this frame: a read of the clipboard for its
-        // pastes, which can never land now, stops at once.
-        if let Some(session) = self.answering.abandoned() {
+        // Whatever ended a stretch of typing, whose pastes went at once, asked for this frame: a
+        // read of the clipboard for those pastes, which can never land now, stops.
+        for session in self.answering.abandoned() {
             clipboard::abandon(session);
         }
         // Whatever left the note editor wanting a long note whole asked for this frame too: a read
@@ -3637,24 +3655,6 @@ mod tests {
             context: vec![],
             expires_at: None,
         }
-    }
-
-    #[test]
-    fn a_long_note_shows_only_its_end_and_how_long_it_is() {
-        assert_eq!(note_tail("a short\nnote"), ("a short\nnote", false));
-        let pasted = "word ".repeat(128 * 1024 / 5);
-        let (tail, cut) = note_tail(&pasted);
-        assert!(cut && pasted.ends_with(tail));
-        assert_eq!(tail.chars().count(), NOTE_TAIL_CHARS);
-        let wide = "é".repeat(NOTE_TAIL_CHARS * 2);
-        assert_eq!(note_tail(&wide).0.chars().count(), NOTE_TAIL_CHARS);
-        let lines = "a\n".repeat(20) + "é";
-        let (tail, cut) = note_tail(&lines);
-        assert!(cut && lines.ends_with(tail));
-        assert_eq!(tail.lines().count(), NOTE_TAIL_LINES);
-        assert_eq!(byte_size(100), "100 B");
-        assert_eq!(byte_size(128 * 1024), "128 KiB");
-        assert_eq!(byte_size(3 << 20), "3.0 MiB");
     }
 
     #[test]

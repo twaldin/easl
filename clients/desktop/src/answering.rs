@@ -2,6 +2,9 @@
 //! what each key does. Nothing here touches the link: the viewer sends an [`Answer`] only when the
 //! user confirms a draft, with Enter or the Answer button.
 
+use crate::text_input::{
+    self, Commit, Composition, Doc, Edit, Kept, Key, LINES, Paste, TextInput, Waiting,
+};
 use easl_desktop::{Answer, Ask, TransportError};
 use gpui::{KeyDownEvent, Keystroke, Task};
 use std::{borrow::Cow, collections::HashMap, ops::Range};
@@ -131,11 +134,14 @@ impl Draft {
         }
     }
 
-    /// Types `text` at the end of the note, unless it would take the note past [`NOTE_BYTES`]:
-    /// then nothing changes, and the draft says so.
-    fn type_text(&mut self, text: &str) {
-        if self.note.fits(text.len()) {
-            self.note.push_str(text);
+    /// Types `text` over `at`, bytes of the note that the platform names, or else over what is
+    /// selected, unless it would take the note past [`NOTE_BYTES`]: then nothing changes, and the
+    /// draft says so. While something waits, whether it had room is for the answers to settle.
+    fn type_text(&mut self, at: Option<Kept>, text: &str) {
+        // A note's line break is `\n`, as a paste's is.
+        let text = text.replace("\r\n", "\n");
+        let note = &mut self.note;
+        if note.waiting.type_text(&mut note.text, at, &text).is_some() {
             self.edited();
         } else {
             self.phase = Phase::Failed(format!(
@@ -143,6 +149,52 @@ impl Draft {
                 byte_size(NOTE_BYTES)
             ));
         }
+    }
+
+    /// Types what the platform committed, if anything: whether what shows changed.
+    fn take(&mut self, commit: Commit) -> bool {
+        match commit {
+            Commit::Kept(changed) => changed,
+            Commit::Type(at, text) => {
+                self.type_text(at, &text);
+                true
+            }
+        }
+    }
+
+    /// What a key's `edit` does to the note.
+    fn edit(&mut self, edit: Edit) {
+        let note = &mut self.note;
+        if note.waiting.edit(&mut note.text, edit) {
+            self.edited();
+        }
+    }
+
+    /// The clipboard answered `id`, if it waits in the note: a paste with `pasted`, or with
+    /// nothing; a Cut with its text, refused, or with nothing, taken. A paste, or typing, that had
+    /// no room once nothing before it waited lands nowhere, and the draft says why. What is in
+    /// `keep` follows its text. Returns whether the note or what the draft says changed.
+    fn settle(&mut self, id: u64, pasted: Option<Pasted>, keep: &mut [Kept]) -> bool {
+        let note = &mut self.note;
+        let pasted = pasted.filter(|pasted| pasted.len() != 0);
+        let Some(heard) = note.waiting.came(&mut note.text, id, pasted, keep) else {
+            return false;
+        };
+        if heard.changed {
+            self.edited();
+        }
+        if let Some(size) = &heard.refused {
+            self.phase = Phase::Failed(format!(
+                "Too long to paste: {size}. A note holds at most {}.",
+                byte_size(NOTE_BYTES)
+            ));
+        } else if heard.full {
+            self.phase = Phase::Failed(format!(
+                "The note is full: it holds at most {}.",
+                byte_size(NOTE_BYTES)
+            ));
+        }
+        heard.changed || heard.refused.is_some() || heard.full
     }
 
     pub fn picked(&self, ask: &Ask) -> Option<usize> {
@@ -186,7 +238,8 @@ impl Draft {
     /// option or a note that is more than whitespace, for the question and the opening of the
     /// board that the user answered, and not already sent. A draft whose question changed, or
     /// that an earlier reading of the board showed, is reviewed first. It reads none of the note,
-    /// so the drawer can ask on every frame.
+    /// so the drawer can ask on every frame. Whether the note is whole is
+    /// [`Answering::pasting`]'s to say.
     pub fn can_send(&self, ask: &Ask, view: View) -> bool {
         !self.busy()
             && self.review(ask, view).is_none()
@@ -225,13 +278,48 @@ pub(crate) fn byte_size(bytes: usize) -> String {
     }
 }
 
-/// A note's text, and where its words start and end: what lies between is the answer's note, and a
-/// note without words is none. Kept as the note changes, so that neither the drawer on every frame
-/// nor Enter reads the whole of a long paste, and a paste's own text is read off the UI thread
-/// ([`Pasted::new`]).
+/// An answer's note, and the pastes that wait for the clipboard to land in it and its Cuts that
+/// wait to hear whether it took their text, which stay with the draft whatever has the keys.
 #[derive(Default)]
 pub(crate) struct Note {
-    text: String,
+    text: Words,
+    waiting: Waiting<Words>,
+}
+
+impl Note {
+    pub fn input(&self) -> &TextInput {
+        &self.text.input
+    }
+
+    /// It has more than whitespace.
+    pub fn has_words(&self) -> bool {
+        self.text.words.is_some()
+    }
+
+    /// The note without its leading and trailing whitespace.
+    pub fn words(&self) -> &str {
+        let Words { input, words, .. } = &self.text;
+        words.map_or("", |(start, end)| &input.text()[start..end])
+    }
+
+    /// Ctrl+V: a paste over what is selected, which waits for the clipboard as this ID.
+    fn paste(&mut self) -> u64 {
+        self.waiting.paste(&mut self.text)
+    }
+
+    /// Ctrl+X: what is selected goes, and waits to hear whether the clipboard took it, as this ID.
+    fn cut(&mut self) -> u64 {
+        self.waiting.cut(&mut self.text)
+    }
+}
+
+/// A note's text, with its caret, and where its words start and end: what lies between is the
+/// answer's note, and a note without words is none. Kept as the note changes, so that neither the
+/// drawer on every frame nor Enter reads the whole of a long paste, and a paste's own text is read
+/// off the UI thread ([`Pasted::new`]).
+#[derive(Clone)]
+struct Words {
+    input: TextInput,
     /// The first character that is not whitespace, and the end of the last one.
     words: Option<(usize, usize)>,
     /// Whitespace runs of at least [`GAP`] bytes that pastes brought, in order. Typing never adds
@@ -239,71 +327,42 @@ pub(crate) struct Note {
     gaps: Vec<Range<usize>>,
 }
 
-impl Note {
-    pub fn as_str(&self) -> &str {
-        &self.text
-    }
-
-    /// Whether `more` bytes fit in the note after what it holds.
-    fn fits(&self, more: usize) -> bool {
-        self.text.len() + more <= NOTE_BYTES
-    }
-
-    pub fn len(&self) -> usize {
-        self.text.len()
-    }
-
-    /// It has more than whitespace.
-    pub fn has_words(&self) -> bool {
-        self.words.is_some()
-    }
-
-    /// The note without its leading and trailing whitespace.
-    pub fn words(&self) -> &str {
-        self.words.map_or("", |(start, end)| &self.text[start..end])
-    }
-
-    /// Typed text, at the end.
-    fn push_str(&mut self, text: &str) {
-        let at = self.text.len();
-        self.text.push_str(text);
-        if let Some((first, end)) = words_in(text) {
-            self.words = Some((self.words.map_or(at + first, |(start, _)| start), at + end));
+impl Default for Words {
+    fn default() -> Self {
+        Self {
+            input: TextInput::limited(String::new(), LINES, NOTE_BYTES),
+            words: None,
+            gaps: Vec::new(),
         }
     }
+}
 
-    /// Backspace: takes the last character.
-    fn pop(&mut self) -> Option<char> {
-        let c = self.text.pop()?;
-        let len = self.text.len();
-        if let Some(gap) = self.gaps.last_mut()
-            && gap.end > len
-        {
-            gap.end = len;
-            if gap.start == gap.end {
-                self.gaps.pop();
+impl Words {
+    /// The first character from `start` on that is not whitespace, past the gaps a paste brought.
+    fn first_word_start(&self, mut start: usize) -> Option<usize> {
+        let text = self.input.text();
+        let mut gaps = &self.gaps[self.gaps.partition_point(|gap| gap.end <= start)..];
+        loop {
+            let ceiling = gaps.first().map_or(text.len(), |gap| gap.start.max(start));
+            if let Some((index, _)) = text[start..ceiling]
+                .char_indices()
+                .find(|(_, c)| !c.is_whitespace())
+            {
+                return Some(start + index);
             }
+            let (gap, after) = gaps.split_first()?;
+            (start, gaps) = (gap.end, after);
         }
-        if let Some((start, end)) = self.words
-            && end > len
-        {
-            // The last word lost its last character. The first is never the one that goes, unless
-            // it was the only one.
-            self.words = (start < len)
-                .then(|| self.last_word_end(len))
-                .flatten()
-                .map(|end| (start, end));
-        }
-        Some(c)
     }
 
     /// The end of the last character before `end` that is not whitespace. The gaps a paste brought
     /// are skipped whole, so this reads at most what lies between them.
     fn last_word_end(&self, mut end: usize) -> Option<usize> {
+        let text = self.input.text();
         let mut gaps = &self.gaps[..self.gaps.partition_point(|gap| gap.start < end)];
         loop {
             let floor = gaps.last().map_or(0, |gap| gap.end.min(end));
-            if let Some((index, c)) = self.text[floor..end]
+            if let Some((index, c)) = text[floor..end]
                 .char_indices()
                 .rev()
                 .find(|(_, c)| !c.is_whitespace())
@@ -314,18 +373,59 @@ impl Note {
             (end, gaps) = (gap.start, before);
         }
     }
+}
 
-    /// A paste's text lands at `at`, a place in the note between characters.
-    fn insert(&mut self, at: usize, pasted: Pasted) {
-        let Pasted {
-            text, words, gaps, ..
-        } = pasted;
-        if self.text.is_empty() {
-            *self = Self { text, words, gaps };
-            return;
+impl Doc for Words {
+    type Paste = Pasted;
+
+    fn input(&self) -> &TextInput {
+        &self.input
+    }
+
+    fn input_mut(&mut self) -> &mut TextInput {
+        &mut self.input
+    }
+
+    /// A word that went is looked for anew from where the range was, past the gaps a paste
+    /// brought, so this reads at most what lies between them.
+    fn removed(&mut self, range: Range<usize>) {
+        let len = range.len();
+        let moved = |at: usize| {
+            if at <= range.start {
+                at
+            } else if at <= range.end {
+                range.start
+            } else {
+                at - len
+            }
+        };
+        self.gaps = std::mem::take(&mut self.gaps)
+            .into_iter()
+            .map(|gap| moved(gap.start)..moved(gap.end))
+            .filter(|gap| !gap.is_empty())
+            .collect();
+        if let Some((start, end)) = self.words {
+            let start = if start < range.start || start >= range.end {
+                Some(moved(start))
+            } else {
+                self.first_word_start(range.start)
+            };
+            let end = if end <= range.start || end > range.end {
+                Some(moved(end))
+            } else {
+                self.last_word_end(range.start)
+            };
+            self.words = start.zip(end);
         }
-        let length = text.len();
-        self.text.insert_str(at, &text);
+    }
+
+    /// What `paste` brought goes in with where its words and gaps are, which it knows; what was
+    /// typed, short, is read for its words, and brings no gap.
+    fn inserted(&mut self, at: usize, length: usize, paste: Option<&Pasted>) {
+        let (words, gaps) = match paste {
+            Some(paste) => (paste.words, paste.gaps.as_slice()),
+            None => (words_in(&self.input.text()[at..at + length]), &[][..]),
+        };
         // What follows `at` moves on by the paste's length, and a gap that `at` falls in parts
         // around it.
         let mut after = self
@@ -338,7 +438,7 @@ impl Note {
             gap.start = at;
         }
         self.gaps
-            .extend(gaps.into_iter().map(|gap| gap.start + at..gap.end + at));
+            .extend(gaps.iter().map(|gap| gap.start + at..gap.end + at));
         self.gaps.extend(
             after
                 .into_iter()
@@ -358,14 +458,12 @@ impl Note {
     }
 }
 
-/// The first character of `text` that is not whitespace, and the end of the last.
+/// Where the words of `text` start and end: its first character that is not whitespace, and the
+/// end of its last one.
 fn words_in(text: &str) -> Option<(usize, usize)> {
-    let first = text.find(|c: char| !c.is_whitespace())?;
-    let (last, c) = text
-        .char_indices()
-        .rev()
-        .find(|(_, c)| !c.is_whitespace())?;
-    Some((first, last + c.len_utf8()))
+    let start = text.find(|c: char| !c.is_whitespace())?;
+    let end = text.trim_end().len();
+    Some((start, end))
 }
 
 /// The clipboard's text, made ready to land in a note: a long paste takes a while to read through,
@@ -383,18 +481,31 @@ pub(crate) struct Pasted {
 }
 
 impl Pasted {
-    /// `text` without its `\r`, so that a Windows line break is the note's `\n`, and where its
-    /// words and its long runs of whitespace are. Text longer than a note holds is let go here,
-    /// off the UI thread, which only says that it was too long.
-    pub fn new(mut text: String) -> Self {
-        if text.contains('\r') {
-            text.retain(|c| c != '\r');
-        }
+    /// The clipboard's `text`, with each Windows line break, `\r\n`, as the note's `\n`; a `\r`
+    /// on its own stays. See [`Self::exact`].
+    pub fn new(text: String) -> Self {
+        let text = if text.contains("\r\n") {
+            text.replace("\r\n", "\n")
+        } else {
+            text
+        };
+        Self::prepare(text, text_input::normalized_line)
+    }
+
+    /// `text` as it is, as a Cut's comes back, and where its words and its long runs of
+    /// whitespace are. Text longer than a note holds is let go here, off the UI thread, which only
+    /// says that it was too long.
+    pub fn exact(text: String) -> Self {
+        Self::prepare(text, text_input::one_line)
+    }
+
+    fn prepare(text: String, first_line: fn(&str) -> &str) -> Self {
         let len = text.len();
         if len > NOTE_BYTES {
-            drop(text);
+            // A field of one line takes its start.
+            let head = first_line(&text).to_owned();
             return Self {
-                text: String::new(),
+                text: head,
                 words: None,
                 gaps: Vec::new(),
                 len,
@@ -424,10 +535,12 @@ impl Pasted {
         }
     }
 
-    /// A paste refused after reading `len` bytes, without counting any remaining text.
-    pub fn cut(len: usize) -> Self {
+    /// A paste refused after reading `len` bytes, without counting any remaining text, which
+    /// starts with `head`, as much as a field of one line takes of it ([`text_input::line_head`]).
+    #[cfg(any(target_os = "linux", test))]
+    pub fn cut(len: usize, head: String) -> Self {
         Self {
-            text: String::new(),
+            text: head,
             words: None,
             gaps: Vec::new(),
             len,
@@ -449,9 +562,31 @@ impl Pasted {
         }
     }
 
-    /// Its text: none if it was longer than a note holds.
+    /// Its text: of a paste longer than a note holds, only what a field of one line takes of its
+    /// start.
     pub fn into_text(self) -> String {
         self.text
+    }
+
+    /// The first line of clipboard text, without treating a literal CR as part of its LF.
+    pub fn into_line(mut self) -> String {
+        let len = text_input::normalized_line(&self.text).len();
+        self.text.truncate(len);
+        self.text
+    }
+}
+
+impl Paste for Pasted {
+    fn text(&self) -> &str {
+        &self.text
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn size(&self) -> String {
+        Pasted::size(self)
     }
 }
 
@@ -474,13 +609,15 @@ pub(crate) enum Keys {
     Orphaned,
 }
 
-/// The paste that the clipboard's text goes to: [`Answering::paste`] places it in the note that
-/// asked for it.
+/// The paste that the clipboard's text goes to, or the Cut whose text comes back unless the
+/// clipboard takes it: [`Answering::paste`] places it in the note that asked for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PasteTarget {
     id: u64,
-    /// The stretch of typing that asked for it.
+    /// The stretch of typing that asked for it. A paste lands only while it lasts; a Cut's text
+    /// comes back to its draft whatever has the keys.
     session: u64,
+    cut: bool,
 }
 
 impl PasteTarget {
@@ -489,16 +626,11 @@ impl PasteTarget {
     pub fn session(self) -> u64 {
         self.session
     }
-}
 
-/// A paste that waits for the clipboard, in the note that was typing when it was asked for.
-struct Paste {
-    id: u64,
-    /// The stretch of typing that asked for it. It lands only while that stretch lasts.
-    session: u64,
-    /// Where in the note its text goes: after what was there when it was asked for, and the text
-    /// of the pastes asked for before it, and before what was typed or pasted since.
-    at: usize,
+    /// The paste's ID, which its read of the clipboard is for.
+    pub fn id(self) -> u64 {
+        self.id
+    }
 }
 
 /// What a key did to the answers.
@@ -515,6 +647,11 @@ pub(crate) enum Act {
     /// Read the clipboard off the UI thread, then hand its text to [`Answering::paste`]. The
     /// note shows that it waits for it.
     Paste(PasteTarget),
+    /// Put this text, which Copy took from the note, on the clipboard.
+    Copy(String),
+    /// Put this text, which Cut took from the note, on the clipboard: unless the clipboard takes
+    /// it, it goes back to [`Answering::paste`] for this target, where it was cut from.
+    Cut(String, PasteTarget),
     /// A key that may type into the note: it goes on to the platform, which commits the text it
     /// types, if any, to [`Answering::commit_text`].
     Input,
@@ -527,11 +664,14 @@ pub(crate) struct Answering {
     keys: Keys,
     /// The last [`Keys::Compose`] session.
     sessions: u64,
-    /// The pastes that wait for the clipboard, in the order they were asked for. Those of a
-    /// stretch of typing that has ended never land.
-    pastes: Vec<Paste>,
-    /// The last paste's ID.
-    pasted: u64,
+    /// The pastes that wait for the clipboard, each in its draft's note, in the order they were
+    /// asked for, all of the stretch of typing that types into a note now, until they land: the
+    /// moment it ends, they go, even those that the clipboard answered and that wait for another
+    /// to land first ([`Self::hand`]).
+    pastes: Vec<PasteTarget>,
+    /// The stretches of typing whose pastes went, whose reads of the clipboard are to stop
+    /// ([`Self::abandoned`]).
+    ended: Vec<u64>,
     /// The key that went down last and has not come up since, as [`Keystroke::key`] names it: a
     /// press of it now repeats it. X11 reports a held key's repeats as presses of their own, and
     /// only its release tells them apart. Only the key pressed last repeats.
@@ -540,6 +680,9 @@ pub(crate) struct Answering {
     latched: bool,
     /// The view of the board as it shows now: answers started now are composed in it.
     view: View,
+    /// What an input method composes in the note that keys type into, which goes into it only
+    /// once it commits.
+    composition: Composition,
 }
 
 impl Answering {
@@ -572,7 +715,7 @@ impl Answering {
     }
 
     /// The note that keys type into, unless it is on its way: where the platform commits text.
-    pub fn typing_note(&self) -> Option<&str> {
+    pub fn typing_note(&self) -> Option<&TextInput> {
         let Keys::Compose {
             ask, typing: true, ..
         } = &self.keys
@@ -582,45 +725,150 @@ impl Answering {
         self.drafts
             .get(ask)
             .filter(|draft| !draft.busy())
-            .map(|draft| draft.note.as_str())
+            .map(|draft| draft.note.input())
+    }
+
+    /// What an input method composes in the note that keys type into.
+    pub fn composition(&self) -> &Composition {
+        &self.composition
     }
 
     /// Text the platform commits while keys type into a note that is not on its way: what a key
     /// typed, AltGr's character and the one a dead key composes with the next key among them, or
-    /// an input method's. Returns whether what shows changed.
-    pub fn commit_text(&mut self, text: &str) -> bool {
-        if text.is_empty() || text.chars().any(char::is_control) {
-            return false;
-        }
+    /// an input method's, over `range` of the note as it shows, with what an input method
+    /// composes, in UTF-16 units, if it names one, or else over what it composed, or what is
+    /// selected ([`Composition::commit`]). Returns whether what shows changed.
+    pub fn commit_text(&mut self, range: Option<Range<usize>>, text: &str) -> bool {
         let Keys::Compose {
             ask, typing: true, ..
         } = &self.keys
         else {
             return false;
         };
-        match self.drafts.get_mut(ask) {
-            Some(draft) if !draft.busy() => {
-                draft.type_text(text);
-                true
-            }
-            _ => false,
-        }
+        let Some(draft) = self.drafts.get_mut(ask).filter(|draft| !draft.busy()) else {
+            return false;
+        };
+        let commit = self.composition.commit(draft.note.input(), range, text);
+        draft.take(commit)
     }
 
-    /// A paste into `ask`'s note waits for the clipboard: the note is not whole until it lands.
-    pub fn pasting(&self, ask: &str) -> bool {
-        match &self.keys {
+    /// What an input method composes now in the note that keys type into
+    /// ([`Composition::mark`]), as AppKit counts the range it names on macOS. Returns whether what
+    /// shows changed.
+    pub fn mark_text(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        selected: Option<Range<usize>>,
+    ) -> bool {
+        let Keys::Compose {
+            ask, typing: true, ..
+        } = &self.keys
+        else {
+            return false;
+        };
+        let Some(draft) = self.drafts.get(ask).filter(|draft| !draft.busy()) else {
+            return false;
+        };
+        let relative = cfg!(target_os = "macos");
+        self.composition
+            .mark(draft.note.input(), range, text, selected, relative)
+    }
+
+    /// The input method stopped composing in the note that keys type into: what it composed stays
+    /// if `accept`, as AppKit's `unmarkText` has it, or else goes. Returns whether what shows
+    /// changed.
+    pub fn unmark_text(&mut self, accept: bool) -> bool {
+        if !accept {
+            return self.composition.unmark();
+        }
+        let Keys::Compose {
+            ask, typing: true, ..
+        } = &self.keys
+        else {
+            return self.composition.unmark();
+        };
+        let Some(draft) = self.drafts.get_mut(ask).filter(|draft| !draft.busy()) else {
+            return self.composition.unmark();
+        };
+        let commit = self.composition.accept(draft.note.input());
+        draft.take(commit)
+    }
+
+    /// A paste in the stretch of typing `session`, which types into a note now, waits for the
+    /// clipboard as `id` in its draft's note.
+    fn wait(&mut self, session: u64, id: u64) -> PasteTarget {
+        let paste = PasteTarget {
+            id,
+            session,
+            cut: false,
+        };
+        self.pastes.push(paste);
+        paste
+    }
+
+    /// The keys go to `keys`. What an input method composes goes. Should that end the stretch of
+    /// typing that types into a note, its pastes go at once, before any answer of the clipboard
+    /// can land what waited for them, and the read for them is to stop.
+    fn hand(&mut self, keys: Keys) {
+        self.composition.unmark();
+        self.keys = keys;
+        let live = match &self.keys {
             Keys::Compose {
-                ask: id,
                 typing: true,
                 session,
-            } if id == ask => self.pastes.iter().any(|paste| paste.session == *session),
-            _ => false,
-        }
+                ..
+            } => Some(*session),
+            _ => None,
+        };
+        self.forget(|paste| Some(paste.session) == live);
     }
 
-    /// Whether Enter or the Answer button would send `ask`'s draft now: it can be sent, and no
-    /// paste into its note is still to come. Cheap enough for every frame.
+    /// Lets go of the pastes that `keep` does not keep, which never land: every one of them goes
+    /// before anything lands, so that none lands on the way, then what waited for them in their
+    /// notes lands. Their stretches' reads are to stop.
+    fn forget(&mut self, keep: impl Fn(&PasteTarget) -> bool) {
+        let (kept, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pastes)
+            .into_iter()
+            .partition(|paste| keep(paste));
+        self.pastes = kept;
+        if gone.is_empty() {
+            return;
+        }
+        for paste in &gone {
+            if !self.ended.contains(&paste.session) {
+                self.ended.push(paste.session);
+            }
+        }
+        for draft in self.drafts.values_mut() {
+            for paste in &gone {
+                draft.settle(paste.id, None, &mut []);
+            }
+        }
+        self.tidy();
+    }
+
+    /// Lets go of the pastes that no note waits for any more: they landed, or never will.
+    fn tidy(&mut self) {
+        let drafts = &self.drafts;
+        self.pastes.retain(|paste| {
+            drafts
+                .values()
+                .any(|draft| draft.note.waiting.holds(paste.id))
+        });
+    }
+
+    /// Whether something waits to land in `ask`'s note, which is not whole until it does: the
+    /// text of a Cut, whatever has the keys meanwhile, or a paste of the stretch of typing that
+    /// types into the note now. A paste of a stretch that ended went with it ([`Self::hand`]).
+    pub fn pasting(&self, ask: &str) -> bool {
+        self.drafts
+            .get(ask)
+            .is_some_and(|draft| !draft.note.waiting.is_empty())
+    }
+
+    /// Whether Enter or the Answer button would send `ask`'s draft now: it can be sent, and
+    /// nothing waits to land in its note. Cheap enough for every frame.
     pub fn can_send(&self, ask: &Ask) -> bool {
         self.drafts
             .get(&ask.id)
@@ -631,15 +879,19 @@ impl Answering {
     /// What sending `ask`'s draft would write, if it can be sent: in the opening of the board
     /// that shows now, the one that it was composed or reviewed in.
     pub fn answer(&self, ask: &Ask) -> Option<Answer> {
+        if self.pasting(&ask.id) {
+            return None;
+        }
         self.drafts.get(&ask.id)?.answer(ask, self.view)
     }
 
     fn compose(&mut self, ask: &str, typing: bool) {
-        self.keys = Keys::Compose {
+        let session = self.stretch();
+        self.hand(Keys::Compose {
             ask: ask.to_owned(),
             typing,
-            session: self.stretch(),
-        };
+            session,
+        });
     }
 
     /// A new stretch of typing that no answer's shares, as the note editor's is: a read of the
@@ -695,7 +947,7 @@ impl Answering {
         if self.drafts.get(ask).is_some_and(|draft| !draft.busy()) {
             self.drafts.remove(ask);
             if self.composing(ask) {
-                self.keys = Keys::Browse;
+                self.hand(Keys::Browse);
             }
         }
     }
@@ -704,10 +956,9 @@ impl Answering {
     /// the board shows its question otherwise, or anew, since the user composed it, it sends
     /// nothing: it takes the answer as reviewed for the question as it is now, in the opening of
     /// the board that shows now, which the next Enter or click sends. A note that waits for a
-    /// paste waits to be sent too.
+    /// paste, or for a Cut's text to come back, waits to be sent too.
     pub fn confirm(&mut self, ask: &Ask) -> Act {
-        let pasting = self.pasting(&ask.id);
-        let view = self.view;
+        let (view, waits) = (self.view, self.pasting(&ask.id));
         let Some(draft) = self.drafts.get_mut(&ask.id).filter(|draft| !draft.busy()) else {
             return Act::Kept;
         };
@@ -715,7 +966,7 @@ impl Answering {
             draft.keep(ask, view);
             return Act::Changed;
         }
-        if !pasting && draft.can_send(ask, view) {
+        if !waits && draft.can_send(ask, view) {
             Act::Send(ask.id.clone())
         } else {
             Act::Kept
@@ -723,8 +974,11 @@ impl Answering {
     }
 
     /// `ask`'s answer is on its way, from the view it was composed in, and `task` waits for the
-    /// host's reply.
+    /// host's reply. What an input method composes in its note goes: it is no part of the answer.
     pub fn sending(&mut self, ask: &str, task: Task<()>) {
+        if self.typing(ask) {
+            self.composition.unmark();
+        }
         if let Some(draft) = self.drafts.get_mut(ask) {
             draft.phase = Phase::Sending;
             draft.task = Some(task);
@@ -743,7 +997,7 @@ impl Answering {
             Err(problem) => Phase::Failed(problem),
         };
         if matches!(draft.phase, Phase::Sent) && self.composing(ask) {
-            self.keys = Keys::Browse;
+            self.hand(Keys::Browse);
         }
         true
     }
@@ -753,16 +1007,18 @@ impl Answering {
         if let Keys::Compose { ask, .. } = &self.keys
             && cursor != Some(ask.as_str())
         {
-            self.keys = Keys::Browse;
+            self.hand(Keys::Browse);
         }
     }
 
     /// The drawer closed, or the user clicked a row: the keys go back to the drawer.
     pub fn release(&mut self) {
-        self.keys = Keys::Browse;
+        self.hand(Keys::Browse);
     }
 
-    pub fn leave_board(&mut self) -> Option<u64> {
+    /// The viewer leaves the board, and its drafts: the stretches of typing whose reads of the
+    /// clipboard are to stop.
+    pub fn leave_board(&mut self) -> Vec<u64> {
         self.release();
         self.drafts.clear();
         self.abandoned()
@@ -813,11 +1069,12 @@ impl Answering {
         if let Keys::Compose { ask, typing, .. } = &self.keys
             && !self.drafts.contains_key(ask)
         {
-            self.keys = if *typing {
+            let keys = if *typing {
                 Keys::Orphaned
             } else {
                 Keys::Browse
             };
+            self.hand(keys);
         }
         for draft in self.drafts.values_mut() {
             if matches!(draft.phase, Phase::Sent) && draft.view < view {
@@ -864,38 +1121,47 @@ impl Answering {
                     Act::Kept
                 };
             }
-            return match note_key(&mut draft.note, stroke) {
-                NoteKey::Edited => {
-                    draft.edited();
-                    // Backspace can take what was typed before a paste still to come, whose text
-                    // then goes where the note now ends.
-                    let end = draft.note.len();
-                    for paste in &mut self.pastes {
-                        paste.at = paste.at.min(end);
+            return match note_key(&draft.note, stroke) {
+                NoteKey::Edit(edit) => {
+                    // A key that moves ends what an input method composes, which stays out of the
+                    // note; one that erases ends it alone.
+                    if !(self.composition.unmark() && matches!(edit, Edit::Erase(_))) {
+                        draft.edit(edit);
                     }
                     Act::Changed
+                }
+                NoteKey::Kept => Act::Changed,
+                NoteKey::Copy => Act::Copy(draft.note.input().selected().to_owned()),
+                NoteKey::Cut => {
+                    // What an input method composes goes first: its place would not follow.
+                    self.composition.unmark();
+                    let text = draft.note.input().selected().to_owned();
+                    let id = draft.note.cut();
+                    draft.edited();
+                    Act::Cut(
+                        text,
+                        PasteTarget {
+                            id,
+                            session,
+                            cut: true,
+                        },
+                    )
                 }
                 NoteKey::Leave => {
                     self.compose(&id, false);
                     Act::Changed
                 }
                 NoteKey::Paste => {
-                    self.pastes.retain(|paste| paste.session == session);
-                    self.pasted += 1;
-                    self.pastes.push(Paste {
-                        id: self.pasted,
-                        session,
-                        at: draft.note.len(),
-                    });
-                    Act::Paste(PasteTarget {
-                        id: self.pasted,
-                        session,
-                    })
+                    self.composition.unmark();
+                    let paste = draft.note.paste();
+                    draft.edited();
+                    Act::Paste(self.wait(session, paste))
                 }
                 NoteKey::Send if held => Act::Kept,
                 NoteKey::Send => self.confirm(ask),
                 NoteKey::Newline => {
-                    draft.type_text("\n");
+                    self.composition.unmark();
+                    draft.type_text(None, "\n");
                     Act::Changed
                 }
                 NoteKey::Input => Act::Input,
@@ -952,62 +1218,47 @@ impl Answering {
         self.latched = false;
     }
 
-    /// The clipboard answered the paste `target` asked for, with `pasted`, or with nothing. The
-    /// text goes where the paste was asked for in its note, if the keys still type into that note
-    /// in the same stretch of typing; then the note no longer waits for it either way. Returns
-    /// whether what shows changed.
+    /// The clipboard answered the paste `target` asked for, with `pasted`, or with nothing; or it
+    /// did not take a Cut's text, `pasted`, or did. A paste's text replaces what it was asked for
+    /// over in its note if the keys still type into that note in the same stretch of typing, once
+    /// nothing that it waits for does, and a Cut's text comes back to its draft's note as long as
+    /// the draft is there, whatever has the keys. A paste of a stretch that ended went with it
+    /// ([`Self::hand`]), so it never lands. What an input method composes in the note that keys
+    /// type into stays in place of what it replaces. Returns whether what shows changed.
     pub fn paste(&mut self, target: PasteTarget, pasted: Option<Pasted>) -> bool {
-        let Some(index) = self.pastes.iter().position(|paste| paste.id == target.id) else {
-            return false;
+        let (typing, typed) = match &self.keys {
+            Keys::Compose {
+                ask,
+                typing: true,
+                session,
+            } => (*session == target.session, Some(ask.as_str())),
+            _ => (false, None),
         };
-        let paste = self.pastes.remove(index);
-        let Keys::Compose {
-            ask,
-            typing: true,
-            session,
-        } = &self.keys
-        else {
-            return false;
-        };
-        if *session != paste.session {
-            return false;
-        }
-        let Some(draft) = self.drafts.get_mut(ask).filter(|draft| !draft.busy()) else {
-            return false;
-        };
-        let Some(pasted) = pasted else {
-            return true;
-        };
-        let length = pasted.len();
-        if !draft.note.fits(length) {
-            // It lands nowhere, and the note says why.
-            draft.phase = Phase::Failed(format!(
-                "Too long to paste: {}. A note holds at most {}.",
-                pasted.size(),
-                byte_size(NOTE_BYTES)
-            ));
-            return true;
-        }
-        draft.note.insert(paste.at, pasted);
-        draft.edited();
-        // The pastes asked for after it go after its text.
-        for later in &mut self.pastes[index..] {
-            later.at += length;
-        }
-        true
+        let composition = &mut self.composition;
+        let changed = self
+            .drafts
+            .iter_mut()
+            .find(|(_, draft)| draft.note.waiting.holds(target.id))
+            .is_some_and(|(ask, draft)| {
+                // What waits for a paste into a note on its way shows nowhere.
+                let shown = target.cut || (typing && !draft.busy());
+                let composed = typed == Some(ask.as_str());
+                let mut keep = composition.held().filter(|_| composed);
+                let changed =
+                    draft.settle(target.id, pasted.filter(|_| shown), keep.as_mut_slice());
+                if composed {
+                    composition.moved(draft.note.input(), keep);
+                }
+                changed || shown
+            });
+        self.tidy();
+        changed
     }
 
-    /// The stretch of typing whose pastes wait for the clipboard, once it has ended: they never
-    /// land, and are given up, so that the read they wait for can stop at once. Each stretch is
-    /// given up once.
-    pub fn abandoned(&mut self) -> Option<u64> {
-        let session = self.pastes.first()?.session;
-        if matches!(&self.keys, Keys::Compose { typing: true, session: typing, .. } if *typing == session)
-        {
-            return None;
-        }
-        self.pastes.clear();
-        Some(session)
+    /// The stretches of typing that ended since this was last asked, whose pastes went then: the
+    /// reads of the clipboard they waited for can stop at once. Each is told of once.
+    pub fn abandoned(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.ended)
     }
 }
 
@@ -1088,8 +1339,12 @@ fn leaves_note(stroke: &Keystroke) -> bool {
 /// What a keystroke does while keys go to the note.
 #[derive(Debug, PartialEq, Eq)]
 enum NoteKey {
-    /// It changed the text.
-    Edited,
+    /// It moves the caret or the selection, or erases.
+    Edit(Edit),
+    /// Copy or Cut with nothing selected: it does nothing.
+    Kept,
+    Copy,
+    Cut,
     /// Shift+Enter: a new line.
     Newline,
     /// A key that types: the platform commits its text to [`Answering::commit_text`], a dead key's
@@ -1103,26 +1358,29 @@ enum NoteKey {
     Ignored,
 }
 
-/// What `stroke` does to `note`. Control and Command chords are never text: only paste is theirs,
-/// and the rest stay with the platform.
-fn note_key(note: &mut Note, stroke: &Keystroke) -> NoteKey {
+/// What `stroke` does to `note`. Control and Command chords are never text: only select all,
+/// copy, cut, paste, and moving or erasing a word at a time are theirs, and the rest stay with the
+/// platform.
+fn note_key(note: &Note, stroke: &Keystroke) -> NoteKey {
     let modifiers = stroke.modifiers;
-    if modifiers.control || modifiers.platform {
-        return if stroke.key == "v" && !modifiers.alt {
-            NoteKey::Paste
-        } else {
-            NoteKey::Ignored
-        };
-    }
     if leaves_note(stroke) {
         return NoteKey::Leave;
     }
-    match stroke.key.as_str() {
-        "enter" if modifiers.shift => NoteKey::Newline,
-        "enter" => NoteKey::Send,
-        "backspace" if note.pop().is_some() => NoteKey::Edited,
-        "backspace" => NoteKey::Ignored,
-        _ => match stroke.key_char.as_deref() {
+    if !(modifiers.control || modifiers.platform) && stroke.key == "enter" {
+        return if modifiers.shift {
+            NoteKey::Newline
+        } else {
+            NoteKey::Send
+        };
+    }
+    match note.input().key(stroke) {
+        Some(Key::Edit(edit)) => NoteKey::Edit(edit),
+        Some(Key::Kept) => NoteKey::Kept,
+        Some(Key::Copy) => NoteKey::Copy,
+        Some(Key::Cut) => NoteKey::Cut,
+        Some(Key::Paste) => NoteKey::Paste,
+        None if modifiers.control || modifiers.platform => NoteKey::Ignored,
+        None => match stroke.key_char.as_deref() {
             Some(text) if !text.is_empty() && !text.chars().any(char::is_control) => NoteKey::Input,
             _ => NoteKey::Ignored,
         },
@@ -1162,6 +1420,7 @@ fn closed_as(message: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::text_input::To;
     use easl_desktop::AskOption;
 
     fn option(id: &str, recommended: bool) -> AskOption {
@@ -1223,7 +1482,7 @@ mod tests {
                 let committed = stroke
                     .key_char
                     .as_deref()
-                    .is_some_and(|text| answering.commit_text(text));
+                    .is_some_and(|text| answering.commit_text(None, text));
                 act = if committed { Act::Changed } else { Act::Kept };
             }
             answering.key_up(&stroke);
@@ -1270,8 +1529,389 @@ mod tests {
                 answering.key(asks, &types(&c, &c, false), false),
                 Act::Input
             );
-            assert!(answering.commit_text(&c));
+            assert!(answering.commit_text(None, &c));
         }
+    }
+
+    /// Types `text` at the end of `note`.
+    fn append(note: &mut Note, text: &str) {
+        let end = note.input().len();
+        note.waiting
+            .type_text(&mut note.text, Some(Kept::new(end..end)), text);
+    }
+
+    fn note_text(answering: &Answering) -> &str {
+        answering.draft("obj_note").unwrap().note.input().text()
+    }
+
+    #[test]
+    fn a_note_edits_at_its_caret_and_its_waiting_pastes_follow_the_edits() {
+        let asks = [note_only()];
+        let mut answering = Answering::default();
+        answering.begin(&asks[0]);
+        type_into(&mut answering, &asks, "héllo wörld");
+        press(
+            &mut answering,
+            &asks,
+            &["home", "right", "right", "right", "right", "right"],
+        );
+        type_into(&mut answering, &asks, " big");
+        assert_eq!(note_text(&answering), "héllo big wörld");
+        // What is selected, typing replaces.
+        press(&mut answering, &asks, &["shift-end"]);
+        type_into(&mut answering, &asks, "!");
+        assert_eq!(note_text(&answering), "héllo big!");
+        // A paste replaces what was selected when it was asked for, and leaves the caret after it.
+        press(&mut answering, &asks, &["home"]);
+        let selected = ["shift-right"; 5];
+        press(&mut answering, &asks, &selected);
+        let hi = paste_target(press(&mut answering, &asks, &["ctrl-v"]));
+        assert!(answering.paste(hi, pasted("hi")));
+        type_into(&mut answering, &asks, ",");
+        assert_eq!(note_text(&answering), "hi, big!");
+        // One that waits moves with what is typed before it, and keeps the caret where it is.
+        let later = paste_target(press(&mut answering, &asks, &["ctrl-v"]));
+        press(&mut answering, &asks, &["home"]);
+        type_into(&mut answering, &asks, ">");
+        assert!(answering.paste(later, pasted("[2]")));
+        assert_eq!(note_text(&answering), ">hi,[2] big!");
+        assert_eq!(answering.typing_note().unwrap().caret(), 1);
+        // Copy takes the selection, and Cut erases it too.
+        press(
+            &mut answering,
+            &asks,
+            &[
+                "end",
+                "shift-left",
+                "shift-left",
+                "shift-left",
+                "shift-left",
+            ],
+        );
+        assert_eq!(
+            press(&mut answering, &asks, &["ctrl-c"]),
+            Act::Copy("big!".into())
+        );
+        assert_eq!(note_text(&answering), ">hi,[2] big!");
+        let Act::Cut(cut, target) = press(&mut answering, &asks, &["ctrl-x"]) else {
+            panic!("Ctrl+X cuts");
+        };
+        assert_eq!((cut.as_str(), note_text(&answering)), ("big!", ">hi,[2] "));
+        assert!(answering.paste(target, None), "the clipboard took it");
+        assert_eq!(
+            press(&mut answering, &asks, &["ctrl-c"]),
+            Act::Changed,
+            "nothing to copy"
+        );
+        // Delete takes the character after the caret, and Backspace the one before it.
+        press(
+            &mut answering,
+            &asks,
+            &["home", "delete", "end", "backspace"],
+        );
+        assert_eq!(note_text(&answering), "hi,[2]");
+        assert_eq!(
+            answering.answer(&asks[0]).unwrap().note.as_deref(),
+            Some("hi,[2]")
+        );
+    }
+
+    /// A paste over `am` in `Team` waits; Left, then `!`: `!` stays, before what the paste
+    /// replaces. With `X` selected, typing `X` then `!` types both.
+    #[test]
+    fn typing_at_the_start_of_a_waiting_paste_stays_and_retyping_a_selection_goes_past_it() {
+        let asks = [note_only()];
+        let mut answering = Answering::default();
+        answering.begin(&asks[0]);
+        type_into(&mut answering, &asks, "Team");
+        press(&mut answering, &asks, &["shift-left", "shift-left"]);
+        let paste = paste_target(press(&mut answering, &asks, &["ctrl-v"]));
+        press(&mut answering, &asks, &["left"]);
+        type_into(&mut answering, &asks, "!");
+        assert!(answering.paste(paste, pasted("X")));
+        assert_eq!(note_text(&answering), "Te!X");
+        press(&mut answering, &asks, &["end", "shift-left"]);
+        type_into(&mut answering, &asks, "X!");
+        assert_eq!(note_text(&answering), "Te!X!");
+    }
+
+    #[test]
+    fn a_delayed_replacement_keeps_the_caret_across_a_temporary_crlf() {
+        let asks = [note_only()];
+        let mut answering = Answering::default();
+        answering.begin(&asks[0]);
+        let initial = paste_target(press(&mut answering, &asks, &["ctrl-v"]));
+        assert!(answering.paste(initial, pasted("a\rX\nb")));
+        press(&mut answering, &asks, &["up", "end", "shift-left"]);
+        assert_eq!(
+            answering.draft("obj_note").unwrap().note.input().selected(),
+            "X"
+        );
+        let target = paste_target(press(&mut answering, &asks, &["ctrl-v"]));
+        assert!(answering.paste(target, pasted("Y")));
+        type_into(&mut answering, &asks, "!");
+        assert_eq!(note_text(&answering), "a\rY!\nb");
+    }
+
+    /// A Cut's text stays gone once the clipboard takes it; if the clipboard does not, it comes
+    /// back where it was cut from, as though the clipboard had refused it at once, before what was
+    /// typed after End since. Until the note hears which, Enter sends nothing.
+    #[test]
+    fn a_cut_whose_text_the_clipboard_does_not_take_comes_back() {
+        let asks = [note_only()];
+        let mut answering = Answering::default();
+        answering.begin(&asks[0]);
+        type_into(&mut answering, &asks, "keep this");
+        press(&mut answering, &asks, &["shift-left"; 4]);
+        let Act::Cut(text, cut) = press(&mut answering, &asks, &["ctrl-x"]) else {
+            panic!("Ctrl+X cuts");
+        };
+        assert_eq!((text.as_str(), note_text(&answering)), ("this", "keep "));
+        press(&mut answering, &asks, &["end"]);
+        type_into(&mut answering, &asks, "!");
+        assert!(!answering.can_send(&asks[0]));
+        assert_eq!(press(&mut answering, &asks, &["enter"]), Act::Kept);
+        assert!(answering.paste(cut, Some(Pasted::exact(text))));
+        assert_eq!(note_text(&answering), "keep this!");
+        assert!(answering.can_send(&asks[0]));
+        press(&mut answering, &asks, &["shift-left"]);
+        let Act::Cut(_, cut) = press(&mut answering, &asks, &["ctrl-x"]) else {
+            panic!("Ctrl+X cuts");
+        };
+        assert!(answering.paste(cut, None));
+        assert_eq!(note_text(&answering), "keep this");
+    }
+
+    /// `keep!`, `!` cut, then Tab to the options before the clipboard says whether it took it: the
+    /// draft waits for the Cut, so Enter sends nothing, and the Cut's text comes back to its note
+    /// though the note no longer has the keys, while a paste of the stretch of typing that ended
+    /// lands nowhere. Then Enter sends `keep!`.
+    #[test]
+    fn a_cut_stays_with_its_draft_which_waits_for_it_before_it_sends() {
+        let asks = [note_only()];
+        let mut answering = Answering::default();
+        answering.begin(&asks[0]);
+        type_into(&mut answering, &asks, "keep!");
+        let late = paste_target(press(&mut answering, &asks, &["ctrl-v"]));
+        press(&mut answering, &asks, &["shift-left"]);
+        let Act::Cut(text, cut) = press(&mut answering, &asks, &["ctrl-x"]) else {
+            panic!("Ctrl+X cuts");
+        };
+        assert_eq!(press(&mut answering, &asks, &["tab"]), Act::Changed);
+        assert!(!answering.typing("obj_note") && answering.pasting("obj_note"));
+        assert_eq!(answering.abandoned(), vec![late.session()]);
+        assert!(!answering.paste(late, pasted("late")), "the paste went");
+        assert!(!answering.can_send(&asks[0]));
+        assert_eq!(press(&mut answering, &asks, &["enter"]), Act::Kept);
+        assert!(answering.paste(cut, Some(Pasted::exact(text))));
+        assert_eq!(note_text(&answering), "keep!");
+        assert!(!answering.pasting("obj_note"));
+        assert_eq!(
+            press(&mut answering, &asks, &["enter"]),
+            Act::Send("obj_note".into())
+        );
+        assert_eq!(
+            answering.answer(&asks[0]).unwrap().note.as_deref(),
+            Some("keep!")
+        );
+    }
+
+    /// `AB`: Ctrl+V at its start while the clipboard is slow, `A` cut, and Ctrl+V again, which the
+    /// clipboard answers with `A` while the first paste still waits, after refusing the Cut's
+    /// text. What the clipboard answered shows at once, as though it had answered at once: the
+    /// refused Cut left `A` selected, and the second paste's `A` replaced it. Then Tab ends the
+    /// stretch of typing: the first paste never lands, and Enter sends `AB`, not `AAB`.
+    #[test]
+    fn pastes_of_a_stretch_that_ended_never_land_though_the_clipboard_answered_them() {
+        let asks = [note_only()];
+        let mut answering = Answering::default();
+        answering.begin(&asks[0]);
+        type_into(&mut answering, &asks, "AB");
+        press(&mut answering, &asks, &["home"]);
+        let first = paste_target(press(&mut answering, &asks, &["ctrl-v"]));
+        press(&mut answering, &asks, &["shift-right"]);
+        let Act::Cut(text, cut) = press(&mut answering, &asks, &["ctrl-x"]) else {
+            panic!("Ctrl+X cuts");
+        };
+        let second = paste_target(press(&mut answering, &asks, &["ctrl-v"]));
+        assert!(answering.paste(cut, Some(Pasted::exact(text))));
+        assert!(answering.paste(second, pasted("A")));
+        assert_eq!(note_text(&answering), "AB");
+        assert!(answering.pasting("obj_note"), "the first paste waits");
+        assert_eq!(press(&mut answering, &asks, &["tab"]), Act::Changed);
+        assert_eq!(answering.abandoned(), vec![first.session()]);
+        assert_eq!(note_text(&answering), "AB");
+        assert!(!answering.pasting("obj_note"));
+        assert!(!answering.paste(second, pasted("A")), "the paste went");
+        assert_eq!(
+            press(&mut answering, &asks, &["enter"]),
+            Act::Send("obj_note".into())
+        );
+        assert_eq!(
+            answering.answer(&asks[0]).unwrap().note.as_deref(),
+            Some("AB")
+        );
+    }
+
+    /// As above, but the clipboard answers the second paste with `A` before the Cut, which shows at
+    /// once where the Cut's text went, and the first paste after Tab ends the stretch of typing and
+    /// before the next frame asks which stretches ended: the pastes went the moment Tab ended it,
+    /// so that answer lands nothing. Once the clipboard refuses the Cut, the second paste's `A`
+    /// stands in place of the `A` it left selected. Enter sends `AB`, never `AAB`.
+    #[test]
+    fn a_paste_answered_after_its_stretch_ended_and_before_the_next_frame_drains_nothing() {
+        let asks = [note_only()];
+        let mut answering = Answering::default();
+        answering.begin(&asks[0]);
+        type_into(&mut answering, &asks, "AB");
+        press(&mut answering, &asks, &["home"]);
+        let first = paste_target(press(&mut answering, &asks, &["ctrl-v"]));
+        press(&mut answering, &asks, &["shift-right"]);
+        let Act::Cut(text, cut) = press(&mut answering, &asks, &["ctrl-x"]) else {
+            panic!("Ctrl+X cuts");
+        };
+        let second = paste_target(press(&mut answering, &asks, &["ctrl-v"]));
+        assert!(answering.paste(second, pasted("A")));
+        assert_eq!(
+            note_text(&answering),
+            "AB",
+            "what the clipboard answered shows at once"
+        );
+        assert_eq!(press(&mut answering, &asks, &["tab"]), Act::Changed);
+        assert!(answering.pasting("obj_note"), "the Cut's text still waits");
+        assert!(!answering.paste(first, pasted("A")), "the first paste went");
+        assert_eq!(note_text(&answering), "AB");
+        assert!(answering.paste(cut, Some(Pasted::exact(text))));
+        assert_eq!(note_text(&answering), "AB");
+        assert_eq!(answering.abandoned(), vec![first.session()]);
+        assert_eq!(
+            press(&mut answering, &asks, &["enter"]),
+            Act::Send("obj_note".into())
+        );
+        assert_eq!(
+            answering.answer(&asks[0]).unwrap().note.as_deref(),
+            Some("AB")
+        );
+    }
+
+    /// Nothing committed over no range, as Windows' Japanese input method commits when it cancels
+    /// a composition, deletes nothing: the note and what it selects stay. Nothing over a range
+    /// that the platform names deletes it.
+    #[test]
+    fn nothing_committed_over_no_range_deletes_nothing_in_a_note() {
+        let asks = [note_only()];
+        let mut answering = Answering::default();
+        answering.begin(&asks[0]);
+        type_into(&mut answering, &asks, "Team");
+        press(&mut answering, &asks, &["shift-left", "shift-left"]);
+        assert!(!answering.commit_text(None, ""));
+        let note = answering.draft("obj_note").unwrap().note.input();
+        assert_eq!((note.text(), note.selection()), ("Team", 2..4));
+        assert!(answering.commit_text(Some(2..4), ""));
+        assert_eq!(note_text(&answering), "Te");
+    }
+
+    /// A note full to the byte, with `Z` last, cut while the clipboard is slow, then `!`: it
+    /// shows no room while `Z` may come back, and says nothing yet. Refused, `Z` comes back
+    /// selected, and `!` goes over it, as it would had the clipboard refused it at once; with
+    /// Left first, `!` goes beside `Z`, which has no room once `Z` is back, and the note says so
+    /// then. Cuts made from right to left come back in the order of the text, whichever the
+    /// clipboard refuses first.
+    #[test]
+    fn a_cut_settles_room_in_a_full_note_and_cuts_come_back_in_order() {
+        let asks = [note_only()];
+        for (keys, last, full) in [(&[][..], '!', false), (&["left"][..], 'Z', true)] {
+            let mut answering = Answering::default();
+            answering.begin(&asks[0]);
+            let note = format!("{}Z", "x".repeat(NOTE_BYTES - 1));
+            let target = paste_target(press(&mut answering, &asks, &["ctrl-v"]));
+            assert!(answering.paste(target, pasted(&note)));
+            press(&mut answering, &asks, &["shift-left"]);
+            let Act::Cut(text, cut) = press(&mut answering, &asks, &["ctrl-x"]) else {
+                panic!("Ctrl+X cuts");
+            };
+            assert_eq!(text, "Z");
+            press(&mut answering, &asks, keys);
+            press(&mut answering, &asks, &["!"]);
+            let draft = answering.draft("obj_note").unwrap();
+            assert_eq!(draft.note.input().len(), NOTE_BYTES - 1, "no room shows");
+            assert!(!matches!(&draft.phase, Phase::Failed(_)), "nor is said yet");
+            assert!(answering.paste(cut, Some(Pasted::exact(text))));
+            let draft = answering.draft("obj_note").unwrap();
+            let ended = note_text(&answering);
+            assert_eq!(
+                (ended.len(), ended.ends_with(last)),
+                (NOTE_BYTES, true),
+                "{keys:?}"
+            );
+            assert_eq!(
+                matches!(&draft.phase, Phase::Failed(problem) if problem.starts_with("The note is full")),
+                full,
+                "{keys:?}"
+            );
+        }
+
+        for order in [[0, 1], [1, 0]] {
+            let mut answering = Answering::default();
+            answering.begin(&asks[0]);
+            type_into(&mut answering, &asks, "abc");
+            let cuts: Vec<_> = (0..2)
+                .map(|_| {
+                    press(&mut answering, &asks, &["shift-left"]);
+                    match press(&mut answering, &asks, &["ctrl-x"]) {
+                        Act::Cut(text, cut) => (text, cut),
+                        act => panic!("Ctrl+X did {act:?}"),
+                    }
+                })
+                .collect();
+            assert_eq!(note_text(&answering), "a");
+            for index in order {
+                let (text, cut) = cuts[index].clone();
+                answering.paste(cut, Some(Pasted::exact(text)));
+            }
+            assert_eq!(note_text(&answering), "abc", "{order:?}");
+        }
+    }
+
+    #[test]
+    fn sizes_read_in_bytes_kib_or_mib() {
+        assert_eq!(byte_size(100), "100 B");
+        assert_eq!(byte_size(128 * 1024), "128 KiB");
+        assert_eq!(byte_size(3 << 20), "3.0 MiB");
+    }
+
+    /// X11 stops reading a paste at the limit, and knows only that it was at least that long.
+    #[test]
+    fn a_paste_cut_at_the_limit_says_it_was_at_least_that_long_and_keeps_the_note() {
+        let cut = Pasted::cut(NOTE_BYTES + 1, String::new());
+        assert_eq!(
+            (cut.len(), cut.size()),
+            (NOTE_BYTES + 1, "at least 1.0 MiB".into())
+        );
+        assert!(cut.into_text().is_empty());
+        let whole = Pasted::new("x".repeat(NOTE_BYTES + 1));
+        assert_eq!(
+            (whole.len(), whole.size()),
+            (NOTE_BYTES + 1, "1.0 MiB".into())
+        );
+
+        let asks = [note_only()];
+        let mut answering = Answering::default();
+        answering.begin(&asks[0]);
+        type_into(&mut answering, &asks, "kept");
+        press(&mut answering, &asks, &["ctrl-a"]);
+        let target = paste_target(press(&mut answering, &asks, &["ctrl-v"]));
+        assert!(answering.paste(target, Some(Pasted::cut(NOTE_BYTES + 4096, "kept?".into()))));
+        let draft = answering.draft("obj_note").unwrap();
+        assert!(
+            matches!(&draft.phase, Phase::Failed(problem)
+                if problem == "Too long to paste: at least 1.0 MiB. A note holds at most 1.0 MiB."),
+            "the refused paste said nothing"
+        );
+        assert_eq!(
+            (draft.note.input().text(), draft.note.input().selection()),
+            ("kept", 0..4)
+        );
     }
 
     #[test]
@@ -1283,7 +1923,7 @@ mod tests {
         type_into(&mut answering, &ask, "for the first board");
         let old_paste = paste_target(press(&mut answering, &ask, &["ctrl-v"]));
 
-        assert_eq!(answering.leave_board(), Some(old_paste.session()));
+        assert_eq!(answering.leave_board(), vec![old_paste.session()]);
         ask[0].board = "brd_other".into();
         answering.install(&ask, (1, 0));
         assert_eq!(press(&mut answering, &ask, &["enter"]), Act::Pass);
@@ -1322,10 +1962,10 @@ mod tests {
         let mut draft = Draft::blank(&ask, view);
         assert_eq!(draft.answer(&ask, view), None);
         assert!(!draft.can_send(&ask, view));
-        draft.note.push_str("  \n ");
+        append(&mut draft.note, "  \n ");
         assert_eq!(draft.answer(&ask, view), None, "whitespace is not a note");
         assert!(!draft.can_send(&ask, view));
-        draft.note.push_str("  go\nnow  ");
+        append(&mut draft.note, "  go\nnow  ");
         assert!(draft.can_send(&ask, view));
         let note = Answer {
             ask: "obj_a".into(),
@@ -1398,17 +2038,10 @@ mod tests {
     }
 
     #[test]
-    fn note_keys_type_text_and_leave_chords_to_the_platform() {
-        let key = |text: &'static str| note_key(&mut Note::default(), &typed(text));
-        // Chords are never text, and only paste is the note's.
-        for chord in [
-            "ctrl-a",
-            "cmd-q",
-            "ctrl-enter",
-            "cmd-shift-n",
-            "ctrl-alt-v",
-            "ctrl-h",
-        ] {
+    fn note_keys_type_text_move_the_caret_and_leave_other_chords_to_the_platform() {
+        let key = |text: &'static str| note_key(&Note::default(), &typed(text));
+        // Chords are never text, and only the field's are the note's.
+        for chord in ["cmd-q", "ctrl-enter", "cmd-shift-n", "ctrl-alt-v", "ctrl-h"] {
             assert_eq!(key(chord), NoteKey::Ignored, "{chord}");
         }
         for paste in ["ctrl-v", "cmd-v", "ctrl-shift-v"] {
@@ -1417,14 +2050,15 @@ mod tests {
         assert_eq!(key("enter"), NoteKey::Send);
         assert_eq!(key("escape"), NoteKey::Leave);
         assert_eq!(key("tab"), NoteKey::Leave);
-        for untyped in ["up", "down", "left", "home", "f5", "delete"] {
-            assert_eq!(key(untyped), NoteKey::Ignored, "{untyped}");
+        for moves in ["up", "down", "left", "home", "delete", "ctrl-a"] {
+            assert!(matches!(key(moves), NoteKey::Edit(_)), "{moves}");
         }
+        assert_eq!(key("f5"), NoteKey::Ignored);
         // A printable key the platform gave no character for is not guessed at.
         assert_eq!(key("q"), NoteKey::Ignored);
         // A control character is not text.
         assert_eq!(
-            note_key(&mut Note::default(), &types("a", "\u{1}", false)),
+            note_key(&Note::default(), &types("a", "\u{1}", false)),
             NoteKey::Ignored
         );
 
@@ -1436,15 +2070,23 @@ mod tests {
             types("space", " ", false),
             types("é", "é", false),
         ] {
-            assert_eq!(note_key(&mut note, &stroke), NoteKey::Input);
+            assert_eq!(note_key(&note, &stroke), NoteKey::Input);
         }
-        assert!(note.as_str().is_empty());
-        assert_eq!(note_key(&mut note, &typed("shift-enter")), NoteKey::Newline);
-        note.push_str("aé");
-        assert_eq!(note_key(&mut note, &typed("backspace")), NoteKey::Edited);
-        assert_eq!(note.as_str(), "a");
-        let mut empty = Note::default();
-        assert_eq!(note_key(&mut empty, &typed("backspace")), NoteKey::Ignored);
+        assert!(note.input().text().is_empty());
+        assert_eq!(note_key(&note, &typed("shift-enter")), NoteKey::Newline);
+        append(&mut note, "aé");
+        assert_eq!(
+            note_key(&note, &typed("backspace")),
+            NoteKey::Edit(Edit::Erase(To::Left))
+        );
+        assert_eq!(
+            note_key(&note, &typed("shift-right")),
+            NoteKey::Edit(Edit::Move(To::Right, true))
+        );
+        assert_eq!(note_key(&note, &typed("ctrl-c")), NoteKey::Kept);
+        note.text.input.select(1..3);
+        assert_eq!(note_key(&note, &typed("ctrl-c")), NoteKey::Copy);
+        assert_eq!(note_key(&note, &typed("ctrl-x")), NoteKey::Cut);
     }
 
     #[test]
@@ -1460,17 +2102,17 @@ mod tests {
                 if matches!(act, Act::Pass | Act::Kept | Act::Input)
                     && let Some(text) = commits
                 {
-                    assert!(answering.commit_text(text));
+                    assert!(answering.commit_text(None, text));
                 }
             }
-            assert_eq!(answering.typing_note(), Some("@€ñ"));
+            assert_eq!(answering.typing_note().map(TextInput::text), Some("@€ñ"));
         }
         // A control character is no text the note takes.
         let asks = [note_only()];
         let mut answering = Answering::default();
         answering.begin(&asks[0]);
-        assert!(!answering.commit_text("\r"));
-        assert_eq!(answering.typing_note(), Some(""));
+        assert!(!answering.commit_text(None, "\r"));
+        assert_eq!(answering.typing_note().map(TextInput::text), Some(""));
     }
 
     /// AltGr on Windows as GPUI reports it: Ctrl and Alt down, the character it types, and, as
@@ -1538,9 +2180,12 @@ mod tests {
             let event = altgr(key, text, true);
             assert_eq!(answering.key(&asks, &typed_key(&event), false), Act::Input);
             answering.key_up(&event.keystroke);
-            assert!(answering.commit_text(text));
+            assert!(answering.commit_text(None, text));
         }
-        assert_eq!(answering.draft("obj_badge").unwrap().note.as_str(), "€@@");
+        assert_eq!(
+            answering.draft("obj_badge").unwrap().note.input().text(),
+            "€@@"
+        );
     }
 
     #[test]
@@ -1577,7 +2222,7 @@ mod tests {
         );
         assert_eq!(answering.keys(), &Keys::Orphaned);
         let draft = answering.draft("obj_badge").unwrap();
-        assert_eq!(draft.note.as_str(), "badge");
+        assert_eq!(draft.note.input().text(), "badge");
         assert!(matches!(draft.phase, Phase::Ready));
         // Esc gives the keys back to the drawer, and only `A` gives them to the badge.
         assert_eq!(press(&mut answering, &left, &["escape"]), Act::Changed);
@@ -1806,8 +2451,8 @@ mod tests {
         for key in ["a", "q", "enter", "backspace", "ctrl-v"] {
             assert_eq!(press(&mut answering, &asks, &[key]), Act::Kept, "{key}");
         }
-        assert!(!answering.commit_text("a"));
-        assert_eq!(answering.typing_note(), None);
+        assert!(!answering.commit_text(None, "a"));
+        assert!(answering.typing_note().is_none());
         // Esc leaves it; then Esc and `q` are the drawer's and the viewer's.
         assert_eq!(press(&mut answering, &asks, &["escape"]), Act::Changed);
         assert!(answering.composing("obj_note") && !answering.typing("obj_note"));
@@ -1815,7 +2460,7 @@ mod tests {
         assert_eq!(press(&mut answering, &asks, &["q"]), Act::Pass);
         let draft = answering.draft("obj_note").unwrap();
         assert!(matches!(draft.phase, Phase::Sending));
-        assert_eq!(draft.note.as_str(), "waiting");
+        assert_eq!(draft.note.input().text(), "waiting");
     }
 
     #[test]
@@ -1825,7 +2470,7 @@ mod tests {
         answering.begin(&asks[0]);
         let first = paste_target(press(&mut answering, &asks, &["ctrl-v"]));
         assert!(answering.paste(first, pasted("one ")));
-        assert_eq!(answering.draft("obj_note").unwrap().note.as_str(), "one ");
+        assert_eq!(note_text(&answering), "one ");
 
         // Esc leaves the note before the clipboard answers: the paste is dropped, and so it is
         // when the note types again, which is another stretch of typing.
@@ -1836,7 +2481,7 @@ mod tests {
         press(&mut answering, &asks, &["tab"]);
         assert!(answering.typing("obj_note"));
         assert!(!answering.paste(late, pasted("late")));
-        assert_eq!(answering.draft("obj_note").unwrap().note.as_str(), "one ");
+        assert_eq!(note_text(&answering), "one ");
 
         // Nor does one land after the highlight moves, the ask leaves, or the note is sent.
         let moved = paste_target(press(&mut answering, &asks, &["ctrl-v"]));
@@ -1871,18 +2516,15 @@ mod tests {
         assert!(answering.paste(second, pasted("[2]")));
         assert!(answering.pasting("obj_note"));
         assert!(answering.paste(first, pasted("[1]\r\n")));
-        assert_eq!(
-            answering.draft("obj_note").unwrap().note.as_str(),
-            "A[1]\n[2]B"
-        );
+        assert_eq!(note_text(&answering), "A[1]\n[2]B");
         assert!(!answering.pasting("obj_note") && answering.can_send(&asks[0]));
         assert_eq!(
             press(&mut answering, &asks, &["enter"]),
             Act::Send("obj_note".into())
         );
 
-        // Backspace can take what was typed before a paste still to come, which then lands where
-        // the note ends, before what is typed after it. A paste that brings nothing is no longer
+        // Backspace after pastes still to come takes what they bring, then what is typed before
+        // them, as it would had they landed at once. A paste that brings nothing is no longer
         // waited for.
         let mut answering = Answering::default();
         answering.begin(&asks[0]);
@@ -1891,10 +2533,11 @@ mod tests {
         let empty = paste_target(press(&mut answering, &asks, &["ctrl-v"]));
         press(&mut answering, &asks, &["backspace", "backspace"]);
         type_into(&mut answering, &asks, "c");
+        assert_eq!(note_text(&answering), "c");
         assert!(answering.paste(empty, None));
         assert!(answering.pasting("obj_note"));
         assert!(answering.paste(late, pasted("[P]")));
-        assert_eq!(answering.draft("obj_note").unwrap().note.as_str(), "[P]c");
+        assert_eq!(note_text(&answering), "ab[c");
         assert!(!answering.pasting("obj_note"));
     }
 
@@ -1923,37 +2566,50 @@ mod tests {
             seed ^= seed << 17;
             (seed % bound as u64) as usize
         };
+        let boundaries = |note: &Note| -> Vec<usize> {
+            let text = note.input().text();
+            let starts = text.char_indices().map(|(index, _)| index);
+            starts.chain([text.len()]).collect()
+        };
         for _ in 0..24 {
             let mut note = Note::default();
             for _ in 0..40 {
+                let places = boundaries(&note);
+                let (a, b) = (places[next(places.len())], places[next(places.len())]);
+                let range = a.min(b)..a.max(b);
+                let text = &mut note.text;
                 match next(3) {
-                    0 => note.push_str(&pieces[next(7)]),
+                    0 => {
+                        let typed = pieces[next(7)].replace("\r\n", "\n");
+                        let at = Some(Kept::new(range.start..range.start));
+                        note.waiting.type_text(text, at, &typed);
+                    }
+                    1 if next(2) == 0 => {
+                        let before = places.iter().rev().find(|&&at| at < range.end);
+                        let at = Some(Kept::new(before.copied().unwrap_or(0)..range.end));
+                        note.waiting.type_text(text, at, "");
+                    }
                     1 => {
-                        for _ in 0..if next(2) == 0 { 1 } else { next(3 * GAP) } {
-                            note.pop();
-                        }
+                        note.waiting.type_text(text, Some(Kept::new(range)), "");
                     }
                     _ => {
-                        let text = note.as_str();
-                        let places: Vec<_> = text
-                            .char_indices()
-                            .map(|(index, _)| index)
-                            .chain([text.len()])
-                            .collect();
-                        let at = places[next(places.len())];
-                        note.insert(at, Pasted::new(pieces[next(pieces.len())].clone()));
+                        let pasted = Pasted::new(pieces[next(pieces.len())].clone());
+                        text.input.select(range);
+                        let paste = note.waiting.paste(text);
+                        note.waiting.came(text, paste, Some(pasted), &mut []);
                     }
                 }
-                let text = note.as_str();
+                let text = note.input().text();
                 assert!(!text.contains('\r'));
                 assert_eq!(note.words(), text.trim());
                 assert_eq!(note.has_words(), !text.trim().is_empty());
                 assert!(
-                    note.gaps
+                    note.text
+                        .gaps
                         .windows(2)
                         .all(|pair| pair[0].end <= pair[1].start)
                 );
-                for gap in &note.gaps {
+                for gap in &note.text.gaps {
                     assert!(gap.start < gap.end);
                     assert!(text[gap.clone()].chars().all(char::is_whitespace));
                 }
@@ -1968,11 +2624,11 @@ mod tests {
         answering.begin(&asks[0]);
         let first = paste_target(press(&mut answering, &asks, &["ctrl-v"]));
         // While the note types in the same stretch, its pastes stand.
-        assert_eq!(answering.abandoned(), None);
+        assert!(answering.abandoned().is_empty());
         press(&mut answering, &asks, &["escape"]);
         assert!(!answering.pasting("obj_note"));
-        assert_eq!(answering.abandoned(), Some(first.session()));
-        assert_eq!(answering.abandoned(), None);
+        assert_eq!(answering.abandoned(), vec![first.session()]);
+        assert!(answering.abandoned().is_empty());
         // The next stretch's paste reads the clipboard for itself, and nothing the first brings
         // lands in it.
         press(&mut answering, &asks, &["tab"]);
@@ -1981,7 +2637,7 @@ mod tests {
         assert!(!answering.paste(first, pasted("old")));
         assert!(answering.pasting("obj_note"));
         assert!(answering.paste(next, pasted("new")));
-        assert_eq!(answering.draft("obj_note").unwrap().note.as_str(), "new");
+        assert_eq!(note_text(&answering), "new");
     }
 
     #[test]
@@ -2088,8 +2744,9 @@ mod tests {
 
     /// The review of the answer path pasted 40 MiB four times and pressed Enter: the window's
     /// thread copied all of it. A note holds at most [`NOTE_BYTES`]. A paste that would take it past
-    /// them lands nowhere, its text let go as it was read, and the draft says so; a key that would
-    /// does nothing, and says so. Enter sends the note as it stands.
+    /// them lands nowhere, its text let go as it was read but for the start of its first line that
+    /// a field of one line takes, and the draft says so; a key that would does nothing, and says
+    /// so. Enter sends the note as it stands.
     #[test]
     fn a_note_holds_at_most_its_limit_and_says_so_when_a_paste_or_a_key_would_pass_it() {
         let asks = [note_only()];
@@ -2097,13 +2754,16 @@ mod tests {
         answering.begin(&asks[0]);
         type_into(&mut answering, &asks, "kept");
         let huge = Pasted::new("a".repeat(40 << 20));
-        assert_eq!((huge.len(), huge.text.capacity()), (40 << 20, 0));
+        assert_eq!(
+            (huge.len(), huge.text.capacity()),
+            (40 << 20, crate::text_input::LINE_BYTES)
+        );
         for _ in 0..4 {
             let target = paste_target(press(&mut answering, &asks, &["ctrl-v"]));
             assert!(answering.paste(target, Some(huge.clone())));
         }
         let draft = answering.draft("obj_note").unwrap();
-        assert_eq!(draft.note.as_str(), "kept");
+        assert_eq!(draft.note.input().text(), "kept");
         assert!(
             matches!(&draft.phase, Phase::Failed(problem)
                 if problem == "Too long to paste: 40.0 MiB. A note holds at most 1.0 MiB."),
@@ -2119,12 +2779,12 @@ mod tests {
         let fill = paste_target(press(&mut answering, &asks, &["ctrl-v"]));
         assert!(answering.paste(fill, pasted(&"b".repeat(NOTE_BYTES - 4))));
         let draft = answering.draft("obj_note").unwrap();
-        assert_eq!(draft.note.len(), NOTE_BYTES);
+        assert_eq!(draft.note.input().len(), NOTE_BYTES);
         assert!(matches!(draft.phase, Phase::Ready));
         assert_eq!(press(&mut answering, &asks, &["x"]), Act::Changed);
         assert_eq!(press(&mut answering, &asks, &["shift-enter"]), Act::Changed);
         let draft = answering.draft("obj_note").unwrap();
-        assert_eq!(draft.note.len(), NOTE_BYTES);
+        assert_eq!(draft.note.input().len(), NOTE_BYTES);
         assert!(
             matches!(&draft.phase, Phase::Failed(problem) if problem.starts_with("The note is full")),
             "the refused key said nothing"
@@ -2133,7 +2793,7 @@ mod tests {
         press(&mut answering, &asks, &["backspace", "x"]);
         let note = &answering.draft("obj_note").unwrap().note;
         assert_eq!(
-            (note.len(), note.as_str().ends_with("bx")),
+            (note.input().len(), note.input().text().ends_with("bx")),
             (NOTE_BYTES, true)
         );
         assert_eq!(
@@ -2187,5 +2847,146 @@ mod tests {
             assert!(!answering.latched(&key) && answering.held(&key, false));
             answering.key_up(&key);
         }
+    }
+
+    /// As the review found it: a paste past what a note holds is refused while `Q`, a paste asked
+    /// for after it that the clipboard answered first, shows already. The note keeps `Q`, and the
+    /// draft says why the first paste did not land.
+    #[test]
+    fn a_paste_refused_after_another_landed_still_says_why() {
+        let asks = [note_only()];
+        let mut answering = Answering::default();
+        answering.begin(&asks[0]);
+        let huge = paste_target(press(&mut answering, &asks, &["ctrl-v"]));
+        let small = paste_target(press(&mut answering, &asks, &["ctrl-v"]));
+        assert!(answering.paste(small, pasted("Q")));
+        assert_eq!(
+            note_text(&answering),
+            "Q",
+            "what the clipboard answered shows at once, though the paste before it waits"
+        );
+        assert!(answering.paste(huge, pasted(&"a".repeat(NOTE_BYTES + 1))));
+        let draft = answering.draft("obj_note").unwrap();
+        assert_eq!(draft.note.input().text(), "Q");
+        assert!(
+            matches!(&draft.phase, Phase::Failed(problem)
+                if problem == "Too long to paste: 1.0 MiB. A note holds at most 1.0 MiB."),
+            "the refusal went unsaid"
+        );
+    }
+
+    /// As the review found it: `one\rX\ntwo`, cut and pasted back, lost its `\r`. A paste makes
+    /// only a Windows line break, `\r\n`, the note's `\n`; a `\r` on its own stays. A Cut's text
+    /// comes back exactly as it was.
+    #[test]
+    fn a_paste_keeps_a_lone_carriage_return_and_a_cuts_text_comes_back_exactly() {
+        assert_eq!(Pasted::new("one\rX\ntwo".into()).into_text(), "one\rX\ntwo");
+        assert_eq!(Pasted::new("a\r\nb\rc\r".into()).into_text(), "a\nb\rc\r");
+        assert_eq!(Pasted::exact("a\r\nb".into()).into_text(), "a\r\nb");
+        let asks = [note_only()];
+        let mut answering = Answering::default();
+        answering.begin(&asks[0]);
+        let target = paste_target(press(&mut answering, &asks, &["ctrl-v"]));
+        assert!(answering.paste(target, pasted("one\rX\ntwo")));
+        let Act::Cut(text, cut) = press(&mut answering, &asks, &["ctrl-a", "ctrl-x"]) else {
+            panic!("Ctrl+X cuts");
+        };
+        assert_eq!((text.as_str(), note_text(&answering)), ("one\rX\ntwo", ""));
+        // The clipboard took it, and a paste brings it back.
+        answering.paste(cut, None);
+        let target = paste_target(press(&mut answering, &asks, &["ctrl-v"]));
+        assert!(answering.paste(target, pasted(&text)));
+        assert_eq!(note_text(&answering), "one\rX\ntwo");
+    }
+
+    #[test]
+    fn a_normalized_first_line_keeps_its_literal_carriage_return() {
+        assert_eq!(Pasted::new("A\r\nB".into()).into_line(), "A");
+        assert_eq!(Pasted::new("A\r\r\nB".into()).into_line(), "A\r");
+        assert_eq!(text_input::one_line("A\r\nB"), "A");
+        assert_eq!(text_input::one_line("A\r\r\nB"), "A\r");
+
+        let oversized = format!("A\r\r\n{}", "B".repeat(NOTE_BYTES));
+        let paste = Pasted::new(oversized);
+        assert!(paste.len() > NOTE_BYTES);
+        assert_eq!(paste.into_line(), "A\r");
+    }
+
+    /// As the review found it, with a paste between: `ab` typed, Ctrl+V at its end, whose answer
+    /// is slow, then Ctrl+A and Ctrl+V over all of it, answered with `P`. The second replaced all
+    /// that the first could bring, so the first waits no more: Enter sends at once, and the
+    /// first's late answer lands nowhere.
+    #[test]
+    fn a_note_never_waits_for_a_paste_that_a_later_paste_replaced() {
+        let asks = [note_only()];
+        let mut answering = Answering::default();
+        answering.begin(&asks[0]);
+        type_into(&mut answering, &asks, "ab");
+        let stalled = paste_target(press(&mut answering, &asks, &["ctrl-v"]));
+        let paste = paste_target(press(&mut answering, &asks, &["ctrl-a", "ctrl-v"]));
+        assert!(answering.paste(paste, pasted("P")));
+        assert_eq!(note_text(&answering), "P");
+        assert!(!answering.pasting("obj_note") && answering.can_send(&asks[0]));
+        assert!(!answering.paste(stalled, pasted("late")));
+        assert_eq!(note_text(&answering), "P");
+        assert_eq!(
+            press(&mut answering, &asks, &["enter"]),
+            Act::Send("obj_note".into())
+        );
+    }
+
+    /// As the review found it (r10): a paste of a line break and then 1 MiB, more than a note
+    /// holds. A paste that long keeps only its start, its first line, which is empty here, and the
+    /// note took it as one that brought nothing, saying nothing. Too long is too long, whatever
+    /// its first line: the note says so, and stays as it was.
+    #[test]
+    fn a_paste_too_long_for_a_note_says_so_though_its_first_line_is_empty() {
+        let asks = [note_only()];
+        let mut answering = Answering::default();
+        answering.begin(&asks[0]);
+        type_into(&mut answering, &asks, "keep");
+        let target = paste_target(press(&mut answering, &asks, &["ctrl-v"]));
+        let paste = Pasted::new(format!("\n{}", "B".repeat(NOTE_BYTES)));
+        assert_eq!(paste.clone().into_line(), "");
+        assert!(answering.paste(target, Some(paste)));
+        assert_eq!(note_text(&answering), "keep");
+        let draft = answering.draft("obj_note").unwrap();
+        assert!(
+            matches!(&draft.phase, Phase::Failed(problem) if problem.starts_with("Too long to paste: 1.0 MiB"))
+        );
+    }
+
+    /// As the review found it (r10): an answer's note let go of what an input method composed, so
+    /// a commit that names part of it, as Windows' and macOS' input methods name what they
+    /// convert, went over the note's own text, and what it composed around that went. The note
+    /// keeps what is composed and shows it, a commit over part of it commits all of it, and a
+    /// paste that lands while it is composed moves it as it moves the caret. A cancel commits
+    /// nothing and leaves the note as it was.
+    #[test]
+    fn a_note_keeps_what_an_input_method_composes_until_it_commits() {
+        let asks = [note_only()];
+        let mut answering = Answering::default();
+        answering.begin(&asks[0]);
+        type_into(&mut answering, &asks, "ab");
+        assert!(answering.mark_text(None, "かな", None));
+        let draft = answering.draft("obj_note").unwrap();
+        let composition = answering.composition();
+        assert_eq!(composition.visible(draft.note.input()), "abかな");
+        assert_eq!(composition.range(draft.note.input()), Some(2..4));
+        assert!(answering.commit_text(Some(3..4), "奈"));
+        assert_eq!(note_text(&answering), "abか奈");
+        assert!(answering.composition().is_empty());
+
+        let target = paste_target(press(&mut answering, &asks, &["ctrl-v"]));
+        assert!(answering.mark_text(None, "た", None));
+        assert!(answering.paste(target, pasted("P")));
+        let draft = answering.draft("obj_note").unwrap();
+        assert_eq!(
+            answering.composition().visible(draft.note.input()),
+            "abか奈Pた"
+        );
+        assert!(answering.commit_text(None, ""));
+        assert_eq!(note_text(&answering), "abか奈P");
+        assert!(answering.composition().is_empty());
     }
 }

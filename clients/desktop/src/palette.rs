@@ -30,7 +30,7 @@ pub(crate) const HAIRLINE: u32 = gray(0x30);
 /// Group frames, the strokes and heads of shapes and arrows, and the edge of a tile without its
 /// title, which alone shows the tile is there.
 pub(crate) const OUTLINE: u32 = gray(0x73);
-/// The ring around the highlighted drawer row.
+/// The ring around the highlighted drawer row and the field that has the keys, and its caret.
 pub(crate) const FOCUS_RING: u32 = gray(0x8a);
 
 // Ink.
@@ -44,6 +44,8 @@ pub(crate) const MUTED: u32 = gray(0xa3);
 
 /// Selection, the recommended option, context that leads to a tile, and the Needs-you count.
 pub(crate) const ACCENT: u32 = 0xa4c9ff;
+/// Behind selected text in a field: the selection's accent, dimmed for its ink to read on it.
+pub(crate) const SELECTED_TEXT: u32 = 0x434e5e;
 /// What no longer matches the host: a view that no longer follows it, and an answer or a note
 /// composed for what it has since changed.
 pub(crate) const STALE: u32 = 0xffb340;
@@ -134,6 +136,8 @@ mod tests {
                 (ERROR, PANEL),
                 (ERROR, HIGHLIGHT),
                 (ERROR, ERROR_SURFACE),
+                // Selected text in a field.
+                (INK, SELECTED_TEXT),
             ]);
         for (ink, surface) in pairs {
             let ratio = contrast(ink, surface);
@@ -156,8 +160,11 @@ mod tests {
             .iter()
             .map(|&surface| (ACCENT, surface))
             .chain([(FOCUS_RING, PANEL), (FOCUS_RING, HIGHLIGHT)]);
+        // A field's caret, on the tile of the editor's fields and the panel of an answer's note.
+        let caret = [(FOCUS_RING, TILE), (FOCUS_RING, PANEL)];
         let pairs = canvas
             .chain(drawer)
+            .chain(caret)
             .chain([(ERROR, BOARD), (ERROR, ERROR_SURFACE)]);
         for (line, surface) in pairs {
             let ratio = contrast(line, surface);
