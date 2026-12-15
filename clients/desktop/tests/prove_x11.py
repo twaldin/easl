@@ -1912,7 +1912,7 @@ def prove_live(box, display, viewer, easld, endpoint, daemon, manifest, receipt)
 
         started = time.monotonic()
         # Use text without viewer shortcuts so the camera and selection stay put.
-        window.xdo("type", "--clearmodifiers", "--delay", 4, "sample text")
+        window.xdo("type", "--clearmodifiers", "--delay", 4, "fuzzy ducks")
         show("28-live-typing-read-only", moved, tile_y=final, selected=True)
         require(rpc(endpoint, "board.get", board=board) == moved, "typing changed a tile or board revision")
         live["typing_unchanged"] = True
@@ -1939,7 +1939,7 @@ def prove_live(box, display, viewer, easld, endpoint, daemon, manifest, receipt)
         rpc(endpoint, "object.get", id=tile_id, error="not_found")
         deleted = sample("delete", visible, absent=tile_id)
         last_live = show("32-live-deleted", deleted, gaps=(final,))
-        window.xdo("type", "--clearmodifiers", "--delay", 4, "deleted tile")
+        window.xdo("type", "--clearmodifiers", "--delay", 4, "fuzzy ducks")
         require(rpc(endpoint, "board.get", board=board) == deleted, "typing after deletion changed another tile")
 
         count = len(requests())
@@ -7345,7 +7345,7 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
         board_view("find-07u-space-let-go-just-before-x-a-click-selects-nothing")
         # As the review found it next: with the keyboard's return in the same queue, which GPUI reads together. `f` let go
         # 40 ms before Ctrl, after Ctrl+F opened Find, left Find taking `f` pressed again for a repeat of it, and `/` let
-        # go and pressed again 5 ms later did the same. Each acts now, and Space comes up, let go 20 ms before `a` goes
+        # go and pressed again 5 ms later did the same. Each acts now, and Space comes up, let go 20 ms before `g` goes
         # down, or just before `x` or Ctrl comes up, which left the next click dragging the board.
         refocused("keydown", "ctrl+f", "keyup", "f", "sleep", 0.04, "keyup", "ctrl")
         act("sleep", 0.4, "key", "f")
@@ -7359,9 +7359,9 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
         press("Escape")
         act("mousemove", "--window", window.id, window.width // 2, window.canvas_height // 2, "click", 1)
         board_view("find-07x-a-click-selects-the-far-note", selected=(300, 200))
-        refocused("keydown", "space", "keyup", "space", "sleep", 0.02, "key", "a")
+        refocused("keydown", "space", "keyup", "space", "sleep", 0.02, "key", "g")
         act("mousemove", "--window", window.id, 20, 20, "click", 1)
-        board_view("find-07y-space-let-go-before-a-behind-the-keyboards-return-a-click-selects-nothing")
+        board_view("find-07y-space-let-go-before-g-behind-the-keyboards-return-a-click-selects-nothing")
         act("mousemove", "--window", window.id, window.width // 2, window.canvas_height // 2, "click", 1)
         board_view("find-07z-a-click-selects-the-far-note-again", selected=(300, 200))
         refocused("keydown", "space", "keydown", "x", "keyup", "space", "keyup", "x")
@@ -11256,6 +11256,476 @@ def prove_multiselect(box, viewer, easld, receipt, save):
                 save()
 
 
+DRAW_LEFT, DRAW_RIGHT, DRAW_TILE = "obj_draw_left", "obj_draw_right", "obj_draw_tile"
+DRAW_LEFT_FRAME, DRAW_RIGHT_FRAME, DRAW_TILE_FRAME = (90, 80, 120, 96), (270, 96, 120, 96), (490, 80, 128, 112)
+DRAW_CARDS = [
+    card("obj_fit_origin", "note", (0, 0, 40, 40), 2, 1, title="Fit origin"),
+    card("obj_fit_extent", "note", (760, 480, 40, 40), 2, 1, title="Fit extent"),
+    *(card(id, "note", rect, 3, 1, title=title)
+      for id, rect, title in ((DRAW_LEFT, DRAW_LEFT_FRAME, "Keep selected"),
+                              (DRAW_RIGHT, DRAW_RIGHT_FRAME, "Attach here"),
+                              (DRAW_TILE, DRAW_TILE_FRAME, "Move me"))),
+    card(MULTI_GROUP, "group", MULTI_GROUP_FRAME, 0, 1, title="Move together", members=list(MULTI_INNER), padding=24),
+    *(card(id, "note", rect, 2, 1, title=f"Inner {id[-1].upper()}")
+      for id, rect in zip(MULTI_INNER, MULTI_INNER_FRAMES)),
+    ask("obj_draw_ask", (660, 80, 128, 120), "Keep the drawing?", [("keep", "Keep it", None)], "keep"),
+]
+
+
+def prove_draw_tools_socket(run, wire, log):
+    window = run.window
+    current = run.snapshot()
+    opening = current.get("opening")
+    require(opening, "drawing fixture has no named opening")
+
+    def layout(snapshot):
+        return {row["id"]: (row["type"], row["frame"], row["props"]) for row in snapshot["objects"]}
+
+    def advanced(label):
+        def probe():
+            after = run.snapshot()
+            require(after["opening"] == opening and after["revision"] == current["revision"] + 1,
+                    f"{label}: expected one revision after {current['revision']}, got {after['revision']}")
+            return after
+
+        after = until(label, run.proc, probe)
+        loaded = f"board.get loaded board={run.board} revision={after['revision']} "
+        until(label, run.proc, lambda: require(loaded in log.read_text(), f"viewer has not loaded {loaded}"))
+        run.detail["checkpoints"][label] = dict(writes=run.count, revision=after["revision"])
+        return after
+
+    def show(label, check):
+        return frame(window, run.receipt, f"draw-{label}", check, run.started)
+
+    def pixels(label, *samples):
+        def check(image):
+            for point, color in samples:
+                rgb = image.getpixel(point)
+                require(match(rgb, color), f"{label}: at {point} got {rgb}, expected {color}")
+            return dict(samples=samples)
+
+        return show(label, check)
+
+    def point(world):
+        return run.point(world, 0, 0)
+
+    def gesture(start, end):
+        run.mouse(point(start), "mousedown", 1)
+        run.mouse(point(end))
+
+    def shape_preview(label, rect, ellipse=False):
+        x, y, w, h = rect
+        corner, middle, edge = point((x + 4, y + 4)), point((x + w // 2, y + h // 2)), point((x + w // 2, y))
+
+        def check(image):
+            box = (*point((x - 2, y - 2)), *point((x + w + 2, y + h + 2)))
+            fill, stroke = max(image.getpixel(middle)), peak(image, edge)
+            require(COLORS["background"][0] + 2 < fill < stroke and stroke >= 48,
+                    f"{label}: no filled preview with a visible edge: {fill=}, {stroke=}")
+            require(tinted(image, box) == 0, f"{label}: preview is not neutral")
+            require(match(image.getpixel(corner), "background") == ellipse,
+                    f"{label}: preview does not have the expected corner")
+            return dict(fill=fill, stroke=stroke, neutral=True)
+
+        return show(label, check)
+
+    history = []
+
+    def placed_props(actual, expected):
+        if actual.keys() != expected.keys():
+            return False
+        for key, value in expected.items():
+            if key in ("from", "to") and "point" in value:
+                point = actual[key].get("point")
+                if actual[key].keys() != {"point"} or len(point) != 2 or any(
+                        abs(a - b) >= 0.05 for a, b in zip(point, value["point"])):
+                    return False
+            elif actual[key] != value:
+                return False
+        return True
+
+    def create(label, kind, rect, props, release=("mouseup", 1)):
+        nonlocal current
+        before = layout(current)
+        run.act(*release)
+        request = run.sent("object.create")
+        params = request["params"]
+        require(set(params) == {"board", "opening", "viewer", "step", "type", "props", "frame"}
+                and params["board"] == run.board and params["opening"] == opening and params["type"] == kind
+                and placed_props(params["props"], props) and near_frame(params["frame"], rect),
+                f"{label}: wrong create request: {request}")
+        require(isinstance(params["viewer"], str) and params["viewer"]
+                and type(params["step"]) is int and params["step"] > 0
+                and (not history or (params["viewer"] == history[-1][1]["viewer"]
+                                     and params["step"] > history[-1][1]["step"])),
+                f"{label}: invalid viewer history step: {request}")
+        current = advanced(label)
+        after = layout(current)
+        fresh = after.keys() - before.keys()
+        require(len(fresh) == 1, f"{label}: host holds {len(fresh)} new objects instead of one")
+        (id,) = fresh
+        held_kind, held_rect, held_props = after[id]
+        require(held_kind == kind and near_frame(held_rect, rect) and held_props == params["props"]
+                and (kind == "arrow" or held_rect == params["frame"])
+                and {i: row for i, row in after.items() if i != id} == before,
+                f"{label}: wrong object or unrelated change on the host: {after[id]}")
+        history.append((label, params, before, after))
+        return id
+
+    run.look("draw-ready", DRAW_LEFT_FRAME, selected=False, stale=False)
+    rect, ellipse, text = (120, 234, 108, 70), (610, 365, 100, 80), (460, 202, 172, 46)
+    run.act("key", "r")
+    run.started = time.monotonic()
+    window.drag(point((120, 234)), point((168, 260)))
+    run.look("draw-space-pans-with-rectangle-armed", translated(DRAW_LEFT_FRAME, (48, 26)), selected=False)
+    run.act("key", "Home")
+    run.look("draw-fit-restored", DRAW_LEFT_FRAME, selected=False)
+    run.unchanged("Space pans instead of drawing", current)
+    for end, label in (((122, 235), "under four pixels"), ((150, 241), "under eight world units on one axis")):
+        gesture(rect[:2], end)
+        run.act("mouseup", 1)
+        run.unchanged(label, current)
+    gesture((228, 304), rect[:2])
+    shape_preview("rectangle-before-escape", rect)
+    run.unchanged("rectangle preview", current)
+    run.act("key", "Escape", "mouseup", 1)
+    pixels("rectangle-cancelled", (point((174, 269)), "background"))
+    run.unchanged("escape during rectangle", current)
+    run.act("key", "r")
+    gesture((228, 304), rect[:2])
+    rectangle = create("rectangle", "shape", rect, dict(kind="rect", color="grey", fill="semi"))
+    run.look("draw-rectangle-selected", rect)
+
+    run.act("key", "o")
+    gesture(ellipse[:2], (710, 445))
+    shape_preview("ellipse-preview", ellipse, ellipse=True)
+    run.unchanged("ellipse preview", current)
+    ellipse_id = create("ellipse", "shape", ellipse, dict(kind="ellipse", color="grey", fill="semi"))
+
+    def editor(label, open=True):
+        def check(image):
+            require(scrimmed(window, image) == open, f"{label}: editor open expected {open}")
+            return dict(editor=open)
+
+        show(label, check)
+
+    run.act("key", "t")
+    run.mouse(point(text[:2]), "click", 1)
+    editor("empty-text-editor")
+    run.act("key", "Escape")
+    editor("empty-text-cancelled", open=False)
+    run.unchanged("escape from empty text", current)
+
+    run.act("keydown", "t")
+    try:
+        run.mouse(point(text[:2]), "click", 1)
+        editor("held-t-opens-editor")
+        time.sleep(HOLD_S)
+    finally:
+        run.act("keyup", "t")
+    run.act("key", "ctrl+Return")
+    run.unchanged("saving after held t writes nothing", current)
+    editor("held-t-empty-save-closes-editor", open=False)
+
+    run.act("key", "t")
+    gesture(text[:2], (632, 248))
+    pixels("text-box-preview", (point((545, 202)), "outline"), (point((545, 225)), "background"))
+    run.unchanged("text box preview", current)
+    run.act("mouseup", 1)
+    editor("text-editor")
+    message = "Draw a room"
+    run.act("type", "--delay", 25, message)
+    run.unchanged("typed text stays local", current)
+    create("text", "shape", text, dict(kind="text", color="grey", text=message), ("key", "ctrl+Return"))
+    run.look("draw-text-selected", text)
+
+    def arrow_preview(mid):
+        def check(image):
+            x, y = point(mid)
+            require(peak(image, (x, y)) >= 48 and tinted(image, (x - 3, y - 3, x + 4, y + 4)) == 0,
+                    "arrow preview did not paint a neutral shaft")
+            return dict(shaft=(x, y), neutral=True)
+
+        return check
+
+    for label, start, end, source, target, bounds, mid in (
+        ("free arrow", (460, 370), (540, 438), {"point": [460, 370]}, {"point": [540, 438]},
+         (460, 370, 80, 68), (500, 404)),
+        ("bound arrow", (150, 128), (330, 152), {"object": DRAW_LEFT}, {"object": DRAW_RIGHT},
+         (216, 136, 48, 0), (240, 136)),
+        ("mixed arrow", (432, 142), (330, 152), {"point": [432, 142]}, {"object": DRAW_RIGHT},
+         (396, 142, 36, 0), (414, 142)),
+        ("shape arrow", (750, 405), (660, 405), {"point": [750, 405]}, {"object": ellipse_id},
+         (716, 405, 34, 0), (733, 405)),
+    ):
+        run.act("key", "a")
+        gesture(start, end)
+        show(label.replace(" ", "-") + "-preview", arrow_preview(mid))
+        run.unchanged(label + " preview", current)
+        create(label, "arrow", bounds, {"from": source, "to": target, "route": "straight", "color": "grey"})
+
+    run.act("key", "v")
+    for action, steps, key, index in (("undo", reversed(history), "ctrl+z", 2),
+                                       ("redo", history, "ctrl+shift+z", 3)):
+        for entry in steps:
+            label = f"{action} {entry[0]}"
+            run.act("key", key)
+            run.replay(action, entry[1])
+            current = advanced(label)
+            require(layout(current) == entry[index], f"{label}: host did not restore the exact layout")
+
+    run.mouse(run.point(DRAW_LEFT_FRAME, 35, 55), "click", 1)
+    run.look("draw-select-left", DRAW_LEFT_FRAME)
+    for label, id, old, offset, delta, color, members in (
+        ("tile", DRAW_TILE, DRAW_TILE_FRAME, (28, 52), (34, 30), "body", {}),
+        ("group body", MULTI_GROUP, MULTI_GROUP_FRAME, (12, 64), (32, 25), "group",
+         dict(zip(MULTI_INNER, MULTI_INNER_FRAMES))),
+        ("shape", rectangle, rect, (34, 30), (58, 20), "panel", {}),
+    ):
+        moved = translated(old, delta)
+        x, y = (a + b for a, b in zip(old[:2], offset))
+        run.act("key", "m")
+        gesture((x, y), (x + delta[0], y + delta[1]))
+        sample = (run.point(moved, moved[2] - 10, moved[3] - 12), color)
+        member_samples = [(run.point(translated(r, delta), r[2] - 12, r[3] - 12), "body")
+                          for r in members.values()]
+        pixels(f"move-{id}-preview", sample, *member_samples)
+        run.look(f"draw-move-{id}-keeps-selection", DRAW_LEFT_FRAME)
+        run.unchanged(f"move {label} preview", current)
+        run.act("mouseup", 1)
+        step = run.update(current, id, moved)["params"]
+        before = layout(current)
+        expected = {id: moved, **{k: translated(r, delta) for k, r in members.items()}}
+        current = advanced(f"move {label}")
+        after = layout(current)
+        require(after.keys() == before.keys() and all(
+            after[k][0] == kind and after[k][2] == props
+            and (near_frame(after[k][1], expected[k]) if k in expected else after[k][1] == rect_before)
+            for k, (kind, rect_before, props) in before.items()), f"move {label}: wrong host layout")
+        run.look(f"draw-move-{id}-committed", DRAW_LEFT_FRAME)
+        pixels(f"move-{id}-committed-position", sample, *member_samples,
+               (run.point(old, 10, old[3] - 12), "background"))
+        if members:
+            for direction, key, want in (("undo", "ctrl+z", before), ("redo", "ctrl+shift+z", after)):
+                run.act("key", key)
+                run.replay(direction, step)
+                current = advanced(f"{direction} move {label}")
+                require(layout(current) == want, f"{direction} move {label}: wrong host layout")
+
+    for key in ("Escape", "v"):
+        run.act("key", "m")
+        x, y, w, _ = moved
+        gesture((x + 30, y + 30), (x + 130, y - 16))
+        sample = point((x + w + 36, y - 16))
+        pixels(f"move-before-{key}", (sample, "panel"))
+        run.act("key", key, "mouseup", 1)
+        pixels(f"move-cancelled-by-{key}", (sample, "background"))
+        run.look(f"draw-move-{key}-keeps-selection", DRAW_LEFT_FRAME)
+        run.unchanged(f"move cancelled with {key}", current)
+
+    x, y, w, h = DRAW_RIGHT_FRAME
+    delta = (44, 40)
+    refused_frame = translated(DRAW_RIGHT_FRAME, delta)
+    agent_frame = (x, y + 8, w, h)
+    wire.mute_events(True)
+    try:
+        rpc(run.endpoint, "object.update", board=run.board, id=DRAW_RIGHT, frame=dict(zip("xywh", agent_frame)))
+        agent_snapshot = run.snapshot()
+        run.act("key", "m")
+        gesture((x + 30, y + 50), (x + 30 + delta[0], y + 50 + delta[1]))
+        rejected_spot = run.point(refused_frame, w - 10, h - 12)
+        pixels("refused-move-preview", (rejected_spot, "body"))
+        trace_start = len(wire.records())
+        run.act("mouseup", 1)
+        refused = run.update(current, DRAW_RIGHT, refused_frame)
+
+        def conflict():
+            replies = [p for _, kind, p in wire.records()[trace_start:] if kind == "reply" and p["id"] == refused["id"]]
+            require(replies and replies[0].get("ok") is False and replies[0]["error"]["code"] == "conflict",
+                    f"expected a stale Move refusal, got {replies}")
+            return dict(replies[0]["error"])
+
+        run.detail["refused_move"] = until("stale Move refused", run.proc, conflict)
+        current = advanced("refused move refreshed the agent's edit")
+        run.unchanged("host kept the agent's position after refusing Move", agent_snapshot)
+    finally:
+        wire.mute_events(False)
+    run.mouse(run.point(agent_frame, 30, 50), "click", 1)
+    run.look("draw-refused-move-still-armed", DRAW_LEFT_FRAME)
+    armed = pixels("refused-move-while-armed", (rejected_spot, "background"),
+                   (run.point(agent_frame, w - 10, h - 12), "body"))
+    hint = (0, window.canvas_height + 23, window.width, window.height)
+    run.act("key", "v")
+    run.mouse(run.point(agent_frame, 30, 50), "click", 1)
+    disarmed = run.look("draw-refused-move-disarmed", agent_frame)
+    require(identical(disarmed.crop(hint), armed.crop(hint)), "Move hint hid the refusal while Move was armed")
+    run.detail["refused_move"]["notice_visible_while_armed"] = True
+    run.unchanged("refusal notice survives disarming Move", current)
+
+    drawer = Answering(run.receipt, "draw-ask", window, run.proc, run.endpoint, run.board, run.requests)
+    drawer.keys("h")
+    drawer.look("drawer-open", 1)
+    drawer.keys("a")
+    drawer.look("a-composes-answer", 1, picked=0)
+    drawer.keys("Escape")
+    drawer.look("escape-drops-answer", 1, picked=-1)
+    drawer.keys("h")
+    run.unchanged("drawer A writes nothing", current)
+
+    run.act("key", "t")
+    run.mouse(point(text[:2]), "click", 1)
+    editor("text-before-disconnect")
+    run.act("type", "--delay", 25, "Discard this")
+    run.unchanged("offline draft still local", current)
+    run.started = time.monotonic()
+    wire.disconnect()
+    show("disconnected", lambda image: footer(window, image, stale=True))
+    editor("text-discarded-on-disconnect", open=False)
+    run.unchanged("offline before retry", current)
+    run.act("key", "o")
+    gesture((610, 290), (706, 344))
+    run.act("mouseup", 1)
+    pixels("no-ellipse-while-disconnected", (point((680, 328)), "background"))
+    run.unchanged("cannot draw while disconnected", current)
+    require({n for n, kind, _ in wire.records() if kind == "request"} == {1}, "viewer retried by itself")
+    run.act("key", "r")
+    show("retried", lambda image: footer(window, image))
+    gesture((640, 290), (712, 344))
+
+    def retry_marquee(image):
+        require(peak(image, point((676, 290))) >= 150, "Retry armed Rectangle instead of leaving the Select marquee")
+        return dict(select_marquee=True)
+
+    show("retry-drag-marquee-not-rectangle", retry_marquee)
+    run.act("mouseup", 1)
+    run.unchanged("r retries rather than drawing", current)
+    retried = [(n, p["method"]) for n, kind, p in wire.records() if n > 1 and kind == "request"]
+    require(retried == [(2, "events.subscribe"), (2, "board.get")], f"wrong traffic on retry: {retried}")
+
+    rect = (640, 290, 72, 54)
+    run.act("key", "r")
+    gesture(rect[:2], (712, 344))
+    shape_preview("rectangle-before-close", rect)
+    rpc(run.endpoint, "board.close", board=run.board)
+    show("host-closed", lambda image: footer(window, image, stale=True))
+    pixels("host-closed-preview-gone-before-mouseup", (point((680, 321)), "background"))
+    run.act("mouseup", 1, "key", "r")
+    gesture(rect[:2], (712, 344))
+    run.act("mouseup", 1)
+    pixels("closed-board-has-no-drawing", (point((680, 321)), "background"))
+    run.unchanged("closure cancels a preview and blocks drawing")
+    rpc(run.endpoint, "board.open", root=current["root"])
+    show("host-reopened", lambda image: footer(window, image))
+    reopened = run.snapshot()
+    require(reopened["opening"] != opening and layout(reopened) == layout(current),
+            "closing and reopening changed the board")
+
+    other = Path(current["root"]).parent / "draw-other"
+    other.mkdir()
+    other_board = rpc(run.endpoint, "board.open", root=str(other))["board"]
+    run.act("key", "r")
+    gesture(rect[:2], (712, 344))
+    shape_preview("rectangle-before-switch", rect)
+    run.act("key", "b")
+    run.act("type", "--delay", 20, other.name)
+    run.act("key", "Return")
+    until("switch with a drawing in progress", run.proc,
+          lambda: require(f"board.get loaded board={other_board} " in log.read_text(), "other board not loaded"))
+    run.act("mouseup", 1)
+    run.unchanged("switch cancels a preview", reopened)
+    require(not rpc(run.endpoint, "board.get", board=other_board)["objects"], "switch drew on the other board")
+
+
+def prove_draw_tools(box, viewer, easld, receipt, save):
+    root = box.scratch / "draw-board"
+    root.mkdir()
+    board = seed(box.home, root, DRAW_CARDS)
+    box.identities[board] = "<draw-board>"
+    endpoint, proxy = (box.scratch / name for name in ("draw-host.sock", "draw.sock"))
+    with ExitStack() as stack:
+        stack.enter_context(box.daemon("draw-easld", easld, endpoint))
+        require(rpc(endpoint, "system.ping") == {"version": 2, "app": "easl"}, "expected easld API v2")
+        require(rpc(endpoint, "board.open", root=str(root))["board"] == board, "easld did not open the drawing fixture")
+        display, env = software_display(box, stack)
+        wire = LiveWire(proxy, endpoint).start(box, stack)
+        with box.child("draw-viewer", viewer, "--socket", proxy, "--board", board, env=env) as (proc, log):
+            run = CanvasEdits("socket", receipt, Window(box, display, proc), endpoint, board,
+                              lambda: [p for _, kind, p in wire.records() if kind == "request"], section="draw_tools")
+            try:
+                prove_draw_tools_socket(run, wire, log)
+                run.window.quit()
+            finally:
+                writes = run.detail["writes"] = run.writes()
+                ids = {req["id"] for req in writes}
+                run.detail["replies"] = [p for _, kind, p in wire.records() if kind == "reply" and p["id"] in ids]
+                save()
+
+        captured = box.scratch / "draw-reply.ndjson"
+        captured.write_text(json.dumps(dict(id="easl-viewer-board", ok=True, result=run.snapshot())) + "\n",
+                            encoding="utf-8")
+        with box.child("draw-capture", viewer, "--reply", captured, "--board", board, env=env) as (proc, _):
+            window = Window(box, display, proc)
+            saved = CanvasEdits("capture", receipt, window, endpoint, board, list, section="draw_tools")
+            before = saved.snapshot()
+            saved.look("read-only-ready", DRAW_LEFT_FRAME, selected=False)
+            start, end = (saved.point(p, 0, 0) for p in ((630, 290), (710, 344)))
+            canvas_box = (0, 0, window.width, window.canvas_height)
+            hint_box = (0, window.canvas_height + 23, window.width, window.height)
+            original = window.capture().crop(hint_box)
+
+            saved.act("key", "m")
+            saved.mouse(saved.point(DRAW_LEFT_FRAME, 30, 50), "mousedown", 1)
+            selected = saved.look("read-only-select-before-move", DRAW_LEFT_FRAME)
+            saved.mouse(end)
+            time.sleep(SETTLE_S)
+
+            def no_move(image):
+                require(identical(image.crop(canvas_box), selected.crop(canvas_box))
+                        and identical(image.crop(hint_box), original),
+                        "read-only Move drag changed the canvas or armed Move")
+                return dict(read_only=True, preview=False)
+
+            frame(window, receipt, "draw-capture-m-held", no_move, saved.started)
+            saved.act("mouseup", 1, "key", "Escape")
+            still = saved.look("read-only-move-left-tile-in-place", DRAW_LEFT_FRAME, selected=False).crop(canvas_box)
+
+            def marquee(image):
+                require(peak(image, ((start[0] + end[0]) // 2, start[1])) >= 150,
+                        "missing normal Select marquee")
+                return dict(select_marquee=True)
+
+            saved.mouse(start, "mousedown", 1)
+            saved.mouse(end)
+            control = frame(window, receipt, "draw-capture-select-marquee", marquee, saved.started).crop(canvas_box)
+            saved.act("mouseup", 1)
+
+            def no_tool(image):
+                require(identical(image.crop(hint_box), original) and not scrimmed(window, image),
+                        "read-only window armed a drawing tool or opened the editor")
+                return dict(read_only=True)
+
+            def no_drawing(image):
+                require(identical(image.crop(canvas_box), control), "read-only drag drew more than a Select marquee")
+                return dict(no_tool(image), preview=False)
+
+            def no_preview(image):
+                require(identical(image.crop(canvas_box), still), "a preview stayed after a read-only drag")
+                return no_tool(image)
+
+            frame(window, receipt, "draw-capture-select-released", no_preview, saved.started)
+            for key in ("r", "o", "t", "a"):
+                saved.act("key", key)
+                saved.mouse(start, "mousedown", 1)
+                saved.mouse(end)
+                frame(window, receipt, f"draw-capture-{key}-held", no_drawing, saved.started)
+                saved.act("mouseup", 1)
+                frame(window, receipt, f"draw-capture-{key}", no_preview, saved.started)
+            saved.unchanged("read-only drags write nothing", before)
+            saved.look("read-only-no-editor", DRAW_LEFT_FRAME, selected=False)
+            window.quit()
+            save()
+
+
 def run_capture_set(args):
     box = None
     try:
@@ -11344,6 +11814,8 @@ def run():
                        help="create, edit and delete notes, and undo and redo, over a socket and over --ssh")
     modes.add_argument("--multiselect", action="store_true",
                        help="replay marquee, batch move and delete, and group and ungroup against a private easld")
+    modes.add_argument("--draw-tools", action="store_true",
+                       help="replay the drawing and Move tools, and undo and redo, against a private easld")
     parser.add_argument("--answer-case", action="append", choices=list(ANSWER_CASES),
                         help="with --answer, run only this case, in its own host and viewer; repeatable")
     parser.add_argument("--scratch-parent", type=Path, default=Path("/tmp"),
@@ -11379,6 +11851,10 @@ def run():
     if args.multiselect:
         record(args, prove_multiselect, "multiselect, batch editing and groups journey",
                {"ok": False, "frames": {}, "multiselect": {}}, "receipt.json")
+        return
+    if args.draw_tools:
+        record(args, prove_draw_tools, "drawing and Move tools journey",
+               {"ok": False, "frames": {}, "draw_tools": {}}, "receipt.json")
         return
     if args.answer:
         def answers(*proof):

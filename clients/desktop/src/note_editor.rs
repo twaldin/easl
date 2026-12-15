@@ -14,7 +14,8 @@ use crate::text_input::{
     utf16_bytes,
 };
 use easl_desktop::{
-    BoardObject, EditAction, EditOutcome, Frame, Kind, NoteText, Scene, ShapeKind, TransportError,
+    BoardObject, Drawing, EditAction, EditOutcome, Frame, Kind, NoteText, Scene, ShapeKind,
+    TransportError,
 };
 use gpui::{
     Bounds, ClipboardItem, Context, CursorStyle, Div, ElementInputHandler, EntityInputHandler,
@@ -178,12 +179,12 @@ struct Said {
 
 pub(super) struct NoteEditor {
     subject: Subject,
-    /// None for a new note.
+    /// None for a draft which has not been created on the host.
     base: Option<Base>,
     /// The title and text as the editor opened them: Save writes only what the user changed of
     /// them, so a host edit to the other one stays.
     opened: (String, String),
-    /// Where a new note goes.
+    /// Where a new note or text shape goes.
     frame: Frame,
     title: TextInput,
     text: TextInput,
@@ -916,6 +917,10 @@ impl NoteEditor {
         self.resave = false;
     }
 
+    pub(super) fn drawing_draft(&self) -> bool {
+        self.subject == Subject::Shape && self.base.is_none()
+    }
+
     fn save(&mut self, scene: &Scene) -> Save {
         let title = self.title.text() != self.opened.0;
         let text = self.text.text() != self.opened.1;
@@ -927,6 +932,17 @@ impl NoteEditor {
             return Save::Stale(problem);
         }
         let Some(base) = &self.base else {
+            if self.drawing_draft() {
+                let text = self.text.text();
+                return if text.trim().is_empty() {
+                    Save::Unchanged
+                } else {
+                    Save::Write(EditAction::CreateDrawing {
+                        frame: self.frame,
+                        drawing: Drawing::Text(text.to_owned()),
+                    })
+                };
+            }
             return Save::Write(EditAction::CreateNote {
                 frame: self.frame,
                 title: self.title.text().to_owned(),
@@ -969,6 +985,10 @@ impl NoteEditor {
             EditAction::CreateNote {
                 title, markdown, ..
             } => (Some(title.clone()), Some(markdown.clone())),
+            EditAction::CreateDrawing {
+                drawing: Drawing::Text(text),
+                ..
+            } => (None, Some(text.clone())),
             EditAction::Note {
                 title, markdown, ..
             } => (title.clone(), markdown.clone()),
@@ -1335,6 +1355,14 @@ impl Viewer {
         }
     }
 
+    pub(super) fn new_shape_text(&mut self, frame: Frame, view: View, window: &mut Window) {
+        let mut editor = NoteEditor::new(Subject::Shape, None, frame);
+        editor.view = view;
+        self.open_editor(editor);
+        self.latch_key();
+        window.notify_text_input_changed(&self.keyboard);
+    }
+
     /// `e`: the editor for the selected note, group, or rectangle, ellipse or text shape. The host
     /// lists only the start of a long note, which the editor reads whole before anything is typed
     /// into it.
@@ -1555,7 +1583,7 @@ impl Viewer {
     /// created, and keeps its text, saying why, if the write did not land.
     pub(super) fn finish_edit(&mut self, finished: Finished) {
         match finished {
-            Finished::Grouped(id) => self.selection.select(&id),
+            Finished::Grouped(id) | Finished::Drawn(id) => self.selection.select(&id),
             Finished::Ungrouped(members) => {
                 self.selection = members;
                 if let Some(scene) = &self.scene {
@@ -1651,7 +1679,8 @@ impl Viewer {
             (Subject::Note, None) => ("New note", "Ctrl+Enter"),
             (Subject::Note, Some(_)) => ("Edit note", "Ctrl+Enter"),
             (Subject::Group, _) => ("Rename group", "Enter"),
-            (Subject::Shape, _) => ("Edit text", "Ctrl+Enter"),
+            (Subject::Shape, None) => ("New text", "Ctrl+Enter"),
+            (Subject::Shape, Some(_)) => ("Edit text", "Ctrl+Enter"),
         };
         let save = match save {
             _ if !cfg!(target_os = "macos") => save,
@@ -1777,6 +1806,76 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn new_text_ignores_a_held_tool_key_until_release() {
+        gpui_platform::headless().run(|cx| {
+            let launch = crate::Launch {
+                source: crate::Source::Reply(Default::default()),
+                board: Some("brd_notes".into()),
+            };
+            let window = cx
+                .open_window(gpui::WindowOptions::default(), |window, cx| {
+                    super::super::open(launch, window, cx)
+                })
+                .unwrap();
+            window
+                .update(cx, |viewer, window, _| {
+                    let mut event = gpui::KeyDownEvent {
+                        keystroke: stroke("t"),
+                        is_held: true,
+                        prefer_character_input: false,
+                    };
+                    assert!(!viewer.answering.held(&event.keystroke, false));
+                    let frame = Frame {
+                        x: 0.,
+                        y: 0.,
+                        w: 240.,
+                        h: 64.,
+                    };
+                    viewer.new_shape_text(frame, FIRST, window);
+                    assert_eq!(viewer.held(&event), None);
+                    viewer.answering.key_up(&event.keystroke);
+                    event.is_held = false;
+                    assert_eq!(viewer.held(&event), Some(false));
+                })
+                .unwrap();
+            cx.spawn(async |cx| cx.update(|cx| cx.quit())).detach();
+        });
+    }
+
+    #[test]
+    fn a_new_text_shape_saves_the_caret_draft_in_one_create_and_refuses_empty_text() {
+        let board = scene(vec![]);
+        let frame = Frame {
+            x: 10.,
+            y: 12.,
+            w: 160.,
+            h: 64.,
+        };
+        let mut editor = NoteEditor::new(Subject::Shape, None, frame);
+        assert!(matches!(editor.save(&board), Save::Unchanged));
+        press(&mut editor, &["space"]);
+        assert!(matches!(editor.save(&board), Save::Unchanged));
+        press(
+            &mut editor,
+            &["backspace", "v", "m", "o", "t", "left", "r", "a"],
+        );
+        assert_eq!(press(&mut editor, &["ctrl-enter"]), [Typed::Save]);
+        let Save::Write(action) = editor.save(&board) else {
+            panic!("expected a text create")
+        };
+        assert_eq!(
+            action,
+            EditAction::CreateDrawing {
+                frame,
+                drawing: Drawing::Text("vmorat".into())
+            }
+        );
+        editor.submit(&action);
+        assert!(editor.saved(Some("obj_text")));
     }
 
     #[test]
