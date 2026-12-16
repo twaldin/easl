@@ -18,6 +18,7 @@ type imagePreviewRead struct {
 	object    string
 	root      string
 	path      string
+	opening   string
 	maxPixels int
 }
 
@@ -30,7 +31,7 @@ func (r *Router) imagePreview(p map[string]any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	b, err := r.boardForObject(id)
+	b, err := r.objectBoard(p, id)
 	if err != nil {
 		return nil, err
 	}
@@ -41,11 +42,21 @@ func (r *Router) imagePreview(p map[string]any) (any, error) {
 	if o.Type != model.Image {
 		return nil, invalid("image.preview requires an image object")
 	}
+	if raw, given := p["rev"]; given {
+		rev, ok := raw.(float64)
+		if !ok || rev < 1 || math.IsInf(rev, 0) || rev != math.Trunc(rev) {
+			return nil, invalid("rev must be a positive integer")
+		}
+		if rev != float64(o.Rev) {
+			return nil, fail(api.CodeConflict, "image %s changed since revision %v", id, rev)
+		}
+	}
 	path, ok := o.Props["path"].(string)
 	if !ok {
 		return nil, invalid("image path is required")
 	}
-	return imagePreviewRead{object: id, root: b.Root(), path: path, maxPixels: int(pixels)}, nil
+	opening, _ := p["opening"].(string)
+	return imagePreviewRead{object: id, root: b.Root(), path: path, opening: opening, maxPixels: int(pixels)}, nil
 }
 
 func (read imagePreviewRead) run() (any, error) {
@@ -75,5 +86,9 @@ func (read imagePreviewRead) run() (any, error) {
 	if preview == nil {
 		return map[string]any{"kind": "original"}, nil
 	}
-	return map[string]any{"kind": "preview", "naturalWidth": preview.NaturalWidth, "naturalHeight": preview.NaturalHeight, "width": preview.Width, "height": preview.Height, "data": base64.StdEncoding.EncodeToString(preview.Data), "version": preview.Version}, nil
+	result := map[string]any{"kind": "preview", "naturalWidth": preview.NaturalWidth, "naturalHeight": preview.NaturalHeight, "width": preview.Width, "height": preview.Height, "data": base64.StdEncoding.EncodeToString(preview.Data), "version": preview.Version}
+	if read.opening != "" {
+		result["opening"] = read.opening
+	}
+	return result, nil
 }

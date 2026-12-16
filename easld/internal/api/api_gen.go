@@ -6,7 +6,7 @@ package api
 const SchemaVersion = 2
 
 // SchemaHash is the first 16 hex digits of the SHA-256 of the schema file this build was generated from (client.attach `schema`).
-const SchemaHash = "6c5e929849a0ac75"
+const SchemaHash = "574f2dde282dfc79"
 
 // Error codes of a failed response's `error.code`, with what each means.
 const (
@@ -45,7 +45,7 @@ type ParamSpec struct {
 // Methods is each method's ParamSpec: what the server checks every request against, and names in its `invalid_params` errors.
 var Methods = map[string]ParamSpec{
 	"image.preview": {
-		Accepted: []string{"id", "maxPixels"},
+		Accepted: []string{"id", "maxPixels", "board", "opening", "rev"},
 		Required: []string{"id", "maxPixels"},
 	},
 	"surface.stream": {

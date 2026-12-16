@@ -558,10 +558,10 @@ class ImageApi:
     def __init__(self, call: Callable[[str, dict[str, Any], list[str]], Any]) -> None:
         self._call = call
 
-    def preview(self, *, id: "Id", max_pixels: int) -> dict[str, Any]:
-        """Read an image object's file under HostFiles.boardImage authorization and its 4194304-byte limit. Return original for unsupported formats, animated PNG (acTL before IDAT), EXIF orientation other than 1, natural long edge no larger than maxPixels, more than 16000000 natural pixels, or PNG output no smaller than the source. Invalid PNG/JPEG raster data is unreadable. Preview preserves alpha and aspect ratio without upscaling: long edge maxPixels, short edge max(1, round(naturalShort * maxPixels / naturalLong)). Version uses the stable read descriptor's exact nanosecond metadata. File errors are refused, not_found, too_large, unreadable or unavailable; request/type errors are invalid_params. Original explicitly selects original-file transport, not an error fallback."""
-        params = {"id": id, "maxPixels": max_pixels}
-        return self._call("image.preview", params, [])
+    def preview(self, *, id: "Id", max_pixels: int, board: "Id" | None = None, opening: str | None = None, rev: int | None = None) -> dict[str, Any]:
+        """Read an image object's file under HostFiles.boardImage authorization and its 4194304-byte limit. When supplied, board, opening and rev guard the board and object revision used for the read; a mismatch of opening or revision is a conflict, and an ID on multiple open boards requires board. Return original for unsupported formats, animated PNG (acTL before IDAT), EXIF orientation other than 1, natural long edge no larger than maxPixels, more than 16000000 natural pixels, or PNG output no smaller than the source. Invalid PNG/JPEG raster data is unreadable. Preview preserves alpha and aspect ratio without upscaling: long edge maxPixels, short edge max(1, round(naturalShort * maxPixels / naturalLong)). Version uses the stable read descriptor's exact nanosecond metadata. File errors are refused, not_found, too_large, unreadable or unavailable; request/type errors are invalid_params. Original explicitly selects original-file transport, not an error fallback."""
+        params = {"id": id, "maxPixels": max_pixels, "board": board, "opening": opening, "rev": rev}
+        return self._call("image.preview", params, ["board"])
 
 @_snake_case_hints
 class SurfaceApi:

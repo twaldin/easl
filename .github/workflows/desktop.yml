@@ -64,6 +64,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: clients/desktop
+      - uses: actions/setup-go@v6
+        if: runner.os != 'Windows'
+        with:
+          go-version-file: easld/go.mod
+          cache-dependency-path: easld/go.sum
       # tests/prove_x11.py stays local: Ubuntu 24.04 restricts its unprivileged user namespaces.
       - name: Test
         run: cargo test --locked --release -j 4

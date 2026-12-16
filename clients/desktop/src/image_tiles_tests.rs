@@ -1,0 +1,177 @@
+use super::*;
+use easl_desktop::BoardSnapshot;
+use serde_json::{Value, json};
+
+fn tile(id: &str, path: &str, rev: u64) -> Value {
+    json!({"type": "image", "id": id, "props": {"path": path}, "rev": rev,
+        "z": 0, "frame": {"x": 0, "y": 0, "w": 300, "h": 200}})
+}
+
+fn scene(objects: Vec<Value>) -> Scene {
+    let snapshot: BoardSnapshot = serde_json::from_str(
+        &json!({
+            "board": "board", "root": "/board", "revision": 1, "objects": objects
+        })
+        .to_string(),
+    )
+    .unwrap();
+    Scene::from_snapshot(snapshot)
+}
+
+fn pixels(side: u32) -> Arc<RenderImage> {
+    Arc::new(RenderImage::new([image::Frame::new(
+        image::RgbaImage::new(side, side),
+    )]))
+}
+
+fn discard(_: Option<usize>, image: Option<(u32, Arc<RenderImage>)>, bytes: &mut usize) {
+    release(image, bytes, drop);
+}
+
+#[test]
+fn visible_tiles_upgrade_without_a_blank_and_never_downgrade() {
+    let body = Frame {
+        x: 0.,
+        y: 0.,
+        w: 128.,
+        h: 80.,
+    };
+    assert_eq!(tier(body, 1.), 128);
+    assert_eq!(tier(body, 1.01), 256);
+    assert_eq!(tier(Frame { h: 513., ..body }, 1.), 1024);
+    assert_eq!(tier(Frame { h: 8_000., ..body }, 2.), 2048);
+    let board = scene(vec![tile("image", "a.png", 1)]);
+    let object = board.object("image").unwrap();
+    let mut cache = Cache::default();
+    assert!(cache.admit(object, 0, 128 * 128 * 4, drop));
+    let low = pixels(64);
+    cache.finish(&object.id, 128, Ok(Some(low.clone())), drop);
+    assert!(cache.observe(object, 256).1);
+    assert!(cache.admit(object, 0, 256 * 256 * 4, drop));
+    assert!(
+        matches!(cache.observe(object, 256), (Art::Preview(image), false) if Arc::ptr_eq(&image, &low))
+    );
+    let high = pixels(128);
+    cache.finish(&object.id, 256, Ok(Some(high.clone())), drop);
+    assert!(
+        matches!(cache.observe(object, 128), (Art::Preview(image), false) if Arc::ptr_eq(&image, &high))
+    );
+    assert_eq!(cache.bytes, 128 * 128 * 4);
+}
+
+#[test]
+fn byte_and_entry_caps_evict_oldest_offscreen_and_pin_visible() {
+    let board = scene(
+        (0..=CACHE_ENTRIES)
+            .map(|id| tile(&id.to_string(), "a.png", 1))
+            .collect(),
+    );
+    let object = |id: usize| board.object(&id.to_string()).unwrap();
+    let mut cache = Cache::default();
+    let image = pixels(2048);
+    let bytes = image.as_bytes(0).unwrap().len();
+    for id in 0..4 {
+        cache.frame += 1;
+        let object = object(id);
+        assert!(cache.admit(object, 0, bytes, drop));
+        cache.finish(&object.id, 2048, Ok(Some(image.clone())), drop);
+    }
+    assert_eq!(cache.bytes, CACHE_BYTES);
+    cache.frame += 1;
+    for id in [0, 2, 3] {
+        assert!(!cache.observe(object(id), 2048).1);
+    }
+    assert!(cache.admit(object(4), 0, bytes, drop));
+    assert!(!cache.entries.contains_key("1"));
+    cache.finish("4", 2048, Ok(Some(image)), drop);
+    assert!(!cache.admit(object(5), 0, bytes, drop));
+    assert_eq!(cache.bytes, CACHE_BYTES);
+
+    let mut cache = Cache::default();
+    for id in 0..CACHE_ENTRIES {
+        cache.frame += 1;
+        assert!(cache.admit(object(id), 0, 128 * 128 * 4, drop));
+        cache.finish(&object(id).id, 128, Ok(None), drop);
+    }
+    assert!(cache.admit(object(CACHE_ENTRIES), 0, 128 * 128 * 4, drop));
+    assert_eq!(cache.entries.len(), CACHE_ENTRIES);
+    assert!(!cache.entries.contains_key("0"));
+}
+
+#[test]
+fn negative_cache_is_quiet_until_path_revision_deletion_or_opening_changes() {
+    let scope = Some((1, 1));
+    let first = scene(vec![tile("image", "a.png", 1)]);
+    let object = first.object("image").unwrap();
+    let mut cache = Cache::default();
+    cache.sync(scope, 1, Some(&first), discard);
+    assert!(cache.admit(object, 0, 128 * 128 * 4, drop));
+    cache.finish("image", 128, Ok(None), drop);
+    for frame in 2..30 {
+        cache.frame = frame;
+        cache.sync(scope, frame, Some(&first), discard);
+        assert!(matches!(
+            cache.observe(object, 2048),
+            (Art::Fallback(_), false)
+        ));
+    }
+    let path = scene(vec![tile("image", "b.png", 1)]);
+    let object = path.object("image").unwrap();
+    cache.sync(scope, 30, Some(&path), discard);
+    assert!(cache.observe(object, 128).1);
+    assert!(cache.admit(object, 0, 128 * 128 * 4, drop));
+    cache.finish("image", 128, Err(PreviewError::Invalid("PNG")), drop);
+    assert!(!cache.observe(object, 2048).1);
+
+    let revision = scene(vec![tile("image", "b.png", 2)]);
+    let object = revision.object("image").unwrap();
+    cache.sync(scope, 31, Some(&revision), discard);
+    assert!(cache.admit(object, 1, 128 * 128 * 4, drop));
+    let mut canceled = None;
+    cache.sync(
+        Some((1, 2)),
+        32,
+        Some(&revision),
+        |pending, image, bytes| {
+            canceled = pending;
+            discard(pending, image, bytes);
+        },
+    );
+    assert_eq!(canceled, Some(1));
+    assert!(cache.observe(object, 128).1);
+    assert!(cache.admit(object, 0, 128 * 128 * 4, drop));
+    cache.finish("image", 128, Ok(Some(pixels(64))), drop);
+    cache.sync(Some((1, 2)), 33, Some(&scene(vec![])), discard);
+    assert!(cache.entries.is_empty());
+    assert_eq!(cache.bytes, 0);
+}
+
+#[test]
+fn a_finished_worker_can_install_its_image_but_an_ended_opening_cannot() {
+    let board = scene(vec![tile("image", "a.png", 1)]);
+    let object = board.object("image").unwrap();
+    let mut images = Images::default();
+    for (scope, next) in [((1, 1), None), ((1, 2), Some((2, 1)))] {
+        images.sync(Some(scope), 1, Some(&board), drop);
+        assert!(images.cache.admit(object, 0, 128 * 128 * 4, drop));
+        let (worker, cancel) = channel::bounded(1);
+        images.jobs[0] = Some(Job {
+            cancel: Some(cancel),
+            outcome: channel::bounded(1).1,
+            reserved: 128 * 128 * 4,
+        });
+        if let Some(next) = next {
+            images.sync(Some(next), 2, Some(&board), drop);
+            assert!(worker.is_closed());
+        }
+        drop(worker);
+        let result = pixels(64);
+        images.complete(0, &object.id, 128, Ok(Some(result.clone())), drop);
+        let (art, wanted) = images.observe(object, 128);
+        if next.is_some() {
+            assert!(matches!(art, Art::Static) && wanted);
+        } else {
+            assert!(matches!(art, Art::Preview(image) if Arc::ptr_eq(&image, &result)) && !wanted);
+        }
+    }
+}
