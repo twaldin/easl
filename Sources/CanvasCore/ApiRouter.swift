@@ -440,7 +440,7 @@ public final class ApiRouter {
                 case "view.get", "tray.list", "tray.stage", "tray.drain", "tray.commit": break
                 case "image.preview":
                     let result = try await tab.request(method, params)
-                    if let opening = params["opening"], result["kind"] == "preview", result["opening"] != opening {
+                    if let opening = params["opening"], result["kind"]?.string == "preview", result["opening"] != opening {
                         throw Failure("conflict", "image preview did not echo the requested board opening")
                     }
                     return Self.ok(id, result)
