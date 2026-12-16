@@ -15,6 +15,8 @@ use crate::{Launch, Source};
 use x11rb::errors::ConnectionError;
 #[path = "canvas_edit.rs"]
 mod canvas_edit;
+#[path = "connect.rs"]
+mod connect;
 #[path = "find.rs"]
 mod find;
 #[path = "inspector.rs"]
@@ -27,6 +29,7 @@ use canvas_edit::{
     Draft as DrawingDraft, Drag, DrawGesture, Edits, Gesture, GroupCommand, Handle, Pointer,
     Replay, Selection, ShapeTool, Tool, movable, resizable,
 };
+use connect::Connection;
 use easl_desktop::{
     Answers, Ask, AskContext, BoardObject, BoardTarget, BoardUpdate, BodyFont, Camera, Edit, Fill,
     Follower, Frame, Host, Kind, Scene, ShapeKind, TransportError, read_reply,
@@ -88,6 +91,7 @@ pub(crate) struct Viewer {
     availability: Availability,
     live: Option<Follower>,
     target: BoardTarget,
+    connection: Connection,
     host: Option<Host>,
     switcher: Option<Switcher>,
     find: Option<Find>,
@@ -136,6 +140,7 @@ enum CanvasHit {
 }
 
 enum Availability {
+    Unlinked,
     Connecting,
     Switching,
     EmptyHost,
@@ -150,6 +155,7 @@ enum Availability {
 impl Availability {
     fn badge(&self, scene: Option<&Scene>) -> (&'static str, u32) {
         match self {
+            Self::Unlinked => ("Not connected", MUTED),
             Self::Connecting if scene.is_some() => ("Stale: reconnecting…", STALE),
             Self::Connecting => ("Opening…", INK),
             Self::Switching => ("Switching…", INK),
@@ -204,6 +210,7 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
             availability: Availability::Connecting,
             live: None,
             target: BoardTarget::Discover,
+            connection: Connection::new(!matches!(launch.source, Source::Reply(_)), launch.no_recent),
             host: None,
             switcher: None,
             find: None,
@@ -245,6 +252,10 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
             Source::Reply(path) => {
                 let id = launch.board.expect("--reply requires --board");
                 viewer.updates = Some(Viewer::load_capture(path, id, window, cx));
+            }
+            source @ (Source::Auto | Source::Connect) => {
+                viewer.availability = Availability::Unlinked;
+                viewer.open_default_host(matches!(source, Source::Connect), launch.board, window, cx);
             }
         }
         viewer
@@ -1838,6 +1849,9 @@ impl Viewer {
                         viewer.availability = match update {
                             BoardUpdate::Sample(scene) => {
                                 let closed = scene.closed;
+                                if viewer.scene.as_ref().is_none_or(|old| old.board != scene.board) {
+                                    viewer.connection.ready(Some(&scene.board));
+                                }
                                 viewer.install(scene, viewer.viewport(window));
                                 if closed {
                                     Availability::Closed
@@ -1852,18 +1866,23 @@ impl Viewer {
                             }
                             BoardUpdate::Unavailable(err) => {
                                 viewer.reset_edits("Board unavailable");
-                                Availability::Unavailable(err.to_string())
+                                let error = err.to_string();
+                                viewer.connection.failed(&error);
+                                Availability::Unavailable(error)
                             }
                             BoardUpdate::Selected(board) => {
                                 if let Some(board) = board {
                                     viewer.target = BoardTarget::Listed(board);
                                     Availability::Connecting
                                 } else {
+                                    viewer.connection.ready(None);
                                     Availability::EmptyHost
                                 }
                             }
                             BoardUpdate::DiscoveryFailed(err) => {
-                                Availability::Unavailable(err.to_string())
+                                let error = err.to_string();
+                                viewer.connection.failed(&error);
+                                Availability::Unavailable(error)
                             }
                             BoardUpdate::Ended(err) => {
                                 viewer.reset_edits("Disconnected");
@@ -1874,7 +1893,9 @@ impl Viewer {
                                 // Find lists the board as it was: it goes with the link.
                                 viewer.find = None;
                                 eprintln!("board stream failed: {err}");
-                                Availability::Disconnected(err.to_string())
+                                let error = err.to_string();
+                                viewer.connection.failed(&error);
+                                Availability::Disconnected(error)
                             }
                             BoardUpdate::Edited { epoch, result } => {
                                 let current = viewer
@@ -2230,6 +2251,7 @@ impl Viewer {
     ) {
         let Some(held) = self.held(event) else {
             if self.editor.is_some()
+                || self.connection.sheet.is_some()
                 || self.find.is_some()
                 || self.switcher.is_some()
                 || self.answering.typing_note().is_some()
@@ -2372,13 +2394,13 @@ impl Viewer {
         .absolute()
     }
 
-    /// Which dialogs are open: the switcher, Find, the inspector, and the note editor.
-    fn dialogs(&self) -> [bool; 4] {
+    fn dialogs(&self) -> [bool; 5] {
         [
             self.switcher.is_some(),
             self.find.is_some(),
             self.inspector.is_some(),
             self.editor.is_some(),
+            self.connection.sheet.is_some(),
         ]
     }
 
@@ -2392,6 +2414,11 @@ impl Viewer {
         // The note editor takes every key, so that typing never reaches the board. A field takes
         // AltGr's character as typed text, never as a Ctrl chord.
         let typed = typed_key(event);
+        if self.connection.sheet.is_some() {
+            let held = self.answering.held(&event.keystroke, held);
+            self.connect_key(&typed, held, window, cx);
+            return;
+        }
         if self.editor.is_some() {
             let held = self.answering.held(&event.keystroke, held);
             self.editor_key(&typed, held, window, cx);
@@ -2453,6 +2480,15 @@ impl Viewer {
                 cx.notify();
                 return;
             }
+        }
+        if self.connection.enabled && connect::opens(&event.keystroke) {
+            if matches!(self.answering.keys(), Keys::Browse) && self.keyboard.is_focused(window) {
+                cx.stop_propagation();
+                if !repeats {
+                    self.open_connect(window, cx);
+                }
+            }
+            return;
         }
         if switcher::opens(&event.keystroke) {
             cx.stop_propagation();
@@ -3000,6 +3036,7 @@ impl Viewer {
         let scene = div().relative().flex_1().overflow_hidden().bg(rgb(BOARD));
         let Some(board) = &self.scene else {
             let notice = match &self.availability {
+                Availability::Unlinked => div(),
                 Availability::EmptyHost => {
                     message("No open boards", "B: Browse boards   ·   R: Retry", false)
                 }
@@ -3339,7 +3376,8 @@ impl Render for Viewer {
                 .items_center()
                 .gap_2()
                 .child(self.board_pill(cx))
-                .child(status.flex_1());
+                .child(status.flex_1())
+                .children(self.connection.enabled.then(|| self.host_pill(cx)));
         }
         // With no open asks and the drawer closed, the footer stays as it was.
         if asks > 0 || self.drawer {
@@ -3488,7 +3526,8 @@ impl Render for Viewer {
             .children(self.inspector.as_ref().map(|inspector| inspector.render(self.selection.len(), self.can_answer(), f32::from(window.viewport_size().width), cx)))
             .children(self.find.as_ref().zip(self.scene.as_ref()).map(|(find, scene)| find.render(scene, cx)))
             .children(self.switcher.as_ref().map(|switcher| switcher.render(self.active_board(), cx)))
-            .children(self.note_editor(cx));
+            .children(self.note_editor(cx))
+            .children(self.connection.sheet.as_ref().map(|sheet| sheet.render(cx)));
         #[cfg(target_os = "linux")]
         let root = root.child(Self::follow_clicks(cx));
         root
@@ -3895,6 +3934,7 @@ mod tests {
             let launch = Launch {
                 source: Source::Reply(Default::default()),
                 board: Some("brd_tools".into()),
+                no_recent: true,
             };
             let window = cx
                 .open_window(gpui::WindowOptions::default(), |window, cx| {

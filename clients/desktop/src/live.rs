@@ -64,6 +64,43 @@ enum Follows<'a> {
     Host(BoardTarget, Receiver<Command>, &'a Receiver<Edit>),
 }
 
+#[cfg(unix)]
+async fn open_socket(
+    socket: &std::path::Path,
+    timeout: Duration,
+) -> Result<smol::net::unix::UnixStream, TransportError> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    unsafe extern "C" {
+        fn geteuid() -> std::ffi::c_uint;
+    }
+    if !socket.is_absolute() {
+        return Err(TransportError::InvalidSocket);
+    }
+    before_deadline(Instant::now() + timeout, "open board socket", async {
+        let metadata = smol::fs::symlink_metadata(socket)
+            .await
+            .map_err(io_error("inspect board socket"))?;
+        // SAFETY: geteuid takes no arguments and has no memory preconditions.
+        if !metadata.file_type().is_socket()
+            || metadata.uid() != unsafe { geteuid() }
+            || metadata.mode() & 0o077 != 0
+        {
+            return Err(TransportError::InvalidSocket);
+        }
+        smol::net::unix::UnixStream::connect(socket)
+            .await
+            .map_err(io_error("connect to board socket"))
+    })
+    .await
+}
+
+/// Checks and briefly connects to a private socket, without sending any API requests.
+#[cfg(unix)]
+pub async fn probe_local_socket(socket: &std::path::Path, timeout: Duration) -> bool {
+    open_socket(socket, timeout).await.is_ok()
+}
+
 async fn follow_link(
     link: &Link,
     follows: Follows<'_>,
@@ -89,33 +126,11 @@ async fn follow_link(
     };
     match link {
         #[cfg(unix)]
-        Link::Socket(socket) => {
-            use smol::net::unix::UnixStream;
-            use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-
-            if !socket.is_absolute() {
-                return Err(TransportError::InvalidSocket);
-            }
-            future::or(cancel, async {
-                let stream =
-                    before_deadline(Instant::now() + RPC_TIMEOUT, "open board socket", async {
-                        let metadata = smol::fs::symlink_metadata(socket)
-                            .await
-                            .map_err(io_error("inspect board socket"))?;
-                        if !metadata.file_type().is_socket()
-                            || metadata.permissions().mode() & 0o077 != 0
-                        {
-                            return Err(TransportError::InvalidSocket);
-                        }
-                        UnixStream::connect(socket)
-                            .await
-                            .map_err(io_error("connect to board socket"))
-                    })
-                    .await?;
-                follow_stream(stream, follows, &updates, requests, RPC_TIMEOUT).await
-            })
-            .await
-        }
+        Link::Socket(socket) => future::or(cancel, async {
+            let stream = open_socket(socket, RPC_TIMEOUT).await?;
+            follow_stream(stream, follows, &updates, requests, RPC_TIMEOUT).await
+        })
+        .await,
         Link::Relay(relay) => {
             relay
                 .run(|pipe| {
@@ -140,6 +155,11 @@ pub struct Follower {
 impl Follower {
     pub fn new(link: Link) -> Self {
         Self { link, last: None }
+    }
+
+    /// The next connection uses this host, but still waits for the old worker to be reaped.
+    pub fn set_link(&mut self, link: Link) {
+        self.link = link;
     }
 
     /// A new link, which follows `target` first: its updates, which end with

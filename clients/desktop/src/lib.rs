@@ -10,3 +10,5 @@ pub use transport::{
     Drawing, Edit, EditAction, EditOutcome, Follower, Host, Link, NoteText, OpenBoard, Relay,
     TransportError, answer_channel, decode_reply, follow_board, read_reply,
 };
+#[cfg(unix)]
+pub use transport::probe_local_socket;

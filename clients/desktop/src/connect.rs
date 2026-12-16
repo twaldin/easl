@@ -1,0 +1,1156 @@
+use super::{Viewer, heading, input_handler, list_row, modal, short_line};
+use crate::answering::Pasted;
+use crate::clipboard;
+use crate::palette::{BOARD, ERROR, FOCUS_RING, HAIRLINE, HIGHLIGHT, INK, MUTED, RAISED, TILE};
+use crate::text_input::{self, Commit, Composition, Key, LINE, LINE_BYTES, TextInput, Waiting};
+use easl_desktop::{BoardTarget, Follower, Link, Relay};
+use gpui::{
+    Context, Div, Keystroke, MouseButton, MouseDownEvent, ScrollHandle, Window, div, prelude::*,
+    px, rgb,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    env, fs,
+    io::{self, Read, Write},
+    ops::Range,
+    path::PathBuf,
+};
+
+const RECENT_LIMIT: usize = 12;
+const RECENT_BYTES: u64 = 64 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum HostKey {
+    Local {
+        socket: PathBuf,
+    },
+    Ssh {
+        target: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        socket: Option<String>,
+    },
+    // Arbitrary command arguments can be credentials. Re-enter the command to reuse this row.
+    Relay,
+}
+
+impl HostKey {
+    fn label(&self) -> &str {
+        match self {
+            Self::Local { .. } => "Local easld",
+            Self::Ssh { target, .. } => target,
+            Self::Relay => "Custom relay",
+        }
+    }
+
+    fn build(&self, command: &str) -> Result<Link, String> {
+        match self {
+            #[cfg(unix)]
+            Self::Local { socket } => Ok(Link::Socket(socket.clone())),
+            #[cfg(not(unix))]
+            Self::Local { .. } => Err("Local easld needs a Unix socket on this platform.".into()),
+            Self::Ssh { target, socket } => {
+                Relay::ssh("ssh", target, socket.as_deref()).map(Link::Relay)
+            }
+            Self::Relay => Relay::command(command).map(Link::Relay),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Recent {
+    #[serde(flatten)]
+    host: HostKey,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    board: Option<String>,
+}
+
+struct Recents {
+    path: PathBuf,
+    entries: Vec<Recent>,
+}
+
+fn absolute(var: &str) -> Option<PathBuf> {
+    env::var_os(var)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+}
+
+fn config_path() -> Option<PathBuf> {
+    if let Some(dir) = env::var_os("EASL_DESKTOP_CONFIG_DIR") {
+        let dir = PathBuf::from(dir);
+        return dir.is_absolute().then(|| dir.join("recent.json"));
+    }
+    #[cfg(target_os = "windows")]
+    let dir = absolute("APPDATA")?.join("EaslDesktop");
+    #[cfg(target_os = "macos")]
+    let dir = absolute("HOME")?.join("Library/Application Support/EaslDesktop");
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let dir = absolute("XDG_CONFIG_HOME")
+        .or_else(|| absolute("HOME").map(|p| p.join(".config")))?
+        .join("easl-desktop");
+    Some(dir.join("recent.json"))
+}
+
+impl Recents {
+    fn load(path: PathBuf) -> Self {
+        let mut entries: Vec<Recent> = (|| {
+            let mut bytes = Vec::new();
+            fs::File::open(&path)
+                .ok()?
+                .take(RECENT_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .ok()?;
+            if bytes.len() as u64 > RECENT_BYTES {
+                return None;
+            }
+            serde_json::from_slice(&bytes).ok()
+        })()
+        .unwrap_or_default();
+        entries.truncate(RECENT_LIMIT);
+        Self { path, entries }
+    }
+
+    fn record(&mut self, recent: Recent) -> io::Result<()> {
+        if self.entries.first() == Some(&recent) {
+            return Ok(());
+        }
+        // Merge hosts added by another window since this one opened.
+        let mut entries = Self::load(self.path.clone()).entries;
+        entries.retain(|row| row.host != recent.host);
+        entries.insert(0, recent);
+        entries.truncate(RECENT_LIMIT);
+        self.store(&entries)?;
+        self.entries = entries;
+        Ok(())
+    }
+
+    fn store(&self, entries: &[Recent]) -> io::Result<()> {
+        let bytes = serde_json::to_vec(entries)?;
+        if bytes.len() as u64 > RECENT_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "recent hosts exceed size limit",
+            ));
+        }
+        let dir = self
+            .path
+            .parent()
+            .expect("recent.json has a config directory");
+        fs::create_dir_all(dir)?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let temp = dir.join(format!(
+            ".recent.{}.{}.tmp",
+            std::process::id(),
+            stamp.as_nanos()
+        ));
+        let mut options = fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temp)?;
+        let result = (|| {
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&temp, &self.path)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(temp);
+        }
+        result
+    }
+}
+
+#[derive(Default)]
+struct Local {
+    path: Option<PathBuf>,
+    ready: bool,
+}
+
+impl Local {
+    fn detect() -> Self {
+        #[cfg(not(unix))]
+        return Self::default();
+        #[cfg(unix)]
+        {
+            let hint = absolute("EASL_SOCKET");
+            #[cfg(target_os = "macos")]
+            let default = absolute("HOME")
+                .map(|home| home.join("Library/Application Support/Easl/easl.sock"));
+            #[cfg(not(target_os = "macos"))]
+            let default = absolute("XDG_STATE_HOME")
+                .or_else(|| absolute("HOME").map(|home| home.join(".local/state")))
+                .map(|state| state.join("easl/easl.sock"));
+            Self::probe(hint, default)
+        }
+    }
+
+    #[cfg(unix)]
+    fn probe(hint: Option<PathBuf>, default: Option<PathBuf>) -> Self {
+        use std::time::Duration;
+        for path in hint
+            .iter()
+            .chain(default.iter().filter(|p| Some(*p) != hint.as_ref()))
+        {
+            if smol::block_on(easl_desktop::probe_local_socket(
+                path,
+                Duration::from_millis(150),
+            )) {
+                return Self {
+                    path: Some(path.clone()),
+                    ready: true,
+                };
+            }
+        }
+        Self {
+            path: default.or(hint),
+            ready: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Method {
+    Local,
+    Ssh,
+    Relay,
+}
+
+impl Method {
+    const ALL: [Self; 3] = [Self::Local, Self::Ssh, Self::Relay];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Local => "Local easld",
+            Self::Ssh => "SSH host",
+            Self::Relay => "Custom relay",
+        }
+    }
+
+    fn fields(self) -> &'static [FieldName] {
+        match self {
+            Self::Local => &[],
+            Self::Ssh => &[FieldName::Target, FieldName::Socket],
+            Self::Relay => &[FieldName::Command],
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FieldName {
+    Target,
+    Socket,
+    Command,
+}
+
+impl FieldName {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Target => "SSH target",
+            Self::Socket => "Host socket (optional)",
+            Self::Command => "Relay command",
+        }
+    }
+
+    fn hint(self) -> &'static str {
+        match self {
+            Self::Target => "tim@deckbox",
+            Self::Socket => "~/.local/state/easl/easl.sock",
+            Self::Command => "wsl.exe -e nc -U -N /path/to/easl.sock",
+        }
+    }
+}
+
+struct Field {
+    input: TextInput,
+    composition: Composition,
+    waiting: Waiting<TextInput>,
+}
+
+impl Default for Field {
+    fn default() -> Self {
+        Self {
+            input: TextInput::limited(String::new(), LINE, LINE_BYTES),
+            composition: Composition::default(),
+            waiting: Waiting::default(),
+        }
+    }
+}
+
+impl Field {
+    fn commit(&mut self, result: Commit) -> bool {
+        match result {
+            Commit::Type(at, text) => {
+                self.waiting.type_text(&mut self.input, at, &text);
+                true
+            }
+            Commit::Kept(changed) => changed,
+        }
+    }
+
+    fn pasted(&mut self, id: u64, text: Option<String>) -> bool {
+        let mut keep = self.composition.held();
+        let changed = self
+            .waiting
+            .came(&mut self.input, id, text, keep.as_mut_slice())
+            .is_some_and(|heard| heard.changed);
+        self.composition.moved(&self.input, keep) || changed
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Focus {
+    Method(Method),
+    Field(FieldName),
+    Submit,
+    Recent(usize),
+}
+
+pub(super) struct Connect {
+    local: Local,
+    recents: Vec<Recent>,
+    scroll: ScrollHandle,
+    method: Method,
+    switching: bool,
+    focus: Focus,
+    fields: [Field; 3],
+    session: u64,
+    pending: bool,
+    error: Option<String>,
+    relay_board: Option<String>,
+}
+
+impl Drop for Connect {
+    fn drop(&mut self) {
+        clipboard::abandon(self.session);
+    }
+}
+
+impl Connect {
+    fn new(local: Local, recents: Vec<Recent>, session: u64, switching: bool) -> Self {
+        Self {
+            local,
+            recents,
+            session,
+            switching,
+            scroll: ScrollHandle::new(),
+            method: Method::Local,
+            focus: Focus::Method(Method::Local),
+            fields: Default::default(),
+            pending: false,
+            error: None,
+            relay_board: None,
+        }
+    }
+
+    fn focused(&self) -> Option<FieldName> {
+        match self.focus {
+            Focus::Field(name) if !self.pending => Some(name),
+            _ => None,
+        }
+    }
+
+    pub(super) fn input(&self) -> Option<(&TextInput, &Composition)> {
+        let field = &self.fields[self.focused()? as usize];
+        Some((&field.input, &field.composition))
+    }
+
+    pub(super) fn type_text(&mut self, range: Option<Range<usize>>, text: &str) -> bool {
+        let Some(name) = self.focused() else {
+            return false;
+        };
+        let field = &mut self.fields[name as usize];
+        let result = field.composition.commit(&field.input, range, text);
+        field.commit(result)
+    }
+
+    pub(super) fn compose(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        selected: Option<Range<usize>>,
+    ) -> bool {
+        let Some(name) = self.focused() else {
+            return false;
+        };
+        let field = &mut self.fields[name as usize];
+        field.composition.mark(
+            &field.input,
+            range,
+            text,
+            selected,
+            cfg!(target_os = "macos"),
+        )
+    }
+
+    pub(super) fn uncompose(&mut self, accept: bool) -> bool {
+        let Some(name) = self.focused() else {
+            return false;
+        };
+        let field = &mut self.fields[name as usize];
+        if !accept {
+            return field.composition.unmark();
+        }
+        let result = field.composition.accept(&field.input);
+        field.commit(result)
+    }
+
+    fn focus(&mut self, focus: Focus) {
+        self.uncompose(false);
+        self.focus = focus;
+        if let Focus::Recent(row) = focus {
+            self.scroll.scroll_to_item(row);
+        }
+    }
+
+    fn select(&mut self, method: Method) {
+        self.method = method;
+        self.error = None;
+        self.relay_board = None;
+        self.focus(
+            method
+                .fields()
+                .first()
+                .map_or(Focus::Submit, |&name| Focus::Field(name)),
+        );
+    }
+
+    fn tab(&mut self, back: bool) {
+        let rows = self.recents.len();
+        let fields = self.method.fields();
+        let order = Method::ALL
+            .into_iter()
+            .map(Focus::Method)
+            .chain(fields.iter().copied().map(Focus::Field))
+            .chain([Focus::Submit])
+            .chain((0..rows).map(Focus::Recent));
+        let count = Method::ALL.len() + fields.len() + 1 + rows;
+        let index = order
+            .clone()
+            .position(|focus| focus == self.focus)
+            .unwrap_or(0);
+        self.focus(
+            order
+                .skip((index + if back { count - 1 } else { 1 }) % count)
+                .next()
+                .unwrap(),
+        );
+    }
+
+    fn step(&mut self, back: bool) {
+        let count = self.recents.len();
+        if count > 0 {
+            let next = match self.focus {
+                Focus::Recent(row) => (row + if back { count - 1 } else { 1 }) % count,
+                _ if back => count - 1,
+                _ => 0,
+            };
+            self.focus(Focus::Recent(next));
+        }
+    }
+
+    fn link(&mut self, row: Option<usize>) -> Result<Option<(Recent, Link)>, String> {
+        let recent = if let Some(row) = row {
+            let recent = self.recents[row].clone();
+            if recent.host == HostKey::Relay {
+                self.select(Method::Relay);
+                self.relay_board = recent.board;
+                return Ok(None);
+            }
+            recent
+        } else {
+            if self
+                .method
+                .fields()
+                .iter()
+                .any(|&name| !self.fields[name as usize].waiting.is_empty())
+            {
+                return Err("Wait for the clipboard, then connect.".into());
+            }
+            let text = |name: FieldName| self.fields[name as usize].input.text();
+            let host = match self.method {
+                Method::Local => {
+                    self.local = Local::detect();
+                    let socket = self.local.path.clone().filter(|_| self.local.ready).ok_or(
+                        if cfg!(unix) {
+                            "No private local easld socket is listening."
+                        } else {
+                            "Local easld is unavailable on Windows."
+                        },
+                    )?;
+                    HostKey::Local { socket }
+                }
+                Method::Ssh => HostKey::Ssh {
+                    target: text(FieldName::Target).into(),
+                    socket: Some(text(FieldName::Socket))
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                },
+                Method::Relay => HostKey::Relay,
+            };
+            Recent {
+                host,
+                board: self.relay_board.clone(),
+            }
+        };
+        let link = recent
+            .host
+            .build(self.fields[FieldName::Command as usize].input.text())?;
+        Ok(Some((recent, link)))
+    }
+
+    fn render_field(&self, name: FieldName, cx: &Context<Viewer>) -> Div {
+        let field = &self.fields[name as usize];
+        let focused = self.focused() == Some(name);
+        div()
+            .flex_none()
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(MUTED))
+                    .child(name.label()),
+            )
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .h(px(32.))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(rgb(if focused { FOCUS_RING } else { HAIRLINE }))
+                    .bg(rgb(TILE))
+                    .text_size(px(13.))
+                    .child(text_input::render(
+                        &field.input,
+                        field.composition.composing(),
+                        focused,
+                        name.hint(),
+                    ))
+                    .children(focused.then(|| input_handler(cx)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |viewer, _: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            if let Some(sheet) = &mut viewer.connection.sheet
+                                && !sheet.pending
+                            {
+                                sheet.focus(Focus::Field(name));
+                                cx.notify();
+                            }
+                        }),
+                    ),
+            )
+    }
+
+    pub(super) fn render(&self, cx: &Context<Viewer>) -> Div {
+        let linked = self.switching;
+        let title = if linked {
+            "Switch Host"
+        } else {
+            "Connect to Host"
+        };
+        let hint = if linked {
+            "Esc to dismiss"
+        } else {
+            "Esc to quit"
+        };
+        let buttons = Method::ALL.into_iter().map(|method| {
+            button(
+                method.label(),
+                self.focus == Focus::Method(method),
+                self.method == method,
+            )
+            .flex_1()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |viewer, e: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    if e.click_count == 1
+                        && let Some(sheet) = &mut viewer.connection.sheet
+                        && !sheet.pending
+                    {
+                        sheet.select(method);
+                        cx.notify();
+                    }
+                }),
+            )
+        });
+        let local = (self.method == Method::Local).then(|| {
+            let status = if self.local.ready {
+                "Ready"
+            } else if cfg!(unix) {
+                "Unavailable"
+            } else {
+                "Unavailable on Windows"
+            };
+            div()
+                .flex()
+                .gap_2()
+                .items_center()
+                .text_size(px(12.))
+                .child(div().flex_none().child(status))
+                .children(self.local.path.as_ref().map(|path| {
+                    div()
+                        .truncate()
+                        .text_color(rgb(MUTED))
+                        .child(path.display().to_string())
+                }))
+        });
+        let connect = button("Connect", self.focus == Focus::Submit, true).on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|viewer, e: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                if e.click_count == 1 {
+                    viewer.submit_host(None, window, cx);
+                }
+            }),
+        );
+        let recent = (!self.recents.is_empty()).then(|| {
+            div()
+                .flex()
+                .flex_col()
+                .min_h_0()
+                .gap_1()
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(MUTED))
+                        .child("Recent Hosts"),
+                )
+                .child(
+                    div()
+                        .id("recent-hosts")
+                        .min_h_0()
+                        .max_h(px(170.))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.scroll)
+                        .children(self.recents.iter().enumerate().map(|(row, entry)| {
+                            let detail = match &entry.host {
+                                HostKey::Local { socket } => socket.display().to_string(),
+                                HostKey::Ssh { socket, .. } => socket
+                                    .clone()
+                                    .unwrap_or_else(|| "SSH · default socket".into()),
+                                HostKey::Relay => "Enter a command to reconnect".into(),
+                            };
+                            list_row(self.focus == Focus::Recent(row))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(13.))
+                                                .child(short_line(entry.host.label())),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(11.))
+                                                .text_color(rgb(MUTED))
+                                                .child(short_line(&detail)),
+                                        ),
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |viewer, e: &MouseDownEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        if e.click_count == 1 {
+                                            viewer.submit_host(Some(row), window, cx);
+                                        }
+                                    }),
+                                )
+                        })),
+                )
+        });
+        let panel = div()
+            .max_w(px(480.))
+            .min_h_0()
+            .child(heading(
+                div()
+                    .text_size(px(16.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(title),
+                hint,
+            ))
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(rgb(MUTED))
+                    .child("Choose where your Easl boards are running."),
+            )
+            .child(div().flex().gap_2().children(buttons))
+            .children(local)
+            .children(
+                self.method
+                    .fields()
+                    .iter()
+                    .map(|&name| self.render_field(name, cx)),
+            )
+            .child(
+                div().flex().items_center().gap_2().child(connect).child(
+                    div()
+                        .min_h(px(20.))
+                        .text_size(px(12.))
+                        .text_color(rgb(if self.error.is_some() { ERROR } else { MUTED }))
+                        .child(self.error.clone().unwrap_or_else(|| {
+                            if self.pending {
+                                "Connecting…".into()
+                            } else {
+                                String::new()
+                            }
+                        })),
+                ),
+            )
+            .children(recent);
+        modal(panel, 56., cx, |viewer| {
+            if viewer
+                .connection
+                .sheet
+                .as_ref()
+                .is_some_and(|sheet| sheet.switching)
+            {
+                viewer.connection.sheet = None;
+            }
+        })
+        .when(!linked, |overlay| overlay.bg(rgb(BOARD)))
+    }
+}
+
+fn button(label: &'static str, focused: bool, selected: bool) -> Div {
+    div()
+        .flex_none()
+        .h(px(32.))
+        .px_2()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.))
+        .border_1()
+        .border_color(rgb(if focused { FOCUS_RING } else { HAIRLINE }))
+        .bg(rgb(if selected { HIGHLIGHT } else { RAISED }))
+        .hover(|b| b.bg(rgb(HIGHLIGHT)))
+        .text_color(rgb(INK))
+        .text_size(px(13.))
+        .cursor_pointer()
+        .child(label)
+}
+
+pub(super) struct Connection {
+    pub(super) sheet: Option<Connect>,
+    pub(super) enabled: bool,
+    no_recent: bool,
+    requested_board: Option<String>,
+    recent: Option<Recents>,
+    host: Option<HostKey>,
+}
+
+impl Connection {
+    pub(super) fn new(enabled: bool, no_recent: bool) -> Self {
+        Self {
+            enabled,
+            no_recent,
+            sheet: None,
+            requested_board: None,
+            recent: None,
+            host: None,
+        }
+    }
+
+    fn recents(&mut self) -> Option<&mut Recents> {
+        if self.no_recent {
+            return None;
+        }
+        if self.recent.is_none() {
+            self.recent = config_path().map(Recents::load);
+        }
+        self.recent.as_mut()
+    }
+
+    pub(super) fn ready(&mut self, board: Option<&str>) {
+        self.requested_board = None;
+        if self.sheet.as_ref().is_some_and(|sheet| sheet.pending) {
+            self.sheet = None;
+        }
+        if let Some(host) = self.host.clone()
+            && let Some(recents) = self.recents()
+            && let Err(error) = recents.record(Recent {
+                host,
+                board: board.map(str::to_owned),
+            })
+        {
+            eprintln!("Couldn't save recent hosts: {error}");
+        }
+    }
+
+    pub(super) fn failed(&mut self, error: &str) {
+        if let Some(sheet) = &mut self.sheet
+            && sheet.pending
+        {
+            sheet.pending = false;
+            sheet.error = Some(error.into());
+        }
+    }
+}
+
+pub(super) fn opens(key: &Keystroke) -> bool {
+    let m = key.modifiers;
+    key.key == "o"
+        && m.shift
+        && !m.alt
+        && !m.function
+        && if cfg!(target_os = "macos") {
+            m.platform && !m.control
+        } else {
+            m.control && !m.platform
+        }
+}
+
+impl Viewer {
+    pub(super) fn open_default_host(
+        &mut self,
+        force: bool,
+        board: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let local = Local::detect();
+        self.connection.requested_board = board;
+        #[cfg(unix)]
+        if !force && local.ready {
+            let socket = local.path.expect("a ready socket has a path");
+            self.start_host(
+                HostKey::Local {
+                    socket: socket.clone(),
+                },
+                Link::Socket(socket),
+                None,
+                window,
+                cx,
+            );
+            return;
+        }
+        #[cfg(not(unix))]
+        let _ = force;
+        self.show_connect(local, window, cx);
+    }
+
+    fn show_connect(&mut self, local: Local, window: &mut Window, cx: &mut Context<Self>) {
+        let recents = self
+            .connection
+            .recents()
+            .map(|r| r.entries.clone())
+            .unwrap_or_default();
+        self.keyboard.focus(window, cx);
+        self.drag = None;
+        self.space_down = false;
+        self.zoom_scroll = 0.;
+        self.connection.sheet = Some(Connect::new(
+            local,
+            recents,
+            self.answering.stretch(),
+            self.live.is_some(),
+        ));
+        cx.notify();
+    }
+
+    pub(super) fn open_connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.connection.enabled
+            && !self.dialogs().into_iter().any(|open| open)
+            && matches!(self.answering.keys(), super::Keys::Browse)
+        {
+            self.show_connect(Local::detect(), window, cx);
+        }
+    }
+
+    pub(super) fn host_pill(&self, cx: &Context<Self>) -> Div {
+        let label = self.connection.host.as_ref().map_or("Host", HostKey::label);
+        div()
+            .flex_none()
+            .max_w(px(132.))
+            .px_2()
+            .h(px(19.))
+            .rounded(px(9.))
+            .flex()
+            .gap_1()
+            .items_center()
+            .bg(rgb(RAISED))
+            .hover(|pill| pill.bg(rgb(HIGHLIGHT)))
+            .cursor_pointer()
+            .text_size(px(11.))
+            .child(div().truncate().child(short_line(label)))
+            .child(div().flex_none().text_color(rgb(MUTED)).child("⌄"))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|viewer, e: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    if e.click_count == 1 {
+                        viewer.open_connect(window, cx);
+                    }
+                }),
+            )
+    }
+
+    fn submit_host(&mut self, row: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sheet) = self
+            .connection
+            .sheet
+            .as_mut()
+            .filter(|sheet| !sheet.pending)
+        else {
+            return;
+        };
+        match sheet.link(row) {
+            Ok(Some((recent, link))) => {
+                sheet.uncompose(false);
+                sheet.error = None;
+                sheet.pending = true;
+                self.start_host(recent.host, link, recent.board, window, cx);
+            }
+            Ok(None) => {}
+            Err(error) => sheet.error = Some(error),
+        }
+        cx.notify();
+    }
+
+    fn start_host(
+        &mut self,
+        host: HostKey,
+        link: Link,
+        board: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.connection.host = Some(host);
+        self.scene = None;
+        self.cameras.clear();
+        self.selection = Default::default();
+        self.set_drawer(false);
+        for session in self.answering.leave_board() {
+            clipboard::abandon(session);
+        }
+        self.target = self
+            .connection
+            .requested_board
+            .clone()
+            .or(board)
+            .map_or(BoardTarget::Discover, BoardTarget::Explicit);
+        if let Some(follower) = &mut self.live {
+            follower.set_link(link);
+        } else {
+            self.live = Some(Follower::new(link));
+        }
+        self.connect(window, cx);
+    }
+
+    pub(super) fn connect_key(
+        &mut self,
+        key: &Keystroke,
+        held: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sheet) = &mut self.connection.sheet else {
+            return;
+        };
+        let m = key.modifiers;
+        let plain = !m.control && !m.platform && !m.alt && !m.function;
+        if plain && !m.shift && key.key == "escape" {
+            if !held {
+                if !sheet.switching {
+                    window.remove_window();
+                } else {
+                    self.connection.sheet = None;
+                }
+                cx.notify();
+            }
+        } else if !sheet.pending {
+            match key.key.as_str() {
+                "tab" if plain => sheet.tab(m.shift),
+                "up" | "down" if plain && !m.shift => sheet.step(key.key == "up"),
+                "enter" if plain && !m.shift && !held => match sheet.focus {
+                    Focus::Method(method) => sheet.select(method),
+                    Focus::Recent(row) => self.submit_host(Some(row), window, cx),
+                    _ => self.submit_host(None, window, cx),
+                },
+                "space" if plain && !m.shift && matches!(sheet.focus, Focus::Method(_)) => {
+                    if !held && let Focus::Method(method) = sheet.focus {
+                        sheet.select(method);
+                    }
+                }
+                _ => {
+                    let Some(name) = sheet.focused() else { return };
+                    let field = &mut sheet.fields[name as usize];
+                    let Some(action) = field.input.key(key) else {
+                        return;
+                    };
+                    field.composition.unmark();
+                    let session = sheet.session;
+                    match action {
+                        Key::Edit(edit) => {
+                            field.waiting.edit(&mut field.input, edit);
+                        }
+                        Key::Kept => {}
+                        Key::Copy => clipboard::write(cx, field.input.selected().into()).detach(),
+                        Key::Cut => {
+                            let text = field.input.selected().into();
+                            let id = field.waiting.cut(&mut field.input);
+                            Self::cut(window, cx, text, move |viewer, lost, _, _| {
+                                viewer.host_paste(session, name, id, lost)
+                            });
+                        }
+                        Key::Paste => {
+                            let id = field.waiting.paste(&mut field.input);
+                            let text = clipboard::text(cx, session, id);
+                            cx.spawn(async move |this, cx| {
+                                let text = text.await.map(Pasted::into_line);
+                                let _ = this.update(cx, |viewer, cx| {
+                                    if viewer.host_paste(session, name, id, text) {
+                                        cx.notify();
+                                    }
+                                });
+                            })
+                            .detach();
+                        }
+                    }
+                }
+            }
+            cx.notify();
+        }
+        cx.stop_propagation();
+    }
+
+    fn host_paste(&mut self, session: u64, name: FieldName, id: u64, text: Option<String>) -> bool {
+        self.connection
+            .sheet
+            .as_mut()
+            .filter(|sheet| sheet.session == session)
+            .is_some_and(|sheet| sheet.fields[name as usize].pasted(id, text))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp() -> PathBuf {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let path = env::temp_dir().join(format!(
+            "easl-connect-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn corrupt_recents_recover_and_metadata_is_bounded_and_most_recent_first() {
+        let dir = temp();
+        let path = dir.join("recent.json");
+        fs::write(&path, "{unclosed").unwrap();
+        let mut recents = Recents::load(path.clone());
+        assert!(recents.entries.is_empty());
+        let ssh = |index| Recent {
+            host: HostKey::Ssh {
+                target: format!("tim@host-{index}"),
+                socket: None,
+            },
+            board: Some(format!("brd_{index}")),
+        };
+        for index in 0..15 {
+            recents.record(ssh(index)).unwrap();
+        }
+        recents.record(ssh(5)).unwrap();
+        recents
+            .record(Recent {
+                host: HostKey::Relay,
+                board: None,
+            })
+            .unwrap();
+        let saved = fs::read(&path).unwrap();
+        let loaded = Recents::load(path).entries;
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(loaded.len(), 12);
+        assert_eq!(loaded[1], ssh(5));
+        assert_eq!(loaded[2], ssh(14));
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&saved).unwrap()[0],
+            serde_json::json!({"kind":"relay"})
+        );
+    }
+
+    #[test]
+    fn host_forms_validate_input_and_never_serialize_a_relay_command() {
+        let mut sheet = Connect::new(Local::default(), Vec::new(), 0, false);
+        sheet.select(Method::Ssh);
+        assert!(sheet.type_text(None, "deckbox;id"));
+        assert!(sheet.link(None).unwrap_err().contains("metacharacters"));
+        sheet.select(Method::Relay);
+        assert!(sheet.type_text(None, "relay --token 'fixture secret'"));
+        let (recent, link) = sheet.link(None).unwrap().unwrap();
+        assert_eq!(
+            link,
+            Link::Relay(Relay::command("relay --token 'fixture secret'").unwrap())
+        );
+        assert_eq!(
+            serde_json::to_value(recent).unwrap(),
+            serde_json::json!({"kind": "relay"})
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probes_live_private_sockets_in_order_but_ignores_unsafe_and_stale_sockets() {
+        use std::os::unix::{
+            fs::{PermissionsExt, symlink},
+            net::UnixListener,
+        };
+        // Use a short scratch path: the Unix socket path itself has a small byte limit.
+        let dir = temp();
+        let (hint, default, alias) = (dir.join("h"), dir.join("d"), dir.join("a"));
+        let h = UnixListener::bind(&hint).unwrap();
+        h.set_nonblocking(true).unwrap();
+        let d = UnixListener::bind(&default).unwrap();
+        let mode =
+            |path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        mode(&default, 0o600);
+        mode(&hint, 0o666);
+        assert_eq!(
+            Local::probe(Some(hint.clone()), Some(default.clone())).path,
+            Some(default.clone())
+        );
+        assert_eq!(h.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        d.accept().unwrap();
+        mode(&hint, 0o600);
+        assert_eq!(
+            Local::probe(Some(hint.clone()), Some(default.clone())).path,
+            Some(hint.clone())
+        );
+        h.accept().unwrap();
+        symlink(&hint, &alias).unwrap();
+        assert_eq!(
+            Local::probe(Some(alias), Some(default.clone())).path,
+            Some(default.clone())
+        );
+        assert_eq!(h.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        drop(h);
+        drop(d);
+        let stale = Local::probe(Some(hint), Some(default));
+        fs::remove_dir_all(dir).unwrap();
+        assert!(!stale.ready);
+    }
+}

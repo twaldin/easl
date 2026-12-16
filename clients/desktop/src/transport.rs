@@ -25,6 +25,8 @@ mod live;
 #[path = "relay.rs"]
 mod relay;
 pub use live::{Follower, Host, follow_board};
+#[cfg(unix)]
+pub use live::probe_local_socket;
 pub use relay::Relay;
 
 /// How the viewer reaches the host's API.

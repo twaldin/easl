@@ -1,0 +1,107 @@
+name: Desktop release
+
+on:
+  push:
+    tags: ["desktop-v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing desktop-v* tag. Leave blank to use the selected ref's Cargo version.
+        type: string
+      draft:
+        description: Leave the release as a draft
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    env:
+      REQUESTED_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+      TAG_PATTERN: '^desktop-v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.+-]+)?$'
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
+      tag: ${{ steps.source.outputs.tag }}
+    steps:
+      - name: Check tag format
+        shell: bash
+        run: |
+          if [[ -n "$REQUESTED_TAG" && ! "$REQUESTED_TAG" =~ $TAG_PATTERN ]]; then
+            printf 'Expected a desktop-v<VERSION> tag, got %s\n' "$REQUESTED_TAG" >&2
+            exit 1
+          fi
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag != '' && format('refs/tags/{0}', inputs.tag) || github.sha }}
+          persist-credentials: false
+      - name: Check the tag against the Cargo package
+        id: source
+        shell: bash
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("clients/desktop/Cargo.toml", "rb"))["package"]["version"])')
+          tag="desktop-v$version"
+          if [[ ! "$tag" =~ $TAG_PATTERN ]]; then
+            printf 'Invalid Cargo version %s\n' "$version" >&2
+            exit 1
+          fi
+          if [[ -n "$REQUESTED_TAG" && "$REQUESTED_TAG" != "$tag" ]]; then
+            printf 'Tag %s does not match the Cargo version %s\n' "$REQUESTED_TAG" "$version" >&2
+            exit 1
+          fi
+          commit=$(git rev-parse HEAD)
+          printf 'tag=%s\ncommit=%s\n' "$tag" "$commit" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: validate
+    uses: ./.github/workflows/desktop.yml
+    with:
+      commit: ${{ needs.validate.outputs.commit }}
+
+  publish:
+    needs: [validate, build]
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: desktop-release-${{ needs.validate.outputs.tag }}
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: easl-desktop-*
+          merge-multiple: true
+          path: dist
+      - name: Checksum and publish the archives
+        working-directory: dist
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.validate.outputs.tag }}
+          COMMIT: ${{ needs.validate.outputs.commit }}
+          DRAFT: ${{ github.event_name == 'workflow_dispatch' && inputs.draft }}
+          ALLOW_NEW_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag == '' }}
+        run: |
+          ref=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$TAG" \
+            --jq ".[] | select(.ref == \"refs/tags/$TAG\") | .ref")
+          if [[ -n "$ref" ]]; then
+            tagged_commit=$(gh api "repos/$GH_REPO/commits/tags/$TAG" --jq .sha)
+            if [[ "$tagged_commit" != "$COMMIT" ]]; then
+              printf 'Tag %s points to %s, not the built commit %s\n' "$TAG" "$tagged_commit" "$COMMIT" >&2
+              exit 1
+            fi
+            flags=(--verify-tag)
+          elif [[ "$ALLOW_NEW_TAG" == true ]]; then
+            flags=(--target "$COMMIT")
+          else
+            printf 'Tag %s no longer exists\n' "$TAG" >&2
+            exit 1
+          fi
+          archives=(easl-desktop-linux-x64.tar.gz easl-desktop-macos-arm64.zip easl-desktop-windows-x64.zip)
+          sha256sum "${archives[@]}" > SHA256SUMS.txt
+          if [[ "$DRAFT" == true ]]; then flags+=(--draft); fi
+          gh release create "$TAG" "${archives[@]}" SHA256SUMS.txt "${flags[@]}" \
+            --latest=false --title "Easl desktop ${TAG#desktop-v}" \
+            --notes "Native Easl desktop viewer packages. Compare your archive's SHA-256 with SHA256SUMS.txt before installing."

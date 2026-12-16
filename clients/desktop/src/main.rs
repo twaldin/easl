@@ -1,3 +1,8 @@
+#![cfg_attr(
+    all(windows, not(debug_assertions), not(test)),
+    windows_subsystem = "windows"
+)]
+
 mod answering;
 mod clipboard;
 mod ink;
@@ -15,19 +20,22 @@ use gpui::{
 use std::{ffi::OsString, path::PathBuf, process::ExitCode};
 use viewer::Viewer;
 
-const USAGE: &str = "Usage: easl-desktop (--socket ABSOLUTE_PATH | --ssh TARGET [--host-socket PATH] | --relay COMMAND) [--board BOARD_ID]\n       easl-desktop --reply FILE --board BOARD_ID";
+const USAGE: &str = "Usage: easl-desktop [--connect | --socket ABSOLUTE_PATH | --ssh TARGET [--host-socket PATH] | --relay COMMAND] [--board BOARD_ID] [--no-recent]\n       easl-desktop --reply FILE --board BOARD_ID\n       easl-desktop -V | --version";
 const SOURCES: &str = "--socket, --ssh, --relay or --reply";
 
 #[derive(Debug, PartialEq)]
 enum Source {
     Live(Link),
     Reply(PathBuf),
+    Auto,
+    Connect,
 }
 
 #[derive(Debug, PartialEq)]
 struct Launch {
     source: Source,
     board: Option<String>,
+    no_recent: bool,
 }
 
 impl Launch {
@@ -43,7 +51,16 @@ impl Launch {
         let mut source = None;
         let mut host_socket = None;
         let mut board = None;
+        let mut connect = false;
+        let mut no_recent = false;
         while let Some(arg) = args.next() {
+            if arg == "--connect" || arg == "--no-recent" {
+                let given = if arg == "--connect" { &mut connect } else { &mut no_recent };
+                if std::mem::replace(given, true) {
+                    return Err(format!("{} is given twice", arg.to_string_lossy()));
+                }
+                continue;
+            }
             let Some(flag) = FLAGS.into_iter().find(|flag| arg == *flag) else {
                 return Err(format!("unknown option {}", arg.to_string_lossy()));
             };
@@ -69,8 +86,13 @@ impl Launch {
                 return Err(format!("{flag} is given twice"));
             }
         }
-        let (flag, value) = source.ok_or_else(|| format!("pass one of {SOURCES}"))?;
-        if host_socket.is_some() && flag != "--ssh" {
+        if connect && source.is_some() {
+            return Err(format!("--connect cannot be combined with {SOURCES}"));
+        }
+        if host_socket.is_some() && source.is_none() && !connect {
+            return Err(format!("pass one of {SOURCES}"));
+        }
+        if host_socket.is_some() && !matches!(source, Some(("--ssh", _))) {
             return Err("--host-socket goes only with --ssh".into());
         }
         let text = |value: OsString, flag: &str| {
@@ -78,17 +100,21 @@ impl Launch {
                 .into_string()
                 .map_err(|value| format!("{flag} {} is not UTF-8", value.to_string_lossy()))
         };
-        let source = match flag {
-            "--socket" => socket(value)?,
-            "--ssh" => {
+        let source = match source {
+            None if connect => Source::Connect,
+            None => Source::Auto,
+            Some(("--socket", value)) => socket(value)?,
+            Some((flag @ "--ssh", value)) => {
                 let host_socket = host_socket
                     .map(|path| text(path, "--host-socket"))
                     .transpose()?;
                 let relay = Relay::ssh("ssh", &text(value, flag)?, host_socket.as_deref())?;
                 Source::Live(Link::Relay(relay))
             }
-            "--relay" => Source::Live(Link::Relay(Relay::command(&text(value, flag)?)?)),
-            _ => Source::Reply(value.into()),
+            Some((flag @ "--relay", value)) => {
+                Source::Live(Link::Relay(Relay::command(&text(value, flag)?)?))
+            }
+            Some((_, value)) => Source::Reply(value.into()),
         };
         if board.is_none() && matches!(source, Source::Reply(_)) {
             return Err("--board is required with --reply".into());
@@ -96,6 +122,7 @@ impl Launch {
         Ok(Self {
             source,
             board: board.map(|id| text(id, "--board")).transpose()?,
+            no_recent,
         })
     }
 }
@@ -110,6 +137,30 @@ fn socket(_: OsString) -> Result<Source, String> {
     Err("--socket needs a Unix socket, which this platform lacks: use --ssh or --relay".into())
 }
 
+// Explorer launches without a console. CLI diagnostics preserve any inherited pipes or files.
+#[cfg(windows)]
+fn cli_console() {
+    use std::ffi::c_void;
+    type Handle = *mut c_void;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn AttachConsole(process: u32) -> i32;
+        fn GetStdHandle(kind: u32) -> Handle;
+        fn SetStdHandle(kind: u32, handle: Handle) -> i32;
+    }
+    let kinds = [(-10i32) as u32, (-11i32) as u32, (-12i32) as u32];
+    let valid = |handle: Handle| !handle.is_null() && handle as isize != -1;
+    // SAFETY: the standard handles are borrowed, not closed, and GPUI has not started.
+    unsafe {
+        let handles = kinds.map(|kind| GetStdHandle(kind));
+        if (!valid(handles[1]) || !valid(handles[2])) && AttachConsole(u32::MAX) != 0 {
+            for (kind, handle) in kinds.into_iter().zip(handles).filter(|(_, h)| valid(*h)) {
+                SetStdHandle(kind, handle);
+            }
+        }
+    }
+}
+
 fn main() -> ExitCode {
     #[cfg(target_os = "macos")]
     if let Some(code) = clipboard::pasteboard_child() {
@@ -120,12 +171,22 @@ fn main() -> ExitCode {
         .peek()
         .is_some_and(|arg| arg == "--help" || arg == "-h")
     {
+        #[cfg(windows)]
+        cli_console();
         println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    if args.peek().is_some_and(|arg| arg == "-V" || arg == "--version") {
+        #[cfg(windows)]
+        cli_console();
+        println!("easl-desktop {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
     let launch = match Launch::parse(args) {
         Ok(launch) => launch,
         Err(problem) => {
+            #[cfg(windows)]
+            cli_console();
             eprintln!("easl-desktop: {problem}\n{USAGE}");
             return ExitCode::from(2);
         }
@@ -184,6 +245,7 @@ mod tests {
             Launch {
                 source: Source::Live(link),
                 board,
+                ..
             } if board.as_deref() == Some("brd_x") => link,
             other => panic!("{args:?}: {other:?}"),
         }
@@ -226,6 +288,7 @@ mod tests {
             Ok(Launch {
                 source: Source::Reply("board.ndjson".into()),
                 board: Some("brd_x".into()),
+                no_recent: false,
             })
         );
     }
@@ -237,11 +300,31 @@ mod tests {
             Ok(Launch {
                 source: Source::Live(Link::Relay(Relay::ssh("ssh", "deckbox", None).unwrap())),
                 board: None,
+                no_recent: false,
             })
         );
         assert_eq!(
             parse(&["--reply", "board.ndjson"]).unwrap_err(),
             "--board is required with --reply"
+        );
+    }
+
+    #[test]
+    fn selects_auto_or_forces_the_launcher_without_reading_the_environment() {
+        assert_eq!(parse(&[]).unwrap().source, Source::Auto);
+        assert_eq!(
+            parse(&["--connect", "--board", "b", "--no-recent"]),
+            Ok(Launch { source: Source::Connect, board: Some("b".into()), no_recent: true })
+        );
+        assert_eq!(parse(&["--board", "b"]).unwrap().board.as_deref(), Some("b"));
+        assert!(parse(&["--connect", "--relay", "nc"]).is_err());
+        assert_eq!(
+            parse(&["--connect", "--connect"]).unwrap_err(),
+            "--connect is given twice"
+        );
+        assert_eq!(
+            parse(&["--no-recent", "--no-recent"]).unwrap_err(),
+            "--no-recent is given twice"
         );
     }
 
@@ -263,10 +346,6 @@ mod tests {
             (
                 &["--ssh", "a", "--ssh", "b", "--board", "b"],
                 "--ssh is given twice",
-            ),
-            (
-                &["--board", "b"],
-                "pass one of --socket, --ssh, --relay or --reply",
             ),
             (
                 &["--relay", "nc", "--host-socket", "/s", "--board", "b"],

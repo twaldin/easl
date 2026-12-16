@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Easl Desktop
+Comment=Connect to an Easl host and open a board
+Exec=easl-desktop
+Terminal=false
+Categories=Graphics;Viewer;

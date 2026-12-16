@@ -3264,6 +3264,169 @@ def prove_ssh(box, viewer, easld, receipt, save):
                               relays_reaped_before_their_viewer_exited=True)
 
 
+def prove_connect(box, viewer, easld, receipt, save):
+    remote = box.scratch / "remote"
+    default = remote / ".local" / "state" / "easl" / "easl.sock"
+    quoted = remote / "easl state" / "it's.sock"
+    for endpoint in (default, quoted):
+        endpoint.parent.mkdir(mode=0o700, parents=True)
+    bin_dir = box.scratch / "bin"
+    bin_dir.mkdir(mode=0o700)
+    calls, traffic = box.scratch / "ssh-calls.jsonl", box.scratch / "ssh-traffic.jsonl"
+    save_json(bin_dir / "ssh.json", dict(calls=str(calls), traffic=str(traffic), home=str(remote), prefix=SSH_ARGS,
+                                         sockets={SSH_SOCKET_WORDS[None]: str(default),
+                                                  SSH_SOCKET_WORDS[SSH_QUOTED_SOCKET]: str(quoted)}))
+    fake_ssh = bin_dir / "ssh"
+    fake_ssh.write_text(f"#!{sys.executable}{FAKE_SSH}", encoding="utf-8")
+    fake_ssh.chmod(0o700)
+    config = box.scratch / "desktop-config"
+
+    def relays(*sockets):
+        found = [json.loads(line) for line in calls.read_text().splitlines()] if calls.exists() else []
+        require([call["args"] for call in found] == [SSH_ARGS + [SSH_SOCKET_WORDS[socket]] for socket in sockets],
+                f"unexpected ssh calls: {found}")
+        require(not any(call["running"] for call in found), f"a relay started before its predecessor was reaped: {found}")
+        return [call["pid"] for call in found]
+
+    def reaped(pids):
+        require(all(not Path(f"/proc/{pid}").exists() for pid in pids), f"ssh relays outlived the viewer: {pids}")
+
+    def host(stack, name, endpoint, size):
+        directory = box.scratch / name
+        directory.mkdir(mode=0o700)
+        private = stack.enter_context(Sandbox(directory, box.out))
+        root = directory / "board"
+        root.mkdir()
+        note = card(f"obj_{name}_host", "note", (0, 0, *size), 1, 1, title=f"{name.capitalize()} host",
+                    markdown=f"Private board {name}")
+        board = seed(private.home, root, [note])
+        private.identities.update({board: f"<{name}>", str(box.scratch): "<scratch>"})
+        box.identities[board] = f"<{name}>"
+        stack.enter_context(private.daemon(f"easld-{name}", easld, endpoint))
+        require(rpc(endpoint, "board.open", root=str(root))["board"] == board, f"{name} fixture did not open")
+        return board, note
+
+    def launcher(window, name, started, previous_title=None):
+        middle = window.width // 2
+        left = middle - 240
+        title = (left + 13, 68, middle, 97)
+
+        def check(image):
+            border = image.getpixel((middle, 56))
+            require(match(border, "edge") and match(image.getpixel((middle, 65)), "panel"),
+                    "the host launcher panel has not appeared")
+            ink = bright_pixels(image, title)
+            require(ink >= 20, "the host launcher has no heading")
+            if previous_title is not None:
+                require(not identical(previous_title, image.crop(title)), "the switch dialog still has the launcher's heading")
+            return dict(heading_ink_pixels=ink)
+
+        return frame(window, receipt, name, check, started).crop(title)
+
+    def live(window, name, fixture, started):
+        board, note = fixture
+        layout = PerfBoard([note])
+        camera = layout.fit(window)
+        _, x, y = camera
+        left, top = math.floor(x), math.floor(y)
+
+        def probe():
+            image = layout.check(window, camera)
+            ink = bright_pixels(image, (left + 8, top + 4, left + 160, top + 25))
+            require(ink >= 20, f"no title ink for {note['id']}")
+            return image, dict(board=box.normalize(board), object=note["id"], title_ink_pixels=ink,
+                               **footer(window, image))
+
+        image, observations = until(name, window.process, probe)
+        image.save(box.out / f"{name}.png")
+        receipt["frames"][name] = dict(first_verified_capture_ms=elapsed(started), **observations)
+
+    def ssh(window, socket=None):
+        window.xdo("key", "--delay", 25, "Tab", "Return")
+        window.xdo("type", "--delay", 20, SSH_TARGET)
+        if socket is not None:
+            window.xdo("key", "Tab")
+            window.xdo("type", "--delay", 20, socket)
+        window.xdo("key", "Return")
+
+    with ExitStack() as stack:
+        first = host(stack, "first", default, (320, 166))
+        second = host(stack, "second", quoted, (488, 268))
+        display, viewer_env = software_display(box, stack)
+        env = dict(viewer_env, PATH=f"{bin_dir}:{os.defpath}", EASL_DESKTOP_CONFIG_DIR=str(config))
+
+        started = time.monotonic()
+        with box.child("connect-viewer", viewer, env=env) as (proc, _):
+            window = Window(box, display, proc)
+            title = launcher(window, "connect-01-launcher", started)
+            relays()
+            started = time.monotonic()
+            ssh(window)
+            live(window, "connect-02-first-board", first, started)
+            first_pid, = relays(None)
+
+            started = time.monotonic()
+            window.xdo("key", "ctrl+shift+o")
+            launcher(window, "connect-03-switch-host", started, title)
+            require(relays(None) == [first_pid] and Path(f"/proc/{first_pid}").exists(),
+                    "opening Switch Host replaced or stopped the current relay")
+            started = time.monotonic()
+            ssh(window, SSH_QUOTED_SOCKET)
+            live(window, "connect-04-second-board", second, started)
+            pids = relays(None, SSH_QUOTED_SOCKET)
+            reaped([first_pid])
+            window.quit()
+            reaped(pids)
+
+        recents = json.loads(box.normalize((config / "recent.json").read_text()))
+        require([(row["kind"], row["target"], row.get("socket")) for row in recents] ==
+                [("ssh", SSH_TARGET, SSH_QUOTED_SOCKET), ("ssh", SSH_TARGET, None)],
+                f"unexpected saved SSH recents: {recents}")
+        details = receipt["connect"] = dict(recents=recents)
+        save()
+
+        started = time.monotonic()
+        with box.child("connect-restart", viewer, env=env) as (proc, _):
+            window = Window(box, display, proc)
+            launcher(window, "connect-05-recents", started)
+            relays(None, SSH_QUOTED_SOCKET)
+            started = time.monotonic()
+            # Down starts on the newest (second host), then Up wraps to the first host.
+            window.xdo("key", "--delay", 25, "Down", "Up", "Return")
+            live(window, "connect-06-reconnected-first-board", first, started)
+            pids = relays(None, SSH_QUOTED_SOCKET, None)
+            window.quit()
+            reaped(pids)
+
+        requests = [json.loads(line) for line in traffic.read_text().splitlines()]
+        for pid, (board, _) in zip(pids, (first, second, first)):
+            reads = {row["request"]["params"]["board"] for row in requests
+                     if row["pid"] == pid and row["request"]["method"] == "board.get"}
+            require(reads == {board}, f"relay {pid} read {reads}, not {board}")
+        details.update(relays_reaped_before_replacement=True, relays_reaped_before_viewer_exit=True,
+                       reconnected_board=box.normalize(first[0]))
+
+        local_env = dict(env, EASL_SOCKET=str(default), EASL_DESKTOP_CONFIG_DIR=str(box.scratch / "no-recents"))
+        started = time.monotonic()
+        auto_env = dict(local_env, EASL_SOCKET=str(box.scratch / "absent.sock"),
+                        XDG_STATE_HOME=str(default.parents[1]), EASL_DESKTOP_CONFIG_DIR="")
+        with box.child("connect-auto-local", viewer, env=auto_env) as (proc, _):
+            window = Window(box, display, proc)
+            live(window, "connect-07-auto-local", first, started)
+            window.quit()
+        started = time.monotonic()
+        with box.child("connect-force-local", viewer, "--connect", "--no-recent", "--board", first[0],
+                       env=local_env) as (proc, _):
+            window = Window(box, display, proc)
+            launcher(window, "connect-08-forced-with-local-ready", started)
+            started = time.monotonic()
+            window.xdo("key", "--delay", 25, "Return", "Return")
+            live(window, "connect-09-chosen-local", first, started)
+            window.quit()
+        require(not Path(local_env["EASL_DESKTOP_CONFIG_DIR"]).exists(), "--no-recent wrote host metadata")
+        details.update(auto_connected_to_private_socket=True, forced_launcher_with_socket=True, no_recent_writes=True)
+
+
 ANSWER_CARDS = [
     card("obj_builder", "terminal", (0, 0, 360, 240), 1, 1, title="Builder",
          agent={"kind": "fixture", "model": "fixture/model"}),
@@ -11849,6 +12012,8 @@ def run():
     modes.add_argument("--drawer", action="store_true", help="replay the Needs-you drawer journey instead")
     modes.add_argument("--perf", action="store_true", help="measure a 600-object pan and zoom against its budget")
     modes.add_argument("--ssh", action="store_true", help="open the board with --ssh through a fake ssh relay instead")
+    modes.add_argument("--connect", action="store_true",
+                       help="connect to private SSH hosts from the launcher, switch hosts and reopen a recent host")
     modes.add_argument("--answer", action="store_true",
                        help="answer open asks from the drawer, over a socket and over --ssh, instead")
     modes.add_argument("--switcher", action="store_true",
@@ -11886,6 +12051,10 @@ def run():
         return
     if args.perf:
         record(args, prove_perf, "600-object pan and zoom budget", {"ok": False}, "manifest.json")
+        return
+    if args.connect:
+        record(args, prove_connect, "host launcher, switching and recents journey",
+               {"ok": False, "frames": {}}, "receipt.json")
         return
     if args.edit:
         record(args, prove_edit, "canvas move, resize, undo and redo journeys",
