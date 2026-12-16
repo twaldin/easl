@@ -210,7 +210,10 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
             availability: Availability::Connecting,
             live: None,
             target: BoardTarget::Discover,
-            connection: Connection::new(!matches!(launch.source, Source::Reply(_)), launch.no_recent),
+            connection: Connection::new(
+                !matches!(launch.source, Source::Reply(_)),
+                launch.no_recent,
+            ),
             host: None,
             switcher: None,
             find: None,
@@ -255,7 +258,12 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
             }
             source @ (Source::Auto | Source::Connect) => {
                 viewer.availability = Availability::Unlinked;
-                viewer.open_default_host(matches!(source, Source::Connect), launch.board, window, cx);
+                viewer.open_default_host(
+                    matches!(source, Source::Connect),
+                    launch.board,
+                    window,
+                    cx,
+                );
             }
         }
         viewer
@@ -1849,7 +1857,11 @@ impl Viewer {
                         viewer.availability = match update {
                             BoardUpdate::Sample(scene) => {
                                 let closed = scene.closed;
-                                if viewer.scene.as_ref().is_none_or(|old| old.board != scene.board) {
+                                if viewer
+                                    .scene
+                                    .as_ref()
+                                    .is_none_or(|old| old.board != scene.board)
+                                {
                                     viewer.connection.ready(Some(&scene.board));
                                 }
                                 viewer.install(scene, viewer.viewport(window));

@@ -683,7 +683,10 @@ fn late_relay_helpers_stop_before_switch_retry_and_quit(listener: &TcpListener) 
                 "teardown waited for helper"
             );
             assert!(gone(leader), "teardown did not reap relay {leader}");
-            assert!(helper_stopped(late), "teardown left late helper {late} alive");
+            assert!(
+                helper_stopped(late),
+                "teardown left late helper {late} alive"
+            );
             let BoardUpdate::Ended(TransportError::RelayEnded { exit, said, .. }) =
                 updates.recv().await.unwrap()
             else {

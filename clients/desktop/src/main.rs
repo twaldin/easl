@@ -50,7 +50,11 @@ impl Launch {
         let mut no_recent = false;
         while let Some(arg) = args.next() {
             if arg == "--connect" || arg == "--no-recent" {
-                let given = if arg == "--connect" { &mut connect } else { &mut no_recent };
+                let given = if arg == "--connect" {
+                    &mut connect
+                } else {
+                    &mut no_recent
+                };
                 if std::mem::replace(given, true) {
                     return Err(format!("{} is given twice", arg.to_string_lossy()));
                 }
@@ -145,7 +149,10 @@ fn main() -> ExitCode {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
     }
-    if args.peek().is_some_and(|arg| arg == "-V" || arg == "--version") {
+    if args
+        .peek()
+        .is_some_and(|arg| arg == "-V" || arg == "--version")
+    {
         println!("easl-desktop {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
@@ -279,9 +286,16 @@ mod tests {
         assert_eq!(parse(&[]).unwrap().source, Source::Auto);
         assert_eq!(
             parse(&["--connect", "--board", "b", "--no-recent"]),
-            Ok(Launch { source: Source::Connect, board: Some("b".into()), no_recent: true })
+            Ok(Launch {
+                source: Source::Connect,
+                board: Some("b".into()),
+                no_recent: true
+            })
         );
-        assert_eq!(parse(&["--board", "b"]).unwrap().board.as_deref(), Some("b"));
+        assert_eq!(
+            parse(&["--board", "b"]).unwrap().board.as_deref(),
+            Some("b")
+        );
         assert!(parse(&["--connect", "--relay", "nc"]).is_err());
         assert_eq!(
             parse(&["--connect", "--connect"]).unwrap_err(),
