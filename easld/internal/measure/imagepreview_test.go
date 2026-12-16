@@ -29,7 +29,7 @@ func TestBoardImagePreviewPreservesGammaBySelectingOriginal(t *testing.T) {
 	if err := os.WriteFile(path, encoded.Bytes(), 0600); err != nil {
 		t.Fatal(err)
 	}
-	plain, err := BoardImagePreview(root, "gamma.png", 64)
+	plain, err := BoardImagePreview(t.Context(), root, "gamma.png", 64)
 	if err != nil || plain == nil {
 		t.Fatalf("plain preview=%v err=%v", plain, err)
 	}
@@ -46,7 +46,7 @@ func TestBoardImagePreviewPreservesGammaBySelectingOriginal(t *testing.T) {
 	if err := os.WriteFile(path, profiled, 0600); err != nil {
 		t.Fatal(err)
 	}
-	preview, err := BoardImagePreview(root, "gamma.png", 64)
+	preview, err := BoardImagePreview(t.Context(), root, "gamma.png", 64)
 	if err != nil || preview != nil {
 		t.Fatalf("gamma-tagged source must retain original bytes: preview=%v err=%v", preview, err)
 	}
@@ -76,7 +76,7 @@ func TestBoardImagePreviewRetainsLexicalRootAndResolvedPath(t *testing.T) {
 	if err := os.WriteFile(path, encoded.Bytes(), 0600); err != nil {
 		t.Fatal(err)
 	}
-	preview, err := BoardImagePreview(alias, "source.png", 64)
+	preview, err := BoardImagePreview(t.Context(), alias, "source.png", 64)
 	if err != nil || preview == nil {
 		t.Fatalf("preview=%v err=%v", preview, err)
 	}
@@ -104,7 +104,7 @@ func TestBoardImagePreviewAllocationLimitAndSizeGrowth(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "growth.jpg"), jpegData.Bytes(), 0600); err != nil {
 		t.Fatal(err)
 	}
-	preview, err := BoardImagePreview(root, "growth.jpg", 64)
+	preview, err := BoardImagePreview(t.Context(), root, "growth.jpg", 64)
 	if err != nil || preview != nil {
 		t.Fatalf("size-growing preview=%v err=%v", preview, err)
 	}
@@ -119,7 +119,7 @@ func TestBoardImagePreviewAllocationLimitAndSizeGrowth(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "huge.png"), large, 0600); err != nil {
 		t.Fatal(err)
 	}
-	preview, err = BoardImagePreview(root, "huge.png", 64)
+	preview, err = BoardImagePreview(t.Context(), root, "huge.png", 64)
 	if err != nil || preview != nil {
 		t.Fatalf("oversized header must select original without raster allocation: preview=%v err=%v", preview, err)
 	}
@@ -139,14 +139,14 @@ func TestBoardImagePreviewJPEGOrientationAndMalformedSegment(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "turned.jpg"), oriented, 0600); err != nil {
 		t.Fatal(err)
 	}
-	preview, err := BoardImagePreview(root, "turned.jpg", 64)
+	preview, err := BoardImagePreview(t.Context(), root, "turned.jpg", 64)
 	if err != nil || preview != nil {
 		t.Fatalf("oriented JPEG preview=%v err=%v", preview, err)
 	}
 	if err := os.WriteFile(filepath.Join(root, "broken.jpg"), []byte{0xff, 0xd8, 0xff, 0xe1, 0, 0}, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := BoardImagePreview(root, "broken.jpg", 64); err == nil {
+	if _, err := BoardImagePreview(t.Context(), root, "broken.jpg", 64); err == nil {
 		t.Fatal("malformed segment succeeded")
 	}
 }
@@ -167,7 +167,7 @@ func TestBoardImagePreviewAveragesFineDetailWithoutAliasing(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "detail.png"), encoded.Bytes(), 0600); err != nil {
 		t.Fatal(err)
 	}
-	preview, err := BoardImagePreview(root, "detail.png", 64)
+	preview, err := BoardImagePreview(t.Context(), root, "detail.png", 64)
 	if err != nil || preview == nil {
 		t.Fatalf("preview=%v err=%v", preview, err)
 	}

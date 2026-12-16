@@ -19,6 +19,8 @@ mod canvas_edit;
 mod connect;
 #[path = "find.rs"]
 mod find;
+#[path = "image_tiles.rs"]
+mod image_tiles;
 #[path = "inspector.rs"]
 mod inspector;
 #[path = "note_editor.rs"]
@@ -42,6 +44,7 @@ use gpui::{
     MouseButton, MouseDownEvent, MouseUpEvent, PathBuilder, Pixels, Point, Render, RenderImage,
     ScrollHandle, SharedString, Subscription, Task, Window, div, prelude::*, px, rgb, rgba,
 };
+use image_tiles::{Art as ImageArt, Images};
 use inspector::Inspection;
 use note_editor::{NoteEditor, input_handler};
 use std::collections::HashMap;
@@ -94,6 +97,7 @@ pub(crate) struct Viewer {
     availability: Availability,
     live: Option<Follower>,
     terminals: Terminals,
+    images: Images,
     target: BoardTarget,
     connection: Connection,
     host: Option<Host>,
@@ -217,6 +221,7 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
             availability: Availability::Connecting,
             live: None,
             terminals: Terminals::default(),
+            images: Images::default(),
             target: BoardTarget::Discover,
             connection: Connection::new(
                 !matches!(launch.source, Source::Reply(_)),
@@ -876,6 +881,7 @@ fn card(
     zoom: f64,
     selected: bool,
     terminal: Option<terminal_view::Card<'_>>,
+    image: ImageArt,
 ) -> Div {
     let group = object.kind == Kind::Group;
     let positioned = div().absolute().left(pixels(frame.x)).top(pixels(frame.y));
@@ -966,8 +972,11 @@ fn card(
                 card.child(content)
             } else if let Some(reason) = terminal.as_ref().and_then(terminal_view::Card::reason) {
                 card.child(div().px_2().pt_2().text_size(px(12.)).text_color(rgb(MUTED)).child(reason.to_owned()))
+            } else if let ImageArt::Preview(image) = image {
+                card.child(image_tiles::paint(image, image_body(frame)))
             } else {
-                card.child(body(object, frame))
+                let hint = if let ImageArt::Fallback(hint) = image { Some(hint) } else { None };
+                card.child(body(object, frame, hint))
             };
         }
     }
@@ -986,6 +995,10 @@ fn card(
         );
     }
     card
+}
+
+fn image_body(frame: Frame) -> Frame {
+    Frame { x: 1., y: 1. + TILE_HEADER, w: frame.w - 2., h: frame.h - TILE_HEADER - 2. }
 }
 
 fn short_line(text: &str) -> String {
@@ -1013,7 +1026,7 @@ fn placeholder(object: &BoardObject) -> Option<&str> {
 
 /// A tile's lines under its header. They stay inside its edge, 8 px in from each side, so that
 /// they never reach a rounded corner, and end on a whole row so that none is cut in half.
-fn body(object: &BoardObject, frame: Frame) -> Div {
+fn body(object: &BoardObject, frame: Frame, image_hint: Option<&str>) -> Div {
     let rows = body_rows(frame.h);
     let text = div()
         .px_2()
@@ -1024,9 +1037,9 @@ fn body(object: &BoardObject, frame: Frame) -> Div {
     let Some(body) = object.body() else {
         return text
             .truncate()
-            .children(placeholder(object).map(str::to_owned));
+            .children(image_hint.or_else(|| placeholder(object)).map(str::to_owned));
     };
-    let hint = body.hint.as_deref().filter(|_| rows > 1);
+    let hint = image_hint.or(body.hint.as_deref()).filter(|_| rows > 1);
     let budget = rows - usize::from(hint.is_some());
     let lines =
         match body.font {
@@ -1872,6 +1885,7 @@ impl Viewer {
 
     fn connect_link(&mut self, link: Link, window: &mut Window, cx: &mut Context<Self>) {
         self.terminals.set_link(&link, cx);
+        self.images.link = Some(link.clone());
         if let Some(follower) = &mut self.live {
             follower.set_link(link);
         } else {
@@ -1986,7 +2000,7 @@ impl Viewer {
         }));
     }
 
-    /// Waits for the link, terminal attaches, and clipboard helpers to stop before quitting.
+    /// Waits for the links, terminal attaches, and clipboard helpers to stop before quitting.
     pub(crate) fn stop(&mut self, cx: &mut Context<Self>) -> impl Future<Output = ()> + use<> {
         // The window has closed, so no key is its, and the application quits once this ends.
         #[cfg(target_os = "linux")]
@@ -1995,6 +2009,7 @@ impl Viewer {
         }
         self.updates = None;
         self.answers = None;
+        let images = self.images.stop();
         let terminals = self.terminals.stop();
         let stopped = self.live.take().map(|live| live.stopped());
         let clipboard = clipboard::stop(cx);
@@ -2003,6 +2018,7 @@ impl Viewer {
                 stopped.await;
             }
             terminals.await;
+            images.await;
             clipboard.await;
         }
     }
@@ -2010,6 +2026,16 @@ impl Viewer {
     fn viewport(&self, window: &Window) -> Frame {
         let size = window.viewport_size();
         canvas(size.width.into(), size.height.into(), self.drawer)
+    }
+
+    fn sync_images(&mut self, window: &mut Window) {
+        let scene = self.scene.as_ref().filter(|scene| {
+            matches!(self.availability, Availability::Live) && !scene.closed && scene.opening.is_some()
+        });
+        let scope = scene.map(|scene| (self.link, scene.epoch));
+        self.images.sync(scope, self.generation, scene, |image| {
+            let _ = window.drop_image(image);
+        });
     }
 
     fn install(&mut self, scene: Scene, viewport: Frame) {
@@ -3113,7 +3139,7 @@ impl Viewer {
     }
 
     /// The board, with the layers of `ink` among its objects, and the footer's status.
-    fn draw_board(&self, viewport: Frame, label: &str, ink: InkLayers) -> (Div, String) {
+    fn draw_board(&mut self, viewport: Frame, label: &str, ink: InkLayers, window: &mut Window, cx: &mut Context<Self>) -> (Div, String) {
         let scene = div().relative().flex_1().overflow_hidden().bg(rgb(BOARD));
         let Some(board) = &self.scene else {
             let notice = match &self.availability {
@@ -3140,6 +3166,9 @@ impl Viewer {
         };
         let zoom = self.camera.zoom();
         let paints = paints_in(self.camera, viewport);
+        let can_fetch = self.images.begin();
+        let scale = window.scale_factor();
+        let mut previews = Vec::new();
         let mut in_view = 0;
         let mut selected = None;
         let mut handles = None;
@@ -3193,7 +3222,26 @@ impl Viewer {
             let terminal = (object.kind == Kind::Terminal)
                 .then(|| self.terminals.card(&object.id))
                 .flatten();
-            children.push(card(object, frame, zoom, is_selected, terminal).into_any_element());
+            let mut art = ImageArt::Static;
+            if object.kind == Kind::Image && titled(frame, zoom) && frame.h >= PREVIEW_HEIGHT {
+                let mut body = image_body(frame);
+                body.x += frame.x;
+                body.y += frame.y;
+                if viewport.intersects(body) {
+                    let tier = image_tiles::tier(body, scale);
+                    let (shown, wanted) = self.images.observe(object, tier);
+                    art = shown;
+                    if can_fetch && wanted {
+                        previews.push((object, tier));
+                    }
+                }
+            }
+            children.push(card(object, frame, zoom, is_selected, terminal, art).into_any_element());
+        }
+        for (object, tier) in previews.into_iter().rev() {
+            if !self.images.start(board, object, tier, window, cx) {
+                break;
+            }
         }
         let mut scene = scene.children(children);
         if let Some(frame) = handles {
@@ -3415,6 +3463,7 @@ impl Render for Viewer {
         let viewport = self.viewport(window);
         let scale = window.scale_factor();
         self.sync_terminals(viewport, window, cx);
+        self.sync_images(window);
         let ink = match &self.scene {
             Some(scene) => {
                 let shown = self.ink.show(
@@ -3442,7 +3491,7 @@ impl Render for Viewer {
             }
             None => Vec::new(),
         };
-        let (mut board, mut status) = self.draw_board(viewport, label, ink);
+        let (mut board, mut status) = self.draw_board(viewport, label, ink, window, cx);
         if self.live.is_none() {
             status = format!("{}   ·   {status}", short_line(self.board_title()));
         }

@@ -44,7 +44,7 @@ func TestBoardImagePreviewUnsupportedJPEGSelectsOriginal(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(root, "source.jpg"), data, 0600); err != nil {
 				t.Fatal(err)
 			}
-			preview, err := BoardImagePreview(root, "source.jpg", 64)
+			preview, err := BoardImagePreview(t.Context(), root, "source.jpg", 64)
 			if err != nil || preview != nil {
 				t.Fatalf("unsupported JPEG must select original: preview=%v err=%v", preview, err)
 			}
@@ -73,7 +73,7 @@ func TestBoardImagePreviewJPEGCorruptionRemainsUnreadable(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(root, "broken.jpg"), tc.data, 0600); err != nil {
 				t.Fatal(err)
 			}
-			preview, err := BoardImagePreview(root, "broken.jpg", 64)
+			preview, err := BoardImagePreview(t.Context(), root, "broken.jpg", 64)
 			var sourceErr *SourceError
 			if preview != nil || !errors.As(err, &sourceErr) || sourceErr.Kind != "unreadable" {
 				t.Fatalf("corrupt JPEG must remain unreadable: preview=%v err=%v", preview, err)

@@ -386,10 +386,12 @@ class Sandbox:
                                   capture_output=True, timeout=4, **options)
 
     @contextmanager
-    def daemon(self, name, easld, endpoint):
+    def daemon(self, name, easld, endpoint, *, trace_host_reads=False):
+        env = dict(self.env, EASL_HOME=str(self.home))
+        if trace_host_reads:
+            env["EASL_DEV_HOST_READ_TRACE"] = "1"
         with self.child(name, easld, "--home", self.home, "--socket", endpoint,
-                        "--own-terminals=false", "--zmx", self.home / "disabled-zmx",
-                        env=dict(self.env, EASL_HOME=str(self.home))) as (proc, log):
+                        "--own-terminals=false", "--zmx", self.home / "disabled-zmx", env=env) as (proc, log):
             def serving():
                 require(endpoint.is_socket() and "easld: serving " in log.read_text(), "daemon socket not ready")
 
@@ -12983,6 +12985,360 @@ os.execv(argv[0], argv)
         save()
 
 
+IMAGE_SWATCHES = {
+    "red": (255, 0, 0, 255),
+    "green": (0, 255, 0, 255),
+    "blue": (0, 0, 255, 255),
+    "transparent": (255, 0, 255, 0),
+    "half-alpha": (255, 255, 0, 128),
+}
+IMAGE_ROWS = (("red", "green", "blue", "transparent", "half-alpha"),
+              ("blue", "red", "green", "half-alpha", "transparent"))
+
+
+def image_tile_pixels(image, rect):
+    x, y, w, h = rect
+    body_top, body_h = y + 1 + TILE_HEADER, h - TILE_HEADER - 2
+    art_w = min(w - 2, body_h * 2)
+    art_h = art_w / 2
+    left, top = x + (w - art_w) / 2, body_top + (body_h - art_h) / 2
+    samples = {}
+
+    def pixel(label, at, expected):
+        at = tuple(map(math.floor, at))
+        rgb = image.getpixel(at)
+        require(rgb == expected, f"{label} at {at}: got RGB {rgb}, expected {expected}")
+        samples[label] = dict(point=at, rgb=rgb)
+
+    for row, names in enumerate(IMAGE_ROWS):
+        for column, name in enumerate(names):
+            r, g, b, alpha = IMAGE_SWATCHES[name]
+            rgb = tuple((channel * alpha + tile * (255 - alpha) + 127) // 255
+                        for channel, tile in zip((r, g, b), COLORS["body"]))
+            pixel(f"{name}-{row}", (left + (column + .5) * art_w / 5, top + (row + .5) * art_h / 2), rgb)
+    pixel("header", (x + w - 16, y + 13), COLORS["header"])
+    pixel("outside", (x + w + 4, y + h * .75), COLORS["background"])
+    # Probe both sides of the letterbox and just inside the picture so centered, cropped and stretched art differ.
+    if left - x > 8:
+        mid = top + art_h / 4
+        pixel("inside-left", (max(0, left + 4), mid), (255, 0, 0))
+        if left >= 8:
+            pixel("left-letterbox", (left - 4, mid), COLORS["body"])
+        pixel("inside-right", (left + art_w - 4, mid), (140, 140, 12))
+        pixel("right-letterbox", (left + art_w + 4, mid), COLORS["body"])
+    else:
+        col = left + art_w / 10
+        pixel("top-letterbox", (col, top - 4), COLORS["body"])
+        pixel("inside-top", (col, top + 4), (255, 0, 0))
+        pixel("inside-bottom", (col, top + art_h - 4), (0, 0, 255))
+        pixel("bottom-letterbox", (col, top + art_h + 4), COLORS["body"])
+    return samples
+
+
+IMAGE_HINTS = {"No image preview": (15, 36, 46), "Image file not found": (36, 17, 19, 33)}
+
+
+def image_caption_pixels(image, rect, *, hint):
+    x, y, w, h = map(round, rect)
+    title = bright_pixels(image, (x + 8, y + 4, x + w - 8, y + TILE_HEADER - 2))
+    require(title >= 8, f"missing image tile title at {rect}")
+    crop = image.crop((x + 4, y + TILE_HEADER + 2, x + w - 4, y + h - 4))
+    red, green, blue = crop.split()
+    require(not ImageChops.difference(red, green).getbbox() and not ImageChops.difference(green, blue).getbbox(),
+            f"unexpected picture in text-only image tile at {rect}")
+    ink = bright_pixels(crop, (0, 0, *crop.size))
+    if hint is None:
+        require(ink == 0, f"unexpected image body text ({ink} bright pixels) at {rect}")
+        return dict(title_ink=title, body_ink=ink)
+
+    mask = red.point(lambda value: 255 if value >= 125 else 0)
+    require(mask.getbbox(), f"missing image body text at {rect}")
+    _, rows = mask.getprojection()
+    bottom = mask.getbbox()[3]
+    top = max((y + 1 for y in range(bottom) if not rows[y]), default=0)
+    line = mask.crop((0, top, mask.width, bottom))
+    left, _, right, _ = line.getbbox()
+    columns, _ = line.getprojection()
+    # Compare the hint's word widths, not its caption, path, antialiasing, or absolute position.
+    widths = []
+    start = left
+    for inked, span in groupby(range(left, right), key=columns.__getitem__):
+        gap = list(span)
+        if not inked and len(gap) >= 3:
+            widths.append(gap[0] - start)
+            start = gap[-1] + 1
+    widths.append(right - start)
+    expected = IMAGE_HINTS[hint]
+    require(len(widths) == len(expected) and all(abs(a - b) <= 2 for a, b in zip(widths, expected)),
+            f"expected {hint!r} at {rect}, got word widths {widths} (expected {expected})")
+    return dict(title_ink=title, body_ink=ink, hint=hint, hint_word_widths=widths)
+
+
+def prove_large_images(box, stack, viewer, endpoint, reads, receipt):
+    root = box.scratch / "large-images"
+    root.mkdir()
+    colors = ((255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 0), (255, 0, 255))
+    cards = []
+    for i, rgb in enumerate(colors):
+        path = f"large-{i}.png"
+        Image.new("RGB", (2304, 2304), rgb).save(root / path, compress_level=1)
+        cards.append(card(f"obj_image_large{i}", "image", (1280 * i, 0, 880, 400), 2, 1,
+                          title=f"Large preview {i}", path=path))
+    board = seed(box.home, root, cards)
+    box.identities[board] = "<large-images-board>"
+    rpc(endpoint, "board.open", root=str(root))
+    display, env = software_display(box, stack, screen=(2048, 1400), name="xvfb-large")
+    env = dict(env, GPUI_X11_SCALE_FACTOR="2")
+    first = len(reads())
+    detail = receipt["images"]["large"] = {}
+    with box.child("images-large", viewer, "--socket", endpoint, "--board", board, "--no-recent",
+                   env=env) as (proc, _):
+        window = Window(box, display, proc, scale=2)
+        point = (window.width // 2, window.canvas_height // 2)
+
+        def fitted():
+            image = window.capture()
+            require(image.getpixel(point) == COLORS["body"]
+                    and image.getpixel((point[0] + 128, point[1])) == COLORS["background"],
+                    "large-image board has not painted its fit view")
+
+        until("large-image board fit", proc, fitted)
+        window.xdo("key", "4")
+        # Four decoded squares fill 64 MiB. The fifth evicts the first (tile 2), not the warm tile 0.
+        visits = (2, 1, 0, 3, 4, 0, 2)
+        for step, i in enumerate(visits):
+            started = time.monotonic()
+            if step:
+                window.xdo("key", "slash", "type", "--delay", 0, f"Large preview {i}")
+                window.xdo("key", "Return")
+
+            def painted(image):
+                rgb = image.getpixel(point)
+                require(rgb == colors[i], f"large tile {i} at {point}: got {rgb}, expected {colors[i]}")
+                return dict(tile=i, point=point, rgb=rgb)
+
+            frame(window, receipt, f"images-large-{step}-tile-{i}", painted, started)
+
+        with terminal_damage(window) as damage:
+            quiet(proc)
+            damage()
+            sample = idle(proc.pid, seconds=1)
+            detail["idle"] = dict(sample, redraws=damage())
+        detail["peak_rss_kib"] = peak_rss_kib(proc.pid)
+        records = detail["previews"] = reads()[first:]
+        require([row["tile"] for row in records] == ["large2", "large1", "large0", "large3", "large4", "large2"],
+                f"expected one re-fetch of the oldest raster and no idle reads, got {records}")
+        require(all(row["maxPixels"] == 2048 and row["output"] == (2048, 2048) and row["png_bytes"] > 0
+                    for row in records), f"expected 2048-square rasters: {records}")
+        require(detail["idle"]["redraws"] == 0, f"large-image viewer redrew while idle: {detail['idle']}")
+        window.quit()
+
+
+def prove_images(box, viewer, easld, receipt, save):
+    root = box.scratch / "images"
+    root.mkdir()
+    source = Image.new("RGBA", (1280, 640))
+    draw = ImageDraw.Draw(source)
+    for row, names in enumerate(IMAGE_ROWS):
+        for column, name in enumerate(names):
+            draw.rectangle((256 * column, 320 * row, 256 * (column + 1) - 1, 320 * (row + 1) - 1),
+                           fill=IMAGE_SWATCHES[name])
+    # easld returns original when a preview would not save bytes, even if the raster needs scaling.
+    source.save(root / "swatches.png", compress_level=0)
+    (root / "vector.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg" width="80" height="40"/>',
+                                    encoding="utf-8")
+    tiles = {
+        "main": ((390, 120, 376, 168), "swatches.png", "Preview pixel fixture"),
+        "short": ((820, 96, 180, 78), "swatches.png", "Short image"),
+        "outside": ((1190, 120, 176, 76), "swatches.png", "Initially offscreen at 100%"),
+        "original": ((820, 214, 280, 136), "vector.svg", "Unsupported vector artwork"),
+        "missing": ((820, 368, 280, 136), "missing.png", "Image file unavailable"),
+    }
+    cards = [card(f"obj_image_{name}", "image", rect, 2, 1, title=caption, path=path, caption=caption)
+             for name, (rect, path, caption) in tiles.items()]
+    # Fix the fit bounds to 1400 × 520 so the board starts at 50%, with the short tiles title-only.
+    cards += [card("obj_fit_origin", "note", (0, 0, 40, 40), 1, 1),
+              card("obj_fit_extent", "note", (1360, 480, 40, 40), 1, 1)]
+    board = seed(box.home, root, cards)
+    box.identities[board] = "<images-board>"
+    endpoint = box.scratch / "images.sock"
+    with ExitStack() as stack:
+        daemon = stack.enter_context(box.daemon("images-easld", easld, endpoint, trace_host_reads=True))
+        require(rpc(endpoint, "board.open", root=str(root))["board"] == board, "image board did not open")
+        require(rpc(endpoint, "image.preview", id="obj_image_original", maxPixels=128)["kind"] == "original",
+                "SVG fixture did not select the original fallback")
+        rpc(endpoint, "image.preview", id="obj_image_missing", maxPixels=128, error="not_found")
+        display, env = software_display(box, stack)
+
+        def reads():
+            log = (box.scratch / "images-easld.log").read_text()
+            return [dict(tile=tile, maxPixels=int(tier), output=(int(w), int(h)), png_bytes=int(size))
+                    for tile, tier, w, h, size in re.findall(
+                        r"image\.preview object=obj_image_(\w+) maxPixels=(\d+) output=(\d+)x(\d+) PNG_payload_bytes=(\d+)",
+                        log)]
+
+        modes = (("relay", "--relay", shlex.join(("nc", "-U", "-N", str(endpoint)))),
+                 ("socket", "--socket", endpoint))
+        for mode, flag, address in modes:
+            first = len(reads())
+            detail = receipt["images"][mode] = dict(previews={}, edits={})
+            started = time.monotonic()
+            with box.child(f"images-{mode}", viewer, flag, address, "--board", board, "--no-recent",
+                           env=env) as (proc, _):
+                window = Window(box, display, proc)
+                cx, cy = window.width / 2, window.canvas_height / 2
+                original = tiles["main"][0]
+                host_before = object_on(endpoint, board, "obj_image_main")
+
+                def project(rect, zoom, pan):
+                    x, y, w, h = rect
+                    return (cx + (x - 700) * zoom + pan[0], cy + (y - 260) * zoom + pan[1], w * zoom, h * zoom)
+
+                def look(label, zoom, states, *, pan=(0, 0), main=original, selected=False):
+                    rect = project(main, zoom, pan)
+
+                    def check(image):
+                        observations = {}
+                        for name, state in states.items():
+                            target = rect if name == "main" else project(tiles[name][0], zoom, pan)
+                            observations[name] = (image_tile_pixels(image, target) if state == "pixels"
+                                                  else image_caption_pixels(image, target, hint=None if state == "title" else state))
+                        if selected:
+                            x, y, w, h = rect
+                            ring = canvas_outline(image, window.width, window.canvas_height)
+                            require(ring and max(abs(a - b) for a, b in zip(ring, (x, y, x + w, y + h))) <= 2,
+                                    f"image did not keep its selection ring: {ring}")
+                            handle = tuple(map(round, (x + w, y + h)))
+                            require(match(image.getpixel(handle), "ink"), f"image resize handle missing at {handle}")
+                            observations["selection"] = ring
+                        return dict(zoom=zoom, pan=pan, tiles=observations)
+
+                    frame(window, receipt, f"images-{mode}-{label}", check, started)
+
+                def checkpoint(label, expected):
+                    def check():
+                        records = reads()[first:]
+                        tiers = {}
+                        for row in records:
+                            tile, tier = row["tile"], row["maxPixels"]
+                            tiers.setdefault(tile, []).append(tier)
+                            invalidated = label == "path-change" and tile == "main" and len(tiers[tile]) == len(expected[tile])
+                            negative = tile in ("original", "missing") or invalidated
+                            if negative:
+                                require(row["output"] == (0, 0) and not row["png_bytes"], f"unexpected raster: {row}")
+                            else:
+                                require(row["output"] == (tier, tier // 2) and row["png_bytes"] > 0,
+                                        f"missing or wrong-size raster: {row}")
+                        require(tiers == expected, f"{label}: expected preview tiers {expected}, got {tiers}")
+                        return records
+
+                    detail["previews"][label] = until(label, proc, check)
+                    save()
+
+                fallback = dict(original="No image preview", missing="Image file not found")
+                fitted = dict(fallback, main="pixels", short="title", outside="title")
+                expected = dict(main=[256], original=[256], missing=[256])
+                look("fit-50", .5, fitted)
+                checkpoint("fit-50", expected)
+
+                def act(*args):
+                    nonlocal started
+                    started = time.monotonic()
+                    window.xdo(*args)
+
+                def sample_idle():
+                    with terminal_damage(window) as damage:
+                        quiet(proc)
+                        damage()
+                        sample = idle(proc.pid, seconds=1)
+                        return dict(sample, redraws=damage())
+
+                act("key", "2")
+                quiet(proc)
+                x, y, w, h = project(original, .25, (0, 0))
+                require(window.capture().getpixel((round(x + w / 2), round(y + h / 2))) == COLORS["body"],
+                        "idle baseline still shows the image")
+                baseline = detail["idle_without_previews"] = sample_idle()
+                act("key", "3")
+                look("fit-cache", .5, fitted)
+                checkpoint("fit-cache", expected)
+
+                # The 100% frame must still paint the lower tier when the private host cannot send an upgrade.
+                try:
+                    daemon.send_signal(signal.SIGSTOP)
+                    act("key", "4")
+                    look("zoom-100-before-upgrade", 1, {"main": "pixels"})
+                    require(reads()[first:] == detail["previews"]["fit-50"], "paused daemon served another preview")
+                finally:
+                    daemon.send_signal(signal.SIGCONT)
+                zoomed = dict(fallback, main="pixels", short="pixels")
+                look("zoom-100", 1, zoomed)
+                expected = dict(expected, main=[256, 512], short=[256], original=[256, 512])
+                checkpoint("zoom-100", expected)
+
+                started = time.monotonic()
+                window.drag((940, 580), (716, 592))
+                look("pan-reveals-offscreen-tile", 1, dict(zoomed, outside="pixels"), pan=(-224, 12))
+                expected = dict(expected, outside=[256])
+                checkpoint("pan", expected)
+                window.drag((716, 592), (940, 580))
+                act("key", "3")
+                look("zoom-out-keeps-tier", .5, fitted)
+                checkpoint("zoom-out", expected)
+
+                if mode == "socket":
+                    act("key", "4")
+                    look("zoom-back-uses-cache", 1, zoomed)
+                    require(object_on(endpoint, board, "obj_image_main") == host_before, "pan/zoom edited the image")
+                    moved = translated(original, (40, 32))
+                    x, y, w, h = project(original, 1, (0, 0))
+                    gestures = (("move", (x + 36, y + 13), (40, 32), moved),
+                                ("resize", (x + w + 40, y + h + 32), (8, 80),
+                                 (*moved[:2], w + 8, h + 80)))
+                    for name, start, (dx, dy), target in gestures:
+                        px, py = map(round, start)
+                        act("mousemove", "--window", window.id, px, py, "mousedown", 1,
+                            "mousemove", "--window", window.id, px + dx, py + dy)
+                        look(f"live-{name}", 1, {"main": "pixels"}, main=target, selected=True)
+                        require(object_on(endpoint, board, "obj_image_main") == host_before,
+                                f"{name} persisted before mouse-up")
+                        act("mouseup", 1)
+
+                        def persisted():
+                            obj = object_on(endpoint, board, "obj_image_main")
+                            require(near_frame(obj["frame"], target) and obj["rev"] > host_before["rev"],
+                                    f"image {name} was not saved: {obj['frame']}")
+                            return obj
+
+                        host_before = until(f"image {name} persisted", proc, persisted)
+                        expected = dict(expected, main=[*expected["main"], 512])
+                        checkpoint(name, expected)
+                        look(f"saved-{name}", 1, {"main": "pixels"}, main=target, selected=True)
+                        detail["edits"][name] = dict(frame=host_before["frame"], rev=host_before["rev"])
+
+                    started = time.monotonic()
+                    rpc(endpoint, "object.update", board=board, id="obj_image_main", rev=host_before["rev"],
+                        props=dict(path="missing.png"))
+                    look("path-change-clears-preview", 1, {"main": fallback["missing"]}, main=target, selected=True)
+                    expected = dict(expected, main=[*expected["main"], 512])
+                    checkpoint("path-change", expected)
+
+                resting = detail["idle"] = sample_idle()
+                require(resting["redraws"] == baseline["redraws"] == 0
+                        and resting["cpu_ms"] <= baseline["cpu_ms"] + IDLE_SLACK_MS
+                        and resting["slices"] <= baseline["slices"] + IDLE_SLACK_SLICES,
+                        f"{mode}: image idle activity exceeded baseline: {resting} vs {baseline}")
+                detail["peak_rss_kib"] = peak_rss_kib(proc.pid)
+                require(detail["peak_rss_kib"] <= PERF_BUDGET["peak_rss_kib"], f"{mode}: exceeded RSS budget")
+                require(reads()[first:] == detail["previews"]["path-change" if mode == "socket" else "zoom-out"],
+                        f"{mode}: repeated preview requests while idle")
+                window.quit()
+                save()
+
+        prove_large_images(box, stack, viewer, endpoint, reads, receipt)
+        save()
+
+
 def run_capture_set(args):
     box = None
     try:
@@ -13078,6 +13434,8 @@ def run():
                        help="replay marquee, batch move and delete, and group and ungroup against a private easld")
     modes.add_argument("--draw-tools", action="store_true",
                        help="replay the drawing and Move tools, and undo and redo, against a private easld")
+    modes.add_argument("--images", action="store_true",
+                       help="prove real daemon Image tile pixels, camera, edits and idle over a socket and relay")
     modes.add_argument("--terminal", action="store_true",
                        help="prove live owned terminal input, resize, scrollback and cleanup on private X11")
     modes.add_argument("--terminal-regressions", action="store_true",
@@ -13129,6 +13487,10 @@ def run():
     if args.draw_tools:
         record(args, prove_draw_tools, "drawing and Move tools journey",
                {"ok": False, "frames": {}, "draw_tools": {}}, "receipt.json")
+        return
+    if args.images:
+        record(args, prove_images, "real Image tile pixels, tiers, edits and idle",
+               {"ok": False, "frames": {}, "images": {}}, "receipt.json")
         return
     if args.terminal or args.terminal_regressions:
         replay = prove_terminal_regressions if args.terminal_regressions else prove_terminal

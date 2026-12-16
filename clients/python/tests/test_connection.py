@@ -293,6 +293,18 @@ class ConnectionTest(unittest.TestCase):
         self.assertEqual(get["board"], "brd_explicit")
         self.assertEqual(obj, {"id": "obj_1", "as": "graph"})
 
+    def test_image_preview_uses_only_an_explicit_board(self) -> None:
+        app = self.serve()
+        os.environ["EASL_BOARD_ID"] = "brd_environment"
+        params = {"id": "obj_image", "maxPixels": 128}
+        for client in (self.client(), self.client(board="brd_default")):
+            client.image.preview(id="obj_image", max_pixels=128)
+            client.image.preview(id="obj_image", max_pixels=128, board="brd_explicit")
+        self.assertEqual(app.requests, [
+            ("image.preview", params),
+            ("image.preview", {**params, "board": "brd_explicit"}),
+        ] * 2)
+
     def test_relative_out_resolves_against_the_cwd(self) -> None:
         app = self.serve()
         client = self.client()

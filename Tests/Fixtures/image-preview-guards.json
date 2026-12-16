@@ -1,0 +1,12 @@
+[
+  { "name": "legacy unscoped raster", "params": {} },
+  { "name": "matching board and revision", "params": { "board": "{{board}}", "rev": "{{current.object.rev}}" } },
+  { "name": "another open board", "params": { "board": "{{other.board}}" }, "error": "not_found" },
+  { "name": "stale revision", "params": { "board": "{{board}}", "rev": "{{image.object.rev}}" }, "error": "conflict" },
+  { "name": "fractional revision", "params": { "rev": 1.5 }, "error": "invalid_params" },
+  { "name": "null revision", "params": { "rev": null }, "error": "invalid_params" },
+  { "name": "matching opening echoed on raster", "params": { "board": "{{board}}", "rev": "{{current.object.rev}}", "opening": "{{snapshot.opening}}" }, "nativeError": "unsupported" },
+  { "name": "mismatched opening", "params": { "board": "{{board}}", "rev": "{{current.object.rev}}", "opening": "stale-opening" }, "error": "conflict", "nativeError": "unsupported" },
+  { "name": "opening without a board", "params": { "opening": "{{snapshot.opening}}" }, "error": "invalid_params" },
+  { "name": "non-string opening", "params": { "board": "{{board}}", "opening": false }, "error": "invalid_params" }
+]

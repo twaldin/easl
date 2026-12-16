@@ -31,8 +31,12 @@ struct SocketDir(PathBuf);
 
 impl SocketDir {
     fn private() -> Self {
+        Self::under(&std::env::temp_dir())
+    }
+
+    fn under(root: &Path) -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
-        let dir = std::env::temp_dir().join(format!(
+        let dir = root.join(format!(
             "easl-live-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed),
@@ -2060,4 +2064,503 @@ fn an_answer_to_a_listed_board_never_goes_without_the_hosts_opening() {
         drop(updates);
         worker.await;
     });
+}
+
+#[cfg(feature = "viewer")]
+mod previews {
+    use super::*;
+    use easl_desktop::{PreviewError, image_preview};
+    use gpui::RenderImage;
+    use image::{
+        ExtendedColorType, ImageEncoder, Rgb, RgbImage, Rgba, RgbaImage,
+        codecs::{
+            jpeg::JpegEncoder,
+            png::{CompressionType, FilterType, PngEncoder},
+        },
+    };
+    use std::{
+        env,
+        fs::File,
+        future::pending,
+        process::{Child, Command, Stdio},
+        sync::Arc,
+        thread,
+    };
+
+    const MAX_PIXELS: u32 = 128;
+    const PNG_LIMIT: usize = 4 * 1024 * 1024;
+    const BASE64_LIMIT: usize = PNG_LIMIT.div_ceil(3) * 4;
+    const ENVELOPE_LIMIT: usize = 16 * 1024;
+    const RED: [u8; 4] = [255, 0, 0, 255];
+    const BLUE: [u8; 4] = [0, 0, 255, 255];
+    const GREEN: [u8; 4] = [0, 255, 0, 255];
+    const CLEAR: [u8; 4] = [0; 4];
+    const HALF_GREEN: [u8; 4] = [0, 255, 0, 128];
+
+    struct Daemon {
+        child: Child,
+        dir: SocketDir,
+        socket: PathBuf,
+    }
+
+    impl Daemon {
+        fn start() -> Self {
+            let tmp = Path::new("/data/tmp");
+            let dir = if tmp.is_dir() {
+                SocketDir::under(tmp)
+            } else {
+                SocketDir::private()
+            };
+            let binary = match env::var_os("EASL_TEST_EASLD") {
+                Some(path) => fs::canonicalize(path).expect("locate EASL_TEST_EASLD"),
+                None => {
+                    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../easld");
+                    let binary = dir.0.join("easld");
+                    let build = Command::new("go")
+                        .arg("-C")
+                        .arg(source)
+                        .args(["build", "-p", "4", "-o"])
+                        .arg(&binary)
+                        .arg("./cmd/easld")
+                        .env("GOTMPDIR", &dir.0)
+                        .output()
+                        .expect("build easld with Go or set EASL_TEST_EASLD");
+                    assert!(
+                        build.status.success(),
+                        "easld build failed: {}",
+                        String::from_utf8_lossy(&build.stderr),
+                    );
+                    binary
+                }
+            };
+            let home = dir.0.join("home");
+            let socket = dir.0.join("daemon.sock");
+            let log = dir.0.join("daemon.log");
+            let child = Command::new(binary)
+                .arg("--home")
+                .arg(&home)
+                .arg("--socket")
+                .arg(&socket)
+                .arg("--own-terminals=false")
+                .arg("--zmx")
+                .arg(home.join("disabled-zmx"))
+                .current_dir(&dir.0)
+                .env_clear()
+                .env("HOME", &home)
+                .env("TMPDIR", &dir.0)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(File::create(&log).unwrap())
+                .spawn()
+                .expect("spawn private easld");
+            let mut daemon = Self { child, dir, socket };
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                assert!(
+                    daemon.child.try_wait().unwrap().is_none() && Instant::now() < deadline,
+                    "easld did not start: {}",
+                    fs::read_to_string(&log).unwrap(),
+                );
+                if std::os::unix::net::UnixStream::connect(&daemon.socket).is_ok() {
+                    return daemon;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        async fn request(&self, method: &str, params: Value) -> Value {
+            let stream = UnixStream::connect(&self.socket).await.unwrap();
+            let mut peer = Peer(BufReader::new(stream));
+            peer.send(json!({"id": method, "method": method, "params": params}))
+                .await;
+            let reply = peer.read().await;
+            assert_eq!(reply["id"], method);
+            reply
+        }
+
+        async fn rpc(&self, method: &str, params: Value) -> Value {
+            let mut reply = self.request(method, params).await;
+            assert_eq!(reply["ok"], true, "{method}: {reply}");
+            reply.get_mut("result").unwrap().take()
+        }
+
+        async fn add_image(&self, board: &str, path: &str) -> Value {
+            self.rpc(
+                "object.create",
+                json!({"board": board, "type": "image", "props": {"path": path},
+                    "frame": {"x": 0, "y": 0, "w": 200, "h": 100}, "overlap": "allow"}),
+            )
+            .await
+            .get_mut("object")
+            .unwrap()
+            .take()
+        }
+    }
+
+    impl Drop for Daemon {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    fn png(path: &Path, left: [u8; 4], right: [u8; 4]) {
+        let raster = RgbaImage::from_fn(512, 256, |x, _| Rgba(if x < 256 { left } else { right }));
+        PngEncoder::new_with_quality(
+            File::create(path).unwrap(),
+            CompressionType::Fast,
+            FilterType::NoFilter,
+        )
+        .write_image(&raster, 512, 256, ExtendedColorType::Rgba8)
+        .unwrap();
+    }
+
+    async fn fetch(
+        link: &Link,
+        scene: &Scene,
+        id: &str,
+    ) -> Result<Option<Arc<RenderImage>>, PreviewError> {
+        image_preview(
+            link,
+            &scene.board,
+            scene.opening.as_deref().expect("daemon's board opening"),
+            id,
+            scene.object(id).unwrap().rev,
+            MAX_PIXELS,
+            pending(),
+        )
+        .await
+    }
+
+    async fn rendered(link: &Link, scene: &Scene, id: &str, size: (i32, i32)) -> Arc<RenderImage> {
+        let image = fetch(link, scene, id)
+            .await
+            .unwrap_or_else(|err| panic!("{id} preview: {err}"))
+            .unwrap_or_else(|| panic!("expected a raster preview of {id}"));
+        let actual = image.size(0);
+        assert_eq!((actual.width.0, actual.height.0), size, "{id}");
+        assert_eq!(
+            image.as_bytes(0).unwrap().len(),
+            (size.0 * size.1 * 4) as usize,
+            "{id}"
+        );
+        image
+    }
+
+    fn pixel(image: &RenderImage, x: usize, y: usize) -> [u8; 4] {
+        let at = 4 * (y * image.size(0).width.0 as usize + x);
+        image.as_bytes(0).unwrap()[at..at + 4].try_into().unwrap()
+    }
+
+    fn refused(reply: Result<Option<Arc<RenderImage>>, PreviewError>, expected: &str) {
+        match reply {
+            Err(PreviewError::Transport(TransportError::Server { code, message })) => {
+                assert_eq!(code, expected, "{message}");
+            }
+            Err(err) => panic!("expected {expected}, got {err}"),
+            Ok(_) => panic!("expected {expected}, got a successful preview reply"),
+        }
+    }
+
+    #[test]
+    fn real_daemon_image_previews_follow_the_selected_board_and_object_revision() {
+        let daemon = Daemon::start();
+        let root = daemon.dir.0.join("first");
+        let other = daemon.dir.0.join("second");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&other).unwrap();
+        png(&root.join("raster.png"), RED, BLUE);
+        png(&root.join("alpha.png"), HALF_GREEN, CLEAR);
+        png(&other.join("raster.png"), BLUE, RED);
+        png(&other.join("replacement.png"), GREEN, GREEN);
+        let jpeg = RgbImage::from_pixel(256, 512, Rgb([30, 140, 225]));
+        JpegEncoder::new_with_quality(File::create(root.join("portrait.jpg")).unwrap(), 90)
+            .encode_image(&jpeg)
+            .unwrap();
+        fs::write(
+            root.join("vector.svg"),
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="512" height="256"/>"#,
+        )
+        .unwrap();
+
+        within_deadline(async {
+            let first = daemon.rpc("board.open", json!({"root": root})).await;
+            let first = first["board"].as_str().unwrap();
+            let png = daemon.add_image(first, "raster.png").await;
+            let jpeg = daemon.add_image(first, "portrait.jpg").await;
+            let alpha = daemon.add_image(first, "alpha.png").await;
+            let svg = daemon.add_image(first, "vector.svg").await;
+            let missing = daemon.add_image(first, "missing.png").await;
+            let id = png["id"].as_str().unwrap();
+
+            let second = daemon.rpc("board.open", json!({"root": other})).await;
+            let second = second["board"].as_str().unwrap();
+            assert_ne!(first, second);
+            daemon.rpc("board.close", json!({"board": second})).await;
+            let snapshot = daemon
+                .dir
+                .0
+                .join("home/boards")
+                .join(format!("{second}.json"));
+            // Restore the same object ID, revision and relative path on a different root.
+            let mut duplicate = png.clone();
+            for key in ["createdAt", "updatedAt", "contentUpdatedAt"] {
+                if let Some(value) = duplicate.get_mut(key) {
+                    *value = json!("2025-10-09T08:53:20Z");
+                }
+            }
+            fs::write(
+                snapshot,
+                serde_json::to_vec(&json!({"format": 3, "id": second, "root": other,
+                    "revision": png["rev"], "objects": [duplicate]}))
+                .unwrap(),
+            )
+            .unwrap();
+            let restored = daemon.rpc("board.open", json!({"root": other})).await;
+            assert_eq!(restored["objects"], 1);
+            let unscoped = daemon
+                .request("image.preview", json!({"id": id, "maxPixels": MAX_PIXELS}))
+                .await;
+            assert_eq!(unscoped["error"]["code"], "invalid_params", "{unscoped}");
+
+            let link = Link::Socket(daemon.socket.clone());
+            let mut follower = Follower::new(link.clone());
+            let (updates, host, _answers, worker) =
+                follower.connect(BoardTarget::Explicit(first.into()));
+            let worker = smol::spawn(worker);
+            let before = next_scene(&updates).await;
+            assert_eq!(before.board, first);
+
+            let rgb = rendered(&link, &before, id, (128, 64)).await;
+            assert_eq!(pixel(&rgb, 32, 32), [0, 0, 255, 255]);
+            assert_eq!(pixel(&rgb, 96, 32), [255, 0, 0, 255]);
+            let transparent =
+                rendered(&link, &before, alpha["id"].as_str().unwrap(), (128, 64)).await;
+            assert_eq!(pixel(&transparent, 32, 32), HALF_GREEN);
+            assert_eq!(pixel(&transparent, 96, 32), CLEAR);
+            let portrait = rendered(&link, &before, jpeg["id"].as_str().unwrap(), (64, 128)).await;
+            let actual = pixel(&portrait, 32, 64);
+            let expected = [225, 140, 30, 255];
+            assert!(
+                actual.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 3),
+                "JPEG BGRA pixel {actual:?} differs from {expected:?}",
+            );
+            assert!(
+                fetch(&link, &before, svg["id"].as_str().unwrap())
+                    .await
+                    .unwrap_or_else(|err| panic!("SVG preview: {err}"))
+                    .is_none(),
+                "SVG should select the original",
+            );
+            refused(
+                fetch(&link, &before, missing["id"].as_str().unwrap()).await,
+                "not_found",
+            );
+
+            let _answers = host.switch(open_board(second, "Second", None)).unwrap();
+            assert!(matches!(
+                updates.recv().await.unwrap(),
+                BoardUpdate::Selected(Some(board)) if board.id == second
+            ));
+            let switched = next_scene(&updates).await;
+            assert_eq!(switched.board, second);
+            let rev = switched.object(id).unwrap().rev;
+            assert_eq!(rev, before.object(id).unwrap().rev);
+            let duplicate = rendered(&link, &switched, id, (128, 64)).await;
+            assert_eq!(pixel(&duplicate, 32, 32), [255, 0, 0, 255]);
+            assert_eq!(pixel(&duplicate, 96, 32), [0, 0, 255, 255]);
+            let opening = switched.opening.as_deref().unwrap();
+            refused(
+                image_preview(
+                    &link,
+                    second,
+                    before.opening.as_deref().unwrap(),
+                    id,
+                    rev,
+                    MAX_PIXELS,
+                    pending(),
+                )
+                .await,
+                "conflict",
+            );
+
+            daemon
+                .rpc(
+                    "object.update",
+                    json!({"board": second, "opening": opening, "id": id, "rev": rev,
+                        "props": {"path": "replacement.png"}}),
+                )
+                .await;
+            let updated = next_scene(&updates).await;
+            let replacement = rendered(&link, &updated, id, (128, 64)).await;
+            assert_eq!(pixel(&replacement, 32, 32), GREEN);
+            refused(
+                image_preview(&link, second, opening, id, rev, MAX_PIXELS, pending()).await,
+                "conflict",
+            );
+            drop(updates);
+            worker.await;
+        });
+    }
+
+    #[test]
+    fn real_daemon_image_preview_accepts_a_near_limit_escaped_line() {
+        let daemon = Daemon::start();
+        let root = daemon.dir.0.join("large");
+        fs::create_dir(&root).unwrap();
+        let file = File::create(root.join("noise.png")).unwrap();
+        let mut noise = 1u32;
+        let source = RgbImage::from_fn(2049, 682, |_, y| {
+            if y == 0 {
+                return Rgb([255, 0, 0]);
+            }
+            noise ^= noise << 13;
+            noise ^= noise >> 17;
+            noise ^= noise << 5;
+            let [r, g, b, _] = noise.to_le_bytes();
+            Rgb([r, g, b])
+        });
+        PngEncoder::new_with_quality(&file, CompressionType::Fast, FilterType::NoFilter)
+            .write_image(&source, 2049, 682, ExtendedColorType::Rgb8)
+            .unwrap();
+        // easld sends a raster only if it is smaller than the source, even for a 1px downscale.
+        assert!(file.metadata().unwrap().len() <= PNG_LIMIT as u64);
+        file.set_len(PNG_LIMIT as u64).unwrap();
+
+        within_deadline(async {
+            let opened = daemon.rpc("board.open", json!({"root": root})).await;
+            let board = opened["board"].as_str().unwrap();
+            let snapshot = daemon.rpc("board.get", json!({"board": board})).await;
+            let opening = snapshot["opening"].as_str().unwrap();
+            let object = daemon.add_image(board, "noise.png").await;
+            let id = object["id"].as_str().unwrap();
+            let rev = object["rev"].as_u64().unwrap();
+
+            let stream = UnixStream::connect(&daemon.socket).await.unwrap();
+            let mut peer = Peer(BufReader::new(stream));
+            peer.send(
+                json!({"id": "easl-viewer-image", "method": "image.preview", "params": {
+                    "id": id, "board": board, "opening": opening, "rev": rev, "maxPixels": 2048,
+                }}),
+            )
+            .await;
+            let mut wire = String::new();
+            peer.0.read_line(&mut wire).await.unwrap();
+            let reply: Value = serde_json::from_str(&wire).unwrap();
+            let data = reply["result"]["data"].as_str().expect("daemon raster");
+            assert!(data.len() <= BASE64_LIMIT);
+            assert!(
+                wire.len() > BASE64_LIMIT + ENVELOPE_LIMIT,
+                "daemon wire line only {} bytes ({} bytes of base64)",
+                wire.len(),
+                data.len(),
+            );
+
+            let image = image_preview(
+                &Link::Socket(daemon.socket.clone()),
+                board,
+                opening,
+                id,
+                rev,
+                2048,
+                pending(),
+            )
+            .await
+            .unwrap_or_else(|err| panic!("escaped preview: {err}"))
+            .expect("decoded raster");
+            let size = image.size(0);
+            assert_eq!((size.width.0, size.height.0), (2048, 682));
+            assert_eq!(pixel(&image, 1024, 0), [0, 0, 255, 255]);
+        });
+    }
+
+    #[test]
+    fn socket_image_preview_rejects_oversized_base64_png_and_wire() {
+        let (_dir, path, listener) = listen();
+        within_deadline(async {
+            for (extra, reason) in [
+                (1, "encoded preview is too large"),
+                (0, "decoded PNG is too large"),
+            ] {
+                let link = Link::Socket(path.clone());
+                let client = image_preview(&link, BOARD, "opening", "obj_image", 1, 128, pending());
+                let server = async {
+                    let mut peer = Peer(BufReader::new(listener.accept().await.unwrap().0));
+                    let request = peer.read().await;
+                    peer.send(json!({"id": request["id"], "ok": true, "result": {
+                        "kind": "preview", "opening": "opening", "width": 1, "height": 1,
+                        "data": "A".repeat(BASE64_LIMIT + extra),
+                    }}))
+                    .await;
+                };
+                let (reply, ()) = future::zip(client, server).await;
+                assert!(matches!(reply, Err(PreviewError::Invalid(actual)) if actual == reason));
+            }
+
+            let link = Link::Socket(path);
+            let client = image_preview(&link, BOARD, "opening", "obj_image", 1, 128, pending());
+            let server = async {
+                let mut peer = Peer(BufReader::new(listener.accept().await.unwrap().0));
+                let request = peer.read().await;
+                let mut wire = serde_json::to_vec(
+                    &json!({"id": request["id"], "ok": true, "result": {"kind": "original"}}),
+                )
+                .unwrap();
+                wire.resize(2 * BASE64_LIMIT + ENVELOPE_LIMIT, b' ');
+                wire.push(b'\n');
+                peer.0.get_mut().write_all(&wire).await.unwrap();
+            };
+            let (reply, ()) = future::zip(client, server).await;
+            assert!(matches!(
+                reply,
+                Err(PreviewError::Transport(TransportError::ReplyTooLarge))
+            ));
+        });
+    }
+
+    #[test]
+    fn a_pending_image_preview_does_not_hold_up_board_updates() {
+        let (_dir, path, listener) = listen();
+        within_deadline(async {
+            let (mut board, updates, worker) = follow(&listener, &path).await;
+            board.subscribe().await;
+            board.expect_get().await;
+            board.snapshot(BOARD, 1, false).await;
+            assert_eq!(next_scene(&updates).await.revision, 1);
+
+            let request = smol::spawn(async move {
+                image_preview(
+                    &Link::Socket(path),
+                    BOARD,
+                    "opening",
+                    "obj_image",
+                    1,
+                    MAX_PIXELS,
+                    pending(),
+                )
+                .await
+            });
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut image = Peer(BufReader::new(stream));
+            let pending = image.read().await;
+            assert_eq!(pending["method"], "image.preview");
+
+            board.event("object.updated", BOARD).await;
+            board.expect_get().await;
+            board.snapshot(BOARD, 2, false).await;
+            assert_eq!(next_scene(&updates).await.revision, 2);
+
+            image
+                .send(json!({"id": pending["id"], "ok": true, "result": {"kind": "original"}}))
+                .await;
+            assert!(
+                request
+                    .await
+                    .unwrap_or_else(|err| panic!("{err}"))
+                    .is_none()
+            );
+            drop(updates);
+            worker.await.unwrap();
+        });
+    }
 }

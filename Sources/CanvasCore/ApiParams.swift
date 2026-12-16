@@ -5,10 +5,10 @@
 enum ApiParams {
     /// The schema's `version` and the hash of the file this was generated from (`client.attach`).
     static let schemaVersion = 2
-    static let schemaHash = "6c5e929849a0ac75"
+    static let schemaHash = "032ad5e85b2293b8"
 
     static let methods: [String: (accepted: [String], required: [String])] = [
-        "image.preview": (["id", "maxPixels"], ["id", "maxPixels"]),
+        "image.preview": (["id", "maxPixels", "board", "opening", "rev"], ["id", "maxPixels"]),
         "surface.stream": (["id", "scale", "format"], ["id"]),
         "surface.ack": (["stream", "frame"], ["stream", "frame"]),
         "surface.progress": (["stream", "frame", "offset"], ["stream", "frame", "offset"]),

@@ -2,6 +2,7 @@ package measure
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -41,9 +42,15 @@ type ImagePreview struct {
 
 // BoardImagePreview reads only through HostFiles.boardImage's live-file policy.
 // A nil preview explicitly selects the existing original-file transport.
-func BoardImagePreview(root, input string, maxPixels int) (*ImagePreview, error) {
-	path, err := boardImagePath(root, input)
+func BoardImagePreview(ctx context.Context, root, input string, maxPixels int) (*ImagePreview, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	path, err := boardImagePath(ctx, root, input)
 	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	fd, err := openNoFollow(path)
@@ -52,6 +59,9 @@ func BoardImagePreview(root, input string, maxPixels int) (*ImagePreview, error)
 	}
 	f := os.NewFile(uintptr(fd), path)
 	defer f.Close()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	var before, after unix.Stat_t
 	if unix.Fstat(fd, &before) != nil {
 		return nil, &SourceError{Kind: "unreadable"}
@@ -62,7 +72,10 @@ func BoardImagePreview(root, input string, maxPixels int) (*ImagePreview, error)
 	if before.Size > ImageFileLimit {
 		return nil, &SourceError{Kind: "too_large"}
 	}
-	data, err := io.ReadAll(io.LimitReader(f, ImageFileLimit+1))
+	data, err := io.ReadAll(io.LimitReader(previewReader{ctx, f}, ImageFileLimit+1))
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err != nil {
 		return nil, &SourceError{Kind: "unreadable"}
 	}
@@ -72,18 +85,30 @@ func BoardImagePreview(root, input string, maxPixels int) (*ImagePreview, error)
 	if len(data) > ImageFileLimit {
 		return nil, &SourceError{Kind: "too_large"}
 	}
-	preview, err := rasterPreview(data, maxPixels)
+	preview, err := rasterPreview(ctx, data, maxPixels)
 	if preview != nil {
 		preview.Version = ImageVersion{Root: cleanAbs(root), Path: path, Stamp: imageStamp(after)}
 	}
 	return preview, err
 }
 
+type previewReader struct {
+	ctx context.Context
+	src io.Reader
+}
+
+func (r previewReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.src.Read(p)
+}
+
 func imageStamp(st unix.Stat_t) string {
 	return fmt.Sprintf("%d:%d:%d:%d:%d", st.Dev, st.Ino, st.Size, st.Mtim.Sec*1_000_000_000+st.Mtim.Nsec, st.Ctim.Sec*1_000_000_000+st.Ctim.Nsec)
 }
 
-func boardImagePath(root, input string) (string, error) {
+func boardImagePath(ctx context.Context, root, input string) (string, error) {
 	refused := func() (string, error) { return "", &SourceError{Kind: "refused"} }
 	if input == "" || strings.ContainsRune(input, 0) || strings.HasPrefix(input, "~") {
 		return refused()
@@ -110,6 +135,9 @@ func boardImagePath(root, input string) (string, error) {
 		return refused()
 	}
 	base := RealPath(root)
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	candidate := RealPath(requested)
 	if candidate == base || !pathInside(base, candidate) {
 		return refused()
@@ -117,7 +145,10 @@ func boardImagePath(root, input string) (string, error) {
 	return candidate, nil
 }
 
-func rasterPreview(data []byte, maxPixels int) (*ImagePreview, error) {
+func rasterPreview(ctx context.Context, data []byte, maxPixels int) (*ImagePreview, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	isPNG := bytes.HasPrefix(data, []byte("\x89PNG\r\n\x1a\n"))
 	isJPEG := len(data) >= 2 && data[0] == 0xff && data[1] == 0xd8
 	if !isPNG && !isJPEG {
@@ -128,6 +159,9 @@ func rasterPreview(data []byte, maxPixels int) (*ImagePreview, error) {
 	if !ok || w <= 0 || h <= 0 {
 		return bad()
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	var config image.Config
 	var err error
 	var unsupported jpeg.UnsupportedError
@@ -135,6 +169,9 @@ func rasterPreview(data []byte, maxPixels int) (*ImagePreview, error) {
 		config, err = png.DecodeConfig(bytes.NewReader(data))
 	} else {
 		config, err = jpeg.DecodeConfig(bytes.NewReader(data))
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if errors.As(err, &unsupported) {
 		return nil, nil
@@ -145,11 +182,17 @@ func rasterPreview(data []byte, maxPixels int) (*ImagePreview, error) {
 	if int64(w)*int64(h) > 16_000_000 || orientation != 1 || (isPNG && originalPNG(data)) || (isJPEG && profiledJPEG(data)) || max(w, h) <= maxPixels {
 		return nil, nil
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	var source image.Image
 	if isPNG {
 		source, err = png.Decode(bytes.NewReader(data))
 	} else {
 		source, err = jpeg.Decode(bytes.NewReader(data))
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if errors.As(err, &unsupported) {
 		return nil, nil
@@ -168,9 +211,15 @@ func rasterPreview(data []byte, maxPixels int) (*ImagePreview, error) {
 	}
 	out := image.NewNRGBA(image.Rect(0, 0, width, height))
 	draw.CatmullRom.Scale(out, out.Bounds(), source, source.Bounds(), draw.Src, nil)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	var encoded bytes.Buffer
 	if err := png.Encode(&encoded, out); err != nil {
 		return bad()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if encoded.Len() >= len(data) {
 		return nil, nil

@@ -22,6 +22,11 @@ const READ_LIMIT: u64 = MAX_REPLY_BYTES as u64 + 1;
 
 #[path = "live.rs"]
 mod live;
+#[cfg(feature = "viewer")]
+#[path = "preview.rs"]
+mod preview;
+#[cfg(feature = "viewer")]
+pub use preview::{PreviewError, image_preview};
 #[path = "relay.rs"]
 mod relay;
 #[cfg(unix)]

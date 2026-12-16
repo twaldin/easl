@@ -70,6 +70,8 @@ pub struct BoardObject {
     model: Option<String>,
     /// Present even if malformed, so a hosted terminal never falls back to the board host.
     pub terminal_host: Option<String>,
+    #[cfg(feature = "viewer")]
+    pub image_path: Option<String>,
     /// What a tile shows under its header, cut to `BODY_LINES` lines of `BODY_COLUMNS` characters.
     /// `full_text` has all of it.
     body: Option<Box<Body>>,
@@ -305,6 +307,8 @@ impl<'de> Deserialize<'de> for BoardObject {
         } else {
             None
         };
+        #[cfg(feature = "viewer")]
+        let image_path = (kind == Kind::Image).then(|| text(props.path)).flatten();
         let (body, mut whole) = props.body(&kind, preview.as_deref(), ask.as_ref());
         let arrow = (kind == Kind::Arrow).then(|| {
             let (arrow, caption) = props.arrow();
@@ -334,6 +338,8 @@ impl<'de> Deserialize<'de> for BoardObject {
             ask,
             model,
             terminal_host,
+            #[cfg(feature = "viewer")]
+            image_path,
             body: body.map(Box::new),
             whole,
             arrow,
@@ -1225,7 +1231,8 @@ impl Props<'_> {
             }
             Kind::Image => {
                 written = text(self.caption);
-                (BodyFont::Prose, lines_of([written.as_deref()]))
+                let path = self.title.and(self.path).and_then(|raw| text(Some(raw)));
+                (BodyFont::Prose, lines_of([written.as_deref(), path.as_deref()]))
             }
             Kind::Diagram => (
                 BodyFont::Mono,
@@ -1235,6 +1242,7 @@ impl Props<'_> {
         };
         let whole = match written {
             Some(written) if !written.is_empty() => Some(written.into()),
+            _ if *kind == Kind::Image => None,
             _ => joined(&lines),
         };
         (shows(font, cut(&lines), None), whole)

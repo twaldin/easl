@@ -22,10 +22,10 @@ use std::{
 
 const SUBSCRIBE_ID: &str = "easl-viewer-events";
 const LIST_ID: &str = "easl-viewer-boards";
-const RPC_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 // ssh gives up on an unreachable host after 10 s; the rest is for its login and the host's first
 // reply.
-const RELAY_SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(20);
+pub(super) const RELAY_SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(20);
 const COALESCE: Duration = Duration::from_millis(40);
 // easld answers every request under one lock, and a large board with arrows can take tens of
 // milliseconds to read. Resting three times as long as the last read, up to a second, keeps the
@@ -65,7 +65,7 @@ enum Follows<'a> {
 }
 
 #[cfg(unix)]
-async fn open_socket(
+pub(super) async fn open_socket(
     socket: &std::path::Path,
     timeout: Duration,
 ) -> Result<smol::net::unix::UnixStream, TransportError> {
@@ -564,7 +564,7 @@ fn timed_out(action: &'static str) -> TransportError {
     io_error(action)(io::ErrorKind::TimedOut.into())
 }
 
-async fn before_deadline<T>(
+pub(super) async fn before_deadline<T>(
     deadline: Instant,
     action: &'static str,
     work: impl Future<Output = Result<T, TransportError>>,

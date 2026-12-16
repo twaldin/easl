@@ -33,14 +33,26 @@ class CliParamsTest(unittest.TestCase):
         self.app = FakeApp(str(self.dir / "easl.sock"))
         self.addCleanup(self.app.stop)
 
-    def run_cli(self, *args: str, stdin: str | None = None) -> subprocess.CompletedProcess[str]:
+    def run_cli(self, *args: str, stdin: str | None = None, board: str | None = None) -> subprocess.CompletedProcess[str]:
         env = {key: value for key, value in os.environ.items() if key not in EASL_ENV}
         env["EASL_SOCKET"] = self.app.path
+        if board is not None:
+            env["EASL_BOARD_ID"] = board
         return subprocess.run(["bun", str(CLI), *args], input=stdin, capture_output=True, text=True, cwd=self.dir, env=env, timeout=30)
 
     def sent(self) -> dict:
         self.assertEqual(len(self.app.requests), 1)
         return self.app.requests[0][1]
+
+    def test_image_preview_uses_only_an_explicit_board(self) -> None:
+        args = ("image.preview", "--id", "obj_image", "--maxPixels", "128")
+        for flags in ((), ("--board", "brd_explicit")):
+            result = self.run_cli(*args, *flags, board="brd_environment")
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.app.requests, [
+            ("image.preview", {"id": "obj_image", "maxPixels": 128}),
+            ("image.preview", {"id": "obj_image", "maxPixels": 128, "board": "brd_explicit"}),
+        ])
 
     def test_object_expiry_flags_preserve_absolute_clear_and_host_relative_values(self) -> None:
         for method, required in [
