@@ -2,6 +2,8 @@ use crate::terminal_pty::{
     ATTACH_TIMEOUT, ATTACHED, Attach, AttachFailure, OWNED, REFUSAL_EXIT, diagnostic, guard_frames,
     refusal_reason,
 };
+#[cfg(target_os = "linux")]
+use easl_desktop::LinuxProcessGroup;
 use gpui::{Keystroke, Modifiers};
 use portable_pty::{
     Child, CommandBuilder, MasterPty, PtyPair, PtySize, SlavePty, native_pty_system,
@@ -415,12 +417,19 @@ fn run(
 
 struct ReapChild {
     child: Box<dyn Child + Send + Sync>,
+    #[cfg(target_os = "linux")]
+    group: LinuxProcessGroup,
     waited: bool,
 }
 
 impl ReapChild {
     #[cfg(unix)]
     async fn refusal_status(&mut self) -> Option<u32> {
+        #[cfg(target_os = "linux")]
+        {
+            self.group.wait_for_exit().await.ok()?;
+            let _ = self.group.kill();
+        }
         loop {
             if let Some(status) = self.child.try_wait().ok()? {
                 self.waited = true;
@@ -441,24 +450,36 @@ impl ReapChild {
 
 impl Drop for ReapChild {
     fn drop(&mut self) {
-        if self.waited {
-            return;
+        #[cfg(target_os = "linux")]
+        {
+            if !self.waited && self.group.kill().is_err() {
+                let _ = self.child.kill();
+            }
+            if self.waited || self.child.wait().is_ok() {
+                let _ = smol::block_on(self.group.drain());
+            }
         }
-        #[cfg(unix)]
-        if let Some(pid) = self.child.process_id() {
-            // portable-pty gives our client a new POSIX session. End any guard or SSH proxy
-            // still in its group, before wait can release its pid for reuse.
-            unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL); }
+        #[cfg(not(target_os = "linux"))]
+        if !self.waited {
+            #[cfg(unix)]
+            if let Some(pid) = self.child.process_id() {
+                // portable-pty gives the client its own session. Kill the group before wait.
+                unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL); }
+            }
+            #[cfg(windows)]
+            let _ = self.child.kill();
+            let _ = self.child.wait();
         }
-        #[cfg(windows)]
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 
 fn spawn_attach(slave: Box<dyn SlavePty + Send>, command: CommandBuilder) -> Result<ReapChild, String> {
-    slave.spawn_command(command).map(|child| ReapChild { child, waited: false })
-        .map_err(|err| format!("Start terminal attach: {err}"))
+    #[cfg(target_os = "linux")]
+    let result = LinuxProcessGroup::spawn_pty(&*slave, command)
+        .map(|(child, group)| ReapChild { child, group, waited: false });
+    #[cfg(not(target_os = "linux"))]
+    let result = slave.spawn_command(command).map(|child| ReapChild { child, waited: false });
+    result.map_err(|err| format!("Start terminal attach: {err}"))
 }
 
 #[derive(PartialEq, Eq)]

@@ -23,7 +23,7 @@ mod unix;
 #[cfg(unix)]
 use unix::Scope;
 #[cfg(all(target_os = "linux", feature = "viewer"))]
-pub use unix::spawn_group_leader;
+pub use unix::{Scope as LinuxProcessGroup, spawn_group_leader};
 #[cfg(windows)]
 #[path = "relay/windows.rs"]
 mod windows;
@@ -221,21 +221,48 @@ impl Relay {
 }
 
 fn spawn_piped(command: std::process::Command) -> io::Result<Child> {
+    spawn_with_output(command, Stdio::piped())
+}
+
+fn spawn_with_output(command: std::process::Command, stdin: Stdio) -> io::Result<Child> {
     Command::from(command)
-        .stdin(Stdio::piped())
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
 }
 
-struct RunningRelay {
+pub struct RunningRelay {
     process: Option<(Child, Scope)>,
     terminated: Option<io::Result<()>>,
 }
 
 impl RunningRelay {
-    async fn stop(&mut self) -> (Option<ExitStatus>, Option<io::Error>) {
+    #[cfg(all(target_os = "linux", feature = "viewer"))]
+    pub fn spawn_probe(
+        command: std::process::Command,
+    ) -> io::Result<(Self, ChildStdout, ChildStderr)> {
+        let (mut child, scope) =
+            Scope::spawn_with(command, |cmd| spawn_with_output(cmd, Stdio::null()))?;
+        let stdout = child.stdout.take().expect("probe stdout is piped");
+        let stderr = child.stderr.take().expect("probe stderr is piped");
+        Ok((
+            Self {
+                process: Some((child, scope)),
+                terminated: None,
+            },
+            stdout,
+            stderr,
+        ))
+    }
+
+    #[cfg(all(target_os = "linux", feature = "viewer"))]
+    pub async fn wait_for_exit(&self) -> io::Result<()> {
+        self.process.as_ref().unwrap().1.wait_for_exit().await
+    }
+
+    pub async fn stop(&mut self) -> (Option<ExitStatus>, Option<io::Error>) {
         let (child, scope) = self.process.as_mut().unwrap();
         let stopped = reap(child, scope, &mut self.terminated).await;
         self.process = None;
@@ -274,14 +301,13 @@ async fn reap(
     let status = child.status().await;
     #[cfg(all(unix, not(target_os = "macos")))]
     if terminated.as_ref().unwrap().is_ok() {
+        #[cfg(target_os = "linux")]
+        let drained = scope.drain().await;
+        #[cfg(not(target_os = "linux"))]
         let drained = wait_for_drain(std::time::Instant::now() + DRAIN_TIMEOUT, || {
             scope.is_empty()
         })
         .await;
-        #[cfg(target_os = "linux")]
-        if matches!(&drained, Err(error) if error.kind() == io::ErrorKind::TimedOut) {
-            scope.reap_later();
-        }
         *terminated = Some(drained);
     }
     let error = terminated.take().unwrap().err();

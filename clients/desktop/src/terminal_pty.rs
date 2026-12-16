@@ -1,6 +1,6 @@
 use easl_desktop::{Link, Relay};
 use portable_pty::CommandBuilder;
-use smol::{Timer, channel::Receiver, future, io::AsyncReadExt, process};
+use smol::{Timer, channel::Receiver, future, io::AsyncReadExt};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
@@ -626,36 +626,45 @@ async fn home_probe_command(ssh: Ssh, relative: &str, stop: &Receiver<()>) -> Re
 }
 
 async fn ssh_output(
-    mut command: std::process::Command,
+    command: std::process::Command,
     purpose: &str,
     limit: u64,
     stop: &Receiver<()>,
 ) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), AttachFailure> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000);
-    }
-    let mut child = process::Command::from(command)
-        .stdin(process::Stdio::null())
-        .stdout(process::Stdio::piped())
-        .stderr(process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
+    #[cfg(target_os = "linux")]
+    let (mut child, mut stdout, mut stderr) = easl_desktop::LinuxSshProbe::spawn_probe(command)
         .map_err(|err| format!("Start {purpose}: {err}"))?;
+    #[cfg(not(target_os = "linux"))]
+    let (mut child, mut stdout, mut stderr) = {
+        use smol::process;
+        let mut command = command;
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000);
+        }
+        let mut child = process::Command::from(command)
+            .stdin(process::Stdio::null())
+            .stdout(process::Stdio::piped())
+            .stderr(process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|err| format!("Start {purpose}: {err}"))?;
+        let stdout = child.stdout.take().expect("stdout is piped");
+        let stderr = child.stderr.take().expect("stderr is piped");
+        (child, stdout, stderr)
+    };
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let mut stdout = child.stdout.take().expect("stdout is piped");
-    let mut stderr = child.stderr.take().expect("stderr is piped");
     let result = future::or(
         async {
             let _ = stop.recv().await;
-            Err("Terminal attach stopped".into())
+            Err(AttachFailure::from("Terminal attach stopped"))
         },
         future::or(
             async {
@@ -664,10 +673,11 @@ async fn ssh_output(
                     read_ssh_pipe(&mut stderr, &mut err, purpose, limit),
                 )
                 .await?;
-                child
-                    .status()
-                    .await
-                    .map_err(|err| format!("Wait for {purpose}: {err}").into())
+                #[cfg(target_os = "linux")]
+                let exit = child.wait_for_exit().await;
+                #[cfg(not(target_os = "linux"))]
+                let exit = child.status().await;
+                exit.map_err(|err| format!("Wait for {purpose}: {err}").into())
             },
             async {
                 Timer::after(HOME_PROBE_TIMEOUT).await;
@@ -675,6 +685,17 @@ async fn ssh_output(
             },
         ),
     ).await;
+    #[cfg(target_os = "linux")]
+    let exit = {
+        drop((stdout, stderr));
+        let (exit, error) = child.stop().await;
+        result?;
+        if let Some(error) = error {
+            return Err(format!("Stop {purpose}: {error}").into());
+        }
+        exit.expect("a stopped probe has an exit status")
+    };
+    #[cfg(not(target_os = "linux"))]
     let exit = match result {
         Ok(exit) => exit,
         Err(failure) => {
@@ -808,6 +829,10 @@ case "$1" in
         exec cat "$ZMX_DIR/$2.labels"
         ;;
     attach)
+        if [ -f "$HOME/keep-pty-open" ]; then
+            sleep 60 &
+            printf '%s\n' "$!" > "$HOME/pty-helper"
+        fi
         printf '%s\n' "$$" > "$HOME/attached"
         printf '%s\n' "$SHELL:$TERM:$COLORTERM:$ZMX_SESSION:$ZMX_SESSION_PREFIX" > "$HOME/environment"
         stty raw -echo
@@ -869,6 +894,8 @@ if [ "$host" = transport-error ]; then
     exit 255
 fi
 if [ "$host" = stalled ]; then
+    sleep 60 &
+    printf '%s\n' "$!" > "$root/probe-helper"
     printf '%s\n' "$$" > "$root/probe"
     exec sleep 60
 fi
@@ -993,10 +1020,34 @@ exec "$ssh" -G -F "${0%/*}/ssh_config" "$@"
             panic!("terminal worker did not stop");
         }));
         session.join();
-        let mut status = 0;
-        // The terminated SSH/attach client was waited, not left as a running or zombie child.
-        assert_eq!(unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) }, -1);
-        assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ECHILD));
+        assert_reaped(pid);
+    }
+
+    fn assert_reaped(pid: libc::pid_t) {
+        #[cfg(target_os = "linux")]
+        {
+            let stat = fs::read_to_string(format!("/proc/{pid}/stat"));
+            assert!(
+                matches!(&stat, Err(err) if err.kind() == std::io::ErrorKind::NotFound),
+                "process {pid} remains in /proc: {stat:?}"
+            );
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert_eq!(unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) }, -1);
+            assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ECHILD));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn close_board_relay() {
+        use easl_desktop::{BoardTarget, BoardUpdate, Follower, TransportError};
+        let relay = Relay::command("/bin/false").unwrap();
+        let (updates, _, _, worker) = Follower::new(Link::Relay(relay)).connect(BoardTarget::Discover);
+        smol::block_on(worker);
+        assert!(matches!(updates.try_recv().unwrap(),
+            BoardUpdate::Ended(TransportError::RelayEnded { exit: Some(status), .. })
+            if status.code() == Some(1)));
     }
 
     #[test]
@@ -1615,6 +1666,8 @@ Host *\n\
 
     #[test]
     fn ssh_output_reaps_on_overflow_without_waiting_for_the_other_pipe() {
+        #[cfg(target_os = "linux")]
+        close_board_relay();
         let fixture = Fixture::new();
         let (_stop, receive) = channel::bounded(1);
         for fd in ["1", "2"] {
@@ -1623,7 +1676,11 @@ Host *\n\
             command
                 .args([
                     "-c",
-                    r#"printf '%s\n' "$$" > "$1"; while :; do printf '%1024s' x >&"$2"; done"#,
+                    r#"
+sleep 60 &
+printf '%s\n%s\n' "$$" "$!" > "$1"
+while :; do printf '%1024s' x >&"$2"; done
+"#,
                     "ssh-fixture",
                 ])
                 .arg(fixture.0.join("overflow"))
@@ -1638,16 +1695,10 @@ Host *\n\
                 .unwrap_err(),
                 AttachFailure::Permanent("SSH proxy policy check produced too much output".into())
             );
-            let pid = fixture.pid("overflow");
-            let mut status = 0;
-            assert_eq!(
-                unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) },
-                -1
-            );
-            assert_eq!(
-                std::io::Error::last_os_error().raw_os_error(),
-                Some(libc::ECHILD)
-            );
+            let pids = fs::read_to_string(fixture.0.join("overflow")).unwrap();
+            let (leader, helper) = pids.trim_end().split_once('\n').unwrap();
+            assert_reaped(leader.parse().unwrap());
+            assert_reaped(helper.parse().unwrap());
             assert!(start.elapsed() < Duration::from_secs(3));
             eprintln!("fd {fd}: terminated and reaped in {:?}", start.elapsed());
         }
@@ -1655,6 +1706,8 @@ Host *\n\
 
     #[test]
     fn only_the_owned_remote_session_receives_input_and_cancellation_reaps_it() {
+        #[cfg(target_os = "linux")]
+        close_board_relay();
         let fixture = Fixture::new();
         let path = fixture.board_home();
         let home = home_label(path.as_os_str().as_encoded_bytes());
@@ -1679,6 +1732,7 @@ Host *\n\
             assert!(!fixture.0.join("board/attached").exists());
         }
         fixture.labels("board", MERGED, &home, TILE);
+        fs::write(fixture.0.join("board/keep-pty-open"), []).unwrap();
         let (session, receive) = start(host.attach(BOARD, TILE, None, &[MERGED.into()], Some(path)).unwrap());
         let ready = wait_for(&session, &receive, |s| s.screen.contents().contains("initial"));
         assert_eq!(ready.status, Status::Ready);
@@ -1693,7 +1747,13 @@ Host *\n\
         session.write(vec![b'x'; 512 * 1024]);
         wait_for(&session, &receive, |s| s.screen.contents().contains("blocked"));
         assert_eq!(fs::read(fixture.0.join("board/input")).unwrap(), b"x");
-        stop_and_reap(session, &receive, fixture.pid("board/attached"));
+        let (attach, helper) = (fixture.pid("board/attached"), fixture.pid("board/pty-helper"));
+        let leader = unsafe { libc::getpgid(attach) };
+        assert!(leader > 0);
+        assert_eq!(unsafe { libc::getpgid(helper) }, leader);
+        stop_and_reap(session, &receive, leader);
+        assert_reaped(attach);
+        assert_reaped(helper);
         assert!(!fixture.0.join("board/injected").exists());
     }
 
@@ -1752,6 +1812,8 @@ Host *\n\
 
     #[test]
     fn stopping_during_the_home_probe_ends_and_reaps_ssh() {
+        #[cfg(target_os = "linux")]
+        close_board_relay();
         let fixture = Fixture::new();
         let mut host = fixture.host("stalled");
         host.legacy_home = Some(RELATIVE_HOME.into());
@@ -1762,7 +1824,10 @@ Host *\n\
             assert!(Instant::now() < deadline, "fixture SSH did not start");
             thread::sleep(Duration::from_millis(2));
         }
-        stop_and_reap(session, &receive, fixture.pid("probe"));
+        let (leader, helper) = (fixture.pid("probe"), fixture.pid("probe-helper"));
+        assert_eq!(unsafe { libc::getpgid(helper) }, leader);
+        stop_and_reap(session, &receive, leader);
+        assert_reaped(helper);
         assert!(!fixture.0.join("hosted/attached").exists());
     }
 }
