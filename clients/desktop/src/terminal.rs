@@ -1,4 +1,4 @@
-use crate::terminal_pty::{ATTACH_TIMEOUT, ATTACHED, Attach, AttachFailure, OWNED, REFUSED, diagnostic};
+use crate::terminal_pty::{ATTACH_TIMEOUT, ATTACHED, Attach, AttachFailure, OWNED, REFUSAL_EXIT, diagnostic, guard_refusal};
 use gpui::{Keystroke, Modifiers};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtyPair, PtySize, SlavePty, native_pty_system};
 use smol::{Timer, channel::{self, Receiver, Sender}, future};
@@ -401,24 +401,52 @@ fn run(
     run_pty(pair, command, &worker, writes, controls, frames, stop)
 }
 
-struct ReapChild(Box<dyn Child + Send + Sync>);
+struct ReapChild {
+    child: Box<dyn Child + Send + Sync>,
+    waited: bool,
+}
+
+impl ReapChild {
+    #[cfg(unix)]
+    async fn refusal_status(&mut self) -> Option<u32> {
+        loop {
+            if let Some(status) = self.child.try_wait().ok()? {
+                self.waited = true;
+                return Some(status.exit_code());
+            }
+            // PTY EOF can arrive before waitpid can report the exit.
+            Timer::after(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[cfg(windows)]
+    fn wait(mut self) -> std::io::Result<portable_pty::ExitStatus> {
+        let status = self.child.wait();
+        self.waited = status.is_ok();
+        status
+    }
+}
 
 impl Drop for ReapChild {
     fn drop(&mut self) {
+        if self.waited {
+            return;
+        }
         #[cfg(unix)]
-        if let Some(pid) = self.0.process_id() {
+        if let Some(pid) = self.child.process_id() {
             // portable-pty gives our client a new POSIX session. End any guard or SSH proxy
             // still in its group, before wait can release its pid for reuse.
             unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL); }
         }
         #[cfg(windows)]
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
 fn spawn_attach(slave: Box<dyn SlavePty + Send>, command: CommandBuilder) -> Result<ReapChild, String> {
-    slave.spawn_command(command).map(ReapChild).map_err(|err| format!("Start terminal attach: {err}"))
+    slave.spawn_command(command).map(|child| ReapChild { child, waited: false })
+        .map_err(|err| format!("Start terminal attach: {err}"))
 }
 
 #[derive(PartialEq, Eq)]
@@ -432,13 +460,14 @@ struct Output<'a> {
     worker: &'a Worker<'a>,
     ready: Sender<()>,
     prelude: Vec<u8>,
+    refusal: Option<String>,
     phase: OutputPhase,
     conpty: bool,
 }
 
 impl<'a> Output<'a> {
     fn new(worker: &'a Worker<'a>, ready: Sender<()>, conpty: bool) -> Self {
-        Self { worker, ready, prelude: Vec::new(), phase: OutputPhase::AwaitOwner, conpty }
+        Self { worker, ready, prelude: Vec::new(), refusal: None, phase: OutputPhase::AwaitOwner, conpty }
     }
 
     fn process(&mut self, bytes: &[u8]) {
@@ -456,6 +485,9 @@ impl<'a> Output<'a> {
         } else {
             0
         };
+        if self.phase == OutputPhase::AwaitOwner && self.refusal.is_none() && bytes.contains(&b'\n') {
+            self.refusal = guard_refusal(&self.prelude);
+        }
         let attached_end = if self.phase == OutputPhase::AwaitAttach {
             [ATTACHED].into_iter().chain(
                 // ConPTY translates the client's output into its own VT screen updates.
@@ -498,17 +530,26 @@ impl<'a> Output<'a> {
         }
     }
 
-    fn ended(&self) -> Result<(), AttachFailure> {
-        if self.phase == OutputPhase::Attached {
-            Ok(())
-        } else {
-            let reason = diagnostic(&self.prelude).unwrap_or_else(|| "Terminal session is unavailable".into());
-            Err(if self.phase == OutputPhase::AwaitOwner && find(&self.prelude, REFUSED).is_some() {
-                AttachFailure::Permanent(reason)
-            } else {
-                AttachFailure::Transient(reason)
-            })
+    fn ended(&mut self) -> OutputEnd {
+        OutputEnd {
+            reason: (self.phase != OutputPhase::Attached)
+                .then(|| diagnostic(&self.prelude).unwrap_or_else(|| "Terminal session is unavailable".into())),
+            refusal: (self.phase == OutputPhase::AwaitOwner).then(|| self.refusal.take()).flatten(),
         }
+    }
+}
+
+struct OutputEnd {
+    reason: Option<String>,
+    refusal: Option<String>,
+}
+
+impl OutputEnd {
+    fn classify(self, exit: Option<u32>) -> Result<(), AttachFailure> {
+        if exit == Some(REFUSAL_EXIT) && let Some(reason) = self.refusal {
+            return Err(AttachFailure::Permanent(reason));
+        }
+        self.reason.map_or(Ok(()), |reason| Err(AttachFailure::Transient(reason)))
     }
 }
 
@@ -556,7 +597,7 @@ fn run_pty(
     stop: &Receiver<()>,
 ) -> Result<(), AttachFailure> {
     use std::{fs::File, os::fd::BorrowedFd, io::ErrorKind};
-    let _child = spawn_attach(slave, command)?;
+    let mut child = spawn_attach(slave, command)?;
     let fd = master.as_raw_fd().ok_or("Terminal PTY has no file descriptor")?;
     // SAFETY: master keeps this descriptor alive, and the reactor owns a duplicate.
     let fd = unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned().map_err(|err| format!("Clone terminal PTY: {err}"))?;
@@ -567,14 +608,17 @@ fn run_pty(
         let mut buf = [0; 8192];
         loop {
             match io.read_with(|mut file| file.read(&mut buf)).await {
-                Ok(0) => return output.ended(),
+                Ok(0) => break,
                 Ok(n) => output.process(&buf[..n]),
-                Err(err) if err.raw_os_error() == Some(libc::EIO) => return output.ended(),
+                Err(err) if err.raw_os_error() == Some(libc::EIO) => break,
                 Err(err) if err.kind() == ErrorKind::Interrupted => continue,
                 Err(err) => return Err(format!("Read terminal PTY: {err}").into()),
             }
             future::yield_now().await;
         }
+        let end = output.ended();
+        let exit = if end.refusal.is_some() { child.refusal_status().await } else { None };
+        end.classify(exit)
     };
     let writer = async {
         while let Ok(bytes) = writes.recv().await {
@@ -614,17 +658,43 @@ fn run_pty(
             return Ok(());
         }
         let child = spawn_attach(slave, command)?;
-        let result = smol::block_on(future::or(stopped(stop), future::or(
-            future::or(deadline(connected), worker.publish(frames)),
-            future::or(controls(worker, &*master, events), async {
-                end.recv().await.unwrap_or(Ok(()))
-            }),
-        )));
-        // Close ConPTY while the pipes are still serviced. On older Windows,
-        // close can block until ConPTY receives its startup replies.
-        drop(child);
-        drop(master);
-        result
+        let mut killer = child.child.clone_killer();
+        let (exited, exit) = channel::bounded(1);
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                let _ = exited.try_send(child.wait());
+            });
+            let mut drained = None;
+            let result = smol::block_on(future::or(
+                async {
+                    future::or(stopped(stop), future::or(deadline(connected), worker.publish(frames))).await.map(|()| None)
+                },
+                future::or(
+                    async { controls(worker, &*master, events).await.map(|()| None) },
+                    future::or(async {
+                        exit.recv().await.map_err(|err| format!("Wait for terminal child: {err}"))?
+                            .map(|status| Some(status.exit_code()))
+                            .map_err(|err| format!("Wait for terminal child: {err}").into())
+                    }, async {
+                        drained = Some(end.recv().await.map_err(|_| "Read terminal output ended without a result")??);
+                        future::pending().await
+                    }),
+                ),
+            ));
+            if !matches!(result, Ok(Some(_))) {
+                let _ = killer.kill();
+            }
+            // The child can exit before ConPTY closes its output. Close the master while
+            // both pipes are serviced, then classify the drained output with the exit status.
+            drop(master);
+            match result? {
+                Some(code) => match drained {
+                    Some(output) => output,
+                    None => end.recv_blocking().map_err(|_| "Read terminal output ended without a result")??,
+                }.classify(Some(code)),
+                None => Ok(()),
+            }
+        })
     })
 }
 
@@ -634,7 +704,7 @@ fn with_conpty_io(
     mut writer: impl Write + Send,
     worker: &Worker<'_>,
     writes: Receiver<Vec<u8>>,
-    run: impl FnOnce(Receiver<()>, Receiver<Result<(), AttachFailure>>) -> Result<(), AttachFailure>,
+    run: impl FnOnce(Receiver<()>, Receiver<Result<OutputEnd, AttachFailure>>) -> Result<(), AttachFailure>,
 ) -> Result<(), AttachFailure> {
     let (ready, connected) = channel::bounded(1);
     let (ended, end) = channel::bounded(1);
@@ -654,7 +724,7 @@ fn with_conpty_io(
             };
             // Keep accepting terminal replies until ConPTY closes the output pipe.
             reader_writes.close();
-            let _ = reader_end.try_send(result);
+            let _ = reader_end.try_send(Ok(result));
         });
         let writer_input = writes;
         scope.spawn(move || {
@@ -909,10 +979,36 @@ mod tests {
                 &mut replies,
                 &worker,
                 writes,
-                |_, end| end.recv_blocking().unwrap(),
+                |_, end| end.recv_blocking().unwrap()?.classify(None),
             );
             assert_eq!(result, Err("Terminal session is unavailable".into()));
             assert_eq!(replies, expected);
+        }
+    }
+
+    #[test]
+    fn guard_refusal_requires_a_complete_frame_and_reserved_status() {
+        let frame = b"\r\n::EASL-REFUSED:: wrong owner\r\n";
+        for (text, exit, permanent) in [
+            (frame.as_slice(), Some(REFUSAL_EXIT), true),
+            (frame.as_slice(), Some(255), false),
+            (frame.as_slice(), Some(0), false),
+            (b"\r\nssh: ::EASL-REFUSED:: wrong owner\r\n", Some(REFUSAL_EXIT), false),
+            (b"\r\n::EASL-REFUSED:: wrong owner", Some(REFUSAL_EXIT), false),
+        ] {
+            let (shared, input, _) = output_fixture();
+            let worker = output_worker(&shared, input);
+            let (ready, _) = channel::bounded(1);
+            let mut output = Output::new(&worker, ready, true);
+            for chunk in text.chunks(5) {
+                output.process(chunk);
+            }
+            let failure = output.ended().classify(exit).unwrap_err();
+            if permanent {
+                assert_eq!(failure, AttachFailure::Permanent("wrong owner".into()));
+            } else {
+                assert!(matches!(failure, AttachFailure::Transient(_)), "{failure:?}");
+            }
         }
     }
 

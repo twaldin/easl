@@ -95,14 +95,22 @@ impl Relay {
             [
                 "-o", "StrictHostKeyChecking=yes", "-o", "ClearAllForwardings=yes",
                 "-o", "ForwardAgent=no", "-o", "ForwardX11=no", "-o", "ForwardX11Trusted=no",
-                "-o", "IgnoreUnknown=ForkAfterAuthentication,GSSAPIDelegateCredentials",
-                "-o", "ForkAfterAuthentication=no", "-o", "GSSAPIDelegateCredentials=no",
                 "-o", "ControlPath=none", "-o", "EscapeChar=none", "-o", "RemoteCommand=none",
                 "--", target,
             ]
             .map(str::to_owned),
         );
         Ok(ssh)
+    }
+
+    /// OpenSSH percent-expands ProxyCommand before passing it to the local shell.
+    #[cfg(unix)]
+    pub fn ssh_proxy_command(program: &str, args: &[String]) -> String {
+        std::iter::once(program)
+            .chain(args.iter().map(String::as_str))
+            .map(|word| quote(&word.replace('%', "%%")))
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     /// The remote shell splits SSH's command line again, so each argument needs its own quoting.

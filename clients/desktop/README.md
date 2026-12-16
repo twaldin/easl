@@ -105,7 +105,7 @@ On a writable board, press `t` on the canvas to create and select a terminal, or
 
 If an older host does not report its state directory, set `EASL_TERMINAL_HOME` to that directory on the board host. Use an absolute path, or a path starting with `~/` with `--ssh`.
 
-The separate SSH connections for terminal attachments and home lookups use strict host-key checking without forwarding or credential delegation. They still use your SSH aliases and authentication settings.
+The separate SSH connections for terminal attachments and home lookups use strict host-key checking without forwarding or credential delegation. They still use your SSH aliases and authentication settings. On macOS and Linux, a `ProxyJump` chain uses the same protections on each hop (with stdio forwarding for the jump itself). If a route uses `ProxyCommand`, has additional proxy directives on a jump host, or uses `ProxyJump` on Windows, the terminal refuses the connection. Use a direct SSH alias or, on macOS and Linux, a plain `ProxyJump` chain, then select the terminal and press `r`.
 
 Click the terminal body to type. While typing, the terminal gets the keyboard instead of the canvas. Paste with Ctrl+Shift+V or, on macOS, Cmd+V. Click the header, click outside the terminal, or press Ctrl+Shift+Escape (Cmd+Shift+Escape on macOS) to return to the canvas. Drag the header to move a terminal. Resize it using the canvas handles. With the tile selected and the keyboard back on the canvas, press Delete or Backspace to delete it.
 

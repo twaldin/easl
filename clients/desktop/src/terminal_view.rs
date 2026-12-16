@@ -1035,6 +1035,21 @@ mod tests {
         assert!(terms.failed[id].retry.ready(Instant::now()));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn ssh_exit_255_with_refusal_text_arms_timed_backoff() {
+        let mut terms = Terminals::default();
+        let id = "obj_terminal";
+        let now = Instant::now();
+        let session = crate::terminal_pty::tests::transport_failure_session();
+        Terminals::record_exit(&mut terms.failed, id.into(), &session, now);
+        session.join();
+        assert_eq!(terms.card(id).unwrap().reason(), Some("nc: /tmp/EASL-REFUSED.sock: No such file or directory"));
+        assert_eq!(terms.failed[id].retry, Retry::Backoff(now + RETRY_DELAY));
+        assert!(!terms.failed[id].retry.ready(now));
+        assert!(terms.failed[id].retry.ready(now + RETRY_DELAY));
+    }
+
     #[test]
     fn picture_keeps_vt_cells_in_their_columns_and_maps_sgr_colors() {
         let mut parser = vt100::Parser::new(4, 24, 32);
