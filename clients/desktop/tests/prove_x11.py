@@ -13373,6 +13373,7 @@ CODE_HIGHLIGHT = (80, 81, 82)
 CODE_BODY_TOP = TILE_HEADER + 1 + 4 + 16
 CODE_FRAME = (32, 64, 602, 270)
 CODE_FALLBACKS = {"missing": (656, 64, 192, 112), "refused": (656, 208, 192, 112)}
+CODE_CAPPED = (656, 336, 192, 112)
 
 
 def code_source_line(line):
@@ -13511,6 +13512,7 @@ def prove_code(box, viewer, easld, receipt, save):
     root.mkdir()
     source = [code_source_line(n) for n in range(1, CODE_LINES + 1)]
     (root / "numbered.py").write_text("\n".join(source) + "\n", encoding="utf-8")
+    (root / "capped.py").write_text("preview source\n" * 20 + "x" * (1 << 20), encoding="utf-8")
     outside_source = box.scratch / "outside-code.py"
     outside_source.write_text("private code outside the board\n", encoding="utf-8")
     (root / "refused.py").symlink_to(outside_source)
@@ -13518,6 +13520,7 @@ def prove_code(box, viewer, easld, receipt, save):
                   range=dict(start=76, end=78), anchor=source[CODE_HIGHLIGHT[0] - 1])]
     cards += [card(f"obj_code_{name}", "code", rect, 2, 1, path=f"{name}.py", caption=f"{name} source")
               for name, rect in CODE_FALLBACKS.items()]
+    cards.append(card("obj_code_capped", "code", CODE_CAPPED, 2, 1, path="capped.py"))
     cards += [card("obj_fit_origin", "note", (0, 0, 32, 40), 1, 1),
               card("obj_fit_extent", "note", (848, 440, 32, 40), 1, 1)]
     board = seed(box.home, root, cards)
@@ -13535,6 +13538,8 @@ def prove_code(box, viewer, easld, receipt, save):
         for name in CODE_FALLBACKS:
             reply = reply_to(endpoint, "code.preview", board=board, id=f"obj_code_{name}")
             require(reply is not None and reply.get("ok") is False, f"expected host to reject {name}: {reply}")
+        capped = rpc(endpoint, "code.preview", board=board, id="obj_code_capped")
+        require(capped["truncated"] and capped["totalLines"] == 21, "expected the byte-capped preview")
         display, env = software_display(box, stack)
 
         def reads():
@@ -13579,8 +13584,9 @@ def prove_code(box, viewer, easld, receipt, save):
                 def checkpoint_initial():
                     records = reads()[first:]
                     found = {row["tile"]: (row["start_line"], row["output_rows"]) for row in records}
-                    require(len(records) == 3 and found == {"main": (start, 200), "missing": (0, 0), "refused": (0, 0)},
-                            f"expected one successful and two refused code reads: {records}")
+                    require(len(records) == 4 and found == {
+                        "main": (start, 200), "missing": (0, 0), "refused": (0, 0), "capped": (1, 21),
+                    }, f"expected two successful and two rejected code reads: {records}")
 
                 def wheel(ticks, *, button=5, point=inside):
                     nonlocal started
@@ -13606,6 +13612,35 @@ def prove_code(box, viewer, easld, receipt, save):
                 started = time.monotonic()
                 window.xdo("key", "Home")
                 look("cached-highlight", first_line=start, fallbacks=True)
+
+                cap_x, cap_y, cap_w, cap_h = cap_rect = translated(CODE_CAPPED, (dx, dy))
+                cap_point = (cap_x + cap_w // 2, cap_y + cap_h // 2)
+                cap_top = cap_y + CODE_BODY_TOP
+                cap_bottom = cap_top + (cap_h - CODE_BODY_TOP - 1) // 16 * 16
+
+                def footer_pixels(image):
+                    require(match(image.getpixel((cap_x + cap_w - 16, cap_y + 1)), "header"),
+                            "capped tile moved")
+                    rows = [image.crop((cap_x + 8, yy, cap_x + cap_w - 8, yy + 16)).getchannel("R")
+                            for yy in range(cap_top, cap_bottom, 16)]
+                    footers = [i for i, row in enumerate(rows) if 125 <= row.getextrema()[1] <= 0xa3]
+                    require(footers == [len(rows) - 1], f"expected a single muted footer at the cap: {footers}")
+                    return dict(footer_rows=len(footers), canvas_pan_y=0)
+
+                wheel(20, point=cap_point)
+                frame(window, receipt, f"code-{mode}-truncation-footer", footer_pixels, started)
+                time.sleep(SETTLE_S)
+                capped_before = window.capture()
+                wheel(1, point=cap_point)
+                quiet(proc)
+                require(identical(window.capture(), capped_before), "fresh wheel at the cap moved the tile or canvas")
+                detail["truncation"] = dict(cap=cap_rect, footer_rows=1, fresh_wheel_canvas_pan_y=0)
+                wheel(1, button=4, point=cap_point)
+                quiet(proc)
+                cap_body = (cap_x + 8, cap_bottom - 16, cap_x + cap_w - 8, cap_bottom)
+                require(window.capture().crop(cap_body).getchannel("R").getextrema()[1] > 0xa3,
+                        "reverse wheel did not leave the truncation footer")
+                time.sleep(SETTLE_S)
 
                 wheel(1)
                 step = look("one-tick", following=start)["first_line"] - start
@@ -13663,14 +13698,15 @@ def prove_code(box, viewer, easld, receipt, save):
                 resting = detail["idle"] = sample_idle()
                 detail["peak_rss_kib"] = peak_rss_kib(proc.pid)
                 detail["previews"] = dict(counts={tile: sum(row["tile"] == tile for row in resting_reads)
-                                                 for tile in ("main", *CODE_FALLBACKS)}, trace=resting_reads)
-                require(resting["redraws"] == 0
+                                                 for tile in ("main", "capped", *CODE_FALLBACKS)}, trace=resting_reads)
+                resting["preview_rpcs"] = len(reads()[first:]) - len(resting_reads)
+                require(resting["redraws"] == resting["preview_rpcs"] == 0
                         and resting["cpu_ms"] <= baseline["cpu_ms"] + IDLE_SLACK_MS
                         and resting["slices"] <= baseline["slices"] + IDLE_SLACK_SLICES,
                         f"{mode}: code idle activity exceeded baseline: {resting} vs {baseline}")
                 require(detail["peak_rss_kib"] <= PERF_BUDGET["peak_rss_kib"], f"{mode}: exceeded RSS budget")
-                require(reads()[first:] == resting_reads and all(detail["previews"]["counts"][name] == 1
-                        for name in CODE_FALLBACKS), f"{mode}: repeated or missing code preview requests")
+                require(all(detail["previews"]["counts"][name] == 1 for name in ("capped", *CODE_FALLBACKS)),
+                        f"{mode}: repeated or missing code preview requests")
                 window.quit()
                 save()
 

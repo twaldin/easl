@@ -6,12 +6,18 @@ use easl_desktop::{
 };
 use gpui::{Context, Div, Window, div, prelude::*, px, rgb};
 use smol::channel::{self, Receiver};
-use std::{collections::HashMap, future::Future};
+use std::{
+    collections::HashMap,
+    future::Future,
+    time::{Duration, Instant},
+};
 
 const ROW: f64 = 16.;
 const MAX_ROWS: usize = 40;
 const PREFETCH: f64 = 24.;
 const PARALLEL: usize = 2;
+const RETRY_INITIAL: Duration = Duration::from_millis(250);
+const RETRY_MAX: Duration = Duration::from_secs(4);
 // Two windows per entry, each with at most 200 × 512 Unicode scalars (or 4 spaces per tab).
 // Including text and row storage, 19 entries fit in 16 MiB. Wire buffers are worker-local.
 const CACHE_ENTRIES: usize = 19;
@@ -51,12 +57,25 @@ struct Job {
     outcome: Receiver<ResultCode>,
 }
 
+#[derive(Clone, Copy)]
+enum Retry {
+    Ready(Duration),
+    Backoff { until: Instant, delay: Duration },
+    Blocked,
+}
+
+impl Retry {
+    fn due(self, now: impl FnOnce() -> Instant) -> bool {
+        matches!(self, Self::Backoff { until, .. } if now() >= until)
+    }
+}
+
 struct Entry {
     version: (u64, u64),
     sample: u64,
     seen: u64,
     slot: Option<usize>,
-    blocked: bool,
+    retry: Retry,
     // Keep the window being painted even while the target is out of reach.
     windows: [Option<CodePreview>; 2],
     target: Option<f64>,
@@ -71,7 +90,7 @@ impl Entry {
             sample,
             seen,
             slot: None,
-            blocked: false,
+            retry: Retry::Ready(RETRY_INITIAL),
             windows: [None, None],
             target: None,
             shown: 0.,
@@ -82,7 +101,7 @@ impl Entry {
     fn max_start(&self, rows: usize) -> f64 {
         self.windows[0]
             .as_ref()
-            .map_or(0., |window| window.total.saturating_sub(rows) as f64)
+            .map_or(0., |window| preview_rows(window).saturating_sub(rows) as f64)
     }
 
     fn next_offset(&self, delta: f64, rows: usize) -> Option<f64> {
@@ -132,14 +151,23 @@ impl Entry {
         Some((closest.0, closest.2, target))
     }
 
-    fn display(&mut self, rows: usize) -> Option<(usize, Option<usize>)> {
+    fn can_request(&mut self, retry_at: Option<Instant>) -> bool {
+        if let Retry::Backoff { until, delay } = self.retry
+            && retry_at.is_some_and(|now| now >= until)
+        {
+            self.retry = Retry::Ready(delay);
+        }
+        self.slot.is_none() && matches!(self.retry, Retry::Ready(_))
+    }
+
+    fn display(&mut self, rows: usize, retry_at: Option<Instant>) -> Option<(usize, Option<usize>)> {
         let (shown, offset, target) = self.position(rows)?;
         self.shown = offset;
         self.target = Some(target);
-        let max_start = self.max_start(rows);
-        if self.slot.is_some() {
+        if !self.can_request(retry_at) {
             return Some((shown, None));
         }
+        let max_start = self.max_start(rows);
         let probe = (target + self.direction * PREFETCH).clamp(0., max_start);
         let covers = |row| {
             self.windows.iter().flatten().any(|window| {
@@ -159,9 +187,10 @@ impl Entry {
         Some((shown, request))
     }
 
-    fn receive(&mut self, result: ResultCode) {
+    fn receive(&mut self, result: ResultCode, now: Instant) {
         match result {
             Ok(window) => {
+                self.retry = Retry::Ready(RETRY_INITIAL);
                 if self.windows[0].as_ref().is_some_and(|prior| {
                     prior.total == window.total
                         && prior.highlight == window.highlight
@@ -181,17 +210,33 @@ impl Entry {
                 }
                 self.windows[0] = Some(window);
             }
+            Err(PreviewError::Transport(TransportError::Server { code, .. }))
+                if matches!(code.as_str(), "not_found" | "refused") =>
+            {
+                self.retry = Retry::Blocked;
+            }
             Err(_) => {
-                self.blocked = true;
-                self.windows = [None, None];
+                let Retry::Ready(delay) = self.retry else {
+                    unreachable!("only ready requests can run");
+                };
+                self.retry = Retry::Backoff {
+                    until: now + delay,
+                    delay: (delay * 2).min(RETRY_MAX),
+                };
             }
         }
     }
 }
 
+fn preview_rows(window: &CodePreview) -> usize {
+    window.total + usize::from(window.truncated && !window.binary)
+}
+
 fn limits(window: &CodePreview, rows: usize) -> [f64; 2] {
-    let lo = (window.start - 1) as f64;
-    [lo, lo + window.lines.len().saturating_sub(rows) as f64]
+    let lo = window.start - 1;
+    let end = lo + window.lines.len();
+    let end = if end == window.total { preview_rows(window) } else { end };
+    [lo as f64, lo.max(end.saturating_sub(rows)) as f64]
 }
 
 #[derive(Default)]
@@ -200,6 +245,8 @@ pub(super) struct CodeTiles {
     scope: Option<(u64, u64, String)>,
     sample: u64,
     frame: u64,
+    completion_frame: u64,
+    waiting_for_slot: bool,
     unsupported: bool,
     entries: HashMap<String, Entry>,
     jobs: [Option<Job>; PARALLEL],
@@ -247,6 +294,7 @@ impl CodeTiles {
 
     pub(super) fn begin(&mut self) {
         self.frame += 1;
+        self.waiting_for_slot = false;
     }
 
     pub(super) fn cancel_hidden(&mut self) {
@@ -271,11 +319,10 @@ impl CodeTiles {
             return (None, Some(Request(None)));
         };
         entry.seen = self.frame;
-        if entry.blocked {
-            return (None, None);
-        }
-        let Some((index, start)) = entry.display(layout.count) else {
-            return (None, entry.slot.is_none().then_some(Request(None)));
+        // A completion can drain queued work, but cannot kick off another retry.
+        let retry_at = (self.frame != self.completion_frame).then(Instant::now);
+        let Some((index, start)) = entry.display(layout.count, retry_at) else {
+            return (None, entry.can_request(retry_at).then_some(Request(None)));
         };
         let window = entry.windows[index].as_ref().unwrap();
         (
@@ -293,6 +340,7 @@ impl CodeTiles {
         cx: &mut Context<Viewer>,
     ) -> bool {
         let Some(slot) = self.jobs.iter().position(Option::is_none) else {
+            self.waiting_for_slot = true;
             return false;
         };
         if !self.entries.contains_key(&object.id) && self.entries.len() == CACHE_ENTRIES {
@@ -346,6 +394,7 @@ impl CodeTiles {
             let _ = this.update_in(cx, |viewer, window, cx| {
                 viewer.sync_previews(window);
                 let code = &mut viewer.code;
+                let mut repaint = code.waiting_for_slot;
                 if code.jobs[slot].take().unwrap().cancel.is_some() {
                     let result = result.unwrap_or(Err(PreviewError::Invalid("code preview worker closed")));
                     if matches!(&result, Err(PreviewError::Transport(TransportError::Server { code, message }))
@@ -353,6 +402,7 @@ impl CodeTiles {
                             || (code == "invalid_params" && message == "unknown method code.preview"))
                     {
                         code.unsupported = true;
+                        repaint = true;
                         code.entries.clear();
                         for job in code.jobs.iter_mut().flatten() {
                             job.cancel = None;
@@ -360,10 +410,12 @@ impl CodeTiles {
                     } else {
                         let entry = code.entries.get_mut(&id).unwrap();
                         entry.slot = None;
-                        entry.receive(result);
+                        repaint |= result.is_ok();
+                        entry.receive(result, Instant::now());
                     }
                 }
-                if code.scope.is_some() {
+                if repaint && code.scope.is_some() {
+                    code.completion_frame = code.frame + 1;
                     cx.notify();
                 }
             });
@@ -371,10 +423,22 @@ impl CodeTiles {
         true
     }
 
-    pub(super) fn can_scroll(&self, id: &str, delta: f64, layout: Layout) -> bool {
+    pub(super) fn can_scroll(&self, id: &str, rev: u64, delta: f64, layout: Layout) -> bool {
+        self.entries.get(id).is_some_and(|entry| {
+            entry.version.0 == rev
+                && (entry.next_offset(delta, layout.count).is_some()
+                    || (delta > 0.
+                        && entry.target.is_some()
+                        && entry.windows[0]
+                            .as_ref()
+                            .is_some_and(|window| preview_rows(window) > window.total)))
+        })
+    }
+
+    pub(super) fn retry_due(&self, id: &str, rev: u64) -> bool {
         self.entries
             .get(id)
-            .is_some_and(|entry| entry.next_offset(delta, layout.count).is_some())
+            .is_some_and(|entry| entry.version.0 == rev && entry.retry.due(Instant::now))
     }
 
     pub(super) fn scroll(&mut self, id: &str, rev: u64, delta: f64, layout: Layout) -> bool {
@@ -458,6 +522,16 @@ fn paint(object: &BoardObject, layout: Layout, window: &CodePreview, offset: f64
                     .children(
                         (first..first + layout.count + usize::from(offset.fract() > 0.))
                             .filter_map(|line| {
+                                if line == window.total + 1 && line <= preview_rows(window) {
+                                    return Some(
+                                        div()
+                                            .h(pixels(ROW))
+                                            .px_2()
+                                            .truncate()
+                                            .text_color(rgb(MUTED))
+                                            .child("Source cut at preview limit"),
+                                    );
+                                }
                                 let text = window.lines.get(line - window.start)?;
                                 let marked = window
                                     .highlight
@@ -519,45 +593,138 @@ mod tests {
     #[test]
     fn pending_adjacent_window_keeps_rows_at_the_boundary_and_then_catches_up() {
         let mut tile = Entry::new((1, 1), 1, 1);
-        tile.receive(Ok(window(150)));
-        assert_eq!(tile.display(12), Some((0, None)));
+        let now = Instant::now();
+        tile.receive(Ok(window(150)), now);
+        assert_eq!(tile.display(12, None), Some((0, None)));
         assert_eq!(tile.shown, 149.);
         tile.scroll(181.25, 12);
-        let requested = tile.display(12).unwrap().1.unwrap();
+        let requested = tile.display(12, None).unwrap().1.unwrap();
         tile.slot = Some(0);
         tile.scroll(20.25, 12);
-        assert_eq!(tile.display(12), Some((0, None)));
+        assert_eq!(tile.display(12, None), Some((0, None)));
         assert_eq!(tile.shown, 337.);
         tile.slot = None;
-        tile.receive(Ok(window(requested)));
-        assert_eq!(tile.display(12), Some((0, None)));
+        tile.receive(Ok(window(requested)), now);
+        assert_eq!(tile.display(12, None), Some((0, None)));
         assert_eq!(tile.shown, 350.5);
         tile.scroll(-100., 12);
-        assert_eq!(tile.display(12).unwrap().0, 1);
+        assert_eq!(tile.display(12, None).unwrap().0, 1);
         assert_eq!(tile.shown, 250.5);
     }
 
     #[test]
     fn fresh_scroll_at_an_edge_can_hand_back_to_canvas() {
         let mut tile = Entry::new((1, 1), 1, 1);
-        tile.receive(Ok(window(1)));
+        let now = Instant::now();
+        tile.receive(Ok(window(1)), now);
         tile.target = Some(0.);
         assert_eq!(tile.next_offset(-4., 12), None);
         assert_eq!(tile.next_offset(4., 12), Some(4.));
+        tile.receive(
+            Ok(CodePreview {
+                start: 1,
+                total: 3,
+                lines: vec!["source".into(); 3],
+                highlight: None,
+                binary: false,
+                truncated: false,
+            }),
+            now,
+        );
+        tile.display(12, None);
+        assert_eq!(tile.next_offset(4., 12), None);
+    }
+
+    fn server_failure(code: &str) -> ResultCode {
+        Err(TransportError::Server {
+            code: code.into(),
+            message: String::new(),
+        }
+        .into())
+    }
+
+    #[test]
+    fn missing_and_refused_previews_do_not_retry() {
+        let now = Instant::now();
+        for code in ["not_found", "refused"] {
+            let mut tile = Entry::new((1, 1), 1, 1);
+            tile.receive(server_failure(code), now);
+            assert_eq!(tile.display(12, Some(now + RETRY_MAX)), None);
+            assert!(!tile.can_request(Some(now + RETRY_MAX)));
+        }
+    }
+
+    #[test]
+    fn transient_failures_keep_displayed_rows_and_retry_only_on_observation() {
+        let now = Instant::now();
+        let mut tile = Entry::new((1, 1), 1, 1);
+        tile.receive(Ok(window(1)), now);
+        tile.display(12, None);
+        tile.receive(Ok(window(150)), now);
+        tile.display(12, None);
+        assert!(tile.scroll(260., 12));
+        let requested = tile.display(12, None).unwrap().1.unwrap();
+        let mut failed = now;
+        for (result, delay) in [
+            (server_failure("timeout"), RETRY_INITIAL),
+            (server_failure("unreadable"), 2 * RETRY_INITIAL),
+            (
+                Err(TransportError::Io {
+                    action: "read preview",
+                    source: std::io::ErrorKind::ConnectionReset.into(),
+                }
+                .into()),
+                4 * RETRY_INITIAL,
+            ),
+            (server_failure("canceled"), 8 * RETRY_INITIAL),
+            (Err(PreviewError::Invalid("invalid preview")), RETRY_MAX),
+            (server_failure("internal"), RETRY_MAX),
+        ] {
+            tile.receive(result, failed);
+            let due = failed + delay;
+            assert_eq!(tile.display(12, None), Some((0, None)));
+            assert_eq!(
+                tile.display(12, Some(due - Duration::from_millis(1))),
+                Some((0, None))
+            );
+            assert_eq!(tile.shown, 337.);
+            assert_eq!(tile.display(12, Some(due)), Some((0, Some(requested))));
+            failed = due;
+        }
+        tile.receive(Ok(window(requested)), failed);
+        assert_eq!(tile.display(12, None), Some((0, None)));
+        assert_eq!(tile.shown, 409.);
+    }
+
+    #[test]
+    fn fresh_code_scroll_requires_current_revision_and_stops_at_truncation() {
+        let mut code = CodeTiles::default();
+        let layout = Layout {
+            rows: Frame { x: 0., y: 0., w: 200., h: ROW },
+            header: false,
+            count: 1,
+        };
+        let mut tile = Entry::new((2, 1), 1, 1);
         tile.receive(Ok(CodePreview {
             start: 1,
-            total: 3,
-            lines: vec!["source".into(); 3],
+            total: 1,
+            lines: vec!["source".into()],
             highlight: None,
             binary: false,
-            truncated: false,
-        }));
-        tile.display(12);
-        assert_eq!(tile.next_offset(4., 12), None);
-        tile.receive(Ok(window(150)));
-        tile.display(12);
-        tile.scroll(128., 12);
-        tile.receive(Err(PreviewError::Invalid("file gone")));
-        assert_eq!(tile.next_offset(-4., 12), None);
+            truncated: true,
+        }), Instant::now());
+        tile.display(layout.count, None);
+        code.entries.insert("tile".into(), tile);
+
+        assert!(!code.can_scroll("tile", 3, 1., layout));
+        assert!(!code.scroll("tile", 3, 1., layout));
+        assert!(code.can_scroll("tile", 2, 1., layout));
+        assert!(code.scroll("tile", 2, 1., layout));
+        let tile = code.entries.get_mut("tile").unwrap();
+        assert_eq!(tile.display(layout.count, None), Some((0, None)));
+        assert_eq!(tile.shown, 1.);
+        assert!(code.can_scroll("tile", 2, 1., layout));
+        assert!(!code.scroll("tile", 2, 1., layout));
+        assert!(code.scroll("tile", 2, -1., layout));
     }
 }

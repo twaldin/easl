@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/twaldin/easl/easld/internal/api"
@@ -328,4 +329,63 @@ func TestCodePreviewCancelKeepsWorkersBoundedAndBoardResponsive(t *testing.T) {
 	if got := codeView(t, f, map[string]any{"id": id}); got.Rev != 2 || !reflect.DeepEqual(got.Lines, []string{"new"}) {
 		t.Fatalf("next read did not resume at the new revision: %+v", got)
 	}
+}
+
+func TestCodePreviewQueueLeavesTheFullReadBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := &Router{
+			codePreviewSlots: make(chan struct{}, 2),
+			readCodePreview: func(ctx context.Context, _ map[string]any, _ string, _, _ int) (api.CodePreview, error) {
+				time.Sleep(1500 * time.Millisecond)
+				return api.CodePreview{Lines: []string{"loaded"}}, ctx.Err()
+			},
+		}
+		for range 2 {
+			r.codePreviewSlots <- struct{}{}
+		}
+		go func() {
+			time.Sleep(time.Second)
+			<-r.codePreviewSlots
+			<-r.codePreviewSlots
+		}()
+		c := &conn{}
+		reply := r.replyCodePreview(c, codePreviewRead{})
+		sent := c.messages()
+		if reply != nil || len(sent) != 1 || sent[0]["ok"] != true {
+			t.Fatalf("queued preview did not finish its read: %v %v", reply, sent)
+		}
+	})
+}
+
+func TestCodePreviewWorkerPanicReturnsInternalAndReleasesSlot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := &Router{
+			codePreviewSlots: make(chan struct{}, 1),
+			readCodePreview: func(ctx context.Context, _ map[string]any, _ string, start, _ int) (api.CodePreview, error) {
+				switch start {
+				case 1:
+					panic("failed read")
+				case 2:
+					<-ctx.Done()
+					panic("failed read after timeout")
+				default:
+					return api.CodePreview{Lines: []string{"loaded"}}, nil
+				}
+			},
+		}
+		for start, want := range []string{api.CodeInternal, api.CodeTimeout} {
+			reply := r.replyCodePreview(&conn{}, codePreviewRead{start: start + 1})
+			if got, ok := reply.(map[string]any); !ok {
+				t.Fatalf("want %s, got %v", want, reply)
+			} else if code, _ := errorOf(got); code != want {
+				t.Fatalf("want %s, got %v", want, reply)
+			}
+			c := &conn{}
+			reply = r.replyCodePreview(c, codePreviewRead{start: 3})
+			sent := c.messages()
+			if reply != nil || len(sent) != 1 || sent[0]["ok"] != true {
+				t.Fatalf("preview slot unavailable after %s: %v %v", want, reply, sent)
+			}
+		}
+	})
 }

@@ -88,8 +88,7 @@ func positiveInteger(n float64) bool { return n >= 1 && !math.IsInf(n, 0) && n =
 
 func (r *Router) replyCodePreview(c Conn, read codePreviewRead) any {
 	conn := c.Context()
-	ctx, cancel := context.WithTimeout(conn, codePreviewTimeout)
-	defer cancel()
+	wait, cancelWait := context.WithTimeout(conn, codePreviewTimeout)
 	timedOut := func() any {
 		if conn.Err() != nil {
 			return nil
@@ -98,30 +97,46 @@ func (r *Router) replyCodePreview(c Conn, read codePreviewRead) any {
 	}
 	select {
 	case r.codePreviewSlots <- struct{}{}:
-	case <-ctx.Done():
+	case <-wait.Done():
+		cancelWait()
 		return timedOut()
 	}
-	if ctx.Err() != nil {
+	waitErr := wait.Err()
+	cancelWait()
+	if waitErr != nil {
 		<-r.codePreviewSlots
 		return timedOut()
 	}
+	ctx, cancel := context.WithTimeout(conn, codePreviewTimeout)
+	defer cancel()
 	type outcome struct {
 		view api.CodePreview
 		err  error
 	}
 	done := make(chan outcome)
 	go func() {
+		var got outcome
+		defer func() {
+			if recover() != nil {
+				got.err = fail(api.CodeInternal, "code preview worker panicked")
+			}
+			select {
+			case done <- got:
+				// The caller holds the slot through synchronous reply encoding.
+			case <-ctx.Done():
+				// File syscalls may outlast cancellation; only the worker can release this slot.
+				<-r.codePreviewSlots
+			}
+		}()
 		started := time.Now()
-		view, err := r.readCodePreview(ctx, read.props, read.root, read.start, read.count)
-		if os.Getenv("EASL_DEV_HOST_READ_TRACE") == "1" {
-			log.Printf("code.preview object=%s startLine=%d maxLines=%d totalLines=%d output=%d duration=%s", read.object, view.StartLine, read.count, view.TotalLines, len(view.Lines), time.Since(started))
+		var err error
+		got.view, err = r.readCodePreview(ctx, read.props, read.root, read.start, read.count)
+		if err != nil {
+			got.err = codePreviewFailure(err)
 		}
-		select {
-		case done <- outcome{view, err}:
-			// The caller holds the slot through synchronous reply encoding.
-		case <-ctx.Done():
-			// File syscalls may outlast cancellation; only the worker can release this slot.
-			<-r.codePreviewSlots
+		if os.Getenv("EASL_DEV_HOST_READ_TRACE") == "1" {
+			view := &got.view
+			log.Printf("code.preview object=%s startLine=%d maxLines=%d totalLines=%d output=%d duration=%s", read.object, view.StartLine, read.count, view.TotalLines, len(view.Lines), time.Since(started))
 		}
 	}()
 	select {
@@ -131,7 +146,7 @@ func (r *Router) replyCodePreview(c Conn, read codePreviewRead) any {
 			return timedOut()
 		}
 		if got.err != nil {
-			return failureReply(read.requestID, codePreviewFailure(got.err))
+			return failureReply(read.requestID, got.err)
 		}
 		got.view.Opening, got.view.Rev = read.opening, read.rev
 		c.Send(okReply(read.requestID, got.view))

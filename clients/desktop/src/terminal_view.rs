@@ -611,7 +611,9 @@ impl Viewer {
             let (id, row, col, mode, modifiers, remainder) = match route {
                 ScrollRoute::Canvas => return false,
                 ScrollRoute::Code { id, rev, layout } => {
-                    if self.code.scroll(id, *rev, CodeTiles::scroll_delta(event.delta), *layout) {
+                    if self.code.scroll(id, *rev, CodeTiles::scroll_delta(event.delta), *layout)
+                        || self.code.retry_due(id, *rev)
+                    {
                         cx.notify();
                     }
                     return true;
@@ -666,12 +668,18 @@ impl Viewer {
             layout.rows.contains(position).then_some((object, layout))
         }) {
             let delta = CodeTiles::scroll_delta(event.delta);
-            if self.code.can_scroll(&object.id, delta, layout) {
-                let (id, rev) = (object.id.clone(), object.rev);
-                if self.code.scroll(&id, rev, delta, layout) {
+            let (id, rev) = (&object.id, object.rev);
+            if self.code.can_scroll(id, rev, delta, layout) {
+                let moved = self.code.scroll(id, rev, delta, layout);
+                if moved || self.code.retry_due(id, rev) {
                     cx.notify();
                 }
-                route = ScrollRoute::Code { id, rev, layout };
+                if moved {
+                    route = ScrollRoute::Code { id: id.clone(), rev, layout };
+                } else {
+                    // A truncation footer consumes this tick without starting a gesture.
+                    return true;
+                }
             }
         }
         let consumed = !matches!(route, ScrollRoute::Canvas);
