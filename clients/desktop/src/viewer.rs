@@ -27,6 +27,10 @@ mod image_tiles;
 mod inspector;
 #[path = "note_editor.rs"]
 mod note_editor;
+#[path = "note_markdown.rs"]
+mod note_markdown;
+#[path = "note_tiles.rs"]
+mod note_tiles;
 #[path = "switcher.rs"]
 mod switcher;
 #[path = "terminal_view.rs"]
@@ -50,6 +54,7 @@ use gpui::{
 use image_tiles::{Art as ImageArt, Images};
 use inspector::Inspection;
 use note_editor::{NoteEditor, input_handler};
+use note_tiles::{Layout as NoteLayout, NoteTiles};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -102,6 +107,7 @@ pub(crate) struct Viewer {
     terminals: Terminals,
     images: Images,
     code: CodeTiles,
+    notes: NoteTiles,
     target: BoardTarget,
     connection: Connection,
     host: Option<Host>,
@@ -227,6 +233,7 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
             terminals: Terminals::default(),
             images: Images::default(),
             code: CodeTiles::default(),
+            notes: NoteTiles::default(),
             target: BoardTarget::Discover,
             connection: Connection::new(
                 !matches!(launch.source, Source::Reply(_)),
@@ -887,7 +894,7 @@ fn card(
     selected: bool,
     terminal: Option<terminal_view::Card<'_>>,
     image: ImageArt,
-    code: Option<Div>,
+    preview: Option<Div>,
 ) -> Div {
     let group = object.kind == Kind::Group;
     let positioned = div().absolute().left(pixels(frame.x)).top(pixels(frame.y));
@@ -964,7 +971,6 @@ fn card(
                     div()
                         .ml_auto()
                         .pl_2()
-                        .truncate()
                         .text_size(px(11.))
                         .text_color(rgb(if typing { FOCUS_RING } else { MUTED }))
                         .child(label)
@@ -977,8 +983,8 @@ fn card(
                 card.child(div().px_2().pt_2().text_size(px(12.)).text_color(rgb(MUTED)).child(reason.to_owned()))
             } else if let ImageArt::Preview(image) = image {
                 card.child(image_tiles::paint(image, image_body(frame)))
-            } else if let Some(code) = code {
-                card.child(code)
+            } else if let Some(preview) = preview {
+                card.child(preview)
             } else {
                 let hint = if let ImageArt::Fallback(hint) = image { Some(hint) } else { None };
                 card.child(body(object, frame, hint))
@@ -1892,6 +1898,7 @@ impl Viewer {
         self.terminals.set_link(&link, cx);
         self.images.link = Some(link.clone());
         self.code.link = Some(link.clone());
+        self.notes.link = Some(link.clone());
         if let Some(follower) = &mut self.live {
             follower.set_link(link);
         } else {
@@ -1996,6 +2003,7 @@ impl Viewer {
                                 return;
                             }
                         };
+                        viewer.sync_note_previews();
                         cx.notify();
                     })
                     .is_err()
@@ -2017,6 +2025,7 @@ impl Viewer {
         self.answers = None;
         let images = self.images.stop();
         let code = self.code.stop();
+        let notes = self.notes.stop();
         let terminals = self.terminals.stop();
         let stopped = self.live.take().map(|live| live.stopped());
         let clipboard = clipboard::stop(cx);
@@ -2027,6 +2036,7 @@ impl Viewer {
             terminals.await;
             images.await;
             code.await;
+            notes.await;
             clipboard.await;
         }
     }
@@ -2045,6 +2055,14 @@ impl Viewer {
             let _ = window.drop_image(image);
         });
         self.code.sync(scope, self.generation, scene);
+        self.sync_note_previews();
+    }
+
+    fn sync_note_previews(&mut self) {
+        let scene = self.scene.as_ref().filter(|scene| {
+            matches!(self.availability, Availability::Live) && !scene.closed
+        });
+        self.notes.sync(self.link, self.generation, scene);
     }
 
     fn install(&mut self, scene: Scene, viewport: Frame) {
@@ -3180,6 +3198,7 @@ impl Viewer {
         let scale = window.scale_factor();
         let mut previews = Vec::new();
         let mut sources = Vec::new();
+        let mut notes = Vec::new();
         let mut in_view = 0;
         let mut selected = None;
         let mut handles = None;
@@ -3197,6 +3216,12 @@ impl Viewer {
             Some(Drag::Object(gesture)) => gesture.preview(),
             _ => self.edits.preview(),
         };
+        self.notes.begin(board, |object| {
+            let Some(frame) = object.drawable_frame() else { return false };
+            let frame = preview.map_or(frame, |gesture| gesture.shown(object, frame));
+            NoteLayout::new(self.camera.screen_frame(frame), zoom)
+                .is_some_and(|layout| viewport.intersects(layout.rows))
+        });
         let mut layers = ink.into_iter().peekable();
         let mut children: Vec<AnyElement> = Vec::with_capacity(board.objects.len());
         for (index, object) in board.objects.iter().enumerate() {
@@ -3261,21 +3286,31 @@ impl Viewer {
                     }
                 }
             }
-            let mut code = None;
+            let mut content = None;
             if object.kind == Kind::Code
                 && let Some(layout) = CodeLayout::new(object, frame, zoom)
                 && viewport.intersects(layout.rows)
             {
                 let (body, wanted) = self.code.observe(object, layout);
-                code = body;
+                content = body;
                 if let Some(wanted) = wanted {
                     sources.push((object, wanted));
+                }
+            }
+            if object.kind == Kind::Note
+                && let Some(layout) = NoteLayout::new(frame, zoom)
+                && viewport.intersects(layout.rows)
+            {
+                let (body, wanted) = self.notes.observe(object, layout);
+                content = body;
+                if wanted {
+                    notes.push(object);
                 }
             }
             let tile = if drawing(&object.kind) {
                 drawn(object, frame, zoom, is_selected, live_path.as_deref())
             } else {
-                card(object, frame, zoom, is_selected, terminal, art, code)
+                card(object, frame, zoom, is_selected, terminal, art, content)
             };
             children.push(tile.into_any_element());
         }
@@ -3287,6 +3322,12 @@ impl Viewer {
         self.code.cancel_hidden();
         for (object, request) in sources.into_iter().rev() {
             if !self.code.start(board, object, request, window, cx) {
+                break;
+            }
+        }
+        self.notes.cancel_hidden();
+        for object in notes.into_iter().rev() {
+            if !self.notes.start(board, object, window, cx) {
                 break;
             }
         }

@@ -19,6 +19,7 @@ import select
 import shutil
 import signal
 import socket
+from socketserver import BaseRequestHandler, ThreadingUnixStreamServer
 import statistics
 import subprocess
 import sys
@@ -11090,6 +11091,10 @@ def prove_notes(box, viewer, easld, receipt, save):
         def relay_traffic():
             return [json.loads(line) for line in traffic.read_text().splitlines()] if traffic.exists() else []
 
+        def board_relays():
+            return list(dict.fromkeys(row["pid"] for row in relay_traffic()
+                                      if row["request"]["method"] == "board.get"))
+
         env = dict(env, PATH=f"{bin_dir}:{os.defpath}")
         with box.child("notes-ssh", viewer, "--ssh", SSH_TARGET, "--board", board, env=env) as (proc, _):
             run = NoteEdits("ssh", receipt, Window(box, display, proc), endpoint, board,
@@ -11119,9 +11124,9 @@ def prove_notes(box, viewer, easld, receipt, save):
             run.act("key", "ctrl+n")
             run.typed("Lost")
             run.editor("04-draft-before-the-relay-stops")
-            calls_before_retry = [json.loads(line) for line in calls.read_text().splitlines()]
-            require(len(calls_before_retry) == 1, "expected a single relay before retry")
-            os.kill(calls_before_retry[0]["pid"], signal.SIGKILL)
+            followers = board_relays()
+            require(len(followers) == 1, "expected one relay following the board before retry")
+            os.kill(followers[0], signal.SIGKILL)
             time.sleep(SETTLE_S)
             run.act("key", "ctrl+Return")
             run.unchanged("save after the relay stopped")
@@ -11130,9 +11135,8 @@ def prove_notes(box, viewer, easld, receipt, save):
             run.act("key", "ctrl+r")
 
             def reread():
-                relays = [json.loads(line) for line in calls.read_text().splitlines()]
-                require(len(relays) == 2 and any(row["pid"] == relays[1]["pid"] and row["request"]["method"] == "board.get"
-                                                 for row in relay_traffic()), "the viewer has not read the board again")
+                pids = board_relays()
+                require(len(pids) == 2 and pids[:1] == followers, "the viewer has not read the board again")
 
             until("reconnect from the editor", run.proc, reread)
             time.sleep(SETTLE_S)
@@ -11146,13 +11150,20 @@ def prove_notes(box, viewer, easld, receipt, save):
             run.window.quit()
             run.detail["writes"] = run.writes()
         relays = [json.loads(line) for line in calls.read_text().splitlines()]
-        require([call["args"] for call in relays] == [SSH_ARGS + [SSH_SOCKET_WORDS[None]]] * 2, f"relay calls: {relays}")
-        retried = [row["request"]["method"] for row in relay_traffic()
-                   if row["pid"] == relays[1]["pid"] and row["request"]["method"] not in (*READS, "board.list")]
+        pids = board_relays()
+        require(all(call["args"] == SSH_ARGS + [SSH_SOCKET_WORDS[None]] for call in relays),
+                f"relay calls: {relays}")
+        requests = relay_traffic()
+        previews = [row["request"] for row in requests if row["pid"] not in pids]
+        require(previews and all(req["method"] == "object.get" and
+                                 req["params"] == dict(board=board, id=NOTES_LONG) for req in previews),
+                f"non-follower relays did more than read the long note: {previews}")
+        retried = [row["request"]["method"] for row in requests
+                   if row["pid"] == pids[1] and row["request"]["method"] not in (*READS, "board.list")]
         require(retried == ["object.create", "board.undo"], f"the retry sent writes of its own: {retried}")
         require(all(not Path(f"/proc/{relay['pid']}").exists() for relay in relays), "a relay outlived its viewer")
         run.detail["relay"] = dict(args=relays[0]["args"], writes=run.count, reaped=True, reconnects=1,
-                                   retried=retried)
+                                   retried=retried, preview_reads=len(previews))
 
         # A capture has no host: the editor does not open, and nothing is deleted.
         captured = box.scratch / "notes-capture.ndjson"
@@ -13711,6 +13722,348 @@ def prove_code(box, viewer, easld, receipt, save):
                 save()
 
 
+NOTE_FRAME = (32, 64, 602, 294)
+NOTE_SHORT = {"short": (654, 64, 194, 108), "boundary": (654, 190, 194, 252)}
+NOTE_OFFSCREEN = (32, 760, *NOTE_FRAME[2:])
+NOTE_BODY_TOP = TILE_HEADER + 1 + 6
+NOTE_LINES = 58
+
+
+@contextmanager
+def note_read_proxy(path, upstream):
+    lock, stop = threading.Lock(), threading.Event()
+    requests, failures = [], []
+    rpc_count = 0
+
+    class Forward(BaseRequestHandler):
+        def handle(self):
+            nonlocal rpc_count
+            client = self.request
+            with socket.socket(socket.AF_UNIX) as host:
+                try:
+                    host.settimeout(1)
+                    host.connect(str(upstream))
+                    client.settimeout(1)
+                    peers = {client: host, host: client}
+                    incoming = bytearray()
+                    while not stop.is_set():
+                        for source in select.select(list(peers), [], [], .08)[0]:
+                            data = source.recv(65536)
+                            if not data:
+                                if source is host:
+                                    return
+                                del peers[client]
+                                host.shutdown(socket.SHUT_WR)
+                                continue
+                            if source is client:
+                                incoming.extend(data)
+                                while (end := incoming.find(b"\n")) >= 0:
+                                    payload = json.loads(incoming[:end])
+                                    del incoming[:end + 1]
+                                    with lock:
+                                        rpc_count += 1
+                                        if payload["method"] == "object.get":
+                                            requests.append(payload["params"])
+                            peers[source].sendall(data)
+                except (BrokenPipeError, ConnectionResetError):
+                    return
+                except (OSError, ValueError, KeyError) as error:
+                    with lock:
+                        failures.append(str(error))
+
+    def reads(board, ids):
+        with lock:
+            require(not failures, f"note read proxy failed: {failures}")
+            found = [req for req in requests if req["id"] in ids.values()]
+        require(all(req.get("board") == board for req in found), f"unscoped note reads: {found}")
+        return {tile: sum(req["id"] == id for req in found) for tile, id in ids.items()}
+
+    def total():
+        with lock:
+            return rpc_count
+
+    with ExitStack() as stack:
+        with interrupts:
+            server = stack.enter_context(ThreadingUnixStreamServer(str(path), Forward))
+            path.chmod(0o600)
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .08})
+
+            def close():
+                with interrupts:
+                    stop.set()
+                    server.shutdown()
+                    thread.join()
+
+            thread.start()
+            stack.callback(close)
+        yield reads, total
+
+
+def note_source(last=NOTE_LINES):
+    source = ["# HHHHHHHHHHHH", "HHHHHHHHHHHH", "", "- MMMMMMMM", "7. MMMMMMMM",
+              "> QQQQQQQQ", "---", "```text"]
+    source.extend(("\t" if number % 2 == 0 else "") + code_source_line(number)
+                  for number in range(1, NOTE_LINES))
+    return "\n".join([*source, "\t" + code_source_line(last), "```"])
+
+
+def note_frame_pixels(image, rect):
+    x, y, w, h = rect
+    require(match(image.getpixel((x + w - 16, y + 1)), "header")
+            and match(image.getpixel((x + w - 16, y - 1)), "background")
+            and match(image.getpixel((x - 1, y + h // 2)), "background")
+            and match(image.getpixel((x, y + h // 2)), "edge"),
+            f"note tile frame moved from {rect}")
+
+
+def note_row_pixels(image, rect, *, styled=False):
+    note_frame_pixels(image, rect)
+    x, y, w, h = rect
+    top = y + NOTE_BODY_TOP
+    bottom = top + (h - NOTE_BODY_TOP - 1) // 16 * 16
+    body = image.crop((x + 2, top, x + w - 8, bottom))
+    rows, earlier, numbers, leading = [], [], [], []
+    for index, yy in enumerate(range(0, body.height, 16)):
+        row = body.crop((0, yy, body.width, yy + 16))
+        mask = row.getchannel("R").point(CODE_INK)
+        columns, _ = mask.getprojection()
+        groups = ink_bands(columns, gap=12)
+        rows.append((row, mask, columns))
+        if len(groups) == 11:
+            number = 0
+            for left, right in groups[1:]:
+                number = (number << 1) | (right - left >= 15)
+            numbers.append(number)
+            leading.append(groups[0][0])
+        elif groups:
+            earlier.append(index)
+    require(numbers, "no readable fenced source rows")
+    require(numbers[:-1] == list(range(numbers[0], numbers[0] + len(numbers) - 1)),
+            f"nonconsecutive fenced rows: {numbers}")
+    require(not bright_pixels(image, (x + 6, bottom, x + w - 16, y + h - 1)),
+            "note drew part of another row at the bottom")
+    stats = dict(first_line=numbers[0], last_line=numbers[-1], source_rows=len(numbers))
+    if styled:
+        require(numbers[:2] == [1, 2] and numbers[-1] >= 8 and len(earlier) == 5,
+                f"expected a heading, paragraph, two lists and a quote before the fenced source: {earlier}, {numbers}")
+        heading, prose, bullet, ordered, quote = (rows[index] for index in earlier)
+        peak = lambda row: row[0].getchannel("R").getextrema()[1]
+        head_ink = heading[1].histogram()[255]
+        prose_ink = prose[1].histogram()[255]
+        require(peak(heading) > peak(prose) and head_ink > prose_ink,
+                f"heading did not stand out from the same paragraph text: {head_ink}, {prose_ink}")
+        markers = [ink_bands(row[2], gap=4) for row in (bullet, ordered)]
+        require(all(len(mark) >= 2 and mark[-1][1] - mark[0][1] > 35 for mark in markers)
+                and markers[1][-2][1] - markers[1][0][0] > markers[0][-2][1] - markers[0][0][0],
+                f"expected separate bullet and number marks: {markers}")
+        quote_left = quote[1].getbbox()[0]
+        accent = [quote[0].getpixel((xx, yy)) for xx in range(quote_left)
+                  for yy in range(quote[0].height)]
+        accent_ink = sum(max(rgb) == min(rgb) and rgb[0] > COLORS["body"][0] + 8 for rgb in accent)
+        require(accent_ink >= 8, "no neutral quote accent to the left of the quote")
+        rule = sum(1 for row, mask, _ in rows[earlier[-1] + 1:] if not mask.getbbox()
+                   for yy in range(16)
+                   if sum(max(rgb) == min(rgb) and rgb[0] > COLORS["body"][0] + 8
+                          for rgb in row.crop((20, yy, row.width - 20, yy + 1)).getdata()) >= row.width * .8)
+        require(1 <= rule <= 2, f"expected a thin rule across the body, found {rule} pixel rows")
+        code_strip = next(row.getpixel((row.width - 16, 8)) for row, mask, columns in rows
+                          if len(ink_bands(columns, gap=12)) == 11)
+        require(max(code_strip) == min(code_strip) and code_strip[0] < COLORS["body"][0],
+                f"fenced code has no darker neutral strip: {code_strip}")
+        indent = leading[1] - leading[0]
+        require(20 <= indent <= 34, f"fenced tab did not indent the text: {indent}px")
+        stats.update(heading_ink=head_ink, paragraph_ink=prose_ink, list_markers=len(markers),
+                     quote_accent_pixels=accent_ink, rule_rows=rule, code_strip_rgb=code_strip,
+                     fenced_tab_indent_px=indent)
+    return stats
+
+
+def note_wheel_frame(window, rect, button, metrics):
+    x, y, w, h = rect
+    crop = (x + 6, y + NOTE_BODY_TOP, x + w - 20, y + h - 2)
+    with terminal_damage(window, crop=crop) as (damage, capture):
+        original = capture()
+        damage()
+        started = time.monotonic()
+        window.xdo("click", "--delay", 0, button)
+        while True:
+            events = damage()
+            metrics["wheel_damage_events"] += events
+            changed = events and not identical(original, capture())
+            ms = elapsed(started)
+            if changed:
+                metrics["wheel_to_frame_ms"].append(ms)
+                metrics["max_wheel_to_frame_ms"] = max(metrics["wheel_to_frame_ms"])
+                if ms < 50:
+                    return
+            if ms >= 50:
+                metrics["stalls_ge_50ms"] += 1
+                raise AssertionError(f"no changed note frame within 50 ms of wheel input: {metrics}")
+            time.sleep(.002)
+
+
+def prove_note_tiles(box, viewer, easld, receipt, save):
+    markdown = note_source()
+    edited = note_source(NOTE_LINES + 128)
+    require(markdown.index(code_source_line(8)) > 400 and len(markdown.splitlines()) > 40
+            and markdown[:400] == edited[:400],
+            "the edited fixture must change only content after the daemon preview")
+    shorts = {"short": "A short note on the canvas.",
+              "boundary": ("Boundary notes are fully here. " * 16)[:399] + "…"}
+    frames = dict(main=NOTE_FRAME, **NOTE_SHORT)
+    endpoint = box.scratch / "note-host.sock"
+    with ExitStack() as stack:
+        stack.enter_context(box.daemon("note-easld", easld, endpoint))
+        display, env = software_display(box, stack)
+        for mode in ("socket", "relay"):
+            root = box.scratch / f"note-{mode}"
+            root.mkdir()
+            ids = {name: f"obj_p17_{name}" for name in frames}
+            cards = [card(ids[name], "note", rect, 2, 1, title=name, markdown=shorts.get(name, markdown))
+                     for name, rect in frames.items()]
+            cards += [card("obj_p17_origin", "note", (0, 0, 32, 40), 1, 1),
+                      card("obj_p17_extent", "note", (848, 440, 32, 40), 1, 1)]
+            board = seed(box.home, root, cards)
+            box.identities[board] = f"<note-{mode}-board>"
+            require(rpc(endpoint, "board.open", root=str(root))["board"] == board, "note board did not open")
+            listed = {obj["id"]: obj.get("props", {}).get("markdown")
+                      for obj in rpc(endpoint, "board.get", board=board)["objects"]}
+            require(listed[ids["main"]] == markdown[:400] + "…" and len(shorts["boundary"]) == 400
+                    and all(listed[ids[name]] == source for name, source in shorts.items()),
+                    "board.get did not truncate only the long note")
+            proxy = box.scratch / f"note-{mode}.sock"
+            access = (("--socket", proxy) if mode == "socket" else
+                      ("--relay", shlex.join(("nc", "-U", "-N", str(proxy)))))
+            detail = receipt["note_tiles"][mode] = dict(
+                markdown_chars=len(markdown), markdown_lines=len(markdown.splitlines()),
+                short_chars={name: len(source) for name, source in shorts.items()},
+                wheel_to_frame_ms=[], wheel_damage_events=0, stalls_ge_50ms=0)
+            started = time.monotonic()
+            with note_read_proxy(proxy, endpoint) as (reads, total_rpcs), box.child(
+                    f"note-{mode}", viewer, *access, "--board", board, "--no-recent", env=env) as (proc, _):
+                window = Window(box, display, proc)
+                dx, dy = window.width // 2 - 440, window.canvas_height // 2 - 240
+                x, y, w, h = rect = translated(NOTE_FRAME, (dx, dy))
+                inside, outside = (x + w // 2, y + h // 2), (x - 18, y + h // 2)
+                move = ("mousemove", "--window", window.id)
+                expected = dict(main=1, short=0, boundary=0)
+
+                def look(label, *, last=None, styled=False, shift=0):
+                    def pixels(image):
+                        result = note_row_pixels(image, translated(rect, (0, shift)), styled=styled)
+                        require(last is None or result["last_line"] == last,
+                                f"wanted visible source row {last}, got {result}")
+                        if styled:
+                            for name, original in NOTE_SHORT.items():
+                                sx, sy, sw, sh = where = translated(original, (dx, dy))
+                                note_frame_pixels(image, where)
+                                ink = bright_pixels(image, (sx + 6, sy + NOTE_BODY_TOP, sx + sw - 8, sy + sh - 2))
+                                require(ink >= 20, f"{name} note is not readable")
+                                result[f"{name}_ink"] = ink
+                        return dict(canvas_pan_y=shift, **result)
+
+                    name = f"note-{mode}-{label}"
+                    frame(window, receipt, name, pixels, started)
+                    return receipt["frames"][name]
+
+                def checkpoint(label):
+                    actual = reads(board, ids)
+                    require(actual == expected, f"{mode}: {label} note reads {actual}, expected {expected}")
+                    detail[label] = actual
+                    detail["note_rpcs_total"] = sum(actual.values())
+
+                first = look("structured", styled=True)["last_line"]
+                checkpoint("initial_reads")
+
+                require(NOTE_OFFSCREEN[1] + dy >= window.canvas_height, "the offscreen fixture is already visible")
+                remote = rpc(endpoint, "object.create", board=board, type="note",
+                             frame=dict(zip("xywh", NOTE_OFFSCREEN)), props=dict(title="Offscreen", markdown=markdown))
+                ids["offscreen"] = remote["object"]["id"]
+                expected["offscreen"] = 0
+                quiet(proc)
+                window.xdo(*move, *inside)
+                quiet(proc)
+                started = time.monotonic()
+                note_wheel_frame(window, rect, 5, detail)
+                step = look("down")["last_line"] - first
+                require(step > 0, f"wheel down did not advance the displayed source rows: {step}")
+                time.sleep(SETTLE_S)
+                started = time.monotonic()
+                note_wheel_frame(window, rect, 4, detail)
+                look("up", last=first, styled=True)
+                for _ in range(3):
+                    for button in (5, 4):
+                        time.sleep(SETTLE_S)
+                        note_wheel_frame(window, rect, button, detail)
+
+                time.sleep(SETTLE_S)
+                started = time.monotonic()
+                window.xdo(*move, *inside, "click", "--delay", 12, 5,
+                           *move, *outside, "click", "--delay", 12, 5)
+                crossing = look("same-burst-outside", last=first + 2 * step)
+                detail.update(wheel_rows_per_tick=step, crossing_last_line=crossing["last_line"])
+
+                time.sleep(SETTLE_S)
+                started = time.monotonic()
+                window.xdo(*move, *inside, "click", "--repeat", NOTE_LINES + 2, "--delay", 2, 5)
+                deep = look("bottom", last=NOTE_LINES)
+                require(deep["first_line"] > 40 and deep["source_rows"] == NOTE_LINES - deep["first_line"] + 1,
+                        f"the bottom did not show the complete deep source window: {deep}")
+                checkpoint("scrolled_reads")
+
+                started = time.monotonic()
+                update = rpc(endpoint, "object.update", board=board, id=ids["main"], rev=1, props=dict(markdown=edited))
+                revision = update["object"]["rev"]
+                require(revision > 1, f"the live note edit did not advance its revision: {revision}")
+                detail["edit_rev"] = revision
+                end_line = NOTE_LINES + 128
+                after = look("edited-beyond-preview", last=end_line)
+                require(after["first_line"] == deep["first_line"], "live edit lost the note scroll position")
+                expected["main"] = 2
+                checkpoint("edited_reads")
+
+                time.sleep(SETTLE_S)
+                started = time.monotonic()
+                window.xdo("click", "--delay", 0, 5)
+
+                def handed_off(image):
+                    top = next((row for row in range(max(0, y - 192), y)
+                                if match(image.getpixel((x + w - 16, row)), "header")), None)
+                    require(top is not None, "fresh wheel at the bottom did not pan the canvas")
+                    shift = top - (y + 1)
+                    current = note_row_pixels(image, translated(rect, (0, shift)))
+                    require(current["first_line"] == deep["first_line"] and current["last_line"] == end_line,
+                            "fresh edge handoff changed the note scroll position")
+                    return dict(canvas_pan_y=shift, **current)
+
+                name = f"note-{mode}-fresh-bottom-pan"
+                frame(window, receipt, name, handed_off, started)
+                pan = receipt["frames"][name]["canvas_pan_y"]
+                quiet(proc)
+                with terminal_damage(window) as damage:
+                    damage()
+                    before = reads(board, ids)
+                    total_before = total_rpcs()
+                    rest = idle(proc.pid, seconds=1)
+                    rest.update(redraws=damage(), rpcs=total_rpcs() - total_before,
+                                note_rpcs=sum(reads(board, ids).values()) - sum(before.values()))
+                detail["idle"] = rest
+                require(rest["redraws"] == rest["rpcs"] == rest["note_rpcs"] == 0,
+                        f"{mode}: note tiles did work at idle: {rest}")
+                checkpoint("idle_reads")
+
+                started = time.monotonic()
+                travel = 520
+                window.drag((window.width - 20, 560), (window.width - 20, 560 - travel))
+                shown = translated(NOTE_OFFSCREEN, (dx, dy + pan - travel))
+                frame(window, receipt, f"note-{mode}-now-in-viewport",
+                      lambda image: note_row_pixels(image, shown, styled=True), started)
+                expected["offscreen"] = 1
+                checkpoint("visible_reads")
+                window.quit()
+                save()
+
+
 def run_capture_set(args):
     box = None
     try:
@@ -13750,6 +14103,8 @@ def record(args, proof, done, receipt, name):
         require(not temp.exists(), f"private proof scratch was not removed: {temp}")
         if args.terminal or args.terminal_regressions:
             receipt["terminal"]["scratch_removed"] = True
+        if args.notes_only:
+            receipt["note_tiles"]["scratch_removed"] = True
         # A print that fails or is interrupted fails the proof, so `ok` is true only once PASS is out.
         say(f"PASS: {done} in {args.out}")
         receipt["ok"] = True
@@ -13810,6 +14165,8 @@ def run():
                        help="prove real daemon Image tile pixels, camera, edits and idle over a socket and relay")
     modes.add_argument("--code", action="store_true",
                        help="prove live Code tile pixels, wheel ownership, preview windows and idle on X11")
+    modes.add_argument("--notes-only", action="store_true",
+                       help="prove live rich Markdown note pixels, content scrolling and idle over a socket and relay")
     modes.add_argument("--terminal", action="store_true",
                        help="prove live owned terminal input, resize, scrollback and cleanup on private X11")
     modes.add_argument("--terminal-regressions", action="store_true",
@@ -13853,6 +14210,13 @@ def run():
     if args.notes:
         record(args, prove_notes, "note create, edit, delete, undo and redo journeys",
                {"ok": False, "frames": {}, "notes": {}}, "receipt.json")
+        return
+    if args.notes_only:
+        record(args, prove_note_tiles, "live Markdown note pixels, content scrolling and idle",
+               {"ok": False, "frames": {}, "note_tiles": {}, "timing": {
+                   "wheel_to_frame_ms": "X11 button dispatch to changed note pixels after XDamage; includes dispatch and capture",
+                   "stalls_ge_50ms": "timed wheel ticks without changed note pixels strictly before 50 ms",
+               }}, "receipt.json")
         return
     if args.multiselect:
         record(args, prove_multiselect, "multiselect, batch editing and groups journey",

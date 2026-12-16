@@ -1,0 +1,562 @@
+use super::{PREVIEW_GAP, PREVIEW_HEIGHT, PREVIEW_LINE, TILE_HEADER, Viewer, body_rows, pixels, titled};
+use super::note_markdown::{self, Document, Row};
+use easl_desktop::{BoardObject, Frame, Kind, Link, PreviewError, Scene, TransportError, note_preview};
+use gpui::{Context, Div, Window, div, prelude::*};
+use smol::channel::{self, Receiver};
+use std::{
+    collections::HashMap,
+    future::Future,
+    time::{Duration, Instant},
+};
+
+const PARALLEL: usize = 2;
+// Each entry's bounded document and width layout fit within 448 KiB.
+const CACHE_ENTRIES: usize = 32;
+const RETRY_INITIAL: Duration = Duration::from_millis(250);
+const RETRY_MAX: Duration = Duration::from_secs(4);
+
+#[derive(Clone, Copy)]
+pub(super) struct Layout {
+    pub(super) rows: Frame,
+    width: u16,
+    count: usize,
+}
+
+impl Layout {
+    pub(super) fn new(frame: Frame, zoom: f64) -> Option<Self> {
+        if !titled(frame, zoom) || frame.h < PREVIEW_HEIGHT {
+            return None;
+        }
+        let count = body_rows(frame.h);
+        Some(Self {
+            rows: Frame {
+                x: frame.x + 1.,
+                y: frame.y + 1. + TILE_HEADER + PREVIEW_GAP,
+                w: frame.w - 2.,
+                h: count as f64 * PREVIEW_LINE,
+            },
+            width: (frame.w - 18.) as u16 & !3,
+            count,
+        })
+    }
+}
+
+struct Content {
+    document: Document,
+    width: u16,
+    rows: Vec<Row>,
+}
+
+impl Content {
+    fn new(markdown: &str, width: u16) -> Self {
+        let document = Document::new(markdown);
+        let rows = document.wrap(width);
+        Self { document, width, rows }
+    }
+}
+
+type Loaded = Result<Content, PreviewError>;
+
+struct Job {
+    cancel: Option<Receiver<()>>,
+    outcome: Receiver<Loaded>,
+}
+
+#[derive(Clone, Copy)]
+enum Read {
+    Ready(Duration),
+    Pending { slot: usize, delay: Duration },
+    Backoff { until: Instant, delay: Duration },
+    Done,
+}
+
+struct Entry {
+    rev: u64,
+    sample: u64,
+    seen: u64,
+    content: Option<Content>,
+    visible_rows: usize,
+    offset: f64,
+    read: Read,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Scroll {
+    Edge,
+    Cap,
+    Moved { repaint: bool },
+}
+
+impl Entry {
+    fn new(object: &BoardObject, sample: u64, seen: u64) -> Self {
+        Self {
+            rev: object.rev,
+            sample,
+            seen,
+            content: None,
+            visible_rows: 0,
+            offset: 0.,
+            read: if object.listed_start() { Read::Ready(RETRY_INITIAL) } else { Read::Done },
+        }
+    }
+
+    fn request(&mut self, retry_at: Option<Instant>) -> bool {
+        if let Read::Backoff { until, delay } = self.read
+            && retry_at.is_some_and(|now| now >= until)
+        {
+            self.read = Read::Ready(delay);
+        }
+        matches!(self.read, Read::Ready(_))
+    }
+
+    fn cancel(&mut self) -> Option<usize> {
+        let Read::Pending { slot, delay } = self.read else { return None };
+        self.read = Read::Ready(delay);
+        Some(slot)
+    }
+
+    fn finish(&mut self, result: Loaded, now: Instant) -> bool {
+        let Read::Pending { delay, .. } = self.read else { unreachable!("no pending note read") };
+        self.read = Read::Done;
+        match result {
+            Ok(content) => self.content = Some(content),
+            Err(PreviewError::Transport(TransportError::ReplyTooLarge)) => {
+                let content = self.content.as_mut().unwrap();
+                content.document.mark_truncated();
+                content.rows = content.document.wrap(content.width);
+            }
+            Err(PreviewError::Transport(
+                TransportError::AmbiguousNote | TransportError::InvalidReply(_),
+            )) => return false,
+            Err(PreviewError::Transport(TransportError::Server { code, .. }))
+                if matches!(code.as_str(), "not_found" | "invalid" | "invalid_params" | "unsupported" | "unknown_method") =>
+            {
+                return false;
+            }
+            Err(_) => {
+                self.read = Read::Backoff { until: now + delay, delay: (delay * 2).min(RETRY_MAX) };
+                return false;
+            }
+        }
+        true
+    }
+
+    fn paint(&mut self, markdown: &str, layout: Layout) -> Option<Div> {
+        let content = self.content.get_or_insert_with(|| Content::new(markdown, layout.width));
+        if content.width != layout.width {
+            content.width = layout.width;
+            content.rows = content.document.wrap(layout.width);
+        }
+        self.visible_rows = layout.count;
+        let rows = &content.rows;
+        let offset = self.offset.min(rows.len().saturating_sub(layout.count) as f64);
+        if matches!(self.read, Read::Done) {
+            self.offset = offset;
+        }
+        (!rows.is_empty()).then(|| {
+            div().pt(pixels(PREVIEW_GAP)).child(note_markdown::paint(
+                rows, offset as usize, layout.count, layout.rows.h,
+            ))
+        })
+    }
+
+    fn scroll(&mut self, delta: f64) -> Scroll {
+        let Some(content) = self.content.as_ref() else { return Scroll::Edge };
+        let max = content.rows.len().saturating_sub(self.visible_rows) as f64;
+        let current = self.offset.min(max);
+        let next = (current + delta).clamp(0., max);
+        if next != current {
+            self.offset = next;
+            Scroll::Moved { repaint: next as usize != current as usize }
+        } else if delta > 0. && content.rows.last().is_some_and(Row::is_footer) {
+            Scroll::Cap
+        } else {
+            Scroll::Edge
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct NoteTiles {
+    pub(super) link: Option<Link>,
+    scope: Option<(u64, u64, String, Option<String>)>,
+    sample: u64,
+    frame: u64,
+    completion_frame: u64,
+    waiting_for_slot: bool,
+    entries: HashMap<String, Entry>,
+    jobs: [Option<Job>; PARALLEL],
+}
+
+impl NoteTiles {
+    pub(super) fn sync(&mut self, link: u64, sample: u64, scene: Option<&Scene>) {
+        let scope = scene.map(|s| (link, s.epoch, s.board.as_str(), s.opening.as_deref()));
+        if self.scope.as_ref().map(|(link, epoch, board, opening)| {
+            (*link, *epoch, board.as_str(), opening.as_deref())
+        }) != scope {
+            self.scope = scene.map(|s| (link, s.epoch, s.board.clone(), s.opening.clone()));
+            self.entries.clear();
+            for job in self.jobs.iter_mut().flatten() {
+                job.cancel = None;
+            }
+        } else if self.sample != sample && !self.entries.is_empty() {
+            if let Some(scene) = scene {
+                for object in scene.on_board().filter(|o| o.kind == Kind::Note && o.preview().is_some()) {
+                    let Some(entry) = self.entries.get_mut(&object.id) else { continue };
+                    if entry.rev != object.rev {
+                        if let Some(slot) = entry.cancel() {
+                            self.jobs[slot].as_mut().unwrap().cancel = None;
+                        }
+                        *entry = Entry { offset: entry.offset, ..Entry::new(object, sample, entry.seen) };
+                    }
+                    entry.sample = sample;
+                }
+            }
+            self.entries.retain(|_, entry| {
+                if entry.sample == sample {
+                    return true;
+                }
+                if let Some(slot) = entry.cancel() {
+                    self.jobs[slot].as_mut().unwrap().cancel = None;
+                }
+                false
+            });
+        }
+        self.sample = sample;
+    }
+
+    pub(super) fn begin(&mut self, board: &Scene, visible: impl Fn(&BoardObject) -> bool) {
+        self.frame += 1;
+        self.waiting_for_slot = false;
+        if !self.entries.is_empty() && self.entries.len() + board.objects.len() > CACHE_ENTRIES {
+            // Pin visible entries before admitting new ones, regardless of painting order.
+            for object in &board.objects {
+                if let Some(entry) = self.entries.get_mut(&object.id) && visible(object) {
+                    entry.seen = self.frame;
+                }
+            }
+            self.cancel_hidden();
+        }
+    }
+
+    fn admit(&mut self, object: &BoardObject) -> Option<&mut Entry> {
+        if self.entries.contains_key(&object.id) {
+            let entry = self.entries.get_mut(&object.id).unwrap();
+            entry.seen = self.frame;
+            return Some(entry);
+        }
+        if self.entries.len() == CACHE_ENTRIES {
+            let oldest = self.entries.values()
+                .filter(|entry| entry.seen != self.frame && !matches!(entry.read, Read::Pending { .. }))
+                .map(|entry| entry.seen).min()?;
+            self.entries.extract_if(|_, entry| {
+                entry.seen == oldest && !matches!(entry.read, Read::Pending { .. })
+            }).next();
+        }
+        let entry = self.entries.entry(object.id.clone()).or_insert_with(|| {
+            Entry::new(object, self.sample, self.frame)
+        });
+        entry.seen = self.frame;
+        Some(entry)
+    }
+
+    pub(super) fn observe(&mut self, object: &BoardObject, layout: Layout) -> (Option<Div>, bool) {
+        let Some(markdown) = object.preview().filter(|_| self.scope.is_some()) else {
+            return (None, false);
+        };
+        let retry_at = (self.frame != self.completion_frame).then(Instant::now);
+        let Some(entry) = self.admit(object) else { return (None, false) };
+        (entry.paint(markdown, layout), entry.request(retry_at))
+    }
+
+    pub(super) fn cancel_hidden(&mut self) {
+        for entry in self.entries.values_mut() {
+            if entry.seen != self.frame && let Some(slot) = entry.cancel() {
+                self.jobs[slot].as_mut().unwrap().cancel = None;
+            }
+        }
+    }
+
+    pub(super) fn start(
+        &mut self,
+        board: &Scene,
+        object: &BoardObject,
+        window: &mut Window,
+        cx: &mut Context<Viewer>,
+    ) -> bool {
+        let Some(slot) = self.jobs.iter().position(Option::is_none) else {
+            self.waiting_for_slot = true;
+            return false;
+        };
+        let rev = object.rev;
+        let id = object.id.clone();
+        let entry = self.entries.get_mut(&id).unwrap();
+        let Read::Ready(delay) = entry.read else { unreachable!("only start requested notes") };
+        let width = entry.content.as_ref().unwrap().width;
+        let prefix = object.preview().unwrap().strip_suffix('…').unwrap().to_owned();
+        let link = self.link.as_ref().unwrap().clone();
+        let board = board.board.clone();
+        let (canceled, cancel) = channel::bounded::<()>(1);
+        let (send, outcome) = channel::bounded(1);
+        entry.read = Read::Pending { slot, delay };
+        self.jobs[slot] = Some(Job { cancel: Some(cancel), outcome: outcome.clone() });
+        cx.background_executor().spawn({
+            let id = id.clone();
+            async move {
+                let result = note_preview(&link, &board, &id, rev, canceled.closed()).await
+                    .and_then(|note| {
+                        // object.get cannot name the opening. Don't cache text unlike this snapshot.
+                        if note.markdown.len() <= prefix.len() || !note.markdown.starts_with(&prefix) {
+                            return Err(PreviewError::Invalid("note preview changed since board snapshot"));
+                        }
+                        Ok(Content::new(&note.markdown, width))
+                    });
+                let _ = send.try_send(result);
+            }
+        }).detach();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = outcome.recv().await;
+            let _ = this.update_in(cx, |viewer, _, cx| {
+                viewer.sync_note_previews();
+                if viewer.notes.complete(slot, &id, result, Instant::now()) {
+                    cx.notify();
+                }
+            });
+        }).detach();
+        true
+    }
+
+    fn complete(
+        &mut self,
+        slot: usize,
+        id: &str,
+        result: Result<Loaded, channel::RecvError>,
+        now: Instant,
+    ) -> bool {
+        let mut repaint = self.waiting_for_slot;
+        if self.jobs[slot].take().unwrap().cancel.is_some() {
+            let result = result.unwrap_or(Err(PreviewError::Invalid("note preview worker closed")));
+            repaint |= self.entries.get_mut(id).unwrap().finish(result, now);
+        }
+        if repaint && self.scope.is_some() {
+            // Completion frames may drain queued reads, but cannot start retries.
+            self.completion_frame = self.frame + 1;
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn scroll(&mut self, id: &str, rev: u64, delta: f64) -> Scroll {
+        self.entries.get_mut(id).filter(|entry| entry.rev == rev)
+            .map_or(Scroll::Edge, |entry| entry.scroll(delta))
+    }
+
+    pub(super) fn retry_due(&self, id: &str, rev: u64) -> bool {
+        self.entries.get(id).is_some_and(|entry| {
+            entry.rev == rev && matches!(entry.read, Read::Backoff { until, .. } if Instant::now() >= until)
+        })
+    }
+
+    pub(super) fn stop(&mut self) -> impl Future<Output = ()> + use<> {
+        let outcomes = self.jobs.each_mut().map(|job| {
+            job.as_mut().map(|job| {
+                job.cancel = None;
+                job.outcome.clone()
+            })
+        });
+        async move {
+            for outcome in outcomes.into_iter().flatten() {
+                let _ = outcome.recv().await;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn scene(markdown: &str, count: usize, rev: u64, opening: &str) -> Scene {
+        let objects = (0..count).map(|i| json!({
+            "id": format!("obj_{i:03}"), "type": "note", "rev": rev, "z": i,
+            "frame": {"x": 0, "y": 0, "w": 190, "h": 90}, "props": {"markdown": markdown}
+        })).collect::<Vec<_>>();
+        let snapshot = json!({
+            "board": "brd_test", "root": "/test", "opening": opening, "revision": rev, "objects": objects,
+        });
+        Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap())
+    }
+
+    fn layout(w: f64, h: f64) -> Layout {
+        Layout::new(Frame { x: 0., y: 0., w, h }, 1.).unwrap()
+    }
+
+    fn pending(tiles: &mut NoteTiles, id: &str) -> channel::Sender<Loaded> {
+        let entry = tiles.entries.get_mut(id).unwrap();
+        let Read::Ready(delay) = entry.read else { panic!("note is not ready to fetch") };
+        let (_, cancel) = channel::bounded(1);
+        let (send, outcome) = channel::bounded(1);
+        assert!(tiles.jobs[0].is_none());
+        tiles.jobs[0] = Some(Job { cancel: Some(cancel), outcome });
+        entry.read = Read::Pending { slot: 0, delay };
+        send
+    }
+
+    #[test]
+    fn exactly_400_scalars_including_ellipsis_does_not_request_full_text() {
+        let board = scene(&format!("{}…", "☀".repeat(399)), 1, 1, "one");
+        let mut tiles = NoteTiles::default();
+        tiles.sync(1, 1, Some(&board));
+        tiles.begin(&board, |_| true);
+        assert!(!tiles.observe(&board.objects[0], layout(190., 90.)).1);
+    }
+
+    #[test]
+    fn full_text_survives_pans_until_lru_eviction_without_refetching() {
+        let listed = format!("{}…", "short line\n".repeat(36) + "line");
+        assert_eq!(listed.chars().count(), 401);
+        let board = scene(&listed, CACHE_ENTRIES + 1, 1, "one");
+        let bounds = layout(190., 90.);
+        let mut tiles = NoteTiles::default();
+        tiles.sync(1, 1, Some(&board));
+        let first = &board.objects[0];
+        let rest = &board.objects[1..CACHE_ENTRIES];
+        let extra = &board.objects[CACHE_ENTRIES];
+        tiles.begin(&board, |_| true);
+        assert!(tiles.observe(first, bounds).1);
+        let _send = pending(&mut tiles, &first.id);
+        let full = Content::new(&"full line after the listing\n".repeat(95), bounds.width);
+        assert!(tiles.complete(0, &first.id, Ok(Ok(full)), Instant::now()));
+        tiles.begin(&board, |_| true);
+        assert!(!tiles.observe(first, bounds).1);
+        assert!(matches!(tiles.scroll(&first.id, 1, 70.), Scroll::Moved { .. }));
+        assert_eq!(tiles.entries[&first.id].offset, 70.);
+
+        tiles.begin(&board, |_| true);
+        for object in rest {
+            assert!(tiles.observe(object, bounds).1);
+        }
+        tiles.begin(&board, |object| object.id != first.id);
+        assert!(tiles.observe(extra, bounds).1);
+        assert!(!tiles.entries.contains_key(&first.id));
+        assert!(tiles.entries.contains_key(&rest[0].id));
+        assert_eq!(tiles.entries.len(), CACHE_ENTRIES);
+        tiles.begin(&board, |object| object.id == first.id);
+        assert!(tiles.observe(first, bounds).1);
+    }
+
+    #[test]
+    fn a_closed_worker_frees_its_slot_and_backs_off_without_waking_idle() {
+        let board = scene(&format!("{}…", "x".repeat(400)), 1, 1, "one");
+        let mut tiles = NoteTiles::default();
+        tiles.sync(1, 1, Some(&board));
+        let note = &board.objects[0];
+        let bounds = layout(90., 80.);
+        tiles.begin(&board, |_| true);
+        assert!(tiles.observe(note, bounds).1);
+        let mut now = Instant::now();
+        for delay in [250, 500, 1000, 2000, 4000, 4000] {
+            let send = pending(&mut tiles, &note.id);
+            drop(send);
+            let result = smol::block_on(tiles.jobs[0].as_ref().unwrap().outcome.recv());
+            assert!(!tiles.complete(0, &note.id, result, now));
+            assert!(tiles.jobs[0].is_none());
+            assert!(matches!(tiles.scroll(&note.id, 1, 1.), Scroll::Moved { .. }));
+            now += Duration::from_millis(delay);
+            let entry = tiles.entries.get_mut(&note.id).unwrap();
+            assert!(!entry.request(None));
+            assert!(!entry.request(Some(now - Duration::from_millis(1))));
+            assert!(entry.request(Some(now)));
+        }
+    }
+
+    #[test]
+    fn an_old_opening_or_revision_can_neither_publish_nor_claim_scroll() {
+        let markdown = format!("{}…", "x".repeat(400));
+        let board = scene(&markdown, 1, 1, "one");
+        let mut tiles = NoteTiles::default();
+        let note = &board.objects[0];
+        let bounds = layout(90., 80.);
+        tiles.sync(1, 1, Some(&board));
+        tiles.begin(&board, |_| true);
+        assert!(tiles.observe(note, bounds).1);
+        let _send = pending(&mut tiles, &note.id);
+        assert!(matches!(tiles.scroll(&note.id, 1, 3.), Scroll::Moved { .. }));
+
+        let edited = scene("Short", 1, 2, "one");
+        tiles.sync(1, 2, Some(&edited));
+        assert_eq!(tiles.scroll(&note.id, 1, 3.), Scroll::Edge);
+        let stale = Content::new(&"old text\n".repeat(70), bounds.width);
+        assert!(!tiles.complete(0, &note.id, Ok(Ok(stale)), Instant::now()));
+        assert!(!tiles.observe(&edited.objects[0], bounds).1);
+        assert_eq!(tiles.entries[&note.id].offset, 0.);
+        assert_eq!(tiles.scroll(&note.id, 2, 3.), Scroll::Edge);
+
+        let reopened = scene(&markdown, 1, 2, "two");
+        tiles.sync(1, 3, Some(&reopened));
+        assert!(tiles.observe(&reopened.objects[0], bounds).1);
+    }
+
+    #[test]
+    fn permanent_refusals_do_not_retry_and_scroll_clamps_at_each_edge() {
+        let board = scene(&format!("{}…", "x".repeat(400)), 1, 1, "one");
+        let mut tiles = NoteTiles::default();
+        let note = &board.objects[0];
+        let bounds = layout(90., 80.);
+        tiles.sync(1, 1, Some(&board));
+        tiles.begin(&board, |_| true);
+        assert!(tiles.observe(note, bounds).1);
+        let _send = pending(&mut tiles, &note.id);
+        let refused = PreviewError::Transport(TransportError::AmbiguousNote);
+        assert!(!tiles.complete(0, &note.id, Ok(Err(refused)), Instant::now()));
+        tiles.begin(&board, |_| true);
+        assert!(!tiles.observe(note, bounds).1);
+        assert_eq!(tiles.scroll(&note.id, 1, -1.), Scroll::Edge);
+        assert_eq!(tiles.scroll(&note.id, 1, 1000.), Scroll::Moved { repaint: true });
+        assert_eq!(tiles.scroll(&note.id, 1, 1.), Scroll::Edge);
+
+        let resized = layout(500., 900.);
+        assert!(!tiles.observe(note, resized).1);
+        assert_eq!(tiles.entries[&note.id].offset, 0.);
+        assert_eq!(tiles.scroll(&note.id, 1, 1.), Scroll::Edge);
+    }
+
+    #[test]
+    fn a_width_bucket_reuses_rows_and_a_larger_bucket_rewraps() {
+        let source = "Some words that will fit in fewer rows when there is more room.";
+        let board = scene(source, 1, 1, "one");
+        let note = &board.objects[0];
+        let mut tiles = NoteTiles::default();
+        tiles.sync(1, 1, Some(&board));
+        tiles.begin(&board, |_| true);
+        tiles.observe(note, layout(90., 80.));
+        let rows = |tiles: &NoteTiles| {
+            let content = tiles.entries[&note.id].content.as_ref().unwrap();
+            (content.rows.as_ptr(), content.rows.len())
+        };
+        let before = rows(&tiles);
+        tiles.observe(note, layout(91., 80.));
+        assert_eq!(rows(&tiles), before);
+        tiles.observe(note, layout(330., 80.));
+        assert!(rows(&tiles).1 < before.1);
+    }
+
+    #[test]
+    fn the_bounded_preview_footer_consumes_only_the_forward_edge_tick() {
+        let board = scene(&format!("{}…", "x".repeat(400)), 1, 1, "one");
+        let note = &board.objects[0];
+        let bounds = layout(90., 80.);
+        let mut tiles = NoteTiles::default();
+        tiles.sync(1, 1, Some(&board));
+        tiles.begin(&board, |_| true);
+        assert!(tiles.observe(note, bounds).1);
+        let _send = pending(&mut tiles, &note.id);
+        let oversized = PreviewError::Transport(TransportError::ReplyTooLarge);
+        assert!(tiles.complete(0, &note.id, Ok(Err(oversized)), Instant::now()));
+        assert!(!tiles.observe(note, bounds).1);
+        assert_eq!(tiles.scroll(&note.id, 1, 1000.), Scroll::Moved { repaint: true });
+        assert_eq!(tiles.scroll(&note.id, 1, 1.), Scroll::Cap);
+        assert_eq!(tiles.scroll(&note.id, 1, -1.), Scroll::Moved { repaint: true });
+    }
+}

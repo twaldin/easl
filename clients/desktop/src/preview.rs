@@ -1,7 +1,7 @@
-use super::live::{RELAY_SUBSCRIBE_TIMEOUT, before_deadline};
+use super::live::{RELAY_SUBSCRIBE_TIMEOUT, before_deadline, preview_note};
 #[cfg(unix)]
 use super::live::{RPC_TIMEOUT, open_socket};
-use super::{Link, Reply, TransportError, WireString, check_line, io_error};
+use super::{Link, NoteText, Reply, TransportError, WireString, check_line, io_error};
 use crate::model::parse_object;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use gpui::RenderImage;
@@ -14,7 +14,7 @@ use smol::{
 use std::{
     fmt,
     future::Future,
-    io::Cursor,
+    io::{self, Cursor},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -36,6 +36,8 @@ const MAX_SIDE: u32 = 2048;
 pub enum PreviewError {
     Transport(TransportError),
     Invalid(&'static str),
+    /// The board may have changed since the snapshot. Retry only on a later observation.
+    RevisionChanged { expected: u64, received: u64 },
 }
 
 impl From<TransportError> for PreviewError {
@@ -49,6 +51,9 @@ impl fmt::Display for PreviewError {
         match self {
             Self::Transport(error) => error.fmt(f),
             Self::Invalid(reason) => f.write_str(reason),
+            Self::RevisionChanged { expected, received } => {
+                write!(f, "expected note revision {expected}, got {received}")
+            }
         }
     }
 }
@@ -82,6 +87,69 @@ pub async fn image_preview(
     let result = reply.rpc_result(IMAGE_ID)?;
     let preview = parse_object(result.get().as_bytes()).map_err(TransportError::Json)?;
     decode(preview, opening, max_pixels)
+}
+
+/// Reads the full text of the given note revision on a separate preview connection.
+pub async fn note_preview(
+    link: &Link,
+    board: &str,
+    id: &str,
+    rev: u64,
+    cancel: impl Future<Output = ()> + Send,
+) -> Result<NoteText, PreviewError> {
+    if board.is_empty() {
+        return Err(TransportError::InvalidBoard.into());
+    }
+    let cancelled = || io_error("read note preview")(io::ErrorKind::Interrupted.into());
+    let note = match link {
+        #[cfg(unix)]
+        Link::Socket(socket) => {
+            future::or(
+                async {
+                    cancel.await;
+                    Err(cancelled())
+                },
+                async {
+                    let stream = open_socket(socket, RPC_TIMEOUT).await?;
+                    preview_note(stream, board, id, RPC_TIMEOUT).await
+                },
+            )
+            .await?
+        }
+        Link::Relay(relay) => {
+            let mut result = Err(cancelled());
+            let result_slot = &mut result;
+            relay
+                .run(|stream| {
+                    future::or(
+                        async {
+                            cancel.await;
+                            Ok(())
+                        },
+                        async move {
+                            match preview_note(stream, board, id, RELAY_SUBSCRIBE_TIMEOUT).await {
+                                // A failed stream can use the relay's diagnostics. A rejected
+                                // read leaves it healthy and keeps its error for the caller.
+                                Err(error @ TransportError::Io { .. }) => Err(error),
+                                reply => {
+                                    *result_slot = reply;
+                                    Ok(())
+                                }
+                            }
+                        },
+                    )
+                })
+                .await?;
+            result?
+        }
+    };
+    if note.rev != rev {
+        return Err(PreviewError::RevisionChanged {
+            expected: rev,
+            received: note.rev,
+        });
+    }
+    Ok(note)
 }
 
 pub struct CodeRequest<'a> {
