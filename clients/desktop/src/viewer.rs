@@ -34,7 +34,7 @@ use canvas_edit::{
 use connect::Connection;
 use easl_desktop::{
     Answers, Ask, AskContext, BoardObject, BoardTarget, BoardUpdate, BodyFont, Camera, Edit, Fill,
-    Follower, Frame, Host, Kind, Scene, ShapeKind, TransportError, read_reply,
+    Follower, Frame, Host, Kind, Link, Scene, ShapeKind, TransportError, read_reply,
 };
 use find::Find;
 use gpui::{
@@ -254,14 +254,10 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
         };
         match launch.source {
             Source::Live(link) => {
-                if let Some(host) = crate::terminal_pty::TerminalHost::from_link(&link) {
-                    viewer.terminals = Terminals::new(host, cx);
-                }
-                viewer.live = Some(Follower::new(link));
                 if let Some(id) = launch.board {
                     viewer.target = BoardTarget::Explicit(id);
                 }
-                viewer.connect(window, cx);
+                viewer.connect_link(link, window, cx);
             }
             Source::Reply(path) => {
                 let id = launch.board.expect("--reply requires --board");
@@ -1872,6 +1868,16 @@ impl Viewer {
                 cx.notify();
             });
         })
+    }
+
+    fn connect_link(&mut self, link: Link, window: &mut Window, cx: &mut Context<Self>) {
+        self.terminals.set_link(&link, cx);
+        if let Some(follower) = &mut self.live {
+            follower.set_link(link);
+        } else {
+            self.live = Some(Follower::new(link));
+        }
+        self.connect(window, cx);
     }
 
     fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {

@@ -626,7 +626,10 @@ async fn home_probe_command(ssh: Ssh, relative: &str, stop: &Receiver<()>) -> Re
 }
 
 async fn ssh_output(
-    mut command: std::process::Command, purpose: &str, limit: u64, stop: &Receiver<()>,
+    mut command: std::process::Command,
+    purpose: &str,
+    limit: u64,
+    stop: &Receiver<()>,
 ) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), AttachFailure> {
     #[cfg(unix)]
     {
@@ -647,41 +650,62 @@ async fn ssh_output(
         .map_err(|err| format!("Start {purpose}: {err}"))?;
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let mut stdout = child.stdout.take().expect("stdout is piped").take(limit);
-    let mut stderr = child.stderr.take().expect("stderr is piped").take(limit);
+    let mut stdout = child.stdout.take().expect("stdout is piped");
+    let mut stderr = child.stderr.take().expect("stderr is piped");
     let result = future::or(
         async {
             let _ = stop.recv().await;
-            Err("Terminal attach stopped".to_owned())
+            Err("Terminal attach stopped".into())
         },
         future::or(
             async {
-                let (read_out, read_err) = future::zip(stdout.read_to_end(&mut out), stderr.read_to_end(&mut err)).await;
-                read_out.and(read_err).map_err(|err| format!("Read {purpose}: {err}"))?;
-                if out.len() as u64 == limit || err.len() as u64 == limit {
-                    return Err(format!("{purpose} produced too much output"));
-                }
-                child.status().await.map_err(|err| format!("Wait for {purpose}: {err}"))
+                future::try_zip(
+                    read_ssh_pipe(&mut stdout, &mut out, purpose, limit),
+                    read_ssh_pipe(&mut stderr, &mut err, purpose, limit),
+                )
+                .await?;
+                child
+                    .status()
+                    .await
+                    .map_err(|err| format!("Wait for {purpose}: {err}").into())
             },
             async {
                 Timer::after(HOME_PROBE_TIMEOUT).await;
-                Err(format!("{purpose} timed out"))
+                Err(format!("{purpose} timed out").into())
             },
         ),
     ).await;
     let exit = match result {
         Ok(exit) => exit,
-        Err(message) => {
+        Err(failure) => {
             #[cfg(unix)]
             // The probe owns a separate process group, including any SSH proxy command.
             unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL); }
             let _ = child.kill();
             drop((stdout, stderr));
             let _ = child.status().await;
-            return Err(message.into());
+            return Err(failure);
         }
     };
     Ok((exit, out, err))
+}
+
+async fn read_ssh_pipe(
+    pipe: impl smol::io::AsyncRead + Unpin,
+    buffer: &mut Vec<u8>,
+    purpose: &str,
+    limit: u64,
+) -> Result<(), AttachFailure> {
+    pipe.take(limit + 1)
+        .read_to_end(buffer)
+        .await
+        .map_err(|err| format!("Read {purpose}: {err}"))?;
+    if buffer.len() as u64 > limit {
+        return Err(AttachFailure::Permanent(format!(
+            "{purpose} produced too much output"
+        )));
+    }
+    Ok(())
 }
 
 async fn probe_home(
@@ -707,13 +731,21 @@ async fn probe_home(
 }
 
 pub(super) fn guard_refusal(bytes: &[u8]) -> Option<&'static str> {
-    // Require a complete, unprefixed row, not part of a diagnostic or command echo.
+    guard_frames(bytes).find_map(|(_, line)| refusal_reason(line))
+}
+
+pub(super) fn guard_frames(bytes: &[u8]) -> impl Iterator<Item = (usize, &[u8])> {
+    // Require both line boundaries; the first row may be a truncated diagnostic.
     bytes
         .split_inclusive(|&b| b == b'\n')
+        .scan(0, |end, line| {
+            *end += line.len();
+            Some((*end, line))
+        })
         .skip(1)
-        .find_map(|line| {
+        .filter_map(|(end, line)| {
             let line = line.strip_suffix(b"\n")?;
-            refusal_reason(line.strip_suffix(b"\r").unwrap_or(line))
+            Some((end, line.strip_suffix(b"\r").unwrap_or(line)))
         })
 }
 
@@ -1335,6 +1367,9 @@ Host *\n\
         let ignored = fixture.0.join("ignored config");
         let included = fixture.0.join("canonical config");
         let include = format!("\nInclude \"{}\"\n", included.display());
+        let warned = format!(
+            "{include}\nHost unused\n    KerberosAuthentication no\n    RSAAuthentication no\n"
+        );
         let mut routes = vec![
             ("", &[][..], "", ""),
             (
@@ -1393,6 +1428,15 @@ Host *\n\
                 anchored,
                 include.as_str(),
             ));
+            routes.push((
+                "ProxyJump user@hop1:2200,hop2",
+                &[
+                    ("::1", "user", "2200"),
+                    ("hop2.private.invalid.", "easl-user", "2222"),
+                ],
+                anchored,
+                warned.as_str(),
+            ));
         }
         for (route, hops, hop2, policy) in routes {
             fs::write(&config, config_for(route, route, "", hop2) + policy).unwrap();
@@ -1403,6 +1447,19 @@ Host *\n\
                     Some("hop2.private.invalid")
                 );
                 assert_eq!(config_value(&direct, "proxycommand"), Some("/bin/false"));
+            }
+            if policy == warned {
+                let output = std::process::Command::new(&ssh)
+                    .args(["-G", "-F"])
+                    .arg(&config)
+                    .args(["hop2", "true"])
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{output:?}");
+                assert!(
+                    String::from_utf8_lossy(&output.stderr)
+                        .contains("Unsupported option \"rsaauthentication\"")
+                );
             }
             for target in ["board", "hosted", "jump-one", "jump-two"] {
                 let control = dump(&config, &[target.as_ref(), "true".as_ref()]);
@@ -1442,6 +1499,9 @@ Host *\n\
                 eprintln!(
                     "attach and probe preserve anchored hop2.private.invalid. without a proxy refusal"
                 );
+            }
+            if policy == warned {
+                eprintln!("attach and probe accept anchored route with unused Host warnings");
             }
         }
         let mut refused = vec![
@@ -1491,6 +1551,13 @@ Host *\n\
                 "\nMatch canonical host hop2.private.invalid.\n    ProxyCommand /bin/false\n",
                 "proxy directives on a jump host",
             ));
+            refused.push((
+                route,
+                "",
+                anchored,
+                "\nMatch canonical host hop2.private.invalid.\n    ProxyJump none\n    ProxyCommand /bin/false\n",
+                "proxy directives on a jump host",
+            ));
         }
         for (route, hop_proxy, hop2, extra, expected) in refused {
             fs::write(&config, config_for(route, route, hop_proxy, hop2) + extra).unwrap();
@@ -1508,6 +1575,32 @@ Host *\n\
                     "attach and probe refuse a proxy selected by Match canonical on the anchored name"
                 );
             }
+            if extra.contains("ProxyJump none") {
+                eprintln!("attach and probe refuse effective ProxyCommand after ProxyJump none");
+            }
+        }
+        if private_hosts {
+            let route = "ProxyJump user@hop1:2200,hop2";
+            fs::write(
+                &config,
+                config_for(route, route, "", anchored)
+                    + &"\nMatch originalhost hop2\n    ServerAliveInterval 15\n".repeat(500),
+            )
+            .unwrap();
+            let start = Instant::now();
+            for failure in [attach_command().err(), probe_command().err()] {
+                assert_eq!(
+                    failure,
+                    Some(AttachFailure::Permanent(
+                        "SSH proxy policy check produced too much output".into()
+                    ))
+                );
+            }
+            assert!(start.elapsed() < Duration::from_secs(3));
+            eprintln!(
+                "attach and probe reject over-cap OpenSSH policy trace in {:?}",
+                start.elapsed()
+            );
         }
         let direct = "CanonicalizeHostname yes\n    CanonicalDomains none\n    CanonicalizeMaxDots 4\n    CanonicalizeFallbackLocal no";
         fs::write(&config, config_for(direct, direct, "", "")).unwrap();
@@ -1517,6 +1610,46 @@ Host *\n\
                 "{failure:?}"
             );
             eprintln!("real OpenSSH DNS lookup failure remains transient: {failure:?}");
+        }
+    }
+
+    #[test]
+    fn ssh_output_reaps_on_overflow_without_waiting_for_the_other_pipe() {
+        let fixture = Fixture::new();
+        let (_stop, receive) = channel::bounded(1);
+        for fd in ["1", "2"] {
+            let start = Instant::now();
+            let mut command = std::process::Command::new("/bin/sh");
+            command
+                .args([
+                    "-c",
+                    r#"printf '%s\n' "$$" > "$1"; while :; do printf '%1024s' x >&"$2"; done"#,
+                    "ssh-fixture",
+                ])
+                .arg(fixture.0.join("overflow"))
+                .arg(fd);
+            assert_eq!(
+                smol::block_on(ssh_output(
+                    command,
+                    "SSH proxy policy check",
+                    65536,
+                    &receive
+                ))
+                .unwrap_err(),
+                AttachFailure::Permanent("SSH proxy policy check produced too much output".into())
+            );
+            let pid = fixture.pid("overflow");
+            let mut status = 0;
+            assert_eq!(
+                unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) },
+                -1
+            );
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ECHILD)
+            );
+            assert!(start.elapsed() < Duration::from_secs(3));
+            eprintln!("fd {fd}: terminated and reaped in {:?}", start.elapsed());
         }
     }
 

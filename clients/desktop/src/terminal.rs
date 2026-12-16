@@ -1,6 +1,6 @@
 use crate::terminal_pty::{
-    ATTACH_TIMEOUT, ATTACHED, Attach, AttachFailure, OWNED, REFUSAL_EXIT, diagnostic,
-    guard_refusal, refusal_reason,
+    ATTACH_TIMEOUT, ATTACHED, Attach, AttachFailure, OWNED, REFUSAL_EXIT, diagnostic, guard_frames,
+    refusal_reason,
 };
 use gpui::{Keystroke, Modifiers};
 use portable_pty::{
@@ -468,13 +468,31 @@ enum OutputPhase {
     Attached,
 }
 
-struct ConptyRefusal {
-    parser: Parser,
-    erase_prefix: u8,
-    repaint: Option<(u16, &'static str)>,
+#[derive(PartialEq, Eq)]
+enum GuardFrame {
+    Owned,
+    Refused(&'static str),
 }
 
-impl ConptyRefusal {
+impl GuardFrame {
+    fn parse(line: &[u8]) -> Option<Self> {
+        if line == OWNED {
+            Some(Self::Owned)
+        } else {
+            refusal_reason(line).map(Self::Refused)
+        }
+    }
+}
+
+const CONPTY_CLEAR: [&[u8]; 2] = [b"\x1b[2J", b"\x1b[H\x1b[J"];
+
+struct ConptyFrames {
+    parser: Parser,
+    erase_prefix: u8,
+    repaint: Option<&'static str>,
+}
+
+impl ConptyFrames {
     fn new((rows, cols): (u16, u16)) -> Self {
         Self {
             parser: Parser::new(rows, cols, 0),
@@ -483,41 +501,51 @@ impl ConptyRefusal {
         }
     }
 
-    fn process(&mut self, bytes: &[u8], size: (u16, u16)) -> Option<&'static str> {
+    fn process(&mut self, bytes: &[u8], size: (u16, u16)) -> Option<(usize, GuardFrame)> {
         if self.parser.screen().size() != size {
             self.parser.screen_mut().set_size(size.0, size.1);
         }
-        for &byte in bytes {
+        for (index, &byte) in bytes.iter().enumerate() {
             let screen = self.parser.screen();
             let (row, _) = screen.cursor_position();
             // LF can scroll, so check the line before it disappears.
             if byte == b'\n'
-                && let Some(reason) = Self::row_reason(screen, row)
+                && let Some(frame) = Self::row_frame(screen, row)
             {
-                return Some(reason);
+                return Some((index, frame));
+            }
+            // An attach clear can consume the ownership row without moving the cursor.
+            if matches!((self.erase_prefix, byte), (2 | 4, b'J'))
+                && Self::row_frame(screen, row) == Some(GuardFrame::Owned)
+            {
+                return Some((index, GuardFrame::Owned));
             }
             self.parser.process(&[byte]);
             let screen = self.parser.screen();
             if screen.cursor_position().0 != row
-                && let Some(reason) = Self::row_reason(screen, row)
+                && let Some(frame) = Self::row_frame(screen, row)
             {
-                return Some(reason);
+                return Some((index, frame));
             }
             // ConPTY can finish a repaint by erasing from the cursor to end of line.
             if matches!((self.erase_prefix, byte), (2 | 3, b'K')) {
-                self.repaint = Self::row_reason(screen, row).map(|reason| (row, reason));
+                self.repaint = match Self::row_frame(screen, row) {
+                    Some(GuardFrame::Refused(reason)) => Some(reason),
+                    _ => None,
+                };
             }
             self.erase_prefix = match (self.erase_prefix, byte) {
                 (_, 0x1b) => 1,
                 (1, b'[') => 2,
                 (2, b'0') => 3,
+                (2, b'2') => 4,
                 _ => 0,
             };
         }
         None
     }
 
-    fn row_reason(screen: &Screen, row: u16) -> Option<&'static str> {
+    fn row_frame(screen: &Screen, row: u16) -> Option<GuardFrame> {
         if screen.cell(row, 0)?.contents() != "E"
             || screen.row_wrapped(row)
             || row > 0 && screen.row_wrapped(row - 1)
@@ -525,12 +553,16 @@ impl ConptyRefusal {
             return None;
         }
         let line = screen.rows(0, screen.size().1).nth(usize::from(row))?;
-        refusal_reason(line.trim_end_matches(' ').as_bytes())
+        GuardFrame::parse(line.trim_end_matches(' ').as_bytes())
     }
 
     fn finished_repaint(&self) -> Option<&'static str> {
-        let (row, reason) = self.repaint?;
-        (Self::row_reason(self.parser.screen(), row) == Some(reason)).then_some(reason)
+        let reason = self.repaint?;
+        let screen = self.parser.screen();
+        // Scrolling may move the completed repaint to another visible row.
+        (0..screen.size().0)
+            .any(|row| Self::row_frame(screen, row) == Some(GuardFrame::Refused(reason)))
+            .then_some(reason)
     }
 }
 
@@ -539,7 +571,7 @@ struct Output<'a> {
     ready: Sender<()>,
     prelude: Vec<u8>,
     refusal: Option<&'static str>,
-    conpty_refusal: Option<ConptyRefusal>,
+    conpty_frames: Option<ConptyFrames>,
     phase: OutputPhase,
     conpty: bool,
 }
@@ -551,7 +583,7 @@ impl<'a> Output<'a> {
             ready,
             prelude: Vec::new(),
             refusal: None,
-            conpty_refusal: None,
+            conpty_frames: None,
             phase: OutputPhase::AwaitOwner,
             conpty,
         }
@@ -564,32 +596,48 @@ impl<'a> Output<'a> {
         }
         let previous_len = self.prelude.len();
         self.prelude.extend(bytes);
-        let owned_end = if self.phase == OutputPhase::AwaitOwner
-            && let Some(i) = find(&self.prelude, OWNED)
-        {
-            self.phase = OutputPhase::AwaitAttach;
-            i + OWNED.len()
-        } else {
-            0
-        };
+        let mut owned_end = 0;
         if self.phase == OutputPhase::AwaitOwner && self.refusal.is_none() {
-            if self.conpty {
+            let frame = if self.conpty {
                 let size = self.worker.state.lock().unwrap().parser.screen().size();
-                let scanner = self
-                    .conpty_refusal
-                    .get_or_insert_with(|| ConptyRefusal::new(size));
-                self.refusal = scanner.process(bytes, size);
+                self.conpty_frames
+                    .get_or_insert_with(|| ConptyFrames::new(size))
+                    .process(bytes, size)
+                    .map(|(index, frame)| {
+                        let end = previous_len + index + 1;
+                        // The cursor move or erase that completes the owner row can also
+                        // begin (or finish) the attach marker.
+                        let boundary = [b"\x1b[H".as_slice(), CONPTY_CLEAR[0], CONPTY_CLEAR[1]]
+                            .into_iter()
+                            .find(|code| self.prelude[..end].ends_with(code));
+                        (end - boundary.map_or(0, <[u8]>::len), frame)
+                    })
             } else if bytes.contains(&b'\n') {
-                self.refusal = guard_refusal(&self.prelude);
+                guard_frames(&self.prelude)
+                    .find_map(|(end, line)| GuardFrame::parse(line).map(|frame| (end, frame)))
+            } else {
+                None
+            };
+            match frame {
+                Some((end, GuardFrame::Owned)) => {
+                    self.phase = OutputPhase::AwaitAttach;
+                    self.conpty_frames = None;
+                    owned_end = end;
+                }
+                Some((_, GuardFrame::Refused(reason))) => self.refusal = Some(reason),
+                None => {}
             }
-        } else if self.phase != OutputPhase::AwaitOwner {
-            self.conpty_refusal = None;
         }
         let attached_end = if self.phase == OutputPhase::AwaitAttach {
-            [ATTACHED].into_iter().chain(
-                // ConPTY translates the client's output into its own VT screen updates.
-                self.conpty.then_some([b"\x1b[2J".as_slice(), b"\x1b[H\x1b[J".as_slice()]).into_iter().flatten()
-            ).find_map(|code| find(&self.prelude[owned_end..], code).map(|i| owned_end + i + code.len()))
+            [ATTACHED]
+                .into_iter()
+                .chain(
+                    // ConPTY translates the client's output into its own VT screen updates.
+                    self.conpty.then_some(CONPTY_CLEAR).into_iter().flatten(),
+                )
+                .find_map(|code| {
+                    find(&self.prelude[owned_end..], code).map(|i| owned_end + i + code.len())
+                })
         } else {
             None
         };
@@ -634,7 +682,7 @@ impl<'a> Output<'a> {
             refusal: if self.phase == OutputPhase::AwaitOwner {
                 self.refusal
                     .take()
-                    .or_else(|| self.conpty_refusal.as_ref()?.finished_repaint())
+                    .or_else(|| self.conpty_frames.as_ref()?.finished_repaint())
                     .map(str::to_owned)
             } else {
                 None
@@ -1030,7 +1078,7 @@ mod tests {
             let worker = output_worker(&shared, input);
             let (ready, connected) = channel::bounded(1);
             let mut output = Output::new(&worker, ready, conpty);
-            output.process(b"banner\x1b[6nEASL-OWNED\x1b[6n\x1b[2J\x1b[HX\x1b[6n");
+            output.process(b"banner\x1b[6n\r\nEASL-OWNED\r\n\x1b[6n\x1b[2J\x1b[HX\x1b[6n");
             assert_eq!(connected.try_recv(), Ok(()));
             if conpty {
                 assert_eq!(writes.try_recv().unwrap(), b"\x1b[1;1R");
@@ -1091,6 +1139,51 @@ mod tests {
     }
 
     #[test]
+    fn ownership_marker_inside_ssh_diagnostic_does_not_hide_refusal() {
+        let text = b"Warning: Identity file EASL-OWNED.key not accessible\r\n\r\nEASL!OWNER\r\n";
+        for conpty in [false, true] {
+            for split in 0..=text.len() {
+                let (shared, input, _) = output_fixture();
+                let worker = output_worker(&shared, input);
+                let (ready, connected) = channel::bounded(1);
+                let mut output = Output::new(&worker, ready, conpty);
+                output.process(&text[..split]);
+                output.process(&text[split..]);
+                assert!(connected.try_recv().is_err());
+                assert_eq!(
+                    output.ended().classify(Some(REFUSAL_EXIT)),
+                    Err(AttachFailure::Permanent(
+                        "Terminal session belongs to another Easl board, instance, or tile".into()
+                    ))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn conpty_owner_repaint_can_end_at_the_attach_clear() {
+        for text in [
+            b"\x1b[2;1HEASL-OWNED\x1b[2J\x1b[Hshell".as_slice(),
+            b"\x1b[2;1HEASL-OWNED\x1b[H\x1b[Jshell",
+            b"EASL-OWNED\x1b[H\x1b[Jshell",
+        ] {
+            for split in 0..=text.len() {
+                let (shared, input, _) = output_fixture();
+                let worker = output_worker(&shared, input);
+                let (ready, connected) = channel::bounded(1);
+                let mut output = Output::new(&worker, ready, true);
+                output.process(&text[..split]);
+                output.process(&text[split..]);
+                assert_eq!(connected.try_recv(), Ok(()), "{text:?} at {split}");
+                assert_eq!(
+                    worker.state.lock().unwrap().parser.screen().contents(),
+                    "shell"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn guard_refusal_requires_a_complete_frame_and_reserved_status() {
         let frame = b"\r\nEASL!OWNER\r\n";
         let repaint = b"SSH banner!!\x1b[2;1HEASL!OWNER\x1b[K";
@@ -1100,6 +1193,12 @@ mod tests {
             (frame.as_slice(), Some(0), false, 12),
             (repaint.as_slice(), Some(REFUSAL_EXIT), true, 12),
             (repaint.as_slice(), Some(255), false, 12),
+            (
+                b"SSH banner!!\x1b[3;1HEASL!OWNER\x1b[K\x1b[1S",
+                Some(REFUSAL_EXIT),
+                true,
+                12,
+            ),
             (
                 b"SSH banner!!\x1b[2;1HEASL!OWNER\x1b[3;1H",
                 Some(REFUSAL_EXIT),

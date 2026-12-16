@@ -70,10 +70,13 @@ pub(super) async fn inspect(
     .await?;
     let config = checked_config(config)?;
 
-    // Let OpenSSH interpret the first selected directive, including `none`, which
-    // blocks later directives without supplying a proxy of its own.
-    let has_proxy = if let Some(line) = selected {
-        let policy = hop.config(&["-F", "/dev/null", "-o", &line], stop).await?;
+    // Replay both kinds in order; ProxyJump none can still leave ProxyCommand available.
+    let has_proxy = if !selected.is_empty() {
+        let mut args = vec!["-F", "/dev/null"];
+        for line in &selected {
+            args.extend(["-o", line.as_str()]);
+        }
+        let policy = hop.config(&args, stop).await?;
         config_value(&policy, "proxycommand").is_some()
             || config_value(&policy, "proxyjump").is_some()
     } else {
@@ -155,7 +158,7 @@ struct Audit<'a> {
     events: Peekable<Trace<'a>>,
     started: SystemTime,
     remaining: usize,
-    selected: Option<String>,
+    selected: Vec<String>,
 }
 
 impl Audit<'_> {
@@ -257,8 +260,9 @@ impl Audit<'_> {
                         return None;
                     }
                 }
-                Some(Keyword::Proxy) if active && self.selected.is_none() => {
-                    self.selected = Some(std::str::from_utf8(row).ok()?.to_owned());
+                Some(Keyword::Proxy) if active => {
+                    self.selected
+                        .push(std::str::from_utf8(row).ok()?.to_owned());
                 }
                 _ => {}
             }
@@ -273,12 +277,25 @@ fn audited_event(line: &str) -> Option<Event<'_>> {
         .any(|prefix| line.starts_with(*prefix))
     {
         event(line)
+    } else if config_warning(line).is_some() {
+        None
     } else {
         Some(Event::Invalid)
     }
 }
 
-fn select(trace: &str, started: SystemTime, canonical: bool) -> Option<Option<String>> {
+// -E puts OpenSSH's own warnings in the trace, not in Match exec's stderr.
+fn config_warning(line: &str) -> Option<()> {
+    let (prefix, detail) = line.rsplit_once(": ")?;
+    location(prefix)?;
+    let option = detail
+        .strip_prefix("Unsupported option \"")
+        .or_else(|| detail.strip_prefix("Deprecated option \""))?
+        .strip_suffix('"')?;
+    (!option.is_empty() && option.bytes().all(|b| b.is_ascii_alphanumeric())).then_some(())
+}
+
+fn select(trace: &str, started: SystemTime, canonical: bool) -> Option<Vec<String>> {
     let mut lines = trace.lines();
     if !lines.next()?.starts_with("OpenSSH_") {
         return None;
@@ -289,7 +306,7 @@ fn select(trace: &str, started: SystemTime, canonical: bool) -> Option<Option<St
             .peekable(),
         started,
         remaining: MAX_SOURCE_BYTES,
-        selected: None,
+        selected: Vec::new(),
     };
     audit.pass()?;
     if audit.events.next_if_eq(&Event::Reparse).is_some() {

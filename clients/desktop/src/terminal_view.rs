@@ -4,7 +4,7 @@ use crate::clipboard;
 use crate::palette::{INK, MUTED, TILE};
 use crate::terminal::{self, Status, TerminalSession};
 use crate::terminal_pty::{AttachFailure, TerminalHost};
-use easl_desktop::{EditAction, Frame, Kind};
+use easl_desktop::{EditAction, Frame, Kind, Link};
 use gpui::prelude::*;
 use gpui::{
     Canvas, Context, Font, KeyDownEvent, Modifiers, ScrollDelta, ScrollEvent, ScrollSource,
@@ -44,7 +44,7 @@ pub(super) struct Terminals {
 }
 
 struct LiveLink {
-    host: TerminalHost,
+    host: Option<TerminalHost>,
     wake: smol::channel::Sender<()>,
     _updates: Task<()>,
 }
@@ -132,7 +132,13 @@ enum ScrollRoute {
 }
 
 impl Terminals {
-    pub(super) fn new(host: TerminalHost, cx: &Context<Viewer>) -> Self {
+    pub(super) fn set_link(&mut self, link: &Link, cx: &Context<Viewer>) {
+        let host = TerminalHost::from_link(link);
+        if let Some(link) = &mut self.link {
+            link.host = host;
+            return;
+        }
+        let Some(host) = host else { return };
         let (wake, receive) = smol::channel::bounded(1);
         let executor = cx.background_executor().clone();
         let updates = cx.spawn(async move |viewer, cx| {
@@ -149,14 +155,11 @@ impl Terminals {
                 }
             }
         });
-        Self {
-            link: Some(LiveLink {
-                host,
-                wake,
-                _updates: updates,
-            }),
-            ..Self::default()
-        }
+        self.link = Some(LiveLink {
+            host: Some(host),
+            wake,
+            _updates: updates,
+        });
     }
 
     fn stamp(&mut self) -> u64 {
@@ -277,6 +280,7 @@ impl Viewer {
             return;
         };
         let Some(link) = &terms.link else { return };
+        let Some(host) = &link.host else { return };
         if let Some(object) = terms.reveal.as_deref().and_then(|id| board.object(id)) {
             terms.reveal = None;
             let on_screen = self.camera.screen_frame(object.frame);
@@ -411,7 +415,7 @@ impl Viewer {
                 if let Some(failure) = terms.failed.get_mut(&object.id) {
                     failure.retry = Retry::Spent;
                 }
-                let attach = link.host.attach(
+                let attach = host.attach(
                     &board.board,
                     &object.id,
                     object.terminal_host.as_deref(),

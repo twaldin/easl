@@ -3,7 +3,7 @@ use crate::answering::Pasted;
 use crate::clipboard;
 use crate::palette::{BOARD, ERROR, FOCUS_RING, HAIRLINE, HIGHLIGHT, INK, MUTED, RAISED, TILE};
 use crate::text_input::{self, Commit, Composition, Key, LINE, LINE_BYTES, TextInput, Waiting};
-use easl_desktop::{BoardTarget, Follower, Link, Relay};
+use easl_desktop::{BoardTarget, Link, Relay};
 use gpui::{
     Context, Div, Keystroke, MouseButton, MouseDownEvent, ScrollHandle, Window, div, prelude::*,
     px, rgb,
@@ -921,6 +921,7 @@ impl Viewer {
 
     fn show_connect(&mut self, local: Local, window: &mut Window, cx: &mut Context<Self>) {
         self.keyboard.focus(window, cx);
+        self.terminals.blur();
         self.drag = None;
         self.space_down = false;
         self.zoom_scroll = 0.;
@@ -1042,12 +1043,7 @@ impl Viewer {
             .clone()
             .or(board)
             .map_or(BoardTarget::Discover, BoardTarget::Explicit);
-        if let Some(follower) = &mut self.live {
-            follower.set_link(link);
-        } else {
-            self.live = Some(Follower::new(link));
-        }
-        self.connect(window, cx);
+        self.connect_link(link, window, cx);
     }
 
     pub(super) fn connect_key(

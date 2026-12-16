@@ -12473,12 +12473,42 @@ def prove_terminal(box, viewer, easld, receipt, save, *, zmx):
             return dict(header=True)
 
         with ExitStack() as zoomed:
-            window, _ = launch(zoomed, "terminal-zoom", "--socket", endpoint)
-            proc = window.process
+            proc, log = zoomed.enter_context(box.child(
+                "terminal-zoom", viewer, "--board", board, "--no-recent",
+                env=dict(env, EASL_SOCKET=str(endpoint))))
+            window = Window(box, display, proc)
             until("reattach before zoom", proc, lambda: attached(1))
             zoom_pids = until("attach child before zoom", proc,
                               lambda: terminal_children(proc, zmx, session))
             frame(window, receipt, "terminal-before-zoom", lambda image: reopened(window, image), time.monotonic())
+
+            mouse(window, window.width / 2, window.canvas_height / 2, "click", 1)
+            mouse(window, window.width - 24, window.canvas_height + 12, "click", 1)
+
+            def switch_host(image):
+                require(scrimmed(window, image), "Switch Host did not open")
+                return {"open": True}
+
+            frame(window, receipt, "terminal-switch-host", switch_host, time.monotonic())
+            window.xdo("key", "--delay", 25, "Tab", "Tab", "Return")
+            window.xdo("type", f"nc -U -N {endpoint}")
+            window.xdo("key", "Return")
+
+            def custom_relay(image):
+                require(log.read_text().count(f"board.get loaded board={board} ") == 2,
+                        "custom relay did not reload the board")
+                require(not scrimmed(window, image), "Switch Host did not close after linking")
+                require(attached(0) == pid, "custom relay replaced the owned session")
+                no_children(zoom_pids)
+                return reopened(window, image)
+
+            frame(window, receipt, "terminal-custom-relay-static", custom_relay, time.monotonic())
+            window.xdo("key", "--delay", 25, "ctrl+shift+o", "Return", "Return")
+            require(until("local host switch reattaches", proc, lambda: attached(1)) == pid,
+                    "switching back to local replaced the owned session")
+            zoom_pids = until("attach child after host switch", proc,
+                              lambda: terminal_children(proc, zmx, session))
+            detail.update(auto_local_attached=True, custom_relay_detached=True, local_switch_same_shell=True)
             window.xdo("key", "2")
 
             def zoom_detached():
