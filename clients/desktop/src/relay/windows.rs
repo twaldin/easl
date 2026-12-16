@@ -1,32 +1,42 @@
 use smol::process::Child;
 use std::{
     io,
-    mem::size_of,
+    mem::{offset_of, size_of, size_of_val},
     os::windows::{
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
         process::CommandExt,
     },
     ptr::{null, null_mut},
+    time::Instant,
 };
 use windows_sys::Win32::{
-    Foundation::INVALID_HANDLE_VALUE,
+    Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, INVALID_HANDLE_VALUE,
+        WAIT_OBJECT_0, WAIT_TIMEOUT,
+    },
     System::{
         Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
         },
         JobObjects::{
-            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-            JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
-            QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
+            AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_PROCESS_ID_LIST,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicProcessIdList,
+            JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+            TerminateJobObject,
         },
         Threading::{
-            CREATE_NO_WINDOW, CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
+            CREATE_NO_WINDOW, CREATE_SUSPENDED, OpenProcess, OpenThread,
+            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+            ResumeThread, THREAD_SUSPEND_RESUME, TerminateProcess, WaitForSingleObject,
         },
     },
 };
 
-pub(super) struct Scope(OwnedHandle);
+pub(super) struct Scope {
+    job: OwnedHandle,
+    terminating: Vec<OwnedHandle>,
+}
 
 impl Scope {
     pub(super) fn spawn(mut command: std::process::Command) -> io::Result<(Child, Self)> {
@@ -36,7 +46,7 @@ impl Scope {
             return Err(io::Error::last_os_error());
         }
         // SAFETY: CreateJobObjectW transferred this valid handle to the caller.
-        let job = Self(unsafe { OwnedHandle::from_raw_handle(handle) });
+        let job = unsafe { OwnedHandle::from_raw_handle(handle) };
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         // SAFETY: the buffer and size match JobObjectExtendedLimitInformation.
@@ -55,31 +65,140 @@ impl Scope {
         // SAFETY: both handles remain valid; the suspended child has not run any code.
         check(unsafe { AssignProcessToJobObject(handle, child.as_raw_handle()) })?;
         resume(child.id())?;
-        Ok((child, job))
+        Ok((
+            child,
+            Self {
+                job,
+                terminating: Vec::new(),
+            },
+        ))
     }
 
     pub(super) async fn exited(&self, child: &mut Child) -> io::Result<()> {
         child.status().await.map(|_| ())
     }
 
-    pub(super) fn kill(&self) -> io::Result<()> {
-        // SAFETY: the job handle stays open during the call.
-        check(unsafe { TerminateJobObject(self.0.as_raw_handle(), 1) })
+    pub(super) async fn kill_and_drain(&mut self) -> io::Result<()> {
+        let result = self.drain().await;
+        if result.is_err() {
+            // SAFETY: the job handle stays open during best-effort cleanup.
+            unsafe { TerminateJobObject(self.job.as_raw_handle(), 1) };
+        }
+        result
     }
 
-    pub(super) fn is_empty(&self) -> io::Result<bool> {
-        let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
-        // SAFETY: the writable buffer and size match JobObjectBasicAccountingInformation.
-        check(unsafe {
-            QueryInformationJobObject(
-                self.0.as_raw_handle(),
-                JobObjectBasicAccountingInformation,
-                (&raw mut info).cast(),
-                size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
-                null_mut(),
+    async fn drain(&mut self) -> io::Result<()> {
+        let deadline = Instant::now() + super::DRAIN_TIMEOUT;
+        let mut pids = vec![0usize; 16];
+        loop {
+            // Keep the handles across cancellation: job accounting can drop a member before
+            // its process handle signals. Rescan after waiting for each batch's possible spawners.
+            super::wait_for_drain(deadline, || {
+                while let Some(process) = self.terminating.last() {
+                    // SAFETY: the owned process handle has SYNCHRONIZE access.
+                    match unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } {
+                        WAIT_OBJECT_0 => {
+                            self.terminating.pop();
+                        }
+                        WAIT_TIMEOUT => return Ok(false),
+                        _ => return Err(io::Error::last_os_error()),
+                    }
+                }
+                Ok(true)
+            })
+            .await?;
+            let members = self.members(&mut pids, deadline)?;
+            if members.is_empty() {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            for &pid in members {
+                if let Some(process) = self.terminate_member(pid as u32)? {
+                    self.terminating.push(process);
+                }
+            }
+        }
+    }
+
+    fn members<'a>(
+        &self,
+        buffer: &'a mut Vec<usize>,
+        deadline: Instant,
+    ) -> io::Result<&'a [usize]> {
+        const HEADER: usize =
+            offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList) / size_of::<usize>();
+        loop {
+            let list = buffer
+                .as_mut_ptr()
+                .cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>();
+            // SAFETY: the aligned buffer holds the header and the variable-length PID list.
+            let queried = check(unsafe {
+                QueryInformationJobObject(
+                    self.job.as_raw_handle(),
+                    JobObjectBasicProcessIdList,
+                    list.cast(),
+                    size_of_val(buffer.as_slice()) as u32,
+                    null_mut(),
+                )
+            });
+            match queried {
+                Ok(()) => {
+                    // SAFETY: a successful query wrote both counts in the header.
+                    let (assigned, copied) = unsafe {
+                        (
+                            (*list).NumberOfAssignedProcesses,
+                            (*list).NumberOfProcessIdsInList,
+                        )
+                    };
+                    if assigned == copied {
+                        return Ok(&buffer[HEADER..HEADER + copied as usize]);
+                    }
+                }
+                Err(error) if error.raw_os_error() == Some(ERROR_MORE_DATA as i32) => {}
+                Err(error) => return Err(error),
+            }
+            if Instant::now() >= deadline {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            buffer.resize(buffer.len() * 2, 0);
+        }
+    }
+
+    fn terminate_member(&self, pid: u32) -> io::Result<Option<OwnedHandle>> {
+        // SAFETY: the returned handle, if any, is non-inheritable and owned by this call.
+        let handle = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE,
+                0,
+                pid,
             )
-        })?;
-        Ok(info.ActiveProcesses == 0)
+        };
+        if handle.is_null() {
+            let error = io::Error::last_os_error();
+            return if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+                Ok(None)
+            } else {
+                Err(error)
+            };
+        }
+        // SAFETY: OpenProcess returned a valid owned handle.
+        let process = unsafe { OwnedHandle::from_raw_handle(handle) };
+        let mut in_job = 0;
+        // SAFETY: both handles remain valid and the result is writable.
+        check(unsafe { IsProcessInJob(handle, self.job.as_raw_handle(), &mut in_job) })?;
+        if in_job == 0 {
+            return Ok(None); // The snapshot PID was recycled.
+        }
+        // SAFETY: the still-owned handle has PROCESS_TERMINATE access.
+        if let Err(error) = check(unsafe { TerminateProcess(handle, 1) })
+            && error.raw_os_error() != Some(ERROR_ACCESS_DENIED as i32)
+        {
+            return Err(error);
+        }
+        // An already exiting process can deny termination; its handle still has to signal.
+        Ok(Some(process))
     }
 }
 

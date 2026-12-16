@@ -665,6 +665,8 @@ fn late_relay_helpers_stop_before_switch_retry_and_quit(listener: &TcpListener) 
             peer.send(json!({"id": "unasked", "ok": true, "result": {}}))
                 .await;
             let late = read(&mut peer.wire).await["late_helper"].as_u64().unwrap() as u32;
+            #[cfg(windows)]
+            let late_process = open_process(late).expect("late helper is present before teardown");
             let leader = peer.pid;
             let shutdown = Instant::now();
             drop(peer);
@@ -683,10 +685,11 @@ fn late_relay_helpers_stop_before_switch_retry_and_quit(listener: &TcpListener) 
                 "teardown waited for helper"
             );
             assert!(gone(leader), "teardown did not reap relay {leader}");
-            assert!(
-                helper_stopped(late),
-                "teardown left late helper {late} alive"
-            );
+            #[cfg(windows)]
+            let stopped = process_signaled(&late_process);
+            #[cfg(not(windows))]
+            let stopped = helper_stopped(late);
+            assert!(stopped, "teardown left late helper {late} alive");
             let BoardUpdate::Ended(TransportError::RelayEnded { exit, said, .. }) =
                 updates.recv().await.unwrap()
             else {
@@ -732,21 +735,36 @@ fn gone(pid: u32) -> bool {
 
 #[cfg(windows)]
 fn gone(pid: u32) -> bool {
-    use windows_sys::Win32::{
-        Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0},
-        System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
-    };
-    // SAFETY: this opens a non-inheritable handle, and zero timeout does not block.
-    unsafe {
-        let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
-        if handle.is_null() {
-            return io::Error::last_os_error().raw_os_error()
-                == Some(ERROR_INVALID_PARAMETER as i32);
+    match open_process(pid) {
+        Ok(process) => process_signaled(&process),
+        Err(error) => {
+            error.raw_os_error()
+                == Some(windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER as i32)
         }
-        let exited = WaitForSingleObject(handle, 0) == WAIT_OBJECT_0;
-        CloseHandle(handle);
-        exited
     }
+}
+
+#[cfg(windows)]
+fn open_process(pid: u32) -> io::Result<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+
+    // SAFETY: a non-null result is an owned, non-inheritable process handle.
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if handle.is_null() {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+    }
+}
+
+#[cfg(windows)]
+fn process_signaled(process: &std::os::windows::io::OwnedHandle) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::WaitForSingleObject};
+
+    // SAFETY: the owned handle has SYNCHRONIZE access; the zero-time wait does not block.
+    (unsafe { WaitForSingleObject(process.as_raw_handle(), 0) }) == WAIT_OBJECT_0
 }
 
 /// R pressed again and again before the first replacement starts: every link it replaced before it

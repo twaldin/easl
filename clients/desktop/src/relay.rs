@@ -44,6 +44,10 @@ const SSH_OPTIONS: [&str; 8] = [
 ];
 /// How long a relay that ended the link has to exit by itself, and then for its stderr to end.
 const GRACE: Duration = Duration::from_millis(500);
+#[cfg(not(target_os = "macos"))]
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(not(target_os = "macos"))]
+const DRAIN_POLL: Duration = Duration::from_millis(10);
 /// The end of a relay's stderr kept for a diagnostic: room for ssh's last words, never a flood.
 const STDERR_TAIL: usize = 4096;
 
@@ -189,10 +193,10 @@ impl RunningRelay {
 
 impl Drop for RunningRelay {
     fn drop(&mut self) {
-        if let Some((mut child, scope)) = self.process.take() {
+        if let Some((mut child, mut scope)) = self.process.take() {
             let mut terminated = self.terminated.take();
             smol::spawn(async move {
-                let _ = reap(&mut child, &scope, &mut terminated).await;
+                let _ = reap(&mut child, &mut scope, &mut terminated).await;
             })
             .detach();
         }
@@ -201,13 +205,13 @@ impl Drop for RunningRelay {
 
 async fn reap(
     child: &mut Child,
-    scope: &Scope,
+    scope: &mut Scope,
     terminated: &mut Option<io::Result<()>>,
 ) -> (Option<ExitStatus>, Option<io::Error>) {
     if terminated.is_none() {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         let result = scope.kill_and_drain().await;
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(all(unix, not(target_os = "macos")))]
         let result = scope.kill();
         if result.is_err() {
             // Group cleanup failed. Still stop and reap the owned child.
@@ -216,24 +220,36 @@ async fn reap(
         *terminated = Some(result);
     }
     let status = child.status().await;
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(unix, not(target_os = "macos")))]
     if terminated.as_ref().unwrap().is_ok() {
-        loop {
-            match scope.is_empty() {
-                Ok(true) => break,
-                Ok(false) => {}
-                Err(error) => {
-                    *terminated = Some(Err(error));
-                    break;
-                }
-            }
-            Timer::after(Duration::from_millis(10)).await;
-        }
+        *terminated = Some(
+            wait_for_drain(std::time::Instant::now() + DRAIN_TIMEOUT, || {
+                scope.is_empty()
+            })
+            .await,
+        );
     }
     let error = terminated.take().unwrap().err();
     match status {
         Ok(status) => (Some(status), error),
         Err(wait) => (None, error.or(Some(wait))),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn wait_for_drain(
+    deadline: std::time::Instant,
+    mut is_empty: impl FnMut() -> io::Result<bool>,
+) -> io::Result<()> {
+    loop {
+        if is_empty()? {
+            return Ok(());
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        Timer::at((now + DRAIN_POLL).min(deadline)).await;
     }
 }
 
@@ -412,6 +428,17 @@ fn split(line: &str) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn a_group_that_stays_populated_times_out_but_an_empty_group_returns() {
+        smol::block_on(async {
+            let deadline = std::time::Instant::now() + DRAIN_POLL;
+            let error = wait_for_drain(deadline, || Ok(false)).await.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            wait_for_drain(deadline, || Ok(true)).await.unwrap();
+        });
+    }
 
     const OPTIONS: [&str; 9] = [
         "-T",

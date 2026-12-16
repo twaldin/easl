@@ -1760,6 +1760,7 @@ impl Viewer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::text_input::test_chords::{SELECT_TO_END, SELECT_TO_START, TEXT_START};
     use serde_json::{Value, json};
 
     const FIRST: View = (1, 7);
@@ -3833,9 +3834,9 @@ mod tests {
         let board = scene(vec![note(3, None, &full)]);
         for order in orders(2) {
             let mut editor = edit(&board);
-            press(&mut editor, &["ctrl-home", "shift-right"]);
+            press(&mut editor, &[TEXT_START, "shift-right"]);
             let first = editor.paste();
-            press(&mut editor, &["ctrl-shift-end"]);
+            press(&mut editor, &[SELECT_TO_END]);
             let second = editor.paste();
             assert!(editor.defer_save());
             for index in &order {
@@ -3855,7 +3856,7 @@ mod tests {
         for order in orders(2) {
             let mut editor = edit(&board);
             let first = editor.paste();
-            press(&mut editor, &["shift-left", "backspace", "ctrl-shift-home"]);
+            press(&mut editor, &["shift-left", "backspace", SELECT_TO_START]);
             let second = editor.paste();
             assert!(editor.defer_save());
             for index in &order {
@@ -3927,7 +3928,7 @@ mod tests {
             let mut editor = edit(&board);
             let paste = editor.paste();
             assert!(editor.defer_save());
-            press(&mut editor, &["ctrl-home", "right", "left", "backspace"]);
+            press(&mut editor, &[TEXT_START, "right", "left", "backspace"]);
             assert!(
                 !editor.paste_save_ready(),
                 "{text}: the Save waits for the paste"
@@ -3952,7 +3953,7 @@ mod tests {
     fn an_erase_that_showed_something_erased_but_erases_nothing_leaves_the_save_to_go() {
         let board = scene(vec![note(3, None, "abc")]);
         let mut editor = edit(&board);
-        press(&mut editor, &["ctrl-home"]);
+        press(&mut editor, &[TEXT_START]);
         let paste = editor.paste();
         assert!(editor.defer_save());
         press(&mut editor, &["home", "left", "end", "left", "backspace"]);
@@ -3966,7 +3967,7 @@ mod tests {
         ));
         for (to, key, pasted, ends) in [
             ("end", "backspace", "XY", "abcX"),
-            ("ctrl-home", "delete", "X", "Xbc"),
+            (TEXT_START, "delete", "X", "Xbc"),
         ] {
             let mut editor = edit(&board);
             press(&mut editor, &[to]);
@@ -3996,7 +3997,7 @@ mod tests {
     #[test]
     fn an_erase_before_the_last_save_is_part_of_the_draft_that_it_saves() {
         let board = scene(vec![]);
-        for after in [&["ctrl-home", "right", "left", "backspace"][..], &[]] {
+        for after in [&[TEXT_START, "right", "left", "backspace"][..], &[]] {
             let mut editor = NoteEditor::create([0., 0.]);
             editor.commit_text(None, "T");
             press(&mut editor, &["tab"]);
