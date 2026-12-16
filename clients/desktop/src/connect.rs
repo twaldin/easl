@@ -13,7 +13,7 @@ use std::{
     env, fs,
     io::{self, Read, Write},
     ops::Range,
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 const RECENT_LIMIT: usize = 12;
@@ -65,18 +65,16 @@ struct Recent {
     board: Option<String>,
 }
 
-struct Recents {
-    path: PathBuf,
-    entries: Vec<Recent>,
-}
-
 fn absolute(var: &str) -> Option<PathBuf> {
     env::var_os(var)
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
 }
 
-fn config_path() -> Option<PathBuf> {
+fn config_path(no_recent: bool) -> Option<PathBuf> {
+    if no_recent {
+        return None;
+    }
     if let Some(dir) = env::var_os("EASL_DESKTOP_CONFIG_DIR") {
         let dir = PathBuf::from(dir);
         return dir.is_absolute().then(|| dir.join("recent.json"));
@@ -92,79 +90,112 @@ fn config_path() -> Option<PathBuf> {
     Some(dir.join("recent.json"))
 }
 
-impl Recents {
-    fn load(path: PathBuf) -> Self {
-        let mut entries: Vec<Recent> = (|| {
-            let mut bytes = Vec::new();
-            fs::File::open(&path)
-                .ok()?
-                .take(RECENT_BYTES + 1)
-                .read_to_end(&mut bytes)
-                .ok()?;
-            if bytes.len() as u64 > RECENT_BYTES {
-                return None;
-            }
-            serde_json::from_slice(&bytes).ok()
-        })()
-        .unwrap_or_default();
-        entries.truncate(RECENT_LIMIT);
-        Self { path, entries }
+fn load_recents(path: &Path) -> io::Result<Vec<Recent>> {
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut bytes = Vec::new();
+    file.take(RECENT_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > RECENT_BYTES {
+        return Ok(Vec::new());
     }
+    let mut entries: Vec<Recent> = serde_json::from_slice(&bytes).unwrap_or_default();
+    entries.truncate(RECENT_LIMIT);
+    Ok(entries)
+}
 
-    fn record(&mut self, recent: Recent) -> io::Result<()> {
-        if self.entries.first() == Some(&recent) {
-            return Ok(());
+fn sheet_recents(no_recent: bool) -> Vec<Recent> {
+    let Some(path) = config_path(no_recent) else {
+        return Vec::new();
+    };
+    read_recents(&path)
+}
+
+fn read_recents(path: &Path) -> Vec<Recent> {
+    // Windows filesystems may not replace an open destination, even with delete sharing.
+    #[cfg(windows)]
+    let Ok(_lock) = open_recents_lock(path).and_then(|lock| {
+        lock.lock_shared()?;
+        Ok(lock)
+    }) else {
+        return Vec::new();
+    };
+    load_recents(path).unwrap_or_default()
+}
+
+fn private_write_options() -> fs::OpenOptions {
+    let mut options = fs::OpenOptions::new();
+    options.write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+}
+
+fn open_recents_lock(path: &Path) -> io::Result<fs::File> {
+    // Keep the lockfile across writes so every process locks the same file.
+    private_write_options()
+        .read(true)
+        .create(true)
+        .truncate(false)
+        .open(path.with_file_name("recent.lock"))
+}
+
+fn record_recent(path: &Path, recent: Recent) -> io::Result<()> {
+    update_recents(path, |entries| {
+        if entries.first() == Some(&recent) {
+            return false;
         }
-        // Merge hosts added by another window since this one opened.
-        let mut entries = Self::load(self.path.clone()).entries;
         entries.retain(|row| row.host != recent.host);
         entries.insert(0, recent);
         entries.truncate(RECENT_LIMIT);
-        self.store(&entries)?;
-        self.entries = entries;
-        Ok(())
-    }
+        true
+    })
+}
 
-    fn store(&self, entries: &[Recent]) -> io::Result<()> {
-        let bytes = serde_json::to_vec(entries)?;
-        if bytes.len() as u64 > RECENT_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "recent hosts exceed size limit",
-            ));
-        }
-        let dir = self
-            .path
-            .parent()
-            .expect("recent.json has a config directory");
-        fs::create_dir_all(dir)?;
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default();
-        let temp = dir.join(format!(
-            ".recent.{}.{}.tmp",
-            std::process::id(),
-            stamp.as_nanos()
-        ));
-        let mut options = fs::OpenOptions::new();
-        options.create_new(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&temp)?;
-        let result = (|| {
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&temp, &self.path)
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(temp);
-        }
-        result
+fn update_recents(path: &Path, update: impl FnOnce(&mut Vec<Recent>) -> bool) -> io::Result<()> {
+    let dir = path.parent().expect("recent.json has a config directory");
+    fs::create_dir_all(dir)?;
+    let lock = open_recents_lock(path)?;
+    lock.lock()?;
+    let mut entries = load_recents(path)?;
+    if update(&mut entries) {
+        store_recents(path, dir, &entries)?;
     }
+    Ok(())
+}
+
+fn store_recents(path: &Path, dir: &Path, entries: &[Recent]) -> io::Result<()> {
+    let bytes = serde_json::to_vec(entries)?;
+    if bytes.len() as u64 > RECENT_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "recent hosts exceed size limit",
+        ));
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let temp = dir.join(format!(
+        ".recent.{}.{}.tmp",
+        std::process::id(),
+        stamp.as_nanos()
+    ));
+    let mut file = private_write_options().create_new(true).open(&temp)?;
+    let result = (|| {
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result
 }
 
 #[derive(Default)]
@@ -753,7 +784,6 @@ pub(super) struct Connection {
     pub(super) enabled: bool,
     no_recent: bool,
     requested_board: Option<String>,
-    recent: Option<Recents>,
     host: Option<HostKey>,
 }
 
@@ -764,19 +794,8 @@ impl Connection {
             no_recent,
             sheet: None,
             requested_board: None,
-            recent: None,
             host: None,
         }
-    }
-
-    fn recents(&mut self) -> Option<&mut Recents> {
-        if self.no_recent {
-            return None;
-        }
-        if self.recent.is_none() {
-            self.recent = config_path().map(Recents::load);
-        }
-        self.recent.as_mut()
     }
 
     pub(super) fn ready(&mut self, board: Option<&str>) {
@@ -784,12 +803,15 @@ impl Connection {
         if self.sheet.as_ref().is_some_and(|sheet| sheet.pending) {
             self.sheet = None;
         }
-        if let Some(host) = self.host.clone()
-            && let Some(recents) = self.recents()
-            && let Err(error) = recents.record(Recent {
-                host,
-                board: board.map(str::to_owned),
-            })
+        if let Some(host) = &self.host
+            && let Some(path) = config_path(self.no_recent)
+            && let Err(error) = record_recent(
+                &path,
+                Recent {
+                    host: host.clone(),
+                    board: board.map(str::to_owned),
+                },
+            )
         {
             eprintln!("Couldn't save recent hosts: {error}");
         }
@@ -801,6 +823,13 @@ impl Connection {
         {
             sheet.pending = false;
             sheet.error = Some(error.into());
+            let recents = sheet_recents(self.no_recent);
+            if let Focus::Recent(row) = sheet.focus
+                && sheet.recents.get(row) != recents.get(row)
+            {
+                sheet.focus(Focus::Method(sheet.method));
+            }
+            sheet.recents = recents;
         }
     }
 }
@@ -848,11 +877,7 @@ impl Viewer {
     }
 
     fn show_connect(&mut self, local: Local, window: &mut Window, cx: &mut Context<Self>) {
-        let recents = self
-            .connection
-            .recents()
-            .map(|r| r.entries.clone())
-            .unwrap_or_default();
+        let recents = sheet_recents(self.connection.no_recent);
         self.keyboard.focus(window, cx);
         self.drag = None;
         self.space_down = false;
@@ -1057,32 +1082,36 @@ mod tests {
         path
     }
 
-    #[test]
-    fn corrupt_recents_recover_and_metadata_is_bounded_and_most_recent_first() {
-        let dir = temp();
-        let path = dir.join("recent.json");
-        fs::write(&path, "{unclosed").unwrap();
-        let mut recents = Recents::load(path.clone());
-        assert!(recents.entries.is_empty());
-        let ssh = |index| Recent {
+    fn ssh(index: u32) -> Recent {
+        Recent {
             host: HostKey::Ssh {
                 target: format!("tim@host-{index}"),
                 socket: None,
             },
             board: Some(format!("brd_{index}")),
-        };
-        for index in 0..15 {
-            recents.record(ssh(index)).unwrap();
         }
-        recents.record(ssh(5)).unwrap();
-        recents
-            .record(Recent {
+    }
+
+    #[test]
+    fn corrupt_recents_recover_and_metadata_is_bounded_and_most_recent_first() {
+        let dir = temp();
+        let path = dir.join("recent.json");
+        fs::write(&path, "{unclosed").unwrap();
+        assert!(read_recents(&path).is_empty());
+        for index in 0..15 {
+            record_recent(&path, ssh(index)).unwrap();
+        }
+        record_recent(&path, ssh(5)).unwrap();
+        record_recent(
+            &path,
+            Recent {
                 host: HostKey::Relay,
                 board: None,
-            })
-            .unwrap();
+            },
+        )
+        .unwrap();
         let saved = fs::read(&path).unwrap();
-        let loaded = Recents::load(path).entries;
+        let loaded = read_recents(&path);
         fs::remove_dir_all(dir).unwrap();
         assert_eq!(loaded.len(), 12);
         assert_eq!(loaded[1], ssh(5));
@@ -1091,6 +1120,74 @@ mod tests {
             serde_json::from_slice::<serde_json::Value>(&saved).unwrap()[0],
             serde_json::json!({"kind":"relay"})
         );
+    }
+
+    #[test]
+    fn reconnecting_a_stale_recent_moves_it_back_to_the_head() {
+        let dir = temp();
+        let path = dir.join("recent.json");
+        record_recent(&path, ssh(1)).unwrap();
+        let opened = read_recents(&path);
+        record_recent(&path, ssh(2)).unwrap();
+        assert_eq!(read_recents(&path), [ssh(2), ssh(1)]);
+
+        // A sheet already open in the first window can still select its previous head.
+        record_recent(&path, opened.into_iter().next().unwrap()).unwrap();
+        assert_eq!(read_recents(&path), [ssh(1), ssh(2)]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn concurrent_records_preserve_both_hosts() {
+        use std::{
+            io::BufRead,
+            process::{Command, Stdio},
+        };
+
+        const CHILD_PATH: &str = "EASL_TEST_CONCURRENT_RECENTS_PATH";
+        const CHILD_READY: &str = "recent writer saw the transaction lock";
+        if let Some(path) = env::var_os(CHILD_PATH) {
+            let path = PathBuf::from(path);
+            assert!(matches!(
+                open_recents_lock(&path).unwrap().try_lock(),
+                Err(fs::TryLockError::WouldBlock)
+            ));
+            writeln!(io::stdout(), "{CHILD_READY}").unwrap();
+            io::stdout().flush().unwrap();
+            record_recent(&path, ssh(2)).unwrap();
+            return;
+        }
+
+        let dir = temp();
+        let path = dir.join("recent.json");
+        let mut child = None;
+        let mut ready = false;
+        update_recents(&path, |entries| {
+            let process = child.insert(
+                Command::new(env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "viewer::connect::tests::concurrent_records_preserve_both_hosts",
+                        "--nocapture",
+                    ])
+                    .env(CHILD_PATH, &path)
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap(),
+            );
+            // The child probes while this transaction holds its snapshot, then writes its row.
+            ready = io::BufReader::new(process.stdout.as_mut().unwrap())
+                .lines()
+                .any(|line| line.unwrap().ends_with(CHILD_READY));
+            entries.push(ssh(1));
+            true
+        })
+        .unwrap();
+        let output = child.unwrap().wait_with_output().unwrap();
+        assert!(ready && output.status.success(), "{output:?}");
+        assert_eq!(read_recents(&path), [ssh(2), ssh(1)]);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -3056,10 +3056,17 @@ from pathlib import Path
 
 config = json.loads((Path(__file__).parent / "ssh.json").read_text())
 args = sys.argv[1:]
+custom = args[:1] == ["--proof-custom"]
+if custom:
+    args.pop(0)
+    helper = subprocess.Popen(["sleep", "30"], stdin=subprocess.DEVNULL)
+else:
+    helper = None
 calls = Path(config["calls"])
-earlier = [json.loads(line)["pid"] for line in calls.read_text().splitlines()] if calls.exists() else []
+previous = [json.loads(line) for line in calls.read_text().splitlines()] if calls.exists() else []
+earlier = [pid for row in previous for pid in (row["pid"], row["helper"]) if pid]
 with calls.open("a") as log:
-    log.write(json.dumps(dict(pid=os.getpid(), args=args,
+    log.write(json.dumps(dict(pid=os.getpid(), args=args, helper=helper.pid if helper else None,
                               running=[pid for pid in earlier if Path(f"/proc/{pid}").exists()])) + "\n")
 
 
@@ -3425,6 +3432,38 @@ def prove_connect(box, viewer, easld, receipt, save):
             window.quit()
         require(not Path(local_env["EASL_DESKTOP_CONFIG_DIR"]).exists(), "--no-recent wrote host metadata")
         details.update(auto_connected_to_private_socket=True, forced_launcher_with_socket=True, no_recent_writes=True)
+
+        command = " ".join(f"'{arg}'" for arg in (str(fake_ssh), "--proof-custom", *SSH_ARGS, SSH_SOCKET_WORDS[None]))
+        started = time.monotonic()
+        with box.child("connect-custom", viewer, "--relay", command, "--no-recent", env=env) as (proc, _):
+            window = Window(box, display, proc)
+            live(window, "connect-10-custom-board", first, started)
+            custom = json.loads(calls.read_text().splitlines()[-1])
+            old = [custom["pid"], custom["helper"]]
+            require(all(pid and Path(f"/proc/{pid}").exists() for pid in old),
+                    f"custom relay did not start and keep its helper: {custom}")
+            # Keep a handle to the fixture helper so a proof failure cannot leave it running.
+            helper = os.pidfd_open(custom["helper"])
+            try:
+                started = time.monotonic()
+                window.xdo("key", "ctrl+shift+o")
+                launcher(window, "connect-11-switch-custom", started)
+                started = time.monotonic()
+                ssh(window, SSH_QUOTED_SOCKET)
+                live(window, "connect-12-replaced-custom-board", second, started)
+                pids = relays(None, SSH_QUOTED_SOCKET, None, None, SSH_QUOTED_SOCKET)
+                require(pids[-2] == old[0], "custom relay fixture did not run as expected")
+                reaped(old)
+                window.quit()
+                reaped(pids)
+            finally:
+                try:
+                    signal.pidfd_send_signal(helper, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                finally:
+                    os.close(helper)
+        details.update(custom_relay_and_helper_reaped_before_replacement=True)
 
 
 ANSWER_CARDS = [

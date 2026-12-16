@@ -101,24 +101,66 @@ jobs:
         run: |
           ./packaging/package-windows.ps1 -Binary target/release/easl-desktop.exe -OutputDirectory dist
           Expand-Archive -LiteralPath "dist/$env:ARCHIVE" -DestinationPath package
-      - name: Smoke test the packaged CLI
+      - name: Smoke test the packaged Windows CLI
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $subsystems = @{
+              'easl-desktop.exe' = 'CUI'
+              'easl-desktop-launcher.exe' = 'GUI'
+          }
+          foreach ($file in $subsystems.Keys) {
+              $headers = llvm-readobj --file-header ".\package\$file" | Out-String
+              if ($LASTEXITCODE -ne 0 -or $headers -notmatch 'Machine: IMAGE_FILE_MACHINE_AMD64\b' -or
+                  $headers -notmatch "Subsystem: IMAGE_SUBSYSTEM_WINDOWS_$($subsystems[$file])\b") {
+                  throw "Unexpected PE headers for ${file}:`n$headers"
+              }
+          }
+          if ((Get-FileHash README.md).Hash -ne (Get-FileHash package/README.md).Hash) {
+              throw 'Packaged README.md differs from the source'
+          }
+
+          $PSNativeCommandUseErrorActionPreference = $false
+          $version = python -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])'
+          if ($LASTEXITCODE -ne 0) { throw 'Could not read the Cargo package version' }
+          $versionLine = '\Aeasl-desktop ' + [regex]::Escape($version) + '\r?\n\z'
+          $empty = '\A\z'
+          $cases = @(
+              @{ Flags = @('--invalid-smoke-option'); Status = 2; Out = $empty; Err = 'unknown option --invalid-smoke-option' }
+              @{ Flags = @('--reply', 'fixture.ndjson'); Status = 2; Out = $empty; Err = '--board is required with --reply' }
+              @{ Flags = @('--help'); Status = 0; Out = '(?s)\AUsage: easl-desktop\b.*--connect\b'; Err = $empty }
+              @{ Flags = @('--version'); Status = 0; Out = $versionLine; Err = $empty }
+              @{ Flags = @('-V'); Status = 0; Out = $versionLine; Err = $empty }
+          )
+          foreach ($case in $cases) {
+              $flags = $case.Flags
+              $global:LASTEXITCODE = 17
+              & .\package\easl-desktop.exe @flags
+              if ($LASTEXITCODE -ne $case.Status) {
+                  throw "Standalone easl-desktop $flags set LASTEXITCODE to $LASTEXITCODE, expected $($case.Status)"
+              }
+
+              $global:LASTEXITCODE = 17
+              & .\package\easl-desktop.exe @flags > smoke.stdout 2> smoke.stderr
+              if ($LASTEXITCODE -ne $case.Status) {
+                  throw "Redirected easl-desktop $flags set LASTEXITCODE to $LASTEXITCODE, expected $($case.Status)"
+              }
+              $stdout = [string](Get-Content -LiteralPath smoke.stdout -Raw)
+              $stderr = [string](Get-Content -LiteralPath smoke.stderr -Raw)
+              if ($stdout -cnotmatch $case.Out -or $stderr -cnotmatch $case.Err) {
+                  throw "Unexpected streams from easl-desktop $flags`nstdout: $stdout`nstderr: $stderr"
+              }
+          }
+      - name: Smoke test the packaged Unix CLI
+        if: runner.os != 'Windows'
         env:
           RUNNER_PLATFORM: ${{ runner.os }}
         run: |
-          python_cmd=python3
           binary=package/easl-desktop
-          case "$RUNNER_PLATFORM" in
-            macOS) binary=package/easl-desktop.app/Contents/MacOS/easl-desktop ;;
-            Windows)
-              binary=package/easl-desktop.exe
-              python_cmd=python
-              cmp README.md package/README.md
-              headers=$(llvm-readobj --file-header "$binary")
-              grep -Fq 'Machine: IMAGE_FILE_MACHINE_AMD64' <<<"$headers"
-              grep -Fq 'Subsystem: IMAGE_SUBSYSTEM_WINDOWS_GUI' <<<"$headers"
-              ;;
-          esac
-          version=$("$python_cmd" -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])' | tr -d '\r')
+          if [[ "$RUNNER_PLATFORM" == macOS ]]; then
+            binary=package/easl-desktop.app/Contents/MacOS/easl-desktop
+          fi
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
           help=$("$binary" --help)
           printf '%s\n' "$help"
           grep -Fq 'Usage: easl-desktop' <<<"$help"

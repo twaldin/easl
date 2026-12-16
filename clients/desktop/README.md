@@ -40,13 +40,13 @@ Open **Easl Desktop** from your app menu. The desktop session's `PATH` must incl
 
 ### Windows (x64)
 
-Extract `easl-desktop-windows-x64.zip` and double-click `easl-desktop.exe` in Explorer. No console window opens. The executable is not Authenticode-signed, so SmartScreen may ask you to confirm the launch.
+Extract `easl-desktop-windows-x64.zip` and keep both `.exe` files in the same folder. Double-click `easl-desktop-launcher.exe` in Explorer to open the viewer without a console window. The executables are not Authenticode-signed, so SmartScreen may ask you to confirm the launch.
 
-For CLI output, pipe the command in PowerShell so the shell waits for the GUI executable:
+In PowerShell, run `easl-desktop.exe` directly. PowerShell waits for the command and sets `$LASTEXITCODE`. No pipeline is needed.
 
 ```powershell
-.\easl-desktop.exe --help | Write-Output
-.\easl-desktop.exe --version | Write-Output
+.\easl-desktop.exe --help
+.\easl-desktop.exe --version
 ```
 
 ### Connect to a host
@@ -69,6 +69,8 @@ On Linux or macOS, the host's own socket is an absolute path to a private Unix s
 easl-desktop --socket /absolute/private/easl.sock
 ```
 
+On Linux and macOS, both `--socket` and automatic discovery apply the same checks. The final path component must be a socket, not a symlink, with no group or other permission bits. The socket file owner and the connected peer must both match the viewer's effective user ID. The viewer rejects other users' sockets even if the OS would allow the connection. Parent directory symlinks are allowed. Use trusted, stable parent directories so the path cannot change between the file check and the connection.
+
 On any platform, including Windows, `--ssh` reaches a host over SSH the way the Mac app opens remote boards. It runs the `ssh` on your `PATH` (OpenSSH; Windows 10 and 11 ship `ssh.exe`) and speaks to the host's socket through `nc -U -N` on the host, so the host needs OpenBSD netcat or another `nc` whose `-N` closes the socket when its input ends:
 
 ```sh
@@ -85,7 +87,9 @@ This runs `ssh -T -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=1
 
 The viewer splits `COMMAND` into words itself and never runs a shell. Whitespace separates words. Text in single quotes is literal. In double quotes, only `\"` and `\\` are escapes. A backslash anywhere else is literal, so Windows paths need no quotes unless they contain spaces. The first word, the program, cannot be empty, but later words can.
 
-A relay lives as long as its link. The viewer drains its stderr as it runs, so a chatty relay cannot stall, and keeps the end of it. When the link fails, the viewer stops the relay and waits for it to exit. Its error then names the relay's failing exit status, if the relay exited on its own, and the last line the relay wrote to stderr, such as ssh's reason for failing to connect. A relay the viewer leaves is killed, even one that would run on after its input ends. Pressing `r` starts a new relay only once the viewer has killed and reaped the old one, and pressing it again before then does nothing. Closing the window quits the viewer only once its relay is gone the same way. On Windows, a relay opens no console window. The first reply over a relay may take up to 20 s, to allow for ssh's connection and login.
+A relay lives as long as its link. The viewer drains stderr and keeps the end of it for diagnostics. If the link fails, the error includes the relay's exit status if it failed on its own, and the last line it wrote to stderr. The first reply over a relay may take up to 20 s to allow for SSH connection and login.
+
+When a link ends, the viewer stops its relay and waits for cleanup before switching hosts, retrying, or quitting. On Unix, relay processes must stay in the viewer-owned process group. Detached helpers are not supported. On Windows, the viewer owns the relay and its descendants in a Job Object that does not allow breakaway, and no relay console opens. The viewer leaves pre-existing SSH multiplexers alone.
 
 To view a saved snapshot, capture a host's `board.get` response as one newline-terminated API v2 reply to request ID `easl-viewer-board`. Pass `--reply FILE --board BOARD_ID`. This mode opens no connection launcher and does not read or save recent hosts.
 
@@ -207,7 +211,7 @@ Run the packaging script on the matching platform and architecture. Pass the bui
 packaging/package-linux.sh "${CARGO_TARGET_DIR:-$PWD/target}/release/easl-desktop" target/dist
 ```
 
-On Apple silicon, use `packaging/package-macos.sh` with the same arguments. The script needs Python 3.11 or newer to read the version from `Cargo.toml`. On Windows, run `.\packaging\package-windows.ps1 -Binary .\target\release\easl-desktop.exe -OutputDirectory .\target\dist` in PowerShell.
+On Apple silicon, use `packaging/package-macos.sh` with the same arguments. The script needs Python 3.11 or newer to read the version from `Cargo.toml`. On Windows, run `.\packaging\package-windows.ps1 -Binary .\target\release\easl-desktop.exe -OutputDirectory .\target\dist` in PowerShell. The script uses `rustc` to build the Explorer launcher.
 
 The `desktop` workflow builds, tests, and packages the app on all three platforms. The `Desktop release` workflow uses the same builds. It publishes on a `desktop-v*` tag push when the tag matches the version in `clients/desktop/Cargo.toml`. To stage a draft manually, leave the tag input blank. The workflow builds the selected ref and derives `desktop-v<VERSION>` from its Cargo version. To build an existing desktop tag instead, enter that tag. Manual runs leave the release as a draft unless you set `draft` to false.
 

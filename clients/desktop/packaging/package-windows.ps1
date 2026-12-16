@@ -10,10 +10,15 @@ $stage = Join-Path ([System.IO.Path]::GetTempPath()) "easl-desktop-$([guid]::New
 $null = New-Item -ItemType Directory -Path $stage
 try {
     $exe = Join-Path $stage 'easl-desktop.exe'
+    $launcher = Join-Path $stage 'easl-desktop-launcher.exe'
     $readme = Join-Path $stage 'README.md'
     Copy-Item -LiteralPath $Binary -Destination $exe
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot '../README.md') -Destination $readme
-    Compress-Archive -LiteralPath $exe, $readme -DestinationPath $archive -Force
+    rustc --edition=2024 -O -C target-feature=+crt-static (Join-Path $PSScriptRoot 'windows-launcher.rs') -o $launcher
+    if ($LASTEXITCODE -ne 0) {
+        throw "Building the Explorer launcher failed (rustc exit $LASTEXITCODE)"
+    }
+    Compress-Archive -LiteralPath $exe, $launcher, $readme -DestinationPath $archive -Force
 } finally {
     Remove-Item -LiteralPath $stage -Recurse -Force
 }

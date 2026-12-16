@@ -6,7 +6,7 @@ use super::{TransportError, io_error};
 use smol::{
     Timer, future,
     io::{AsyncRead, AsyncReadExt, AsyncWrite},
-    process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio},
+    process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
 };
 use std::{
     future::Future,
@@ -16,6 +16,17 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
+
+#[cfg(unix)]
+#[path = "relay/unix.rs"]
+mod unix;
+#[cfg(unix)]
+use unix::Scope;
+#[cfg(windows)]
+#[path = "relay/windows.rs"]
+mod windows;
+#[cfg(windows)]
+use windows::Scope;
 
 /// The host's socket unless `--host-socket` names another, in the remote `$HOME`.
 const HOST_SOCKET: &str = "~/.local/state/easl/easl.sock";
@@ -81,15 +92,21 @@ impl Relay {
         &self.args
     }
 
-    /// Runs `follow` over a new relay process, then ends and reaps the process, whatever the
-    /// outcome; dropping the future first kills it too. The relay's stderr is drained throughout,
-    /// so it can never stall on a full pipe. A failure names the relay's exit status, if it exited
-    /// by itself, and the last line it wrote to stderr.
+    /// Runs `follow` over a new relay, then kills its process group or job and waits for it to
+    /// empty. Dropping the future kills it too. Stderr is drained throughout; a failure names
+    /// the relay's exit status, if it exited by itself, and the last line it wrote to stderr.
     pub(super) async fn run<F>(&self, follow: impl FnOnce(Pipe) -> F) -> Result<(), TransportError>
     where
         F: Future<Output = Result<(), TransportError>>,
     {
-        let mut child = self.spawn().map_err(io_error("start relay"))?;
+        let mut command = std::process::Command::new(&self.program);
+        command.args(&self.args);
+        let (child, scope) = Scope::spawn(command).map_err(io_error("start relay"))?;
+        let mut running = RunningRelay {
+            process: Some((child, scope)),
+            killed: false,
+        };
+        let child = &mut running.process.as_mut().unwrap().0;
         let pipe = Pipe {
             stdout: child.stdout.take().expect("relay stdout is piped"),
             stdin: child.stdin.take().expect("relay stdin is piped"),
@@ -101,31 +118,29 @@ impl Relay {
             let result = follow(pipe).await;
             // A failed link gives a relay that ended it the time to exit and say why; one the
             // viewer left ends now.
-            let exited = match result {
-                Ok(()) => None,
-                Err(_) => {
-                    future::or(async { child.status().await.ok() }, async {
-                        Timer::after(GRACE).await;
-                        None
-                    })
-                    .await
-                }
+            let exited = if result.is_err() {
+                let (child, scope) = running.process.as_mut().unwrap();
+                future::or(async { scope.exited(child).await.is_ok() }, async {
+                    Timer::after(GRACE).await;
+                    false
+                })
+                .await
+            } else {
+                false
             };
-            if exited.is_none() {
-                let _ = child.kill();
-            }
-            let _ = child.status().await;
-            (result, exited)
+            let status = running.stop().await.map_err(io_error("stop relay"))?;
+            Ok::<_, TransportError>((result, exited.then_some(status)))
         };
-        let (result, exited) = future::or(stop, async {
+        let stopped = future::or(stop, async {
             drain(&mut stderr, &mut tail).await;
             future::pending().await
         })
         .await;
+        let (result, exited) = stopped?;
         let Err(source) = result else {
             return Ok(());
         };
-        // The rest of stderr, unless something the relay started still holds it open.
+        // A detached process can still hold stderr open even after the owned scope ended.
         future::or(drain(&mut stderr, &mut tail), async {
             Timer::after(GRACE).await;
         })
@@ -141,23 +156,52 @@ impl Relay {
             said,
         })
     }
+}
 
-    fn spawn(&self) -> io::Result<Child> {
-        let mut command = Command::new(&self.program);
-        command
-            .args(&self.args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        #[cfg(windows)]
-        {
-            use smol::process::windows::CommandExt;
-            // CREATE_NO_WINDOW: a console relay such as ssh.exe must not open a window of its own.
-            command.creation_flags(0x0800_0000);
-        }
-        command.spawn()
+fn spawn_piped(command: std::process::Command) -> io::Result<Child> {
+    Command::from(command)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+}
+
+struct RunningRelay {
+    process: Option<(Child, Scope)>,
+    killed: bool,
+}
+
+impl RunningRelay {
+    async fn stop(&mut self) -> io::Result<ExitStatus> {
+        let (child, scope) = self.process.as_mut().unwrap();
+        scope.kill()?;
+        self.killed = true;
+        let status = reap(child, scope).await?;
+        self.process = None;
+        Ok(status)
     }
+}
+
+impl Drop for RunningRelay {
+    fn drop(&mut self) {
+        if let Some((mut child, scope)) = self.process.take() {
+            if self.killed || scope.kill().is_ok() {
+                smol::spawn(async move {
+                    let _ = reap(&mut child, &scope).await;
+                })
+                .detach();
+            }
+        }
+    }
+}
+
+async fn reap(child: &mut Child, scope: &Scope) -> io::Result<ExitStatus> {
+    let status = child.status().await?;
+    while !scope.is_empty()? {
+        Timer::after(Duration::from_millis(10)).await;
+    }
+    Ok(status)
 }
 
 /// The relay's stdout and stdin as one stream.

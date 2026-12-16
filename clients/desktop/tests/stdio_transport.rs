@@ -77,6 +77,10 @@ const TESTS: &[(&str, fn(&TcpListener))] = &[
         a_new_link_waits_until_the_last_relay_is_reaped_however_late_it_exits,
     ),
     (
+        "switching_hosts_reaps_the_old_custom_relay_and_its_helper",
+        switching_hosts_reaps_the_old_custom_relay_and_its_helper,
+    ),
+    (
         "repeated_retries_start_one_replacement",
         repeated_retries_start_one_replacement,
     ),
@@ -144,6 +148,10 @@ const TESTS: &[(&str, fn(&TcpListener))] = &[
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "relay-helper") {
+        thread::sleep(Duration::from_secs(12));
+        return ExitCode::SUCCESS;
+    }
     if let Ok(host) = env::var(RELAY_HOST) {
         return relay(&host, args);
     }
@@ -185,7 +193,15 @@ fn main() -> ExitCode {
 /// more to stderr than a pipe holds. It exits 3 once the host hangs up.
 fn relay(host: &str, args: Vec<String>) -> ExitCode {
     let mut upstream = net::TcpStream::connect(host).unwrap();
-    let hello = json!({"pid": std::process::id(), "args": args});
+    let helper = args.iter().any(|arg| arg == "--with-helper").then(|| {
+        std::process::Command::new(env::current_exe().unwrap())
+            .arg("relay-helper")
+            .stdin(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+            .id()
+    });
+    let hello = json!({"pid": std::process::id(), "args": args, "helper": helper});
     writeln!(upstream, "{hello}").unwrap();
     if args.iter().any(|arg| arg == "--flood-stderr") {
         io::stderr().write_all(&vec![b'.'; 1 << 20]).unwrap();
@@ -233,6 +249,7 @@ struct Peer {
     wire: BufReader<TcpStream>,
     pid: u32,
     args: Vec<String>,
+    helper: Option<u32>,
 }
 
 impl Peer {
@@ -244,6 +261,7 @@ impl Peer {
             wire,
             pid: hello["pid"].as_u64().unwrap() as u32,
             args: serde_json::from_value(hello["args"].clone()).unwrap(),
+            helper: hello["helper"].as_u64().map(|pid| pid as u32),
         }
     }
 
@@ -594,6 +612,65 @@ fn a_new_link_waits_until_the_last_relay_is_reaped_however_late_it_exits(listene
         next_worker.await;
         peer.expect_gone().await;
     });
+}
+
+fn switching_hosts_reaps_the_old_custom_relay_and_its_helper(listener: &TcpListener) {
+    within_deadline(async {
+        let mut follower = follower(helper(&["--hold", "--with-helper"]));
+        let (updates, worker) = start(&mut follower);
+        let mut first = Peer::accept(listener).await;
+        first.load_host(&updates, 1).await;
+        let old = [first.pid, first.helper.unwrap()];
+        assert!(
+            old.iter().all(|&pid| !gone(pid)),
+            "fixture already exited: {old:?}"
+        );
+
+        drop(updates);
+        follower.set_link(Link::Relay(helper(&["--with-helper", "--hold"])));
+        let (updates, next) = start(&mut follower);
+        let mut second = Peer::accept(listener).await;
+        assert!(
+            old.iter().all(|&pid| gone(pid)),
+            "replacement started with old relay or helper: {old:?}"
+        );
+        second.load_host(&updates, 2).await;
+        let second = [second.pid, second.helper.unwrap()];
+        drop(updates);
+        follower.stopped().await;
+        assert!(
+            second.iter().all(|&pid| gone(pid)),
+            "quit left a relay or helper: {second:?}"
+        );
+        worker.await;
+        next.await;
+    });
+}
+
+#[cfg(unix)]
+fn gone(pid: u32) -> bool {
+    // SAFETY: signal zero only checks whether this process (including a zombie) exists.
+    (unsafe { libc::kill(pid as libc::pid_t, 0) }) == -1
+        && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+#[cfg(windows)]
+fn gone(pid: u32) -> bool {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0},
+        System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+    };
+    // SAFETY: this opens a non-inheritable handle, and zero timeout does not block.
+    unsafe {
+        let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if handle.is_null() {
+            return io::Error::last_os_error().raw_os_error()
+                == Some(ERROR_INVALID_PARAMETER as i32);
+        }
+        let exited = WaitForSingleObject(handle, 0) == WAIT_OBJECT_0;
+        CloseHandle(handle);
+        exited
+    }
 }
 
 /// R pressed again and again before the first replacement starts: every link it replaced before it

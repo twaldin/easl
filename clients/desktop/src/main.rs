@@ -1,8 +1,3 @@
-#![cfg_attr(
-    all(windows, not(debug_assertions), not(test)),
-    windows_subsystem = "windows"
-)]
-
 mod answering;
 mod clipboard;
 mod ink;
@@ -137,30 +132,6 @@ fn socket(_: OsString) -> Result<Source, String> {
     Err("--socket needs a Unix socket, which this platform lacks: use --ssh or --relay".into())
 }
 
-// Explorer launches without a console. CLI diagnostics preserve any inherited pipes or files.
-#[cfg(windows)]
-fn cli_console() {
-    use std::ffi::c_void;
-    type Handle = *mut c_void;
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn AttachConsole(process: u32) -> i32;
-        fn GetStdHandle(kind: u32) -> Handle;
-        fn SetStdHandle(kind: u32, handle: Handle) -> i32;
-    }
-    let kinds = [(-10i32) as u32, (-11i32) as u32, (-12i32) as u32];
-    let valid = |handle: Handle| !handle.is_null() && handle as isize != -1;
-    // SAFETY: the standard handles are borrowed, not closed, and GPUI has not started.
-    unsafe {
-        let handles = kinds.map(|kind| GetStdHandle(kind));
-        if (!valid(handles[1]) || !valid(handles[2])) && AttachConsole(u32::MAX) != 0 {
-            for (kind, handle) in kinds.into_iter().zip(handles).filter(|(_, h)| valid(*h)) {
-                SetStdHandle(kind, handle);
-            }
-        }
-    }
-}
-
 fn main() -> ExitCode {
     #[cfg(target_os = "macos")]
     if let Some(code) = clipboard::pasteboard_child() {
@@ -171,22 +142,16 @@ fn main() -> ExitCode {
         .peek()
         .is_some_and(|arg| arg == "--help" || arg == "-h")
     {
-        #[cfg(windows)]
-        cli_console();
         println!("{USAGE}");
         return ExitCode::SUCCESS;
     }
     if args.peek().is_some_and(|arg| arg == "-V" || arg == "--version") {
-        #[cfg(windows)]
-        cli_console();
         println!("easl-desktop {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
     let launch = match Launch::parse(args) {
         Ok(launch) => launch,
         Err(problem) => {
-            #[cfg(windows)]
-            cli_console();
             eprintln!("easl-desktop: {problem}\n{USAGE}");
             return ExitCode::from(2);
         }

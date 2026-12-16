@@ -24,9 +24,9 @@ const READ_LIMIT: u64 = MAX_REPLY_BYTES as u64 + 1;
 mod live;
 #[path = "relay.rs"]
 mod relay;
-pub use live::{Follower, Host, follow_board};
 #[cfg(unix)]
 pub use live::probe_local_socket;
+pub use live::{Follower, Host, follow_board};
 pub use relay::Relay;
 
 /// How the viewer reaches the host's API.
@@ -240,7 +240,7 @@ impl fmt::Display for TransportError {
             Self::Io { action, source } => write!(f, "{action}: {source}"),
             Self::Json(source) => write!(f, "invalid board.get JSON: {source}"),
             Self::InvalidSocket => {
-                f.write_str("live board requires an absolute, private Unix socket path")
+                f.write_str("live board requires an absolute, private Unix socket owned and served by the current user")
             }
             Self::InvalidBoard => f.write_str("live board id cannot be empty"),
             Self::InvalidReply(reason) => write!(f, "invalid board.get reply: {reason}"),
