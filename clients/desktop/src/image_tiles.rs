@@ -63,16 +63,17 @@ struct Entry {
     seen: u64,
     pending: Option<usize>,
     image: Option<(u32, Arc<RenderImage>)>,
-    negative: Option<&'static str>,
+    missing: bool,
     // The tier sizes are powers of two, so each size is also its own flag.
     original_tiers: u32,
+    unavailable_tiers: u32,
 }
 
 impl Entry {
     fn wants(&self, tier: u32) -> bool {
         self.pending.is_none()
-            && self.negative.is_none()
-            && (self.original_tiers & tier) == 0
+            && !self.missing
+            && ((self.original_tiers | self.unavailable_tiers) & tier) == 0
             && self.image.as_ref().is_none_or(|(cached, _)| *cached < tier)
     }
 
@@ -142,10 +143,12 @@ impl Cache {
         entry.seen = self.frame;
         let art = match &entry.image {
             Some((_, image)) => Art::Preview(Arc::clone(image)),
-            None => entry
-                .negative
-                .or((entry.original_tiers != 0).then_some("No image preview"))
-                .map_or(Art::Static, Art::Fallback),
+            None if entry.missing => Art::Fallback("Image file not found"),
+            None if (entry.unavailable_tiers & tier) != 0 => {
+                Art::Fallback("Image preview unavailable")
+            }
+            None if entry.original_tiers != 0 => Art::Fallback("No image preview"),
+            None => Art::Static,
         };
         (art, entry.wants(tier))
     }
@@ -206,8 +209,9 @@ impl Cache {
                     seen: self.frame,
                     pending: Some(slot),
                     image: None,
-                    negative: None,
+                    missing: false,
                     original_tiers: 0,
+                    unavailable_tiers: 0,
                 },
             );
         } else {
@@ -235,9 +239,9 @@ impl Cache {
             Err(PreviewError::Transport(TransportError::Server { code, .. }))
                 if code == "not_found" =>
             {
-                entry.negative = Some("Image file not found");
+                entry.missing = true;
             }
-            Err(_) => entry.negative = Some("Image preview unavailable"),
+            Err(_) => entry.unavailable_tiers |= tier,
         }
     }
 }

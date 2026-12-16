@@ -23,7 +23,8 @@ const ID: &str = "easl-viewer-image";
 // The daemon only sends a PNG smaller than its 4 MiB source limit.
 const MAX_PNG: usize = 4 * 1024 * 1024;
 const MAX_BASE64: usize = MAX_PNG.div_ceil(3) * 4;
-const MAX_LINE: usize = MAX_BASE64 + 16 * 1024;
+// swiftjson escapes each base64 slash as `\/`; reserve the worst case plus the envelope.
+const MAX_WIRE_LINE: usize = 2 * MAX_BASE64 + 16 * 1024;
 const MAX_SIDE: u32 = 2048;
 
 #[derive(Debug)]
@@ -92,7 +93,7 @@ pub async fn image_preview(
                 .await?
         }
     }
-    if line.len() > MAX_LINE {
+    if line.len() > MAX_WIRE_LINE {
         return Err(TransportError::ReplyTooLarge.into());
     }
     check_line(&line)?;
@@ -114,7 +115,7 @@ async fn exchange(
             .await
             .map_err(io_error("request image preview"))?;
         BufReader::new(stream)
-            .take(MAX_LINE as u64 + 1)
+            .take(MAX_WIRE_LINE as u64 + 1)
             .read_until(b'\n', line)
             .await
             .map_err(io_error("read image preview"))?;
@@ -251,15 +252,7 @@ mod tests {
     }
 
     #[test]
-    fn caps_encoded_decoded_and_pixel_sizes() {
-        assert!(matches!(
-            decode(result(1, &"A".repeat(MAX_BASE64 + 1)), "test", 64),
-            Err(PreviewError::Invalid("encoded preview is too large"))
-        ));
-        assert!(matches!(
-            decode(result(1, &"A".repeat(MAX_BASE64)), "test", 64),
-            Err(PreviewError::Invalid("decoded PNG is too large"))
-        ));
+    fn caps_pixel_sizes() {
         let large = encoded(MAX_SIDE + 1, &vec![0; (MAX_SIDE + 1) as usize * 4]);
         let source = STANDARD.encode(large);
         assert!(decode(result(1, &source), "test", MAX_SIDE).is_err());

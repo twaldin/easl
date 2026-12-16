@@ -97,6 +97,31 @@ fn original_only_blocks_its_tier_and_never_hides_a_preview() {
 }
 
 #[test]
+fn a_failed_large_tier_does_not_block_a_smaller_preview() {
+    let board = scene(vec![tile("image", "a.png", 1)]);
+    let object = board.object("image").unwrap();
+    let mut cache = Cache::default();
+    assert!(cache.admit(object, 0, 2048 * 2048 * 4, drop));
+    cache.finish(
+        "image",
+        2048,
+        Err(TransportError::ReplyTooLarge.into()),
+        drop,
+    );
+    assert!(matches!(
+        cache.observe(object, 2048),
+        (Art::Fallback("Image preview unavailable"), false)
+    ));
+    assert!(matches!(cache.observe(object, 1024), (Art::Static, true)));
+    assert!(cache.admit(object, 0, 1024 * 1024 * 4, drop));
+    let smaller = pixels(1024);
+    cache.finish("image", 1024, Ok(Some(smaller.clone())), drop);
+    assert!(
+        matches!(cache.observe(object, 2048), (Art::Preview(image), false) if Arc::ptr_eq(&image, &smaller))
+    );
+}
+
+#[test]
 fn byte_and_entry_caps_evict_oldest_offscreen_and_pin_visible() {
     let board = scene(
         (0..=CACHE_ENTRIES)
@@ -197,11 +222,12 @@ fn negative_cache_is_quiet_until_path_revision_deletion_or_opening_changes() {
     assert!(cache.observe(object, 128).1);
     assert!(cache.admit(object, 0, 128 * 128 * 4, drop));
     cache.finish("image", 128, Err(PreviewError::Invalid("PNG")), drop);
-    assert!(!cache.observe(object, 2048).1);
+    assert!(!cache.observe(object, 128).1);
 
     let revision = scene(vec![tile("image", "b.png", 2)]);
     let object = revision.object("image").unwrap();
     cache.sync(scope, 31, Some(&revision), discard);
+    assert!(cache.observe(object, 128).1);
     assert!(cache.admit(object, 1, 128 * 128 * 4, drop));
     let mut canceled = None;
     cache.sync(
@@ -279,7 +305,7 @@ fn a_closed_outcome_releases_its_slot_but_only_marks_a_current_job_unavailable()
         let outcome = images.jobs[0].as_ref().unwrap().outcome.clone();
         images.complete(0, &object.id, 128, smol::block_on(outcome.recv()), drop);
         assert!(images.begin());
-        let (art, wanted) = images.observe(object, 256);
+        let (art, wanted) = images.observe(object, 128);
         if invalidate {
             assert!(matches!(art, Art::Static) && wanted);
         } else {

@@ -2088,6 +2088,9 @@ mod previews {
     };
 
     const MAX_PIXELS: u32 = 128;
+    const PNG_LIMIT: usize = 4 * 1024 * 1024;
+    const BASE64_LIMIT: usize = PNG_LIMIT.div_ceil(3) * 4;
+    const ENVELOPE_LIMIT: usize = 16 * 1024;
     const RED: [u8; 4] = [255, 0, 0, 255];
     const BLUE: [u8; 4] = [0, 0, 255, 255];
     const GREEN: [u8; 4] = [0, 255, 0, 255];
@@ -2397,6 +2400,121 @@ mod previews {
             );
             drop(updates);
             worker.await;
+        });
+    }
+
+    #[test]
+    fn real_daemon_image_preview_accepts_a_near_limit_escaped_line() {
+        let daemon = Daemon::start();
+        let root = daemon.dir.0.join("large");
+        fs::create_dir(&root).unwrap();
+        let file = File::create(root.join("noise.png")).unwrap();
+        let mut noise = 1u32;
+        let source = RgbImage::from_fn(2049, 682, |_, y| {
+            if y == 0 {
+                return Rgb([255, 0, 0]);
+            }
+            noise ^= noise << 13;
+            noise ^= noise >> 17;
+            noise ^= noise << 5;
+            let [r, g, b, _] = noise.to_le_bytes();
+            Rgb([r, g, b])
+        });
+        PngEncoder::new_with_quality(&file, CompressionType::Fast, FilterType::NoFilter)
+            .write_image(&source, 2049, 682, ExtendedColorType::Rgb8)
+            .unwrap();
+        // easld sends a raster only if it is smaller than the source, even for a 1px downscale.
+        assert!(file.metadata().unwrap().len() <= PNG_LIMIT as u64);
+        file.set_len(PNG_LIMIT as u64).unwrap();
+
+        within_deadline(async {
+            let opened = daemon.rpc("board.open", json!({"root": root})).await;
+            let board = opened["board"].as_str().unwrap();
+            let snapshot = daemon.rpc("board.get", json!({"board": board})).await;
+            let opening = snapshot["opening"].as_str().unwrap();
+            let object = daemon.add_image(board, "noise.png").await;
+            let id = object["id"].as_str().unwrap();
+            let rev = object["rev"].as_u64().unwrap();
+
+            let stream = UnixStream::connect(&daemon.socket).await.unwrap();
+            let mut peer = Peer(BufReader::new(stream));
+            peer.send(
+                json!({"id": "easl-viewer-image", "method": "image.preview", "params": {
+                    "id": id, "board": board, "opening": opening, "rev": rev, "maxPixels": 2048,
+                }}),
+            )
+            .await;
+            let mut wire = String::new();
+            peer.0.read_line(&mut wire).await.unwrap();
+            let reply: Value = serde_json::from_str(&wire).unwrap();
+            let data = reply["result"]["data"].as_str().expect("daemon raster");
+            assert!(data.len() <= BASE64_LIMIT);
+            assert!(
+                wire.len() > BASE64_LIMIT + ENVELOPE_LIMIT,
+                "daemon wire line only {} bytes ({} bytes of base64)",
+                wire.len(),
+                data.len(),
+            );
+
+            let image = image_preview(
+                &Link::Socket(daemon.socket.clone()),
+                board,
+                opening,
+                id,
+                rev,
+                2048,
+                pending(),
+            )
+            .await
+            .unwrap_or_else(|err| panic!("escaped preview: {err}"))
+            .expect("decoded raster");
+            let size = image.size(0);
+            assert_eq!((size.width.0, size.height.0), (2048, 682));
+            assert_eq!(pixel(&image, 1024, 0), [0, 0, 255, 255]);
+        });
+    }
+
+    #[test]
+    fn socket_image_preview_rejects_oversized_base64_png_and_wire() {
+        let (_dir, path, listener) = listen();
+        within_deadline(async {
+            for (extra, reason) in [
+                (1, "encoded preview is too large"),
+                (0, "decoded PNG is too large"),
+            ] {
+                let link = Link::Socket(path.clone());
+                let client = image_preview(&link, BOARD, "opening", "obj_image", 1, 128, pending());
+                let server = async {
+                    let mut peer = Peer(BufReader::new(listener.accept().await.unwrap().0));
+                    let request = peer.read().await;
+                    peer.send(json!({"id": request["id"], "ok": true, "result": {
+                        "kind": "preview", "opening": "opening", "width": 1, "height": 1,
+                        "data": "A".repeat(BASE64_LIMIT + extra),
+                    }}))
+                    .await;
+                };
+                let (reply, ()) = future::zip(client, server).await;
+                assert!(matches!(reply, Err(PreviewError::Invalid(actual)) if actual == reason));
+            }
+
+            let link = Link::Socket(path);
+            let client = image_preview(&link, BOARD, "opening", "obj_image", 1, 128, pending());
+            let server = async {
+                let mut peer = Peer(BufReader::new(listener.accept().await.unwrap().0));
+                let request = peer.read().await;
+                let mut wire = serde_json::to_vec(
+                    &json!({"id": request["id"], "ok": true, "result": {"kind": "original"}}),
+                )
+                .unwrap();
+                wire.resize(2 * BASE64_LIMIT + ENVELOPE_LIMIT, b' ');
+                wire.push(b'\n');
+                peer.0.get_mut().write_all(&wire).await.unwrap();
+            };
+            let (reply, ()) = future::zip(client, server).await;
+            assert!(matches!(
+                reply,
+                Err(PreviewError::Transport(TransportError::ReplyTooLarge))
+            ));
         });
     }
 
