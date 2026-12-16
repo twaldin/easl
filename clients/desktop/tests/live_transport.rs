@@ -3024,9 +3024,11 @@ with socket.socket(socket.AF_UNIX) as stream:
                 let stream = peer.0.get_mut();
                 // Past 200 rows of 512 scalars, each escaped as six bytes.
                 for _ in 0..(200 * 512 * 6 / 8192 + 4) {
-                    stream.write_all(&chunk).await.unwrap();
+                    if stream.write_all(&chunk).await.is_err() {
+                        break;
+                    }
                 }
-                stream.write_all(b"\n").await.unwrap();
+                let _ = stream.write_all(b"\n").await;
             };
             let (reply, ()) = future::zip(client, server).await;
             assert!(matches!(reply, Err(PreviewError::Transport(TransportError::ReplyTooLarge))));

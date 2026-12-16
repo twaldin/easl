@@ -14426,9 +14426,9 @@ def prove_changes_tiles(box, viewer, easld, receipt, save):
                     f"changes-{mode}-legacy", viewer, *access, "--board", board, "--no-recent", env=env) as (proc, _):
                 window = Window(box, display, proc)
                 name = f"changes-{mode}-older-host-fallback"
-                frame(window, receipt, name, lambda image: changes_fallback_pixels(image, rect), started)
                 until("the refused read", proc, lambda: require(reads(board, ids) == dict(main=1, offscreen=0),
                                                                 f"{reads(board, ids)}"))
+                frame(window, receipt, name, lambda image: changes_fallback_pixels(image, rect), started)
                 quiet(proc)
                 with terminal_damage(window) as damage:
                     damage()
