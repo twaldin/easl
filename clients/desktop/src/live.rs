@@ -64,6 +64,102 @@ enum Follows<'a> {
     Host(BoardTarget, Receiver<Command>, &'a Receiver<Edit>),
 }
 
+#[cfg(unix)]
+async fn open_socket(
+    socket: &std::path::Path,
+    timeout: Duration,
+) -> Result<smol::net::unix::UnixStream, TransportError> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    // SAFETY: geteuid has no memory preconditions.
+    let uid = unsafe { libc::geteuid() };
+    if !socket.is_absolute() {
+        return Err(TransportError::InvalidSocket);
+    }
+    before_deadline(Instant::now() + timeout, "open board socket", async {
+        let metadata = smol::fs::symlink_metadata(socket)
+            .await
+            .map_err(io_error("inspect board socket"))?;
+        if !metadata.file_type().is_socket()
+            || metadata.uid() != uid
+            || metadata.mode() & 0o077 != 0
+        {
+            return Err(TransportError::InvalidSocket);
+        }
+        let stream = smol::net::unix::UnixStream::connect(socket)
+            .await
+            .map_err(io_error("connect to board socket"))?;
+        authenticate_peer(&stream, uid)?;
+        Ok(stream)
+    })
+    .await
+}
+
+#[cfg(unix)]
+fn authenticate_peer(socket: &impl std::os::fd::AsRawFd, uid: u32) -> Result<(), TransportError> {
+    let fd = socket.as_raw_fd();
+    #[cfg(target_os = "linux")]
+    let (status, peer_uid) = {
+        let mut cred = libc::ucred {
+            pid: 0,
+            uid: 0,
+            gid: 0,
+        };
+        let mut len = std::mem::size_of_val(&cred) as libc::socklen_t;
+        // SAFETY: cred and len are writable storage of the sizes SO_PEERCRED needs.
+        let status = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&mut cred as *mut libc::ucred).cast(),
+                &mut len,
+            )
+        };
+        (status, cred.uid)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let (status, peer_uid) = {
+        let (mut peer_uid, mut gid) = (0, 0);
+        // SAFETY: both outputs point to writable IDs and fd is borrowed from the socket.
+        let status = unsafe { libc::getpeereid(fd, &mut peer_uid, &mut gid) };
+        (status, peer_uid)
+    };
+    if status != 0 {
+        return Err(io_error("authenticate board socket peer")(
+            io::Error::last_os_error(),
+        ));
+    }
+    if peer_uid != uid {
+        return Err(TransportError::InvalidSocket);
+    }
+    Ok(())
+}
+
+#[cfg(all(unix, test))]
+mod socket_tests {
+    use super::*;
+    use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn authenticates_the_connected_unix_socket_peer() {
+        let (client, _server) = UnixStream::pair().unwrap();
+        // SAFETY: geteuid has no memory preconditions.
+        let uid = unsafe { libc::geteuid() };
+        assert!(authenticate_peer(&client, uid).is_ok());
+        assert!(matches!(
+            authenticate_peer(&client, uid ^ 1),
+            Err(TransportError::InvalidSocket)
+        ));
+    }
+}
+
+/// Checks and briefly connects to a private socket, without sending any API requests.
+#[cfg(unix)]
+pub async fn probe_local_socket(socket: &std::path::Path, timeout: Duration) -> bool {
+    open_socket(socket, timeout).await.is_ok()
+}
+
 async fn follow_link(
     link: &Link,
     follows: Follows<'_>,
@@ -90,28 +186,8 @@ async fn follow_link(
     match link {
         #[cfg(unix)]
         Link::Socket(socket) => {
-            use smol::net::unix::UnixStream;
-            use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-
-            if !socket.is_absolute() {
-                return Err(TransportError::InvalidSocket);
-            }
             future::or(cancel, async {
-                let stream =
-                    before_deadline(Instant::now() + RPC_TIMEOUT, "open board socket", async {
-                        let metadata = smol::fs::symlink_metadata(socket)
-                            .await
-                            .map_err(io_error("inspect board socket"))?;
-                        if !metadata.file_type().is_socket()
-                            || metadata.permissions().mode() & 0o077 != 0
-                        {
-                            return Err(TransportError::InvalidSocket);
-                        }
-                        UnixStream::connect(socket)
-                            .await
-                            .map_err(io_error("connect to board socket"))
-                    })
-                    .await?;
+                let stream = open_socket(socket, RPC_TIMEOUT).await?;
                 follow_stream(stream, follows, &updates, requests, RPC_TIMEOUT).await
             })
             .await
@@ -140,6 +216,11 @@ pub struct Follower {
 impl Follower {
     pub fn new(link: Link) -> Self {
         Self { link, last: None }
+    }
+
+    /// The next connection uses this host, but still waits for the old worker to be reaped.
+    pub fn set_link(&mut self, link: Link) {
+        self.link = link;
     }
 
     /// A new link, which follows `target` first: its updates, which end with
@@ -1327,4 +1408,91 @@ fn decode_alone(reply: Reply<'_>, board: &str) -> Result<bool, TransportError> {
         parse_object(reply.rpc_result(LIST_ID)?.get().as_bytes()).map_err(TransportError::Json)?;
     let mut open = boards.into_iter().filter(|listed| listed.open);
     Ok(open.next().is_some_and(|listed| listed.board.0 == board) && open.next().is_none())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Answer;
+    use serde_json::{Value, json};
+    use smol::Async;
+    use std::net::{Shutdown, TcpListener, TcpStream};
+
+    #[test]
+    fn an_answer_that_none_of_reaches_the_wire_is_unsent_not_unconfirmed() {
+        const BOARD: &str = "brd_live";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let shutdown = client.try_clone().unwrap();
+        let mut peer = BufReader::new(Async::new(listener.accept().unwrap().0).unwrap());
+        let client = Async::new(client).unwrap();
+        let (updates, scenes) = smol::channel::bounded(4);
+        let (answers, requests) = answer_channel();
+        smol::block_on(future::or(
+            async {
+                let worker = smol::spawn(async move {
+                    follow_stream(
+                        client,
+                        Follows::Board(BOARD),
+                        &updates,
+                        requests,
+                        RPC_TIMEOUT,
+                    )
+                    .await
+                });
+                let snapshot = json!({
+                    "board": BOARD, "root": "/fixture", "revision": 5, "objects": [{
+                        "id": "obj_a", "type": "question", "rev": 3, "z": 1,
+                        "frame": {"x": 0, "y": 0, "w": 460, "h": 244},
+                        "props": {"question": "Ship it?", "status": "open",
+                                  "options": [{"id": "now", "label": "Ship now"}]}
+                    }]
+                });
+                let mut line = String::new();
+                for (id, result) in [(SUBSCRIBE_ID, json!({})), (REQUEST_ID, snapshot)] {
+                    line.clear();
+                    peer.read_line(&mut line).await.unwrap();
+                    assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["id"], id);
+                    let reply = json!({"id": id, "ok": true, "result": result});
+                    peer.get_mut()
+                        .write_all(format!("{reply}\n").as_bytes())
+                        .await
+                        .unwrap();
+                }
+                let BoardUpdate::Sample(scene) = scenes.recv().await.unwrap() else {
+                    panic!("expected a board snapshot");
+                };
+                assert_eq!(scene.asks[0].id, "obj_a");
+
+                // Shut down the sender, not the peer's read side: the first write must fail
+                // while the link can still read. No EOF can win the race with submission.
+                shutdown.shutdown(Shutdown::Write).unwrap();
+                let attempt = answers
+                    .submit(Answer {
+                        ask: "obj_a".into(),
+                        rev: 3,
+                        option: Some("now".into()),
+                        note: None,
+                        epoch: scene.epoch,
+                    })
+                    .await;
+                assert!(
+                    matches!(attempt, Err(TransportError::Unsent)),
+                    "{attempt:?}"
+                );
+                assert!(matches!(
+                    worker.await,
+                    Err(TransportError::Io {
+                        action: "object.update",
+                        ..
+                    })
+                ));
+                assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+            },
+            async {
+                Timer::after(Duration::from_secs(3)).await;
+                panic!("live transport did not complete the scripted exchange");
+            },
+        ));
+    }
 }

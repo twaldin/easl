@@ -1104,7 +1104,9 @@ impl NoteEditor {
 impl Viewer {
     /// The field that has the keys, if one does, and what an input method composes in it.
     fn typing_field(&self) -> Option<(&TextInput, &Composition)> {
-        if let Some(editor) = &self.editor {
+        if let Some(sheet) = &self.connection.sheet {
+            sheet.input()
+        } else if let Some(editor) = &self.editor {
             Some((editor.active(), &editor.composition))
         } else if let Some(switcher) = &self.switcher {
             Some((switcher.filter(), switcher.composition()))
@@ -1127,7 +1129,9 @@ impl Viewer {
     /// The input method stopped composing in a dialog's field, or in an answer's note: what it
     /// composed stays if `accept`, or else goes. Returns whether what shows changed.
     fn uncompose(&mut self, accept: bool) -> bool {
-        if self.switcher.is_some() {
+        if let Some(sheet) = &mut self.connection.sheet {
+            sheet.uncompose(accept)
+        } else if self.switcher.is_some() {
             self.switcher_uncompose(accept)
         } else if self.find.is_some() {
             self.find_uncompose(accept)
@@ -1144,7 +1148,9 @@ impl Viewer {
 
 impl EntityInputHandler for Viewer {
     fn accepts_text_input(&self, _: &mut Window, _: &mut Context<Self>) -> bool {
-        if let Some(editor) = &self.editor {
+        if let Some(sheet) = &self.connection.sheet {
+            sheet.input().is_some()
+        } else if let Some(editor) = &self.editor {
             editor.whole && !self.edits.saving()
         } else {
             self.switcher.is_some()
@@ -1230,6 +1236,8 @@ impl EntityInputHandler for Viewer {
             // What a dead key composed goes, as the editor's does, and the field keeps what it
             // selects for the chord.
             self.uncompose(false)
+        } else if let Some(sheet) = &mut self.connection.sheet {
+            sheet.type_text(range, text)
         } else if self.switcher.is_some() {
             self.switcher_text(range, text)
         } else if self.find.is_some() {
@@ -1257,6 +1265,8 @@ impl EntityInputHandler for Viewer {
     ) {
         let changed = if let Some(editor) = self.editor.as_mut() {
             !self.edits.saving() && editor.whole && editor.mark(range, text, selected)
+        } else if let Some(sheet) = &mut self.connection.sheet {
+            sheet.compose(range, text, selected)
         } else if self.switcher.is_some() {
             self.switcher_compose(range, text, selected)
         } else if self.find.is_some() {
@@ -1750,6 +1760,7 @@ impl Viewer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::text_input::test_chords::{SELECT_TO_END, SELECT_TO_START, TEXT_START};
     use serde_json::{Value, json};
 
     const FIRST: View = (1, 7);
@@ -1815,6 +1826,7 @@ mod tests {
             let launch = crate::Launch {
                 source: crate::Source::Reply(Default::default()),
                 board: Some("brd_notes".into()),
+                no_recent: true,
             };
             let window = cx
                 .open_window(gpui::WindowOptions::default(), |window, cx| {
@@ -3822,9 +3834,9 @@ mod tests {
         let board = scene(vec![note(3, None, &full)]);
         for order in orders(2) {
             let mut editor = edit(&board);
-            press(&mut editor, &["ctrl-home", "shift-right"]);
+            press(&mut editor, &[TEXT_START, "shift-right"]);
             let first = editor.paste();
-            press(&mut editor, &["ctrl-shift-end"]);
+            press(&mut editor, &[SELECT_TO_END]);
             let second = editor.paste();
             assert!(editor.defer_save());
             for index in &order {
@@ -3844,7 +3856,7 @@ mod tests {
         for order in orders(2) {
             let mut editor = edit(&board);
             let first = editor.paste();
-            press(&mut editor, &["shift-left", "backspace", "ctrl-shift-home"]);
+            press(&mut editor, &["shift-left", "backspace", SELECT_TO_START]);
             let second = editor.paste();
             assert!(editor.defer_save());
             for index in &order {
@@ -3916,7 +3928,7 @@ mod tests {
             let mut editor = edit(&board);
             let paste = editor.paste();
             assert!(editor.defer_save());
-            press(&mut editor, &["ctrl-home", "right", "left", "backspace"]);
+            press(&mut editor, &[TEXT_START, "right", "left", "backspace"]);
             assert!(
                 !editor.paste_save_ready(),
                 "{text}: the Save waits for the paste"
@@ -3941,7 +3953,7 @@ mod tests {
     fn an_erase_that_showed_something_erased_but_erases_nothing_leaves_the_save_to_go() {
         let board = scene(vec![note(3, None, "abc")]);
         let mut editor = edit(&board);
-        press(&mut editor, &["ctrl-home"]);
+        press(&mut editor, &[TEXT_START]);
         let paste = editor.paste();
         assert!(editor.defer_save());
         press(&mut editor, &["home", "left", "end", "left", "backspace"]);
@@ -3955,7 +3967,7 @@ mod tests {
         ));
         for (to, key, pasted, ends) in [
             ("end", "backspace", "XY", "abcX"),
-            ("ctrl-home", "delete", "X", "Xbc"),
+            (TEXT_START, "delete", "X", "Xbc"),
         ] {
             let mut editor = edit(&board);
             press(&mut editor, &[to]);
@@ -3985,7 +3997,7 @@ mod tests {
     #[test]
     fn an_erase_before_the_last_save_is_part_of_the_draft_that_it_saves() {
         let board = scene(vec![]);
-        for after in [&["ctrl-home", "right", "left", "backspace"][..], &[]] {
+        for after in [&[TEXT_START, "right", "left", "backspace"][..], &[]] {
             let mut editor = NoteEditor::create([0., 0.]);
             editor.commit_text(None, "T");
             press(&mut editor, &["tab"]);

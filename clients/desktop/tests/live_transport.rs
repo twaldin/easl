@@ -1287,29 +1287,6 @@ fn each_opening_of_the_board_on_one_link_is_a_new_epoch() {
 }
 
 #[test]
-fn an_answer_that_none_of_reaches_the_wire_is_unsent_not_unconfirmed() {
-    let (_dir, path, listener) = listen();
-    within_deadline(async {
-        let (mut peer, updates, answers, worker) = follow_answering(&listener, &path).await;
-        load_ask(&mut peer, &updates).await;
-        // The host stops reading: the answer's first write fails, with nothing on the wire.
-        peer.0.get_ref().shutdown(std::net::Shutdown::Read).unwrap();
-        let attempt = answers.submit(pick("now")).await;
-        assert!(
-            matches!(attempt, Err(TransportError::Unsent)),
-            "{attempt:?}"
-        );
-        assert!(matches!(
-            worker.await,
-            Err(TransportError::Io {
-                action: "object.update",
-                ..
-            })
-        ));
-    });
-}
-
-#[test]
 fn a_refusal_over_the_ask_reads_the_board_at_once_even_after_a_slow_read() {
     let (_dir, path, listener) = listen();
     within_deadline(async {

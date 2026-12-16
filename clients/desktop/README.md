@@ -10,23 +10,66 @@ A malformed response or one over 32 MiB stops updates rather than displaying a p
 
 `board.list`, `events.subscribe`, `board.get`, and the note editor's `object.get` do not modify the host's boards. The viewer writes only when you release a move, resize, or drawing, save a note, a group's title, or a shape's text, delete objects, group or ungroup objects, ask to undo or redo, or confirm an ask answer. Text you write with the Text tool stays local until you save it. Browsing, switching, and selecting send no writes.
 
-## Build and open
+## Install and launch
 
-From `clients/desktop`, build with Rust 1.100.0:
+Download your platform's archive from a [`desktop-v*` release](https://github.com/twaldin/easl/releases). Compare the archive's SHA-256 with its line in `SHA256SUMS.txt` before opening it. Use `shasum -a 256 FILE` on macOS, `sha256sum FILE` on Linux, or `Get-FileHash FILE -Algorithm SHA256` in PowerShell.
+
+### macOS (Apple silicon)
+
+Unzip `easl-desktop-macos-arm64.zip`, move `easl-desktop.app` to Applications, and open it in Finder. The bundle has an ad-hoc signature, not a Developer ID signature or notarization. Gatekeeper may block the download. If you have verified the archive and trust its source, try to open it, then use **Open Anyway** in **System Settings → Privacy & Security** if macOS offers it.
+
+To use the CLI, run `/Applications/easl-desktop.app/Contents/MacOS/easl-desktop --help` in Terminal.
+
+### Linux (x64)
+
+Use Ubuntu 24.04 or a compatible distribution with X11 or Wayland and a working Vulkan driver. On Ubuntu, install the runtime libraries if they are missing:
 
 ```sh
-cargo build --locked --release -j 4
+sudo apt install libfontconfig1 libxkbcommon-x11-0 libxcb1 libwayland-client0 libwayland-cursor0 libvulkan1
 ```
 
-On Linux, `.cargo/config.toml` loads fontconfig at run time (`RUST_FONTCONFIG_DLOPEN`), so the build needs neither `pkg-config` nor fontconfig's headers. It still links GPUI's X11 and Wayland libraries: on Debian or Ubuntu, install `libxkbcommon-x11-dev libxcb1-dev libwayland-dev libvulkan-dev`.
+From the download directory, extract the archive and install the binary and desktop entry:
 
-Pass one way to reach the host that owns the boards, not an app that displays them in remote tabs. `--board BOARD_ID` starts on that board. Omit it to start on the first open local board in the host's list. If none are open, the viewer shows **No open boards**; press `b` to list again or `r` to retry startup. A saved `--reply` still requires `--board`. The viewer never looks up a socket or board in your environment.
+```sh
+tar -xzf easl-desktop-linux-x64.tar.gz
+install -Dm755 easl-desktop "$HOME/.local/bin/easl-desktop"
+install -Dm644 easl-desktop.desktop "${XDG_DATA_HOME:-$HOME/.local/share}/applications/easl-desktop.desktop"
+```
+
+Open **Easl Desktop** from your app menu. The desktop session's `PATH` must include `~/.local/bin`. In a default Ubuntu session, sign out and back in if you just created that directory. If the session does not use `~/.local/bin`, install the binary with `sudo install -Dm755 easl-desktop /usr/local/bin/easl-desktop` instead.
+
+### Windows (x64)
+
+Extract `easl-desktop-windows-x64.zip` and keep both `.exe` files in the same folder. Double-click `easl-desktop-launcher.exe` in Explorer to open the viewer without a console window. The executables are not Authenticode-signed, so SmartScreen may ask you to confirm the launch.
+
+In PowerShell, run `easl-desktop.exe` directly. PowerShell waits for the command and sets `$LASTEXITCODE`. No pipeline is needed.
+
+```powershell
+.\easl-desktop.exe --help
+.\easl-desktop.exe --version
+```
+
+### Connect to a host
+
+Open the app without flags to use a running local `easld` or open **Connect to Host**. On Unix, the viewer tries `$EASL_SOCKET` first when it names a private, connectable socket. The default is `~/Library/Application Support/Easl/easl.sock` on macOS or `${XDG_STATE_HOME:-$HOME/.local/state}/easl/easl.sock` on Linux. If neither is usable, or on Windows, the app opens **Connect to Host**.
+
+Choose the detected local socket on Unix, enter an SSH target and optional host socket path, or enter a custom relay command. To switch hosts, click the host in the footer or press Ctrl+Shift+O (Cmd+Shift+O on macOS). Pass `--connect` to show the launcher at startup even if a local host is ready.
+
+Use Tab and Shift+Tab to move between controls, ↑/↓ to move through recent hosts, and Enter to activate or connect. Esc dismisses Switch Host or closes the unlinked launcher.
+
+The launcher keeps up to 12 recent hosts. It saves connection metadata, but never saves a custom relay command. You must re-enter the command when reopening a recent relay. The default file is `~/.config/easl-desktop/recent.json` on Linux (or under `$XDG_CONFIG_HOME`), `~/Library/Application Support/EaslDesktop/recent.json` on macOS, or `%APPDATA%\EaslDesktop\recent.json` on Windows. Set `EASL_DESKTOP_CONFIG_DIR` to an absolute directory to override it. Set it to an empty value or pass `--no-recent` to skip reading and saving recent hosts.
+
+### Pass a host on the command line
+
+Pass one way to reach the host that owns the boards, not an app that displays them in remote tabs. Explicit host flags skip automatic socket discovery. `--board BOARD_ID` starts on that board. Omit it to start on the first open local board in the host's list. If none are open, the viewer shows **No open boards**. Press `b` to list again or `r` to retry startup.
 
 On Linux or macOS, the host's own socket is an absolute path to a private Unix socket:
 
 ```sh
-./target/release/easl-desktop --socket /absolute/private/easl.sock
+easl-desktop --socket /absolute/private/easl.sock
 ```
+
+On Linux and macOS, both `--socket` and automatic discovery apply the same checks. The final path component must be a socket, not a symlink, with no group or other permission bits. The socket file owner and the connected peer must both match the viewer's effective user ID. The viewer rejects other users' sockets even if the OS would allow the connection. Parent directory symlinks are allowed. Use trusted, stable parent directories so the path cannot change between the file check and the connection.
 
 On any platform, including Windows, `--ssh` reaches a host over SSH the way the Mac app opens remote boards. It runs the `ssh` on your `PATH` (OpenSSH; Windows 10 and 11 ship `ssh.exe`) and speaks to the host's socket through `nc -U -N` on the host, so the host needs OpenBSD netcat or another `nc` whose `-N` closes the socket when its input ends:
 
@@ -38,13 +81,19 @@ This runs `ssh -T -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=1
 
 `--relay COMMAND` runs any other command whose stdin and stdout are the host's socket, for example a host in WSL2 on the same Windows PC:
 
-```sh
-easl-desktop.exe --relay "wsl.exe -e nc -U -N /home/you/.local/state/easl/easl.sock" --board brd_EXAMPLE
+```powershell
+.\easl-desktop.exe --relay "wsl.exe -e nc -U -N /home/you/.local/state/easl/easl.sock" --board brd_EXAMPLE
 ```
 
 The viewer splits `COMMAND` into words itself and never runs a shell. Whitespace separates words. Text in single quotes is literal. In double quotes, only `\"` and `\\` are escapes. A backslash anywhere else is literal, so Windows paths need no quotes unless they contain spaces. The first word, the program, cannot be empty, but later words can.
 
-A relay lives as long as its link. The viewer drains its stderr as it runs, so a chatty relay cannot stall, and keeps the end of it. When the link fails, the viewer stops the relay and waits for it to exit. Its error then names the relay's failing exit status, if the relay exited on its own, and the last line the relay wrote to stderr, such as ssh's reason for failing to connect. A relay the viewer leaves is killed, even one that would run on after its input ends. Pressing `r` starts a new relay only once the viewer has killed and reaped the old one, and pressing it again before then does nothing. Closing the window quits the viewer only once its relay is gone the same way. On Windows, a relay opens no console window. The first reply over a relay may take up to 20 s, to allow for ssh's connection and login.
+A relay lives as long as its link. The viewer drains stderr and keeps the end of it for diagnostics. If the link fails, the error includes the relay's exit status if it failed on its own, and the last line it wrote to stderr. The first reply over a relay may take up to 20 s to allow for SSH connection and login.
+
+When a link ends, the viewer stops its relay and waits for cleanup before switching hosts, retrying, or quitting. On Unix, relay processes must stay in the viewer-owned process group. Detached helpers are not supported. On Windows, the viewer owns the relay and its descendants in a Job Object that does not allow breakaway, and no relay console opens. The viewer leaves pre-existing SSH multiplexers alone.
+
+To view a saved snapshot, capture a host's `board.get` response as one newline-terminated API v2 reply to request ID `easl-viewer-board`. Pass `--reply FILE --board BOARD_ID`. This mode opens no connection launcher and does not read or save recent hosts.
+
+## View and edit a board
 
 The window fits the snapshot on open. Press Home to fit it again. Fit can zoom below 10% for wide boards. Click to select a preview, or press Escape to clear selection. Scroll, hold Space and drag, or use the arrow keys to pan. Hold Ctrl (Command on macOS) while scrolling to zoom around the pointer. Press `1`, `2`, `3`, or `4` for 10%, 25%, 50%, or 100%, or `q` to close the window. The board draws shapes and arrows as previews: a rectangle or an ellipse with its fill and its text, a text shape, an ink stroke, and an arrow's route with its head and its caption on a chip. Their lines, heads, chips, fills, and text are all palette grays. Only a selection ring is an accent. The wire gives an arrow its ends, its route style, and the bounds of the route the host drew, not the route's points, so the viewer routes each arrow as the host does. A straight or `orthogonal` arrow leaves a free point where it is, an end bound to a code tile's `lines` on the tile's left or right edge at that line's row, and any other end on the side of its object that faces the other end. An `orthogonal` arrow jogs once halfway between its ends. Arrows between the same two objects ask for 20 px between them, as the host's do, counting the `avoid` arrows among them: their ends move that far apart along those sides, and their jogs across. An end stays a few pixels inside its side's corners, so on a side too short for that, such as a 6 px tall tile's, the arrows share their ends, as on the host. Where that route does not fit its bounds, the host knew what the snapshot does not say, such as the row of a line in a file the viewer does not read. Each end then moves to the nearer of a pair of opposite corners of the bounds, and a free point stays where it is. An `avoid` arrow ends on the sides and ports the host picks. The viewer searches a grid around the tiles, text, and filled shapes in the arrow's way, with the host's costs for length, for turns, and for sides that face away from the other end or against the flow of the arrow's group or the board, and spreads arrows that end on one side along it, 20 px apart or closer on a short side. Then, as the host does, it searches again between each arrow's ports. It draws the route that search finds for the arrow alone, moved inside its bounds, without the room the host makes between arrows that cross or run together. Where the host routed an arrow around others, it can pass a tile on the side the viewer's route does not, leave by another side, or turn before its stub, so moving the route inside its bounds can run it through a tile or leave its ends outside them. A moved route that reaches every side of its bounds, as the host's route does, and runs through no tile stays. For any other, the viewer searches again inside the bounds, out of every tile and the room the host leaves around it, else out of every tile: first between the arrow's own ports, then between the ports on the bounds' edges that the host's route could have, and last through the tiles the host lets the arrow cross, those that hold the middle of one of its ends or lie inside one, crossing as few of them as it can besides those that hold its ports. A port is 6 px off its tile, and a search leaves or enters it at its stub, 12 px further out, or, where the stub lies in a tile, at the point 10 px out from the port, where the host's route can turn once the host moves routes apart. These searches use only the ports whose leg, from the port to where the search leaves or enters it, runs through no tile the search keeps out of, and use the others only where none of those finds a route through no tile. Of the routes these searches find, it draws the one through the fewest tiles it may not cross, then the fewest it may, then the one that leaves the fewest sides of the bounds unreached, and stops at the first through no tile that reaches them all. A route inside the bounds through fewer tiles can exist that these searches do not find. Only where no search fits the bounds does the route stay as first found. On a board too big for the host to search, an `avoid` arrow is orthogonal, as on the host, and where the edges of the board's tiles, text, and filled shapes alone make the grid too big, the viewer finds that before it reads any group's members and does no other routing work. As on the host, an arrow with an end that is malformed, or bound to an object that is gone or archived, draws nothing. The wire has no diamond or line shape: an unknown shape kind is drawn as its bounds, and an arrow's `color` is ignored. An arrow shows its head from 25% and its caption, its label or else its relation, from 50%. The caption's chip sits on the middle of the arrow's longest segment or, where it would cover the head or the tail there, beside it, as on the host. A rectangle's or an ellipse's text shows from 50%. A text shape's text wraps at its frame's width and shows while its font, 20 px times its `textSize` times the zoom, is at least 8 px. It shows only the whole lines its frame holds, so a frame shorter than a line shows none. An ink stroke is a dot at its first point wherever all its points lie within half a screen pixel of that one, as a stroke of one point always does: `[[1,1],[1.2,1.1]]` is a dot at 100%. It is a dot even in a frame under 3 × 3 px on screen, where any other stroke shows only its bounds. A stroke's line runs through those of its points that keep the rest within a quarter of a screen pixel of it, picked once for each halving of the zoom. Ink is drawn in images of 128 × 128 of the display's pixels, each holding all the ink of one layer that reaches its square of the board, the part the window does not show yet included, so no ink image is larger than that, however long the stroke, and a pan that shows more of a square shows all of its ink. An image is drawn over the first frames that show its square of a snapshot at a zoom and a display scale, shown once all of its ink is drawn, kept while frames show it, and freed in the first frame that does not, so a pan moves images rather than drawing ink again, and the viewer holds about as much ink as the screen shows. A frame stops drawing ink once its work crosses 512 Ki pixels' worth: each image it starts counts its 16,384 pixels, and each line or dot the pixels it reaches. A stroke picks the points its line runs through at a zoom only when an image first draws it there, and each point that measures counts toward the same work. 512 Ki is a threshold, not a cap: a frame starts no image, line, dot, or pick once its work reaches it, but finishes the one that crosses it, so a frame can end past it, and then asks for another frame for the rest. So a frame starts at most 32 images, a square that holds more ink than that takes several frames, and after a zoom a screen crowded with ink fills in across frames, as many as its ink takes, each drawing little more than that threshold however much ink one square holds. Which squares a layer's strokes reach is found once for each view of whole squares: at once for a layer whose strokes all lie inside a box of squares off the view, with no grid of squares for one whose strokes reach none of the view's, and for any other in time that grows with its strokes and the squares round those they reach in the view, but not with how many squares each stroke reaches. So a pan past thousands of layers off screen does little work for each, and a frame that shows the same squares as the one before finds none of them again. Strokes share a layer unless anything else the board draws between them, an arrow's head and caption included, reaches the later one, which then starts a layer, so each stroke shows over what the board draws before it and under what it draws after, however many layers that takes. Strokes that nothing else reaches between them share one layer, however many there are. A stroke that a tile or a group drawn after it hides whole is in no layer, so a stack of notes over ink draws only the ink on top: one of the 64 tiles and groups drawn nearest after the stroke must paint over all that the stroke paints, everywhere 1 px or more inside its edge, rounded corners included. Selection never takes keyboard input away from the canvas. Shortcuts ignore Ctrl, Alt, Command (Super on Linux), and Shift chords except Shift+`n` and the canvas shortcuts below. If your layout needs Shift to type a shortcut character, GPUI counts it as part of the character, not a chord. For example, Shift can type `1`–`4` on French AZERTY.
 
@@ -144,7 +193,27 @@ After any of these, the answer stays as it was, and Enter sends it again, once r
 
 An ask leaves the drawer once the host answers, cancels, expires, or archives it. The highlight stays on the same ask across updates while that ask remains open. If the highlighted ask leaves, the highlight stays on the same row, or moves to the last row when the list gets shorter. The list comes from the same snapshot as the canvas, so it stays while the view is stale and updates with the next live snapshot or retry.
 
-The Linux build enables GPUI's X11 and Wayland backends. The macOS build uses font-kit and runtime Metal shaders. Windows uses GPUI's native Direct3D renderer. Build it on Windows with Visual Studio 2022's MSVC tools and the Windows SDK, whose `fxc.exe` GPUI finds through the registry, `PATH`, or `GPUI_FXC_PATH`. It cannot be cross-compiled from Linux. Add `RUSTFLAGS="-C target-feature=+crt-static"` to link the C runtime statically, so the `.exe` runs without the Visual C++ redistributable. The `desktop` workflow (`.github/workflows/desktop.yml`) builds and tests the viewer on `windows-2025` and `ubuntu-24.04` and uploads both binaries as artifacts. On Windows, reach a host with `--ssh` or `--relay`, since `--socket` needs Unix sockets. To inspect a saved snapshot instead, capture a host's `board.get` response as one newline-terminated API v2 reply to request ID `easl-viewer-board`, then pass the file with `--reply FILE --board BOARD_ID`.
+## Build and package locally
+
+From `clients/desktop`, build with Rust 1.100.0:
+
+```sh
+cargo build --locked --release -j 4
+```
+
+On Debian or Ubuntu, install `libxkbcommon-x11-dev libxcb1-dev libwayland-dev libvulkan-dev` for the build. The Linux build supports X11 and Wayland and loads fontconfig at runtime. It needs neither `pkg-config` nor fontconfig's headers.
+
+The macOS build uses font-kit and runtime Metal shaders. The Windows build needs Microsoft's MSVC tools and the Windows SDK for GPUI's Direct3D renderer. GPUI finds the SDK's `fxc.exe` through the registry, `PATH`, or `GPUI_FXC_PATH`. Build on Windows, not from Linux. In PowerShell, set `$env:RUSTFLAGS = '-C target-feature=+crt-static'` before building to make the `.exe` run without the Visual C++ redistributable.
+
+Run the packaging script on the matching platform and architecture. Pass the built executable and a directory for the archive. For example, on Linux:
+
+```sh
+packaging/package-linux.sh "${CARGO_TARGET_DIR:-$PWD/target}/release/easl-desktop" target/dist
+```
+
+On Apple silicon, use `packaging/package-macos.sh` with the same arguments. The script needs Python 3.11 or newer to read the version from `Cargo.toml`. On Windows, run `.\packaging\package-windows.ps1 -Binary .\target\release\easl-desktop.exe -OutputDirectory .\target\dist` in PowerShell. The script uses `rustc` to build the Explorer launcher.
+
+The `desktop` workflow builds, tests, and packages the app on all three platforms. The `Desktop release` workflow uses the same builds. It publishes on a `desktop-v*` tag push when the tag matches the version in `clients/desktop/Cargo.toml`. To stage a draft manually, leave the tag input blank. The workflow builds the selected ref and derives `desktop-v<VERSION>` from its Cargo version. To build an existing desktop tag instead, enter that tag. Manual runs leave the release as a draft unless you set `draft` to false.
 
 ## Verify in private
 
@@ -186,6 +255,8 @@ The X11 clipboard probes also check the ownership timestamp, a refused read for 
 Add `--multiselect` to replay marquee selection, Shift-click, batch moves and deletes, and group and ungroup on a private `easld`. The replay captures selection rings and checks the exact writes and host snapshots through undo and redo. It also checks that a member moves only once when its group is selected and that Delete leaves terminals alone. A marquee drawn over members inside a group must select only those members. A marquee across the group's header, or around the whole group, must select the group. A note and a free arrow selected together must move together in the preview and in one `layout.translate` that carries both arrow ends, and undo and redo must restore each position.
 
 Add `--draw-tools` to replay Rectangle, Ellipse, Text, Arrow, Move, and Select in a private Xvfb against a private `easld`. It captures neutral previews and selection rings, and checks exact host geometry, free and bound arrow ends, and undo and redo. It also checks that closing or switching boards cancels a gesture, disconnecting drops a new text draft, and a `--reply` capture refuses drawing. `r` still retries a lost link, and `a` still opens an answer in Needs you. The output includes screenshots and `receipt.json`.
+
+Add `--connect` to check the zero-argument launcher, switch between two private hosts over SSH, and reopen a recent host after restarting. The proof checks that each relay is reaped, and also exercises automatic local connection, `--connect` with a ready socket, and `--no-recent`.
 
 Add `--find-inspect` to replay Find and the inspector on a private `easld`: jumps by keys and a held Enter that jumps once, a held `/`, `i`, and `b` that each open their dialog once and type nothing into it, and that act at their next press when let go while another window has the keyboard, also when that press waits in the viewer's queue right behind the keyboard's return, scrolling, Copy as `xclip` reads it, a host edit and a deletion under the sheet, an open ask that the host resizes to no width under the sheet, which must stay neutral, follow its new revision, and open again with `i`, a double click and `A` on an ask, the link ending under Find, and a board switch from the sheet. On the 600-object board of `--perf`, the window's thread must take at most 50 ms of CPU to open Find and for each key typed into it. An ask on a board of its own that the host cancels and then archives under the sheet must still show who asked it and copy its option and reason, and `A` must do nothing. A saved reply then checks what a tile cuts: the window's thread must take at most 25 ms of CPU to inspect a 21.8 MB note and to copy it, and `xclip` must read its first 4 MiB; a 247-character URL must copy whole; with a 6,480-character title, the text must scroll and a click on Copy must copy; a shape's text and an arrow's caption with indentation, a blank line, CRLF line ends, and a final line end must copy byte for byte, and so must a shape's text and an arrow's caption of nothing but spaces, CRLF line ends, a blank line, and a tab; a 32 KiB note under a 48-byte title must show its last line at 960 px wide, and at 360 px, where the title shows above the text, must not, so that the sheet shows at most 32 KiB in all, as the window narrows, widens, and narrows again; at 320 px wide, the caret after 46 `W`s typed into Find must show at the end of the field, and an `X` typed after them must show there too; a note in two groups must be found by each group's title and by both; an ask of 32 KiB, its question, recommended option and reason, must say that the sheet shows only the start, with the ask's state on its last line, at 960, 360, 505, and 506 px wide, and copy all of it; an ask whose option's reason is a 255,010-byte, 3,000-line log, an ask whose reason passes 4 MiB, a group of 3,000 members, and a 32 KiB note whose fenced code shows as 54,599 bytes of plain text must each open inside 25 ms of the window thread's CPU, say that the sheet shows only the start, and copy all of it, or the first 4 MiB cut on a character; and an ask whose asker's name is 256 KiB must open inside 25 ms too, with the start of the name on one line. A board of a group with 599 members and a 128 KiB title then checks that Find lists the members by the group's title, that the viewer's resident memory grows by at most 4 MiB as Find opens and takes the word, from the board as drawn once Home has taken the viewer's first key, which by itself grows lavapipe's memory by some 4.5 MiB, and that the window's thread takes at most 50 ms of CPU to open Find and for each key. Every dialog's panel must be neutral gray, and the viewer may send only `events.subscribe`, `board.list`, and `board.get`.
 

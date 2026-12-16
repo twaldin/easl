@@ -1,19 +1,24 @@
 name: desktop
 
-# Builds and tests the easl Next viewer (clients/desktop) natively: GPUI's Windows renderer cannot be cross-compiled
-# from Linux, so Windows builds on a Windows runner.
 on:
   pull_request:
     paths:
       - "clients/desktop/**"
       - ".github/workflows/desktop.yml"
+      - ".github/workflows/desktop-release.yml"
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      commit:
+        description: Commit to build instead of the triggering ref
+        type: string
+        required: true
 
 permissions:
   contents: read
 
 concurrency:
-  group: desktop-${{ github.ref }}
+  group: desktop-build-${{ github.workflow }}-${{ github.ref }}-${{ inputs.commit }}
   cancel-in-progress: true
 
 defaults:
@@ -22,42 +27,36 @@ defaults:
     working-directory: clients/desktop
 
 jobs:
-  windows:
-    runs-on: windows-2025
+  build:
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-arm64
+            runner: macos-15
+            extension: zip
+          - platform: linux-x64
+            runner: ubuntu-24.04
+            extension: tar.gz
+          - platform: windows-x64
+            runner: windows-2025
+            extension: zip
     env:
-      # The static C runtime: the .exe runs without the Visual C++ redistributable. Tests share the flag, and so the build.
-      RUSTFLAGS: "-C target-feature=+crt-static"
+      ARCHIVE: easl-desktop-${{ matrix.platform }}.${{ matrix.extension }}
+      # The Windows .exe runs without the Visual C++ redistributable.
+      RUSTFLAGS: ${{ matrix.platform == 'windows-x64' && '-C target-feature=+crt-static' || '' }}
     steps:
       - uses: actions/checkout@v5
-      - name: Rust from rust-toolchain.toml
-        run: |
-          rustup toolchain install
-          rustup show
-      - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: clients/desktop
-      # Everything that builds on Windows: the viewer's unit tests, the contract, and the relay transport.
-      # live_transport.rs needs Unix sockets and compiles to nothing here.
-      - name: Test
-        run: cargo test --locked --release
-      - name: Build
-        run: cargo build --locked --release
-      - name: Check --help
-        run: ./target/release/easl-desktop.exe --help
-      - uses: actions/upload-artifact@v6
-        with:
-          name: easl-desktop-windows-x64
-          path: clients/desktop/target/release/easl-desktop.exe
-          if-no-files-found: error
-
-  linux:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v5
-      - name: Install GPUI's X11 and Wayland libraries
+          ref: ${{ inputs.commit || github.sha }}
+          persist-credentials: false
+      - name: Install Linux build and package-check dependencies
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libxkbcommon-x11-dev libxcb1-dev libwayland-dev libvulkan-dev
+          sudo apt-get install -y --no-install-recommends libxkbcommon-x11-dev libxcb1-dev libwayland-dev libvulkan-dev desktop-file-utils
       - name: Rust from rust-toolchain.toml
         run: |
           rustup toolchain install
@@ -65,15 +64,119 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: clients/desktop
-      # tests/prove_x11.py stays local: it needs unprivileged user namespaces, which Ubuntu 24.04 restricts.
+      # tests/prove_x11.py stays local: Ubuntu 24.04 restricts its unprivileged user namespaces.
       - name: Test
-        run: cargo test --locked --release
+        run: cargo test --locked --release -j 4
       - name: Build
-        run: cargo build --locked --release
-      - name: Check --help
-        run: ./target/release/easl-desktop --help
+        run: cargo build --locked --release -j 4
+      - name: Package macOS
+        if: runner.os == 'macOS'
+        run: |
+          packaging/package-macos.sh target/release/easl-desktop dist
+          ditto -x -k "dist/$ARCHIVE" package
+          app=package/easl-desktop.app
+          codesign --verify --strict "$app"
+          test "$(lipo -archs "$app/Contents/MacOS/easl-desktop")" = arm64
+          plist="$app/Contents/Info.plist"
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          version=${version%%[-+]*}
+          test "$(plutil -extract CFBundleShortVersionString raw "$plist")" = "$version"
+          test "$(plutil -extract CFBundleVersion raw "$plist")" = "$version"
+          test "$(plutil -extract CFBundleIdentifier raw "$plist")" = sh.easl.desktop
+          test "$(plutil -extract CFBundleExecutable raw "$plist")" = easl-desktop
+          test "$(plutil -extract CFBundlePackageType raw "$plist")" = APPL
+          test "$(plutil -extract NSHighResolutionCapable raw "$plist")" = true
+      - name: Package Linux
+        if: runner.os == 'Linux'
+        run: |
+          packaging/package-linux.sh target/release/easl-desktop dist
+          test "$(tar -tzf "dist/$ARCHIVE")" = "$(printf '%s\n' easl-desktop easl-desktop.desktop README.md)"
+          mkdir package
+          tar -xzf "dist/$ARCHIVE" -C package
+          desktop-file-validate package/easl-desktop.desktop
+          cmp README.md package/README.md
+      - name: Package Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          ./packaging/package-windows.ps1 -Binary target/release/easl-desktop.exe -OutputDirectory dist
+          Expand-Archive -LiteralPath "dist/$env:ARCHIVE" -DestinationPath package
+      - name: Smoke test the packaged Windows CLI
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $subsystems = @{
+              'easl-desktop.exe' = 'CUI'
+              'easl-desktop-launcher.exe' = 'GUI'
+          }
+          foreach ($file in $subsystems.Keys) {
+              $headers = llvm-readobj --file-header ".\package\$file" | Out-String
+              if ($LASTEXITCODE -ne 0 -or $headers -notmatch 'Machine: IMAGE_FILE_MACHINE_AMD64\b' -or
+                  $headers -notmatch "Subsystem: IMAGE_SUBSYSTEM_WINDOWS_$($subsystems[$file])\b") {
+                  throw "Unexpected PE headers for ${file}:`n$headers"
+              }
+          }
+          if ((Get-FileHash README.md).Hash -ne (Get-FileHash package/README.md).Hash) {
+              throw 'Packaged README.md differs from the source'
+          }
+
+          $PSNativeCommandUseErrorActionPreference = $false
+          $version = python -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])'
+          if ($LASTEXITCODE -ne 0) { throw 'Could not read the Cargo package version' }
+          $versionLine = '\Aeasl-desktop ' + [regex]::Escape($version) + '\r?\n\z'
+          $empty = '\A\z'
+          $cases = @(
+              @{ Flags = @('--invalid-smoke-option'); Status = 2; Out = $empty; Err = 'unknown option --invalid-smoke-option' }
+              @{ Flags = @('--reply', 'fixture.ndjson'); Status = 2; Out = $empty; Err = '--board is required with --reply' }
+              @{ Flags = @('--help'); Status = 0; Out = '(?s)\AUsage: easl-desktop\b.*--connect\b'; Err = $empty }
+              @{ Flags = @('--version'); Status = 0; Out = $versionLine; Err = $empty }
+              @{ Flags = @('-V'); Status = 0; Out = $versionLine; Err = $empty }
+          )
+          foreach ($case in $cases) {
+              $flags = $case.Flags
+              $global:LASTEXITCODE = 17
+              & .\package\easl-desktop.exe @flags
+              if ($LASTEXITCODE -ne $case.Status) {
+                  throw "Standalone easl-desktop $flags set LASTEXITCODE to $LASTEXITCODE, expected $($case.Status)"
+              }
+
+              $global:LASTEXITCODE = 17
+              & .\package\easl-desktop.exe @flags > smoke.stdout 2> smoke.stderr
+              if ($LASTEXITCODE -ne $case.Status) {
+                  throw "Redirected easl-desktop $flags set LASTEXITCODE to $LASTEXITCODE, expected $($case.Status)"
+              }
+              $stdout = [string](Get-Content -LiteralPath smoke.stdout -Raw)
+              $stderr = [string](Get-Content -LiteralPath smoke.stderr -Raw)
+              if ($stdout -cnotmatch $case.Out -or $stderr -cnotmatch $case.Err) {
+                  throw "Unexpected streams from easl-desktop $flags`nstdout: $stdout`nstderr: $stderr"
+              }
+          }
+      - name: Smoke test the packaged Unix CLI
+        if: runner.os != 'Windows'
+        env:
+          RUNNER_PLATFORM: ${{ runner.os }}
+        run: |
+          binary=package/easl-desktop
+          if [[ "$RUNNER_PLATFORM" == macOS ]]; then
+            binary=package/easl-desktop.app/Contents/MacOS/easl-desktop
+          fi
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          help=$("$binary" --help)
+          printf '%s\n' "$help"
+          grep -Fq 'Usage: easl-desktop' <<<"$help"
+          grep -Fq -- '--connect' <<<"$help"
+          for flag in --version -V; do
+            actual=$("$binary" "$flag" | tr -d '\r')
+            printf '%s\n' "$actual"
+            test "$actual" = "easl-desktop $version"
+          done
+          status=0
+          diagnostic=$("$binary" --invalid-smoke-option 2>&1) || status=$?
+          test "$status" -eq 2
+          grep -Fq 'unknown option --invalid-smoke-option' <<<"$diagnostic"
       - uses: actions/upload-artifact@v6
         with:
-          name: easl-desktop-linux-x64
-          path: clients/desktop/target/release/easl-desktop
+          name: easl-desktop-${{ matrix.platform }}
+          path: clients/desktop/dist/${{ env.ARCHIVE }}
+          compression-level: 0
           if-no-files-found: error

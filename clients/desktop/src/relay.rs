@@ -6,7 +6,7 @@ use super::{TransportError, io_error};
 use smol::{
     Timer, future,
     io::{AsyncRead, AsyncReadExt, AsyncWrite},
-    process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio},
+    process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
 };
 use std::{
     future::Future,
@@ -16,6 +16,19 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
+
+#[cfg(unix)]
+#[path = "relay/unix.rs"]
+mod unix;
+#[cfg(unix)]
+use unix::Scope;
+#[cfg(all(target_os = "linux", feature = "viewer"))]
+pub use unix::spawn_group_leader;
+#[cfg(windows)]
+#[path = "relay/windows.rs"]
+mod windows;
+#[cfg(windows)]
+use windows::Scope;
 
 /// The host's socket unless `--host-socket` names another, in the remote `$HOME`.
 const HOST_SOCKET: &str = "~/.local/state/easl/easl.sock";
@@ -33,6 +46,10 @@ const SSH_OPTIONS: [&str; 8] = [
 ];
 /// How long a relay that ended the link has to exit by itself, and then for its stderr to end.
 const GRACE: Duration = Duration::from_millis(500);
+#[cfg(not(target_os = "macos"))]
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(not(target_os = "macos"))]
+const DRAIN_POLL: Duration = Duration::from_millis(10);
 /// The end of a relay's stderr kept for a diagnostic: room for ssh's last words, never a flood.
 const STDERR_TAIL: usize = 4096;
 
@@ -81,15 +98,21 @@ impl Relay {
         &self.args
     }
 
-    /// Runs `follow` over a new relay process, then ends and reaps the process, whatever the
-    /// outcome; dropping the future first kills it too. The relay's stderr is drained throughout,
-    /// so it can never stall on a full pipe. A failure names the relay's exit status, if it exited
-    /// by itself, and the last line it wrote to stderr.
+    /// Runs `follow` over a new relay, then kills its process group or job and waits for it to
+    /// empty. Dropping the future kills it too. Stderr is drained throughout; a failure names
+    /// the relay's exit status, if it exited by itself, and the last line it wrote to stderr.
     pub(super) async fn run<F>(&self, follow: impl FnOnce(Pipe) -> F) -> Result<(), TransportError>
     where
         F: Future<Output = Result<(), TransportError>>,
     {
-        let mut child = self.spawn().map_err(io_error("start relay"))?;
+        let mut command = std::process::Command::new(&self.program);
+        command.args(&self.args);
+        let (child, scope) = Scope::spawn(command).map_err(io_error("start relay"))?;
+        let mut running = RunningRelay {
+            process: Some((child, scope)),
+            terminated: None,
+        };
+        let child = &mut running.process.as_mut().unwrap().0;
         let pipe = Pipe {
             stdout: child.stdout.take().expect("relay stdout is piped"),
             stdin: child.stdin.take().expect("relay stdin is piped"),
@@ -101,31 +124,35 @@ impl Relay {
             let result = follow(pipe).await;
             // A failed link gives a relay that ended it the time to exit and say why; one the
             // viewer left ends now.
-            let exited = match result {
-                Ok(()) => None,
-                Err(_) => {
-                    future::or(async { child.status().await.ok() }, async {
-                        Timer::after(GRACE).await;
-                        None
-                    })
-                    .await
-                }
+            let exited = if result.is_err() {
+                let (child, scope) = running.process.as_mut().unwrap();
+                future::or(async { scope.exited(child).await.is_ok() }, async {
+                    Timer::after(GRACE).await;
+                    false
+                })
+                .await
+            } else {
+                false
             };
-            if exited.is_none() {
-                let _ = child.kill();
+            let (status, error) = running.stop().await;
+            if let Some(error) = error {
+                if result.is_ok() {
+                    return Err(io_error("stop relay")(error));
+                }
+                eprintln!("stop relay: {error}");
             }
-            let _ = child.status().await;
-            (result, exited)
+            Ok((result, status.filter(|_| exited)))
         };
-        let (result, exited) = future::or(stop, async {
+        let stopped = future::or(stop, async {
             drain(&mut stderr, &mut tail).await;
             future::pending().await
         })
         .await;
+        let (result, exited) = stopped?;
         let Err(source) = result else {
             return Ok(());
         };
-        // The rest of stderr, unless something the relay started still holds it open.
+        // A detached process can still hold stderr open even after the owned scope ended.
         future::or(drain(&mut stderr, &mut tail), async {
             Timer::after(GRACE).await;
         })
@@ -141,22 +168,93 @@ impl Relay {
             said,
         })
     }
+}
 
-    fn spawn(&self) -> io::Result<Child> {
-        let mut command = Command::new(&self.program);
-        command
-            .args(&self.args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        #[cfg(windows)]
-        {
-            use smol::process::windows::CommandExt;
-            // CREATE_NO_WINDOW: a console relay such as ssh.exe must not open a window of its own.
-            command.creation_flags(0x0800_0000);
+fn spawn_piped(command: std::process::Command) -> io::Result<Child> {
+    Command::from(command)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+}
+
+struct RunningRelay {
+    process: Option<(Child, Scope)>,
+    terminated: Option<io::Result<()>>,
+}
+
+impl RunningRelay {
+    async fn stop(&mut self) -> (Option<ExitStatus>, Option<io::Error>) {
+        let (child, scope) = self.process.as_mut().unwrap();
+        let stopped = reap(child, scope, &mut self.terminated).await;
+        self.process = None;
+        stopped
+    }
+}
+
+impl Drop for RunningRelay {
+    fn drop(&mut self) {
+        if let Some((mut child, mut scope)) = self.process.take() {
+            let mut terminated = self.terminated.take();
+            smol::spawn(async move {
+                let _ = reap(&mut child, &mut scope, &mut terminated).await;
+            })
+            .detach();
         }
-        command.spawn()
+    }
+}
+
+async fn reap(
+    child: &mut Child,
+    scope: &mut Scope,
+    terminated: &mut Option<io::Result<()>>,
+) -> (Option<ExitStatus>, Option<io::Error>) {
+    if terminated.is_none() {
+        #[cfg(any(target_os = "macos", windows))]
+        let result = scope.kill_and_drain().await;
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let result = scope.kill();
+        if result.is_err() {
+            // Group cleanup failed. Still stop and reap the owned child.
+            let _ = child.kill();
+        }
+        *terminated = Some(result);
+    }
+    let status = child.status().await;
+    #[cfg(all(unix, not(target_os = "macos")))]
+    if terminated.as_ref().unwrap().is_ok() {
+        let drained = wait_for_drain(std::time::Instant::now() + DRAIN_TIMEOUT, || {
+            scope.is_empty()
+        })
+        .await;
+        #[cfg(target_os = "linux")]
+        if matches!(&drained, Err(error) if error.kind() == io::ErrorKind::TimedOut) {
+            scope.reap_later();
+        }
+        *terminated = Some(drained);
+    }
+    let error = terminated.take().unwrap().err();
+    match status {
+        Ok(status) => (Some(status), error),
+        Err(wait) => (None, error.or(Some(wait))),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn wait_for_drain(
+    deadline: std::time::Instant,
+    mut is_empty: impl FnMut() -> io::Result<bool>,
+) -> io::Result<()> {
+    loop {
+        if is_empty()? {
+            return Ok(());
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        Timer::at((now + DRAIN_POLL).min(deadline)).await;
     }
 }
 
@@ -335,6 +433,160 @@ fn split(line: &str) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn a_group_that_stays_populated_times_out_but_an_empty_group_returns() {
+        smol::block_on(async {
+            let deadline = std::time::Instant::now() + DRAIN_POLL;
+            let error = wait_for_drain(deadline, || Ok(false)).await.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            wait_for_drain(deadline, || Ok(true)).await.unwrap();
+        });
+    }
+
+    #[cfg(all(target_os = "linux", feature = "viewer"))]
+    #[test]
+    fn a_stalled_clipboard_launch_does_not_delay_relay_stop() {
+        use std::{
+            io::{Read, Write},
+            os::unix::{net::UnixStream, process::CommandExt},
+            sync::mpsc,
+            thread,
+        };
+
+        let (child, scope) = Scope::spawn(std::process::Command::new("/bin/cat")).unwrap();
+        let mut running = RunningRelay {
+            process: Some((child, scope)),
+            terminated: None,
+        };
+        let (mut control, hook) = UnixStream::pair().unwrap();
+        control
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let launch = thread::spawn(move || {
+            let mut command = std::process::Command::new("/bin/true");
+            // SAFETY: socket I/O uses only async-signal-safe send/recv on an inherited fd.
+            unsafe {
+                command.pre_exec(move || {
+                    let mut hook = &hook;
+                    hook.write_all(&[1])?;
+                    hook.read_exact(&mut [0])
+                })
+            };
+            spawn_group_leader(&mut command).unwrap().wait().unwrap()
+        });
+        let ready = control.read_exact(&mut [0]);
+        let (finished, stopped) = mpsc::sync_channel(1);
+        let stop = thread::spawn(move || finished.send(smol::block_on(running.stop())).unwrap());
+        let result = stopped.recv_timeout(Duration::from_millis(500));
+        let release = control.write_all(&[1]);
+        assert!(launch.join().unwrap().success());
+        stop.join().unwrap();
+        ready.unwrap();
+        release.unwrap();
+
+        let (status, error) = result.expect("relay stop waited for the clipboard launch");
+        assert!(status.is_some());
+        assert!(error.is_none(), "{error:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn timed_out_helper() -> (ChildStdin, libc::id_t) {
+        use smol::io::{AsyncBufReadExt, BufReader};
+        use std::time::Instant;
+
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args(["-c", r#"exec 3<&0; (read -r _ <&3) & echo "$!""#]);
+        let (mut child, scope) = Scope::spawn(command).unwrap();
+        let release = child.stdin.take().unwrap();
+        let mut pid = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut pid)
+            .await
+            .unwrap();
+        let pid = pid.trim().parse::<libc::id_t>().unwrap();
+        let mut running = RunningRelay {
+            process: Some((child, scope)),
+            // Model a helper that can't finish SIGKILL until we close the pipe.
+            terminated: Some(Ok(())),
+        };
+        let started = Instant::now();
+        let (status, error) = future::or(running.stop(), async {
+            Timer::after(DRAIN_TIMEOUT * 2).await;
+            panic!("stop exceeded its drain deadline");
+        })
+        .await;
+        assert!(status.unwrap().success());
+        assert_eq!(error.unwrap().kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() >= DRAIN_TIMEOUT);
+        assert!(
+            !helper_reaped(pid).unwrap(),
+            "helper was not adopted by the viewer"
+        );
+        (release, pid)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn helper_reaped(pid: libc::id_t) -> io::Result<bool> {
+        // SAFETY: info is writable. WNOWAIT observes without reaping the helper.
+        let mut info = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if rc == 0 {
+            return Ok(false);
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::ECHILD) => Ok(true),
+            Some(libc::EINTR) => Ok(false),
+            _ => Err(error),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn release_helper((release, pid): (ChildStdin, libc::id_t)) {
+        drop(release);
+        wait_for_drain(std::time::Instant::now() + DRAIN_TIMEOUT, || {
+            helper_reaped(pid)
+        })
+        .await
+        .expect("late helper was not reaped while the viewer was still alive");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_adopted_helper_exiting_after_the_deadline_is_reaped() {
+        smol::block_on(async { release_helper(timed_out_helper().await).await });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn one_reaper_drains_later_groups_while_an_earlier_group_is_still_live() {
+        smol::block_on(async {
+            let first = timed_out_helper().await;
+            let (second, third) = future::zip(timed_out_helper(), timed_out_helper()).await;
+            let threads = std::fs::read_dir("/proc/self/task")
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|task| {
+                    std::fs::read_to_string(task.path().join("comm"))
+                        .is_ok_and(|name| name == "easl-relay-reap\n")
+                })
+                .count();
+            assert_eq!(threads, 1);
+            release_helper(second).await;
+            release_helper(third).await;
+            assert!(!helper_reaped(first.1).unwrap());
+            release_helper(first).await;
+        });
+    }
 
     const OPTIONS: [&str; 9] = [
         "-T",

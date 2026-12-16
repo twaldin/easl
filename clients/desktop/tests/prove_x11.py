@@ -5,6 +5,7 @@ import argparse
 import atexit
 from contextlib import ExitStack, contextmanager
 import ctypes
+import fcntl
 import hashlib
 from itertools import count, groupby
 import json
@@ -3056,10 +3057,17 @@ from pathlib import Path
 
 config = json.loads((Path(__file__).parent / "ssh.json").read_text())
 args = sys.argv[1:]
+custom = args[:1] == ["--proof-custom"]
+if custom:
+    args.pop(0)
+    helper = subprocess.Popen(["sleep", "30"], stdin=subprocess.DEVNULL)
+else:
+    helper = None
 calls = Path(config["calls"])
-earlier = [json.loads(line)["pid"] for line in calls.read_text().splitlines()] if calls.exists() else []
+previous = [json.loads(line) for line in calls.read_text().splitlines()] if calls.exists() else []
+earlier = [pid for row in previous for pid in (row["pid"], row["helper"]) if pid]
 with calls.open("a") as log:
-    log.write(json.dumps(dict(pid=os.getpid(), args=args,
+    log.write(json.dumps(dict(pid=os.getpid(), args=args, helper=helper.pid if helper else None,
                               running=[pid for pid in earlier if Path(f"/proc/{pid}").exists()])) + "\n")
 
 
@@ -3262,6 +3270,271 @@ def prove_ssh(box, viewer, easld, receipt, save):
                               host_revisions=[snapshot["revision"], edited["revision"], latest["revision"]],
                               board_unchanged_by_viewer=True, relays_reaped_before_the_next_started=True,
                               relays_reaped_before_their_viewer_exited=True)
+
+
+def prove_connect(box, viewer, easld, receipt, save):
+    remote = box.scratch / "remote"
+    default = remote / ".local" / "state" / "easl" / "easl.sock"
+    quoted = remote / "easl state" / "it's.sock"
+    for endpoint in (default, quoted):
+        endpoint.parent.mkdir(mode=0o700, parents=True)
+    bin_dir = box.scratch / "bin"
+    bin_dir.mkdir(mode=0o700)
+    calls, traffic = box.scratch / "ssh-calls.jsonl", box.scratch / "ssh-traffic.jsonl"
+    save_json(bin_dir / "ssh.json", dict(calls=str(calls), traffic=str(traffic), home=str(remote), prefix=SSH_ARGS,
+                                         sockets={SSH_SOCKET_WORDS[None]: str(default),
+                                                  SSH_SOCKET_WORDS[SSH_QUOTED_SOCKET]: str(quoted)}))
+    fake_ssh = bin_dir / "ssh"
+    fake_ssh.write_text(f"#!{sys.executable}{FAKE_SSH}", encoding="utf-8")
+    fake_ssh.chmod(0o700)
+    config = box.scratch / "desktop-config"
+
+    def relays(*sockets):
+        found = [json.loads(line) for line in calls.read_text().splitlines()] if calls.exists() else []
+        require([call["args"] for call in found] == [SSH_ARGS + [SSH_SOCKET_WORDS[socket]] for socket in sockets],
+                f"unexpected ssh calls: {found}")
+        require(not any(call["running"] for call in found), f"a relay started before its predecessor was reaped: {found}")
+        return [call["pid"] for call in found]
+
+    def reaped(pids):
+        require(all(not Path(f"/proc/{pid}").exists() for pid in pids), f"ssh relays outlived the viewer: {pids}")
+
+    def host(stack, name, endpoint, size):
+        directory = box.scratch / name
+        directory.mkdir(mode=0o700)
+        private = stack.enter_context(Sandbox(directory, box.out))
+        root = directory / "board"
+        root.mkdir()
+        note = card(f"obj_{name}_host", "note", (0, 0, *size), 1, 1, title=f"{name.capitalize()} host",
+                    markdown=f"Private board {name}")
+        board = seed(private.home, root, [note])
+        private.identities.update({board: f"<{name}>", str(box.scratch): "<scratch>"})
+        box.identities[board] = f"<{name}>"
+        stack.enter_context(private.daemon(f"easld-{name}", easld, endpoint))
+        require(rpc(endpoint, "board.open", root=str(root))["board"] == board, f"{name} fixture did not open")
+        return board, note
+
+    def launcher(window, name, started, previous_title=None, *, needs_recents=False):
+        middle = window.width // 2
+        left = middle - 240
+        title = (left + 13, 68, middle, 97)
+
+        def check(image):
+            border = image.getpixel((middle, 56))
+            require(match(border, "edge") and match(image.getpixel((middle, 65)), "panel"),
+                    "the host launcher panel has not appeared")
+            ink = bright_pixels(image, title)
+            require(ink >= 20, "the host launcher has no heading")
+            if previous_title is not None:
+                require(not identical(previous_title, image.crop(title)), "the switch dialog still has the launcher's heading")
+            if needs_recents:
+                require(all(bright_pixels(image, (left + 22, y, middle, y + 18)) >= 20
+                            for y in (264, 310)), "both recent host rows have not appeared")
+            return dict(heading_ink_pixels=ink)
+
+        return frame(window, receipt, name, check, started).crop(title)
+
+    def live(window, name, fixture, started):
+        board, note = fixture
+        layout = PerfBoard([note])
+        camera = layout.fit(window)
+        _, x, y = camera
+        left, top = math.floor(x), math.floor(y)
+
+        def probe():
+            image = layout.check(window, camera)
+            ink = bright_pixels(image, (left + 8, top + 4, left + 160, top + 25))
+            require(ink >= 20, f"no title ink for {note['id']}")
+            return image, dict(board=box.normalize(board), object=note["id"], title_ink_pixels=ink,
+                               **footer(window, image))
+
+        image, observations = until(name, window.process, probe)
+        image.save(box.out / f"{name}.png")
+        receipt["frames"][name] = dict(first_verified_capture_ms=elapsed(started), **observations)
+
+    def ssh(window, socket=None):
+        window.xdo("key", "--delay", 25, "Tab", "Return")
+        window.xdo("type", "--delay", 20, SSH_TARGET)
+        if socket is not None:
+            window.xdo("key", "Tab")
+            window.xdo("type", "--delay", 20, socket)
+        window.xdo("key", "Return")
+
+    def saved_recents(proc, path, expected):
+        def probe():
+            require(path.exists(), "recent.json has not appeared")
+            text = path.read_text()
+            require(json.loads(text) == expected, f"unexpected saved recents: {text}")
+            return json.loads(box.normalize(text))
+
+        return until("saved recents", proc, probe)
+
+    def lock_contention(proc):
+        pid = str(proc.pid)
+        tasks = Path(f"/proc/{pid}/task")
+        lock_wait = "locks_lock_inode_wait"
+
+        def probe():
+            main = (tasks / pid / "wchan").read_text().strip()
+            if main == lock_wait:
+                return main
+            for thread in tasks.iterdir():
+                if thread.name == pid:
+                    continue
+                try:
+                    if (thread / "wchan").read_text().strip() == lock_wait:
+                        return main
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+            raise AssertionError("no viewer thread is waiting on recent.lock")
+
+        main = until("recent.lock contention", proc, probe)
+        require(main != lock_wait, "the viewer's main thread is blocked on recent.lock")
+        return dict(main_wchan=main, worker_wchan=lock_wait)
+
+    with ExitStack() as stack:
+        first = host(stack, "first", default, (320, 166))
+        second = host(stack, "second", quoted, (488, 268))
+        display, viewer_env = software_display(box, stack)
+        env = dict(viewer_env, PATH=f"{bin_dir}:{os.defpath}", EASL_DESKTOP_CONFIG_DIR=str(config))
+
+        started = time.monotonic()
+        with box.child("connect-viewer", viewer, env=env) as (proc, _):
+            window = Window(box, display, proc)
+            title = launcher(window, "connect-01-launcher", started)
+            relays()
+            started = time.monotonic()
+            ssh(window)
+            live(window, "connect-02-first-board", first, started)
+            first_pid, = relays(None)
+
+            started = time.monotonic()
+            window.xdo("key", "ctrl+shift+o")
+            launcher(window, "connect-03-switch-host", started, title)
+            require(relays(None) == [first_pid] and Path(f"/proc/{first_pid}").exists(),
+                    "opening Switch Host replaced or stopped the current relay")
+            started = time.monotonic()
+            ssh(window, SSH_QUOTED_SOCKET)
+            live(window, "connect-04-second-board", second, started)
+            pids = relays(None, SSH_QUOTED_SOCKET)
+            reaped([first_pid])
+            recents = saved_recents(proc, config / "recent.json", [
+                dict(kind="ssh", target=SSH_TARGET, socket=SSH_QUOTED_SOCKET, board=second[0]),
+                dict(kind="ssh", target=SSH_TARGET, board=first[0]),
+            ])
+            window.quit()
+            reaped(pids)
+
+        details = receipt["connect"] = dict(recents=recents)
+        save()
+
+        started = time.monotonic()
+        with box.child("connect-restart", viewer, env=env) as (proc, _):
+            window = Window(box, display, proc)
+            launcher(window, "connect-05-recents", started, needs_recents=True)
+            relays(None, SSH_QUOTED_SOCKET)
+            started = time.monotonic()
+            # Down starts on the newest (second host), then Up wraps to the first host.
+            window.xdo("key", "--delay", 25, "Down", "Up", "Return")
+            live(window, "connect-06-reconnected-first-board", first, started)
+            pids = relays(None, SSH_QUOTED_SOCKET, None)
+            window.quit()
+            reaped(pids)
+
+        requests = [json.loads(line) for line in traffic.read_text().splitlines()]
+        for pid, (board, _) in zip(pids, (first, second, first)):
+            reads = {row["request"]["params"]["board"] for row in requests
+                     if row["pid"] == pid and row["request"]["method"] == "board.get"}
+            require(reads == {board}, f"relay {pid} read {reads}, not {board}")
+        details.update(relays_reaped_before_replacement=True, relays_reaped_before_viewer_exit=True,
+                       reconnected_board=box.normalize(first[0]))
+
+        local_env = dict(env, EASL_SOCKET=str(default), EASL_DESKTOP_CONFIG_DIR=str(box.scratch / "no-recents"))
+        started = time.monotonic()
+        auto_env = dict(local_env, EASL_SOCKET=str(box.scratch / "absent.sock"),
+                        XDG_STATE_HOME=str(default.parents[1]), EASL_DESKTOP_CONFIG_DIR="")
+        with box.child("connect-auto-local", viewer, env=auto_env) as (proc, _):
+            window = Window(box, display, proc)
+            live(window, "connect-07-auto-local", first, started)
+            window.quit()
+        started = time.monotonic()
+        with box.child("connect-force-local", viewer, "--connect", "--no-recent", "--board", first[0],
+                       env=local_env) as (proc, _):
+            window = Window(box, display, proc)
+            launcher(window, "connect-08-forced-with-local-ready", started)
+            started = time.monotonic()
+            window.xdo("key", "--delay", 25, "Return", "Return")
+            live(window, "connect-09-chosen-local", first, started)
+            window.quit()
+        require(not Path(local_env["EASL_DESKTOP_CONFIG_DIR"]).exists(), "--no-recent wrote host metadata")
+        details.update(auto_connected_to_private_socket=True, forced_launcher_with_socket=True, no_recent_writes=True)
+
+        command = " ".join(f"'{arg}'" for arg in (str(fake_ssh), "--proof-custom", *SSH_ARGS, SSH_SOCKET_WORDS[None]))
+        started = time.monotonic()
+        with box.child("connect-custom", viewer, "--relay", command, "--no-recent", env=env) as (proc, _):
+            window = Window(box, display, proc)
+            live(window, "connect-10-custom-board", first, started)
+            custom = json.loads(calls.read_text().splitlines()[-1])
+            old = [custom["pid"], custom["helper"]]
+            require(all(pid and Path(f"/proc/{pid}").exists() for pid in old),
+                    f"custom relay did not start and keep its helper: {custom}")
+            # Keep a handle to the fixture helper so a proof failure cannot leave it running.
+            helper = os.pidfd_open(custom["helper"])
+            try:
+                started = time.monotonic()
+                window.xdo("key", "ctrl+shift+o")
+                launcher(window, "connect-11-switch-custom", started)
+                started = time.monotonic()
+                ssh(window, SSH_QUOTED_SOCKET)
+                live(window, "connect-12-replaced-custom-board", second, started)
+                pids = relays(None, SSH_QUOTED_SOCKET, None, None, SSH_QUOTED_SOCKET)
+                require(pids[-2] == old[0], "custom relay fixture did not run as expected")
+                reaped(old)
+                window.quit()
+                reaped(pids)
+            finally:
+                try:
+                    signal.pidfd_send_signal(helper, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                finally:
+                    os.close(helper)
+        details.update(custom_relay_and_helper_reaped_before_replacement=True)
+
+        locked_config = box.scratch / "locked-recents"
+        locked_config.mkdir(mode=0o700)
+        recent = locked_config / "recent.json"
+        locked_env = dict(local_env, EASL_DESKTOP_CONFIG_DIR=str(locked_config))
+        lock_proof = details["recent_lock"] = {}
+        with (locked_config / "recent.lock").open("x+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            started = time.monotonic()
+            with box.child("connect-quit-while-locked", viewer, env=locked_env) as (proc, _):
+                window = Window(box, display, proc)
+                lock_proof["quitting_viewer"] = lock_contention(proc)
+                live(window, "connect-13-board-while-locked", first, started)
+                started = time.monotonic()
+                window.xdo("key", "ctrl+shift+o")
+                launcher(window, "connect-14-sheet-while-locked", started)
+                started = time.monotonic()
+                window.xdo("key", "Escape")
+                live(window, "connect-15-sheet-closed-while-locked", first, started)
+                window.quit()
+            require(not recent.exists(), "the viewer wrote recent.json while the lock was held")
+            lock_proof["quit_while_locked"] = True
+
+            # The exited viewer cannot finish its queued save. Release the lock with a second viewer still alive.
+            started = time.monotonic()
+            with box.child("connect-save-after-unlock", viewer, env=locked_env) as (proc, _):
+                window = Window(box, display, proc)
+                lock_proof["saving_viewer"] = lock_contention(proc)
+                live(window, "connect-16-saving-viewer-while-locked", first, started)
+                require(not recent.exists(), "the surviving viewer wrote recent.json before unlock")
+                lock_proof["file_absent_before_unlock"] = True
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                lock_proof["saved_after_unlock"] = saved_recents(
+                    proc, recent, [dict(kind="local", socket=str(default), board=first[0])])
+                window.quit()
 
 
 ANSWER_CARDS = [
@@ -11849,6 +12122,8 @@ def run():
     modes.add_argument("--drawer", action="store_true", help="replay the Needs-you drawer journey instead")
     modes.add_argument("--perf", action="store_true", help="measure a 600-object pan and zoom against its budget")
     modes.add_argument("--ssh", action="store_true", help="open the board with --ssh through a fake ssh relay instead")
+    modes.add_argument("--connect", action="store_true",
+                       help="connect to private SSH hosts from the launcher, switch hosts and reopen a recent host")
     modes.add_argument("--answer", action="store_true",
                        help="answer open asks from the drawer, over a socket and over --ssh, instead")
     modes.add_argument("--switcher", action="store_true",
@@ -11886,6 +12161,10 @@ def run():
         return
     if args.perf:
         record(args, prove_perf, "600-object pan and zoom budget", {"ok": False}, "manifest.json")
+        return
+    if args.connect:
+        record(args, prove_connect, "host launcher, switching and recents journey",
+               {"ok": False, "frames": {}}, "receipt.json")
         return
     if args.edit:
         record(args, prove_edit, "canvas move, resize, undo and redo journeys",

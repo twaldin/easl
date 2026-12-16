@@ -3568,6 +3568,9 @@ mod helper {
             // SAFETY: `tell` makes only calls that are safe between fork and exec, on a descriptor
             // that the child holds open, as the viewer does until the spawn returns.
             unsafe { command.pre_exec(move || tell(theirs)) };
+            #[cfg(target_os = "linux")]
+            return easl_desktop::spawn_group_leader(command);
+            #[cfg(not(target_os = "linux"))]
             command.spawn()
         }
     }
@@ -5622,11 +5625,12 @@ mod tests {
         use std::os::unix::process::CommandExt as _;
 
         for late in [true, false] {
-            let mut child = std::process::Command::new("sh")
-                .args(["-c", "exit 0"])
-                .process_group(0)
-                .spawn()
-                .unwrap();
+            let mut command = std::process::Command::new("sh");
+            command.args(["-c", "exit 0"]).process_group(0);
+            #[cfg(target_os = "linux")]
+            let mut child = easl_desktop::spawn_group_leader(&mut command).unwrap();
+            #[cfg(not(target_os = "linux"))]
+            let mut child = command.spawn().unwrap();
             let pid = child.id() as i32;
             // It has ended, and is yet to be reaped.
             assert_eq!(helper::exited(pid, true), Some(true));

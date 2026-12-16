@@ -22,7 +22,6 @@ use std::{
     io::{self, Write},
     net,
     panic::{self, AssertUnwindSafe},
-    path::Path,
     process::ExitCode,
     thread,
     time::{Duration, Instant},
@@ -75,6 +74,14 @@ const TESTS: &[(&str, fn(&TcpListener))] = &[
     (
         "a_new_link_waits_until_the_last_relay_is_reaped_however_late_it_exits",
         a_new_link_waits_until_the_last_relay_is_reaped_however_late_it_exits,
+    ),
+    (
+        "switching_hosts_reaps_the_old_custom_relay_and_its_helper",
+        switching_hosts_reaps_the_old_custom_relay_and_its_helper,
+    ),
+    (
+        "late_relay_helpers_stop_before_switch_retry_and_quit",
+        late_relay_helpers_stop_before_switch_retry_and_quit,
     ),
     (
         "repeated_retries_start_one_replacement",
@@ -144,6 +151,10 @@ const TESTS: &[(&str, fn(&TcpListener))] = &[
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "relay-helper") {
+        thread::sleep(Duration::from_secs(12));
+        return ExitCode::SUCCESS;
+    }
     if let Ok(host) = env::var(RELAY_HOST) {
         return relay(&host, args);
     }
@@ -185,16 +196,24 @@ fn main() -> ExitCode {
 /// more to stderr than a pipe holds. It exits 3 once the host hangs up.
 fn relay(host: &str, args: Vec<String>) -> ExitCode {
     let mut upstream = net::TcpStream::connect(host).unwrap();
-    let hello = json!({"pid": std::process::id(), "args": args});
+    let helper = args
+        .iter()
+        .any(|arg| arg == "--with-helper")
+        .then(relay_helper);
+    let hello = json!({"pid": std::process::id(), "args": args, "helper": helper});
     writeln!(upstream, "{hello}").unwrap();
     if args.iter().any(|arg| arg == "--flood-stderr") {
         io::stderr().write_all(&vec![b'.'; 1 << 20]).unwrap();
         eprintln!();
     }
     let hold = args.iter().any(|arg| arg == "--hold");
+    let late = args.iter().any(|arg| arg == "--helper-on-eof");
     let requests = upstream.try_clone().unwrap();
     thread::spawn(move || {
         pump(io::stdin(), &requests);
+        if late {
+            let _ = writeln!(&requests, "{}", json!({"late_helper": relay_helper()}));
+        }
         if !hold {
             let _ = requests.shutdown(net::Shutdown::Write);
         }
@@ -205,6 +224,15 @@ fn relay(host: &str, args: Vec<String>) -> ExitCode {
         thread::sleep(LINGER);
     }
     ExitCode::from(3)
+}
+
+fn relay_helper() -> u32 {
+    std::process::Command::new(env::current_exe().unwrap())
+        .arg("relay-helper")
+        .stdin(std::process::Stdio::null())
+        .spawn()
+        .unwrap()
+        .id()
 }
 
 /// Copies `from` to `to` one read at a time. Not `io::copy`: on Linux it splices a socket into a
@@ -233,6 +261,7 @@ struct Peer {
     wire: BufReader<TcpStream>,
     pid: u32,
     args: Vec<String>,
+    helper: Option<u32>,
 }
 
 impl Peer {
@@ -244,6 +273,7 @@ impl Peer {
             wire,
             pid: hello["pid"].as_u64().unwrap() as u32,
             args: serde_json::from_value(hello["args"].clone()).unwrap(),
+            helper: hello["helper"].as_u64().map(|pid| pid as u32),
         }
     }
 
@@ -337,15 +367,9 @@ async fn read(wire: &mut BufReader<TcpStream>) -> Value {
     serde_json::from_str(&line).unwrap()
 }
 
-/// Whether relay `pid` has exited and been reaped: a zombie keeps its `/proc` entry until its
-/// parent reaps it. Other platforms cannot tell here, so they count it as reaped.
-fn reaped(pid: u32) -> bool {
-    !cfg!(target_os = "linux") || !Path::new(&format!("/proc/{pid}")).exists()
-}
-
 async fn assert_reaped(pid: u32) {
     let deadline = Instant::now() + Duration::from_secs(2);
-    while !reaped(pid) {
+    while !gone(pid) {
         assert!(Instant::now() < deadline, "relay {pid} was not reaped");
         Timer::after(Duration::from_millis(10)).await;
     }
@@ -553,7 +577,7 @@ fn stopping_kills_and_reaps_a_relay_that_ignores_the_end_of_its_input(listener: 
         peer.load_host(&updates, 1).await;
         drop(updates);
         follower.stopped().await;
-        assert!(reaped(peer.pid), "relay {} outlived its link", peer.pid);
+        assert!(gone(peer.pid), "relay {} outlived its link", peer.pid);
         worker.await;
         peer.expect_gone().await;
     });
@@ -577,7 +601,7 @@ fn a_new_link_waits_until_the_last_relay_is_reaped_however_late_it_exits(listene
         let mut peer = Peer::accept(listener).await;
         let waited = hung_up.elapsed();
         assert!(
-            reaped(last),
+            gone(last),
             "relay {last} was not reaped before the next one started"
         );
         assert!(
@@ -594,6 +618,153 @@ fn a_new_link_waits_until_the_last_relay_is_reaped_however_late_it_exits(listene
         next_worker.await;
         peer.expect_gone().await;
     });
+}
+
+fn switching_hosts_reaps_the_old_custom_relay_and_its_helper(listener: &TcpListener) {
+    within_deadline(async {
+        let mut follower = follower(helper(&["--hold", "--with-helper"]));
+        let (updates, worker) = start(&mut follower);
+        let mut first = Peer::accept(listener).await;
+        first.load_host(&updates, 1).await;
+        let old = [first.pid, first.helper.unwrap()];
+        assert!(
+            old.iter().all(|&pid| !gone(pid)),
+            "fixture already exited: {old:?}"
+        );
+
+        drop(updates);
+        follower.set_link(Link::Relay(helper(&["--with-helper", "--hold"])));
+        let (updates, next) = start(&mut follower);
+        let mut second = Peer::accept(listener).await;
+        assert!(
+            gone(old[0]) && helper_stopped(old[1]),
+            "replacement started with old relay or helper: {old:?}"
+        );
+        second.load_host(&updates, 2).await;
+        let second = [second.pid, second.helper.unwrap()];
+        drop(updates);
+        follower.stopped().await;
+        assert!(
+            gone(second[0]) && helper_stopped(second[1]),
+            "quit left a relay or helper: {second:?}"
+        );
+        worker.await;
+        next.await;
+    });
+}
+
+fn late_relay_helpers_stop_before_switch_retry_and_quit(listener: &TcpListener) {
+    within_deadline(async {
+        let relay = || helper(&["--helper-on-eof"]);
+        let mut follower = follower(relay());
+        let (mut updates, mut worker) = start(&mut follower);
+        let mut peer = Peer::accept(listener).await;
+        for revision in 1..=3 {
+            peer.load_host(&updates, revision).await;
+            // A link failure closes relay stdin. Only then does the relay fork its helper.
+            peer.send(json!({"id": "unasked", "ok": true, "result": {}}))
+                .await;
+            let late = read(&mut peer.wire).await["late_helper"].as_u64().unwrap() as u32;
+            #[cfg(windows)]
+            let late_process = open_process(late).expect("late helper is present before teardown");
+            let leader = peer.pid;
+            let shutdown = Instant::now();
+            drop(peer);
+            if revision == 1 {
+                follower.set_link(Link::Relay(relay()));
+            }
+            let next = if revision < 3 {
+                let (updates, worker) = start(&mut follower);
+                Some((updates, worker, Peer::accept(listener).await))
+            } else {
+                follower.stopped().await;
+                None
+            };
+            assert!(
+                shutdown.elapsed() < Duration::from_secs(6),
+                "teardown waited for helper"
+            );
+            assert!(gone(leader), "teardown did not reap relay {leader}");
+            #[cfg(windows)]
+            let stopped = process_signaled(&late_process);
+            #[cfg(not(windows))]
+            let stopped = helper_stopped(late);
+            assert!(stopped, "teardown left late helper {late} alive");
+            let BoardUpdate::Ended(TransportError::RelayEnded { exit, said, .. }) =
+                updates.recv().await.unwrap()
+            else {
+                panic!("lost the relay's exit diagnostic");
+            };
+            assert_eq!(exit.and_then(|status| status.code()), Some(3));
+            assert_eq!(said.as_deref(), Some("relay: the host hung up"));
+            worker.await;
+            let Some(new) = next else { break };
+            (updates, worker, peer) = new;
+        }
+    });
+}
+
+#[cfg(not(target_os = "macos"))]
+fn helper_stopped(pid: u32) -> bool {
+    gone(pid)
+}
+
+#[cfg(target_os = "macos")]
+fn helper_stopped(pid: u32) -> bool {
+    // Without zombie lookup, Darwin reports ESRCH once a helper is dead, even before launchd reaps it.
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+    // SAFETY: the writable buffer matches PROC_PIDTBSDINFO.
+    let read = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::pid_t,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size_of::<libc::proc_bsdinfo>() as libc::c_int,
+        )
+    };
+    read == 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+#[cfg(unix)]
+fn gone(pid: u32) -> bool {
+    // SAFETY: signal zero only checks whether this process (including a zombie) exists.
+    (unsafe { libc::kill(pid as libc::pid_t, 0) }) == -1
+        && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+#[cfg(windows)]
+fn gone(pid: u32) -> bool {
+    match open_process(pid) {
+        Ok(process) => process_signaled(&process),
+        Err(error) => {
+            error.raw_os_error()
+                == Some(windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER as i32)
+        }
+    }
+}
+
+#[cfg(windows)]
+fn open_process(pid: u32) -> io::Result<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+
+    // SAFETY: a non-null result is an owned, non-inheritable process handle.
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if handle.is_null() {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+    }
+}
+
+#[cfg(windows)]
+fn process_signaled(process: &std::os::windows::io::OwnedHandle) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::WaitForSingleObject};
+
+    // SAFETY: the owned handle has SYNCHRONIZE access; the zero-time wait does not block.
+    (unsafe { WaitForSingleObject(process.as_raw_handle(), 0) }) == WAIT_OBJECT_0
 }
 
 /// R pressed again and again before the first replacement starts: every link it replaced before it
@@ -615,7 +786,7 @@ fn repeated_retries_start_one_replacement(listener: &TcpListener) {
 
         let mut peer = Peer::accept(listener).await;
         assert!(
-            reaped(replaced),
+            gone(replaced),
             "relay {replaced} was not reaped before its replacement started"
         );
         peer.load_host(&updates, 2).await;
@@ -822,7 +993,7 @@ fn a_follower_lists_switches_and_answers_over_one_relay_reaped_before_a_retry(
         let next = smol::spawn(next);
         let mut peer = Peer::accept(listener).await;
         assert!(
-            reaped(replaced),
+            gone(replaced),
             "relay {replaced} was not reaped before its replacement started"
         );
         worker.await;

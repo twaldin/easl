@@ -2409,7 +2409,32 @@ fn caret(text: StyledText, at: Option<usize>) -> Div {
 }
 
 #[cfg(test)]
+pub(crate) mod test_chords {
+    pub(crate) const TEXT_START: &str = if cfg!(target_os = "macos") {
+        "cmd-up"
+    } else {
+        "ctrl-home"
+    };
+    pub(crate) const TEXT_END: &str = if cfg!(target_os = "macos") {
+        "cmd-down"
+    } else {
+        "ctrl-end"
+    };
+    pub(crate) const SELECT_TO_START: &str = if cfg!(target_os = "macos") {
+        "cmd-shift-up"
+    } else {
+        "ctrl-shift-home"
+    };
+    pub(crate) const SELECT_TO_END: &str = if cfg!(target_os = "macos") {
+        "cmd-shift-down"
+    } else {
+        "ctrl-shift-end"
+    };
+}
+
+#[cfg(test)]
 mod tests {
+    use super::test_chords::{SELECT_TO_END, SELECT_TO_START, TEXT_END, TEXT_START};
     use super::*;
 
     /// A key as the platform reports it, with the word chords of this platform: `word-` is Ctrl,
@@ -2578,17 +2603,15 @@ mod tests {
         // Another key forgets the column.
         press(&mut input, &["up", "home", "right", "down"]);
         assert_eq!(column(&input), "e");
-        // Home and End are the line's own, Ctrl+Home and Ctrl+End the text's.
+        // Home and End are the line's own; the platform's document chords go to the text's ends.
         press(&mut input, &["up", "home"]);
         assert_eq!(column(&input), "");
         press(&mut input, &["shift-end"]);
         assert_eq!(input.selected(), "longer line here");
-        if !cfg!(target_os = "macos") {
-            press(&mut input, &["ctrl-home"]);
-            assert_eq!(input.caret(), 0);
-            press(&mut input, &["ctrl-end"]);
-            assert_eq!(input.caret(), input.len());
-        }
+        press(&mut input, &[TEXT_START]);
+        assert_eq!(input.caret(), 0);
+        press(&mut input, &[TEXT_END]);
+        assert_eq!(input.caret(), input.len());
     }
 
     #[test]
@@ -2789,14 +2812,7 @@ mod tests {
         assert!(input.shown().contains(&input.caret()));
         // Ctrl+Home, or Cmd+Up on macOS, shows the start, and an edit before what shows brings
         // it back from its line.
-        press(
-            &mut input,
-            &[if cfg!(target_os = "macos") {
-                "cmd-up"
-            } else {
-                "ctrl-home"
-            }],
-        );
+        press(&mut input, &[TEXT_START]);
         assert_eq!(input.shown().start, 0);
         assert!(shown(&input).ends_with("line 05"));
         press(
@@ -3517,15 +3533,10 @@ mod tests {
     /// the same however it comes out.
     #[test]
     fn a_paste_waits_until_what_follows_it_leaves_the_field_the_same_whatever_it_brings() {
-        let start = if cfg!(target_os = "macos") {
-            "cmd-shift-up"
-        } else {
-            "ctrl-shift-home"
-        };
         let play = || {
             let mut typist = Typist::new("", LINES);
             let paste = typist.paste();
-            typist.keys(&["home", start, "delete"]);
+            typist.keys(&["home", SELECT_TO_START, "delete"]);
             assert!(typist.waiting.pasting(), "what it brings may still show");
             typist.type_in("!");
             (typist, vec![(paste, Some("AB"))])
@@ -3534,7 +3545,7 @@ mod tests {
         let mut typist = Typist::new("", LINES);
         let paste = typist.paste();
         typist.answer(paste, Some("AB"));
-        typist.keys(&["home", start, "delete"]);
+        typist.keys(&["home", SELECT_TO_START, "delete"]);
         typist.type_in("!");
         assert_eq!(typist.marked(), "!|B", "answered at once");
     }
@@ -3574,17 +3585,12 @@ mod tests {
     /// the text's start: `X` goes over all of the text, and lets go.
     #[test]
     fn keys_toward_the_end_the_caret_is_at_leave_it_there_as_a_paste_waits() {
-        let (start, end) = if cfg!(target_os = "macos") {
-            ("cmd-shift-up", "cmd-shift-down")
-        } else {
-            ("ctrl-shift-home", "ctrl-shift-end")
-        };
         for (shape, keys) in [
             (LINE, &["right", "shift-home"][..]),
             (LINE, &["word-right", "shift-right", "shift-home"]),
-            (LINES, &["down", start]),
-            (LINES, &["end", start]),
-            (LINES, &["ctrl-a", "left", end]),
+            (LINES, &["down", SELECT_TO_START]),
+            (LINES, &["end", SELECT_TO_START]),
+            (LINES, &["ctrl-a", "left", SELECT_TO_END]),
         ] {
             let mut typist = Typist::new("", shape);
             let old = typist.paste();
@@ -3641,7 +3647,7 @@ mod tests {
     fn erasing_what_is_selected_up_to_an_end_leaves_the_caret_there_whatever_waits() {
         let mut typist = Typist::new("draft", LINES);
         let old: Vec<u64> = (0..5).map(|_| typist.paste()).collect();
-        typist.keys(&["shift-left", "backspace", "ctrl-shift-home"]);
+        typist.keys(&["shift-left", "backspace", SELECT_TO_START]);
         typist.type_in("X");
         assert!(typist.waiting.is_empty(), "the pastes of OLD wait no more");
         let new = typist.paste();
@@ -3652,9 +3658,9 @@ mod tests {
         assert_eq!(typist.marked(), "XNEW|");
 
         let mut typist = Typist::new("draft", LINES);
-        typist.keys(&["ctrl-home"]);
+        typist.keys(&[TEXT_START]);
         let old: Vec<u64> = (0..3).map(|_| typist.paste()).collect();
-        typist.keys(&["ctrl-shift-home", "backspace", "ctrl-shift-end"]);
+        typist.keys(&[SELECT_TO_START, "backspace", SELECT_TO_END]);
         typist.type_in("X");
         assert!(
             typist.waiting.is_empty(),
@@ -3682,9 +3688,9 @@ mod tests {
         };
         for order in orders(2) {
             let mut typist = full();
-            typist.keys(&["ctrl-home", "shift-right"]);
+            typist.keys(&[TEXT_START, "shift-right"]);
             let first = typist.paste();
-            typist.keys(&["ctrl-shift-end"]);
+            typist.keys(&[SELECT_TO_END]);
             let second = typist.paste();
             let mut refused = Vec::new();
             for index in &order {
@@ -3697,7 +3703,7 @@ mod tests {
         for order in orders(2) {
             let mut typist = full();
             let first = typist.paste();
-            typist.keys(&["shift-left", "backspace", "ctrl-shift-home"]);
+            typist.keys(&["shift-left", "backspace", SELECT_TO_START]);
             let second = typist.paste();
             for index in &order {
                 if let Some(heard) = typist.answer([first, second][*index], Some("X")) {
