@@ -1,24 +1,19 @@
 use easl_desktop::{Link, Relay};
 use portable_pty::CommandBuilder;
 use smol::{Timer, channel::Receiver, future, io::AsyncReadExt, process};
-#[cfg(unix)]
-use std::path::PathBuf;
+use std::ffi::OsString;
 use std::time::Duration;
 
 const HOME_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) const ATTACH_TIMEOUT: Duration = Duration::from_secs(20);
 pub(crate) const OWNED: &[u8] = b"EASL-OWNED";
 pub(crate) const ATTACHED: &[u8] = b"\x1b[2J\x1b[H";
-const BOARD_HOME: &str = r#"
-board_home() {
-    case "$1" in
-        '~/'*) socket=$HOME/${1#??} ;;
-        /*) socket=$1 ;;
-        *) socket=$PWD/$1 ;;
-    esac
-    home=${socket%/*}
-    printf '%s' "${home:-/}"
-}
+const HOME_OVERRIDE: &str = "EASL_TERMINAL_HOME";
+const RESOLVE_HOME: &str = r#"
+case "$HOME" in
+    /*) printf '\000EASL-HOME=%s/%s\000' "${HOME%/}" "$1" ;;
+    *) printf '%s\n' 'Terminal namespace: SSH did not provide an absolute $HOME' >&2; exit 2 ;;
+esac
 "#;
 
 // `zmx list` includes unescaped command and directory text. Only `get` returns exclusively
@@ -31,11 +26,7 @@ case "$mode" in
         ZMX_DIR=$HOME/.local/state/easl/zmx
         z=$HOME/.local/bin/zmx
         ;;
-    board|local)
-        if [ "$mode" = board ]; then
-            path=$(board_home "$path")
-            home=$(printf '%s' "$path" | LC_ALL=C tr -c 'A-Za-z0-9._-' '_')
-        fi
+    board)
         ZMX_DIR=${path%/}/zmx
         z=$(command -v zmx) || {
             for z in "$HOME/.local/bin/zmx" /opt/homebrew/bin/zmx /usr/local/bin/zmx; do
@@ -44,13 +35,20 @@ case "$mode" in
         }
         ;;
 esac
+[ -d "$ZMX_DIR" ] || { printf '\n%s\n' 'Terminal namespace: zmx directory is missing on the terminal host'; exit 2; }
 [ -x "$z" ] || { printf '\n%s\n' 'zmx is not installed on the terminal host'; exit 2; }
-[ -d "$ZMX_DIR" ] || { printf '\n%s\n' 'Terminal session is unavailable'; exit 2; }
 export ZMX_DIR TERM=xterm-256color COLORTERM=truecolor
 unset ZMX_SESSION ZMX_SESSION_PREFIX
-labels=$("$z" get "$session" 2>/dev/null) || {
-    printf '\n%s\n' 'Terminal session is unavailable'; exit 2;
-}
+labels=$(
+    {
+        message=$("$z" get "$session" 2>&1 >&3) || {
+            printf '\n%s\n' "${message:-Terminal session is unavailable}" |
+                LC_ALL=C tr -d '\000-\010\013-\037\177' |
+                LC_ALL=C sed 's/EASL-OWNED/EASL OWNED/g; s/^/zmx get: /' >&2
+            exit 2
+        }
+    } 3>&1
+) || exit 2
 set -f
 have_home= have_tile= have_board=
 for field in $labels; do
@@ -73,16 +71,18 @@ exit 3
 "#;
 
 #[derive(Clone)]
-pub(crate) struct TerminalHost(BoardHost);
+pub(crate) struct TerminalHost {
+    board: BoardHost,
+    legacy_home: Option<OsString>,
+}
 
 #[derive(Clone)]
 enum BoardHost {
     #[cfg(unix)]
-    Local(PathBuf),
+    Local,
     Ssh {
         program: String,
         target: String,
-        socket: String,
     },
 }
 
@@ -102,36 +102,40 @@ impl Ssh {
 
 enum Destination {
     #[cfg(unix)]
-    Local(PathBuf),
-    Board(Ssh, String),
-    Hosted(Ssh, Home),
+    Local,
+    Board(Ssh),
+    Hosted(Ssh),
 }
 
 enum Home {
-    Label(String),
+    Absolute(String),
     Probe(Ssh, String),
 }
 
 pub(crate) struct Attach {
     destination: Destination,
+    home: Home,
     tile: String,
     owners: Vec<String>,
 }
 
 impl TerminalHost {
     pub(crate) fn from_link(link: &Link) -> Option<Self> {
-        Some(Self(match link {
+        let board = match link {
             #[cfg(unix)]
-            Link::Socket(socket) => BoardHost::Local(socket.clone()),
+            Link::Socket(_) => BoardHost::Local,
             Link::Relay(relay) => {
-                let (target, socket) = relay.ssh_endpoint()?;
+                let (target, _) = relay.ssh_endpoint()?;
                 BoardHost::Ssh {
                     program: relay.program().to_owned(),
                     target: target.to_owned(),
-                    socket: socket.to_owned(),
                 }
             }
-        }))
+        };
+        Some(Self {
+            board,
+            legacy_home: std::env::var_os(HOME_OVERRIDE),
+        })
     }
 
     pub(crate) fn attach(
@@ -140,85 +144,98 @@ impl TerminalHost {
         tile: &str,
         hosted: Option<&str>,
         merged: &[String],
+        terminal_home: Option<&str>,
     ) -> Result<Attach, String> {
         if !is_id(board) || !is_id(tile) {
             return Err("Terminal board or tile ID is invalid".into());
         }
-        let destination = match (&self.0, hosted) {
+        let destination = match (&self.board, hosted) {
             #[cfg(unix)]
-            (BoardHost::Local(socket), None) => Destination::Local(local_home(socket)?),
+            (BoardHost::Local, None) => Destination::Local,
             #[cfg(unix)]
-            (BoardHost::Local(socket), Some(host)) => Destination::Hosted(
-                Ssh::new("ssh", host, true)?,
-                Home::Label(home_label(local_home(socket)?.as_os_str().as_encoded_bytes())),
-            ),
-            (BoardHost::Ssh { program, target, socket }, None) => {
-                Destination::Board(Ssh::new(program, target, true)?, socket.clone())
+            (BoardHost::Local, Some(host)) => Destination::Hosted(Ssh::new("ssh", host, true)?),
+            (BoardHost::Ssh { program, target }, None) => {
+                Destination::Board(Ssh::new(program, target, true)?)
             }
-            (BoardHost::Ssh { program, target, socket }, Some(host)) => {
-                let ssh = Ssh::new(program, host, true)?;
-                let home = match socket.rsplit_once('/').filter(|_| socket.starts_with('/')) {
-                    Some((path, _)) => Home::Label(home_label(if path.is_empty() { b"/" } else { path.as_bytes() })),
-                    None => Home::Probe(Ssh::new(program, target, false)?, socket.clone()),
-                };
-                Destination::Hosted(ssh, home)
+            (BoardHost::Ssh { program, .. }, Some(host)) => {
+                Destination::Hosted(Ssh::new(program, host, true)?)
             }
         };
+        let home = self.home(terminal_home)?;
         Ok(Attach {
             destination,
+            home,
             tile: tile.to_owned(),
             owners: std::iter::once(board.to_owned())
                 .chain(merged.iter().filter(|id| is_id(id)).cloned())
                 .collect(),
         })
     }
+
+    fn home(&self, terminal_home: Option<&str>) -> Result<Home, String> {
+        if let Some(path) = terminal_home {
+            return if absolute_home(path) {
+                Ok(Home::Absolute(path.to_owned()))
+            } else {
+                Err("Terminal namespace: board.get terminalHome is not a valid absolute POSIX path".into())
+            };
+        }
+        let Some(path) = &self.legacy_home else {
+            return Err(format!("Terminal namespace: board host did not report terminalHome; configure {HOME_OVERRIDE} in the desktop environment"));
+        };
+        if let Some(path) = path.to_str() {
+            if absolute_home(path) {
+                return Ok(Home::Absolute(path.to_owned()));
+            }
+            if let BoardHost::Ssh { program, target } = &self.board
+                && let Some(relative) = path.strip_prefix("~/")
+                && !relative.is_empty()
+                && !relative.chars().any(char::is_control)
+            {
+                return Ok(Home::Probe(Ssh::new(program, target, false)?, relative.to_owned()));
+            }
+        }
+        Err(format!("Terminal namespace: {HOME_OVERRIDE} must be an absolute POSIX path, or ~/path with an explicit SSH board link"))
+    }
 }
 
 impl Attach {
     pub(super) async fn command(self, stop: &Receiver<()>) -> Result<CommandBuilder, String> {
+        let home = match self.home {
+            Home::Absolute(path) => path,
+            Home::Probe(ssh, relative) => probe_home(ssh, &relative, stop).await?,
+        };
+        let label = home_label(home.as_bytes());
         let session = format!("canvas-{}", self.tile);
-        let script = format!("{BOARD_HOME}{GUARD}");
+        let board = ["board", &home, &session, &self.tile, &label];
         let command = match self.destination {
             #[cfg(unix)]
-            Destination::Local(home) => {
-                if !home.join("zmx").is_dir() {
-                    return Err("Terminal session is unavailable".into());
-                }
-                let label = home_label(home.as_os_str().as_encoded_bytes());
+            Destination::Local => {
                 let mut command = CommandBuilder::new("/bin/sh");
-                command.args(["-c", &script, "easl", "local"]);
-                command.arg(home);
-                command.args([&session, &self.tile, &label]);
+                command.args(["-c", GUARD, "easl"]);
+                command.args(board);
                 command.args(&self.owners);
                 command
             }
-            Destination::Board(ssh, socket) => {
-                ssh_attach(ssh, &script, ["board", &socket, &session, &self.tile, ""], &self.owners)
-            }
-            Destination::Hosted(ssh, home) => {
-                let label = match home {
-                    Home::Label(label) => label,
-                    Home::Probe(ssh, socket) => probe_home(ssh, &socket, stop).await?,
-                };
-                ssh_attach(ssh, &script, ["hosted", "", &session, &self.tile, &label], &self.owners)
+            Destination::Board(ssh) => ssh_attach(ssh, board, &self.owners),
+            Destination::Hosted(ssh) => {
+                ssh_attach(ssh, ["hosted", "", &session, &self.tile, &label], &self.owners)
             }
         };
         Ok(command)
     }
 }
 
-fn ssh_attach(ssh: Ssh, script: &str, args: [&str; 5], owners: &[String]) -> CommandBuilder {
+fn ssh_attach(ssh: Ssh, args: [&str; 5], owners: &[String]) -> CommandBuilder {
     let mut command = CommandBuilder::new(ssh.program);
     command.args(ssh.args);
     let args: Vec<_> = args.into_iter().chain(owners.iter().map(String::as_str)).collect();
-    command.arg(Relay::remote_command(script, &args));
+    command.arg(Relay::remote_command(GUARD, &args));
     command
 }
 
-#[cfg(unix)]
-fn local_home(socket: &std::path::Path) -> Result<PathBuf, String> {
-    socket.parent().filter(|path| path.is_absolute()).map(std::path::Path::to_path_buf)
-        .ok_or_else(|| "An absolute host socket is required to attach a terminal".into())
+fn absolute_home(path: &str) -> bool {
+    path.starts_with('/') && !path.chars().any(char::is_control)
 }
 
 fn home_label(path: &[u8]) -> String {
@@ -234,9 +251,8 @@ fn is_id(id: &str) -> bool {
     })
 }
 
-async fn probe_home(ssh: Ssh, socket: &str, stop: &Receiver<()>) -> Result<String, String> {
-    let script = format!("{BOARD_HOME}\nprintf '\\nEASL-HOME=%s\\n' \"$(board_home \"$1\")\"");
-    let remote = Relay::remote_command(&script, &[socket]);
+fn home_probe_command(ssh: Ssh, relative: &str) -> std::process::Command {
+    let remote = Relay::remote_command(RESOLVE_HOME, &[relative]);
     let mut command = std::process::Command::new(ssh.program);
     command.args(ssh.args).arg(remote);
     #[cfg(unix)]
@@ -249,6 +265,11 @@ async fn probe_home(ssh: Ssh, socket: &str, stop: &Receiver<()>) -> Result<Strin
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000);
     }
+    command
+}
+
+async fn probe_home(ssh: Ssh, relative: &str, stop: &Receiver<()>) -> Result<String, String> {
+    let command = home_probe_command(ssh, relative);
     let mut child = process::Command::from(command)
         .stdin(process::Stdio::null())
         .stdout(process::Stdio::piped())
@@ -295,12 +316,13 @@ async fn probe_home(ssh: Ssh, socket: &str, stop: &Receiver<()>) -> Result<Strin
     if !exit.success() {
         return Err(diagnostic(&err).unwrap_or_else(|| format!("SSH home probe exited with {exit}")));
     }
-    let home = out.split(|&b| b == b'\n')
-        .filter_map(|line| line.strip_prefix(b"EASL-HOME="))
-        .next_back()
-        .filter(|path| path.starts_with(b"/"))
-        .ok_or("SSH home probe did not find the board's home")?;
-    Ok(home_label(home))
+    out.rsplit(|&b| b == 0)
+        .skip(1)
+        .find_map(|field| field.strip_prefix(b"EASL-HOME="))
+        .and_then(|path| std::str::from_utf8(path).ok())
+        .filter(|path| absolute_home(path))
+        .map(str::to_owned)
+        .ok_or_else(|| "Terminal namespace: SSH did not resolve an absolute board home".into())
 }
 
 pub(super) fn diagnostic(bytes: &[u8]) -> Option<String> {
@@ -319,12 +341,13 @@ mod tests {
     use crate::terminal::{Snapshot, Status, TerminalSession};
     use portable_pty::PtySize;
     use smol::channel;
-    use std::{fs, path::Path, os::unix::fs::PermissionsExt, sync::atomic::{AtomicUsize, Ordering}, thread, time::Instant};
+    use std::{fs, path::{Path, PathBuf}, os::unix::fs::PermissionsExt, sync::atomic::{AtomicUsize, Ordering}, thread, time::Instant};
 
     const BOARD: &str = "brd_current";
     const MERGED: &str = "brd_old";
     const TILE: &str = "obj_terminal";
-    const SOCKET: &str = "~/weird ' $HOME; $(touch injected)/easl.sock";
+    const SOCKET: &str = "~/separate-socket/easl.sock";
+    const RELATIVE_HOME: &str = "~/weird ' $HOME; $(touch injected)";
 
     struct Fixture(PathBuf);
 
@@ -341,7 +364,14 @@ mod tests {
                 fs::create_dir_all(home.join(".local/bin")).unwrap();
                 script(&home.join(".local/bin/zmx"), r#"#!/bin/sh
 case "$1" in
-    get) exec cat "$ZMX_DIR/$2.labels" ;;
+    get)
+        if [ -f "$ZMX_DIR/error" ]; then
+            cat "$ZMX_DIR/error" >&2
+            exit 1
+        fi
+        if [ -f "$ZMX_DIR/warning" ]; then cat "$ZMX_DIR/warning" >&2; fi
+        exec cat "$ZMX_DIR/$2.labels"
+        ;;
     attach)
         printf '%s\n' "$$" > "$HOME/attached"
         printf '%s\n' "$SHELL:$TERM:$COLORTERM:$ZMX_SESSION:$ZMX_SESSION_PREFIX" > "$HOME/environment"
@@ -381,13 +411,15 @@ exec /bin/sh -c "$3"
         }
 
         fn board_home(&self) -> PathBuf {
-            self.0.join("board").join(SOCKET.strip_prefix("~/").unwrap()).parent().unwrap().to_owned()
+            self.0.join("board").join(RELATIVE_HOME.strip_prefix("~/").unwrap())
         }
 
         fn host(&self, target: &str) -> TerminalHost {
             let ssh = self.0.join("ssh");
             let link = Link::Relay(Relay::ssh(ssh.to_str().unwrap(), target, Some(SOCKET)).unwrap());
-            TerminalHost::from_link(&link).unwrap()
+            let mut host = TerminalHost::from_link(&link).unwrap();
+            host.legacy_home = None;
+            host
         }
 
         fn labels(&self, target: &str, board: &str, home: &str, tile: &str) {
@@ -457,17 +489,163 @@ exec /bin/sh -c "$3"
     fn ssh_targets_and_board_ids_cannot_turn_into_commands_or_fallbacks() {
         let arbitrary = Relay::command("ssh -T host nc -U -N /tmp/easl.sock").unwrap();
         assert!(TerminalHost::from_link(&Link::Relay(arbitrary)).is_none());
-        let host = TerminalHost::from_link(&Link::Socket("/tmp/easl.sock".into())).unwrap();
+        let mut host = TerminalHost::from_link(&Link::Socket("/tmp/easl.sock".into())).unwrap();
+        host.legacy_home = None;
         for bad in ["", "-oProxyCommand=id", "user@-host", "host;id", "ssh://host", "a b"] {
-            assert!(host.attach(BOARD, TILE, Some(bad), &[]).is_err(), "{bad:?}");
+            assert!(host.attach(BOARD, TILE, Some(bad), &[], Some("/board")).is_err(), "{bad:?}");
         }
-        assert!(host.attach(BOARD, "obj_x;id", None, &[]).is_err());
+        assert!(host.attach(BOARD, "obj_x;id", None, &[], Some("/board")).is_err());
+    }
+
+    #[test]
+    fn local_terminal_uses_board_home_not_the_socket_parent_or_legacy_override() {
+        let fixture = Fixture::new();
+        let path = fixture.board_home();
+        let home = home_label(path.as_os_str().as_encoded_bytes());
+        fixture.labels("board", BOARD, &home, TILE);
+        let programs = fixture.0.join("board/.local/bin");
+        script(&programs.join("zmx"), r#"#!/bin/sh
+case "$1" in
+    get) exec cat "$ZMX_DIR/$2.labels" ;;
+    attach) printf '%s\n' "$ZMX_DIR" ;;
+esac
+"#);
+        let mut host = TerminalHost::from_link(&Link::Socket(fixture.0.join("easl.sock"))).unwrap();
+        for (override_path, advertised_home) in [
+            ("/wrong/home", path.to_str()),
+            (path.to_str().unwrap(), None),
+        ] {
+            host.legacy_home = Some(override_path.into());
+            let (_stop, receive) = channel::bounded(1);
+            let attach = host.attach(BOARD, TILE, None, &[], advertised_home).unwrap();
+            let command = smol::block_on(attach.command(&receive)).unwrap();
+            let argv = command.get_argv();
+            let output = std::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .env("PATH", format!("{}:/bin:/usr/bin", programs.display()))
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(
+                String::from_utf8(output.stdout).unwrap(),
+                format!("\nEASL-OWNED\n{}/zmx\n", path.display())
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_home_requires_authoritative_metadata_or_an_explicit_valid_override() {
+        let fixture = Fixture::new();
+        let mut remote = fixture.host("board");
+        let mut local = TerminalHost::from_link(&Link::Socket(fixture.0.join("easl.sock"))).unwrap();
+        local.legacy_home = None;
+        for host in [&local, &remote] {
+            let error = host.attach(BOARD, TILE, None, &[], None).err().unwrap();
+            assert!(error.contains("did not report terminalHome") && error.contains(HOME_OVERRIDE));
+        }
+        remote.legacy_home = Some("/valid/legacy".into());
+        for path in ["", "relative/home", "~/wrong", "C:/windows", "/bad\npath", "/bad\0path"] {
+            let error = remote.attach(BOARD, TILE, None, &[], Some(path)).err().unwrap();
+            assert!(error.contains("board.get terminalHome"), "{path:?}: {error}");
+        }
+        for path in ["", "~user/easl", "relative/home", "~/bad\npath", "C:/windows"] {
+            remote.legacy_home = Some(path.into());
+            let error = remote.attach(BOARD, TILE, None, &[], None).err().unwrap();
+            assert!(error.contains(HOME_OVERRIDE), "{path:?}: {error}");
+        }
+        local.legacy_home = Some(RELATIVE_HOME.into());
+        let error = local.attach(BOARD, TILE, None, &[], None).err().unwrap();
+        assert!(error.contains("explicit SSH board link"));
+    }
+
+    #[test]
+    fn a_missing_namespace_is_distinct_from_the_actual_zmx_get_error() {
+        let fixture = Fixture::new();
+        let host = fixture.host("board");
+        let path = fixture.board_home();
+        let failure = || {
+            let (session, receive) = start(host.attach(BOARD, TILE, None, &[], path.to_str()).unwrap());
+            let status = wait_for(&session, &receive, |s| !matches!(s.status, Status::Connecting)).status;
+            session.join();
+            match status {
+                Status::Unavailable(message) => message,
+                other => panic!("expected a terminal diagnostic, got {other:?}"),
+            }
+        };
+        assert!(failure().contains("Terminal namespace: zmx directory is missing"));
+        fixture.labels("board", BOARD, &home_label(path.as_os_str().as_encoded_bytes()), TILE);
+        fs::write(
+            path.join("zmx/error"),
+            b"EASL-OWNED\x1b[2J\x1b[H\nzmx server said: connection refused\n",
+        ).unwrap();
+        assert_eq!(failure(), "zmx get: zmx server said: connection refused");
+        assert!(!fixture.0.join("board/attached").exists());
+    }
+
+    #[test]
+    fn ssh_attach_and_home_probe_disable_forwarding_in_effective_configuration() {
+        let fixture = Fixture::new();
+        let config = fixture.0.join("ssh_config");
+        fs::write(&config, "\
+Host board\n\
+    HostName board.example.invalid\n\
+Host hosted\n\
+    HostName terminal.example.invalid\n\
+Host *\n\
+    User easl-user\n\
+    ForwardAgent yes\n\
+    ForwardX11 yes\n\
+    ForwardX11Trusted yes\n\
+    ForkAfterAuthentication yes\n\
+    StrictHostKeyChecking no\n\
+    LocalForward 40000 localhost:22\n\
+    RemoteForward 40001 localhost:22\n\
+    DynamicForward 40002\n").unwrap();
+        let (mut host, (_stop, receive)) = (fixture.host("board"), channel::bounded(1));
+        let attach = host.attach(BOARD, TILE, Some("hosted"), &[], Some("/board/home")).unwrap();
+        let command = smol::block_on(attach.command(&receive)).unwrap();
+        host.legacy_home = Some(RELATIVE_HOME.into());
+        let attach = host.attach(BOARD, TILE, Some("hosted"), &[], None).unwrap();
+        let Home::Probe(ssh, relative) = attach.home else {
+            panic!("expected an SSH board home probe");
+        };
+        let probe = home_probe_command(ssh, &relative);
+        for (args, hostname, tty) in [
+            (command.get_argv()[1..].iter().map(OsString::as_os_str).collect::<Vec<_>>(),
+                "terminal.example.invalid", "force"),
+            (probe.get_args().collect(), "board.example.invalid", "no"),
+        ] {
+            let output = std::process::Command::new("ssh").arg("-G").arg("-F").arg(&config)
+                .args(args).output().expect("OpenSSH is required to verify the terminal SSH configuration");
+            assert!(output.status.success(), "{output:?}");
+            let effective = String::from_utf8(output.stdout).unwrap();
+            let value = |key| effective.lines().filter_map(|line| line.split_once(' '))
+                .find_map(|(name, value)| (name == key).then_some(value));
+            for (key, expected) in [
+                ("hostname", hostname), ("user", "easl-user"),
+                ("clearallforwardings", "yes"), ("forwardagent", "no"), ("forwardx11", "no"),
+                ("forwardx11trusted", "no"), ("forkafterauthentication", "no"),
+            ] {
+                assert_eq!(value(key), Some(expected), "{key}");
+            }
+            if tty == "force" {
+                assert_eq!(value("requesttty"), Some("force"));
+            } else {
+                assert!(matches!(value("requesttty"), Some("false" | "no")));
+            }
+            assert!(matches!(value("stricthostkeychecking"), Some("true" | "yes")));
+            for key in ["localforward", "remoteforward", "dynamicforward"] {
+                assert_eq!(value(key), None, "{key}");
+            }
+        }
     }
 
     #[test]
     fn only_the_owned_remote_session_receives_input_and_cancellation_reaps_it() {
         let fixture = Fixture::new();
-        let home = home_label(fixture.board_home().as_os_str().as_encoded_bytes());
+        let path = fixture.board_home();
+        let home = home_label(path.as_os_str().as_encoded_bytes());
+        let path = path.to_str().unwrap();
         let host = fixture.host("board");
         for (board, instance, tile) in [
             ("brd_unrelated", home.as_str(), TILE),
@@ -475,19 +653,26 @@ exec /bin/sh -c "$3"
             (BOARD, home.as_str(), "obj_wrong"),
         ] {
             fixture.labels("board", board, instance, tile);
-            let (session, receive) = start(host.attach(BOARD, TILE, None, &[]).unwrap());
+            fs::write(
+                Path::new(path).join("zmx/warning"),
+                format!("canvas.home={home} canvas.board={BOARD} canvas.tile={TILE}\n"),
+            ).unwrap();
+            let (session, receive) = start(host.attach(BOARD, TILE, None, &[], Some(path)).unwrap());
             let status = wait_for(&session, &receive, |s| !matches!(s.status, Status::Connecting)).status;
             assert!(matches!(status, Status::Unavailable(message) if message.contains("another Easl")));
             session.join();
             assert!(!fixture.0.join("board/attached").exists());
         }
         fixture.labels("board", MERGED, &home, TILE);
-        let (session, receive) = start(host.attach(BOARD, TILE, None, &[MERGED.into()]).unwrap());
+        let (session, receive) = start(host.attach(BOARD, TILE, None, &[MERGED.into()], Some(path)).unwrap());
         let ready = wait_for(&session, &receive, |s| s.screen.contents().contains("initial"));
         assert_eq!(ready.status, Status::Ready);
         assert_eq!(ready.scrollback, 0);
-        assert!(!session.scroll(1, 0, 0, gpui::Modifiers::default()));
-        assert!(!session.scroll(-1, 0, 0, gpui::Modifiers::default()));
+        let modifiers = gpui::Modifiers::default();
+        for lines in [-1, 1] {
+            assert_eq!(session.scroll(lines, [0, 0], modifiers, false, None), None);
+            assert_eq!(session.scroll(lines, [0, 0], modifiers, true, None), Some(crate::terminal::ScrollMode::Shell));
+        }
         let literal = fs::read_to_string(fixture.0.join("board/environment")).unwrap();
         assert_eq!(literal.trim(), "/bin/false:xterm-256color:truecolor::");
         session.write(vec![b'x'; 512 * 1024]);
@@ -500,39 +685,48 @@ exec /bin/sh -c "$3"
     #[test]
     fn a_fresh_scroll_can_pass_to_canvas_at_either_history_boundary() {
         let fixture = Fixture::new();
-        let home = home_label(fixture.board_home().as_os_str().as_encoded_bytes());
+        let path = fixture.board_home();
+        let home = home_label(path.as_os_str().as_encoded_bytes());
         fixture.labels("board", BOARD, &home, TILE);
         fs::write(fixture.board_home().join("zmx/history"), []).unwrap();
-        let (session, receive) = start(fixture.host("board").attach(BOARD, TILE, None, &[]).unwrap());
+        let (session, receive) = start(fixture.host("board").attach(BOARD, TILE, None, &[], path.to_str()).unwrap());
         wait_for(&session, &receive, |s| s.screen.contents().contains("initial"));
         let modifiers = gpui::Modifiers::default();
-        assert!(!session.scroll(-1, 0, 0, modifiers));
-        assert!(session.scroll(100, 0, 0, modifiers));
+        assert_eq!(session.scroll(-1, [0, 0], modifiers, false, None), None);
+        let owner = session.scroll(100, [0, 0], modifiers, false, None);
+        assert_eq!(owner, Some(crate::terminal::ScrollMode::History));
         wait_for(&session, &receive, |s| s.screen.contents().starts_with("history-0\n"));
-        assert!(!session.scroll(1, 0, 0, modifiers));
-        assert!(session.scroll(-100, 0, 0, modifiers));
+        assert_eq!(session.scroll(1, [0, 0], modifiers, false, None), None);
+        assert_eq!(session.scroll(1, [0, 0], modifiers, false, owner), owner);
+        assert_eq!(session.scroll(-100, [0, 0], modifiers, false, owner), owner);
         wait_for(&session, &receive, |s| s.screen.contents().contains("initial"));
-        assert!(!session.scroll(-1, 0, 0, modifiers));
+        assert_eq!(session.scroll(-1, [0, 0], modifiers, false, None), None);
         stop_and_reap(session, &receive, fixture.pid("board/attached"));
     }
 
     #[test]
-    fn hosted_uses_board_ssh_for_tilde_and_terminal_ssh_for_the_attach() {
+    fn hosted_uses_board_ssh_to_expand_the_override_and_terminal_ssh_to_attach() {
         let fixture = Fixture::new();
-        let home = home_label(fixture.board_home().as_os_str().as_encoded_bytes());
+        let path = fixture.board_home();
+        let home = home_label(path.as_os_str().as_encoded_bytes());
         fixture.labels("hosted", BOARD, &home, TILE);
-        let host = fixture.host("board");
-        let (session, receive) = start(host.attach(BOARD, TILE, Some("hosted"), &[]).unwrap());
-        assert_eq!(wait_for(&session, &receive, |s| !matches!(s.status, Status::Connecting)).status, Status::Ready);
+        for (board, advertised_home) in [("board", None), ("stalled", path.to_str())] {
+            let mut host = fixture.host(board);
+            host.legacy_home = Some(RELATIVE_HOME.into());
+            let (session, receive) = start(host.attach(BOARD, TILE, Some("hosted"), &[], advertised_home).unwrap());
+            assert_eq!(wait_for(&session, &receive, |s| !matches!(s.status, Status::Connecting)).status, Status::Ready);
+            stop_and_reap(session, &receive, fixture.pid("hosted/attached"));
+        }
         assert!(!fixture.0.join("board/attached").exists());
-        stop_and_reap(session, &receive, fixture.pid("hosted/attached"));
+        assert!(!fixture.0.join("probe").exists());
     }
 
     #[test]
     fn stopping_during_the_home_probe_ends_and_reaps_ssh() {
         let fixture = Fixture::new();
-        let host = fixture.host("stalled");
-        let (session, receive) = start(host.attach(BOARD, TILE, Some("hosted"), &[]).unwrap());
+        let mut host = fixture.host("stalled");
+        host.legacy_home = Some(RELATIVE_HOME.into());
+        let (session, receive) = start(host.attach(BOARD, TILE, Some("hosted"), &[], None).unwrap());
         let deadline = Instant::now() + Duration::from_secs(3);
         let path = fixture.0.join("probe");
         while !fs::read_to_string(&path).is_ok_and(|pid| pid.trim().parse::<libc::pid_t>().is_ok()) {

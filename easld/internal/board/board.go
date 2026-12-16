@@ -81,6 +81,8 @@ type Board struct {
 	// opening is this opening's name (Opening).
 	opening string
 
+	terminalHome string
+
 	objects  map[string]model.Object
 	revision int
 	tray     []model.Mention
@@ -696,6 +698,9 @@ func (b *Board) Root() string { return b.root }
 // opens it, so a write that names an earlier one is refused rather than applied to a board that
 // has closed and opened again since. "" for a board no registry opened.
 func (b *Board) Opening() string { return b.opening }
+
+// TerminalHome is the board host's terminal owner home, or empty when unknown.
+func (b *Board) TerminalHome() string { return b.terminalHome }
 
 // SetRoot follows a moved root (a renamed checkout keeps its board).
 func (b *Board) SetRoot(root string) { b.root = root }

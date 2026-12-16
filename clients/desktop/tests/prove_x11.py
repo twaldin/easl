@@ -622,6 +622,7 @@ def prove_canvas(window, receipt, started):
     act("09-modified-scroll-off-center", scene(.5, pointer), "mousemove", "--window", window.id, *pointer,
         "keydown", "Control_L", "click", 5, "keyup", "Control_L")
     act("10-modified-scroll-return", scene(1, pointer), "keydown", "Control_L", "click", 4, "keyup", "Control_L")
+    time.sleep(SETTLE_S)
     act("10b-scroll-pans", scene(1, pan=(0, -48)), "click", 5)
     act("10c-fit-after-scroll", scene(1), "key", "Home")
     pan("11-pan-exact-offset", scene(1, pan=(-72, 41)), (900, 520), (828, 561))
@@ -11471,7 +11472,7 @@ def prove_multiselect_socket(run, wire):
             f"the terminal delete was not scoped to the selection and opening: {terminal_delete}")
     after_terminal_delete = {id: row for id, row in survivors.items() if id != MULTI_TERMINAL}
     persisted("single terminal delete", after_terminal_delete)
-    body = run.point(terminal, 20, 48)
+    body = run.point(terminal, 5, terminal[3] - 14)
     painted("terminal-deleted", [(body, "background")])
     replay("undo terminal delete", "undo", terminal_delete, survivors, [(body, "body")])
 
@@ -12182,17 +12183,16 @@ def terminal_children(proc, zmx, session):
     return pids
 
 
-def prove_terminal(box, viewer, easld, receipt, save, *, zmx):
+@contextmanager
+def owned_terminal_board(box, easld, detail, save, *, zmx, split_socket=False):
     require(zmx.is_file() and os.access(zmx, os.X_OK), f"zmx is not executable: {zmx}")
-    detail = receipt["terminal"]
-    root, endpoint, namespace = box.cwd, box.home / "easl.sock", box.home / "zmx"
+    socket_dir = box.scratch / "socket" if split_socket else box.home
+    socket_dir.mkdir(mode=0o700, exist_ok=True)
+    endpoint, namespace = socket_dir / "easl.sock", box.home / "zmx"
     namespace.mkdir(mode=0o700)
     zmx_env = dict(box.env, ZMX_DIR=str(namespace))
-    bin_dir = box.home / ".local" / "bin"
-    bin_dir.mkdir(parents=True)
-    (bin_dir / "zmx").symlink_to(zmx)
     shell = terminal_fixture(box)
-    board = seed(box.home, root, [])
+    board = seed(box.home, box.cwd, [])
     box.identities[board] = "<terminal-board>"
 
     def sessions():
@@ -12212,6 +12212,39 @@ def prove_terminal(box, viewer, easld, receipt, save, *, zmx):
             save()
             require(not remaining, f"private zmx sessions survived cleanup: {sorted(remaining)}")
 
+    with ExitStack() as stack:
+        with interrupts:
+            daemon, log = stack.enter_context(box.child(
+                "terminal-easld", easld, "--home", box.home, "--socket", endpoint, "--own-terminals", "--zmx", zmx,
+                env=dict(zmx_env, EASL_HOME=str(box.home), SHELL=str(shell))))
+            stack.callback(cleanup, daemon)
+
+        def serving():
+            require(endpoint.is_socket() and "easld: serving " in log.read_text(), "daemon socket not ready")
+
+        until("terminal daemon startup", daemon, serving)
+        require(rpc(endpoint, "board.open", root=str(box.cwd))["board"] == board, "wrong private board")
+        require(rpc(endpoint, "board.get", board=board).get("opening"), "owned terminal fixture has no named board opening")
+        require(not sessions(), "the private zmx namespace was not empty at startup")
+        yield daemon, endpoint, board, namespace, sessions
+
+
+def owned_terminal_pid(sessions, home, board, id, clients):
+    row = sessions.get(f"canvas-{id}", {})
+    require(row.get("clients") == str(clients) and not row.get("ended"), f"wrong live zmx clients: {row}")
+    home_label = re.sub(rb"[^A-Za-z0-9._-]", b"_", os.fsencode(home)).decode()
+    for key, value in (("home", home_label), ("tile", id), ("board", board)):
+        require(row.get(f"canvas.{key}") == value, f"wrong zmx {key} ownership")
+    return int(row["pid"])
+
+
+def prove_terminal(box, viewer, easld, receipt, save, *, zmx):
+    detail = receipt["terminal"]
+    root = box.cwd
+    bin_dir = box.home / ".local" / "bin"
+    bin_dir.mkdir(parents=True)
+    (bin_dir / "zmx").symlink_to(zmx)
+
     def snapshot():
         return rpc(endpoint, "board.get", board=board)
 
@@ -12229,20 +12262,8 @@ def prove_terminal(box, viewer, easld, receipt, save, *, zmx):
     def no_children(pids):
         require(not any(Path(f"/proc/{pid}").exists() for pid in pids), f"viewer attach not reaped: {sorted(pids)}")
 
-    with ExitStack() as stack:
-        with interrupts:
-            daemon, log = stack.enter_context(box.child(
-                "terminal-easld", easld, "--home", box.home, "--socket", endpoint, "--own-terminals", "--zmx", zmx,
-                env=dict(zmx_env, EASL_HOME=str(box.home), SHELL=str(shell))))
-            stack.callback(cleanup, daemon)
-
-        def serving():
-            require(endpoint.is_socket() and "easld: serving " in log.read_text(), "daemon socket not ready")
-
-        until("terminal daemon startup", daemon, serving)
-        require(rpc(endpoint, "board.open", root=str(root))["board"] == board, "wrong private board")
-        require(snapshot().get("opening"), "owned terminal fixture has no named board opening")
-        require(not sessions(), "the private zmx namespace was not empty at startup")
+    with owned_terminal_board(box, easld, detail, save, zmx=zmx) as host, ExitStack() as stack:
+        daemon, endpoint, board, namespace, sessions = host
         display, env = software_display(box, stack)
         env = dict(env, PATH=f"{bin_dir}{os.pathsep}{env['PATH']}", ZMX_DIR=str(namespace))
 
@@ -12280,12 +12301,7 @@ def prove_terminal(box, viewer, easld, receipt, save, *, zmx):
             box.identities[id] = "<terminal-tile>"
 
             def attached(clients):
-                row = sessions().get(session, {})
-                require(row.get("clients") == str(clients) and not row.get("ended"), f"wrong live zmx clients: {row}")
-                home_label = re.sub(rb"[^A-Za-z0-9._-]", b"_", os.fsencode(box.home)).decode()
-                for key, value in (("home", home_label), ("tile", id), ("board", board)):
-                    require(row.get(f"canvas.{key}") == value, f"wrong zmx {key} ownership")
-                return int(row["pid"])
+                return owned_terminal_pid(sessions(), box.home, board, id, clients)
 
             pid = until("owned zmx attach", proc, lambda: attached(1))
             pids = until("viewer attach child", proc, lambda: terminal_children(proc, zmx, session))
@@ -12532,6 +12548,261 @@ def prove_terminal(box, viewer, easld, receipt, save, *, zmx):
         save()
 
 
+def prove_terminal_wheel_crossing(window, receipt, tile_frame):
+    x, y, w, h = (round(tile_frame[k]) for k in "xywh")
+    inside, outside = (x + w // 2, y + h // 2), (x - 24, y + h // 2)
+    crop = (x + 2, y + TILE_HEADER + 2, x + w - 2, y + h - 2)
+    require(outside[0] > 0, "wheel control needs canvas beside the terminal")
+    anchor = ("mousemove", "--window", window.id)
+
+    def header_y(image):
+        rows = [row for row in range(window.canvas_height) if match(image.getpixel((inside[0], row)), "header")]
+        require(len(rows) >= 20, f"no terminal header at x={inside[0]}")
+        return rows[0]
+
+    def bottom(image):
+        prompt = terminal_glyphs(image, (crop[0], crop[3] - 36, crop[2], crop[3]), TERMINAL_PROMPT)
+        top = header_y(image)
+        return dict(header_y=top, prompt_pixels=prompt.histogram()[255])
+
+    window.xdo("type", "--clearmodifiers", "fill; fill; fill; fill")
+    window.xdo("key", "Return", "ctrl+shift+Escape")
+    original = frame(window, receipt, "wheel-bottom", bottom, time.monotonic())
+    original_y, original_body = header_y(original), original.crop(crop)
+
+    def sample(name, args, different_from, *, equals=None, dispatch_limit_ms=None):
+        time.sleep(SETTLE_S)
+        started = time.monotonic()
+        window.xdo(*args)
+        dispatch_ms = elapsed(started)
+        if dispatch_limit_ms is not None:
+            require(dispatch_ms < dispatch_limit_ms, f"wheel dispatch exceeded one burst: {dispatch_ms} ms")
+
+        def check(image):
+            top, body = header_y(image), image.crop(crop)
+            require(top == original_y, f"terminal wheel panned the canvas: header y {original_y} -> {top}")
+            require(all(not identical(body, prior) for prior in different_from), "terminal history did not move")
+            if equals is not None:
+                require(identical(body, equals), "crossing did not scroll as far as two ticks inside the terminal")
+            return dict(header_y=top, xdotool_dispatch_ms=dispatch_ms)
+
+        return frame(window, receipt, name, check, started).crop(crop)
+
+    def reset(ticks):
+        time.sleep(SETTLE_S)
+        window.xdo(*anchor, *inside, "click", "--repeat", ticks, "--delay", 15, 5)
+
+        def at_bottom():
+            image = window.capture()
+            require(bottom(image)["header_y"] == original_y, "returning through history moved the board")
+            require(identical(image.crop(crop), original_body), "wheel-down did not return to the same live prompt")
+
+        until("return to live terminal before new burst", window.process, at_bottom)
+
+    one = sample("wheel-one-inside", (*anchor, *inside, "click", 4), (original_body,))
+    reset(1)
+    two = sample("wheel-two-inside", (*anchor, *inside, "click", "--repeat", 2, "--delay", 15, 4),
+                 (original_body, one))
+    reset(2)
+    sample("wheel-crossing", (*anchor, *inside, "click", "--delay", 15, 4, *anchor, *outside,
+                             "click", "--delay", 15, 4), (original_body, one), equals=two, dispatch_limit_ms=250)
+
+    time.sleep(SETTLE_S)
+    window.xdo("click", 4)
+
+    def panned(image):
+        top = header_y(image)
+        dy = top - original_y
+        require(dy > 0, "fresh wheel burst on canvas did not pan")
+        shifted = (crop[0], crop[1] + dy, crop[2], crop[3] + dy)
+        require(identical(image.crop(shifted), two), "canvas pan changed the terminal's history")
+        return dict(header_y=top, pan_y=dy)
+
+    frame(window, receipt, "wheel-fresh-canvas-pan", panned, time.monotonic())
+
+
+def prove_terminal_regressions(box, viewer, easld, receipt, save, *, zmx):
+    detail = receipt["terminal"]
+    detail["layout"] = dict(home="<scratch>/home", socket="<scratch>/socket/easl.sock")
+    gate, trace = box.scratch / "fail-get", box.scratch / "zmx-get.tsv"
+    message = "private terminal host temporarily unavailable"
+    gate.touch()
+    trace.touch()
+    bin_dir = box.scratch / "viewer-bin"
+    bin_dir.mkdir()
+    wrapper = bin_dir / "zmx"
+    wrapper.write_text(f"""#!/bin/sh
+if [ "$1" = get ]; then
+    read -r uptime rest < /proc/uptime
+    if [ -e {shlex.quote(str(gate))} ]; then
+        printf '%s\\t%s\\t%s\\t%s\\n' "$uptime" "$2" "$ZMX_DIR" {shlex.quote(message)} >> {shlex.quote(str(trace))}
+        printf '%s\\n' {shlex.quote(message)} >&2
+        exit 69
+    fi
+    printf '%s\\t%s\\t%s\\t%s\\n' "$uptime" "$2" "$ZMX_DIR" pass >> {shlex.quote(str(trace))}
+fi
+exec {shlex.quote(str(zmx))} "$@"
+""", encoding="utf-8")
+    wrapper.chmod(0o700)
+
+    def trace_rows():
+        return [line.split("\t") for line in trace.read_text().splitlines()]
+
+    def save_trace():
+        (box.out / "zmx-get.tsv").write_text(box.normalize(trace.read_text()), encoding="utf-8")
+        detail["get_calls"] = len(trace_rows())
+        save()
+
+    def footer_shot(window, name):
+        image = frame(window, receipt, f"{name}-rest", lambda image: footer(window, image), time.monotonic())
+        band = image.crop((0, window.canvas_height, window.width, window.height))
+        band.resize((band.width * 2, band.height * 2), Image.Resampling.NEAREST).save(box.out / f"{name}-footer.png")
+        return band
+
+    with owned_terminal_board(box, easld, detail, save, zmx=zmx, split_socket=True) as host, ExitStack() as stack:
+        daemon, endpoint, board, namespace, sessions = host
+        stack.callback(save_trace)
+        display, env = software_display(box, stack)
+        env = dict(env, PATH=f"{bin_dir}{os.pathsep}{env['PATH']}")
+        require("EASL_TERMINAL_HOME" not in env and "ZMX_DIR" not in env, "viewer must discover terminal home")
+        with box.child("terminal-regressions", viewer, "--socket", endpoint, "--board", board, env=env) as (proc, log):
+            window = Window(box, display, proc)
+
+            def ready():
+                require("board.get loaded " in log.read_text(), "viewer did not load the live board")
+
+            until("live empty board", proc, ready)
+            live_footer = footer_shot(window, "live")
+            window.xdo("key", "t")
+
+            def created():
+                snapshot = rpc(endpoint, "board.get", board=board)
+                objects = snapshot["objects"]
+                require(len(objects) == 1 and objects[0]["type"] == "terminal", "canvas t did not create one terminal")
+                return snapshot, objects[0]
+
+            original, tile = until("terminal created at split socket", proc, created)
+            id = tile["id"]
+            box.identities[id] = "<terminal-tile>"
+            x, y, w, h = (round(tile["frame"][k]) for k in "xywh")
+            crop = (x + 2, y + TILE_HEADER, x + w - 2, y + h - 2)
+            session = f"canvas-{id}"
+
+            def clients(count):
+                rows = sessions()
+                require(set(rows) == {session}, f"expected only session {session}, got {sorted(rows)}")
+                return owned_terminal_pid(rows, box.home, board, id, count)
+
+            pid = until("owned session started despite the viewer's failure", proc, lambda: clients(0))
+
+            def get(index, outcome, timeout=10):
+                def observed():
+                    rows = trace_rows()
+                    require(len(rows) > index, f"zmx get call {index + 1} did not occur")
+                    uptime, target, used_namespace, result = rows[index]
+                    require((target, used_namespace, result) == (session, str(namespace), outcome),
+                            f"unexpected zmx get call {index + 1}: {rows[index]}")
+                    return float(uptime)
+
+                return until(f"viewer zmx get #{index + 1}", proc, observed, timeout=timeout)
+
+            def failed(name, first, *, selected=False):
+                initial = get(first, message)
+                automatic = get(first + 1, message)
+                require(automatic - initial >= 1.5, "visible host failure retried without backoff")
+                require(clients(0) == pid, "failed attach replaced the session")
+                time.sleep(SETTLE_S)
+                if selected:
+                    window.xdo("mousemove", "--window", window.id, x + w // 2, y + TILE_HEADER // 2, "click", 1)
+
+                def check(image):
+                    require(bright_pixels(image, (x + w - 110, y + 4, x + w - 6, y + TILE_HEADER - 1)) >= 10,
+                            "no retry label ink in the terminal header")
+                    require(bright_pixels(image, (x + 3, y + TILE_HEADER, x + w - 3, y + TILE_HEADER + 75)) >= 80,
+                            "no diagnostic line ink under the terminal header")
+                    if selected:
+                        bounds = canvas_outline(image, window.width, window.canvas_height)
+                        require(bounds and max(abs(a - b) for a, b in zip(bounds, (x, y, x + w, y + h))) <= 3,
+                                "failed terminal is not selected for R")
+                    return dict(zmx_clients=0, expected_diagnostic=f"zmx get: {message}",
+                                auto_retry_ms=round((automatic - initial) * 1000))
+
+                image = frame(window, receipt, name, check, time.monotonic())
+                card_crop = image.crop((x, y, x + w, y + TILE_HEADER + 75))
+                card_crop.resize((card_crop.width * 2, card_crop.height * 2), Image.Resampling.NEAREST).save(
+                    box.out / f"{name}-card.png")
+                require(len(trace_rows()) == first + 2, "failure kept polling after its one visible retry")
+                save()
+
+            def zoom_out():
+                window.xdo("key", "2")
+
+                def zoomed(image):
+                    require(match(image.getpixel((x + w // 2, y + TILE_HEADER // 2)), "background"),
+                            "terminal stayed at readable zoom")
+                    require(clients(0) == pid, "zoom out replaced the session")
+                    return dict(zmx_clients=0)
+
+                frame(window, receipt, f"retry-zoom-out-{len(trace_rows())}", zoomed, time.monotonic())
+
+            def live_output(name, text, expected_get, prior=None):
+                get(expected_get, "pass", timeout=1.25)
+                require(until("one client in daemon namespace", proc, lambda: clients(1)) == pid,
+                        "retry replaced the owned session")
+                until("matching viewer zmx child", proc, lambda: terminal_children(proc, zmx, session))
+                until("terminal prompt rendered on the tile", proc,
+                      lambda: terminal_glyphs(window.capture(), crop, TERMINAL_PROMPT))
+                window.xdo("mousemove", "--window", window.id, x + w // 2, y + h // 2, "click", 1)
+                window.xdo("type", "--clearmodifiers", f"echo {text}")
+                window.xdo("key", "Return")
+
+                def rendered(image):
+                    marker = box.cwd / "live-output"
+                    require(marker.exists() and marker.read_text().splitlines() == [text],
+                            f"the owned shell did not execute echo {text}")
+                    glyphs = terminal_glyphs(image, crop, TERMINAL_OUTPUT)
+                    require(prior is None or not identical(glyphs, prior), "retry left the previous output on the tile")
+                    return dict(text=text, glyph_pixels=glyphs.histogram()[255], zmx_clients=1, session_pid=pid)
+
+                image = frame(window, receipt, name, rendered, time.monotonic())
+                require(clients(1) == pid, "live terminal output used another session")
+                save()
+                return terminal_glyphs(image, crop, TERMINAL_OUTPUT)
+
+            failed("transient-before-zoom-retry", 0)
+            zoom_out()
+            gate.unlink()
+            window.xdo("key", "4")
+            after_zoom = live_output("split-namespace-after-zoom-retry", "P14_SPLIT_SOCKET", 2)
+
+            window.xdo("key", "ctrl+shift+Escape")
+            zoom_out()
+            gate.touch()
+            window.xdo("key", "4")
+            failed("transient-before-selected-r", 3, selected=True)
+            gate.unlink()
+            window.xdo("key", "r")
+            live_output("split-namespace-after-selected-r", "P14_R_RESUMED_SAME_SESSION", 5, prior=after_zoom)
+            require(len(trace_rows()) == 6, "extra zmx get calls after the successful retry")
+            prove_terminal_wheel_crossing(window, receipt, tile["frame"])
+            require(rpc(endpoint, "board.get", board=board) == original, "retry, terminal typing or wheel changed the board")
+            window.quit()
+
+        require(until("live viewer detached", daemon, lambda: clients(0)) == pid, "closing the live viewer replaced zmx")
+        saved = box.scratch / "terminal-reply.ndjson"
+        saved.write_text(json.dumps(dict(id="easl-viewer-board", ok=True, result=original)) + "\n", encoding="utf-8")
+        with box.child("terminal-regressions-reply", viewer, "--reply", saved, "--board", board, env=env) as (proc, _):
+            window = Window(box, display, proc)
+            reply_footer = footer_shot(window, "reply")
+            require(not identical(live_footer.crop((0, 23, live_footer.width, 44)),
+                                  reply_footer.crop((0, 23, reply_footer.width, 44))),
+                    "capture and live creation hint rows are identical")
+            window.quit()
+        require(clients(0) == pid and len(trace_rows()) == 6, "saved reply attempted to attach to the terminal")
+        detail.update(viewer_reattached_same_session=True, session_pid=pid, clients_after_quit=0)
+        save()
+
+
 def run_capture_set(args):
     box = None
     try:
@@ -12569,7 +12840,7 @@ def record(args, proof, done, receipt, name):
         with scratch_dir(args.scratch_parent) as temp, Sandbox(temp, args.out) as box:
             proof(box, args.viewer.resolve(strict=True), args.easld.resolve(strict=True), receipt, save)
         require(not temp.exists(), f"private proof scratch was not removed: {temp}")
-        if args.terminal:
+        if args.terminal or args.terminal_regressions:
             receipt["terminal"]["scratch_removed"] = True
         # A print that fails or is interrupted fails the proof, so `ok` is true only once PASS is out.
         say(f"PASS: {done} in {args.out}")
@@ -12629,8 +12900,10 @@ def run():
                        help="replay the drawing and Move tools, and undo and redo, against a private easld")
     modes.add_argument("--terminal", action="store_true",
                        help="prove live owned terminal input, resize, scrollback and cleanup on private X11")
+    modes.add_argument("--terminal-regressions", action="store_true",
+                       help="prove terminal wheel ownership, split socket, retry and footer on private X11")
     parser.add_argument("--zmx", type=Path, default=Path.home() / ".local/bin/zmx",
-                        help="absolute path to the real zmx executable for --terminal")
+                        help="absolute path to the real zmx executable for terminal proofs")
     parser.add_argument("--answer-case", action="append", choices=list(ANSWER_CASES),
                         help="with --answer, run only this case, in its own host and viewer; repeatable")
     parser.add_argument("--scratch-parent", type=Path, default=Path("/tmp"),
@@ -12639,7 +12912,7 @@ def run():
     for flag in ("viewer", "easld", "out"):
         if not getattr(args, flag).is_absolute():
             parser.error(f"--{flag} must be an absolute path")
-    if args.terminal and not args.zmx.is_absolute():
+    if (args.terminal or args.terminal_regressions) and not args.zmx.is_absolute():
         parser.error("--zmx must be an absolute path")
     if args.answer_case and not args.answer:
         parser.error("--answer-case goes only with --answer")
@@ -12677,12 +12950,15 @@ def run():
         record(args, prove_draw_tools, "drawing and Move tools journey",
                {"ok": False, "frames": {}, "draw_tools": {}}, "receipt.json")
         return
-    if args.terminal:
-        def terminal(*proof):
-            prove_terminal(*proof, zmx=args.zmx.resolve(strict=True))
+    if args.terminal or args.terminal_regressions:
+        replay = prove_terminal_regressions if args.terminal_regressions else prove_terminal
 
-        record(args, terminal, "real owned terminal journey", {"ok": False, "frames": {}, "terminal": {}},
-               "receipt.json")
+        def terminal(*proof):
+            replay(*proof, zmx=args.zmx.resolve(strict=True))
+
+        done = ("terminal wheel, split socket, retry and footer regressions"
+                if args.terminal_regressions else "real owned terminal journey")
+        record(args, terminal, done, {"ok": False, "frames": {}, "terminal": {}}, "receipt.json")
         return
     if args.answer:
         def answers(*proof):

@@ -101,11 +101,13 @@ Live updates and retry keep your pan and zoom. Retry uses the host's current rev
 
 ### Use a live terminal
 
-On a connected board, press `t` on the canvas to create and select a terminal. An `easld` started with `--own-terminals` starts its shell. With `--socket`, the viewer attaches to existing sessions in the socket directory's `zmx` directory. With `--ssh`, it does the same on the board host. A terminal with a `host` property attaches directly to that host over SSH instead. The viewer checks the session's owner and does not start a shell when an attach fails. A `--reply` snapshot or a board reached through a custom `--relay` shows static previews.
+On a writable board, press `t` on the canvas to create and select a terminal, or Shift+T to open the Text tool. An `easld` started with `--own-terminals` starts its shell. With `--socket` or `--ssh`, the viewer uses the board host's reported state directory to find its `zmx` namespace. The board socket can be elsewhere. A terminal with a `host` property attaches directly to that host over SSH instead and still checks the board host's ownership label. The viewer never starts a shell to recover a failed attach. A `--reply` snapshot or a board reached through a custom `--relay` shows static previews.
+
+If an older host does not report its state directory, set `EASL_TERMINAL_HOME` to that directory on the board host. Use an absolute path, or a path starting with `~/` with `--ssh`.
 
 Click the terminal body to type. While typing, the terminal gets the keyboard instead of the canvas. Paste with Ctrl+Shift+V or, on macOS, Cmd+V. Click the header, click outside the terminal, or press Ctrl+Shift+Escape (Cmd+Shift+Escape on macOS) to return to the canvas. Drag the header to move a terminal. Resize it using the canvas handles. With the tile selected and the keyboard back on the canvas, press Delete or Backspace to delete it.
 
-Scroll over the body to read scrollback. Ctrl+scroll (Cmd+scroll on macOS) still zooms the canvas. The viewer detaches terminals outside the viewport or below 50% zoom. Detaching leaves the host session running.
+Scroll over the body to read scrollback. A wheel burst stays with its first owner until a 250 ms gap. Ctrl+scroll (Cmd+scroll on macOS) starts a canvas zoom when the canvas owns the scroll. The viewer detaches terminals outside the viewport or below 50% zoom and leaves the host session running. If attachment fails, the tile shows why. Select it and press `r` to retry. A failed connection also retries once after two seconds while the tile is visible, or once when it comes back into view. Configuration errors require a manual retry.
 
 ### Select and group
 

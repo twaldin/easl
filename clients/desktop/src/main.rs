@@ -18,6 +18,7 @@ use std::{ffi::OsString, path::PathBuf, process::ExitCode};
 use viewer::Viewer;
 
 const USAGE: &str = "Usage: easl-desktop [--connect | --socket ABSOLUTE_PATH | --ssh TARGET [--host-socket PATH] | --relay COMMAND] [--board BOARD_ID] [--no-recent]\n       easl-desktop --reply FILE --board BOARD_ID\n       easl-desktop -V | --version";
+const LIVE_SHORTCUTS: &str = "t: Terminal   ·   Shift+T: Text";
 const SOURCES: &str = "--socket, --ssh, --relay or --reply";
 
 #[derive(Debug, PartialEq)]
@@ -148,7 +149,7 @@ fn main() -> ExitCode {
         .peek()
         .is_some_and(|arg| arg == "--help" || arg == "-h")
     {
-        println!("{USAGE}");
+        println!("{USAGE}\n\nWritable boards: {LIVE_SHORTCUTS}\n--reply is read-only.");
         return ExitCode::SUCCESS;
     }
     if args

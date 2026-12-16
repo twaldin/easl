@@ -28,6 +28,8 @@ pub struct BoardSnapshot {
     /// as it opened again.
     #[serde(default)]
     pub opening: Option<String>,
+    #[serde(default, rename = "terminalHome", deserialize_with = "terminal_home")]
+    pub terminal_home: Option<String>,
     #[serde(default)]
     pub merged: Vec<String>,
     pub objects: Vec<BoardObject>,
@@ -42,6 +44,12 @@ impl BoardSnapshot {
                 .iter()
                 .all(|object| !object.id.is_empty() && ids.insert(&object.id))
     }
+}
+
+fn terminal_home<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    let raw = Option::<&RawValue>::deserialize(deserializer)?;
+    // Malformed optional metadata can disable attachment, not the rest of the board.
+    Ok(raw.map(|raw| serde_json::from_str(raw.get()).unwrap_or_default()))
 }
 
 #[derive(Debug)]
@@ -2510,6 +2518,8 @@ pub struct Scene {
     pub closed: bool,
     /// The host's opening token, absent on hosts that cannot guard a canvas edit.
     pub opening: Option<String>,
+    /// The board host's terminal namespace, if it can report it.
+    pub terminal_home: Option<String>,
     /// Which opening of the board the snapshot shows, as the live link that read it counts them:
     /// each time the host closes or opens the board starts another. Zero for a snapshot read alone.
     pub epoch: u64,
@@ -2701,6 +2711,7 @@ impl Scene {
             revision,
             closed,
             opening,
+            terminal_home,
             merged,
             mut objects,
         } = snapshot;
@@ -2788,6 +2799,7 @@ impl Scene {
             revision,
             merged,
             opening,
+            terminal_home,
             closed,
             epoch: 0,
             objects,

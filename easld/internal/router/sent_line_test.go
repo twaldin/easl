@@ -11,6 +11,7 @@ import (
 	"github.com/twaldin/easl/easld/internal/board"
 	"github.com/twaldin/easl/easld/internal/model"
 	"github.com/twaldin/easl/easld/internal/server"
+	"github.com/twaldin/easl/easld/internal/session"
 	"github.com/twaldin/easl/easld/internal/swiftjson"
 )
 
@@ -466,17 +467,20 @@ func TestBoardGetsLongestLineIsMeasuredExactlyAtTheLine(t *testing.T) {
 // `changed` of a `since` before any object changed included.
 func TestBoardGetSinceIsMeasured(t *testing.T) {
 	f := newFixture(t)
-	board := f.board.ID()
+	f.router.Owns = &session.Owner{Home: "/separate/terminal home"}
+	board, _ := f.openBoard("owned")
 	f.stamped(board)
-	id := idOf(f.result("object.create", note(0, map[string]any{"markdown": "small"})))
-	f.result("object.update", map[string]any{"id": id, "props": map[string]any{"title": "X"}})
+	create := note(0, map[string]any{"markdown": "small"})
+	create["board"] = board
+	id := idOf(f.result("object.create", create))
+	f.result("object.update", map[string]any{"board": board, "id": id, "props": map[string]any{"title": "X"}})
 	limit := f.boardLine(board)
 	f.limited(board, limit)
-	requireTooLarge(t, f.call("object.update", map[string]any{"id": id, "props": map[string]any{"title": "XY"}}), "board.get")
-	if plain, _ := f.line("board.get", map[string]any{}); plain+1 > limit {
+	requireTooLarge(t, f.call("object.update", map[string]any{"board": board, "id": id, "props": map[string]any{"title": "XY"}}), "board.get")
+	if plain, _ := f.line("board.get", map[string]any{"board": board}); plain+1 > limit {
 		t.Fatalf("board.get without since, %d bytes, has no room for the refused byte under %d", plain, limit)
 	}
-	if n, _ := f.line("board.get", map[string]any{"since": 0.0}); n != limit {
+	if n, _ := f.line("board.get", map[string]any{"board": board, "since": 0.0}); n != limit {
 		t.Fatalf("board.get(since: 0) is a %d-byte line, not %d", n, limit)
 	}
 }

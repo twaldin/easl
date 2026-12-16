@@ -492,6 +492,19 @@ fn shortcut(keystroke: &gpui::Keystroke) -> Option<&str> {
     (!control && !alt && !platform && (!shift || key == "n")).then_some(key)
 }
 
+fn canvas_hint(writable: bool) -> SharedString {
+    let controls = if cfg!(target_os = "macos") {
+        "1–4 or ⌘ + scroll: Zoom   ·   Scroll or Space + drag: Pan   ·   Home: Fit   ·   /: Find   ·   Enter: Inspect   ·   Esc: Clear selection"
+    } else {
+        "1–4 or Ctrl + scroll: Zoom   ·   Scroll or Space + drag: Pan   ·   Home: Fit   ·   /: Find   ·   Enter: Inspect   ·   Esc: Clear selection"
+    };
+    if writable {
+        format!("{}   ·   {controls}", crate::LIVE_SHORTCUTS).into()
+    } else {
+        controls.into()
+    }
+}
+
 /// What a key opens from the board.
 #[derive(Debug, PartialEq)]
 enum Opens {
@@ -955,6 +968,8 @@ fn card(
         if !group && frame.h >= PREVIEW_HEIGHT {
             card = if let Some(content) = terminal.as_ref().and_then(terminal_view::Card::content) {
                 card.child(content)
+            } else if let Some(reason) = terminal.as_ref().and_then(terminal_view::Card::reason) {
+                card.child(div().px_2().pt_2().text_size(px(12.)).text_color(rgb(MUTED)).child(reason.to_owned()))
             } else {
                 card.child(body(object, frame))
             };
@@ -2605,6 +2620,16 @@ impl Viewer {
             || matches!(self.drag, Some(Drag::Pan(_)))
             || !self.keyboard.is_focused(window)
             || !matches!(self.answering.keys(), Keys::Browse);
+        if !blocked
+            && !event.keystroke.modifiers.function
+            && shortcut(&event.keystroke) == Some("r")
+            && matches!(self.availability, Availability::Live)
+            && let Some(id) = self.selection.single()
+            && self.terminals.retry(id)
+        {
+            cx.notify();
+            return;
+        }
         if let Some(tool) = Tool::shortcut(&event.keystroke, blocked, self.edit_scene().is_some()) {
             if tool != self.tool {
                 self.set_tool(tool);
@@ -3383,7 +3408,7 @@ impl Render for Viewer {
         let (label, status_color) = self.availability.badge(self.scene.as_ref());
         let viewport = self.viewport(window);
         let scale = window.scale_factor();
-        self.sync_terminals(viewport, window);
+        self.sync_terminals(viewport, window, cx);
         let ink = match &self.scene {
             Some(scene) => {
                 let shown = self.ink.show(
@@ -3521,10 +3546,11 @@ impl Render for Viewer {
                     cx.stop_propagation();
                     return;
                 }
-                let anchor = xy(event.position);
-                if !viewport.contains(anchor) {
+                if event.touch_phase == gpui::TouchPhase::Cancelled {
+                    viewer.zoom_scroll = 0.;
                     return;
                 }
+                let anchor = xy(event.position);
                 let delta = xy(event.delta.pixel_delta(px(16.)));
                 if !zooming {
                     viewer.zoom_scroll = 0.;
@@ -3584,10 +3610,8 @@ impl Render for Viewer {
                                 SharedString::from(hint)
                             } else if let Some(hint) = edit_hint(self.edits.notice.as_ref(), self.tool) {
                                 hint
-                            } else if cfg!(target_os = "macos") {
-                                "1–4 or ⌘ + scroll: Zoom   ·   Scroll or Space + drag: Pan   ·   Home: Fit   ·   /: Find   ·   Enter: Inspect   ·   Esc: Clear selection".into()
                             } else {
-                                "1–4 or Ctrl + scroll: Zoom   ·   Scroll or Space + drag: Pan   ·   Home: Fit   ·   /: Find   ·   Enter: Inspect   ·   Esc: Clear selection".into()
+                                canvas_hint(self.edit_scene().is_some())
                             }),
                     ),
             )
@@ -4247,6 +4271,7 @@ mod tests {
             closed: false,
             opening: Some("opening".into()),
             merged: vec![],
+            terminal_home: None,
             objects: vec![],
         }));
         let key = gpui::Keystroke::parse("r").unwrap();
@@ -4260,6 +4285,8 @@ mod tests {
             (Availability::EmptyHost, true),
         ] {
             let writable = editable(&state, &board).is_some();
+            let hint = canvas_hint(writable);
+            assert_eq!(hint.contains("t: Terminal") && hint.contains("Shift+T: Text"), writable);
             assert_eq!(
                 Tool::shortcut(&key, false, writable),
                 matches!(state, Availability::Live).then_some(Tool::Shape(ShapeTool::Rect))
@@ -4315,6 +4342,7 @@ mod tests {
             closed: false,
             opening: None,
             merged: vec![],
+            terminal_home: None,
             objects: vec![],
         });
         for (state, text) in [

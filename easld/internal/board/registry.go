@@ -52,6 +52,8 @@ type Registry struct {
 	// Opened observes each board as it opens from `root` (standardized), its spooled reports
 	// replayed (the router's restore of owned terminals' sessions).
 	Opened func(b *Board, root string)
+	// TerminalHome provides the authoritative terminal owner home to each board as it opens.
+	TerminalHome func() string
 	// AgentReports is where integrations spool reports they couldn't deliver; "" replays nothing.
 	AgentReports string
 	// Texts measures text the app lays out (arrow captions, for routing) on every board opened
@@ -197,6 +199,9 @@ func (r *Registry) load(root, id string, worktree *store.Worktree) (*Board, *sto
 	}
 	b.composerReceipts = r.closedComposerReceipts[id]
 	b.Texts, b.MaxLine = r.Texts, r.MaxLine
+	if r.TerminalHome != nil {
+		b.terminalHome = r.TerminalHome()
+	}
 	// Random, so that no later opening, in this easld or the next, names the board the same.
 	b.opening = rand.Text()
 	if err := b.openable(rewritten); err != nil {

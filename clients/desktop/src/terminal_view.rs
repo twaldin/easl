@@ -7,12 +7,12 @@ use crate::terminal_pty::TerminalHost;
 use easl_desktop::{EditAction, Frame, Kind};
 use gpui::prelude::*;
 use gpui::{
-    Canvas, Context, Font, KeyDownEvent, Modifiers, ScrollDelta, ScrollEvent, SharedString, Task,
-    TextAlign, TextRun, TouchPhase, Window, point, px, rgb, size,
+    Canvas, Context, Font, KeyDownEvent, Modifiers, ScrollDelta, ScrollEvent, ScrollSource,
+    SharedString, Task, TextAlign, TextRun, TouchPhase, Window, point, px, rgb, size,
 };
 use portable_pty::PtySize;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -25,13 +25,15 @@ const ROW: f32 = 17.;
 const SIDE: f64 = 8.;
 const TOP: f64 = 5.;
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
-const SCROLL_GAP: Duration = Duration::from_millis(160);
+const SCROLL_GAP: Duration = Duration::from_millis(250);
+const RETRY_DELAY: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 pub(super) struct Terminals {
     link: Option<LiveLink>,
     attached: HashMap<String, Attached>,
-    failed: HashSet<String>,
+    failed: HashMap<String, Failure>,
+    retry_wake: Option<(Instant, Task<()>)>,
     retiring: Vec<(String, TerminalSession)>,
     typing: Option<(String, u64)>,
     // The high bit keeps terminal clipboard reads apart from the existing field sessions.
@@ -53,9 +55,68 @@ struct Attached {
     picture: Option<(Arc<Screen>, Arc<Picture>)>,
 }
 
+struct Failure {
+    reason: String,
+    retry: Retry,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Retry {
+    Backoff(Instant),
+    Hidden,
+    Due,
+    Spent,
+    Manual,
+}
+
+impl Retry {
+    fn observe(&mut self, visible: bool) {
+        if !visible && *self != Self::Manual {
+            *self = Self::Hidden;
+        } else if *self == Self::Hidden {
+            *self = Self::Due;
+        }
+    }
+
+    fn ready(self, now: Instant) -> bool {
+        matches!(self, Self::Due) || matches!(self, Self::Backoff(at) if now >= at)
+    }
+}
+
 struct ScrollGesture {
-    last: Instant,
-    route: ScrollRoute,
+    device: (ScrollSource, bool),
+    wheel_tick: Option<Instant>,
+    route: Option<ScrollRoute>,
+}
+
+impl ScrollGesture {
+    fn observe(
+        active: &mut Option<Self>,
+        device: (ScrollSource, bool),
+        phase: TouchPhase,
+        now: Instant,
+    ) -> bool {
+        let fresh = phase == TouchPhase::Started
+            || active.as_ref().is_none_or(|gesture| {
+                device != gesture.device
+                    || gesture.wheel_tick.is_some_and(|last| now.duration_since(last) >= SCROLL_GAP)
+            });
+        if fresh {
+            *active = Some(Self {
+                device,
+                wheel_tick: (phase == TouchPhase::Moved).then_some(now),
+                route: None,
+            });
+        } else if let Some(gesture) = active {
+            // GPUI reports post-lift momentum as Moved. Only a new start, cancellation
+            // or a switch of input device/units can end phased ownership.
+            gesture.wheel_tick = match phase {
+                TouchPhase::Moved => gesture.wheel_tick.map(|_| now),
+                _ => None,
+            };
+        }
+        fresh
+    }
 }
 
 enum ScrollRoute {
@@ -64,6 +125,8 @@ enum ScrollRoute {
         id: String,
         row: u16,
         col: u16,
+        mode: terminal::ScrollMode,
+        modifiers: Modifiers,
         remainder: f32,
     },
 }
@@ -124,6 +187,7 @@ impl Terminals {
     pub(super) fn reset(&mut self) {
         self.blur();
         self.failed.clear();
+        self.retry_wake = None;
         self.reveal = None;
         self.scroll = None;
         for (id, attached) in self.attached.drain() {
@@ -153,7 +217,27 @@ impl Terminals {
     }
 
     pub(super) fn install(&mut self, board: &easl_desktop::Scene) {
-        self.failed.retain(|id| board.object(id).is_some());
+        self.failed.retain(|id, _| board.object(id).is_some());
+    }
+
+    pub(super) fn retry(&mut self, id: &str) -> bool {
+        if !self.attached.contains_key(id)
+            && let Some(failure) = self.failed.get_mut(id)
+        {
+            failure.retry = Retry::Due;
+            return true;
+        }
+        false
+    }
+
+    fn fail(failed: &mut HashMap<String, Failure>, id: String, reason: String, now: Instant) {
+        use std::collections::hash_map::Entry;
+        match failed.entry(id) {
+            Entry::Occupied(mut entry) => entry.get_mut().reason = reason,
+            Entry::Vacant(entry) => {
+                entry.insert(Failure { reason, retry: Retry::Backoff(now + RETRY_DELAY) });
+            }
+        }
     }
 
     pub(super) fn card(&self, id: &str) -> Option<Card<'_>> {
@@ -163,13 +247,13 @@ impl Terminals {
                 None => Card::Connecting,
             })
         } else {
-            self.failed.contains(id).then_some(Card::Unavailable)
+            self.failed.get(id).map(|failure| Card::Unavailable(&failure.reason))
         }
     }
 }
 
 impl Viewer {
-    pub(super) fn sync_terminals(&mut self, viewport: Frame, window: &Window) {
+    pub(super) fn sync_terminals(&mut self, viewport: Frame, window: &Window, cx: &Context<Self>) {
         let terms = &mut self.terminals;
         terms.retiring.retain(|(_, session)| !session.is_finished());
         let Some(board) = self
@@ -198,41 +282,62 @@ impl Viewer {
                 _ => None,
             })
             .or_else(|| self.edits.preview());
-        for (id, entry) in &terms.attached {
-            if let Status::Unavailable(_) = entry.session.snapshot().status {
-                terms.failed.insert(id.clone());
+        let now = Instant::now();
+        for (id, entry) in terms.attached.extract_if(|_, entry| entry.session.is_finished()) {
+            if terms.typing.as_ref().is_some_and(|(active, _)| *active == id)
+                && let Some((_, stamp)) = terms.typing.take()
+            {
+                clipboard::abandon(stamp);
+            }
+            if let Status::Unavailable(reason) = entry.session.snapshot().status
+                && board.object(&id).is_some()
+            {
+                Terminals::fail(&mut terms.failed, id, reason, now);
             }
         }
         // Keep the typing tile and the selection ahead of other visible attaches.
         let mut candidates = [None; MAX_ATTACHED];
         let mut count = 0;
-        if self.camera.zoom() >= MIN_ZOOM {
-            if terms.cell == 0. {
-                let text = window.text_system();
-                let font = text.resolve_font(&gpui::font(MONO));
-                terms.cell = text
-                    .advance(font, px(FONT_SIZE), 'M')
-                    .map_or(8., |size| f32::from(size.width));
+        let zoom = self.camera.zoom();
+        if zoom >= MIN_ZOOM && terms.cell == 0. {
+            let text = window.text_system();
+            let font = text.resolve_font(&gpui::font(MONO));
+            terms.cell = text
+                .advance(font, px(FONT_SIZE), 'M')
+                .map_or(8., |size| f32::from(size.width));
+        }
+        let cell = terms.cell;
+        let visible = |object: &easl_desktop::BoardObject| {
+            if zoom < MIN_ZOOM {
+                return None;
             }
+            let frame = object.drawable_frame()?;
+            let frame = self
+                .camera
+                .screen_frame(preview.map_or(frame, |gesture| gesture.shown(object, frame)));
+            viewport.intersects(frame).then_some(frame).and_then(|frame| pty_size(frame, cell))
+        };
+        let mut retry_at = None;
+        for (id, failure) in &mut terms.failed {
+            let visible = board.object(id).and_then(&visible).is_some();
+            failure.retry.observe(visible);
+            if visible && let Retry::Backoff(at) = failure.retry && now < at {
+                retry_at = Some(retry_at.map_or(at, |earliest: Instant| earliest.min(at)));
+            }
+        }
+        if zoom >= MIN_ZOOM {
             for object in board
                 .objects
                 .iter()
                 .rev()
                 .filter(|object| object.kind == Kind::Terminal)
             {
-                if terms.failed.contains(&object.id) {
+                if terms.failed.get(&object.id).is_some_and(|f| !f.retry.ready(now))
+                    && !terms.attached.contains_key(&object.id)
+                {
                     continue;
                 }
-                let Some(frame) = object.drawable_frame() else {
-                    continue;
-                };
-                let frame = self
-                    .camera
-                    .screen_frame(preview.map_or(frame, |gesture| gesture.shown(object, frame)));
-                if !viewport.intersects(frame) {
-                    continue;
-                }
-                let Some(size) = pty_size(frame, terms.cell) else {
+                let Some(size) = visible(object) else {
                     continue;
                 };
                 let rank = if terms.typing() == Some(&object.id) {
@@ -257,11 +362,10 @@ impl Viewer {
             }
         }
         for (id, entry) in terms.attached.extract_if(|id, _| {
-            terms.failed.contains(id)
-                || !candidates[..count]
-                    .iter()
-                    .flatten()
-                    .any(|(object, _, _)| object.id == *id)
+            !candidates[..count]
+                .iter()
+                .flatten()
+                .any(|(object, _, _)| object.id == *id)
         }) {
             entry.session.stop();
             if terms
@@ -283,27 +387,34 @@ impl Viewer {
                     entry.size = size;
                 }
                 let snapshot = entry.session.snapshot();
-                if matches!(snapshot.status, Status::Ready)
-                    && !entry
-                        .picture
-                        .as_ref()
-                        .is_some_and(|(screen, _)| Arc::ptr_eq(screen, &snapshot.screen))
-                {
-                    let picture = Arc::new(Picture::new(&snapshot.screen, terms.cell));
-                    entry.picture = Some((snapshot.screen, picture));
+                if snapshot.status == Status::Ready {
+                    terms.failed.remove(&object.id);
+                    if !entry.picture.as_ref().is_some_and(|(screen, _)| Arc::ptr_eq(screen, &snapshot.screen)) {
+                        let picture = Arc::new(Picture::new(&snapshot.screen, terms.cell));
+                        entry.picture = Some((snapshot.screen, picture));
+                    }
                 }
             } else if terms.attached.len() + terms.retiring.len() < MAX_ATTACHED
                 && !terms.retiring.iter().any(|(id, _)| *id == object.id)
             {
-                let session = link
-                    .host
-                    .attach(
-                        &board.board,
-                        &object.id,
-                        object.terminal_host.as_deref(),
-                        &board.merged,
-                    )
-                    .and_then(|attach| TerminalSession::start(attach, size, link.wake.clone()));
+                if let Some(failure) = terms.failed.get_mut(&object.id) {
+                    failure.retry = Retry::Spent;
+                }
+                let attach = link.host.attach(
+                    &board.board,
+                    &object.id,
+                    object.terminal_host.as_deref(),
+                    &board.merged,
+                    board.terminal_home.as_deref(),
+                );
+                let attach = match attach {
+                    Ok(attach) => attach,
+                    Err(reason) => {
+                        terms.failed.insert(object.id.clone(), Failure { reason, retry: Retry::Manual });
+                        continue;
+                    }
+                };
+                let session = TerminalSession::start(attach, size, link.wake.clone());
                 match session {
                     Ok(session) => {
                         terms.attached.insert(
@@ -315,11 +426,24 @@ impl Viewer {
                             },
                         );
                     }
-                    Err(_) => {
-                        terms.failed.insert(object.id.clone());
+                    Err(reason) => {
+                        Terminals::fail(&mut terms.failed, object.id.clone(), reason, now);
+                        if let Retry::Backoff(at) = terms.failed[&object.id].retry {
+                            retry_at = Some(retry_at.map_or(at, |earliest| earliest.min(at)));
+                        }
                     }
                 }
             }
+        }
+        if retry_at != terms.retry_wake.as_ref().map(|(at, _)| *at) {
+            terms.retry_wake = retry_at.map(|at| {
+                let timer = cx.background_executor().timer(at.saturating_duration_since(now));
+                let task = cx.spawn(async move |viewer, cx| {
+                    timer.await;
+                    let _ = viewer.update(cx, |_, cx| cx.notify());
+                });
+                (at, task)
+            });
         }
     }
 
@@ -448,81 +572,68 @@ impl Viewer {
         zooming: bool,
         viewport: Frame,
     ) -> bool {
+        use TouchPhase::*;
         let terms = &mut self.terminals;
-        if terms.link.is_none() {
-            return false;
+        if event.touch_phase == Cancelled {
+            return matches!(terms.scroll.take().and_then(|g| g.route), Some(ScrollRoute::Terminal { .. }));
         }
-        let now = Instant::now();
-        let continuous = matches!(event.delta, ScrollDelta::Pixels(_));
-        if !continuous
-            || matches!(
-                event.touch_phase,
-                TouchPhase::Started | TouchPhase::Cancelled
-            )
-            || terms
-                .scroll
-                .as_ref()
-                .is_some_and(|gesture| now.duration_since(gesture.last) > SCROLL_GAP)
-        {
-            terms.scroll = None;
+        let delta = event.delta.pixel_delta(px(1.));
+        let position = xy(event.position);
+        let device = (event.source, matches!(event.delta, ScrollDelta::Pixels(_)));
+        let fresh = ScrollGesture::observe(&mut terms.scroll, device, event.touch_phase, Instant::now());
+        if fresh {
+            self.zoom_scroll = 0.;
         }
         let dy = match event.delta {
             ScrollDelta::Lines(delta) => delta.y * 3.,
             ScrollDelta::Pixels(delta) => f32::from(delta.y) / ROW,
         };
-        if let Some(gesture) = &mut terms.scroll {
-            gesture.last = now;
-            let ScrollRoute::Terminal {
-                id,
-                row,
-                col,
-                remainder,
-            } = &mut gesture.route
-            else {
+        if let Some(route) = terms.scroll.as_mut().and_then(|g| g.route.as_mut()) {
+            let ScrollRoute::Terminal { id, row, col, mode, modifiers, remainder } = route else {
                 return false;
             };
             *remainder += dy;
             let lines = *remainder as i32;
             *remainder -= lines as f32;
-            if lines != 0
-                && let Some(entry) = terms.attached.get(id)
-            {
-                entry.session.scroll(lines, *row, *col, event.modifiers);
+            if lines != 0 && let Some(entry) = terms.attached.get(id) {
+                let typing = terms.typing.as_ref().is_some_and(|(active, _)| active == id);
+                entry.session.scroll(lines, [*row, *col], *modifiers, typing, Some(*mode));
             }
             return true;
         }
-        let position = xy(event.position);
+        if !viewport.contains(position) {
+            return true;
+        }
+        let [dx, vertical] = xy(delta);
+        if dx == 0. && vertical == 0. {
+            return false;
+        }
         let mut route = ScrollRoute::Canvas;
-        let moved = event.delta.pixel_delta(px(1.));
         if !zooming
-            && dy != 0.
-            && viewport.contains(position)
+            && self.tool != super::Tool::Move
+            && !self.space_down
+            && vertical.abs() > dx.abs()
             && let Some((id, frame)) = self.terminal_at(position)
         {
             let terms = &self.terminals;
             let row = ((position[1] - (frame.y + 1. + TILE_HEADER + TOP)) / f64::from(ROW)) as u16;
             let col = ((position[0] - (frame.x + 1. + SIDE)) / f64::from(terms.cell)) as u16;
-            let lines = if dy.abs() < 1. {
-                dy.signum() as i32
-            } else {
-                dy as i32
-            };
-            if terms.attached[id]
-                .session
-                .scroll(lines, row, col, event.modifiers)
-            {
+            let lines = if dy.abs() < 1. { dy.signum() as i32 } else { dy as i32 };
+            if let Some(mode) = terms.attached[id].session.scroll(
+                lines, [row, col], event.modifiers, terms.typing() == Some(id), None,
+            ) {
                 route = ScrollRoute::Terminal {
                     id: id.to_owned(),
                     row,
                     col,
+                    mode,
+                    modifiers: event.modifiers,
                     remainder: dy - lines as f32,
                 };
             }
         }
         let consumed = matches!(route, ScrollRoute::Terminal { .. });
-        if continuous && moved != point(px(0.), px(0.)) {
-            self.terminals.scroll = Some(ScrollGesture { last: now, route });
-        }
+        self.terminals.scroll.as_mut().unwrap().route = Some(route);
         consumed
     }
 }
@@ -557,7 +668,7 @@ fn pty_size(frame: Frame, cell: f32) -> Option<PtySize> {
 pub(super) enum Card<'a> {
     Connecting,
     Live(&'a Arc<Picture>, bool),
-    Unavailable,
+    Unavailable(&'a str),
 }
 
 impl Card<'_> {
@@ -568,7 +679,7 @@ impl Card<'_> {
     pub(super) fn label(&self) -> Option<SharedString> {
         match self {
             Self::Connecting => Some("Connecting…".into()),
-            Self::Unavailable => Some("Not running".into()),
+            Self::Unavailable(_) => Some("R: Retry".into()),
             Self::Live(picture, active) if picture.scrollback != 0 => Some(
                 format!(
                     "↑ {}{}",
@@ -579,6 +690,13 @@ impl Card<'_> {
             ),
             Self::Live(_, true) => Some("Typing · ×".into()),
             Self::Live(_, false) => None,
+        }
+    }
+
+    pub(super) fn reason(&self) -> Option<&str> {
+        match self {
+            Self::Unavailable(reason) => Some(reason),
+            _ => None,
         }
     }
 
@@ -816,6 +934,91 @@ fn ansi(color: Color, default: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phaseless_scroll_ends_at_a_250ms_gap_not_at_a_tile_boundary() {
+        let device = (ScrollSource::Pointer, false);
+        let start = Instant::now();
+        let mut gesture = None;
+        assert!(ScrollGesture::observe(&mut gesture, device, TouchPhase::Moved, start));
+        gesture.as_mut().unwrap().route = Some(ScrollRoute::Terminal {
+            id: "obj_original".into(), row: 2, col: 3, mode: terminal::ScrollMode::History,
+            modifiers: Modifiers::default(), remainder: 0.,
+        });
+        let outside = start + Duration::from_millis(249);
+        assert!(!ScrollGesture::observe(&mut gesture, device, TouchPhase::Moved, outside));
+        assert!(matches!(gesture.as_ref().unwrap().route, Some(ScrollRoute::Terminal { ref id, .. }) if id == "obj_original"));
+        assert!(ScrollGesture::observe(&mut gesture, device, TouchPhase::Moved, outside + SCROLL_GAP));
+        assert!(gesture.unwrap().route.is_none());
+    }
+
+    #[test]
+    fn phased_scroll_keeps_its_owner_after_lift_and_through_momentum() {
+        let device = (ScrollSource::Pointer, true);
+        let start = Instant::now();
+        let mut gesture = None;
+        assert!(ScrollGesture::observe(&mut gesture, device, TouchPhase::Started, start));
+        assert!(gesture.as_ref().unwrap().route.is_none());
+        let input = start + SCROLL_GAP * 2;
+        assert!(!ScrollGesture::observe(&mut gesture, device, TouchPhase::Moved, input));
+        gesture.as_mut().unwrap().route = Some(ScrollRoute::Canvas);
+        for (i, phase) in [TouchPhase::Moved, TouchPhase::Ended, TouchPhase::Moved, TouchPhase::Moved]
+            .into_iter().enumerate()
+        {
+            assert!(!ScrollGesture::observe(&mut gesture, device, phase, input + SCROLL_GAP * (i as u32 + 2)));
+            assert!(matches!(gesture.as_ref().unwrap().route, Some(ScrollRoute::Canvas)));
+        }
+        let restart = input + SCROLL_GAP * 8;
+        assert!(ScrollGesture::observe(&mut gesture, device, TouchPhase::Started, restart));
+        assert!(gesture.as_ref().unwrap().route.is_none());
+    }
+
+    #[test]
+    fn terminal_failure_keeps_the_latest_reason_and_rearms_only_on_return_or_request() {
+        let mut terms = Terminals::default();
+        let id = "obj_failed";
+        let other = "obj_other";
+        let now = Instant::now();
+        Terminals::fail(&mut terms.failed, id.into(), "SSH connection refused".into(), now);
+        Terminals::fail(&mut terms.failed, other.into(), "zmx timed out".into(), now);
+        assert_eq!(terms.card(id).unwrap().reason(), Some("SSH connection refused"));
+        assert!(!terms.failed[id].retry.ready(now + RETRY_DELAY - Duration::from_millis(1)));
+        assert!(terms.failed[id].retry.ready(now + RETRY_DELAY));
+        terms.failed.get_mut(id).unwrap().retry = Retry::Spent;
+        Terminals::fail(&mut terms.failed, id.into(), "SSH host key changed".into(), now + RETRY_DELAY);
+        assert_eq!(terms.card(id).unwrap().reason(), Some("SSH host key changed"));
+        let retry = &mut terms.failed.get_mut(id).unwrap().retry;
+        retry.observe(true);
+        assert!(!retry.ready(now + RETRY_DELAY * 20));
+        retry.observe(false);
+        assert!(!retry.ready(now + RETRY_DELAY * 20));
+        retry.observe(true);
+        assert!(retry.ready(now));
+        *retry = Retry::Spent;
+        assert!(terms.retry(id));
+        assert!(terms.failed[id].retry.ready(now));
+        assert!(!terms.failed[other].retry.ready(now));
+        terms.reset();
+        assert!(!terms.retry(id));
+        assert!(terms.card(id).is_none());
+    }
+
+    #[test]
+    fn configuration_refusal_needs_a_manual_retry_even_after_reentry() {
+        let mut terms = Terminals::default();
+        let id = "obj_terminal";
+        terms.failed.insert(id.into(), Failure {
+            reason: "Terminal namespace is unknown".into(),
+            retry: Retry::Manual,
+        });
+        for visible in [true, false, true] {
+            let retry = &mut terms.failed.get_mut(id).unwrap().retry;
+            retry.observe(visible);
+            assert!(!retry.ready(Instant::now() + RETRY_DELAY * 20));
+        }
+        assert!(terms.retry(id));
+        assert!(terms.failed[id].retry.ready(Instant::now()));
+    }
 
     #[test]
     fn picture_keeps_vt_cells_in_their_columns_and_maps_sgr_colors() {
