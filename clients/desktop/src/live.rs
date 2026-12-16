@@ -529,6 +529,59 @@ async fn follow_stream(
     }
 }
 
+/// Reads a note on a separate preview connection. Older hosts may read by ID alone, so their
+/// fallback subscribes to lifecycle events for every board before checking that this board is alone.
+#[cfg(feature = "viewer")]
+pub(super) async fn preview_note(
+    stream: impl AsyncRead + AsyncWrite + Unpin,
+    board: &str,
+    id: &str,
+    timeout: Duration,
+) -> Result<NoteText, TransportError> {
+    let mut wire = Wire {
+        stream: BufReader::new(stream),
+        line: Vec::new(),
+        batch: 0,
+    };
+    let scoped = note_request(id, Some(board))?;
+    match wire
+        .preview_rpc(board, &scoped, "object.get", timeout, |reply| {
+            decode_note(reply, id)?
+        })
+        .await
+    {
+        Err(TransportError::Server { code, .. }) if code == "invalid_params" => {}
+        result => return result,
+    }
+
+    let events = ["board.closed", "board.opened"];
+    let subscribe = request(SUBSCRIBE_ID, "events.subscribe", None, Some(&events))?;
+    wire.preview_rpc(board, &subscribe, "events.subscribe", RPC_TIMEOUT, |reply| {
+        parse_object::<IgnoredAny>(reply.rpc_result(SUBSCRIBE_ID)?.get().as_bytes())
+            .map_err(TransportError::Json)
+    })
+    .await?;
+    let list = request(LIST_ID, "board.list", None, None)?;
+    let alone = |reply: Reply<'_>| {
+        if decode_alone(reply, board)? {
+            Ok(())
+        } else {
+            Err(TransportError::AmbiguousNote)
+        }
+    };
+    wire.preview_rpc(board, &list, "board.list", RPC_TIMEOUT, alone)
+        .await?;
+    let unscoped = note_request(id, None)?;
+    let note = wire
+        .preview_rpc(board, &unscoped, "object.get", RPC_TIMEOUT, |reply| {
+            decode_note(reply, id)?
+        })
+        .await?;
+    wire.preview_rpc(board, &list, "board.list", RPC_TIMEOUT, alone)
+        .await?;
+    Ok(note)
+}
+
 fn request(
     id: &str,
     method: &str,
@@ -644,6 +697,43 @@ impl<S: AsyncRead + Unpin> Wire<S> {
         } else {
             Event::Ignore
         }))
+    }
+}
+
+#[cfg(feature = "viewer")]
+impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
+    async fn preview_rpc<T>(
+        &mut self,
+        board: &str,
+        request: &[u8],
+        action: &'static str,
+        timeout: Duration,
+        decode: impl FnOnce(Reply<'_>) -> Result<T, TransportError>,
+    ) -> Result<T, TransportError> {
+        let deadline = Instant::now() + timeout;
+        before_deadline(deadline, action, async {
+            self.stream
+                .get_mut()
+                .write_all(request)
+                .await
+                .map_err(io_error(action))?;
+            loop {
+                if Instant::now() >= deadline {
+                    return Err(timed_out(action));
+                }
+                match self.message(Some(board)).await? {
+                    Message::Reply(reply) => return decode(reply),
+                    Message::Event(Event::OpenedElsewhere) => {
+                        return Err(TransportError::AmbiguousNote);
+                    }
+                    Message::Event(Event::Closed | Event::Opened) => {
+                        return Err(TransportError::Unsent);
+                    }
+                    Message::Event(Event::Changed | Event::Ignore) => {}
+                }
+            }
+        })
+        .await
     }
 }
 

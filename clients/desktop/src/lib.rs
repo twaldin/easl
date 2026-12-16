@@ -5,10 +5,14 @@ pub use model::{
     Arrow, Ask, AskContext, AskOption, Asked, BODY_COLUMNS, BODY_LINES, BoardObject, BoardSnapshot,
     Body, BodyFont, Camera, Fill, Frame, Kind, RouteStyle, Scene, Shape, ShapeKind, Stroke,
 };
+#[cfg(feature = "viewer")]
+pub use model::{NoteKind, note_lines};
 #[cfg(unix)]
 pub use transport::probe_local_socket;
 #[cfg(feature = "viewer")]
-pub use transport::{CODE_WINDOW, CodePreview, CodeRequest, PreviewError, code_preview, image_preview};
+pub use transport::{
+    CODE_WINDOW, CodePreview, CodeRequest, PreviewError, code_preview, image_preview, note_preview,
+};
 #[cfg(all(target_os = "linux", feature = "viewer"))]
 pub use transport::{LinuxProcessGroup, LinuxSshProbe, spawn_group_leader};
 pub use transport::{

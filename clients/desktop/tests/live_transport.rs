@@ -2069,7 +2069,7 @@ fn an_answer_to_a_listed_board_never_goes_without_the_hosts_opening() {
 #[cfg(feature = "viewer")]
 mod previews {
     use super::*;
-    use easl_desktop::{PreviewError, image_preview};
+    use easl_desktop::{PreviewError, Relay, image_preview, note_preview};
     use gpui::RenderImage;
     use image::{
         ExtendedColorType, ImageEncoder, Rgb, RgbImage, Rgba, RgbaImage,
@@ -2400,6 +2400,254 @@ mod previews {
             );
             drop(updates);
             worker.await;
+        });
+    }
+
+    #[test]
+    fn real_daemon_note_preview_reads_the_full_revision_over_socket_and_custom_relay() {
+        let daemon = Daemon::start();
+        let root = daemon.dir.0.join("notes");
+        fs::create_dir(&root).unwrap();
+        let script = r#"import socket, sys
+with socket.socket(socket.AF_UNIX) as stream:
+    stream.connect(sys.argv[1])
+    stream.sendall(sys.stdin.buffer.readline())
+    sys.stdout.buffer.write(stream.makefile("rb").readline())
+"#;
+        let socket = daemon.socket.to_str().unwrap();
+        assert!(!socket.contains('\''));
+        let relay = Relay::command(&format!("python3 -c '{script}' '{socket}'")).unwrap();
+        let links = [Link::Socket(daemon.socket.clone()), Link::Relay(relay)];
+
+        within_deadline(async {
+            let opened = daemon.rpc("board.open", json!({"root": root})).await;
+            let board = opened["board"].as_str().unwrap();
+            let markdown = format!("{}The end.", "# Notes\n\n- One item\n".repeat(100));
+            let created = daemon
+                .rpc(
+                    "object.create",
+                    json!({"board": board, "type": "note",
+                        "props": {"title": "Notes", "markdown": markdown},
+                        "frame": {"x": 0, "y": 0, "w": 200, "h": 100}}),
+                )
+                .await;
+            let id = created["object"]["id"].as_str().unwrap();
+            let rev = created["object"]["rev"].as_u64().unwrap();
+            let snapshot = daemon.rpc("board.get", json!({"board": board})).await;
+            assert!(
+                snapshot["objects"][0]["props"]["markdown"]
+                    .as_str()
+                    .is_some_and(|preview| !preview.contains("The end."))
+            );
+            for link in &links {
+                let note = note_preview(link, board, id, rev, pending()).await.unwrap();
+                assert_eq!(note.id, id);
+                assert_eq!(note.rev, rev);
+                assert_eq!(note.title, "Notes");
+                assert_eq!(note.markdown, markdown);
+            }
+
+            let updated = daemon
+                .rpc(
+                    "object.update",
+                    json!({"board": board, "opening": snapshot["opening"], "id": id, "rev": rev,
+                        "props": {"markdown": "Replacement"}}),
+                )
+                .await;
+            let new_rev = updated["object"]["rev"].as_u64().unwrap();
+            assert!(new_rev > rev);
+            for link in &links {
+                assert!(matches!(
+                    note_preview(link, board, id, rev, pending()).await,
+                    Err(PreviewError::RevisionChanged { expected, received })
+                        if expected == rev && received == new_rev
+                ));
+            }
+        });
+    }
+
+    #[test]
+    fn a_note_preview_rejects_another_object_or_kind() {
+        let (_dir, path, listener) = listen();
+        let link = Link::Socket(path);
+        within_deadline(async {
+            for (id, kind) in [("obj_other", "note"), ("obj_note", "image")] {
+                let client = note_preview(&link, BOARD, "obj_note", 7, pending());
+                let server = async {
+                    let mut peer = Peer(BufReader::new(listener.accept().await.unwrap().0));
+                    peer.expect_note_read("obj_note", Some(BOARD)).await;
+                    peer.send(json!({"id": NOTE_ID, "ok": true, "result": {"object": {
+                        "id": id, "type": kind, "rev": 7, "props": {"markdown": "not this note"}
+                    }}}))
+                    .await;
+                };
+                let (reply, ()) = future::zip(client, server).await;
+                assert!(matches!(
+                    reply,
+                    Err(PreviewError::Transport(TransportError::InvalidReply(_)))
+                ));
+            }
+        });
+    }
+
+    #[test]
+    fn a_large_note_preview_uses_the_transport_line_limit() {
+        let (_dir, path, listener) = listen();
+        let link = Link::Socket(path);
+        within_deadline(async {
+            let mut markdown = "x".repeat(5 * 1024 * 1024 - 4);
+            markdown.push_str("\nEnd");
+            let client = note_preview(&link, BOARD, "obj_note", 7, pending());
+            let server = async {
+                let mut peer = Peer(BufReader::new(listener.accept().await.unwrap().0));
+                peer.expect_note_read("obj_note", Some(BOARD)).await;
+                peer.note("obj_note", 7, &markdown).await;
+            };
+            let (reply, ()) = future::zip(client, server).await;
+            assert!(
+                reply.unwrap().markdown == markdown,
+                "full note was not preserved"
+            );
+
+            let client = note_preview(&link, BOARD, "obj_note", 7, pending());
+            let server = async {
+                let mut peer = Peer(BufReader::new(listener.accept().await.unwrap().0));
+                peer.expect_note_read("obj_note", Some(BOARD)).await;
+                let chunk = [b' '; 8192];
+                let stream = peer.0.get_mut();
+                for _ in 0..4096 {
+                    stream.write_all(&chunk).await.unwrap();
+                }
+                stream.write_all(b"\n").await.unwrap();
+            };
+            let (reply, ()) = future::zip(client, server).await;
+            assert!(matches!(
+                reply,
+                Err(PreviewError::Transport(TransportError::ReplyTooLarge))
+            ));
+        });
+    }
+
+    async fn legacy_note_peer(listener: &UnixListener) -> Peer {
+        let mut peer = Peer(BufReader::new(listener.accept().await.unwrap().0));
+        peer.expect_note_read("obj_note", Some(BOARD)).await;
+        peer.send(json!({"id": NOTE_ID, "ok": false, "error": {
+            "code": "invalid_params", "message": "unknown param board"
+        }}))
+        .await;
+        let subscription = peer.read().await;
+        assert_eq!(subscription["method"], "events.subscribe");
+        assert_eq!(subscription["params"]["board"], Value::Null);
+        let events = subscription["params"]["events"].as_array().unwrap();
+        assert!(events.contains(&json!("board.opened")));
+        assert!(events.contains(&json!("board.closed")));
+        peer.ack(subscription["id"].clone()).await;
+        peer
+    }
+
+    #[test]
+    fn a_legacy_note_preview_requires_the_selected_board_alone_on_both_sides_of_the_read() {
+        let (_dir, path, listener) = listen();
+        let link = Link::Socket(path);
+        let alone = json!([{"board": BOARD, "open": true}, {"board": OTHER, "open": false}]);
+        let both = json!([
+            {"board": BOARD, "open": true},
+            {"board": OTHER, "open": true, "archived": true},
+        ]);
+        let wrong_board = json!([{"board": OTHER, "open": true}]);
+        within_deadline(async {
+            for (before, after) in [
+                (&alone, Some(&alone)),
+                (&both, None),
+                (&wrong_board, None),
+                (&alone, Some(&both)),
+            ] {
+                let client = note_preview(&link, BOARD, "obj_note", 7, pending());
+                let server = async {
+                    let mut peer = legacy_note_peer(&listener).await;
+                    peer.list(before.clone()).await;
+                    if let Some(after) = after {
+                        peer.expect_note_read("obj_note", None).await;
+                        peer.note("obj_note", 7, "the full legacy note").await;
+                        peer.list(after.clone()).await;
+                    }
+                    assert!(peer.0.fill_buf().await.unwrap().is_empty());
+                };
+                let (reply, ()) = future::zip(client, server).await;
+                if after == Some(&alone) {
+                    assert_eq!(reply.unwrap().markdown, "the full legacy note");
+                } else {
+                    assert!(matches!(
+                        reply,
+                        Err(PreviewError::Transport(TransportError::AmbiguousNote))
+                    ));
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn a_legacy_note_preview_rejects_lifecycle_races_even_when_the_listings_agree() {
+        let (_dir, path, listener) = listen();
+        let link = Link::Socket(path);
+        let alone = json!([{"board": BOARD, "open": true}]);
+        within_deadline(async {
+            for (event, board, before_read) in [
+                ("board.opened", OTHER, true),
+                ("board.opened", OTHER, false),
+                ("board.closed", BOARD, false),
+                ("board.opened", BOARD, false),
+            ] {
+                let client = note_preview(&link, BOARD, "obj_note", 7, pending());
+                let server = async {
+                    let mut peer = legacy_note_peer(&listener).await;
+                    if !before_read {
+                        peer.list(alone.clone()).await;
+                        peer.expect_note_read("obj_note", None).await;
+                        peer.note("obj_note", 7, "same id and revision, wrong text")
+                            .await;
+                    }
+                    let id = peer.expect_list().await;
+                    let event = json!({"event": event, "board": board, "data": {}});
+                    let listing = json!({"id": id, "ok": true, "result": {"boards": alone}});
+                    peer.0
+                        .get_mut()
+                        .write_all(format!("{event}\n{listing}\n").as_bytes())
+                        .await
+                        .unwrap();
+                    assert!(peer.0.fill_buf().await.unwrap().is_empty());
+                };
+                let (reply, ()) = future::zip(client, server).await;
+                assert!(matches!(
+                    (board, reply),
+                    (OTHER, Err(PreviewError::Transport(TransportError::AmbiguousNote)))
+                        | (BOARD, Err(PreviewError::Transport(TransportError::Unsent)))
+                ));
+            }
+        });
+    }
+
+    #[test]
+    fn cancelling_a_note_preview_closes_its_connection_without_the_reply() {
+        let (_dir, path, listener) = listen();
+        let link = Link::Socket(path);
+        within_deadline(async {
+            let (cancel, stopped) = smol::channel::bounded(1);
+            let client = note_preview(&link, BOARD, "obj_note", 7, async move {
+                stopped.recv().await.unwrap()
+            });
+            let server = async {
+                let mut peer = Peer(BufReader::new(listener.accept().await.unwrap().0));
+                peer.expect_note_read("obj_note", Some(BOARD)).await;
+                cancel.send(()).await.unwrap();
+                assert!(peer.0.fill_buf().await.unwrap().is_empty());
+            };
+            let (reply, ()) = future::zip(client, server).await;
+            assert!(matches!(
+                reply,
+                Err(PreviewError::Transport(TransportError::Io { source, .. }))
+                    if source.kind() == std::io::ErrorKind::Interrupted
+            ));
         });
     }
 

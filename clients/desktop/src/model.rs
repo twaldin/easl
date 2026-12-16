@@ -648,15 +648,43 @@ fn text_lines(text: &str, markdown: bool, keep: usize, columns: usize) -> Vec<Bo
 fn shown_lines(text: &str, markdown: bool) -> impl Iterator<Item = (usize, &str)> {
     let mut blocks = Blocks::default();
     lines(text).filter_map(move |line| {
-        let ((indent, line), fenced) = if markdown {
-            let fenced = blocks.fence.is_some();
+        if markdown {
             let line = plain(line, &mut blocks)?;
-            (line, fenced && blocks.fence.is_some())
+            let text = line.legacy?;
+            (line.kind == NoteKind::Code || !text.is_empty()).then_some((line.spaces, text))
         } else {
-            ((0, line.trim()), false)
-        };
-        (fenced || !line.is_empty()).then_some((indent, line))
+            let line = line.trim();
+            (!line.is_empty()).then_some((0, line))
+        }
     })
+}
+
+/// The block role of a line of Markdown, before wrapping it for a note tile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoteKind {
+    Prose,
+    Heading(u8),
+    Underline(u8),
+    Rule,
+    Code,
+    Blank,
+}
+
+#[cfg_attr(not(feature = "viewer"), allow(dead_code))]
+pub struct NoteLine<'a> {
+    pub kind: NoteKind,
+    pub text: &'a str,
+    pub spaces: usize,
+    pub quotes: usize,
+    pub list_columns: usize,
+    pub marker: Option<&'a str>,
+    legacy: Option<&'a str>,
+}
+
+#[cfg(feature = "viewer")]
+pub fn note_lines(text: &str) -> impl Iterator<Item = NoteLine<'_>> {
+    let mut blocks = Blocks::default();
+    lines(text).filter_map(move |line| plain(line, &mut blocks))
 }
 
 /// `parts` of `text`, each a line of as many spaces as it says and then its slice of `text`, as far
@@ -802,40 +830,47 @@ enum Container {
 /// A code fence that is open: its mark, its length, and how many columns past its containers it
 /// is indented.
 #[derive(Clone, Copy)]
-struct Fence {
+struct Fence<'a> {
     mark: u8,
     length: usize,
     indent: usize,
+    marker: Option<&'a str>,
 }
 
 /// What the lines of Markdown before a line leave open.
 #[derive(Default)]
-struct Blocks {
+struct Blocks<'a> {
     /// The containers, outermost first.
     containers: Vec<Container>,
     /// Where among them each quote is, outermost first.
     quotes: Vec<usize>,
+    list_columns: usize,
     /// Whether the innermost of them is a list item that holds nothing yet, which a blank line
     /// ends.
     empty: bool,
     /// The fence open in the innermost of them.
-    fence: Option<Fence>,
+    fence: Option<Fence<'a>>,
     /// Whether a paragraph is open in the innermost of them, which a line can go on, or
     /// underline into a heading.
     paragraph: bool,
 }
 
-impl Blocks {
+impl Blocks<'_> {
     fn open(&mut self, container: Container) {
-        if let Container::Quote = container {
-            self.quotes.push(self.containers.len());
+        match container {
+            Container::Quote => self.quotes.push(self.containers.len()),
+            Container::Item(width) => self.list_columns += width,
         }
         self.containers.push(container);
     }
 
     /// Ends all but the first `keep` containers.
     fn close(&mut self, keep: usize) {
-        self.containers.truncate(keep);
+        for container in self.containers.drain(keep..) {
+            if let Container::Item(width) = container {
+                self.list_columns -= width;
+            }
+        }
         while self.quotes.last().is_some_and(|&quote| quote >= keep) {
             self.quotes.pop();
         }
@@ -849,6 +884,25 @@ impl Blocks {
         match quotes.first() {
             Some(&quote) => quote,
             None => self.containers.len() - usize::from(self.empty),
+        }
+    }
+
+    fn line<'a>(
+        &self,
+        kind: NoteKind,
+        text: &'a str,
+        spaces: usize,
+        marker: Option<&'a str>,
+        legacy: Option<&'a str>,
+    ) -> NoteLine<'a> {
+        NoteLine {
+            kind,
+            text,
+            spaces,
+            quotes: self.quotes.len(),
+            list_columns: self.list_columns,
+            marker,
+            legacy,
         }
     }
 }
@@ -909,7 +963,7 @@ fn underline(text: &str) -> bool {
 /// where the item's text starts, how many columns past `from` that is, whether it has any text,
 /// and whether it could start under a paragraph's line, as a bullet or `1.` can, rather than go on
 /// the paragraph.
-fn list_item(bytes: &[u8], place: Place, from: usize) -> Option<(Place, usize, bool, bool)> {
+fn list_item(bytes: &[u8], place: Place, from: usize) -> Option<(Place, usize, usize, bool, bool)> {
     let text = &bytes[place.at..];
     let (marker, first) = match text.first()? {
         b'-' | b'+' | b'*' => (1, true),
@@ -940,25 +994,13 @@ fn list_item(bytes: &[u8], place: Place, from: usize) -> Option<(Place, usize, b
     } else {
         (words, words.column)
     };
-    Some((start, column - from, text, first))
+    Some((start, column - from, marker, text, first))
 }
 
-/// A line of Markdown as plain text, given what the lines before it leave open: how many columns
-/// of spaces it starts with, and its text. As in CommonMark, the line first goes on in the
-/// containers it reaches, outermost first: past a quote's `>` and the column after it, past as
-/// many columns of indentation as a list item's text has, or blank in a list item that holds
-/// something. Then it opens any quotes and list items it starts with, and what is left is a fence,
-/// a heading, a thematic break, indented code, or a paragraph's line. A fence, which the line
-/// opens or closes, a thematic break, and a line of `=` or `-` that underlines a paragraph show
-/// nothing. A fenced line is kept as written inside its containers, tabs and all, less as many
-/// columns of indentation as its fence has there. A line indented four columns or more past its
-/// containers is kept too, but trimmed. A heading's marks are removed: `#` to `######` before a
-/// space, a tab, or the end of the line, and a closing run of `#` after a space or a tab. `#42`
-/// is not a heading. A paragraph's line that starts list items keeps their markers. A line that
-/// does not reach all the containers goes on a paragraph open in them, if it can, and else ends
-/// those it does not reach, and the fence in them. Each line is read once, however many
-/// containers it is in or opens.
-fn plain<'a>(line: &'a str, blocks: &mut Blocks) -> Option<(usize, &'a str)> {
+/// Reads a Markdown line by continuing its containers, outermost first, before opening new
+/// containers and classifying the remaining text. Legacy previews keep list marks, omit rules,
+/// and keep fenced lines verbatim apart from the container and fence indentation.
+fn plain<'a>(line: &'a str, blocks: &mut Blocks<'a>) -> Option<NoteLine<'a>> {
     let bytes = line.as_bytes();
     let mut place = Place { at: 0, column: 0 };
     // Where the spaces and tabs at `place` end, which the containers' checks share.
@@ -985,7 +1027,7 @@ fn plain<'a>(line: &'a str, blocks: &mut Blocks) -> Option<(usize, &'a str)> {
         reached += 1;
     }
     let all = reached == blocks.containers.len();
-    if let Some(open) = blocks.fence {
+    if let Some(open) = &mut blocks.fence {
         if all {
             let start = blank(bytes, place);
             let indent = start.column - place.column;
@@ -1000,10 +1042,9 @@ fn plain<'a>(line: &'a str, blocks: &mut Blocks) -> Option<(usize, &'a str)> {
                 blocks.fence = None;
                 return None;
             }
-            return Some(written(
-                line,
-                indented(bytes, place, indent.min(open.indent)),
-            ));
+            let marker = open.marker.take();
+            let (spaces, text) = written(line, indented(bytes, place, indent.min(open.indent)));
+            return Some(blocks.line(NoteKind::Code, text, spaces, marker, Some(text)));
         }
         blocks.fence = None;
     }
@@ -1011,7 +1052,7 @@ fn plain<'a>(line: &'a str, blocks: &mut Blocks) -> Option<(usize, &'a str)> {
     // The containers the line opens, and where the list items it opens last start. A line that
     // could go on a paragraph that the containers it reaches hold does not underline it with a
     // list item, nor start one that a paragraph's line cannot.
-    let (mut opened, mut items) = (false, None);
+    let (mut opened, mut items, mut marker) = (false, None, None);
     let (end, rule) = (line.trim_end_matches(BLANK).len(), rules(bytes));
     loop {
         let start = blank(bytes, place);
@@ -1028,13 +1069,15 @@ fn plain<'a>(line: &'a str, blocks: &mut Blocks) -> Option<(usize, &'a str)> {
             if goes_on && underline(text) || rule.contains(&start.at) {
                 break;
             }
-            let Some((inner, width, words, first)) = list_item(bytes, start, place.column) else {
+            let Some((inner, width, length, words, first)) = list_item(bytes, start, place.column)
+            else {
                 break;
             };
             if goes_on && !(words && first) {
                 break;
             }
             items = items.or(Some(start.at));
+            marker = Some(&line[start.at..start.at + length]);
             place = inner;
             (Container::Item(width), !words)
         };
@@ -1055,10 +1098,11 @@ fn plain<'a>(line: &'a str, blocks: &mut Blocks) -> Option<(usize, &'a str)> {
     if blocks.paragraph && !text.is_empty() {
         if indent < 4 && all && underline(text) {
             blocks.paragraph = false;
-            return None;
+            let level = if text.starts_with('=') { 1 } else { 2 };
+            return Some(blocks.line(NoteKind::Underline(level), "", 0, None, None));
         }
         if indent >= 4 || !(rule || fence(text).is_some() || heading(text).is_some()) {
-            return Some((0, text));
+            return Some(blocks.line(NoteKind::Prose, text, 0, None, Some(text)));
         }
     }
     if !opened {
@@ -1068,27 +1112,29 @@ fn plain<'a>(line: &'a str, blocks: &mut Blocks) -> Option<(usize, &'a str)> {
     // An item without text shows its marker.
     let items = items.map_or(text, |at| &line[at..end.max(at)]);
     if text.is_empty() {
-        return Some((0, items));
+        let kind = if marker.is_some() { NoteKind::Prose } else { NoteKind::Blank };
+        return Some(blocks.line(kind, text, 0, marker, Some(items)));
     }
     if indent >= 4 {
-        return Some((0, text));
+        return Some(blocks.line(NoteKind::Prose, text, 0, marker, Some(text)));
     }
     if rule {
-        return None;
+        return Some(blocks.line(NoteKind::Rule, "", 0, marker, None));
     }
     if let Some((mark, length)) = fence(text) {
         blocks.fence = Some(Fence {
             mark,
             length,
             indent,
+            marker,
         });
         return None;
     }
-    if let Some(heading) = heading(text) {
-        return Some((0, heading));
+    if let Some((level, heading)) = heading(text) {
+        return Some(blocks.line(NoteKind::Heading(level), heading, 0, marker, Some(heading)));
     }
     blocks.paragraph = true;
-    Some((0, items))
+    Some(blocks.line(NoteKind::Prose, text, 0, marker, Some(items)))
 }
 
 /// The mark and length of the fence that `text` opens, if it opens one: a run of three or more
@@ -1102,18 +1148,19 @@ fn fence(text: &str) -> Option<(u8, usize)> {
 
 /// The text of the heading that `text` is, if it is one, without its marks: `#` to `######`
 /// before a space, a tab, or the end of the line, and a closing run of `#` after a space or a tab.
-fn heading(text: &str) -> Option<&str> {
+fn heading(text: &str) -> Option<(u8, &str)> {
     let level = run(text, b'#');
     if !(1..=6).contains(&level) || !(text.len() == level || text[level..].starts_with(BLANK)) {
         return None;
     }
     let text = text[level..].trim_matches(BLANK);
     let open = text.trim_end_matches('#');
-    Some(if open.is_empty() || open.ends_with(BLANK) {
+    let content = if open.is_empty() || open.ends_with(BLANK) {
         open.trim_end_matches(BLANK)
     } else {
         text
-    })
+    };
+    Some((level as u8, content))
 }
 
 /// The parts that say something, each trimmed, a line each.

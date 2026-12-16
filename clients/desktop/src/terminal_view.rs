@@ -1,5 +1,6 @@
 use super::{Availability, CanvasHit, MONO, TILE_HEADER, Viewer, center, in_card, pixels, xy};
 use super::code_tiles::{CodeTiles, Layout as CodeLayout};
+use super::note_tiles::{Layout as NoteLayout, Scroll as NoteScroll};
 use crate::answering::{NOTE_BYTES, typed_key};
 use crate::clipboard;
 use crate::palette::{INK, MUTED, TILE};
@@ -123,6 +124,7 @@ impl ScrollGesture {
 enum ScrollRoute {
     Canvas,
     Code { id: String, rev: u64, layout: CodeLayout },
+    Note { id: String, rev: u64 },
     Terminal {
         id: String,
         row: u16,
@@ -618,6 +620,16 @@ impl Viewer {
                     }
                     return true;
                 }
+                ScrollRoute::Note { id, rev } => {
+                    if matches!(
+                        self.notes.scroll(id, *rev, CodeTiles::scroll_delta(event.delta)),
+                        NoteScroll::Moved { repaint: true }
+                    ) || self.notes.retry_due(id, *rev)
+                    {
+                        cx.notify();
+                    }
+                    return true;
+                }
                 ScrollRoute::Terminal { id, row, col, mode, modifiers, remainder } =>
                     (id, row, col, mode, modifiers, remainder),
             };
@@ -658,28 +670,48 @@ impl Viewer {
                     remainder: dy - lines as f32,
                 };
             }
-        } else if content_first && let Some((object, layout)) = self.scene.as_ref().and_then(|board| {
-            let object = Self::object_at(board, self.camera, CanvasHit::Select { shapes: false }, position)?;
-            if object.kind != Kind::Code {
-                return None;
-            }
+        } else if content_first
+            && let Some(object) = self.scene.as_ref().and_then(|board| {
+                Self::object_at(board, self.camera, CanvasHit::Select { shapes: false }, position)
+            })
+        {
             let frame = self.camera.screen_frame(object.frame);
-            let layout = CodeLayout::new(object, frame, self.camera.zoom())?;
-            layout.rows.contains(position).then_some((object, layout))
-        }) {
+            let zoom = self.camera.zoom();
             let delta = CodeTiles::scroll_delta(event.delta);
             let (id, rev) = (&object.id, object.rev);
-            if self.code.can_scroll(id, rev, delta, layout) {
-                let moved = self.code.scroll(id, rev, delta, layout);
-                if moved || self.code.retry_due(id, rev) {
-                    cx.notify();
+            match object.kind {
+                Kind::Code
+                    if let Some(layout) = CodeLayout::new(object, frame, zoom)
+                        && layout.rows.contains(position)
+                        && self.code.can_scroll(id, rev, delta, layout) =>
+                {
+                    let moved = self.code.scroll(id, rev, delta, layout);
+                    if moved || self.code.retry_due(id, rev) {
+                        cx.notify();
+                    }
+                    if moved {
+                        route = ScrollRoute::Code { id: id.clone(), rev, layout };
+                    } else {
+                        // A truncation footer consumes this tick without starting a gesture.
+                        return true;
+                    }
                 }
-                if moved {
-                    route = ScrollRoute::Code { id: id.clone(), rev, layout };
-                } else {
-                    // A truncation footer consumes this tick without starting a gesture.
-                    return true;
+                Kind::Note
+                    if let Some(layout) = NoteLayout::new(frame, zoom)
+                        && layout.rows.contains(position) =>
+                {
+                    match self.notes.scroll(id, rev, delta) {
+                        NoteScroll::Moved { repaint } => {
+                            if repaint || self.notes.retry_due(id, rev) {
+                                cx.notify();
+                            }
+                            route = ScrollRoute::Note { id: id.clone(), rev };
+                        }
+                        NoteScroll::Cap => return true,
+                        NoteScroll::Edge => {}
+                    }
                 }
+                _ => {}
             }
         }
         let consumed = !matches!(route, ScrollRoute::Canvas);
@@ -1011,12 +1043,13 @@ mod tests {
         assert!(gesture.as_ref().unwrap().route.is_none());
         let input = start + SCROLL_GAP * 2;
         assert!(!ScrollGesture::observe(&mut gesture, device, TouchPhase::Moved, input));
-        gesture.as_mut().unwrap().route = Some(ScrollRoute::Canvas);
+        gesture.as_mut().unwrap().route = Some(ScrollRoute::Note { id: "obj_note".into(), rev: 1 });
         for (i, phase) in [TouchPhase::Moved, TouchPhase::Ended, TouchPhase::Moved, TouchPhase::Moved]
             .into_iter().enumerate()
         {
             assert!(!ScrollGesture::observe(&mut gesture, device, phase, input + SCROLL_GAP * (i as u32 + 2)));
-            assert!(matches!(gesture.as_ref().unwrap().route, Some(ScrollRoute::Canvas)));
+            assert!(matches!(gesture.as_ref().unwrap().route,
+                Some(ScrollRoute::Note { ref id, .. }) if id == "obj_note"));
         }
         let restart = input + SCROLL_GAP * 8;
         assert!(ScrollGesture::observe(&mut gesture, device, TouchPhase::Started, restart));
