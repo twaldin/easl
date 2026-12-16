@@ -1323,6 +1323,8 @@ export type BoardGetResult = {
   closed?: boolean;
   /** easld only (the Mac app omits it): this opening of the board, a new value each time easld opens it. `object.create`, `object.update`, `object.delete`, and scoped `object.batch` reject writes for an earlier opening. */
   opening?: string;
+  /** Absolute POSIX state directory of the board's terminal owner. Its `zmx/` holds board-host sessions; the path also determines the `canvas.home` label for hosted sessions. Omitted when the board host cannot report it. */
+  terminalHome?: string;
   revision: number;
   objects: CanvasObject[];
   /** Unseen markers on the returned objects, sorted by id; omitted when none. A reread replaces the viewer's marker snapshot. */

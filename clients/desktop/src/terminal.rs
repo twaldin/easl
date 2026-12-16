@@ -1,0 +1,1342 @@
+use crate::terminal_pty::{
+    ATTACH_TIMEOUT, ATTACHED, Attach, AttachFailure, OWNED, REFUSAL_EXIT, diagnostic, guard_frames,
+    refusal_reason,
+};
+#[cfg(target_os = "linux")]
+use easl_desktop::LinuxProcessGroup;
+use gpui::{Keystroke, Modifiers};
+use portable_pty::{
+    Child, CommandBuilder, MasterPty, PtyPair, PtySize, SlavePty, native_pty_system,
+};
+use smol::{
+    Timer,
+    channel::{self, Receiver, Sender},
+    future,
+};
+use std::time::Duration;
+use std::{
+    io::{Read, Write},
+    sync::{
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
+};
+use vt100::{MouseProtocolEncoding, MouseProtocolMode, Parser, Screen};
+
+const SCROLLBACK: usize = 500;
+const MAX_ROWS: u16 = 160;
+const MAX_COLS: u16 = 256;
+const FRAME: Duration = Duration::from_millis(16);
+const DA1_REPLY: &[u8] = b"\x1b[?1;2c";
+static BLANK: LazyLock<Arc<Screen>> = LazyLock::new(|| Arc::new(Parser::new(1, 1, 0).screen().clone()));
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Status {
+    Connecting,
+    Ready,
+    Unavailable(AttachFailure),
+}
+
+#[derive(Clone)]
+pub(crate) struct Snapshot {
+    pub(crate) status: Status,
+    pub(crate) screen: Arc<Screen>,
+    pub(crate) scrollback: usize,
+    max_scrollback: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScrollMode {
+    History,
+    Mouse,
+    Shell,
+}
+
+impl Snapshot {
+    fn mouse_wheel(&self, typing: bool, modifiers: Modifiers) -> bool {
+        typing && !modifiers.shift && self.scrollback == 0
+            && self.screen.mouse_protocol_mode() != MouseProtocolMode::None
+    }
+
+    fn program_scroll(&self, typing: bool, modifiers: Modifiers) -> Option<ScrollMode> {
+        if self.mouse_wheel(typing, modifiers) {
+            Some(ScrollMode::Mouse)
+        } else {
+            (typing && self.max_scrollback == 0).then_some(ScrollMode::Shell)
+        }
+    }
+}
+
+#[cfg(test)]
+mod scroll_tests {
+    use super::*;
+
+    #[test]
+    fn short_shell_keeps_the_wheel_only_with_typing_focus() {
+        let screen = Arc::clone(&BLANK);
+        let frame = Snapshot { status: Status::Ready, screen, scrollback: 0, max_scrollback: 0 };
+        assert_eq!(frame.program_scroll(false, Modifiers::default()), None);
+        assert_eq!(frame.program_scroll(true, Modifiers::default()), Some(ScrollMode::Shell));
+        let frame = Snapshot { max_scrollback: 1, ..frame };
+        assert_eq!(frame.program_scroll(true, Modifiers::default()), None);
+    }
+
+    #[test]
+    fn mouse_reporting_requires_typing_at_admission_and_throughout_the_burst() {
+        let mut parser = Parser::new(2, 12, 5);
+        parser.process(b"\x1b[?1000h\x1b[?1006h");
+        let (input, reports) = channel::bounded(2);
+        let (stop, _stopped) = channel::bounded(1);
+        let dummy = channel::bounded(1).0;
+        let session = TerminalSession {
+            shared: Arc::new(Shared {
+                shown: Mutex::new(Snapshot {
+                    status: Status::Ready,
+                    screen: Arc::new(parser.screen().clone()),
+                    scrollback: 0,
+                    max_scrollback: 0,
+                }),
+                pending: Mutex::new(Pending::default()),
+                controls: dummy.clone(),
+                dirty: dummy.clone(),
+                wake: dummy,
+                finished: AtomicBool::new(false),
+            }),
+            input,
+            stop,
+            worker: None,
+        };
+        let modifiers = Modifiers::default();
+        assert_eq!(session.scroll(1, [2, 3], modifiers, false, None), None);
+        assert!(reports.try_recv().is_err());
+        let owner = session.scroll(1, [2, 3], modifiers, true, None);
+        assert_eq!(owner, Some(ScrollMode::Mouse));
+        assert_eq!(reports.try_recv().unwrap(), b"\x1b[<64;4;2M");
+        assert_eq!(session.scroll(1, [2, 3], modifiers, false, owner), owner);
+        assert!(reports.try_recv().is_err());
+    }
+}
+
+struct State {
+    ready: bool,
+    parser: Parser<Replies>,
+}
+
+#[derive(Default)]
+struct Pending {
+    size: Option<PtySize>,
+    to_live: bool,
+    scroll: i32,
+}
+
+struct Replies(Sender<Vec<u8>>);
+
+impl vt100::Callbacks for Replies {
+    fn unhandled_csi(
+        &mut self,
+        screen: &mut Screen,
+        first: Option<u8>,
+        second: Option<u8>,
+        params: &[&[u16]],
+        command: char,
+    ) {
+        if first.is_some() || second.is_some() || params.len() > 1 {
+            return;
+        }
+        let param = params.first().and_then(|p| p.first()).copied().unwrap_or(0);
+        let reply = match (param, command) {
+            (0, 'c') => DA1_REPLY.to_vec(),
+            (5, 'n') => b"\x1b[0n".to_vec(),
+            (6, 'n') => {
+                let (row, col) = screen.cursor_position();
+                let (_, cols) = screen.size();
+                format!("\x1b[{};{}R", row + 1, col.min(cols - 1) + 1).into_bytes()
+            }
+            _ => return,
+        };
+        let _ = self.0.try_send(reply);
+    }
+}
+
+struct Shared {
+    shown: Mutex<Snapshot>,
+    pending: Mutex<Pending>,
+    controls: Sender<()>,
+    dirty: Sender<()>,
+    wake: Sender<()>,
+    finished: AtomicBool,
+}
+
+impl Shared {
+    fn wake(&self) {
+        let _ = self.wake.try_send(());
+    }
+
+    fn control(&self, update: impl FnOnce(&mut Pending)) {
+        update(&mut self.pending.lock().unwrap());
+        let _ = self.controls.try_send(());
+    }
+}
+
+struct Worker<'a> {
+    shared: &'a Shared,
+    state: Mutex<State>,
+}
+
+impl Worker<'_> {
+
+    fn output(&self, bytes: &[u8], became_ready: bool) {
+        let mut state = self.state.lock().unwrap();
+        state.ready |= became_ready;
+        if !bytes.is_empty() {
+            state.parser.process(bytes);
+        }
+        drop(state);
+        let _ = self.shared.dirty.try_send(());
+    }
+
+    fn apply_controls(&self, master: &dyn MasterPty) -> Result<(), String> {
+        let Pending { size, to_live, scroll } =
+            std::mem::take(&mut *self.shared.pending.lock().unwrap());
+        if let Some(size) = size {
+            master.resize(size).map_err(|err| format!("Resize terminal PTY: {err}"))?;
+        }
+        let mut state = self.state.lock().unwrap();
+        let screen = state.parser.screen_mut();
+        let mut changed = false;
+        if let Some(size) = size
+            && screen.size() != (size.rows, size.cols)
+        {
+            screen.set_size(size.rows, size.cols);
+            changed = true;
+        }
+        if to_live || scroll != 0 {
+            let before = screen.scrollback();
+            let base = if to_live { 0 } else { before };
+            screen.set_scrollback(base.saturating_add_signed(scroll as isize));
+            changed |= before != screen.scrollback();
+        }
+        drop(state);
+        if changed {
+            let _ = self.shared.dirty.try_send(());
+        }
+        Ok(())
+    }
+    async fn publish(&self, dirty: Receiver<()>) -> Result<(), AttachFailure> {
+        while dirty.recv().await.is_ok() {
+            Timer::after(FRAME).await;
+            let _ = dirty.try_recv();
+            let mut screen = {
+                let state = self.state.lock().unwrap();
+                if !state.ready {
+                    continue;
+                }
+                state.parser.screen().clone()
+            };
+            let scrollback = screen.scrollback();
+            screen.set_scrollback(usize::MAX);
+            let max_scrollback = screen.scrollback();
+            screen.set_scrollback(scrollback);
+            let snapshot = Snapshot {
+                status: Status::Ready,
+                screen: Arc::new(screen),
+                scrollback,
+                max_scrollback,
+            };
+            // Never clone or free a screen while the UI is trying to fetch the latest frame.
+            let previous = std::mem::replace(&mut *self.shared.shown.lock().unwrap(), snapshot);
+            drop(previous);
+            self.shared.wake();
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct TerminalSession {
+    shared: Arc<Shared>,
+    input: Sender<Vec<u8>>,
+    stop: Sender<()>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl TerminalSession {
+    pub(crate) fn start(attach: Attach, size: PtySize, wake: Sender<()>) -> Result<Self, String> {
+        let size = bounded_size(size);
+        let (input, writes) = channel::bounded(64);
+        let (controls, control_events) = channel::bounded(1);
+        let (dirty, frames) = channel::bounded(1);
+        let (stop, stopped) = channel::bounded(1);
+        let shared = Arc::new(Shared {
+            shown: Mutex::new(Snapshot {
+                status: Status::Connecting,
+                screen: Arc::clone(&BLANK),
+                scrollback: 0,
+                max_scrollback: 0,
+            }),
+            pending: Mutex::new(Pending::default()),
+            controls,
+            dirty,
+            wake,
+            finished: AtomicBool::new(false),
+        });
+        let worker_state = shared.clone();
+        let replies = Replies(input.clone());
+        let worker = thread::Builder::new().name("easl-terminal".into()).spawn(move || {
+            let result = run(attach, size, &worker_state, writes, control_events, frames, replies, &stopped);
+            if !stopped.is_closed() {
+                let failure = result.err().unwrap_or_else(|| "Terminal session disconnected".into());
+                worker_state.shown.lock().unwrap().status = Status::Unavailable(failure);
+            }
+            worker_state.finished.store(true, Ordering::Release);
+            worker_state.wake();
+        }).map_err(|err| format!("Start terminal worker: {err}"))?;
+        Ok(Self { shared, input, stop, worker: Some(worker) })
+    }
+
+    pub(crate) fn snapshot(&self) -> Snapshot {
+        self.shared.shown.lock().unwrap().clone()
+    }
+
+    pub(crate) fn resize(&self, size: PtySize) {
+        self.shared.control(|pending| pending.size = Some(bounded_size(size)));
+    }
+
+    pub(crate) fn write(&self, bytes: Vec<u8>) {
+        if self.stop.is_closed() || bytes.is_empty() {
+            return;
+        }
+        if self.shared.shown.lock().unwrap().status == Status::Ready && self.input.try_send(bytes).is_ok() {
+            self.shared.control(|pending| {
+                pending.to_live = true;
+                pending.scroll = 0;
+            });
+        }
+    }
+
+    pub(crate) fn scroll(
+        &self,
+        lines: i32,
+        [row, col]: [u16; 2],
+        modifiers: Modifiers,
+        typing: bool,
+        owner: Option<ScrollMode>,
+    ) -> Option<ScrollMode> {
+        let frame = self.snapshot();
+        if lines == 0 || frame.status != Status::Ready || self.stop.is_closed() {
+            return None;
+        }
+        match owner.or_else(|| frame.program_scroll(typing, modifiers)) {
+            Some(ScrollMode::Mouse) => {
+                if frame.mouse_wheel(typing, modifiers) {
+                    let bytes = wheel(lines, row, col, modifiers, &frame.screen);
+                    if !bytes.is_empty() {
+                        let _ = self.input.try_send(bytes);
+                    }
+                }
+                Some(ScrollMode::Mouse)
+            }
+            Some(ScrollMode::Shell) => Some(ScrollMode::Shell),
+            _ => {
+                let mut pending = self.shared.pending.lock().unwrap();
+                if owner.is_none() {
+                    let base = if pending.to_live { 0 } else { frame.scrollback };
+                    let before = base.saturating_add_signed(pending.scroll as isize).min(frame.max_scrollback);
+                    let after = before.saturating_add_signed(lines as isize).min(frame.max_scrollback);
+                    if before == after {
+                        return None;
+                    }
+                }
+                // The worker clamps against the actual screen, which may be ahead of this frame.
+                pending.scroll = pending.scroll.saturating_add(lines);
+                drop(pending);
+                let _ = self.shared.controls.try_send(());
+                Some(ScrollMode::History)
+            }
+        }
+    }
+
+    pub(crate) fn stop(&self) {
+        self.stop.close();
+    }
+
+    pub(crate) fn is_finished(&self) -> bool {
+        self.shared.finished.load(Ordering::Acquire)
+    }
+
+    /// Waits for the attach client and the PTY to close. Only call off the UI thread.
+    pub(crate) fn join(mut self) {
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl Drop for TerminalSession {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn bounded_size(mut size: PtySize) -> PtySize {
+    size.rows = size.rows.clamp(1, MAX_ROWS);
+    // ConPTY can otherwise wrap the guard markers in the middle.
+    size.cols = size.cols.clamp(if cfg!(windows) { 12 } else { 1 }, MAX_COLS);
+    size
+}
+
+fn run(
+    attach: Attach,
+    size: PtySize,
+    shared: &Shared,
+    writes: Receiver<Vec<u8>>,
+    controls: Receiver<()>,
+    frames: Receiver<()>,
+    replies: Replies,
+    stop: &Receiver<()>,
+) -> Result<(), AttachFailure> {
+    if stop.is_closed() {
+        return Ok(());
+    }
+    let mut command = smol::block_on(attach.command(stop))?;
+    if stop.is_closed() {
+        return Ok(());
+    }
+    command.env("TERM", "xterm-256color");
+    command.env("COLORTERM", "truecolor");
+    let pair = native_pty_system().openpty(size).map_err(|err| format!("Open terminal PTY: {err}"))?;
+    let worker = Worker {
+        shared,
+        state: Mutex::new(State {
+            ready: false,
+            parser: Parser::new_with_callbacks(size.rows, size.cols, SCROLLBACK, replies),
+        }),
+    };
+    run_pty(pair, command, &worker, writes, controls, frames, stop)
+}
+
+struct ReapChild {
+    child: Box<dyn Child + Send + Sync>,
+    #[cfg(target_os = "linux")]
+    group: LinuxProcessGroup,
+    waited: bool,
+}
+
+impl ReapChild {
+    #[cfg(unix)]
+    async fn refusal_status(&mut self) -> Option<u32> {
+        #[cfg(target_os = "linux")]
+        {
+            self.group.wait_for_exit().await.ok()?;
+            let _ = self.group.kill();
+        }
+        loop {
+            if let Some(status) = self.child.try_wait().ok()? {
+                self.waited = true;
+                return Some(status.exit_code());
+            }
+            // PTY EOF can arrive before waitpid can report the exit.
+            Timer::after(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[cfg(windows)]
+    fn wait(mut self) -> std::io::Result<portable_pty::ExitStatus> {
+        let status = self.child.wait();
+        self.waited = status.is_ok();
+        status
+    }
+}
+
+impl Drop for ReapChild {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            if !self.waited && self.group.kill().is_err() {
+                let _ = self.child.kill();
+            }
+            if self.waited || self.child.wait().is_ok() {
+                let _ = smol::block_on(self.group.drain());
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        if !self.waited {
+            #[cfg(unix)]
+            if let Some(pid) = self.child.process_id() {
+                // portable-pty gives the client its own session. Kill the group before wait.
+                unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL); }
+            }
+            #[cfg(windows)]
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+fn spawn_attach(slave: Box<dyn SlavePty + Send>, command: CommandBuilder) -> Result<ReapChild, String> {
+    #[cfg(target_os = "linux")]
+    let result = LinuxProcessGroup::spawn_pty(&*slave, command)
+        .map(|(child, group)| ReapChild { child, group, waited: false });
+    #[cfg(not(target_os = "linux"))]
+    let result = slave.spawn_command(command).map(|child| ReapChild { child, waited: false });
+    result.map_err(|err| format!("Start terminal attach: {err}"))
+}
+
+#[derive(PartialEq, Eq)]
+enum OutputPhase {
+    AwaitOwner,
+    AwaitAttach,
+    Attached,
+}
+
+#[derive(PartialEq, Eq)]
+enum GuardFrame {
+    Owned,
+    Refused(&'static str),
+}
+
+impl GuardFrame {
+    fn parse(line: &[u8]) -> Option<Self> {
+        if line == OWNED {
+            Some(Self::Owned)
+        } else {
+            refusal_reason(line).map(Self::Refused)
+        }
+    }
+}
+
+const CONPTY_CLEAR: [&[u8]; 2] = [b"\x1b[2J", b"\x1b[H\x1b[J"];
+
+struct ConptyFrames {
+    parser: Parser,
+    erase_prefix: u8,
+    repaint: Option<&'static str>,
+}
+
+impl ConptyFrames {
+    fn new((rows, cols): (u16, u16)) -> Self {
+        Self {
+            parser: Parser::new(rows, cols, 0),
+            erase_prefix: 0,
+            repaint: None,
+        }
+    }
+
+    fn process(&mut self, bytes: &[u8], size: (u16, u16)) -> Option<(usize, GuardFrame)> {
+        if self.parser.screen().size() != size {
+            self.parser.screen_mut().set_size(size.0, size.1);
+        }
+        for (index, &byte) in bytes.iter().enumerate() {
+            let screen = self.parser.screen();
+            let (row, _) = screen.cursor_position();
+            // LF can scroll, so check the line before it disappears.
+            if byte == b'\n'
+                && let Some(frame) = Self::row_frame(screen, row)
+            {
+                return Some((index, frame));
+            }
+            // An attach clear can consume the ownership row without moving the cursor.
+            if matches!((self.erase_prefix, byte), (2 | 4, b'J'))
+                && Self::row_frame(screen, row) == Some(GuardFrame::Owned)
+            {
+                return Some((index, GuardFrame::Owned));
+            }
+            self.parser.process(&[byte]);
+            let screen = self.parser.screen();
+            if screen.cursor_position().0 != row
+                && let Some(frame) = Self::row_frame(screen, row)
+            {
+                return Some((index, frame));
+            }
+            // ConPTY can finish a repaint by erasing from the cursor to end of line.
+            if matches!((self.erase_prefix, byte), (2 | 3, b'K')) {
+                self.repaint = match Self::row_frame(screen, row) {
+                    Some(GuardFrame::Refused(reason)) => Some(reason),
+                    _ => None,
+                };
+            }
+            self.erase_prefix = match (self.erase_prefix, byte) {
+                (_, 0x1b) => 1,
+                (1, b'[') => 2,
+                (2, b'0') => 3,
+                (2, b'2') => 4,
+                _ => 0,
+            };
+        }
+        None
+    }
+
+    fn row_frame(screen: &Screen, row: u16) -> Option<GuardFrame> {
+        if screen.cell(row, 0)?.contents() != "E"
+            || screen.row_wrapped(row)
+            || row > 0 && screen.row_wrapped(row - 1)
+        {
+            return None;
+        }
+        let line = screen.rows(0, screen.size().1).nth(usize::from(row))?;
+        GuardFrame::parse(line.trim_end_matches(' ').as_bytes())
+    }
+
+    fn finished_repaint(&self) -> Option<&'static str> {
+        let reason = self.repaint?;
+        let screen = self.parser.screen();
+        // Scrolling may move the completed repaint to another visible row.
+        (0..screen.size().0)
+            .any(|row| Self::row_frame(screen, row) == Some(GuardFrame::Refused(reason)))
+            .then_some(reason)
+    }
+}
+
+struct Output<'a> {
+    worker: &'a Worker<'a>,
+    ready: Sender<()>,
+    prelude: Vec<u8>,
+    refusal: Option<&'static str>,
+    conpty_frames: Option<ConptyFrames>,
+    phase: OutputPhase,
+    conpty: bool,
+}
+
+impl<'a> Output<'a> {
+    fn new(worker: &'a Worker<'a>, ready: Sender<()>, conpty: bool) -> Self {
+        Self {
+            worker,
+            ready,
+            prelude: Vec::new(),
+            refusal: None,
+            conpty_frames: None,
+            phase: OutputPhase::AwaitOwner,
+            conpty,
+        }
+    }
+
+    fn process(&mut self, bytes: &[u8]) {
+        if self.phase == OutputPhase::Attached {
+            self.worker.output(bytes, false);
+            return;
+        }
+        let previous_len = self.prelude.len();
+        self.prelude.extend(bytes);
+        let mut owned_end = 0;
+        if self.phase == OutputPhase::AwaitOwner && self.refusal.is_none() {
+            let frame = if self.conpty {
+                let size = self.worker.state.lock().unwrap().parser.screen().size();
+                self.conpty_frames
+                    .get_or_insert_with(|| ConptyFrames::new(size))
+                    .process(bytes, size)
+                    .map(|(index, frame)| {
+                        let end = previous_len + index + 1;
+                        // The cursor move or erase that completes the owner row can also
+                        // begin (or finish) the attach marker.
+                        let boundary = [b"\x1b[H".as_slice(), CONPTY_CLEAR[0], CONPTY_CLEAR[1]]
+                            .into_iter()
+                            .find(|code| self.prelude[..end].ends_with(code));
+                        (end - boundary.map_or(0, <[u8]>::len), frame)
+                    })
+            } else if bytes.contains(&b'\n') {
+                guard_frames(&self.prelude)
+                    .find_map(|(end, line)| GuardFrame::parse(line).map(|frame| (end, frame)))
+            } else {
+                None
+            };
+            match frame {
+                Some((end, GuardFrame::Owned)) => {
+                    self.phase = OutputPhase::AwaitAttach;
+                    self.conpty_frames = None;
+                    owned_end = end;
+                }
+                Some((_, GuardFrame::Refused(reason))) => self.refusal = Some(reason),
+                None => {}
+            }
+        }
+        let attached_end = if self.phase == OutputPhase::AwaitAttach {
+            [ATTACHED]
+                .into_iter()
+                .chain(
+                    // ConPTY translates the client's output into its own VT screen updates.
+                    self.conpty.then_some(CONPTY_CLEAR).into_iter().flatten(),
+                )
+                .find_map(|code| {
+                    find(&self.prelude[owned_end..], code).map(|i| owned_end + i + code.len())
+                })
+        } else {
+            None
+        };
+        if self.conpty {
+            // Reply to ConPTY without rendering the SSH prelude. Revisit only the
+            // three bytes that could start a query completed by this read.
+            let start = previous_len.saturating_sub(3);
+            let end = attached_end.unwrap_or(self.prelude.len());
+            let pending = &self.prelude[start..end];
+            for (offset, _) in pending.iter().enumerate().filter(|&(_, byte)| *byte == 0x1b) {
+                let suffix = &pending[offset..];
+                let (len, reply) = if suffix.starts_with(b"\x1b[6n") {
+                    (4, b"\x1b[1;1R".as_slice())
+                } else if suffix.starts_with(b"\x1b[c") {
+                    (3, DA1_REPLY)
+                } else if suffix.starts_with(b"\x1b[0c") {
+                    (4, DA1_REPLY)
+                } else {
+                    continue;
+                };
+                if start + offset + len > previous_len {
+                    let state = self.worker.state.lock().unwrap();
+                    let _ = state.parser.callbacks().0.try_send(reply.to_vec());
+                }
+            }
+        }
+        if let Some(end) = attached_end {
+            self.phase = OutputPhase::Attached;
+            self.worker.output(&self.prelude[end..], true);
+            let _ = self.ready.try_send(());
+            self.prelude = Vec::new();
+        } else {
+            let discard = owned_end.max(self.prelude.len().saturating_sub(4096));
+            self.prelude.drain(..discard);
+        }
+    }
+
+    fn ended(&mut self) -> OutputEnd {
+        OutputEnd {
+            reason: (self.phase != OutputPhase::Attached)
+                .then(|| diagnostic(&self.prelude).unwrap_or_else(|| "Terminal session is unavailable".into())),
+            refusal: if self.phase == OutputPhase::AwaitOwner {
+                self.refusal
+                    .take()
+                    .or_else(|| self.conpty_frames.as_ref()?.finished_repaint())
+                    .map(str::to_owned)
+            } else {
+                None
+            },
+        }
+    }
+}
+
+struct OutputEnd {
+    reason: Option<String>,
+    refusal: Option<String>,
+}
+
+impl OutputEnd {
+    fn classify(self, exit: Option<u32>) -> Result<(), AttachFailure> {
+        if exit == Some(REFUSAL_EXIT) && let Some(reason) = self.refusal {
+            return Err(AttachFailure::Permanent(reason));
+        }
+        self.reason.map_or(Ok(()), |reason| Err(AttachFailure::Transient(reason)))
+    }
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|window| window == needle)
+}
+
+async fn deadline(ready: Receiver<()>) -> Result<(), AttachFailure> {
+    // Drop the timer once either the handshake arrives or the reader closes. The latter
+    // reports its own diagnostic, rather than getting misreported as a timeout.
+    let expired = future::or(async {
+        let _ = ready.recv().await;
+        false
+    }, async {
+        Timer::after(ATTACH_TIMEOUT).await;
+        true
+    }).await;
+    if expired {
+        return Err("Terminal attach timed out".into());
+    }
+    future::pending().await
+}
+
+async fn stopped(stop: &Receiver<()>) -> Result<(), AttachFailure> {
+    let _ = stop.recv().await;
+    Ok(())
+}
+
+async fn controls(worker: &Worker<'_>, master: &dyn MasterPty, events: Receiver<()>) -> Result<(), AttachFailure> {
+    while events.recv().await.is_ok() {
+        worker.apply_controls(master)?;
+        future::yield_now().await;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn run_pty(
+    PtyPair { master, slave }: PtyPair,
+    command: CommandBuilder,
+    worker: &Worker<'_>,
+    writes: Receiver<Vec<u8>>,
+    events: Receiver<()>,
+    frames: Receiver<()>,
+    stop: &Receiver<()>,
+) -> Result<(), AttachFailure> {
+    use std::{fs::File, os::fd::BorrowedFd, io::ErrorKind};
+    let mut child = spawn_attach(slave, command)?;
+    let fd = master.as_raw_fd().ok_or("Terminal PTY has no file descriptor")?;
+    // SAFETY: master keeps this descriptor alive, and the reactor owns a duplicate.
+    let fd = unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned().map_err(|err| format!("Clone terminal PTY: {err}"))?;
+    let io = smol::Async::new(File::from(fd)).map_err(|err| format!("Watch terminal PTY: {err}"))?;
+    let (ready, connected) = channel::bounded(1);
+    let reader = async {
+        let mut output = Output::new(worker, ready, false);
+        let mut buf = [0; 8192];
+        loop {
+            match io.read_with(|mut file| file.read(&mut buf)).await {
+                Ok(0) => break,
+                Ok(n) => output.process(&buf[..n]),
+                Err(err) if err.raw_os_error() == Some(libc::EIO) => break,
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) => return Err(format!("Read terminal PTY: {err}").into()),
+            }
+            future::yield_now().await;
+        }
+        let end = output.ended();
+        let exit = if end.refusal.is_some() { child.refusal_status().await } else { None };
+        end.classify(exit)
+    };
+    let writer = async {
+        while let Ok(bytes) = writes.recv().await {
+            let mut remaining = bytes.as_slice();
+            while !remaining.is_empty() {
+                match io.write_with(|mut file| file.write(remaining)).await {
+                    Ok(0) => return Err("Terminal PTY stopped taking input".into()),
+                    Ok(n) => remaining = &remaining[n..],
+                    Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                    Err(err) => return Err(format!("Write terminal PTY: {err}").into()),
+                }
+                future::yield_now().await;
+            }
+        }
+        Ok(())
+    };
+    smol::block_on(future::or(stopped(stop), future::or(
+        future::or(deadline(connected), worker.publish(frames)),
+        future::or(reader, future::or(controls(worker, &*master, events), writer)),
+    )))
+}
+
+#[cfg(windows)]
+fn run_pty(
+    PtyPair { master, slave }: PtyPair,
+    command: CommandBuilder,
+    worker: &Worker<'_>,
+    writes: Receiver<Vec<u8>>,
+    events: Receiver<()>,
+    frames: Receiver<()>,
+    stop: &Receiver<()>,
+) -> Result<(), AttachFailure> {
+    let reader = master.try_clone_reader().map_err(|err| format!("Read terminal PTY: {err}"))?;
+    let writer = master.take_writer().map_err(|err| format!("Open terminal PTY input: {err}"))?;
+    with_conpty_io(reader, writer, worker, writes, move |connected, end| {
+        if stop.is_closed() {
+            return Ok(());
+        }
+        let child = spawn_attach(slave, command)?;
+        let mut killer = child.child.clone_killer();
+        let (exited, exit) = channel::bounded(1);
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                let _ = exited.try_send(child.wait());
+            });
+            let mut drained = None;
+            let result = smol::block_on(future::or(
+                async {
+                    future::or(stopped(stop), future::or(deadline(connected), worker.publish(frames))).await.map(|()| None)
+                },
+                future::or(
+                    async { controls(worker, &*master, events).await.map(|()| None) },
+                    future::or(async {
+                        exit.recv().await.map_err(|err| format!("Wait for terminal child: {err}"))?
+                            .map(|status| Some(status.exit_code()))
+                            .map_err(|err| format!("Wait for terminal child: {err}").into())
+                    }, async {
+                        drained = Some(end.recv().await.map_err(|_| "Read terminal output ended without a result")??);
+                        future::pending().await
+                    }),
+                ),
+            ));
+            if !matches!(result, Ok(Some(_))) {
+                let _ = killer.kill();
+            }
+            // The child can exit before ConPTY closes its output. Close the master while
+            // both pipes are serviced, then classify the drained output with the exit status.
+            drop(master);
+            match result? {
+                Some(code) => match drained {
+                    Some(output) => output,
+                    None => end.recv_blocking().map_err(|_| "Read terminal output ended without a result")??,
+                }.classify(Some(code)),
+                None => Ok(()),
+            }
+        })
+    })
+}
+
+#[cfg(any(windows, test))]
+fn with_conpty_io(
+    mut reader: impl Read + Send,
+    mut writer: impl Write + Send,
+    worker: &Worker<'_>,
+    writes: Receiver<Vec<u8>>,
+    run: impl FnOnce(Receiver<()>, Receiver<Result<OutputEnd, AttachFailure>>) -> Result<(), AttachFailure>,
+) -> Result<(), AttachFailure> {
+    let (ready, connected) = channel::bounded(1);
+    let (ended, end) = channel::bounded(1);
+    thread::scope(|scope| {
+        let reader_end = ended.clone();
+        let reader_writes = writes.clone();
+        scope.spawn(move || {
+            let mut output = Output::new(worker, ready, true);
+            let mut buf = [0; 8192];
+            let result = loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break output.ended(),
+                    Ok(n) => output.process(&buf[..n]),
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break output.ended(),
+                }
+            };
+            // Keep accepting terminal replies until ConPTY closes the output pipe.
+            reader_writes.close();
+            let _ = reader_end.try_send(Ok(result));
+        });
+        let writer_input = writes;
+        scope.spawn(move || {
+            while let Ok(bytes) = writer_input.recv_blocking() {
+                if let Err(err) = writer.write_all(&bytes) {
+                    let _ = ended.try_send(Err(format!("Write terminal PTY: {err}").into()));
+                    break;
+                }
+            }
+        });
+        run(connected, end)
+    })
+}
+
+pub(crate) fn release_focus(key: &Keystroke) -> bool {
+    let m = key.modifiers;
+    key.key == "escape" && m.shift && !m.alt && !m.function
+        && (m.control && !m.platform || cfg!(target_os = "macos") && m.platform && !m.control)
+}
+
+pub(crate) fn key(key: &Keystroke, screen: &Screen) -> Option<Vec<u8>> {
+    let m = key.modifiers;
+    if m.platform || release_focus(key) {
+        return None;
+    }
+    let name = key.key.as_str();
+    let modifier = 1 + u8::from(m.shift) + 2 * u8::from(m.alt) + 4 * u8::from(m.control);
+    if let Some(suffix) = match name {
+        "up" => Some('A'), "down" => Some('B'), "right" => Some('C'), "left" => Some('D'),
+        "home" => Some('H'), "end" => Some('F'), _ => None,
+    } {
+        return Some(if modifier != 1 {
+            format!("\x1b[1;{modifier}{suffix}").into_bytes()
+        } else {
+            vec![0x1b, if screen.application_cursor() { b'O' } else { b'[' }, suffix as u8]
+        });
+    }
+    if let Some(suffix) = match name {
+        "f1" => Some(b'P'), "f2" => Some(b'Q'), "f3" => Some(b'R'), "f4" => Some(b'S'), _ => None,
+    } {
+        return Some(if modifier == 1 { vec![0x1b, b'O', suffix] }
+            else { format!("\x1b[1;{modifier}{}", suffix as char).into_bytes() });
+    }
+    if let Some(code) = match name {
+        "insert" => Some(2), "delete" => Some(3), "pageup" => Some(5), "pagedown" => Some(6),
+        "f5" => Some(15), "f6" => Some(17), "f7" => Some(18), "f8" => Some(19),
+        "f9" => Some(20), "f10" => Some(21), "f11" => Some(23), "f12" => Some(24), _ => None,
+    } {
+        return Some(if modifier == 1 { format!("\x1b[{code}~").into_bytes() }
+            else { format!("\x1b[{code};{modifier}~").into_bytes() });
+    }
+    let mut bytes = Vec::with_capacity(8);
+    if m.alt { bytes.push(0x1b); }
+    match name {
+        "escape" => bytes.push(0x1b),
+        "enter" => bytes.push(b'\r'),
+        "tab" if m.shift => bytes.extend(b"\x1b[Z"),
+        "tab" => bytes.push(b'\t'),
+        "backspace" => bytes.push(if m.control { 0x08 } else { 0x7f }),
+        _ if m.control => bytes.push(match name.as_bytes() {
+            [c @ (b'a'..=b'z' | b'A'..=b'Z')] => c & 0x1f,
+            b"space" | b" " | b"@" | b"2" => 0,
+            b"[" | b"3" => 0x1b,
+            b"\\" | b"4" => 0x1c,
+            b"]" | b"5" => 0x1d,
+            b"^" | b"6" => 0x1e,
+            b"_" | b"/" | b"7" | b"-" => 0x1f,
+            b"?" | b"8" => 0x7f,
+            _ => return None,
+        }),
+        _ => {
+            let text = key.key_char.as_deref().or_else(|| match name {
+                "space" => Some(" "),
+                name if name.chars().count() == 1 => Some(name),
+                _ => None,
+            })?;
+            if text.is_empty() || text.chars().any(char::is_control) {
+                return None;
+            }
+            bytes.extend(text.as_bytes());
+        }
+    }
+    Some(bytes)
+}
+
+pub(crate) fn paste(text: &str, screen: &Screen) -> Vec<u8> {
+    let bracketed = screen.bracketed_paste();
+    let mut bytes = Vec::with_capacity(text.len() + if bracketed { 12 } else { 0 });
+    if bracketed { bytes.extend(b"\x1b[200~"); }
+    let mut text = text.as_bytes().iter().copied().peekable();
+    while let Some(byte) = text.next() {
+        match byte {
+            b'\r' if text.peek() == Some(&b'\n') => (),
+            b'\n' => bytes.push(b'\r'),
+            0x1b if bracketed => (),
+            byte => bytes.push(byte),
+        }
+    }
+    if bracketed { bytes.extend(b"\x1b[201~"); }
+    bytes
+}
+
+fn wheel(lines: i32, row: u16, col: u16, m: Modifiers, screen: &Screen) -> Vec<u8> {
+    let (rows, cols) = screen.size();
+    let x = col.min(cols - 1) + 1;
+    let y = row.min(rows - 1) + 1;
+    let code = (if lines > 0 { 64u8 } else { 65 }) + 8 * u8::from(m.alt) + 16 * u8::from(m.control);
+    let event = match screen.mouse_protocol_encoding() {
+        MouseProtocolEncoding::Sgr => format!("\x1b[<{code};{x};{y}M").into_bytes(),
+        MouseProtocolEncoding::Default if x <= 223 && y <= 223 => {
+            vec![0x1b, b'[', b'M', code + 32, x as u8 + 32, y as u8 + 32]
+        }
+        MouseProtocolEncoding::Default => return Vec::new(),
+        MouseProtocolEncoding::Utf8 => format!("\x1b[M{}{}{}", (code + 32) as char,
+            char::from_u32(u32::from(x) + 32).unwrap(), char::from_u32(u32::from(y) + 32).unwrap()).into_bytes(),
+    };
+    event.repeat(lines.unsigned_abs().min(64) as usize)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vt100::Color;
+
+    fn output_fixture() -> (Shared, Sender<Vec<u8>>, Receiver<Vec<u8>>) {
+        let (input, writes) = channel::bounded(64);
+        let shared = Shared {
+            shown: Mutex::new(Snapshot {
+                status: Status::Connecting,
+                screen: Arc::clone(&BLANK),
+                scrollback: 0,
+                max_scrollback: 0,
+            }),
+            pending: Mutex::new(Pending::default()),
+            controls: channel::bounded(1).0,
+            dirty: channel::bounded(1).0,
+            wake: channel::bounded(1).0,
+            finished: AtomicBool::new(false),
+        };
+        (shared, input, writes)
+    }
+
+    fn output_worker(shared: &Shared, input: Sender<Vec<u8>>) -> Worker<'_> {
+        Worker {
+            shared,
+            state: Mutex::new(State {
+                ready: false,
+                parser: Parser::new_with_callbacks(3, 24, SCROLLBACK, Replies(input)),
+            }),
+        }
+    }
+
+    #[test]
+    fn conpty_answers_split_cursor_and_da1_queries_without_rendering_the_prelude() {
+        let parts = [
+            b"SSH banner\x1b[2J\x1b[H\x1b[31m\x1b[5n\x1b[6n\x1b[c".as_slice(),
+            b"\r\nEASL-OWNED\r\n\x1b[?2004h\x1b[?6n\x1b[0c\x1b[6n",
+            b"\x1b[2J\x1b[Hshell\x1b[6n\x1b[c",
+        ];
+        for split in 0..=parts.iter().map(|part| part.len()).max().unwrap() {
+            let (shared, input, writes) = output_fixture();
+            let worker = output_worker(&shared, input);
+            let (ready, connected) = channel::bounded(1);
+            let mut output = Output::new(&worker, ready, true);
+            for (part, expected) in [
+                (parts[0], [b"\x1b[1;1R".as_slice(), b"\x1b[?1;2c".as_slice()]),
+                (parts[1], [b"\x1b[?1;2c".as_slice(), b"\x1b[1;1R".as_slice()]),
+            ] {
+                let (first, second) = part.split_at(split.min(part.len()));
+                output.process(first);
+                output.process(second);
+                assert!(connected.try_recv().is_err());
+                for reply in expected {
+                    assert_eq!(writes.try_recv().unwrap(), reply);
+                }
+                assert!(writes.try_recv().is_err());
+                assert_eq!(worker.state.lock().unwrap().parser.screen().contents(), "");
+            }
+            let (first, second) = parts[2].split_at(split.min(parts[2].len()));
+            output.process(first);
+            output.process(second);
+            assert_eq!(connected.try_recv(), Ok(()));
+            assert_eq!(writes.try_recv().unwrap(), b"\x1b[1;6R");
+            assert_eq!(writes.try_recv().unwrap(), b"\x1b[?1;2c");
+            assert!(writes.try_recv().is_err());
+            let state = worker.state.lock().unwrap();
+            let screen = state.parser.screen();
+            assert!(state.ready);
+            assert_eq!(screen.contents(), "shell");
+            assert_eq!(screen.cell(0, 0).unwrap().fgcolor(), Color::Default);
+            assert!(!screen.bracketed_paste());
+        }
+    }
+
+    #[test]
+    fn cursor_and_both_markers_can_share_one_read() {
+        for conpty in [false, true] {
+            let (shared, input, writes) = output_fixture();
+            let worker = output_worker(&shared, input);
+            let (ready, connected) = channel::bounded(1);
+            let mut output = Output::new(&worker, ready, conpty);
+            output.process(b"banner\x1b[6n\r\nEASL-OWNED\r\n\x1b[6n\x1b[2J\x1b[HX\x1b[6n");
+            assert_eq!(connected.try_recv(), Ok(()));
+            if conpty {
+                assert_eq!(writes.try_recv().unwrap(), b"\x1b[1;1R");
+                assert_eq!(writes.try_recv().unwrap(), b"\x1b[1;1R");
+            }
+            assert_eq!(writes.try_recv().unwrap(), b"\x1b[1;2R");
+            assert!(writes.try_recv().is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn conpty_keeps_servicing_the_pipes_during_cancel() {
+        use std::os::unix::net::UnixStream;
+
+        let (output, mut console_output) = UnixStream::pair().unwrap();
+        let (input, mut console_input) = UnixStream::pair().unwrap();
+        console_input.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        console_output.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+
+        let (shared, send_input, writes) = output_fixture();
+        let worker = output_worker(&shared, send_input);
+        let (stop, stopped_rx) = channel::bounded(1);
+        let result = with_conpty_io(output, input, &worker, writes, move |connected, _| {
+            stop.close();
+            smol::block_on(stopped(&stopped_rx))?;
+            console_output.write_all(b"SSH banner\x1b[6n\x1b[c").map_err(|err| err.to_string())?;
+            let mut reply = [0; 13];
+            console_input.read_exact(&mut reply).map_err(|err| err.to_string())?;
+            assert_eq!(&reply, b"\x1b[1;1R\x1b[?1;2c");
+            assert!(connected.try_recv().is_err());
+            console_output.write_all(&[b'x'; 8192]).map_err(|err| err.to_string())?;
+            Ok(())
+        });
+        assert_eq!(result, Ok(()));
+    }
+
+    #[test]
+    fn conpty_drains_startup_replies_at_eof_and_preserves_the_attach_error() {
+        for (query, expected) in [
+            (b"".as_slice(), b"".as_slice()),
+            (b"\x1b[0c\x1b[6n".as_slice(), b"\x1b[?1;2c\x1b[1;1R".as_slice()),
+        ] {
+            let (shared, input, writes) = output_fixture();
+            let worker = output_worker(&shared, input);
+            let diagnostic = b"\x1b[?9001h\r\nTerminal session is unavailable\r\n";
+            let mut replies = Vec::new();
+            let result = with_conpty_io(
+                diagnostic.as_slice().chain(query),
+                &mut replies,
+                &worker,
+                writes,
+                |_, end| end.recv_blocking().unwrap()?.classify(None),
+            );
+            assert_eq!(result, Err("Terminal session is unavailable".into()));
+            assert_eq!(replies, expected);
+        }
+    }
+
+    #[test]
+    fn ownership_marker_inside_ssh_diagnostic_does_not_hide_refusal() {
+        let text = b"Warning: Identity file EASL-OWNED.key not accessible\r\n\r\nEASL!OWNER\r\n";
+        for conpty in [false, true] {
+            for split in 0..=text.len() {
+                let (shared, input, _) = output_fixture();
+                let worker = output_worker(&shared, input);
+                let (ready, connected) = channel::bounded(1);
+                let mut output = Output::new(&worker, ready, conpty);
+                output.process(&text[..split]);
+                output.process(&text[split..]);
+                assert!(connected.try_recv().is_err());
+                assert_eq!(
+                    output.ended().classify(Some(REFUSAL_EXIT)),
+                    Err(AttachFailure::Permanent(
+                        "Terminal session belongs to another Easl board, instance, or tile".into()
+                    ))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn conpty_owner_repaint_can_end_at_the_attach_clear() {
+        for text in [
+            b"\x1b[2;1HEASL-OWNED\x1b[2J\x1b[Hshell".as_slice(),
+            b"\x1b[2;1HEASL-OWNED\x1b[H\x1b[Jshell",
+            b"EASL-OWNED\x1b[H\x1b[Jshell",
+        ] {
+            for split in 0..=text.len() {
+                let (shared, input, _) = output_fixture();
+                let worker = output_worker(&shared, input);
+                let (ready, connected) = channel::bounded(1);
+                let mut output = Output::new(&worker, ready, true);
+                output.process(&text[..split]);
+                output.process(&text[split..]);
+                assert_eq!(connected.try_recv(), Ok(()), "{text:?} at {split}");
+                assert_eq!(
+                    worker.state.lock().unwrap().parser.screen().contents(),
+                    "shell"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn guard_refusal_requires_a_complete_frame_and_reserved_status() {
+        let frame = b"\r\nEASL!OWNER\r\n";
+        let repaint = b"SSH banner!!\x1b[2;1HEASL!OWNER\x1b[K";
+        for (text, exit, permanent, cols) in [
+            (frame.as_slice(), Some(REFUSAL_EXIT), true, 12),
+            (frame.as_slice(), Some(255), false, 12),
+            (frame.as_slice(), Some(0), false, 12),
+            (repaint.as_slice(), Some(REFUSAL_EXIT), true, 12),
+            (repaint.as_slice(), Some(255), false, 12),
+            (
+                b"SSH banner!!\x1b[3;1HEASL!OWNER\x1b[K\x1b[1S",
+                Some(REFUSAL_EXIT),
+                true,
+                12,
+            ),
+            (
+                b"SSH banner!!\x1b[2;1HEASL!OWNER\x1b[3;1H",
+                Some(REFUSAL_EXIT),
+                true,
+                12,
+            ),
+            (
+                b"\x1b[2;1Hssh: \x1b[2;6HEASL!OWNER\x1b[K",
+                Some(REFUSAL_EXIT),
+                false,
+                24,
+            ),
+            (
+                b"\x1b[2;1Hssh: \x1b[2;1H\x1b[2KEASL!OWNER\x1b[0K",
+                Some(REFUSAL_EXIT),
+                true,
+                12,
+            ),
+            (
+                b"\x1b[2;1HEASL!OWNER\x1b[K\x1b[2;1Hssh:",
+                Some(REFUSAL_EXIT),
+                false,
+                12,
+            ),
+            (
+                b"\x1b[2;1HEASL!OWNER\x1b[2;1H",
+                Some(REFUSAL_EXIT),
+                false,
+                12,
+            ),
+            (b"\x1b[2;1HEASL!OWNER\x1b[3;", Some(REFUSAL_EXIT), false, 12),
+            (b"\r\nssh: EASL!OWNER\r\n", Some(REFUSAL_EXIT), false, 12),
+            (
+                b"\r\nssh: banner EASL!OWNER\r\n",
+                Some(REFUSAL_EXIT),
+                false,
+                12,
+            ),
+            (b"\r\nEASL!OWNER", Some(REFUSAL_EXIT), false, 12),
+        ] {
+            let (shared, input, _) = output_fixture();
+            let worker = output_worker(&shared, input);
+            worker
+                .state
+                .lock()
+                .unwrap()
+                .parser
+                .screen_mut()
+                .set_size(3, cols);
+            let (ready, _) = channel::bounded(1);
+            let mut output = Output::new(&worker, ready, true);
+            for chunk in text.chunks(5) {
+                output.process(chunk);
+            }
+            let failure = output.ended().classify(exit).unwrap_err();
+            if permanent {
+                assert_eq!(
+                    failure,
+                    AttachFailure::Permanent(
+                        "Terminal session belongs to another Easl board, instance, or tile".into()
+                    )
+                );
+            } else {
+                assert!(matches!(failure, AttachFailure::Transient(_)), "{failure:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn control_and_navigation_send_terminal_bytes() {
+        let mut parser = Parser::new(3, 12, 0);
+        let cases: &[(&str, &[u8])] = &[
+            ("ctrl-space", b"\x00"), ("ctrl-[", b"\x1b"), ("ctrl-\\", b"\x1c"),
+            ("ctrl-]", b"\x1d"), ("ctrl-6", b"\x1e"), ("ctrl-/", b"\x1f"),
+            ("ctrl-8", b"\x7f"), ("ctrl-v", b"\x16"), ("escape", b"\x1b"),
+            ("alt-b", b"\x1bb"), ("enter", b"\r"), ("backspace", b"\x7f"),
+            ("up", b"\x1b[A"), ("end", b"\x1b[F"), ("ctrl-left", b"\x1b[1;5D"),
+            ("shift-tab", b"\x1b[Z"), ("delete", b"\x1b[3~"),
+            ("pageup", b"\x1b[5~"), ("pagedown", b"\x1b[6~"),
+            ("f1", b"\x1bOP"), ("shift-f12", b"\x1b[24;2~"),
+        ];
+        for (stroke, expected) in cases {
+            let stroke = Keystroke::parse(stroke).unwrap();
+            assert_eq!(key(&stroke, parser.screen()).as_deref(), Some(*expected), "{stroke:?}");
+        }
+        let mut stroke = Keystroke::parse("ctrl-a").unwrap();
+        for (index, letter) in ('a'..='z').enumerate() {
+            stroke.key = letter.to_string();
+            assert_eq!(key(&stroke, parser.screen()), Some(vec![index as u8 + 1]));
+        }
+        parser.process(b"\x1b[?1h");
+        let up = Keystroke::parse("up").unwrap();
+        assert_eq!(key(&up, parser.screen()).as_deref(), Some(b"\x1bOA".as_slice()));
+        let release = Keystroke::parse("ctrl-shift-escape").unwrap();
+        assert!(release_focus(&release));
+        assert_eq!(key(&release, parser.screen()), None);
+        if cfg!(target_os = "macos") {
+            assert!(release_focus(&Keystroke::parse("cmd-shift-escape").unwrap()));
+        }
+    }
+
+    #[test]
+    fn ansi_screen_preserves_cells_cursor_history_and_input_modes() {
+        let mut parser = Parser::new(2, 12, 5);
+        parser.process(b"old\r\n\x1b[31mred\x1b[0m\r\n\x1b[38;2;1;2;3mX");
+        assert_eq!(parser.screen().cursor_position(), (1, 1));
+        assert_eq!(parser.screen().cell(0, 0).unwrap().fgcolor(), Color::Idx(1));
+        assert_eq!(parser.screen().cell(1, 0).unwrap().fgcolor(), Color::Rgb(1, 2, 3));
+        parser.screen_mut().set_scrollback(1);
+        assert_eq!(parser.screen().contents(), "old\nred");
+        parser.screen_mut().set_scrollback(0);
+        assert_eq!(parser.screen().contents(), "red\nX");
+        assert_eq!(paste("a\r\nb", parser.screen()), b"a\rb");
+        parser.process(b"\x1b[?25l\x1b[?2004h\x1b[?1000h\x1b[?1006h");
+        let screen = parser.screen();
+        assert!(screen.hide_cursor());
+        assert_eq!(paste("a\n\x1b[201~b", screen), b"\x1b[200~a\r[201~b\x1b[201~");
+        assert_eq!(wheel(2, 1, 3, Modifiers::default(), screen), b"\x1b[<64;4;2M\x1b[<64;4;2M");
+    }
+}

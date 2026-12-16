@@ -28,6 +28,10 @@ pub struct BoardSnapshot {
     /// as it opened again.
     #[serde(default)]
     pub opening: Option<String>,
+    #[serde(default, rename = "terminalHome", deserialize_with = "terminal_home")]
+    pub terminal_home: Option<String>,
+    #[serde(default)]
+    pub merged: Vec<String>,
     pub objects: Vec<BoardObject>,
 }
 
@@ -40,6 +44,12 @@ impl BoardSnapshot {
                 .iter()
                 .all(|object| !object.id.is_empty() && ids.insert(&object.id))
     }
+}
+
+fn terminal_home<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    let raw = Option::<&RawValue>::deserialize(deserializer)?;
+    // Malformed optional metadata can disable attachment, not the rest of the board.
+    Ok(raw.map(|raw| serde_json::from_str(raw.get()).unwrap_or_default()))
 }
 
 #[derive(Debug)]
@@ -58,6 +68,8 @@ pub struct BoardObject {
     ask: Option<Waiting>,
     /// A terminal agent's model.
     model: Option<String>,
+    /// Present even if malformed, so a hosted terminal never falls back to the board host.
+    pub terminal_host: Option<String>,
     /// What a tile shows under its header, cut to `BODY_LINES` lines of `BODY_COLUMNS` characters.
     /// `full_text` has all of it.
     body: Option<Box<Body>>,
@@ -288,6 +300,11 @@ impl<'de> Deserialize<'de> for BoardObject {
             .display(&kind)
             .map_err(<D::Error as de::Error>::custom)?;
         let (ask, model) = props.needs_you(&kind, archived);
+        let terminal_host = if kind == Kind::Terminal {
+            props.host.map(|raw| text(Some(raw)).unwrap_or_default())
+        } else {
+            None
+        };
         let (body, mut whole) = props.body(&kind, preview.as_deref(), ask.as_ref());
         let arrow = (kind == Kind::Arrow).then(|| {
             let (arrow, caption) = props.arrow();
@@ -316,6 +333,7 @@ impl<'de> Deserialize<'de> for BoardObject {
             ink,
             ask,
             model,
+            terminal_host,
             body: body.map(Box::new),
             whole,
             arrow,
@@ -360,6 +378,8 @@ struct Props<'a> {
     expires_at: Option<&'a RawValue>,
     #[serde(borrow)]
     cwd: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "terminal_host_present")]
+    host: Option<&'a RawValue>,
     #[serde(borrow)]
     url: Option<&'a RawValue>,
     #[serde(borrow)]
@@ -404,6 +424,12 @@ struct Props<'a> {
     members: Option<&'a RawValue>,
     #[serde(borrow)]
     flow: Option<&'a RawValue>,
+}
+
+fn terminal_host_present<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<&'de RawValue>, D::Error> {
+    <&RawValue>::deserialize(deserializer).map(Some)
 }
 
 impl Props<'_> {
@@ -2488,9 +2514,12 @@ pub struct Scene {
     pub board: String,
     pub root: String,
     pub revision: u64,
+    pub merged: Vec<String>,
     pub closed: bool,
     /// The host's opening token, absent on hosts that cannot guard a canvas edit.
     pub opening: Option<String>,
+    /// The board host's terminal namespace, if it can report it.
+    pub terminal_home: Option<String>,
     /// Which opening of the board the snapshot shows, as the live link that read it counts them:
     /// each time the host closes or opens the board starts another. Zero for a snapshot read alone.
     pub epoch: u64,
@@ -2682,6 +2711,8 @@ impl Scene {
             revision,
             closed,
             opening,
+            terminal_home,
+            merged,
             mut objects,
         } = snapshot;
         // The asks take what Needs you shows from the open questions, which keep only what they
@@ -2766,7 +2797,9 @@ impl Scene {
             board,
             root,
             revision,
+            merged,
             opening,
+            terminal_home,
             closed,
             epoch: 0,
             objects,
@@ -2887,6 +2920,22 @@ where
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn terminal_host_keeps_an_invalid_destination_distinct_from_a_local_tile() {
+        let without_host = json!({
+            "id": "obj_t", "type": "terminal",
+            "frame": {"x":0,"y":0,"w":640,"h":480}, "z":0, "rev":1, "props": {}
+        });
+        let local: BoardObject = serde_json::from_str(&without_host.to_string()).unwrap();
+        assert_eq!(local.terminal_host, None);
+        for (host, expected) in [(json!("user@host"), "user@host"), (json!(null), ""), (json!(1), "")] {
+            let mut wire = without_host.clone();
+            wire["props"]["host"] = host;
+            let terminal: BoardObject = serde_json::from_str(&wire.to_string()).unwrap();
+            assert_eq!(terminal.terminal_host.as_deref(), Some(expected));
+        }
+    }
 
     #[test]
     fn expiry_requires_an_rfc3339_calendar_date_clock_and_zone() {

@@ -1,0 +1,1089 @@
+use super::{Availability, CanvasHit, MONO, TILE_HEADER, Viewer, center, in_card, pixels, xy};
+use crate::answering::{NOTE_BYTES, typed_key};
+use crate::clipboard;
+use crate::palette::{INK, MUTED, TILE};
+use crate::terminal::{self, Status, TerminalSession};
+use crate::terminal_pty::{AttachFailure, TerminalHost};
+use easl_desktop::{EditAction, Frame, Kind, Link};
+use gpui::prelude::*;
+use gpui::{
+    Canvas, Context, Font, KeyDownEvent, Modifiers, ScrollDelta, ScrollEvent, ScrollSource,
+    SharedString, Task, TextAlign, TextRun, TouchPhase, Window, point, px, rgb, size,
+};
+use portable_pty::PtySize;
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use vt100::{Color, Screen};
+
+const MIN_ZOOM: f64 = 0.5;
+const MAX_ATTACHED: usize = 12;
+const FONT_SIZE: f32 = 13.;
+const ROW: f32 = 17.;
+const SIDE: f64 = 8.;
+const TOP: f64 = 5.;
+const FRAME_INTERVAL: Duration = Duration::from_millis(16);
+const SCROLL_GAP: Duration = Duration::from_millis(250);
+const RETRY_DELAY: Duration = Duration::from_secs(2);
+
+#[derive(Default)]
+pub(super) struct Terminals {
+    link: Option<LiveLink>,
+    attached: HashMap<String, Attached>,
+    failed: HashMap<String, Failure>,
+    retry_wake: Option<(Instant, Task<()>)>,
+    retiring: Vec<(String, TerminalSession)>,
+    typing: Option<(String, u64)>,
+    // The high bit keeps terminal clipboard reads apart from the existing field sessions.
+    serial: u64,
+    reveal: Option<String>,
+    scroll: Option<ScrollGesture>,
+    cell: f32,
+}
+
+struct LiveLink {
+    host: Option<TerminalHost>,
+    wake: smol::channel::Sender<()>,
+    _updates: Task<()>,
+}
+
+struct Attached {
+    session: TerminalSession,
+    size: PtySize,
+    picture: Option<(Arc<Screen>, Arc<Picture>)>,
+}
+
+struct Failure {
+    reason: String,
+    retry: Retry,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Retry {
+    Backoff(Instant),
+    Hidden,
+    Due,
+    Spent,
+    Manual,
+}
+
+impl Retry {
+    fn observe(&mut self, visible: bool) {
+        if !visible && *self != Self::Manual {
+            *self = Self::Hidden;
+        } else if *self == Self::Hidden {
+            *self = Self::Due;
+        }
+    }
+
+    fn ready(self, now: Instant) -> bool {
+        matches!(self, Self::Due) || matches!(self, Self::Backoff(at) if now >= at)
+    }
+}
+
+struct ScrollGesture {
+    device: (ScrollSource, bool),
+    wheel_tick: Option<Instant>,
+    route: Option<ScrollRoute>,
+}
+
+impl ScrollGesture {
+    fn observe(
+        active: &mut Option<Self>,
+        device: (ScrollSource, bool),
+        phase: TouchPhase,
+        now: Instant,
+    ) -> bool {
+        let fresh = phase == TouchPhase::Started
+            || active.as_ref().is_none_or(|gesture| {
+                device != gesture.device
+                    || gesture.wheel_tick.is_some_and(|last| now.duration_since(last) >= SCROLL_GAP)
+            });
+        if fresh {
+            *active = Some(Self {
+                device,
+                wheel_tick: (phase == TouchPhase::Moved).then_some(now),
+                route: None,
+            });
+        } else if let Some(gesture) = active {
+            // GPUI reports post-lift momentum as Moved. Only a new start, cancellation
+            // or a switch of input device/units can end phased ownership.
+            gesture.wheel_tick = match phase {
+                TouchPhase::Moved => gesture.wheel_tick.map(|_| now),
+                _ => None,
+            };
+        }
+        fresh
+    }
+}
+
+enum ScrollRoute {
+    Canvas,
+    Terminal {
+        id: String,
+        row: u16,
+        col: u16,
+        mode: terminal::ScrollMode,
+        modifiers: Modifiers,
+        remainder: f32,
+    },
+}
+
+impl Terminals {
+    pub(super) fn set_link(&mut self, link: &Link, cx: &Context<Viewer>) {
+        let host = TerminalHost::from_link(link);
+        if let Some(link) = &mut self.link {
+            link.host = host;
+            return;
+        }
+        let Some(host) = host else { return };
+        let (wake, receive) = smol::channel::bounded(1);
+        let executor = cx.background_executor().clone();
+        let updates = cx.spawn(async move |viewer, cx| {
+            let mut next = Instant::now();
+            while receive.recv().await.is_ok() {
+                let wait = next.saturating_duration_since(Instant::now());
+                if !wait.is_zero() {
+                    executor.timer(wait).await;
+                }
+                let _ = receive.try_recv();
+                next = Instant::now() + FRAME_INTERVAL;
+                if viewer.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        });
+        self.link = Some(LiveLink {
+            host: Some(host),
+            wake,
+            _updates: updates,
+        });
+    }
+
+    fn stamp(&mut self) -> u64 {
+        self.serial += 1;
+        (1 << 63) | self.serial
+    }
+
+    pub(super) fn blur(&mut self) -> bool {
+        if let Some((_, stamp)) = self.typing.take() {
+            clipboard::abandon(stamp);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn typing(&self) -> Option<&str> {
+        self.typing.as_ref().map(|(id, _)| id.as_str())
+    }
+
+    fn focus(&mut self, id: String) {
+        if self.typing() != Some(&id) {
+            self.blur();
+            self.typing = Some((id, self.stamp()));
+        }
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.blur();
+        self.failed.clear();
+        self.retry_wake = None;
+        self.reveal = None;
+        self.scroll = None;
+        for (id, attached) in self.attached.drain() {
+            attached.session.stop();
+            self.retiring.push((id, attached.session));
+        }
+    }
+
+    pub(super) fn stop(&mut self) -> impl Future<Output = ()> + use<> {
+        self.reset();
+        self.link = None;
+        let sessions = std::mem::take(&mut self.retiring);
+        async move {
+            if !sessions.is_empty() {
+                smol::unblock(move || {
+                    for (_, session) in sessions {
+                        session.join();
+                    }
+                })
+                .await;
+            }
+        }
+    }
+
+    pub(super) fn reveal(&mut self, id: String) {
+        self.reveal = Some(id);
+    }
+
+    pub(super) fn install(&mut self, board: &easl_desktop::Scene) {
+        self.failed.retain(|id, _| board.object(id).is_some());
+    }
+
+    pub(super) fn retry(&mut self, id: &str) -> bool {
+        if !self.attached.contains_key(id)
+            && let Some(failure) = self.failed.get_mut(id)
+        {
+            failure.retry = Retry::Due;
+            return true;
+        }
+        false
+    }
+
+    fn fail(failed: &mut HashMap<String, Failure>, id: String, failure: AttachFailure, now: Instant) {
+        use std::collections::hash_map::Entry;
+        let reason = match failure {
+            AttachFailure::Permanent(reason) => {
+                failed.insert(id, Failure { reason, retry: Retry::Manual });
+                return;
+            }
+            AttachFailure::Transient(reason) => reason,
+        };
+        match failed.entry(id) {
+            Entry::Occupied(mut entry) => entry.get_mut().reason = reason,
+            Entry::Vacant(entry) => {
+                entry.insert(Failure { reason, retry: Retry::Backoff(now + RETRY_DELAY) });
+            }
+        }
+    }
+
+    fn record_exit(failed: &mut HashMap<String, Failure>, id: String, session: &TerminalSession, now: Instant) {
+        if let Status::Unavailable(failure) = session.snapshot().status {
+            Self::fail(failed, id, failure, now);
+        }
+    }
+
+    pub(super) fn card(&self, id: &str) -> Option<Card<'_>> {
+        if let Some(attached) = self.attached.get(id) {
+            Some(match attached.picture.as_ref() {
+                Some((_, picture)) => Card::Live(picture, self.typing() == Some(id)),
+                None => Card::Connecting,
+            })
+        } else {
+            self.failed.get(id).map(|failure| Card::Unavailable(&failure.reason))
+        }
+    }
+}
+
+impl Viewer {
+    pub(super) fn sync_terminals(&mut self, viewport: Frame, window: &Window, cx: &Context<Self>) {
+        let terms = &mut self.terminals;
+        terms.retiring.retain(|(_, session)| !session.is_finished());
+        let Some(board) = self
+            .scene
+            .as_ref()
+            .filter(|_| matches!(self.availability, Availability::Live))
+        else {
+            return;
+        };
+        let Some(link) = &terms.link else { return };
+        let Some(host) = &link.host else { return };
+        if let Some(object) = terms.reveal.as_deref().and_then(|id| board.object(id)) {
+            terms.reveal = None;
+            let on_screen = self.camera.screen_frame(object.frame);
+            if self.camera.zoom() < MIN_ZOOM {
+                self.camera.zoom_to(1., center(viewport));
+                self.camera.center_on(object.frame, viewport);
+            } else if !viewport.contains(center(on_screen)) {
+                self.camera.center_on(object.frame, viewport);
+            }
+        }
+        let preview = self
+            .drag
+            .as_ref()
+            .and_then(|drag| match drag {
+                super::Drag::Object(gesture) => gesture.preview(),
+                _ => None,
+            })
+            .or_else(|| self.edits.preview());
+        let now = Instant::now();
+        for (id, entry) in terms.attached.extract_if(|_, entry| entry.session.is_finished()) {
+            if terms.typing.as_ref().is_some_and(|(active, _)| *active == id)
+                && let Some((_, stamp)) = terms.typing.take()
+            {
+                clipboard::abandon(stamp);
+            }
+            if board.object(&id).is_some() {
+                Terminals::record_exit(&mut terms.failed, id, &entry.session, now);
+            }
+        }
+        // Keep the typing tile and the selection ahead of other visible attaches.
+        let mut candidates = [None; MAX_ATTACHED];
+        let mut count = 0;
+        let zoom = self.camera.zoom();
+        if zoom >= MIN_ZOOM && terms.cell == 0. {
+            let text = window.text_system();
+            let font = text.resolve_font(&gpui::font(MONO));
+            terms.cell = text
+                .advance(font, px(FONT_SIZE), 'M')
+                .map_or(8., |size| f32::from(size.width));
+        }
+        let cell = terms.cell;
+        let visible = |object: &easl_desktop::BoardObject| {
+            if zoom < MIN_ZOOM {
+                return None;
+            }
+            let frame = object.drawable_frame()?;
+            let frame = self
+                .camera
+                .screen_frame(preview.map_or(frame, |gesture| gesture.shown(object, frame)));
+            viewport.intersects(frame).then_some(frame).and_then(|frame| pty_size(frame, cell))
+        };
+        let mut retry_at = None;
+        for (id, failure) in &mut terms.failed {
+            let visible = board.object(id).and_then(&visible).is_some();
+            failure.retry.observe(visible);
+            if visible && let Retry::Backoff(at) = failure.retry && now < at {
+                retry_at = Some(retry_at.map_or(at, |earliest: Instant| earliest.min(at)));
+            }
+        }
+        if zoom >= MIN_ZOOM {
+            for object in board
+                .objects
+                .iter()
+                .rev()
+                .filter(|object| object.kind == Kind::Terminal)
+            {
+                if terms.failed.get(&object.id).is_some_and(|f| !f.retry.ready(now))
+                    && !terms.attached.contains_key(&object.id)
+                {
+                    continue;
+                }
+                let Some(size) = visible(object) else {
+                    continue;
+                };
+                let rank = if terms.typing() == Some(&object.id) {
+                    0
+                } else if self.selection.contains(&object.id) {
+                    1
+                } else if terms.attached.contains_key(&object.id) {
+                    2
+                } else {
+                    3
+                };
+                let pos = candidates[..count].partition_point(
+                    |item: &Option<(&easl_desktop::BoardObject, PtySize, u8)>| {
+                        item.is_some_and(|(_, _, other)| other <= rank)
+                    },
+                );
+                if pos < candidates.len() {
+                    count = (count + 1).min(candidates.len());
+                    candidates.copy_within(pos..count - 1, pos + 1);
+                    candidates[pos] = Some((object, size, rank));
+                }
+            }
+        }
+        for (id, entry) in terms.attached.extract_if(|id, _| {
+            !candidates[..count]
+                .iter()
+                .flatten()
+                .any(|(object, _, _)| object.id == *id)
+        }) {
+            entry.session.stop();
+            if terms
+                .typing
+                .as_ref()
+                .is_some_and(|(active, _)| *active == id)
+            {
+                if let Some((_, stamp)) = terms.typing.take() {
+                    clipboard::abandon(stamp);
+                }
+            }
+            terms.retiring.push((id, entry.session));
+        }
+        // A stopping worker still counts against the limit until it has reaped its child.
+        for (object, size, _) in candidates.into_iter().flatten() {
+            if let Some(entry) = terms.attached.get_mut(&object.id) {
+                if entry.size != size {
+                    entry.session.resize(size);
+                    entry.size = size;
+                }
+                let snapshot = entry.session.snapshot();
+                if snapshot.status == Status::Ready {
+                    terms.failed.remove(&object.id);
+                    if !entry.picture.as_ref().is_some_and(|(screen, _)| Arc::ptr_eq(screen, &snapshot.screen)) {
+                        let picture = Arc::new(Picture::new(&snapshot.screen, terms.cell));
+                        entry.picture = Some((snapshot.screen, picture));
+                    }
+                }
+            } else if terms.attached.len() + terms.retiring.len() < MAX_ATTACHED
+                && !terms.retiring.iter().any(|(id, _)| *id == object.id)
+            {
+                if let Some(failure) = terms.failed.get_mut(&object.id) {
+                    failure.retry = Retry::Spent;
+                }
+                let attach = host.attach(
+                    &board.board,
+                    &object.id,
+                    object.terminal_host.as_deref(),
+                    &board.merged,
+                    board.terminal_home.as_deref(),
+                );
+                let attach = match attach {
+                    Ok(attach) => attach,
+                    Err(reason) => {
+                        Terminals::fail(&mut terms.failed, object.id.clone(), AttachFailure::Permanent(reason), now);
+                        continue;
+                    }
+                };
+                let session = TerminalSession::start(attach, size, link.wake.clone());
+                match session {
+                    Ok(session) => {
+                        terms.attached.insert(
+                            object.id.clone(),
+                            Attached {
+                                session,
+                                size,
+                                picture: None,
+                            },
+                        );
+                    }
+                    Err(reason) => {
+                        Terminals::fail(&mut terms.failed, object.id.clone(), reason.into(), now);
+                        if let Retry::Backoff(at) = terms.failed[&object.id].retry {
+                            retry_at = Some(retry_at.map_or(at, |earliest| earliest.min(at)));
+                        }
+                    }
+                }
+            }
+        }
+        if retry_at != terms.retry_wake.as_ref().map(|(at, _)| *at) {
+            terms.retry_wake = retry_at.map(|at| {
+                let timer = cx.background_executor().timer(at.saturating_duration_since(now));
+                let task = cx.spawn(async move |viewer, cx| {
+                    timer.await;
+                    let _ = viewer.update(cx, |_, cx| cx.notify());
+                });
+                (at, task)
+            });
+        }
+    }
+
+    pub(super) fn create_terminal(&mut self, viewport: Frame) {
+        if self.edits.busy() {
+            return;
+        }
+        let Some(epoch) = self.edit_scene().map(|scene| scene.epoch) else {
+            return;
+        };
+        let [x, y] = self.camera.world(center(viewport));
+        let w = 660.;
+        let h = 400.;
+        let frame = Frame {
+            x: x - w / 2.,
+            y: y - h / 2.,
+            w,
+            h,
+        };
+        self.tool = super::Tool::Select;
+        let edit = self
+            .edits
+            .author(epoch, EditAction::CreateTerminal { frame });
+        self.send_edit(edit);
+    }
+
+    fn terminal_at(&self, position: [f64; 2]) -> Option<(&str, Frame)> {
+        let board = self.scene.as_ref()?;
+        let object = Self::object_at(
+            board,
+            self.camera,
+            CanvasHit::Select { shapes: false },
+            position,
+        )?;
+        let frame = self.camera.screen_frame(object.frame);
+        let entry = self.terminals.attached.get(&object.id)?;
+        (entry.picture.is_some()
+            && position[1] >= frame.y + 1. + TILE_HEADER
+            && in_card(frame, false, self.camera.zoom(), position))
+        .then_some((&object.id, frame))
+    }
+
+    pub(super) fn terminal_press(&mut self, position: [f64; 2], shift: bool) -> bool {
+        let hit = if self.tool == super::Tool::Select && !self.space_down && !shift && !self.drawer
+        {
+            self.terminal_at(position).and_then(|(id, frame)| {
+                let resizing = self.selection.single() == Some(id)
+                    && self.terminals.typing().is_none()
+                    && self.edit_scene().is_some()
+                    && !self.edits.busy()
+                    && super::Handle::at(frame, position).is_some();
+                (!resizing).then(|| id.to_owned())
+            })
+        } else {
+            None
+        };
+        if let Some(id) = hit {
+            self.selection.select(&id);
+            self.terminals.focus(id);
+            self.drag = None;
+            true
+        } else {
+            self.terminals.blur();
+            false
+        }
+    }
+
+    pub(super) fn terminal_key(
+        &mut self,
+        event: &KeyDownEvent,
+        held: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((id, session)) = self.terminals.typing.as_ref() else {
+            return false;
+        };
+        cx.stop_propagation();
+        if terminal::release_focus(&event.keystroke) {
+            self.terminals.blur();
+            self.latch_key();
+            cx.notify();
+        } else if paste_key(&event.keystroke) {
+            if !held {
+                let session = *session;
+                let read = clipboard::text(cx, session, self.terminals.stamp());
+                cx.spawn(async move |this, cx| {
+                    let paste = read.await.filter(|paste| paste.len() <= NOTE_BYTES);
+                    if let Some(paste) = paste {
+                        let _ = this.update(cx, |viewer, _| {
+                            let terms = &viewer.terminals;
+                            if let Some((id, stamp)) = &terms.typing
+                                && *stamp == session
+                                && let Some(entry) = terms.attached.get(id)
+                            {
+                                let snapshot = entry.session.snapshot();
+                                if matches!(snapshot.status, Status::Ready) {
+                                    entry.session.write(terminal::paste(
+                                        &paste.into_text(),
+                                        &snapshot.screen,
+                                    ));
+                                }
+                            }
+                        });
+                    }
+                })
+                .detach();
+            }
+        } else if let Some(entry) = self.terminals.attached.get(id) {
+            let snapshot = entry.session.snapshot();
+            let mut key = typed_key(event);
+            if let std::borrow::Cow::Owned(key) = &mut key {
+                key.modifiers.alt = false;
+            }
+            if matches!(snapshot.status, Status::Ready)
+                && let Some(bytes) = terminal::key(&key, &snapshot.screen)
+            {
+                entry.session.write(bytes);
+            }
+        }
+        true
+    }
+
+    pub(super) fn terminal_scroll(
+        &mut self,
+        event: &ScrollEvent,
+        zooming: bool,
+        viewport: Frame,
+    ) -> bool {
+        use TouchPhase::*;
+        let terms = &mut self.terminals;
+        if event.touch_phase == Cancelled {
+            return matches!(terms.scroll.take().and_then(|g| g.route), Some(ScrollRoute::Terminal { .. }));
+        }
+        let delta = event.delta.pixel_delta(px(1.));
+        let position = xy(event.position);
+        let device = (event.source, matches!(event.delta, ScrollDelta::Pixels(_)));
+        let fresh = ScrollGesture::observe(&mut terms.scroll, device, event.touch_phase, Instant::now());
+        if fresh {
+            self.zoom_scroll = 0.;
+        }
+        let dy = match event.delta {
+            ScrollDelta::Lines(delta) => delta.y * 3.,
+            ScrollDelta::Pixels(delta) => f32::from(delta.y) / ROW,
+        };
+        if let Some(route) = terms.scroll.as_mut().and_then(|g| g.route.as_mut()) {
+            let ScrollRoute::Terminal { id, row, col, mode, modifiers, remainder } = route else {
+                return false;
+            };
+            *remainder += dy;
+            let lines = *remainder as i32;
+            *remainder -= lines as f32;
+            if lines != 0 && let Some(entry) = terms.attached.get(id) {
+                let typing = terms.typing.as_ref().is_some_and(|(active, _)| active == id);
+                entry.session.scroll(lines, [*row, *col], *modifiers, typing, Some(*mode));
+            }
+            return true;
+        }
+        if !viewport.contains(position) {
+            return true;
+        }
+        let [dx, vertical] = xy(delta);
+        if dx == 0. && vertical == 0. {
+            return false;
+        }
+        let mut route = ScrollRoute::Canvas;
+        if !zooming
+            && self.tool != super::Tool::Move
+            && !self.space_down
+            && vertical.abs() > dx.abs()
+            && let Some((id, frame)) = self.terminal_at(position)
+        {
+            let terms = &self.terminals;
+            let row = ((position[1] - (frame.y + 1. + TILE_HEADER + TOP)) / f64::from(ROW)) as u16;
+            let col = ((position[0] - (frame.x + 1. + SIDE)) / f64::from(terms.cell)) as u16;
+            let lines = if dy.abs() < 1. { dy.signum() as i32 } else { dy as i32 };
+            if let Some(mode) = terms.attached[id].session.scroll(
+                lines, [row, col], event.modifiers, terms.typing() == Some(id), None,
+            ) {
+                route = ScrollRoute::Terminal {
+                    id: id.to_owned(),
+                    row,
+                    col,
+                    mode,
+                    modifiers: event.modifiers,
+                    remainder: dy - lines as f32,
+                };
+            }
+        }
+        let consumed = matches!(route, ScrollRoute::Terminal { .. });
+        self.terminals.scroll.as_mut().unwrap().route = Some(route);
+        consumed
+    }
+}
+
+fn paste_key(key: &gpui::Keystroke) -> bool {
+    let Modifiers {
+        control,
+        platform,
+        shift,
+        alt,
+        ..
+    } = key.modifiers;
+    key.key.eq_ignore_ascii_case("v")
+        && !alt
+        && ((control && shift && !platform)
+            || (cfg!(target_os = "macos") && platform && !control && !shift))
+}
+
+fn pty_size(frame: Frame, cell: f32) -> Option<PtySize> {
+    let width = (frame.w - 2. - 2. * SIDE).max(0.);
+    let height = (frame.h - TILE_HEADER - 2. - 2. * TOP).max(0.);
+    let cols = ((width / f64::from(cell)) as u16).min(240);
+    let rows = ((height / f64::from(ROW)) as u16).min(100);
+    (cols >= 12 && rows >= 3).then_some(PtySize {
+        rows,
+        cols,
+        pixel_width: (f32::from(cols) * cell) as u16,
+        pixel_height: (f32::from(rows) * ROW) as u16,
+    })
+}
+
+pub(super) enum Card<'a> {
+    Connecting,
+    Live(&'a Arc<Picture>, bool),
+    Unavailable(&'a str),
+}
+
+impl Card<'_> {
+    pub(super) fn typing(&self) -> bool {
+        matches!(self, Self::Live(_, true))
+    }
+
+    pub(super) fn label(&self) -> Option<SharedString> {
+        match self {
+            Self::Connecting => Some("Connecting…".into()),
+            Self::Unavailable(_) => Some("R: Retry".into()),
+            Self::Live(picture, active) if picture.scrollback != 0 => Some(
+                format!(
+                    "↑ {}{}",
+                    picture.scrollback,
+                    if *active { " · Typing" } else { "" }
+                )
+                .into(),
+            ),
+            Self::Live(_, true) => Some("Typing · ×".into()),
+            Self::Live(_, false) => None,
+        }
+    }
+
+    pub(super) fn reason(&self) -> Option<&str> {
+        match self {
+            Self::Unavailable(reason) => Some(reason),
+            _ => None,
+        }
+    }
+
+    pub(super) fn content(&self) -> Option<Canvas<()>> {
+        let Self::Live(picture, active) = self else {
+            return None;
+        };
+        let picture = Arc::clone(picture);
+        let active = *active;
+        Some(
+            gpui::canvas(
+                |_, _, _| (),
+                move |bounds, (), window, cx| {
+                    window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+                        picture.paint(
+                            bounds.origin + point(pixels(SIDE), pixels(TOP)),
+                            active,
+                            window,
+                            cx,
+                        );
+                    });
+                },
+            )
+            .absolute()
+            .top(pixels(1. + TILE_HEADER))
+            .left(px(1.))
+            .right(px(1.))
+            .bottom(px(1.)),
+        )
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Style {
+    fg: u32,
+    bg: u32,
+    bold: bool,
+    underline: bool,
+    italic: bool,
+}
+
+impl Style {
+    fn cell(cell: &vt100::Cell) -> Self {
+        let fg = ansi(cell.fgcolor(), INK);
+        let bg = ansi(cell.bgcolor(), TILE);
+        let (fg, bg) = if cell.inverse() { (bg, fg) } else { (fg, bg) };
+        Self {
+            fg,
+            bg,
+            bold: cell.bold(),
+            underline: cell.underline(),
+            italic: cell.italic(),
+        }
+    }
+}
+
+struct Run {
+    row: u16,
+    col: u16,
+    cols: u16,
+    style: Style,
+    text: SharedString,
+}
+
+pub(super) struct Picture {
+    cell: f32,
+    runs: Vec<Run>,
+    cursor: Option<(u16, u16)>,
+    scrollback: usize,
+}
+
+impl Picture {
+    fn new(screen: &Screen, cell: f32) -> Self {
+        let mut runs = Vec::new();
+        let (rows, cols) = screen.size();
+        for row in 0..rows {
+            let mut col = 0;
+            while col < cols {
+                let Some(first) = screen.cell(row, col) else {
+                    break;
+                };
+                let style = Style::cell(first);
+                let contents = first.contents();
+                let wide = first.is_wide();
+                if first.is_wide_continuation()
+                    || (contents.is_empty() && style.bg == TILE && !style.underline)
+                {
+                    col += 1;
+                    continue;
+                }
+                let start = col;
+                col += if wide { 2 } else { 1 };
+                let mut text = if contents.is_empty() {
+                    String::from(" ")
+                } else {
+                    contents.to_owned()
+                };
+                if !wide && contents.is_ascii() {
+                    while col < cols {
+                        let Some(next) = screen.cell(row, col) else {
+                            break;
+                        };
+                        let chars = next.contents();
+                        if next.is_wide()
+                            || !chars.is_ascii()
+                            || Style::cell(next) != style
+                            || (chars.is_empty() && style.bg == TILE && !style.underline)
+                        {
+                            break;
+                        }
+                        text.push_str(if chars.is_empty() { " " } else { chars });
+                        col += 1;
+                    }
+                }
+                runs.push(Run {
+                    row,
+                    col: start,
+                    cols: col - start,
+                    style,
+                    text: text.into(),
+                });
+            }
+        }
+        let scrollback = screen.scrollback();
+        let cursor = (scrollback == 0 && !screen.hide_cursor()).then(|| {
+            let (row, col) = screen.cursor_position();
+            (row, col.min(cols - 1))
+        });
+        Self {
+            cell,
+            runs,
+            cursor,
+            scrollback,
+        }
+    }
+
+    fn paint(
+        &self,
+        origin: gpui::Point<gpui::Pixels>,
+        active: bool,
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) {
+        let at =
+            |row, col| origin + point(px(f32::from(col) * self.cell), px(f32::from(row) * ROW));
+        let regular = gpui::font(MONO);
+        let bold = regular.clone().bold();
+        let bounds = |row, col, cols| {
+            gpui::Bounds::new(at(row, col), size(px(f32::from(cols) * self.cell), px(ROW)))
+        };
+        let cursor = self.cursor.map(|(row, col)| bounds(row, col, 1));
+        for run in &self.runs {
+            if run.style.bg != TILE {
+                window.paint_quad(gpui::fill(
+                    bounds(run.row, run.col, run.cols),
+                    rgb(run.style.bg),
+                ));
+            }
+        }
+        for run in &self.runs {
+            if run.text.trim().is_empty() && !run.style.underline {
+                continue;
+            }
+            let mut font: Font = if run.style.bold {
+                bold.clone()
+            } else {
+                regular.clone()
+            };
+            if run.style.italic {
+                font.style = gpui::FontStyle::Italic;
+            }
+            let mut style = TextRun {
+                len: run.text.len(),
+                font,
+                color: rgb(run.style.fg).into(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            if run.style.underline {
+                style.underline = Some(gpui::UnderlineStyle {
+                    color: None,
+                    thickness: px(1.),
+                    wavy: false,
+                });
+            }
+            let line = window.text_system().shape_line(
+                run.text.clone(),
+                px(FONT_SIZE),
+                std::slice::from_ref(&style),
+                Some(px(self.cell)),
+            );
+            let _ = line.paint(
+                at(run.row, run.col),
+                px(ROW),
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
+        }
+        if let Some(bounds) = cursor {
+            let color = if active { rgb(INK) } else { rgb(MUTED) };
+            if active {
+                window.paint_quad(gpui::fill(bounds, color));
+            } else {
+                window.paint_quad(gpui::outline(bounds, color, gpui::BorderStyle::Solid));
+            }
+        }
+    }
+}
+
+fn ansi(color: Color, default: u32) -> u32 {
+    const BASIC: [u32; 16] = [
+        0x1b1b1b, 0xcd3131, 0x43b05c, 0xe5c07b, 0x538ae6, 0xb472df, 0x49b7c5, 0xe0e0e0, 0x666666,
+        0xf14c4c, 0x62d173, 0xf3df89, 0x79a9ff, 0xd993ff, 0x65ddeb, 0xffffff,
+    ];
+    let rgb = |r, g, b| (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
+    match color {
+        Color::Default => default,
+        Color::Rgb(r, g, b) => rgb(r, g, b),
+        Color::Idx(index @ 0..=15) => BASIC[usize::from(index)],
+        Color::Idx(index @ 16..=231) => {
+            let index = index - 16;
+            let part = |value: u8| if value == 0 { 0 } else { 55 + value * 40 };
+            rgb(part(index / 36), part(index / 6 % 6), part(index % 6))
+        }
+        Color::Idx(index) => {
+            let level = 8 + (index - 232) * 10;
+            rgb(level, level, level)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phaseless_scroll_ends_at_a_250ms_gap_not_at_a_tile_boundary() {
+        let device = (ScrollSource::Pointer, false);
+        let start = Instant::now();
+        let mut gesture = None;
+        assert!(ScrollGesture::observe(&mut gesture, device, TouchPhase::Moved, start));
+        gesture.as_mut().unwrap().route = Some(ScrollRoute::Terminal {
+            id: "obj_original".into(), row: 2, col: 3, mode: terminal::ScrollMode::History,
+            modifiers: Modifiers::default(), remainder: 0.,
+        });
+        let outside = start + Duration::from_millis(249);
+        assert!(!ScrollGesture::observe(&mut gesture, device, TouchPhase::Moved, outside));
+        assert!(matches!(gesture.as_ref().unwrap().route, Some(ScrollRoute::Terminal { ref id, .. }) if id == "obj_original"));
+        assert!(ScrollGesture::observe(&mut gesture, device, TouchPhase::Moved, outside + SCROLL_GAP));
+        assert!(gesture.unwrap().route.is_none());
+    }
+
+    #[test]
+    fn phased_scroll_keeps_its_owner_after_lift_and_through_momentum() {
+        let device = (ScrollSource::Pointer, true);
+        let start = Instant::now();
+        let mut gesture = None;
+        assert!(ScrollGesture::observe(&mut gesture, device, TouchPhase::Started, start));
+        assert!(gesture.as_ref().unwrap().route.is_none());
+        let input = start + SCROLL_GAP * 2;
+        assert!(!ScrollGesture::observe(&mut gesture, device, TouchPhase::Moved, input));
+        gesture.as_mut().unwrap().route = Some(ScrollRoute::Canvas);
+        for (i, phase) in [TouchPhase::Moved, TouchPhase::Ended, TouchPhase::Moved, TouchPhase::Moved]
+            .into_iter().enumerate()
+        {
+            assert!(!ScrollGesture::observe(&mut gesture, device, phase, input + SCROLL_GAP * (i as u32 + 2)));
+            assert!(matches!(gesture.as_ref().unwrap().route, Some(ScrollRoute::Canvas)));
+        }
+        let restart = input + SCROLL_GAP * 8;
+        assert!(ScrollGesture::observe(&mut gesture, device, TouchPhase::Started, restart));
+        assert!(gesture.as_ref().unwrap().route.is_none());
+    }
+
+    #[test]
+    fn terminal_failure_keeps_the_latest_reason_and_rearms_only_on_return_or_request() {
+        let mut terms = Terminals::default();
+        let id = "obj_failed";
+        let other = "obj_other";
+        let now = Instant::now();
+        Terminals::fail(&mut terms.failed, id.into(), "SSH connection refused".into(), now);
+        Terminals::fail(&mut terms.failed, other.into(), "zmx timed out".into(), now);
+        assert_eq!(terms.card(id).unwrap().reason(), Some("SSH connection refused"));
+        assert!(!terms.failed[id].retry.ready(now + RETRY_DELAY - Duration::from_millis(1)));
+        assert!(terms.failed[id].retry.ready(now + RETRY_DELAY));
+        terms.failed.get_mut(id).unwrap().retry = Retry::Spent;
+        Terminals::fail(&mut terms.failed, id.into(), "SSH host key changed".into(), now + RETRY_DELAY);
+        assert_eq!(terms.card(id).unwrap().reason(), Some("SSH host key changed"));
+        let retry = &mut terms.failed.get_mut(id).unwrap().retry;
+        retry.observe(true);
+        assert!(!retry.ready(now + RETRY_DELAY * 20));
+        retry.observe(false);
+        assert!(!retry.ready(now + RETRY_DELAY * 20));
+        retry.observe(true);
+        assert!(retry.ready(now));
+        *retry = Retry::Spent;
+        assert!(terms.retry(id));
+        assert!(terms.failed[id].retry.ready(now));
+        assert!(!terms.failed[other].retry.ready(now));
+        terms.reset();
+        assert!(!terms.retry(id));
+        assert!(terms.card(id).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_ownership_refusal_stays_manual_even_after_reentry() {
+        let mut terms = Terminals::default();
+        let id = "obj_terminal";
+        let now = Instant::now();
+        let session = crate::terminal_pty::tests::wrong_owner_session();
+        Terminals::record_exit(&mut terms.failed, id.into(), &session, now);
+        session.join();
+        assert_eq!(terms.card(id).unwrap().reason(), Some("Terminal session belongs to another Easl board, instance, or tile"));
+        assert_eq!(terms.card(id).unwrap().label().as_deref(), Some("R: Retry"));
+        assert_eq!(terms.failed[id].retry, Retry::Manual);
+        for visible in [true, false, true] {
+            let retry = &mut terms.failed.get_mut(id).unwrap().retry;
+            retry.observe(visible);
+            assert!(!retry.ready(Instant::now() + RETRY_DELAY * 20));
+        }
+        assert!(terms.retry(id));
+        assert!(terms.failed[id].retry.ready(Instant::now()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_exit_255_with_refusal_text_arms_timed_backoff() {
+        let mut terms = Terminals::default();
+        let id = "obj_terminal";
+        let now = Instant::now();
+        let session = crate::terminal_pty::tests::transport_failure_session();
+        Terminals::record_exit(&mut terms.failed, id.into(), &session, now);
+        session.join();
+        assert_eq!(
+            terms.card(id).unwrap().reason(),
+            Some("nc: /tmp/EASL!OWNER.sock: No such file or directory")
+        );
+        assert_eq!(terms.failed[id].retry, Retry::Backoff(now + RETRY_DELAY));
+        assert!(!terms.failed[id].retry.ready(now));
+        assert!(terms.failed[id].retry.ready(now + RETRY_DELAY));
+    }
+
+    #[test]
+    fn picture_keeps_vt_cells_in_their_columns_and_maps_sgr_colors() {
+        let mut parser = vt100::Parser::new(4, 24, 32);
+        parser.process("\x1b[31;48;5;236;1;4mred\x1b[0m界X\x1b[7;38;2;1;2;3mY".as_bytes());
+        let picture = Picture::new(parser.screen(), 8.);
+        let runs = &picture.runs;
+        assert_eq!(
+            runs.iter()
+                .map(|run| (run.col, run.cols, run.text.as_ref()))
+                .collect::<Vec<_>>(),
+            [(0, 3, "red"), (3, 2, "界"), (5, 1, "X"), (6, 1, "Y")]
+        );
+        assert_eq!((runs[0].style.fg, runs[0].style.bg), (0xcd3131, 0x303030));
+        assert!(runs[0].style.bold && runs[0].style.underline);
+        assert_eq!((runs[3].style.fg, runs[3].style.bg), (TILE, 0x010203));
+        assert_eq!(picture.cursor, Some((0, 7)));
+    }
+
+    #[test]
+    fn scrolling_hides_the_live_cursor_and_shows_history() {
+        let mut parser = vt100::Parser::new(3, 20, 16);
+        parser.process(b"old\r\nsecond\r\nthird\r\nprompt");
+        assert_eq!(Picture::new(parser.screen(), 8.).cursor, Some((2, 6)));
+        parser.screen_mut().set_scrollback(1);
+        let picture = Picture::new(parser.screen(), 8.);
+        assert_eq!(picture.scrollback, 1);
+        assert_eq!(picture.runs[0].text.as_ref(), "old");
+        assert_eq!(picture.cursor, None);
+    }
+}

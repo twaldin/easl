@@ -43,6 +43,27 @@ fn decode(value: Value) -> Result<BoardSnapshot, TransportError> {
 }
 
 #[test]
+fn reads_terminal_home_as_board_metadata_in_captures() {
+    let mut response = reply(vec![object(
+        "obj_shell",
+        "terminal",
+        1.0,
+        json!({"terminalHome": "/tile/does-not-own-the-namespace"}),
+    )]);
+    assert_eq!(
+        Scene::from_snapshot(decode(response.clone()).unwrap()).terminal_home,
+        None
+    );
+    response["result"]["terminalHome"] = json!("/board's home");
+    assert_eq!(
+        Scene::from_snapshot(decode(response.clone()).unwrap()).terminal_home.as_deref(),
+        Some("/board's home")
+    );
+    response["result"]["terminalHome"] = json!({"malformed": true});
+    assert!(Scene::from_snapshot(decode(response).unwrap()).object("obj_shell").is_some());
+}
+
+#[test]
 fn decodes_legacy_timestamps_and_extra_fields_without_interpreting_previews() {
     let markdown = "![picture](https://example.invalid/a)\n```ts file=private.ts\n```";
     let mut note = object(

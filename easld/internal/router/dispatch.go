@@ -388,6 +388,9 @@ func (r *Router) boardGet(p map[string]any) (any, error) {
 	if opening := b.Opening(); opening != "" {
 		result["opening"] = opening
 	}
+	if home := b.TerminalHome(); home != "" {
+		result["terminalHome"] = home
+	}
 	if markers := b.AttentionMarkers(scope); len(markers) > 0 {
 		list := make([]any, len(markers))
 		for i, marker := range markers {

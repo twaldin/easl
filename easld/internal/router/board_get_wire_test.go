@@ -1,7 +1,9 @@
 package router
 
 import (
+	"encoding/json"
 	"math"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -10,6 +12,7 @@ import (
 
 	"github.com/twaldin/easl/easld/internal/board"
 	"github.com/twaldin/easl/easld/internal/model"
+	"github.com/twaldin/easl/easld/internal/session"
 	"github.com/twaldin/easl/easld/internal/store"
 	"github.com/twaldin/easl/easld/internal/swiftjson"
 )
@@ -76,6 +79,46 @@ func TestBoardGetManifestIsTheObjectsAsTheAPICarriesThem(t *testing.T) {
 	}
 	if len(want) != len(wireObjects()) {
 		t.Fatalf("%d objects listed", len(want))
+	}
+}
+
+func TestBoardGetReportsTerminalHomeOnlyWhenAuthoritative(t *testing.T) {
+	f := newFixture(t)
+	home := filepath.Join(t.TempDir(), `terminal home with "quotes"`)
+	f.router.Sessions = session.New("", filepath.Join(home, "zmx"))
+	read := func(params map[string]any) map[string]any {
+		t.Helper()
+		reply := f.router.HandleConn(map[string]any{"id": "manifest", "method": "board.get", "params": params}, f.conn)
+		data, err := swiftjson.Encode(reply, false, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var decoded struct {
+			OK     bool           `json:"ok"`
+			Result map[string]any `json:"result"`
+		}
+		if err := json.Unmarshal(data, &decoded); err != nil || !decoded.OK {
+			t.Fatalf("board.get: %s (%v)", data, err)
+		}
+		return decoded.Result
+	}
+	if value, present := read(map[string]any{"board": f.board.ID()})["terminalHome"]; present {
+		t.Fatalf("non-owning daemon reported terminalHome: %v", value)
+	}
+	f.router.Owns = &session.Owner{Socket: filepath.Join(t.TempDir(), "easl.sock"), Home: home}
+	owned, _ := f.openBoard("owned")
+	for _, params := range []map[string]any{
+		{"board": owned},
+		{"board": owned, "since": 0.0, "branch": "branch"},
+	} {
+		if got := read(params)["terminalHome"]; got != home {
+			t.Fatalf("terminalHome %q, want %q", got, home)
+		}
+	}
+	f.router.Owns = &session.Owner{Home: "relative"}
+	invalid, _ := f.openBoard("invalid")
+	if value, present := read(map[string]any{"board": invalid})["terminalHome"]; present {
+		t.Fatalf("invalid owner home was reported: %v", value)
 	}
 }
 

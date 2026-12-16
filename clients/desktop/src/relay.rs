@@ -23,7 +23,7 @@ mod unix;
 #[cfg(unix)]
 use unix::Scope;
 #[cfg(all(target_os = "linux", feature = "viewer"))]
-pub use unix::spawn_group_leader;
+pub use unix::{Scope as LinuxProcessGroup, spawn_group_leader};
 #[cfg(windows)]
 #[path = "relay/windows.rs"]
 mod windows;
@@ -57,6 +57,7 @@ const STDERR_TAIL: usize = 4096;
 pub struct Relay {
     program: String,
     args: Vec<String>,
+    ssh_endpoint: Option<(String, String)>,
 }
 
 impl Relay {
@@ -64,15 +65,63 @@ impl Relay {
     /// Without `host_socket`, the socket is the host's `~/.local/state/easl/easl.sock`; a `~/`
     /// prefix is the remote `$HOME`.
     pub fn ssh(program: &str, target: &str, host_socket: Option<&str>) -> Result<Self, String> {
-        check_target(target)?;
-        let socket = remote_path(host_socket.unwrap_or(HOST_SOCKET))?;
+        check_target(target, false)?;
+        let host_socket = host_socket.unwrap_or(HOST_SOCKET);
+        let socket = remote_path(host_socket)?;
         let mut args = vec!["-T".to_owned()];
         args.extend(SSH_OPTIONS.map(str::to_owned));
         args.extend(["--", target, "nc", "-U", "-N", &socket].map(str::to_owned));
         Ok(Self {
             program: program.to_owned(),
             args,
+            ssh_endpoint: Some((target.to_owned(), host_socket.to_owned())),
         })
+    }
+
+    /// Only an explicit `--ssh` link carries a trusted board endpoint. An arbitrary relay's
+    /// command line cannot tell the desktop where to look for that board's terminals.
+    pub fn ssh_endpoint(&self) -> Option<(&str, &str)> {
+        self.ssh_endpoint
+            .as_ref()
+            .map(|(target, socket)| (target.as_str(), socket.as_str()))
+    }
+
+    /// Arguments for a private SSH command used by a terminal attach or its home probe.
+    pub fn terminal_ssh_args(target: &str, tty: bool) -> Result<Vec<String>, String> {
+        check_target(target, true)?;
+        let mut ssh = vec![if tty { "-tt" } else { "-T" }.to_owned()];
+        ssh.extend(SSH_OPTIONS.map(str::to_owned));
+        ssh.extend(
+            [
+                "-o", "StrictHostKeyChecking=yes", "-o", "ClearAllForwardings=yes",
+                "-o", "NoHostAuthenticationForLocalhost=no",
+                "-o", "ForwardAgent=no", "-o", "ForwardX11=no", "-o", "ForwardX11Trusted=no",
+                "-o", "ControlPath=none", "-o", "EscapeChar=none", "-o", "RemoteCommand=none",
+                "--", target,
+            ]
+            .map(str::to_owned),
+        );
+        Ok(ssh)
+    }
+
+    /// OpenSSH percent-expands ProxyCommand before passing it to the local shell.
+    #[cfg(unix)]
+    pub fn ssh_proxy_command(program: &str, args: &[String]) -> String {
+        std::iter::once(program)
+            .chain(args.iter().map(String::as_str))
+            .map(|word| quote(&word.replace('%', "%%")))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// The remote shell splits SSH's command line again, so each argument needs its own quoting.
+    pub fn remote_command(script: &str, args: &[&str]) -> String {
+        ["/bin/sh", "-c", script, "easl"]
+            .into_iter()
+            .chain(args.iter().copied())
+            .map(quote)
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     /// A command line, split into words without a shell: whitespace separates words, `'…'` is
@@ -87,6 +136,7 @@ impl Relay {
         Ok(Self {
             program,
             args: words.collect(),
+            ssh_endpoint: None,
         })
     }
 
@@ -171,21 +221,48 @@ impl Relay {
 }
 
 fn spawn_piped(command: std::process::Command) -> io::Result<Child> {
+    spawn_with_output(command, Stdio::piped())
+}
+
+fn spawn_with_output(command: std::process::Command, stdin: Stdio) -> io::Result<Child> {
     Command::from(command)
-        .stdin(Stdio::piped())
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
 }
 
-struct RunningRelay {
+pub struct RunningRelay {
     process: Option<(Child, Scope)>,
     terminated: Option<io::Result<()>>,
 }
 
 impl RunningRelay {
-    async fn stop(&mut self) -> (Option<ExitStatus>, Option<io::Error>) {
+    #[cfg(all(target_os = "linux", feature = "viewer"))]
+    pub fn spawn_probe(
+        command: std::process::Command,
+    ) -> io::Result<(Self, ChildStdout, ChildStderr)> {
+        let (mut child, scope) =
+            Scope::spawn_with(command, |cmd| spawn_with_output(cmd, Stdio::null()))?;
+        let stdout = child.stdout.take().expect("probe stdout is piped");
+        let stderr = child.stderr.take().expect("probe stderr is piped");
+        Ok((
+            Self {
+                process: Some((child, scope)),
+                terminated: None,
+            },
+            stdout,
+            stderr,
+        ))
+    }
+
+    #[cfg(all(target_os = "linux", feature = "viewer"))]
+    pub async fn wait_for_exit(&self) -> io::Result<()> {
+        self.process.as_ref().unwrap().1.wait_for_exit().await
+    }
+
+    pub async fn stop(&mut self) -> (Option<ExitStatus>, Option<io::Error>) {
         let (child, scope) = self.process.as_mut().unwrap();
         let stopped = reap(child, scope, &mut self.terminated).await;
         self.process = None;
@@ -224,14 +301,13 @@ async fn reap(
     let status = child.status().await;
     #[cfg(all(unix, not(target_os = "macos")))]
     if terminated.as_ref().unwrap().is_ok() {
+        #[cfg(target_os = "linux")]
+        let drained = scope.drain().await;
+        #[cfg(not(target_os = "linux"))]
         let drained = wait_for_drain(std::time::Instant::now() + DRAIN_TIMEOUT, || {
             scope.is_empty()
         })
         .await;
-        #[cfg(target_os = "linux")]
-        if matches!(&drained, Err(error) if error.kind() == io::ErrorKind::TimedOut) {
-            scope.reap_later();
-        }
         *terminated = Some(drained);
     }
     let error = terminated.take().unwrap().err();
@@ -315,7 +391,7 @@ fn last_line(tail: &[u8]) -> Option<String> {
 /// (`RemoteHost.problem(withHost:)`). OpenSSH also takes an `ssh://` URI and percent-decodes its
 /// user after these checks, so nothing URI-like passes: no `/`, and no `:` outside a host that is
 /// an IPv6 address.
-fn check_target(target: &str) -> Result<(), String> {
+fn check_target(target: &str, allow_scope: bool) -> Result<(), String> {
     if target.is_empty() {
         return Err(
             "ssh target is empty: pass a tailnet name, an ssh config alias or user@host".into(),
@@ -342,9 +418,20 @@ fn check_target(target: &str) -> Result<(), String> {
         Some((user, host)) => (Some(user), host),
         None => (None, target),
     };
+    let valid_ipv6 = || {
+        if allow_scope && let Some((address, scope)) = host.split_once('%') {
+            !scope.is_empty()
+                && scope
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+                && address.parse::<Ipv6Addr>().is_ok()
+        } else {
+            host.parse::<Ipv6Addr>().is_ok()
+        }
+    };
     if target.contains('/')
         || user.is_some_and(|user| user.contains(':'))
-        || (host.contains(':') && host.parse::<Ipv6Addr>().is_err())
+        || (host.contains(':') && !valid_ipv6())
     {
         return Err(format!(
             "ssh target {target} looks like a URI or a path: pass a tailnet name, an ssh config alias, user@host or an IPv6 address"
@@ -474,7 +561,8 @@ mod tests {
                     hook.read_exact(&mut [0])
                 })
             };
-            spawn_group_leader(&mut command).unwrap().wait().unwrap()
+            let (mut child, _scope) = spawn_group_leader(&mut command).unwrap();
+            child.wait().unwrap()
         });
         let ready = control.read_exact(&mut [0]);
         let (finished, stopped) = mpsc::sync_channel(1);

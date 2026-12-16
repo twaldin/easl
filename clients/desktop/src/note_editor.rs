@@ -1594,6 +1594,10 @@ impl Viewer {
     pub(super) fn finish_edit(&mut self, finished: Finished) {
         match finished {
             Finished::Grouped(id) | Finished::Drawn(id) => self.selection.select(&id),
+            Finished::Terminal(id) => {
+                self.selection.select(&id);
+                self.terminals.reveal(id);
+            }
             Finished::Ungrouped(members) => {
                 self.selection = members;
                 if let Some(scene) = &self.scene {

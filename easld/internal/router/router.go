@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/twaldin/easl/easld/internal/api"
@@ -217,6 +218,15 @@ func New(reg *board.Registry) *Router {
 	reg.NoticesDropped = r.noticesDropped
 	reg.Terminals = r.terminals
 	reg.Opened = r.opened
+	reg.TerminalHome = func() string {
+		if r.Owns != nil {
+			home := r.Owns.Home
+			if strings.HasPrefix(home, "/") && utf8.ValidString(home) && strings.IndexFunc(home, unicode.IsControl) == -1 {
+				return home
+			}
+		}
+		return ""
+	}
 	reg.Texts, reg.MaxLine = r.clients, server.MaxPendingOutput
 	r.clients.OnPresence(r.clientsChanged)
 	return r

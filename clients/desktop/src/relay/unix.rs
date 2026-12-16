@@ -6,14 +6,32 @@ use std::{
 };
 use std::{io, os::unix::process::CommandExt, time::Duration};
 
-pub(super) struct Scope(libc::pid_t, #[cfg(target_os = "linux")] u64);
+pub struct Scope(libc::pid_t, #[cfg(target_os = "linux")] u64);
 
 impl Scope {
-    pub(super) fn spawn(mut command: std::process::Command) -> io::Result<(Child, Self)> {
-        // Without a subreaper, Linux hands orphaned helpers to init, which may not reap them.
-        // We only wait for children in this relay's group; other child waiters stay independent.
-        // SAFETY: this prctl takes an unsigned long flag and no pointer arguments.
+    pub(super) fn spawn(command: std::process::Command) -> io::Result<(Child, Self)> {
+        Self::spawn_with(command, super::spawn_piped)
+    }
+
+    pub(super) fn spawn_with(
+        mut command: std::process::Command,
+        spawn: impl FnOnce(std::process::Command) -> io::Result<Child>,
+    ) -> io::Result<(Child, Self)> {
         #[cfg(target_os = "linux")]
+        Self::enable_subreaper()?;
+        command.process_group(0);
+        let child = spawn(command)?;
+        #[cfg(target_os = "linux")]
+        let scope = Self::register(child.id());
+        #[cfg(not(target_os = "linux"))]
+        let scope = Self(child.id() as libc::pid_t);
+        Ok((child, scope))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn enable_subreaper() -> io::Result<()> {
+        // Orphaned helpers must be adopted here before we can wait for them by group.
+        // SAFETY: this prctl takes an unsigned long flag and no pointer arguments.
         if unsafe {
             libc::prctl(
                 libc::PR_SET_CHILD_SUBREAPER,
@@ -26,22 +44,32 @@ impl Scope {
         {
             return Err(io::Error::last_os_error());
         }
-        command.process_group(0);
-        let child = super::spawn_piped(command)?;
-        #[cfg(target_os = "linux")]
-        {
-            let generation = REAPER.register_relay(child.id() as libc::pid_t);
-            let scope = Self(child.id() as libc::pid_t, generation);
-            Ok((child, scope))
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let scope = Self(child.id() as libc::pid_t);
-            Ok((child, scope))
-        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn register(pid: u32) -> Self {
+        let group = pid as libc::pid_t;
+        Self(group, REAPER.register(group))
+    }
+
+    #[cfg(all(target_os = "linux", feature = "viewer"))]
+    pub fn spawn_pty(
+        slave: &dyn portable_pty::SlavePty,
+        command: portable_pty::CommandBuilder,
+    ) -> Result<(Box<dyn portable_pty::Child + Send + Sync>, Self), String> {
+        Self::enable_subreaper().map_err(|err| err.to_string())?;
+        // portable-pty creates a new session and group. Spawn before locking the registry.
+        let child = slave.spawn_command(command).map_err(|err| err.to_string())?;
+        let scope = Self::register(child.process_id().expect("Unix PTY child has a PID"));
+        Ok((child, scope))
     }
 
     pub(super) async fn exited(&self, _: &mut Child) -> io::Result<()> {
+        self.wait_for_exit().await
+    }
+
+    pub async fn wait_for_exit(&self) -> io::Result<()> {
         loop {
             // Don't reap the leader until after signaling its group: its PID reserves the PGID.
             let (rc, ready) = {
@@ -70,12 +98,13 @@ impl Scope {
     }
 
     #[cfg(not(target_os = "macos"))]
-    pub(super) fn kill(&self) -> io::Result<()> {
+    /// Signal while the caller still owns the unreaped leader that reserves this PGID.
+    pub fn kill(&self) -> io::Result<()> {
         self.signal(libc::SIGKILL).map(|_| ())
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn is_empty(&self) -> io::Result<bool> {
+    fn is_empty(&self) -> io::Result<bool> {
         let state = REAPER.state.lock().unwrap();
         if !state.owns(self) {
             return Ok(true);
@@ -93,7 +122,21 @@ impl Scope {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn reap_later(&self) {
+    pub async fn drain(&self) -> io::Result<()> {
+        let result =
+            super::wait_for_drain(std::time::Instant::now() + super::DRAIN_TIMEOUT, || {
+                self.is_empty()
+            })
+            .await;
+        if matches!(&result, Err(error) if error.kind() == io::ErrorKind::TimedOut) {
+            self.reap_later();
+        }
+        result
+    }
+
+    #[cfg(target_os = "linux")]
+    /// After collecting the leader, let any adopted helpers exit on their own and reap them.
+    pub fn reap_later(&self) {
         let mut state = REAPER.state.lock().unwrap();
         if !state.owns(self) {
             return;
@@ -238,7 +281,7 @@ struct ReaperState {
 #[cfg(target_os = "linux")]
 #[derive(PartialEq, Eq)]
 enum Group {
-    Relay(u64),
+    Active(u64),
     Late,
 }
 
@@ -255,11 +298,11 @@ impl Reaper {
         }
     }
 
-    fn register_relay(&self, group: libc::pid_t) -> u64 {
+    fn register(&self, group: libc::pid_t) -> u64 {
         let mut state = self.state.lock().unwrap();
         state.generation += 1;
         let generation = state.generation;
-        state.groups.insert(group, Group::Relay(generation));
+        state.groups.insert(group, Group::Active(generation));
         generation
     }
 
@@ -288,7 +331,7 @@ impl Reaper {
 #[cfg(target_os = "linux")]
 impl ReaperState {
     fn owns(&self, scope: &Scope) -> bool {
-        self.groups.get(&scope.0) == Some(&Group::Relay(scope.1))
+        self.groups.get(&scope.0) == Some(&Group::Active(scope.1))
     }
 
     fn reap_pending(&mut self) -> (bool, Option<io::Error>) {
@@ -314,17 +357,14 @@ impl ReaperState {
     }
 }
 
-/// Starts a clipboard group leader without racing the relay reaper on a recycled PGID.
+/// Starts and registers a clipboard leader without enabling adoption for the whole viewer.
 #[cfg(all(target_os = "linux", feature = "viewer"))]
-pub fn spawn_group_leader(command: &mut std::process::Command) -> io::Result<std::process::Child> {
+pub fn spawn_group_leader(
+    command: &mut std::process::Command,
+) -> io::Result<(std::process::Child, Scope)> {
     let child = command.process_group(0).spawn()?;
-    REAPER
-        .state
-        .lock()
-        .unwrap()
-        .groups
-        .remove(&(child.id() as libc::pid_t));
-    Ok(child)
+    let scope = Scope::register(child.id());
+    Ok((child, scope))
 }
 
 #[cfg(any(target_os = "macos", test))]

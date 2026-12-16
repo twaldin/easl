@@ -907,6 +907,10 @@ func (b *Board) boardGetFields() (n, fields, pending int) {
 		fields++
 		n += entryLen("opening", b.opening)
 	}
+	if b.terminalHome != "" {
+		fields++
+		n += entryLen("terminalHome", b.terminalHome)
+	}
 	if receipts, most := b.receiptsListLen(); most > 0 {
 		fields++
 		n += len(`"composerReceipts":`) + most

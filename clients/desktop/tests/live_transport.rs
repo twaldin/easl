@@ -296,14 +296,24 @@ fn refreshes_once_for_changes_before_the_initial_snapshot_reply() {
             peer.event("object.updated", BOARD).await;
             peer.event("object.deleted", BOARD).await;
         }
-        peer.snapshot(BOARD, 30, false).await;
-        assert_eq!(next_scene(&updates).await.revision, 30);
+        peer.send(json!({"id": GET_ID, "ok": true, "result": {
+            "board": BOARD, "root": "/fixture", "revision": 30,
+            "terminalHome": "/daemon/home", "objects": []
+        }})).await;
+        let scene = next_scene(&updates).await;
+        assert_eq!(scene.revision, 30);
+        assert_eq!(scene.terminal_home.as_deref(), Some("/daemon/home"));
         peer.expect_get().await;
         peer.event("board.closed", "brd_elsewhere").await;
         peer.event("object.updated", "brd_elsewhere").await;
         peer.event("object.some_future_event", BOARD).await;
-        peer.snapshot(BOARD, 31, false).await;
-        assert_eq!(next_scene(&updates).await.revision, 31);
+        peer.send(json!({"id": GET_ID, "ok": true, "result": {
+            "board": BOARD, "root": "/fixture", "revision": 31,
+            "terminalHome": "/daemon/home", "objects": []
+        }})).await;
+        let scene = next_scene(&updates).await;
+        assert_eq!(scene.revision, 31);
+        assert_eq!(scene.terminal_home.as_deref(), Some("/daemon/home"));
         peer.expect_quiet().await;
         drop(updates);
         worker.await.unwrap();

@@ -3,7 +3,7 @@ use crate::answering::Pasted;
 use crate::clipboard;
 use crate::palette::{BOARD, ERROR, FOCUS_RING, HAIRLINE, HIGHLIGHT, INK, MUTED, RAISED, TILE};
 use crate::text_input::{self, Commit, Composition, Key, LINE, LINE_BYTES, TextInput, Waiting};
-use easl_desktop::{BoardTarget, Follower, Link, Relay};
+use easl_desktop::{BoardTarget, Link, Relay};
 use gpui::{
     Context, Div, Keystroke, MouseButton, MouseDownEvent, ScrollHandle, Window, div, prelude::*,
     px, rgb,
@@ -921,6 +921,7 @@ impl Viewer {
 
     fn show_connect(&mut self, local: Local, window: &mut Window, cx: &mut Context<Self>) {
         self.keyboard.focus(window, cx);
+        self.terminals.blur();
         self.drag = None;
         self.space_down = false;
         self.zoom_scroll = 0.;
@@ -1042,12 +1043,7 @@ impl Viewer {
             .clone()
             .or(board)
             .map_or(BoardTarget::Discover, BoardTarget::Explicit);
-        if let Some(follower) = &mut self.live {
-            follower.set_link(link);
-        } else {
-            self.live = Some(Follower::new(link));
-        }
-        self.connect(window, cx);
+        self.connect_link(link, window, cx);
     }
 
     pub(super) fn connect_key(
@@ -1353,6 +1349,12 @@ mod tests {
             fs::{PermissionsExt, symlink},
             net::UnixListener,
         };
+        const STALE_PATH: &str = "EASL_TEST_STALE_SOCKET_PATH";
+        if let Some(path) = env::var_os(STALE_PATH) {
+            let _listener = UnixListener::bind(&path).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+            return;
+        }
         // Use a short scratch path: the Unix socket path itself has a small byte limit.
         let dir = temp();
         let (hint, default, alias) = (dir.join("h"), dir.join("d"), dir.join("a"));
@@ -1383,7 +1385,19 @@ mod tests {
         assert_eq!(h.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock);
         drop(h);
         drop(d);
-        let stale = Local::probe(Some(hint), Some(default));
+        // CLOEXEC does not prevent a parallel fork from holding a listener until exec.
+        // Bind the stale fixture in a process that cannot have any such children.
+        let path = dir.join("s");
+        let output = std::process::Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "viewer::connect::tests::probes_live_private_sockets_in_order_but_ignores_unsafe_and_stale_sockets",
+            ])
+            .env(STALE_PATH, &path)
+            .output()
+            .unwrap();
+        assert!(output.status.success() && path.exists(), "{output:?}");
+        let stale = Local::probe(Some(path), None);
         fs::remove_dir_all(dir).unwrap();
         assert!(!stale.ready);
     }
