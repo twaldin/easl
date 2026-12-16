@@ -196,6 +196,15 @@ fn sink(compositor: &str) -> Option<Sink> {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn test_wayland_copy(text: &str) -> bool {
+    static WRITER: Writer = Writer::new(Duration::from_secs(5));
+    WRITER
+        .write(sink("Wayland").unwrap(), text.into())
+        .recv_blocking()
+        .unwrap()
+}
+
 /// Where a write puts its text on the clipboard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Sink {
@@ -3563,15 +3572,37 @@ mod helper {
 
         /// Starts `command` as the helper, which tells its number, then runs its program unless a
         /// stop came first.
-        pub(super) fn spawn(&self, command: &mut Command) -> io::Result<Child> {
+        fn spawn(&self, command: &mut Command) -> io::Result<Started> {
             let theirs = self.theirs.as_raw_fd();
             // SAFETY: `tell` makes only calls that are safe between fork and exec, on a descriptor
             // that the child holds open, as the viewer does until the spawn returns.
             unsafe { command.pre_exec(move || tell(theirs)) };
             #[cfg(target_os = "linux")]
-            return easl_desktop::spawn_group_leader(command);
+            let (child, scope) = easl_desktop::spawn_group_leader(command)?;
             #[cfg(not(target_os = "linux"))]
-            command.spawn()
+            let child = command.spawn()?;
+            Ok(Started {
+                child,
+                #[cfg(target_os = "linux")]
+                scope,
+            })
+        }
+    }
+
+    struct Started {
+        child: Child,
+        #[cfg(target_os = "linux")]
+        scope: easl_desktop::LinuxProcessGroup,
+    }
+
+    impl Started {
+        fn reap(mut self) -> bool {
+            let Ok(status) = self.child.wait() else {
+                return false;
+            };
+            #[cfg(target_os = "linux")]
+            self.scope.reap_later();
+            status.success()
         }
     }
 
@@ -3654,19 +3685,19 @@ mod helper {
         reader.pause("started");
         let mut child = spawned.ok()?;
         // It leads its group, whose number is its own.
-        let group = child.id() as i32;
+        let group = child.child.id() as i32;
         let open = reader.open(id, Some(Stop::Group(group)));
         drop(starting);
         let bytes = open
             .as_ref()
-            .and_then(|_| drain(child.stdout.take()?, deadline));
+            .and_then(|_| drain(child.child.stdout.take()?, deadline));
         // A helper that has closed its output is about to end on its own; until it does, the read
         // may still stop, which ends the group.
         let ended = finish(group, bytes.is_some(), deadline);
         // Once this is dropped, the read can no longer end the group, and only then is the helper
         // reaped: while anything may end the group, its number is still the helper's own.
         drop(open);
-        let _ = child.wait();
+        child.reap();
         drop(helping);
         // Text whole only past the deadline is too late: it is not made ready to paste.
         let bytes = bytes.filter(|_| ended && Instant::now() < deadline)?;
@@ -3704,21 +3735,21 @@ mod helper {
         let Ok(mut child) = start.spawn(command.stdin(Stdio::piped())) else {
             return false;
         };
-        let group = child.id() as i32;
+        let group = child.child.id() as i32;
         // Until this is dropped, which it is before the helper is reaped, a stop of the writer
         // ends the group; once the viewer is closing, the helper is fed nothing, and ends.
         let writing = writer.open(Stop::Group(group));
         drop(starting);
         let fed = writing.is_some()
             && child
+                .child
                 .stdin
                 .take()
                 .is_some_and(|stdin| feed(stdin, text.as_bytes(), deadline));
         // A helper that has all of the text is about to end on its own.
         let well = finish(group, fed, deadline);
         drop(writing);
-        let _ = child.wait();
-        well
+        child.reap() && well
     }
 
     /// Waits for the helper that leads the process group `group` to end, until `deadline` if it is
@@ -5628,7 +5659,7 @@ mod tests {
             let mut command = std::process::Command::new("sh");
             command.args(["-c", "exit 0"]).process_group(0);
             #[cfg(target_os = "linux")]
-            let mut child = easl_desktop::spawn_group_leader(&mut command).unwrap();
+            let (mut child, _scope) = easl_desktop::spawn_group_leader(&mut command).unwrap();
             #[cfg(not(target_os = "linux"))]
             let mut child = command.spawn().unwrap();
             let pid = child.id() as i32;

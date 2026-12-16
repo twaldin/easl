@@ -135,7 +135,8 @@ impl Scope {
     }
 
     #[cfg(target_os = "linux")]
-    fn reap_later(&self) {
+    /// After collecting the leader, let any adopted helpers exit on their own and reap them.
+    pub fn reap_later(&self) {
         let mut state = REAPER.state.lock().unwrap();
         if !state.owns(self) {
             return;
@@ -356,17 +357,14 @@ impl ReaperState {
     }
 }
 
-/// Starts a clipboard group leader without racing the relay reaper on a recycled PGID.
+/// Starts and registers a clipboard leader without enabling adoption for the whole viewer.
 #[cfg(all(target_os = "linux", feature = "viewer"))]
-pub fn spawn_group_leader(command: &mut std::process::Command) -> io::Result<std::process::Child> {
+pub fn spawn_group_leader(
+    command: &mut std::process::Command,
+) -> io::Result<(std::process::Child, Scope)> {
     let child = command.process_group(0).spawn()?;
-    REAPER
-        .state
-        .lock()
-        .unwrap()
-        .groups
-        .remove(&(child.id() as libc::pid_t));
-    Ok(child)
+    let scope = Scope::register(child.id());
+    Ok((child, scope))
 }
 
 #[cfg(any(target_os = "macos", test))]

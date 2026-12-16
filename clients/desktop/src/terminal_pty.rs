@@ -1098,6 +1098,69 @@ esac
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn local_terminal_reaps_wayland_clipboard_owner_after_selection_loss() {
+        use std::{io::Write as _, process::Command};
+
+        const CHILD: &str = "EASL_TEST_LOCAL_TERMINAL_CLIPBOARD";
+        let Some(root) = std::env::var_os(CHILD).map(PathBuf::from) else {
+            let fixture = Fixture::new();
+            let home = fixture.board_home();
+            fixture.labels("board", BOARD, &home_label(home.as_os_str().as_encoded_bytes()), TILE);
+            let programs = fixture.0.join("board/.local/bin");
+            script(&programs.join("zmx"), r#"#!/bin/sh
+case "$1" in
+    get) exec cat "$ZMX_DIR/$2.labels" ;;
+    attach) echo "$$" > "$HOME/terminal-pid"; printf '\033[2J\033[H'; exec sleep 60 ;;
+esac
+"#);
+            script(&programs.join("wl-copy"), r#"#!/bin/sh
+set -e
+cat > "$HOME/copied"
+(read -r lost < "$HOME/selection-lost") &
+echo "$!" > "$HOME/owner-pid"
+"#);
+            assert!(Command::new("mkfifo").arg(fixture.0.join("board/selection-lost")).status().unwrap().success());
+            // A fresh process ensures no board relay or SSH probe has enabled subreaping.
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "terminal_pty::tests::local_terminal_reaps_wayland_clipboard_owner_after_selection_loss"])
+                .env(CHILD, &fixture.0)
+                .env("HOME", fixture.0.join("board"))
+                .env("PATH", format!("{}:/bin:/usr/bin", programs.display()))
+                .output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+            return;
+        };
+
+        let home = root.join("board").join(RELATIVE_HOME.strip_prefix("~/").unwrap());
+        let host = TerminalHost::from_link(&Link::Socket(root.join("easl.sock"))).unwrap();
+        let attach = host.attach(BOARD, TILE, None, &[], home.to_str()).unwrap();
+        let (session, receive) = start(attach);
+        assert_eq!(wait_for(&session, &receive, |s| s.status != Status::Connecting).status, Status::Ready);
+        let pid = |name| fs::read_to_string(root.join("board").join(name)).unwrap().trim().parse().unwrap();
+        stop_and_reap(session, &receive, pid("terminal-pid"));
+
+        let mut selection = fs::OpenOptions::new().read(true).write(true)
+            .open(root.join("board/selection-lost")).unwrap();
+        let copied = crate::clipboard::test_wayland_copy("still on the clipboard");
+        let owner: libc::pid_t = pid("owner-pid");
+        let proc = PathBuf::from(format!("/proc/{owner}"));
+        let status = fs::read_to_string(proc.join("status"));
+        selection.write_all(b"lost\n").unwrap();
+        assert!(copied);
+        assert_eq!(fs::read_to_string(root.join("board/copied")).unwrap(), "still on the clipboard");
+        let status = status.unwrap();
+        let parent = format!("PPid:\t{}", std::process::id());
+        assert!(status.lines().any(|line| line == parent), "{status}");
+        assert!(!status.contains("State:\tZ"), "{status}");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while proc.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_reaped(owner);
+    }
+
     #[test]
     fn terminal_home_requires_authoritative_metadata_or_an_explicit_valid_override() {
         let fixture = Fixture::new();
@@ -1268,7 +1331,8 @@ exec sleep 60
         let (stop, receive) = channel::bounded(1);
         let (_fast_stop, fast_receive) = channel::bounded(1);
         let fast = fixture.0.join("ssh");
-        let (result, pid) = smol::block_on(future::or(
+        let phase = std::cell::Cell::new("start the stalled probe");
+        let (result, (pid, cancelled)) = smol::block_on(future::or(
             async {
                 future::zip(ssh_capabilities(&stalled, &receive), async {
                     let pid = loop {
@@ -1279,6 +1343,7 @@ exec sleep 60
                         }
                         Timer::after(Duration::from_millis(5)).await;
                     };
+                    phase.set("finish the fast probe while the stalled probe is live");
                     assert_eq!(
                         ssh_capabilities(&fast, &fast_receive).await.unwrap(),
                         [
@@ -1291,16 +1356,22 @@ exec sleep 60
                         0,
                         "stalled probe exited before cancellation"
                     );
+                    phase.set("cancel and reap the stalled probe");
+                    let cancelled = Instant::now();
                     stop.close();
-                    pid
+                    (pid, cancelled)
                 })
                 .await
             },
             async {
-                Timer::after(Duration::from_secs(3)).await;
-                panic!("capability workers did not complete before the SSH deadline");
+                Timer::after(Duration::from_secs(10)).await;
+                panic!("timed out waiting to {}", phase.get());
             },
         ));
+        assert!(
+            cancelled.elapsed() < Duration::from_secs(3),
+            "stalled probe did not cancel promptly: {:?}", cancelled.elapsed()
+        );
         assert_eq!(
             result,
             Err(AttachFailure::Transient("Terminal attach stopped".into()))
@@ -1421,6 +1492,10 @@ Host *\n\
         let warned = format!(
             "{include}\nHost unused\n    KerberosAuthentication no\n    RSAAuthentication no\n"
         );
+        // Apple OpenSSH drops a zone that doesn't name a local interface from its hostname dump.
+        let scoped_host = if cfg!(target_os = "macos") { "fe80::1%lo0" } else { "fe80::1%lo" };
+        let scoped_route = format!("ProxyJump admin@[{scoped_host}]:2200");
+        let scoped_hops = [(scoped_host, "admin", "2200")];
         let mut routes = vec![
             ("", &[][..], "", ""),
             (
@@ -1454,8 +1529,8 @@ Host *\n\
                 "",
             ),
             (
-                "ProxyJump admin@[fe80::1%lo]:2200",
-                &[("fe80::1%lo", "admin", "2200")][..],
+                scoped_route.as_str(),
+                &scoped_hops[..],
                 "",
                 "",
             ),

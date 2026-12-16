@@ -561,7 +561,8 @@ mod tests {
                     hook.read_exact(&mut [0])
                 })
             };
-            spawn_group_leader(&mut command).unwrap().wait().unwrap()
+            let (mut child, _scope) = spawn_group_leader(&mut command).unwrap();
+            child.wait().unwrap()
         });
         let ready = control.read_exact(&mut [0]);
         let (finished, stopped) = mpsc::sync_channel(1);
