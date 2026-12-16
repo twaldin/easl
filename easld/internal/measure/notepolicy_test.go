@@ -87,7 +87,7 @@ func TestSwappedDirectoryCannotRedirectANoteRead(t *testing.T) {
 	if err := os.WriteFile(file, []byte("safe\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	data, err := readRegular(file)
+	data, err := readRegular(file, 0)
 	if err != nil || string(data) != "safe\n" {
 		t.Fatalf("before swap %q %v", data, err)
 	}
@@ -104,7 +104,7 @@ func TestSwappedDirectoryCannotRedirectANoteRead(t *testing.T) {
 	if err := os.Symlink(outside, pkg); err != nil {
 		t.Fatal(err)
 	}
-	data, err = readRegular(file)
+	data, err = readRegular(file, 0)
 	var se *SourceError
 	if err == nil || !errors.As(err, &se) || se.Kind != "refused" || strings.Contains(string(data), outsideMarker) {
 		t.Fatalf("after swap %q %v", data, err)
@@ -150,7 +150,7 @@ func TestNotePolicyKeepsWorktreesPinsAndOverrides(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(wt, "board", "inside.rs"), []byte("worktree line\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	live := ReadingFor(map[string]any{"ref": "feature"}, board)
+	live := ReadingFor(t.Context(), map[string]any{"ref": "feature"}, board)
 	if live.Board != board {
 		t.Fatalf("ref reading board %s", live.Board)
 	}

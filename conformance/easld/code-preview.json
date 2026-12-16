@@ -1,0 +1,27 @@
+{
+  "description": "easld reads a guarded code window from disk and resolves its highlight against current source.",
+  "files": { "code.go": "one\ntwo\nthree\nfour\nfive\n\tchosen\nseven\neight\n", "binary": "base64:YQBi" },
+  "steps": [
+    { "call": "board.get", "params": { "board": "{{board}}" }, "save": "boardRead" },
+    { "call": "object.create", "params": { "board": "{{board}}", "type": "code", "props": { "path": "code.go", "range": { "start": 6, "end": 7 }, "anchor": "chosen" }, "frame": { "x": 0, "y": 0, "w": 400, "h": 200 } }, "save": "code", "expect": { "response.ok": true } },
+    {
+      "call": "code.preview", "params": { "id": "{{code.object.id}}", "board": "{{board}}", "opening": "{{boardRead.opening}}", "rev": "{{code.object.rev}}", "maxLines": 4 },
+      "expect": { "response.ok": true, "response.result.opening": "{{boardRead.opening}}", "response.result.rev": "{{code.object.rev}}", "response.result.totalLines": 8, "response.result.startLine": 3, "response.result.lines": ["three", "four", "five", "\tchosen"], "response.result.highlightStart": 6, "response.result.highlightEnd": 7, "response.result.rangeState": "live", "response.result.truncated": false, "response.result.binary": false, "eventCount": 0 },
+      "expectShape": { "response.result": "CodePreview" }
+    },
+    { "writeFile": { "path": "code.go", "content": "added\none\ntwo\nthree\nfour\nfive\n\tchosen\nseven\neight\n" } },
+    {
+      "call": "code.preview", "params": { "id": "{{code.object.id}}", "startLine": 1000 },
+      "expect": { "response.ok": true, "response.result.totalLines": 9, "response.result.startLine": 9, "response.result.lines": ["eight"], "response.result.highlightStart": 7, "response.result.highlightEnd": 8, "response.result.rangeState": "moved", "eventCount": 0 },
+      "expectShape": { "response.result": "CodePreview" }
+    },
+    { "call": "code.preview", "params": { "id": "{{code.object.id}}", "board": "{{board}}", "opening": "old-opening" }, "expect": { "response.error.code": "conflict", "eventCount": 0 } },
+    { "call": "code.preview", "params": { "id": "{{code.object.id}}", "startLine": 1.5 }, "expect": { "response.error.code": "invalid_params", "eventCount": 0 } },
+    { "call": "object.create", "params": { "type": "code", "props": { "path": "binary" }, "frame": { "x": 500, "y": 0, "w": 400, "h": 200 } }, "save": "binary", "expect": { "response.ok": true } },
+    {
+      "call": "code.preview", "params": { "id": "{{binary.object.id}}" },
+      "expect": { "response.ok": true, "response.result.binary": true, "response.result.startLine": 1, "response.result.totalLines": 0, "response.result.lines": [], "eventCount": 0 },
+      "expectShape": { "response.result": "CodePreview" }
+    }
+  ]
+}

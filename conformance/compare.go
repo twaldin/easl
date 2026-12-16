@@ -138,6 +138,11 @@ func (s Suite) ReplayAll(scenarios []Scenario, o Options) (Report, error) {
 		report.Scenarios = append(report.Scenarios, s.replay(sc, o))
 	}
 	if all, err := LoadScenarios(filepath.Join(s.Dir, "scenarios")); err == nil {
+		hostOnly, err := LoadScenarios(filepath.Join(s.Dir, "easld"))
+		if err != nil {
+			return report, err
+		}
+		all = append(all, hostOnly...)
 		report.Uncovered = s.uncovered(all, delegated)
 	}
 	report.Known = s.methods()

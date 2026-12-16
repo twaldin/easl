@@ -19,7 +19,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-const ID: &str = "easl-viewer-image";
+const IMAGE_ID: &str = "easl-viewer-image";
+const CODE_ID: &str = "easl-viewer-code";
+pub const CODE_WINDOW: usize = 200;
+const CODE_COLUMNS: usize = 512;
+// JSON may escape each source character as six bytes.
+const MAX_CODE_REPLY: usize = CODE_WINDOW * CODE_COLUMNS * 6 + 16 * 1024;
 // The daemon only sends a PNG smaller than its 4 MiB source limit.
 const MAX_PNG: usize = 4 * 1024 * 1024;
 const MAX_BASE64: usize = MAX_PNG.div_ceil(3) * 4;
@@ -61,12 +66,162 @@ pub async fn image_preview(
     max_pixels: u32,
     cancel: impl Future<Output = ()> + Send,
 ) -> Result<Option<Arc<RenderImage>>, PreviewError> {
-    let mut request = serde_json::to_vec(&serde_json::json!({
-        "id": ID, "method": "image.preview", "params": {
-            "id": id, "board": board, "opening": opening, "rev": rev, "maxPixels": max_pixels,
+    let line = fetch(
+        link,
+        "image.preview",
+        MAX_WIRE_LINE,
+        serde_json::json!({
+            "id": IMAGE_ID, "method": "image.preview", "params": {
+                "id": id, "board": board, "opening": opening, "rev": rev, "maxPixels": max_pixels,
+            }
+        }),
+        cancel,
+    )
+    .await?;
+    let reply: Reply<'_> = parse_object(&line).map_err(TransportError::Json)?;
+    let result = reply.rpc_result(IMAGE_ID)?;
+    let preview = parse_object(result.get().as_bytes()).map_err(TransportError::Json)?;
+    decode(preview, opening, max_pixels)
+}
+
+pub struct CodeRequest<'a> {
+    pub board: &'a str,
+    pub opening: &'a str,
+    pub id: &'a str,
+    pub rev: u64,
+    pub start: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CodeReply {
+    opening: String,
+    rev: u64,
+    total_lines: usize,
+    start_line: usize,
+    lines: Vec<String>,
+    highlight_start: Option<usize>,
+    highlight_end: Option<usize>,
+    binary: bool,
+    truncated: bool,
+}
+
+pub struct CodePreview {
+    pub total: usize,
+    pub start: usize,
+    pub lines: Vec<gpui::SharedString>,
+    pub highlight: Option<(usize, usize)>,
+    pub binary: bool,
+    pub truncated: bool,
+}
+
+pub async fn code_preview(
+    link: &Link,
+    request: CodeRequest<'_>,
+    cancel: impl Future<Output = ()> + Send,
+) -> Result<CodePreview, PreviewError> {
+    let CodeRequest {
+        board,
+        opening,
+        id,
+        rev,
+        start,
+    } = request;
+    let mut params = serde_json::json!({
+        "board": board, "opening": opening, "id": id, "rev": rev, "maxLines": CODE_WINDOW
+    });
+    if let Some(start) = start {
+        params["startLine"] = start.into();
+    }
+    let line = fetch(
+        link,
+        "code.preview",
+        MAX_CODE_REPLY,
+        serde_json::json!({
+            "id": CODE_ID, "method": "code.preview", "params": params
+        }),
+        cancel,
+    )
+    .await?;
+    let reply: Reply<'_> = parse_object(&line).map_err(TransportError::Json)?;
+    let result = reply.rpc_result(CODE_ID)?;
+    let code: CodeReply = parse_object(result.get().as_bytes()).map_err(TransportError::Json)?;
+    code.prepare(opening, rev, start)
+}
+
+impl CodeReply {
+    fn prepare(
+        self,
+        opening: &str,
+        rev: u64,
+        start: Option<usize>,
+    ) -> Result<CodePreview, PreviewError> {
+        // The total is bounded by the daemon's source byte cap (one byte per empty line).
+        if self.opening != opening
+            || self.rev != rev
+            || self.total_lines > 4 * 1024 * 1024
+            || !(1..=self.total_lines.max(1)).contains(&self.start_line)
+            || start.is_some_and(|n| n.min(self.total_lines.max(1)) != self.start_line)
+            || self.lines.len()
+                != CODE_WINDOW.min(self.total_lines.saturating_sub(self.start_line - 1))
+            || (self.binary && self.total_lines != 0)
+        {
+            return Err(PreviewError::Invalid("invalid code preview window"));
         }
-    }))
-    .map_err(TransportError::Json)?;
+        let highlight = match (self.highlight_start, self.highlight_end) {
+            (None, None) => None,
+            (Some(a), Some(b)) if a > 0 && a <= b && b <= self.total_lines => Some((a, b)),
+            _ => return Err(PreviewError::Invalid("invalid code preview highlight")),
+        };
+        let mut lines = Vec::with_capacity(self.lines.len());
+        for line in self.lines {
+            if line.chars().count() > CODE_COLUMNS || line.contains(['\0', '\n']) {
+                return Err(PreviewError::Invalid("invalid code preview row"));
+            }
+            lines.push(expand_tabs(line).into());
+        }
+        Ok(CodePreview {
+            total: self.total_lines,
+            start: self.start_line,
+            lines,
+            highlight,
+            binary: self.binary,
+            truncated: self.truncated,
+        })
+    }
+}
+
+fn expand_tabs(line: String) -> String {
+    if !line.contains(['\t', '\r', '\u{2028}', '\u{2029}']) {
+        return line;
+    }
+    let mut expanded = String::with_capacity(line.len());
+    let mut column = 0;
+    for c in line.chars() {
+        if c == '\t' {
+            let spaces = 4 - column % 4;
+            expanded.push_str(&"    "[..spaces]);
+            column += spaces;
+        } else {
+            expanded.push(match c {
+                '\r' => '␍',
+                '\u{2028}' | '\u{2029}' => '�',
+                _ => c,
+            });
+            column += 1;
+        }
+    }
+    expanded
+}
+
+async fn fetch(
+    link: &Link,
+    method: &'static str,
+    limit: usize,
+    request: serde_json::Value,
+    cancel: impl Future<Output = ()> + Send,
+) -> Result<Vec<u8>, TransportError> {
+    let mut request = serde_json::to_vec(&request).map_err(TransportError::Json)?;
     request.push(b'\n');
     let mut line = Vec::new();
     let stop = async {
@@ -78,7 +233,7 @@ pub async fn image_preview(
         Link::Socket(socket) => {
             future::or(stop, async {
                 let stream = open_socket(socket, RPC_TIMEOUT).await?;
-                exchange(stream, &request, &mut line, RPC_TIMEOUT).await
+                exchange(stream, method, &request, &mut line, limit, RPC_TIMEOUT).await
             })
             .await?
         }
@@ -87,38 +242,44 @@ pub async fn image_preview(
                 .run(|stream| {
                     future::or(
                         stop,
-                        exchange(stream, &request, &mut line, RELAY_SUBSCRIBE_TIMEOUT),
+                        exchange(
+                            stream,
+                            method,
+                            &request,
+                            &mut line,
+                            limit,
+                            RELAY_SUBSCRIBE_TIMEOUT,
+                        ),
                     )
                 })
                 .await?
         }
     }
-    if line.len() > MAX_WIRE_LINE {
-        return Err(TransportError::ReplyTooLarge.into());
+    if line.len() > limit {
+        return Err(TransportError::ReplyTooLarge);
     }
     check_line(&line)?;
-    let reply: Reply<'_> = parse_object(&line).map_err(TransportError::Json)?;
-    let result = reply.rpc_result(ID)?;
-    let preview = parse_object(result.get().as_bytes()).map_err(TransportError::Json)?;
-    decode(preview, opening, max_pixels)
+    Ok(line)
 }
 
 async fn exchange(
     mut stream: impl AsyncRead + AsyncWrite + Unpin,
+    method: &'static str,
     request: &[u8],
     line: &mut Vec<u8>,
+    limit: usize,
     timeout: Duration,
 ) -> Result<(), TransportError> {
-    before_deadline(Instant::now() + timeout, "image.preview", async {
+    before_deadline(Instant::now() + timeout, method, async {
         stream
             .write_all(request)
             .await
-            .map_err(io_error("request image preview"))?;
+            .map_err(io_error("request preview"))?;
         BufReader::new(stream)
-            .take(MAX_WIRE_LINE as u64 + 1)
+            .take(limit as u64 + 1)
             .read_until(b'\n', line)
             .await
-            .map_err(io_error("read image preview"))?;
+            .map_err(io_error("read preview"))?;
         Ok(())
     })
     .await
@@ -201,6 +362,21 @@ fn decode(
 mod tests {
     use super::*;
     use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+
+    #[test]
+    fn code_rows_require_matching_opening_revision_and_window() {
+        let wire = br#"{"opening":"test","rev":2,"totalLines":3,"startLine":2,
+            "lines":["\u00e9\tv","\tcompleted"],"highlightStart":2,"highlightEnd":3,
+            "binary":false,"truncated":false}"#;
+        let reply = || parse_object::<CodeReply>(wire).unwrap();
+        assert!(reply().prepare("old", 2, Some(2)).is_err());
+        assert!(reply().prepare("test", 1, Some(2)).is_err());
+        assert!(reply().prepare("test", 2, Some(1)).is_err());
+        let preview = reply().prepare("test", 2, Some(2)).unwrap();
+        assert_eq!(&*preview.lines[0], "é   v");
+        assert_eq!(&*preview.lines[1], "    completed");
+        assert_eq!(preview.highlight, Some((2, 3)));
+    }
 
     fn encoded(width: u32, data: &[u8]) -> Vec<u8> {
         let mut png = Vec::new();

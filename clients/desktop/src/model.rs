@@ -72,6 +72,8 @@ pub struct BoardObject {
     pub terminal_host: Option<String>,
     #[cfg(feature = "viewer")]
     pub image_path: Option<String>,
+    #[cfg(feature = "viewer")]
+    pub code_source: Option<u64>,
     /// What a tile shows under its header, cut to `BODY_LINES` lines of `BODY_COLUMNS` characters.
     /// `full_text` has all of it.
     body: Option<Box<Body>>,
@@ -308,6 +310,8 @@ impl<'de> Deserialize<'de> for BoardObject {
             None
         };
         #[cfg(feature = "viewer")]
+        let code_source = (kind == Kind::Code).then(|| props.code_source()).flatten();
+        #[cfg(feature = "viewer")]
         let image_path = (kind == Kind::Image).then(|| text(props.path)).flatten();
         let (body, mut whole) = props.body(&kind, preview.as_deref(), ask.as_ref());
         let arrow = (kind == Kind::Arrow).then(|| {
@@ -342,6 +346,8 @@ impl<'de> Deserialize<'de> for BoardObject {
             image_path,
             body: body.map(Box::new),
             whole,
+            #[cfg(feature = "viewer")]
+            code_source,
             arrow,
             shape,
             rows,
@@ -358,6 +364,18 @@ struct Props<'a> {
     name: Option<&'a RawValue>,
     #[serde(borrow)]
     path: Option<&'a RawValue>,
+    #[cfg(feature = "viewer")]
+    #[serde(borrow)]
+    root: Option<&'a RawValue>,
+    #[cfg(feature = "viewer")]
+    #[serde(borrow)]
+    anchor: Option<&'a RawValue>,
+    #[cfg(feature = "viewer")]
+    #[serde(borrow, rename = "pinnedCommit")]
+    pinned_commit: Option<&'a RawValue>,
+    #[cfg(feature = "viewer")]
+    #[serde(borrow, rename = "refSha")]
+    ref_sha: Option<&'a RawValue>,
     #[serde(borrow)]
     markdown: Option<&'a RawValue>,
     #[serde(borrow)]
@@ -439,6 +457,23 @@ fn terminal_host_present<'de, D: Deserializer<'de>>(
 }
 
 impl Props<'_> {
+    #[cfg(feature = "viewer")]
+    fn code_source(&self) -> Option<u64> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+
+        let path = self.path?.get();
+        if !path.starts_with('"') || path.len() <= 2 {
+            return None;
+        }
+        let mut key = DefaultHasher::new();
+        [
+            self.path, self.root, self.git_ref, self.ref_sha, self.pinned_commit,
+            self.range, self.anchor, self.follow_of,
+        ]
+        .map(|value| value.map(RawValue::get))
+        .hash(&mut key);
+        Some(key.finish())
+    }
     fn display(
         &self,
         kind: &Kind,
@@ -1516,6 +1551,36 @@ impl Arrow {
     /// which keeps no arrow without a route.
     pub fn path(&self) -> &[[f64; 2]] {
         &self.path
+    }
+
+    /// Keep the routed detour, but move the horizontal approach to a live code row with it.
+    #[cfg(feature = "viewer")]
+    pub fn with_code_anchors(&self, mut row_y: impl FnMut(&str, f64) -> Option<f64>) -> Option<Vec<[f64; 2]>> {
+        let last = self.path.len().checked_sub(1)?;
+        let [start, end] = [self.from.as_ref(), self.to.as_ref()].map(|end| match end? {
+            End::Object { id, line: Some(line) } => row_y(id, *line),
+            _ => None,
+        });
+        if start.is_none() && end.is_none() {
+            return None;
+        }
+        let mut path = self.path.to_vec();
+        if last == 1 && self.route != RouteStyle::Straight && path[0][1] == path[1][1] {
+            let [[x0, y0], [x1, y1]] = [path[0], path[1]];
+            let (y0, y1) = (start.unwrap_or(y0), end.unwrap_or(y1));
+            if y0 != y1 {
+                let x = (x0 + x1) * 0.5;
+                return Some(vec![[x0, y0], [x, y0], [x, y1], [x1, y1]]);
+            }
+        }
+        for (end, adjacent, y) in [(0, 1, start), (last, last.saturating_sub(1), end)] {
+            let Some(y) = y else { continue };
+            if last >= 2 && self.path[adjacent][1] == self.path[end][1] {
+                path[adjacent][1] = y;
+            }
+            path[end][1] = y;
+        }
+        Some(path)
     }
 
     /// Whether both its ends are points, so that a move carries it whole, as the host translates
@@ -3713,6 +3778,17 @@ mod tests {
             path(&scene, "obj_call"),
             [[506., 116.], [550., 116.], [550., 330.], [594., 330.]]
         );
+        #[cfg(feature = "viewer")]
+        {
+            let arrow = scene.object("obj_call").unwrap().arrow().unwrap();
+            let path = arrow.with_code_anchors(|id, line| {
+                (id == "obj_code" && line == 3.).then_some(100.)
+            });
+            assert_eq!(
+                path.as_deref(),
+                Some([[506., 100.], [550., 100.], [550., 330.], [594., 330.]].as_slice())
+            );
+        }
         assert_eq!(path(&scene, "obj_out"), [[150., 350.], [206., 350.]]);
         assert_eq!(path(&scene, "obj_in"), [[-6., 350.], [50., 350.]]);
         assert_eq!(path(&scene, "obj_avoid"), [[106., 145.], [230., 145.]]);

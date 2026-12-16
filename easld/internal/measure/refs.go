@@ -1,6 +1,7 @@
 package measure
 
 import (
+	"context"
 	"errors"
 	"path/filepath"
 	"strings"
@@ -41,6 +42,10 @@ func RefOf(props map[string]any) string {
 // ResolveRef is RefSource.resolve: ref in the repository of boardRoot, falling back to
 // lastKnownSha ("" for none) once the ref is gone. Errors are *RefFailure.
 func ResolveRef(ref, lastKnownSha, boardRoot string) (*RefSource, error) {
+	return resolveRef(context.Background(), ref, lastKnownSha, boardRoot)
+}
+
+func resolveRef(ctx context.Context, ref, lastKnownSha, boardRoot string) (*RefSource, error) {
 	if !IsRevision(ref) {
 		return nil, &RefFailure{Kind: "notRevision", Ref: ref}
 	}
@@ -52,12 +57,12 @@ func ResolveRef(ref, lastKnownSha, boardRoot string) (*RefSource, error) {
 	source := &RefSource{Ref: ref}
 	resolved := false
 	if live := LiveWorktree(ref, here); live != nil {
-		if sha, ok := revCommit("HEAD", live.Toplevel); ok {
+		if sha, ok := revCommit(ctx, "HEAD", live.Toplevel); ok {
 			source.SHA, source.State, source.Worktree, resolved = sha, "live", live.Toplevel, true
 		}
 	}
 	if !resolved {
-		if sha, ok := revCommit(ref, here.Toplevel); ok {
+		if sha, ok := revCommit(ctx, ref, here.Toplevel); ok {
 			source.SHA, source.State, resolved = sha, "objects", true
 		}
 	}
@@ -65,12 +70,12 @@ func ResolveRef(ref, lastKnownSha, boardRoot string) (*RefSource, error) {
 		if lastKnownSha == "" || !IsRevision(lastKnownSha) {
 			return nil, &RefFailure{Kind: "unknownRef", Ref: ref}
 		}
-		sha, ok := revCommit(lastKnownSha, here.Toplevel)
+		sha, ok := revCommit(ctx, lastKnownSha, here.Toplevel)
 		if !ok {
 			return nil, &RefFailure{Kind: "unknownRef", Ref: ref}
 		}
 		source.SHA = sha
-		if merge, ok := mergeCommit(sha, here.DefaultBranch(), here.Toplevel); ok {
+		if merge, ok := mergeCommit(ctx, sha, here.DefaultBranch(), here.Toplevel); ok {
 			source.State, source.Merge = "merged", merge
 		} else {
 			source.State = "missing"
@@ -171,8 +176,8 @@ func (s *RefSource) Fence(f Fence) Fence {
 	return f
 }
 
-func revCommit(revision, dir string) (string, bool) {
-	data, err := RunGit([]string{"rev-parse", "--verify", "--quiet", "--end-of-options", revision + "^{commit}"}, dir, nil, 0, 0)
+func revCommit(ctx context.Context, revision, dir string) (string, bool) {
+	data, err := RunGitContext(ctx, []string{"rev-parse", "--verify", "--quiet", "--end-of-options", revision + "^{commit}"}, dir, nil, 128, 0)
 	if err != nil {
 		return "", false
 	}
@@ -180,21 +185,21 @@ func revCommit(revision, dir string) (string, bool) {
 	return sha, sha != ""
 }
 
-func mergeCommit(sha, branch, dir string) (string, bool) {
+func mergeCommit(ctx context.Context, sha, branch, dir string) (string, bool) {
 	if branch == "" {
 		return "", false
 	}
-	tip, ok := revCommit(branch, dir)
+	tip, ok := revCommit(ctx, branch, dir)
 	if !ok {
 		return "", false
 	}
-	if _, err := RunGit([]string{"merge-base", "--is-ancestor", sha, tip}, dir, nil, 0, 0); err != nil {
+	if _, err := RunGitContext(ctx, []string{"merge-base", "--is-ancestor", sha, tip}, dir, nil, 0, 0); err != nil {
 		return "", false
 	}
 	if sha == tip {
 		return sha, true
 	}
-	data, err := RunGit([]string{"rev-list", "--first-parent", "--ancestry-path", "--reverse", "--parents", sha + ".." + tip}, dir, nil, 0, 0)
+	data, err := RunGitContext(ctx, []string{"rev-list", "--first-parent", "--ancestry-path", "--reverse", "--parents", sha + ".." + tip}, dir, nil, sourceMaxOutput, 0)
 	if err != nil || !utf8.Valid(data) {
 		return "", false
 	}
@@ -223,13 +228,13 @@ type LinkReading struct {
 }
 
 // ReadingFor is Board.linkSource(props:): props' link root, or its ref resolved now.
-func ReadingFor(props map[string]any, boardRoot string) LinkReading {
+func ReadingFor(ctx context.Context, props map[string]any, boardRoot string) LinkReading {
 	ref := RefOf(props)
 	if ref == "" {
 		return LinkReading{Root: LinkRoot(props, boardRoot), Board: boardRoot}
 	}
 	refSha, _ := props["refSha"].(string)
-	source, err := ResolveRef(ref, refSha, boardRoot)
+	source, err := resolveRef(ctx, ref, refSha, boardRoot)
 	if err != nil {
 		return LinkReading{Root: boardRoot, Board: boardRoot, FailedRef: ref}
 	}

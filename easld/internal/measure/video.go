@@ -1,6 +1,7 @@
 package measure
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -45,7 +46,7 @@ func VideoNaturalSize(path, root string) (float64, float64, error) {
 		}
 		path = value.Path
 	}
-	source, err := authorizeNoteFile(path, nil, root, boardAreas(root))
+	source, err := authorizeNoteFile(context.Background(), path, nil, root, boardAreas(root), true)
 	if err != nil {
 		return 0, 0, &Failure{"invalid_params", "video path refused"}
 	}

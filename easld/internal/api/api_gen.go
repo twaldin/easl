@@ -6,7 +6,7 @@ package api
 const SchemaVersion = 2
 
 // SchemaHash is the first 16 hex digits of the SHA-256 of the schema file this build was generated from (client.attach `schema`).
-const SchemaHash = "032ad5e85b2293b8"
+const SchemaHash = "8070efd261ddfb78"
 
 // Error codes of a failed response's `error.code`, with what each means.
 const (
@@ -47,6 +47,10 @@ var Methods = map[string]ParamSpec{
 	"image.preview": {
 		Accepted: []string{"id", "maxPixels", "board", "opening", "rev"},
 		Required: []string{"id", "maxPixels"},
+	},
+	"code.preview": {
+		Accepted: []string{"id", "board", "opening", "rev", "startLine", "maxLines"},
+		Required: []string{"id"},
 	},
 	"surface.stream": {
 		Accepted: []string{"id", "scale", "format"},
@@ -329,6 +333,27 @@ type HostFileVersion struct {
 
 // ImagePreview is a union of JSON objects (variants: "original", "preview"); decode it as a generic map.
 type ImagePreview = map[string]any
+
+type CodePreview struct {
+	Opening string `json:"opening"`
+	Rev     int    `json:"rev"`
+	// Number of lines in the bounded source prefix.
+	TotalLines int `json:"totalLines"`
+	// First returned line, or 1 for an empty or binary file.
+	StartLine int `json:"startLine"`
+	// Lines without their terminators, decoded as UTF-8 with replacement. Tabs are preserved.
+	Lines []string `json:"lines"`
+	// Source exceeds the scan limit of 1048576 bytes or 50000 lines. Windowing alone does not set this flag.
+	Truncated bool `json:"truncated"`
+	// A NUL in the inspected bytes. Returns no lines.
+	Binary         bool `json:"binary"`
+	HighlightStart *int `json:"highlightStart,omitempty"`
+	HighlightEnd   *int `json:"highlightEnd,omitempty"`
+	// One of "live", "moved", "stale".
+	RangeState *string `json:"rangeState,omitempty"`
+	// At least one returned line was shortened.
+	TruncatedLine *bool `json:"truncatedLine,omitempty"`
+}
 
 // ViewerId: A remote window's in-memory identity, retained across reconnects and scoped to that window's edits and composer returns.
 type ViewerId = string

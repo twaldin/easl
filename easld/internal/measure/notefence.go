@@ -212,6 +212,10 @@ func CodeAnchorFence(props map[string]any) (Fence, bool) {
 	if pinned, ok := props["pinnedCommit"].(string); ok && pinned != "" {
 		return Fence{}, false
 	}
+	return codeRangeFence(props)
+}
+
+func codeRangeFence(props map[string]any) (Fence, bool) {
 	path, _ := props["path"].(string)
 	rangeProp, _ := props["range"].(map[string]any)
 	start, ok := JSONInt(rangeProp["start"])

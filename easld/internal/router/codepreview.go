@@ -1,0 +1,172 @@
+package router
+
+import (
+	"context"
+	"errors"
+	"log"
+	"math"
+	"os"
+	"time"
+
+	"github.com/twaldin/easl/easld/internal/api"
+	"github.com/twaldin/easl/easld/internal/measure"
+	"github.com/twaldin/easl/easld/internal/model"
+)
+
+const codePreviewTimeout = 2 * time.Second
+
+type codePreviewRead struct {
+	requestID any
+	object    string
+	root      string
+	opening   string
+	rev       int
+	props     map[string]any
+	start     int
+	count     int
+}
+
+func (r *Router) codePreview(p map[string]any) (any, error) {
+	id, err := str(p, "id")
+	if err != nil {
+		return nil, err
+	}
+	start, count := 0, 200
+	if raw, present := p["startLine"]; present {
+		n, ok := raw.(float64)
+		if !ok || !positiveInteger(n) {
+			return nil, invalid("startLine must be a positive integer")
+		}
+		start = int(min(n, measure.CodePreviewLineLimit))
+	}
+	if raw, present := p["maxLines"]; present {
+		n, ok := raw.(float64)
+		if !ok || !positiveInteger(n) || n > 400 {
+			return nil, invalid("maxLines must be an integer from 1 through 400")
+		}
+		count = int(n)
+	}
+	if opening, present := p["opening"]; present && opening == "" {
+		return nil, invalid("opening must not be empty")
+	}
+	b, err := r.objectBoard(p, id)
+	if err != nil {
+		return nil, err
+	}
+	o, err := b.Object(id)
+	if err != nil {
+		return nil, err
+	}
+	if o.Type != model.Code {
+		return nil, invalid("code.preview requires a code object")
+	}
+	if raw, present := p["rev"]; present {
+		n, ok := raw.(float64)
+		if !ok || !positiveInteger(n) {
+			return nil, invalid("rev must be a positive integer")
+		}
+		if n != float64(o.Rev) {
+			return nil, fail(api.CodeConflict, "code %s changed since revision %v", id, n)
+		}
+	}
+	if path, ok := o.Props["path"].(string); !ok || path == "" {
+		return nil, invalid("code path is required")
+	}
+	props := make(map[string]any, 8)
+	for _, key := range [...]string{"path", "root", "ref", "refSha", "pinnedCommit", "followOf", "anchor"} {
+		if value, ok := o.Props[key].(string); ok {
+			props[key] = value
+		}
+	}
+	if span := asMap(o.Props["range"]); span != nil {
+		props["range"] = map[string]any{"start": span["start"], "end": span["end"]}
+	}
+	return codePreviewRead{object: id, root: b.Root(), opening: b.Opening(), rev: o.Rev, props: props, start: start, count: count}, nil
+}
+
+func positiveInteger(n float64) bool { return n >= 1 && !math.IsInf(n, 0) && n == math.Trunc(n) }
+
+func (r *Router) replyCodePreview(c Conn, read codePreviewRead) any {
+	conn := c.Context()
+	wait, cancelWait := context.WithTimeout(conn, codePreviewTimeout)
+	timedOut := func() any {
+		if conn.Err() != nil {
+			return nil
+		}
+		return failureReply(read.requestID, fail(api.CodeTimeout, "code preview timed out"))
+	}
+	select {
+	case r.codePreviewSlots <- struct{}{}:
+	case <-wait.Done():
+		cancelWait()
+		return timedOut()
+	}
+	waitErr := wait.Err()
+	cancelWait()
+	if waitErr != nil {
+		<-r.codePreviewSlots
+		return timedOut()
+	}
+	ctx, cancel := context.WithTimeout(conn, codePreviewTimeout)
+	defer cancel()
+	type outcome struct {
+		view api.CodePreview
+		err  error
+	}
+	done := make(chan outcome)
+	go func() {
+		var got outcome
+		defer func() {
+			if recover() != nil {
+				got.err = fail(api.CodeInternal, "code preview worker panicked")
+			}
+			select {
+			case done <- got:
+				// The caller holds the slot through synchronous reply encoding.
+			case <-ctx.Done():
+				// File syscalls may outlast cancellation; only the worker can release this slot.
+				<-r.codePreviewSlots
+			}
+		}()
+		started := time.Now()
+		var err error
+		got.view, err = r.readCodePreview(ctx, read.props, read.root, read.start, read.count)
+		if err != nil {
+			got.err = codePreviewFailure(err)
+		}
+		if os.Getenv("EASL_DEV_HOST_READ_TRACE") == "1" {
+			view := &got.view
+			log.Printf("code.preview object=%s startLine=%d maxLines=%d totalLines=%d output=%d duration=%s", read.object, view.StartLine, read.count, view.TotalLines, len(view.Lines), time.Since(started))
+		}
+	}()
+	select {
+	case got := <-done:
+		defer func() { <-r.codePreviewSlots }()
+		if ctx.Err() != nil {
+			return timedOut()
+		}
+		if got.err != nil {
+			return failureReply(read.requestID, got.err)
+		}
+		got.view.Opening, got.view.Rev = read.opening, read.rev
+		c.Send(okReply(read.requestID, got.view))
+		return nil
+	case <-ctx.Done():
+		return timedOut()
+	}
+}
+
+func codePreviewFailure(err error) error {
+	var source *measure.SourceError
+	if errors.As(err, &source) {
+		switch source.Kind {
+		case "noSuchFile", "unknownCommit", "notAtCommit":
+			return fail(api.CodeNotFound, "code source not found")
+		case "refused":
+			return fail(api.CodeRefused, "code source outside the allowed paths or not a regular git entry")
+		case "invalidRevision":
+			return invalid("invalid code source revision")
+		}
+	}
+	return fail(api.CodeUnreadable, "code source could not be read")
+}

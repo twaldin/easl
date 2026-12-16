@@ -15,6 +15,8 @@ use crate::{Launch, Source};
 use x11rb::errors::ConnectionError;
 #[path = "canvas_edit.rs"]
 mod canvas_edit;
+#[path = "code_tiles.rs"]
+mod code_tiles;
 #[path = "connect.rs"]
 mod connect;
 #[path = "find.rs"]
@@ -33,6 +35,7 @@ use canvas_edit::{
     Draft as DrawingDraft, Drag, DrawGesture, Edits, Gesture, GroupCommand, Handle, Pointer,
     Replay, Selection, ShapeTool, Tool, movable, resizable,
 };
+use code_tiles::{CodeTiles, Layout as CodeLayout};
 use connect::Connection;
 use easl_desktop::{
     Answers, Ask, AskContext, BoardObject, BoardTarget, BoardUpdate, BodyFont, Camera, Edit, Fill,
@@ -98,6 +101,7 @@ pub(crate) struct Viewer {
     live: Option<Follower>,
     terminals: Terminals,
     images: Images,
+    code: CodeTiles,
     target: BoardTarget,
     connection: Connection,
     host: Option<Host>,
@@ -222,6 +226,7 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
             live: None,
             terminals: Terminals::default(),
             images: Images::default(),
+            code: CodeTiles::default(),
             target: BoardTarget::Discover,
             connection: Connection::new(
                 !matches!(launch.source, Source::Reply(_)),
@@ -882,12 +887,10 @@ fn card(
     selected: bool,
     terminal: Option<terminal_view::Card<'_>>,
     image: ImageArt,
+    code: Option<Div>,
 ) -> Div {
     let group = object.kind == Kind::Group;
     let positioned = div().absolute().left(pixels(frame.x)).top(pixels(frame.y));
-    if drawing(&object.kind) {
-        return drawn(object, frame, zoom, selected);
-    }
     let titled = titled(frame, zoom);
     let corners = radius(frame, group, zoom);
     let edge = edge(group, titled);
@@ -974,6 +977,8 @@ fn card(
                 card.child(div().px_2().pt_2().text_size(px(12.)).text_color(rgb(MUTED)).child(reason.to_owned()))
             } else if let ImageArt::Preview(image) = image {
                 card.child(image_tiles::paint(image, image_body(frame)))
+            } else if let Some(code) = code {
+                card.child(code)
             } else {
                 let hint = if let ImageArt::Fallback(hint) = image { Some(hint) } else { None };
                 card.child(body(object, frame, hint))
@@ -1416,7 +1421,7 @@ fn drawing_preview(draft: DrawingDraft<'_>, camera: Camera) -> Div {
 
 /// A shape or arrow on its frame. Selection adds the same 2 px accent ring as on a tile.
 /// Ink strokes are drawn with the rest of their layer in `ink`.
-fn drawn(object: &BoardObject, frame: Frame, zoom: f64, selected: bool) -> Div {
+fn drawn(object: &BoardObject, frame: Frame, zoom: f64, selected: bool, live_path: Option<&[[f64; 2]]>) -> Div {
     let mut bounds = drawing_bounds(frame);
     let outline = div()
         .absolute()
@@ -1434,7 +1439,7 @@ fn drawn(object: &BoardObject, frame: Frame, zoom: f64, selected: bool) -> Div {
         .and_then(|shape| ink_mark(&shape.ink, zoom, tiny));
     if let Some(arrow) = object.arrow().filter(|_| !tiny) {
         let caption = arrow.caption();
-        if let Some(art) = arrow_art(object.frame, arrow.path(), zoom, caption.map(chip_width)) {
+        if let Some(art) = arrow_art(object.frame, live_path.unwrap_or_else(|| arrow.path()), zoom, caption.map(chip_width)) {
             bounds = bounds.child(arrow_line(&art, frame));
             if let (Some(chip), Some(caption)) = (art.chip, caption) {
                 bounds = bounds.child(caption_chip(caption, chip));
@@ -1886,6 +1891,7 @@ impl Viewer {
     fn connect_link(&mut self, link: Link, window: &mut Window, cx: &mut Context<Self>) {
         self.terminals.set_link(&link, cx);
         self.images.link = Some(link.clone());
+        self.code.link = Some(link.clone());
         if let Some(follower) = &mut self.live {
             follower.set_link(link);
         } else {
@@ -2010,6 +2016,7 @@ impl Viewer {
         self.updates = None;
         self.answers = None;
         let images = self.images.stop();
+        let code = self.code.stop();
         let terminals = self.terminals.stop();
         let stopped = self.live.take().map(|live| live.stopped());
         let clipboard = clipboard::stop(cx);
@@ -2019,6 +2026,7 @@ impl Viewer {
             }
             terminals.await;
             images.await;
+            code.await;
             clipboard.await;
         }
     }
@@ -2028,7 +2036,7 @@ impl Viewer {
         canvas(size.width.into(), size.height.into(), self.drawer)
     }
 
-    fn sync_images(&mut self, window: &mut Window) {
+    fn sync_previews(&mut self, window: &mut Window) {
         let scene = self.scene.as_ref().filter(|scene| {
             matches!(self.availability, Availability::Live) && !scene.closed && scene.opening.is_some()
         });
@@ -2036,6 +2044,7 @@ impl Viewer {
         self.images.sync(scope, self.generation, scene, |image| {
             let _ = window.drop_image(image);
         });
+        self.code.sync(scope, self.generation, scene);
     }
 
     fn install(&mut self, scene: Scene, viewport: Frame) {
@@ -3167,8 +3176,10 @@ impl Viewer {
         let zoom = self.camera.zoom();
         let paints = paints_in(self.camera, viewport);
         let can_fetch = self.images.begin();
+        self.code.begin();
         let scale = window.scale_factor();
         let mut previews = Vec::new();
+        let mut sources = Vec::new();
         let mut in_view = 0;
         let mut selected = None;
         let mut handles = None;
@@ -3201,9 +3212,23 @@ impl Viewer {
                 continue;
             };
             let frame = preview.map_or(frame, |gesture| gesture.shown(object, frame));
-            if !shows(object, frame, zoom, &paints) {
+            let live_path = object.arrow().filter(|_| zoom >= 0.5).and_then(|arrow| {
+                arrow.with_code_anchors(|id, line| {
+                    let y = self.code.anchor(id, line, || {
+                        let code = board.object(id)?;
+                        CodeLayout::new(code, self.camera.screen_frame(code.frame), zoom)
+                    })?;
+                    Some(self.camera.world([0., y])[1])
+                })
+            });
+            if !shows(object, frame, zoom, &paints) && !live_path.as_ref().is_some_and(|path| {
+                let (top, bottom) = path.iter().fold((frame.y, frame.y + frame.h), |(top, bottom), p| {
+                    (top.min(p[1]), bottom.max(p[1]))
+                });
+                paints(Frame { y: top, h: bottom - top, ..frame })
+            }) {
                 continue;
-            }
+            };
             let frame = self.camera.screen_frame(frame);
             let is_selected = if let Some(area) = marquee {
                 let hit = marquee_hits(area, object, frame, self.camera);
@@ -3236,10 +3261,32 @@ impl Viewer {
                     }
                 }
             }
-            children.push(card(object, frame, zoom, is_selected, terminal, art).into_any_element());
+            let mut code = None;
+            if object.kind == Kind::Code
+                && let Some(layout) = CodeLayout::new(object, frame, zoom)
+                && viewport.intersects(layout.rows)
+            {
+                let (body, wanted) = self.code.observe(object, layout);
+                code = body;
+                if let Some(wanted) = wanted {
+                    sources.push((object, wanted));
+                }
+            }
+            let tile = if drawing(&object.kind) {
+                drawn(object, frame, zoom, is_selected, live_path.as_deref())
+            } else {
+                card(object, frame, zoom, is_selected, terminal, art, code)
+            };
+            children.push(tile.into_any_element());
         }
         for (object, tier) in previews.into_iter().rev() {
             if !self.images.start(board, object, tier, window, cx) {
+                break;
+            }
+        }
+        self.code.cancel_hidden();
+        for (object, request) in sources.into_iter().rev() {
+            if !self.code.start(board, object, request, window, cx) {
                 break;
             }
         }
@@ -3463,7 +3510,7 @@ impl Render for Viewer {
         let viewport = self.viewport(window);
         let scale = window.scale_factor();
         self.sync_terminals(viewport, window, cx);
-        self.sync_images(window);
+        self.sync_previews(window);
         let ink = match &self.scene {
             Some(scene) => {
                 let shown = self.ink.show(
@@ -3597,7 +3644,7 @@ impl Render for Viewer {
                 }
                 let viewport = viewer.viewport(window);
                 let zooming = event.modifiers.secondary(cx);
-                if viewer.terminal_scroll(event, zooming, viewport) {
+                if viewer.content_scroll(event, zooming, viewport, cx) {
                     cx.stop_propagation();
                     return;
                 }
