@@ -33,12 +33,13 @@ func (e *GitError) Error() string {
 	return "git " + e.Kind
 }
 
-// gitSlots caps concurrent git processes, as GitRunner.shared does (two app-wide).
+// gitSlots caps concurrent git processes for callers without a separate admission pool.
 var gitSlots = make(chan struct{}, 2)
 
-// gitTimeout stops a git run whose caller set no timeout. The app awaits git off the main
-// actor, but easld runs every request under the registry's one lock, so a git that hangs (a
-// stuck network filesystem, a hook) would stop every connection, waiter and save.
+type gitSlotsKey struct{}
+
+// gitTimeout stops a git run whose caller set no timeout. Some easld requests call git
+// while holding the registry's lock.
 var gitTimeout = 10 * time.Second
 
 // RunGit is GitRunner.run: stdout of `git -c core.quotepath=off --no-pager <args>` in dir, with
@@ -51,17 +52,21 @@ func RunGit(args []string, dir string, allowed []int, maxOutput int, timeout tim
 
 // RunGitContext is RunGit until parent ends: a cancelled run starts no git, waiting for a git
 // slot stops, and git and every process it started (its process group) are killed
-// ("cancelled").
+// ("cancelled"). On outputTooLarge it returns the capped stdout prefix with the error.
 func RunGitContext(parent context.Context, args []string, dir string, allowed []int, maxOutput int, timeout time.Duration) ([]byte, error) {
 	if parent.Err() != nil {
 		return nil, &GitError{Kind: "cancelled"}
 	}
+	slots, _ := parent.Value(gitSlotsKey{}).(chan struct{})
+	if slots == nil {
+		slots = gitSlots
+	}
 	select {
-	case gitSlots <- struct{}{}:
+	case slots <- struct{}{}:
 	case <-parent.Done():
 		return nil, &GitError{Kind: "cancelled"}
 	}
-	defer func() { <-gitSlots }()
+	defer func() { <-slots }()
 	if parent.Err() != nil {
 		return nil, &GitError{Kind: "cancelled"}
 	}
@@ -94,14 +99,17 @@ func RunGitContext(parent context.Context, args []string, dir string, allowed []
 	}
 	var stdout limitedBuffer
 	stdout.limit = maxOutput
-	var stderr bytes.Buffer
+	var stderr limitedBuffer
+	stderr.limit = 64 << 10
 	overflow, drained := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(drained)
 		stderrDone := make(chan struct{})
 		go func() {
 			defer close(stderrDone)
-			io.Copy(&stderr, errR)
+			if _, err := io.Copy(&stderr, errR); err != nil {
+				io.Copy(io.Discard, errR)
+			}
 		}()
 		if io.Copy(&stdout, outR); stdout.over {
 			close(overflow)
@@ -157,7 +165,7 @@ func RunGitContext(parent context.Context, args []string, dir string, allowed []
 	}
 	err = cmd.Wait()
 	if stdout.over {
-		return nil, &GitError{Kind: "outputTooLarge"}
+		return stdout.buf.Bytes(), &GitError{Kind: "outputTooLarge"}
 	}
 	if ctx.Err() == context.DeadlineExceeded {
 		return nil, &GitError{Kind: "timedOut"}
@@ -181,7 +189,7 @@ func RunGitContext(parent context.Context, args []string, dir string, allowed []
 			return stdout.buf.Bytes(), nil
 		}
 	}
-	return nil, &GitError{Kind: "failed", Status: status, Stderr: strings.TrimSpace(stderr.String())}
+	return nil, &GitError{Kind: "failed", Status: status, Stderr: strings.TrimSpace(stderr.buf.String())}
 }
 
 // signalGroup kills the process group of git, pid, which must not be reaped yet: until it is,
@@ -200,7 +208,8 @@ type limitedBuffer struct {
 func (b *limitedBuffer) Write(p []byte) (int, error) {
 	if b.limit > 0 && b.buf.Len()+len(p) > b.limit {
 		b.over = true
-		return 0, errors.New("output too large")
+		n, _ := b.buf.Write(p[:b.limit-b.buf.Len()])
+		return n, errors.New("output too large")
 	}
 	return b.buf.Write(p)
 }

@@ -337,7 +337,7 @@ impl Images {
         cx.spawn_in(window, async move |this, cx| {
             let result = outcome.recv().await;
             let _ = this.update_in(cx, |viewer, window, cx| {
-                viewer.sync_images(window);
+                viewer.sync_previews(window);
                 let images = &mut viewer.images;
                 images.complete(slot, &id, tier, result, |image| {
                     let _ = window.drop_image(image);

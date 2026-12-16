@@ -65,7 +65,7 @@ func TestAnchorRefusalKeepsPinsWorktreesAndOverrides(t *testing.T) {
 			{"../outside.rs", true},
 			{"blob-link.rs", true},
 		} {
-			reading := ReadingFor(map[string]any{"ref": ref}, board)
+			reading := ReadingFor(t.Context(), map[string]any{"ref": ref}, board)
 			if got := reading.RefusesFence(ParseFenceInfo("rs file=" + test.path + "#L1 anchor=legacy")); got != test.want {
 				t.Errorf("ref %s path %s refusal = %v, want %v", ref, test.path, got, test.want)
 			}
@@ -85,7 +85,7 @@ func TestAnchorRefusalKeepsPinsWorktreesAndOverrides(t *testing.T) {
 		t.Fatal("a pinned symlink was not refused")
 	}
 	for _, props := range []map[string]any{{"root": repo}, {"root": ".."}} {
-		if !ReadingFor(props, board).RefusesFence(ParseFenceInfo("rs file=outside.rs#L1 anchor=legacy")) {
+		if !ReadingFor(t.Context(), props, board).RefusesFence(ParseFenceInfo("rs file=outside.rs#L1 anchor=legacy")) {
 			t.Fatalf("outside source override was authorized: %v", props)
 		}
 	}
@@ -97,7 +97,7 @@ func TestAnchorRefusalKeepsPinsWorktreesAndOverrides(t *testing.T) {
 	if err := os.Symlink(escape, filepath.Join(wt, "board")); err != nil {
 		t.Fatal(err)
 	}
-	if !ReadingFor(map[string]any{"ref": "feature"}, board).RefusesFence(ParseFenceInfo("rs file=inside.rs#L1 anchor=legacy")) {
+	if !ReadingFor(t.Context(), map[string]any{"ref": "feature"}, board).RefusesFence(ParseFenceInfo("rs file=inside.rs#L1 anchor=legacy")) {
 		t.Fatal("an escaped worktree source root was authorized")
 	}
 }

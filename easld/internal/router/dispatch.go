@@ -94,6 +94,8 @@ func (r *Router) dispatch(rid any, method string, p map[string]any, from Conn) (
 		return r.objectGet(p)
 	case "image.preview":
 		return r.imagePreview(p)
+	case "code.preview":
+		return r.codePreview(p)
 	case "object.create":
 		return r.create(p, from)
 	case "object.update":

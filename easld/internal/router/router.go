@@ -136,8 +136,10 @@ type Router struct {
 	// surfaces are the browser streams easld relays from a tile's drawing Mac to their viewers.
 	surfaces *surfaces.Registry
 
-	previewSlots chan struct{}
-	readPreview  func(context.Context, string, string, int) (*measure.ImagePreview, error)
+	previewSlots     chan struct{}
+	readPreview      func(context.Context, string, string, int) (*measure.ImagePreview, error)
+	codePreviewSlots chan struct{}
+	readCodePreview  func(context.Context, map[string]any, string, int, int) (api.CodePreview, error)
 
 	pendingPrompts map[string]time.Time
 	promptEpoch    string
@@ -210,6 +212,8 @@ func New(reg *board.Registry) *Router {
 		FirstReportGrace: 15 * time.Second, PromptStartGrace: 60 * time.Second, fetch: (*mention.Reads).Fetch}
 	r.previewSlots = make(chan struct{}, 2)
 	r.readPreview = measure.BoardImagePreview
+	r.codePreviewSlots = make(chan struct{}, 2)
+	r.readCodePreview = measure.ReadCodePreview
 	r.promptEpoch = newPromptEpoch()
 	r.stopping, r.stop = context.WithCancel(context.Background())
 	r.promptReceipts = make(map[string]*promptReceipt)
@@ -264,7 +268,7 @@ func (r *Router) Handle(req any, c *server.Conn) any {
 // deleted are up or gone (or their failure logged) before it is answered, and a finite diagram
 // reload has waited for its graph: both happen once the registry's lock is let go. A measured
 // read (layout.check, text.measure) creates and deletes none, so waits for no session. A
-// successful image preview queues its own reply before releasing its admission slot.
+// successful preview queues its own reply before releasing its admission slot.
 func (r *Router) HandleConn(req any, c Conn) any {
 	if reply, ok := r.hostCall(req); ok {
 		return reply
@@ -281,6 +285,9 @@ func (r *Router) HandleConn(req any, c Conn) any {
 	}
 	if read, ok := reply.(imagePreviewRead); ok {
 		return r.replyImagePreview(c, read)
+	}
+	if read, ok := reply.(codePreviewRead); ok {
+		return r.replyCodePreview(c, read)
 	}
 	return reply
 }
@@ -325,6 +332,10 @@ func (r *Router) handle(req any, c Conn, blankFrom bool) any {
 		return wait
 	}
 	if read, ok := result.(imagePreviewRead); ok {
+		read.requestID = id
+		return read
+	}
+	if read, ok := result.(codePreviewRead); ok {
 		read.requestID = id
 		return read
 	}

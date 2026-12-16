@@ -1,6 +1,8 @@
 package board
 
 import (
+	"context"
+
 	"github.com/twaldin/easl/easld/internal/measure"
 	"github.com/twaldin/easl/easld/internal/mention"
 	"github.com/twaldin/easl/easld/internal/model"
@@ -17,7 +19,7 @@ func scrubSnapshotAnchors(snapshot *store.Snapshot) bool {
 			if !ok {
 				continue
 			}
-			clean := mention.ScrubRefusedAnchors(markdown, measure.ReadingFor(object.Props, snapshot.Root))
+			clean := mention.ScrubRefusedAnchors(markdown, measure.ReadingFor(context.Background(), object.Props, snapshot.Root))
 			if clean != markdown {
 				object.Props["markdown"] = clean
 				changed = true
@@ -36,7 +38,7 @@ func scrubSnapshotAnchors(snapshot *store.Snapshot) bool {
 			}
 			reading := measure.LinkReading{Root: snapshot.Root, Board: snapshot.Root}
 			if measure.RefOf(object.Props) != "" {
-				reading = measure.ReadingFor(object.Props, snapshot.Root)
+				reading = measure.ReadingFor(context.Background(), object.Props, snapshot.Root)
 			}
 			if reading.RefusesFence(fence) {
 				delete(object.Props, "anchor")

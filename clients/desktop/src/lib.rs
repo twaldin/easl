@@ -8,7 +8,7 @@ pub use model::{
 #[cfg(unix)]
 pub use transport::probe_local_socket;
 #[cfg(feature = "viewer")]
-pub use transport::{PreviewError, image_preview};
+pub use transport::{CODE_WINDOW, CodePreview, CodeRequest, PreviewError, code_preview, image_preview};
 #[cfg(all(target_os = "linux", feature = "viewer"))]
 pub use transport::{LinuxProcessGroup, LinuxSshProbe, spawn_group_leader};
 pub use transport::{

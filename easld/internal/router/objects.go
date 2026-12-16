@@ -1,6 +1,7 @@
 package router
 
 import (
+	"context"
 	"errors"
 	"maps"
 	"math"
@@ -714,7 +715,7 @@ func (r *Router) get(p map[string]any) (any, error) {
 	switch o.Type {
 	case model.Note:
 		markdown, _ := o.Props["markdown"].(string)
-		reading := measure.ReadingFor(o.Props, b.Root())
+		reading := measure.ReadingFor(context.Background(), o.Props, b.Root())
 		if reading.Ref != nil {
 			// Bookkeeping, as an API write (Board.Sending): one easld couldn't send is left unwritten,
 			// and the read goes on.
@@ -1380,7 +1381,7 @@ func (r *Router) anchored(method string, p map[string]any, pending map[int]map[s
 			merged = model.Merge(note.Props, props).(map[string]any)
 		}
 	}
-	reading := measure.ReadingFor(merged, b.Root())
+	reading := measure.ReadingFor(context.Background(), merged, b.Root())
 	text := mention.AnchoringRanges(markdown, reading)
 	if text == markdown {
 		return p, nil

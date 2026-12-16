@@ -1,6 +1,7 @@
 package board
 
 import (
+	"context"
 	"fmt"
 	"maps"
 	"math"
@@ -717,7 +718,7 @@ func (b *Board) extraOf(o model.Object) (n int, files bool) {
 	switch o.Type {
 	case model.Note:
 		markdown, _ := o.Props["markdown"].(string)
-		fences := mention.NoteFences(markdown, measure.ReadingFor(o.Props, b.root))
+		fences := mention.NoteFences(markdown, measure.ReadingFor(context.Background(), o.Props, b.root))
 		return len(`"fences":,`) + valueLen(fences), len(fences) > 0
 	case model.Code:
 		if status, ok := measure.CodeRangeStatus(o.Props, b.root); ok {

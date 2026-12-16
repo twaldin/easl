@@ -1,4 +1,5 @@
 use super::{Availability, CanvasHit, MONO, TILE_HEADER, Viewer, center, in_card, pixels, xy};
+use super::code_tiles::{CodeTiles, Layout as CodeLayout};
 use crate::answering::{NOTE_BYTES, typed_key};
 use crate::clipboard;
 use crate::palette::{INK, MUTED, TILE};
@@ -121,6 +122,7 @@ impl ScrollGesture {
 
 enum ScrollRoute {
     Canvas,
+    Code { id: String, rev: u64, layout: CodeLayout },
     Terminal {
         id: String,
         row: u16,
@@ -581,16 +583,18 @@ impl Viewer {
         true
     }
 
-    pub(super) fn terminal_scroll(
+    pub(super) fn content_scroll(
         &mut self,
         event: &ScrollEvent,
         zooming: bool,
         viewport: Frame,
+        cx: &mut Context<Self>,
     ) -> bool {
         use TouchPhase::*;
         let terms = &mut self.terminals;
         if event.touch_phase == Cancelled {
-            return matches!(terms.scroll.take().and_then(|g| g.route), Some(ScrollRoute::Terminal { .. }));
+            return terms.scroll.take().and_then(|g| g.route)
+                .is_some_and(|route| !matches!(route, ScrollRoute::Canvas));
         }
         let delta = event.delta.pixel_delta(px(1.));
         let position = xy(event.position);
@@ -604,8 +608,16 @@ impl Viewer {
             ScrollDelta::Pixels(delta) => f32::from(delta.y) / ROW,
         };
         if let Some(route) = terms.scroll.as_mut().and_then(|g| g.route.as_mut()) {
-            let ScrollRoute::Terminal { id, row, col, mode, modifiers, remainder } = route else {
-                return false;
+            let (id, row, col, mode, modifiers, remainder) = match route {
+                ScrollRoute::Canvas => return false,
+                ScrollRoute::Code { id, rev, layout } => {
+                    if self.code.scroll(id, *rev, CodeTiles::scroll_delta(event.delta), *layout) {
+                        cx.notify();
+                    }
+                    return true;
+                }
+                ScrollRoute::Terminal { id, row, col, mode, modifiers, remainder } =>
+                    (id, row, col, mode, modifiers, remainder),
             };
             *remainder += dy;
             let lines = *remainder as i32;
@@ -624,11 +636,9 @@ impl Viewer {
             return false;
         }
         let mut route = ScrollRoute::Canvas;
-        if !zooming
-            && self.tool != super::Tool::Move
-            && !self.space_down
-            && vertical.abs() > dx.abs()
-            && let Some((id, frame)) = self.terminal_at(position)
+        let content_first = !zooming && self.tool != super::Tool::Move
+            && !self.space_down && vertical.abs() > dx.abs();
+        if content_first && let Some((id, frame)) = self.terminal_at(position)
         {
             let terms = &self.terminals;
             let row = ((position[1] - (frame.y + 1. + TILE_HEADER + TOP)) / f64::from(ROW)) as u16;
@@ -646,8 +656,25 @@ impl Viewer {
                     remainder: dy - lines as f32,
                 };
             }
+        } else if content_first && let Some((object, layout)) = self.scene.as_ref().and_then(|board| {
+            let object = Self::object_at(board, self.camera, CanvasHit::Select { shapes: false }, position)?;
+            if object.kind != Kind::Code {
+                return None;
+            }
+            let frame = self.camera.screen_frame(object.frame);
+            let layout = CodeLayout::new(object, frame, self.camera.zoom())?;
+            layout.rows.contains(position).then_some((object, layout))
+        }) {
+            let delta = CodeTiles::scroll_delta(event.delta);
+            if self.code.can_scroll(&object.id, delta, layout) {
+                let (id, rev) = (object.id.clone(), object.rev);
+                if self.code.scroll(&id, rev, delta, layout) {
+                    cx.notify();
+                }
+                route = ScrollRoute::Code { id, rev, layout };
+            }
         }
-        let consumed = matches!(route, ScrollRoute::Terminal { .. });
+        let consumed = !matches!(route, ScrollRoute::Canvas);
         self.terminals.scroll.as_mut().unwrap().route = Some(route);
         consumed
     }

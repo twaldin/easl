@@ -1,0 +1,563 @@
+use super::{MONO, TILE_HEADER, Viewer, pixels, titled};
+use crate::palette::{HAIRLINE, HIGHLIGHT, INK, MUTED, OUTLINE};
+use easl_desktop::{
+    BoardObject, CODE_WINDOW, CodePreview, CodeRequest, Frame, Link, PreviewError, Scene,
+    TransportError, code_preview,
+};
+use gpui::{Context, Div, Window, div, prelude::*, px, rgb};
+use smol::channel::{self, Receiver};
+use std::{collections::HashMap, future::Future};
+
+const ROW: f64 = 16.;
+const MAX_ROWS: usize = 40;
+const PREFETCH: f64 = 24.;
+const PARALLEL: usize = 2;
+// Two windows per entry, each with at most 200 × 512 Unicode scalars (or 4 spaces per tab).
+// Including text and row storage, 19 entries fit in 16 MiB. Wire buffers are worker-local.
+const CACHE_ENTRIES: usize = 19;
+
+#[derive(Clone, Copy)]
+pub(super) struct Layout {
+    pub(super) rows: Frame,
+    header: bool,
+    count: usize,
+}
+
+impl Layout {
+    pub(super) fn new(object: &BoardObject, frame: Frame, zoom: f64) -> Option<Self> {
+        if !titled(frame, zoom) || frame.w < 88. {
+            return None;
+        }
+        let header = object.body().is_some_and(|body| !body.lines.is_empty());
+        let top = 1. + TILE_HEADER + 4. + if header { ROW } else { 0. };
+        let count = (((frame.h - top - 1.) / ROW).floor() as usize).min(MAX_ROWS);
+        (count > 0).then_some(Self {
+            rows: Frame {
+                x: frame.x + 1.,
+                y: frame.y + top,
+                w: frame.w - 2.,
+                h: count as f64 * ROW,
+            },
+            header,
+            count,
+        })
+    }
+}
+
+type ResultCode = Result<CodePreview, PreviewError>;
+
+struct Job {
+    cancel: Option<Receiver<()>>,
+    outcome: Receiver<ResultCode>,
+}
+
+struct Entry {
+    version: (u64, u64),
+    sample: u64,
+    seen: u64,
+    slot: Option<usize>,
+    blocked: bool,
+    // Keep the window being painted even while the target is out of reach.
+    windows: [Option<CodePreview>; 2],
+    target: Option<f64>,
+    shown: f64,
+    direction: f64,
+}
+
+impl Entry {
+    fn new(version: (u64, u64), sample: u64, seen: u64) -> Self {
+        Self {
+            version,
+            sample,
+            seen,
+            slot: None,
+            blocked: false,
+            windows: [None, None],
+            target: None,
+            shown: 0.,
+            direction: 1.,
+        }
+    }
+
+    fn max_start(&self, rows: usize) -> f64 {
+        self.windows[0]
+            .as_ref()
+            .map_or(0., |window| window.total.saturating_sub(rows) as f64)
+    }
+
+    fn next_offset(&self, delta: f64, rows: usize) -> Option<f64> {
+        let max = self.max_start(rows);
+        let current = self.target?.clamp(0., max);
+        let next = (current + delta).clamp(0., max);
+        (next != current).then_some(next)
+    }
+
+    fn scroll(&mut self, delta: f64, rows: usize) -> bool {
+        let Some(next) = self.next_offset(delta, rows) else {
+            return false;
+        };
+        self.target = Some(next);
+        self.direction = delta.signum();
+        true
+    }
+
+    fn position(&self, rows: usize) -> Option<(usize, f64, f64)> {
+        let latest = self.windows[0].as_ref()?;
+        if latest.total == 0 {
+            return Some((0, 0., 0.));
+        }
+        let max_start = self.max_start(rows);
+        let target = self
+            .target
+            .unwrap_or_else(|| {
+                latest.highlight.map_or(latest.start - 1, |(first, _)| {
+                    first.saturating_sub(1 + 3.min(rows - 1))
+                }) as f64
+            })
+            .clamp(0., max_start);
+        let mut closest = (0, f64::INFINITY, 0.);
+        for (i, window) in self
+            .windows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, w)| Some((i, w.as_ref()?)))
+        {
+            let [lo, hi] = limits(window, rows);
+            let offset = target.clamp(lo, hi);
+            let distance = (offset - target).abs();
+            if distance < closest.1 {
+                closest = (i, distance, offset);
+            }
+        }
+        Some((closest.0, closest.2, target))
+    }
+
+    fn display(&mut self, rows: usize) -> Option<(usize, Option<usize>)> {
+        let (shown, offset, target) = self.position(rows)?;
+        self.shown = offset;
+        self.target = Some(target);
+        let max_start = self.max_start(rows);
+        if self.slot.is_some() {
+            return Some((shown, None));
+        }
+        let probe = (target + self.direction * PREFETCH).clamp(0., max_start);
+        let covers = |row| {
+            self.windows.iter().flatten().any(|window| {
+                let [lo, hi] = limits(window, rows);
+                lo <= row && row <= hi
+            })
+        };
+        let wanted = if !covers(target) { target } else { probe };
+        let request = (!covers(wanted)).then(|| {
+            let bias = if self.direction > 0. {
+                PREFETCH
+            } else {
+                CODE_WINDOW as f64 - rows as f64 - PREFETCH
+            };
+            (wanted - bias).max(0.).floor() as usize + 1
+        });
+        Some((shown, request))
+    }
+
+    fn receive(&mut self, result: ResultCode) {
+        match result {
+            Ok(window) => {
+                if self.windows[0].as_ref().is_some_and(|prior| {
+                    prior.total == window.total
+                        && prior.highlight == window.highlight
+                        && prior.truncated == window.truncated
+                        && prior.binary == window.binary
+                }) {
+                    // Of the other windows, retain the one covering the current painted position.
+                    let contains = |old: &CodePreview| {
+                        old.start - 1 <= self.shown.floor() as usize
+                            && self.shown < (old.start - 1 + old.lines.len()) as f64
+                    };
+                    if self.windows[0].as_ref().is_some_and(contains) {
+                        self.windows[1] = self.windows[0].take();
+                    }
+                } else {
+                    self.windows[1] = None;
+                }
+                self.windows[0] = Some(window);
+            }
+            Err(_) => {
+                self.blocked = true;
+                self.windows = [None, None];
+            }
+        }
+    }
+}
+
+fn limits(window: &CodePreview, rows: usize) -> [f64; 2] {
+    let lo = (window.start - 1) as f64;
+    [lo, lo + window.lines.len().saturating_sub(rows) as f64]
+}
+
+#[derive(Default)]
+pub(super) struct CodeTiles {
+    pub(super) link: Option<Link>,
+    scope: Option<(u64, u64, String)>,
+    sample: u64,
+    frame: u64,
+    unsupported: bool,
+    entries: HashMap<String, Entry>,
+    jobs: [Option<Job>; PARALLEL],
+}
+
+impl CodeTiles {
+    pub(super) fn sync(&mut self, scope: Option<(u64, u64)>, sample: u64, scene: Option<&Scene>) {
+        let scope = scope.zip(scene.and_then(|scene| scene.opening.as_deref()));
+        if self
+            .scope
+            .as_ref()
+            .map(|(link, epoch, opening)| ((*link, *epoch), opening.as_str()))
+            != scope
+        {
+            self.scope = scope.map(|((link, epoch), opening)| (link, epoch, opening.to_owned()));
+            self.unsupported = false;
+            self.entries.clear();
+            for job in self.jobs.iter_mut().flatten() {
+                job.cancel = None;
+            }
+        } else if self.sample != sample && !self.entries.is_empty() {
+            if let Some(scene) = scene {
+                for object in scene.on_board() {
+                    if let Some(entry) = self.entries.get_mut(&object.id)
+                        && object
+                            .code_source
+                            .is_some_and(|key| (object.rev, key) == entry.version)
+                    {
+                        entry.sample = sample;
+                    }
+                }
+            }
+            self.entries.retain(|_, entry| {
+                if entry.sample == sample {
+                    return true;
+                }
+                if let Some(slot) = entry.slot {
+                    self.jobs[slot].as_mut().unwrap().cancel = None;
+                }
+                false
+            });
+        }
+        self.sample = sample;
+    }
+
+    pub(super) fn begin(&mut self) {
+        self.frame += 1;
+    }
+
+    pub(super) fn cancel_hidden(&mut self) {
+        for entry in self.entries.values_mut() {
+            if entry.seen != self.frame
+                && let Some(slot) = entry.slot.take()
+            {
+                self.jobs[slot].as_mut().unwrap().cancel = None;
+            }
+        }
+    }
+
+    pub(super) fn observe(
+        &mut self,
+        object: &BoardObject,
+        layout: Layout,
+    ) -> (Option<Div>, Option<Request>) {
+        if self.scope.is_none() || self.unsupported || object.code_source.is_none() {
+            return (None, None);
+        }
+        let Some(entry) = self.entries.get_mut(&object.id) else {
+            return (None, Some(Request(None)));
+        };
+        entry.seen = self.frame;
+        if entry.blocked {
+            return (None, None);
+        }
+        let Some((index, start)) = entry.display(layout.count) else {
+            return (None, entry.slot.is_none().then_some(Request(None)));
+        };
+        let window = entry.windows[index].as_ref().unwrap();
+        (
+            Some(paint(object, layout, window, entry.shown)),
+            start.map(|start| Request(Some(start))),
+        )
+    }
+
+    pub(super) fn start(
+        &mut self,
+        scene: &Scene,
+        object: &BoardObject,
+        request: Request,
+        window: &mut Window,
+        cx: &mut Context<Viewer>,
+    ) -> bool {
+        let Some(slot) = self.jobs.iter().position(Option::is_none) else {
+            return false;
+        };
+        if !self.entries.contains_key(&object.id) && self.entries.len() == CACHE_ENTRIES {
+            let Some(oldest) = self
+                .entries
+                .values()
+                .filter(|entry| entry.seen != self.frame && entry.slot.is_none())
+                .map(|entry| entry.seen)
+                .min()
+            else {
+                return true;
+            };
+            self.entries
+                .extract_if(|_, entry| entry.seen == oldest && entry.slot.is_none())
+                .next()
+                .unwrap();
+        }
+        let rev = object.rev;
+        let id = object.id.clone();
+        let entry = self.entries.entry(id.clone()).or_insert_with(|| {
+            Entry::new((rev, object.code_source.unwrap()), self.sample, self.frame)
+        });
+        let link = self.link.as_ref().unwrap().clone();
+        let board = scene.board.clone();
+        let opening = scene.opening.clone().unwrap();
+        let (canceled, cancel) = channel::bounded::<()>(1);
+        let (send, outcome) = channel::bounded(1);
+        entry.slot = Some(slot);
+        self.jobs[slot] = Some(Job {
+            cancel: Some(cancel),
+            outcome: outcome.clone(),
+        });
+        cx.background_executor()
+            .spawn({
+                let id = id.clone();
+                async move {
+                    let request = CodeRequest {
+                        board: &board,
+                        opening: &opening,
+                        id: &id,
+                        rev,
+                        start: request.0,
+                    };
+                    let result = code_preview(&link, request, canceled.closed()).await;
+                    let _ = send.try_send(result);
+                }
+            })
+            .detach();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = outcome.recv().await;
+            let _ = this.update_in(cx, |viewer, window, cx| {
+                viewer.sync_previews(window);
+                let code = &mut viewer.code;
+                if code.jobs[slot].take().unwrap().cancel.is_some() {
+                    let result = result.unwrap_or(Err(PreviewError::Invalid("code preview worker closed")));
+                    if matches!(&result, Err(PreviewError::Transport(TransportError::Server { code, message }))
+                        if matches!(code.as_str(), "unknown_method" | "unsupported")
+                            || (code == "invalid_params" && message == "unknown method code.preview"))
+                    {
+                        code.unsupported = true;
+                        code.entries.clear();
+                        for job in code.jobs.iter_mut().flatten() {
+                            job.cancel = None;
+                        }
+                    } else {
+                        let entry = code.entries.get_mut(&id).unwrap();
+                        entry.slot = None;
+                        entry.receive(result);
+                    }
+                }
+                if code.scope.is_some() {
+                    cx.notify();
+                }
+            });
+        }).detach();
+        true
+    }
+
+    pub(super) fn can_scroll(&self, id: &str, delta: f64, layout: Layout) -> bool {
+        self.entries
+            .get(id)
+            .is_some_and(|entry| entry.next_offset(delta, layout.count).is_some())
+    }
+
+    pub(super) fn scroll(&mut self, id: &str, rev: u64, delta: f64, layout: Layout) -> bool {
+        self.entries
+            .get_mut(id)
+            .is_some_and(|entry| entry.version.0 == rev && entry.scroll(delta, layout.count))
+    }
+
+    pub(super) fn anchor(
+        &self,
+        id: &str,
+        line: f64,
+        layout: impl FnOnce() -> Option<Layout>,
+    ) -> Option<f64> {
+        let entry = self.entries.get(id)?;
+        let layout = layout()?;
+        let (_, offset, _) = entry.position(layout.count)?;
+        (entry.windows[0].as_ref()?.total > 0)
+            .then(|| layout.rows.y + ((line - 1. - offset + 0.5) * ROW).clamp(0., layout.rows.h))
+    }
+
+    pub(super) fn scroll_delta(delta: gpui::ScrollDelta) -> f64 {
+        -match delta {
+            gpui::ScrollDelta::Lines(delta) => f64::from(delta.y) * 3.,
+            gpui::ScrollDelta::Pixels(delta) => f64::from(delta.y) / ROW,
+        }
+    }
+
+    pub(super) fn stop(&mut self) -> impl Future<Output = ()> + use<> {
+        let outcomes = self.jobs.each_mut().map(|job| {
+            job.as_mut().map(|job| {
+                job.cancel = None;
+                job.outcome.clone()
+            })
+        });
+        async move {
+            for outcome in outcomes.into_iter().flatten() {
+                let _ = outcome.recv().await;
+            }
+        }
+    }
+}
+
+pub(super) struct Request(Option<usize>);
+
+fn paint(object: &BoardObject, layout: Layout, window: &CodePreview, offset: f64) -> Div {
+    let mut code = div()
+        .pt(px(4.))
+        .font_family(MONO)
+        .text_size(px(11.))
+        .line_height(pixels(ROW));
+    if layout.header {
+        code = code.child(
+            div()
+                .h(pixels(ROW))
+                .px_2()
+                .truncate()
+                .text_color(rgb(MUTED))
+                .child(object.body().unwrap().lines.join("  ·  ")),
+        );
+    }
+    if window.total == 0 {
+        return code.child(div().px_2().text_color(rgb(MUTED)).child(if window.binary {
+            "Binary file"
+        } else {
+            "Empty file"
+        }));
+    }
+    let first = offset.floor() as usize + 1;
+    let gutter = 12. + f32::from(window.total.ilog10().max(3) as u8 + 1) * 7.;
+    code.child(
+        div()
+            .relative()
+            .h(pixels(layout.rows.h))
+            .overflow_hidden()
+            .child(
+                div()
+                    .absolute()
+                    .w_full()
+                    .top(pixels(-offset.fract() * ROW))
+                    .children(
+                        (first..first + layout.count + usize::from(offset.fract() > 0.))
+                            .filter_map(|line| {
+                                let text = window.lines.get(line - window.start)?;
+                                let marked = window
+                                    .highlight
+                                    .is_some_and(|(a, b)| (a..=b).contains(&line));
+                                let row =
+                                    div().relative().h(pixels(ROW)).flex().when(marked, |row| {
+                                        row.bg(rgb(HIGHLIGHT)).child(
+                                            div()
+                                                .absolute()
+                                                .left_0()
+                                                .w(px(2.))
+                                                .h(pixels(ROW))
+                                                .bg(rgb(OUTLINE)),
+                                        )
+                                    });
+                                Some(
+                                    row.child(
+                                        div()
+                                            .w(px(gutter))
+                                            .flex_none()
+                                            .pr_2()
+                                            .text_right()
+                                            .border_r_1()
+                                            .border_color(rgb(HAIRLINE))
+                                            .text_color(rgb(MUTED))
+                                            .child(line.to_string()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .px_2()
+                                            .truncate()
+                                            .text_color(rgb(INK))
+                                            .child(text.clone()),
+                                    ),
+                                )
+                            }),
+                    ),
+            ),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn window(start: usize) -> CodePreview {
+        CodePreview {
+            start,
+            total: 800,
+            lines: vec!["source".into(); CODE_WINDOW],
+            highlight: Some((153, 154)),
+            binary: false,
+            truncated: false,
+        }
+    }
+
+    #[test]
+    fn pending_adjacent_window_keeps_rows_at_the_boundary_and_then_catches_up() {
+        let mut tile = Entry::new((1, 1), 1, 1);
+        tile.receive(Ok(window(150)));
+        assert_eq!(tile.display(12), Some((0, None)));
+        assert_eq!(tile.shown, 149.);
+        tile.scroll(181.25, 12);
+        let requested = tile.display(12).unwrap().1.unwrap();
+        tile.slot = Some(0);
+        tile.scroll(20.25, 12);
+        assert_eq!(tile.display(12), Some((0, None)));
+        assert_eq!(tile.shown, 337.);
+        tile.slot = None;
+        tile.receive(Ok(window(requested)));
+        assert_eq!(tile.display(12), Some((0, None)));
+        assert_eq!(tile.shown, 350.5);
+        tile.scroll(-100., 12);
+        assert_eq!(tile.display(12).unwrap().0, 1);
+        assert_eq!(tile.shown, 250.5);
+    }
+
+    #[test]
+    fn fresh_scroll_at_an_edge_can_hand_back_to_canvas() {
+        let mut tile = Entry::new((1, 1), 1, 1);
+        tile.receive(Ok(window(1)));
+        tile.target = Some(0.);
+        assert_eq!(tile.next_offset(-4., 12), None);
+        assert_eq!(tile.next_offset(4., 12), Some(4.));
+        tile.receive(Ok(CodePreview {
+            start: 1,
+            total: 3,
+            lines: vec!["source".into(); 3],
+            highlight: None,
+            binary: false,
+            truncated: false,
+        }));
+        tile.display(12);
+        assert_eq!(tile.next_offset(4., 12), None);
+        tile.receive(Ok(window(150)));
+        tile.display(12);
+        tile.scroll(128., 12);
+        tile.receive(Err(PreviewError::Invalid("file gone")));
+        assert_eq!(tile.next_offset(-4., 12), None);
+    }
+}

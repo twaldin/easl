@@ -1,6 +1,7 @@
 package measure
 
 import (
+	"context"
 	"errors"
 	"io"
 	"os"
@@ -53,7 +54,7 @@ func (r LinkReading) RefusesFence(fence Fence) bool {
 	}
 	if err == nil {
 		var file noteFileSource
-		file, err = authorizeNoteFile(path, fence.Commit, r.Root, areas)
+		file, err = authorizeNoteFile(context.Background(), path, fence.Commit, r.Root, areas, true)
 		if err == nil && file.blob == "" {
 			fd, openErr := openNoFollow(file.path)
 			if openErr != nil {
@@ -145,7 +146,7 @@ func noteLocate(symbol, root string, areas []boardArea) (path string, refused, f
 }
 
 func readNoteFile(path string, commit *string, root string, areas []boardArea) (string, error) {
-	source, err := authorizeNoteFile(path, commit, root, areas)
+	source, err := authorizeNoteFile(context.Background(), path, commit, root, areas, true)
 	if err != nil {
 		return "", err
 	}
@@ -153,7 +154,7 @@ func readNoteFile(path string, commit *string, root string, areas []boardArea) (
 	if source.blob == "" {
 		// Opening the resolved path with no-follow also refuses a directory swapped
 		// for a symlink after authorization.
-		data, err = readRegular(source.path)
+		data, err = readRegular(source.path, 0)
 	} else {
 		data, err = RunGit([]string{"show", "--end-of-options", source.blob}, source.path, nil, sourceMaxOutput, sourceTimeout)
 		if err != nil {
@@ -174,7 +175,7 @@ type noteFileSource struct {
 	blob string // empty for a live file
 }
 
-func authorizeNoteFile(path string, commit *string, root string, areas []boardArea) (noteFileSource, error) {
+func authorizeNoteFile(ctx context.Context, path string, commit *string, root string, areas []boardArea, followLinks bool) (noteFileSource, error) {
 	if refusedInput(path) {
 		return noteFileSource{}, &SourceError{Kind: "refused"}
 	}
@@ -191,11 +192,16 @@ func authorizeNoteFile(path string, commit *string, root string, areas []boardAr
 		if area == nil {
 			return noteFileSource{}, &SourceError{Kind: "refused"}
 		}
-		return authorizePinned(requested, *commit, area)
+		return authorizePinned(ctx, requested, *commit, area)
 	}
 	area := areaOf(areas, requested)
 	if area == nil {
 		return noteFileSource{}, &SourceError{Kind: "refused"}
+	}
+	if !followLinks {
+		// Canonicalize the authorized area, not paths inside it. The descriptor walk
+		// must still see and refuse those symlinks, even if their targets are in bounds.
+		return noteFileSource{path: filepath.Join(area.Real, area.relative(requested))}, nil
 	}
 	resolved := RealPath(requested)
 	if !pathInside(area.Real, resolved) {
@@ -208,24 +214,20 @@ func refusedInput(path string) bool {
 	return path == "" || strings.ContainsRune(path, 0) || strings.ContainsAny(path, "\n\r") || strings.HasPrefix(path, "~")
 }
 
-func authorizePinned(requested, commit string, area *boardArea) (noteFileSource, error) {
-	sha, err := resolveCommit(commit, area.Real)
-	if err != nil {
-		return noteFileSource{}, err
+func authorizePinned(ctx context.Context, requested, commit string, area *boardArea) (noteFileSource, error) {
+	sha, ok := revCommit(ctx, commit, area.Real)
+	if !ok {
+		return noteFileSource{}, &SourceError{Kind: "unknownCommit", Commit: commit}
 	}
-	prefix := area.Real
-	if pathInside(area.Lex, requested) {
-		prefix = area.Lex
-	}
-	rel, err := filepath.Rel(prefix, requested)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, "../") || filepath.IsAbs(rel) || strings.ContainsAny(rel, "\n\r") {
+	rel := area.relative(requested)
+	if rel == ".." || strings.HasPrefix(rel, "../") || filepath.IsAbs(rel) || strings.ContainsAny(rel, "\n\r") {
 		return noteFileSource{}, &SourceError{Kind: "refused"}
 	}
 	if rel == "." {
 		return noteFileSource{}, &SourceError{Kind: "notAtCommit", Commit: commit}
 	}
 	rel = filepath.ToSlash(rel)
-	entry, err := RunGit([]string{"--literal-pathspecs", "ls-tree", "-z", sha, "--", rel}, area.Real, nil, 1<<20, sourceTimeout)
+	entry, err := RunGitContext(ctx, []string{"--literal-pathspecs", "ls-tree", "-z", sha, "--", rel}, area.Real, nil, 1<<20, sourceTimeout)
 	if err != nil || len(entry) == 0 {
 		return noteFileSource{}, &SourceError{Kind: "notAtCommit", Commit: commit}
 	}
@@ -236,23 +238,26 @@ func authorizePinned(requested, commit string, area *boardArea) (noteFileSource,
 	if !strings.HasPrefix(record, "100644 ") && !strings.HasPrefix(record, "100755 ") {
 		return noteFileSource{}, &SourceError{Kind: "notAtCommit", Commit: commit}
 	}
-	return noteFileSource{path: area.Real, blob: sha + ":./" + rel}, nil
-}
-
-func resolveCommit(commit, dir string) (string, error) {
-	if !IsRevision(commit) {
-		return "", &SourceError{Kind: "invalidRevision", Commit: commit}
+	header, _, _ := strings.Cut(record, "\t")
+	fields := strings.Fields(header)
+	if len(fields) != 3 || fields[1] != "blob" {
+		return noteFileSource{}, &SourceError{Kind: "notAtCommit", Commit: commit}
 	}
-	sha, ok := revCommit(commit, dir)
-	if !ok {
-		return "", &SourceError{Kind: "unknownCommit", Commit: commit}
-	}
-	return sha, nil
+	return noteFileSource{path: area.Real, blob: fields[2]}, nil
 }
 
 type boardArea struct {
 	Lex  string
 	Real string
+}
+
+func (a boardArea) relative(path string) string {
+	prefix := a.Real
+	if pathInside(a.Lex, path) {
+		prefix = a.Lex
+	}
+	rel, _ := filepath.Rel(prefix, path)
+	return rel
 }
 
 // boardAreas is HostFiles.boardAreas: the board root, plus that same subdirectory in each
@@ -364,7 +369,7 @@ func pathInside(dir, path string) bool {
 // readRegular reads a regular file by opening each component from the filesystem root
 // without following symlinks. A directory replaced by a symlink after a realpath check
 // cannot redirect the read.
-func readRegular(path string) ([]byte, error) {
+func readRegular(path string, limit int64) ([]byte, error) {
 	fd, err := openNoFollow(path)
 	if err != nil {
 		return nil, classifyOpenErr(err)
@@ -378,7 +383,11 @@ func readRegular(path string) ([]byte, error) {
 	if st.Mode&syscall.S_IFMT != syscall.S_IFREG {
 		return nil, &SourceError{Kind: "noSuchFile"}
 	}
-	data, err := io.ReadAll(f)
+	var reader io.Reader = f
+	if limit > 0 {
+		reader = io.LimitReader(f, limit)
+	}
+	data, err := io.ReadAll(reader)
 	if err != nil {
 		return nil, &SourceError{Kind: "unreadable"}
 	}

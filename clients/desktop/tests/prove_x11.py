@@ -12100,7 +12100,7 @@ fill() {{
 
 
 @contextmanager
-def terminal_damage(window):
+def terminal_damage(window, *, crop=None):
     x11, damage = ctypes.CDLL("libX11.so.6"), ctypes.CDLL("libXdamage.so.1")
     ptr, number, xid = ctypes.c_void_p, ctypes.c_int, ctypes.c_ulong
     for lib, name, args, result in (
@@ -12147,7 +12147,36 @@ def terminal_damage(window):
                 count += event_type.value == kind.value
             return count
 
-        yield drain
+        if crop is None:
+            yield drain
+        else:
+            class XImage(ctypes.Structure):
+                _fields_ = [("width", number), ("height", number), ("xoffset", number), ("format", number),
+                            ("data", ptr), ("byte_order", number), ("bitmap_unit", number),
+                            ("bitmap_bit_order", number), ("bitmap_pad", number), ("depth", number),
+                            ("stride", number), ("bits_per_pixel", number),
+                            ("red", xid), ("green", xid), ("blue", xid)]
+
+            x11.XGetImage.argtypes = (ptr, xid, number, number, number, number, xid, number)
+            x11.XGetImage.restype = ctypes.POINTER(XImage)
+            x11.XDestroyImage.argtypes, x11.XDestroyImage.restype = (ctypes.POINTER(XImage),), number
+            left, top, right, bottom = crop
+            size = (right - left, bottom - top)
+
+            def capture():
+                raw = x11.XGetImage(display, int(window.id), left, top, *size, xid(-1), 2)
+                require(raw, "could not sample damaged X11 code body")
+                try:
+                    image = raw.contents
+                    layout = (image.bits_per_pixel, image.byte_order, image.red, image.green, image.blue)
+                    require(image.depth in (24, 32) and layout == (32, 0, 0xff0000, 0xff00, 0xff),
+                            f"unexpected private Xvfb pixel format: depth {image.depth}, layout {layout}")
+                    return Image.frombytes("RGB", size, ctypes.string_at(image.data, image.stride * size[1]),
+                                           "raw", "BGRX", image.stride, 1)
+                finally:
+                    x11.XDestroyImage(raw)
+
+            yield drain, capture
     finally:
         x11.XCloseDisplay(display)
 
@@ -13339,6 +13368,313 @@ def prove_images(box, viewer, easld, receipt, save):
         save()
 
 
+CODE_LINES = 560
+CODE_HIGHLIGHT = (80, 81, 82)
+CODE_BODY_TOP = TILE_HEADER + 1 + 4 + 16
+CODE_FRAME = (32, 64, 602, 270)
+CODE_FALLBACKS = {"missing": (656, 64, 192, 112), "refused": (656, 208, 192, 112)}
+
+
+def code_source_line(line):
+    # Wide and narrow ink groups let the proof read source line numbers without an OCR dependency.
+    return f"#{line:03d}   " + "   ".join("MMMM" if line & (1 << bit) else "M" for bit in range(9, -1, -1))
+
+
+def ink_bands(projection, gap):
+    bands = []
+    for at, ink in enumerate(projection):
+        if ink:
+            if bands and at - bands[-1][1] < gap:
+                bands[-1][1] = at + 1
+            else:
+                bands.append([at, at + 1])
+    return bands
+
+
+def code_tile_pixels(image, rect):
+    x, y, w, h = rect
+    require(match(image.getpixel((x + w - 16, y + 1)), "header")
+            and match(image.getpixel((x + w - 16, y - 1)), "background")
+            and match(image.getpixel((x - 1, y + h // 2)), "background")
+            and match(image.getpixel((x, y + h // 2)), "edge"),
+            f"code tile frame moved from {rect}")
+    top = y + CODE_BODY_TOP
+    bottom = top + (h - CODE_BODY_TOP - 1) // 16 * 16
+    mask = image.crop((x + 39, top, x + w - 8, bottom)).getchannel("R").point(CODE_INK)
+    rows, tints, bars, gutter_ink = [], [], [], []
+    for lo, hi in ink_bands(mask.getprojection()[1], gap=3):
+        columns, _ = mask.crop((0, lo, mask.width, hi)).getprojection()
+        groups = ink_bands(columns, gap=12)
+        # A scroll may clip the first or last glyph band.
+        if hi - lo < 6 and (lo < 6 or hi > mask.height - 6):
+            continue
+        require(len(groups) == 11, f"code row at {top + lo} has {len(groups)} source ink groups")
+        line = 0
+        for left, right in groups[1:]:
+            line = (line << 1) | (right - left >= 15)
+        center = top + (lo + hi) // 2
+        gutter = image.crop((x + 6, top + lo, x + 37, top + hi)).getchannel("R")
+        digits = sum(gutter.histogram()[85:])
+        require(digits >= 4, f"no separate line-number ink at source row {line}")
+        tint = image.getpixel((x + w - 12, center))
+        # Compare the mark with row fill and ignore the tile's dim hairline.
+        if min(tint) >= COLORS["body"][0] + 3:
+            tints.append(line)
+        if max(min(image.getpixel((xx, center))) for xx in range(x + 1, x + 6)) >= max(70, min(tint) + 19):
+            bars.append(line)
+        rows.append(line)
+        gutter_ink.append(digits)
+    require(len(rows) >= 11 and rows == list(range(rows[0], rows[0] + len(rows))),
+            f"code body has blank or nonconsecutive rows: {rows}")
+    expected = [line for line in rows if line in CODE_HIGHLIGHT]
+    require(tints == bars == expected, f"expected tint and bar on {expected}, got tint {tints}, bar {bars}")
+    return dict(first_line=rows[0], last_line=rows[-1], source_ink=mask.histogram()[255],
+                gutter_ink=sum(gutter_ink), tint_lines=tints, bar_lines=bars)
+
+
+CODE_INK = [0] * 125 + [255] * 131
+
+
+def code_fallback_pixels(image, rect):
+    x, y, w, h = rect
+    title = bright_pixels(image, (x + 6, y + 5, x + w - 8, y + TILE_HEADER - 2))
+    metadata = bright_pixels(image, (x + 6, y + TILE_HEADER + 1, x + w - 8, y + TILE_HEADER + 38))
+    below = bright_pixels(image, (x + 5, y + TILE_HEADER + 38, x + w - 5, y + h - 5))
+    require(title >= 15 and metadata >= 35 and not below, f"missing static code metadata at {rect}")
+    return dict(title_ink=title, metadata_ink=metadata, unexpected_source_ink=below)
+
+
+@contextmanager
+def code_scroll_watch(window, rect):
+    x, y, _, h = rect
+    top = y + CODE_BODY_TOP
+    bottom = top + (h - CODE_BODY_TOP - 1) // 16 * 16
+    metrics = dict(sampled_frames=0, damage_events=0, blank_frames=0, wheel_to_frame_ms=[], stalls_ge_50ms=0)
+    with terminal_damage(window, crop=(x + 49, top, x + 128, bottom)) as (damage, capture):
+        damage()
+
+        def sample():
+            events = damage()
+            if not events:
+                return None
+            metrics["sampled_frames"] += 1
+            metrics["damage_events"] += events
+            body = capture()
+            bands = ink_bands(body.getchannel("R").point(CODE_INK).getprojection()[1], gap=3)
+            if (not bands or bands[0][0] > 17 or body.height - bands[-1][1] > 17
+                    or any(right[0] - left[1] > 17 for left, right in zip(bands, bands[1:]))):
+                metrics["blank_frames"] += 1
+                raise AssertionError(f"sampled a gap in code body ink at the window boundary: {bands}")
+            return body
+
+        def observe(seconds):
+            end = time.monotonic() + seconds
+            while time.monotonic() < end:
+                sample()
+                time.sleep(.002)
+
+        bursts = count()
+
+        def burst(ticks):
+            with window.sandbox.child(f"code-wheel-{window.process.pid}-{next(bursts)}", "xdotool",
+                                      "click", "--repeat", str(ticks), "--delay", "3", "5",
+                                      env=window.env) as (scroll, _):
+                end = time.monotonic() + 3
+                while scroll.poll() is None:
+                    require(time.monotonic() < end, "wheel burst did not finish")
+                    sample()
+                    time.sleep(.002)
+                require(scroll.returncode == 0, "wheel burst failed to dispatch")
+            observe(.08)
+
+        def tick(button):
+            original = capture()
+            started = time.monotonic()
+            window.xdo("click", "--delay", 0, button)
+            while True:
+                body = sample()
+                if body is not None and not identical(body, original):
+                    latency = elapsed(started)
+                    metrics["wheel_to_frame_ms"].append(latency)
+                    if latency < 50:
+                        return
+                if elapsed(started) >= 50:
+                    metrics["stalls_ge_50ms"] += 1
+                    raise AssertionError(f"no wheel-driven frame within 50 ms while preview was pending: {metrics}")
+                time.sleep(.002)
+
+        yield SimpleNamespace(burst=burst, observe=observe, tick=tick, metrics=metrics)
+
+
+def prove_code(box, viewer, easld, receipt, save):
+    root = box.scratch / "code"
+    root.mkdir()
+    source = [code_source_line(n) for n in range(1, CODE_LINES + 1)]
+    (root / "numbered.py").write_text("\n".join(source) + "\n", encoding="utf-8")
+    outside_source = box.scratch / "outside-code.py"
+    outside_source.write_text("private code outside the board\n", encoding="utf-8")
+    (root / "refused.py").symlink_to(outside_source)
+    cards = [card("obj_code_main", "code", CODE_FRAME, 2, 1, path="numbered.py",
+                  range=dict(start=76, end=78), anchor=source[CODE_HIGHLIGHT[0] - 1])]
+    cards += [card(f"obj_code_{name}", "code", rect, 2, 1, path=f"{name}.py", caption=f"{name} source")
+              for name, rect in CODE_FALLBACKS.items()]
+    cards += [card("obj_fit_origin", "note", (0, 0, 32, 40), 1, 1),
+              card("obj_fit_extent", "note", (848, 440, 32, 40), 1, 1)]
+    board = seed(box.home, root, cards)
+    box.identities[board] = "<code-board>"
+    endpoint = box.scratch / "code.sock"
+    with ExitStack() as stack:
+        daemon = stack.enter_context(box.daemon("code-easld", easld, endpoint, trace_host_reads=True))
+        require(rpc(endpoint, "board.open", root=str(root))["board"] == board, "code board did not open")
+        preview = rpc(endpoint, "code.preview", board=board, id="obj_code_main")
+        start, lines = preview["startLine"], preview["lines"]
+        require(preview["totalLines"] == CODE_LINES and start == CODE_HIGHLIGHT[0] - 3
+                and (preview["highlightStart"], preview["highlightEnd"]) == CODE_HIGHLIGHT[::2]
+                and lines == source[start - 1:start + 199], "daemon did not serve the relocated range and 200 source rows")
+        initial_end = start + len(lines) - 1
+        for name in CODE_FALLBACKS:
+            reply = reply_to(endpoint, "code.preview", board=board, id=f"obj_code_{name}")
+            require(reply is not None and reply.get("ok") is False, f"expected host to reject {name}: {reply}")
+        display, env = software_display(box, stack)
+
+        def reads():
+            log = (box.scratch / "code-easld.log").read_text()
+            return [dict(tile=tile, start_line=int(line), max_lines=int(limit), total_lines=int(total),
+                         output_rows=int(rows), duration=duration)
+                    for tile, line, limit, total, rows, duration in re.findall(
+                        r"code\.preview object=obj_code_(\w+) startLine=(\d+) maxLines=(\d+) totalLines=(\d+)"
+                        r" output=(\d+) duration=(\S+)", log)]
+
+        modes = (("socket", "--socket", endpoint),
+                 ("relay", "--relay", shlex.join(("nc", "-U", "-N", str(endpoint)))))
+        for mode, flag, address in modes:
+            first = len(reads())
+            detail = receipt["code"][mode] = dict(source_lines=CODE_LINES, initial_window=[start, initial_end])
+            started = time.monotonic()
+            with box.child(f"code-{mode}", viewer, flag, address, "--board", board, "--no-recent",
+                           env=env) as (proc, _):
+                window = Window(box, display, proc)
+                dx, dy = window.width // 2 - 440, window.canvas_height // 2 - 240
+                x, y, w, h = rect = translated(CODE_FRAME, (dx, dy))
+                inside, outside = (x + w // 2, y + h // 2), (x - 18, y + h // 2)
+                move = ("mousemove", "--window", window.id)
+
+                def look(label, *, following=0, first_line=None, last_line=None, fallbacks=False):
+                    def check(image):
+                        pixels = code_tile_pixels(image, rect)
+                        require(pixels["first_line"] > following, f"wheel did not reach beyond line {following}: {pixels}")
+                        require(first_line is None or pixels["first_line"] == first_line,
+                                f"expected visible line {first_line}: {pixels}")
+                        require(last_line is None or pixels["last_line"] == last_line,
+                                f"expected last visible line {last_line}: {pixels}")
+                        if fallbacks:
+                            pixels["fallbacks"] = {name: code_fallback_pixels(image, translated(r, (dx, dy)))
+                                                   for name, r in CODE_FALLBACKS.items()}
+                        return dict(camera_pan_y=0, **pixels)
+
+                    name = f"code-{mode}-{label}"
+                    frame(window, receipt, name, check, started)
+                    return receipt["frames"][name]
+
+                def checkpoint_initial():
+                    records = reads()[first:]
+                    found = {row["tile"]: (row["start_line"], row["output_rows"]) for row in records}
+                    require(len(records) == 3 and found == {"main": (start, 200), "missing": (0, 0), "refused": (0, 0)},
+                            f"expected one successful and two refused code reads: {records}")
+
+                def wheel(ticks, *, button=5, point=inside):
+                    nonlocal started
+                    started = time.monotonic()
+                    window.xdo(*move, *point, "click", "--repeat", ticks, "--delay", 2, button)
+
+                def sample_idle():
+                    with terminal_damage(window) as damage:
+                        quiet(proc)
+                        damage()
+                        return dict(idle(proc.pid, seconds=1), redraws=damage())
+
+                look("initial-highlight", first_line=start, fallbacks=True)
+                until("initial live and rejected code reads", proc, checkpoint_initial)
+                window.xdo("key", "2")
+                quiet(proc)
+                cx, cy = window.width // 2, window.canvas_height // 2
+                lx, ly = round(cx + (x - cx) / 4), round(cy + (y - cy) / 4)
+                require(not bright_pixels(window.capture(), (lx + 2, ly + 2, lx + w // 4 - 2, ly + h // 4 - 2)),
+                        "low-detail idle baseline still showed code ink")
+                baseline = detail["idle_without_previews"] = sample_idle()
+                require(not baseline["redraws"], f"{mode}: low-detail baseline still redrew")
+                started = time.monotonic()
+                window.xdo("key", "Home")
+                look("cached-highlight", first_line=start, fallbacks=True)
+
+                wheel(1)
+                step = look("one-tick", following=start)["first_line"] - start
+                time.sleep(SETTLE_S)
+                wheel(1, button=4)
+                look("before-crossing", first_line=start)
+                time.sleep(SETTLE_S)
+                started = time.monotonic()
+                window.xdo(*move, *inside, "click", "--delay", 12, 5,
+                           *move, *outside, "click", "--delay", 12, 5)
+                crossing = look("same-burst-outside", first_line=start + 2 * step)["first_line"]
+
+                time.sleep(SETTLE_S)
+                window.xdo(*move, *inside)
+                with code_scroll_watch(window, rect) as watch:
+                    detail["scroll"] = watch.metrics
+                    before = reads()[first:]
+                    daemon.send_signal(signal.SIGSTOP)
+                    try:
+                        watch.burst(max(1, (initial_end - 18 - crossing) // step))
+                        held = look("cached-while-host-stopped", following=initial_end - 42)["last_line"]
+                        require(held <= initial_end and reads()[first:] == before,
+                                "paused daemon served an adjacent window")
+                        watch.tick(4)
+                    finally:
+                        daemon.send_signal(signal.SIGCONT)
+                    watch.observe(.10)
+                    watch.burst(max(24, 96 // step))
+                    watch.tick(4)
+                require(detail["scroll"]["sampled_frames"] >= 2, "no X11 frames sampled around the window boundary")
+                past = look("past-first-window", following=initial_end)
+                detail["scroll"].update(wheel_rows_per_tick=step, crossing_first_line=crossing,
+                                        held_last_line=held, crossed_initial_last_line=initial_end)
+                require(any(row["tile"] == "main" and row["start_line"] > start
+                            and row["start_line"] + row["output_rows"] > initial_end for row in reads()[first:]),
+                        "host trace has no adjacent code window spanning the boundary")
+
+                wheel(math.ceil((CODE_LINES - past["first_line"]) / step) + 1)
+                look("at-eof", last_line=CODE_LINES)
+                time.sleep(SETTLE_S)
+                started = time.monotonic()
+                window.xdo("click", "--delay", 0, 5)
+
+                def handed_off(image):
+                    top = next((row for row in range(max(0, y - 192), y)
+                                if match(image.getpixel((x + w - 16, row)), "header")), None)
+                    require(top is not None and top < y - 2, "fresh wheel at EOF did not pan the canvas")
+                    shift = top - (y + 1)
+                    require(code_tile_pixels(image, translated(rect, (0, shift)))["last_line"] == CODE_LINES,
+                            "edge handoff changed the code offset")
+                    return dict(pan_y=shift, last_line=CODE_LINES)
+
+                frame(window, receipt, f"code-{mode}-fresh-eof-pan", handed_off, started)
+                resting_reads = reads()[first:]
+                resting = detail["idle"] = sample_idle()
+                detail["peak_rss_kib"] = peak_rss_kib(proc.pid)
+                detail["previews"] = dict(counts={tile: sum(row["tile"] == tile for row in resting_reads)
+                                                 for tile in ("main", *CODE_FALLBACKS)}, trace=resting_reads)
+                require(resting["redraws"] == 0
+                        and resting["cpu_ms"] <= baseline["cpu_ms"] + IDLE_SLACK_MS
+                        and resting["slices"] <= baseline["slices"] + IDLE_SLACK_SLICES,
+                        f"{mode}: code idle activity exceeded baseline: {resting} vs {baseline}")
+                require(detail["peak_rss_kib"] <= PERF_BUDGET["peak_rss_kib"], f"{mode}: exceeded RSS budget")
+                require(reads()[first:] == resting_reads and all(detail["previews"]["counts"][name] == 1
+                        for name in CODE_FALLBACKS), f"{mode}: repeated or missing code preview requests")
+                window.quit()
+                save()
+
+
 def run_capture_set(args):
     box = None
     try:
@@ -13436,6 +13772,8 @@ def run():
                        help="replay the drawing and Move tools, and undo and redo, against a private easld")
     modes.add_argument("--images", action="store_true",
                        help="prove real daemon Image tile pixels, camera, edits and idle over a socket and relay")
+    modes.add_argument("--code", action="store_true",
+                       help="prove live Code tile pixels, wheel ownership, preview windows and idle on X11")
     modes.add_argument("--terminal", action="store_true",
                        help="prove live owned terminal input, resize, scrollback and cleanup on private X11")
     modes.add_argument("--terminal-regressions", action="store_true",
@@ -13491,6 +13829,10 @@ def run():
     if args.images:
         record(args, prove_images, "real Image tile pixels, tiers, edits and idle",
                {"ok": False, "frames": {}, "images": {}}, "receipt.json")
+        return
+    if args.code:
+        record(args, prove_code, "live Code tile pixels, content scrolling and idle",
+               {"ok": False, "frames": {}, "code": {}}, "receipt.json")
         return
     if args.terminal or args.terminal_regressions:
         replay = prove_terminal_regressions if args.terminal_regressions else prove_terminal
