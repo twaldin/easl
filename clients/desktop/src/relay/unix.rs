@@ -1,13 +1,6 @@
 use smol::{Timer, process::Child};
 use std::{io, os::unix::process::CommandExt, time::Duration};
 
-#[cfg(target_os = "macos")]
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Member {
-    started: (u64, u64),
-    zombie: bool,
-}
-
 pub(super) struct Scope(libc::pid_t);
 
 impl Scope {
@@ -90,57 +83,77 @@ impl Scope {
 
     #[cfg(target_os = "macos")]
     pub(super) async fn kill_and_drain(&self) -> io::Result<()> {
-        let mut pids = vec![0; 16];
-        let mut zombies = Vec::new();
-        loop {
-            zombies.clear();
-            let mut live = None;
-            for &pid in self.members(&mut pids)? {
-                if let Some(member) = self.member(pid, true)? {
-                    if !member.zombie {
-                        live = Some((pid, member));
-                        break;
-                    }
-                    zombies.push((pid, member));
-                }
-            }
-            if live.is_none() {
-                // A member can fork and exit between the PID snapshot and the status query.
-                // Confirm that every member of a fresh snapshot was already a zombie.
-                zombies.sort_unstable_by_key(|&(pid, _)| pid);
-                let mut empty = true;
-                for &pid in self.members(&mut pids)? {
-                    let Ok(index) = zombies.binary_search_by_key(&pid, |&(pid, _)| pid) else {
-                        empty = false;
-                        break;
-                    };
-                    if self.member(pid, true)? != Some(zombies[index].1) {
-                        empty = false;
-                        break;
-                    }
-                }
-                if empty {
-                    return Ok(());
-                }
-            }
-            // Darwin signals a snapshot. Keep the leader unreaped and signal again if a
-            // late fork or a process still exiting keeps the group from draining.
-            if let Err(error) = self.signal(libc::SIGKILL)
-                && (error.raw_os_error() != Some(libc::EPERM)
-                    || if let Some((pid, member)) = live {
-                        // Exiting processes can already be unsignalable but not yet SZOMB.
-                        self.member(pid, false)? == Some(member)
-                    } else {
-                        false
-                    })
-            {
-                return Err(error);
-            }
-            Timer::after(Duration::from_millis(10)).await;
-        }
+        drain_group(self).await
     }
 
-    #[cfg(target_os = "macos")]
+    fn signal(&self, signal: libc::c_int) -> io::Result<bool> {
+        // SAFETY: the negative PID selects the relay's dedicated process group.
+        if unsafe { libc::kill(-self.0, signal) } == 0 {
+            return Ok(true);
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ESRCH) {
+            Ok(false)
+        } else {
+            Err(error)
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+trait DrainGroup {
+    fn sigkill(&self) -> io::Result<()>;
+    fn members<'a>(&self, pids: &'a mut Vec<libc::pid_t>) -> io::Result<&'a [libc::pid_t]>;
+    fn zombie_id(&self, pid: libc::pid_t) -> io::Result<Option<u64>>;
+}
+
+#[cfg(any(target_os = "macos", test))]
+async fn drain_group(group: &impl DrainGroup) -> io::Result<()> {
+    let mut pids = vec![0; 16];
+    let mut previous = Vec::new();
+    let mut zombies = Vec::new();
+    loop {
+        // Signal before inspecting: permission to signal does not imply permission to inspect.
+        let denied = match group.sigkill() {
+            Ok(()) => None,
+            Err(error) if error.raw_os_error() == Some(libc::EPERM) => Some(error),
+            Err(error) => return Err(error),
+        };
+        let pids = match group.members(&mut pids) {
+            Ok(pids) => pids,
+            Err(error) => return Err(denied.unwrap_or(error)),
+        };
+        let mut stable = true;
+        zombies.clear();
+        for &pid in pids {
+            if let Ok(Some(id)) = group.zombie_id(pid) {
+                let zombie = (pid, id);
+                stable &= previous.binary_search(&zombie).is_ok();
+                zombies.push(zombie);
+            } else {
+                if let Some(error) = denied {
+                    return Err(error);
+                }
+                stable = false;
+            }
+        }
+        if stable {
+            return Ok(());
+        }
+        // A process can fork between the signal snapshot and delivery, or exit between
+        // listing and inspection. Confirm every remaining member was already a zombie.
+        zombies.sort_unstable();
+        std::mem::swap(&mut previous, &mut zombies);
+        Timer::after(Duration::from_millis(10)).await;
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl DrainGroup for Scope {
+    fn sigkill(&self) -> io::Result<()> {
+        self.signal(libc::SIGKILL).map(|_| ())
+    }
+
     fn members<'a>(&self, pids: &'a mut Vec<libc::pid_t>) -> io::Result<&'a [libc::pid_t]> {
         loop {
             let bytes = (pids.len() * size_of::<libc::pid_t>()) as libc::c_int;
@@ -162,46 +175,234 @@ impl Scope {
         }
     }
 
-    #[cfg(target_os = "macos")]
-    fn member(&self, pid: libc::pid_t, include_zombies: bool) -> io::Result<Option<Member>> {
-        // SAFETY: the buffer matches PROC_PIDTBSDINFO; only arg 1 includes exiting processes.
-        let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
-        let bytes = size_of::<libc::proc_bsdinfo>() as libc::c_int;
-        let read = unsafe {
-            libc::proc_pidinfo(
-                pid,
-                libc::PROC_PIDTBSDINFO,
-                u64::from(include_zombies),
-                info.as_mut_ptr().cast(),
-                bytes,
-            )
-        };
-        if read == bytes {
-            // SAFETY: libproc filled the entire struct.
-            let info = unsafe { info.assume_init() };
-            return Ok((info.pbi_pgid == self.0 as u32).then_some(Member {
-                started: (info.pbi_start_tvsec, info.pbi_start_tvusec),
-                zombie: info.pbi_status == libc::SZOMB,
-            }));
+    fn zombie_id(&self, pid: libc::pid_t) -> io::Result<Option<u64>> {
+        let id = unique_id(pid)?;
+        // SAFETY: ProcBsdShortInfo matches the XNU layout for this flavor.
+        let info = unsafe { pid_info::<ProcBsdShortInfo>(pid, PROC_PIDT_SHORTBSDINFO)? };
+        if info.pbsi_pgid != self.0 as u32 || info.pbsi_status != libc::SZOMB {
+            return Ok(None);
         }
-        let error = io::Error::last_os_error();
-        if read == 0 && error.raw_os_error() == Some(libc::ESRCH) {
-            Ok(None)
-        } else {
-            Err(error)
+        // PID reuse between the two flavors must not attach another process's ID to a zombie.
+        Ok((unique_id(pid)? == id).then_some(id))
+    }
+}
+
+// XNU's <sys/proc_info.h> and <sys/proc_info_private.h>; libc has neither flavor.
+#[cfg(target_os = "macos")]
+const PROC_PIDT_SHORTBSDINFO: libc::c_int = 13;
+#[cfg(target_os = "macos")]
+const PROC_PIDUNIQIDENTIFIERINFO: libc::c_int = 17;
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct ProcBsdShortInfo {
+    pbsi_pid: u32,
+    pbsi_ppid: u32,
+    pbsi_pgid: u32,
+    pbsi_status: u32,
+    pbsi_comm: [libc::c_char; 16],
+    pbsi_flags: u32,
+    pbsi_uid: libc::uid_t,
+    pbsi_gid: libc::gid_t,
+    pbsi_ruid: libc::uid_t,
+    pbsi_rgid: libc::gid_t,
+    pbsi_svuid: libc::uid_t,
+    pbsi_svgid: libc::gid_t,
+    pbsi_rfu: u32,
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct ProcUniqIdentifierInfo {
+    p_uuid: [u8; 16],
+    p_uniqueid: u64,
+    p_puniqueid: u64,
+    p_idversion: i32,
+    p_orig_ppidversion: i32,
+    p_reserve2: u64,
+    p_reserve3: u64,
+}
+
+#[cfg(target_os = "macos")]
+const _: () = {
+    assert!(size_of::<ProcBsdShortInfo>() == 64);
+    assert!(size_of::<ProcUniqIdentifierInfo>() == 56);
+};
+
+#[cfg(target_os = "macos")]
+fn unique_id(pid: libc::pid_t) -> io::Result<u64> {
+    // SAFETY: ProcUniqIdentifierInfo matches the XNU layout for this flavor.
+    let info = unsafe { pid_info::<ProcUniqIdentifierInfo>(pid, PROC_PIDUNIQIDENTIFIERINFO)? };
+    Ok(info.p_uniqueid)
+}
+
+#[cfg(target_os = "macos")]
+// SAFETY: T must match the C struct written by this flavor.
+unsafe fn pid_info<T>(pid: libc::pid_t, flavor: libc::c_int) -> io::Result<T> {
+    let mut info = std::mem::MaybeUninit::<T>::uninit();
+    let bytes = size_of::<T>() as libc::c_int;
+    // SAFETY: info is the writable buffer for this flavor. Arg 1 includes zombies.
+    let read = unsafe { libc::proc_pidinfo(pid, flavor, 1, info.as_mut_ptr().cast(), bytes) };
+    if read == bytes {
+        // SAFETY: libproc filled the entire struct.
+        Ok(unsafe { info.assume_init() })
+    } else if read == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "short libproc PID info",
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[derive(Debug)]
+    enum Step {
+        Signal(Result<(), libc::c_int>),
+        List(&'static [libc::pid_t]),
+        Inspect(libc::pid_t, Result<Option<u64>, libc::c_int>),
+    }
+
+    struct Script<I>(RefCell<I>);
+
+    impl<I: Iterator<Item = Step>> Script<I> {
+        fn next(&self) -> Step {
+            self.0
+                .borrow_mut()
+                .next()
+                .expect("unexpected drain operation")
         }
     }
 
-    fn signal(&self, signal: libc::c_int) -> io::Result<bool> {
-        // SAFETY: the negative PID selects the relay's dedicated process group.
-        if unsafe { libc::kill(-self.0, signal) } == 0 {
-            return Ok(true);
+    impl<I: Iterator<Item = Step>> DrainGroup for Script<I> {
+        fn sigkill(&self) -> io::Result<()> {
+            let step = self.next();
+            let Step::Signal(result) = step else {
+                panic!("expected signal, got {step:?}");
+            };
+            result.map_err(io::Error::from_raw_os_error)
         }
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::ESRCH) {
-            Ok(false)
-        } else {
-            Err(error)
+
+        fn members<'a>(&self, pids: &'a mut Vec<libc::pid_t>) -> io::Result<&'a [libc::pid_t]> {
+            let step = self.next();
+            let Step::List(members) = step else {
+                panic!("expected list, got {step:?}");
+            };
+            pids.clear();
+            pids.extend_from_slice(members);
+            Ok(pids)
         }
+
+        fn zombie_id(&self, pid: libc::pid_t) -> io::Result<Option<u64>> {
+            let step = self.next();
+            let Step::Inspect(expected, result) = step else {
+                panic!("expected inspection, got {step:?}");
+            };
+            assert_eq!(pid, expected);
+            result.map_err(io::Error::from_raw_os_error)
+        }
+    }
+
+    use Step::{Inspect, List, Signal};
+
+    fn drain(steps: impl IntoIterator<Item = Step>, expected: Result<(), libc::c_int>) {
+        let group = Script(RefCell::new(steps.into_iter()));
+        let result = smol::block_on(drain_group(&group));
+        assert_eq!(
+            result.map_err(|error| error.raw_os_error().unwrap()),
+            expected,
+        );
+        assert!(
+            group.0.into_inner().next().is_none(),
+            "returned before drain finished"
+        );
+    }
+
+    #[test]
+    fn late_member_requires_another_signal_and_stable_zombies() {
+        drain(
+            [
+                Signal(Ok(())),
+                // PID 2 joined after the kernel took the first signal snapshot.
+                List(&[1, 2]),
+                Inspect(1, Ok(Some(10))),
+                Inspect(2, Ok(None)),
+                Signal(Ok(())),
+                List(&[1, 2]),
+                Inspect(1, Ok(Some(10))),
+                Inspect(2, Ok(Some(20))),
+                Signal(Err(libc::EPERM)),
+                List(&[2, 1]),
+                Inspect(2, Ok(Some(20))),
+                Inspect(1, Ok(Some(10))),
+            ],
+            Ok(()),
+        );
+    }
+
+    #[test]
+    fn inspection_denial_after_successful_signal_requires_another_pass() {
+        drain(
+            [
+                Signal(Ok(())),
+                List(&[1, 2]),
+                Inspect(1, Ok(Some(10))),
+                Inspect(2, Err(libc::EPERM)),
+                Signal(Ok(())),
+                List(&[1, 2]),
+                Inspect(1, Ok(Some(10))),
+                Inspect(2, Ok(Some(20))),
+                Signal(Err(libc::EPERM)),
+                List(&[1, 2]),
+                Inspect(1, Ok(Some(10))),
+                Inspect(2, Ok(Some(20))),
+            ],
+            Ok(()),
+        );
+    }
+
+    #[test]
+    fn signal_denial_is_an_error_with_a_live_or_uninspectable_member() {
+        for member in [Ok(None), Err(libc::EPERM), Err(libc::EIO)] {
+            drain(
+                [
+                    Signal(Ok(())),
+                    List(&[1, 2]),
+                    Inspect(1, Ok(Some(10))),
+                    Inspect(2, member),
+                    Signal(Err(libc::EPERM)),
+                    List(&[1, 2]),
+                    Inspect(1, Ok(Some(10))),
+                    Inspect(2, member),
+                ],
+                Err(libc::EPERM),
+            );
+        }
+    }
+
+    #[test]
+    fn signal_denial_accepts_only_already_observed_zombie_ids() {
+        drain(
+            [
+                Signal(Err(libc::EPERM)),
+                List(&[1, 2]),
+                Inspect(1, Ok(Some(10))),
+                Inspect(2, Ok(Some(20))),
+                Signal(Err(libc::EPERM)),
+                List(&[1, 2]),
+                Inspect(1, Ok(Some(10))),
+                Inspect(2, Ok(Some(21))),
+                Signal(Err(libc::EPERM)),
+                List(&[1, 2]),
+                Inspect(1, Ok(Some(10))),
+                Inspect(2, Ok(Some(21))),
+            ],
+            Ok(()),
+        );
     }
 }
