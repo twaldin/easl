@@ -124,6 +124,7 @@ impl ScrollGesture {
 enum ScrollRoute {
     Canvas,
     Code { id: String, rev: u64, layout: CodeLayout },
+    Changes { id: String, rev: u64, layout: CodeLayout },
     Note { id: String, rev: u64 },
     Terminal {
         id: String,
@@ -491,13 +492,16 @@ impl Viewer {
 
     fn terminal_at(&self, position: [f64; 2]) -> Option<(&str, Frame)> {
         let board = self.scene.as_ref()?;
+        let preview = self.edits.preview();
         let object = Self::object_at(
             board,
             self.camera,
             CanvasHit::Select { shapes: false },
+            preview,
             position,
         )?;
-        let frame = self.camera.screen_frame(object.frame);
+        let frame = preview.map_or(object.frame, |moved| moved.shown(object, object.frame));
+        let frame = self.camera.screen_frame(frame);
         let entry = self.terminals.attached.get(&object.id)?;
         (entry.picture.is_some()
             && position[1] >= frame.y + 1. + TILE_HEADER
@@ -620,6 +624,14 @@ impl Viewer {
                     }
                     return true;
                 }
+                ScrollRoute::Changes { id, rev, layout } => {
+                    if self.changes.scroll(id, *rev, CodeTiles::scroll_delta(event.delta), *layout)
+                        || self.changes.retry_due(id, *rev)
+                    {
+                        cx.notify();
+                    }
+                    return true;
+                }
                 ScrollRoute::Note { id, rev } => {
                     if matches!(
                         self.notes.scroll(id, *rev, CodeTiles::scroll_delta(event.delta)),
@@ -672,10 +684,13 @@ impl Viewer {
             }
         } else if content_first
             && let Some(object) = self.scene.as_ref().and_then(|board| {
-                Self::object_at(board, self.camera, CanvasHit::Select { shapes: false }, position)
+                let hit = CanvasHit::Select { shapes: false };
+                Self::object_at(board, self.camera, hit, self.edits.preview(), position)
             })
         {
-            let frame = self.camera.screen_frame(object.frame);
+            // Where the viewer draws it, which a pending move commit has moved.
+            let frame = self.edits.preview().map_or(object.frame, |moved| moved.shown(object, object.frame));
+            let frame = self.camera.screen_frame(frame);
             let zoom = self.camera.zoom();
             let delta = CodeTiles::scroll_delta(event.delta);
             let (id, rev) = (&object.id, object.rev);
@@ -693,6 +708,22 @@ impl Viewer {
                         route = ScrollRoute::Code { id: id.clone(), rev, layout };
                     } else {
                         // A truncation footer consumes this tick without starting a gesture.
+                        return true;
+                    }
+                }
+                Kind::Changes
+                    if let Some(layout) = CodeLayout::new(object, frame, zoom)
+                        && layout.rows.contains(position)
+                        && self.changes.can_scroll(id, rev, delta, layout) =>
+                {
+                    let moved = self.changes.scroll(id, rev, delta, layout);
+                    if moved || self.changes.retry_due(id, rev) {
+                        cx.notify();
+                    }
+                    if moved {
+                        route = ScrollRoute::Changes { id: id.clone(), rev, layout };
+                    } else {
+                        // The preview limit's footer consumes this tick without starting a gesture.
                         return true;
                     }
                 }

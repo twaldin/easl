@@ -46,6 +46,22 @@ export type CodePreview = {
   truncatedLine?: boolean;
 };
 
+export type ChangesPreview = {
+  id: Id;
+  opening: string;
+  rev: number;
+  /** Number of complete lines in the bounded unified diff. */
+  totalLines: number;
+  /** Zero-based first returned line, or 0 when empty. */
+  offset: number;
+  /** Diff lines without terminators, decoded as UTF-8 with replacement. Tabs are preserved and NULs are replaced. */
+  lines: string[];
+  /** The diff exceeds the scan limit of 1048576 bytes, 50000 lines, or 64 untracked files. Windowing alone does not set this flag. */
+  truncated: boolean;
+  /** At least one returned line was shortened. */
+  truncatedLine?: boolean;
+};
+
 /** A remote window's in-memory identity, retained across reconnects and scoped to that window's edits and composer returns. */
 export type ViewerId = string;
 
@@ -1205,6 +1221,16 @@ export type CodePreviewParams = {
   maxLines?: number;
 };
 export type CodePreviewResult = CodePreview;
+
+export type ChangesPreviewParams = {
+  id: Id;
+  board?: Id;
+  opening?: string;
+  rev?: number;
+  offset?: number;
+  limit?: number;
+};
+export type ChangesPreviewResult = ChangesPreview;
 
 export type SurfaceStreamParams = {
   id: string;
@@ -2538,6 +2564,10 @@ export interface CanvasApi {
     /** Read a code tile's source on easld, confined to the board's directory and its counterparts in registered worktrees. Live paths and pinned git entries cannot be symlinks. Optional opening and rev guard the snapshot used for the read; mismatches return conflict. Opening requires an explicit board, as does an ID present on more than one open board. With no startLine, the window starts three lines before the resolved highlight, or at line 1. Explicit starts past the scanned source clamp to its last line. */
     preview(params: CodePreviewParams): Promise<CodePreviewResult>;
   };
+  changes: {
+    /** Read a bounded unified diff for a changes tile on easld, confined to the board's Git repository and its worktrees. Includes untracked files in a worktree review. Optional opening and rev guard the snapshot used for the read; mismatches return conflict. Opening requires an explicit board, as does an ID present on more than one open board. Offsets past the scanned diff clamp to its last line, or to zero if empty. */
+    preview(params: ChangesPreviewParams): Promise<ChangesPreviewResult>;
+  };
   surface: {
     /** Open a connection-owned stream of the existing browser WKWebView, not a new page. Requires events.subscribe for surface.frame and the tile's canonical board on this same connection. Starts with outstanding frame 0. No frame event precedes surface.ack frame 0. At most one logical frame is outstanding and credits never accumulate. Acknowledge only after complete decoding and presentation. JPEG is the default. Explicit PNG remains lossless. Explicit h264 negotiates adaptive JPEG or predicted ESV1 motion with a bounded sharp H264 reference. Refresh uses ordered 16 KiB chunks with one outstanding chunk, and surface.progress never grants decode credit. Input may supersede only refresh. The next frame declares its canceled range and independently resets prediction. New video sessions, resizes, and motion resumption after sharp prediction require a keyframe. Reopen after an undeclared sequence gap or decoding failure. Easld pins the stream to the exact drawingMachine attachment and forwards image bytes unchanged to the owning viewer. Private-event hearing is captured at open. Reopen to use subscriptions added later. Drawing changes, board or tile closure, and either endpoint disconnect end the relay without replay. */
     stream(params: SurfaceStreamParams): Promise<SurfaceStreamResult>;
@@ -2720,6 +2750,9 @@ export function bindMethods(call: (method: string, params: object, envKeys: stri
     code: {
       preview: (params: CodePreviewParams) => call("code.preview", params ?? {}, []) as Promise<CodePreviewResult>,
     },
+    changes: {
+      preview: (params: ChangesPreviewParams) => call("changes.preview", params ?? {}, []) as Promise<ChangesPreviewResult>,
+    },
     surface: {
       stream: (params: SurfaceStreamParams) => call("surface.stream", params ?? {}, []) as Promise<SurfaceStreamResult>,
       ack: (params: SurfaceAckParams) => call("surface.ack", params ?? {}, []) as Promise<SurfaceAckResult>,
@@ -2824,7 +2857,7 @@ export function bindMethods(call: (method: string, params: object, envKeys: stri
   };
 }
 
-export const METHODS = ["image.preview","code.preview","surface.stream","surface.ack","surface.progress","surface.input","surface.answer","surface.stop","system.ping","agent.prompt_epoch","app.metrics","app.update","board.get","board.undo","board.redo","board.history","board.list","board.stale","board.open","board.open_remote","board.close","board.export","object.get","object.find","object.create","object.update","object.upsert","object.delete","object.measure","object.reload","object.batch","layout.place","layout.stack","layout.translate","layout.grid","layout.check","tray.list","tray.stage","tray.unstage","tray.drain","tray.commit","agent.report","agent.report_session","agent.release","agent.list","agent.prompt","agent.wait","agent.read","agent.inbox","agent.restart","follow.report","view.seen","view.attention","view.get","view.open_file","view.open_url","view.render","view.snapshot","session.spawn","session.list","session.kill","relay.open","events.subscribe","viewer.activity","client.attach","client.list","browser.call","browser.report","text.measure"] as const;
+export const METHODS = ["image.preview","code.preview","changes.preview","surface.stream","surface.ack","surface.progress","surface.input","surface.answer","surface.stop","system.ping","agent.prompt_epoch","app.metrics","app.update","board.get","board.undo","board.redo","board.history","board.list","board.stale","board.open","board.open_remote","board.close","board.export","object.get","object.find","object.create","object.update","object.upsert","object.delete","object.measure","object.reload","object.batch","layout.place","layout.stack","layout.translate","layout.grid","layout.check","tray.list","tray.stage","tray.unstage","tray.drain","tray.commit","agent.report","agent.report_session","agent.release","agent.list","agent.prompt","agent.wait","agent.read","agent.inbox","agent.restart","follow.report","view.seen","view.attention","view.get","view.open_file","view.open_url","view.render","view.snapshot","session.spawn","session.list","session.kill","relay.open","events.subscribe","viewer.activity","client.attach","client.list","browser.call","browser.report","text.measure"] as const;
 
 /** Reads the client re-sends when the connection drops after sending (the app restarted), with `timeoutMs` reduced by the time already spent. */
 export const RESEND_METHODS: readonly string[] = ["agent.wait"];

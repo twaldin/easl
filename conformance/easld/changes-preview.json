@@ -1,0 +1,31 @@
+{
+  "description": "easld reads a guarded unified diff window, including untracked files, without emitting events.",
+  "git": true,
+  "files": { "tracked.txt": "original\n" },
+  "steps": [
+    { "call": "board.get", "params": { "board": "{{board}}" }, "save": "boardRead" },
+    { "call": "object.create", "params": { "board": "{{board}}", "type": "changes", "props": {}, "frame": { "x": 0, "y": 0, "w": 400, "h": 200 } }, "save": "tile", "expect": { "response.ok": true } },
+    {
+      "call": "changes.preview", "params": { "id": "{{tile.object.id}}", "offset": 100 },
+      "expect": { "response.ok": true, "response.result.totalLines": 0, "response.result.offset": 0, "response.result.lines": [], "response.result.truncated": false, "eventCount": 0 },
+      "expectShape": { "response.result": "ChangesPreview" }
+    },
+    { "writeFile": { "path": "tracked.txt", "content": "modified\n" } },
+    { "writeFile": { "path": "untracked.txt", "content": "new file\n" } },
+    {
+      "call": "changes.preview", "params": { "id": "{{tile.object.id}}", "board": "{{board}}", "opening": "{{boardRead.opening}}", "rev": "{{tile.object.rev}}", "offset": 5, "limit": 2 },
+      "expect": { "response.ok": true, "response.result.id": "{{tile.object.id}}", "response.result.opening": "{{boardRead.opening}}", "response.result.rev": "{{tile.object.rev}}", "response.result.totalLines": 14, "response.result.offset": 5, "response.result.lines": ["-original", "+modified"], "response.result.truncated": false, "eventCount": 0 },
+      "expectShape": { "response.result": "ChangesPreview" }
+    },
+    {
+      "call": "changes.preview", "params": { "id": "{{tile.object.id}}", "offset": 900 },
+      "expect": { "response.ok": true, "response.result.totalLines": 14, "response.result.offset": 13, "response.result.lines": ["+new file"], "response.result.truncated": false, "eventCount": 0 }
+    },
+    { "call": "changes.preview", "params": { "id": "{{tile.object.id}}", "offset": -1 }, "expect": { "response.error.code": "invalid_params", "eventCount": 0 } },
+    { "call": "changes.preview", "params": { "id": "{{tile.object.id}}", "limit": 401 }, "expect": { "response.error.code": "invalid_params", "eventCount": 0 } },
+    { "call": "changes.preview", "params": { "id": "{{tile.object.id}}", "board": "{{board}}", "opening": "old-opening" }, "expect": { "response.error.code": "conflict", "eventCount": 0 } },
+    { "call": "object.update", "params": { "id": "{{tile.object.id}}", "props": { "base": "nonexistent-branch" } }, "expect": { "response.ok": true } },
+    { "call": "changes.preview", "params": { "id": "{{tile.object.id}}", "rev": "{{tile.object.rev}}" }, "expect": { "response.error.code": "conflict", "eventCount": 0 } },
+    { "call": "changes.preview", "params": { "id": "{{tile.object.id}}" }, "expect": { "response.error.code": "not_found", "eventCount": 0 } }
+  ]
+}

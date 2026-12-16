@@ -21,10 +21,13 @@ use std::{
 
 const IMAGE_ID: &str = "easl-viewer-image";
 const CODE_ID: &str = "easl-viewer-code";
+const CHANGES_ID: &str = "easl-viewer-changes";
 pub const CODE_WINDOW: usize = 200;
 const CODE_COLUMNS: usize = 512;
 // JSON may escape each source character as six bytes.
 const MAX_CODE_REPLY: usize = CODE_WINDOW * CODE_COLUMNS * 6 + 16 * 1024;
+// The daemon scans at most 1 MiB of diff output, one byte per empty line at least.
+const MAX_DIFF_LINES: usize = 1024 * 1024;
 // The daemon only sends a PNG smaller than its 4 MiB source limit.
 const MAX_PNG: usize = 4 * 1024 * 1024;
 const MAX_BASE64: usize = MAX_PNG.div_ceil(3) * 4;
@@ -259,6 +262,106 @@ impl CodeReply {
     }
 }
 
+pub struct ChangesRequest<'a> {
+    pub board: &'a str,
+    pub opening: &'a str,
+    pub id: &'a str,
+    pub rev: u64,
+    /// 1-based first diff line wanted, as code windows count them.
+    pub start: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChangesReply {
+    id: String,
+    opening: String,
+    rev: u64,
+    total_lines: usize,
+    offset: usize,
+    lines: Vec<String>,
+    truncated: bool,
+}
+
+/// A window of a changes tile's unified diff, read on a separate preview connection. It comes
+/// back as a code window (no highlight, never binary) so both tiles share their windowing.
+pub async fn changes_preview(
+    link: &Link,
+    request: ChangesRequest<'_>,
+    cancel: impl Future<Output = ()> + Send,
+) -> Result<CodePreview, PreviewError> {
+    let ChangesRequest {
+        board,
+        opening,
+        id,
+        rev,
+        start,
+    } = request;
+    let offset = start.map_or(0, |start| start.saturating_sub(1));
+    let line = fetch(
+        link,
+        "changes.preview",
+        MAX_CODE_REPLY,
+        serde_json::json!({
+            "id": CHANGES_ID, "method": "changes.preview", "params": {
+                "board": board, "opening": opening, "id": id, "rev": rev,
+                "offset": offset, "limit": CODE_WINDOW,
+            }
+        }),
+        cancel,
+    )
+    .await?;
+    let reply: Reply<'_> = parse_object(&line).map_err(TransportError::Json)?;
+    let result = reply.rpc_result(CHANGES_ID)?;
+    let changes: ChangesReply =
+        parse_object(result.get().as_bytes()).map_err(TransportError::Json)?;
+    changes.prepare(id, opening, rev, offset)
+}
+
+impl ChangesReply {
+    fn prepare(
+        self,
+        id: &str,
+        opening: &str,
+        rev: u64,
+        offset: usize,
+    ) -> Result<CodePreview, PreviewError> {
+        if self.id != id || self.opening != opening || self.rev != rev {
+            return Err(PreviewError::Invalid("changes preview belongs to another tile"));
+        }
+        if self.total_lines > MAX_DIFF_LINES
+            || self.offset != offset.min(self.total_lines.saturating_sub(1))
+            || self.lines.len() != CODE_WINDOW.min(self.total_lines - self.offset.min(self.total_lines))
+        {
+            return Err(PreviewError::Invalid("invalid changes preview window"));
+        }
+        let mut lines = Vec::with_capacity(self.lines.len());
+        for line in self.lines {
+            if line.chars().count() > CODE_COLUMNS || line.contains(['\0', '\n']) {
+                return Err(PreviewError::Invalid("invalid changes preview row"));
+            }
+            // Tab stops count from the text, after a diff row's one-column marker.
+            lines.push(match line.chars().next() {
+                Some(marker @ (' ' | '+' | '-')) => {
+                    let mut row = String::with_capacity(line.len());
+                    row.push(marker);
+                    row.push_str(&expand_tabs(line[1..].to_owned()));
+                    row.into()
+                }
+                _ => expand_tabs(line).into(),
+            });
+        }
+        Ok(CodePreview {
+            total: self.total_lines,
+            start: self.offset + 1,
+            lines,
+            highlight: None,
+            binary: false,
+            truncated: self.truncated,
+        })
+    }
+}
+
 fn expand_tabs(line: String) -> String {
     if !line.contains(['\t', '\r', '\u{2028}', '\u{2029}']) {
         return line;
@@ -444,6 +547,40 @@ mod tests {
         assert_eq!(&*preview.lines[0], "é   v");
         assert_eq!(&*preview.lines[1], "    completed");
         assert_eq!(preview.highlight, Some((2, 3)));
+    }
+
+    #[test]
+    fn changes_rows_require_matching_tile_opening_revision_and_window() {
+        let wire = br#"{"id":"obj_c","opening":"test","rev":2,"totalLines":3,"offset":1,
+            "lines":["+\tadded","@@ -1 +1 @@\tctx"],"truncated":true}"#;
+        let reply = || parse_object::<ChangesReply>(wire).unwrap();
+        assert!(reply().prepare("obj_other", "test", 2, 1).is_err());
+        assert!(reply().prepare("obj_c", "old", 2, 1).is_err());
+        assert!(reply().prepare("obj_c", "test", 3, 1).is_err());
+        assert!(reply().prepare("obj_c", "test", 2, 0).is_err());
+        let preview = reply().prepare("obj_c", "test", 2, 1).unwrap();
+        assert_eq!((preview.start, preview.total, preview.truncated), (2, 3, true));
+        assert_eq!(&*preview.lines[0], "+    added");
+        assert_eq!(&*preview.lines[1], "@@ -1 +1 @@ ctx");
+        assert!(preview.highlight.is_none() && !preview.binary);
+
+        // A start past the diff clamps to its last line; an empty diff has no rows.
+        let clamped = br#"{"id":"obj_c","opening":"test","rev":2,"totalLines":3,"offset":2,
+            "lines":[" context"],"truncated":false}"#;
+        let clamped = parse_object::<ChangesReply>(clamped).unwrap();
+        assert_eq!(clamped.prepare("obj_c", "test", 2, 900).unwrap().start, 3);
+        let empty = br#"{"id":"obj_c","opening":"test","rev":2,"totalLines":0,"offset":0,
+            "lines":[],"truncated":false}"#;
+        let empty = parse_object::<ChangesReply>(empty).unwrap();
+        assert_eq!(empty.prepare("obj_c", "test", 2, 0).unwrap().total, 0);
+        let short = br#"{"id":"obj_c","opening":"test","rev":2,"totalLines":3,"offset":0,
+            "lines":[" a"],"truncated":false}"#;
+        let short = parse_object::<ChangesReply>(short).unwrap();
+        assert!(short.prepare("obj_c", "test", 2, 0).is_err());
+        let nul = br#"{"id":"obj_c","opening":"test","rev":2,"totalLines":1,"offset":0,
+            "lines":["+\u0000"],"truncated":false}"#;
+        let nul = parse_object::<ChangesReply>(nul).unwrap();
+        assert!(nul.prepare("obj_c", "test", 2, 0).is_err());
     }
 
     fn encoded(width: u32, data: &[u8]) -> Vec<u8> {
