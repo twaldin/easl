@@ -27,7 +27,8 @@ mod live;
 mod preview;
 #[cfg(feature = "viewer")]
 pub use preview::{
-    CODE_WINDOW, CodePreview, CodeRequest, PreviewError, code_preview, image_preview, note_preview,
+    CODE_WINDOW, ChangesRequest, CodePreview, CodeRequest, PreviewError, changes_preview, code_preview,
+    image_preview, note_preview,
 };
 #[path = "relay.rs"]
 mod relay;

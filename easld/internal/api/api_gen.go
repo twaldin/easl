@@ -6,7 +6,7 @@ package api
 const SchemaVersion = 2
 
 // SchemaHash is the first 16 hex digits of the SHA-256 of the schema file this build was generated from (client.attach `schema`).
-const SchemaHash = "8070efd261ddfb78"
+const SchemaHash = "f96242fae61d3bd7"
 
 // Error codes of a failed response's `error.code`, with what each means.
 const (
@@ -50,6 +50,10 @@ var Methods = map[string]ParamSpec{
 	},
 	"code.preview": {
 		Accepted: []string{"id", "board", "opening", "rev", "startLine", "maxLines"},
+		Required: []string{"id"},
+	},
+	"changes.preview": {
+		Accepted: []string{"id", "board", "opening", "rev", "offset", "limit"},
 		Required: []string{"id"},
 	},
 	"surface.stream": {
@@ -351,6 +355,22 @@ type CodePreview struct {
 	HighlightEnd   *int `json:"highlightEnd,omitempty"`
 	// One of "live", "moved", "stale".
 	RangeState *string `json:"rangeState,omitempty"`
+	// At least one returned line was shortened.
+	TruncatedLine *bool `json:"truncatedLine,omitempty"`
+}
+
+type ChangesPreview struct {
+	ID      Id     `json:"id"`
+	Opening string `json:"opening"`
+	Rev     int    `json:"rev"`
+	// Number of complete lines in the bounded unified diff.
+	TotalLines int `json:"totalLines"`
+	// Zero-based first returned line, or 0 when empty.
+	Offset int `json:"offset"`
+	// Diff lines without terminators, decoded as UTF-8 with replacement. Tabs are preserved and NULs are replaced.
+	Lines []string `json:"lines"`
+	// The diff exceeds the scan limit of 1048576 bytes, 50000 lines, or 64 untracked files. Windowing alone does not set this flag.
+	Truncated bool `json:"truncated"`
 	// At least one returned line was shortened.
 	TruncatedLine *bool `json:"truncatedLine,omitempty"`
 }

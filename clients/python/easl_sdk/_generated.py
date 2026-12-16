@@ -64,6 +64,16 @@ class CodePreview(TypedDict):
     rangeState: NotRequired[Literal["live", "moved", "stale"]]
     truncatedLine: NotRequired[bool]
 
+class ChangesPreview(TypedDict):
+    id: Required["Id"]
+    opening: Required[str]
+    rev: Required[int]
+    totalLines: Required[int]
+    offset: Required[int]
+    lines: Required[list[str]]
+    truncated: Required[bool]
+    truncatedLine: NotRequired[bool]
+
 ViewerId = str
 
 class RemoteUpdateSession(TypedDict):
@@ -587,6 +597,16 @@ class CodeApi:
         return self._call("code.preview", params, [])
 
 @_snake_case_hints
+class ChangesApi:
+    def __init__(self, call: Callable[[str, dict[str, Any], list[str]], Any]) -> None:
+        self._call = call
+
+    def preview(self, *, id: "Id", board: "Id" | None = None, opening: str | None = None, rev: int | None = None, offset: int | None = None, limit: int | None = None) -> dict[str, Any]:
+        """Read a bounded unified diff for a changes tile on easld, confined to the board's Git repository and its worktrees. Includes untracked files in a worktree review. Optional opening and rev guard the snapshot used for the read; mismatches return conflict. Opening requires an explicit board, as does an ID present on more than one open board. Offsets past the scanned diff clamp to its last line, or to zero if empty."""
+        params = {"id": id, "board": board, "opening": opening, "rev": rev, "offset": offset, "limit": limit}
+        return self._call("changes.preview", params, [])
+
+@_snake_case_hints
 class SurfaceApi:
     def __init__(self, call: Callable[[str, dict[str, Any], list[str]], Any]) -> None:
         self._call = call
@@ -1010,6 +1030,7 @@ class GeneratedApi:
     def __init__(self, call: Callable[[str, dict[str, Any], list[str]], Any]) -> None:
         self.image = ImageApi(call)
         self.code = CodeApi(call)
+        self.changes = ChangesApi(call)
         self.surface = SurfaceApi(call)
         self.system = SystemApi(call)
         self.agent = AgentApi(call)
@@ -1028,7 +1049,7 @@ class GeneratedApi:
         self.browser = BrowserApi(call)
         self.text = TextApi(call)
 
-METHODS = ["image.preview","code.preview","surface.stream","surface.ack","surface.progress","surface.input","surface.answer","surface.stop","system.ping","agent.prompt_epoch","app.metrics","app.update","board.get","board.undo","board.redo","board.history","board.list","board.stale","board.open","board.open_remote","board.close","board.export","object.get","object.find","object.create","object.update","object.upsert","object.delete","object.measure","object.reload","object.batch","layout.place","layout.stack","layout.translate","layout.grid","layout.check","tray.list","tray.stage","tray.unstage","tray.drain","tray.commit","agent.report","agent.report_session","agent.release","agent.list","agent.prompt","agent.wait","agent.read","agent.inbox","agent.restart","follow.report","view.seen","view.attention","view.get","view.open_file","view.open_url","view.render","view.snapshot","session.spawn","session.list","session.kill","relay.open","events.subscribe","viewer.activity","client.attach","client.list","browser.call","browser.report","text.measure"]
+METHODS = ["image.preview","code.preview","changes.preview","surface.stream","surface.ack","surface.progress","surface.input","surface.answer","surface.stop","system.ping","agent.prompt_epoch","app.metrics","app.update","board.get","board.undo","board.redo","board.history","board.list","board.stale","board.open","board.open_remote","board.close","board.export","object.get","object.find","object.create","object.update","object.upsert","object.delete","object.measure","object.reload","object.batch","layout.place","layout.stack","layout.translate","layout.grid","layout.check","tray.list","tray.stage","tray.unstage","tray.drain","tray.commit","agent.report","agent.report_session","agent.release","agent.list","agent.prompt","agent.wait","agent.read","agent.inbox","agent.restart","follow.report","view.seen","view.attention","view.get","view.open_file","view.open_url","view.render","view.snapshot","session.spawn","session.list","session.kill","relay.open","events.subscribe","viewer.activity","client.attach","client.list","browser.call","browser.report","text.measure"]
 
 # Reads the client re-sends when the connection drops after sending (the app restarted), with `timeoutMs` reduced by the time already spent.
 RESEND_METHODS = ["agent.wait"]

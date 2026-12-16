@@ -13774,8 +13774,10 @@ def note_read_proxy(path, upstream):
     def reads(board, ids):
         with lock:
             require(not failures, f"note read proxy failed: {failures}")
-            found = [req for req in requests if req["id"] in ids.values()]
+            found = list(requests)
+        # Every object.get counts: one for another board or an object outside the fixture fails too.
         require(all(req.get("board") == board for req in found), f"unscoped note reads: {found}")
+        require(all(req.get("id") in ids.values() for req in found), f"unexpected note reads: {found}")
         return {tile: sum(req["id"] == id for req in found) for tile, id in ids.items()}
 
     def total():
@@ -14064,6 +14066,383 @@ def prove_note_tiles(box, viewer, easld, receipt, save):
                 save()
 
 
+CHANGES_FRAME = (32, 64, 602, 270)
+CHANGES_OFFSCREEN = (32, 760, 602, 270)
+CHANGES_BODY_TOP = TILE_HEADER + 1 + 4 + 16
+CHANGES_LINES = 400
+# Each tenth line is replaced by the line 512 later, so a row's number says whether it was removed or added.
+CHANGES_EDITED = 512
+CHANGES_BG = {"file": "header", "added": "focus", "removed": "panel"}
+
+
+def changes_source(edited=(), first=False):
+    lines = [code_source_line(n + CHANGES_EDITED if n in edited or (first and n == 1) else n)
+             for n in range(1, CHANGES_LINES + 1)]
+    return "\n".join(lines) + "\n"
+
+
+def changes_git(box, root, *args):
+    env = dict(box.env, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
+    done = box.run("git", "-c", "user.name=proof", "-c", "user.email=proof@example.invalid",
+                   "-c", "init.defaultBranch=main", "-C", str(root), *args, env=env)
+    require(done.returncode == 0, f"git {args}: {done.stderr.decode(errors='replace')}")
+    return done.stdout.decode()
+
+
+def changes_kind(line):
+    if line.startswith(("diff --git ", "diff --cc ")):
+        return "file"
+    if line.startswith(("--- a/", "+++ b/", "--- /dev/null", "+++ /dev/null")) or line.startswith("@@"):
+        return "plain"
+    return {"+": "added", "-": "removed", " ": "context"}.get(line[:1], "plain")
+
+
+def changes_expected(box, root):
+    """The diff the tile must show, as git prints it for the tile's props, with each row's background and number."""
+    text = changes_git(box, root, "diff", "--no-ext-diff", "--no-textconv", "--color=never", "--no-relative", "-M",
+                       "-U3", "--src-prefix=a/", "--dst-prefix=b/", "HEAD", "--", "diffed.txt")
+    rows = []
+    for line in text.splitlines():
+        kind = changes_kind(line)
+        number = int(line[2:5]) if kind in ("added", "removed", "context") else None
+        rows.append(dict(bg=CHANGES_BG.get(kind, "body"), number=number, kind=kind))
+    return rows
+
+
+def changes_tile_pixels(image, rect, expected):
+    x, y, w, h = rect
+    require(match(image.getpixel((x + w - 16, y + 1)), "header")
+            and match(image.getpixel((x + w - 16, y - 1)), "background")
+            and match(image.getpixel((x - 1, y + h // 2)), "background")
+            and match(image.getpixel((x, y + h // 2)), "edge"),
+            f"changes tile frame moved from {rect}")
+    top = y + CHANGES_BODY_TOP
+    count = (h - CHANGES_BODY_TOP - 1) // 16
+    observed = []
+    for index in range(count):
+        row_top = top + index * 16
+        rgb = image.getpixel((x + w - 12, row_top + 8))
+        bg = next((name for name in ("body", "header", "focus", "panel") if match(rgb, name)), None)
+        require(bg is not None, f"changes row {index} has an unexpected background {rgb}")
+        mask = image.crop((x + 18, row_top, x + w - 14, row_top + 16)).getchannel("R").point(CODE_INK)
+        groups = ink_bands(mask.getprojection()[0], gap=12)
+        number = None
+        if len(groups) == 11:
+            number = 0
+            for left, right in groups[1:]:
+                number = (number << 1) | (right - left >= 15)
+        observed.append((bg, number, bool(groups)))
+    require(all(ink for _, _, ink in observed), f"changes body has a blank row: {observed}")
+    matches = [start for start in range(len(expected) - count + 1)
+               if all(expected[start + i]["bg"] == bg and expected[start + i]["number"] == number
+                      for i, (bg, number, _) in enumerate(observed))]
+    require(len(matches) == 1, f"changes rows {observed} match the diff at {matches}")
+    first = matches[0]
+    shown = expected[first:first + count]
+    require(not bright_pixels(image, (x + 6, top + count * 16, x + w - 16, y + h - 1)),
+            "changes tile drew part of a row below its last whole one")
+    kinds = {kind: sum(row["kind"] == kind for row in shown) for kind in ("file", "added", "removed", "context")}
+    return dict(first_row=first, last_row=first + count - 1, rows=count, **kinds)
+
+
+def changes_fallback_pixels(image, rect):
+    x, y, w, h = rect
+    rows = [image.getpixel((x + w - 12, y + CHANGES_BODY_TOP + 8 + 16 * i)) for i in range((h - CHANGES_BODY_TOP) // 16)]
+    require(all(match(rgb, "body") for rgb in rows), f"older host still painted diff rows: {rows}")
+    metadata = bright_pixels(image, (x + 6, y + TILE_HEADER + 1, x + w - 8, y + TILE_HEADER + 40))
+    below = bright_pixels(image, (x + 5, y + TILE_HEADER + 40, x + w - 5, y + h - 5))
+    require(metadata >= 35 and not below, f"expected only the static against and paths lines: {metadata}, {below}")
+    return dict(metadata_ink=metadata, unexpected_ink=below)
+
+
+@contextmanager
+def changes_proxy(path, upstream, *, refuse=False):
+    """A Unix socket in front of the host that records each changes.preview and counts every request; with `refuse`, it
+    answers changes.preview as a host from before the method does, and passes on everything else."""
+    lock, stop = threading.Lock(), threading.Event()
+    requests, failures = [], []
+    rpc_count = 0
+
+    class Forward(BaseRequestHandler):
+        def handle(self):
+            nonlocal rpc_count
+            client = self.request
+            with socket.socket(socket.AF_UNIX) as host:
+                try:
+                    host.settimeout(1)
+                    host.connect(str(upstream))
+                    client.settimeout(1)
+                    peers = {client: host, host: client}
+                    incoming = bytearray()
+                    while not stop.is_set():
+                        for source in select.select(list(peers), [], [], .08)[0]:
+                            data = source.recv(65536)
+                            if not data:
+                                if source is host:
+                                    return
+                                del peers[client]
+                                host.shutdown(socket.SHUT_WR)
+                                continue
+                            if source is host:
+                                client.sendall(data)
+                                continue
+                            incoming.extend(data)
+                            while (end := incoming.find(b"\n")) >= 0:
+                                line = bytes(incoming[:end + 1])
+                                del incoming[:end + 1]
+                                payload = json.loads(line)
+                                with lock:
+                                    rpc_count += 1
+                                    if payload["method"] == "changes.preview":
+                                        requests.append(payload["params"])
+                                if refuse and payload["method"] == "changes.preview":
+                                    client.sendall(json.dumps(dict(id=payload["id"], ok=False, error=dict(
+                                        code="invalid_params", message="unknown method changes.preview"))).encode() + b"\n")
+                                else:
+                                    host.sendall(line)
+                except (BrokenPipeError, ConnectionResetError):
+                    return
+                except (OSError, ValueError, KeyError) as error:
+                    with lock:
+                        failures.append(str(error))
+
+    def reads(board, ids):
+        with lock:
+            require(not failures, f"changes proxy failed: {failures}")
+            found = list(requests)
+        require(all(req.get("board") == board and req.get("opening") and req.get("rev") for req in found),
+                f"unscoped changes reads: {found}")
+        require(all(req.get("id") in ids.values() for req in found), f"unexpected changes reads: {found}")
+        return {tile: sum(req["id"] == id for req in found) for tile, id in ids.items()}
+
+    def total():
+        with lock:
+            return rpc_count
+
+    with ExitStack() as stack:
+        with interrupts:
+            server = stack.enter_context(ThreadingUnixStreamServer(str(path), Forward))
+            path.chmod(0o600)
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .08})
+
+            def close():
+                with interrupts:
+                    stop.set()
+                    server.shutdown()
+                    thread.join()
+
+            thread.start()
+            stack.callback(close)
+        yield reads, total
+
+
+def changes_wheel_frame(window, rect, button, metrics):
+    x, y, w, h = rect
+    crop = (x + 18, y + CHANGES_BODY_TOP, x + w - 14, y + h - 2)
+    with terminal_damage(window, crop=crop) as (damage, capture):
+        original = capture()
+        damage()
+        started = time.monotonic()
+        window.xdo("click", "--delay", 0, button)
+        while True:
+            events = damage()
+            metrics["wheel_damage_events"] += events
+            changed = events and not identical(original, capture())
+            ms = elapsed(started)
+            if changed:
+                metrics["wheel_to_frame_ms"].append(ms)
+                metrics["max_wheel_to_frame_ms"] = max(metrics["wheel_to_frame_ms"])
+                if ms < 50:
+                    return
+            if ms >= 50:
+                metrics["stalls_ge_50ms"] += 1
+                raise AssertionError(f"no changed diff frame within 50 ms of wheel input: {metrics}")
+            time.sleep(.002)
+
+
+def prove_changes_tiles(box, viewer, easld, receipt, save):
+    endpoint = box.scratch / "changes-host.sock"
+    with ExitStack() as stack:
+        stack.enter_context(box.daemon("changes-easld", easld, endpoint))
+        display, env = software_display(box, stack)
+        for mode in ("socket", "relay"):
+            root = box.scratch / f"changes-{mode}"
+            root.mkdir()
+            (root / "diffed.txt").write_text(changes_source(), encoding="utf-8")
+            changes_git(box, root, "init", "-q")
+            changes_git(box, root, "add", "diffed.txt")
+            changes_git(box, root, "commit", "-q", "-m", "base")
+            edited = set(range(10, CHANGES_LINES + 1, 10))
+            (root / "diffed.txt").write_text(changes_source(edited), encoding="utf-8")
+            expected = changes_expected(box, root)
+            # Four file rows, then a hunk of three context rows each side of each edit, none after the last line.
+            require(len(expected) == 4 + 40 * 9 - 3, f"unexpected fixture diff of {len(expected)} rows")
+            board = rpc(endpoint, "board.open", root=str(root))["board"]
+            box.identities[board] = f"<changes-{mode}-board>"
+
+            def create(kind, frame, **props):
+                created = rpc(endpoint, "object.create", board=board, type=kind, frame=dict(zip("xywh", frame)),
+                              overlap="allow", props=props)
+                return created["object"]
+
+            create("note", (0, 0, 32, 40))
+            create("note", (848, 440, 32, 40))
+            main = create("changes", CHANGES_FRAME, title="Diff", paths=["diffed.txt"])
+            ids = dict(main=main["id"])
+            proxy = box.scratch / f"changes-{mode}.sock"
+            access = (("--socket", proxy) if mode == "socket" else
+                      ("--relay", shlex.join(("nc", "-U", "-N", str(proxy)))))
+            detail = receipt["changes_tiles"][mode] = dict(
+                diff_rows=len(expected), wheel_to_frame_ms=[], wheel_damage_events=0, stalls_ge_50ms=0)
+            started = time.monotonic()
+            with changes_proxy(proxy, endpoint) as (reads, total_rpcs), box.child(
+                    f"changes-{mode}", viewer, *access, "--board", board, "--no-recent", env=env) as (proc, _):
+                window = Window(box, display, proc)
+                dx, dy = window.width // 2 - 440, window.canvas_height // 2 - 240
+                x, y, w, h = rect = translated(CHANGES_FRAME, (dx, dy))
+                inside, outside = (x + w // 2, y + h // 2), (x - 18, y + h // 2)
+                move = ("mousemove", "--window", window.id)
+                wanted = dict(main=1)
+
+                def look(label, *, first=None, last=None, rows=expected, shift=0):
+                    def pixels(image):
+                        result = changes_tile_pixels(image, translated(rect, (0, shift)), rows)
+                        require(first is None or result["first_row"] == first, f"wanted first row {first}: {result}")
+                        require(last is None or result["last_row"] == last, f"wanted last row {last}: {result}")
+                        return dict(canvas_pan_y=shift, **result)
+
+                    name = f"changes-{mode}-{label}"
+                    frame(window, receipt, name, pixels, started)
+                    return receipt["frames"][name]
+
+                def checkpoint(label):
+                    actual = reads(board, ids)
+                    require(actual == wanted, f"{mode}: {label} changes reads {actual}, expected {wanted}")
+                    detail[label] = actual
+
+                initial = look("initial", first=0)
+                require(initial["file"] == 1 and initial["added"] and initial["removed"] and initial["context"],
+                        f"the first rows lack a file header, additions, removals or context: {initial}")
+                checkpoint("initial_reads")
+
+                require(CHANGES_OFFSCREEN[1] + dy >= window.canvas_height, "the offscreen fixture is already visible")
+                ids["offscreen"] = create("changes", CHANGES_OFFSCREEN, title="Offscreen", paths=["diffed.txt"])["id"]
+                wanted["offscreen"] = 0
+                quiet(proc)
+                checkpoint("offscreen_reads")
+                window.xdo(*move, *inside)
+                quiet(proc)
+                started = time.monotonic()
+                changes_wheel_frame(window, rect, 5, detail)
+                step = look("down")["first_row"]
+                require(step > 0, f"wheel down did not scroll the diff: {step}")
+                for _ in range(4):
+                    for button in (5, 4):
+                        time.sleep(SETTLE_S)
+                        changes_wheel_frame(window, rect, button, detail)
+                time.sleep(SETTLE_S)
+                started = time.monotonic()
+                changes_wheel_frame(window, rect, 4, detail)
+                look("up", first=0)
+
+                time.sleep(SETTLE_S)
+                started = time.monotonic()
+                window.xdo(*move, *inside, "click", "--delay", 12, 5, *move, *outside, "click", "--delay", 12, 5)
+                look("same-burst-outside", first=2 * step)
+                detail.update(wheel_rows_per_tick=step, crossing_first_row=2 * step)
+
+                time.sleep(SETTLE_S)
+                started = time.monotonic()
+                window.xdo(*move, *inside, "click", "--repeat", len(expected) // step + 2, "--delay", 2, 5)
+                bottom = look("bottom", last=len(expected) - 1)
+                # The first window holds 200 rows; the rest come in one later window, never one per tick.
+                wanted["main"] = reads(board, ids)["main"]
+                require(2 <= wanted["main"] <= 3, f"{mode}: reading to the end took {wanted['main']} windows")
+                checkpoint("scrolled_reads")
+                detail["bottom_first_row"] = bottom["first_row"]
+
+                time.sleep(SETTLE_S)
+                started = time.monotonic()
+                window.xdo("click", "--delay", 0, 5)
+
+                def handed_off(image):
+                    top = next((row for row in range(max(0, y - 192), y)
+                                if match(image.getpixel((x + w - 16, row)), "header")), None)
+                    require(top is not None, "fresh wheel at the diff's end did not pan the canvas")
+                    shift = top - (y + 1)
+                    current = changes_tile_pixels(image, translated(rect, (0, shift)), expected)
+                    require(current["last_row"] == len(expected) - 1, "edge handoff scrolled the diff")
+                    return dict(canvas_pan_y=shift, **current)
+
+                name = f"changes-{mode}-fresh-bottom-pan"
+                frame(window, receipt, name, handed_off, started)
+                pan = receipt["frames"][name]["canvas_pan_y"]
+                quiet(proc)
+                with terminal_damage(window) as damage:
+                    damage()
+                    before = reads(board, ids)
+                    total_before = total_rpcs()
+                    rest = idle(proc.pid, seconds=1)
+                    rest.update(redraws=damage(), rpcs=total_rpcs() - total_before,
+                                changes_rpcs=sum(reads(board, ids).values()) - sum(before.values()))
+                detail["idle"] = rest
+                require(rest["redraws"] == rest["rpcs"] == rest["changes_rpcs"] == 0,
+                        f"{mode}: changes tiles did work at idle: {rest}")
+                checkpoint("idle_reads")
+
+                (root / "diffed.txt").write_text(changes_source(edited, first=True), encoding="utf-8")
+                revised = changes_expected(box, root)
+                require(revised[4]["kind"] == "plain" and revised[5]["number"] == 1
+                        and revised[6]["number"] == 1 + CHANGES_EDITED, "the edit must open a new first hunk")
+                started = time.monotonic()
+                update = rpc(endpoint, "object.update", board=board, id=ids["main"], rev=main["rev"],
+                             props=dict(title="Diff v2"))
+                detail["edit_rev"] = update["object"]["rev"]
+                look("revised", first=0, rows=revised, shift=pan)
+                wanted["main"] += 1
+                checkpoint("revised_reads")
+
+                started = time.monotonic()
+                travel = 520
+                window.drag((window.width - 20, 560), (window.width - 20, 560 - travel))
+                shown = translated(CHANGES_OFFSCREEN, (dx, dy + pan - travel))
+                frame(window, receipt, f"changes-{mode}-now-in-viewport",
+                      lambda image: changes_tile_pixels(image, shown, revised), started)
+                wanted["offscreen"] = 1
+                checkpoint("visible_reads")
+                detail["peak_rss_kib"] = peak_rss_kib(proc.pid)
+                window.quit()
+            save()
+            # The next viewer fits the board as the first one did.
+            rpc(endpoint, "object.delete", board=board, id=ids["offscreen"])
+
+            # A host from before changes.preview: one refused read, then the static against and paths lines for good.
+            legacy = box.scratch / f"changes-{mode}-legacy.sock"
+            access = (("--socket", legacy) if mode == "socket" else
+                      ("--relay", shlex.join(("nc", "-U", "-N", str(legacy)))))
+            fallback = detail["older_host"] = {}
+            started = time.monotonic()
+            with changes_proxy(legacy, endpoint, refuse=True) as (reads, total_rpcs), box.child(
+                    f"changes-{mode}-legacy", viewer, *access, "--board", board, "--no-recent", env=env) as (proc, _):
+                window = Window(box, display, proc)
+                name = f"changes-{mode}-older-host-fallback"
+                frame(window, receipt, name, lambda image: changes_fallback_pixels(image, rect), started)
+                until("the refused read", proc, lambda: require(reads(board, ids) == dict(main=1, offscreen=0),
+                                                                f"{reads(board, ids)}"))
+                quiet(proc)
+                with terminal_damage(window) as damage:
+                    damage()
+                    total_before = total_rpcs()
+                    rest = idle(proc.pid, seconds=1)
+                    rest.update(redraws=damage(), rpcs=total_rpcs() - total_before)
+                require(rest["redraws"] == rest["rpcs"] == 0, f"{mode}: older-host fallback did work at idle: {rest}")
+                require(reads(board, ids) == dict(main=1, offscreen=0), "the fallback retried changes.preview")
+                fallback.update(reads=reads(board, ids), idle=rest)
+                window.quit()
+            save()
+            rpc(endpoint, "board.close", board=board)
+
+
 def run_capture_set(args):
     box = None
     try:
@@ -14105,6 +14484,8 @@ def record(args, proof, done, receipt, name):
             receipt["terminal"]["scratch_removed"] = True
         if args.notes_only:
             receipt["note_tiles"]["scratch_removed"] = True
+        if args.changes_only:
+            receipt["changes_tiles"]["scratch_removed"] = True
         # A print that fails or is interrupted fails the proof, so `ok` is true only once PASS is out.
         say(f"PASS: {done} in {args.out}")
         receipt["ok"] = True
@@ -14167,6 +14548,8 @@ def run():
                        help="prove live Code tile pixels, wheel ownership, preview windows and idle on X11")
     modes.add_argument("--notes-only", action="store_true",
                        help="prove live rich Markdown note pixels, content scrolling and idle over a socket and relay")
+    modes.add_argument("--changes-only", action="store_true",
+                       help="prove live git diff pixels in Changes tiles, wheel scrolling, fallback and idle on X11")
     modes.add_argument("--terminal", action="store_true",
                        help="prove live owned terminal input, resize, scrollback and cleanup on private X11")
     modes.add_argument("--terminal-regressions", action="store_true",
@@ -14216,6 +14599,13 @@ def run():
                {"ok": False, "frames": {}, "note_tiles": {}, "timing": {
                    "wheel_to_frame_ms": "X11 button dispatch to changed note pixels after XDamage; includes dispatch and capture",
                    "stalls_ge_50ms": "timed wheel ticks without changed note pixels strictly before 50 ms",
+               }}, "receipt.json")
+        return
+    if args.changes_only:
+        record(args, prove_changes_tiles, "live Changes tile diffs, content scrolling, fallback and idle",
+               {"ok": False, "frames": {}, "changes_tiles": {}, "timing": {
+                   "wheel_to_frame_ms": "X11 button dispatch to changed diff pixels after XDamage; includes dispatch and capture",
+                   "stalls_ge_50ms": "timed wheel ticks without changed diff pixels strictly before 50 ms",
                }}, "receipt.json")
         return
     if args.multiselect:

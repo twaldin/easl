@@ -54,28 +54,18 @@ func resolveRef(ctx context.Context, ref, lastKnownSha, boardRoot string) (*RefS
 	if here == nil {
 		return nil, &RefFailure{Kind: "notRepository", Ref: ref}
 	}
-	source := &RefSource{Ref: ref}
-	resolved := false
-	if live := LiveWorktree(ref, here); live != nil {
-		if sha, ok := revCommit(ctx, "HEAD", live.Toplevel); ok {
-			source.SHA, source.State, source.Worktree, resolved = sha, "live", live.Toplevel, true
-		}
+	target, err := resolveRefTarget(ref, lastKnownSha, here, func(revision string, dir *Worktree) (string, error) {
+		sha, _ := revCommit(ctx, revision, dir.Toplevel)
+		return sha, nil
+	})
+	if err != nil {
+		return nil, err
 	}
-	if !resolved {
-		if sha, ok := revCommit(ctx, ref, here.Toplevel); ok {
-			source.SHA, source.State, resolved = sha, "objects", true
-		}
-	}
-	if !resolved {
-		if lastKnownSha == "" || !IsRevision(lastKnownSha) {
-			return nil, &RefFailure{Kind: "unknownRef", Ref: ref}
-		}
-		sha, ok := revCommit(ctx, lastKnownSha, here.Toplevel)
-		if !ok {
-			return nil, &RefFailure{Kind: "unknownRef", Ref: ref}
-		}
-		source.SHA = sha
-		if merge, ok := mergeCommit(ctx, sha, here.DefaultBranch(), here.Toplevel); ok {
+	source := &RefSource{Ref: ref, SHA: target.sha, State: "objects"}
+	if target.live != nil {
+		source.State, source.Worktree = "live", target.live.Toplevel
+	} else if target.fallback {
+		if merge, ok := mergeCommit(ctx, target.sha, here.DefaultBranch(), here.Toplevel); ok {
 			source.State, source.Merge = "merged", merge
 		} else {
 			source.State = "missing"
@@ -87,19 +77,43 @@ func resolveRef(ctx context.Context, ref, lastKnownSha, boardRoot string) (*RefS
 	case "merged":
 		source.Commit = new(source.Merge)
 	}
-	checkout := WorktreeContaining(board)
-	if source.Worktree == "" || checkout == nil {
-		source.Root, source.Toplevel = board, board
-		if checkout != nil {
-			source.Toplevel = checkout.Toplevel
-		}
+	if source.Worktree == "" {
+		source.Root, source.Toplevel = board, here.Toplevel
 		return source, nil
 	}
 	source.Root, source.Toplevel = source.Worktree, source.Worktree
-	if place, ok := checkout.RelativePath(board); ok {
+	if place, ok := here.RelativePath(board); ok {
 		source.Root = filepath.Join(source.Worktree, place)
 	}
 	return source, nil
+}
+
+type refTarget struct {
+	sha      string
+	live     *Worktree
+	fallback bool
+}
+
+// resolveRefTarget locates the commit and live worktree without classifying branch ancestry.
+// A lookup returns an empty SHA when the revision can't be resolved.
+func resolveRefTarget(ref, lastKnownSha string, here *Worktree, commit func(string, *Worktree) (string, error)) (refTarget, error) {
+	if live := LiveWorktree(ref, here); live != nil {
+		sha, err := commit("HEAD", live)
+		if sha != "" || err != nil {
+			return refTarget{sha: sha, live: live}, err
+		}
+	}
+	sha, err := commit(ref, here)
+	if sha != "" || err != nil {
+		return refTarget{sha: sha}, err
+	}
+	if IsRevision(lastKnownSha) {
+		sha, err := commit(lastKnownSha, here)
+		if sha != "" || err != nil {
+			return refTarget{sha: sha, fallback: true}, err
+		}
+	}
+	return refTarget{}, &RefFailure{Kind: "unknownRef", Ref: ref}
 }
 
 // DescribeRefFailure is RefSource.describe: why a ref can't be read, in the API's words.

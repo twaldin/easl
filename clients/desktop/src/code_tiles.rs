@@ -5,14 +5,15 @@ use easl_desktop::{
     TransportError, code_preview,
 };
 use gpui::{Context, Div, Window, div, prelude::*, px, rgb};
-use smol::channel::{self, Receiver};
+use smol::channel::{self, Receiver, Sender};
 use std::{
     collections::HashMap,
     future::Future,
+    marker::PhantomData,
     time::{Duration, Instant},
 };
 
-const ROW: f64 = 16.;
+pub(super) const ROW: f64 = 16.;
 const MAX_ROWS: usize = 40;
 const PREFETCH: f64 = 24.;
 const PARALLEL: usize = 2;
@@ -25,8 +26,8 @@ const CACHE_ENTRIES: usize = 19;
 #[derive(Clone, Copy)]
 pub(super) struct Layout {
     pub(super) rows: Frame,
-    header: bool,
-    count: usize,
+    pub(super) header: bool,
+    pub(super) count: usize,
 }
 
 impl Layout {
@@ -50,7 +51,69 @@ impl Layout {
     }
 }
 
-type ResultCode = Result<CodePreview, PreviewError>;
+pub(super) type ResultCode = Result<CodePreview, PreviewError>;
+
+/// What a windowed preview tile reads and paints: a code tile's source or a changes tile's diff.
+pub(super) trait Source: Sized + 'static {
+    const METHOD: &'static str;
+    /// Server error codes that no later read of the same revision can fix.
+    const PERMANENT: &'static [&'static str];
+    /// What else than its revision a cached window depends on; none for objects without one.
+    fn key(object: &BoardObject) -> Option<u64>;
+    fn tiles(viewer: &mut Viewer) -> &mut PreviewTiles<Self>;
+    fn read(
+        link: Link,
+        read: Read,
+        cancel: Sender<()>,
+    ) -> impl Future<Output = ResultCode> + Send + 'static;
+    fn paint(object: &BoardObject, layout: Layout, window: &CodePreview, offset: f64) -> Div;
+}
+
+pub(super) struct Read {
+    pub(super) board: String,
+    pub(super) opening: String,
+    pub(super) id: String,
+    pub(super) rev: u64,
+    pub(super) start: Option<usize>,
+}
+
+pub(super) struct CodeSource;
+
+pub(super) type CodeTiles = PreviewTiles<CodeSource>;
+
+impl Source for CodeSource {
+    const METHOD: &'static str = "code.preview";
+    const PERMANENT: &'static [&'static str] = &["not_found", "refused"];
+
+    fn key(object: &BoardObject) -> Option<u64> {
+        object.code_source
+    }
+
+    fn tiles(viewer: &mut Viewer) -> &mut PreviewTiles<Self> {
+        &mut viewer.code
+    }
+
+    fn read(
+        link: Link,
+        read: Read,
+        cancel: Sender<()>,
+    ) -> impl Future<Output = ResultCode> + Send + 'static {
+        async move {
+            let request = CodeRequest {
+                board: &read.board,
+                opening: &read.opening,
+                id: &read.id,
+                rev: read.rev,
+                start: read.start,
+            };
+            code_preview(&link, request, cancel.closed()).await
+        }
+    }
+
+    fn paint(object: &BoardObject, layout: Layout, window: &CodePreview, offset: f64) -> Div {
+        paint(object, layout, window, offset)
+    }
+}
 
 struct Job {
     cancel: Option<Receiver<()>>,
@@ -187,7 +250,7 @@ impl Entry {
         Some((shown, request))
     }
 
-    fn receive(&mut self, result: ResultCode, now: Instant) {
+    fn receive(&mut self, result: ResultCode, now: Instant, permanent: &[&str]) {
         match result {
             Ok(window) => {
                 self.retry = Retry::Ready(RETRY_INITIAL);
@@ -211,7 +274,7 @@ impl Entry {
                 self.windows[0] = Some(window);
             }
             Err(PreviewError::Transport(TransportError::Server { code, .. }))
-                if matches!(code.as_str(), "not_found" | "refused") =>
+                if permanent.contains(&code.as_str()) =>
             {
                 self.retry = Retry::Blocked;
             }
@@ -228,7 +291,7 @@ impl Entry {
     }
 }
 
-fn preview_rows(window: &CodePreview) -> usize {
+pub(super) fn preview_rows(window: &CodePreview) -> usize {
     window.total + usize::from(window.truncated && !window.binary)
 }
 
@@ -239,8 +302,7 @@ fn limits(window: &CodePreview, rows: usize) -> [f64; 2] {
     [lo as f64, lo.max(end.saturating_sub(rows)) as f64]
 }
 
-#[derive(Default)]
-pub(super) struct CodeTiles {
+pub(super) struct PreviewTiles<K> {
     pub(super) link: Option<Link>,
     scope: Option<(u64, u64, String)>,
     sample: u64,
@@ -250,9 +312,27 @@ pub(super) struct CodeTiles {
     unsupported: bool,
     entries: HashMap<String, Entry>,
     jobs: [Option<Job>; PARALLEL],
+    source: PhantomData<K>,
 }
 
-impl CodeTiles {
+impl<K> Default for PreviewTiles<K> {
+    fn default() -> Self {
+        Self {
+            link: None,
+            scope: None,
+            sample: 0,
+            frame: 0,
+            completion_frame: 0,
+            waiting_for_slot: false,
+            unsupported: false,
+            entries: HashMap::new(),
+            jobs: [None, None],
+            source: PhantomData,
+        }
+    }
+}
+
+impl<K: Source> PreviewTiles<K> {
     pub(super) fn sync(&mut self, scope: Option<(u64, u64)>, sample: u64, scene: Option<&Scene>) {
         let scope = scope.zip(scene.and_then(|scene| scene.opening.as_deref()));
         if self
@@ -271,9 +351,7 @@ impl CodeTiles {
             if let Some(scene) = scene {
                 for object in scene.on_board() {
                     if let Some(entry) = self.entries.get_mut(&object.id)
-                        && object
-                            .code_source
-                            .is_some_and(|key| (object.rev, key) == entry.version)
+                        && K::key(object).is_some_and(|key| (object.rev, key) == entry.version)
                     {
                         entry.sample = sample;
                     }
@@ -312,7 +390,7 @@ impl CodeTiles {
         object: &BoardObject,
         layout: Layout,
     ) -> (Option<Div>, Option<Request>) {
-        if self.scope.is_none() || self.unsupported || object.code_source.is_none() {
+        if self.scope.is_none() || self.unsupported || K::key(object).is_none() {
             return (None, None);
         }
         let Some(entry) = self.entries.get_mut(&object.id) else {
@@ -326,7 +404,7 @@ impl CodeTiles {
         };
         let window = entry.windows[index].as_ref().unwrap();
         (
-            Some(paint(object, layout, window, entry.shown)),
+            Some(K::paint(object, layout, window, entry.shown)),
             start.map(|start| Request(Some(start))),
         )
     }
@@ -361,11 +439,16 @@ impl CodeTiles {
         let rev = object.rev;
         let id = object.id.clone();
         let entry = self.entries.entry(id.clone()).or_insert_with(|| {
-            Entry::new((rev, object.code_source.unwrap()), self.sample, self.frame)
+            Entry::new((rev, K::key(object).unwrap()), self.sample, self.frame)
         });
         let link = self.link.as_ref().unwrap().clone();
-        let board = scene.board.clone();
-        let opening = scene.opening.clone().unwrap();
+        let read = Read {
+            board: scene.board.clone(),
+            opening: scene.opening.clone().unwrap(),
+            id: id.clone(),
+            rev,
+            start: request.0,
+        };
         let (canceled, cancel) = channel::bounded::<()>(1);
         let (send, outcome) = channel::bounded(1);
         entry.slot = Some(slot);
@@ -374,53 +457,60 @@ impl CodeTiles {
             outcome: outcome.clone(),
         });
         cx.background_executor()
-            .spawn({
-                let id = id.clone();
-                async move {
-                    let request = CodeRequest {
-                        board: &board,
-                        opening: &opening,
-                        id: &id,
-                        rev,
-                        start: request.0,
-                    };
-                    let result = code_preview(&link, request, canceled.closed()).await;
-                    let _ = send.try_send(result);
-                }
+            .spawn(async move {
+                let result = K::read(link, read, canceled).await;
+                let _ = send.try_send(result);
             })
             .detach();
         cx.spawn_in(window, async move |this, cx| {
             let result = outcome.recv().await;
             let _ = this.update_in(cx, |viewer, window, cx| {
                 viewer.sync_previews(window);
-                let code = &mut viewer.code;
-                let mut repaint = code.waiting_for_slot;
-                if code.jobs[slot].take().unwrap().cancel.is_some() {
-                    let result = result.unwrap_or(Err(PreviewError::Invalid("code preview worker closed")));
-                    if matches!(&result, Err(PreviewError::Transport(TransportError::Server { code, message }))
-                        if matches!(code.as_str(), "unknown_method" | "unsupported")
-                            || (code == "invalid_params" && message == "unknown method code.preview"))
-                    {
-                        code.unsupported = true;
-                        repaint = true;
-                        code.entries.clear();
-                        for job in code.jobs.iter_mut().flatten() {
-                            job.cancel = None;
-                        }
-                    } else {
-                        let entry = code.entries.get_mut(&id).unwrap();
-                        entry.slot = None;
-                        repaint |= result.is_ok();
-                        entry.receive(result, Instant::now());
-                    }
-                }
-                if repaint && code.scope.is_some() {
-                    code.completion_frame = code.frame + 1;
+                if K::tiles(viewer).complete(slot, &id, result, Instant::now()) {
                     cx.notify();
                 }
             });
-        }).detach();
+        })
+        .detach();
         true
+    }
+
+    /// Takes a worker's outcome; true when the tiles need another frame.
+    pub(super) fn complete(
+        &mut self,
+        slot: usize,
+        id: &str,
+        result: Result<ResultCode, channel::RecvError>,
+        now: Instant,
+    ) -> bool {
+        let mut repaint = self.waiting_for_slot;
+        if self.jobs[slot].take().unwrap().cancel.is_some() {
+            let result = result.unwrap_or(Err(PreviewError::Invalid("preview worker closed")));
+            if matches!(&result, Err(PreviewError::Transport(TransportError::Server { code, message }))
+                if matches!(code.as_str(), "unknown_method" | "unsupported")
+                    || (code == "invalid_params"
+                        && message.strip_prefix("unknown method ") == Some(K::METHOD)))
+            {
+                // An older host: static previews until the board opens again, with no retries.
+                self.unsupported = true;
+                repaint = true;
+                self.entries.clear();
+                for job in self.jobs.iter_mut().flatten() {
+                    job.cancel = None;
+                }
+            } else {
+                let entry = self.entries.get_mut(id).unwrap();
+                entry.slot = None;
+                repaint |= result.is_ok();
+                entry.receive(result, now, K::PERMANENT);
+            }
+        }
+        if repaint && self.scope.is_some() {
+            // A completion can drain queued work, but cannot kick off another retry.
+            self.completion_frame = self.frame + 1;
+            return true;
+        }
+        false
     }
 
     pub(super) fn can_scroll(&self, id: &str, rev: u64, delta: f64, layout: Layout) -> bool {
@@ -467,7 +557,7 @@ impl CodeTiles {
         }
     }
 
-    pub(super) fn stop(&mut self) -> impl Future<Output = ()> + use<> {
+    pub(super) fn stop(&mut self) -> impl Future<Output = ()> + use<K> {
         let outcomes = self.jobs.each_mut().map(|job| {
             job.as_mut().map(|job| {
                 job.cancel = None;
@@ -483,6 +573,23 @@ impl CodeTiles {
 }
 
 pub(super) struct Request(Option<usize>);
+
+#[cfg(test)]
+impl<K: Source> PreviewTiles<K> {
+    /// Admits `object` with a worker in a free slot, as `start` does, without spawning it.
+    pub(super) fn pending(&mut self, object: &BoardObject) -> usize {
+        let slot = self.jobs.iter().position(Option::is_none).unwrap();
+        let (sample, frame) = (self.sample, self.frame);
+        let entry = self.entries.entry(object.id.clone()).or_insert_with(|| {
+            Entry::new((object.rev, K::key(object).unwrap()), sample, frame)
+        });
+        entry.slot = Some(slot);
+        let (_, cancel) = channel::bounded(1);
+        let (_, outcome) = channel::bounded(1);
+        self.jobs[slot] = Some(Job { cancel: Some(cancel), outcome });
+        slot
+    }
+}
 
 fn paint(object: &BoardObject, layout: Layout, window: &CodePreview, offset: f64) -> Div {
     let mut code = div()
@@ -594,7 +701,7 @@ mod tests {
     fn pending_adjacent_window_keeps_rows_at_the_boundary_and_then_catches_up() {
         let mut tile = Entry::new((1, 1), 1, 1);
         let now = Instant::now();
-        tile.receive(Ok(window(150)), now);
+        tile.receive(Ok(window(150)), now, CodeSource::PERMANENT);
         assert_eq!(tile.display(12, None), Some((0, None)));
         assert_eq!(tile.shown, 149.);
         tile.scroll(181.25, 12);
@@ -604,7 +711,7 @@ mod tests {
         assert_eq!(tile.display(12, None), Some((0, None)));
         assert_eq!(tile.shown, 337.);
         tile.slot = None;
-        tile.receive(Ok(window(requested)), now);
+        tile.receive(Ok(window(requested)), now, CodeSource::PERMANENT);
         assert_eq!(tile.display(12, None), Some((0, None)));
         assert_eq!(tile.shown, 350.5);
         tile.scroll(-100., 12);
@@ -616,7 +723,7 @@ mod tests {
     fn fresh_scroll_at_an_edge_can_hand_back_to_canvas() {
         let mut tile = Entry::new((1, 1), 1, 1);
         let now = Instant::now();
-        tile.receive(Ok(window(1)), now);
+        tile.receive(Ok(window(1)), now, CodeSource::PERMANENT);
         tile.target = Some(0.);
         assert_eq!(tile.next_offset(-4., 12), None);
         assert_eq!(tile.next_offset(4., 12), Some(4.));
@@ -630,6 +737,7 @@ mod tests {
                 truncated: false,
             }),
             now,
+            CodeSource::PERMANENT,
         );
         tile.display(12, None);
         assert_eq!(tile.next_offset(4., 12), None);
@@ -648,7 +756,7 @@ mod tests {
         let now = Instant::now();
         for code in ["not_found", "refused"] {
             let mut tile = Entry::new((1, 1), 1, 1);
-            tile.receive(server_failure(code), now);
+            tile.receive(server_failure(code), now, CodeSource::PERMANENT);
             assert_eq!(tile.display(12, Some(now + RETRY_MAX)), None);
             assert!(!tile.can_request(Some(now + RETRY_MAX)));
         }
@@ -658,9 +766,9 @@ mod tests {
     fn transient_failures_keep_displayed_rows_and_retry_only_on_observation() {
         let now = Instant::now();
         let mut tile = Entry::new((1, 1), 1, 1);
-        tile.receive(Ok(window(1)), now);
+        tile.receive(Ok(window(1)), now, CodeSource::PERMANENT);
         tile.display(12, None);
-        tile.receive(Ok(window(150)), now);
+        tile.receive(Ok(window(150)), now, CodeSource::PERMANENT);
         tile.display(12, None);
         assert!(tile.scroll(260., 12));
         let requested = tile.display(12, None).unwrap().1.unwrap();
@@ -680,7 +788,7 @@ mod tests {
             (Err(PreviewError::Invalid("invalid preview")), RETRY_MAX),
             (server_failure("internal"), RETRY_MAX),
         ] {
-            tile.receive(result, failed);
+            tile.receive(result, failed, CodeSource::PERMANENT);
             let due = failed + delay;
             assert_eq!(tile.display(12, None), Some((0, None)));
             assert_eq!(
@@ -691,7 +799,7 @@ mod tests {
             assert_eq!(tile.display(12, Some(due)), Some((0, Some(requested))));
             failed = due;
         }
-        tile.receive(Ok(window(requested)), failed);
+        tile.receive(Ok(window(requested)), failed, CodeSource::PERMANENT);
         assert_eq!(tile.display(12, None), Some((0, None)));
         assert_eq!(tile.shown, 409.);
     }
@@ -712,7 +820,7 @@ mod tests {
             highlight: None,
             binary: false,
             truncated: true,
-        }), Instant::now());
+        }), Instant::now(), CodeSource::PERMANENT);
         tile.display(layout.count, None);
         code.entries.insert("tile".into(), tile);
 

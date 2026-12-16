@@ -2069,7 +2069,9 @@ fn an_answer_to_a_listed_board_never_goes_without_the_hosts_opening() {
 #[cfg(feature = "viewer")]
 mod previews {
     use super::*;
-    use easl_desktop::{PreviewError, Relay, image_preview, note_preview};
+    use easl_desktop::{
+        ChangesRequest, CodePreview, PreviewError, Relay, changes_preview, image_preview, note_preview,
+    };
     use gpui::RenderImage;
     use image::{
         ExtendedColorType, ImageEncoder, Rgb, RgbImage, Rgba, RgbaImage,
@@ -2147,6 +2149,8 @@ mod previews {
                 .current_dir(&dir.0)
                 .env_clear()
                 .env("HOME", &home)
+                // Changes previews run git.
+                .env("PATH", env::var_os("PATH").unwrap_or_default())
                 .env("TMPDIR", &dir.0)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -2807,6 +2811,258 @@ with socket.socket(socket.AF_UNIX) as stream:
                     .unwrap_or_else(|err| panic!("{err}"))
                     .is_none()
             );
+            drop(updates);
+            worker.await.unwrap();
+        });
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let status = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=main"])
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("run git");
+        assert!(status.success(), "git {args:?}");
+    }
+
+    fn changes(
+        link: &Link,
+        board: &str,
+        opening: &str,
+        id: &str,
+        rev: u64,
+        start: Option<usize>,
+    ) -> impl Future<Output = Result<CodePreview, PreviewError>> {
+        let (link, board, opening, id) = (link.clone(), board.to_owned(), opening.to_owned(), id.to_owned());
+        async move {
+            let request = ChangesRequest { board: &board, opening: &opening, id: &id, rev, start };
+            changes_preview(&link, request, pending()).await
+        }
+    }
+
+    fn server_error(reply: Result<CodePreview, PreviewError>, expected: &str) -> String {
+        match reply {
+            Err(PreviewError::Transport(TransportError::Server { code, message })) => {
+                assert_eq!(code, expected, "{message}");
+                message
+            }
+            Err(err) => panic!("expected {expected}, got {err}"),
+            Ok(_) => panic!("expected {expected}, got a diff"),
+        }
+    }
+
+    #[test]
+    fn real_daemon_changes_preview_reads_a_bounded_git_diff_over_socket_and_custom_relay() {
+        let daemon = Daemon::start();
+        let root = daemon.dir.0.join("repo");
+        fs::create_dir(&root).unwrap();
+        let numbered = |edited: bool| {
+            (1..=400)
+                .map(|n| if edited && n % 10 == 0 { format!("changed {n}\n") } else { format!("line {n}\n") })
+                .collect::<String>()
+        };
+        fs::write(root.join("tracked.txt"), numbered(false)).unwrap();
+        fs::write(root.join("huge.txt"), "").unwrap();
+        git(&root, &["init", "-q"]);
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-q", "-m", "base"]);
+        fs::write(root.join("tracked.txt"), numbered(true)).unwrap();
+        let script = r#"import socket, sys
+with socket.socket(socket.AF_UNIX) as stream:
+    stream.connect(sys.argv[1])
+    stream.sendall(sys.stdin.buffer.readline())
+    sys.stdout.buffer.write(stream.makefile("rb").readline())
+"#;
+        let socket = daemon.socket.to_str().unwrap();
+        assert!(!socket.contains('\''));
+        let relay = Relay::command(&format!("python3 -c '{script}' '{socket}'")).unwrap();
+        let links = [Link::Socket(daemon.socket.clone()), Link::Relay(relay)];
+
+        within_deadline(async {
+            let opened = daemon.rpc("board.open", json!({"root": root})).await;
+            let board = opened["board"].as_str().unwrap();
+            let opening = daemon.rpc("board.get", json!({"board": board})).await["opening"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let create = |paths: Value| {
+                daemon.rpc(
+                    "object.create",
+                    json!({"board": board, "type": "changes", "props": {"paths": paths},
+                        "frame": {"x": 0, "y": 0, "w": 400, "h": 300}, "overlap": "allow"}),
+                )
+            };
+            let tracked = create(json!(["tracked.txt"])).await;
+            let id = tracked["object"]["id"].as_str().unwrap();
+            let rev = tracked["object"]["rev"].as_u64().unwrap();
+            for link in &links {
+                let diff = changes(link, board, &opening, id, rev, None).await.unwrap();
+                assert_eq!((diff.start, diff.truncated, diff.highlight), (1, false, None));
+                // 40 one-line edits, each a hunk of 3 + 2 + 3 rows and its header, after 4 file rows;
+                // the last edit is the file's last line, with no context after it.
+                assert_eq!(diff.total, 4 + 40 * 9 - 3, "{:?}", &diff.lines[..8]);
+                assert_eq!(diff.lines.len(), 200);
+                assert_eq!(&*diff.lines[0], "diff --git a/tracked.txt b/tracked.txt");
+                assert_eq!(&*diff.lines[2], "--- a/tracked.txt");
+                assert_eq!(&*diff.lines[3], "+++ b/tracked.txt");
+                assert!(diff.lines[4].starts_with("@@ -7,7 +7,7 @@"), "{}", diff.lines[4]);
+                assert_eq!(&*diff.lines[8], "-line 10");
+                assert_eq!(&*diff.lines[9], "+changed 10");
+                let tail = changes(link, board, &opening, id, rev, Some(300)).await.unwrap();
+                assert_eq!((tail.start, tail.lines.len()), (300, 62));
+                assert_eq!(&*tail.lines[61], "+changed 400");
+                let past = changes(link, board, &opening, id, rev, Some(9_000)).await.unwrap();
+                assert_eq!((past.start, past.lines.len()), (361, 1));
+            }
+
+            // A diff past the daemon's byte cap ends on a whole line, marked truncated.
+            fs::write(root.join("huge.txt"), format!("{}\n", "y".repeat(255)).repeat(6000)).unwrap();
+            let huge = create(json!(["huge.txt"])).await;
+            let (huge_id, huge_rev) = (huge["object"]["id"].as_str().unwrap(), huge["object"]["rev"].as_u64().unwrap());
+            let capped = changes(&links[0], board, &opening, huge_id, huge_rev, Some(1_000_000)).await.unwrap();
+            assert!(capped.truncated && capped.total < 6000 && capped.total > 3000, "{}", capped.total);
+            assert!(capped.lines.iter().all(|line| line.starts_with('+') || line.starts_with('\\')));
+
+            // A newer revision or another opening is a conflict, never another tile's diff.
+            let updated = daemon
+                .rpc(
+                    "object.update",
+                    json!({"board": board, "opening": opening, "id": id, "rev": rev,
+                        "props": {"paths": ["tracked.txt", "huge.txt"]}}),
+                )
+                .await;
+            let new_rev = updated["object"]["rev"].as_u64().unwrap();
+            for link in &links {
+                server_error(changes(link, board, &opening, id, rev, None).await, "conflict");
+                server_error(changes(link, board, "old-opening", id, new_rev, None).await, "conflict");
+                let both = changes(link, board, &opening, id, new_rev, None).await.unwrap();
+                assert!(both.truncated && &*both.lines[0] == "diff --git a/huge.txt b/huge.txt");
+            }
+
+            // A path outside the repository is refused, and a note is not a changes tile.
+            let outside = create(json!(["../elsewhere"])).await;
+            let (outside_id, outside_rev) =
+                (outside["object"]["id"].as_str().unwrap(), outside["object"]["rev"].as_u64().unwrap());
+            server_error(changes(&links[0], board, &opening, outside_id, outside_rev, None).await, "refused");
+            let note = daemon
+                .rpc(
+                    "object.create",
+                    json!({"board": board, "type": "note", "props": {"markdown": "not a diff"},
+                        "frame": {"x": 500, "y": 0, "w": 200, "h": 100}, "overlap": "allow"}),
+                )
+                .await;
+            let (note_id, note_rev) = (note["object"]["id"].as_str().unwrap(), note["object"]["rev"].as_u64().unwrap());
+            server_error(changes(&links[0], board, &opening, note_id, note_rev, None).await, "invalid_params");
+        });
+    }
+
+    #[test]
+    fn a_changes_preview_rejects_another_tile_opening_revision_or_window() {
+        let (_dir, path, listener) = listen();
+        let link = Link::Socket(path);
+        let row = |line: &str| json!([line]);
+        within_deadline(async {
+            for (id, opening, rev, total, offset, lines) in [
+                ("obj_other", "opening", 7, 1, 0, row("+a")),
+                ("obj_changes", "other", 7, 1, 0, row("+a")),
+                ("obj_changes", "opening", 8, 1, 0, row("+a")),
+                ("obj_changes", "opening", 7, 2, 0, row("+a")),
+                ("obj_changes", "opening", 7, 1, 1, row("+a")),
+                ("obj_changes", "opening", 7, 1, 0, row("+a\nb")),
+                ("obj_changes", "opening", 7, 1, 0, json!(["x".repeat(513)])),
+            ] {
+                let client = changes(&link, BOARD, "opening", "obj_changes", 7, None);
+                let server = async {
+                    let mut peer = Peer(BufReader::new(listener.accept().await.unwrap().0));
+                    let request = peer.read().await;
+                    assert_eq!(request["method"], "changes.preview");
+                    assert_eq!(
+                        request["params"],
+                        json!({"board": BOARD, "opening": "opening", "id": "obj_changes", "rev": 7,
+                            "offset": 0, "limit": 200})
+                    );
+                    peer.send(json!({"id": request["id"], "ok": true, "result": {
+                        "id": id, "opening": opening, "rev": rev, "totalLines": total, "offset": offset,
+                        "lines": lines, "truncated": false,
+                    }}))
+                    .await;
+                };
+                let (reply, ()) = future::zip(client, server).await;
+                assert!(matches!(reply, Err(PreviewError::Invalid(_))), "{id} {opening} {rev} {total} {offset}");
+            }
+        });
+    }
+
+    #[test]
+    fn an_older_host_refuses_changes_preview_by_name_and_an_oversized_reply_is_dropped() {
+        let (_dir, path, listener) = listen();
+        let link = Link::Socket(path);
+        within_deadline(async {
+            let client = changes(&link, BOARD, "opening", "obj_changes", 7, Some(201));
+            let server = async {
+                let mut peer = Peer(BufReader::new(listener.accept().await.unwrap().0));
+                let request = peer.read().await;
+                assert_eq!(request["params"]["offset"], 200);
+                peer.send(json!({"id": request["id"], "ok": false, "error": {
+                    "code": "invalid_params", "message": "unknown method changes.preview"
+                }}))
+                .await;
+            };
+            let (reply, ()) = future::zip(client, server).await;
+            assert_eq!(server_error(reply, "invalid_params"), "unknown method changes.preview");
+
+            let client = changes(&link, BOARD, "opening", "obj_changes", 7, None);
+            let server = async {
+                let mut peer = Peer(BufReader::new(listener.accept().await.unwrap().0));
+                peer.read().await;
+                let chunk = [b' '; 8192];
+                let stream = peer.0.get_mut();
+                // Past 200 rows of 512 scalars, each escaped as six bytes.
+                for _ in 0..(200 * 512 * 6 / 8192 + 4) {
+                    stream.write_all(&chunk).await.unwrap();
+                }
+                stream.write_all(b"\n").await.unwrap();
+            };
+            let (reply, ()) = future::zip(client, server).await;
+            assert!(matches!(reply, Err(PreviewError::Transport(TransportError::ReplyTooLarge))));
+        });
+    }
+
+    #[test]
+    fn cancelling_a_changes_preview_closes_its_connection_and_board_updates_keep_flowing() {
+        let (_dir, path, listener) = listen();
+        within_deadline(async {
+            let (mut board, updates, worker) = follow(&listener, &path).await;
+            board.subscribe().await;
+            board.expect_get().await;
+            board.snapshot(BOARD, 1, false).await;
+            assert_eq!(next_scene(&updates).await.revision, 1);
+
+            let (cancel, stopped) = smol::channel::bounded(1);
+            let link = Link::Socket(path.clone());
+            let request = smol::spawn(async move {
+                let request = ChangesRequest { board: BOARD, opening: "opening", id: "obj_changes", rev: 1, start: None };
+                changes_preview(&link, request, async move { stopped.recv().await.unwrap() }).await
+            });
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut diff = Peer(BufReader::new(stream));
+            assert_eq!(diff.read().await["method"], "changes.preview");
+
+            // The board link reads on while the diff is pending.
+            board.event("object.updated", BOARD).await;
+            board.expect_get().await;
+            board.snapshot(BOARD, 2, false).await;
+            assert_eq!(next_scene(&updates).await.revision, 2);
+
+            cancel.send(()).await.unwrap();
+            assert!(diff.0.fill_buf().await.unwrap().is_empty(), "cancel closes the preview connection");
+            // The tile has already dropped the job; nothing of the reply is kept.
+            assert!(request.await.is_err());
             drop(updates);
             worker.await.unwrap();
         });

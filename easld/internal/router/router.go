@@ -141,6 +141,9 @@ type Router struct {
 	codePreviewSlots chan struct{}
 	readCodePreview  func(context.Context, map[string]any, string, int, int) (api.CodePreview, error)
 
+	changesPreviewSlots chan struct{}
+	readChangesPreview  func(context.Context, map[string]any, string, int, int) (api.ChangesPreview, error)
+
 	pendingPrompts map[string]time.Time
 	promptEpoch    string
 	promptReceipts map[string]*promptReceipt
@@ -214,6 +217,8 @@ func New(reg *board.Registry) *Router {
 	r.readPreview = measure.BoardImagePreview
 	r.codePreviewSlots = make(chan struct{}, 2)
 	r.readCodePreview = measure.ReadCodePreview
+	r.changesPreviewSlots = make(chan struct{}, 2)
+	r.readChangesPreview = measure.ReadChangesPreview
 	r.promptEpoch = newPromptEpoch()
 	r.stopping, r.stop = context.WithCancel(context.Background())
 	r.promptReceipts = make(map[string]*promptReceipt)
@@ -289,6 +294,9 @@ func (r *Router) HandleConn(req any, c Conn) any {
 	if read, ok := reply.(codePreviewRead); ok {
 		return r.replyCodePreview(c, read)
 	}
+	if read, ok := reply.(changesPreviewRead); ok {
+		return r.replyChangesPreview(c, read)
+	}
 	return reply
 }
 
@@ -336,6 +344,10 @@ func (r *Router) handle(req any, c Conn, blankFrom bool) any {
 		return read
 	}
 	if read, ok := result.(codePreviewRead); ok {
+		read.requestID = id
+		return read
+	}
+	if read, ok := result.(changesPreviewRead); ok {
 		read.requestID = id
 		return read
 	}

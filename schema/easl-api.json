@@ -73,6 +73,20 @@
       },
       "additionalProperties": false
     },
+    "ChangesPreview": {
+      "type": "object", "required": ["id", "opening", "rev", "totalLines", "offset", "lines", "truncated"],
+      "properties": {
+        "id": { "$ref": "#/definitions/Id" },
+        "opening": { "type": "string", "minLength": 1 },
+        "rev": { "type": "integer", "minimum": 1 },
+        "totalLines": { "type": "integer", "minimum": 0, "description": "Number of complete lines in the bounded unified diff." },
+        "offset": { "type": "integer", "minimum": 0, "description": "Zero-based first returned line, or 0 when empty." },
+        "lines": { "type": "array", "maxItems": 400, "items": { "type": "string", "maxLength": 512 }, "description": "Diff lines without terminators, decoded as UTF-8 with replacement. Tabs are preserved and NULs are replaced." },
+        "truncated": { "type": "boolean", "description": "The diff exceeds the scan limit of 1048576 bytes, 50000 lines, or 64 untracked files. Windowing alone does not set this flag." },
+        "truncatedLine": { "type": "boolean", "description": "At least one returned line was shortened." }
+      },
+      "additionalProperties": false
+    },
     "ViewerId": { "type": "string", "pattern": "^vw_[A-Za-z0-9_-]{8,64}$", "description": "A remote window's in-memory identity, retained across reconnects and scoped to that window's edits and composer returns." },
     "RemoteUpdateSession": {
       "type": "object",
@@ -1295,6 +1309,23 @@
         "additionalProperties": false
       },
       "result": { "$ref": "#/definitions/CodePreview" }
+    },
+    "changes.preview": {
+      "description": "Read a bounded unified diff for a changes tile on easld, confined to the board's Git repository and its worktrees. Includes untracked files in a worktree review. Optional opening and rev guard the snapshot used for the read; mismatches return conflict. Opening requires an explicit board, as does an ID present on more than one open board. Offsets past the scanned diff clamp to its last line, or to zero if empty.",
+      "unfilled": ["board"],
+      "params": {
+        "type": "object", "required": ["id"],
+        "properties": {
+          "id": { "$ref": "#/definitions/Id" },
+          "board": { "$ref": "#/definitions/Id" },
+          "opening": { "type": "string", "minLength": 1 },
+          "rev": { "type": "integer", "minimum": 1 },
+          "offset": { "type": "integer", "minimum": 0, "default": 0 },
+          "limit": { "type": "integer", "minimum": 1, "maximum": 400, "default": 200 }
+        },
+        "additionalProperties": false
+      },
+      "result": { "$ref": "#/definitions/ChangesPreview" }
     },
     "surface.stream": {
       "description": "Open a connection-owned stream of the existing browser WKWebView, not a new page. Requires events.subscribe for surface.frame and the tile's canonical board on this same connection. Starts with outstanding frame 0. No frame event precedes surface.ack frame 0. At most one logical frame is outstanding and credits never accumulate. Acknowledge only after complete decoding and presentation. JPEG is the default. Explicit PNG remains lossless. Explicit h264 negotiates adaptive JPEG or predicted ESV1 motion with a bounded sharp H264 reference. Refresh uses ordered 16 KiB chunks with one outstanding chunk, and surface.progress never grants decode credit. Input may supersede only refresh. The next frame declares its canceled range and independently resets prediction. New video sessions, resizes, and motion resumption after sharp prediction require a keyframe. Reopen after an undeclared sequence gap or decoding failure. Easld pins the stream to the exact drawingMachine attachment and forwards image bytes unchanged to the owning viewer. Private-event hearing is captured at open. Reopen to use subscriptions added later. Drawing changes, board or tile closure, and either endpoint disconnect end the relay without replay.",

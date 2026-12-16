@@ -12,6 +12,9 @@ use std::{
 const PARALLEL: usize = 2;
 // Each entry's bounded document and width layout fit within 448 KiB.
 const CACHE_ENTRIES: usize = 32;
+// Notes listed whole (at most 400 scalars) lay out in a few KiB each. They keep their own bound,
+// so they never take or evict an entry a long note's full text needs.
+const SHORT_ENTRIES: usize = 64;
 const RETRY_INITIAL: Duration = Duration::from_millis(250);
 const RETRY_MAX: Duration = Duration::from_secs(4);
 
@@ -72,6 +75,8 @@ enum Read {
 
 struct Entry {
     rev: u64,
+    /// Listed cut short, so it reads its full text.
+    long: bool,
     sample: u64,
     seen: u64,
     content: Option<Content>,
@@ -91,6 +96,7 @@ impl Entry {
     fn new(object: &BoardObject, sample: u64, seen: u64) -> Self {
         Self {
             rev: object.rev,
+            long: object.listed_start(),
             sample,
             seen,
             content: None,
@@ -207,6 +213,10 @@ impl NoteTiles {
                         if let Some(slot) = entry.cancel() {
                             self.jobs[slot].as_mut().unwrap().cancel = None;
                         }
+                        if entry.long != object.listed_start() {
+                            // Readmitted under the other kind's bound.
+                            continue;
+                        }
                         *entry = Entry { offset: entry.offset, ..Entry::new(object, sample, entry.seen) };
                     }
                     entry.sample = sample;
@@ -245,13 +255,14 @@ impl NoteTiles {
             entry.seen = self.frame;
             return Some(entry);
         }
-        if self.entries.len() == CACHE_ENTRIES {
-            let oldest = self.entries.values()
-                .filter(|entry| entry.seen != self.frame && !matches!(entry.read, Read::Pending { .. }))
-                .map(|entry| entry.seen).min()?;
-            self.entries.extract_if(|_, entry| {
-                entry.seen == oldest && !matches!(entry.read, Read::Pending { .. })
-            }).next();
+        let long = object.listed_start();
+        let bound = if long { CACHE_ENTRIES } else { SHORT_ENTRIES };
+        if self.entries.values().filter(|entry| entry.long == long).count() >= bound {
+            let evictable = |entry: &Entry| {
+                entry.long == long && entry.seen != self.frame && !matches!(entry.read, Read::Pending { .. })
+            };
+            let oldest = self.entries.values().filter(|entry| evictable(entry)).map(|entry| entry.seen).min()?;
+            self.entries.extract_if(|_, entry| evictable(entry) && entry.seen == oldest).next();
         }
         let entry = self.entries.entry(object.id.clone()).or_insert_with(|| {
             Entry::new(object, self.sample, self.frame)
@@ -444,6 +455,48 @@ mod tests {
         assert_eq!(tiles.entries.len(), CACHE_ENTRIES);
         tiles.begin(&board, |object| object.id == first.id);
         assert!(tiles.observe(first, bounds).1);
+    }
+
+    #[test]
+    fn short_notes_neither_crowd_out_nor_evict_long_notes() {
+        let long = format!("{}…", "short line\n".repeat(36) + "line");
+        let short = "A short note.";
+        let notes = (0..CACHE_ENTRIES + SHORT_ENTRIES + 3).map(|i| json!({
+            "id": format!("obj_{i:03}"), "type": "note", "rev": 1, "z": i,
+            "frame": {"x": 0, "y": 0, "w": 190, "h": 90},
+            "props": {"markdown": if i < SHORT_ENTRIES + 1 { short } else { long.as_str() }},
+        })).collect::<Vec<_>>();
+        let snapshot = json!({"board": "brd_test", "root": "/test", "opening": "one", "revision": 1, "objects": notes});
+        let board = Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap());
+        let (shorts, longs) = board.objects.split_at(SHORT_ENTRIES + 1);
+        let bounds = layout(190., 90.);
+        let mut tiles = NoteTiles::default();
+        tiles.sync(1, 1, Some(&board));
+
+        // More visible short notes than their bound, then a long one: it still reads.
+        tiles.begin(&board, |_| true);
+        for object in shorts {
+            assert!(!tiles.observe(object, bounds).1, "short notes never read");
+        }
+        assert!(tiles.observe(&longs[0], bounds).1, "a visible long note reads past visible short ones");
+        let _send = pending(&mut tiles, &longs[0].id);
+        let full = Content::new(&"full line after the listing\n".repeat(95), bounds.width);
+        assert!(tiles.complete(0, &longs[0].id, Ok(Ok(full)), Instant::now()));
+        let count = |tiles: &NoteTiles, long| tiles.entries.values().filter(|entry| entry.long == long).count();
+        assert_eq!((count(&tiles, false), count(&tiles, true)), (SHORT_ENTRIES, 1));
+
+        // Fill the long bound with offscreen entries; short notes then cannot evict them.
+        tiles.begin(&board, |object| longs.iter().any(|long| long.id == object.id));
+        for object in &longs[1..CACHE_ENTRIES] {
+            assert!(tiles.observe(object, bounds).1);
+        }
+        assert_eq!(count(&tiles, true), CACHE_ENTRIES);
+        tiles.begin(&board, |object| shorts.iter().any(|short| short.id == object.id));
+        for object in shorts {
+            tiles.observe(object, bounds);
+        }
+        assert_eq!((count(&tiles, false), count(&tiles, true)), (SHORT_ENTRIES, CACHE_ENTRIES));
+        assert!(tiles.entries[&longs[0].id].content.as_ref().unwrap().rows.len() > 40, "fetched text survives");
     }
 
     #[test]

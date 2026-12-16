@@ -15,6 +15,8 @@ use crate::{Launch, Source};
 use x11rb::errors::ConnectionError;
 #[path = "canvas_edit.rs"]
 mod canvas_edit;
+#[path = "changes_tiles.rs"]
+mod changes_tiles;
 #[path = "code_tiles.rs"]
 mod code_tiles;
 #[path = "connect.rs"]
@@ -39,6 +41,7 @@ use canvas_edit::{
     Draft as DrawingDraft, Drag, DrawGesture, Edits, Gesture, GroupCommand, Handle, Pointer,
     Replay, Selection, ShapeTool, Tool, movable, resizable,
 };
+use changes_tiles::ChangesTiles;
 use code_tiles::{CodeTiles, Layout as CodeLayout};
 use connect::Connection;
 use easl_desktop::{
@@ -107,6 +110,7 @@ pub(crate) struct Viewer {
     terminals: Terminals,
     images: Images,
     code: CodeTiles,
+    changes: ChangesTiles,
     notes: NoteTiles,
     target: BoardTarget,
     connection: Connection,
@@ -233,6 +237,7 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
             terminals: Terminals::default(),
             images: Images::default(),
             code: CodeTiles::default(),
+            changes: ChangesTiles::default(),
             notes: NoteTiles::default(),
             target: BoardTarget::Discover,
             connection: Connection::new(
@@ -967,14 +972,12 @@ fn card(
                         .text_size(px(13.))
                         .font_weight(gpui::FontWeight::MEDIUM),
                 )
-                .children(terminal.as_ref().and_then(terminal_view::Card::label).map(|label| {
-                    div()
-                        .ml_auto()
-                        .pl_2()
-                        .text_size(px(11.))
-                        .text_color(rgb(if typing { FOCUS_RING } else { MUTED }))
-                        .child(label)
-                }))
+                .children(
+                    terminal
+                        .as_ref()
+                        .and_then(terminal_view::Card::label)
+                        .map(|label| terminal_label(label, typing)),
+                )
         });
         if !group && frame.h >= PREVIEW_HEIGHT {
             card = if let Some(content) = terminal.as_ref().and_then(terminal_view::Card::content) {
@@ -1006,6 +1009,18 @@ fn card(
         );
     }
     card
+}
+
+/// A terminal's status beside its title. Both ellipsize, so a long one on a narrow tile, such as
+/// `↑ 10000 · Typing`, leaves the title room.
+fn terminal_label(label: gpui::SharedString, typing: bool) -> Div {
+    div()
+        .ml_auto()
+        .pl_2()
+        .truncate()
+        .text_size(px(11.))
+        .text_color(rgb(if typing { FOCUS_RING } else { MUTED }))
+        .child(label)
 }
 
 fn image_body(frame: Frame) -> Frame {
@@ -1898,6 +1913,7 @@ impl Viewer {
         self.terminals.set_link(&link, cx);
         self.images.link = Some(link.clone());
         self.code.link = Some(link.clone());
+        self.changes.link = Some(link.clone());
         self.notes.link = Some(link.clone());
         if let Some(follower) = &mut self.live {
             follower.set_link(link);
@@ -2025,6 +2041,7 @@ impl Viewer {
         self.answers = None;
         let images = self.images.stop();
         let code = self.code.stop();
+        let changes = self.changes.stop();
         let notes = self.notes.stop();
         let terminals = self.terminals.stop();
         let stopped = self.live.take().map(|live| live.stopped());
@@ -2036,6 +2053,7 @@ impl Viewer {
             terminals.await;
             images.await;
             code.await;
+            changes.await;
             notes.await;
             clipboard.await;
         }
@@ -2055,6 +2073,7 @@ impl Viewer {
             let _ = window.drop_image(image);
         });
         self.code.sync(scope, self.generation, scene);
+        self.changes.sync(scope, self.generation, scene);
         self.sync_note_previews();
     }
 
@@ -2785,12 +2804,16 @@ impl Viewer {
         Drag::cancel_canvas(&mut self.drag).is_some()
     }
 
-    fn object_at(
-        scene: &Scene,
+    /// The object at `point` where the viewer draws it: moved by `preview`, a move commit's
+    /// gesture until the host's snapshot has it.
+    fn object_at<'a>(
+        scene: &'a Scene,
         camera: Camera,
         hit: CanvasHit,
+        preview: Option<&Gesture>,
         point: [f64; 2],
-    ) -> Option<&BoardObject> {
+    ) -> Option<&'a BoardObject> {
+        let shown = |object: &BoardObject, frame| preview.map_or(frame, |moved| moved.shown(object, frame));
         scene
             .objects
             .iter()
@@ -2806,7 +2829,7 @@ impl Viewer {
                 let Some(frame) = object.drawable_frame() else {
                     return false;
                 };
-                let frame = camera.screen_frame(frame);
+                let frame = camera.screen_frame(shown(object, frame));
                 let zoom = camera.zoom();
                 in_card(frame, group, zoom, point)
                     && (!group || point[1] < frame.y + GROUP_HEADER * zoom)
@@ -2819,7 +2842,7 @@ impl Viewer {
                     if object.kind != Kind::Shape || !movable(object) {
                         return false;
                     }
-                    let frame = camera.screen_frame(object.frame);
+                    let frame = camera.screen_frame(shown(object, object.frame));
                     if !frame.contains(point) {
                         return false;
                     }
@@ -2932,7 +2955,7 @@ impl Viewer {
             Tool::Select => {}
             Tool::Move => {
                 let scene = scene?;
-                let object = Self::object_at(scene, self.camera, CanvasHit::Move, position)?;
+                let object = Self::object_at(scene, self.camera, CanvasHit::Move, None, position)?;
                 return movable(object)
                     .then(|| Drag::Object(Gesture::new(scene, object, position, zoom, None)));
             }
@@ -2941,7 +2964,7 @@ impl Viewer {
                 return Some(Drag::Draw(DrawGesture::shape(kind, position)));
             }
             Tool::Arrow => {
-                let object = Self::object_at(scene?, self.camera, CanvasHit::Bind, position);
+                let object = Self::object_at(scene?, self.camera, CanvasHit::Bind, None, position);
                 return Some(Drag::Draw(DrawGesture::arrow(position, object)));
             }
         }
@@ -2966,6 +2989,7 @@ impl Viewer {
             CanvasHit::Select {
                 shapes: editable.is_some(),
             },
+            self.edits.preview(),
             position,
         );
         if shift {
@@ -3013,7 +3037,7 @@ impl Viewer {
         gesture.draft(self.camera, scene, |point| {
             viewport
                 .contains(point)
-                .then(|| Self::object_at(scene, self.camera, CanvasHit::Bind, point))
+                .then(|| Self::object_at(scene, self.camera, CanvasHit::Bind, None, point))
                 .flatten()
         })
     }
@@ -3195,9 +3219,11 @@ impl Viewer {
         let paints = paints_in(self.camera, viewport);
         let can_fetch = self.images.begin();
         self.code.begin();
+        self.changes.begin();
         let scale = window.scale_factor();
         let mut previews = Vec::new();
         let mut sources = Vec::new();
+        let mut diffs = Vec::new();
         let mut notes = Vec::new();
         let mut in_view = 0;
         let mut selected = None;
@@ -3297,6 +3323,16 @@ impl Viewer {
                     sources.push((object, wanted));
                 }
             }
+            if object.kind == Kind::Changes
+                && let Some(layout) = CodeLayout::new(object, frame, zoom)
+                && viewport.intersects(layout.rows)
+            {
+                let (body, wanted) = self.changes.observe(object, layout);
+                content = body;
+                if let Some(wanted) = wanted {
+                    diffs.push((object, wanted));
+                }
+            }
             if object.kind == Kind::Note
                 && let Some(layout) = NoteLayout::new(frame, zoom)
                 && viewport.intersects(layout.rows)
@@ -3322,6 +3358,12 @@ impl Viewer {
         self.code.cancel_hidden();
         for (object, request) in sources.into_iter().rev() {
             if !self.code.start(board, object, request, window, cx) {
+                break;
+            }
+        }
+        self.changes.cancel_hidden();
+        for (object, request) in diffs.into_iter().rev() {
+            if !self.changes.start(board, object, request, window, cx) {
                 break;
             }
         }
@@ -3775,6 +3817,41 @@ mod tests {
 
     use easl_desktop::BoardSnapshot;
     use serde_json::json;
+
+    #[test]
+    fn a_pending_move_commit_hit_tests_tiles_where_they_are_drawn() {
+        let snapshot = json!({
+            "board": "brd_edit", "root": "/edit", "revision": 1,
+            "objects": [{
+                "id": "obj_note", "type": "note", "rev": 1, "z": 0,
+                "frame": {"x": 0, "y": 0, "w": 200, "h": 120}, "props": {"markdown": "Moved"},
+            }],
+        });
+        let scene = Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap());
+        let camera = Camera::default();
+        let hit = CanvasHit::Select { shapes: false };
+        let mut gesture = Gesture::new(&scene, &scene.objects[0], [100., 60.], 1., None);
+        gesture.motion([500., 60.]);
+        let mut edits = Edits::default();
+        edits.frame(1, gesture).unwrap();
+        let moved = edits.preview();
+        assert!(moved.is_some(), "the commit keeps its preview until the host's snapshot");
+        let at = |preview, point| Viewer::object_at(&scene, camera, hit, preview, point).map(|o| o.id.as_str());
+        // Drawn at x 400..600 while the move commits: hit there, not at the old place.
+        assert_eq!(at(moved, [500., 60.]), Some("obj_note"));
+        assert_eq!(at(moved, [100., 60.]), None);
+        // Without a pending commit, the snapshot frame.
+        assert_eq!(at(None, [100., 60.]), Some("obj_note"));
+        assert_eq!(at(None, [500., 60.]), None);
+    }
+
+    #[test]
+    fn a_terminal_status_label_ellipsizes_beside_the_title() {
+        let mut label = terminal_label("↑ 10000 · Typing".into(), false);
+        let style = label.style();
+        assert_eq!(style.text.white_space, Some(gpui::WhiteSpace::Nowrap));
+        assert!(matches!(style.text.text_overflow, Some(gpui::TextOverflow::Truncate(_))));
+    }
 
     #[test]
     fn marquee_starts_at_four_pixels_and_selects_intersections_only_inside_the_canvas() {
