@@ -95,7 +95,8 @@ impl Relay {
             [
                 "-o", "StrictHostKeyChecking=yes", "-o", "ClearAllForwardings=yes",
                 "-o", "ForwardAgent=no", "-o", "ForwardX11=no", "-o", "ForwardX11Trusted=no",
-                "-o", "ForkAfterAuthentication=no",
+                "-o", "IgnoreUnknown=ForkAfterAuthentication,GSSAPIDelegateCredentials",
+                "-o", "ForkAfterAuthentication=no", "-o", "GSSAPIDelegateCredentials=no",
                 "-o", "ControlPath=none", "-o", "EscapeChar=none", "-o", "RemoteCommand=none",
                 "--", target,
             ]

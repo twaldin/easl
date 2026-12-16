@@ -105,9 +105,11 @@ On a writable board, press `t` on the canvas to create and select a terminal, or
 
 If an older host does not report its state directory, set `EASL_TERMINAL_HOME` to that directory on the board host. Use an absolute path, or a path starting with `~/` with `--ssh`.
 
+The separate SSH connections for terminal attachments and home lookups use strict host-key checking without forwarding or credential delegation. They still use your SSH aliases and authentication settings.
+
 Click the terminal body to type. While typing, the terminal gets the keyboard instead of the canvas. Paste with Ctrl+Shift+V or, on macOS, Cmd+V. Click the header, click outside the terminal, or press Ctrl+Shift+Escape (Cmd+Shift+Escape on macOS) to return to the canvas. Drag the header to move a terminal. Resize it using the canvas handles. With the tile selected and the keyboard back on the canvas, press Delete or Backspace to delete it.
 
-Scroll over the body to read scrollback. A wheel burst stays with its first owner until a 250 ms gap. Ctrl+scroll (Cmd+scroll on macOS) starts a canvas zoom when the canvas owns the scroll. The viewer detaches terminals outside the viewport or below 50% zoom and leaves the host session running. If attachment fails, the tile shows why. Select it and press `r` to retry. A failed connection also retries once after two seconds while the tile is visible, or once when it comes back into view. Configuration errors require a manual retry.
+Scroll over the body to read scrollback. A wheel burst stays with its first owner until a 250 ms gap. Ctrl+scroll (Cmd+scroll on macOS) starts a canvas zoom when the canvas owns the scroll. The viewer detaches terminals outside the viewport or below 50% zoom and leaves the host session running. If attachment fails, the tile shows why. Select it and press `r` to retry. A failed connection also retries once after two seconds while the tile is visible, or once when it comes back into view. Configuration errors and ownership refusals require a manual retry.
 
 ### Select and group
 

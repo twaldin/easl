@@ -1,4 +1,4 @@
-use crate::terminal_pty::{ATTACH_TIMEOUT, ATTACHED, Attach, OWNED, diagnostic};
+use crate::terminal_pty::{ATTACH_TIMEOUT, ATTACHED, Attach, AttachFailure, OWNED, REFUSED, diagnostic};
 use gpui::{Keystroke, Modifiers};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtyPair, PtySize, SlavePty, native_pty_system};
 use smol::{Timer, channel::{self, Receiver, Sender}, future};
@@ -14,13 +14,14 @@ const SCROLLBACK: usize = 500;
 const MAX_ROWS: u16 = 160;
 const MAX_COLS: u16 = 256;
 const FRAME: Duration = Duration::from_millis(16);
+const DA1_REPLY: &[u8] = b"\x1b[?1;2c";
 static BLANK: LazyLock<Arc<Screen>> = LazyLock::new(|| Arc::new(Parser::new(1, 1, 0).screen().clone()));
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Status {
     Connecting,
     Ready,
-    Unavailable(String),
+    Unavailable(AttachFailure),
 }
 
 #[derive(Clone)]
@@ -131,7 +132,7 @@ impl vt100::Callbacks for Replies {
         }
         let param = params.first().and_then(|p| p.first()).copied().unwrap_or(0);
         let reply = match (param, command) {
-            (0, 'c') => b"\x1b[?1;2c".to_vec(),
+            (0, 'c') => DA1_REPLY.to_vec(),
             (5, 'n') => b"\x1b[0n".to_vec(),
             (6, 'n') => {
                 let (row, col) = screen.cursor_position();
@@ -208,7 +209,7 @@ impl Worker<'_> {
         }
         Ok(())
     }
-    async fn publish(&self, dirty: Receiver<()>) -> Result<(), String> {
+    async fn publish(&self, dirty: Receiver<()>) -> Result<(), AttachFailure> {
         while dirty.recv().await.is_ok() {
             Timer::after(FRAME).await;
             let _ = dirty.try_recv();
@@ -270,8 +271,8 @@ impl TerminalSession {
         let worker = thread::Builder::new().name("easl-terminal".into()).spawn(move || {
             let result = run(attach, size, &worker_state, writes, control_events, frames, replies, &stopped);
             if !stopped.is_closed() {
-                let message = result.err().unwrap_or_else(|| "Terminal session disconnected".into());
-                worker_state.shown.lock().unwrap().status = Status::Unavailable(message);
+                let failure = result.err().unwrap_or_else(|| "Terminal session disconnected".into());
+                worker_state.shown.lock().unwrap().status = Status::Unavailable(failure);
             }
             worker_state.finished.store(true, Ordering::Release);
             worker_state.wake();
@@ -379,7 +380,7 @@ fn run(
     frames: Receiver<()>,
     replies: Replies,
     stop: &Receiver<()>,
-) -> Result<(), String> {
+) -> Result<(), AttachFailure> {
     if stop.is_closed() {
         return Ok(());
     }
@@ -464,14 +465,26 @@ impl<'a> Output<'a> {
             None
         };
         if self.conpty {
-            // The new screen starts at home. Answer only ConPTY's cursor query here,
-            // without feeding the ownership/attach prelude into the VT parser.
-            let query = b"\x1b[6n";
-            let start = previous_len.saturating_sub(query.len() - 1);
+            // Reply to ConPTY without rendering the SSH prelude. Revisit only the
+            // three bytes that could start a query completed by this read.
+            let start = previous_len.saturating_sub(3);
             let end = attached_end.unwrap_or(self.prelude.len());
-            for _ in self.prelude[start..end].windows(query.len()).filter(|bytes| *bytes == query) {
-                let state = self.worker.state.lock().unwrap();
-                let _ = state.parser.callbacks().0.try_send(b"\x1b[1;1R".to_vec());
+            let pending = &self.prelude[start..end];
+            for (offset, _) in pending.iter().enumerate().filter(|&(_, byte)| *byte == 0x1b) {
+                let suffix = &pending[offset..];
+                let (len, reply) = if suffix.starts_with(b"\x1b[6n") {
+                    (4, b"\x1b[1;1R".as_slice())
+                } else if suffix.starts_with(b"\x1b[c") {
+                    (3, DA1_REPLY)
+                } else if suffix.starts_with(b"\x1b[0c") {
+                    (4, DA1_REPLY)
+                } else {
+                    continue;
+                };
+                if start + offset + len > previous_len {
+                    let state = self.worker.state.lock().unwrap();
+                    let _ = state.parser.callbacks().0.try_send(reply.to_vec());
+                }
             }
         }
         if let Some(end) = attached_end {
@@ -485,11 +498,16 @@ impl<'a> Output<'a> {
         }
     }
 
-    fn ended(&self) -> Result<(), String> {
+    fn ended(&self) -> Result<(), AttachFailure> {
         if self.phase == OutputPhase::Attached {
             Ok(())
         } else {
-            Err(diagnostic(&self.prelude).unwrap_or_else(|| "Terminal session is unavailable".into()))
+            let reason = diagnostic(&self.prelude).unwrap_or_else(|| "Terminal session is unavailable".into());
+            Err(if self.phase == OutputPhase::AwaitOwner && find(&self.prelude, REFUSED).is_some() {
+                AttachFailure::Permanent(reason)
+            } else {
+                AttachFailure::Transient(reason)
+            })
         }
     }
 }
@@ -498,7 +516,7 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|window| window == needle)
 }
 
-async fn deadline(ready: Receiver<()>) -> Result<(), String> {
+async fn deadline(ready: Receiver<()>) -> Result<(), AttachFailure> {
     // Drop the timer once either the handshake arrives or the reader closes. The latter
     // reports its own diagnostic, rather than getting misreported as a timeout.
     let expired = future::or(async {
@@ -514,12 +532,12 @@ async fn deadline(ready: Receiver<()>) -> Result<(), String> {
     future::pending().await
 }
 
-async fn stopped(stop: &Receiver<()>) -> Result<(), String> {
+async fn stopped(stop: &Receiver<()>) -> Result<(), AttachFailure> {
     let _ = stop.recv().await;
     Ok(())
 }
 
-async fn controls(worker: &Worker<'_>, master: &dyn MasterPty, events: Receiver<()>) -> Result<(), String> {
+async fn controls(worker: &Worker<'_>, master: &dyn MasterPty, events: Receiver<()>) -> Result<(), AttachFailure> {
     while events.recv().await.is_ok() {
         worker.apply_controls(master)?;
         future::yield_now().await;
@@ -536,7 +554,7 @@ fn run_pty(
     events: Receiver<()>,
     frames: Receiver<()>,
     stop: &Receiver<()>,
-) -> Result<(), String> {
+) -> Result<(), AttachFailure> {
     use std::{fs::File, os::fd::BorrowedFd, io::ErrorKind};
     let _child = spawn_attach(slave, command)?;
     let fd = master.as_raw_fd().ok_or("Terminal PTY has no file descriptor")?;
@@ -553,7 +571,7 @@ fn run_pty(
                 Ok(n) => output.process(&buf[..n]),
                 Err(err) if err.raw_os_error() == Some(libc::EIO) => return output.ended(),
                 Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-                Err(err) => return Err(format!("Read terminal PTY: {err}")),
+                Err(err) => return Err(format!("Read terminal PTY: {err}").into()),
             }
             future::yield_now().await;
         }
@@ -566,7 +584,7 @@ fn run_pty(
                     Ok(0) => return Err("Terminal PTY stopped taking input".into()),
                     Ok(n) => remaining = &remaining[n..],
                     Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-                    Err(err) => return Err(format!("Write terminal PTY: {err}")),
+                    Err(err) => return Err(format!("Write terminal PTY: {err}").into()),
                 }
                 future::yield_now().await;
             }
@@ -588,7 +606,7 @@ fn run_pty(
     events: Receiver<()>,
     frames: Receiver<()>,
     stop: &Receiver<()>,
-) -> Result<(), String> {
+) -> Result<(), AttachFailure> {
     let reader = master.try_clone_reader().map_err(|err| format!("Read terminal PTY: {err}"))?;
     let writer = master.take_writer().map_err(|err| format!("Open terminal PTY input: {err}"))?;
     with_conpty_io(reader, writer, worker, writes, move |connected, end| {
@@ -603,7 +621,7 @@ fn run_pty(
             }),
         )));
         // Close ConPTY while the pipes are still serviced. On older Windows,
-        // close can block until ConPTY receives the startup cursor reply.
+        // close can block until ConPTY receives its startup replies.
         drop(child);
         drop(master);
         result
@@ -616,8 +634,8 @@ fn with_conpty_io(
     mut writer: impl Write + Send,
     worker: &Worker<'_>,
     writes: Receiver<Vec<u8>>,
-    run: impl FnOnce(Receiver<()>, Receiver<Result<(), String>>) -> Result<(), String>,
-) -> Result<(), String> {
+    run: impl FnOnce(Receiver<()>, Receiver<Result<(), AttachFailure>>) -> Result<(), AttachFailure>,
+) -> Result<(), AttachFailure> {
     let (ready, connected) = channel::bounded(1);
     let (ended, end) = channel::bounded(1);
     thread::scope(|scope| {
@@ -634,7 +652,7 @@ fn with_conpty_io(
                     Err(_) => break output.ended(),
                 }
             };
-            // Keep accepting cursor replies until ConPTY closes the output pipe.
+            // Keep accepting terminal replies until ConPTY closes the output pipe.
             reader_writes.close();
             let _ = reader_end.try_send(result);
         });
@@ -642,7 +660,7 @@ fn with_conpty_io(
         scope.spawn(move || {
             while let Ok(bytes) = writer_input.recv_blocking() {
                 if let Err(err) = writer.write_all(&bytes) {
-                    let _ = ended.try_send(Err(format!("Write terminal PTY: {err}")));
+                    let _ = ended.try_send(Err(format!("Write terminal PTY: {err}").into()));
                     break;
                 }
             }
@@ -790,23 +808,28 @@ mod tests {
     }
 
     #[test]
-    fn conpty_keeps_prelude_out_of_the_terminal_and_answers_split_cursor_queries() {
+    fn conpty_answers_split_cursor_and_da1_queries_without_rendering_the_prelude() {
         let parts = [
-            b"SSH banner\x1b[2J\x1b[H\x1b[31m\x1b[5n\x1b[6n".as_slice(),
-            b"\r\nEASL-OWNED\r\n\x1b[?2004h\x1b[?6n\x1b[6n",
-            b"\x1b[2J\x1b[Hshell\x1b[6n",
+            b"SSH banner\x1b[2J\x1b[H\x1b[31m\x1b[5n\x1b[6n\x1b[c".as_slice(),
+            b"\r\nEASL-OWNED\r\n\x1b[?2004h\x1b[?6n\x1b[0c\x1b[6n",
+            b"\x1b[2J\x1b[Hshell\x1b[6n\x1b[c",
         ];
         for split in 0..=parts.iter().map(|part| part.len()).max().unwrap() {
             let (shared, input, writes) = output_fixture();
             let worker = output_worker(&shared, input);
             let (ready, connected) = channel::bounded(1);
             let mut output = Output::new(&worker, ready, true);
-            for part in &parts[..2] {
+            for (part, expected) in [
+                (parts[0], [b"\x1b[1;1R".as_slice(), b"\x1b[?1;2c".as_slice()]),
+                (parts[1], [b"\x1b[?1;2c".as_slice(), b"\x1b[1;1R".as_slice()]),
+            ] {
                 let (first, second) = part.split_at(split.min(part.len()));
                 output.process(first);
                 output.process(second);
                 assert!(connected.try_recv().is_err());
-                assert_eq!(writes.try_recv().unwrap(), b"\x1b[1;1R");
+                for reply in expected {
+                    assert_eq!(writes.try_recv().unwrap(), reply);
+                }
                 assert!(writes.try_recv().is_err());
                 assert_eq!(worker.state.lock().unwrap().parser.screen().contents(), "");
             }
@@ -815,6 +838,7 @@ mod tests {
             output.process(second);
             assert_eq!(connected.try_recv(), Ok(()));
             assert_eq!(writes.try_recv().unwrap(), b"\x1b[1;6R");
+            assert_eq!(writes.try_recv().unwrap(), b"\x1b[?1;2c");
             assert!(writes.try_recv().is_err());
             let state = worker.state.lock().unwrap();
             let screen = state.parser.screen();
@@ -859,10 +883,10 @@ mod tests {
         let result = with_conpty_io(output, input, &worker, writes, move |connected, _| {
             stop.close();
             smol::block_on(stopped(&stopped_rx))?;
-            console_output.write_all(b"SSH banner\x1b[6n").map_err(|err| err.to_string())?;
-            let mut reply = [0; 6];
+            console_output.write_all(b"SSH banner\x1b[6n\x1b[c").map_err(|err| err.to_string())?;
+            let mut reply = [0; 13];
             console_input.read_exact(&mut reply).map_err(|err| err.to_string())?;
-            assert_eq!(&reply, b"\x1b[1;1R");
+            assert_eq!(&reply, b"\x1b[1;1R\x1b[?1;2c");
             assert!(connected.try_recv().is_err());
             console_output.write_all(&[b'x'; 8192]).map_err(|err| err.to_string())?;
             Ok(())
@@ -871,8 +895,11 @@ mod tests {
     }
 
     #[test]
-    fn conpty_drains_cursor_replies_at_eof_and_preserves_the_attach_error() {
-        for query in [b"".as_slice(), b"\x1b[6n"] {
+    fn conpty_drains_startup_replies_at_eof_and_preserves_the_attach_error() {
+        for (query, expected) in [
+            (b"".as_slice(), b"".as_slice()),
+            (b"\x1b[0c\x1b[6n".as_slice(), b"\x1b[?1;2c\x1b[1;1R".as_slice()),
+        ] {
             let (shared, input, writes) = output_fixture();
             let worker = output_worker(&shared, input);
             let diagnostic = b"\x1b[?9001h\r\nTerminal session is unavailable\r\n";
@@ -885,7 +912,7 @@ mod tests {
                 |_, end| end.recv_blocking().unwrap(),
             );
             assert_eq!(result, Err("Terminal session is unavailable".into()));
-            assert_eq!(replies, if query.is_empty() { b"".as_slice() } else { b"\x1b[1;1R" });
+            assert_eq!(replies, expected);
         }
     }
 

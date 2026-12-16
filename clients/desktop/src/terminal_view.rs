@@ -3,7 +3,7 @@ use crate::answering::{NOTE_BYTES, typed_key};
 use crate::clipboard;
 use crate::palette::{INK, MUTED, TILE};
 use crate::terminal::{self, Status, TerminalSession};
-use crate::terminal_pty::TerminalHost;
+use crate::terminal_pty::{AttachFailure, TerminalHost};
 use easl_desktop::{EditAction, Frame, Kind};
 use gpui::prelude::*;
 use gpui::{
@@ -230,13 +230,26 @@ impl Terminals {
         false
     }
 
-    fn fail(failed: &mut HashMap<String, Failure>, id: String, reason: String, now: Instant) {
+    fn fail(failed: &mut HashMap<String, Failure>, id: String, failure: AttachFailure, now: Instant) {
         use std::collections::hash_map::Entry;
+        let reason = match failure {
+            AttachFailure::Permanent(reason) => {
+                failed.insert(id, Failure { reason, retry: Retry::Manual });
+                return;
+            }
+            AttachFailure::Transient(reason) => reason,
+        };
         match failed.entry(id) {
             Entry::Occupied(mut entry) => entry.get_mut().reason = reason,
             Entry::Vacant(entry) => {
                 entry.insert(Failure { reason, retry: Retry::Backoff(now + RETRY_DELAY) });
             }
+        }
+    }
+
+    fn record_exit(failed: &mut HashMap<String, Failure>, id: String, session: &TerminalSession, now: Instant) {
+        if let Status::Unavailable(failure) = session.snapshot().status {
+            Self::fail(failed, id, failure, now);
         }
     }
 
@@ -289,10 +302,8 @@ impl Viewer {
             {
                 clipboard::abandon(stamp);
             }
-            if let Status::Unavailable(reason) = entry.session.snapshot().status
-                && board.object(&id).is_some()
-            {
-                Terminals::fail(&mut terms.failed, id, reason, now);
+            if board.object(&id).is_some() {
+                Terminals::record_exit(&mut terms.failed, id, &entry.session, now);
             }
         }
         // Keep the typing tile and the selection ahead of other visible attaches.
@@ -410,7 +421,7 @@ impl Viewer {
                 let attach = match attach {
                     Ok(attach) => attach,
                     Err(reason) => {
-                        terms.failed.insert(object.id.clone(), Failure { reason, retry: Retry::Manual });
+                        Terminals::fail(&mut terms.failed, object.id.clone(), AttachFailure::Permanent(reason), now);
                         continue;
                     }
                 };
@@ -427,7 +438,7 @@ impl Viewer {
                         );
                     }
                     Err(reason) => {
-                        Terminals::fail(&mut terms.failed, object.id.clone(), reason, now);
+                        Terminals::fail(&mut terms.failed, object.id.clone(), reason.into(), now);
                         if let Retry::Backoff(at) = terms.failed[&object.id].retry {
                             retry_at = Some(retry_at.map_or(at, |earliest| earliest.min(at)));
                         }
@@ -1003,14 +1014,18 @@ mod tests {
         assert!(terms.card(id).is_none());
     }
 
+    #[cfg(unix)]
     #[test]
-    fn configuration_refusal_needs_a_manual_retry_even_after_reentry() {
+    fn worker_ownership_refusal_stays_manual_even_after_reentry() {
         let mut terms = Terminals::default();
         let id = "obj_terminal";
-        terms.failed.insert(id.into(), Failure {
-            reason: "Terminal namespace is unknown".into(),
-            retry: Retry::Manual,
-        });
+        let now = Instant::now();
+        let session = crate::terminal_pty::tests::wrong_owner_session();
+        Terminals::record_exit(&mut terms.failed, id.into(), &session, now);
+        session.join();
+        assert_eq!(terms.card(id).unwrap().reason(), Some("Terminal session belongs to another Easl board, instance, or tile"));
+        assert_eq!(terms.card(id).unwrap().label().as_deref(), Some("R: Retry"));
+        assert_eq!(terms.failed[id].retry, Retry::Manual);
         for visible in [true, false, true] {
             let retry = &mut terms.failed.get_mut(id).unwrap().retry;
             retry.observe(visible);

@@ -8,11 +8,32 @@ const HOME_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) const ATTACH_TIMEOUT: Duration = Duration::from_secs(20);
 pub(crate) const OWNED: &[u8] = b"EASL-OWNED";
 pub(crate) const ATTACHED: &[u8] = b"\x1b[2J\x1b[H";
+pub(super) const REFUSED: &[u8] = b"EASL-REFUSED";
 const HOME_OVERRIDE: &str = "EASL_TERMINAL_HOME";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AttachFailure {
+    Permanent(String),
+    Transient(String),
+}
+
+impl From<String> for AttachFailure {
+    fn from(reason: String) -> Self {
+        Self::Transient(reason)
+    }
+}
+
+impl From<&str> for AttachFailure {
+    fn from(reason: &str) -> Self {
+        reason.to_owned().into()
+    }
+}
+
+const HOME_CONFIG_EXIT: i32 = 78;
 const RESOLVE_HOME: &str = r#"
 case "$HOME" in
     /*) printf '\000EASL-HOME=%s/%s\000' "${HOME%/}" "$1" ;;
-    *) printf '%s\n' 'Terminal namespace: SSH did not provide an absolute $HOME' >&2; exit 2 ;;
+    *) printf '%s\n' 'Terminal namespace: SSH did not provide an absolute $HOME' >&2; exit 78 ;;
 esac
 "#;
 
@@ -35,8 +56,9 @@ case "$mode" in
         }
         ;;
 esac
-[ -d "$ZMX_DIR" ] || { printf '\n%s\n' 'Terminal namespace: zmx directory is missing on the terminal host'; exit 2; }
-[ -x "$z" ] || { printf '\n%s\n' 'zmx is not installed on the terminal host'; exit 2; }
+refuse() { printf '\nEASL-REFUSED\n%s\n' "$1"; exit 3; }
+[ -d "$ZMX_DIR" ] || refuse 'Terminal namespace: zmx directory is missing on the terminal host'
+[ -x "$z" ] || refuse 'zmx is not installed on the terminal host'
 export ZMX_DIR TERM=xterm-256color COLORTERM=truecolor
 unset ZMX_SESSION ZMX_SESSION_PREFIX
 labels=$(
@@ -44,7 +66,7 @@ labels=$(
         message=$("$z" get "$session" 2>&1 >&3) || {
             printf '\n%s\n' "${message:-Terminal session is unavailable}" |
                 LC_ALL=C tr -d '\000-\010\013-\037\177' |
-                LC_ALL=C sed 's/EASL-OWNED/EASL OWNED/g; s/^/zmx get: /' >&2
+                LC_ALL=C sed 's/EASL-OWNED/EASL OWNED/g; s/EASL-REFUSED/EASL REFUSED/g; s/^/zmx get: /' >&2
             exit 2
         }
     } 3>&1
@@ -66,8 +88,7 @@ if [ "$have_home" = "$home" ] && [ "$have_tile" = "$tile" ]; then
         fi
     done
 fi
-printf '\n%s\n' 'Terminal session belongs to another Easl board, instance, or tile'
-exit 3
+refuse 'Terminal session belongs to another Easl board, instance, or tile'
 "#;
 
 #[derive(Clone)]
@@ -200,7 +221,7 @@ impl TerminalHost {
 }
 
 impl Attach {
-    pub(super) async fn command(self, stop: &Receiver<()>) -> Result<CommandBuilder, String> {
+    pub(super) async fn command(self, stop: &Receiver<()>) -> Result<CommandBuilder, AttachFailure> {
         let home = match self.home {
             Home::Absolute(path) => path,
             Home::Probe(ssh, relative) => probe_home(ssh, &relative, stop).await?,
@@ -268,7 +289,7 @@ fn home_probe_command(ssh: Ssh, relative: &str) -> std::process::Command {
     command
 }
 
-async fn probe_home(ssh: Ssh, relative: &str, stop: &Receiver<()>) -> Result<String, String> {
+async fn probe_home(ssh: Ssh, relative: &str, stop: &Receiver<()>) -> Result<String, AttachFailure> {
     let command = home_probe_command(ssh, relative);
     let mut child = process::Command::from(command)
         .stdin(process::Stdio::null())
@@ -310,11 +331,16 @@ async fn probe_home(ssh: Ssh, relative: &str, stop: &Receiver<()>) -> Result<Str
             let _ = child.kill();
             drop((stdout, stderr));
             let _ = child.status().await;
-            return Err(message);
+            return Err(message.into());
         }
     };
     if !exit.success() {
-        return Err(diagnostic(&err).unwrap_or_else(|| format!("SSH home probe exited with {exit}")));
+        let reason = diagnostic(&err).unwrap_or_else(|| format!("SSH home probe exited with {exit}"));
+        return Err(if exit.code() == Some(HOME_CONFIG_EXIT) {
+            AttachFailure::Permanent(reason)
+        } else {
+            AttachFailure::Transient(reason)
+        });
     }
     out.rsplit(|&b| b == 0)
         .skip(1)
@@ -322,13 +348,13 @@ async fn probe_home(ssh: Ssh, relative: &str, stop: &Receiver<()>) -> Result<Str
         .and_then(|path| std::str::from_utf8(path).ok())
         .filter(|path| absolute_home(path))
         .map(str::to_owned)
-        .ok_or_else(|| "Terminal namespace: SSH did not resolve an absolute board home".into())
+        .ok_or_else(|| AttachFailure::Permanent("Terminal namespace: SSH did not resolve an absolute board home".into()))
 }
 
 pub(super) fn diagnostic(bytes: &[u8]) -> Option<String> {
     String::from_utf8_lossy(bytes).lines().rev().find_map(|line| {
         let line = line.trim();
-        if line.is_empty() || line == "EASL-OWNED" || line.contains('\x1b') {
+        if line.is_empty() || line.as_bytes() == OWNED || line.as_bytes() == REFUSED || line.contains('\x1b') {
             return None;
         }
         Some(line.chars().filter(|c| !c.is_control()).take(240).collect())
@@ -336,7 +362,7 @@ pub(super) fn diagnostic(bytes: &[u8]) -> Option<String> {
 }
 
 #[cfg(all(test, unix))]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::terminal::{Snapshot, Status, TerminalSession};
     use portable_pty::PtySize;
@@ -402,6 +428,9 @@ if [ "$host" = stalled ]; then
     printf '%s\n' "$$" > "$root/probe"
     exec sleep 60
 fi
+if [ "$host" = relative-home ]; then
+    HOME=relative exec /bin/sh -c "$3"
+fi
 export HOME=$root/$host PATH=$root/$host/.local/bin:/bin:/usr/bin
 export ZMX_SESSION=wrong ZMX_SESSION_PREFIX=wrong
 cd "$HOME" || exit 1
@@ -466,6 +495,16 @@ exec /bin/sh -c "$3"
             Timer::after(Duration::from_secs(3)).await;
             panic!("terminal state did not arrive: {:?}", session.snapshot().status);
         }))
+    }
+
+    pub(crate) fn wrong_owner_session() -> TerminalSession {
+        let fixture = Fixture::new();
+        fixture.labels("board", BOARD, "_wrong_home", TILE);
+        let attach = fixture.host("board")
+            .attach(BOARD, TILE, None, &[], fixture.board_home().to_str()).unwrap();
+        let (session, receive) = start(attach);
+        wait_for(&session, &receive, |_| session.is_finished());
+        session
     }
 
     fn stop_and_reap(session: TerminalSession, receive: &Receiver<()>, pid: libc::pid_t) {
@@ -559,34 +598,42 @@ esac
     }
 
     #[test]
-    fn a_missing_namespace_is_distinct_from_the_actual_zmx_get_error() {
+    fn guard_configuration_refusals_are_distinct_from_a_zmx_get_error() {
         let fixture = Fixture::new();
         let host = fixture.host("board");
         let path = fixture.board_home();
-        let failure = || {
-            let (session, receive) = start(host.attach(BOARD, TILE, None, &[], path.to_str()).unwrap());
+        let failure = |hosted| {
+            let (session, receive) = start(host.attach(BOARD, TILE, hosted, &[], path.to_str()).unwrap());
             let status = wait_for(&session, &receive, |s| !matches!(s.status, Status::Connecting)).status;
             session.join();
             match status {
-                Status::Unavailable(message) => message,
+                Status::Unavailable(failure) => failure,
                 other => panic!("expected a terminal diagnostic, got {other:?}"),
             }
         };
-        assert!(failure().contains("Terminal namespace: zmx directory is missing"));
+        assert_eq!(failure(None), AttachFailure::Permanent(
+            "Terminal namespace: zmx directory is missing on the terminal host".into(),
+        ));
         fixture.labels("board", BOARD, &home_label(path.as_os_str().as_encoded_bytes()), TILE);
         fs::write(
             path.join("zmx/error"),
-            b"EASL-OWNED\x1b[2J\x1b[H\nzmx server said: connection refused\n",
+            b"EASL-OWNED\x1b[2J\x1b[H\nEASL-REFUSED\nzmx server said: connection refused\n",
         ).unwrap();
-        assert_eq!(failure(), "zmx get: zmx server said: connection refused");
+        assert_eq!(failure(None), AttachFailure::Transient("zmx get: zmx server said: connection refused".into()));
+        fixture.labels("hosted", BOARD, &home_label(path.as_os_str().as_encoded_bytes()), TILE);
+        fs::remove_file(fixture.0.join("hosted/.local/bin/zmx")).unwrap();
+        assert_eq!(failure(Some("hosted")), AttachFailure::Permanent(
+            "zmx is not installed on the terminal host".into(),
+        ));
         assert!(!fixture.0.join("board/attached").exists());
     }
 
     #[test]
-    fn ssh_attach_and_home_probe_disable_forwarding_in_effective_configuration() {
+    fn ssh_attach_and_home_probe_disable_forwarding_and_delegation_in_effective_configuration() {
         let fixture = Fixture::new();
         let config = fixture.0.join("ssh_config");
         fs::write(&config, "\
+IgnoreUnknown ForkAfterAuthentication,GSSAPIAuthentication,GSSAPIDelegateCredentials\n\
 Host board\n\
     HostName board.example.invalid\n\
 Host hosted\n\
@@ -597,10 +644,23 @@ Host *\n\
     ForwardX11 yes\n\
     ForwardX11Trusted yes\n\
     ForkAfterAuthentication yes\n\
+    GSSAPIAuthentication yes\n\
+    GSSAPIDelegateCredentials yes\n\
     StrictHostKeyChecking no\n\
     LocalForward 40000 localhost:22\n\
     RemoteForward 40001 localhost:22\n\
     DynamicForward 40002\n").unwrap();
+        let config_dump = |args: &[&std::ffi::OsStr]| {
+            let output = std::process::Command::new("ssh").arg("-G").arg("-F").arg(&config)
+                .args(args).output().expect("OpenSSH is required to verify the terminal SSH configuration");
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        fn value<'a>(config: &'a str, key: &str) -> Option<&'a str> {
+            config.lines().filter_map(|line| line.split_once(' '))
+                .find_map(|(name, value)| (name == key).then_some(value))
+        }
+        let baseline = config_dump(&["board".as_ref(), "true".as_ref()]);
         let (mut host, (_stop, receive)) = (fixture.host("board"), channel::bounded(1));
         let attach = host.attach(BOARD, TILE, Some("hosted"), &[], Some("/board/home")).unwrap();
         let command = smol::block_on(attach.command(&receive)).unwrap();
@@ -615,27 +675,41 @@ Host *\n\
                 "terminal.example.invalid", "force"),
             (probe.get_args().collect(), "board.example.invalid", "no"),
         ] {
-            let output = std::process::Command::new("ssh").arg("-G").arg("-F").arg(&config)
-                .args(args).output().expect("OpenSSH is required to verify the terminal SSH configuration");
-            assert!(output.status.success(), "{output:?}");
-            let effective = String::from_utf8(output.stdout).unwrap();
-            let value = |key| effective.lines().filter_map(|line| line.split_once(' '))
-                .find_map(|(name, value)| (name == key).then_some(value));
+            let ignores = args.windows(2).position(|pair| {
+                pair[0] == "-o" && pair[1] == "IgnoreUnknown=ForkAfterAuthentication,GSSAPIDelegateCredentials"
+            }).expect("terminal SSH must accept clients that lack these options");
+            for option in ["ForkAfterAuthentication=no", "GSSAPIDelegateCredentials=no"] {
+                let position = args.windows(2).position(|pair| pair[0] == "-o" && pair[1] == option);
+                assert!(position.is_some_and(|position| ignores < position), "IgnoreUnknown must precede -o {option}");
+            }
+            let effective = config_dump(&args);
+            let get = |key| value(&effective, key);
+            for key in ["forkafterauthentication", "gssapidelegatecredentials"] {
+                if let Some(configured) = value(&baseline, key) {
+                    assert_eq!(configured, "yes", "{key}");
+                    assert_eq!(get(key), Some("no"), "{key}");
+                } else {
+                    assert_eq!(get(key), None, "{key} is not supported by this ssh");
+                }
+                eprintln!("{hostname} {key}: configured {:?}, terminal {:?}", value(&baseline, key), get(key));
+            }
+            assert_eq!(get("gssapiauthentication"), value(&baseline, "gssapiauthentication"));
+            eprintln!("{hostname} gssapiauthentication: {:?}", get("gssapiauthentication"));
             for (key, expected) in [
                 ("hostname", hostname), ("user", "easl-user"),
                 ("clearallforwardings", "yes"), ("forwardagent", "no"), ("forwardx11", "no"),
-                ("forwardx11trusted", "no"), ("forkafterauthentication", "no"),
+                ("forwardx11trusted", "no"),
             ] {
-                assert_eq!(value(key), Some(expected), "{key}");
+                assert_eq!(get(key), Some(expected), "{key}");
             }
             if tty == "force" {
-                assert_eq!(value("requesttty"), Some("force"));
+                assert_eq!(get("requesttty"), Some("force"));
             } else {
-                assert!(matches!(value("requesttty"), Some("false" | "no")));
+                assert!(matches!(get("requesttty"), Some("false" | "no")));
             }
-            assert!(matches!(value("stricthostkeychecking"), Some("true" | "yes")));
+            assert!(matches!(get("stricthostkeychecking"), Some("true" | "yes")));
             for key in ["localforward", "remoteforward", "dynamicforward"] {
-                assert_eq!(value(key), None, "{key}");
+                assert_eq!(get(key), None, "{key}");
             }
         }
     }
@@ -659,7 +733,9 @@ Host *\n\
             ).unwrap();
             let (session, receive) = start(host.attach(BOARD, TILE, None, &[], Some(path)).unwrap());
             let status = wait_for(&session, &receive, |s| !matches!(s.status, Status::Connecting)).status;
-            assert!(matches!(status, Status::Unavailable(message) if message.contains("another Easl")));
+            assert_eq!(status, Status::Unavailable(AttachFailure::Permanent(
+                "Terminal session belongs to another Easl board, instance, or tile".into(),
+            )));
             session.join();
             assert!(!fixture.0.join("board/attached").exists());
         }
@@ -719,6 +795,20 @@ Host *\n\
         }
         assert!(!fixture.0.join("board/attached").exists());
         assert!(!fixture.0.join("probe").exists());
+    }
+
+    #[test]
+    fn invalid_home_from_ssh_probe_is_permanent() {
+        let fixture = Fixture::new();
+        let mut host = fixture.host("relative-home");
+        host.legacy_home = Some(RELATIVE_HOME.into());
+        let (session, receive) = start(host.attach(BOARD, TILE, Some("hosted"), &[], None).unwrap());
+        let status = wait_for(&session, &receive, |s| !matches!(s.status, Status::Connecting)).status;
+        session.join();
+        assert_eq!(status, Status::Unavailable(AttachFailure::Permanent(
+            "Terminal namespace: SSH did not provide an absolute $HOME".into(),
+        )));
+        assert!(!fixture.0.join("hosted/attached").exists());
     }
 
     #[test]

@@ -12621,27 +12621,102 @@ def prove_terminal_wheel_crossing(window, receipt, tile_frame):
     frame(window, receipt, "wheel-fresh-canvas-pan", panned, time.monotonic())
 
 
+# shortcut: these are luminance-85 ink masks from the settled Fable/Sol R2 X11 frames at 96 DPI and 1x.
+# The status masks include the following middle dot. Recut the masks if the replay's UI font or scale changes.
+TERMINAL_CAPTIONS = {
+    "Live": (41, (
+        0x00300000000, 0x18000000000, 0x18000000000, 0x183633e0000, 0x18363770000,
+        0x18332630003, 0x183367f0003, 0x18316600000, 0x1831c730000, 0x1fb1c3e0000,
+    )),
+    "Captured snapshot": (139, (
+        0x00000000000000300000000000c00000000, 0x00000000000000300000000000c00000000,
+        0x1f800018000000300000000000c000c0000, 0x38c00018000000300000000000c000c0000,
+        0x301f1fbec6f9e3f03e7c7c7e7cfc79f0000, 0x30039d98c6e3337036660e7664ececc0000,
+        0x600198d8c6c636302066066360c4c6c0003, 0x301f98d8c6c7f6303e467e633cc4c6c0003,
+        0x301998d8c6c60630064666630ec4c6c0000, 0x38db9d98cec3337066466e766ec4ecc0000,
+        0x1f9f9f8e7ec1e3f03e467e7e7cc47c70000, 0x00001800000000000000006000000000000,
+        0x00001800000000000000006000000000000, 0x00001800000000000000006000000000000,
+    )),
+    "t: Terminal": (57, (
+        0x000000000000001, 0x0803f8000020001, 0x080060000000001, 0x1ec0679ff727cf1, 0x08006c999926409,
+        0x08006fd199244f9, 0x080068119924489, 0x08006c119924499, 0x0ec0679199244f9,
+    )),
+    "Shift+T: Text": (68, (
+        0x01803800000000000, 0x798324003f83f8004, 0xcd80240c0c0060004, 0xc1f37f0c0cc067b3f, 0x719b240c0c006c9e4,
+        0x1d9b247f8c006fcc4, 0x0d9b240c0c00680c4, 0xcd9b260c0c006c1e6, 0x799b230c0cc067b33,
+    )),
+    "Terminal session belongs to another Easl board, instance, or tile": (384, (
+        0x000000000000c00000000000008001000000000000000000060000000000302000000060000000000000000000000300,
+        0xff0000020000c0000000200000800100000000100000000046000007e000302000000060080006000000000000031b00,
+        0x100000000000c00000000000008001000000001000000000460000060000302000000060000006000000000000030300,
+        0x11e3fef27e78c0e1c78e23cf80f8f11e7e3e783cf03e3e3cffe3cf86078f303e3cf8f7e009f1efbc7c38f001e3c3db1c,
+        0x13333bb2760cc193665926ccc0c99936766ec8119803336647666e0600ccb032660cc6e0099926066665980333031b36,
+        0x121231126204c1863418246c408d89236246c0118803236246242c07e0483023460ccc600989060262c1880312031b63,
+        0x13f23112627cc0e7f38e2c6c408df96362c67811881f23624627ec0607c73023427c8c600989e63e62c1f80312031b7f,
+        0x120231126244c01600c1246c408d812362460c118833236246240c060441b02346cc8c600988366262c1800312031b60,
+        0x13123112624cc11324d126cc40c98936626ecc119833236666262c0604c9b03266cc86ec098b36666265898332031b32,
+        0x11e23112627cc0f1e78f23cc40f8f91e623e781cf01f233c7e23cc07e7cf303e3c7c87ec0989e3be6238f901e201db1e,
+        0x000000000000000000000000000000000006000000000000000000000000000000008000000000000010000000000,
+        0x00000000000000000000000000000000004c000000000000000000000000000000000000000000000000000000000,
+        0x000000000000000000000000000000000038000000000000000000000000000000000000000000000000000000000,
+    )),
+}
+
+
+def terminal_caption_error(image, crop, text):
+    """Least differing pixels at any whole-pixel offset, divided by the caption's ink pixel count."""
+    width, template = TERMINAL_CAPTIONS[text]
+    band = image.crop(crop).convert("L").point(lambda v: 255 if v >= 85 else 0, "1")
+    packed, stride = band.tobytes(), (band.width + 7) // 8
+    rows = [int.from_bytes(packed[i:i + stride], "big") for i in range(0, len(packed), stride)]
+    pad = -band.width % 8
+    mask = (1 << width) - 1
+    error = min(sum(((rows[i] >> shift & mask) ^ ink).bit_count() for i, ink in enumerate(template, y))
+                for y in range(band.height - len(template) + 1)
+                for shift in range(pad, pad + band.width - width + 1))
+    return error / sum(ink.bit_count() for ink in template)
+
+
 def prove_terminal_regressions(box, viewer, easld, receipt, save, *, zmx):
     detail = receipt["terminal"]
     detail["layout"] = dict(home="<scratch>/home", socket="<scratch>/socket/easl.sock")
-    gate, trace = box.scratch / "fail-get", box.scratch / "zmx-get.tsv"
+    gate, owner_gate = box.scratch / "fail-get", box.scratch / "wrong-owner"
+    trace = box.scratch / "zmx-get.tsv"
     message = "private terminal host temporarily unavailable"
     gate.touch()
     trace.touch()
     bin_dir = box.scratch / "viewer-bin"
     bin_dir.mkdir()
     wrapper = bin_dir / "zmx"
-    wrapper.write_text(f"""#!/bin/sh
-if [ "$1" = get ]; then
-    read -r uptime rest < /proc/uptime
-    if [ -e {shlex.quote(str(gate))} ]; then
-        printf '%s\\t%s\\t%s\\t%s\\n' "$uptime" "$2" "$ZMX_DIR" {shlex.quote(message)} >> {shlex.quote(str(trace))}
-        printf '%s\\n' {shlex.quote(message)} >&2
-        exit 69
-    fi
-    printf '%s\\t%s\\t%s\\t%s\\n' "$uptime" "$2" "$ZMX_DIR" pass >> {shlex.quote(str(trace))}
-fi
-exec {shlex.quote(str(zmx))} "$@"
+    wrapper.write_text(rf"""#!/usr/bin/env python3
+import os
+import re
+import subprocess
+import sys
+import time
+
+argv = [{str(zmx)!r}, *sys.argv[1:]]
+if sys.argv[1:2] == ["get"]:
+    outcome = "pass"
+    if os.path.exists({str(gate)!r}):
+        outcome = {message!r}
+    elif os.path.exists({str(owner_gate)!r}):
+        outcome = "owner-mismatch"
+    with open({str(trace)!r}, "a", encoding="utf-8") as trace:
+        print(time.monotonic(), sys.argv[2], os.environ["ZMX_DIR"], outcome, sep="\t", file=trace)
+    if outcome == {message!r}:
+        print(outcome, file=sys.stderr)
+        sys.exit(69)
+    if outcome == "owner-mismatch":
+        result = subprocess.run(argv, stdout=subprocess.PIPE)
+        if result.returncode:
+            sys.exit(result.returncode)
+        labels, replaced = re.subn(rb"(?<!\S)canvas\.home=\S+", b"canvas.home=private_wrong_owner", result.stdout)
+        if replaced != 1:
+            sys.exit("private zmx get did not return exactly one canvas.home label")
+        sys.stdout.buffer.write(labels)
+        sys.exit(0)
+os.execv(argv[0], argv)
 """, encoding="utf-8")
     wrapper.chmod(0o700)
 
@@ -12653,11 +12728,27 @@ exec {shlex.quote(str(zmx))} "$@"
         detail["get_calls"] = len(trace_rows())
         save()
 
-    def footer_shot(window, name):
-        image = frame(window, receipt, f"{name}-rest", lambda image: footer(window, image), time.monotonic())
+    def footer_shot(window, name, *, writable):
+        caption, left, right = ("Live", 70, 119) if writable else ("Captured snapshot", 66, 210)
+        y = window.canvas_height
+
+        def check(image):
+            status_error = terminal_caption_error(image, (left, y, right, y + 23), caption)
+            require(status_error == 0, f"footer does not say {caption!r}: glyph error {status_error:.2f}")
+            hint_errors = {text: terminal_caption_error(image, (0, y + 23, window.width, window.height), text)
+                           for text in ("t: Terminal", "Shift+T: Text")}
+            for text, error in hint_errors.items():
+                if writable:
+                    require(error == 0, f"live footer is missing {text!r}: glyph error {error:.2f}")
+                else:
+                    # A leaked hint can start at a different subpixel position in the read-only row.
+                    require(error >= .5, f"read-only footer shows {text!r}: glyph error {error:.2f}")
+            return dict(footer(window, image), status=caption, creation_hints_visible=writable,
+                        hint_glyph_errors=hint_errors)
+
+        image = frame(window, receipt, f"{name}-rest", check, time.monotonic())
         band = image.crop((0, window.canvas_height, window.width, window.height))
         band.resize((band.width * 2, band.height * 2), Image.Resampling.NEAREST).save(box.out / f"{name}-footer.png")
-        return band
 
     with owned_terminal_board(box, easld, detail, save, zmx=zmx, split_socket=True) as host, ExitStack() as stack:
         daemon, endpoint, board, namespace, sessions = host
@@ -12665,14 +12756,10 @@ exec {shlex.quote(str(zmx))} "$@"
         display, env = software_display(box, stack)
         env = dict(env, PATH=f"{bin_dir}{os.pathsep}{env['PATH']}")
         require("EASL_TERMINAL_HOME" not in env and "ZMX_DIR" not in env, "viewer must discover terminal home")
-        with box.child("terminal-regressions", viewer, "--socket", endpoint, "--board", board, env=env) as (proc, log):
+        with box.child("terminal-regressions", viewer, "--socket", endpoint, "--board", board, env=env) as (proc, _):
             window = Window(box, display, proc)
 
-            def ready():
-                require("board.get loaded " in log.read_text(), "viewer did not load the live board")
-
-            until("live empty board", proc, ready)
-            live_footer = footer_shot(window, "live")
+            footer_shot(window, "live", writable=True)
             window.xdo("key", "t")
 
             def created():
@@ -12734,7 +12821,7 @@ exec {shlex.quote(str(zmx))} "$@"
                 require(len(trace_rows()) == first + 2, "failure kept polling after its one visible retry")
                 save()
 
-            def zoom_out():
+            def zoom_out(name=None):
                 window.xdo("key", "2")
 
                 def zoomed(image):
@@ -12743,9 +12830,9 @@ exec {shlex.quote(str(zmx))} "$@"
                     require(clients(0) == pid, "zoom out replaced the session")
                     return dict(zmx_clients=0)
 
-                frame(window, receipt, f"retry-zoom-out-{len(trace_rows())}", zoomed, time.monotonic())
+                frame(window, receipt, name or f"retry-zoom-out-{len(trace_rows())}", zoomed, time.monotonic())
 
-            def live_output(name, text, expected_get, prior=None):
+            def live_output(name, text, expected_get, prior=None, *, command=None):
                 get(expected_get, "pass", timeout=1.25)
                 require(until("one client in daemon namespace", proc, lambda: clients(1)) == pid,
                         "retry replaced the owned session")
@@ -12753,7 +12840,7 @@ exec {shlex.quote(str(zmx))} "$@"
                 until("terminal prompt rendered on the tile", proc,
                       lambda: terminal_glyphs(window.capture(), crop, TERMINAL_PROMPT))
                 window.xdo("mousemove", "--window", window.id, x + w // 2, y + h // 2, "click", 1)
-                window.xdo("type", "--clearmodifiers", f"echo {text}")
+                window.xdo("type", "--clearmodifiers", command or f"echo {text}")
                 window.xdo("key", "Return")
 
                 def rendered(image):
@@ -12782,9 +12869,74 @@ exec {shlex.quote(str(zmx))} "$@"
             failed("transient-before-selected-r", 3, selected=True)
             gate.unlink()
             window.xdo("key", "r")
-            live_output("split-namespace-after-selected-r", "P14_R_RESUMED_SAME_SESSION", 5, prior=after_zoom)
+            resumed = "P14_OWNER_R_RESUMED_SAME_SHELL"
+            after_r = live_output("split-namespace-after-selected-r", "P14_R_RESUMED_SAME_SESSION", 5, prior=after_zoom,
+                                  command=f"proof_resume={resumed}; echo P14_R_RESUMED_SAME_SESSION")
             require(len(trace_rows()) == 6, "extra zmx get calls after the successful retry")
+
+            window.xdo("key", "ctrl+shift+Escape")
+            zoom_out()
+            owner_gate.touch()
+            window.xdo("key", "4")
+            get(6, "owner-mismatch")
+            refused_gets = 7
+            refusal = detail["ownership_refusal"] = dict(rewritten_label="canvas.home", first_get_call=refused_gets,
+                                                        session_pid=pid)
+            diagnostic = "Terminal session belongs to another Easl board, instance, or tile"
+
+            def refusal_frame(name, *, selected=False):
+                body = (x + 4, y + TILE_HEADER, x + w - 4, y + TILE_HEADER + 40)
+
+                def check(image):
+                    error = terminal_caption_error(image, body, diagnostic)
+                    # The card can land at a different subpixel offset from the reference.
+                    require(error <= .05, f"terminal card does not say {diagnostic!r}: glyph error {error:.3f}")
+                    require(clients(0) == pid, "ownership refusal attached to or replaced the shell")
+                    observed = dict(diagnostic=diagnostic, diagnostic_glyph_error=error, zmx_clients=0, session_pid=pid)
+                    if selected:
+                        bounds = canvas_outline(image, window.width, window.canvas_height)
+                        require(bounds and max(abs(a - b) for a, b in zip(bounds, (x, y, x + w, y + h))) <= 3,
+                                "refused terminal is not selected for R")
+                        observed["selected_for_r"] = True
+                    return observed
+
+                return frame(window, receipt, name, check, time.monotonic())
+
+            def no_owner_retry(phase, observe_s=0):
+                since = time.monotonic()
+                if observe_s:
+                    time.sleep(observe_s)
+                extra = len(trace_rows()) - refused_gets
+                refusal[phase] = dict(observed_ms=elapsed(since), additional_gets=extra)
+                require(proc.poll() is None, f"viewer exited during ownership refusal ({phase})")
+                require(extra == 0, f"ownership refusal sent {extra} extra zmx get calls ({phase})")
+                require(clients(0) == pid, f"ownership refusal attached to or replaced the shell ({phase})")
+                save()
+
+            rejected = refusal_frame("owner-refusal")
+            card_crop = rejected.crop((x, y, x + w, y + TILE_HEADER + 40))
+            card_crop.resize((card_crop.width * 2, card_crop.height * 2), Image.Resampling.NEAREST).save(
+                box.out / "owner-refusal-card.png")
+            no_owner_retry("idle", 2.6)
+            zoom_out("owner-refusal-zoom-out")
+            no_owner_retry("zoom_out")
+            window.xdo("key", "4")
+            refusal_frame("owner-refusal-zoom-in")
+            no_owner_retry("zoom_in", 2.6)
+
+            window.xdo("mousemove", "--window", window.id, x + w // 2, y + TILE_HEADER // 2, "click", 1)
+            refusal_frame("owner-refusal-selected", selected=True)
+            no_owner_retry("selected")
+            owner_gate.unlink()
+            window.xdo("key", "r")
+            live_output("owner-refusal-after-selected-r", resumed, refused_gets, prior=after_r,
+                        command='echo "$proof_resume"')
+            refusal["manual_r"] = dict(additional_gets=len(trace_rows()) - refused_gets, same_shell=True)
+            require(refusal["manual_r"]["additional_gets"] == 1, "selected R did not send exactly one zmx get")
+            expected_gets = refused_gets + 1
+            save()
             prove_terminal_wheel_crossing(window, receipt, tile["frame"])
+            require(len(trace_rows()) == expected_gets, "extra zmx get calls while using the recovered terminal")
             require(rpc(endpoint, "board.get", board=board) == original, "retry, terminal typing or wheel changed the board")
             window.quit()
 
@@ -12793,12 +12945,10 @@ exec {shlex.quote(str(zmx))} "$@"
         saved.write_text(json.dumps(dict(id="easl-viewer-board", ok=True, result=original)) + "\n", encoding="utf-8")
         with box.child("terminal-regressions-reply", viewer, "--reply", saved, "--board", board, env=env) as (proc, _):
             window = Window(box, display, proc)
-            reply_footer = footer_shot(window, "reply")
-            require(not identical(live_footer.crop((0, 23, live_footer.width, 44)),
-                                  reply_footer.crop((0, 23, reply_footer.width, 44))),
-                    "capture and live creation hint rows are identical")
+            footer_shot(window, "reply", writable=False)
             window.quit()
-        require(clients(0) == pid and len(trace_rows()) == 6, "saved reply attempted to attach to the terminal")
+        detail["reply_get_calls"] = len(trace_rows()) - expected_gets
+        require(clients(0) == pid and detail["reply_get_calls"] == 0, "saved reply attempted to attach to the terminal")
         detail.update(viewer_reattached_same_session=True, session_pid=pid, clients_after_quit=0)
         save()
 
