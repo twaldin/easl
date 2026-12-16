@@ -90,6 +90,9 @@ pub enum EditAction {
         rev: u64,
         frame: Frame,
     },
+    CreateTerminal {
+        frame: Frame,
+    },
     /// A new note at `frame`, without a title if `title` is empty.
     CreateNote {
         frame: Frame,
@@ -799,7 +802,9 @@ fn edit_request(
         EditAction::Frame { .. } | EditAction::Note { .. } | EditAction::Label { .. } => {
             "object.update"
         }
-        EditAction::CreateNote { .. } | EditAction::CreateDrawing { .. } => "object.create",
+        EditAction::CreateNote { .. }
+        | EditAction::CreateDrawing { .. }
+        | EditAction::CreateTerminal { .. } => "object.create",
         EditAction::Delete { .. } => "object.delete",
         EditAction::Batch { .. } => "object.batch",
         EditAction::Undo => "board.undo",
@@ -815,6 +820,16 @@ fn edit_request(
                 rev: *rev,
                 frame,
                 overlap: "allow",
+            },
+        ),
+        EditAction::CreateTerminal { frame } => encode(
+            method,
+            Create {
+                replay: params,
+                opening,
+                kind: "terminal",
+                props: std::collections::BTreeMap::<&str, &str>::new(),
+                frame,
             },
         ),
         EditAction::CreateNote {
@@ -992,7 +1007,9 @@ fn decode_edit(reply: Reply<'_>, edit: &Edit) -> Result<EditOutcome, TransportEr
             }
             return Ok(EditOutcome::Updated);
         }
-        EditAction::CreateNote { .. } | EditAction::CreateDrawing { .. } => {
+        EditAction::CreateNote { .. }
+        | EditAction::CreateDrawing { .. }
+        | EditAction::CreateTerminal { .. } => {
             let object = written(result)?;
             if object.id.0.is_empty() {
                 return Err(TransportError::InvalidReply(

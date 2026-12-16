@@ -57,6 +57,7 @@ const STDERR_TAIL: usize = 4096;
 pub struct Relay {
     program: String,
     args: Vec<String>,
+    ssh_endpoint: Option<(String, String)>,
 }
 
 impl Relay {
@@ -65,14 +66,50 @@ impl Relay {
     /// prefix is the remote `$HOME`.
     pub fn ssh(program: &str, target: &str, host_socket: Option<&str>) -> Result<Self, String> {
         check_target(target)?;
-        let socket = remote_path(host_socket.unwrap_or(HOST_SOCKET))?;
+        let host_socket = host_socket.unwrap_or(HOST_SOCKET);
+        let socket = remote_path(host_socket)?;
         let mut args = vec!["-T".to_owned()];
         args.extend(SSH_OPTIONS.map(str::to_owned));
         args.extend(["--", target, "nc", "-U", "-N", &socket].map(str::to_owned));
         Ok(Self {
             program: program.to_owned(),
             args,
+            ssh_endpoint: Some((target.to_owned(), host_socket.to_owned())),
         })
+    }
+
+    /// Only an explicit `--ssh` link carries a trusted board endpoint. An arbitrary relay's
+    /// command line cannot tell the desktop where to look for that board's terminals.
+    pub fn ssh_endpoint(&self) -> Option<(&str, &str)> {
+        self.ssh_endpoint
+            .as_ref()
+            .map(|(target, socket)| (target.as_str(), socket.as_str()))
+    }
+
+    /// Arguments for a private SSH command used by a terminal attach or its home probe.
+    pub fn terminal_ssh_args(target: &str, tty: bool) -> Result<Vec<String>, String> {
+        check_target(target)?;
+        let mut ssh = vec![if tty { "-tt" } else { "-T" }.to_owned()];
+        ssh.extend(SSH_OPTIONS.map(str::to_owned));
+        ssh.extend(
+            [
+                "-o", "StrictHostKeyChecking=yes", "-o", "ClearAllForwardings=yes",
+                "-o", "ControlPath=none", "-o", "EscapeChar=none", "-o", "RemoteCommand=none",
+                "--", target,
+            ]
+            .map(str::to_owned),
+        );
+        Ok(ssh)
+    }
+
+    /// The remote shell splits SSH's command line again, so each argument needs its own quoting.
+    pub fn remote_command(script: &str, args: &[&str]) -> String {
+        ["/bin/sh", "-c", script, "easl"]
+            .into_iter()
+            .chain(args.iter().copied())
+            .map(quote)
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     /// A command line, split into words without a shell: whitespace separates words, `'…'` is
@@ -87,6 +124,7 @@ impl Relay {
         Ok(Self {
             program,
             args: words.collect(),
+            ssh_endpoint: None,
         })
     }
 

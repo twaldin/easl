@@ -4,6 +4,8 @@ mod ink;
 #[cfg(target_os = "linux")]
 mod keyboard;
 mod palette;
+mod terminal;
+mod terminal_pty;
 mod text_input;
 mod viewer;
 

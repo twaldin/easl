@@ -25,6 +25,8 @@ mod inspector;
 mod note_editor;
 #[path = "switcher.rs"]
 mod switcher;
+#[path = "terminal_view.rs"]
+mod terminal_view;
 use canvas_edit::{
     Draft as DrawingDraft, Drag, DrawGesture, Edits, Gesture, GroupCommand, Handle, Pointer,
     Replay, Selection, ShapeTool, Tool, movable, resizable,
@@ -46,6 +48,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use switcher::Switcher;
+use terminal_view::Terminals;
 
 const FOOTER: f64 = 44.;
 const DRAWER_WIDTH: f64 = 300.;
@@ -90,6 +93,7 @@ pub(crate) struct Viewer {
     scene: Option<Scene>,
     availability: Availability,
     live: Option<Follower>,
+    terminals: Terminals,
     target: BoardTarget,
     connection: Connection,
     host: Option<Host>,
@@ -202,6 +206,9 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
                     cx.notify();
                 }
                 viewer.zoom_scroll = 0.;
+                if viewer.terminals.blur() {
+                    cx.notify();
+                }
                 viewer.answering.blur();
             }
         });
@@ -209,6 +216,7 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
             scene: None,
             availability: Availability::Connecting,
             live: None,
+            terminals: Terminals::default(),
             target: BoardTarget::Discover,
             connection: Connection::new(
                 !matches!(launch.source, Source::Reply(_)),
@@ -246,6 +254,9 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
         };
         match launch.source {
             Source::Live(link) => {
+                if let Some(host) = crate::terminal_pty::TerminalHost::from_link(&link) {
+                    viewer.terminals = Terminals::new(host, cx);
+                }
                 viewer.live = Some(Follower::new(link));
                 if let Some(id) = launch.board {
                     viewer.target = BoardTarget::Explicit(id);
@@ -850,7 +861,13 @@ fn drawing(kind: &Kind) -> bool {
     matches!(kind, Kind::Shape | Kind::Arrow)
 }
 
-fn card(object: &BoardObject, frame: Frame, zoom: f64, selected: bool) -> Div {
+fn card(
+    object: &BoardObject,
+    frame: Frame,
+    zoom: f64,
+    selected: bool,
+    terminal: Option<terminal_view::Card<'_>>,
+) -> Div {
     let group = object.kind == Kind::Group;
     let positioned = div().absolute().left(pixels(frame.x)).top(pixels(frame.y));
     if drawing(&object.kind) {
@@ -859,6 +876,7 @@ fn card(object: &BoardObject, frame: Frame, zoom: f64, selected: bool) -> Div {
     let titled = titled(frame, zoom);
     let corners = radius(frame, group, zoom);
     let edge = edge(group, titled);
+    let typing = terminal.as_ref().is_some_and(terminal_view::Card::typing);
     let mut card = positioned
         .w(pixels(frame.w))
         .h(pixels(frame.h))
@@ -924,9 +942,22 @@ fn card(object: &BoardObject, frame: Frame, zoom: f64, selected: bool) -> Div {
                         .text_size(px(13.))
                         .font_weight(gpui::FontWeight::MEDIUM),
                 )
+                .children(terminal.as_ref().and_then(terminal_view::Card::label).map(|label| {
+                    div()
+                        .ml_auto()
+                        .pl_2()
+                        .truncate()
+                        .text_size(px(11.))
+                        .text_color(rgb(if typing { FOCUS_RING } else { MUTED }))
+                        .child(label)
+                }))
         });
         if !group && frame.h >= PREVIEW_HEIGHT {
-            card = card.child(body(object, frame));
+            card = if let Some(content) = terminal.as_ref().and_then(terminal_view::Card::content) {
+                card.child(content)
+            } else {
+                card.child(body(object, frame))
+            };
         }
     }
     if selected {
@@ -940,7 +971,7 @@ fn card(object: &BoardObject, frame: Frame, zoom: f64, selected: bool) -> Div {
                 .size_full()
                 .rounded(pixels(corners))
                 .border_2()
-                .border_color(rgb(ACCENT)),
+                .border_color(rgb(if typing { FOCUS_RING } else { ACCENT })),
         );
     }
     card
@@ -1934,10 +1965,7 @@ impl Viewer {
         }));
     }
 
-    /// Ends the live link, if any, the window's own record of its keys, and the clipboard's reads
-    /// and write: resolves once its worker has killed and reaped any relay it ran, and the
-    /// clipboard has reaped the helpers it ran and handed its text over, within its own short
-    /// time to close ([`clipboard::stop`]).
+    /// Waits for the link, terminal attaches, and clipboard helpers to stop before quitting.
     pub(crate) fn stop(&mut self, cx: &mut Context<Self>) -> impl Future<Output = ()> + use<> {
         // The window has closed, so no key is its, and the application quits once this ends.
         #[cfg(target_os = "linux")]
@@ -1946,12 +1974,14 @@ impl Viewer {
         }
         self.updates = None;
         self.answers = None;
+        let terminals = self.terminals.stop();
         let stopped = self.live.take().map(|live| live.stopped());
         let clipboard = clipboard::stop(cx);
         async move {
             if let Some(stopped) = stopped {
                 stopped.await;
             }
+            terminals.await;
             clipboard.await;
         }
     }
@@ -1962,6 +1992,7 @@ impl Viewer {
     }
 
     fn install(&mut self, scene: Scene, viewport: Frame) {
+        self.terminals.install(&scene);
         if scene.closed {
             self.reset_edits("Board closed");
         } else if self
@@ -2020,6 +2051,7 @@ impl Viewer {
     fn set_drawer(&mut self, open: bool) {
         self.drawer = open;
         if open {
+            self.terminals.blur();
             self.drag = None;
             self.tool = Tool::Select;
         }
@@ -2267,11 +2299,15 @@ impl Viewer {
                 || self.find.is_some()
                 || self.switcher.is_some()
                 || self.answering.typing_note().is_some()
+                || self.terminals.typing().is_some()
             {
                 cx.stop_propagation();
             }
             return;
         };
+        if self.terminal_key(event, held, cx) {
+            return;
+        }
         let dialogs = self.dialogs();
         self.take_key(event, held, window, cx);
         if self.dialogs() != dialogs {
@@ -2643,6 +2679,7 @@ impl Viewer {
                 };
                 self.activate_ask(index, viewport);
             }
+            "t" if !blocked && self.drag.is_none() => self.create_terminal(viewport),
             "escape" if self.drawer => self.set_drawer(false),
             "e" if !self.drawer && !repeats => self.edit_selected(),
             "delete" | "backspace" if !self.drawer && !repeats && self.drag.is_none() => {
@@ -2737,6 +2774,7 @@ impl Viewer {
     }
 
     fn reset_edits(&mut self, reason: &str) {
+        self.terminals.reset();
         self.tool = Tool::Select;
         if self.drag.take().is_some_and(|drag| drag.canvas()) {
             self.edits.notice = Some(format!("{reason}. Drag canceled.").into());
@@ -3082,6 +3120,7 @@ impl Viewer {
         let resize = self.tool == Tool::Select
             && marquee.is_none()
             && selected_count == 1
+            && self.terminals.typing().is_none()
             && self.edit_scene().is_some();
         let preview = match &self.drag {
             Some(Drag::Object(gesture)) => gesture.preview(),
@@ -3120,7 +3159,10 @@ impl Viewer {
                 handles = Some(frame);
             }
             in_view += usize::from(viewport.intersects(frame));
-            children.push(card(object, frame, zoom, is_selected).into_any_element());
+            let terminal = (object.kind == Kind::Terminal)
+                .then(|| self.terminals.card(&object.id))
+                .flatten();
+            children.push(card(object, frame, zoom, is_selected, terminal).into_any_element());
         }
         let mut scene = scene.children(children);
         if let Some(frame) = handles {
@@ -3341,6 +3383,7 @@ impl Render for Viewer {
         let (label, status_color) = self.availability.badge(self.scene.as_ref());
         let viewport = self.viewport(window);
         let scale = window.scale_factor();
+        self.sync_terminals(viewport, window);
         let ink = match &self.scene {
             Some(scene) => {
                 let shown = self.ink.show(
@@ -3446,6 +3489,13 @@ impl Render for Viewer {
                 viewer.keyboard.focus(window, cx);
                 let position = xy(event.position);
                 if !viewer.viewport(window).contains(position) {
+                    if viewer.terminals.blur() {
+                        cx.notify();
+                    }
+                    return;
+                }
+                if viewer.terminal_press(position, event.modifiers.shift) {
+                    cx.notify();
                     return;
                 }
                 let pan = viewer.space_down;
@@ -3465,12 +3515,18 @@ impl Render for Viewer {
                 {
                     return;
                 }
+                let viewport = viewer.viewport(window);
+                let zooming = event.modifiers.secondary(cx);
+                if viewer.terminal_scroll(event, zooming, viewport) {
+                    cx.stop_propagation();
+                    return;
+                }
                 let anchor = xy(event.position);
-                if !viewer.viewport(window).contains(anchor) {
+                if !viewport.contains(anchor) {
                     return;
                 }
                 let delta = xy(event.delta.pixel_delta(px(16.)));
-                if !event.modifiers.secondary(cx) {
+                if !zooming {
                     viewer.zoom_scroll = 0.;
                     if delta != [0., 0.] {
                         viewer.camera.pan(delta);
@@ -4144,7 +4200,7 @@ mod tests {
             ("m", Tool::Move),
             ("r", Tool::Shape(ShapeTool::Rect)),
             ("o", Tool::Shape(ShapeTool::Ellipse)),
-            ("t", Tool::Shape(ShapeTool::Text)),
+            ("shift-t", Tool::Shape(ShapeTool::Text)),
             ("a", Tool::Arrow),
         ] {
             let stroke = Keystroke::parse(key).unwrap();
@@ -4179,6 +4235,7 @@ mod tests {
                 assert_eq!(Tool::shortcut(&modified, false, true), None);
             }
         }
+        assert_eq!(Tool::shortcut(&Keystroke::parse("t").unwrap(), false, true), None);
     }
 
     #[test]
@@ -4189,6 +4246,7 @@ mod tests {
             revision: 1,
             closed: false,
             opening: Some("opening".into()),
+            merged: vec![],
             objects: vec![],
         }));
         let key = gpui::Keystroke::parse("r").unwrap();
@@ -4256,6 +4314,7 @@ mod tests {
             revision: 12,
             closed: false,
             opening: None,
+            merged: vec![],
             objects: vec![],
         });
         for (state, text) in [

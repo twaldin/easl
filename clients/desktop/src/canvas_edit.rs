@@ -152,7 +152,6 @@ impl Selection {
     pub fn delete(&self, scene: &Scene) -> Result<Option<EditAction>, &'static str> {
         if let Some(id) = self.single() {
             return match scene.object(id) {
-                Some(object) if object.kind == Kind::Terminal => Err(TERMINALS_STAY),
                 Some(_) => Ok(Some(EditAction::Delete { id: id.to_owned() })),
                 None => Ok(None),
             };
@@ -177,7 +176,7 @@ impl Selection {
     }
 }
 
-const TERMINALS_STAY: &str = "Terminals are not deleted here: their sessions stay.";
+const TERMINALS_STAY: &str = "Select one terminal to delete it.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum GroupCommand {
@@ -318,11 +317,13 @@ impl Tool {
             return Some(Self::Select);
         }
         writable.then_some(())?;
+        if m.shift && key.key.eq_ignore_ascii_case("t") {
+            return Some(Self::Shape(ShapeTool::Text));
+        }
         match key.key.as_str() {
             "m" => Some(Self::Move),
             "r" => Some(Self::Shape(ShapeTool::Rect)),
             "o" => Some(Self::Shape(ShapeTool::Ellipse)),
-            "t" => Some(Self::Shape(ShapeTool::Text)),
             "a" => Some(Self::Arrow),
             _ => None,
         }
@@ -710,6 +711,7 @@ enum PendingAction {
     /// The note editor's new note, or its text, a group's title or a shape's text, with what the
     /// notice says once the host takes it.
     Note(&'static str),
+    Terminal,
     Drawing,
     Delete,
     Group,
@@ -737,6 +739,7 @@ pub(super) enum Finished {
     /// Not the editor's: a frame, a deletion, or a replay, which only the notice reports.
     Edit,
     Grouped(String),
+    Terminal(String),
     Drawn(String),
     Ungrouped(Selection),
     /// The editor's write landed: the ID of the note it created, if it created one.
@@ -845,6 +848,7 @@ impl Edits {
                 edit: BatchEdit::Delete { .. },
                 ..
             } => PendingAction::Delete,
+            EditAction::CreateTerminal { .. } => PendingAction::Terminal,
             EditAction::CreateDrawing {
                 drawing: Drawing::Rect | Drawing::Ellipse | Drawing::Arrow { .. },
                 ..
@@ -910,6 +914,11 @@ impl Edits {
                 self.landed(pending.step);
                 saved = Some(None);
                 done
+            }
+            (PendingAction::Terminal, Ok(EditOutcome::Created(id))) => {
+                self.landed(pending.step);
+                self.notice = Some("Terminal created.".into());
+                return Finished::Terminal(id);
             }
             (PendingAction::Drawing, Ok(EditOutcome::Created(id))) => {
                 self.landed(pending.step);
@@ -1320,7 +1329,7 @@ mod tests {
     }
 
     #[test]
-    fn deleting_one_tile_uses_the_old_wire_but_a_mixed_selection_stays_scoped() {
+    fn terminals_can_be_deleted_alone_but_do_not_enter_a_batch_delete() {
         let scene = many(17);
         let mut selection = Selection::default();
         selection.select("obj_note");
@@ -1341,7 +1350,12 @@ mod tests {
             })),
         );
         selection.toggle("obj_note");
-        assert_eq!(selection.delete(&scene), Err(TERMINALS_STAY));
+        assert_eq!(
+            selection.delete(&scene),
+            Ok(Some(EditAction::Delete {
+                id: "obj_term".into()
+            }))
+        );
         selection.toggle("obj_other_term");
         assert_eq!(selection.delete(&scene), Err(TERMINALS_STAY));
     }

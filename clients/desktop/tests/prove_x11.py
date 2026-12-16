@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import random
 import re
+import shlex
 import select
 import shutil
 import signal
@@ -11463,9 +11464,16 @@ def prove_multiselect_socket(run, wire):
     replay("undo batch delete", "undo", delete, moved, note_pixels(moved))
     replay("redo batch delete", "redo", delete, survivors, empty_pixels)
     click(terminal)
-    rings("protected-terminal-remains", survivors, MULTI_TERMINAL)
-    run.act("key", "Delete")
-    run.unchanged("terminal alone cannot be deleted", current)
+    rings("terminal-remains-after-batch", survivors, MULTI_TERMINAL)
+    run.act("key", "BackSpace")
+    terminal_delete = run.sent("object.delete")["params"]
+    require(terminal_delete["id"] == MULTI_TERMINAL and terminal_delete["opening"] == current["opening"],
+            f"the terminal delete was not scoped to the selection and opening: {terminal_delete}")
+    after_terminal_delete = {id: row for id, row in survivors.items() if id != MULTI_TERMINAL}
+    persisted("single terminal delete", after_terminal_delete)
+    body = run.point(terminal, 20, 48)
+    painted("terminal-deleted", [(body, "background")])
+    replay("undo terminal delete", "undo", terminal_delete, survivors, [(body, "body")])
 
     # A marquee over the members inside a group selects them alone; one across the group's header, or around all of it,
     # selects the group too.
@@ -11728,25 +11736,25 @@ def prove_draw_tools_socket(run, wire, log):
 
         show(label, check)
 
-    run.act("key", "t")
+    run.act("key", "shift+t")
     run.mouse(point(text[:2]), "click", 1)
     editor("empty-text-editor")
     run.act("key", "Escape")
     editor("empty-text-cancelled", open=False)
     run.unchanged("escape from empty text", current)
 
-    run.act("keydown", "t")
+    run.act("keydown", "shift+t")
     try:
         run.mouse(point(text[:2]), "click", 1)
         editor("held-t-opens-editor")
         time.sleep(HOLD_S)
     finally:
-        run.act("keyup", "t")
+        run.act("keyup", "shift+t")
     run.act("key", "ctrl+Return")
     run.unchanged("saving after held t writes nothing", current)
     editor("held-t-empty-save-closes-editor", open=False)
 
-    run.act("key", "t")
+    run.act("key", "shift+t")
     gesture(text[:2], (632, 248))
     pixels("text-box-preview", (point((545, 202)), "outline"), (point((545, 225)), "background"))
     run.unchanged("text box preview", current)
@@ -11892,7 +11900,7 @@ def prove_draw_tools_socket(run, wire, log):
     drawer.keys("h")
     run.unchanged("drawer A writes nothing", current)
 
-    run.act("key", "t")
+    run.act("key", "shift+t")
     run.mouse(point(text[:2]), "click", 1)
     editor("text-before-disconnect")
     run.act("type", "--delay", 25, "Discard this")
@@ -12033,7 +12041,7 @@ def prove_draw_tools(box, viewer, easld, receipt, save):
                 return no_tool(image)
 
             frame(window, receipt, "draw-capture-select-released", no_preview, saved.started)
-            for key in ("r", "o", "t", "a"):
+            for key in ("r", "o", "shift+t", "a", "t"):
                 saved.act("key", key)
                 saved.mouse(start, "mousedown", 1)
                 saved.mouse(end)
@@ -12044,6 +12052,484 @@ def prove_draw_tools(box, viewer, easld, receipt, save):
             saved.look("read-only-no-editor", DRAW_LEFT_FRAME, selected=False)
             window.quit()
             save()
+
+
+TERMINAL_TEXT = "qbv_EASL_LIVE_TERM_OK"
+TERMINAL_REFERENCE = (43, 84, 133)
+TERMINAL_OUTPUT = (82, 45, 127)
+TERMINAL_PROMPT = (38, 86, 62)
+
+
+def terminal_fixture(box):
+    rc, shell = box.home / "terminal.rc", box.home / "proof-shell"
+    colors = [";".join(map(str, rgb)) for rgb in (TERMINAL_REFERENCE, TERMINAL_OUTPUT, TERMINAL_PROMPT)]
+    rc.write_text(rf"""stty -echo
+printf '\033[?25l'
+paint() {{
+    printf '\033[48;2;%sm\033[38;2;255;230;0m%s\033[0m' "$1" "$2"
+}}
+PS1=$(paint '{colors[2]}' 'EASL READY')
+reference() {{
+    printf '\033[H\033[2J'
+    paint '{colors[0]}' '{TERMINAL_TEXT}'
+    printf '\n'
+}}
+echo() {{
+    [ "$#" = 1 ] || return 1
+    result="$1"
+    printf '\033[H\033[2J'
+    paint '{colors[1]}' "$result"
+    printf '\n'
+    command echo "$result" > live-output
+}}
+fill() {{
+    set -- $(stty size)
+    n=$(( $1 + 4 ))
+    while [ "$n" -gt 0 ]; do
+        printf 'Terminal history line %s\n' "$n"
+        n=$(( n - 1 ))
+    done
+}}
+""", encoding="utf-8")
+    shell.write_text(f"#!/bin/sh\nexport ENV={shlex.quote(str(rc))}\nexec /bin/sh -i\n", encoding="utf-8")
+    shell.chmod(0o700)
+    return shell
+
+
+@contextmanager
+def terminal_damage(window):
+    x11, damage = ctypes.CDLL("libX11.so.6"), ctypes.CDLL("libXdamage.so.1")
+    ptr, number, xid = ctypes.c_void_p, ctypes.c_int, ctypes.c_ulong
+    for lib, name, args, result in (
+        (x11, "XOpenDisplay", (ctypes.c_char_p,), ptr),
+        (x11, "XCloseDisplay", (ptr,), number),
+        (x11, "XSync", (ptr, number), number),
+        (x11, "XPending", (ptr,), number),
+        (x11, "XNextEvent", (ptr, ptr), number),
+        (damage, "XDamageQueryExtension", (ptr, ptr, ptr), number),
+        (damage, "XDamageQueryVersion", (ptr, ptr, ptr), number),
+        (damage, "XDamageCreate", (ptr, xid, number), xid),
+    ):
+        fn = getattr(lib, name)
+        fn.argtypes, fn.restype = args, result
+
+    # Xlib reads the authorization cookie on open; all display subprocesses use their own env.
+    with interrupts:
+        old = os.environ.get("XAUTHORITY")
+        os.environ["XAUTHORITY"] = window.env["XAUTHORITY"]
+        try:
+            display = x11.XOpenDisplay(window.env["DISPLAY"].encode())
+        finally:
+            if old is None:
+                del os.environ["XAUTHORITY"]
+            else:
+                os.environ["XAUTHORITY"] = old
+    require(display, "cannot open the private X11 display for redraw observation")
+    try:
+        kind, error = number(), number()
+        require(damage.XDamageQueryExtension(display, ctypes.byref(kind), ctypes.byref(error)),
+                "the private X11 display lacks XDamage")
+        major, minor = number(), number()
+        require(damage.XDamageQueryVersion(display, ctypes.byref(major), ctypes.byref(minor)),
+                "could not negotiate XDamage")
+        damage.XDamageCreate(display, int(window.id), 0)
+        event = (ctypes.c_long * 24)()
+        event_type = number.from_buffer(event)
+
+        def drain():
+            x11.XSync(display, 0)
+            count = 0
+            while x11.XPending(display):
+                x11.XNextEvent(display, event)
+                count += event_type.value == kind.value
+            return count
+
+        yield drain
+    finally:
+        x11.XCloseDisplay(display)
+
+
+def terminal_glyphs(image, crop, color):
+    body = image.crop(crop)
+    distance = ImageChops.difference(body, Image.new("RGB", body.size, color)).convert("L")
+    band = distance.point(lambda v: 255 if v <= 2 else 0).getbbox()
+    require(band and band[2] - band[0] >= 60 and 10 <= band[3] - band[1] <= 22,
+            f"missing colored PTY line {color}; found {band}")
+    r, g, b = body.crop(band).split()
+    glyphs = ImageChops.multiply(ImageChops.multiply(r.point(lambda v: 255 if v > 160 else 0),
+                                                    g.point(lambda v: 255 if v > 130 else 0)),
+                                 b.point(lambda v: 255 if v < 100 else 0))
+    bounds = glyphs.getbbox()
+    require(bounds and glyphs.histogram()[255] >= 50, f"PTY line {color} has no rendered text")
+    return glyphs.crop(bounds)
+
+
+def terminal_children(proc, zmx, session):
+    pids = set()
+    for task in Path(f"/proc/{proc.pid}/task").iterdir():
+        try:
+            children = (task / "children").read_text().split()
+        except FileNotFoundError:
+            continue
+        for pid in children:
+            child = Path("/proc") / pid
+            try:
+                if (child / "exe").readlink() == zmx and session.encode() in (child / "cmdline").read_bytes().split(b"\0"):
+                    pids.add(int(pid))
+            except FileNotFoundError:
+                continue
+    require(len(pids) == 1, f"expected one viewer zmx child for {session}, got {sorted(pids)}")
+    return pids
+
+
+def prove_terminal(box, viewer, easld, receipt, save, *, zmx):
+    require(zmx.is_file() and os.access(zmx, os.X_OK), f"zmx is not executable: {zmx}")
+    detail = receipt["terminal"]
+    root, endpoint, namespace = box.cwd, box.home / "easl.sock", box.home / "zmx"
+    namespace.mkdir(mode=0o700)
+    zmx_env = dict(box.env, ZMX_DIR=str(namespace))
+    bin_dir = box.home / ".local" / "bin"
+    bin_dir.mkdir(parents=True)
+    (bin_dir / "zmx").symlink_to(zmx)
+    shell = terminal_fixture(box)
+    board = seed(box.home, root, [])
+    box.identities[board] = "<terminal-board>"
+
+    def sessions():
+        listed = box.run(zmx, "list", env=zmx_env, check=True, text=True)
+        rows = [dict(field.split("=", 1) for field in line.lstrip(" *→").split("\t") if "=" in field)
+                for line in (listed.stdout + listed.stderr).splitlines()]
+        return {row["name"]: row for row in rows if row.get("name", "").startswith("canvas-")}
+
+    def cleanup(daemon):
+        with interrupts:
+            box.stop(daemon)
+            names = [p.name for p in namespace.glob("canvas-*") if p.is_socket()]
+            for name in sorted(names):
+                box.run(zmx, "kill", name, "--force", env=zmx_env)
+            remaining = sessions()
+            detail.update(daemon_reaped=daemon.returncode is not None, private_sessions_remaining=sorted(remaining))
+            save()
+            require(not remaining, f"private zmx sessions survived cleanup: {sorted(remaining)}")
+
+    def snapshot():
+        return rpc(endpoint, "board.get", board=board)
+
+    def launch(stack, name, *args):
+        proc, log = stack.enter_context(box.child(name, viewer, *args, "--board", board, env=env))
+        return Window(box, display, proc), log
+
+    def mouse(window, x, y, *args):
+        window.xdo("mousemove", "--window", window.id, round(x), round(y), *args)
+
+    def command(window, text):
+        window.xdo("type", "--clearmodifiers", text)
+        window.xdo("key", "Return")
+
+    def no_children(pids):
+        require(not any(Path(f"/proc/{pid}").exists() for pid in pids), f"viewer attach not reaped: {sorted(pids)}")
+
+    with ExitStack() as stack:
+        with interrupts:
+            daemon, log = stack.enter_context(box.child(
+                "terminal-easld", easld, "--home", box.home, "--socket", endpoint, "--own-terminals", "--zmx", zmx,
+                env=dict(zmx_env, EASL_HOME=str(box.home), SHELL=str(shell))))
+            stack.callback(cleanup, daemon)
+
+        def serving():
+            require(endpoint.is_socket() and "easld: serving " in log.read_text(), "daemon socket not ready")
+
+        until("terminal daemon startup", daemon, serving)
+        require(rpc(endpoint, "board.open", root=str(root))["board"] == board, "wrong private board")
+        require(snapshot().get("opening"), "owned terminal fixture has no named board opening")
+        require(not sessions(), "the private zmx namespace was not empty at startup")
+        display, env = software_display(box, stack)
+        env = dict(env, PATH=f"{bin_dir}{os.pathsep}{env['PATH']}", ZMX_DIR=str(namespace))
+
+        with ExitStack() as live:
+            wire = LiveWire(box.home / "viewer.sock", endpoint).start(box, live)
+            window, viewer_log = launch(live, "terminal-viewer", "--socket", wire.path)
+            proc = window.process
+
+            def ready():
+                require("board.get loaded " in viewer_log.read_text(), "viewer did not load the empty board")
+
+            until("empty live board", proc, ready)
+            frame(window, receipt, "terminal-empty", lambda image: footer(window, image), time.monotonic())
+            started = time.monotonic()
+            window.xdo("key", "t")
+
+            def created():
+                objects = snapshot()["objects"]
+                require(len(objects) == 1 and objects[0]["type"] == "terminal", "canvas t did not create a terminal")
+                return objects[0]
+
+            try:
+                tile = until("terminal created", proc, created)
+            finally:
+                detail["create_wire"] = [
+                    data for _, kind, data in wire.records()
+                    if kind in ("request", "reply") and data.get("id") == "easl-viewer-edit"
+                ]
+                save()
+            id, first_frame = tile["id"], tile["frame"]
+            session = f"canvas-{id}"
+            x, y, w, h = (first_frame[k] for k in "xywh")
+            require(abs(x + w / 2 - window.width / 2) <= 2 and abs(y + h / 2 - window.canvas_height / 2) <= 2,
+                    f"terminal did not open at the center of the empty canvas: {first_frame}")
+            box.identities[id] = "<terminal-tile>"
+
+            def attached(clients):
+                row = sessions().get(session, {})
+                require(row.get("clients") == str(clients) and not row.get("ended"), f"wrong live zmx clients: {row}")
+                home_label = re.sub(rb"[^A-Za-z0-9._-]", b"_", os.fsencode(box.home)).decode()
+                for key, value in (("home", home_label), ("tile", id), ("board", board)):
+                    require(row.get(f"canvas.{key}") == value, f"wrong zmx {key} ownership")
+                return int(row["pid"])
+
+            pid = until("owned zmx attach", proc, lambda: attached(1))
+            pids = until("viewer attach child", proc, lambda: terminal_children(proc, zmx, session))
+            detail.update(created_frame=first_frame, clients_attached=1, viewer_pid=proc.pid,
+                          attach_pids=sorted(pids), session_pid=pid)
+            before = snapshot()
+            crop = tuple(map(round, (x + 2, y + TILE_HEADER, x + w - 2, y + h - 2)))
+            frame(window, receipt, "terminal-ready",
+                  lambda image: dict(prompt_pixels=terminal_glyphs(
+                      image, crop, TERMINAL_PROMPT).histogram()[255]), started)
+            body = (x + w / 2, y + h / 2)
+            mouse(window, *body, "click", 1)
+            command(window, "reference")
+            reference = None
+
+            def reference_line(image):
+                nonlocal reference
+                reference = terminal_glyphs(image, crop, TERMINAL_REFERENCE)
+                return dict(reference_pixels=reference.histogram()[255])
+
+            reference_image = frame(window, receipt, "terminal-reference", reference_line, started)
+            footer_crop = (0, window.canvas_height, window.width, window.height)
+
+            def output_line(image):
+                glyphs = terminal_glyphs(image, crop, TERMINAL_OUTPUT)
+                require(glyphs.size == reference.size, f"PTY output glyph bounds {glyphs.size} != {reference.size}")
+                same = ImageChops.multiply(glyphs, reference).histogram()[255]
+                union = ImageChops.lighter(glyphs, reference).histogram()[255]
+                require(same / union >= .94, f"PTY output differs from reference glyphs: {same}/{union} pixels")
+                require(not scrimmed(window, image), "a terminal key opened a modal")
+                require(identical(image.crop(footer_crop), reference_image.crop(footer_crop)),
+                        "a terminal key changed the canvas shortcuts")
+                return dict(text=TERMINAL_TEXT, matching_glyph_pixels=same, union_glyph_pixels=union)
+
+            with terminal_damage(window) as damages:
+                damages()
+                command(window, "echo qbv_EASL_LIVE_TERM_OK; : m")
+                frame(window, receipt, "terminal-command-output", output_line, started)
+                require(damages() > 0, "XDamage did not see the live render")
+                require((root / "live-output").read_text().splitlines() == [TERMINAL_TEXT],
+                        "the real shell did not return the standalone command result")
+                require(snapshot() == before, "typing while focused changed the board")
+                save()
+
+                command(window, "fill")
+
+                def bottom(image):
+                    terminal_glyphs(image, crop, TERMINAL_PROMPT)
+                    try:
+                        terminal_glyphs(image, crop, TERMINAL_OUTPUT)
+                    except AssertionError:
+                        return dict(prompt="EASL READY", command_in_history=True)
+                    raise AssertionError("the command result is still in the live viewport")
+
+                bottom_image = frame(window, receipt, "terminal-settled-prompt", bottom, started)
+                time.sleep(SETTLE_S)
+                damages()
+                sample = idle(proc.pid, seconds=1.2)
+                sample.update(seconds=1.2, damage_rectangles=damages())
+                detail["idle"] = sample
+                require(sample["cpu_ms"] <= 35 and sample["damage_rectangles"] == 0,
+                        f"settled attached prompt spun: {sample}")
+
+            def canvas_outside(image):
+                canvas = image.crop((0, 0, window.width, window.canvas_height))
+                canvas.paste((0, 0, 0), (round(x) - 8, round(y) - 8, round(x + w) + 8, round(y + h) + 8))
+                return canvas
+
+            outside = canvas_outside(bottom_image)
+            for notches in range(1, 13):
+                window.xdo("click", 4)
+                scrolled = window.capture()
+                try:
+                    terminal_glyphs(scrolled, crop, TERMINAL_OUTPUT)
+                except AssertionError:
+                    continue
+                break
+            else:
+                raise AssertionError("wheel never exposed the rendered command in terminal history")
+
+            def scrolled_line(image):
+                require(identical(canvas_outside(image), outside), "terminal wheel also changed the canvas")
+                return output_line(image)
+
+            frame(window, receipt, "terminal-scrollback", scrolled_line, started)
+            window.xdo("click", "--repeat", notches, "--delay", 15, 5)
+            frame(window, receipt, "terminal-scroll-return", bottom, started)
+            require(snapshot() == before, "terminal wheel changed the board")
+
+            window.xdo("key", "ctrl+shift+Escape", "h")
+
+            def drawer_open(image):
+                require(match(image.getpixel((window.width - 8, window.canvas_height - 8)), "panel"),
+                        "release-focus chord did not restore the canvas drawer shortcut")
+                return dict(drawer=True)
+
+            frame(window, receipt, "terminal-focus-release", drawer_open, started)
+            window.xdo("key", "h")
+
+            def drawer_closed(image):
+                require(match(image.getpixel((window.width - 8, window.canvas_height - 8)), "background"),
+                        "canvas drawer stayed open")
+                return bottom(image)
+
+            frame(window, receipt, "terminal-drawer-closed", drawer_closed, started)
+            mouse(window, *body, "click", 1)
+
+            def size(name):
+                path = root / name
+
+                def measured():
+                    value = path.read_text().split() if path.exists() else []
+                    require(len(value) == 2 and all(v.isdecimal() and int(v) > 0 for v in value),
+                            f"no real stty size in {name}: {value}")
+                    return list(map(int, value))
+
+                command(window, f"stty size > {name}")
+                return until(f"PTY size {name}", proc, measured)
+
+            rows, cols = size("before-size")
+            mouse(window, x + w / 2, y + 16, "mousedown", 1, "mousemove", "--window", window.id,
+                  round(x + w / 2 + 16), round(y + 16 + 12), "mouseup", 1)
+
+            def moved():
+                current = object_on(endpoint, board, id)["frame"]
+                require(near_frame(current, (x + 16, y + 12, w, h)), f"focused terminal header did not drag: {current}")
+                return current
+
+            until("terminal moved by header", proc, moved)
+            x, y = x + 16, y + 12
+
+            def handles_visible(image):
+                ring = canvas_outline(image, window.width, window.canvas_height)
+                require(ring and max(abs(a - b) for a, b in zip(ring, (x, y, x + w, y + h))) <= 3,
+                        f"canvas selection has no terminal resize handles: {ring}")
+                return dict(selection=ring)
+
+            frame(window, receipt, "terminal-canvas-handles", handles_visible, started)
+            mouse(window, x + w, y + h, "mousedown", 1, "mousemove", "--window", window.id,
+                  round(x + w + 96), round(y + h + 72), "mouseup", 1)
+
+            def resized():
+                current = object_on(endpoint, board, id)["frame"]
+                require(near_frame(current, (x, y, w + 96, h + 72)), f"terminal did not resize: {current}")
+                return current
+
+            resized_frame = until("terminal resized on canvas", proc, resized)
+            w, h = resized_frame["w"], resized_frame["h"]
+            frame(window, receipt, "terminal-resized", handles_visible, started)
+            mouse(window, x + w / 2, y + h / 2, "click", 1)
+            new_rows, new_cols = size("after-size")
+            require(new_rows > rows and new_cols > cols, f"resize did not reach PTY: {(rows, cols)} -> {(new_rows, new_cols)}")
+            detail.update(pty_size_before=[rows, cols], pty_size_after=[new_rows, new_cols], resized_frame=resized_frame)
+
+            window.xdo("key", "ctrl+shift+Escape")
+            window.quit()
+
+        def detached():
+            require(attached(0) == pid, "closing the viewer ended or replaced its owned session")
+            no_children(pids)
+
+        until("viewer detached and reaped", daemon, detached)
+        detail.update(clients_after_quit=0, viewer_reaped=proc.returncode == 0)
+        save()
+
+        def reopened(window, image):
+            y = round((window.canvas_height - resized_frame["h"]) / 2 + 16)
+            require(match(image.getpixel((window.width // 2, y)), "header"), "reopened terminal header not drawn")
+            return dict(header=True)
+
+        with ExitStack() as zoomed:
+            window, _ = launch(zoomed, "terminal-zoom", "--socket", endpoint)
+            proc = window.process
+            until("reattach before zoom", proc, lambda: attached(1))
+            zoom_pids = until("attach child before zoom", proc,
+                              lambda: terminal_children(proc, zmx, session))
+            frame(window, receipt, "terminal-before-zoom", lambda image: reopened(window, image), time.monotonic())
+            window.xdo("key", "2")
+
+            def zoom_detached():
+                attached(0)
+                no_children(zoom_pids)
+
+            until("zoom below readable detaches", proc, zoom_detached)
+            window.xdo("key", "4")
+            until("zoom in reattaches", proc, lambda: attached(1))
+            zoom_pids = until("reattached child after zoom", proc,
+                              lambda: terminal_children(proc, zmx, session))
+            window.xdo("key", *(["Left"] * 18))
+            until("terminal outside viewport detaches", proc, zoom_detached)
+            window.quit()
+            detail.update(zoom_detached=True, viewport_detached=True)
+            save()
+
+        saved = box.scratch / "terminal-reply.ndjson"
+        saved.write_text(json.dumps(dict(id="easl-viewer-board", ok=True, result=snapshot())) + "\n", encoding="utf-8")
+        with ExitStack() as capture:
+            window, _ = launch(capture, "terminal-capture", "--reply", saved)
+
+            def static(image):
+                require(match(image.getpixel((window.width // 2, window.canvas_height // 2 + 150)), "body"),
+                        "--reply did not draw the static terminal card")
+                detached()
+                return dict(opaque_card=True, zmx_clients=0)
+
+            frame(window, receipt, "terminal-capture-static", static, time.monotonic())
+            mouse(window, window.width / 2, window.canvas_height / 2, "click", 1)
+            window.quit()
+        detached()
+
+        with ExitStack() as delete:
+            wire = LiveWire(box.home / "delete.sock", endpoint).start(box, delete)
+            window, _ = launch(delete, "terminal-delete", "--socket", wire.path)
+            require(until("reattach owned session", window.process, lambda: attached(1)) == pid,
+                    "reopening the viewer replaced the owned session")
+            pids |= until("second viewer attach child", window.process,
+                          lambda: terminal_children(window.process, zmx, session))
+            frame(window, receipt, "terminal-before-delete", lambda image: reopened(window, image), time.monotonic())
+            mouse(window, window.width / 2, (window.canvas_height - resized_frame["h"]) / 2 + 16, "click", 1)
+
+            def selected_for_delete(image):
+                bounds = canvas_outline(image, window.width, window.canvas_height)
+                require(bounds, "clicking the terminal header did not select it on the canvas")
+                return dict(selection=bounds)
+
+            frame(window, receipt, "terminal-selected-for-delete", selected_for_delete, time.monotonic())
+            window.xdo("key", "Delete")
+
+            def deleted():
+                require(not snapshot()["objects"], "canvas Delete left the terminal object")
+                require(session not in sessions() and not (namespace / "logs" / f"{session}.log").exists(),
+                        "deleting the terminal left its zmx session or log")
+                no_children(pids)
+
+            try:
+                until("delete terminal ends its session", window.process, deleted)
+            finally:
+                detail["delete_wire"] = [
+                    data for _, kind, data in wire.records()
+                    if kind in ("request", "reply") and data.get("id") == "easl-viewer-edit"
+                ]
+            window.quit()
+        detail.update(clients_reaped=True, terminal_deleted=True)
+        save()
 
 
 def run_capture_set(args):
@@ -12082,6 +12568,9 @@ def record(args, proof, done, receipt, name):
             save()
         with scratch_dir(args.scratch_parent) as temp, Sandbox(temp, args.out) as box:
             proof(box, args.viewer.resolve(strict=True), args.easld.resolve(strict=True), receipt, save)
+        require(not temp.exists(), f"private proof scratch was not removed: {temp}")
+        if args.terminal:
+            receipt["terminal"]["scratch_removed"] = True
         # A print that fails or is interrupted fails the proof, so `ok` is true only once PASS is out.
         say(f"PASS: {done} in {args.out}")
         receipt["ok"] = True
@@ -12138,6 +12627,10 @@ def run():
                        help="replay marquee, batch move and delete, and group and ungroup against a private easld")
     modes.add_argument("--draw-tools", action="store_true",
                        help="replay the drawing and Move tools, and undo and redo, against a private easld")
+    modes.add_argument("--terminal", action="store_true",
+                       help="prove live owned terminal input, resize, scrollback and cleanup on private X11")
+    parser.add_argument("--zmx", type=Path, default=Path.home() / ".local/bin/zmx",
+                        help="absolute path to the real zmx executable for --terminal")
     parser.add_argument("--answer-case", action="append", choices=list(ANSWER_CASES),
                         help="with --answer, run only this case, in its own host and viewer; repeatable")
     parser.add_argument("--scratch-parent", type=Path, default=Path("/tmp"),
@@ -12146,6 +12639,8 @@ def run():
     for flag in ("viewer", "easld", "out"):
         if not getattr(args, flag).is_absolute():
             parser.error(f"--{flag} must be an absolute path")
+    if args.terminal and not args.zmx.is_absolute():
+        parser.error("--zmx must be an absolute path")
     if args.answer_case and not args.answer:
         parser.error("--answer-case goes only with --answer")
     if not (args.scratch_parent.is_absolute() and args.scratch_parent.is_dir()):
@@ -12181,6 +12676,13 @@ def run():
     if args.draw_tools:
         record(args, prove_draw_tools, "drawing and Move tools journey",
                {"ok": False, "frames": {}, "draw_tools": {}}, "receipt.json")
+        return
+    if args.terminal:
+        def terminal(*proof):
+            prove_terminal(*proof, zmx=args.zmx.resolve(strict=True))
+
+        record(args, terminal, "real owned terminal journey", {"ok": False, "frames": {}, "terminal": {}},
+               "receipt.json")
         return
     if args.answer:
         def answers(*proof):
