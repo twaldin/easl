@@ -108,10 +108,14 @@ trait DrainGroup {
 }
 
 #[cfg(any(target_os = "macos", test))]
+const MAX_SNAPSHOT_RETRIES: usize = 16;
+
+#[cfg(any(target_os = "macos", test))]
 async fn drain_group(group: &impl DrainGroup) -> io::Result<()> {
     let mut pids = vec![0; 16];
     let mut previous = Vec::new();
-    let mut zombies = Vec::new();
+    let mut current = Vec::new();
+    let mut retries = MAX_SNAPSHOT_RETRIES;
     loop {
         // Signal before inspecting: permission to signal does not imply permission to inspect.
         let denied = match group.sigkill() {
@@ -124,26 +128,48 @@ async fn drain_group(group: &impl DrainGroup) -> io::Result<()> {
             Err(error) => return Err(denied.unwrap_or(error)),
         };
         let mut stable = true;
-        zombies.clear();
+        let mut vanished = false;
+        let mut unresolved = false;
+        let mut new_unresolved = false;
+        current.clear();
         for &pid in pids {
-            if let Ok(Some(id)) = group.zombie_id(pid) {
-                let zombie = (pid, id);
-                stable &= previous.binary_search(&zombie).is_ok();
-                zombies.push(zombie);
-            } else {
-                if let Some(error) = denied {
-                    return Err(error);
+            let id = match group.zombie_id(pid) {
+                Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {
+                    stable = false;
+                    vanished = true;
+                    continue;
                 }
-                stable = false;
+                result => result.unwrap_or(None),
+            };
+            let member = (pid, id);
+            let seen = previous.binary_search(&member).is_ok();
+            stable &= id.is_some() && seen;
+            if id.is_none() {
+                unresolved = true;
+                new_unresolved |= !seen;
             }
+            current.push(member);
         }
         if stable {
             return Ok(());
         }
-        // A process can fork between the signal snapshot and delivery, or exit between
-        // listing and inspection. Confirm every remaining member was already a zombie.
-        zombies.sort_unstable();
-        std::mem::swap(&mut previous, &mut zombies);
+        // A newly observed member may have missed the signal snapshot; a vanished PID
+        // may have been replaced in the group. Neither proves that the signal was denied.
+        let refresh = vanished || (denied.is_some() && new_unresolved);
+        if let Some(error) = denied
+            && unresolved
+            && (!refresh || retries == 0)
+        {
+            return Err(error);
+        }
+        if refresh {
+            if retries == 0 {
+                return Err(io::Error::from_raw_os_error(libc::ETIMEDOUT));
+            }
+            retries -= 1;
+        }
+        current.sort_unstable();
+        std::mem::swap(&mut previous, &mut current);
         Timer::after(Duration::from_millis(10)).await;
     }
 }
@@ -325,9 +351,18 @@ mod tests {
 
     #[test]
     fn late_member_requires_another_signal_and_stable_zombies() {
+        late_member_drains(Ok(()));
+    }
+
+    #[test]
+    fn eperm_before_late_member_signals_again_and_drains() {
+        late_member_drains(Err(libc::EPERM));
+    }
+
+    fn late_member_drains(first_signal: Result<(), libc::c_int>) {
         drain(
             [
-                Signal(Ok(())),
+                Signal(first_signal),
                 // PID 2 joined after the kernel took the first signal snapshot.
                 List(&[1, 2]),
                 Inspect(1, Ok(Some(10))),
@@ -383,6 +418,59 @@ mod tests {
                 Err(libc::EPERM),
             );
         }
+    }
+
+    #[test]
+    fn eperm_with_a_reaped_member_refreshes_the_snapshot() {
+        drain(
+            [
+                Signal(Err(libc::EPERM)),
+                List(&[1, 2]),
+                Inspect(1, Ok(Some(10))),
+                Inspect(2, Err(libc::ESRCH)),
+                Signal(Err(libc::EPERM)),
+                List(&[1]),
+                Inspect(1, Ok(Some(10))),
+            ],
+            Ok(()),
+        );
+    }
+
+    #[test]
+    fn repeatedly_vanishing_members_time_out() {
+        for signal in [Ok(()), Err(libc::EPERM)] {
+            drain(
+                (0..=MAX_SNAPSHOT_RETRIES).flat_map(|_| {
+                    [
+                        Signal(signal),
+                        List(&[1, 2]),
+                        Inspect(1, Ok(Some(10))),
+                        Inspect(2, Err(libc::ESRCH)),
+                    ]
+                }),
+                Err(libc::ETIMEDOUT),
+            );
+        }
+    }
+
+    #[test]
+    fn signal_denial_with_changing_members_is_bounded() {
+        drain(
+            (0..=MAX_SNAPSHOT_RETRIES).flat_map(|pass| {
+                let (pids, pid): (&[_], _) = if pass % 2 == 0 {
+                    (&[1, 2], 2)
+                } else {
+                    (&[1, 3], 3)
+                };
+                [
+                    Signal(Err(libc::EPERM)),
+                    List(pids),
+                    Inspect(1, Ok(Some(10))),
+                    Inspect(pid, Ok(None)),
+                ]
+            }),
+            Err(libc::EPERM),
+        );
     }
 
     #[test]
