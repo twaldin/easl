@@ -13092,15 +13092,18 @@ def prove_large_images(box, stack, viewer, endpoint, reads, receipt):
     first = len(reads())
     detail = receipt["images"]["large"] = {}
     with box.child("images-large", viewer, "--socket", endpoint, "--board", board, "--no-recent",
-                   env=env) as (proc, log):
+                   env=env) as (proc, _):
         window = Window(box, display, proc, scale=2)
-
-        def loaded():
-            require("board.get loaded " in log.read_text(), "large-image board has not loaded")
-
-        until("large-image board", proc, loaded)
-        window.xdo("key", "4")
         point = (window.width // 2, window.canvas_height // 2)
+
+        def fitted():
+            image = window.capture()
+            require(image.getpixel(point) == COLORS["body"]
+                    and image.getpixel((point[0] + 128, point[1])) == COLORS["background"],
+                    "large-image board has not painted its fit view")
+
+        until("large-image board fit", proc, fitted)
+        window.xdo("key", "4")
         # Four decoded squares fill 64 MiB. The fifth evicts the first (tile 2), not the warm tile 0.
         visits = (2, 1, 0, 3, 4, 0, 2)
         for step, i in enumerate(visits):
