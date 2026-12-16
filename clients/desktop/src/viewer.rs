@@ -1867,7 +1867,7 @@ impl Viewer {
                             BoardUpdate::Unavailable(err) => {
                                 viewer.reset_edits("Board unavailable");
                                 let error = err.to_string();
-                                viewer.connection.failed(&error);
+                                viewer.host_failed(&error, cx);
                                 Availability::Unavailable(error)
                             }
                             BoardUpdate::Selected(board) => {
@@ -1881,7 +1881,7 @@ impl Viewer {
                             }
                             BoardUpdate::DiscoveryFailed(err) => {
                                 let error = err.to_string();
-                                viewer.connection.failed(&error);
+                                viewer.host_failed(&error, cx);
                                 Availability::Unavailable(error)
                             }
                             BoardUpdate::Ended(err) => {
@@ -1894,7 +1894,7 @@ impl Viewer {
                                 viewer.find = None;
                                 eprintln!("board stream failed: {err}");
                                 let error = err.to_string();
-                                viewer.connection.failed(&error);
+                                viewer.host_failed(&error, cx);
                                 Availability::Disconnected(error)
                             }
                             BoardUpdate::Edited { epoch, result } => {

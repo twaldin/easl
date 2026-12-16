@@ -104,7 +104,7 @@ impl Relay {
         let (child, scope) = Scope::spawn(command).map_err(io_error("start relay"))?;
         let mut running = RunningRelay {
             process: Some((child, scope)),
-            killed: false,
+            terminated: None,
         };
         let child = &mut running.process.as_mut().unwrap().0;
         let pipe = Pipe {
@@ -128,8 +128,14 @@ impl Relay {
             } else {
                 false
             };
-            let status = running.stop().await.map_err(io_error("stop relay"))?;
-            Ok::<_, TransportError>((result, exited.then_some(status)))
+            let (status, error) = running.stop().await;
+            if let Some(error) = error {
+                if result.is_ok() {
+                    return Err(io_error("stop relay")(error));
+                }
+                eprintln!("stop relay: {error}");
+            }
+            Ok((result, status.filter(|_| exited)))
         };
         let stopped = future::or(stop, async {
             drain(&mut stderr, &mut tail).await;
@@ -169,39 +175,66 @@ fn spawn_piped(command: std::process::Command) -> io::Result<Child> {
 
 struct RunningRelay {
     process: Option<(Child, Scope)>,
-    killed: bool,
+    terminated: Option<io::Result<()>>,
 }
 
 impl RunningRelay {
-    async fn stop(&mut self) -> io::Result<ExitStatus> {
+    async fn stop(&mut self) -> (Option<ExitStatus>, Option<io::Error>) {
         let (child, scope) = self.process.as_mut().unwrap();
-        scope.kill()?;
-        self.killed = true;
-        let status = reap(child, scope).await?;
+        let stopped = reap(child, scope, &mut self.terminated).await;
         self.process = None;
-        Ok(status)
+        stopped
     }
 }
 
 impl Drop for RunningRelay {
     fn drop(&mut self) {
         if let Some((mut child, scope)) = self.process.take() {
-            if self.killed || scope.kill().is_ok() {
-                smol::spawn(async move {
-                    let _ = reap(&mut child, &scope).await;
-                })
-                .detach();
-            }
+            let mut terminated = self.terminated.take();
+            smol::spawn(async move {
+                let _ = reap(&mut child, &scope, &mut terminated).await;
+            })
+            .detach();
         }
     }
 }
 
-async fn reap(child: &mut Child, scope: &Scope) -> io::Result<ExitStatus> {
-    let status = child.status().await?;
-    while !scope.is_empty()? {
-        Timer::after(Duration::from_millis(10)).await;
+async fn reap(
+    child: &mut Child,
+    scope: &Scope,
+    terminated: &mut Option<io::Result<()>>,
+) -> (Option<ExitStatus>, Option<io::Error>) {
+    if terminated.is_none() {
+        #[cfg(target_os = "macos")]
+        let result = scope.kill_and_drain().await;
+        #[cfg(not(target_os = "macos"))]
+        let result = scope.kill();
+        if result.is_err() {
+            // Group cleanup failed. Still stop and reap the owned child.
+            let _ = child.kill();
+        }
+        *terminated = Some(result);
     }
-    Ok(status)
+    let status = child.status().await;
+    #[cfg(not(target_os = "macos"))]
+    if terminated.as_ref().unwrap().is_ok() {
+        loop {
+            match scope.is_empty() {
+                Ok(true) => break,
+                Ok(false) => {}
+                Err(error) => {
+                    *terminated = Some(Err(error));
+                    break;
+                }
+            }
+            Timer::after(Duration::from_millis(10)).await;
+        }
+    }
+    let error = terminated.take().unwrap().err();
+    match status {
+        Ok(status) => (Some(status), error),
+        Err(wait) => (None, error.or(Some(wait))),
+    }
 }
 
 /// The relay's stdout and stdin as one stream.

@@ -5,6 +5,7 @@ import argparse
 import atexit
 from contextlib import ExitStack, contextmanager
 import ctypes
+import fcntl
 import hashlib
 from itertools import count, groupby
 import json
@@ -3313,7 +3314,7 @@ def prove_connect(box, viewer, easld, receipt, save):
         require(rpc(endpoint, "board.open", root=str(root))["board"] == board, f"{name} fixture did not open")
         return board, note
 
-    def launcher(window, name, started, previous_title=None):
+    def launcher(window, name, started, previous_title=None, *, needs_recents=False):
         middle = window.width // 2
         left = middle - 240
         title = (left + 13, 68, middle, 97)
@@ -3326,6 +3327,9 @@ def prove_connect(box, viewer, easld, receipt, save):
             require(ink >= 20, "the host launcher has no heading")
             if previous_title is not None:
                 require(not identical(previous_title, image.crop(title)), "the switch dialog still has the launcher's heading")
+            if needs_recents:
+                require(all(bright_pixels(image, (left + 22, y, middle, y + 18)) >= 20
+                            for y in (264, 310)), "both recent host rows have not appeared")
             return dict(heading_ink_pixels=ink)
 
         return frame(window, receipt, name, check, started).crop(title)
@@ -3356,6 +3360,38 @@ def prove_connect(box, viewer, easld, receipt, save):
             window.xdo("type", "--delay", 20, socket)
         window.xdo("key", "Return")
 
+    def saved_recents(proc, path, expected):
+        def probe():
+            require(path.exists(), "recent.json has not appeared")
+            text = path.read_text()
+            require(json.loads(text) == expected, f"unexpected saved recents: {text}")
+            return json.loads(box.normalize(text))
+
+        return until("saved recents", proc, probe)
+
+    def lock_contention(proc):
+        pid = str(proc.pid)
+        tasks = Path(f"/proc/{pid}/task")
+        lock_wait = "locks_lock_inode_wait"
+
+        def probe():
+            main = (tasks / pid / "wchan").read_text().strip()
+            if main == lock_wait:
+                return main
+            for thread in tasks.iterdir():
+                if thread.name == pid:
+                    continue
+                try:
+                    if (thread / "wchan").read_text().strip() == lock_wait:
+                        return main
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+            raise AssertionError("no viewer thread is waiting on recent.lock")
+
+        main = until("recent.lock contention", proc, probe)
+        require(main != lock_wait, "the viewer's main thread is blocked on recent.lock")
+        return dict(main_wchan=main, worker_wchan=lock_wait)
+
     with ExitStack() as stack:
         first = host(stack, "first", default, (320, 166))
         second = host(stack, "second", quoted, (488, 268))
@@ -3382,20 +3418,20 @@ def prove_connect(box, viewer, easld, receipt, save):
             live(window, "connect-04-second-board", second, started)
             pids = relays(None, SSH_QUOTED_SOCKET)
             reaped([first_pid])
+            recents = saved_recents(proc, config / "recent.json", [
+                dict(kind="ssh", target=SSH_TARGET, socket=SSH_QUOTED_SOCKET, board=second[0]),
+                dict(kind="ssh", target=SSH_TARGET, board=first[0]),
+            ])
             window.quit()
             reaped(pids)
 
-        recents = json.loads(box.normalize((config / "recent.json").read_text()))
-        require([(row["kind"], row["target"], row.get("socket")) for row in recents] ==
-                [("ssh", SSH_TARGET, SSH_QUOTED_SOCKET), ("ssh", SSH_TARGET, None)],
-                f"unexpected saved SSH recents: {recents}")
         details = receipt["connect"] = dict(recents=recents)
         save()
 
         started = time.monotonic()
         with box.child("connect-restart", viewer, env=env) as (proc, _):
             window = Window(box, display, proc)
-            launcher(window, "connect-05-recents", started)
+            launcher(window, "connect-05-recents", started, needs_recents=True)
             relays(None, SSH_QUOTED_SOCKET)
             started = time.monotonic()
             # Down starts on the newest (second host), then Up wraps to the first host.
@@ -3464,6 +3500,41 @@ def prove_connect(box, viewer, easld, receipt, save):
                 finally:
                     os.close(helper)
         details.update(custom_relay_and_helper_reaped_before_replacement=True)
+
+        locked_config = box.scratch / "locked-recents"
+        locked_config.mkdir(mode=0o700)
+        recent = locked_config / "recent.json"
+        locked_env = dict(local_env, EASL_DESKTOP_CONFIG_DIR=str(locked_config))
+        lock_proof = details["recent_lock"] = {}
+        with (locked_config / "recent.lock").open("x+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            started = time.monotonic()
+            with box.child("connect-quit-while-locked", viewer, env=locked_env) as (proc, _):
+                window = Window(box, display, proc)
+                lock_proof["quitting_viewer"] = lock_contention(proc)
+                live(window, "connect-13-board-while-locked", first, started)
+                started = time.monotonic()
+                window.xdo("key", "ctrl+shift+o")
+                launcher(window, "connect-14-sheet-while-locked", started)
+                started = time.monotonic()
+                window.xdo("key", "Escape")
+                live(window, "connect-15-sheet-closed-while-locked", first, started)
+                window.quit()
+            require(not recent.exists(), "the viewer wrote recent.json while the lock was held")
+            lock_proof["quit_while_locked"] = True
+
+            # The exited viewer cannot finish its queued save. Release the lock with a second viewer still alive.
+            started = time.monotonic()
+            with box.child("connect-save-after-unlock", viewer, env=locked_env) as (proc, _):
+                window = Window(box, display, proc)
+                lock_proof["saving_viewer"] = lock_contention(proc)
+                live(window, "connect-16-saving-viewer-while-locked", first, started)
+                require(not recent.exists(), "the surviving viewer wrote recent.json before unlock")
+                lock_proof["file_absent_before_unlock"] = True
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                lock_proof["saved_after_unlock"] = saved_recents(
+                    proc, recent, [dict(kind="local", socket=str(default), board=first[0])])
+                window.quit()
 
 
 ANSWER_CARDS = [

@@ -9,6 +9,7 @@ use gpui::{
     px, rgb,
 };
 use serde::{Deserialize, Serialize};
+use smol::channel::{Receiver, Sender};
 use std::{
     env, fs,
     io::{self, Read, Write},
@@ -106,13 +107,6 @@ fn load_recents(path: &Path) -> io::Result<Vec<Recent>> {
     Ok(entries)
 }
 
-fn sheet_recents(no_recent: bool) -> Vec<Recent> {
-    let Some(path) = config_path(no_recent) else {
-        return Vec::new();
-    };
-    read_recents(&path)
-}
-
 fn read_recents(path: &Path) -> Vec<Recent> {
     // Windows filesystems may not replace an open destination, even with delete sharing.
     #[cfg(windows)]
@@ -196,6 +190,50 @@ fn store_recents(path: &Path, dir: &Path, entries: &[Recent]) -> io::Result<()> 
         let _ = fs::remove_file(temp);
     }
     result
+}
+
+enum RecentOp {
+    Record(Recent),
+    Refresh(Sender<Vec<Recent>>),
+}
+
+struct Recents(Sender<RecentOp>);
+
+impl Recents {
+    fn new(mut path: PathBuf) -> Self {
+        let (send, ops) = smol::channel::unbounded();
+        // Accepted saves outlive the sheet and window, but are not part of app shutdown.
+        smol::spawn(async move {
+            while let Ok(op) = ops.recv().await {
+                path = smol::unblock(move || {
+                    match op {
+                        RecentOp::Record(recent) => {
+                            if let Err(error) = record_recent(&path, recent) {
+                                eprintln!("Couldn't save recent hosts: {error}");
+                            }
+                        }
+                        RecentOp::Refresh(reply) => {
+                            let _ = reply.try_send(read_recents(&path));
+                        }
+                    }
+                    path
+                })
+                .await;
+            }
+        })
+        .detach();
+        Self(send)
+    }
+
+    fn record(&self, recent: Recent) {
+        let _ = self.0.try_send(RecentOp::Record(recent));
+    }
+
+    fn refresh(&self) -> Receiver<Vec<Recent>> {
+        let (send, reply) = smol::channel::bounded(1);
+        let _ = self.0.try_send(RecentOp::Refresh(send));
+        reply
+    }
 }
 
 #[derive(Default)]
@@ -346,6 +384,7 @@ enum Focus {
 pub(super) struct Connect {
     local: Local,
     recents: Vec<Recent>,
+    recent_revision: u64,
     scroll: ScrollHandle,
     method: Method,
     switching: bool,
@@ -364,10 +403,11 @@ impl Drop for Connect {
 }
 
 impl Connect {
-    fn new(local: Local, recents: Vec<Recent>, session: u64, switching: bool) -> Self {
+    fn new(local: Local, session: u64, switching: bool) -> Self {
         Self {
             local,
-            recents,
+            recents: Vec::new(),
+            recent_revision: 0,
             session,
             switching,
             scroll: ScrollHandle::new(),
@@ -646,6 +686,7 @@ impl Connect {
             }),
         );
         let recent = (!self.recents.is_empty()).then(|| {
+            let (session, revision) = (self.session, self.recent_revision);
             div()
                 .flex()
                 .flex_col()
@@ -698,7 +739,11 @@ impl Connect {
                                     MouseButton::Left,
                                     cx.listener(move |viewer, e: &MouseDownEvent, window, cx| {
                                         cx.stop_propagation();
-                                        if e.click_count == 1 {
+                                        if e.click_count == 1
+                                            && let Some(sheet) = &viewer.connection.sheet
+                                            && sheet.session == session
+                                            && sheet.recent_revision == revision
+                                        {
                                             viewer.submit_host(Some(row), window, cx);
                                         }
                                     }),
@@ -782,7 +827,7 @@ fn button(label: &'static str, focused: bool, selected: bool) -> Div {
 pub(super) struct Connection {
     pub(super) sheet: Option<Connect>,
     pub(super) enabled: bool,
-    no_recent: bool,
+    recents: Option<Recents>,
     requested_board: Option<String>,
     host: Option<HostKey>,
 }
@@ -791,7 +836,7 @@ impl Connection {
     pub(super) fn new(enabled: bool, no_recent: bool) -> Self {
         Self {
             enabled,
-            no_recent,
+            recents: config_path(no_recent || !enabled).map(Recents::new),
             sheet: None,
             requested_board: None,
             host: None,
@@ -803,34 +848,32 @@ impl Connection {
         if self.sheet.as_ref().is_some_and(|sheet| sheet.pending) {
             self.sheet = None;
         }
-        if let Some(host) = &self.host
-            && let Some(path) = config_path(self.no_recent)
-            && let Err(error) = record_recent(
-                &path,
-                Recent {
-                    host: host.clone(),
-                    board: board.map(str::to_owned),
-                },
-            )
-        {
-            eprintln!("Couldn't save recent hosts: {error}");
+        if let (Some(recents), Some(host)) = (&self.recents, &self.host) {
+            recents.record(Recent {
+                host: host.clone(),
+                board: board.map(str::to_owned),
+            });
         }
     }
 
-    pub(super) fn failed(&mut self, error: &str) {
-        if let Some(sheet) = &mut self.sheet
-            && sheet.pending
+    fn refresh(&self) -> Option<(u64, Receiver<Vec<Recent>>)> {
+        let session = self.sheet.as_ref()?.session;
+        Some((session, self.recents.as_ref()?.refresh()))
+    }
+
+    fn install_recents(&mut self, session: u64, rows: Vec<Recent>) -> bool {
+        let Some(sheet) = self.sheet.as_mut().filter(|sheet| sheet.session == session) else {
+            return false;
+        };
+        // Keep the exact host and board the user is about to connect to.
+        if matches!(sheet.focus, Focus::Recent(row) if sheet.recents.get(row) != rows.get(row))
+            || sheet.recents == rows
         {
-            sheet.pending = false;
-            sheet.error = Some(error.into());
-            let recents = sheet_recents(self.no_recent);
-            if let Focus::Recent(row) = sheet.focus
-                && sheet.recents.get(row) != recents.get(row)
-            {
-                sheet.focus(Focus::Method(sheet.method));
-            }
-            sheet.recents = recents;
+            return false;
         }
+        sheet.recents = rows;
+        sheet.recent_revision += 1;
+        true
     }
 }
 
@@ -877,18 +920,45 @@ impl Viewer {
     }
 
     fn show_connect(&mut self, local: Local, window: &mut Window, cx: &mut Context<Self>) {
-        let recents = sheet_recents(self.connection.no_recent);
         self.keyboard.focus(window, cx);
         self.drag = None;
         self.space_down = false;
         self.zoom_scroll = 0.;
         self.connection.sheet = Some(Connect::new(
             local,
-            recents,
             self.answering.stretch(),
             self.live.is_some(),
         ));
+        self.refresh_recents(cx);
         cx.notify();
+    }
+
+    pub(super) fn host_failed(&mut self, error: &str, cx: &mut Context<Self>) {
+        if let Some(sheet) = &mut self.connection.sheet
+            && sheet.pending
+        {
+            sheet.pending = false;
+            sheet.error = Some(error.into());
+            self.refresh_recents(cx);
+        }
+    }
+
+    fn refresh_recents(&self, cx: &mut Context<Self>) {
+        let Some((session, reply)) = self.connection.refresh() else {
+            return;
+        };
+        let link = self.link;
+        cx.spawn(async move |this, cx| {
+            let Ok(rows) = reply.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |viewer, cx| {
+                if viewer.link == link && viewer.connection.install_recents(session, rows) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn open_connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1191,8 +1261,75 @@ mod tests {
     }
 
     #[test]
+    fn contended_recents_queue_in_order_and_outlive_the_connection() {
+        use std::{sync::mpsc, time::Duration};
+
+        let dir = temp();
+        let path = dir.join("recent.json");
+        let lock = open_recents_lock(&path).unwrap();
+        lock.lock().unwrap();
+
+        let (queued, foreground) = mpsc::channel();
+        let window = {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                let mut connection = Connection {
+                    recents: Some(Recents::new(path)),
+                    ..Connection::new(true, true)
+                };
+                let replies = [1, 2].map(|index| {
+                    let Recent { host, board } = ssh(index);
+                    connection.host = Some(host);
+                    connection.ready(board.as_deref());
+                    connection.sheet = Some(Connect::new(Local::default(), index.into(), true));
+                    connection.refresh().unwrap().1
+                });
+                drop(connection);
+                queued.send(replies).unwrap();
+            })
+        };
+        let replies = foreground.recv_timeout(Duration::from_secs(2));
+        drop(lock);
+        window.join().unwrap();
+        let [first, second] = replies.expect("recents blocked the window while the lock was held");
+
+        let read = |reply: Receiver<Vec<Recent>>| {
+            smol::block_on(smol::future::or(
+                async { reply.recv().await.unwrap() },
+                async {
+                    smol::Timer::after(Duration::from_secs(2)).await;
+                    panic!("recents did not finish after unlocking");
+                },
+            ))
+        };
+        assert_eq!(read(first), [ssh(1)]);
+        assert_eq!(read(second), [ssh(2), ssh(1)]);
+        assert_eq!(read_recents(&path), [ssh(2), ssh(1)]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn refresh_cannot_change_the_focused_recent_or_update_a_reopened_sheet() {
+        let mut connection = Connection::new(true, true);
+        connection.sheet = Some(Connect::new(Local::default(), 1, true));
+        assert!(connection.install_recents(1, vec![ssh(1)]));
+        let sheet = connection.sheet.as_mut().unwrap();
+        sheet.focus = Focus::Recent(0);
+        assert!(!connection.install_recents(1, vec![ssh(2), ssh(1)]));
+        let sheet = connection.sheet.as_mut().unwrap();
+        let Focus::Recent(row) = sheet.focus else {
+            panic!("refresh dropped the focused host");
+        };
+        assert_eq!(sheet.link(Some(row)).unwrap().unwrap().0, ssh(1));
+
+        connection.sheet = Some(Connect::new(Local::default(), 2, true));
+        assert!(!connection.install_recents(1, vec![ssh(1)]));
+        assert!(connection.sheet.unwrap().recents.is_empty());
+    }
+
+    #[test]
     fn host_forms_validate_input_and_never_serialize_a_relay_command() {
-        let mut sheet = Connect::new(Local::default(), Vec::new(), 0, false);
+        let mut sheet = Connect::new(Local::default(), 0, false);
         sheet.select(Method::Ssh);
         assert!(sheet.type_text(None, "deckbox;id"));
         assert!(sheet.link(None).unwrap_err().contains("metacharacters"));
