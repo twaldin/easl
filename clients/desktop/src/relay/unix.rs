@@ -62,10 +62,28 @@ impl Scope {
 
     #[cfg(not(target_os = "macos"))]
     pub(super) fn is_empty(&self) -> io::Result<bool> {
+        Ok(self.reap_children(libc::WNOHANG)? && !self.signal(0)?)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn reap_later(&self) {
+        // The leader is gone; the numeric PGID is safe only for waiting on our own children.
+        let scope = Self(self.0);
+        if let Err(error) = std::thread::Builder::new().spawn(move || {
+            if let Err(error) = scope.reap_children(0) {
+                eprintln!("reap relay helpers: {error}");
+            }
+        }) {
+            eprintln!("start relay helper reaper: {error}");
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn reap_children(&self, flags: libc::c_int) -> io::Result<bool> {
         // The Child has already reaped the group leader. Now reap adopted helpers in this group.
         loop {
             // SAFETY: a negative PID selects only this group, and the status word is optional.
-            let pid = unsafe { libc::waitpid(-self.0, std::ptr::null_mut(), libc::WNOHANG) };
+            let pid = unsafe { libc::waitpid(-self.0, std::ptr::null_mut(), flags) };
             if pid > 0 {
                 continue;
             }
@@ -75,7 +93,7 @@ impl Scope {
             let error = io::Error::last_os_error();
             match error.raw_os_error() {
                 Some(libc::EINTR) => continue,
-                Some(libc::ECHILD) => return self.signal(0).map(|exists| !exists),
+                Some(libc::ECHILD) => return Ok(true),
                 _ => return Err(error),
             }
         }

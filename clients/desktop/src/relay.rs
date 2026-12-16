@@ -222,12 +222,15 @@ async fn reap(
     let status = child.status().await;
     #[cfg(all(unix, not(target_os = "macos")))]
     if terminated.as_ref().unwrap().is_ok() {
-        *terminated = Some(
-            wait_for_drain(std::time::Instant::now() + DRAIN_TIMEOUT, || {
-                scope.is_empty()
-            })
-            .await,
-        );
+        let drained = wait_for_drain(std::time::Instant::now() + DRAIN_TIMEOUT, || {
+            scope.is_empty()
+        })
+        .await;
+        #[cfg(target_os = "linux")]
+        if matches!(&drained, Err(error) if error.kind() == io::ErrorKind::TimedOut) {
+            scope.reap_later();
+        }
+        *terminated = Some(drained);
     }
     let error = terminated.take().unwrap().err();
     match status {
@@ -437,6 +440,67 @@ mod tests {
             let error = wait_for_drain(deadline, || Ok(false)).await.unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::TimedOut);
             wait_for_drain(deadline, || Ok(true)).await.unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_adopted_helper_exiting_after_the_deadline_is_reaped() {
+        use smol::io::{AsyncBufReadExt, BufReader};
+        use std::time::Instant;
+
+        smol::block_on(async {
+            let mut command = std::process::Command::new("/bin/sh");
+            command.args(["-c", r#"exec 3<&0; (read -r _ <&3) & echo "$!""#]);
+            let (mut child, scope) = Scope::spawn(command).unwrap();
+            let release = child.stdin.take().unwrap();
+            let mut pid = String::new();
+            BufReader::new(child.stdout.take().unwrap())
+                .read_line(&mut pid)
+                .await
+                .unwrap();
+            let pid = pid.trim().parse::<libc::id_t>().unwrap();
+            let mut running = RunningRelay {
+                process: Some((child, scope)),
+                // Model a helper that can't finish SIGKILL until we close the pipe.
+                terminated: Some(Ok(())),
+            };
+            let started = Instant::now();
+            let (status, error) = future::or(running.stop(), async {
+                Timer::after(DRAIN_TIMEOUT * 2).await;
+                panic!("stop exceeded its drain deadline");
+            })
+            .await;
+            assert!(status.unwrap().success());
+            assert_eq!(error.unwrap().kind(), io::ErrorKind::TimedOut);
+            assert!(started.elapsed() >= DRAIN_TIMEOUT);
+
+            let reaped = || {
+                // SAFETY: info is writable. WNOWAIT observes without reaping the helper.
+                let mut info = unsafe { std::mem::zeroed() };
+                let rc = unsafe {
+                    libc::waitid(
+                        libc::P_PID,
+                        pid,
+                        &mut info,
+                        libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                    )
+                };
+                if rc == 0 {
+                    return Ok(false);
+                }
+                let error = io::Error::last_os_error();
+                match error.raw_os_error() {
+                    Some(libc::ECHILD) => Ok(true),
+                    Some(libc::EINTR) => Ok(false),
+                    _ => Err(error),
+                }
+            };
+            assert!(!reaped().unwrap(), "helper was not adopted by the viewer");
+            drop(release);
+            wait_for_drain(Instant::now() + DRAIN_TIMEOUT, reaped)
+                .await
+                .expect("late helper was not reaped while the viewer was still alive");
         });
     }
 

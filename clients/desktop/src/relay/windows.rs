@@ -20,8 +20,9 @@ use windows_sys::Win32::{
         },
         JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
-            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_PROCESS_ID_LIST,
-            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicProcessIdList,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+            JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JobObjectBasicAccountingInformation, JobObjectBasicProcessIdList,
             JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
             TerminateJobObject,
         },
@@ -36,10 +37,24 @@ use windows_sys::Win32::{
 pub(super) struct Scope {
     job: OwnedHandle,
     terminating: Vec<OwnedHandle>,
+    job_termination: Option<io::Result<()>>,
 }
 
 impl Scope {
     pub(super) fn spawn(mut command: std::process::Command) -> io::Result<(Child, Self)> {
+        let scope = Self::new()?;
+        // A running relay could spawn a helper before AssignProcessToJobObject.
+        command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
+        let child = super::spawn_piped(command)?;
+        // SAFETY: both handles remain valid; the suspended child has not run any code.
+        check(unsafe {
+            AssignProcessToJobObject(scope.job.as_raw_handle(), child.as_raw_handle())
+        })?;
+        resume(child.id())?;
+        Ok((child, scope))
+    }
+
+    fn new() -> io::Result<Self> {
         // SAFETY: null pointers request an unnamed job with default security and no inheritance.
         let handle = unsafe { CreateJobObjectW(null(), null()) };
         if handle.is_null() {
@@ -59,19 +74,11 @@ impl Scope {
             )
         })?;
 
-        // A running relay could spawn a helper before AssignProcessToJobObject.
-        command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
-        let child = super::spawn_piped(command)?;
-        // SAFETY: both handles remain valid; the suspended child has not run any code.
-        check(unsafe { AssignProcessToJobObject(handle, child.as_raw_handle()) })?;
-        resume(child.id())?;
-        Ok((
-            child,
-            Self {
-                job,
-                terminating: Vec::new(),
-            },
-        ))
+        Ok(Self {
+            job,
+            terminating: Vec::new(),
+            job_termination: None,
+        })
     }
 
     pub(super) async fn exited(&self, child: &mut Child) -> io::Result<()> {
@@ -79,34 +86,28 @@ impl Scope {
     }
 
     pub(super) async fn kill_and_drain(&mut self) -> io::Result<()> {
-        let result = self.drain().await;
-        if result.is_err() {
-            // SAFETY: the job handle stays open during best-effort cleanup.
-            unsafe { TerminateJobObject(self.job.as_raw_handle(), 1) };
+        let deadline = Instant::now() + super::DRAIN_TIMEOUT;
+        if self.job_termination.is_none() {
+            if self.drain_members(deadline).await.is_ok() {
+                return Ok(());
+            }
+            // SAFETY: the job handle remains owned through the drain.
+            self.job_termination = Some(check(unsafe {
+                TerminateJobObject(self.job.as_raw_handle(), 1)
+            }));
         }
-        result
+
+        // Even if the job-wide request fails, check both barriers within the original deadline.
+        let handles = self.wait_for_members(deadline).await;
+        let job = super::wait_for_drain(deadline, || self.job_is_empty()).await;
+        self.job_termination.take().unwrap().and(handles).and(job)
     }
 
-    async fn drain(&mut self) -> io::Result<()> {
-        let deadline = Instant::now() + super::DRAIN_TIMEOUT;
+    async fn drain_members(&mut self, deadline: Instant) -> io::Result<()> {
         let mut pids = vec![0usize; 16];
         loop {
-            // Keep the handles across cancellation: job accounting can drop a member before
-            // its process handle signals. Rescan after waiting for each batch's possible spawners.
-            super::wait_for_drain(deadline, || {
-                while let Some(process) = self.terminating.last() {
-                    // SAFETY: the owned process handle has SYNCHRONIZE access.
-                    match unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } {
-                        WAIT_OBJECT_0 => {
-                            self.terminating.pop();
-                        }
-                        WAIT_TIMEOUT => return Ok(false),
-                        _ => return Err(io::Error::last_os_error()),
-                    }
-                }
-                Ok(true)
-            })
-            .await?;
+            self.wait_for_members(deadline).await?;
+            // Rescan after waiting for each batch's possible spawners.
             let members = self.members(&mut pids, deadline)?;
             if members.is_empty() {
                 return Ok(());
@@ -114,12 +115,59 @@ impl Scope {
             if Instant::now() >= deadline {
                 return Err(io::ErrorKind::TimedOut.into());
             }
+            let mut failed = Ok(());
             for &pid in members {
-                if let Some(process) = self.terminate_member(pid as u32)? {
-                    self.terminating.push(process);
+                match self.open_member(pid as u32) {
+                    Ok(Some(process)) => {
+                        // SAFETY: the owned handle was verified in this job and can terminate.
+                        if let Err(error) =
+                            check(unsafe { TerminateProcess(process.as_raw_handle(), 1) })
+                            && error.raw_os_error() != Some(ERROR_ACCESS_DENIED as i32)
+                        {
+                            failed = Err(error);
+                        }
+                        // An already exiting process can deny termination; still wait on it.
+                        self.terminating.push(process);
+                    }
+                    Ok(None) => {}
+                    Err(error) => failed = Err(error),
                 }
             }
+            failed?;
         }
+    }
+
+    async fn wait_for_members(&mut self, deadline: Instant) -> io::Result<()> {
+        // Keep handles across cancellation: job accounting can drop a member before it signals.
+        super::wait_for_drain(deadline, || {
+            while let Some(process) = self.terminating.last() {
+                // SAFETY: the owned process handle has SYNCHRONIZE access.
+                match unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } {
+                    WAIT_OBJECT_0 => {
+                        self.terminating.pop();
+                    }
+                    WAIT_TIMEOUT => return Ok(false),
+                    _ => return Err(io::Error::last_os_error()),
+                }
+            }
+            Ok(true)
+        })
+        .await
+    }
+
+    fn job_is_empty(&self) -> io::Result<bool> {
+        let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        // SAFETY: the buffer and size match JobObjectBasicAccountingInformation.
+        check(unsafe {
+            QueryInformationJobObject(
+                self.job.as_raw_handle(),
+                JobObjectBasicAccountingInformation,
+                (&raw mut info).cast(),
+                size_of_val(&info) as u32,
+                null_mut(),
+            )
+        })?;
+        Ok(info.ActiveProcesses == 0)
     }
 
     fn members<'a>(
@@ -166,7 +214,7 @@ impl Scope {
         }
     }
 
-    fn terminate_member(&self, pid: u32) -> io::Result<Option<OwnedHandle>> {
+    fn open_member(&self, pid: u32) -> io::Result<Option<OwnedHandle>> {
         // SAFETY: the returned handle, if any, is non-inheritable and owned by this call.
         let handle = unsafe {
             OpenProcess(
@@ -191,13 +239,6 @@ impl Scope {
         if in_job == 0 {
             return Ok(None); // The snapshot PID was recycled.
         }
-        // SAFETY: the still-owned handle has PROCESS_TERMINATE access.
-        if let Err(error) = check(unsafe { TerminateProcess(handle, 1) })
-            && error.raw_os_error() != Some(ERROR_ACCESS_DENIED as i32)
-        {
-            return Err(error);
-        }
-        // An already exiting process can deny termination; its handle still has to signal.
         Ok(Some(process))
     }
 }
@@ -240,5 +281,79 @@ fn check(success: i32) -> io::Result<()> {
         Err(io::Error::last_os_error())
     } else {
         Ok(())
+    }
+}
+
+#[cfg(all(windows, test))]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::Security::{
+        ACL, ACL_REVISION, DACL_SECURITY_INFORMATION, InitializeAcl, InitializeSecurityDescriptor,
+        SECURITY_DESCRIPTOR, SetKernelObjectSecurity, SetSecurityDescriptorDacl,
+    };
+
+    #[test]
+    fn drains_the_job_when_a_member_cannot_be_opened() {
+        let mut scope = Scope::new().unwrap();
+        let member = || {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
+            let child = super::super::spawn_piped(command).unwrap();
+            // SAFETY: both handles remain valid and the child never runs test code.
+            check(unsafe {
+                AssignProcessToJobObject(scope.job.as_raw_handle(), child.as_raw_handle())
+            })
+            .unwrap();
+            child
+        };
+        let restricted = member();
+        let ordinary = member();
+
+        let mut acl = ACL::default();
+        let mut sd = SECURITY_DESCRIPTOR::default();
+        let descriptor = (&raw mut sd).cast();
+        // SAFETY: the empty ACL and descriptor stay valid until the DACL is copied to the process.
+        unsafe {
+            check(InitializeAcl(
+                &mut acl,
+                size_of::<ACL>() as u32,
+                ACL_REVISION,
+            ))
+            .unwrap();
+            check(InitializeSecurityDescriptor(descriptor, 1)).unwrap();
+            check(SetSecurityDescriptorDacl(descriptor, 1, &acl, 0)).unwrap();
+            check(SetKernelObjectSecurity(
+                restricted.as_raw_handle(),
+                DACL_SECURITY_INFORMATION,
+                descriptor,
+            ))
+            .unwrap();
+        }
+        assert_eq!(
+            scope
+                .open_member(restricted.id())
+                .unwrap_err()
+                .raw_os_error(),
+            Some(ERROR_ACCESS_DENIED as i32)
+        );
+        assert!(scope.open_member(ordinary.id()).unwrap().is_some());
+
+        smol::block_on(scope.kill_and_drain()).unwrap();
+        assert!(scope.job_is_empty().unwrap());
+        // SAFETY: Child retains the original process handles even after the DACL changes.
+        unsafe {
+            assert_eq!(
+                WaitForSingleObject(ordinary.as_raw_handle(), 0),
+                WAIT_OBJECT_0
+            );
+            // Job accounting is the fallback, not an exact process-handle barrier.
+            assert_eq!(
+                WaitForSingleObject(
+                    restricted.as_raw_handle(),
+                    super::super::DRAIN_TIMEOUT.as_millis() as u32
+                ),
+                WAIT_OBJECT_0
+            );
+        }
     }
 }
