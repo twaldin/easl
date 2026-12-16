@@ -445,6 +445,52 @@ mod tests {
         });
     }
 
+    #[cfg(all(target_os = "linux", feature = "viewer"))]
+    #[test]
+    fn a_stalled_clipboard_launch_does_not_delay_relay_stop() {
+        use std::{
+            io::{Read, Write},
+            os::unix::{net::UnixStream, process::CommandExt},
+            sync::mpsc,
+            thread,
+        };
+
+        let (child, scope) = Scope::spawn(std::process::Command::new("/bin/cat")).unwrap();
+        let mut running = RunningRelay {
+            process: Some((child, scope)),
+            terminated: None,
+        };
+        let (mut control, hook) = UnixStream::pair().unwrap();
+        control
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let launch = thread::spawn(move || {
+            let mut command = std::process::Command::new("/bin/true");
+            // SAFETY: socket I/O uses only async-signal-safe send/recv on an inherited fd.
+            unsafe {
+                command.pre_exec(move || {
+                    let mut hook = &hook;
+                    hook.write_all(&[1])?;
+                    hook.read_exact(&mut [0])
+                })
+            };
+            spawn_group_leader(&mut command).unwrap().wait().unwrap()
+        });
+        let ready = control.read_exact(&mut [0]);
+        let (finished, stopped) = mpsc::sync_channel(1);
+        let stop = thread::spawn(move || finished.send(smol::block_on(running.stop())).unwrap());
+        let result = stopped.recv_timeout(Duration::from_millis(500));
+        let release = control.write_all(&[1]);
+        assert!(launch.join().unwrap().success());
+        stop.join().unwrap();
+        ready.unwrap();
+        release.unwrap();
+
+        let (status, error) = result.expect("relay stop waited for the clipboard launch");
+        assert!(status.is_some());
+        assert!(error.is_none(), "{error:?}");
+    }
+
     #[cfg(target_os = "linux")]
     async fn timed_out_helper() -> (ChildStdin, libc::id_t) {
         use smol::io::{AsyncBufReadExt, BufReader};

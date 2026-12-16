@@ -1409,3 +1409,90 @@ fn decode_alone(reply: Reply<'_>, board: &str) -> Result<bool, TransportError> {
     let mut open = boards.into_iter().filter(|listed| listed.open);
     Ok(open.next().is_some_and(|listed| listed.board.0 == board) && open.next().is_none())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Answer;
+    use serde_json::{Value, json};
+    use smol::Async;
+    use std::net::{Shutdown, TcpListener, TcpStream};
+
+    #[test]
+    fn an_answer_that_none_of_reaches_the_wire_is_unsent_not_unconfirmed() {
+        const BOARD: &str = "brd_live";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let shutdown = client.try_clone().unwrap();
+        let mut peer = BufReader::new(Async::new(listener.accept().unwrap().0).unwrap());
+        let client = Async::new(client).unwrap();
+        let (updates, scenes) = smol::channel::bounded(4);
+        let (answers, requests) = answer_channel();
+        smol::block_on(future::or(
+            async {
+                let worker = smol::spawn(async move {
+                    follow_stream(
+                        client,
+                        Follows::Board(BOARD),
+                        &updates,
+                        requests,
+                        RPC_TIMEOUT,
+                    )
+                    .await
+                });
+                let snapshot = json!({
+                    "board": BOARD, "root": "/fixture", "revision": 5, "objects": [{
+                        "id": "obj_a", "type": "question", "rev": 3, "z": 1,
+                        "frame": {"x": 0, "y": 0, "w": 460, "h": 244},
+                        "props": {"question": "Ship it?", "status": "open",
+                                  "options": [{"id": "now", "label": "Ship now"}]}
+                    }]
+                });
+                let mut line = String::new();
+                for (id, result) in [(SUBSCRIBE_ID, json!({})), (REQUEST_ID, snapshot)] {
+                    line.clear();
+                    peer.read_line(&mut line).await.unwrap();
+                    assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["id"], id);
+                    let reply = json!({"id": id, "ok": true, "result": result});
+                    peer.get_mut()
+                        .write_all(format!("{reply}\n").as_bytes())
+                        .await
+                        .unwrap();
+                }
+                let BoardUpdate::Sample(scene) = scenes.recv().await.unwrap() else {
+                    panic!("expected a board snapshot");
+                };
+                assert_eq!(scene.asks[0].id, "obj_a");
+
+                // Shut down the sender, not the peer's read side: the first write must fail
+                // while the link can still read. No EOF can win the race with submission.
+                shutdown.shutdown(Shutdown::Write).unwrap();
+                let attempt = answers
+                    .submit(Answer {
+                        ask: "obj_a".into(),
+                        rev: 3,
+                        option: Some("now".into()),
+                        note: None,
+                        epoch: scene.epoch,
+                    })
+                    .await;
+                assert!(
+                    matches!(attempt, Err(TransportError::Unsent)),
+                    "{attempt:?}"
+                );
+                assert!(matches!(
+                    worker.await,
+                    Err(TransportError::Io {
+                        action: "object.update",
+                        ..
+                    })
+                ));
+                assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+            },
+            async {
+                Timer::after(Duration::from_secs(3)).await;
+                panic!("live transport did not complete the scripted exchange");
+            },
+        ));
+    }
+}

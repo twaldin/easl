@@ -1,8 +1,8 @@
 use smol::{Timer, process::Child};
 #[cfg(target_os = "linux")]
 use std::{
-    collections::BTreeMap,
-    sync::{Condvar, Mutex},
+    collections::HashMap,
+    sync::{Condvar, LazyLock, Mutex},
 };
 use std::{io, os::unix::process::CommandExt, time::Duration};
 
@@ -27,15 +27,15 @@ impl Scope {
             return Err(io::Error::last_os_error());
         }
         command.process_group(0);
+        let child = super::spawn_piped(command)?;
         #[cfg(target_os = "linux")]
         {
-            let (child, generation) = REAPER.spawn_relay(|| super::spawn_piped(command))?;
+            let generation = REAPER.register_relay(child.id() as libc::pid_t);
             let scope = Self(child.id() as libc::pid_t, generation);
             Ok((child, scope))
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let child = super::spawn_piped(command)?;
             let scope = Self(child.id() as libc::pid_t);
             Ok((child, scope))
         }
@@ -74,14 +74,21 @@ impl Scope {
         self.signal(libc::SIGKILL).map(|_| ())
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     pub(super) fn is_empty(&self) -> io::Result<bool> {
-        #[cfg(target_os = "linux")]
         let state = REAPER.state.lock().unwrap();
-        #[cfg(target_os = "linux")]
         if !state.owns(self) {
             return Ok(true);
         }
+        match reap_children(self.0)? {
+            GroupWait::Pending => Ok(false),
+            GroupWait::NoChildren => Ok(!self.signal(0)? || leader_exists(self.0)),
+            GroupWait::Replaced => Ok(true),
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    pub(super) fn is_empty(&self) -> io::Result<bool> {
         Ok(reap_children(self.0)? && !self.signal(0)?)
     }
 
@@ -91,18 +98,19 @@ impl Scope {
         if !state.owns(self) {
             return;
         }
-        if !state.started {
-            if let Err(error) = std::thread::Builder::new()
-                .name("easl-relay-reap".into())
-                .spawn(|| REAPER.run())
-            {
-                eprintln!("start relay helper reaper: {error}");
-                return;
-            }
-            state.started = true;
-        }
+        let start = !state.started;
+        state.started = true;
         state.groups.insert(self.0, Group::Late);
         REAPER.ready.notify_one();
+        drop(state);
+        if start
+            && let Err(error) = std::thread::Builder::new()
+                .name("easl-relay-reap".into())
+                .spawn(|| REAPER.run())
+        {
+            REAPER.state.lock().unwrap().started = false;
+            eprintln!("start relay helper reaper: {error}");
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -134,7 +142,64 @@ impl Drop for Scope {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+enum GroupWait {
+    Pending,
+    NoChildren,
+    Replaced,
+}
+
+#[cfg(target_os = "linux")]
+fn leader_exists(group: libc::pid_t) -> bool {
+    // SAFETY: signal zero only checks whether this positive PID exists.
+    let rc = unsafe { libc::kill(group, 0) };
+    rc == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+#[cfg(target_os = "linux")]
+fn reap_children(group: libc::pid_t) -> io::Result<GroupWait> {
+    loop {
+        // SAFETY: info is writable and zeroed for the no-event case. WNOWAIT leaves any
+        // reported zombie in our child table, with its PID and PGID pinned.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PGID,
+                group as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if rc == 0 {
+            // The old leader was reaped before this call. Check for a replacement after
+            // peeking: no other group waiter can reap this zombie and free its PGID.
+            // SAFETY: waitid succeeded and leaves si_pid zero if there was no event.
+            let pid = unsafe { info.si_pid() };
+            if pid == group || leader_exists(group) {
+                return Ok(GroupWait::Replaced);
+            }
+            if pid == 0 {
+                return Ok(GroupWait::Pending);
+            }
+            // SAFETY: wait only for the known zombie, never for another group member.
+            let reaped = unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
+            if reaped > 0 {
+                continue;
+            }
+            if reaped == 0 {
+                return Ok(GroupWait::Pending);
+            }
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::ECHILD) => return Ok(GroupWait::NoChildren),
+            _ => return Err(error),
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn reap_children(group: libc::pid_t) -> io::Result<bool> {
     loop {
         // SAFETY: a negative PID selects only this group, and the status word is optional.
@@ -155,7 +220,7 @@ fn reap_children(group: libc::pid_t) -> io::Result<bool> {
 }
 
 #[cfg(target_os = "linux")]
-static REAPER: Reaper = Reaper::new();
+static REAPER: LazyLock<Reaper> = LazyLock::new(Reaper::new);
 
 #[cfg(target_os = "linux")]
 struct Reaper {
@@ -165,7 +230,7 @@ struct Reaper {
 
 #[cfg(target_os = "linux")]
 struct ReaperState {
-    groups: BTreeMap<libc::pid_t, Group>,
+    groups: HashMap<libc::pid_t, Group>,
     generation: u64,
     started: bool,
 }
@@ -179,10 +244,10 @@ enum Group {
 
 #[cfg(target_os = "linux")]
 impl Reaper {
-    const fn new() -> Self {
+    fn new() -> Self {
         Self {
             state: Mutex::new(ReaperState {
-                groups: BTreeMap::new(),
+                groups: HashMap::new(),
                 generation: 0,
                 started: false,
             }),
@@ -190,21 +255,25 @@ impl Reaper {
         }
     }
 
-    fn spawn_relay(&self, spawn: impl FnOnce() -> io::Result<Child>) -> io::Result<(Child, u64)> {
-        // Retire a recycled PGID before another wait can see the replacement.
+    fn register_relay(&self, group: libc::pid_t) -> u64 {
         let mut state = self.state.lock().unwrap();
-        let child = spawn()?;
-        let group = child.id() as libc::pid_t;
         state.generation += 1;
         let generation = state.generation;
         state.groups.insert(group, Group::Relay(generation));
-        Ok((child, generation))
+        generation
     }
 
     fn run(&self) {
         let mut state = self.state.lock().unwrap();
         loop {
-            state = if state.reap_pending() {
+            let (pending, error) = state.reap_pending();
+            if let Some(error) = error {
+                drop(state);
+                eprintln!("reap relay helpers: {error}");
+                state = self.state.lock().unwrap();
+                continue;
+            }
+            state = if pending {
                 self.ready
                     .wait_timeout(state, Duration::from_millis(50))
                     .unwrap()
@@ -222,34 +291,39 @@ impl ReaperState {
         self.groups.get(&scope.0) == Some(&Group::Relay(scope.1))
     }
 
-    fn reap_pending(&mut self) -> bool {
+    fn reap_pending(&mut self) -> (bool, Option<io::Error>) {
         let mut pending = false;
+        let mut failure = None;
         self.groups.retain(|&group, owner| {
             if *owner != Group::Late {
                 return true;
             }
             match reap_children(group) {
-                Ok(false) => {
+                Ok(GroupWait::Pending) => {
                     pending = true;
                     true
                 }
-                Ok(true) => false,
+                Ok(GroupWait::NoChildren | GroupWait::Replaced) => false,
                 Err(error) => {
-                    eprintln!("reap relay helpers: {error}");
+                    failure = Some(error);
                     false
                 }
             }
         });
-        pending
+        (pending, failure)
     }
 }
 
 /// Starts a clipboard group leader without racing the relay reaper on a recycled PGID.
 #[cfg(all(target_os = "linux", feature = "viewer"))]
 pub fn spawn_group_leader(command: &mut std::process::Command) -> io::Result<std::process::Child> {
-    let mut state = REAPER.state.lock().unwrap();
     let child = command.process_group(0).spawn()?;
-    state.groups.remove(&(child.id() as libc::pid_t));
+    REAPER
+        .state
+        .lock()
+        .unwrap()
+        .groups
+        .remove(&(child.id() as libc::pid_t));
     Ok(child)
 }
 
@@ -444,8 +518,36 @@ mod tests {
     #[test]
     fn a_replacement_relay_keeps_its_exit_status() {
         let mut command = std::process::Command::new("/bin/sh");
-        command.args(["-c", "exit 37"]);
+        command.args(["-c", "read -r _; exit 37"]);
         let (mut child, scope) = Scope::spawn(command).unwrap();
+        assert!(matches!(reap_children(scope.0), Ok(GroupWait::Replaced)));
+        let mut member = std::process::Command::new("/bin/true")
+            .process_group(scope.0)
+            .spawn()
+            .unwrap();
+        // Put a nonleader zombie in the replacement group while its leader is still alive.
+        let mut info = unsafe { std::mem::zeroed() };
+        loop {
+            // SAFETY: info is writable and WNOWAIT leaves the child for its owner.
+            let rc = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    member.id(),
+                    &mut info,
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            };
+            if rc == 0 {
+                break;
+            }
+            assert_eq!(
+                io::Error::last_os_error().kind(),
+                io::ErrorKind::Interrupted
+            );
+        }
+        assert!(matches!(reap_children(scope.0), Ok(GroupWait::Replaced)));
+        assert!(member.wait().unwrap().success());
+        drop(child.stdin.take());
         smol::block_on(scope.exited(&mut child)).unwrap();
 
         // Model reuse without controlling the kernel's PID allocator.
@@ -456,16 +558,11 @@ mod tests {
             .unwrap()
             .groups
             .insert(scope.0, Group::Late);
-        let (mut child, _) = reaper
-            .spawn_relay(|| {
-                assert!(matches!(
-                    reaper.state.try_lock(),
-                    Err(std::sync::TryLockError::WouldBlock)
-                ));
-                Ok(child)
-            })
-            .unwrap();
-        reaper.state.lock().unwrap().reap_pending();
+        assert!(matches!(reap_children(scope.0), Ok(GroupWait::Replaced)));
+        assert!(matches!(
+            reaper.state.lock().unwrap().reap_pending(),
+            (false, None)
+        ));
         assert_eq!(smol::block_on(child.status()).unwrap().code(), Some(37));
     }
 
