@@ -24,7 +24,8 @@ mod note_editor;
 #[path = "switcher.rs"]
 mod switcher;
 use canvas_edit::{
-    Drag, Edits, Gesture, GroupCommand, Handle, Pointer, Replay, Selection, movable, resizable,
+    Draft as DrawingDraft, Drag, DrawGesture, Edits, Gesture, GroupCommand, Handle, Pointer,
+    Replay, Selection, ShapeTool, Tool, movable, resizable,
 };
 use easl_desktop::{
     Answers, Ask, AskContext, BoardObject, BoardTarget, BoardUpdate, BodyFont, Camera, Edit, Fill,
@@ -110,6 +111,7 @@ pub(crate) struct Viewer {
     answering: Answering,
     keyboard: FocusHandle,
     space_down: bool,
+    tool: Tool,
     drag: Option<Drag>,
     edits: Edits,
     zoom_scroll: f64,
@@ -124,6 +126,13 @@ pub(crate) struct Viewer {
     /// release.
     #[cfg(target_os = "linux")]
     space_key: Option<u8>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CanvasHit {
+    Select { shapes: bool },
+    Move,
+    Bind,
 }
 
 enum Availability {
@@ -213,6 +222,7 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
             answering: Answering::default(),
             keyboard,
             space_down: false,
+            tool: Tool::default(),
             drag: None,
             edits: Edits::default(),
             zoom_scroll: 0.,
@@ -398,6 +408,14 @@ fn drawer_hint(drawer: bool, has_asks: bool, mode: AnswerMode) -> Option<&'stati
             "Esc: Back   ·   Enter: Keep answer   ·   Shift+Enter: New line"
         }
     })
+}
+
+fn edit_hint(notice: Option<&SharedString>, tool: Tool) -> Option<SharedString> {
+    match (tool.hint(), notice) {
+        (Some(hint), Some(notice)) => Some(format!("{hint} · {notice}").into()),
+        (Some(hint), None) => Some(hint.into()),
+        (None, notice) => notice.cloned(),
+    }
 }
 
 fn ask_index(asks: &[Ask], id: Option<&str>) -> Option<usize> {
@@ -1279,15 +1297,53 @@ fn shape_label(lines: &[Box<str>], frame: Frame, ellipse: bool) -> Option<Div> {
     })
 }
 
-/// A shape or arrow on its frame. Selection adds the same 2 px accent ring as on a tile.
-/// Ink strokes are drawn with the rest of their layer in `ink`.
-fn drawn(object: &BoardObject, frame: Frame, zoom: f64, selected: bool) -> Div {
-    let mut bounds = div()
+fn drawing_bounds(frame: Frame) -> Div {
+    div()
         .absolute()
         .left(pixels(frame.x))
         .top(pixels(frame.y))
         .w(pixels(frame.w.max(1.)))
-        .h(pixels(frame.h.max(1.)));
+        .h(pixels(frame.h.max(1.)))
+}
+
+fn ellipse_art(frame: Frame, fill: Option<u32>) -> Canvas<()> {
+    let size = [frame.w.max(1.) as f32, frame.h.max(1.) as f32];
+    artwork(frame, 0., move |origin, window| {
+        if let Some(fill) = fill {
+            paint(
+                window,
+                ellipse(PathBuilder::fill(), origin, size, 0.).build(),
+                fill,
+            );
+        }
+        paint(
+            window,
+            ellipse(stroke(1.), origin, size, 0.5).build(),
+            OUTLINE,
+        );
+    })
+}
+
+fn drawing_preview(draft: DrawingDraft<'_>, camera: Camera) -> Div {
+    let world = draft.frame();
+    let frame = camera.screen_frame(world);
+    let bounds = drawing_bounds(frame);
+    match draft {
+        DrawingDraft::Shape(ShapeTool::Rect, _) => {
+            bounds.bg(rgb(PANEL)).border_1().border_color(rgb(OUTLINE))
+        }
+        DrawingDraft::Shape(ShapeTool::Ellipse, _) => bounds.child(ellipse_art(frame, Some(PANEL))),
+        DrawingDraft::Shape(ShapeTool::Text, _) => bounds.border_1().border_color(rgb(OUTLINE)),
+        DrawingDraft::Arrow { path, .. } => bounds.children(
+            arrow_art(world, &path, camera.zoom(), None).map(|art| arrow_line(&art, frame)),
+        ),
+    }
+}
+
+/// A shape or arrow on its frame. Selection adds the same 2 px accent ring as on a tile.
+/// Ink strokes are drawn with the rest of their layer in `ink`.
+fn drawn(object: &BoardObject, frame: Frame, zoom: f64, selected: bool) -> Div {
+    let mut bounds = drawing_bounds(frame);
     let outline = div()
         .absolute()
         .top_0()
@@ -1298,7 +1354,6 @@ fn drawn(object: &BoardObject, frame: Frame, zoom: f64, selected: bool) -> Div {
     // Too small to draw a route or a curve in: its bounds stay as the outline of a square. A
     // stroke of one point is still a dot.
     let tiny = tiny(frame);
-    let size = [frame.w.max(1.) as f32, frame.h.max(1.) as f32];
     let mark = object
         .shape()
         .filter(|shape| shape.kind == ShapeKind::Ink)
@@ -1325,21 +1380,7 @@ fn drawn(object: &BoardObject, frame: Frame, zoom: f64, selected: bool) -> Div {
                 }
             }
             ShapeKind::Ellipse => {
-                let fill = interior(shape.fill);
-                bounds = bounds.child(artwork(frame, 0., move |origin, window| {
-                    if let Some(fill) = fill {
-                        paint(
-                            window,
-                            ellipse(PathBuilder::fill(), origin, size, 0.).build(),
-                            fill,
-                        );
-                    }
-                    paint(
-                        window,
-                        ellipse(stroke(1.), origin, size, 0.5).build(),
-                        OUTLINE,
-                    );
-                }));
+                bounds = bounds.child(ellipse_art(frame, interior(shape.fill)));
                 if zoom >= CAPTION_ZOOM {
                     bounds = bounds.children(shape_label(&shape.text, frame, true));
                 }
@@ -1947,6 +1988,7 @@ impl Viewer {
         self.drawer = open;
         if open {
             self.drag = None;
+            self.tool = Tool::Select;
         }
         if !open {
             // A drawer that opens again must not find the keyboard typing into a note.
@@ -2473,6 +2515,19 @@ impl Viewer {
             }
             return;
         }
+        let blocked = repeats
+            || self.drawer
+            || self.space_down
+            || matches!(self.drag, Some(Drag::Pan(_)))
+            || !self.keyboard.is_focused(window)
+            || !matches!(self.answering.keys(), Keys::Browse);
+        if let Some(tool) = Tool::shortcut(&event.keystroke, blocked, self.edit_scene().is_some()) {
+            if tool != self.tool {
+                self.set_tool(tool);
+                cx.notify();
+            }
+            return;
+        }
         let Some(key) = shortcut(&event.keystroke) else {
             return;
         };
@@ -2482,6 +2537,18 @@ impl Viewer {
                 cx.notify();
             }
             self.space_down = true;
+            return;
+        }
+        if key == "r" && !repeats && self.availability.retries() {
+            self.connect(window, cx);
+            cx.notify();
+            return;
+        }
+        if key == "escape" && !repeats && self.tool != Tool::Select {
+            if self.set_tool(Tool::Select) {
+                self.edits.notice = Some("Drag canceled.".into());
+            }
+            cx.notify();
             return;
         }
         if self.drag.as_ref().is_some_and(Drag::canvas) {
@@ -2535,17 +2602,24 @@ impl Viewer {
             }
             "escape" if !repeats => self.selection.clear(),
             "h" if !repeats => self.set_drawer(!self.drawer),
-            "r" if !repeats && self.availability.retries() => self.connect(window, cx),
             "q" => window.remove_window(),
             _ => return,
         }
         cx.notify();
     }
 
+    fn set_tool(&mut self, tool: Tool) -> bool {
+        self.tool = tool;
+        if tool != Tool::Select {
+            self.edits.notice = None;
+        }
+        Drag::cancel_canvas(&mut self.drag).is_some()
+    }
+
     fn object_at(
         scene: &Scene,
         camera: Camera,
-        shapes: bool,
+        hit: CanvasHit,
         point: [f64; 2],
     ) -> Option<&BoardObject> {
         scene
@@ -2553,24 +2627,56 @@ impl Viewer {
             .iter()
             .rev()
             .find(|object| {
-                if drawing(&object.kind) {
+                let group = object.kind == Kind::Group;
+                if drawing(&object.kind)
+                    || (hit == CanvasHit::Bind
+                        && (group || matches!(object.kind, Kind::Unknown(_))))
+                {
                     return false;
                 }
                 let Some(frame) = object.drawable_frame() else {
                     return false;
                 };
                 let frame = camera.screen_frame(frame);
-                let group = object.kind == Kind::Group;
                 let zoom = camera.zoom();
                 in_card(frame, group, zoom, point)
                     && (!group || point[1] < frame.y + GROUP_HEADER * zoom)
             })
             .or_else(|| {
-                shapes.then_some(())?;
+                if matches!(hit, CanvasHit::Select { shapes: false }) {
+                    return None;
+                }
                 scene.objects.iter().rev().find(|object| {
-                    object.kind == Kind::Shape
-                        && movable(object)
-                        && camera.screen_frame(object.frame).contains(point)
+                    if object.kind != Kind::Shape || !movable(object) {
+                        return false;
+                    }
+                    let frame = camera.screen_frame(object.frame);
+                    if !frame.contains(point) {
+                        return false;
+                    }
+                    if !matches!(hit, CanvasHit::Select { .. })
+                        && object
+                            .shape()
+                            .is_some_and(|shape| shape.kind == ShapeKind::Ellipse)
+                    {
+                        let [x, y] = center(frame);
+                        let dx = (point[0] - x) / (frame.w / 2.);
+                        let dy = (point[1] - y) / (frame.h / 2.);
+                        return dx * dx + dy * dy <= 1.;
+                    }
+                    true
+                })
+            })
+            .or_else(|| {
+                (hit == CanvasHit::Move).then_some(())?;
+                scene.objects.iter().rev().find(|object| {
+                    object.kind == Kind::Group
+                        && in_card(
+                            camera.screen_frame(object.frame),
+                            true,
+                            camera.zoom(),
+                            point,
+                        )
                 })
             })
     }
@@ -2583,12 +2689,15 @@ impl Viewer {
     }
 
     fn reset_edits(&mut self, reason: &str) {
+        self.tool = Tool::Select;
         if self.drag.take().is_some_and(|drag| drag.canvas()) {
             self.edits.notice = Some(format!("{reason}. Drag canceled.").into());
         }
         let saving = self.edits.saving();
         self.edits.reset(reason);
-        if saving {
+        if self.editor.as_ref().is_some_and(NoteEditor::drawing_draft) {
+            self.close_editor();
+        } else if saving {
             self.keep_draft();
         }
     }
@@ -2649,6 +2758,23 @@ impl Viewer {
         let editable = self.edit_scene();
         let scene = editable.filter(|_| !self.edits.busy());
         let zoom = self.camera.zoom();
+        match self.tool {
+            Tool::Select => {}
+            Tool::Move => {
+                let scene = scene?;
+                let object = Self::object_at(scene, self.camera, CanvasHit::Move, position)?;
+                return movable(object)
+                    .then(|| Drag::Object(Gesture::new(scene, object, position, zoom, None)));
+            }
+            Tool::Shape(kind) => {
+                scene?;
+                return Some(Drag::Draw(DrawGesture::shape(kind, position)));
+            }
+            Tool::Arrow => {
+                let object = Self::object_at(scene?, self.camera, CanvasHit::Bind, position);
+                return Some(Drag::Draw(DrawGesture::arrow(position, object)));
+            }
+        }
         if !shift
             && let Some(scene) = scene
             && let Some(object) = self.selection.single().and_then(|id| scene.object(id))
@@ -2664,7 +2790,14 @@ impl Viewer {
                 Some(handle),
             )));
         }
-        let hit = Self::object_at(board, self.camera, editable.is_some(), position);
+        let hit = Self::object_at(
+            board,
+            self.camera,
+            CanvasHit::Select {
+                shapes: editable.is_some(),
+            },
+            position,
+        );
         if shift {
             if let Some(object) = hit {
                 self.selection.toggle(&object.id);
@@ -2701,6 +2834,20 @@ impl Viewer {
         drag
     }
 
+    fn drawing_draft<'a>(
+        &self,
+        gesture: &DrawGesture,
+        scene: &'a Scene,
+        viewport: Frame,
+    ) -> Option<DrawingDraft<'a>> {
+        gesture.draft(self.camera, scene, |point| {
+            viewport
+                .contains(point)
+                .then(|| Self::object_at(scene, self.camera, CanvasHit::Bind, point))
+                .flatten()
+        })
+    }
+
     fn release_drag(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         let at = xy(event.position);
         match self.drag.take() {
@@ -2713,6 +2860,25 @@ impl Viewer {
                         self.edits.notice =
                             Some("Object changed on the host. Drag canceled.".into());
                     } else if let Some(edit) = self.edits.frame(scene.epoch, gesture) {
+                        self.send_edit(edit);
+                    }
+                }
+            }
+            Some(Drag::Draw(mut gesture)) => {
+                gesture.pointer.motion(at);
+                let viewport = self.viewport(window);
+                if viewport.contains(at)
+                    && !self.edits.busy()
+                    && let Some(scene) = self.edit_scene()
+                    && let Some(draft) = self.drawing_draft(&gesture, scene, viewport)
+                {
+                    let epoch = scene.epoch;
+                    if let DrawingDraft::Shape(ShapeTool::Text, frame) = draft {
+                        self.tool = Tool::Select;
+                        self.new_shape_text(frame, (self.link, epoch), window);
+                    } else if let Some(action) = draft.action() {
+                        self.tool = Tool::Select;
+                        let edit = self.edits.author(epoch, action);
                         self.send_edit(edit);
                     }
                 }
@@ -2762,6 +2928,11 @@ impl Viewer {
             }
             Some(Drag::Object(gesture)) => {
                 if !gesture.motion(end) {
+                    return;
+                }
+            }
+            Some(Drag::Draw(gesture)) => {
+                if !gesture.pointer.motion(end) {
                     return;
                 }
             }
@@ -2859,7 +3030,10 @@ impl Viewer {
             _ => None,
         };
         let mut selected_count = marquee.map_or(self.selection.len(), |_| 0);
-        let resize = marquee.is_none() && selected_count == 1 && self.edit_scene().is_some();
+        let resize = self.tool == Tool::Select
+            && marquee.is_none()
+            && selected_count == 1
+            && self.edit_scene().is_some();
         let preview = match &self.drag {
             Some(Drag::Object(gesture)) => gesture.preview(),
             _ => self.edits.preview(),
@@ -2927,6 +3101,11 @@ impl Viewer {
         }
         if board.objects.is_empty() {
             scene = scene.child(message("Board is empty", "No objects to preview", false));
+        }
+        if let Some(Drag::Draw(gesture)) = &self.drag
+            && let Some(draft) = self.drawing_draft(gesture, board, viewport)
+        {
+            scene = scene.child(drawing_preview(draft, self.camera));
         }
         let percent = zoom * 100.;
         let (limit, decimals) = if percent < 0.1 {
@@ -3297,8 +3476,8 @@ impl Render for Viewer {
                             .text_color(rgb(MUTED))
                             .child(if let Some(hint) = drawer_hint(self.drawer, asks > 0, self.answer_mode()) {
                                 SharedString::from(hint)
-                            } else if let Some(notice) = &self.edits.notice {
-                                notice.clone()
+                            } else if let Some(hint) = edit_hint(self.edits.notice.as_ref(), self.tool) {
+                                hint
                             } else if cfg!(target_os = "macos") {
                                 "1–4 or ⌘ + scroll: Zoom   ·   Scroll or Space + drag: Pan   ·   Home: Fit   ·   /: Find   ·   Enter: Inspect   ·   Esc: Clear selection".into()
                             } else {
@@ -3658,6 +3837,99 @@ mod tests {
     }
 
     #[test]
+    fn footer_shows_move_and_its_outcome_until_disarmed() {
+        let snapshot = json!({
+            "board": "brd_move", "root": "/move", "revision": 1, "opening": "o1",
+            "objects": [{
+                "id": "obj_note", "type": "note", "rev": 1, "z": 0,
+                "frame": {"x": 10, "y": 20, "w": 120, "h": 80}, "props": {},
+            }],
+        });
+        let scene = Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap());
+        let refusal = TransportError::Server {
+            code: "conflict".into(),
+            message: "object revision changed".into(),
+        };
+        for (result, notice, combined) in [
+            (
+                Ok(easl_desktop::EditOutcome::Updated),
+                "Moved.",
+                "Move · Esc · Moved.",
+            ),
+            (
+                Err(refusal),
+                "Host refused edit: host rejected request (conflict): object revision changed",
+                "Move · Esc · Host refused edit: host rejected request (conflict): object revision changed",
+            ),
+        ] {
+            let mut drag = Gesture::new(
+                &scene,
+                scene.object("obj_note").unwrap(),
+                [40., 60.],
+                1.,
+                None,
+            );
+            drag.motion([60., 80.]);
+            let mut edits = Edits::default();
+            let _sent = edits.frame(scene.epoch, drag).unwrap();
+            assert_eq!(
+                edit_hint(edits.notice.as_ref(), Tool::Move).as_deref(),
+                Some("Move · Esc")
+            );
+            edits.finish(result);
+            assert_eq!(
+                edit_hint(edits.notice.as_ref(), Tool::Move).as_deref(),
+                Some(combined)
+            );
+            assert_eq!(
+                edit_hint(edits.notice.as_ref(), Tool::Select).as_deref(),
+                Some(notice)
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn arming_a_tool_replaces_a_stale_edit_notice_with_its_hint() {
+        gpui_platform::headless().run(|cx| {
+            let launch = Launch {
+                source: Source::Reply(Default::default()),
+                board: Some("brd_tools".into()),
+            };
+            let window = cx
+                .open_window(gpui::WindowOptions::default(), |window, cx| {
+                    open(launch, window, cx)
+                })
+                .unwrap();
+            window
+                .update(cx, |viewer, _, _| {
+                    for (tool, hint) in [
+                        (Tool::Shape(ShapeTool::Rect), "Rectangle · Esc"),
+                        (Tool::Shape(ShapeTool::Ellipse), "Ellipse · Esc"),
+                        (Tool::Shape(ShapeTool::Text), "Text · Esc"),
+                        (Tool::Arrow, "Arrow · Esc"),
+                        (Tool::Move, "Move · Esc"),
+                    ] {
+                        viewer.edits.notice = Some("Drawing created.".into());
+                        viewer.set_tool(tool);
+                        assert_eq!(
+                            edit_hint(viewer.edits.notice.as_ref(), viewer.tool).as_deref(),
+                            Some(hint)
+                        );
+                    }
+                    viewer.edits.notice = Some("Moved.".into());
+                    viewer.set_tool(Tool::Select);
+                    assert_eq!(
+                        edit_hint(viewer.edits.notice.as_ref(), viewer.tool).as_deref(),
+                        Some("Moved.")
+                    );
+                })
+                .unwrap();
+            cx.spawn(async |cx| cx.update(|cx| cx.quit())).detach();
+        });
+    }
+
+    #[test]
     fn footer_describes_escape_and_only_offers_drawer_navigation_with_rows() {
         let choosing = |options, review| AnswerMode::Choosing { options, review };
         for mode in [
@@ -3810,6 +4082,80 @@ mod tests {
             shortcut(&Keystroke::parse("fn-down").unwrap()),
             Some("down")
         );
+    }
+
+    #[test]
+    fn tool_keys_require_canvas_keyboard_ownership_and_live_edits() {
+        use gpui::Keystroke;
+        for (key, tool) in [
+            ("v", Tool::Select),
+            ("m", Tool::Move),
+            ("r", Tool::Shape(ShapeTool::Rect)),
+            ("o", Tool::Shape(ShapeTool::Ellipse)),
+            ("t", Tool::Shape(ShapeTool::Text)),
+            ("a", Tool::Arrow),
+        ] {
+            let stroke = Keystroke::parse(key).unwrap();
+            assert_eq!(Tool::shortcut(&stroke, false, true), Some(tool));
+            assert_eq!(Tool::shortcut(&stroke, true, true), None);
+            assert_eq!(
+                Tool::shortcut(&stroke, false, false),
+                (tool == Tool::Select).then_some(tool)
+            );
+            let mut modified = stroke;
+            modified.modifiers.shift = true;
+            assert_eq!(Tool::shortcut(&modified, false, true), Some(tool));
+            for modifiers in [
+                gpui::Modifiers {
+                    control: true,
+                    ..Default::default()
+                },
+                gpui::Modifiers {
+                    platform: true,
+                    ..Default::default()
+                },
+                gpui::Modifiers {
+                    alt: true,
+                    ..Default::default()
+                },
+                gpui::Modifiers {
+                    function: true,
+                    ..Default::default()
+                },
+            ] {
+                modified.modifiers = modifiers;
+                assert_eq!(Tool::shortcut(&modified, false, true), None);
+            }
+        }
+    }
+
+    #[test]
+    fn rectangle_does_not_claim_retry_or_a_read_only_board() {
+        let board = Some(Scene::from_snapshot(BoardSnapshot {
+            board: "brd_fixture".into(),
+            root: "/fixture".into(),
+            revision: 1,
+            closed: false,
+            opening: Some("opening".into()),
+            objects: vec![],
+        }));
+        let key = gpui::Keystroke::parse("r").unwrap();
+        for (state, retry) in [
+            (Availability::Live, false),
+            (Availability::Captured, false),
+            (Availability::Closed, false),
+            (Availability::Switching, false),
+            (Availability::Disconnected("lost link".into()), true),
+            (Availability::Unavailable("missing board".into()), true),
+            (Availability::EmptyHost, true),
+        ] {
+            let writable = editable(&state, &board).is_some();
+            assert_eq!(
+                Tool::shortcut(&key, false, writable),
+                matches!(state, Availability::Live).then_some(Tool::Shape(ShapeTool::Rect))
+            );
+            assert_eq!(state.retries() && shortcut(&key) == Some("r"), retry);
+        }
     }
 
     #[test]

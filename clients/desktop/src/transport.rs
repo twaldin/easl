@@ -92,6 +92,10 @@ pub enum EditAction {
         title: String,
         markdown: String,
     },
+    CreateDrawing {
+        frame: Frame,
+        drawing: Drawing,
+    },
     /// A note's title and text, each only if it changed: an empty title removes it.
     Note {
         id: String,
@@ -116,6 +120,24 @@ pub enum EditAction {
     },
     Undo,
     Redo,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Drawing {
+    Rect,
+    Ellipse,
+    Text(String),
+    Arrow {
+        from: ArrowEndpoint,
+        to: ArrowEndpoint,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum ArrowEndpoint {
+    Object { object: String },
+    Point { point: [f64; 2] },
 }
 
 /// A gesture at one board revision, including any group members the host moves or refits.
@@ -665,14 +687,35 @@ fn edit_request(
     }
 
     #[derive(Serialize)]
-    struct Create<'a> {
+    struct Create<'a, P> {
         #[serde(flatten)]
         replay: Replay<'a>,
         opening: &'a str,
         #[serde(rename = "type")]
         kind: &'static str,
-        props: Text<'a>,
+        props: P,
         frame: &'a Frame,
+    }
+
+    #[derive(Serialize)]
+    #[serde(untagged)]
+    enum DrawingProps<'a> {
+        Filled {
+            kind: &'static str,
+            color: &'static str,
+            fill: &'static str,
+        },
+        Text {
+            kind: &'static str,
+            color: &'static str,
+            text: &'a str,
+        },
+        Arrow {
+            from: &'a ArrowEndpoint,
+            to: &'a ArrowEndpoint,
+            route: &'static str,
+            color: &'static str,
+        },
     }
 
     #[derive(Serialize)]
@@ -752,7 +795,7 @@ fn edit_request(
         EditAction::Frame { .. } | EditAction::Note { .. } | EditAction::Label { .. } => {
             "object.update"
         }
-        EditAction::CreateNote { .. } => "object.create",
+        EditAction::CreateNote { .. } | EditAction::CreateDrawing { .. } => "object.create",
         EditAction::Delete { .. } => "object.delete",
         EditAction::Batch { .. } => "object.batch",
         EditAction::Undo => "board.undo",
@@ -787,6 +830,50 @@ fn edit_request(
                 frame,
             },
         ),
+        EditAction::CreateDrawing { frame, drawing } => {
+            let color = "grey";
+            let filled = |kind| {
+                (
+                    "shape",
+                    DrawingProps::Filled {
+                        kind,
+                        color,
+                        fill: "semi",
+                    },
+                )
+            };
+            let (kind, props) = match drawing {
+                Drawing::Rect => filled("rect"),
+                Drawing::Ellipse => filled("ellipse"),
+                Drawing::Text(text) => (
+                    "shape",
+                    DrawingProps::Text {
+                        kind: "text",
+                        color,
+                        text,
+                    },
+                ),
+                Drawing::Arrow { from, to } => (
+                    "arrow",
+                    DrawingProps::Arrow {
+                        from,
+                        to,
+                        route: "straight",
+                        color,
+                    },
+                ),
+            };
+            encode(
+                method,
+                Create {
+                    replay: params,
+                    opening,
+                    kind,
+                    props,
+                    frame,
+                },
+            )
+        }
         EditAction::Note {
             id,
             rev,
@@ -901,7 +988,7 @@ fn decode_edit(reply: Reply<'_>, edit: &Edit) -> Result<EditOutcome, TransportEr
             }
             return Ok(EditOutcome::Updated);
         }
-        EditAction::CreateNote { .. } => {
+        EditAction::CreateNote { .. } | EditAction::CreateDrawing { .. } => {
             let object = written(result)?;
             if object.id.0.is_empty() {
                 return Err(TransportError::InvalidReply(

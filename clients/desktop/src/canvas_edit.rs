@@ -1,6 +1,6 @@
 use easl_desktop::{
-    Arrow, BatchEdit, BoardObject, Edit, EditAction, EditOutcome, Frame, Kind, Scene, ShapeKind,
-    TransportError,
+    Arrow, ArrowEndpoint, BatchEdit, BoardObject, Camera, Drawing, Edit, EditAction, EditOutcome,
+    Frame, Kind, Scene, ShapeKind, TransportError,
 };
 use gpui::{Keystroke, SharedString};
 use std::{
@@ -268,16 +268,13 @@ impl Pointer {
 
     pub fn bounds(&self, viewport: Frame) -> Option<Frame> {
         self.crossed.then(|| {
-            let x = |x: f64| x.clamp(viewport.x, viewport.x + viewport.w);
-            let y = |y: f64| y.clamp(viewport.y, viewport.y + viewport.h);
-            let [x1, x2] = [x(self.start[0]), x(self.at[0])];
-            let [y1, y2] = [y(self.start[1]), y(self.at[1])];
-            Frame {
-                x: x1.min(x2),
-                y: y1.min(y2),
-                w: (x1 - x2).abs(),
-                h: (y1 - y2).abs(),
-            }
+            let clamp = |[x, y]: [f64; 2]| {
+                [
+                    x.clamp(viewport.x, viewport.x + viewport.w),
+                    y.clamp(viewport.y, viewport.y + viewport.h),
+                ]
+            };
+            span([clamp(self.start), clamp(self.at)])
         })
     }
 
@@ -286,9 +283,183 @@ impl Pointer {
     }
 }
 
+fn span([[x1, y1], [x2, y2]]: [[f64; 2]; 2]) -> Frame {
+    Frame {
+        x: x1.min(x2),
+        y: y1.min(y2),
+        w: (x1 - x2).abs(),
+        h: (y1 - y2).abs(),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Tool {
+    #[default]
+    Select,
+    Move,
+    Shape(ShapeTool),
+    Arrow,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ShapeTool {
+    Rect,
+    Ellipse,
+    Text,
+}
+
+impl Tool {
+    pub fn shortcut(key: &Keystroke, blocked: bool, writable: bool) -> Option<Self> {
+        let m = key.modifiers;
+        if blocked || m.control || m.platform || m.alt || m.function {
+            return None;
+        }
+        if key.key == "v" {
+            return Some(Self::Select);
+        }
+        writable.then_some(())?;
+        match key.key.as_str() {
+            "m" => Some(Self::Move),
+            "r" => Some(Self::Shape(ShapeTool::Rect)),
+            "o" => Some(Self::Shape(ShapeTool::Ellipse)),
+            "t" => Some(Self::Shape(ShapeTool::Text)),
+            "a" => Some(Self::Arrow),
+            _ => None,
+        }
+    }
+
+    pub fn hint(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Select => return None,
+            Self::Move => "Move · Esc",
+            Self::Shape(ShapeTool::Rect) => "Rectangle · Esc",
+            Self::Shape(ShapeTool::Ellipse) => "Ellipse · Esc",
+            Self::Shape(ShapeTool::Text) => "Text · Esc",
+            Self::Arrow => "Arrow · Esc",
+        })
+    }
+}
+
+pub(super) struct DrawGesture {
+    pub pointer: Pointer,
+    start: DrawStart,
+}
+
+enum DrawStart {
+    Shape(ShapeTool),
+    Arrow(Option<String>),
+}
+
+pub(super) enum Draft<'a> {
+    Shape(ShapeTool, Frame),
+    Arrow {
+        path: [[f64; 2]; 2],
+        points: [[f64; 2]; 2],
+        objects: [Option<&'a BoardObject>; 2],
+    },
+}
+
+impl DrawGesture {
+    pub fn shape(kind: ShapeTool, at: [f64; 2]) -> Self {
+        Self {
+            pointer: Pointer::new(at),
+            start: DrawStart::Shape(kind),
+        }
+    }
+
+    pub fn arrow(at: [f64; 2], object: Option<&BoardObject>) -> Self {
+        Self {
+            pointer: Pointer::new(at),
+            start: DrawStart::Arrow(object.map(|o| o.id.clone())),
+        }
+    }
+
+    pub fn draft<'a>(
+        &self,
+        camera: Camera,
+        scene: &'a Scene,
+        end_at: impl FnOnce([f64; 2]) -> Option<&'a BoardObject>,
+    ) -> Option<Draft<'a>> {
+        let points = [self.pointer.start, self.pointer.at].map(|p| camera.world(p));
+        let dragged = !self.pointer.clicked();
+        match &self.start {
+            DrawStart::Shape(ShapeTool::Text) => {
+                let frame = if dragged {
+                    let frame = span(points);
+                    Frame {
+                        w: frame.w.max(32.),
+                        h: frame.h.max(32.),
+                        ..frame
+                    }
+                } else {
+                    let [x, y] = points[0];
+                    Frame {
+                        x,
+                        y,
+                        w: 240.,
+                        h: 64.,
+                    }
+                };
+                Some(Draft::Shape(ShapeTool::Text, frame))
+            }
+            DrawStart::Shape(kind) if dragged => {
+                let frame = span(points);
+                (frame.w >= 8. && frame.h >= 8.).then_some(Draft::Shape(*kind, frame))
+            }
+            DrawStart::Arrow(start) if dragged => {
+                let from = start
+                    .as_deref()
+                    .and_then(|id| scene.object(id))
+                    .filter(|o| !o.archived());
+                let to = end_at(self.pointer.at);
+                let objects = [from, to];
+                let path = Arrow::draft_path(points, objects);
+                (path[0] != path[1]).then_some(Draft::Arrow {
+                    path,
+                    points,
+                    objects,
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+impl Draft<'_> {
+    pub fn frame(&self) -> Frame {
+        match self {
+            Self::Shape(_, frame) => *frame,
+            Self::Arrow { path, .. } => span(*path),
+        }
+    }
+
+    pub fn action(self) -> Option<EditAction> {
+        let frame = self.frame();
+        let drawing = match self {
+            Self::Shape(ShapeTool::Rect, _) => Drawing::Rect,
+            Self::Shape(ShapeTool::Ellipse, _) => Drawing::Ellipse,
+            Self::Shape(ShapeTool::Text, _) => return None,
+            Self::Arrow {
+                points, objects, ..
+            } => {
+                let [from, to] = std::array::from_fn(|i| {
+                    objects[i].map_or(ArrowEndpoint::Point { point: points[i] }, |o| {
+                        ArrowEndpoint::Object {
+                            object: o.id.clone(),
+                        }
+                    })
+                });
+                Drawing::Arrow { from, to }
+            }
+        };
+        Some(EditAction::CreateDrawing { frame, drawing })
+    }
+}
+
 pub(super) enum Drag {
     Pan([f64; 2]),
     Object(Gesture),
+    Draw(DrawGesture),
     Click(Pointer, String),
     Marquee(Pointer),
 }
@@ -306,6 +477,7 @@ impl Drag {
         if drag.as_ref().is_some_and(Self::canvas) {
             match drag.take().unwrap() {
                 Self::Object(gesture) => Some(gesture.pointer.at),
+                Self::Draw(gesture) => Some(gesture.pointer.at),
                 Self::Click(pointer, _) | Self::Marquee(pointer) => Some(pointer.at),
                 Self::Pan(_) => unreachable!(),
             }
@@ -538,6 +710,7 @@ enum PendingAction {
     /// The note editor's new note, or its text, a group's title or a shape's text, with what the
     /// notice says once the host takes it.
     Note(&'static str),
+    Drawing,
     Delete,
     Group,
     Ungroup(Selection),
@@ -548,6 +721,10 @@ enum PendingAction {
 pub(super) fn saved(action: &EditAction) -> &'static str {
     match action {
         EditAction::CreateNote { .. } => "Note created.",
+        EditAction::CreateDrawing {
+            drawing: Drawing::Text(_),
+            ..
+        } => "Text created.",
         EditAction::Label { prop: "title", .. } => "Group renamed.",
         EditAction::Label { .. } => "Text saved.",
         _ => "Note saved.",
@@ -560,6 +737,7 @@ pub(super) enum Finished {
     /// Not the editor's: a frame, a deletion, or a replay, which only the notice reports.
     Edit,
     Grouped(String),
+    Drawn(String),
     Ungrouped(Selection),
     /// The editor's write landed: the ID of the note it created, if it created one.
     Saved(Option<String>),
@@ -667,6 +845,10 @@ impl Edits {
                 edit: BatchEdit::Delete { .. },
                 ..
             } => PendingAction::Delete,
+            EditAction::CreateDrawing {
+                drawing: Drawing::Rect | Drawing::Ellipse | Drawing::Arrow { .. },
+                ..
+            } => PendingAction::Drawing,
             _ => PendingAction::Note(saved(&action)),
         };
         self.request(epoch, self.next, action, pending)
@@ -728,6 +910,11 @@ impl Edits {
                 self.landed(pending.step);
                 saved = Some(None);
                 done
+            }
+            (PendingAction::Drawing, Ok(EditOutcome::Created(id))) => {
+                self.landed(pending.step);
+                self.notice = Some("Drawing created.".into());
+                return Finished::Drawn(id);
             }
             (PendingAction::Delete, Ok(EditOutcome::Deleted)) => {
                 self.landed(pending.step);
@@ -827,6 +1014,112 @@ mod tests {
             "board": "brd_edit", "root": "/edit", "revision": rev, "objects": objects,
         });
         Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap())
+    }
+
+    #[test]
+    fn shapes_normalize_a_reverse_drag_at_zoom_and_do_not_create_specks() {
+        let board = scene(1, false);
+        let mut zoom = Camera::default();
+        zoom.zoom_to(0.5, [0., 0.]);
+        let frame = Frame {
+            x: 40.,
+            y: 20.,
+            w: 80.,
+            h: 60.,
+        };
+        for (kind, drawing) in [
+            (ShapeTool::Rect, Drawing::Rect),
+            (ShapeTool::Ellipse, Drawing::Ellipse),
+        ] {
+            let mut drag = DrawGesture::shape(kind, [60., 40.]);
+            let draft = |drag: &DrawGesture| drag.draft(zoom, &board, |_| None);
+            assert!(draft(&drag).is_none());
+            drag.pointer.motion([57.5, 39.]);
+            assert!(draft(&drag).is_none());
+            drag.pointer.motion([55., 40.]);
+            assert!(draft(&drag).is_none());
+            drag.pointer.motion([20., 10.]);
+            assert_eq!(
+                draft(&drag).and_then(Draft::action),
+                Some(EditAction::CreateDrawing { frame, drawing })
+            );
+            let mut active = Some(Drag::Draw(drag));
+            assert_eq!(Drag::cancel_canvas(&mut active), Some([20., 10.]));
+            assert!(active.is_none());
+        }
+    }
+
+    #[test]
+    fn text_click_uses_a_default_frame_and_drag_sizes_it() {
+        let board = scene(1, false);
+        let mut drag = DrawGesture::shape(ShapeTool::Text, [100., 80.]);
+        let draft = |drag: &DrawGesture| {
+            drag.draft(Camera::default(), &board, |_| None)
+                .unwrap()
+                .frame()
+        };
+        assert_eq!(
+            draft(&drag),
+            Frame {
+                x: 100.,
+                y: 80.,
+                w: 240.,
+                h: 64.
+            }
+        );
+        drag.pointer.motion([40., 84.]);
+        assert_eq!(
+            draft(&drag),
+            Frame {
+                x: 40.,
+                y: 80.,
+                w: 60.,
+                h: 32.
+            }
+        );
+    }
+
+    #[test]
+    fn arrow_keeps_world_points_and_only_binds_objects_still_on_the_board() {
+        let board = scene(1, true);
+        let removed = scene(2, false);
+        let camera = Camera::default();
+        let mut drag = DrawGesture::arrow([140., 80.], board.object("obj_note"));
+        drag.pointer.motion([250., 80.]);
+        let to = ArrowEndpoint::Point { point: [250., 80.] };
+        assert_eq!(
+            drag.draft(camera, &board, |_| None).and_then(Draft::action),
+            Some(EditAction::CreateDrawing {
+                frame: Frame {
+                    x: 186.,
+                    y: 80.,
+                    w: 64.,
+                    h: 0.
+                },
+                drawing: Drawing::Arrow {
+                    from: ArrowEndpoint::Object {
+                        object: "obj_note".into()
+                    },
+                    to: to.clone()
+                },
+            })
+        );
+        assert_eq!(
+            drag.draft(camera, &removed, |_| None)
+                .and_then(Draft::action),
+            Some(EditAction::CreateDrawing {
+                frame: Frame {
+                    x: 140.,
+                    y: 80.,
+                    w: 110.,
+                    h: 0.
+                },
+                drawing: Drawing::Arrow {
+                    from: ArrowEndpoint::Point { point: [140., 80.] },
+                    to
+                },
+            })
+        );
     }
 
     fn start(scene: &Scene, handle: Option<Handle>) -> Gesture {

@@ -4,8 +4,9 @@
 //! test, then carries its stdin and stdout to the test's host socket and back, like `nc -U -N`.
 
 use easl_desktop::{
-    Answer, Answers, BatchEdit, BoardTarget, BoardUpdate, Edit, EditAction, EditOutcome, Follower,
-    Frame, Host, Link, OpenBoard, Relay, Scene, TransportError, answer_channel, follow_board,
+    Answer, Answers, ArrowEndpoint, BatchEdit, BoardTarget, BoardUpdate, Drawing, Edit, EditAction,
+    EditOutcome, Follower, Frame, Host, Link, OpenBoard, Relay, Scene, TransportError,
+    answer_channel, follow_board,
 };
 use serde_json::{Value, json};
 use smol::{
@@ -102,6 +103,10 @@ const TESTS: &[(&str, fn(&TcpListener))] = &[
     (
         "notes_are_created_saved_and_deleted_as_viewer_steps",
         notes_are_created_saved_and_deleted_as_viewer_steps,
+    ),
+    (
+        "drawings_use_v2_creation_and_replay_through_the_live_link",
+        drawings_use_v2_creation_and_replay_through_the_live_link,
     ),
     (
         "group_titles_and_shape_text_are_saved_as_viewer_steps",
@@ -890,9 +895,20 @@ async fn next_edit(
 
 impl Peer {
     async fn edit_snapshot(&mut self, board: &str, opening: &str, revision: u64, object: Value) {
+        self.edit_snapshot_with_objects(board, opening, revision, &[object])
+            .await;
+    }
+
+    async fn edit_snapshot_with_objects(
+        &mut self,
+        board: &str,
+        opening: &str,
+        revision: u64,
+        objects: &[Value],
+    ) {
         self.send(json!({"id": GET_ID, "ok": true, "result": {
             "board": board, "root": "/fixture", "revision": revision,
-            "opening": opening, "objects": [object]
+            "opening": opening, "objects": objects
         }}))
         .await;
     }
@@ -1143,6 +1159,213 @@ fn notes_are_created_saved_and_deleted_as_viewer_steps(listener: &TcpListener) {
             next_edit(&updates, epoch).await.unwrap(),
             EditOutcome::Deleted
         );
+
+        drop(updates);
+        worker.await;
+        peer.expect_gone().await;
+    });
+}
+
+fn drawings_use_v2_creation_and_replay_through_the_live_link(listener: &TcpListener) {
+    within_deadline(async {
+        let (updates, host, worker, mut peer, epoch) = start_editing(listener).await;
+        let bounds = |x, y, w, h| json!({"x": x, "y": y, "w": w, "h": h});
+        let rect = bounds(-40.25, 10.5, 80.0, 24.0);
+        let point = |point| ArrowEndpoint::Point { point };
+        let object = |id: &str| ArrowEndpoint::Object { object: id.into() };
+        let text = "Heading \"A\"\nRésumé";
+        let cases = [
+            (
+                "obj_rect",
+                Drawing::Rect,
+                "shape",
+                json!({"kind": "rect", "color": "grey", "fill": "semi"}),
+                rect.clone(),
+                None,
+            ),
+            (
+                "obj_ellipse",
+                Drawing::Ellipse,
+                "shape",
+                json!({"kind": "ellipse", "color": "grey", "fill": "semi"}),
+                bounds(100.0, 10.5, 80.0, 24.0),
+                None,
+            ),
+            (
+                "obj_text",
+                Drawing::Text(text.into()),
+                "shape",
+                json!({"kind": "text", "color": "grey", "text": text}),
+                bounds(-40.25, 90.0, 180.0, 56.0),
+                None,
+            ),
+            (
+                "obj_free",
+                Drawing::Arrow {
+                    from: point([-96.5, -24.25]),
+                    to: point([-64.0, -8.0]),
+                },
+                "arrow",
+                json!({
+                    "from": {"point": [-96.5, -24.25]}, "to": {"point": [-64.0, -8.0]},
+                    "route": "straight", "color": "grey"
+                }),
+                bounds(-96.5, -24.25, 32.5, 16.25),
+                None,
+            ),
+            (
+                "obj_bound",
+                Drawing::Arrow {
+                    from: object("obj_rect"),
+                    to: object("obj_ellipse"),
+                },
+                "arrow",
+                json!({
+                    "from": {"object": "obj_rect"}, "to": {"object": "obj_ellipse"},
+                    "route": "straight", "color": "grey"
+                }),
+                bounds(-0.25, 22.5, 140.25, 1.0),
+                Some(bounds(39.75, 22.5, 60.25, 0.0)),
+            ),
+            (
+                "obj_mixed",
+                Drawing::Arrow {
+                    from: object("obj_rect"),
+                    to: point([-0.25, 75.0]),
+                },
+                "arrow",
+                json!({
+                    "from": {"object": "obj_rect"}, "to": {"point": [-0.25, 75.0]},
+                    "route": "straight", "color": "grey"
+                }),
+                bounds(-0.25, 22.5, 1.0, 52.5),
+                Some(bounds(-0.25, 34.5, 0.0, 40.5)),
+            ),
+        ];
+        let create = |drawing, frame: &Value| EditAction::CreateDrawing {
+            frame: serde_json::from_value(frame.clone()).unwrap(),
+            drawing,
+        };
+        let params = |step, kind: &str, props: &Value, frame: &Value| {
+            json!({
+                "board": BOARD, "opening": "o1", "viewer": VIEWER, "step": step,
+                "type": kind, "props": props, "frame": frame
+            })
+        };
+        let mut objects = vec![question("open", 2)];
+        let mut revision = 4;
+        let last_step = cases.len() as u64;
+        for (index, (id, drawing, kind, props, frame, routed)) in cases.into_iter().enumerate() {
+            let step = index as u64 + 1;
+            host.edit(stroke(epoch, step, create(drawing, &frame)))
+                .unwrap();
+            peer.expect_edit("object.create", params(step, kind, &props, &frame))
+                .await;
+
+            let reported = routed.unwrap_or(frame);
+            let created = json!({
+                "id": id, "type": kind, "z": step + 1, "rev": 1,
+                "frame": reported, "props": props
+            });
+            peer.edit_reply(json!({"object": created})).await;
+            peer.expect_get().await;
+            objects.push(created);
+            revision += 1;
+            peer.edit_snapshot_with_objects(BOARD, "o1", revision, &objects)
+                .await;
+            let scene = next_scene(&updates).await;
+            assert_eq!(
+                scene.object(id).unwrap().frame,
+                serde_json::from_value::<Frame>(reported).unwrap()
+            );
+            assert_eq!(
+                next_edit(&updates, epoch).await.unwrap(),
+                EditOutcome::Created(id.into())
+            );
+        }
+
+        let replayed = EditOutcome::Replayed {
+            step: Some(last_step),
+            pushed: true,
+            retired: false,
+            kept: false,
+        };
+        host.edit(stroke(epoch, last_step, EditAction::Undo))
+            .unwrap();
+        peer.expect_edit(
+            "board.undo",
+            json!({"board": BOARD, "viewer": VIEWER, "step": last_step}),
+        )
+        .await;
+        let mixed = objects.pop().unwrap();
+        peer.edit_reply(json!({
+            "step": last_step, "changed": [], "deleted": ["obj_mixed"], "kept": [], "pushed": true
+        }))
+        .await;
+        peer.expect_get().await;
+        objects[0] = question("open", 3);
+        revision += 2;
+        peer.edit_snapshot_with_objects(BOARD, "o1", revision, &objects)
+            .await;
+        let scene = next_scene(&updates).await;
+        assert!(scene.object("obj_mixed").is_none());
+        assert!(scene.object("obj_bound").is_some());
+        assert_eq!(scene.object("obj_a").unwrap().rev, 3);
+        assert_eq!(next_edit(&updates, epoch).await.unwrap(), replayed);
+
+        host.edit(stroke(epoch, last_step, EditAction::Redo))
+            .unwrap();
+        peer.expect_edit(
+            "board.redo",
+            json!({"board": BOARD, "viewer": VIEWER, "step": last_step}),
+        )
+        .await;
+        peer.edit_reply(json!({
+            "step": last_step, "changed": [mixed], "deleted": [], "kept": [], "pushed": true
+        }))
+        .await;
+        peer.expect_get().await;
+        objects.push(mixed);
+        revision += 1;
+        peer.edit_snapshot_with_objects(BOARD, "o1", revision, &objects)
+            .await;
+        let scene = next_scene(&updates).await;
+        assert_eq!(
+            scene.object("obj_mixed").unwrap().arrow().unwrap().path(),
+            &[[-0.25, 34.5], [-0.25, 75.0]]
+        );
+        assert_eq!(scene.object("obj_a").unwrap().rev, 3);
+        assert_eq!(next_edit(&updates, epoch).await.unwrap(), replayed);
+
+        host.edit(stroke(epoch, last_step + 1, create(Drawing::Rect, &rect)))
+            .unwrap();
+        peer.expect_edit(
+            "object.create",
+            params(
+                last_step + 1,
+                "shape",
+                &json!({"kind": "rect", "color": "grey", "fill": "semi"}),
+                &rect,
+            ),
+        )
+        .await;
+        peer.refuse(EDIT_ID, "conflict").await;
+        peer.expect_get().await;
+        peer.edit_snapshot_with_objects(BOARD, "o2", 1, &objects)
+            .await;
+        let reopened = next_scene(&updates).await;
+        assert_ne!(reopened.epoch, epoch);
+        assert_eq!(reopened.opening.as_deref(), Some("o2"));
+        assert!(matches!(
+            next_edit(&updates, epoch).await,
+            Err(TransportError::Server { code, .. }) if code == "conflict"
+        ));
+        host.edit(stroke(epoch, last_step + 2, create(Drawing::Rect, &rect)))
+            .unwrap();
+        assert!(matches!(
+            next_edit(&updates, epoch).await,
+            Err(TransportError::Unsent)
+        ));
 
         drop(updates);
         worker.await;

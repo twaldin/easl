@@ -1455,6 +1455,19 @@ pub struct Arrow {
 }
 
 impl Arrow {
+    /// A straight draft's endpoints, with the same outline attachment as a new host arrow.
+    pub fn draft_path(points: [[f64; 2]; 2], objects: [Option<&BoardObject>; 2]) -> [[f64; 2]; 2] {
+        let [from, to] = std::array::from_fn(|i| {
+            objects[i]
+                .and_then(|object| object.target(None))
+                .unwrap_or(Target::Point(points[i]))
+        });
+        [
+            attach(from, to.aim(), [0., 0.]),
+            attach(to, from.aim(), [0., 0.]),
+        ]
+    }
+
     pub fn route(&self) -> RouteStyle {
         self.route
     }
