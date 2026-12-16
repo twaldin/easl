@@ -94,6 +94,7 @@ impl Relay {
         ssh.extend(
             [
                 "-o", "StrictHostKeyChecking=yes", "-o", "ClearAllForwardings=yes",
+                "-o", "NoHostAuthenticationForLocalhost=no",
                 "-o", "ForwardAgent=no", "-o", "ForwardX11=no", "-o", "ForwardX11Trusted=no",
                 "-o", "ControlPath=none", "-o", "EscapeChar=none", "-o", "RemoteCommand=none",
                 "--", target,

@@ -6,11 +6,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, SystemTime};
 
+#[cfg(unix)]
+mod ssh_policy;
+
 const HOME_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) const ATTACH_TIMEOUT: Duration = Duration::from_secs(20);
 pub(crate) const OWNED: &[u8] = b"EASL-OWNED";
 pub(crate) const ATTACHED: &[u8] = b"\x1b[2J\x1b[H";
-const REFUSED: &[u8] = b"::EASL-REFUSED:: ";
 pub(super) const REFUSAL_EXIT: u32 = 78;
 const HOME_OVERRIDE: &str = "EASL_TERMINAL_HOME";
 
@@ -35,21 +37,24 @@ impl From<&str> for AttachFailure {
 macro_rules! guard_script {
     ($body:literal) => {
         concat!(r#"
-refuse() { printf '\n::%s%s:: %s\n' EASL- REFUSED "$1"; exit 78; }
+refuse() { printf '\n%s!%s\n' EASL "$1"; exit 78; }
 "#, $body)
     };
 }
 
-const RESOLVE_HOME: &str = guard_script!(r#"
+const RESOLVE_HOME: &str = guard_script!(
+    r#"
 case "$HOME" in
     /*) printf '\000EASL-HOME=%s/%s\000' "${HOME%/}" "$1" ;;
-    *) refuse 'Terminal namespace: SSH did not provide an absolute $HOME' ;;
+    *) refuse HOME ;;
 esac
-"#);
+"#
+);
 
 // `zmx list` includes unescaped command and directory text. Only `get` returns exclusively
 // the daemon's labels, so a lookalike field in a listing cannot authorize an attach.
-const GUARD: &str = guard_script!(r#"
+const GUARD: &str = guard_script!(
+    r#"
 mode=$1 path=$2 session=$3 tile=$4 home=$5
 shift 5
 case "$mode" in
@@ -66,8 +71,8 @@ case "$mode" in
         }
         ;;
 esac
-[ -d "$ZMX_DIR" ] || refuse 'Terminal namespace: zmx directory is missing on the terminal host'
-[ -x "$z" ] || refuse 'zmx is not installed on the terminal host'
+[ -d "$ZMX_DIR" ] || refuse DIR
+[ -x "$z" ] || refuse ZMX
 export ZMX_DIR TERM=xterm-256color COLORTERM=truecolor
 unset ZMX_SESSION ZMX_SESSION_PREFIX
 labels=$(
@@ -75,7 +80,7 @@ labels=$(
         message=$("$z" get "$session" 2>&1 >&3) || {
             printf '\n%s\n' "${message:-Terminal session is unavailable}" |
                 LC_ALL=C tr -d '\000-\010\013-\037\177' |
-                LC_ALL=C sed 's/EASL-[O]WNED/EASL OWNED/g; s/EASL-[R]EFUSED/EASL REFUSED/g; s/^/zmx get: /' >&2
+                LC_ALL=C sed 's/EASL-[O]WNED/EASL OWNED/g; s/EASL[!]/EASL /g; s/^/zmx get: /' >&2
             exit 2
         }
     } 3>&1
@@ -97,8 +102,9 @@ if [ "$have_home" = "$home" ] && [ "$have_tile" = "$tile" ]; then
         fi
     done
 fi
-refuse 'Terminal session belongs to another Easl board, instance, or tile'
-"#);
+refuse OWNER
+"#
+);
 
 #[derive(Clone)]
 pub(crate) struct TerminalHost {
@@ -172,8 +178,9 @@ impl Ssh {
             let reason = diagnostic(&err).unwrap_or_else(|| exit.to_string());
             let message = format!("{purpose}: {reason}");
             return Err(if String::from_utf8_lossy(&err).lines().any(|line| {
-                line.strip_prefix("command-line: ")
-                    .is_some_and(|detail| detail.contains("Bad configuration option:"))
+                line.starts_with("jumphost loop via ")
+                    || line.strip_prefix("command-line: ")
+                        .is_some_and(|detail| detail.contains("Bad configuration option:"))
                     || line.split_once(": terminating, ").is_some_and(|(_, count)| {
                         count.strip_suffix(" bad configuration options")
                             .is_some_and(|n| n.parse::<usize>().is_ok())
@@ -184,17 +191,7 @@ impl Ssh {
                 AttachFailure::Transient(message)
             });
         }
-        let config = String::from_utf8(out).map_err(|_| "Unreadable SSH configuration")?;
-        for (key, value) in config.lines().filter_map(|line| line.split_once(' ')) {
-            if matches!(key, "forkafterauthentication" | "gssapidelegatecredentials")
-                && value != "no"
-            {
-                return Err(AttachFailure::Permanent(format!(
-                    "Terminal SSH requires {key}=no; the SSH client reported {value:?}"
-                )));
-            }
-        }
-        Ok(config)
+        checked_config(String::from_utf8(out).map_err(|_| "Unreadable SSH configuration")?)
     }
 
     #[cfg(unix)]
@@ -205,7 +202,8 @@ impl Ssh {
         options: &SshOptions,
         stop: &Receiver<()>,
     ) -> Result<String, AttachFailure> {
-        if jumps.split(',').count() > 8 {
+        let hop_count = jumps.split(',').count();
+        if hop_count > 8 {
             return Err(proxy_refusal("ProxyJump chain is too long"));
         }
         let addresses = jumps
@@ -219,9 +217,7 @@ impl Ssh {
             .collect::<Result<Vec<_>, AttachFailure>>()?;
         let mut forward = forward_address(config)?;
         let mut hops = Vec::new();
-        let mut previous = jumps;
         for (args, port) in addresses.into_iter().rev() {
-            previous = previous.rsplit_once(',').map_or("", |(prefix, _)| prefix);
             let mut hop = Ssh {
                 program: self.program.clone(),
                 args,
@@ -231,33 +227,12 @@ impl Ssh {
                 hop.args.splice(..0, ["-p".to_owned(), port.to_string()]);
             }
             hop.add_options(options);
-            // -J masks separate proxy directives. Look for those without a
-            // suffix/CNAME lookup, but keep OpenSSH's canonical Match pass.
-            let policy = if previous.is_empty() {
-                hop.config(&[], stop).await?
+            let config = if hops.len() + 1 == hop_count {
+                let config = hop.config(&[], stop).await?;
+                reject_hop_proxy(&config)?;
+                config
             } else {
-                hop.config(
-                    &[
-                        "-o",
-                        "CanonicalDomains=none",
-                        "-o",
-                        "CanonicalizePermittedCNAMEs=none",
-                        "-o",
-                        "CanonicalizeFallbackLocal=yes",
-                    ],
-                    stop,
-                )
-                .await?
-            };
-            if config_value(&policy, "proxycommand").is_some()
-                || config_value(&policy, "proxyjump").is_some()
-            {
-                return Err(proxy_refusal("proxy directives on a jump host"));
-            }
-            let config = if previous.is_empty() {
-                policy
-            } else {
-                hop.config(&["-J", previous], stop).await?
+                hop.proxied_config(stop).await?
             };
             forward = forward_address(&config)?;
             hops.push(hop);
@@ -274,6 +249,65 @@ impl Ssh {
         }
         Ok(proxy.expect("a ProxyJump has at least one hop"))
     }
+
+    #[cfg(unix)]
+    async fn proxied_config(&self, stop: &Receiver<()>) -> Result<String, AttachFailure> {
+        // Read the forwarding address in the same proxy context the real hop will use.
+        let context = ["-o", "ProxyCommand=/bin/false", "-o", "ProxyUseFdpass=no"];
+        let config = self.config(&context, stop).await?;
+        let canonical = config_value(&config, "canonicalizehostname");
+        let host = config_value(&config, "hostname");
+        if !matches!(canonical, Some("yes" | "true")) || !host.is_some_and(|h| h.ends_with('.')) {
+            let options: &[&str] = if canonical == Some("always") {
+                &[]
+            } else {
+                // Keep Match canonical but avoid the lookups SSH skips behind a proxy.
+                &[
+                    "-o",
+                    "CanonicalDomains=none",
+                    "-o",
+                    "CanonicalizePermittedCNAMEs=none",
+                    "-o",
+                    "CanonicalizeFallbackLocal=yes",
+                ]
+            };
+            match self.config(options, stop).await {
+                Ok(policy) if config_value(&policy, "hostname") == host => {
+                    reject_hop_proxy(&policy)?;
+                    return Ok(config);
+                }
+                Ok(_) | Err(AttachFailure::Transient(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        // Even with CanonicalDomains=none, a direct pass resolves an anchored name.
+        // Audit the configured directives in the pinned pass instead.
+        let (config, has_proxy) = ssh_policy::inspect(self, stop).await?;
+        if has_proxy {
+            return Err(proxy_refusal("proxy directives on a jump host"));
+        }
+        Ok(config)
+    }
+}
+
+fn checked_config(config: String) -> Result<String, AttachFailure> {
+    for (key, value) in config.lines().filter_map(|line| line.split_once(' ')) {
+        if matches!(key, "forkafterauthentication" | "gssapidelegatecredentials") && value != "no" {
+            return Err(AttachFailure::Permanent(format!(
+                "Terminal SSH requires {key}=no; the SSH client reported {value:?}"
+            )));
+        }
+    }
+    Ok(config)
+}
+
+#[cfg(unix)]
+fn reject_hop_proxy(config: &str) -> Result<(), AttachFailure> {
+    if config_value(config, "proxycommand").is_some() || config_value(config, "proxyjump").is_some()
+    {
+        return Err(proxy_refusal("proxy directives on a jump host"));
+    }
+    Ok(())
 }
 
 fn proxy_refusal(route: &str) -> AttachFailure {
@@ -658,8 +692,8 @@ async fn probe_home(
     let command = home_probe_command(ssh, relative, stop).await?;
     let (exit, out, err) = ssh_output(command, "SSH home probe", 8192, stop).await?;
     if !exit.success() {
-        if exit.code() == Some(REFUSAL_EXIT as i32) && let Some(reason) = guard_refusal(&out, false) {
-            return Err(AttachFailure::Permanent(reason));
+        if exit.code() == Some(REFUSAL_EXIT as i32) && let Some(reason) = guard_refusal(&out) {
+            return Err(AttachFailure::Permanent(reason.to_owned()));
         }
         return Err(diagnostic(&err).unwrap_or_else(|| format!("SSH home probe exited with {exit}")).into());
     }
@@ -672,35 +706,32 @@ async fn probe_home(
         .ok_or_else(|| AttachFailure::Permanent("Terminal namespace: SSH did not resolve an absolute board home".into()))
 }
 
-pub(super) fn guard_refusal(bytes: &[u8], conpty: bool) -> Option<String> {
-    // Require both boundaries. A path, debug command echo, or an incomplete line is not a frame.
-    let mut start = None;
-    bytes.iter().enumerate().find_map(|(index, &byte)| {
-        let end = match byte {
-            b'\n' => index + 1,
-            // ConPTY can move to another row or erase the line instead of writing LF.
-            0x1b if conpty => {
-                let csi = bytes[index..].strip_prefix(b"\x1b[")?;
-                let params = csi
-                    .iter()
-                    .take_while(|b| b.is_ascii_digit() || **b == b';')
-                    .count();
-                match csi.get(params)? {
-                    b'H' | b'f' | b'd' | b'B' | b'E' | b'F' | b'K' => index + 3 + params,
-                    _ => return None,
-                }
-            }
-            _ => return None,
-        };
-        let line = bytes.get(start.replace(end)?..index)?;
-        diagnostic(line.strip_prefix(REFUSED)?)
+pub(super) fn guard_refusal(bytes: &[u8]) -> Option<&'static str> {
+    // Require a complete, unprefixed row, not part of a diagnostic or command echo.
+    bytes
+        .split_inclusive(|&b| b == b'\n')
+        .skip(1)
+        .find_map(|line| {
+            let line = line.strip_suffix(b"\n")?;
+            refusal_reason(line.strip_suffix(b"\r").unwrap_or(line))
+        })
+}
+
+// The longest code occupies ten columns, including the prefix.
+pub(super) fn refusal_reason(line: &[u8]) -> Option<&'static str> {
+    Some(match line.strip_prefix(b"EASL!")? {
+        b"HOME" => "Terminal namespace: SSH did not provide an absolute $HOME",
+        b"DIR" => "Terminal namespace: zmx directory is missing on the terminal host",
+        b"ZMX" => "zmx is not installed on the terminal host",
+        b"OWNER" => "Terminal session belongs to another Easl board, instance, or tile",
+        _ => return None,
     })
 }
 
 pub(super) fn diagnostic(bytes: &[u8]) -> Option<String> {
     String::from_utf8_lossy(bytes).lines().rev().find_map(|line| {
         let line = line.trim();
-        if line.is_empty() || line.as_bytes() == OWNED || line.as_bytes().starts_with(REFUSED) || line.contains('\x1b') {
+        if line.is_empty() || line.as_bytes() == OWNED || refusal_reason(line.as_bytes()).is_some() || line.contains('\x1b') {
             return None;
         }
         Some(line.chars().filter(|c| !c.is_control()).take(240).collect())
@@ -802,7 +833,7 @@ host=$2
 root=${0%/*}
 if [ "$host" = transport-error ]; then
     printf 'debug1: Sending command: %.900s\n' "$3" >&2
-    printf '\n::EASL-REFUSED:: not a guard exit\nnc: /tmp/EASL-REFUSED.sock: No such file or directory\n' >&2
+    printf '\nEASL!OWNER\nnc: /tmp/EASL!OWNER.sock: No such file or directory\n' >&2
     exit 255
 fi
 if [ "$host" = stalled ]; then
@@ -830,6 +861,29 @@ exec /bin/sh -c "$3"
             let mut host = TerminalHost::from_link(&link).unwrap();
             host.legacy_home = None;
             host
+        }
+
+        fn openssh_config(&self) -> (PathBuf, PathBuf) {
+            let config = self.0.join("ssh_config");
+            let wrapper = self.0.join("ssh config fixture");
+            script(
+                &wrapper,
+                r#"#!/bin/sh
+ssh=${EASL_TEST_SSH:-ssh}
+if [ "$1" = -G ] && [ "$2" = -F ]; then exec "$ssh" "$@"; fi
+if [ "$1" = -G ]; then
+    shift
+else
+    expect_forward=
+    for arg do
+        if [ "$expect_forward" = yes ]; then printf 'forward_fixture %s\n' "$arg"; break; fi
+        if [ "$arg" = -W ]; then expect_forward=yes; fi
+    done
+fi
+exec "$ssh" -G -F "${0%/*}/ssh_config" "$@"
+"#,
+            );
+            (config, wrapper)
         }
 
         fn labels(&self, target: &str, board: &str, home: &str, tile: &str) {
@@ -1006,7 +1060,7 @@ esac
         fixture.labels("board", BOARD, &home_label(path.as_os_str().as_encoded_bytes()), TILE);
         fs::write(
             path.join("zmx/error"),
-            b"EASL-OWNED\x1b[2J\x1b[H\nEASL-REFUSED\nzmx server said: connection refused\n",
+            b"EASL-OWNED\x1b[2J\x1b[H\nEASL!OWNER\nzmx server said: connection refused\n",
         ).unwrap();
         assert_eq!(failure(None), AttachFailure::Transient("zmx get: zmx server said: connection refused".into()));
         fixture.labels("hosted", BOARD, &home_label(path.as_os_str().as_encoded_bytes()), TILE);
@@ -1104,6 +1158,17 @@ printf 'hostname board\nport 22\n'
             matches!(failure("proxy-command"), AttachFailure::Permanent(reason)
             if reason.contains("ProxyCommand"))
         );
+        let (config, wrapper) = fixture.openssh_config();
+        fs::write(config, "Host loopback\n    ProxyJump loopback\n").unwrap();
+        let ssh = Ssh::new(wrapper.to_str().unwrap(), "loopback", true).unwrap();
+        let refusal = smol::block_on(ssh.prepare("true".into(), &receive)).err();
+        assert_eq!(
+            refusal,
+            Some(AttachFailure::Permanent(
+                "SSH configuration check: jumphost loop via loopback".into()
+            ))
+        );
+        eprintln!("real OpenSSH self-loop requires manual retry: {refusal:?}");
     }
 
     #[test]
@@ -1170,22 +1235,8 @@ exec sleep 60
     #[test]
     fn ssh_attach_and_home_probe_disable_forwarding_and_delegation_in_effective_configuration() {
         let fixture = Fixture::new();
-        let config = fixture.0.join("ssh_config");
-        let wrapper = fixture.0.join("ssh config fixture");
-        script(&wrapper, r#"#!/bin/sh
-ssh=${EASL_TEST_SSH:-ssh}
-if [ "$1" = -G ] && [ "$2" = -F ]; then exec "$ssh" "$@"; fi
-if [ "$1" = -G ]; then
-    shift
-else
-    expect_forward=
-    for arg do
-        if [ "$expect_forward" = yes ]; then printf 'forward_fixture %s\n' "$arg"; break; fi
-        if [ "$arg" = -W ]; then expect_forward=yes; fi
-    done
-fi
-exec "$ssh" -G -F "${0%/*}/ssh_config" "$@"
-"#);
+        let (config, wrapper) = fixture.openssh_config();
+        let private_hosts = std::env::var_os("EASL_TEST_SSH_PRIVATE_HOSTS").is_some();
         let ssh = std::env::var_os("EASL_TEST_SSH").unwrap_or_else(|| "ssh".into());
         let dump = |file: &Path, args: &[&std::ffi::OsStr]| {
             let output = std::process::Command::new(&ssh).args(["-G", "-F"]).arg(file)
@@ -1197,7 +1248,7 @@ exec "$ssh" -G -F "${0%/*}/ssh_config" "$@"
         let config_options = ["ForkAfterAuthentication", "GSSAPIAuthentication", "GSSAPIDelegateCredentials"]
             .into_iter().filter(|option| config_value(&defaults, &option.to_ascii_lowercase()).is_some())
             .map(|option| format!("    {option} yes\n")).collect::<String>();
-        let config_for = |board_proxy: &str, hosted_proxy: &str, hop_proxy: &str| {
+        let config_for = |board_proxy: &str, hosted_proxy: &str, hop_proxy: &str, hop2: &str| {
             format!(
                 "\
 IgnoreUnknown UseKeychain\n\
@@ -1217,16 +1268,17 @@ Host jump-two\n\
 Host hop1\n\
     HostName ::1\n\
 Host hop2\n\
+    {hop2}\n\
     CanonicalizeHostname yes\n\
     CanonicalDomains private.invalid\n\
     CanonicalizeFallbackLocal no\n\
-    Port 2222\n\
 Host *\n\
     User easl-user\n\
     ForwardAgent yes\n\
     ForwardX11 yes\n\
     ForwardX11Trusted yes\n\
     StrictHostKeyChecking no\n\
+    NoHostAuthenticationForLocalhost yes\n\
     LocalForward 40000 localhost:22\n\
     RemoteForward 40001 localhost:22\n\
     DynamicForward 40002\n\
@@ -1260,8 +1312,12 @@ Host *\n\
                 ("hostname", hostname), ("user", user),
                 ("clearallforwardings", "yes"), ("forwardagent", "no"), ("forwardx11", "no"),
                 ("forwardx11trusted", "no"),
+                ("nohostauthenticationforlocalhost", "no"),
             ] {
                 assert_eq!(get(key), Some(expected), "{key}");
+            }
+            if hostname == "::1" {
+                eprintln!("::1 nohostauthenticationforlocalhost=no");
             }
             if tty == "force" {
                 assert_eq!(get("requesttty"), Some("force"));
@@ -1273,11 +1329,19 @@ Host *\n\
                 assert_eq!(get(key), None, "{key}");
             }
         };
-        for (route, hops) in [
-            ("", &[][..]),
+        let anchored = "HostName hop2.private.invalid.\n    CanonicalizeMaxDots 4\n    Port 2222";
+        let anchored_policy =
+            "\nMatch canonical host hop2.private.invalid\n    ProxyCommand /bin/false\n";
+        let ignored = fixture.0.join("ignored config");
+        let included = fixture.0.join("canonical config");
+        let include = format!("\nInclude \"{}\"\n", included.display());
+        let mut routes = vec![
+            ("", &[][..], "", ""),
             (
                 "ProxyJump proxy@jump-one:2200",
                 &[("::1", "proxy", "2200")][..],
+                "",
+                "",
             ),
             (
                 "ProxyJump proxy@jump-one:2200,jump-two",
@@ -1285,10 +1349,14 @@ Host *\n\
                     ("::1", "proxy", "2200"),
                     ("jump-two.example.invalid", "easl-user", "2222"),
                 ][..],
+                "",
+                "",
             ),
             (
                 "ProxyJump user@hop1:2200,hop2",
                 &[("::1", "user", "2200"), ("hop2", "easl-user", "2222")][..],
+                "Port 2222",
+                "",
             ),
             (
                 "ProxyJump ssh://ops@jump-one:2200,jump-two",
@@ -1296,18 +1364,52 @@ Host *\n\
                     ("::1", "ops", "2200"),
                     ("jump-two.example.invalid", "easl-user", "2222"),
                 ][..],
+                "",
+                "",
             ),
             (
                 "ProxyJump admin@[fe80::1%lo]:2200",
                 &[("fe80::1%lo", "admin", "2200")][..],
+                "",
+                "",
             ),
-        ] {
-            fs::write(&config, config_for(route, route, "")).unwrap();
+        ];
+        if private_hosts {
+            fs::write(&ignored, "Match all\n    ProxyCommand /bin/false\n").unwrap();
+            fs::write(
+                &included,
+                format!(
+                    "Host not-hop2\n    Include \"{}\"\n{anchored_policy}",
+                    ignored.display()
+                ),
+            )
+            .unwrap();
+            routes.push((
+                "ProxyJump user@hop1:2200,hop2",
+                &[
+                    ("::1", "user", "2200"),
+                    ("hop2.private.invalid.", "easl-user", "2222"),
+                ],
+                anchored,
+                include.as_str(),
+            ));
+        }
+        for (route, hops, hop2, policy) in routes {
+            fs::write(&config, config_for(route, route, "", hop2) + policy).unwrap();
+            if hop2 == anchored {
+                let direct = dump(&config, &["hop2".as_ref(), "true".as_ref()]);
+                assert_eq!(
+                    config_value(&direct, "hostname"),
+                    Some("hop2.private.invalid")
+                );
+                assert_eq!(config_value(&direct, "proxycommand"), Some("/bin/false"));
+            }
             for target in ["board", "hosted", "jump-one", "jump-two"] {
                 let control = dump(&config, &[target.as_ref(), "true".as_ref()]);
                 for key in ["forkafterauthentication", "gssapiauthentication", "gssapidelegatecredentials"] {
                     assert_eq!(config_value(&control, key), config_value(&defaults, key).map(|_| "yes"), "{target} {key}");
                 }
+                assert_eq!(config_value(&control, "nohostauthenticationforlocalhost"), Some("yes"));
             }
             let command = attach_command().unwrap();
             let probe = probe_command().unwrap();
@@ -1316,7 +1418,7 @@ Host *\n\
                 (probe.get_args().collect(), "board.example.invalid", "no"),
             ] {
                 assert!(!args.iter().any(|arg| arg.to_string_lossy().contains("IgnoreUnknown=")));
-                assert!(!args.last().unwrap().to_string_lossy().contains("::EASL-REFUSED:: "));
+                assert!(!args.last().unwrap().to_string_lossy().contains("EASL!"));
                 eprintln!("{tty} {hostname} route={route:?}: IgnoreUnknown UseKeychain accepted");
                 let effective = dump(&config, &args);
                 hardened(&effective, hostname, "easl-user", tty);
@@ -1336,35 +1438,85 @@ Host *\n\
                 }
                 assert!(config_value(&effective, "proxycommand").is_none());
             }
+            if hop2 == anchored {
+                eprintln!(
+                    "attach and probe preserve anchored hop2.private.invalid. without a proxy refusal"
+                );
+            }
         }
-        for (route, hop_proxy, extra, expected) in [
-            ("ProxyCommand /bin/false", "", "", "ProxyCommand"),
+        let mut refused = vec![
+            ("ProxyCommand /bin/false", "", "", "", "ProxyCommand"),
             (
                 "ProxyJump jump-one",
                 "ProxyCommand /bin/false",
+                "",
                 "",
                 "proxy directives on a jump host",
             ),
             (
                 "ProxyJump user@hop1:2200,hop2",
                 "",
+                "",
                 "\nMatch canonical originalhost hop2\n    ProxyCommand /bin/false\n",
                 "proxy directives on a jump host",
             ),
-        ] {
-            fs::write(&config, config_for(route, route, hop_proxy) + extra).unwrap();
+        ];
+        let always_policy = "\nMatch canonical host hop2.private.invalid\n    ProxyCommand /bin/false\n    Port 2202\n";
+        if private_hosts {
+            let route = "ProxyJump user@hop1:2200,hop2";
+            let always = "CanonicalizeHostname always";
+            fs::write(
+                &config,
+                config_for(route, route, "", always) + always_policy,
+            )
+            .unwrap();
+            let control = dump(&config, &["hop2".as_ref(), "true".as_ref()]);
+            assert_eq!(
+                config_value(&control, "hostname"),
+                Some("hop2.private.invalid")
+            );
+            assert_eq!(config_value(&control, "proxycommand"), Some("/bin/false"));
+            assert_eq!(config_value(&control, "port"), Some("2202"));
+            refused.push((
+                route,
+                "",
+                always,
+                always_policy,
+                "proxy directives on a jump host",
+            ));
+            refused.push((
+                route,
+                "",
+                anchored,
+                "\nMatch canonical host hop2.private.invalid.\n    ProxyCommand /bin/false\n",
+                "proxy directives on a jump host",
+            ));
+        }
+        for (route, hop_proxy, hop2, extra, expected) in refused {
+            fs::write(&config, config_for(route, route, hop_proxy, hop2) + extra).unwrap();
             for refusal in [attach_command().err(), probe_command().err()] {
                 assert!(matches!(&refusal, Some(AttachFailure::Permanent(reason)) if reason.contains(expected)), "{refusal:?}");
             }
             eprintln!("attach and probe refuse {expected}");
+            if hop2 == "CanonicalizeHostname always" {
+                eprintln!(
+                    "attach and probe refuse name-sensitive canonical proxy on hop2.private.invalid"
+                );
+            }
+            if hop2 == anchored {
+                eprintln!(
+                    "attach and probe refuse a proxy selected by Match canonical on the anchored name"
+                );
+            }
         }
         let direct = "CanonicalizeHostname yes\n    CanonicalDomains none\n    CanonicalizeMaxDots 4\n    CanonicalizeFallbackLocal no";
-        fs::write(&config, config_for(direct, direct, "")).unwrap();
+        fs::write(&config, config_for(direct, direct, "", "")).unwrap();
         for failure in [attach_command().err(), probe_command().err()] {
             assert!(
                 matches!(&failure, Some(AttachFailure::Transient(reason)) if reason.contains("Could not resolve host")),
                 "{failure:?}"
             );
+            eprintln!("real OpenSSH DNS lookup failure remains transient: {failure:?}");
         }
     }
 

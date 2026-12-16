@@ -1044,7 +1044,10 @@ mod tests {
         let session = crate::terminal_pty::tests::transport_failure_session();
         Terminals::record_exit(&mut terms.failed, id.into(), &session, now);
         session.join();
-        assert_eq!(terms.card(id).unwrap().reason(), Some("nc: /tmp/EASL-REFUSED.sock: No such file or directory"));
+        assert_eq!(
+            terms.card(id).unwrap().reason(),
+            Some("nc: /tmp/EASL!OWNER.sock: No such file or directory")
+        );
         assert_eq!(terms.failed[id].retry, Retry::Backoff(now + RETRY_DELAY));
         assert!(!terms.failed[id].retry.ready(now));
         assert!(terms.failed[id].retry.ready(now + RETRY_DELAY));

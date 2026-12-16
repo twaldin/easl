@@ -1,13 +1,25 @@
-use crate::terminal_pty::{ATTACH_TIMEOUT, ATTACHED, Attach, AttachFailure, OWNED, REFUSAL_EXIT, diagnostic, guard_refusal};
+use crate::terminal_pty::{
+    ATTACH_TIMEOUT, ATTACHED, Attach, AttachFailure, OWNED, REFUSAL_EXIT, diagnostic,
+    guard_refusal, refusal_reason,
+};
 use gpui::{Keystroke, Modifiers};
-use portable_pty::{Child, CommandBuilder, MasterPty, PtyPair, PtySize, SlavePty, native_pty_system};
-use smol::{Timer, channel::{self, Receiver, Sender}, future};
-use std::{
-    io::{Read, Write},
-    sync::{Arc, LazyLock, Mutex, atomic::{AtomicBool, Ordering}},
-    thread::{self, JoinHandle},
+use portable_pty::{
+    Child, CommandBuilder, MasterPty, PtyPair, PtySize, SlavePty, native_pty_system,
+};
+use smol::{
+    Timer,
+    channel::{self, Receiver, Sender},
+    future,
 };
 use std::time::Duration;
+use std::{
+    io::{Read, Write},
+    sync::{
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
+};
 use vt100::{MouseProtocolEncoding, MouseProtocolMode, Parser, Screen};
 
 const SCROLLBACK: usize = 500;
@@ -366,7 +378,7 @@ impl Drop for TerminalSession {
 
 fn bounded_size(mut size: PtySize) -> PtySize {
     size.rows = size.rows.clamp(1, MAX_ROWS);
-    // ConPTY can otherwise wrap the ownership marker in the middle.
+    // ConPTY can otherwise wrap the guard markers in the middle.
     size.cols = size.cols.clamp(if cfg!(windows) { 12 } else { 1 }, MAX_COLS);
     size
 }
@@ -456,18 +468,93 @@ enum OutputPhase {
     Attached,
 }
 
+struct ConptyRefusal {
+    parser: Parser,
+    erase_prefix: u8,
+    repaint: Option<(u16, &'static str)>,
+}
+
+impl ConptyRefusal {
+    fn new((rows, cols): (u16, u16)) -> Self {
+        Self {
+            parser: Parser::new(rows, cols, 0),
+            erase_prefix: 0,
+            repaint: None,
+        }
+    }
+
+    fn process(&mut self, bytes: &[u8], size: (u16, u16)) -> Option<&'static str> {
+        if self.parser.screen().size() != size {
+            self.parser.screen_mut().set_size(size.0, size.1);
+        }
+        for &byte in bytes {
+            let screen = self.parser.screen();
+            let (row, _) = screen.cursor_position();
+            // LF can scroll, so check the line before it disappears.
+            if byte == b'\n'
+                && let Some(reason) = Self::row_reason(screen, row)
+            {
+                return Some(reason);
+            }
+            self.parser.process(&[byte]);
+            let screen = self.parser.screen();
+            if screen.cursor_position().0 != row
+                && let Some(reason) = Self::row_reason(screen, row)
+            {
+                return Some(reason);
+            }
+            // ConPTY can finish a repaint by erasing from the cursor to end of line.
+            if matches!((self.erase_prefix, byte), (2 | 3, b'K')) {
+                self.repaint = Self::row_reason(screen, row).map(|reason| (row, reason));
+            }
+            self.erase_prefix = match (self.erase_prefix, byte) {
+                (_, 0x1b) => 1,
+                (1, b'[') => 2,
+                (2, b'0') => 3,
+                _ => 0,
+            };
+        }
+        None
+    }
+
+    fn row_reason(screen: &Screen, row: u16) -> Option<&'static str> {
+        if screen.cell(row, 0)?.contents() != "E"
+            || screen.row_wrapped(row)
+            || row > 0 && screen.row_wrapped(row - 1)
+        {
+            return None;
+        }
+        let line = screen.rows(0, screen.size().1).nth(usize::from(row))?;
+        refusal_reason(line.trim_end_matches(' ').as_bytes())
+    }
+
+    fn finished_repaint(&self) -> Option<&'static str> {
+        let (row, reason) = self.repaint?;
+        (Self::row_reason(self.parser.screen(), row) == Some(reason)).then_some(reason)
+    }
+}
+
 struct Output<'a> {
     worker: &'a Worker<'a>,
     ready: Sender<()>,
     prelude: Vec<u8>,
-    refusal: Option<String>,
+    refusal: Option<&'static str>,
+    conpty_refusal: Option<ConptyRefusal>,
     phase: OutputPhase,
     conpty: bool,
 }
 
 impl<'a> Output<'a> {
     fn new(worker: &'a Worker<'a>, ready: Sender<()>, conpty: bool) -> Self {
-        Self { worker, ready, prelude: Vec::new(), refusal: None, phase: OutputPhase::AwaitOwner, conpty }
+        Self {
+            worker,
+            ready,
+            prelude: Vec::new(),
+            refusal: None,
+            conpty_refusal: None,
+            phase: OutputPhase::AwaitOwner,
+            conpty,
+        }
     }
 
     fn process(&mut self, bytes: &[u8]) {
@@ -485,11 +572,18 @@ impl<'a> Output<'a> {
         } else {
             0
         };
-        if self.phase == OutputPhase::AwaitOwner
-            && self.refusal.is_none()
-            && (self.conpty || bytes.contains(&b'\n'))
-        {
-            self.refusal = guard_refusal(&self.prelude, self.conpty);
+        if self.phase == OutputPhase::AwaitOwner && self.refusal.is_none() {
+            if self.conpty {
+                let size = self.worker.state.lock().unwrap().parser.screen().size();
+                let scanner = self
+                    .conpty_refusal
+                    .get_or_insert_with(|| ConptyRefusal::new(size));
+                self.refusal = scanner.process(bytes, size);
+            } else if bytes.contains(&b'\n') {
+                self.refusal = guard_refusal(&self.prelude);
+            }
+        } else if self.phase != OutputPhase::AwaitOwner {
+            self.conpty_refusal = None;
         }
         let attached_end = if self.phase == OutputPhase::AwaitAttach {
             [ATTACHED].into_iter().chain(
@@ -537,7 +631,14 @@ impl<'a> Output<'a> {
         OutputEnd {
             reason: (self.phase != OutputPhase::Attached)
                 .then(|| diagnostic(&self.prelude).unwrap_or_else(|| "Terminal session is unavailable".into())),
-            refusal: (self.phase == OutputPhase::AwaitOwner).then(|| self.refusal.take()).flatten(),
+            refusal: if self.phase == OutputPhase::AwaitOwner {
+                self.refusal
+                    .take()
+                    .or_else(|| self.conpty_refusal.as_ref()?.finished_repaint())
+                    .map(str::to_owned)
+            } else {
+                None
+            },
         }
     }
 }
@@ -991,21 +1092,63 @@ mod tests {
 
     #[test]
     fn guard_refusal_requires_a_complete_frame_and_reserved_status() {
-        let frame = b"\r\n::EASL-REFUSED:: wrong owner\r\n";
-        let repaint = b"SSH banner\x1b[2;1H::EASL-REFUSED:: wrong owner\x1b[K";
-        for (text, exit, permanent) in [
-            (frame.as_slice(), Some(REFUSAL_EXIT), true),
-            (frame.as_slice(), Some(255), false),
-            (frame.as_slice(), Some(0), false),
-            (repaint.as_slice(), Some(REFUSAL_EXIT), true),
-            (repaint.as_slice(), Some(255), false),
-            (b"\x1b[2;1Hssh: ::EASL-REFUSED:: wrong owner\x1b[K", Some(REFUSAL_EXIT), false),
-            (b"\x1b[2;1H::EASL-REFUSED:: wrong owner\x1b[3;", Some(REFUSAL_EXIT), false),
-            (b"\r\nssh: ::EASL-REFUSED:: wrong owner\r\n", Some(REFUSAL_EXIT), false),
-            (b"\r\n::EASL-REFUSED:: wrong owner", Some(REFUSAL_EXIT), false),
+        let frame = b"\r\nEASL!OWNER\r\n";
+        let repaint = b"SSH banner!!\x1b[2;1HEASL!OWNER\x1b[K";
+        for (text, exit, permanent, cols) in [
+            (frame.as_slice(), Some(REFUSAL_EXIT), true, 12),
+            (frame.as_slice(), Some(255), false, 12),
+            (frame.as_slice(), Some(0), false, 12),
+            (repaint.as_slice(), Some(REFUSAL_EXIT), true, 12),
+            (repaint.as_slice(), Some(255), false, 12),
+            (
+                b"SSH banner!!\x1b[2;1HEASL!OWNER\x1b[3;1H",
+                Some(REFUSAL_EXIT),
+                true,
+                12,
+            ),
+            (
+                b"\x1b[2;1Hssh: \x1b[2;6HEASL!OWNER\x1b[K",
+                Some(REFUSAL_EXIT),
+                false,
+                24,
+            ),
+            (
+                b"\x1b[2;1Hssh: \x1b[2;1H\x1b[2KEASL!OWNER\x1b[0K",
+                Some(REFUSAL_EXIT),
+                true,
+                12,
+            ),
+            (
+                b"\x1b[2;1HEASL!OWNER\x1b[K\x1b[2;1Hssh:",
+                Some(REFUSAL_EXIT),
+                false,
+                12,
+            ),
+            (
+                b"\x1b[2;1HEASL!OWNER\x1b[2;1H",
+                Some(REFUSAL_EXIT),
+                false,
+                12,
+            ),
+            (b"\x1b[2;1HEASL!OWNER\x1b[3;", Some(REFUSAL_EXIT), false, 12),
+            (b"\r\nssh: EASL!OWNER\r\n", Some(REFUSAL_EXIT), false, 12),
+            (
+                b"\r\nssh: banner EASL!OWNER\r\n",
+                Some(REFUSAL_EXIT),
+                false,
+                12,
+            ),
+            (b"\r\nEASL!OWNER", Some(REFUSAL_EXIT), false, 12),
         ] {
             let (shared, input, _) = output_fixture();
             let worker = output_worker(&shared, input);
+            worker
+                .state
+                .lock()
+                .unwrap()
+                .parser
+                .screen_mut()
+                .set_size(3, cols);
             let (ready, _) = channel::bounded(1);
             let mut output = Output::new(&worker, ready, true);
             for chunk in text.chunks(5) {
@@ -1013,7 +1156,12 @@ mod tests {
             }
             let failure = output.ended().classify(exit).unwrap_err();
             if permanent {
-                assert_eq!(failure, AttachFailure::Permanent("wrong owner".into()));
+                assert_eq!(
+                    failure,
+                    AttachFailure::Permanent(
+                        "Terminal session belongs to another Easl board, instance, or tile".into()
+                    )
+                );
             } else {
                 assert!(matches!(failure, AttachFailure::Transient(_)), "{failure:?}");
             }
