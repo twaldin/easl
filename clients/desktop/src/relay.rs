@@ -22,6 +22,8 @@ use std::{
 mod unix;
 #[cfg(unix)]
 use unix::Scope;
+#[cfg(all(target_os = "linux", feature = "viewer"))]
+pub use unix::spawn_group_leader;
 #[cfg(windows)]
 #[path = "relay/windows.rs"]
 mod windows;
@@ -444,63 +446,99 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[test]
-    fn an_adopted_helper_exiting_after_the_deadline_is_reaped() {
+    async fn timed_out_helper() -> (ChildStdin, libc::id_t) {
         use smol::io::{AsyncBufReadExt, BufReader};
         use std::time::Instant;
 
-        smol::block_on(async {
-            let mut command = std::process::Command::new("/bin/sh");
-            command.args(["-c", r#"exec 3<&0; (read -r _ <&3) & echo "$!""#]);
-            let (mut child, scope) = Scope::spawn(command).unwrap();
-            let release = child.stdin.take().unwrap();
-            let mut pid = String::new();
-            BufReader::new(child.stdout.take().unwrap())
-                .read_line(&mut pid)
-                .await
-                .unwrap();
-            let pid = pid.trim().parse::<libc::id_t>().unwrap();
-            let mut running = RunningRelay {
-                process: Some((child, scope)),
-                // Model a helper that can't finish SIGKILL until we close the pipe.
-                terminated: Some(Ok(())),
-            };
-            let started = Instant::now();
-            let (status, error) = future::or(running.stop(), async {
-                Timer::after(DRAIN_TIMEOUT * 2).await;
-                panic!("stop exceeded its drain deadline");
-            })
-            .await;
-            assert!(status.unwrap().success());
-            assert_eq!(error.unwrap().kind(), io::ErrorKind::TimedOut);
-            assert!(started.elapsed() >= DRAIN_TIMEOUT);
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args(["-c", r#"exec 3<&0; (read -r _ <&3) & echo "$!""#]);
+        let (mut child, scope) = Scope::spawn(command).unwrap();
+        let release = child.stdin.take().unwrap();
+        let mut pid = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut pid)
+            .await
+            .unwrap();
+        let pid = pid.trim().parse::<libc::id_t>().unwrap();
+        let mut running = RunningRelay {
+            process: Some((child, scope)),
+            // Model a helper that can't finish SIGKILL until we close the pipe.
+            terminated: Some(Ok(())),
+        };
+        let started = Instant::now();
+        let (status, error) = future::or(running.stop(), async {
+            Timer::after(DRAIN_TIMEOUT * 2).await;
+            panic!("stop exceeded its drain deadline");
+        })
+        .await;
+        assert!(status.unwrap().success());
+        assert_eq!(error.unwrap().kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() >= DRAIN_TIMEOUT);
+        assert!(
+            !helper_reaped(pid).unwrap(),
+            "helper was not adopted by the viewer"
+        );
+        (release, pid)
+    }
 
-            let reaped = || {
-                // SAFETY: info is writable. WNOWAIT observes without reaping the helper.
-                let mut info = unsafe { std::mem::zeroed() };
-                let rc = unsafe {
-                    libc::waitid(
-                        libc::P_PID,
-                        pid,
-                        &mut info,
-                        libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-                    )
-                };
-                if rc == 0 {
-                    return Ok(false);
-                }
-                let error = io::Error::last_os_error();
-                match error.raw_os_error() {
-                    Some(libc::ECHILD) => Ok(true),
-                    Some(libc::EINTR) => Ok(false),
-                    _ => Err(error),
-                }
-            };
-            assert!(!reaped().unwrap(), "helper was not adopted by the viewer");
-            drop(release);
-            wait_for_drain(Instant::now() + DRAIN_TIMEOUT, reaped)
-                .await
-                .expect("late helper was not reaped while the viewer was still alive");
+    #[cfg(target_os = "linux")]
+    fn helper_reaped(pid: libc::id_t) -> io::Result<bool> {
+        // SAFETY: info is writable. WNOWAIT observes without reaping the helper.
+        let mut info = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if rc == 0 {
+            return Ok(false);
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::ECHILD) => Ok(true),
+            Some(libc::EINTR) => Ok(false),
+            _ => Err(error),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn release_helper((release, pid): (ChildStdin, libc::id_t)) {
+        drop(release);
+        wait_for_drain(std::time::Instant::now() + DRAIN_TIMEOUT, || {
+            helper_reaped(pid)
+        })
+        .await
+        .expect("late helper was not reaped while the viewer was still alive");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_adopted_helper_exiting_after_the_deadline_is_reaped() {
+        smol::block_on(async { release_helper(timed_out_helper().await).await });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn one_reaper_drains_later_groups_while_an_earlier_group_is_still_live() {
+        smol::block_on(async {
+            let first = timed_out_helper().await;
+            let (second, third) = future::zip(timed_out_helper(), timed_out_helper()).await;
+            let threads = std::fs::read_dir("/proc/self/task")
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|task| {
+                    std::fs::read_to_string(task.path().join("comm"))
+                        .is_ok_and(|name| name == "easl-relay-reap\n")
+                })
+                .count();
+            assert_eq!(threads, 1);
+            release_helper(second).await;
+            release_helper(third).await;
+            assert!(!helper_reaped(first.1).unwrap());
+            release_helper(first).await;
         });
     }
 

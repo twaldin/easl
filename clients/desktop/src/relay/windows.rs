@@ -287,10 +287,56 @@ fn check(success: i32) -> io::Result<()> {
 #[cfg(all(windows, test))]
 mod tests {
     use super::*;
-    use windows_sys::Win32::Security::{
-        ACL, ACL_REVISION, DACL_SECURITY_INFORMATION, InitializeAcl, InitializeSecurityDescriptor,
-        SECURITY_DESCRIPTOR, SetKernelObjectSecurity, SetSecurityDescriptorDacl,
+    use windows_sys::Win32::{
+        Security::{
+            ACL, ACL_REVISION, AdjustTokenPrivileges, DACL_SECURITY_INFORMATION, DuplicateTokenEx,
+            InitializeAcl, InitializeSecurityDescriptor, RevertToSelf, SECURITY_DESCRIPTOR,
+            SecurityImpersonation, SetKernelObjectSecurity, SetSecurityDescriptorDacl,
+            TOKEN_ADJUST_PRIVILEGES, TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TokenImpersonation,
+        },
+        System::Threading::{GetCurrentProcess, OpenProcessToken, SetThreadToken},
     };
+
+    struct RevertThreadToken;
+
+    impl RevertThreadToken {
+        fn without_privileges() -> io::Result<Self> {
+            let mut handle = null_mut();
+            // SAFETY: the pseudo-handle denotes this process and handle is writable.
+            check(unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE, &mut handle) })?;
+            // SAFETY: OpenProcessToken transferred this handle to the caller.
+            let primary = unsafe { OwnedHandle::from_raw_handle(handle) };
+            // SAFETY: primary is owned and handle is writable.
+            check(unsafe {
+                DuplicateTokenEx(
+                    primary.as_raw_handle(),
+                    TOKEN_ADJUST_PRIVILEGES | TOKEN_IMPERSONATE,
+                    null(),
+                    SecurityImpersonation,
+                    TokenImpersonation,
+                    &mut handle,
+                )
+            })?;
+            // SAFETY: DuplicateTokenEx transferred the new handle to the caller.
+            let token = unsafe { OwnedHandle::from_raw_handle(handle) };
+            // SAFETY: token is owned. Disabling all privileges needs no input or output buffer.
+            check(unsafe {
+                AdjustTokenPrivileges(token.as_raw_handle(), 1, null(), 0, null_mut(), null_mut())
+            })?;
+            // SAFETY: null selects this thread, which retains its own reference to the token.
+            check(unsafe { SetThreadToken(null(), token.as_raw_handle()) })?;
+            Ok(Self)
+        }
+    }
+
+    impl Drop for RevertThreadToken {
+        fn drop(&mut self) {
+            // SAFETY: this guard is dropped on the impersonating test thread.
+            if unsafe { RevertToSelf() } == 0 {
+                std::process::abort();
+            }
+        }
+    }
 
     #[test]
     fn drains_the_job_when_a_member_cannot_be_opened() {
@@ -329,16 +375,19 @@ mod tests {
             ))
             .unwrap();
         }
-        assert_eq!(
-            scope
-                .open_member(restricted.id())
-                .unwrap_err()
-                .raw_os_error(),
-            Some(ERROR_ACCESS_DENIED as i32)
-        );
-        assert!(scope.open_member(ordinary.id()).unwrap().is_some());
-
-        smol::block_on(scope.kill_and_drain()).unwrap();
+        {
+            // SeDebugPrivilege can bypass the DACL. block_on polls the drain on this thread.
+            let _token = RevertThreadToken::without_privileges().unwrap();
+            assert_eq!(
+                scope
+                    .open_member(restricted.id())
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(ERROR_ACCESS_DENIED as i32)
+            );
+            assert!(scope.open_member(ordinary.id()).unwrap().is_some());
+            smol::block_on(scope.kill_and_drain()).unwrap();
+        }
         assert!(scope.job_is_empty().unwrap());
         // SAFETY: Child retains the original process handles even after the DACL changes.
         unsafe {

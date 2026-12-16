@@ -7,6 +7,8 @@ pub use model::{
 };
 #[cfg(unix)]
 pub use transport::probe_local_socket;
+#[cfg(all(target_os = "linux", feature = "viewer"))]
+pub use transport::spawn_group_leader;
 pub use transport::{
     Answer, AnswerRequests, Answered, Answers, ArrowEndpoint, BatchEdit, BoardTarget, BoardUpdate,
     Drawing, Edit, EditAction, EditOutcome, Follower, Host, Link, NoteText, OpenBoard, Relay,

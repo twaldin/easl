@@ -28,6 +28,8 @@ mod relay;
 pub use live::probe_local_socket;
 pub use live::{Follower, Host, follow_board};
 pub use relay::Relay;
+#[cfg(all(target_os = "linux", feature = "viewer"))]
+pub use relay::spawn_group_leader;
 
 /// How the viewer reaches the host's API.
 #[derive(Clone, Debug, PartialEq, Eq)]
