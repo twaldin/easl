@@ -2,19 +2,25 @@ package router
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"hash/crc32"
 	"image"
 	"image/color"
 	"image/jpeg"
 	"image/png"
+	"net"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/twaldin/easl/easld/internal/measure"
+	"github.com/twaldin/easl/easld/internal/server"
 	"golang.org/x/sys/unix"
 )
 
@@ -42,6 +48,19 @@ func previewObject(t *testing.T, f *fixture, path string) string {
 	return idOf(f.result("object.create", map[string]any{"type": "image", "props": map[string]any{"path": path}, "frame": map[string]any{"x": 0.0, "y": 0.0, "w": 200.0, "h": 100.0}}))
 }
 
+func previewResult(t *testing.T, f *fixture, params map[string]any) map[string]any {
+	t.Helper()
+	c := &conn{}
+	reply := f.on(c, "image.preview", params)
+	if sent := c.messages(); reply == nil && len(sent) == 1 {
+		reply = sent[0]
+	}
+	if reply["ok"] != true {
+		t.Fatalf("image.preview: %v", reply)
+	}
+	return reply["result"].(map[string]any)
+}
+
 func TestImagePreviewConsumerDimensionsAlphaAndVersion(t *testing.T) {
 	for _, size := range [][4]int{{641, 319, 128, 64}, {319, 641, 64, 128}, {1024, 1, 128, 1}} {
 		t.Run(fmt.Sprint(size), func(t *testing.T) {
@@ -53,7 +72,7 @@ func TestImagePreviewConsumerDimensionsAlphaAndVersion(t *testing.T) {
 			}
 			id := previewObject(t, f, "preview.png")
 			p := map[string]any{"id": id, "maxPixels": 128.0}
-			got := f.result("image.preview", p)
+			got := previewResult(t, f, p)
 			if got["kind"] != "preview" || got["naturalWidth"] != size[0] || got["naturalHeight"] != size[1] || got["width"] != size[2] || got["height"] != size[3] {
 				t.Fatalf("preview dimensions: %v", got)
 			}
@@ -88,7 +107,7 @@ func TestImagePreviewConsumerDimensionsAlphaAndVersion(t *testing.T) {
 			if err := os.WriteFile(path, append(data, 0), 0600); err != nil {
 				t.Fatal(err)
 			}
-			next := f.result("image.preview", p)["version"].(measure.ImageVersion)
+			next := previewResult(t, f, p)["version"].(measure.ImageVersion)
 			if next.Stamp == version.Stamp {
 				t.Fatal("changed source reused old version")
 			}
@@ -121,7 +140,7 @@ func TestImagePreviewOriginalSelectionAndCorruptRaster(t *testing.T) {
 				t.Fatal(err)
 			}
 			id := previewObject(t, f, "source")
-			got := f.result("image.preview", map[string]any{"id": id, "maxPixels": 128.0})
+			got := previewResult(t, f, map[string]any{"id": id, "maxPixels": 128.0})
 			if got["kind"] != "original" || len(got) != 1 {
 				t.Fatalf("expected explicit original: %v", got)
 			}
@@ -177,5 +196,124 @@ func TestImagePreviewAuthorizationAndRequestErrors(t *testing.T) {
 	id := previewObject(t, f, "big.png")
 	if code, _ := errorOf(f.call("image.preview", map[string]any{"id": id, "maxPixels": 128.0})); code != "too_large" {
 		t.Fatal(code)
+	}
+}
+
+func TestImagePreviewDisconnectDoesNotReleaseBlockedReads(t *testing.T) {
+	f := newFixture(t)
+	heldID := previewObject(t, f, "held.png")
+	board, root := f.openBoard("other")
+	nextID := idOf(f.result("object.create", map[string]any{
+		"board": board, "type": "image", "props": map[string]any{"path": "next.png"},
+		"frame": map[string]any{"x": 0.0, "y": 0.0, "w": 200.0, "h": 100.0},
+	}))
+	data := previewPNG(t, 256, 128)
+	for _, path := range []string{filepath.Join(f.board.Root(), "held.png"), filepath.Join(root, "next.png")} {
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	held := make(chan context.Context, 2)
+	admitted := make(chan string, 2)
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	f.router.readPreview = func(ctx context.Context, root, path string, maxPixels int) (*measure.ImagePreview, error) {
+		if path == "held.png" {
+			held <- ctx
+			<-release
+		} else {
+			admitted <- path
+		}
+		return measure.BoardImagePreview(ctx, root, path, maxPixels)
+	}
+	queuedStarted, queuedDone, nextStarted := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	socketDir, err := os.MkdirTemp("/tmp", "easl-preview-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(socketDir) })
+	srv, err := server.Listen(filepath.Join(socketDir, "s.sock"), func(req any, c *server.Conn) any {
+		switch req.(map[string]any)["id"] {
+		case "queued":
+			close(queuedStarted)
+			defer close(queuedDone)
+		case "next":
+			close(nextStarted)
+		}
+		return f.router.Handle(req, c)
+	}, f.router.Answer, f.router.Push)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(srv.Close)
+	t.Cleanup(unblock)
+	request := func(id, method string, params map[string]any) net.Conn {
+		t.Helper()
+		c, err := net.Dial("unix", srv.Path())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.Close() })
+		if err := c.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.NewEncoder(c).Encode(map[string]any{"id": id, "method": method, "params": params}); err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	read := func(c net.Conn) map[string]any {
+		t.Helper()
+		var reply map[string]any
+		if err := json.NewDecoder(c).Decode(&reply); err != nil {
+			t.Fatal(err)
+		}
+		return reply
+	}
+	assertBlocked := func() {
+		t.Helper()
+		select {
+		case path := <-admitted:
+			t.Fatalf("preview %q was admitted while both reads were held", path)
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
+
+	heldParams := map[string]any{"id": heldID, "board": f.board.ID(), "maxPixels": 64}
+	first := request("first", "image.preview", heldParams)
+	second := request("second", "image.preview", heldParams)
+	var active [2]context.Context
+	for i := range active {
+		select {
+		case active[i] = <-held:
+		case <-time.After(2 * time.Second):
+			t.Fatal("two preview reads were not admitted")
+		}
+	}
+	params := map[string]any{"id": nextID, "board": board, "maxPixels": 64}
+	queued := request("queued", "image.preview", params)
+	waitFor(t, queuedStarted, "the queued preview handler")
+	assertBlocked()
+	queued.Close()
+	waitFor(t, queuedDone, "the disconnected queued preview's return")
+
+	first.Close()
+	second.Close()
+	for _, ctx := range active {
+		waitFor(t, ctx.Done(), "the disconnected active preview's cancellation")
+	}
+	next := request("next", "image.preview", params)
+	waitFor(t, nextStarted, "the new preview handler")
+	if reply := read(request("board", "board.get", map[string]any{"board": board})); reply["ok"] != true {
+		t.Fatalf("board.get while preview reads were held: %v", reply)
+	}
+	assertBlocked()
+
+	unblock()
+	reply := read(next)
+	result, _ := reply["result"].(map[string]any)
+	if reply["id"] != "next" || reply["ok"] != true || result["kind"] != "preview" || result["width"] != 64.0 {
+		t.Fatalf("new preview did not resume after release: %v", reply)
 	}
 }

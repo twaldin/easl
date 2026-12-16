@@ -60,6 +60,43 @@ fn visible_tiles_upgrade_without_a_blank_and_never_downgrade() {
 }
 
 #[test]
+fn original_only_blocks_its_tier_and_never_hides_a_preview() {
+    let board = scene(vec![tile("image", "a.png", 1)]);
+    let object = board.object("image").unwrap();
+    let mut cache = Cache::default();
+    cache.sync(Some((1, 1)), 1, Some(&board), discard);
+    assert!(cache.admit(object, 0, 512 * 512 * 4, drop));
+    cache.finish("image", 512, Ok(None), drop);
+    assert!(matches!(
+        cache.observe(object, 512),
+        (Art::Fallback("No image preview"), false)
+    ));
+    assert!(matches!(
+        cache.observe(object, 256),
+        (Art::Fallback("No image preview"), true)
+    ));
+    assert!(cache.admit(object, 0, 256 * 256 * 4, drop));
+    assert!(matches!(
+        cache.observe(object, 256),
+        (Art::Fallback("No image preview"), false)
+    ));
+    let low = pixels(256);
+    cache.finish("image", 256, Ok(Some(low.clone())), drop);
+    assert!(
+        matches!(cache.observe(object, 1024), (Art::Preview(image), true) if Arc::ptr_eq(&image, &low))
+    );
+    assert!(cache.admit(object, 0, 1024 * 1024 * 4, drop));
+    cache.finish("image", 1024, Ok(None), drop);
+    for tier in [1024, 512, 256, 128, 512] {
+        assert!(
+            matches!(cache.observe(object, tier), (Art::Preview(image), false) if Arc::ptr_eq(&image, &low))
+        );
+    }
+    cache.sync(Some((1, 2)), 2, Some(&board), discard);
+    assert!(matches!(cache.observe(object, 512), (Art::Static, true)));
+}
+
+#[test]
 fn byte_and_entry_caps_evict_oldest_offscreen_and_pin_visible() {
     let board = scene(
         (0..=CACHE_ENTRIES)
@@ -99,6 +136,37 @@ fn byte_and_entry_caps_evict_oldest_offscreen_and_pin_visible() {
 }
 
 #[test]
+fn a_reservation_that_cannot_fit_keeps_the_offscreen_raster() {
+    let board = scene((0..5).map(|id| tile(&id.to_string(), "a.png", 1)).collect());
+    let object = |id: usize| board.object(&id.to_string()).unwrap();
+    let mut cache = Cache::default();
+    let large = pixels(2048);
+    let small = pixels(1024);
+    let reserved = large.as_bytes(0).unwrap().len();
+    for (id, tier, image) in [
+        (0, 2048, &large),
+        (1, 2048, &large),
+        (2, 1024, &small),
+        (3, 1024, &small),
+    ] {
+        let tile = object(id);
+        assert!(cache.admit(tile, 0, image.as_bytes(0).unwrap().len(), drop));
+        cache.finish(&tile.id, tier, Ok(Some(Arc::clone(image))), drop);
+    }
+    assert!(cache.admit(object(2), 0, reserved, drop));
+    cache.frame += 1;
+    for id in [0, 1] {
+        cache.observe(object(id), 2048);
+    }
+    assert!(!cache.admit(object(4), 1, 2 * reserved, drop));
+    for (id, tier) in [(2, 2048), (3, 1024)] {
+        assert!(
+            matches!(cache.observe(object(id), tier), (Art::Preview(image), false) if Arc::ptr_eq(&image, &small))
+        );
+    }
+}
+
+#[test]
 fn negative_cache_is_quiet_until_path_revision_deletion_or_opening_changes() {
     let scope = Some((1, 1));
     let first = scene(vec![tile("image", "a.png", 1)]);
@@ -106,13 +174,21 @@ fn negative_cache_is_quiet_until_path_revision_deletion_or_opening_changes() {
     let mut cache = Cache::default();
     cache.sync(scope, 1, Some(&first), discard);
     assert!(cache.admit(object, 0, 128 * 128 * 4, drop));
-    cache.finish("image", 128, Ok(None), drop);
+    cache.finish(
+        "image",
+        128,
+        Err(PreviewError::Transport(TransportError::Server {
+            code: "not_found".into(),
+            message: "missing".into(),
+        })),
+        drop,
+    );
     for frame in 2..30 {
         cache.frame = frame;
         cache.sync(scope, frame, Some(&first), discard);
         assert!(matches!(
             cache.observe(object, 2048),
-            (Art::Fallback(_), false)
+            (Art::Fallback("Image file not found"), false)
         ));
     }
     let path = scene(vec![tile("image", "b.png", 1)]);
@@ -166,12 +242,48 @@ fn a_finished_worker_can_install_its_image_but_an_ended_opening_cannot() {
         }
         drop(worker);
         let result = pixels(64);
-        images.complete(0, &object.id, 128, Ok(Some(result.clone())), drop);
+        images.complete(0, &object.id, 128, Ok(Ok(Some(result.clone()))), drop);
         let (art, wanted) = images.observe(object, 128);
         if next.is_some() {
             assert!(matches!(art, Art::Static) && wanted);
         } else {
             assert!(matches!(art, Art::Preview(image) if Arc::ptr_eq(&image, &result)) && !wanted);
+        }
+    }
+}
+
+#[test]
+fn a_closed_outcome_releases_its_slot_but_only_marks_a_current_job_unavailable() {
+    let board = scene(vec![tile("image", "a.png", 1), tile("other", "b.png", 1)]);
+    let object = board.object("image").unwrap();
+    let reserved = 128 * 128 * 4;
+    for invalidate in [false, true] {
+        let mut images = Images::default();
+        images.sync(Some((1, 1)), 1, Some(&board), drop);
+        let objects = [object, board.object("other").unwrap()];
+        for (slot, tile) in objects.into_iter().enumerate() {
+            assert!(images.cache.admit(tile, slot, (slot + 1) * reserved, drop));
+            let (_, cancel) = channel::bounded(1);
+            let (send, outcome) = channel::bounded(1);
+            drop(send);
+            images.jobs[slot] = Some(Job {
+                cancel: Some(cancel),
+                outcome,
+                reserved,
+            });
+        }
+        if invalidate {
+            images.sync(Some((1, 2)), 2, Some(&board), drop);
+        }
+        assert!(!images.begin());
+        let outcome = images.jobs[0].as_ref().unwrap().outcome.clone();
+        images.complete(0, &object.id, 128, smol::block_on(outcome.recv()), drop);
+        assert!(images.begin());
+        let (art, wanted) = images.observe(object, 256);
+        if invalidate {
+            assert!(matches!(art, Art::Static) && wanted);
+        } else {
+            assert!(matches!(art, Art::Fallback("Image preview unavailable")) && !wanted);
         }
     }
 }

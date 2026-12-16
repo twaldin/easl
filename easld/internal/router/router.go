@@ -1,8 +1,8 @@
 // Package router maps schema/easl-api.json methods onto boards: a port of ApiRouter.swift as
 // it behaves without the Mac app's closures (no window, terminal surfaces, WebKit or renderer),
 // whose work goes to an attached Mac client instead (the client protocol, package clients).
-// Every request runs under the registry's lock, as Swift runs everything on the main actor; a
-// call forwarded to a client releases it while it waits.
+// Requests resolve against the registry under its lock, as Swift does on the main actor.
+// Work such as waiting for a forwarded call or producing an image preview runs off the lock.
 package router
 
 import (
@@ -136,6 +136,9 @@ type Router struct {
 	// surfaces are the browser streams easld relays from a tile's drawing Mac to their viewers.
 	surfaces *surfaces.Registry
 
+	previewSlots chan struct{}
+	readPreview  func(context.Context, string, string, int) (*measure.ImagePreview, error)
+
 	pendingPrompts map[string]time.Time
 	promptEpoch    string
 	promptReceipts map[string]*promptReceipt
@@ -205,6 +208,8 @@ func New(reg *board.Registry) *Router {
 	r := &Router{reg: reg, clients: clients.New(), pendingPrompts: map[string]time.Time{}, messageHolds: map[messageHold]holder{}, watched: map[Conn]bool{}, restarts: map[string]uint64{}, closing: map[string]*boardClose{}, typing: map[string]int{}, diagrams: map[string]*diagramJob{},
 		cmux: map[string]*cmuxSocket{}, adopted: map[string]int{},
 		FirstReportGrace: 15 * time.Second, PromptStartGrace: 60 * time.Second, fetch: (*mention.Reads).Fetch}
+	r.previewSlots = make(chan struct{}, 2)
+	r.readPreview = measure.BoardImagePreview
 	r.promptEpoch = newPromptEpoch()
 	r.stopping, r.stop = context.WithCancel(context.Background())
 	r.promptReceipts = make(map[string]*promptReceipt)
@@ -258,7 +263,8 @@ func (r *Router) Handle(req any, c *server.Conn) any {
 // HandleConn is Handle for any connection. The sessions of owned terminals a request created or
 // deleted are up or gone (or their failure logged) before it is answered, and a finite diagram
 // reload has waited for its graph: both happen once the registry's lock is let go. A measured
-// read (layout.check, text.measure) creates and deletes none, so waits for no session.
+// read (layout.check, text.measure) creates and deletes none, so waits for no session. A
+// successful image preview queues its own reply before releasing its admission slot.
 func (r *Router) HandleConn(req any, c Conn) any {
 	if reply, ok := r.hostCall(req); ok {
 		return reply
@@ -274,11 +280,7 @@ func (r *Router) HandleConn(req any, c Conn) any {
 		return r.awaitDiagram(wait)
 	}
 	if read, ok := reply.(imagePreviewRead); ok {
-		result, err := read.run()
-		if err != nil {
-			return failureReply(read.requestID, err)
-		}
-		return okReply(read.requestID, result)
+		return r.replyImagePreview(c, read)
 	}
 	return reply
 }

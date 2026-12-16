@@ -5,7 +5,7 @@
 enum ApiParams {
     /// The schema's `version` and the hash of the file this was generated from (`client.attach`).
     static let schemaVersion = 2
-    static let schemaHash = "574f2dde282dfc79"
+    static let schemaHash = "032ad5e85b2293b8"
 
     static let methods: [String: (accepted: [String], required: [String])] = [
         "image.preview": (["id", "maxPixels", "board", "opening", "rev"], ["id", "maxPixels"]),

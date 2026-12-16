@@ -2501,7 +2501,7 @@ export type TextMeasureResult = {
 /** Every API method, grouped by namespace (`api.board.get(...)`). */
 export interface CanvasApi {
   image: {
-    /** Read an image object's file under HostFiles.boardImage authorization and its 4194304-byte limit. When supplied, board, opening and rev guard the board and object revision used for the read; a mismatch of opening or revision is a conflict, and an ID on multiple open boards requires board. Return original for unsupported formats, animated PNG (acTL before IDAT), EXIF orientation other than 1, natural long edge no larger than maxPixels, more than 16000000 natural pixels, or PNG output no smaller than the source. Invalid PNG/JPEG raster data is unreadable. Preview preserves alpha and aspect ratio without upscaling: long edge maxPixels, short edge max(1, round(naturalShort * maxPixels / naturalLong)). Version uses the stable read descriptor's exact nanosecond metadata. File errors are refused, not_found, too_large, unreadable or unavailable; request/type errors are invalid_params. Original explicitly selects original-file transport, not an error fallback. */
+    /** Read an image object's file under HostFiles.boardImage authorization and its 4194304-byte limit. When supplied, board, opening and rev guard the board and object revision used for the read; a mismatch of opening or revision is a conflict, and an ID on multiple open boards requires board. Opening requires an explicit board. The native Mac host returns unsupported for an opening guard on a local board; a named remote board is checked by its host. Return original for unsupported formats, animated PNG (acTL before IDAT), EXIF orientation other than 1, natural long edge no larger than maxPixels, more than 16000000 natural pixels, or PNG output no smaller than the source. Invalid PNG/JPEG raster data is unreadable. Preview preserves alpha and aspect ratio without upscaling: long edge maxPixels, short edge max(1, round(naturalShort * maxPixels / naturalLong)). Version uses the stable read descriptor's exact nanosecond metadata. File errors are refused, not_found, too_large, unreadable or unavailable; request/type errors are invalid_params. Original explicitly selects original-file transport, not an error fallback. */
     preview(params: ImagePreviewParams): Promise<ImagePreviewResult>;
   };
   surface: {
@@ -2681,7 +2681,7 @@ export const ENV_DEFAULTS: Record<string, string> = {"caller":"EASL_TILE_ID","bo
 export function bindMethods(call: (method: string, params: object, envKeys: string[]) => Promise<unknown>): CanvasApi {
   return {
     image: {
-      preview: (params: ImagePreviewParams) => call("image.preview", params ?? {}, ["board"]) as Promise<ImagePreviewResult>,
+      preview: (params: ImagePreviewParams) => call("image.preview", params ?? {}, []) as Promise<ImagePreviewResult>,
     },
     surface: {
       stream: (params: SurfaceStreamParams) => call("surface.stream", params ?? {}, []) as Promise<SurfaceStreamResult>,

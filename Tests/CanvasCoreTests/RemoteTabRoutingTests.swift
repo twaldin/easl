@@ -105,6 +105,33 @@ extension ApiRouterTests {
         #expect(mirror.objects.isEmpty)
     }
 
+    @Test func remoteImagePreviewRetainsTheOwningHostsGuards() async throws {
+        let guarded: [String: JSONValue] = ["board": "brd_remote", "id": "obj_host_image", "maxPixels": 64, "opening": "opn_current", "rev": 3]
+        var reply: JSONValue = .object(["kind": "preview", "opening": "opn_current"])
+        let remote = remoteTabFixture { method, params in
+            guard method == "image.preview", params == .object(guarded) else {
+                throw EaslConnection.Failure("conflict", "preview guard did not match on the host")
+            }
+            return reply
+        }
+        router.remoteTabs = { [remote] }
+        let client = try connect()
+        let rendered = try await call(client, "image.preview", guarded)
+        #expect(rendered["result"]?["opening"] == "opn_current")
+        var stale = guarded
+        stale["rev"] = 2
+        let refused = try await call(client, "image.preview", stale)
+        #expect(refused["error"]?["code"] == "conflict")
+        #expect(refused["result"] == nil)
+
+        reply = .object(["kind": "preview"])
+        let unguarded = try await call(client, "image.preview", guarded)
+        #expect(unguarded["error"]?["code"] == "conflict")
+        #expect(unguarded["result"] == nil)
+        reply = .object(["kind": "original"])
+        #expect(try await call(client, "image.preview", guarded)["result"] == reply)
+    }
+
     @Test func remoteStaleUsesHostContentAgeAfterLayoutAndMarkdownEdits() async throws {
         let host = try await ApiRouterTests()
         let creator = host.board.create(type: .terminal, props: .object([:]))

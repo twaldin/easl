@@ -1,6 +1,7 @@
 package router
 
 import (
+	"context"
 	"encoding/base64"
 	"errors"
 	"log"
@@ -59,15 +60,41 @@ func (r *Router) imagePreview(p map[string]any) (any, error) {
 	return imagePreviewRead{object: id, root: b.Root(), path: path, opening: opening, maxPixels: int(pixels)}, nil
 }
 
-func (read imagePreviewRead) run() (any, error) {
+func (r *Router) replyImagePreview(c Conn, read imagePreviewRead) any {
+	ctx := c.Context()
+	select {
+	case r.previewSlots <- struct{}{}:
+	case <-ctx.Done():
+		return nil
+	}
+	defer func() { <-r.previewSlots }()
+	if ctx.Err() != nil {
+		return nil
+	}
+	result, err := r.runImagePreview(ctx, read)
+	if ctx.Err() != nil {
+		return nil
+	}
+	if err != nil {
+		return failureReply(read.requestID, err)
+	}
+	// Send encodes the JSON reply synchronously, so the slot still covers that work.
+	c.Send(okReply(read.requestID, result))
+	return nil
+}
+
+func (r *Router) runImagePreview(ctx context.Context, read imagePreviewRead) (any, error) {
 	start := time.Now()
-	preview, err := measure.BoardImagePreview(read.root, read.path, read.maxPixels)
+	preview, err := r.readPreview(ctx, read.root, read.path, read.maxPixels)
 	if os.Getenv("EASL_DEV_HOST_READ_TRACE") == "1" {
 		width, height, size := 0, 0, 0
 		if preview != nil {
 			width, height, size = preview.Width, preview.Height, len(preview.Data)
 		}
 		log.Printf("image.preview object=%s maxPixels=%d output=%dx%d PNG_payload_bytes=%d duration=%s", read.object, read.maxPixels, width, height, size, time.Since(start))
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if err != nil {
 		var source *measure.SourceError

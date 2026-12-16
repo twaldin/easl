@@ -64,12 +64,15 @@ struct Entry {
     pending: Option<usize>,
     image: Option<(u32, Arc<RenderImage>)>,
     negative: Option<&'static str>,
+    // The tier sizes are powers of two, so each size is also its own flag.
+    original_tiers: u32,
 }
 
 impl Entry {
     fn wants(&self, tier: u32) -> bool {
         self.pending.is_none()
             && self.negative.is_none()
+            && (self.original_tiers & tier) == 0
             && self.image.as_ref().is_none_or(|(cached, _)| *cached < tier)
     }
 
@@ -137,10 +140,12 @@ impl Cache {
             return (Art::Static, object.image_path.is_some());
         };
         entry.seen = self.frame;
-        let art = match (&entry.image, entry.negative) {
-            (Some((_, image)), _) => Art::Preview(Arc::clone(image)),
-            (None, Some(hint)) => Art::Fallback(hint),
-            (None, None) => Art::Static,
+        let art = match &entry.image {
+            Some((_, image)) => Art::Preview(Arc::clone(image)),
+            None => entry
+                .negative
+                .or((entry.original_tiers != 0).then_some("No image preview"))
+                .map_or(Art::Static, Art::Fallback),
         };
         (art, entry.wants(tier))
     }
@@ -153,22 +158,43 @@ impl Cache {
         mut drop_image: impl FnMut(Arc<RenderImage>),
     ) -> bool {
         let new_entry = !self.entries.contains_key(&object.id);
-        while self.bytes + reserved > CACHE_BYTES
-            || (new_entry && self.entries.len() == CACHE_ENTRIES)
-        {
+        let fits = |cache: &Self| {
+            cache.bytes + reserved <= CACHE_BYTES
+                && (!new_entry || cache.entries.len() < CACHE_ENTRIES)
+        };
+        if !fits(self) {
             // Onscreen entries are pinned, so crossing the cap never makes two visible tiles
             // evict and refetch one another. Requests without room wait for a camera change.
-            let Some(id) = self
+            let evictable = |entry: &Entry| entry.seen != self.frame && entry.pending.is_none();
+            let mut needed = (self.bytes + reserved).saturating_sub(CACHE_BYTES);
+            let can_evict_enough = self
                 .entries
-                .iter()
-                .filter(|(_, entry)| entry.seen != self.frame && entry.pending.is_none())
-                .min_by_key(|(_, entry)| entry.seen)
-                .map(|(id, _)| id.clone())
-            else {
+                .values()
+                .filter(|entry| evictable(entry))
+                .any(|entry| {
+                    if let Some((_, image)) = &entry.image {
+                        needed = needed.saturating_sub(image.as_bytes(0).unwrap().len());
+                    }
+                    needed == 0
+                });
+            if !can_evict_enough {
                 return false;
-            };
-            let entry = self.entries.remove(&id).unwrap();
-            release(entry.image, &mut self.bytes, &mut drop_image);
+            }
+            while !fits(self) {
+                let oldest = self
+                    .entries
+                    .values()
+                    .filter(|entry| evictable(entry))
+                    .map(|entry| entry.seen)
+                    .min()
+                    .unwrap();
+                let (_, entry) = self
+                    .entries
+                    .extract_if(|_, entry| evictable(entry) && entry.seen == oldest)
+                    .next()
+                    .unwrap();
+                release(entry.image, &mut self.bytes, &mut drop_image);
+            }
         }
         if new_entry {
             self.entries.insert(
@@ -181,6 +207,7 @@ impl Cache {
                     pending: Some(slot),
                     image: None,
                     negative: None,
+                    original_tiers: 0,
                 },
             );
         } else {
@@ -204,7 +231,7 @@ impl Cache {
                 self.bytes += image.as_bytes(0).unwrap().len();
                 entry.image = Some((tier, image));
             }
-            Ok(None) => entry.negative = Some("No image preview"),
+            Ok(None) => entry.original_tiers |= tier,
             Err(PreviewError::Transport(TransportError::Server { code, .. }))
                 if code == "not_found" =>
             {
@@ -304,9 +331,7 @@ impl Images {
             })
             .detach();
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(result) = outcome.recv().await else {
-                return;
-            };
+            let result = outcome.recv().await;
             let _ = this.update_in(cx, |viewer, window, cx| {
                 viewer.sync_images(window);
                 let images = &mut viewer.images;
@@ -327,11 +352,12 @@ impl Images {
         slot: usize,
         id: &str,
         tier: u32,
-        result: ResultImage,
+        result: Result<ResultImage, channel::RecvError>,
         drop_image: impl FnOnce(Arc<RenderImage>),
     ) {
         // A finished worker drops its sender too; only the viewer can invalidate its job.
         if self.jobs[slot].take().unwrap().cancel.is_some() {
+            let result = result.unwrap_or(Err(PreviewError::Invalid("image preview worker closed")));
             self.cache.finish(id, tier, result, drop_image);
         }
     }

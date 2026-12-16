@@ -51,6 +51,52 @@ private enum PreviewRaster {
 }
 
 extension ApiRouterTests {
+    @Test func imagePreviewGuardConformance() async throws {
+        struct GuardCase: Decodable {
+            let name: String
+            let params: [String: JSONValue]
+            let error: String?
+            let nativeError: String?
+        }
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../Fixtures/image-preview-guards.json")
+        let cases = try JSONDecoder().decode([GuardCase].self, from: Data(contentsOf: fixture))
+        let otherRoot = dir.appendingPathComponent("other")
+        try FileManager.default.createDirectory(at: otherRoot, withIntermediateDirectories: true)
+        let other = try await registry.open(root: otherRoot)
+        try await PreviewRaster.data(width: 128, height: 64).write(to: board.root.appendingPathComponent("preview.png"))
+        let image = board.create(type: .image, props: .object(["path": "old.png"]))
+        let current = try board.update(image.id, props: .object(["path": "preview.png"]))
+        let client = try connect()
+        let snapshot = try await call(client, "board.get", ["board": .string(board.id)])
+        #expect(snapshot["ok"] == .bool(true))
+        #expect(snapshot["result"]?["opening"] == nil)
+        let values: [String: JSONValue] = [
+            "{{board}}": .string(board.id), "{{other.board}}": .string(other.id),
+            "{{image.object.rev}}": .number(Double(image.rev)), "{{current.object.rev}}": .number(Double(current.rev)),
+            "{{snapshot.opening}}": "unadvertised-opening",
+        ]
+        let base: [String: JSONValue] = ["id": .string(image.id), "maxPixels": 64]
+        for test in cases {
+            let guards = test.params.mapValues { value in value.string.flatMap { values[$0] } ?? value }
+            let response = try await call(client, "image.preview", base.merging(guards) { _, guardValue in guardValue })
+            if let error = test.nativeError ?? test.error {
+                #expect(response["error"]?["code"]?.string == error, "\(test.name): \(response)")
+                #expect(response["result"] == nil, "\(test.name)")
+            } else {
+                #expect(response["result"]?["kind"] == "preview", "\(test.name)")
+                #expect(response["result"]?["width"] == 64, "\(test.name)")
+                #expect(response["result"]?["opening"] == nil, "\(test.name)")
+            }
+        }
+
+        other.applyHost(current)
+        let ambiguous = try await call(client, "image.preview", base)
+        #expect(ambiguous["error"]?["code"] == "invalid_params")
+        var scoped = base
+        scoped["board"] = .string(board.id)
+        #expect(try await call(client, "image.preview", scoped)["result"]?["kind"] == "preview")
+    }
+
     @Test func imagePreviewDownsamplesAspectRatioAndPreservesTransparencyAndVersion() async throws {
         let path = board.root.appendingPathComponent("preview.png")
         let original = try await PreviewRaster.data(width: 640, height: 321)

@@ -13035,7 +13035,10 @@ def image_tile_pixels(image, rect):
     return samples
 
 
-def image_caption_pixels(image, rect, *, body):
+IMAGE_HINTS = {"No image preview": (15, 36, 46), "Image file not found": (36, 17, 19, 33)}
+
+
+def image_caption_pixels(image, rect, *, hint):
     x, y, w, h = map(round, rect)
     title = bright_pixels(image, (x + 8, y + 4, x + w - 8, y + TILE_HEADER - 2))
     require(title >= 8, f"missing image tile title at {rect}")
@@ -13044,8 +13047,88 @@ def image_caption_pixels(image, rect, *, body):
     require(not ImageChops.difference(red, green).getbbox() and not ImageChops.difference(green, blue).getbbox(),
             f"unexpected picture in text-only image tile at {rect}")
     ink = bright_pixels(crop, (0, 0, *crop.size))
-    require(ink >= 8 if body else ink == 0, f"unexpected image body text ({ink} bright pixels) at {rect}")
-    return dict(title_ink=title, body_ink=ink)
+    if hint is None:
+        require(ink == 0, f"unexpected image body text ({ink} bright pixels) at {rect}")
+        return dict(title_ink=title, body_ink=ink)
+
+    mask = red.point(lambda value: 255 if value >= 125 else 0)
+    require(mask.getbbox(), f"missing image body text at {rect}")
+    _, rows = mask.getprojection()
+    bottom = mask.getbbox()[3]
+    top = max((y + 1 for y in range(bottom) if not rows[y]), default=0)
+    line = mask.crop((0, top, mask.width, bottom))
+    left, _, right, _ = line.getbbox()
+    columns, _ = line.getprojection()
+    # Compare the hint's word widths, not its caption, path, antialiasing, or absolute position.
+    widths = []
+    start = left
+    for inked, span in groupby(range(left, right), key=columns.__getitem__):
+        gap = list(span)
+        if not inked and len(gap) >= 3:
+            widths.append(gap[0] - start)
+            start = gap[-1] + 1
+    widths.append(right - start)
+    expected = IMAGE_HINTS[hint]
+    require(len(widths) == len(expected) and all(abs(a - b) <= 2 for a, b in zip(widths, expected)),
+            f"expected {hint!r} at {rect}, got word widths {widths} (expected {expected})")
+    return dict(title_ink=title, body_ink=ink, hint=hint, hint_word_widths=widths)
+
+
+def prove_large_images(box, stack, viewer, endpoint, reads, receipt):
+    root = box.scratch / "large-images"
+    root.mkdir()
+    colors = ((255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 0), (255, 0, 255))
+    cards = []
+    for i, rgb in enumerate(colors):
+        path = f"large-{i}.png"
+        Image.new("RGB", (2304, 2304), rgb).save(root / path, compress_level=1)
+        cards.append(card(f"obj_image_large{i}", "image", (1280 * i, 0, 880, 400), 2, 1,
+                          title=f"Large preview {i}", path=path))
+    board = seed(box.home, root, cards)
+    box.identities[board] = "<large-images-board>"
+    rpc(endpoint, "board.open", root=str(root))
+    display, env = software_display(box, stack, screen=(2048, 1400), name="xvfb-large")
+    env = dict(env, GPUI_X11_SCALE_FACTOR="2")
+    first = len(reads())
+    detail = receipt["images"]["large"] = {}
+    with box.child("images-large", viewer, "--socket", endpoint, "--board", board, "--no-recent",
+                   env=env) as (proc, log):
+        window = Window(box, display, proc, scale=2)
+
+        def loaded():
+            require("board.get loaded " in log.read_text(), "large-image board has not loaded")
+
+        until("large-image board", proc, loaded)
+        window.xdo("key", "4")
+        point = (window.width // 2, window.canvas_height // 2)
+        # Four decoded squares fill 64 MiB. The fifth evicts the first (tile 2), not the warm tile 0.
+        visits = (2, 1, 0, 3, 4, 0, 2)
+        for step, i in enumerate(visits):
+            started = time.monotonic()
+            if step:
+                window.xdo("key", "slash", "type", "--delay", 0, f"Large preview {i}")
+                window.xdo("key", "Return")
+
+            def painted(image):
+                rgb = image.getpixel(point)
+                require(rgb == colors[i], f"large tile {i} at {point}: got {rgb}, expected {colors[i]}")
+                return dict(tile=i, point=point, rgb=rgb)
+
+            frame(window, receipt, f"images-large-{step}-tile-{i}", painted, started)
+
+        with terminal_damage(window) as damage:
+            quiet(proc)
+            damage()
+            sample = idle(proc.pid, seconds=1)
+            detail["idle"] = dict(sample, redraws=damage())
+        detail["peak_rss_kib"] = peak_rss_kib(proc.pid)
+        records = detail["previews"] = reads()[first:]
+        require([row["tile"] for row in records] == ["large2", "large1", "large0", "large3", "large4", "large2"],
+                f"expected one re-fetch of the oldest raster and no idle reads, got {records}")
+        require(all(row["maxPixels"] == 2048 and row["output"] == (2048, 2048) and row["png_bytes"] > 0
+                    for row in records), f"expected 2048-square rasters: {records}")
+        require(detail["idle"]["redraws"] == 0, f"large-image viewer redrew while idle: {detail['idle']}")
+        window.quit()
 
 
 def prove_images(box, viewer, easld, receipt, save):
@@ -13065,8 +13148,8 @@ def prove_images(box, viewer, easld, receipt, save):
         "main": ((390, 120, 376, 168), "swatches.png", "Preview pixel fixture"),
         "short": ((820, 96, 180, 78), "swatches.png", "Short image"),
         "outside": ((1190, 120, 176, 76), "swatches.png", "Initially offscreen at 100%"),
-        "original": ((820, 214, 252, 136), "vector.svg", "Unsupported vector artwork"),
-        "missing": ((820, 368, 252, 136), "missing.png", "Image file unavailable"),
+        "original": ((820, 214, 280, 136), "vector.svg", "Unsupported vector artwork"),
+        "missing": ((820, 368, 280, 136), "missing.png", "Image file unavailable"),
     }
     cards = [card(f"obj_image_{name}", "image", rect, 2, 1, title=caption, path=path, caption=caption)
              for name, (rect, path, caption) in tiles.items()]
@@ -13116,7 +13199,7 @@ def prove_images(box, viewer, easld, receipt, save):
                         for name, state in states.items():
                             target = rect if name == "main" else project(tiles[name][0], zoom, pan)
                             observations[name] = (image_tile_pixels(image, target) if state == "pixels"
-                                                  else image_caption_pixels(image, target, body=state == "fallback"))
+                                                  else image_caption_pixels(image, target, hint=None if state == "title" else state))
                         if selected:
                             x, y, w, h = rect
                             ring = canvas_outline(image, window.width, window.canvas_height)
@@ -13149,9 +13232,9 @@ def prove_images(box, viewer, easld, receipt, save):
                     detail["previews"][label] = until(label, proc, check)
                     save()
 
-                fallback = dict(original="fallback", missing="fallback")
+                fallback = dict(original="No image preview", missing="Image file not found")
                 fitted = dict(fallback, main="pixels", short="title", outside="title")
-                expected = dict(main=[256], original=[128], missing=[128])
+                expected = dict(main=[256], original=[256], missing=[256])
                 look("fit-50", .5, fitted)
                 checkpoint("fit-50", expected)
 
@@ -13187,7 +13270,7 @@ def prove_images(box, viewer, easld, receipt, save):
                     daemon.send_signal(signal.SIGCONT)
                 zoomed = dict(fallback, main="pixels", short="pixels")
                 look("zoom-100", 1, zoomed)
-                expected = dict(expected, main=[256, 512], short=[256])
+                expected = dict(expected, main=[256, 512], short=[256], original=[256, 512])
                 checkpoint("zoom-100", expected)
 
                 started = time.monotonic()
@@ -13233,7 +13316,7 @@ def prove_images(box, viewer, easld, receipt, save):
                     started = time.monotonic()
                     rpc(endpoint, "object.update", board=board, id="obj_image_main", rev=host_before["rev"],
                         props=dict(path="missing.png"))
-                    look("path-change-clears-preview", 1, {"main": "fallback"}, main=target, selected=True)
+                    look("path-change-clears-preview", 1, {"main": fallback["missing"]}, main=target, selected=True)
                     expected = dict(expected, main=[*expected["main"], 512])
                     checkpoint("path-change", expected)
 
@@ -13248,6 +13331,9 @@ def prove_images(box, viewer, easld, receipt, save):
                         f"{mode}: repeated preview requests while idle")
                 window.quit()
                 save()
+
+        prove_large_images(box, stack, viewer, endpoint, reads, receipt)
+        save()
 
 
 def run_capture_set(args):

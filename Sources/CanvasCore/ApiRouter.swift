@@ -438,6 +438,12 @@ public final class ApiRouter {
             if let tab = try remoteTarget(method, params) {
                 switch method {
                 case "view.get", "tray.list", "tray.stage", "tray.drain", "tray.commit": break
+                case "image.preview":
+                    let result = try await tab.request(method, params)
+                    if let opening = params["opening"], result["kind"] == "preview", result["opening"] != opening {
+                        throw Failure("conflict", "image preview did not echo the requested board opening")
+                    }
+                    return Self.ok(id, result)
                 case "view.render":
                     guard params["inline"]?.bool == true, params["out"] == nil else {
                         throw Failure("invalid_params", "a remote tab returns its render in the reply: pass inline: true and no out")
@@ -539,12 +545,34 @@ public final class ApiRouter {
               let maxPixels = HostImagePreview.integer(params["maxPixels"]), HostImagePreview.pixelRange.contains(maxPixels) else {
             throw Failure("invalid_params", "image.preview requires id and integer maxPixels from 64 through 2048")
         }
-        let board = try board(forObject: id)
-        let object = try board.object(id)
+        if let opening = params["opening"] {
+            guard params["board"]?.string != nil else { throw Failure("invalid_params", "opening needs board") }
+            guard opening.string != nil else { throw Failure("invalid_params", "opening must be a string") }
+            throw Failure("unsupported", "the Mac host does not support board openings")
+        }
+        let target: Board
+        if params["board"] != nil {
+            target = try board(forObject: id, in: params)
+        } else {
+            var holder: Board?
+            for candidate in registry.boards.values where candidate.objects[id] != nil {
+                guard holder == nil else { throw Failure("invalid_params", "object \(id) is on more than one open board: name its board") }
+                holder = candidate
+            }
+            guard let holder else { throw BoardError.notFound("object \(id)") }
+            target = try available(holder)
+        }
+        let object = try target.object(id)
         guard object.type == .image else { throw Failure("invalid_params", "\(id) is not an image tile") }
+        if let value = params["rev"] {
+            guard let rev = value.number, rev.isFinite, rev >= 1, rev == rev.rounded(.towardZero) else {
+                throw Failure("invalid_params", "rev must be a positive integer")
+            }
+            guard rev == Double(object.rev) else { throw Failure("conflict", "image \(id) changed since revision \(rev)") }
+        }
         guard let path = object.props["path"]?.string else { throw Failure("invalid_params", "image path is required") }
         do {
-            let preview = try await LocalImagePreview.read(root: board.root.path, path: path, maxPixels: maxPixels)
+            let preview = try await LocalImagePreview.read(root: target.root.path, path: path, maxPixels: maxPixels)
             return preview?.json ?? .object(["kind": .string("original")])
         } catch let error as HostFileError {
             switch error {
@@ -3181,7 +3209,7 @@ public final class ApiRouter {
     private func remoteTarget(_ method: String, _ p: JSONValue) throws -> RemoteBoardTab? {
         switch method {
         case "board.get", "board.history", "board.undo", "board.redo", "board.stale", "board.export",
-             "object.find", "object.create", "object.upsert", "object.measure", "object.batch",
+             "object.find", "object.create", "object.upsert", "object.measure", "object.batch", "image.preview",
              "layout.check", "tray.list", "tray.stage", "tray.drain", "tray.commit",
              "view.get", "view.render", "view.snapshot", "view.open_url", "view.open_file", "text.measure",
              "events.subscribe", "viewer.activity":
