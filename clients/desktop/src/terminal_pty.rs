@@ -4,7 +4,7 @@ use smol::{Timer, channel::Receiver, future, io::AsyncReadExt, process};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 const HOME_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) const ATTACH_TIMEOUT: Duration = Duration::from_secs(20);
@@ -131,11 +131,11 @@ impl Ssh {
 
     async fn prepare(mut self, remote: String, stop: &Receiver<()>) -> Result<Self, AttachFailure> {
         self.program = resolve_ssh(&self.program)?;
-        let options = ssh_capabilities(&self.program)?;
+        let options = ssh_capabilities(&self.program, stop).await?;
         self.add_options(&options);
         self.args.push(remote);
 
-        let config = self.config(stop).await?;
+        let config = self.config(&[], stop).await?;
         if config_value(&config, "proxycommand").is_some() {
             return Err(proxy_refusal("ProxyCommand"));
         }
@@ -163,41 +163,102 @@ impl Ssh {
         ]);
     }
 
-    async fn config(&self, stop: &Receiver<()>) -> Result<String, AttachFailure> {
+    async fn config(&self, context: &[&str], stop: &Receiver<()>) -> Result<String, AttachFailure> {
         let mut command = std::process::Command::new(&self.program);
-        command.arg("-G").args(&self.args);
-        let (exit, out, err) = ssh_output(command, "SSH configuration check", 65536, stop).await?;
+        command.arg("-G").args(context).args(&self.args);
+        let purpose = "SSH configuration check";
+        let (exit, out, err) = ssh_output(command, purpose, 65536, stop).await?;
         if !exit.success() {
             let reason = diagnostic(&err).unwrap_or_else(|| exit.to_string());
-            return Err(AttachFailure::Permanent(format!("SSH configuration check: {reason}")));
+            let message = format!("{purpose}: {reason}");
+            return Err(if String::from_utf8_lossy(&err).lines().any(|line| {
+                line.strip_prefix("command-line: ")
+                    .is_some_and(|detail| detail.contains("Bad configuration option:"))
+                    || line.split_once(": terminating, ").is_some_and(|(_, count)| {
+                        count.strip_suffix(" bad configuration options")
+                            .is_some_and(|n| n.parse::<usize>().is_ok())
+                    })
+            }) {
+                AttachFailure::Permanent(message)
+            } else {
+                AttachFailure::Transient(message)
+            });
         }
-        String::from_utf8(out).map_err(|_| proxy_refusal("unreadable SSH configuration"))
+        let config = String::from_utf8(out).map_err(|_| "Unreadable SSH configuration")?;
+        for (key, value) in config.lines().filter_map(|line| line.split_once(' ')) {
+            if matches!(key, "forkafterauthentication" | "gssapidelegatecredentials")
+                && value != "no"
+            {
+                return Err(AttachFailure::Permanent(format!(
+                    "Terminal SSH requires {key}=no; the SSH client reported {value:?}"
+                )));
+            }
+        }
+        Ok(config)
     }
 
     #[cfg(unix)]
     async fn jump_command(
-        &self, jumps: &str, config: &str, options: &SshOptions, stop: &Receiver<()>,
+        &self,
+        jumps: &str,
+        config: &str,
+        options: &SshOptions,
+        stop: &Receiver<()>,
     ) -> Result<String, AttachFailure> {
         if jumps.split(',').count() > 8 {
             return Err(proxy_refusal("ProxyJump chain is too long"));
         }
+        let addresses = jumps
+            .split(',')
+            .map(|jump| {
+                let (target, port) = jump_target(jump).ok_or_else(jump_address_refusal)?;
+                let args =
+                    Relay::terminal_ssh_args(&target, false).map_err(|_| jump_address_refusal())?;
+                Ok((args, port))
+            })
+            .collect::<Result<Vec<_>, AttachFailure>>()?;
         let mut forward = forward_address(config)?;
         let mut hops = Vec::new();
-        for jump in jumps.rsplit(',') {
-            let (target, port) = jump_target(jump).ok_or_else(|| proxy_refusal("unsupported ProxyJump address"))?;
+        let mut previous = jumps;
+        for (args, port) in addresses.into_iter().rev() {
+            previous = previous.rsplit_once(',').map_or("", |(prefix, _)| prefix);
             let mut hop = Ssh {
                 program: self.program.clone(),
-                args: Relay::terminal_ssh_args(&target, false).map_err(|_| proxy_refusal("unsupported ProxyJump address"))?,
+                args,
             };
             hop.args.splice(..0, ["-W".to_owned(), forward]);
             if let Some(port) = port {
                 hop.args.splice(..0, ["-p".to_owned(), port.to_string()]);
             }
             hop.add_options(options);
-            let config = hop.config(stop).await?;
-            if config_value(&config, "proxycommand").is_some() || config_value(&config, "proxyjump").is_some() {
+            // -J masks separate proxy directives. Look for those without a
+            // suffix/CNAME lookup, but keep OpenSSH's canonical Match pass.
+            let policy = if previous.is_empty() {
+                hop.config(&[], stop).await?
+            } else {
+                hop.config(
+                    &[
+                        "-o",
+                        "CanonicalDomains=none",
+                        "-o",
+                        "CanonicalizePermittedCNAMEs=none",
+                        "-o",
+                        "CanonicalizeFallbackLocal=yes",
+                    ],
+                    stop,
+                )
+                .await?
+            };
+            if config_value(&policy, "proxycommand").is_some()
+                || config_value(&policy, "proxyjump").is_some()
+            {
                 return Err(proxy_refusal("proxy directives on a jump host"));
             }
+            let config = if previous.is_empty() {
+                policy
+            } else {
+                hop.config(&["-J", previous], stop).await?
+            };
             forward = forward_address(&config)?;
             hops.push(hop);
         }
@@ -220,6 +281,14 @@ fn proxy_refusal(route: &str) -> AttachFailure {
     AttachFailure::Permanent(format!("Terminal SSH cannot enforce credential delegation off for {route}; use {alternative}"))
 }
 
+#[cfg(unix)]
+fn jump_address_refusal() -> AttachFailure {
+    AttachFailure::Permanent(
+        "Unsupported terminal SSH ProxyJump address; configure an SSH Host alias for that hop"
+            .into(),
+    )
+}
+
 fn config_value<'a>(config: &'a str, name: &str) -> Option<&'a str> {
     config.lines().filter_map(|line| line.split_once(' '))
         .find_map(|(key, value)| (key == name && !value.eq_ignore_ascii_case("none")).then_some(value))
@@ -236,7 +305,15 @@ fn forward_address(config: &str) -> Result<String, AttachFailure> {
 
 #[cfg(unix)]
 fn jump_target(jump: &str) -> Option<(String, Option<u16>)> {
-    let (user, host) = jump.rsplit_once('@').map_or(("", jump), |(user, host)| (user, host));
+    let (jump, uri) = jump
+        .strip_prefix("ssh://")
+        .map_or((jump, false), |jump| (jump, true));
+    let (user, host) = jump
+        .rsplit_once('@')
+        .map_or((None, jump), |(user, host)| (Some(user), host));
+    if user.is_some_and(|user| user.contains('@') || (uri && user.contains('%'))) {
+        return None;
+    }
     let (host, port) = if let Some(bracketed) = host.strip_prefix('[') {
         let (host, suffix) = bracketed.split_once(']')?;
         (host, if suffix.is_empty() { None } else { Some(suffix.strip_prefix(':')?.parse().ok()?) })
@@ -246,7 +323,10 @@ fn jump_target(jump: &str) -> Option<(String, Option<u16>)> {
     } else {
         (host, None)
     };
-    Some((if user.is_empty() { host.to_owned() } else { format!("{user}@{host}") }, port))
+    Some((
+        user.map_or_else(|| host.to_owned(), |user| format!("{user}@{host}")),
+        port,
+    ))
 }
 
 fn resolve_ssh(program: &Path) -> Result<PathBuf, String> {
@@ -277,42 +357,79 @@ fn resolve_ssh(program: &Path) -> Result<PathBuf, String> {
 
 type SshOptions = [Option<&'static str>; 2];
 
-fn ssh_capabilities(program: &Path) -> Result<SshOptions, String> {
-    static OPTIONS: LazyLock<Mutex<std::collections::HashMap<PathBuf, SshOptions>>> = LazyLock::new(Mutex::default);
-    let mut cache = OPTIONS.lock().unwrap();
-    if let Some(options) = cache.get(program) {
+#[derive(PartialEq, Eq)]
+struct SshFingerprint {
+    len: u64,
+    modified: SystemTime,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+async fn ssh_capabilities(
+    program: &Path,
+    stop: &Receiver<()>,
+) -> Result<SshOptions, AttachFailure> {
+    static OPTIONS: LazyLock<
+        Mutex<std::collections::HashMap<PathBuf, (SshFingerprint, SshOptions)>>,
+    > = LazyLock::new(Mutex::default);
+    let (path, fingerprint) = (|| -> std::io::Result<_> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+
+        let path = program.canonicalize()?;
+        let meta = path.metadata()?;
+        Ok((
+            path,
+            SshFingerprint {
+                len: meta.len(),
+                modified: meta.modified()?,
+                #[cfg(unix)]
+                dev: meta.dev(),
+                #[cfg(unix)]
+                ino: meta.ino(),
+            },
+        ))
+    })()
+    .map_err(|err| format!("Identify SSH executable: {err}"))?;
+    if let Some((_, options)) = OPTIONS
+        .lock()
+        .unwrap()
+        .get(&path)
+        .filter(|(id, _)| *id == fingerprint)
+    {
         return Ok(*options);
     }
+
     let mut supported = [None; 2];
     for (slot, (option, key)) in supported.iter_mut().zip([
         ("ForkAfterAuthentication=no", "forkafterauthentication"),
         ("GSSAPIDelegateCredentials=no", "gssapidelegatecredentials"),
     ]) {
         let mut command = std::process::Command::new(program);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            command.creation_flags(0x0800_0000);
-        }
         let empty = if cfg!(windows) { "NUL" } else { "/dev/null" };
-        let output = command.args(["-G", "-F", empty, "-o", option, "easl.invalid"])
-            .stdin(std::process::Stdio::null()).output()
-            .map_err(|err| format!("Check SSH client capabilities: {err}"))?;
-        if output.status.success() {
-            if config_value(&String::from_utf8_lossy(&output.stdout), key) == Some("no") {
+        command.args(["-G", "-F", empty, "-o", option, "easl.invalid"]);
+        let purpose = "SSH client capability check";
+        let (exit, out, err) = ssh_output(command, purpose, 65536, stop).await?;
+        if exit.success() {
+            if config_value(&String::from_utf8_lossy(&out), key) == Some("no") {
                 *slot = Some(option);
             }
         } else {
-            let err = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
-            if !err.contains(&format!("bad configuration option: {key}"))
-                && !err.contains(&format!("unsupported option \"{key}\""))
+            let stderr = String::from_utf8_lossy(&err).to_ascii_lowercase();
+            if !stderr.contains(&format!("bad configuration option: {key}"))
+                && !stderr.contains(&format!("unsupported option \"{key}\""))
             {
-                return Err(format!("Check SSH client capabilities: {}", diagnostic(&output.stderr)
-                    .unwrap_or_else(|| output.status.to_string())));
+                let reason = diagnostic(&err).unwrap_or_else(|| exit.to_string());
+                return Err(format!("{purpose}: {reason}").into());
             }
         }
     }
-    cache.insert(program.to_owned(), supported);
+    OPTIONS
+        .lock()
+        .unwrap()
+        .insert(path, (fingerprint, supported));
     Ok(supported)
 }
 
@@ -533,11 +650,15 @@ async fn ssh_output(
     Ok((exit, out, err))
 }
 
-async fn probe_home(ssh: Ssh, relative: &str, stop: &Receiver<()>) -> Result<String, AttachFailure> {
+async fn probe_home(
+    ssh: Ssh,
+    relative: &str,
+    stop: &Receiver<()>,
+) -> Result<String, AttachFailure> {
     let command = home_probe_command(ssh, relative, stop).await?;
     let (exit, out, err) = ssh_output(command, "SSH home probe", 8192, stop).await?;
     if !exit.success() {
-        if exit.code() == Some(REFUSAL_EXIT as i32) && let Some(reason) = guard_refusal(&out) {
+        if exit.code() == Some(REFUSAL_EXIT as i32) && let Some(reason) = guard_refusal(&out, false) {
             return Err(AttachFailure::Permanent(reason));
         }
         return Err(diagnostic(&err).unwrap_or_else(|| format!("SSH home probe exited with {exit}")).into());
@@ -551,11 +672,28 @@ async fn probe_home(ssh: Ssh, relative: &str, stop: &Receiver<()>) -> Result<Str
         .ok_or_else(|| AttachFailure::Permanent("Terminal namespace: SSH did not resolve an absolute board home".into()))
 }
 
-pub(super) fn guard_refusal(bytes: &[u8]) -> Option<String> {
-    // Require both line boundaries. A path, debug command echo, or an incomplete line is not a frame.
-    bytes.split_inclusive(|&b| b == b'\n').skip(1).find_map(|line| {
-        let reason = line.strip_suffix(b"\n")?.strip_prefix(REFUSED)?;
-        diagnostic(reason)
+pub(super) fn guard_refusal(bytes: &[u8], conpty: bool) -> Option<String> {
+    // Require both boundaries. A path, debug command echo, or an incomplete line is not a frame.
+    let mut start = None;
+    bytes.iter().enumerate().find_map(|(index, &byte)| {
+        let end = match byte {
+            b'\n' => index + 1,
+            // ConPTY can move to another row or erase the line instead of writing LF.
+            0x1b if conpty => {
+                let csi = bytes[index..].strip_prefix(b"\x1b[")?;
+                let params = csi
+                    .iter()
+                    .take_while(|b| b.is_ascii_digit() || **b == b';')
+                    .count();
+                match csi.get(params)? {
+                    b'H' | b'f' | b'd' | b'B' | b'E' | b'F' | b'K' => index + 3 + params,
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        let line = bytes.get(start.replace(end)?..index)?;
+        diagnostic(line.strip_prefix(REFUSED)?)
     })
 }
 
@@ -637,6 +775,24 @@ if [ "$1" = -G ]; then
     else
         while [ "$#" -gt 0 ] && [ "$1" != -- ]; do shift; done
         printf 'hostname %s\nport 22\n' "$2"
+        case "$2" in
+            dns-error)
+                printf '%s\n' 'ssh: Could not resolve hostname dns-error.private.invalid: Temporary failure in name resolution' >&2
+                exit 255
+                ;;
+            bad-config)
+                printf '%s\n' 'ssh_config: line 1: Bad configuration option: Bork' \
+                    'ssh_config: terminating, 1 bad configuration options' >&2
+                exit 255
+                ;;
+            proxy-command) printf 'proxycommand /bin/false\n' ;;
+            delegate) printf 'gssapidelegatecredentials yes\n' ;;
+            fork) printf 'forkafterauthentication yes\n' ;;
+            jump-delegate) printf 'proxyjump delegate\n' ;;
+            jump-fork) printf 'proxyjump fork\n' ;;
+            jump-scope) printf 'proxyjump admin@[fe80::1%%bad+scope]:2200\n' ;;
+            jump-uri) printf 'proxyjump ssh://%%6Fps@jump-one:2200,jump-two\n' ;;
+        esac
     fi
     exit 0
 fi
@@ -862,6 +1018,156 @@ esac
     }
 
     #[test]
+    fn ssh_capabilities_refresh_after_atomic_executable_replacement() {
+        let fixture = Fixture::new();
+        let ssh = fixture.0.join("ssh");
+        let modern = fixture.0.join("modern");
+        fs::rename(&ssh, &modern).unwrap();
+        script(
+            &ssh,
+            r#"#!/bin/sh
+if [ "$2" = -F ]; then
+    printf 'command-line: Bad configuration option: %s\n' "${5%=no}" >&2
+    exit 255
+fi
+printf 'hostname board\nport 22\n'
+"#,
+        );
+        let (_stop, receive) = channel::bounded(1);
+        let command = || {
+            let attach = fixture
+                .host("board")
+                .attach(BOARD, TILE, None, &[], Some("/board"))
+                .unwrap();
+            smol::block_on(attach.command(&receive)).unwrap()
+        };
+        let options = ["ForkAfterAuthentication=no", "GSSAPIDelegateCredentials=no"];
+        let old = command();
+        assert!(
+            options
+                .iter()
+                .all(|option| !old.get_argv().iter().any(|arg| arg == *option))
+        );
+        fs::rename(modern, ssh).unwrap();
+        let new = command();
+        assert!(
+            options
+                .iter()
+                .all(|option| new.get_argv().iter().any(|arg| arg == *option))
+        );
+    }
+
+    #[test]
+    fn ssh_attach_rejects_unsafe_effective_options_on_destination_and_hops() {
+        let fixture = Fixture::new();
+        let (_stop, receive) = channel::bounded(1);
+        for (target, option) in [
+            ("delegate", "gssapidelegatecredentials"),
+            ("jump-delegate", "gssapidelegatecredentials"),
+            ("fork", "forkafterauthentication"),
+            ("jump-fork", "forkafterauthentication"),
+            ("jump-scope", "configure an SSH Host alias for that hop"),
+            ("jump-uri", "configure an SSH Host alias for that hop"),
+        ] {
+            let attach = fixture
+                .host(target)
+                .attach(BOARD, TILE, None, &[], Some("/board"))
+                .unwrap();
+            let failure = smol::block_on(attach.command(&receive)).err();
+            assert!(
+                matches!(&failure, Some(AttachFailure::Permanent(reason)) if reason.contains(option)),
+                "{target}: {failure:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ssh_config_runtime_failure_retries_but_syntax_and_policy_refusals_do_not() {
+        let fixture = Fixture::new();
+        let (_stop, receive) = channel::bounded(1);
+        let failure = |target| {
+            let attach = fixture
+                .host(target)
+                .attach(BOARD, TILE, None, &[], Some("/board"))
+                .unwrap();
+            smol::block_on(attach.command(&receive)).err().unwrap()
+        };
+        assert!(
+            matches!(failure("dns-error"), AttachFailure::Transient(reason)
+            if reason.contains("Temporary failure in name resolution"))
+        );
+        assert!(
+            matches!(failure("bad-config"), AttachFailure::Permanent(reason)
+            if reason.contains("bad configuration option"))
+        );
+        assert!(
+            matches!(failure("proxy-command"), AttachFailure::Permanent(reason)
+            if reason.contains("ProxyCommand"))
+        );
+    }
+
+    #[test]
+    fn stalled_ssh_capability_probe_cancels_without_blocking_other_clients() {
+        let fixture = Fixture::new();
+        let stalled = fixture.0.join("stalled-ssh");
+        script(
+            &stalled,
+            r#"#!/bin/sh
+printf '%s\n' "$$" > "${0%/*}/capability-pid"
+exec sleep 60
+"#,
+        );
+        let (stop, receive) = channel::bounded(1);
+        let (_fast_stop, fast_receive) = channel::bounded(1);
+        let fast = fixture.0.join("ssh");
+        let (result, pid) = smol::block_on(future::or(
+            async {
+                future::zip(ssh_capabilities(&stalled, &receive), async {
+                    let pid = loop {
+                        if let Ok(pid) = fs::read_to_string(fixture.0.join("capability-pid"))
+                            && let Ok(pid) = pid.trim().parse::<libc::pid_t>()
+                        {
+                            break pid;
+                        }
+                        Timer::after(Duration::from_millis(5)).await;
+                    };
+                    assert_eq!(
+                        ssh_capabilities(&fast, &fast_receive).await.unwrap(),
+                        [
+                            Some("ForkAfterAuthentication=no"),
+                            Some("GSSAPIDelegateCredentials=no")
+                        ]
+                    );
+                    assert_eq!(
+                        unsafe { libc::kill(pid, 0) },
+                        0,
+                        "stalled probe exited before cancellation"
+                    );
+                    stop.close();
+                    pid
+                })
+                .await
+            },
+            async {
+                Timer::after(Duration::from_secs(3)).await;
+                panic!("capability workers did not complete before the SSH deadline");
+            },
+        ));
+        assert_eq!(
+            result,
+            Err(AttachFailure::Transient("Terminal attach stopped".into()))
+        );
+        assert_eq!(
+            unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) },
+            -1
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+    }
+
+    #[test]
     fn ssh_attach_and_home_probe_disable_forwarding_and_delegation_in_effective_configuration() {
         let fixture = Fixture::new();
         let config = fixture.0.join("ssh_config");
@@ -891,7 +1197,9 @@ exec "$ssh" -G -F "${0%/*}/ssh_config" "$@"
         let config_options = ["ForkAfterAuthentication", "GSSAPIAuthentication", "GSSAPIDelegateCredentials"]
             .into_iter().filter(|option| config_value(&defaults, &option.to_ascii_lowercase()).is_some())
             .map(|option| format!("    {option} yes\n")).collect::<String>();
-        let config_for = |board_proxy: &str, hosted_proxy: &str, hop_proxy: &str| format!("\
+        let config_for = |board_proxy: &str, hosted_proxy: &str, hop_proxy: &str| {
+            format!(
+                "\
 IgnoreUnknown UseKeychain\n\
 UseKeychain yes\n\
 Host board\n\
@@ -906,6 +1214,13 @@ Host jump-one\n\
 Host jump-two\n\
     HostName jump-two.example.invalid\n\
     Port 2222\n\
+Host hop1\n\
+    HostName ::1\n\
+Host hop2\n\
+    CanonicalizeHostname yes\n\
+    CanonicalDomains private.invalid\n\
+    CanonicalizeFallbackLocal no\n\
+    Port 2222\n\
 Host *\n\
     User easl-user\n\
     ForwardAgent yes\n\
@@ -915,7 +1230,9 @@ Host *\n\
     LocalForward 40000 localhost:22\n\
     RemoteForward 40001 localhost:22\n\
     DynamicForward 40002\n\
-{config_options}");
+{config_options}"
+            )
+        };
         let link = Link::Relay(Relay::ssh(wrapper.to_str().unwrap(), "board", Some(SOCKET)).unwrap());
         let mut host = TerminalHost::from_link(&link).unwrap();
         host.legacy_home = Some(RELATIVE_HOME.into());
@@ -957,9 +1274,33 @@ Host *\n\
             }
         };
         for (route, hops) in [
-            ("", 0),
-            ("ProxyJump proxy@jump-one:2200", 1),
-            ("ProxyJump proxy@jump-one:2200,jump-two", 2),
+            ("", &[][..]),
+            (
+                "ProxyJump proxy@jump-one:2200",
+                &[("::1", "proxy", "2200")][..],
+            ),
+            (
+                "ProxyJump proxy@jump-one:2200,jump-two",
+                &[
+                    ("::1", "proxy", "2200"),
+                    ("jump-two.example.invalid", "easl-user", "2222"),
+                ][..],
+            ),
+            (
+                "ProxyJump user@hop1:2200,hop2",
+                &[("::1", "user", "2200"), ("hop2", "easl-user", "2222")][..],
+            ),
+            (
+                "ProxyJump ssh://ops@jump-one:2200,jump-two",
+                &[
+                    ("::1", "ops", "2200"),
+                    ("jump-two.example.invalid", "easl-user", "2222"),
+                ][..],
+            ),
+            (
+                "ProxyJump admin@[fe80::1%lo]:2200",
+                &[("fe80::1%lo", "admin", "2200")][..],
+            ),
         ] {
             fs::write(&config, config_for(route, route, "")).unwrap();
             for target in ["board", "hosted", "jump-one", "jump-two"] {
@@ -976,12 +1317,12 @@ Host *\n\
             ] {
                 assert!(!args.iter().any(|arg| arg.to_string_lossy().contains("IgnoreUnknown=")));
                 assert!(!args.last().unwrap().to_string_lossy().contains("::EASL-REFUSED:: "));
-                eprintln!("{tty} {hostname} hops={hops}: IgnoreUnknown UseKeychain accepted");
+                eprintln!("{tty} {hostname} route={route:?}: IgnoreUnknown UseKeychain accepted");
                 let effective = dump(&config, &args);
                 hardened(&effective, hostname, "easl-user", tty);
                 let mut forward = format!("[{hostname}]:22");
                 let mut effective = effective;
-                for hop in (1..=hops).rev() {
+                for &(host, user, port) in hops.iter().rev() {
                     let proxy = config_value(&effective, "proxycommand").expect("explicit hardened ProxyCommand");
                     // The wrapper only runs ssh -G, including when OpenSSH would run ssh -W.
                     let output = std::process::Command::new("/bin/sh")
@@ -989,8 +1330,6 @@ Host *\n\
                     assert!(output.status.success(), "{output:?}");
                     effective = String::from_utf8(output.stdout).unwrap();
                     assert_eq!(config_value(&effective, "forward_fixture"), Some(forward.as_str()));
-                    let (host, user, port) = if hop == 2 { ("jump-two.example.invalid", "easl-user", "2222") }
-                        else { ("::1", "proxy", "2200") };
                     assert_eq!(config_value(&effective, "port"), Some(port));
                     hardened(&effective, host, user, "no");
                     forward = format!("[{host}]:{port}");
@@ -998,15 +1337,34 @@ Host *\n\
                 assert!(config_value(&effective, "proxycommand").is_none());
             }
         }
-        for (route, hop_proxy, expected) in [
-            ("ProxyCommand /bin/false", "", "ProxyCommand"),
-            ("ProxyJump jump-one", "ProxyCommand /bin/false", "proxy directives on a jump host"),
+        for (route, hop_proxy, extra, expected) in [
+            ("ProxyCommand /bin/false", "", "", "ProxyCommand"),
+            (
+                "ProxyJump jump-one",
+                "ProxyCommand /bin/false",
+                "",
+                "proxy directives on a jump host",
+            ),
+            (
+                "ProxyJump user@hop1:2200,hop2",
+                "",
+                "\nMatch canonical originalhost hop2\n    ProxyCommand /bin/false\n",
+                "proxy directives on a jump host",
+            ),
         ] {
-            fs::write(&config, config_for(route, route, hop_proxy)).unwrap();
+            fs::write(&config, config_for(route, route, hop_proxy) + extra).unwrap();
             for refusal in [attach_command().err(), probe_command().err()] {
                 assert!(matches!(&refusal, Some(AttachFailure::Permanent(reason)) if reason.contains(expected)), "{refusal:?}");
             }
             eprintln!("attach and probe refuse {expected}");
+        }
+        let direct = "CanonicalizeHostname yes\n    CanonicalDomains none\n    CanonicalizeMaxDots 4\n    CanonicalizeFallbackLocal no";
+        fs::write(&config, config_for(direct, direct, "")).unwrap();
+        for failure in [attach_command().err(), probe_command().err()] {
+            assert!(
+                matches!(&failure, Some(AttachFailure::Transient(reason)) if reason.contains("Could not resolve host")),
+                "{failure:?}"
+            );
         }
     }
 

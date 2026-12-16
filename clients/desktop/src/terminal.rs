@@ -485,8 +485,11 @@ impl<'a> Output<'a> {
         } else {
             0
         };
-        if self.phase == OutputPhase::AwaitOwner && self.refusal.is_none() && bytes.contains(&b'\n') {
-            self.refusal = guard_refusal(&self.prelude);
+        if self.phase == OutputPhase::AwaitOwner
+            && self.refusal.is_none()
+            && (self.conpty || bytes.contains(&b'\n'))
+        {
+            self.refusal = guard_refusal(&self.prelude, self.conpty);
         }
         let attached_end = if self.phase == OutputPhase::AwaitAttach {
             [ATTACHED].into_iter().chain(
@@ -989,10 +992,15 @@ mod tests {
     #[test]
     fn guard_refusal_requires_a_complete_frame_and_reserved_status() {
         let frame = b"\r\n::EASL-REFUSED:: wrong owner\r\n";
+        let repaint = b"SSH banner\x1b[2;1H::EASL-REFUSED:: wrong owner\x1b[K";
         for (text, exit, permanent) in [
             (frame.as_slice(), Some(REFUSAL_EXIT), true),
             (frame.as_slice(), Some(255), false),
             (frame.as_slice(), Some(0), false),
+            (repaint.as_slice(), Some(REFUSAL_EXIT), true),
+            (repaint.as_slice(), Some(255), false),
+            (b"\x1b[2;1Hssh: ::EASL-REFUSED:: wrong owner\x1b[K", Some(REFUSAL_EXIT), false),
+            (b"\x1b[2;1H::EASL-REFUSED:: wrong owner\x1b[3;", Some(REFUSAL_EXIT), false),
             (b"\r\nssh: ::EASL-REFUSED:: wrong owner\r\n", Some(REFUSAL_EXIT), false),
             (b"\r\n::EASL-REFUSED:: wrong owner", Some(REFUSAL_EXIT), false),
         ] {

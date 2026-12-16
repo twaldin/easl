@@ -65,7 +65,7 @@ impl Relay {
     /// Without `host_socket`, the socket is the host's `~/.local/state/easl/easl.sock`; a `~/`
     /// prefix is the remote `$HOME`.
     pub fn ssh(program: &str, target: &str, host_socket: Option<&str>) -> Result<Self, String> {
-        check_target(target)?;
+        check_target(target, false)?;
         let host_socket = host_socket.unwrap_or(HOST_SOCKET);
         let socket = remote_path(host_socket)?;
         let mut args = vec!["-T".to_owned()];
@@ -88,7 +88,7 @@ impl Relay {
 
     /// Arguments for a private SSH command used by a terminal attach or its home probe.
     pub fn terminal_ssh_args(target: &str, tty: bool) -> Result<Vec<String>, String> {
-        check_target(target)?;
+        check_target(target, true)?;
         let mut ssh = vec![if tty { "-tt" } else { "-T" }.to_owned()];
         ssh.extend(SSH_OPTIONS.map(str::to_owned));
         ssh.extend(
@@ -364,7 +364,7 @@ fn last_line(tail: &[u8]) -> Option<String> {
 /// (`RemoteHost.problem(withHost:)`). OpenSSH also takes an `ssh://` URI and percent-decodes its
 /// user after these checks, so nothing URI-like passes: no `/`, and no `:` outside a host that is
 /// an IPv6 address.
-fn check_target(target: &str) -> Result<(), String> {
+fn check_target(target: &str, allow_scope: bool) -> Result<(), String> {
     if target.is_empty() {
         return Err(
             "ssh target is empty: pass a tailnet name, an ssh config alias or user@host".into(),
@@ -391,9 +391,20 @@ fn check_target(target: &str) -> Result<(), String> {
         Some((user, host)) => (Some(user), host),
         None => (None, target),
     };
+    let valid_ipv6 = || {
+        if allow_scope && let Some((address, scope)) = host.split_once('%') {
+            !scope.is_empty()
+                && scope
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+                && address.parse::<Ipv6Addr>().is_ok()
+        } else {
+            host.parse::<Ipv6Addr>().is_ok()
+        }
+    };
     if target.contains('/')
         || user.is_some_and(|user| user.contains(':'))
-        || (host.contains(':') && host.parse::<Ipv6Addr>().is_err())
+        || (host.contains(':') && !valid_ipv6())
     {
         return Err(format!(
             "ssh target {target} looks like a URI or a path: pass a tailnet name, an ssh config alias, user@host or an IPv6 address"
