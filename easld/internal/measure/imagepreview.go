@@ -109,7 +109,17 @@ func imageStamp(st unix.Stat_t) string {
 }
 
 func BoardImagePathRefused(root, input string) bool {
-	_, err := boardImagePath(context.Background(), root, input)
+	path, err := boardImagePath(context.Background(), root, input)
+	if err == nil {
+		// Same no-follow open as BoardImagePreview, without reading the file: a dangling
+		// link or a loop is ELOOP (refused); a missing file is ENOENT (not refused).
+		fd, openErr := openNoFollow(path)
+		if openErr != nil {
+			err = classifyOpenErr(openErr)
+		} else {
+			unix.Close(fd)
+		}
+	}
 	var source *SourceError
 	return errors.As(err, &source) && source.Kind == "refused"
 }

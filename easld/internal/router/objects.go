@@ -115,63 +115,109 @@ func (r *Router) write(rid any, method string, p map[string]any, from Conn) (any
 	if err != nil {
 		return nil, err
 	}
-	return r.sent(rid, method, fitted, from, func(result map[string]any) map[string]any {
+	writeParams := fitted
+	finish := func(result map[string]any) map[string]any {
 		if moved {
 			result["placement"] = "moved"
 		}
 		if size != nil || covered != nil {
-			result = r.withOverlaps(params, result, covered)
+			result = r.withOverlaps(writeParams, result, covered)
 		}
 		if upsert {
 			result["created"] = method == "object.create"
 		}
 		// On the board the write went to, which an upsert's params name once it resolved them.
-		r.reanchorCode(params, asMap(result["object"])["id"])
+		r.reanchorCode(writeParams, asMap(result["object"])["id"])
 		return withApproximate(result, size)
-	})
+	}
+	// Image checks read the filesystem, so they run after this lock is released. The write
+	// then uses this board and these already-normalized paths, and Sending measures the reply
+	// with the warnings in it.
+	if !upsert && method == "object.create" {
+		if paths := questionImagePaths(fitted); len(paths) > 0 {
+			b, err := r.boardOf(fitted)
+			if err != nil {
+				return nil, err
+			}
+			pinned := copyParams(fitted)
+			pinned["board"] = b.ID()
+			writeParams = pinned
+			return questionImagePrep{id: rid, method: method, params: pinned, from: from, root: b.Root(), paths: paths, finish: finish}, nil
+		}
+	}
+	return r.sent(rid, method, fitted, from, finish)
 }
 
-type questionImageCheck struct {
-	requestID any
-	result    map[string]any
-	root      string
-	paths     []string
+// questionImagePrep is an object.create of a question whose image context paths are already
+// normalized. The filesystem check runs outside the registry lock; the write then includes
+// those warnings in the reply Sending measures.
+type questionImagePrep struct {
+	id     any
+	method string
+	params map[string]any
+	from   Conn
+	root   string
+	paths  []string
+	finish func(map[string]any) map[string]any
 }
 
-func (r *Router) questionImages(id any, result map[string]any) (questionImageCheck, bool) {
-	object := asMap(result["object"])
-	if object["type"] != string(model.Question) {
-		return questionImageCheck{}, false
+func questionImagePaths(params map[string]any) []string {
+	if params["type"] != string(model.Question) {
+		return nil
 	}
 	var paths []string
-	for _, context := range question.Read(asMap(object["props"])).Context {
+	for _, context := range question.Read(asMap(params["props"])).Context {
 		if context.Kind != "path" || context.Lines != nil || !measure.ImageContextPath(context.Value) {
 			continue
 		}
 		paths = append(paths, context.Value)
 	}
-	if len(paths) == 0 {
-		return questionImageCheck{}, false
-	}
-	objectID, _ := object["id"].(string)
-	b, ok := r.reg.Containing(objectID)
-	if !ok {
-		return questionImageCheck{}, false
-	}
-	return questionImageCheck{requestID: id, result: result, root: b.Root(), paths: paths}, true
+	return paths
 }
 
-func (check questionImageCheck) reply() any {
-	warnings, _ := check.result["warnings"].([]any)
-	for _, path := range check.paths {
-		if measure.BoardImagePathRefused(check.root, path) {
-			warnings = append(warnings, fmt.Sprintf("%q: image path refused by host. If the image is outside the board root, copy it into that folder on the host and use the copy's absolute path.", path))
+func imagePathWarning(path string) string {
+	return fmt.Sprintf("%q: image path refused by host. If the image is outside the board root, copy it into that folder on the host and use the copy's absolute path.", path)
+}
+
+func refusedImageWarnings(root string, paths []string) []string {
+	var warnings []string
+	for _, path := range paths {
+		if measure.BoardImagePathRefused(root, path) {
+			warnings = append(warnings, imagePathWarning(path))
 		}
 	}
-	if len(warnings) > 0 {
-		check.result["warnings"] = warnings
+	return warnings
+}
+
+func appendImageWarnings(result map[string]any, warnings []string) map[string]any {
+	if len(warnings) == 0 {
+		return result
 	}
-	return okReply(check.requestID, check.result)
+	list, _ := result["warnings"].([]any)
+	for _, warning := range warnings {
+		list = append(list, warning)
+	}
+	result["warnings"] = list
+	return result
+}
+
+// commitQuestionImages writes prep under the registry lock. warnings were classified outside it.
+func (r *Router) commitQuestionImages(prep questionImagePrep, warnings []string) (any, uint64, uint64) {
+	r.reg.Mu.Lock()
+	defer r.reg.Mu.Unlock()
+	before := r.queuedSessions()
+	result, err := r.sent(prep.id, prep.method, prep.params, prep.from, func(result map[string]any) map[string]any {
+		result = prep.finish(result)
+		return appendImageWarnings(result, warnings)
+	})
+	after := r.queuedSessions()
+	if err != nil {
+		return failureReply(prep.id, err), before, after
+	}
+	if nf, bad := nonFinite(result); bad {
+		return errorReply(prep.id, &Failure{api.CodeInvalidParams, nf.Debug()}), before, after
+	}
+	return okReply(prep.id, result), before, after
 }
 
 // sent runs method, an object.create or object.update with params, and finish, what the result

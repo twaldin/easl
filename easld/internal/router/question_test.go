@@ -125,6 +125,41 @@ func TestPostingAQuestionWarnsOnlyForRefusedImagePaths(t *testing.T) {
 	}
 }
 
+func TestAQuestionWarnsForADanglingImageLinkAndALoopOnly(t *testing.T) {
+	f := newFixture(t)
+	root := f.board.Root()
+	if err := os.WriteFile(filepath.Join(root, "real.png"), []byte("png"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for link, target := range map[string]string{
+		"link.png":     "real.png",
+		"dangling.png": "../missing-target.png",
+		"loop.png":     "loop.png",
+	} {
+		if err := os.Symlink(target, filepath.Join(root, link)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	created := f.result("object.create", map[string]any{"type": "question", "props": questionProps(map[string]any{
+		"context": []any{
+			map[string]any{"path": "dangling.png"},
+			map[string]any{"path": "loop.png"},
+			map[string]any{"path": "missing.png"},
+			map[string]any{"path": "link.png"},
+		},
+	})})
+	warnings, _ := created["warnings"].([]any)
+	if len(warnings) != 2 {
+		t.Fatalf("expected warnings for the dangling link and the loop, got %v", warnings)
+	}
+	for i, path := range []string{"dangling.png", "loop.png"} {
+		warning := warnings[i].(string)
+		if !strings.Contains(warning, path) || !strings.Contains(warning, "refused") {
+			t.Errorf("expected a refusal warning for %s, got %q", path, warning)
+		}
+	}
+}
+
 func TestAQuestionCreateIsRefusedWithTheRulesMessage(t *testing.T) {
 	f := newFixture(t)
 	for want, props := range map[string]map[string]any{

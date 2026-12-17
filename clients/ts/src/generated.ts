@@ -1684,7 +1684,7 @@ export type ObjectCreateResult = {
   placement?: "moved";
   /** a changes tile: the caller's existing tile for the same root, base, and paths came back (updated) instead of a new one */
   reused?: true;
-  /** present when `props` has keys this type doesn't define (typos like `colour`): each names the key and the type's props. The props are kept anyway */
+  /** present when `props` has keys this type doesn't define (typos like `colour`): each names the key and the type's props. The props are kept anyway. Also present when a question context path with an image extension and no line range is refused by the host: each names the path and says to copy the file into the board root on the host and link the copy by its absolute path */
   warnings?: string[];
   /** a diagram created with `size: fit` before it had a graph: object.reload's result for its first one (`loaded` false: still computing when the wait ended, the tile left at its default size, and `warnings` says so) */
   diagram?: Record<string, unknown>;
