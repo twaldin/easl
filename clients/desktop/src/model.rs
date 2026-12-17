@@ -73,6 +73,8 @@ pub struct BoardObject {
     #[cfg(feature = "viewer")]
     pub drawing_machine: Option<String>,
     #[cfg(feature = "viewer")]
+    pub key: Option<String>,
+    #[cfg(feature = "viewer")]
     pub image_path: Option<String>,
     #[cfg(feature = "viewer")]
     pub code_source: Option<u64>,
@@ -351,6 +353,8 @@ impl<'de> Deserialize<'de> for BoardObject {
             #[cfg(feature = "viewer")]
             drawing_machine,
             #[cfg(feature = "viewer")]
+            key: text(props.key).filter(|key| !key.is_empty()),
+            #[cfg(feature = "viewer")]
             image_path,
             body: body.map(Box::new),
             whole,
@@ -374,6 +378,9 @@ struct DrawingMachine {
 struct Props<'a> {
     #[serde(borrow)]
     title: Option<&'a RawValue>,
+    #[cfg(feature = "viewer")]
+    #[serde(borrow)]
+    key: Option<&'a RawValue>,
     #[serde(borrow)]
     name: Option<&'a RawValue>,
     #[serde(borrow)]
@@ -1133,7 +1140,7 @@ fn plain<'a>(line: &'a str, blocks: &mut Blocks<'a>) -> Option<NoteLine<'a>> {
         return Some(blocks.line(kind, text, 0, marker, Some(items)));
     }
     if indent >= 4 {
-        return Some(blocks.line(NoteKind::Prose, text, 0, marker, Some(text)));
+        return Some(blocks.line(NoteKind::Code, text, 0, marker, Some(text)));
     }
     if rule {
         return Some(blocks.line(NoteKind::Rule, "", 0, marker, None));

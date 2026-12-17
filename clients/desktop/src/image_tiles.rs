@@ -1,5 +1,5 @@
 use super::Viewer;
-use easl_desktop::{BoardObject, Frame, Link, PreviewError, Scene, TransportError, image_preview};
+use easl_desktop::{BoardObject, Frame, Kind, Link, PreviewError, Scene, TransportError, image_preview, tile_render_preview};
 use gpui::{
     Bounds, Canvas, Context, Corners, RenderImage, Window, canvas, point, prelude::*, px, size,
 };
@@ -16,6 +16,10 @@ pub(super) fn tier(body: Frame, scale: f32) -> u32 {
         .into_iter()
         .find(|&side| f64::from(side) >= extent)
         .unwrap_or(2048)
+}
+
+pub(super) fn rendered(kind: &Kind) -> bool {
+    matches!(kind, Kind::Html | Kind::Video)
 }
 
 #[derive(Default)]
@@ -65,7 +69,7 @@ pub(super) fn paint_presented(
 }
 
 struct Entry {
-    path: String,
+    path: Option<String>,
     rev: u64,
     sample: u64,
     seen: u64,
@@ -86,7 +90,7 @@ impl Entry {
     }
 
     fn matches(&self, object: &BoardObject) -> bool {
-        self.rev == object.rev && object.image_path.as_deref() == Some(&self.path)
+        self.rev == object.rev && self.path == object.image_path
     }
 }
 
@@ -146,11 +150,12 @@ impl Cache {
 
     fn observe(&mut self, object: &BoardObject, tier: u32) -> (Art, bool) {
         let Some(entry) = self.entries.get_mut(&object.id) else {
-            return (Art::Static, object.image_path.is_some());
+            return (Art::Static, object.image_path.is_some() || rendered(&object.kind));
         };
         entry.seen = self.frame;
         let art = match &entry.image {
             Some((_, image)) => Art::Preview(Arc::clone(image)),
+            None if rendered(&object.kind) => Art::Static,
             None if entry.missing => Art::Fallback("Image file not found"),
             None if (entry.unavailable_tiers & tier) != 0 => {
                 Art::Fallback("Image preview unavailable")
@@ -211,7 +216,7 @@ impl Cache {
             self.entries.insert(
                 object.id.clone(),
                 Entry {
-                    path: object.image_path.clone().unwrap(),
+                    path: object.image_path.clone(),
                     rev: object.rev,
                     sample: self.sample,
                     seen: self.frame,
@@ -286,6 +291,17 @@ impl Images {
             });
     }
 
+    pub(super) fn pause(&mut self) {
+        if !self.jobs.iter().flatten().any(|job| job.cancel.is_some()) {
+            return;
+        }
+        for entry in self.cache.entries.values_mut() {
+            if let Some(slot) = entry.pending.take() {
+                self.jobs[slot].as_mut().unwrap().cancel = None;
+            }
+        }
+    }
+
     pub(super) fn begin(&mut self) -> bool {
         self.cache.frame += 1;
         self.cache.scope.is_some() && self.jobs.iter().any(Option::is_none)
@@ -321,7 +337,9 @@ impl Images {
         }
         let link = self.link.as_ref().unwrap().clone();
         let board = scene.board.clone();
-        let opening = scene.opening.clone().unwrap();
+        let opening = scene.opening.clone();
+        let frame = object.frame;
+        let rendered = rendered(&object.kind);
         let id = object.id.clone();
         let rev = object.rev;
         let (canceled, cancel) = channel::bounded::<()>(1);
@@ -335,9 +353,11 @@ impl Images {
             .spawn({
                 let id = id.clone();
                 async move {
-                    let result =
-                        image_preview(&link, &board, &opening, &id, rev, tier, canceled.closed())
-                            .await;
+                    let result = if rendered {
+                        tile_render_preview(&link, &board, &id, frame, tier, canceled.closed()).await
+                    } else {
+                        image_preview(&link, &board, opening.as_deref().unwrap(), &id, rev, tier, canceled.closed()).await
+                    };
                     let _ = send.try_send(result);
                 }
             })

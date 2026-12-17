@@ -33,6 +33,8 @@ mod find;
 mod image_tiles;
 #[path = "inspector.rs"]
 mod inspector;
+#[path = "nav_history.rs"]
+mod nav_history;
 #[path = "note_editor.rs"]
 mod note_editor;
 #[path = "note_markdown.rs"]
@@ -147,6 +149,8 @@ pub(crate) struct Viewer {
     updates: Option<Task<()>>,
     camera: Camera,
     cameras: HashMap<String, Camera>,
+    navigation: nav_history::History,
+    link_notice: Option<(String, &'static str)>,
     selection: Selection,
     drawer: bool,
     drawer_cursor: Option<String>,
@@ -275,6 +279,8 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
             updates: None,
             camera: Camera::default(),
             cameras: HashMap::new(),
+            navigation: nav_history::History::default(),
+            link_notice: None,
             selection: Selection::default(),
             drawer: false,
             drawer_cursor: None,
@@ -1004,6 +1010,12 @@ fn card(
                         .and_then(terminal_view::Card::label)
                         .map(|label| terminal_label(label, typing)),
                 )
+                .when(image_tiles::rendered(&object.kind), |header| {
+                    header.child(terminal_label(
+                        if matches!(image, ImageArt::Preview(_)) { "Snapshot" } else { "Live unavailable" }.into(),
+                        false,
+                    ))
+                })
         });
         if !group && frame.h >= PREVIEW_HEIGHT {
             card = if let Some(content) = terminal.as_ref().and_then(terminal_view::Card::content) {
@@ -1744,8 +1756,7 @@ impl Viewer {
                             .as_ref()
                             .and_then(|id| Some((id, viewer.context_frame(id)?)))
                         {
-                            viewer.selection.select(id);
-                            viewer.camera.center_on(frame, viewer.viewport(window));
+                            viewer.show_link_target(id, frame, window);
                             cx.notify();
                         }
                     }),
@@ -2112,9 +2123,13 @@ impl Viewer {
             matches!(self.availability, Availability::Live) && !scene.closed && scene.opening.is_some()
         });
         let scope = scene.map(|scene| (self.link, scene.epoch));
-        self.images.sync(scope, self.generation, scene, |image| {
+        let retained = self.scene.as_ref();
+        self.images.sync(retained.map(|scene| (self.link, scene.epoch)), self.generation, retained, |image| {
             let _ = window.drop_image(image);
         });
+        if !matches!(self.availability, Availability::Live) {
+            self.images.pause();
+        }
         self.code.sync(scope, self.generation, scene);
         self.changes.sync(scope, self.generation, scene);
         self.sync_note_previews();
@@ -2238,6 +2253,59 @@ impl Viewer {
 
     fn context_frame(&self, id: &str) -> Option<Frame> {
         self.scene.as_ref()?.ask_context_target(id)?.1
+    }
+
+    fn show_link_target(&mut self, id: &str, frame: Frame, window: &Window) {
+        let viewport = self.viewport(window);
+        self.navigation.show(&mut self.camera, frame, viewport, self.selection.single());
+        self.terminals.blur();
+        self.browsers.blur();
+        self.selection.select(id);
+        self.link_notice = None;
+    }
+
+    fn open_note_link(&mut self, source: &str, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tool != Tool::Select || self.space_down || self.drag.is_some()
+            || self.dialogs().into_iter().any(|open| open) || self.drawer
+        {
+            return;
+        }
+        let target = (|| {
+            let scene = self.scene.as_ref().filter(|_| matches!(self.availability, Availability::Live))
+                .ok_or("The source board is not open.")?;
+            let target = nav_history::Target::note(url).ok_or("Invalid object link.")?;
+            let object = target.resolve(scene, source)?;
+            let frame = object.drawable_frame().filter(|_| scene.objects.iter().any(|shown| shown.id == object.id))
+                .ok_or("The linked object is not visible on this board.")?;
+            Ok((object.id.clone(), frame))
+        })();
+        match target {
+            Ok((id, frame)) => {
+                self.show_link_target(&id, frame, window);
+                self.keyboard.focus(window, cx);
+            }
+            Err(message) => self.link_notice = Some((source.to_owned(), message)),
+        }
+        cx.notify();
+    }
+
+    fn navigate_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialogs().into_iter().any(|open| open) || self.drag.is_some() {
+            return;
+        }
+        let anchor = center(self.viewport(window));
+        let Some(selected) = self.navigation.back(&mut self.camera, anchor) else { return };
+        self.terminals.blur();
+        self.browsers.blur();
+        self.selection.clear();
+        if let Some(id) = selected
+            && self.scene.as_ref().and_then(|scene| scene.object(&id)).is_some_and(|o| !o.archived())
+        {
+            self.selection.select(&id);
+        }
+        self.link_notice = None;
+        self.keyboard.focus(window, cx);
+        cx.notify();
     }
 
     fn can_answer(&self) -> bool {
@@ -2616,6 +2684,29 @@ impl Viewer {
         ]
     }
 
+    fn focus_note_tab(
+        &self,
+        key: &gpui::Keystroke,
+        repeats: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mods = key.modifiers;
+        if self.drawer || self.tool != Tool::Select || self.drag.is_some()
+            || key.key != "tab" || mods.platform || mods.control || mods.alt || mods.function
+        {
+            return false;
+        }
+        if !repeats {
+            if mods.shift {
+                window.focus_prev(cx);
+            } else {
+                window.focus_next(cx);
+            }
+        }
+        true
+    }
+
     fn take_key(
         &mut self,
         event: &gpui::KeyDownEvent,
@@ -2700,6 +2791,17 @@ impl Viewer {
                     self.open_connect(window, cx);
                 }
             }
+            return;
+        }
+        if nav_history::History::shortcut(&event.keystroke) {
+            cx.stop_propagation();
+            if !repeats {
+                self.navigate_back(window, cx);
+            }
+            return;
+        }
+        if self.focus_note_tab(&event.keystroke, repeats, window, cx) {
+            cx.stop_propagation();
             return;
         }
         if switcher::opens(&event.keystroke) {
@@ -2869,7 +2971,7 @@ impl Viewer {
             "t" if !blocked && self.drag.is_none() => self.create_terminal(viewport),
             "escape" if self.drawer => self.set_drawer(false),
             "e" if !self.drawer && !repeats => self.edit_selected(),
-            "delete" | "backspace" if !self.drawer && !repeats && self.drag.is_none() => {
+            "delete" | "backspace" if !blocked && self.drag.is_none() => {
                 self.delete_selection();
             }
             "escape" if !repeats => self.selection.clear(),
@@ -2965,6 +3067,8 @@ impl Viewer {
     }
 
     fn reset_edits(&mut self, reason: &str) {
+        self.navigation = nav_history::History::default();
+        self.link_notice = None;
         self.terminals.reset(&self.browsers);
         self.browsers.blur();
         self.tool = Tool::Select;
@@ -3430,7 +3534,8 @@ impl Viewer {
                 .then(|| self.terminals.card(&object.id))
                 .flatten();
             let mut art = ImageArt::Static;
-            if object.kind == Kind::Image && titled(frame, zoom) && frame.h >= PREVIEW_HEIGHT {
+            let rendered = image_tiles::rendered(&object.kind);
+            if (object.kind == Kind::Image || rendered) && titled(frame, zoom) && frame.h >= PREVIEW_HEIGHT {
                 let mut body = image_body(frame);
                 body.x += frame.x;
                 body.y += frame.y;
@@ -3438,7 +3543,9 @@ impl Viewer {
                     let tier = image_tiles::tier(body, scale);
                     let (shown, wanted) = self.images.observe(object, tier);
                     art = shown;
-                    if can_fetch && wanted {
+                    if can_fetch && wanted && (rendered || board.opening.is_some())
+                        && matches!(self.availability, Availability::Live) && !board.closed
+                    {
                         previews.push((object, tier));
                     }
                 }
@@ -3479,11 +3586,16 @@ impl Viewer {
                 && let Some(layout) = NoteLayout::new(frame, zoom)
                 && viewport.intersects(layout.rows)
             {
-                let (body, wanted) = self.notes.observe(object, layout);
+                let (body, wanted) = self.notes.observe(object, layout, cx);
                 content = body;
                 if wanted {
                     notes.push(object);
                 }
+            }
+            if let Some((id, message)) = &self.link_notice && id == &object.id {
+                notice = Some(div().absolute().left(px(4.)).right(px(4.)).bottom(px(3.))
+                    .px_1().rounded(px(3.)).bg(rgb(PANEL)).text_size(px(11.))
+                    .truncate().child(*message));
             }
             let tile = if drawing(&object.kind) {
                 drawn(object, frame, zoom, is_selected, live_path.as_deref())
@@ -3799,12 +3911,12 @@ impl Render for Viewer {
                 .items_center()
                 .gap_2()
                 .child(self.board_pill(cx))
-                .child(status.flex_1())
+                .child(status.flex_1().min_w_0())
                 .children(self.connection.enabled.then(|| self.host_pill(cx)));
         }
         // With no open asks and the drawer closed, the footer stays as it was.
         if asks > 0 || self.drawer {
-            status = div().flex().gap_3().child(status.flex_1()).child(
+            status = div().flex().gap_3().child(status.flex_1().min_w_0()).child(
                 div()
                     .flex_none()
                     .text_size(px(13.))
@@ -3971,6 +4083,17 @@ impl Render for Viewer {
                     .child(
                         div().flex().items_center().gap_3()
                             .child(status.flex_1().min_w_0())
+                            .when(self.navigation.can_back(), |row| row.child(
+                                div().flex_none().px_1().rounded(px(4.)).text_size(px(11.))
+                                    .hover(|label| label.bg(rgb(HIGHLIGHT)))
+                                    .cursor_pointer().child("Navigate Back")
+                                    .on_mouse_down(MouseButton::Left, cx.listener(|viewer, event: &MouseDownEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        if event.click_count == 1 {
+                                            viewer.navigate_back(window, cx);
+                                        }
+                                    })),
+                            ))
                             .child(
                                 div().flex_none().px_1().rounded(px(4.)).text_size(px(11.))
                                     .text_color(rgb(if self.camera.expanded_zoom() { ACCENT } else { MUTED }))

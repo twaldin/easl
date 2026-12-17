@@ -2774,15 +2774,14 @@ def prove_device_pixels(box, display, viewer, endpoint, receipt):
                         start = None
                 return rows
 
-            # Each context chip selects its object and centers it left of the drawer, at 100%.
+            # These context targets fit left of the drawer, so the chips select them without moving the camera.
             window.xdo("key", "h")
             image = shows("the drawer shows three context chips", lambda image: len(chips(image)) == 3)
             rows = chips(image) if image else []
             targets = ("obj_edge1", "tile", TILE_SIDES), ("obj_rect", "shape", BARE_SIDES), \
                 ("obj_arrow", "arrow", BARE_SIDES)
             for row, (id, label, inside) in zip(rows, targets):
-                w, h = frames[id][2:]
-                frame = (330 - w / 2, 308 - h / 2, w, h)
+                frame = at(id)
                 window.xdo("mousemove", "--window", window.id, round((960 - 300 + 36) * scale), row, "click", 1)
                 image = shows(f"its chip selects the {label}", lambda image, frame=frame: accent(image, frame))
                 if image is None:
@@ -4517,7 +4516,7 @@ def case_double_scrolled(s):
 
 def case_cancel_context(s):
     """The review of the answer path double-clicked Cancel, 170 ms apart: the first press dropped the answer, and the
-    second landed on the ask's context chip, which had moved up into Cancel's place, and selected and centered its
+    second landed on the ask's context chip, which had moved up into Cancel's place, and selected its
     tile. The second press of a double click does nothing, wherever it lands, so the canvas does not change; a single
     press there is the chip's."""
     run, window = s.run, s.window
@@ -13724,6 +13723,93 @@ def prove_code(box, viewer, easld, receipt, save):
                 save()
 
 
+def prove_note_link_keys(box, viewer, easld, receipt, save):
+    root = box.scratch / "note-links"
+    root.mkdir()
+    endpoint = box.scratch / "note-links.sock"
+    source, selected, target = "obj_links", "obj_selected", "obj_target"
+    rects = {source: (0, 0, 360, 240), selected: (480, 0, 400, 220), target: (480, 260, 400, 220)}
+    cards = [
+        card(source, "note", rects[source], 1, 1, title="Links", markdown=(
+            f"[Go to the target](easl:object/{target})\n[Go to the selected note](easl:object/{selected})")),
+        card(selected, "note", rects[selected], 2, 1, title="Selected", markdown="Keep this note."),
+        card(target, "note", rects[target], 3, 1, title="Target", markdown="Destination."),
+    ]
+    with ExitStack() as stack:
+        stack.enter_context(box.daemon("note-links-easld", easld, endpoint))
+        _, env = software_display(box, stack)
+        board = seed(box.home, root, cards)
+        rpc(endpoint, "board.open", root=str(root))
+
+        def snapshot():
+            return fields(rpc(endpoint, "board.get", board=board))
+
+        original = snapshot()
+        proc, _ = stack.enter_context(box.child(
+            "note-link-keys", viewer, "--socket", endpoint, "--board", board, "--no-recent", env=env))
+        window = Window(box, env, proc)
+        dx, dy = (window.width - 880) // 2, (window.canvas_height - 480) // 2
+        perf = receipt["perf"] = dict(ui_ms={})
+
+        def look(label, picked=None, focus=None, *, keys=()):
+            def check(image):
+                note_frame_pixels(image, translated(rects[source], (dx, dy)))
+                for id in (selected, target):
+                    x, y, w, _ = translated(rects[id], (dx, dy))
+                    ring = any(match(image.getpixel((x + w // 4, row)), "selected")
+                               for row in range(y - 2, y + 3))
+                    require(ring == (id == picked), f"{id}: unexpected selection ring ({ring})")
+                top = dy + NOTE_BODY_TOP
+                focused = [row for row in range(2) if any(match(rgb, "focus") for rgb in image.crop(
+                    (dx + 9, top + row * 16, dx + 130, top + (row + 1) * 16)).getdata())]
+                require(focused == ([] if focus is None else [focus]), f"unexpected link focus {focused}")
+                return dict(selected=picked, focused_link=focus)
+
+            began, cpu = time.monotonic(), ui_cpu_ms(proc.pid)
+            if keys:
+                window.xdo("key", *keys)
+            image = frame(window, receipt, label, check, began)
+            if keys:
+                spent = perf["ui_ms"][label] = round(ui_cpu_ms(proc.pid) - cpu, 3)
+                require(spent < 50, f"{label}: used {spent} ms of viewer UI CPU")
+            return image
+
+        look("note-links-fit")
+        window.xdo("mousemove", "--window", window.id, dx + 580, dy + 80, "click", 1)
+        picked = look("note-links-selected", selected)
+        quiet(proc)
+        perf["canvas_idle"] = idle(proc.pid)
+        focused = look("note-links-tab", selected, 0, keys=("Tab",))
+        quiet(proc)
+        rest = perf["link_idle"] = idle(proc.pid)
+        base = perf["canvas_idle"]
+        require(rest["cpu_ms"] <= base["cpu_ms"] + IDLE_SLACK_MS
+                and rest["slices"] <= base["slices"] + IDLE_SLACK_SLICES,
+                f"focused link idle {rest} exceeded canvas idle {base}")
+
+        for key in ("BackSpace", "Delete", "e", "q"):
+            window.xdo("key", key)
+            quiet(proc)
+            require(snapshot() == original, f"{key} changed the host board while a link was focused")
+            require(identical(window.capture(), focused), f"{key} acted on the canvas while a link was focused")
+
+        look("note-links-next", selected, 1, keys=("Tab",))
+        look("note-links-previous", selected, 0, keys=("shift+Tab",))
+        look("note-links-escape", selected, keys=("Escape",))
+        require(identical(window.capture(), picked), "Escape changed the canvas selection or camera")
+        look("note-links-refocus", selected, 0, keys=("Tab",))
+        look("note-links-activate", target, keys=("Return",))
+        require(snapshot() == original, "following a note link changed the host board")
+
+        look("note-links-target-refocus", target, 0, keys=("Tab",))
+        look("note-links-target-escape", target, keys=("Escape",))
+        window.xdo("key", "BackSpace")
+        until("canvas Backspace deletes the selected target after Escape", proc, lambda: require(
+            {o["id"] for o in snapshot()["objects"]} == {source, selected}, "unexpected objects on the host"))
+        window.quit()
+        save()
+
+
 NOTE_FRAME = (32, 64, 602, 294)
 NOTE_SHORT = {"short": (654, 64, 194, 108), "boundary": (654, 190, 194, 252)}
 NOTE_OFFSCREEN = (32, 760, *NOTE_FRAME[2:])
@@ -15103,6 +15189,8 @@ def run():
                        help="move and resize canvas objects, and undo and redo, over a socket and over --ssh")
     modes.add_argument("--notes", action="store_true",
                        help="create, edit and delete notes, and undo and redo, over a socket and over --ssh")
+    modes.add_argument("--note-link-keys", action="store_true",
+                       help="prove Markdown link keyboard focus and safe return to canvas shortcuts")
     modes.add_argument("--multiselect", action="store_true",
                        help="replay marquee, batch move and delete, and group and ungroup against a private easld")
     modes.add_argument("--draw-tools", action="store_true",
@@ -15160,6 +15248,10 @@ def run():
     if args.notes:
         record(args, prove_notes, "note create, edit, delete, undo and redo journeys",
                {"ok": False, "frames": {}, "notes": {}}, "receipt.json")
+        return
+    if args.note_link_keys:
+        record(args, prove_note_link_keys, "Markdown note link keyboard ownership",
+               {"ok": False, "frames": {}}, "receipt.json")
         return
     if args.notes_only:
         record(args, prove_note_tiles, "live Markdown note pixels, content scrolling and idle",
