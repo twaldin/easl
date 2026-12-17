@@ -297,6 +297,9 @@ func (r *Router) HandleConn(req any, c Conn) any {
 	if read, ok := reply.(changesPreviewRead); ok {
 		return r.replyChangesPreview(c, read)
 	}
+	if check, ok := reply.(questionImageCheck); ok {
+		return check.reply()
+	}
 	return reply
 }
 
@@ -355,6 +358,11 @@ func (r *Router) handle(req any, c Conn, blankFrom bool) any {
 	// infinities; the change is made, the reply is that error.
 	if nf, bad := nonFinite(result); bad {
 		return errorReply(id, &Failure{api.CodeInvalidParams, nf.Debug()})
+	}
+	if method == "object.create" {
+		if check, ok := r.questionImages(id, asMap(result)); ok {
+			return check
+		}
 	}
 	return okReply(id, result)
 }

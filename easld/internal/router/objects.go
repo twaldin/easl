@@ -3,6 +3,7 @@ package router
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"math"
 	"path/filepath"
@@ -17,6 +18,7 @@ import (
 	"github.com/twaldin/easl/easld/internal/measure"
 	"github.com/twaldin/easl/easld/internal/mention"
 	"github.com/twaldin/easl/easld/internal/model"
+	"github.com/twaldin/easl/easld/internal/question"
 	"github.com/twaldin/easl/easld/internal/route"
 	"github.com/twaldin/easl/easld/internal/store"
 	"github.com/twaldin/easl/easld/internal/swiftjson"
@@ -127,6 +129,49 @@ func (r *Router) write(rid any, method string, p map[string]any, from Conn) (any
 		r.reanchorCode(params, asMap(result["object"])["id"])
 		return withApproximate(result, size)
 	})
+}
+
+type questionImageCheck struct {
+	requestID any
+	result    map[string]any
+	root      string
+	paths     []string
+}
+
+func (r *Router) questionImages(id any, result map[string]any) (questionImageCheck, bool) {
+	object := asMap(result["object"])
+	if object["type"] != string(model.Question) {
+		return questionImageCheck{}, false
+	}
+	var paths []string
+	for _, context := range question.Read(asMap(object["props"])).Context {
+		if context.Kind != "path" || context.Lines != nil || !measure.ImageContextPath(context.Value) {
+			continue
+		}
+		paths = append(paths, context.Value)
+	}
+	if len(paths) == 0 {
+		return questionImageCheck{}, false
+	}
+	objectID, _ := object["id"].(string)
+	b, ok := r.reg.Containing(objectID)
+	if !ok {
+		return questionImageCheck{}, false
+	}
+	return questionImageCheck{requestID: id, result: result, root: b.Root(), paths: paths}, true
+}
+
+func (check questionImageCheck) reply() any {
+	warnings, _ := check.result["warnings"].([]any)
+	for _, path := range check.paths {
+		if measure.BoardImagePathRefused(check.root, path) {
+			warnings = append(warnings, fmt.Sprintf("%q: image path refused by host. If the image is outside the board root, copy it into that folder on the host and use the copy's absolute path.", path))
+		}
+	}
+	if len(warnings) > 0 {
+		check.result["warnings"] = warnings
+	}
+	return okReply(check.requestID, check.result)
 }
 
 // sent runs method, an object.create or object.update with params, and finish, what the result
