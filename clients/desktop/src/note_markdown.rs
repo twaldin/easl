@@ -28,7 +28,13 @@ pub(super) enum DiagramState {
 struct MathRun {
     at: Range<usize>,
     display: bool,
-    formula: Arc<Formula>,
+    formula: Option<Arc<Formula>>,
+}
+
+impl MathRun {
+    fn inline_formula(&self) -> Option<&Arc<Formula>> {
+        self.formula.as_ref().filter(|_| self.at.len() <= MAX_ROW_BYTES)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -264,30 +270,24 @@ impl Document {
                     marker = Marker::default();
                 }
                 let source = fence.source.strip_suffix('\n').unwrap_or(&fence.source);
-                if !wrap_text(&mut rows, block.kind, inset, &mut marker, source, 0, &[], &[]) {
+                if !wrap_text(&mut rows, block.kind, inset, &mut marker, source, &[], &[]) {
                     truncated = true;
                     break;
                 }
                 continue;
             }
-            let mut start = 0;
-            let mut complete = true;
-            for run in block.math.iter().filter(|run| run.display && run.formula.width() + 12. <= f32::from(inset.room)) {
-                let text = block.text[start..run.at.start].trim_end();
-                if !text.is_empty() && !wrap_text(&mut rows, block.kind, inset, &mut marker, text, start, &block.math, &block.links)
-                    || !rows.push(block.kind, inset, marker, "".into(), Art::Display(run.formula.clone()))
-                {
-                    complete = false;
-                    break;
-                }
-                marker = Marker::default();
-                start = run.at.end;
-            }
-            let rest = &block.text[start..];
-            let text = if start == 0 { rest } else { rest.trim_start_matches(break_space) };
-            if !complete || (start == 0 || !text.is_empty())
-                && !wrap_text(&mut rows, block.kind, inset, &mut marker, text, start + rest.len() - text.len(), &block.math, &block.links)
+            let complete = if let [run] = block.math.as_slice()
+                && run.display
+                && block.kind == NoteKind::Prose
+                && block.links.is_empty()
+                && block.text.trim().len() == run.at.len()
+                && let Some(formula) = &run.formula
             {
+                rows.push(block.kind, inset, marker, "".into(), Art::Display(formula.clone()))
+            } else {
+                wrap_text(&mut rows, block.kind, inset, &mut marker, &block.text, &block.math, &block.links)
+            };
+            if !complete {
                 truncated = true;
                 break;
             }
@@ -508,9 +508,11 @@ fn math_blocks(blocks: Vec<Block>) -> Vec<Block> {
                     text.push_str(&decode(end, span.range.start));
                     let start = text.len();
                     text.push_str(&block.text[span.range.clone()]);
-                    if let Some(formula) = Formula::parse(span.latex, span.display) {
-                        block.math.push(MathRun { at: start..text.len(), display: span.display, formula: Arc::new(formula) });
-                    }
+                    block.math.push(MathRun {
+                        at: start..text.len(),
+                        display: span.display,
+                        formula: Formula::parse(span.latex, span.display).map(Arc::new),
+                    });
                     end = span.range.end;
                 }
                 text.push_str(&decode(end, block.text.len()));
@@ -527,41 +529,65 @@ fn math_blocks(blocks: Vec<Block>) -> Vec<Block> {
 
 fn wrap_text(
     rows: &mut Rows, kind: NoteKind, inset: Inset, marker: &mut Marker,
-    text: &str, mut base: usize, runs: &[MathRun], links: &[InlineLink],
+    text: &str, runs: &[MathRun], links: &[InlineLink],
 ) -> bool {
     let prose = kind != NoteKind::Code;
     let mut links = links.iter().peekable();
-    for line in text.split('\n') {
+    let mut runs_at_breaks = runs.iter().peekable();
+    // A physical newline inside a typeset formula is not a row break.
+    let breaks = text.match_indices('\n').map(|(at, _)| at).filter(|&at| {
+        while runs_at_breaks.peek().is_some_and(|run| run.at.end <= at) {
+            runs_at_breaks.next();
+        }
+        !runs_at_breaks.peek().is_some_and(|run| run.at.start < at && run.inline_formula().is_some())
+    });
+    let mut base = 0;
+    for line_end in breaks.chain(std::iter::once(text.len())) {
+        let line = &text[base..line_end];
         let ascii = line.is_ascii();
         let mut start = 0;
         loop {
+            let first = runs.partition_point(|run| run.at.end <= base + start);
+            if start != 0 && prose && runs.get(first).is_none_or(|run| run.at.start > base + start) {
+                let rest = &line[start..];
+                start += rest.grapheme_indices(true).find(|(_, cluster)| !cluster.chars().all(break_space))
+                    .map_or(rest.len(), |(at, _)| at);
+                if start == line.len() {
+                    break;
+                }
+            }
             let text = &line[start..];
             let start_at = base + start;
-            let first = runs.partition_point(|run| run.at.start < start_at);
             let mut next = first;
             let mut at = 0;
             let units = std::iter::from_fn(|| {
                 let position = start_at + at;
-                while runs.get(next).is_some_and(|run| run.at.start < position) {
+                while runs.get(next).is_some_and(|run| run.at.end <= position) {
                     next += 1;
                 }
                 let tail = text.get(at..).filter(|tail| !tail.is_empty())?;
-                let unit = if let Some(run) = runs.get(next).filter(|run| {
-                    run.at.start == position && inline(run, inset, start_at + text.len())
-                }) {
-                    (at, run.at.len(), run.formula.width().ceil() as usize, false)
-                } else if ascii {
-                    let byte = tail.as_bytes()[0];
-                    (at, 1, ascii_advance(byte, kind), byte.is_ascii_whitespace())
+                let run = runs.get(next).filter(|run| run.at.start <= position);
+                let unit = if let Some(run) = run
+                    && run.at.start == position
+                    && let Some(formula) = run.inline_formula()
+                {
+                    let width = (formula.width() as usize).min(usize::from(inset.room.max(1)));
+                    (at, run.at.len(), width, false)
                 } else {
-                    let cluster = tail.graphemes(true).next().unwrap();
-                    let first = cluster.as_bytes()[0];
-                    let width = if first.is_ascii() && !cluster.contains('\u{fe0f}') {
-                        ascii_advance(first, kind)
+                    let style = if run.is_some() { NoteKind::Code } else { kind };
+                    if ascii {
+                        let byte = tail.as_bytes()[0];
+                        (at, 1, ascii_advance(byte, style), run.is_none() && byte.is_ascii_whitespace())
                     } else {
-                        16
-                    };
-                    (at, cluster.len(), width, cluster.chars().all(break_space))
+                        let cluster = tail.graphemes(true).next().unwrap();
+                        let first = cluster.as_bytes()[0];
+                        let width = if first.is_ascii() && !cluster.contains('\u{fe0f}') {
+                            ascii_advance(first, style)
+                        } else {
+                            16
+                        };
+                        (at, cluster.len(), width, run.is_none() && cluster.chars().all(break_space))
+                    }
                 };
                 at += unit.1;
                 Some(unit)
@@ -570,8 +596,13 @@ fn wrap_text(
             if end > 0 || !cut {
                 let finish = start_at + end;
                 let inline: Vec<_> = runs[first..].iter().take_while(|run| run.at.start < finish)
-                    .filter(|run| inline(run, inset, finish))
-                    .map(|run| (run.at.start - start_at..run.at.end - start_at, run.formula.clone()))
+                    .map(|run| {
+                        let start = run.at.start.max(start_at);
+                        let end = run.at.end.min(finish);
+                        let formula = (start == run.at.start && end == run.at.end)
+                            .then(|| run.inline_formula().cloned()).flatten();
+                        (start - start_at..end - start_at, formula)
+                    })
                     .collect();
                 let art = if inline.is_empty() { Art::Text } else { Art::Inline(inline.into_boxed_slice()) };
                 if !rows.push_linked(kind, inset, *marker, text[..end].into(), art, row_links(&mut links, start_at, end)) {
@@ -581,31 +612,15 @@ fn wrap_text(
             if cut {
                 return false;
             }
+            *marker = Marker::default();
             if end == text.len() {
-                *marker = Marker::default();
                 break;
             }
             start += end;
-            if prose {
-                let rest = &line[start..];
-                let at = rest.grapheme_indices(true).find(|(_, cluster)| !cluster.chars().all(break_space))
-                    .map_or(rest.len(), |(at, _)| at);
-                start += at;
-                if start == line.len() {
-                    *marker = Marker::default();
-                    break;
-                }
-            }
-            *marker = Marker::default();
         }
-        base += line.len() + 1;
+        base = line_end + 1;
     }
     true
-}
-
-fn inline(run: &MathRun, inset: Inset, end: usize) -> bool {
-    !run.display && run.at.end <= end && run.at.len() <= MAX_ROW_BYTES
-        && run.formula.width() <= f32::from(inset.room)
 }
 
 fn bounded_prefix(text: &str, limit: usize) -> &str {
@@ -740,6 +755,8 @@ impl Inset {
     }
 }
 
+type InlinePart = (Range<usize>, Option<Arc<Formula>>);
+
 #[derive(Debug)]
 struct RowLink {
     label: Range<usize>,
@@ -776,7 +793,7 @@ fn row_links<'a>(
 #[derive(Debug)]
 enum Art {
     Text,
-    Inline(Box<[(Range<usize>, Arc<Formula>)]>),
+    Inline(Box<[InlinePart]>),
     Display(Arc<Formula>),
     Diagram(Arc<Diagram>),
     Diagnostic,
@@ -801,9 +818,10 @@ impl Rows {
             return false;
         }
         let height = match &art {
-            Art::Inline(parts) => parts.iter().map(|(_, formula)| formula.height())
+            Art::Inline(parts) => parts.iter().filter_map(|(_, formula)| formula.as_ref())
+                .map(|formula| formula.height() * formula.scale_to(inset.room))
                 .fold(PREVIEW_LINE as f32, f32::max),
-            Art::Display(formula) => formula.height() + 12.,
+            Art::Display(formula) => formula.height() * formula.scale_to(inset.room.saturating_sub(12)) + 12.,
             Art::Diagram(diagram) => diagram.height() + 4.,
             _ => PREVIEW_LINE as f32,
         };
@@ -859,10 +877,11 @@ impl Row {
         let content = div().ml(px(f32::from(left))).h_full();
         match &self.art {
             Art::Display(formula) => {
+                let scale = formula.scale_to(self.inset.room.saturating_sub(12));
                 return row.child(content.flex().items_center().justify_center().py(px(2.)).child(
                     div().flex().items_center().justify_center().w_full().h_full()
                         .border_1().border_color(rgb(HAIRLINE)).rounded(px(4.))
-                        .bg(rgb(PANEL)).child(formula.paint()),
+                        .bg(rgb(PANEL)).child(formula.paint(scale)),
                 ));
             }
             Art::Diagram(diagram) => {
@@ -923,11 +942,8 @@ impl Row {
                 }
                 end = link.label.end;
                 let label = SharedString::from(&self.text[link.label.clone()]);
-                let body = if parts.first().is_some_and(|(range, _)| range.start < end) {
-                    self.paint_inline(link.label.clone(), &mut parts)
-                } else {
-                    div().child(label.clone())
-                };
+                let body = parts.first().is_some_and(|(range, _)| range.start < end)
+                    .then(|| self.paint_inline(link.label.clone(), &mut parts));
                 content = content.child(paint_link(link, label, body, source.clone(), first_row || !link.continuation, cx));
             }
             if end < self.text.len() {
@@ -941,14 +957,19 @@ impl Row {
         }
     }
 
-    fn paint_inline(&self, range: Range<usize>, parts: &mut &[(Range<usize>, Arc<Formula>)]) -> Div {
+    fn paint_inline(&self, range: Range<usize>, parts: &mut &[InlinePart]) -> Div {
         let mut end = range.start;
         let mut content = div().flex_none().flex().items_center();
         while let Some(((part, formula), rest)) = parts.split_first().filter(|((part, _), _)| part.start < range.end) {
             if end < part.start {
                 content = content.child(div().flex_none().child(SharedString::from(&self.text[end..part.start])));
             }
-            content = content.child(formula.paint());
+            content = content.child(if let Some(formula) = formula {
+                formula.paint(formula.scale_to(self.inset.room))
+            } else {
+                div().flex_none().font_family(MONO).text_size(px(11.)).font_weight(FontWeight::NORMAL)
+                    .child(SharedString::from(&self.text[part.clone()]))
+            });
             end = part.end;
             *parts = rest;
         }
@@ -972,12 +993,12 @@ fn over_note(viewer: &Viewer, source: &str, at: Point<Pixels>, window: &Window) 
 fn paint_link(
     link: &RowLink,
     label: SharedString,
-    body: Div,
+    body: Option<Div>,
     source: SharedString,
     tab_stop: bool,
     cx: &Context<Viewer>,
 ) -> impl IntoElement {
-    div()
+    let item = div()
         .id(("note-link", link.label.start))
         .tab_index(0)
         .tab_stop(tab_stop)
@@ -987,8 +1008,9 @@ fn paint_link(
         .cursor_pointer()
         .text_color(rgb(ACCENT))
         .underline()
-        .focus_visible(|style| style.bg(rgb(HIGHLIGHT)))
-        .child(body)
+        .focus_visible(|style| style.bg(rgb(HIGHLIGHT)));
+    let item = if let Some(body) = body { item.child(body) } else { item.child(label) };
+    item
         .on_mouse_down(MouseButton::Left, cx.listener({
             let source = source.clone();
             move |viewer, event: &MouseDownEvent, window, cx| {
@@ -1089,20 +1111,63 @@ mod tests {
     #[test]
     fn math_uses_inline_and_display_space_without_changing_literal_or_broken_source() {
         let markdown = concat!(
-            "Euler $e^{i\\pi}+1=0$ and `$x^2$`.\n\n",
+            "Euler $e^{i\\pi}+1=0$ and $a\\$b$ and `$x^2$`.\n\n",
             "$$\n\\sum_{i=1}^{n} i=\\frac{n(n+1)}{2}\n$$\n\n",
             "```text\n$foo$ and $$bar$$ and \\$literal\\$\n```\n\n",
-            "Broken $\\notarealcommand{x}$ and escaped \\$x\\$ stay prose.",
+            "Broken $\\notarealcommand{x\\$y}$ and escaped \\$x\\$ stay prose.",
         );
         let rows = Document::new(markdown).wrap(640);
-        assert!(matches!(&rows[0].art, Art::Inline(parts) if parts.len() == 1));
+        assert!(matches!(&rows[0].art, Art::Inline(parts) if parts.len() == 2
+            && parts.iter().all(|(_, formula)| formula.is_some())
+            && &rows[0].text[parts[1].0.clone()] == r"$a\$b$"));
         let display = rows.iter().find(|row| matches!(row.art, Art::Display(_))).unwrap();
         assert!(display.slots.len() > 1);
         assert!(rows.iter().any(|row| row.text == "$foo$ and $$bar$$ and \\$literal\\$"
             && row.kind == NoteKind::Code));
-        assert_eq!(rows.last().unwrap().text.as_ref(),
-            "Broken $\\notarealcommand{x}$ and escaped $x$ stay prose.");
-        assert!(matches!(rows.last().unwrap().art, Art::Text));
+        let broken = rows.last().unwrap();
+        assert_eq!(broken.text.as_ref(), r"Broken $\notarealcommand{x\$y}$ and escaped $x$ stay prose.");
+        assert!(matches!(&broken.art, Art::Inline(parts) if parts.len() == 1
+            && parts[0].1.is_none()
+            && &broken.text[parts[0].0.clone()] == r"$\notarealcommand{x\$y}$"));
+    }
+
+    #[test]
+    fn only_a_standalone_display_formula_is_centered() {
+        let doc = Document::new("See $$E=mc^2$$ today.\n\n$$ x \\$ y $$  ");
+        for width in [32, 640] {
+            let rows = doc.wrap(width);
+            let (last, mixed) = rows.split_last().unwrap();
+            assert!(matches!(last.art, Art::Display(_)));
+            assert!(mixed.iter().all(|row| !matches!(row.art, Art::Display(_))));
+            assert!(mixed.iter().any(|row| matches!(&row.art, Art::Inline(parts)
+                if parts.len() == 1 && parts[0].1.is_some() && &row.text[parts[0].0.clone()] == "$$E=mc^2$$")));
+            if width == 640 {
+                assert_eq!(mixed[0].text.as_ref(), "See $$E=mc^2$$ today.");
+            }
+        }
+    }
+
+    #[test]
+    fn a_multiline_display_formula_inside_prose_keeps_the_surrounding_text_inline() {
+        let raw = "See $$x +\ny$$ today.";
+        let rows = Document::new(raw).wrap(640);
+        let [row] = rows.as_slice() else { panic!("{rows:?}") };
+        assert_eq!(row.text.as_ref(), raw);
+        assert!(matches!(&row.art, Art::Inline(parts) if parts.len() == 1 && parts[0].1.is_some()
+            && &row.text[parts[0].0.clone()] == "$$x +\ny$$"));
+    }
+
+    #[test]
+    fn over_limit_display_source_wraps_in_code_font_without_losing_spaces_or_escapes() {
+        let raw = format!(r"$$x{}\$y$$", "  ".repeat(1024));
+        let rows = Document::new(&raw).wrap(35);
+        let mut source = String::new();
+        for row in &rows {
+            let Art::Inline(parts) = &row.art else { panic!("not code source: {row:?}") };
+            let [(range, None)] = parts.as_ref() else { panic!("not code source: {row:?}") };
+            source.push_str(&row.text[range.clone()]);
+        }
+        assert_eq!(source, raw);
     }
 
     #[test]

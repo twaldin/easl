@@ -20,6 +20,7 @@ pub(super) fn spans(text: &str) -> Vec<Span<'_>> {
     for special in Specials::new(text) {
         let run = match special {
             Special::Dollars(run) if run.len() <= 2 => run,
+            Special::EscapedDollar(_) => continue,
             Special::LineBreak if opening.as_ref().is_some_and(|run| run.len() == 2) => continue,
             _ => {
                 opening = None;
@@ -184,19 +185,24 @@ impl Formula {
         (self.metrics.above + self.metrics.below).ceil()
     }
 
-    pub(super) fn paint(&self) -> Div {
+    pub(super) fn scale_to(&self, width: u16) -> f32 {
+        (f32::from(width.max(1)) / self.width()).min(1.)
+    }
+
+    pub(super) fn paint(&self, scale: f32) -> Div {
         let marks = self.marks.clone();
         let above = self.metrics.above;
-        div().w(px(self.width())).h(px(self.height())).flex_none().child(
+        div().w(px(self.width() * scale)).h(px(self.height() * scale)).flex_none().child(
             canvas(|_, _, _| (), move |bounds, (), window, cx| {
                 let regular = font(MATH_FONT);
                 let mut italic = regular.clone();
                 italic.style = FontStyle::Italic;
                 let ink = rgb(INK);
                 for mark in marks.iter() {
-                    let origin = bounds.origin + point(px(mark.x), px(above + mark.y));
+                    let origin = bounds.origin + point(px(mark.x * scale), px((above + mark.y) * scale));
                     match &mark.ink {
                         Ink::Glyph { text, size, variable } => {
+                            let size = *size * scale;
                             let run = TextRun {
                                 len: text.len(),
                                 font: if *variable { italic.clone() } else { regular.clone() },
@@ -205,11 +211,11 @@ impl Formula {
                                 underline: None,
                                 strikethrough: None,
                             };
-                            let line = window.text_system().shape_line(text.clone(), px(*size), &[run], None);
-                            let _ = line.paint(origin, px(glyph_height(*size)), TextAlign::Left, None, window, cx);
+                            let line = window.text_system().shape_line(text.clone(), px(size), &[run], None);
+                            let _ = line.paint(origin, px(glyph_height(size)), TextAlign::Left, None, window, cx);
                         }
                         Ink::Rule { width, height } => {
-                            window.paint_quad(fill(Bounds::new(origin, size(px(*width), px(*height))), ink));
+                            window.paint_quad(fill(Bounds::new(origin, size(px(width * scale), px(height * scale))), ink));
                         }
                     }
                 }
@@ -845,20 +851,23 @@ mod tests {
     }
 
     #[test]
-    fn display_recognizes_lines_but_not_across_code_or_escaped_dollars() {
+    fn display_recognizes_lines_and_escaped_dollars_but_not_code() {
         let latex = "\\begin{matrix}\n1 & 2 \\\\\n3 & 4\n\\end{matrix}";
         let raw = format!("$$\n{latex}\n$$");
         assert_eq!(recognized(&raw), [(raw.as_str(), latex, true)]);
         assert!(spans("$x\ny$").is_empty());
-        assert!(spans(r"$$x \$ y$$").is_empty());
+        let raw = r"$$x \$ y$$";
+        assert_eq!(recognized(raw), [(raw, r"x \$ y", true)]);
+        glyph(&Formula::parse(r"x \$ y", true).unwrap(), "$");
         assert!(spans("$$x `literal` y$$").is_empty());
     }
 
     #[test]
-    fn escaped_dollars_are_barriers_and_decoding_respects_slash_parity() {
-        let raw = r"\$x\$ \\$y$ $a\$b$ \\\$10";
-        assert_eq!(recognized(raw), [("$y$", "y", false)]);
-        assert_eq!(literal_dollars(raw, |_| {}), r"$x$ \\$y$ $a$b$ \\$10");
+    fn escaped_dollars_do_not_close_inline_math_and_prose_decoding_respects_slash_parity() {
+        assert_eq!(recognized(r"\$x\$ \\$y$ $a\$b$ \\\$10"),
+            [("$y$", "y", false), (r"$a\$b$", r"a\$b", false)]);
+        glyph(&Formula::parse(r"a\$b", false).unwrap(), "$");
+        assert_eq!(literal_dollars(r"\$x\$ and \\\$10", |_| {}), r"$x$ and \\$10");
         assert!(matches!(literal_dollars(r"\\$10", |_| {}), Cow::Borrowed(_)));
     }
 
