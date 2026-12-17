@@ -2052,6 +2052,18 @@ impl Composition {
         self.commit(input, None, &text)
     }
 
+    /// Keeps the composition if the field cannot accept it.
+    pub fn try_accept(&mut self, apply: impl FnOnce(Option<Kept>, &str) -> bool) -> bool {
+        if !self.text.is_empty()
+            && !self.text.chars().any(char::is_control)
+            && !apply(self.held(), &self.text)
+        {
+            return false;
+        }
+        self.unmark();
+        true
+    }
+
     /// Text the platform commits to `input` over `range` of [`Self::visible`], in UTF-16 units, or
     /// else over what an input method composed, in place of what it replaces, or over what is
     /// selected. Over some of what it composed, or next to it, all of it commits, with `text` over
@@ -2064,6 +2076,50 @@ impl Composition {
     /// over a range that the platform names deletes that range. Typing what is selected over it
     /// still goes past it.
     pub fn commit(&mut self, input: &TextInput, range: Option<Range<usize>>, text: &str) -> Commit {
+        let Some((target, text)) = self.prepare_commit(input, range, text) else {
+            return Commit::Kept(self.unmark());
+        };
+        let target = target.map(|range| Kept {
+            places: if self.covers_mark(&range) { self.places.take() } else { None },
+            range,
+        });
+        self.unmark();
+        Commit::Type(target, text.into_owned())
+    }
+
+    /// Commits platform text only if the field accepts it, leaving the mark intact on refusal.
+    /// None means refused; otherwise reports whether the field needs to redraw.
+    pub fn try_commit(
+        &mut self,
+        input: &mut TextInput,
+        range: Option<Range<usize>>,
+        text: &str,
+        apply: impl FnOnce(&mut TextInput, Option<Kept>, &str) -> bool,
+    ) -> Option<bool> {
+        let Some((target, text)) = self.prepare_commit(input, range, text) else {
+            return Some(self.unmark());
+        };
+        let target = target.map(|range| Kept {
+            places: if self.covers_mark(&range) { self.places.clone() } else { None },
+            range,
+        });
+        if !apply(input, target, &text) {
+            return None;
+        }
+        self.unmark();
+        Some(true)
+    }
+
+    fn covers_mark(&self, range: &Range<usize>) -> bool {
+        range.start <= self.at.start && self.at.end <= range.end
+    }
+
+    fn prepare_commit<'a>(
+        &self,
+        input: &TextInput,
+        range: Option<Range<usize>>,
+        text: &'a str,
+    ) -> Option<(Option<Range<usize>>, Cow<'a, str>)> {
         let composed = self.range(input);
         let cancel = cancels(range.as_ref(), text)
             || (text.is_empty()
@@ -2088,32 +2144,19 @@ impl Composition {
                 .concat();
                 let inside = composed.start <= range.start && range.end <= composed.end;
                 let target = (!(self.selected && inside)).then(|| self.field_range(input, whole));
-                (target, text)
+                (target, Cow::Owned(text))
             }
-            (Some(range), _) => (
-                Some(self.field_range(input, range.clone())),
-                text.to_owned(),
-            ),
+            (Some(range), _) => (Some(self.field_range(input, range.clone())), Cow::Borrowed(text)),
             // What is composed goes in place of what it replaces: what is selected, unless the
             // platform named it a range of its own.
-            (None, Some(_)) if !self.selected => (Some(self.at.clone()), text.to_owned()),
-            (None, _) => (None, text.to_owned()),
+            (None, Some(_)) if !self.selected => (Some(self.at.clone()), Cow::Borrowed(text)),
+            (None, _) => (None, Cow::Borrowed(text)),
         };
-        // Over what it composed, the bytes that that replaces, as an answer under it kept them,
-        // and the bytes that it goes over besides.
-        let places = self.places.take();
-        let target = target.map(|range| Kept {
-            places: places.filter(|_| range.start <= self.at.start && self.at.end <= range.end),
-            range,
-        });
-        let unmarked = self.unmark();
-        let nothing = target
-            .as_ref()
-            .map_or_else(|| input.selection().is_empty(), |at| at.range.is_empty());
+        let nothing = target.as_ref().map_or_else(|| input.selection().is_empty(), Range::is_empty);
         if cancel || text.chars().any(char::is_control) || (nothing && text.is_empty()) {
-            return Commit::Kept(unmarked);
+            return None;
         }
-        Commit::Type(target, text)
+        Some((target, text))
     }
 
     /// `range` of [`Self::visible`], in UTF-16 units, as bytes of `input`, kept out of the inside

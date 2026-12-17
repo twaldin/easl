@@ -169,6 +169,7 @@ fn main() -> ExitCode {
     gpui_platform::application().run(move |cx: &mut App| {
         // Grayscale like macOS: subpixel text fringes light ink on the near-black board with color.
         cx.set_text_rendering_mode(TextRenderingMode::Grayscale);
+        viewer::set_view_menu(cx, false);
         let bounds = Bounds::centered(None, size(px(960.), px(660.)), cx);
         let window = match cx.open_window(
             WindowOptions {

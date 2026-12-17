@@ -1104,7 +1104,10 @@ impl NoteEditor {
 impl Viewer {
     /// The field that has the keys, if one does, and what an input method composes in it.
     fn typing_field(&self) -> Option<(&TextInput, &Composition)> {
-        if let Some(sheet) = &self.connection.sheet {
+        if let Some(dialog) = self.browsers.dialog() {
+            let prompt = dialog.prompt()?;
+            Some((&prompt.input, &prompt.composition))
+        } else if let Some(sheet) = &self.connection.sheet {
             sheet.input()
         } else if let Some(editor) = &self.editor {
             Some((editor.active(), &editor.composition))
@@ -1129,7 +1132,9 @@ impl Viewer {
     /// The input method stopped composing in a dialog's field, or in an answer's note: what it
     /// composed stays if `accept`, or else goes. Returns whether what shows changed.
     fn uncompose(&mut self, accept: bool) -> bool {
-        if let Some(sheet) = &mut self.connection.sheet {
+        if let Some(dialog) = self.browsers.dialog_mut() {
+            dialog.prompt_mut().is_some_and(|prompt| prompt.uncompose(accept))
+        } else if let Some(sheet) = &mut self.connection.sheet {
             sheet.uncompose(accept)
         } else if self.switcher.is_some() {
             self.switcher_uncompose(accept)
@@ -1148,7 +1153,9 @@ impl Viewer {
 
 impl EntityInputHandler for Viewer {
     fn accepts_text_input(&self, _: &mut Window, _: &mut Context<Self>) -> bool {
-        if let Some(sheet) = &self.connection.sheet {
+        if let Some(dialog) = self.browsers.dialog() {
+            dialog.prompt().is_some()
+        } else if let Some(sheet) = &self.connection.sheet {
             sheet.input().is_some()
         } else if let Some(editor) = &self.editor {
             editor.whole && !self.edits.saving()
@@ -1205,15 +1212,17 @@ impl EntityInputHandler for Viewer {
         composition.range(input)
     }
 
-    /// AppKit's `unmarkText` accepts what is composed, which goes into the field; elsewhere the
-    /// platform's input method cancels it.
+    /// AppKit accepts marked text when unmarking; other platforms cancel it outside page prompts.
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         let saving = self.edits.saving();
         let accept = cfg!(target_os = "macos");
-        let changed = match self.editor.as_mut() {
-            Some(editor) if accept && !saving && editor.whole => editor.accept(),
-            Some(editor) => editor.unmark(),
-            None => self.uncompose(accept),
+        let changed = if self.browsers.dialog().is_some() {
+            // X11 can unmark before dispatching the OK click.
+            self.uncompose(true)
+        } else if let Some(editor) = self.editor.as_mut() {
+            if accept && !saving && editor.whole { editor.accept() } else { editor.unmark() }
+        } else {
+            self.uncompose(accept)
         };
         if changed {
             cx.notify();
@@ -1230,7 +1239,11 @@ impl EntityInputHandler for Viewer {
         cx: &mut Context<Self>,
     ) {
         let modifiers = window.modifiers();
-        let changed = if let Some(editor) = &mut self.editor {
+        let changed = if let Some(dialog) = self.browsers.dialog_mut() {
+            dialog.prompt_mut().is_some_and(|prompt| {
+                if text_input::chorded(modifiers) { prompt.uncompose(false) } else { prompt.commit(range, text) }
+            })
+        } else if let Some(editor) = &mut self.editor {
             !self.edits.saving() && editor.whole && editor.commit(range, text, modifiers)
         } else if text_input::chorded(modifiers) {
             // What a dead key composed goes, as the editor's does, and the field keeps what it
@@ -1263,7 +1276,11 @@ impl EntityInputHandler for Viewer {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let changed = if let Some(editor) = self.editor.as_mut() {
+        let changed = if let Some(dialog) = self.browsers.dialog_mut() {
+            dialog.prompt_mut().is_some_and(|prompt| prompt.composition.mark(
+                &prompt.input, range, text, selected, cfg!(target_os = "macos"),
+            ))
+        } else if let Some(editor) = self.editor.as_mut() {
             !self.edits.saving() && editor.whole && editor.mark(range, text, selected)
         } else if let Some(sheet) = &mut self.connection.sheet {
             sheet.compose(range, text, selected)
