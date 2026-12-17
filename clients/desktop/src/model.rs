@@ -2951,6 +2951,7 @@ impl Scene {
 pub struct Camera {
     pub offset: [f64; 2],
     scale: f64,
+    expanded_zoom: bool,
 }
 
 impl Default for Camera {
@@ -2958,6 +2959,7 @@ impl Default for Camera {
         Self {
             offset: [0.0, 0.0],
             scale: 1.0,
+            expanded_zoom: false,
         }
     }
 }
@@ -2968,12 +2970,23 @@ impl Camera {
     pub fn zoom(&self) -> f64 {
         self.scale
     }
+    pub fn expanded_zoom(&self) -> bool {
+        self.expanded_zoom
+    }
+
+    pub fn set_expanded_zoom(&mut self, enabled: bool, anchor: [f64; 2]) {
+        self.expanded_zoom = enabled;
+        if !enabled && self.scale > 1.0 {
+            self.zoom_to(1.0, anchor);
+        }
+    }
+
 
     pub fn zoom_to(&mut self, scale: f64, anchor: [f64; 2]) {
         if !scale.is_finite() || scale <= 0.0 {
             return;
         }
-        let scale = scale.min(1.0);
+        let scale = scale.min(if self.expanded_zoom { 4.0 } else { 1.0 });
         if scale == self.scale {
             return;
         }
@@ -3057,6 +3070,31 @@ where
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn zoom_above_one_hundred_requires_opt_in_and_disabling_preserves_viewport_center() {
+        let mut camera = Camera::default();
+        assert!(!camera.expanded_zoom());
+        let anchor = [352., 88.];
+        camera.pan([-40., 12.]);
+        let world = camera.world(anchor);
+        camera.zoom_to(3., anchor);
+        assert_eq!(camera.zoom(), 1.);
+        assert_eq!(camera.world(anchor), world);
+
+        camera.set_expanded_zoom(true, anchor);
+        camera.zoom_to(3., anchor);
+        assert_eq!(camera.zoom(), 3.);
+        camera.zoom_to(8., anchor);
+        assert_eq!(camera.zoom(), 4.);
+        assert_eq!(camera.world(anchor), world);
+
+        camera.set_expanded_zoom(false, anchor);
+        assert_eq!(camera.zoom(), 1.);
+        assert_eq!(camera.world(anchor), world);
+        camera.zoom_to(8., anchor);
+        assert_eq!(camera.zoom(), 1.);
+    }
 
     #[test]
     fn terminal_host_keeps_an_invalid_destination_distinct_from_a_local_tile() {

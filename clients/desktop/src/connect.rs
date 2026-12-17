@@ -805,7 +805,7 @@ impl Connect {
     }
 }
 
-fn button(label: &'static str, focused: bool, selected: bool) -> Div {
+pub(super) fn button(label: &'static str, focused: bool, selected: bool) -> Div {
     div()
         .flex_none()
         .h(px(32.))

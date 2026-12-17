@@ -15,6 +15,8 @@ use crate::{Launch, Source};
 use x11rb::errors::ConnectionError;
 #[path = "canvas_edit.rs"]
 mod canvas_edit;
+#[path = "browser_dialog.rs"]
+mod browser_dialog;
 #[path = "browser_tiles.rs"]
 mod browser_tiles;
 #[path = "changes_tiles.rs"]
@@ -64,8 +66,18 @@ use note_tiles::{Layout as NoteLayout, NoteTiles};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 use switcher::Switcher;
 use terminal_view::Terminals;
+
+gpui::actions!(viewer, [ToggleZoomLimit]);
+
+pub(crate) fn set_view_menu(cx: &App, enabled: bool) {
+    cx.set_menus([
+        gpui::Menu::new("Easl").items([gpui::MenuItem::os_submenu("Services", gpui::SystemMenuType::Services)]),
+        gpui::Menu::new("View").items([gpui::MenuItem::action("Allow Zoom >100%", ToggleZoomLimit).checked(enabled)]),
+    ]);
+}
 
 const FOOTER: f64 = 44.;
 const DRAWER_WIDTH: f64 = 300.;
@@ -145,6 +157,7 @@ pub(crate) struct Viewer {
     drag: Option<Drag>,
     edits: Edits,
     zoom_scroll: f64,
+    zoom_clamp: Option<(Instant, f64)>,
     ink: InkTiles<Arc<RenderImage>>,
     /// How many scenes the viewer has shown: the ink's tiles are each scene's own.
     generation: u64,
@@ -271,6 +284,7 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
             drag: None,
             edits: Edits::default(),
             zoom_scroll: 0.,
+            zoom_clamp: None,
             ink: InkTiles::default(),
             generation: 0,
             _activation: activation,
@@ -2133,7 +2147,9 @@ impl Viewer {
             .zip(self.scene.as_ref())
             .and_then(|(find, old)| Some(find.current(old)?.id.clone()));
         if self.scene.is_none() {
+            let enabled = self.camera.expanded_zoom();
             self.camera = Self::arriving_camera(&mut self.cameras, &scene, viewport);
+            self.camera.set_expanded_zoom(enabled, center(viewport));
         }
         let scene = self.scene.insert(scene);
         if let Some(find) = &mut self.find {
@@ -2410,7 +2426,8 @@ impl Viewer {
         cx: &mut Context<Self>,
     ) {
         let Some(held) = self.held(event) else {
-            if self.editor.is_some()
+            if self.browsers.dialog().is_some()
+                || self.editor.is_some()
                 || self.connection.sheet.is_some()
                 || self.find.is_some()
                 || self.switcher.is_some()
@@ -2422,6 +2439,11 @@ impl Viewer {
             }
             return;
         };
+        if self.browsers.dialog().is_some() {
+            let held = self.answering.held(&event.keystroke, held);
+            self.browser_dialog_key(&typed_key(event), held, window, cx);
+            return;
+        }
         if self.terminal_key(event, held, cx) {
             return;
         }
@@ -2566,13 +2588,14 @@ impl Viewer {
         .absolute()
     }
 
-    fn dialogs(&self) -> [bool; 5] {
+    fn dialogs(&self) -> [bool; 6] {
         [
             self.switcher.is_some(),
             self.find.is_some(),
             self.inspector.is_some(),
             self.editor.is_some(),
             self.connection.sheet.is_some(),
+            self.browsers.dialog().is_some(),
         ]
     }
 
@@ -2750,6 +2773,13 @@ impl Viewer {
             }
             return;
         }
+        let key = &event.keystroke;
+        let zoom_in = !key.modifiers.control && !key.modifiers.alt && !key.modifiers.platform
+            && (key.key == "=" || key.key == "+" || key.key_char.as_deref() == Some("+"));
+        if zoom_in || shortcut(key) == Some("-") {
+            self.zoom_by(if zoom_in { 1.25 } else { 0.8 }, center(self.viewport(window)), cx);
+            return;
+        }
         let Some(key) = shortcut(&event.keystroke) else {
             return;
         };
@@ -2787,7 +2817,7 @@ impl Viewer {
         let viewport = self.viewport(window);
         match key {
             "a" if self.drawer && !repeats => self.begin_answer(),
-            key @ ("1" | "2" | "3" | "4") => {
+            key @ ("1" | "2" | "3" | "4") if self.zoom_clamp.is_none() => {
                 self.camera.zoom_to(
                     Camera::ZOOM_PRESETS[usize::from(key.as_bytes()[0] - b'1')],
                     center(viewport),
@@ -3189,6 +3219,43 @@ impl Viewer {
     fn fit_board(&mut self, viewport: Frame) {
         if let Some(scene) = &self.scene {
             Self::fit_camera(&mut self.camera, scene, viewport);
+        }
+    }
+
+    fn toggle_zoom_limit(&mut self, _: &ToggleZoomLimit, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialogs().into_iter().any(|open| open) {
+            return;
+        }
+        if self.zoom_clamp.take().is_none() {
+            let enabled = !self.camera.expanded_zoom();
+            if !enabled && self.camera.zoom() > 1. {
+                self.zoom_clamp = Some((Instant::now(), self.camera.zoom()));
+            } else {
+                self.set_expanded_zoom(enabled, center(self.viewport(window)), cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn set_expanded_zoom(&mut self, enabled: bool, anchor: [f64; 2], cx: &App) {
+        self.camera.set_expanded_zoom(enabled, anchor);
+        if !enabled {
+            for camera in self.cameras.values_mut() {
+                camera.set_expanded_zoom(false, anchor);
+            }
+        }
+        set_view_menu(cx, enabled);
+    }
+
+    fn zoom_by(&mut self, factor: f64, anchor: [f64; 2], cx: &mut Context<Self>) {
+        if self.zoom_clamp.is_some() {
+            return;
+        }
+        let zoom = self.camera.zoom();
+        let min = zoom.min(Camera::ZOOM_PRESETS[0]);
+        self.camera.zoom_to((zoom * factor).max(min), anchor);
+        if self.camera.zoom() != zoom {
+            cx.notify();
         }
     }
 
@@ -3646,6 +3713,16 @@ impl Render for Viewer {
         self.read_editor(cx);
         let (label, status_color) = self.availability.badge(self.scene.as_ref());
         let viewport = self.viewport(window);
+        if let Some((started, from)) = self.zoom_clamp {
+            let remaining = 1. - started.elapsed().as_secs_f64() / 0.14;
+            if remaining <= 0. || self.camera.zoom() <= 1. {
+                self.zoom_clamp = None;
+                self.set_expanded_zoom(false, center(viewport), cx);
+            } else {
+                self.camera.zoom_to(1. + (from - 1.) * remaining.powi(3), center(viewport));
+                window.request_animation_frame();
+            }
+        }
         let scale = window.scale_factor();
         self.sync_terminals(viewport, window, cx);
         self.sync_previews(window);
@@ -3730,6 +3807,7 @@ impl Render for Viewer {
             .font_family(".SystemUIFont")
             .text_color(rgb(INK))
             .track_focus(&self.keyboard)
+            .on_action(cx.listener(Self::toggle_zoom_limit))
             .on_key_down(cx.listener(Self::key_down))
             .on_key_up(cx.listener(|viewer, event: &gpui::KeyUpEvent, window, _| {
                 viewer.browser_key_up(&event.keystroke, window);
@@ -3780,6 +3858,16 @@ impl Render for Viewer {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::release_drag))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::release_drag))
             .on_mouse_move(cx.listener(Self::move_drag))
+            .on_pinch(cx.listener(|viewer, event: &gpui::PinchEvent, window, cx| {
+                let anchor = xy(event.position);
+                if event.delta != 0. && event.phase != gpui::TouchPhase::Cancelled
+                    && viewer.viewport(window).contains(anchor)
+                    && !viewer.dialogs().into_iter().any(|open| open)
+                    && !viewer.drag.as_ref().is_some_and(Drag::canvas)
+                {
+                    viewer.zoom_by(1. + f64::from(event.delta), anchor, cx);
+                }
+            }))
             .on_scroll(cx.listener(|viewer, event: &gpui::ScrollEvent, window, cx| {
                 if viewer.dialogs().into_iter().any(|open| open)
                     || viewer.drag.as_ref().is_some_and(Drag::canvas)
@@ -3804,6 +3892,10 @@ impl Render for Viewer {
                         viewer.camera.pan(delta);
                         cx.notify();
                     }
+                    return;
+                }
+                if viewer.camera.expanded_zoom() {
+                    viewer.zoom_by(f64::exp2(delta[1] / 96.), anchor, cx);
                     return;
                 }
                 use gpui::TouchPhase::*;
@@ -3846,7 +3938,22 @@ impl Render for Viewer {
                     .border_color(rgb(HAIRLINE))
                     .px_3()
                     .pt_1()
-                    .child(status)
+                    .child(
+                        div().flex().items_center().gap_3()
+                            .child(status.flex_1().min_w_0())
+                            .child(
+                                div().flex_none().px_1().rounded(px(4.)).text_size(px(11.))
+                                    .text_color(rgb(if self.camera.expanded_zoom() { ACCENT } else { MUTED }))
+                                    .hover(|label| label.bg(rgb(HIGHLIGHT)))
+                                    .cursor_pointer().child("Zoom >100%")
+                                    .on_mouse_down(MouseButton::Left, cx.listener(|viewer, event: &MouseDownEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        if event.click_count == 1 {
+                                            viewer.toggle_zoom_limit(&ToggleZoomLimit, window, cx);
+                                        }
+                                    })),
+                            ),
+                    )
                     .child(
                         div()
                             .truncate()
@@ -3865,7 +3972,8 @@ impl Render for Viewer {
             .children(self.find.as_ref().zip(self.scene.as_ref()).map(|(find, scene)| find.render(scene, cx)))
             .children(self.switcher.as_ref().map(|switcher| switcher.render(self.active_board(), cx)))
             .children(self.note_editor(cx))
-            .children(self.connection.sheet.as_ref().map(|sheet| sheet.render(cx)));
+            .children(self.connection.sheet.as_ref().map(|sheet| sheet.render(cx)))
+            .children(self.browsers.dialog().map(|dialog| dialog.render(cx)));
         #[cfg(target_os = "linux")]
         let root = root.child(Self::follow_clicks(cx));
         root

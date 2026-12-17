@@ -88,6 +88,7 @@ impl Retry {
 struct ScrollGesture {
     device: (ScrollSource, bool),
     wheel_tick: Option<Instant>,
+    started: bool,
     route: Option<ScrollRoute>,
 }
 
@@ -107,6 +108,7 @@ impl ScrollGesture {
             *active = Some(Self {
                 device,
                 wheel_tick: (phase == TouchPhase::Moved).then_some(now),
+                started: phase == TouchPhase::Started,
                 route: None,
             });
         } else if let Some(gesture) = active {
@@ -119,11 +121,21 @@ impl ScrollGesture {
         }
         fresh
     }
+
+    fn handoff(&mut self, ticket: u64, gesture: u64) -> Option<[f64; 2]> {
+        let Some(ScrollRoute::Browser(wheel)) = &self.route else {
+            return None;
+        };
+        let (pan, shift) = wheel.handoff(ticket, gesture)?;
+        self.route = Some(ScrollRoute::BrowserHandoff { shift });
+        Some(pan)
+    }
 }
 
 enum ScrollRoute {
     Canvas,
     Browser(super::browser_tiles::Wheel),
+    BrowserHandoff { shift: bool },
     Code { id: String, rev: u64, layout: CodeLayout },
     Changes { id: String, rev: u64, layout: CodeLayout },
     Note { id: String, rev: u64 },
@@ -198,7 +210,7 @@ impl Terminals {
         self.failed.clear();
         self.retry_wake = None;
         self.reveal = None;
-        self.scroll = None;
+        self.cancel_scroll();
         for (id, attached) in self.attached.drain() {
             attached.session.stop();
             self.retiring.push((id, attached.session));
@@ -271,6 +283,9 @@ impl Terminals {
         } else {
             self.failed.get(id).map(|failure| Card::Unavailable(&failure.reason))
         }
+    }
+    pub(super) fn cancel_scroll(&mut self) {
+        self.scroll = None;
     }
 }
 
@@ -590,6 +605,15 @@ impl Viewer {
         true
     }
 
+    pub(super) fn browser_scroll_unhandled(&mut self, ticket: u64, gesture: u64, cx: &mut Context<Self>) {
+        if let Some(pan) = self.terminals.scroll.as_mut().and_then(|g| g.handoff(ticket, gesture))
+            && pan != [0., 0.]
+        {
+            self.camera.pan(pan);
+            cx.notify();
+        }
+    }
+
     pub(super) fn content_scroll(
         &mut self,
         event: &ScrollEvent,
@@ -623,6 +647,14 @@ impl Viewer {
                 ScrollRoute::Canvas => return false,
                 ScrollRoute::Browser(wheel) => {
                     self.browsers.wheel(wheel, event);
+                    return true;
+                }
+                ScrollRoute::BrowserHandoff { shift } => {
+                    let pan = super::Browsers::pan_delta(event.delta, *shift);
+                    if pan != [0., 0.] {
+                        self.camera.pan(pan);
+                        cx.notify();
+                    }
                     return true;
                 }
                 ScrollRoute::Code { id, rev, layout } => {
@@ -666,17 +698,18 @@ impl Viewer {
         if !viewport.contains(position) {
             return true;
         }
-        if !zooming && self.tool != super::Tool::Move && !self.space_down
-            && let Some(target) = self.browser_at(position, false)
-        {
-            let mut wheel = target.wheel(position);
-            self.browsers.wheel(&mut wheel, event);
-            self.terminals.scroll.as_mut().unwrap().route = Some(ScrollRoute::Browser(wheel));
-            return true;
-        }
         let [dx, vertical] = xy(delta);
         if dx == 0. && vertical == 0. {
             return false;
+        }
+        if !zooming && self.tool != super::Tool::Move && !self.space_down
+            && let Some(target) = self.browser_at(position, false)
+        {
+            let started = self.terminals.scroll.as_ref().unwrap().started;
+            let mut wheel = self.browsers.begin_wheel(target, event, started);
+            self.browsers.wheel(&mut wheel, event);
+            self.terminals.scroll.as_mut().unwrap().route = Some(ScrollRoute::Browser(wheel));
+            return true;
         }
         let mut route = ScrollRoute::Canvas;
         let content_first = !zooming && self.tool != super::Tool::Move
@@ -1102,6 +1135,33 @@ mod tests {
         let restart = input + SCROLL_GAP * 8;
         assert!(ScrollGesture::observe(&mut gesture, device, TouchPhase::Started, restart));
         assert!(gesture.as_ref().unwrap().route.is_none());
+    }
+
+    #[test]
+    fn browser_handoff_matches_the_active_stream_and_gesture_and_keeps_momentum() {
+        use super::super::browser_tiles::Wheel;
+
+        let device = (ScrollSource::Pointer, true);
+        let now = Instant::now();
+        let mut active = None;
+        ScrollGesture::observe(&mut active, device, TouchPhase::Started, now);
+        let original = active.as_mut().unwrap();
+        original.route = Some(ScrollRoute::Browser(Wheel::new(5, [0.; 2], Some(13), false, true)));
+        assert!(original.handoff(4, 13).is_none());
+        assert!(original.handoff(5, 12).is_none());
+        assert!(original.handoff(5, 13).is_some());
+        for (i, phase) in [TouchPhase::Ended, TouchPhase::Moved, TouchPhase::Moved].into_iter().enumerate() {
+            let now = now + SCROLL_GAP * (i as u32 + 1);
+            assert!(!ScrollGesture::observe(&mut active, device, phase, now));
+            let original = active.as_mut().unwrap();
+            assert!(matches!(original.route, Some(ScrollRoute::BrowserHandoff { .. })));
+            assert!(original.handoff(5, 13).is_none(), "duplicate reply reapplies the pan");
+        }
+        ScrollGesture::observe(&mut active, device, TouchPhase::Started, now + SCROLL_GAP * 4);
+        let next = active.as_mut().unwrap();
+        next.route = Some(ScrollRoute::Browser(Wheel::new(5, [0.; 2], Some(14), false, true)));
+        assert!(next.handoff(5, 13).is_none());
+        assert!(next.handoff(5, 14).is_some());
     }
 
     #[test]

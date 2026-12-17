@@ -14471,38 +14471,52 @@ def browser_png(seq):
 
 
 @contextmanager
-def browser_drawer(endpoint, board, ids):
+def browser_drawer(endpoint, board, ids, *, handoff_tile=None):
     schema = (Path(__file__).resolve().parents[3] / "schema/easl-api.json").read_bytes()
     size = dict(zip("wh", BROWSER_SIZE))
     pngs = [browser_png(seq) for seq in range(1, 6)]
-    streams, trace, failures = {}, [], []
-    stopping = threading.Event()
+    streams, trace, failures, answers = {}, [], [], {}
+    stopping, write_lock = threading.Event(), threading.Lock()
     with socket.socket(socket.AF_UNIX) as client, client.makefile("rb") as wire:
         def send(message):
-            client.sendall(json.dumps(message).encode() + b"\n")
+            with write_lock:
+                client.sendall(json.dumps(message).encode() + b"\n")
+
+        def push(event, stream, **data):
+            send(dict(event=event, board=board, data=dict(stream=stream, **data)))
+
+        def dialog(stream, id, kind, answer, *, origin="https://example.test", message, **data):
+            if answer is not None:
+                answers[stream, id] = dict(stream=stream, dialog=id, **answer)
+            push("surface.dialog", stream, dialog=id, kind=kind, origin=origin, message=message, **data)
 
         def draw(stream, state):
             require(state.sent < len(pngs), f"{stream}: more scroll frames than expected")
             data = pngs[state.sent]
             state.sent += 1
-            send(dict(event="surface.frame", board=board, data=dict(
-                stream=stream, seq=state.sent, input=state.input, size=size, scale=1,
-                format="png", data=data, width=size["w"], height=size["h"], back=False,
-                forward=False, loading=False)))
+            push("surface.frame", stream, seq=state.sent, input=state.input, size=size, scale=1,
+                 format="png", data=data, width=size["w"], height=size["h"], back=False,
+                 forward=False, loading=False)
 
         def serve():
             try:
                 for line in wire:
                     req = json.loads(line)
                     method, params = req["method"], req["params"]
-                    result, repaint = {}, False
+                    result, repaint, unhandled = {}, False, None
                     if method == "surface.stream":
                         require(params["id"] in ids, f"unexpected tile stream: {params}")
                         require(0 < params.get("scale", 1) <= 2, f"unbounded stream scale: {params}")
-                        require("surface.frame" in req["surfaceEvents"], f"no private frame subscription: {req}")
+                        events = set(req["surfaceEvents"])
+                        require({"surface.frame", "surface.dialog", "surface.scrollUnhandled"} <= events,
+                                f"missing private browser subscriptions: {req}")
                         stream = f"str_{len(streams) + 1}"
-                        state = streams[stream] = SimpleNamespace(sent=0, ack=-1, input=0, scrolls=0, stopped=False)
-                        result = dict(stream=stream, size=size, scale=1, scrollGestures=True)
+                        state = streams[stream] = SimpleNamespace(
+                            sent=0, ack=-1, input=0, scrolls=0, wheels=0, first_gesture=None,
+                            handoff=params["id"] == handoff_tile, stopped=False)
+                        result = dict(stream=stream, size=size, scale=1)
+                        if handoff_tile is not None:
+                            result["scrollGestures"] = True
                     else:
                         stream = params["stream"]
                         state = streams[stream]
@@ -14517,9 +14531,28 @@ def browser_drawer(endpoint, board, ids):
                                 seq = event["seq"]
                                 require(isinstance(seq, int) and seq > state.input, f"out of order input: {event}")
                                 state.input = seq
-                                state.scrolls += event["kind"] == "scroll"
+                                if event["kind"] != "scroll":
+                                    continue
+                                state.wheels += 1
+                                if state.handoff:
+                                    if state.wheels == 1:
+                                        state.first_gesture = event["gesture"]
+                                    elif state.wheels == 3:
+                                        unhandled = state.first_gesture
+                                    elif state.wheels == 4:
+                                        unhandled = (1 << 53) - 1
+                                    elif state.wheels == 5:
+                                        unhandled = event["gesture"]
+                                        continue
+                                    elif state.wheels > 5:
+                                        raise AssertionError(f"wheel burst leaked back to the page: {event}")
+                                state.scrolls += 1
                             result = dict(accepted=len(params["events"]))
                             repaint = state.scrolls > 0 and state.ack == state.sent
+                        elif method == "surface.answer":
+                            answer = answers.pop((stream, params["dialog"]), None)
+                            require(answer is not None and params == answer,
+                                    f"unexpected dialog answer: got {params}, want {answer}")
                         elif method == "surface.stop":
                             state.stopped = True
                             result = dict(stopped=True)
@@ -14527,6 +14560,8 @@ def browser_drawer(endpoint, board, ids):
                             require(method == "surface.progress", f"unexpected drawer request: {req}")
                     trace.append((method, params, stream))
                     send(dict(id=req["id"], ok=True, result=result))
+                    if unhandled is not None:
+                        push("surface.scrollUnhandled", stream, gesture=unhandled)
                     if repaint:
                         if state.scrolls:
                             state.scrolls -= 1
@@ -14548,7 +14583,7 @@ def browser_drawer(endpoint, board, ids):
             version=json.loads(schema)["version"], schema=hashlib.sha256(schema).hexdigest()[:16],
             host=BROWSER_DRAWER["host"], identity=BROWSER_DRAWER["id"], boards=[board],
             serves=["browser.call", "surface.stream", "surface.ack", "surface.progress", "surface.input",
-                    "surface.stop"])))
+                    "surface.answer", "surface.stop"])))
         reply = json.loads(wire.readline())
         require(reply.get("id") == "attach" and reply.get("ok") is True, f"drawer attach failed: {reply}")
         client.settimeout(None)
@@ -14563,7 +14598,7 @@ def browser_drawer(endpoint, board, ids):
             with interrupts:
                 thread.start()
                 stack.callback(close)
-            yield seen
+            yield seen, dialog
         seen("surface.stop")
 
 
@@ -14579,7 +14614,8 @@ def browser_tile_pixels(image, rect, seq):
         require(max(rgb) - min(rgb) <= 4, f"frame {seq} fills its letterbox at row {row}: {rgb}")
     require(match(image.getpixel((x + w - 20, y + 8)), "header") and
             match(image.getpixel((x + w - 20, y - 4)), "background") and
-            match(image.getpixel((x - 4, y + 8)), "background"),
+            match(image.getpixel((x - 4, y + 8)), "background") and
+            match(image.getpixel((x + w + 3, y + 8)), "background"),
             f"frame {seq} moved the browser tile away from {rect}")
     return dict(seq=seq, rect=rect, png_pixels=samples)
 
@@ -14659,7 +14695,7 @@ def prove_browser_tiles(box, viewer, easld, receipt, save):
             detail = receipt["browser_tiles"][mode] = dict(
                 stalls_ge_50ms=0, response_ms={}, response_damage_events=0)
             started = time.monotonic()
-            with browser_drawer(endpoint, board, ids.values()) as seen, \
+            with browser_drawer(endpoint, board, ids.values(), handoff_tile=ids["main"]) as (seen, dialog), \
                     changes_proxy(proxy, endpoint, trace=trace) as (_, total_rpcs), \
                     box.child(f"browser-{mode}", viewer, *access, "--board", board, "--no-recent", env=env) as (proc, _):
                 window = Window(box, display, proc)
@@ -14668,6 +14704,7 @@ def prove_browser_tiles(box, viewer, easld, receipt, save):
                 inside, outside = (x + w // 2, y + 130), (x + w + 25, y + 130)
                 move = ("mousemove", "--window", window.id)
                 began = {}
+                dialog_area = (window.width // 2 - 170, 56, window.width // 2 + 170, 150)
 
                 def traffic(method):
                     return [req["params"] for req in trace if req["method"] == method]
@@ -14675,6 +14712,22 @@ def prove_browser_tiles(box, viewer, easld, receipt, save):
                 def look(label, area, seq):
                     frame(window, receipt, f"browser-{mode}-{label}",
                           lambda image: browser_tile_pixels(image, area, seq), started)
+
+                def dialog_pixels(image, visible):
+                    ink = bright_pixels(image, dialog_area)
+                    require((ink >= 40) == visible, f"expected dialog visible={visible}, got {ink} bright pixels")
+                    return dict(dialog_ink=ink)
+
+                def show_dialog(stream, label, kind, answer, **fields):
+                    browser_response(window, detail, label, dialog_area,
+                                     lambda: dialog(stream, label, kind, answer, **fields),
+                                     lambda image: require(bright_pixels(image, (0, 0, image.width, image.height)) >= 40,
+                                                           "no page dialog text"))
+                    frame(window, receipt, f"browser-{mode}-{label}",
+                          lambda image: dialog_pixels(image, True), time.monotonic())
+
+                def dialog_gone():
+                    until("dismissed browser dialog", proc, lambda: dialog_pixels(window.capture(), False))
 
                 def open_stream(tile):
                     def opened():
@@ -14755,8 +14808,12 @@ def prove_browser_tiles(box, viewer, easld, receipt, save):
 
                 detail["pointer"] = until("browser click and drag", proc, pointer)
                 time.sleep(SETTLE_S)
-                crop = (x - 4, y - 4, x + w, y + h)
+                crop = (x - 4, y - 4, x + w + 4, y + h)
                 window.xdo(*move, *inside)
+
+                def wheel(button):
+                    window.xdo("click", "--delay", 0, button)
+
                 for seq, (label, button) in enumerate((
                         ("vertical", 5), ("vertical-outside-same-gesture", 5),
                         ("horizontal", 7), ("horizontal-back", 6)), 2):
@@ -14765,10 +14822,13 @@ def prove_browser_tiles(box, viewer, easld, receipt, save):
                     elif seq == 4:
                         time.sleep(SETTLE_S)
                         window.xdo(*move, *inside)
-                    browser_response(window, detail, label, crop,
-                                     lambda: window.xdo("click", "--delay", 0, button),
-                                     lambda image: browser_tile_pixels(image, (4, 4, w, h), seq))
-                    detail["latest_acks"] = ack(main, seq)
+                    try:
+                        browser_response(window, detail, label, crop, lambda: wheel(button),
+                                         lambda image: browser_tile_pixels(image, (4, 4, w, h), seq))
+                        detail["latest_acks"] = ack(main, seq)
+                    except AssertionError:
+                        detail["wheel"] = [event for event in inputs() if event["kind"] == "scroll"]
+                        raise
 
                 wheels = [event for event in inputs() if event["kind"] == "scroll"]
                 require([(bool(event["dx"]), bool(event["dy"])) for event in wheels] ==
@@ -14776,10 +14836,50 @@ def prove_browser_tiles(box, viewer, easld, receipt, save):
                         f"wheel axes or gesture target changed: {wheels}")
                 require(wheels[0]["dy"] * wheels[1]["dy"] > 0 and wheels[2]["dx"] * wheels[3]["dx"] < 0,
                         f"wrong wheel directions: {wheels}")
+                gestures = [event.get("gesture") for event in wheels]
+                require(all(type(g) is int and g > 0 for g in gestures) and
+                        gestures[0] == gestures[1] != gestures[2] == gestures[3],
+                        f"wrong gesture identities across wheel bursts: {wheels}")
                 detail["wheel"] = wheels
                 started = time.monotonic()
                 look("wheeled", rect, 5)
                 detail["idle"] = browser_idle(window, total_rpcs)
+
+                pan = round(wheels[2]["dx"] * 16)
+                left = min(x, x + pan) - 4
+                handoff_crop = (left, y - 4, max(x, x + pan) + w + 4, y + h)
+                browser_response(window, detail, "board-handoff", handoff_crop, lambda: wheel(7),
+                                 lambda image: browser_tile_pixels(image, (x + pan - left, 4, w, h), 5))
+                browser_response(window, detail, "handoff-next-wheel", handoff_crop, lambda: wheel(6),
+                                 lambda image: browser_tile_pixels(image, (x - left, 4, w, h), 5))
+                quiet(proc)
+                after_handoff = [event for event in inputs() if event["kind"] == "scroll"]
+                require(len(after_handoff) == 5 and type(after_handoff[-1].get("gesture")) is int and
+                        after_handoff[-1]["gesture"] not in gestures,
+                        f"the page should receive only the first notch of the new burst: {after_handoff}")
+                detail["handoff"] = dict(event=after_handoff[-1], board_pan_px=pan, reverse_stayed_on_board=True)
+
+                expected_answers = []
+                for label, kind, answer, keys, fields in (
+                        ("alert-escape", "alert", dict(accept=True), ("Escape",), dict(origin="")),
+                        ("confirm-ok", "confirm", dict(accept=True), ("Return",), {}),
+                        ("confirm-cancel", "confirm", dict(accept=False), ("Escape",), {}),
+                        ("prompt-caret", "prompt", dict(accept=True, text="abc"),
+                         ("Home", "Right", "b", "Return"), dict(text="ac")),
+                        ("prompt-select-all", "prompt", dict(accept=True, text="new"),
+                         ("ctrl+a", "n", "e", "w", "Return"), dict(text="old")),
+                        ("prompt-cancel", "prompt", dict(accept=False), ("End", "x", "Escape"), dict(text="seed"))):
+                    show_dialog(main, label, kind, answer, message="JavaScript dialog from the private page.", **fields)
+                    window.xdo("key", *keys)
+                    expected_answers.append(dict(stream=main, dialog=label, **answer))
+                    until(f"exact dialog answer for {label}", proc, lambda: require(
+                        [params for params, _ in seen("surface.answer", main)] == expected_answers and
+                        traffic("surface.answer") == expected_answers,
+                        f"wrong viewer answers: {traffic('surface.answer')}"), interval=.01)
+                    dialog_gone()
+                quiet(proc)
+                require(typing() == detail["typing"], f"dialog keys leaked to the browser: {typing()}")
+                detail["dialog_answers"] = traffic("surface.answer")
 
                 before = len(inputs())
                 started = time.monotonic()
@@ -14836,19 +14936,48 @@ def prove_browser_tiles(box, viewer, easld, receipt, save):
                     sum(params["id"] == unavailable for params in traffic("surface.stream")) ==
                     detail["fallback_stream_attempts"] + 1, "R did not retry the fallback"))
                 detail["retry_idle"] = browser_idle(window, total_rpcs)
+                window.xdo("key", "equal")
+                quiet(proc)
+                fallback_pixels(window.capture())
+                zoom_toggle = (*move, window.width - 44, window.canvas_height + 12, "click", 1)
+                window.xdo(*zoom_toggle, "key", "equal")
+                zx = round(window.width / 2 + (x - window.width / 2) * 1.25)
+                zy = round(window.canvas_height / 2 + (y - window.canvas_height / 2) * 1.25)
+                until("zoom above 100%", proc, lambda: require(
+                    match(window.capture().getpixel((zx + 20, zy + 4)), "header"),
+                    "the footer toggle did not let the zoom key enlarge the board"))
+                window.xdo(*move, window.width - 28, window.canvas_height + 12, "click", 1)
+                until("centered clamp at 100%", proc, lambda: fallback_pixels(window.capture()))
+                detail["zoom_toggle_clamps"] = True
+                detail["zoom_idle"] = browser_idle(window, total_rpcs)
 
                 ids["fallback"] = unavailable
-                with browser_drawer(endpoint, fallback, ids.values()) as seen:
+                with browser_drawer(endpoint, fallback, ids.values()) as (seen, dialog):
                     started = time.monotonic()
                     restored = open_stream("fallback")
                     look("drawer-attached", rect, 1)
                     detail["availability_acks"] = ack(restored, 1)
+                    window.xdo(*move, *inside)
+                    browser_response(window, detail, "legacy-page-wheel", crop, lambda: wheel(5),
+                                     lambda image: browser_tile_pixels(image, (4, 4, w, h), 2))
+                    detail["legacy_wheel_acks"] = ack(restored, 2)
+                    legacy = [event for params, _ in seen("surface.input", restored)
+                              for event in params["events"] if event["kind"] == "scroll"]
+                    require(len(legacy) == 1 and "gesture" not in legacy[0], f"legacy page wheel: {legacy}")
+                    quiet(proc)
+                    browser_tile_pixels(window.capture(), rect, 2)
+
+                    show_dialog(restored, "dialog-before-stop", "prompt", None,
+                                message="This prompt must close when its stream stops.", text="unanswered")
                     rpc(endpoint, "object.update", board=fallback, id=unavailable, frame=dict(h=40))
                     until("stop browser below body threshold", proc, lambda: require(
                         seen("surface.stop", restored) == [({"stream": restored}, restored)],
                         "browser still streaming below the body threshold"))
+                    dialog_gone()
                     detail["shrink_stop"] = True
                     detail["shrunken_idle"] = browser_idle(window, total_rpcs)
+                    require(traffic("surface.answer") == expected_answers, "stream stop answered a pending dialog")
+                    detail["dialog_stop_cleanup"] = True
 
                     rpc(endpoint, "object.update", board=fallback, id=unavailable, frame=dict(h=h))
                     def reopened():
@@ -15049,8 +15178,8 @@ def run():
     if args.browser_only:
         record(args, prove_browser_tiles, "live Browser tile streams, input, fallback and idle",
                {"ok": False, "frames": {}, "browser_tiles": {}, "timing": {
-                   "response_ms": "X11 wheel dispatch to matching PNG pixels after XDamage; includes mock round trip",
-                   "stalls_ge_50ms": "timed wheel ticks without matching PNG pixels strictly before 50 ms",
+                   "response_ms": "wheel or dialog dispatch to matching X11 pixels after XDamage; includes the private transport",
+                   "stalls_ge_50ms": "timed dispatches without matching X11 pixels strictly before 50 ms",
                }}, "receipt.json")
         return
     if args.multiselect:

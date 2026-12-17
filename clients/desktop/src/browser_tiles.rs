@@ -1,6 +1,7 @@
 use super::{CanvasHit, PREVIEW_HEIGHT, Tool, Viewer, image_body, image_tiles, titled, xy};
+use super::browser_dialog::PageDialog;
 use crate::answering::typed_key;
-use easl_desktop::browser_surface::{Input, Picture, stream};
+use easl_desktop::browser_surface::{Answer, DialogKind, Input, Output, Picture, stream};
 use easl_desktop::{BoardObject, Frame, Kind, Link, Scene};
 use gpui::{
     Canvas, Context, KeyDownEvent, Keystroke, Modifiers, MouseDownEvent, MouseMoveEvent,
@@ -8,17 +9,20 @@ use gpui::{
 };
 use serde_json::{Value, json};
 use smol::channel::{self, Receiver, Sender, TrySendError};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 const STREAMS: usize = 4;
 const INPUTS: usize = 256;
 const DISPLAY_EDGE: f64 = 1280.;
+const DIALOGS: usize = 16;
+pub(super) const PROMPT_BYTES: usize = 16 * 1024;
 
 #[derive(Default)]
 pub(super) struct Browsers {
     pub(super) link: Option<Link>,
     scope: Option<(u64, u64)>,
     next: u64,
+    next_gesture: u64,
     jobs: [Option<Job>; STREAMS],
     failed: HashMap<String, Option<String>>,
     drawers: Vec<(String, String)>,
@@ -28,6 +32,7 @@ pub(super) struct Browsers {
     #[cfg(target_os = "linux")]
     releases: HashMap<u8, (u64, Value)>,
     fallback_releases: HashMap<String, u64>,
+    dialogs: VecDeque<PageDialog>,
 }
 
 struct Job {
@@ -36,6 +41,7 @@ struct Job {
     drawer: Option<String>,
     input: Option<Sender<Input>>,
     picture: Option<Picture>,
+    scroll_gestures: bool,
     done: Receiver<()>,
 }
 
@@ -75,9 +81,13 @@ pub(super) struct Wheel {
     ticket: u64,
     point: [f64; 2],
     phase: WheelPhase,
+    gesture: Option<u64>,
+    pending_pan: [f64; 2],
+    shift: bool,
 }
 
 enum WheelPhase {
+    Starting,
     Touch,
     Released,
     Momentum,
@@ -112,13 +122,22 @@ impl Target {
         let [x, y] = self.point(at);
         json!({"kind":"mouse", "action":action, "x":x, "y":y, "clicks":clicks.max(1), "mods":mods(modifiers)})
     }
+}
 
-    pub(super) fn wheel(self, at: [f64; 2]) -> Wheel {
-        Wheel {
-            ticket: self.ticket,
-            point: self.point(at),
-            phase: WheelPhase::Touch,
+impl Wheel {
+    pub(super) fn new(ticket: u64, point: [f64; 2], gesture: Option<u64>, shift: bool, started: bool) -> Self {
+        Self {
+            ticket,
+            point,
+            phase: if started { WheelPhase::Starting } else { WheelPhase::Touch },
+            gesture,
+            pending_pan: [0.; 2],
+            shift,
         }
+    }
+
+    pub(super) fn handoff(&self, ticket: u64, gesture: u64) -> Option<([f64; 2], bool)> {
+        (self.ticket == ticket && self.gesture == Some(gesture)).then_some((self.pending_pan, self.shift))
     }
 }
 
@@ -144,6 +163,7 @@ impl Browsers {
             self.scope = scope;
             self.failed.clear();
             self.drawers.clear();
+            self.dialogs.clear();
             self.blur();
             for job in self.jobs.iter_mut().flatten() {
                 job.cancel();
@@ -182,6 +202,7 @@ impl Browsers {
             }
         }
         self.drawers = next;
+        self.prune_dialogs();
         if redraw
             && self
                 .typing
@@ -214,6 +235,7 @@ impl Browsers {
                 job.clear_picture(window);
             }
         }
+        self.prune_dialogs();
         if self
             .typing
             .is_some_and(|ticket| self.active(ticket).is_none())
@@ -248,7 +270,7 @@ impl Browsers {
         let board = board.to_owned();
         let id = object.id.clone();
         let (input, receive) = channel::bounded(INPUTS);
-        let (send, pictures) = channel::bounded(1);
+        let (send, outputs) = channel::bounded(DIALOGS);
         let (finish, done) = channel::bounded::<()>(1);
         self.next += 1;
         self.jobs[slot] = Some(Job {
@@ -257,24 +279,20 @@ impl Browsers {
             drawer: object.drawing_machine.clone(),
             input: Some(input.clone()),
             picture: None,
-            done,
+            scroll_gestures: false,
+            done: done.clone(),
         });
         cx.background_executor()
             .spawn(async move {
-                let _ = stream(&link, &board, &id, scale, receive, input, send.clone()).await;
+                let _ = stream(&link, &board, &id, scale, receive, input, send).await;
                 drop(finish);
             })
             .detach();
         cx.spawn_in(window, async move |viewer, cx| {
-            while let Ok(picture) = pictures.recv().await {
+            while let Ok(output) = outputs.recv().await {
                 if viewer
                     .update_in(cx, |viewer, window, cx| {
-                        let job = viewer.browsers.jobs[slot].as_mut().unwrap();
-                        if job.input.is_some() && !picture.painted.is_closed() {
-                            job.clear_picture(window);
-                            job.picture = Some(picture);
-                            cx.notify();
-                        }
+                        viewer.browser_output(slot, output, window, cx);
                     })
                     .is_err()
                 {
@@ -283,18 +301,30 @@ impl Browsers {
             }
             let _ = viewer.update_in(cx, |viewer, window, cx| {
                 let browsers = &mut viewer.browsers;
-                let mut job = browsers.jobs[slot].take().unwrap();
+                let job = browsers.jobs[slot].as_mut().unwrap();
                 if job.input.is_some() {
                     browsers
                         .failed
                         .insert(std::mem::take(&mut job.id), job.drawer.take());
                 }
+                let ticket = job.ticket;
+                job.cancel();
                 let shown = job.clear_picture(window);
-                if browsers.typing == Some(job.ticket) {
+                if browsers.typing == Some(ticket) {
                     browsers.blur();
                 }
-                if shown || browsers.scope.is_some() {
-                    // This slot may have been keeping another visible browser waiting.
+                let dialog = browsers.close_dialogs(ticket, None);
+                if dialog {
+                    window.notify_text_input_changed(&viewer.keyboard);
+                }
+                if shown || dialog {
+                    cx.notify();
+                }
+            });
+            let _ = done.recv().await;
+            let _ = viewer.update_in(cx, |viewer, _, cx| {
+                viewer.browsers.jobs[slot] = None;
+                if viewer.browsers.scope.is_some() {
                     cx.notify();
                 }
             });
@@ -309,6 +339,7 @@ impl Browsers {
                 job.done.clone()
             })
         });
+        self.dialogs.clear();
         async move {
             for done in jobs.into_iter().flatten() {
                 let _ = done.recv().await;
@@ -320,7 +351,35 @@ impl Browsers {
         self.jobs
             .iter()
             .flatten()
-            .find(|job| job.ticket == ticket && job.input.is_some())
+            .find(|job| job.ticket == ticket && job.input.as_ref().is_some_and(|input| !input.is_closed()))
+    }
+
+    fn prune_dialogs(&mut self) {
+        self.dialogs.retain(|dialog| self.jobs.iter().flatten().any(|job| {
+            job.ticket == dialog.ticket && job.input.as_ref().is_some_and(|input| !input.is_closed())
+        }));
+    }
+
+    fn close_dialogs(&mut self, ticket: u64, id: Option<&str>) -> bool {
+        let showing = self.dialogs.front().is_some_and(|dialog| {
+            dialog.ticket == ticket && id.is_none_or(|id| dialog.id == id)
+        });
+        self.dialogs.retain(|dialog| dialog.ticket != ticket || id.is_some_and(|id| dialog.id != id));
+        showing
+    }
+
+    pub(super) fn dialog(&self) -> Option<&PageDialog> {
+        self.dialogs.front().filter(|dialog| self.active(dialog.ticket).is_some())
+    }
+
+    pub(super) fn dialog_mut(&mut self) -> Option<&mut PageDialog> {
+        self.dialog()?;
+        self.dialogs.front_mut()
+    }
+
+    pub(super) fn pop_dialog(&mut self) -> Option<PageDialog> {
+        self.dialog()?;
+        self.dialogs.pop_front()
     }
 
     fn picture(&self, object: &BoardObject) -> Option<(&Job, &Picture)> {
@@ -345,7 +404,7 @@ impl Browsers {
         self.enqueue(ticket, Input::Event(event))
     }
 
-    fn enqueue(&self, ticket: u64, event: Input) -> bool {
+    pub(super) fn enqueue(&self, ticket: u64, event: Input) -> bool {
         let Some(input) = self.active(ticket).and_then(|job| job.input.as_ref()) else {
             return false;
         };
@@ -416,42 +475,119 @@ impl Browsers {
         }
     }
 
+    pub(super) fn begin_wheel(&mut self, target: Target, event: &ScrollEvent, started: bool) -> Wheel {
+        let gesture = if self.active(target.ticket).is_some_and(|job| job.scroll_gestures) {
+            self.next_gesture += 1;
+            Some(self.next_gesture)
+        } else {
+            None
+        };
+        Wheel::new(target.ticket, target.point(xy(event.position)), gesture, event.modifiers.shift, started)
+    }
+
+    pub(super) fn pan_delta(delta: ScrollDelta, shift: bool) -> [f64; 2] {
+        let [x, y] = xy(delta.pixel_delta(px(16.)));
+        if shift && x == 0. && matches!(delta, ScrollDelta::Lines(_)) { [y, 0.] } else { [x, y] }
+    }
+
     pub(super) fn wheel(&self, wheel: &mut Wheel, event: &ScrollEvent) {
         let [x, y] = wheel.point;
         let [dx, dy] = xy(event.delta.pixel_delta(px(1.)));
         let precise = matches!(event.delta, ScrollDelta::Pixels(_));
-        let (phase, inertial) = if precise {
-            match event.touch_phase {
-                TouchPhase::Started => (1, 0),
-                TouchPhase::Moved => match wheel.phase {
-                    WheelPhase::Touch => (4, 0),
-                    WheelPhase::Released => {
-                        wheel.phase = WheelPhase::Momentum;
-                        (0, 1)
-                    }
-                    WheelPhase::Momentum => (0, 4),
-                },
-                TouchPhase::Ended => {
-                    wheel.phase = WheelPhase::Released;
+        let (phase, momentum) = if precise {
+            use WheelPhase::*;
+            match (event.touch_phase, &wheel.phase) {
+                (TouchPhase::Started | TouchPhase::Moved, Starting) => {
+                    wheel.phase = Touch;
+                    (1, 0)
+                }
+                (TouchPhase::Moved, Released) => {
+                    wheel.phase = Momentum;
+                    (0, 1)
+                }
+                (TouchPhase::Moved, Momentum) => (0, 4),
+                (TouchPhase::Moved, Touch) => (4, 0),
+                (TouchPhase::Ended, Momentum) => (0, 8),
+                (TouchPhase::Ended, _) => {
+                    wheel.phase = Released;
                     (8, 0)
                 }
-                TouchPhase::Cancelled => (16, 0),
+                (TouchPhase::Cancelled, Momentum) => (0, 16),
+                (TouchPhase::Cancelled, _) => (16, 0),
+                (TouchPhase::Started, _) => (1, 0),
             }
-        } else {
-            if dx == 0. && dy == 0. {
-                return;
-            }
+        } else if dx != 0. || dy != 0. {
             (0, 0)
+        } else {
+            return;
         };
-        self.send(
-            wheel.ticket,
-            json!({"kind":"scroll", "x":x, "y":y, "dx":dx, "dy":dy,
-            "precise":precise, "phase":phase, "momentum":inertial, "mods":mods(event.modifiers)}),
-        );
+        let mut input = json!({"kind":"scroll", "x":x, "y":y, "dx":dx, "dy":dy,
+            "precise":precise, "phase":phase, "momentum":momentum, "mods":mods(event.modifiers)});
+        if let Some(gesture) = wheel.gesture {
+            input["gesture"] = gesture.into();
+            if event.touch_phase != TouchPhase::Cancelled {
+                let [x, y] = Self::pan_delta(event.delta, wheel.shift);
+                wheel.pending_pan[0] += x;
+                wheel.pending_pan[1] += y;
+            }
+        }
+        self.send(wheel.ticket, input);
     }
 }
 
 impl Viewer {
+    fn browser_output(&mut self, slot: usize, output: Output, window: &mut Window, cx: &mut Context<Self>) {
+        let job = self.browsers.jobs[slot].as_mut().unwrap();
+        if job.input.as_ref().is_none_or(|input| input.is_closed()) {
+            return;
+        }
+        let ticket = job.ticket;
+        match output {
+            Output::Picture(picture) if !picture.painted.is_closed() => {
+                job.clear_picture(window);
+                job.picture = Some(picture);
+                cx.notify();
+            }
+            Output::Picture(_) => {}
+            Output::ScrollGestures(supported) => job.scroll_gestures = supported,
+            Output::ScrollUnhandled(gesture) if job.scroll_gestures => {
+                if self.scene.as_ref().and_then(|scene| scene.object(&job.id)).is_some_and(|object| job.shows(object))
+                    && matches!(self.availability, super::Availability::Live)
+                {
+                    self.browser_scroll_unhandled(ticket, gesture, cx);
+                }
+            }
+            Output::ScrollUnhandled(_) => {}
+            Output::Dialog(dialog) => {
+                let dialogs = &mut self.browsers.dialogs;
+                if dialogs.iter().any(|d| d.ticket == ticket && d.id == dialog.id) {
+                    return;
+                }
+                if dialogs.len() == DIALOGS || matches!(&dialog.kind, DialogKind::Prompt(text) if text.len() > PROMPT_BYTES) {
+                    self.browsers.enqueue(ticket, Input::Answer(Answer { dialog: dialog.id, accept: false, text: None }));
+                    return;
+                }
+                let showing = dialogs.is_empty();
+                dialogs.push_back(PageDialog::new(ticket, dialog, self.answering.stretch()));
+                if showing {
+                    self.drag = None;
+                    self.space_down = false;
+                    self.browsers.space = false;
+                    self.terminals.cancel_scroll();
+                    self.keyboard.focus(window, cx);
+                    window.notify_text_input_changed(&self.keyboard);
+                    cx.notify();
+                }
+            }
+            Output::DialogClosed(id) => {
+                if self.browsers.close_dialogs(ticket, Some(&id)) {
+                    window.notify_text_input_changed(&self.keyboard);
+                    cx.notify();
+                }
+            }
+        }
+    }
+
     pub(super) fn browser_at(&self, position: [f64; 2], in_image: bool) -> Option<Target> {
         if !matches!(self.availability, super::Availability::Live)
             || !self
@@ -802,7 +938,7 @@ mod tests {
     fn job(ticket: u64, id: &str, capacity: usize) -> (Job, Receiver<Input>) {
         let (input, events) = channel::bounded(capacity);
         let (_, done) = channel::bounded(1);
-        (Job { ticket, id: id.into(), drawer: None, input: Some(input), picture: None, done }, events)
+        (Job { ticket, id: id.into(), drawer: None, input: Some(input), picture: None, scroll_gestures: false, done }, events)
     }
 
     fn next_event(events: &Receiver<Input>) -> Value {
@@ -845,6 +981,7 @@ mod tests {
                                 drawer: None,
                                 input: Some(input),
                                 picture: None,
+                                scroll_gestures: false,
                                 done,
                             });
                             (events, finish)
@@ -857,18 +994,25 @@ mod tests {
                     )
                     .unwrap();
 
+                    for (ticket, id) in [(2, "dlg_hidden"), (1, "dlg_visible")] {
+                        browsers.dialogs.push_back(PageDialog::new(ticket, easl_desktop::browser_surface::Dialog {
+                            id: id.into(), origin: String::new(), message: String::new(), kind: DialogKind::Confirm,
+                        }, ticket));
+                    }
                     browsers.visible("brd_preview", &[(&tile, 1.)], window, cx);
                     assert!(
                         hidden.is_closed(),
                         "an offscreen stream still accepts input"
                     );
                     assert!(!visible.is_closed(), "panning stopped a visible stream");
+                    assert_eq!(browsers.dialog().unwrap().id, "dlg_visible");
 
                     browsers.sync(Some((1, 2)), window);
                     assert!(
                         visible.is_closed(),
                         "the previous board still accepts input"
                     );
+                    assert!(browsers.dialog().is_none());
 
                     browsers.failed.insert(tile.id, Some("mch_drawer".into()));
                     assert!(
@@ -885,6 +1029,41 @@ mod tests {
                 .unwrap();
             cx.spawn(async |cx| cx.update(|cx| cx.quit())).detach();
         });
+    }
+
+    #[test]
+    fn browser_scroll_sends_cocoa_phases_and_keeps_pending_pan_for_supported_hosts_only() {
+        let mut browsers = Browsers::default();
+        let (job, events) = job(1, "obj_page", 8);
+        browsers.jobs[0] = Some(job);
+        let target = Target { ticket: 1, fit: Frame { x: 0., y: 0., w: 10., h: 10. }, size: [10.; 2] };
+        let mut scroll = ScrollEvent { position: gpui::point(px(1.), px(2.)), ..Default::default() };
+        scroll.delta = ScrollDelta::Pixels(gpui::point(px(0.), px(5.)));
+        let mut legacy = browsers.begin_wheel(target, &scroll, true);
+        scroll.touch_phase = TouchPhase::Moved;
+        browsers.wheel(&mut legacy, &scroll);
+        assert_eq!(next_event(&events), json!({"kind":"scroll", "x":1., "y":2., "dx":0., "dy":5.,
+            "precise":true, "phase":1, "momentum":0, "mods":0}));
+        assert!(legacy.handoff(1, 1).is_none());
+
+        browsers.jobs[0].as_mut().unwrap().scroll_gestures = true;
+        let mut wheel = browsers.begin_wheel(target, &scroll, true);
+        for (phase, dy, expected_phase, expected_momentum) in [
+            (TouchPhase::Moved, 5., 1, 0),
+            (TouchPhase::Ended, 0., 8, 0),
+            (TouchPhase::Moved, 4., 0, 1),
+            (TouchPhase::Moved, 3., 0, 4),
+        ] {
+            scroll.touch_phase = phase;
+            scroll.delta = ScrollDelta::Pixels(gpui::point(px(0.), px(dy)));
+            browsers.wheel(&mut wheel, &scroll);
+            let sent = next_event(&events);
+            assert_eq!(sent["gesture"], 1);
+            assert_eq!(sent["kind"], "scroll");
+            assert_eq!(sent["phase"], expected_phase);
+            assert_eq!(sent["momentum"], expected_momentum);
+        }
+        assert_eq!(wheel.handoff(1, 1), Some(([0., 12.], false)));
     }
 
     #[test]
