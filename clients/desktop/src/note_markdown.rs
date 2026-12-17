@@ -691,17 +691,28 @@ fn paint_link(
         .on_key_down(cx.listener({
             let url = link.url.clone();
             move |viewer, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "enter" && !event.keystroke.modifiers.modified()
-                    && viewer.tool == Tool::Select && viewer.drag.is_none() && !viewer.space_down
-                    && !viewer.drawer && !viewer.dialogs().into_iter().any(|open| open)
-                    && viewer.terminals.typing().is_none() && !viewer.browsers.typing(viewer.selection.single())
-                    && matches!(viewer.answering.keys(), Keys::Browse)
+                cx.stop_propagation();
+                let Some(held) = viewer.held(event) else { return };
+                let key = &event.keystroke;
+                if viewer.answering.held(key, held) || viewer.focus_note_tab(key, false, window, cx)
+                    || key.modifiers.modified()
                 {
-                    cx.stop_propagation();
-                    if viewer.held(event) == Some(false) {
+                    return;
+                }
+                match key.key.as_str() {
+                    "escape" => {
+                        viewer.latch_key();
+                        viewer.keyboard.focus(window, cx);
+                    }
+                    "enter" if viewer.tool == Tool::Select && viewer.drag.is_none() && !viewer.space_down
+                        && !viewer.drawer && !viewer.dialogs().into_iter().any(|open| open)
+                        && viewer.terminals.typing().is_none() && !viewer.browsers.typing(viewer.selection.single())
+                        && matches!(viewer.answering.keys(), Keys::Browse) =>
+                    {
                         viewer.latch_key();
                         viewer.open_note_link(&source, &url, window, cx);
                     }
+                    _ => {}
                 }
             }
         }))

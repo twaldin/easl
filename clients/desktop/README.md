@@ -21,7 +21,7 @@ Browser copy and paste use the viewer's clipboard; remote cut is unavailable. Pa
 
 Live note tiles show Markdown headings, lists, quotes, rules, and fenced code. When a note body comes into view, the viewer reads any text beyond the board snapshot's 400-character preview over a separate socket or relay. Short notes need no extra read. Scroll over a note to read more. The same gesture stays with the note through momentum; a fresh gesture at an edge can pan the board. Large notes end at a marked preview limit. Captured boards, disconnected hosts, and hosts that cannot safely read the note keep the static preview.
 
-Click a note's `[label](easl:object/…)` or `[label](easl:key/…)` link, or reach it with Tab and press Enter. It selects the target on the same open board. A target already visible with room around it leaves the view unchanged; otherwise the viewer centers it or zooms out to fit it. Use **Navigate Back** in the footer or Ctrl+`[` (Cmd+`[` on macOS) to restore the prior view. Refused links show a notice on the note.
+Click a note's `[label](easl:object/…)` or `[label](easl:key/…)` link, or reach it with Tab and press Enter. It selects the target on the same open board. While a link has focus, Escape returns keyboard control to the canvas without clearing the selection. A target already visible with room around it leaves the view unchanged; otherwise the viewer centers it or zooms out to fit it. Use **Navigate Back** in the footer or Ctrl+`[` (Cmd+`[` on macOS) to restore the prior view. Refused links show a notice on the note.
 
 Over a socket or a relay such as `ssh`, the viewer subscribes to host events before reading a board's snapshot. It reuses that subscription when you switch boards and only refreshes the board you're viewing. After a read that takes more than about 13 ms, the viewer waits three times as long as the read took, up to a second, before refreshing again. A board that closes while you're viewing it keeps its last view with a stale label and updates when the host reopens it. If the connection stops, the last view stays visible. Press `r` to retry when offered; the viewer does not reconnect on its own.
 
@@ -272,6 +272,8 @@ python3 tests/prove_x11.py \
 Add `--code` to check live code-tile pixels, range highlights, wheel ownership, window boundaries, and idle work against a private `easld`.
 
 Add `--notes-only` to check live Markdown note tiles over a local socket and a relay. The proof checks pixels past the snapshot preview, wheel ownership, edit refresh, viewport-gated reads, and idle work. Use `--notes` for the note editor journey.
+
+Add `--note-link-keys` to check that Tab and Shift+Tab move among note links, Enter follows a link, and board shortcuts cannot delete, edit, or quit while a link has focus. Escape gives the canvas its keyboard shortcuts back without clearing the selection.
 
 Add `--changes-only` to check live changes tiles over a local socket and a relay against a real git repository. The proof checks each visible row's kind and number against `git diff`, wheel ownership, the window past the first 200 rows, revision refresh, viewport-gated reads, idle work, and the static fallback when the host refuses `changes.preview`.
 

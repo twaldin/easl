@@ -2684,6 +2684,29 @@ impl Viewer {
         ]
     }
 
+    fn focus_note_tab(
+        &self,
+        key: &gpui::Keystroke,
+        repeats: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mods = key.modifiers;
+        if self.drawer || self.tool != Tool::Select || self.drag.is_some()
+            || key.key != "tab" || mods.platform || mods.control || mods.alt || mods.function
+        {
+            return false;
+        }
+        if !repeats {
+            if mods.shift {
+                window.focus_prev(cx);
+            } else {
+                window.focus_next(cx);
+            }
+        }
+        true
+    }
+
     fn take_key(
         &mut self,
         event: &gpui::KeyDownEvent,
@@ -2777,18 +2800,8 @@ impl Viewer {
             }
             return;
         }
-        let mods = event.keystroke.modifiers;
-        if !self.drawer && self.tool == Tool::Select && self.drag.is_none()
-            && event.keystroke.key == "tab" && !mods.platform && !mods.control && !mods.alt && !mods.function
-        {
+        if self.focus_note_tab(&event.keystroke, repeats, window, cx) {
             cx.stop_propagation();
-            if !repeats {
-                if mods.shift {
-                    window.focus_prev(cx);
-                } else {
-                    window.focus_next(cx);
-                }
-            }
             return;
         }
         if switcher::opens(&event.keystroke) {
@@ -2958,7 +2971,7 @@ impl Viewer {
             "t" if !blocked && self.drag.is_none() => self.create_terminal(viewport),
             "escape" if self.drawer => self.set_drawer(false),
             "e" if !self.drawer && !repeats => self.edit_selected(),
-            "delete" | "backspace" if !self.drawer && !repeats && self.drag.is_none() => {
+            "delete" | "backspace" if !blocked && self.drag.is_none() => {
                 self.delete_selection();
             }
             "escape" if !repeats => self.selection.clear(),
