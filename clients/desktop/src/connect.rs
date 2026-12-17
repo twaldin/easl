@@ -922,6 +922,7 @@ impl Viewer {
     fn show_connect(&mut self, local: Local, window: &mut Window, cx: &mut Context<Self>) {
         self.keyboard.focus(window, cx);
         self.terminals.blur();
+        self.browsers.blur();
         self.drag = None;
         self.space_down = false;
         self.zoom_scroll = 0.;

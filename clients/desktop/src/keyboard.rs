@@ -139,6 +139,8 @@ struct KeyLog {
     /// The key down since its press opened or closed a dialog, by its keycode, which Shift does not
     /// change as it changes the key's name.
     latched: Option<u8>,
+    watched_releases: Keycodes,
+    releases: VecDeque<u8>,
 }
 
 impl KeyLog {
@@ -199,6 +201,10 @@ impl KeyLog {
             }
             Report::Release(code) => {
                 self.down.remove(code);
+                if self.watched_releases.contains(code) {
+                    self.watched_releases.remove(code);
+                    self.releases.push_back(code);
+                }
                 if self.latched == Some(code) {
                     self.latched = None;
                 }
@@ -737,6 +743,16 @@ impl X11Keys {
         Ok(())
     }
 
+    pub(crate) fn watch_last_release(&mut self) -> Option<u8> {
+        let code = self.log.last?;
+        self.log.watched_releases.insert(code);
+        Some(code)
+    }
+
+    pub(crate) fn pop_release(&mut self) -> Option<u8> {
+        self.log.releases.pop_front()
+    }
+
     /// GPUI reported a click, as the server reported it here too: the keys are as they were then.
     pub fn click(&mut self) -> Result<(), ConnectionError> {
         self.read()?;
@@ -874,6 +890,17 @@ mod tests {
             repeat,
             latched: false,
         })
+    }
+
+    #[test]
+    fn watched_releases_survive_a_batch_gpui_only_reports_one_of() {
+        let mut log = reported(&[Down(F), Down(A), Up(A), Up(F)]);
+        assert_eq!(log.press(), press(F, false));
+        log.watched_releases.insert(F);
+        assert_eq!(log.press(), press(A, false));
+        log.watched_releases.insert(A);
+        log.settle();
+        assert_eq!(log.releases.into_iter().collect::<Vec<_>>(), [A, F]);
     }
 
     fn latched(code: u8) -> KeyDown {

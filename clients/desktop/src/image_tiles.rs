@@ -27,6 +27,14 @@ pub(super) enum Art {
 }
 
 pub(super) fn paint(image: Arc<RenderImage>, body: Frame) -> Canvas<()> {
+    paint_presented(image, body, |_| {})
+}
+
+pub(super) fn paint_presented(
+    image: Arc<RenderImage>,
+    body: Frame,
+    presented: impl FnOnce(bool) + 'static,
+) -> Canvas<()> {
     canvas(
         |_, _, _| (),
         move |bounds, (), window, _| {
@@ -46,7 +54,7 @@ pub(super) fn paint(image: Arc<RenderImage>, body: Frame) -> Canvas<()> {
                 bottom_right: px(7.),
                 ..Corners::default()
             };
-            let _ = window.paint_image(bounds, fit, corners, image, 0, false);
+            presented(window.paint_image(bounds, fit, corners, image, 0, false).is_ok());
         },
     )
     .absolute()

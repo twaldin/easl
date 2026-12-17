@@ -23,6 +23,9 @@ const READ_LIMIT: u64 = MAX_REPLY_BYTES as u64 + 1;
 #[path = "live.rs"]
 mod live;
 #[cfg(feature = "viewer")]
+#[path = "browser_surface.rs"]
+pub mod browser_surface;
+#[cfg(feature = "viewer")]
 #[path = "preview.rs"]
 mod preview;
 #[cfg(feature = "viewer")]
@@ -189,6 +192,11 @@ pub enum BoardUpdate {
     Revalidated,
     Closed,
     Unavailable(TransportError),
+    #[cfg(feature = "viewer")]
+    BrowserDrawers {
+        board: String,
+        drawers: Vec<(String, String)>,
+    },
     /// An edit's verdict, after any authoritative board update needed to use it.
     Edited {
         epoch: u64,

@@ -10,6 +10,8 @@ pub use model::{NoteKind, note_lines};
 #[cfg(unix)]
 pub use transport::probe_local_socket;
 #[cfg(feature = "viewer")]
+pub use transport::browser_surface;
+#[cfg(feature = "viewer")]
 pub use transport::{
     CODE_WINDOW, ChangesRequest, CodePreview, CodeRequest, PreviewError, changes_preview, code_preview,
     image_preview, note_preview,

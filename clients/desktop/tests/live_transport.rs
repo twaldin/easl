@@ -90,6 +90,8 @@ impl Peer {
             [
                 "board.closed",
                 "board.opened",
+                #[cfg(feature = "viewer")]
+                "client.changed",
                 "object.created",
                 "object.deleted",
                 "object.updated",

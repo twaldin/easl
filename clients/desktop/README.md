@@ -1,6 +1,6 @@
 # Easl desktop viewer
 
-This standalone Rust workspace opens an API v2 board in a native GPUI window. It shows board objects and live terminals, with static previews for pages and snapshots. It does not attach a client, open a board on the host, or save a board file itself. On a connected `easld` board, you can move and resize previews, draw shapes and arrows, create terminals, create, edit, and delete notes, rename groups, edit a shape's text, delete other objects, undo or redo those edits, and answer open asks. Find and the inspector are read-only.
+This standalone Rust workspace opens an API v2 board in a native GPUI window. It shows board objects, live terminals, and live browser tiles, with static previews when live content is unavailable. It does not attach a client, open a board on the host, or save a board file itself. On a connected `easld` board, you can move and resize previews, draw shapes and arrows, create terminals, create, edit, and delete notes, rename groups, edit a shape's text, delete other objects, undo or redo those edits, and answer open asks. Find and the inspector are read-only.
 
 The board uses neutral grays on near-black. Groups and tiles have a title and a quiet border. Tiles too small to show a title have a square outline with at least 3:1 contrast. A selected tile, group, shape, or arrow has a 2 px accent ring. Tile bodies show up to 40 whole rows at once. Text is antialiased in grayscale on every platform. `src/palette.rs` holds the colors; its tests check contrast and keep the grays untinted.
 
@@ -14,13 +14,16 @@ Live code tiles show line numbers and highlight the resolved range. They open at
 
 Live changes tiles show the tile's unified git diff, read with `changes.preview`: file headers on a raised band, hunk headers under a hairline, added rows on a lighter gray with `+` and a bar, removed rows on a darker gray with `-`, and context rows plain. They scroll like code tiles, with a thin thumb when the diff is longer than the tile, and end with a muted footer where the host's 1 MiB scan stops. Repositories, refs or paths the host refuses, old hosts without `changes.preview`, and captured or disconnected boards show the static base and paths lines.
 
+Up to four visible browser tiles stream their pages from their drawing hosts. Click a page to type in that tile. Press Ctrl+Shift+Esc (Cmd+Shift+Esc on macOS) to return the keyboard to the board. Scroll over the page to scroll its content, or hold Space and drag to pan the board. When the drawing host is unavailable or the board is captured, the tile shows its static URL preview. Press `r` to retry an unavailable stream.
+Browser copy and paste use the viewer's clipboard; remote cut is unavailable. Host-side JavaScript dialogs are auto-dismissed.
+
 Live note tiles show Markdown headings, lists, quotes, rules, and fenced code. When a note body comes into view, the viewer reads any text beyond the board snapshot's 400-character preview over a separate socket or relay. Short notes need no extra read. Scroll over a note to read more. The same gesture stays with the note through momentum; a fresh gesture at an edge can pan the board. Large notes end at a marked preview limit. Captured boards, disconnected hosts, and hosts that cannot safely read the note keep the static preview.
 
 Over a socket or a relay such as `ssh`, the viewer subscribes to host events before reading a board's snapshot. It reuses that subscription when you switch boards and only refreshes the board you're viewing. After a read that takes more than about 13 ms, the viewer waits three times as long as the read took, up to a second, before refreshing again. A board that closes while you're viewing it keeps its last view with a stale label and updates when the host reopens it. If the connection stops, the last view stays visible. Press `r` to retry when offered; the viewer does not reconnect on its own.
 
 A malformed response or one over 32 MiB stops updates rather than displaying a partial board.
 
-`board.list`, `events.subscribe`, `board.get`, and `object.get` do not modify the host's boards. The viewer writes only when you release a move, resize, or drawing, create a terminal, save a note, a group's title, or a shape's text, delete objects, group or ungroup objects, ask to undo or redo, or confirm an ask answer. Text you write with the Text tool stays local until you save it. Browsing, switching, and selecting send no writes.
+`board.list`, `events.subscribe`, `board.get`, and `object.get` do not modify the host's boards. The viewer writes board edits only when you release a move, resize, or drawing, create a terminal, save a note, a group's title, or a shape's text, delete objects, group or ungroup objects, ask to undo or redo, or confirm an ask answer. Text you write with the Text tool stays local until you save it. Switching and selecting send no board edits.
 
 ## Install and launch
 

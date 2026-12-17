@@ -463,6 +463,10 @@ impl Doc for TextInput {
 /// The IDs of the pastes and Cuts of every field, in the order they were asked for.
 static ASKED: AtomicU64 = AtomicU64::new(0);
 
+pub(crate) fn clipboard_request_id() -> u64 {
+    ASKED.fetch_add(1, atomic::Ordering::Relaxed) + 1
+}
+
 /// The number of each log of what waits ([`Log::id`]).
 static LOGS: AtomicU64 = AtomicU64::new(0);
 
@@ -1483,7 +1487,7 @@ impl<D: Doc> Waiting<D> {
     /// Ctrl+V: a paste over what is selected, which shows as nothing until the clipboard answers
     /// it ([`Self::came`]). Its ID.
     pub fn paste(&mut self, doc: &mut D) -> u64 {
-        let id = ASKED.fetch_add(1, atomic::Ordering::Relaxed) + 1;
+        let id = clipboard_request_id();
         self.begin(doc);
         self.record(
             doc,
@@ -1499,7 +1503,7 @@ impl<D: Doc> Waiting<D> {
     /// Ctrl+X: what is selected, which is something, goes at once, and comes back as though it
     /// never went unless the clipboard takes it ([`Self::came`]). Its ID.
     pub fn cut(&mut self, doc: &mut D) -> u64 {
-        let id = ASKED.fetch_add(1, atomic::Ordering::Relaxed) + 1;
+        let id = clipboard_request_id();
         let log = self.begin(doc);
         let mut took = log.tags[doc.input().selection()].to_vec();
         took.sort_unstable();

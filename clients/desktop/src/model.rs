@@ -71,6 +71,8 @@ pub struct BoardObject {
     /// Present even if malformed, so a hosted terminal never falls back to the board host.
     pub terminal_host: Option<String>,
     #[cfg(feature = "viewer")]
+    pub drawing_machine: Option<String>,
+    #[cfg(feature = "viewer")]
     pub image_path: Option<String>,
     #[cfg(feature = "viewer")]
     pub code_source: Option<u64>,
@@ -313,6 +315,10 @@ impl<'de> Deserialize<'de> for BoardObject {
         let code_source = (kind == Kind::Code).then(|| props.code_source()).flatten();
         #[cfg(feature = "viewer")]
         let image_path = (kind == Kind::Image).then(|| text(props.path)).flatten();
+        #[cfg(feature = "viewer")]
+        let drawing_machine = (kind == Kind::Browser)
+            .then(|| parse::<DrawingMachine>(props.drawing_machine).map(|machine| machine.id))
+            .flatten();
         let (body, mut whole) = props.body(&kind, preview.as_deref(), ask.as_ref());
         let arrow = (kind == Kind::Arrow).then(|| {
             let (arrow, caption) = props.arrow();
@@ -343,6 +349,8 @@ impl<'de> Deserialize<'de> for BoardObject {
             model,
             terminal_host,
             #[cfg(feature = "viewer")]
+            drawing_machine,
+            #[cfg(feature = "viewer")]
             image_path,
             body: body.map(Box::new),
             whole,
@@ -354,6 +362,12 @@ impl<'de> Deserialize<'de> for BoardObject {
             group,
         })
     }
+}
+
+#[cfg(feature = "viewer")]
+#[derive(Deserialize)]
+struct DrawingMachine {
+    id: String,
 }
 
 #[derive(Deserialize)]
@@ -398,6 +412,9 @@ struct Props<'a> {
     recommended: Option<&'a RawValue>,
     #[serde(borrow)]
     context: Option<&'a RawValue>,
+    #[cfg(feature = "viewer")]
+    #[serde(borrow, rename = "drawingMachine")]
+    drawing_machine: Option<&'a RawValue>,
     #[serde(borrow, rename = "expiresAt")]
     expires_at: Option<&'a RawValue>,
     #[serde(borrow)]

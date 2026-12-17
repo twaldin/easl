@@ -40,6 +40,8 @@ const EVENTS: &[&str] = &[
     "object.deleted",
     "board.closed",
     "board.opened",
+    #[cfg(feature = "viewer")]
+    "client.changed",
 ];
 
 /// Follows `board` on the host `link` reaches, sending each change to `updates` until the link
@@ -681,6 +683,14 @@ impl<S: AsyncRead + Unpin> Wire<S> {
         {
             return Err(TransportError::InvalidReply("mixed event and reply"));
         }
+        #[cfg(feature = "viewer")]
+        if event.0 == "client.changed" {
+            return Ok(Message::Event(if let Some(event_board) = envelope.board.filter(|b| Some(&*b.0) == board) {
+                Event::BrowserDrawers(event_board.0.into_owned(), browser_drawers(envelope.data))
+            } else {
+                Event::Ignore
+            }));
+        }
         let event = match event.0.as_ref() {
             "object.created" | "object.updated" | "object.deleted" => Event::Changed,
             "board.closed" => Event::Closed,
@@ -729,6 +739,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
                     Message::Event(Event::Closed | Event::Opened) => {
                         return Err(TransportError::Unsent);
                     }
+                    #[cfg(feature = "viewer")]
+                    Message::Event(Event::BrowserDrawers(..)) => {}
                     Message::Event(Event::Changed | Event::Ignore) => {}
                 }
             }
@@ -750,6 +762,9 @@ struct Envelope<'a> {
     event: Option<WireString<'a>>,
     #[serde(borrow)]
     board: Option<WireString<'a>>,
+    #[cfg(feature = "viewer")]
+    #[serde(borrow)]
+    data: Option<&'a RawValue>,
 }
 
 enum Message<'a> {
@@ -770,7 +785,33 @@ enum Event {
     Closed,
     Opened,
     OpenedElsewhere,
+    #[cfg(feature = "viewer")]
+    BrowserDrawers(String, Vec<(String, String)>),
     Ignore,
+}
+
+#[cfg(feature = "viewer")]
+fn browser_drawers(data: Option<&RawValue>) -> Vec<(String, String)> {
+    #[derive(Deserialize)]
+    struct Clients {
+        clients: Vec<Client>,
+    }
+    #[derive(Deserialize)]
+    struct Client {
+        id: String,
+        identity: Option<String>,
+        serves: Vec<String>,
+    }
+    let Some(clients) = data.and_then(|raw| parse_object::<Clients>(raw.get().as_bytes()).ok()) else {
+        return Vec::new();
+    };
+    let mut drawers: Vec<_> = clients.clients.into_iter().filter_map(|client| {
+        let identity = client.identity?;
+        client.serves.iter().any(|method| method == "surface.stream")
+            .then_some((identity, client.id))
+    }).collect();
+    drawers.sort_unstable();
+    drawers
 }
 
 struct Follow<'a> {
@@ -1311,6 +1352,10 @@ impl Follow<'_> {
                 self.unsend_queued();
             }
             Event::OpenedElsewhere => self.others_opened += 1,
+            #[cfg(feature = "viewer")]
+            Event::BrowserDrawers(board, drawers) => {
+                let _ = self.updates.send(BoardUpdate::BrowserDrawers { board, drawers }).await;
+            }
             Event::Ignore => {}
         }
     }
