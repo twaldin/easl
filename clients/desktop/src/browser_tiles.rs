@@ -1171,35 +1171,69 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_prompt_rejects_an_oversized_ime_commit_without_closing() {
+    fn oversized_platform_ime_commit_or_unmark_keeps_the_prompt_open() {
+        use gpui::{EntityInputHandler, MouseButton, PlatformInput, point};
         with_page(|cx, handle, events| {
-            handle.update(cx, |viewer, window, cx| {
-                let default = "a".repeat(PROMPT_BYTES - 2);
-                let enter = Keystroke::parse("enter").unwrap();
-                let escape = Keystroke::parse("escape").unwrap();
+            let any: gpui::AnyWindowHandle = handle.into();
+            let default = "a".repeat(PROMPT_BYTES - 2);
+            let click = |window: &mut Window, cx: &mut gpui::App, ok, y| {
+                window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: point(window.viewport_size().width / 2. + px(if ok { 195. } else { 140. }), px(y)),
+                    modifiers: Modifiers::default(), click_count: 1, first_mouse: false,
+                }), cx);
+            };
+            for unmark in [false, true] {
                 for accept in [true, false] {
-                    viewer.browser_output(0, Output::Dialog(easl_desktop::browser_surface::Dialog {
-                        id: "dlg_prompt".into(), origin: String::new(), message: "Name?".into(),
-                        kind: DialogKind::Prompt(default.clone()),
-                    }), window, cx);
-                    let prompt = viewer.browsers.dialog_mut().unwrap().prompt_mut().unwrap();
-                    assert!(prompt.composition.mark(&prompt.input, None, "界", None, false));
+                    handle.update(cx, |viewer, window, cx| {
+                        viewer.browser_output(0, Output::Dialog(easl_desktop::browser_surface::Dialog {
+                            id: "dlg_prompt".into(), origin: String::new(), message: "Name?".into(),
+                            kind: DialogKind::Prompt(default.clone()),
+                        }), window, cx);
+                        viewer.replace_and_mark_text_in_range(None, "界", None, window, cx);
+                    }).unwrap();
+                    any.update(cx, |_, window, cx| window.draw(cx).clear(cx)).unwrap();
 
-                    viewer.browser_dialog_key(&enter, false, window, cx);
-                    assert!(events.is_empty(), "the page received an answer without the composed text");
-                    let prompt = viewer.browsers.dialog_mut().unwrap().prompt_mut().unwrap();
-                    assert_eq!(prompt.composition.text(), "界");
-                    assert_eq!(prompt.input.text(), default);
-                    if accept {
-                        assert!(prompt.composition.mark(&prompt.input, None, "é", None, false));
-                    }
-                    viewer.browser_dialog_key(if accept { &enter } else { &escape }, false, window, cx);
+                    handle.update(cx, |viewer, window, cx| {
+                        if unmark {
+                            viewer.unmark_text(window, cx);
+                        } else {
+                            viewer.replace_text_in_range(None, "界", window, cx);
+                        }
+                        let prompt = viewer.browsers.dialog().unwrap().prompt().unwrap();
+                        assert!(prompt.limit_hit(), "platform IME refusal did not show the limit");
+                        assert_eq!(prompt.composition.text(), "界");
+                        assert_eq!(prompt.input.text(), default);
+                    }).unwrap();
+                    any.update(cx, |_, window, cx| {
+                        if unmark {
+                            // X11 unmarks before the mouse-down against the original layout.
+                            click(window, cx, true, 177.);
+                        } else {
+                            assert!(window.dispatch_keystroke(Keystroke::parse("enter").unwrap(), cx));
+                        }
+                        assert!(events.is_empty(), "the page received an answer without the composed text");
+                    }).unwrap();
+                    handle.update(cx, |viewer, window, cx| {
+                        let prompt = viewer.browsers.dialog().unwrap().prompt().unwrap();
+                        assert!(prompt.limit_hit());
+                        assert_eq!(prompt.composition.text(), "界");
+                        if accept {
+                            viewer.replace_and_mark_text_in_range(None, "é", None, window, cx);
+                        }
+                    }).unwrap();
+                    any.update(cx, |_, window, cx| {
+                        window.draw(cx).clear(cx);
+                        click(window, cx, accept, 201.);
+                    }).unwrap();
                     let Input::Answer(answer) = events.try_recv().unwrap() else { panic!("expected the prompt answer") };
                     assert_eq!(answer.accept, accept);
                     assert_eq!(answer.text, accept.then(|| format!("{default}é")));
-                    assert!(viewer.browsers.dialog().is_none());
+                    handle.update(cx, |viewer, _, _| {
+                        assert!(viewer.browsers.dialog().is_none());
+                    }).unwrap();
                 }
-            }).unwrap();
+            }
         });
     }
 

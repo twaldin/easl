@@ -2,7 +2,7 @@ use super::{Viewer, browser_tiles::PROMPT_BYTES, connect::button, field, modal, 
 use crate::answering::Pasted;
 use crate::clipboard;
 use crate::palette::MUTED;
-use crate::text_input::{Commit, Composition, Edit, Key, LINE, TextInput, Waiting};
+use crate::text_input::{Composition, Edit, Key, LINE, TextInput, Waiting};
 use easl_desktop::browser_surface::{Answer, Dialog, DialogKind, Input};
 use gpui::{Context, CursorStyle, Div, Keystroke, MouseButton, MouseDownEvent, Window, div, prelude::*, px, rgb};
 use std::ops::Range;
@@ -38,27 +38,24 @@ impl Drop for Prompt {
 }
 
 impl Prompt {
-    fn apply(&mut self, commit: Commit) -> bool {
-        match commit {
-            Commit::Type(at, text) => {
-                self.waiting.type_text(&mut self.input, at, &text);
-                true
-            }
-            Commit::Kept(changed) => changed,
-        }
-    }
-
     pub(super) fn commit(&mut self, range: Option<Range<usize>>, text: &str) -> bool {
-        let commit = self.composition.commit(&self.input, range, text);
-        self.apply(commit)
+        let was_limited = self.limit_hit;
+        let changed = self.composition.try_commit(&mut self.input, range, text, |input, at, text| {
+            self.waiting.type_text(input, at, text).is_some()
+        });
+        self.limit_hit = changed.is_none();
+        changed.unwrap_or(true) || was_limited
     }
 
     pub(super) fn uncompose(&mut self, accept: bool) -> bool {
         if !accept {
             return self.composition.unmark();
         }
-        let commit = self.composition.accept(&self.input);
-        self.apply(commit)
+        if self.composition.is_empty() {
+            return false;
+        }
+        self.commit_for_answer();
+        true
     }
 
     fn commit_for_answer(&mut self) -> bool {
@@ -66,6 +63,11 @@ impl Prompt {
             self.waiting.type_text(&mut self.input, at, text).is_some()
         });
         !self.limit_hit
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn limit_hit(&self) -> bool {
+        self.limit_hit
     }
 
     fn paste(&mut self, id: u64, text: Option<String>) {

@@ -1212,13 +1212,13 @@ impl EntityInputHandler for Viewer {
         composition.range(input)
     }
 
-    /// AppKit's `unmarkText` accepts what is composed, which goes into the field; elsewhere the
-    /// platform's input method cancels it.
+    /// AppKit accepts marked text when unmarking; other platforms cancel it outside page prompts.
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         let saving = self.edits.saving();
         let accept = cfg!(target_os = "macos");
         let changed = if self.browsers.dialog().is_some() {
-            self.uncompose(accept)
+            // X11 can unmark before dispatching the OK click.
+            self.uncompose(true)
         } else if let Some(editor) = self.editor.as_mut() {
             if accept && !saving && editor.whole { editor.accept() } else { editor.unmark() }
         } else {
