@@ -293,15 +293,11 @@ impl Peer {
         let request = read(&mut self.wire).await;
         assert_eq!(request["method"], "events.subscribe");
         assert_eq!(request["params"]["board"], board);
+        let mut events = vec!["object.created", "object.updated", "object.deleted", "board.closed", "board.opened"];
+        events.extend(if cfg!(feature = "viewer") { &["client.changed"][..] } else { &[] });
         assert_eq!(
             request["params"]["events"],
-            json!([
-                "object.created",
-                "object.updated",
-                "object.deleted",
-                "board.closed",
-                "board.opened"
-            ])
+            json!(events)
         );
         self.send(json!({"id": request["id"], "ok": true, "result": {}}))
             .await;

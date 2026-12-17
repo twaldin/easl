@@ -3,10 +3,12 @@
 
 import argparse
 import atexit
+import base64
 from contextlib import ExitStack, contextmanager
 import ctypes
 import fcntl
 import hashlib
+from io import BytesIO
 from itertools import count, groupby
 import json
 import math
@@ -1770,7 +1772,7 @@ def prove_live(box, display, viewer, easld, endpoint, daemon, manifest, receipt)
     proxy = box.scratch / "viewer.sock"
     stats = receipt["viewers"]["live"] = {}
     live = receipt["live"] = {"revisions": {"initial": manifest["revision"]}}
-    events = {"object.created", "object.updated", "object.deleted", "board.closed", "board.opened"}
+    events = {"object.created", "object.updated", "object.deleted", "board.closed", "board.opened", "client.changed"}
     x, width, height = 756, 156, 112
     original, intermediate, final, offline = 120, 250, 402, 294
 
@@ -6338,7 +6340,7 @@ SWITCHER_FILLERS = 10
 # All that the viewer may send while it browses and switches boards, and the events of the whole host that its one
 # subscription asks for.
 SWITCHER_READS = {"events.subscribe", "board.list", "board.get"}
-SWITCHER_EVENTS = {"object.created", "object.updated", "object.deleted", "board.closed", "board.opened"}
+SWITCHER_EVENTS = {"object.created", "object.updated", "object.deleted", "board.closed", "board.opened", "client.changed"}
 # Where `message` in src/viewer.rs draws the canvas's notice, such as the empty host's.
 NOTICE = (24, 24, 600, 116)
 
@@ -14156,7 +14158,7 @@ def changes_fallback_pixels(image, rect):
 
 
 @contextmanager
-def changes_proxy(path, upstream, *, refuse=False):
+def changes_proxy(path, upstream, *, refuse=False, trace=None):
     """A Unix socket in front of the host that records each changes.preview and counts every request; with `refuse`, it
     answers changes.preview as a host from before the method does, and passes on everything else."""
     lock, stop = threading.Lock(), threading.Event()
@@ -14193,6 +14195,8 @@ def changes_proxy(path, upstream, *, refuse=False):
                                 payload = json.loads(line)
                                 with lock:
                                     rpc_count += 1
+                                    if trace is not None:
+                                        trace.append(payload)
                                     if payload["method"] == "changes.preview":
                                         requests.append(payload["params"])
                                 if refuse and payload["method"] == "changes.preview":
@@ -14443,6 +14447,436 @@ def prove_changes_tiles(box, viewer, easld, receipt, save):
             rpc(endpoint, "board.close", board=board)
 
 
+BROWSER_FRAME = (72, 100, 480, 260)
+BROWSER_OFFSCREEN = (72, 760, 480, 260)
+BROWSER_SIZE = (320, 80)
+BROWSER_SWATCHES = ((230, 52, 39), (20, 187, 80), (44, 99, 230), (226, 165, 28))
+BROWSER_DRAWER = dict(id="mch_X11Proof", host="x11-proof")
+
+
+def browser_swatches(seq):
+    step = (seq - 1) % len(BROWSER_SWATCHES)
+    return BROWSER_SWATCHES[step:] + BROWSER_SWATCHES[:step]
+
+
+def browser_png(seq):
+    w, h = BROWSER_SIZE
+    image = Image.new("RGB", BROWSER_SIZE)
+    for i, rgb in enumerate(browser_swatches(seq)):
+        x, y = (i % 2) * (w // 2), (i // 2) * (h // 2)
+        image.paste(rgb, (x, y, x + w // 2, y + h // 2))
+    encoded = BytesIO()
+    image.save(encoded, format="PNG")
+    return base64.b64encode(encoded.getvalue()).decode("ascii")
+
+
+@contextmanager
+def browser_drawer(endpoint, board, ids):
+    schema = (Path(__file__).resolve().parents[3] / "schema/easl-api.json").read_bytes()
+    size = dict(zip("wh", BROWSER_SIZE))
+    pngs = [browser_png(seq) for seq in range(1, 6)]
+    streams, trace, failures = {}, [], []
+    stopping = threading.Event()
+    with socket.socket(socket.AF_UNIX) as client, client.makefile("rb") as wire:
+        def send(message):
+            client.sendall(json.dumps(message).encode() + b"\n")
+
+        def draw(stream, state):
+            require(state.sent < len(pngs), f"{stream}: more scroll frames than expected")
+            data = pngs[state.sent]
+            state.sent += 1
+            send(dict(event="surface.frame", board=board, data=dict(
+                stream=stream, seq=state.sent, input=state.input, size=size, scale=1,
+                format="png", data=data, width=size["w"], height=size["h"], back=False,
+                forward=False, loading=False)))
+
+        def serve():
+            try:
+                for line in wire:
+                    req = json.loads(line)
+                    method, params = req["method"], req["params"]
+                    result, repaint = {}, False
+                    if method == "surface.stream":
+                        require(params["id"] in ids, f"unexpected tile stream: {params}")
+                        require(0 < params.get("scale", 1) <= 2, f"unbounded stream scale: {params}")
+                        require("surface.frame" in req["surfaceEvents"], f"no private frame subscription: {req}")
+                        stream = f"str_{len(streams) + 1}"
+                        state = streams[stream] = SimpleNamespace(sent=0, ack=-1, input=0, scrolls=0, stopped=False)
+                        result = dict(stream=stream, size=size, scale=1, scrollGestures=True)
+                    else:
+                        stream = params["stream"]
+                        state = streams[stream]
+                        require(not state.stopped, f"request after stop: {req}")
+                        if method == "surface.ack":
+                            ack = params["frame"]
+                            require(ack == state.sent == state.ack + 1, f"{stream}: unexpected frame credit {ack}")
+                            state.ack = ack
+                            repaint = ack == 0 or state.scrolls > 0
+                        elif method == "surface.input":
+                            for event in params["events"]:
+                                seq = event["seq"]
+                                require(isinstance(seq, int) and seq > state.input, f"out of order input: {event}")
+                                state.input = seq
+                                state.scrolls += event["kind"] == "scroll"
+                            result = dict(accepted=len(params["events"]))
+                            repaint = state.scrolls > 0 and state.ack == state.sent
+                        elif method == "surface.stop":
+                            state.stopped = True
+                            result = dict(stopped=True)
+                        else:
+                            require(method == "surface.progress", f"unexpected drawer request: {req}")
+                    trace.append((method, params, stream))
+                    send(dict(id=req["id"], ok=True, result=result))
+                    if repaint:
+                        if state.scrolls:
+                            state.scrolls -= 1
+                        draw(stream, state)
+                require(stopping.is_set(), "easld disconnected the drawing client")
+            except (AssertionError, KeyError, OSError, ValueError) as error:
+                if not stopping.is_set():
+                    failures.append(error)
+
+        def seen(method, stream=None):
+            if failures:
+                raise RuntimeError(f"drawing client failed: {failures[0]}") from failures[0]
+            return [(params, link) for kind, params, link in trace
+                    if method == kind and stream in (None, link)]
+
+        client.settimeout(4)
+        client.connect(str(endpoint))
+        send(dict(id="attach", method="client.attach", params=dict(
+            version=json.loads(schema)["version"], schema=hashlib.sha256(schema).hexdigest()[:16],
+            host=BROWSER_DRAWER["host"], identity=BROWSER_DRAWER["id"], boards=[board],
+            serves=["browser.call", "surface.stream", "surface.ack", "surface.progress", "surface.input",
+                    "surface.stop"])))
+        reply = json.loads(wire.readline())
+        require(reply.get("id") == "attach" and reply.get("ok") is True, f"drawer attach failed: {reply}")
+        client.settimeout(None)
+        thread = threading.Thread(target=serve)
+        with ExitStack() as stack:
+            def close():
+                with interrupts:
+                    stopping.set()
+                    client.shutdown(socket.SHUT_RDWR)
+                    thread.join()
+
+            with interrupts:
+                thread.start()
+                stack.callback(close)
+            yield seen
+        seen("surface.stop")
+
+
+def browser_tile_pixels(image, rect, seq):
+    x, y, w, h = rect
+    center_x, center_y = x + w // 2, y + (TILE_HEADER + h) // 2
+    samples = [image.getpixel((center_x + dx, center_y + dy)) for dy in (-23, 23) for dx in (-72, 72)]
+    require(all(max(abs(a - b) for a, b in zip(got, want)) <= 4
+                for got, want in zip(samples, browser_swatches(seq))),
+            f"frame {seq} at {rect} has the wrong pixels: {samples}")
+    for row in (y + TILE_HEADER + 17, y + h - 17):
+        rgb = image.getpixel((center_x + 72, row))
+        require(max(rgb) - min(rgb) <= 4, f"frame {seq} fills its letterbox at row {row}: {rgb}")
+    require(match(image.getpixel((x + w - 20, y + 8)), "header") and
+            match(image.getpixel((x + w - 20, y - 4)), "background") and
+            match(image.getpixel((x - 4, y + 8)), "background"),
+            f"frame {seq} moved the browser tile away from {rect}")
+    return dict(seq=seq, rect=rect, png_pixels=samples)
+
+
+def browser_idle(window, total_rpcs):
+    quiet(window.process)
+    with terminal_damage(window) as damage:
+        damage()
+        before = total_rpcs()
+        rest = idle(window.process.pid, seconds=1)
+        rest.update(redraws=damage(), rpcs=total_rpcs() - before)
+    require(rest["redraws"] == rest["rpcs"] == 0, f"idle browser did work: {rest}")
+    return rest
+
+
+def browser_response(window, detail, label, crop, dispatch, check):
+    with terminal_damage(window, crop=crop) as (damage, capture):
+        damage()
+        started = time.monotonic()
+        dispatch()
+        last = "no XDamage event"
+        while True:
+            events = damage()
+            if events:
+                detail["response_damage_events"] += events
+                try:
+                    check(capture())
+                except AssertionError as error:
+                    last = str(error)
+                else:
+                    response = time.monotonic() - started
+                    detail["response_ms"][label] = round(response * 1000, 2)
+                    if response < .05:
+                        return
+                    last = f"matching pixels took {response * 1000:.2f} ms"
+            if time.monotonic() - started >= .05:
+                detail["stalls_ge_50ms"] += 1
+                raise AssertionError(f"{label}: no matching X11 frame before 50 ms: {last}")
+            time.sleep(.002)
+
+
+def prove_browser_tiles(box, viewer, easld, receipt, save):
+    endpoint = box.scratch / "browser-host.sock"
+
+    def open_board(name):
+        root = box.scratch / name
+        root.mkdir()
+        board = rpc(endpoint, "board.open", root=str(root))["board"]
+        box.identities[board] = f"<{name}-board>"
+        return board
+
+    def create(board, kind, rect, **props):
+        return rpc(endpoint, "object.create", board=board, type=kind, frame=dict(zip("xywh", rect)),
+                   overlap="allow", props=props)["object"]["id"]
+
+    def anchors(board):
+        create(board, "note", (0, 0, 32, 40))
+        create(board, "note", (848, 440, 32, 40))
+
+    def browser(board, rect, title):
+        return create(board, "browser", rect, title=title, url="https://example.test/private-browser-proof",
+                      drawingMachine=BROWSER_DRAWER)
+
+    with ExitStack() as stack:
+        stack.enter_context(box.daemon("browser-easld", easld, endpoint))
+        display, env = software_display(box, stack)
+        for mode in ("socket", "relay"):
+            board, fallback = open_board(f"browser-{mode}"), open_board(f"fallback-{mode}")
+            anchors(board)
+            anchors(fallback)
+            ids = {"main": browser(board, BROWSER_FRAME, "Live browser")}
+            unavailable = browser(fallback, BROWSER_FRAME, "Browser without a drawer")
+            proxy = box.scratch / f"browser-{mode}.sock"
+            access = (("--socket", proxy) if mode == "socket" else
+                      ("--relay", shlex.join(("nc", "-U", "-N", str(proxy)))))
+            trace = []
+            detail = receipt["browser_tiles"][mode] = dict(
+                stalls_ge_50ms=0, response_ms={}, response_damage_events=0)
+            started = time.monotonic()
+            with browser_drawer(endpoint, board, ids.values()) as seen, \
+                    changes_proxy(proxy, endpoint, trace=trace) as (_, total_rpcs), \
+                    box.child(f"browser-{mode}", viewer, *access, "--board", board, "--no-recent", env=env) as (proc, _):
+                window = Window(box, display, proc)
+                dx, dy = window.width // 2 - 440, window.canvas_height // 2 - 240
+                x, y, w, h = rect = translated(BROWSER_FRAME, (dx, dy))
+                inside, outside = (x + w // 2, y + 130), (x + w + 25, y + 130)
+                move = ("mousemove", "--window", window.id)
+                began = {}
+
+                def traffic(method):
+                    return [req["params"] for req in trace if req["method"] == method]
+
+                def look(label, area, seq):
+                    frame(window, receipt, f"browser-{mode}-{label}",
+                          lambda image: browser_tile_pixels(image, area, seq), started)
+
+                def open_stream(tile):
+                    def opened():
+                        matches = [stream for params, stream in seen("surface.stream") if params["id"] == ids[tile]]
+                        require(len(matches) == 1, f"{tile} streams: {matches}")
+                        return matches[0]
+
+                    began[tile] = until(f"open {tile} stream", proc, opened)
+                    return began[tile]
+
+                def ack(stream, last):
+                    def credited():
+                        frames = [params["frame"] for params, _ in seen("surface.ack", stream)]
+                        require(frames == list(range(last + 1)), f"{stream} frame credits: {frames}")
+                        return frames
+
+                    return until(f"ack through {last}", proc, credited, interval=.002)
+
+                def stopped(tile):
+                    stream = began[tile]
+                    request = {"stream": stream}
+                    until(f"stop {tile} stream", proc, lambda: require(
+                        traffic("surface.stop").count(request) == 1 and
+                        seen("surface.stop", stream) == [(request, stream)],
+                        f"no single explicit viewer stop for {tile}: {traffic('surface.stop')}"))
+
+                main = open_stream("main")
+                look("initial", rect, 1)
+                detail["initial_acks"] = ack(main, 1)
+                require(BROWSER_OFFSCREEN[1] + dy >= window.canvas_height, "the offscreen fixture is visible")
+                ids["offscreen"] = browser(board, BROWSER_OFFSCREEN, "Offscreen browser")
+                quiet(proc)
+                require([params["id"] for params in traffic("surface.stream")] == [ids["main"]],
+                        "a stream was opened for the offscreen browser")
+                detail["offscreen_streams_before_pan"] = 0
+
+                def inputs():
+                    return [event for params, _ in seen("surface.input", main) for event in params["events"]]
+
+                def typing():
+                    return [event for event in inputs() if event["kind"] in ("text", "key", "compose", "unmark")]
+
+                window.xdo(*move, *inside, "key", "x")
+                quiet(proc)
+                require(not typing(), f"unselected browser received typing: {typing()}")
+
+                window.xdo("click", "--delay", 0, 1, "key", "y")
+
+                def typed():
+                    events = typing()
+                    chars = [event.get("text") or event.get("chars") or event.get("plain")
+                             for event in events if event["kind"] == "text" or
+                             event["kind"] == "key" and event["action"] == "down"]
+                    require(chars and all(char == "y" for char in chars),
+                            f"selected browser did not receive only y: {events}")
+                    return events
+
+                until("selected browser typing", proc, typed)
+                quiet(proc)
+                detail["typing"] = typed()
+                drag_end = (inside[0] + 72, inside[1] + 36)
+                window.xdo("mousedown", 1, *move, *drag_end, "mouseup", 1)
+
+                def pointer():
+                    events = [event for event in inputs() if event["kind"] == "mouse" and event["action"] != "move"]
+                    actions = [event["action"] for event in events]
+                    require(actions[:3] == ["down", "up", "down"] and actions[-1] == "up" and
+                            actions[3:-1] and set(actions[3:-1]) == {"drag"},
+                            f"click and drag were not delivered in order: {events}")
+                    require(events[0]["x"] == events[1]["x"] == events[2]["x"] and
+                            events[0]["y"] == events[1]["y"] == events[2]["y"] and
+                            abs(events[0]["x"] - BROWSER_SIZE[0] / 2) < 3 and
+                            all(0 <= event["x"] < BROWSER_SIZE[0] and 0 <= event["y"] < BROWSER_SIZE[1]
+                                for event in events) and
+                            events[-2]["x"] > events[2]["x"] and events[-2]["y"] > events[2]["y"],
+                            f"drag did not travel across browser coordinates: {events}")
+                    return events
+
+                detail["pointer"] = until("browser click and drag", proc, pointer)
+                time.sleep(SETTLE_S)
+                crop = (x - 4, y - 4, x + w, y + h)
+                window.xdo(*move, *inside)
+                for seq, (label, button) in enumerate((
+                        ("vertical", 5), ("vertical-outside-same-gesture", 5),
+                        ("horizontal", 7), ("horizontal-back", 6)), 2):
+                    if seq == 3:
+                        window.xdo(*move, *outside)
+                    elif seq == 4:
+                        time.sleep(SETTLE_S)
+                        window.xdo(*move, *inside)
+                    browser_response(window, detail, label, crop,
+                                     lambda: window.xdo("click", "--delay", 0, button),
+                                     lambda image: browser_tile_pixels(image, (4, 4, w, h), seq))
+                    detail["latest_acks"] = ack(main, seq)
+
+                wheels = [event for event in inputs() if event["kind"] == "scroll"]
+                require([(bool(event["dx"]), bool(event["dy"])) for event in wheels] ==
+                        [(False, True), (False, True), (True, False), (True, False)],
+                        f"wheel axes or gesture target changed: {wheels}")
+                require(wheels[0]["dy"] * wheels[1]["dy"] > 0 and wheels[2]["dx"] * wheels[3]["dx"] < 0,
+                        f"wrong wheel directions: {wheels}")
+                detail["wheel"] = wheels
+                started = time.monotonic()
+                look("wheeled", rect, 5)
+                detail["idle"] = browser_idle(window, total_rpcs)
+
+                before = len(inputs())
+                started = time.monotonic()
+                shift = 80
+                window.drag(inside, (inside[0] + shift, inside[1]))
+                look("space-pans", translated(rect, (shift, 0)), 5)
+                quiet(proc)
+                leaked = [event for event in inputs()[before:] if event["kind"] in ("key", "text", "scroll") or
+                          event["kind"] == "mouse" and event["action"] != "move"]
+                require(not leaked, f"Space-drag leaked into the browser: {leaked}")
+                window.xdo("key", "ctrl+shift+Escape", *move, window.width - 20, 130, "click", 1, "key", "z")
+                quiet(proc)
+                require(typing() == detail["typing"], f"typing after deselection leaked: {typing()}")
+
+                started = time.monotonic()
+                travel = 540
+                window.drag((window.width - 20, 580), (window.width - 20, 580 - travel))
+                other = open_stream("offscreen")
+                look("panned-in", translated(BROWSER_OFFSCREEN, (dx + shift, dy - travel)), 1)
+                detail["panned_in_acks"] = ack(other, 1)
+                stopped("main")
+                detail["offscreen_stop"] = True
+
+                window.xdo("key", "b")
+
+                def switcher(rows):
+                    state = switcher_state(window, window.capture())
+                    require(state is not None and len(state["rows"]) == rows, f"expected {rows} boards: {state}")
+
+                until("board switcher", proc, lambda: switcher(2))
+                window.xdo("type", "--delay", 12, f"fallback-{mode}")
+                until("filtered board switcher", proc, lambda: switcher(1))
+                started = time.monotonic()
+                window.xdo("key", "Return")
+
+                def fallback_pixels(image):
+                    metadata = bright_pixels(image, (x + 6, y + TILE_HEADER + 1, x + w - 8, y + TILE_HEADER + 34))
+                    below = bright_pixels(image, (x + 6, y + TILE_HEADER + 34, x + w - 8, y + h - 5))
+                    require(metadata >= 35 and not below and match(image.getpixel((x + w - 12, y + 115)), "body"),
+                            f"no static browser URL preview: {metadata} metadata pixels, {below} below")
+                    return dict(metadata_ink=metadata, unexpected_ink=below)
+
+                frame(window, receipt, f"browser-{mode}-no-drawer-fallback", fallback_pixels, started)
+                stopped("offscreen")
+                detail["board_switch_stop"] = True
+                detail["fallback_idle"] = browser_idle(window, total_rpcs)
+                opens = [params["id"] for params in traffic("surface.stream")]
+                require(opens in ([ids["main"], ids["offscreen"]], [ids["main"], ids["offscreen"], unavailable]),
+                        f"unexpected stream attempts or fallback retries: {opens}")
+                detail["fallback_stream_attempts"] = opens.count(unavailable)
+                require(not traffic("surface.progress"), "direct PNG frames unexpectedly used chunk receipts")
+                window.xdo("key", "r")
+                until("explicit browser retry", proc, lambda: require(
+                    sum(params["id"] == unavailable for params in traffic("surface.stream")) ==
+                    detail["fallback_stream_attempts"] + 1, "R did not retry the fallback"))
+                detail["retry_idle"] = browser_idle(window, total_rpcs)
+
+                ids["fallback"] = unavailable
+                with browser_drawer(endpoint, fallback, ids.values()) as seen:
+                    started = time.monotonic()
+                    restored = open_stream("fallback")
+                    look("drawer-attached", rect, 1)
+                    detail["availability_acks"] = ack(restored, 1)
+                    rpc(endpoint, "object.update", board=fallback, id=unavailable, frame=dict(h=40))
+                    until("stop browser below body threshold", proc, lambda: require(
+                        seen("surface.stop", restored) == [({"stream": restored}, restored)],
+                        "browser still streaming below the body threshold"))
+                    detail["shrink_stop"] = True
+                    detail["shrunken_idle"] = browser_idle(window, total_rpcs)
+
+                    rpc(endpoint, "object.update", board=fallback, id=unavailable, frame=dict(h=h))
+                    def reopened():
+                        streams = [stream for params, stream in seen("surface.stream") if params["id"] == unavailable]
+                        require(len(streams) == 2, f"expected a new stream after making the body visible: {streams}")
+                        return streams[-1]
+
+                    grown = until("stream after restore", proc, reopened)
+                    detail["restored_acks"] = ack(grown, 1)
+                    rpc(endpoint, "object.delete", board=fallback, id=unavailable)
+                    until("stop deleted browser", proc, lambda: require(
+                        seen("surface.stop", grown) == [({"stream": grown}, grown)],
+                        "deleted browser was not stopped"))
+                    detail["delete_stop"] = True
+
+                    ids["closing"] = browser(fallback, BROWSER_FRAME, "Browser at viewer exit")
+                    closing = open_stream("closing")
+                    detail["closing_acks"] = ack(closing, 1)
+                    detail["peak_rss_kib"] = peak_rss_kib(proc.pid)
+                    window.quit()
+                    require(seen("surface.stop", closing) == [({"stream": closing}, closing)]
+                            and {"stream": closing} in traffic("surface.stop"), "viewer exit did not stop browser")
+                    detail["viewer_close_stop"] = True
+            save()
+            rpc(endpoint, "board.close", board=fallback)
+            rpc(endpoint, "board.close", board=board)
+
+
 def run_capture_set(args):
     box = None
     try:
@@ -14486,6 +14920,8 @@ def record(args, proof, done, receipt, name):
             receipt["note_tiles"]["scratch_removed"] = True
         if args.changes_only:
             receipt["changes_tiles"]["scratch_removed"] = True
+        if args.browser_only:
+            receipt["browser_tiles"]["scratch_removed"] = True
         # A print that fails or is interrupted fails the proof, so `ok` is true only once PASS is out.
         say(f"PASS: {done} in {args.out}")
         receipt["ok"] = True
@@ -14550,6 +14986,8 @@ def run():
                        help="prove live rich Markdown note pixels, content scrolling and idle over a socket and relay")
     modes.add_argument("--changes-only", action="store_true",
                        help="prove live git diff pixels in Changes tiles, wheel scrolling, fallback and idle on X11")
+    modes.add_argument("--browser-only", action="store_true",
+                       help="prove live Browser tile pixels, input, stream lifecycle, fallback and idle on X11")
     modes.add_argument("--terminal", action="store_true",
                        help="prove live owned terminal input, resize, scrollback and cleanup on private X11")
     modes.add_argument("--terminal-regressions", action="store_true",
@@ -14606,6 +15044,13 @@ def run():
                {"ok": False, "frames": {}, "changes_tiles": {}, "timing": {
                    "wheel_to_frame_ms": "X11 button dispatch to changed diff pixels after XDamage; includes dispatch and capture",
                    "stalls_ge_50ms": "timed wheel ticks without changed diff pixels strictly before 50 ms",
+               }}, "receipt.json")
+        return
+    if args.browser_only:
+        record(args, prove_browser_tiles, "live Browser tile streams, input, fallback and idle",
+               {"ok": False, "frames": {}, "browser_tiles": {}, "timing": {
+                   "response_ms": "X11 wheel dispatch to matching PNG pixels after XDamage; includes mock round trip",
+                   "stalls_ge_50ms": "timed wheel ticks without matching PNG pixels strictly before 50 ms",
                }}, "receipt.json")
         return
     if args.multiselect:

@@ -132,7 +132,7 @@ func (g *changesGit) read(props map[string]any, boardRoot string, window *change
 		} else {
 			headSHA = target.sha
 		}
-	} else if head == "" && root != "" {
+	} else if root != "" {
 		dir = RealPath(changesAbsolute(boardRoot, root))
 		w = WorktreeContaining(dir)
 		if w == nil || w.CommonDir != board.CommonDir {
@@ -143,6 +143,10 @@ func (g *changesGit) read(props map[string]any, boardRoot string, window *change
 	specs, err := changesPathspecs(props["paths"], dir, w.Toplevel)
 	if err != nil {
 		return err
+	}
+	// Without a live worktree, HEAD means the ref's own commit.
+	if ref != "" && headSHA != "" && (base == "HEAD" || base == "head") {
+		return nil
 	}
 	if reviewedHead == "" {
 		reviewedHead, err = g.requireCommit("HEAD", w)

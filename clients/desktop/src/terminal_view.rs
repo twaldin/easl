@@ -123,6 +123,7 @@ impl ScrollGesture {
 
 enum ScrollRoute {
     Canvas,
+    Browser(super::browser_tiles::Wheel),
     Code { id: String, rev: u64, layout: CodeLayout },
     Changes { id: String, rev: u64, layout: CodeLayout },
     Note { id: String, rev: u64 },
@@ -599,8 +600,12 @@ impl Viewer {
         use TouchPhase::*;
         let terms = &mut self.terminals;
         if event.touch_phase == Cancelled {
-            return terms.scroll.take().and_then(|g| g.route)
-                .is_some_and(|route| !matches!(route, ScrollRoute::Canvas));
+            let route = terms.scroll.take().and_then(|g| g.route);
+            if let Some(ScrollRoute::Browser(mut wheel)) = route {
+                self.browsers.wheel(&mut wheel, event);
+                return true;
+            }
+            return route.is_some_and(|route| !matches!(route, ScrollRoute::Canvas));
         }
         let delta = event.delta.pixel_delta(px(1.));
         let position = xy(event.position);
@@ -616,6 +621,10 @@ impl Viewer {
         if let Some(route) = terms.scroll.as_mut().and_then(|g| g.route.as_mut()) {
             let (id, row, col, mode, modifiers, remainder) = match route {
                 ScrollRoute::Canvas => return false,
+                ScrollRoute::Browser(wheel) => {
+                    self.browsers.wheel(wheel, event);
+                    return true;
+                }
                 ScrollRoute::Code { id, rev, layout } => {
                     if self.code.scroll(id, *rev, CodeTiles::scroll_delta(event.delta), *layout)
                         || self.code.retry_due(id, *rev)
@@ -655,6 +664,14 @@ impl Viewer {
             return true;
         }
         if !viewport.contains(position) {
+            return true;
+        }
+        if !zooming && self.tool != super::Tool::Move && !self.space_down
+            && let Some(target) = self.browser_at(position, false)
+        {
+            let mut wheel = target.wheel(position);
+            self.browsers.wheel(&mut wheel, event);
+            self.terminals.scroll.as_mut().unwrap().route = Some(ScrollRoute::Browser(wheel));
             return true;
         }
         let [dx, vertical] = xy(delta);

@@ -99,6 +99,12 @@ func TestChangesPreviewHeadRefAndLinkedWorktree(t *testing.T) {
 			t.Fatalf("commits preview for %v: %+v", props, got)
 		}
 	}
+	for _, base := range []string{"HEAD", "head"} {
+		got := changesRead(t, root, map[string]any{"ref": "feature", "base": base}, 0, 400)
+		if got.TotalLines != 0 || len(got.Lines) != 0 || got.Truncated {
+			t.Fatalf("non-live ref against %s: %+v", base, got)
+		}
+	}
 	linked := filepath.Join(t.TempDir(), "feature")
 	git(t, root, "worktree", "add", "-q", linked, "feature")
 	changesFile(t, linked, "sub/tracked", "working tree on feature\n")
@@ -106,6 +112,10 @@ func TestChangesPreviewHeadRefAndLinkedWorktree(t *testing.T) {
 	got := changesRead(t, filepath.Join(root, "sub"), map[string]any{"ref": "feature"}, 5, 400)
 	if !slices.Equal(got.Lines, []string{"-old", "+working tree on feature"}) {
 		t.Fatalf("ref live in linked worktree, scoped to board's directory: %+v", got)
+	}
+	got = changesRead(t, filepath.Join(root, "sub"), map[string]any{"ref": "feature", "base": "HEAD"}, 5, 400)
+	if !slices.Equal(got.Lines, []string{"-committed on feature", "+working tree on feature"}) {
+		t.Fatalf("live ref against HEAD includes working tree changes: %+v", got)
 	}
 	got = changesRead(t, root, map[string]any{"root": filepath.Join(linked, "sub")}, 5, 400)
 	if !slices.Equal(got.Lines, []string{"-committed on feature", "+working tree on feature"}) {
@@ -117,6 +127,27 @@ func TestChangesPreviewHeadRefAndLinkedWorktree(t *testing.T) {
 	got = changesRead(t, root, map[string]any{"ref": "feature", "refSha": featureSHA}, 5, 400)
 	if !slices.Equal(got.Lines, want) {
 		t.Fatalf("deleted branch fallback: %+v", got)
+	}
+}
+
+func TestChangesPreviewHeadUsesRoot(t *testing.T) {
+	root := changesRepo(t)
+	linked := filepath.Join(t.TempDir(), "feature")
+	git(t, root, "worktree", "add", "-qb", "feature", linked)
+	changesFile(t, linked, "sub/tracked", "committed under sub\n")
+	changesFile(t, linked, "top", "committed outside sub\n")
+	git(t, linked, "commit", "-qam", "feature work")
+
+	want := []string{"-old", "+committed under sub"}
+	got := changesRead(t, root, map[string]any{"head": "feature", "root": "sub"}, 5, 400)
+	if !slices.Equal(got.Lines, want) {
+		t.Fatalf("head scoped to the relative root: %+v", got)
+	}
+	got = changesRead(t, root, map[string]any{
+		"head": "HEAD", "root": filepath.Join(linked, "sub"), "paths": []string{"tracked"},
+	}, 5, 400)
+	if !slices.Equal(got.Lines, want) {
+		t.Fatalf("head and relative path resolved in the linked root: %+v", got)
 	}
 }
 
@@ -136,6 +167,7 @@ func TestChangesPreviewSourceErrors(t *testing.T) {
 		{"outside", root, map[string]any{"paths": []string{outside}}, api.CodeRefused},
 		{"symlink escaping", root, map[string]any{"paths": []string{"escape"}}, api.CodeRefused},
 		{"other repository", root, map[string]any{"root": other}, api.CodeRefused},
+		{"head with other repository", root, map[string]any{"head": "main", "root": other}, api.CodeRefused},
 		{"unknown head", root, map[string]any{"head": "missing"}, api.CodeNotFound},
 		{"unknown base", root, map[string]any{"base": "unknown"}, api.CodeNotFound},
 		{"unknown ref", root, map[string]any{"ref": "unknown"}, api.CodeNotFound},
