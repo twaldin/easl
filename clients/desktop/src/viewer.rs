@@ -37,6 +37,8 @@ mod connect;
 mod find;
 #[path = "graph_tiles.rs"]
 mod graph_tiles;
+#[path = "composer.rs"]
+mod composer;
 #[path = "image_tiles.rs"]
 mod image_tiles;
 #[path = "inspector.rs"]
@@ -144,6 +146,7 @@ pub(crate) struct Viewer {
     host: Option<Host>,
     switcher: Option<Switcher>,
     find: Option<Find>,
+    composer: composer::Composer,
     inspector: Option<Inspection>,
     editor: Option<NoteEditor>,
     /// A press dismissed a dialog or chose from it: the second press of its double click, which
@@ -286,6 +289,7 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
             host: None,
             switcher: None,
             find: None,
+            composer: composer::Composer::new(),
             inspector: None,
             editor: None,
             overlay_click: false,
@@ -2207,6 +2211,8 @@ impl Viewer {
         if let Some(find) = &mut self.find {
             find.reindex(scene, found.as_deref());
         }
+        let selected = self.selection.single().map(str::to_owned);
+        self.composer.sync_scene(scene, selected.as_deref());
         if self
             .inspector
             .as_mut()
@@ -2533,6 +2539,7 @@ impl Viewer {
     ) {
         let Some(held) = self.held(event) else {
             if self.dialogs().into_iter().any(|open| open)
+                || self.composer.focused()
                 || self.answering.typing_note().is_some()
                 || self.terminals.typing().is_some()
                 || self.browsers.typing(self.selection.single())
@@ -2545,6 +2552,23 @@ impl Viewer {
             let held = self.answering.held(&event.keystroke, held);
             self.browser_dialog_key(&typed_key(event), held, window, cx);
             return;
+        }
+        if !self.shortcuts.is_open()
+            && self.open_menu.is_none()
+            && !self.browser_chrome.active()
+            && self.connection.sheet.is_none()
+        {
+            if composer::opens(&event.keystroke) {
+                cx.stop_propagation();
+                if !held {
+                    self.open_composer(window, cx);
+                }
+                return;
+            }
+            if self.composer.focused() {
+                self.composer_key(&event.keystroke, window, cx);
+                return;
+            }
         }
         let dialogs = self.dialogs();
         if self.shortcuts.is_open() {
@@ -4045,6 +4069,9 @@ impl Render for Viewer {
                     return;
                 }
                 viewer.keyboard.focus(window, cx);
+                if viewer.composer.focused() {
+                    viewer.composer.close();
+                }
                 let position = xy(event.position);
                 if !viewer.viewport(window).contains(position) {
                     if viewer.terminals.blur() | viewer.browsers.blur() {
@@ -4190,6 +4217,7 @@ impl Render for Viewer {
                                 })),
                     ),
             )
+            .children(self.scene.is_some().then(|| self.composer.render(cx)))
             .children(self.inspector.as_ref().map(|inspector| inspector.render(self.selection.len(), self.can_answer(), f32::from(window.viewport_size().width), cx)))
             .children(self.find.as_ref().zip(self.scene.as_ref()).map(|(find, scene)| find.render(scene, cx)))
             .children(self.switcher.as_ref().map(|switcher| switcher.render(self.active_board(), cx)))

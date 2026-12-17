@@ -159,13 +159,12 @@ impl TextInput {
         self.text.len()
     }
 
-    #[cfg(test)]
+    /// Where the caret is, a byte offset on a character boundary.
     pub fn caret(&self) -> usize {
         self.caret
     }
 
     /// Selects `range`, with the caret at its end.
-    #[cfg(test)]
     pub fn select(&mut self, range: Range<usize>) {
         (self.anchor, self.caret) = (range.start, range.end);
         self.goal = None;

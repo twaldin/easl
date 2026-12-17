@@ -297,6 +297,13 @@ enum Command {
     List(Sender<Result<Vec<OpenBoard>, TransportError>>),
     Switch(OpenBoard, AnswerRequests),
     Note(u64, String, Sender<Result<NoteText, TransportError>>),
+    Call {
+        id: String,
+        method: String,
+        params: serde_json::Value,
+        timeout: Duration,
+        reply: Sender<Result<serde_json::Value, TransportError>>,
+    },
 }
 
 impl Host {
@@ -347,6 +354,37 @@ impl Host {
         self.edits
             .try_send(edit)
             .map_err(|_| TransportError::Unsent)
+    }
+
+    /// One request on the board link, in its turn. A host refusal is [`TransportError::Server`]
+    /// and leaves the link up. [`TransportError::Unsent`] means the call never reached the worker.
+    /// [`TransportError::Unconfirmed`] means the link died after the call was handed off.
+    pub async fn call(
+        &self,
+        id: String,
+        method: String,
+        params: serde_json::Value,
+        timeout: Duration,
+    ) -> Result<serde_json::Value, TransportError> {
+        let (reply, outcome) = smol::channel::bounded(1);
+        if self
+            .commands
+            .send(Command::Call {
+                id,
+                method,
+                params,
+                timeout,
+                reply,
+            })
+            .await
+            .is_err()
+        {
+            return Err(not_connected("agent.prompt"));
+        }
+        outcome
+            .recv()
+            .await
+            .unwrap_or_else(|_| Err(not_connected("agent.prompt")))
     }
 }
 
@@ -527,6 +565,21 @@ async fn follow_stream(
                 let read = follow.note(&mut wire, epoch, &id).await?;
                 let _ = reply.try_send(read);
             }
+            Next::Command(Command::Call {
+                id,
+                method,
+                params,
+                timeout,
+                reply,
+            }) => match follow.call_rpc(&mut wire, &id, &method, &params, timeout).await {
+                Ok(result) => {
+                    let _ = reply.try_send(result);
+                }
+                Err(error) => {
+                    let _ = reply.try_send(Err(TransportError::Unconfirmed));
+                    return Err(error);
+                }
+            },
         }
     }
 }
@@ -1364,6 +1417,29 @@ impl Follow<'_> {
             return Ok(Err(TransportError::Unsent));
         }
         Ok(read)
+    }
+
+    /// One composer request. A host refusal stays inside; a broken link ends the follow.
+    async fn call_rpc(
+        &mut self,
+        wire: &mut Wire<impl AsyncRead + AsyncWrite + Unpin>,
+        id: &str,
+        method: &str,
+        params: &serde_json::Value,
+        timeout: Duration,
+    ) -> Result<Result<serde_json::Value, TransportError>, TransportError> {
+        let request = super::encode_rpc(id, method, params)?;
+        match self
+            .rpc(wire, &request, "agent.prompt", timeout, |reply, _| {
+                let raw = reply.rpc_result(id)?;
+                serde_json::from_str(raw.get()).map_err(TransportError::Json)
+            })
+            .await
+        {
+            Ok(value) => Ok(Ok(value)),
+            Err(error @ TransportError::Server { .. }) => Ok(Err(error)),
+            Err(error) => Err(error),
+        }
     }
 
     /// Note `id` read by ID alone, from whichever open board holds one: only while the host lists

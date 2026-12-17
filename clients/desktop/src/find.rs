@@ -233,6 +233,31 @@ fn rank(entry: &Entry, query: &str, shared: impl Fn(usize) -> bool) -> Option<u8
         .then_some(3)
 }
 
+/// Find's ranks for a mention query: 0 title prefix, 1 a word in the title, 2 every query word in
+/// the title, 3 the rest (kind, id, path, excerpt). An empty query matches at 0. None: no match.
+pub(super) fn rank_query(title: &str, rest: &str, query: &str) -> Option<u8> {
+    let title = fold(title);
+    let rest = fold(rest);
+    let query = fold(query.trim());
+    if query.is_empty() {
+        return Some(0);
+    }
+    if title.starts_with(&query) {
+        return Some(0);
+    }
+    if starts_word(&title, &query) {
+        return Some(1);
+    }
+    let words: Vec<&str> = query.split_whitespace().collect();
+    if words.iter().all(|word| title.contains(*word)) {
+        return Some(2);
+    }
+    words
+        .iter()
+        .all(|word| title.contains(*word) || rest.contains(*word))
+        .then_some(3)
+}
+
 /// Whether `text` holds `query`, not empty, where a word starts, as [`rank`] has it. Its first
 /// match, which [`str::find`] finds, mostly does; the rest, which can overlap, it looks for by
 /// Knuth–Morris–Pratt, and reads what comes before each only back to where the last one started:

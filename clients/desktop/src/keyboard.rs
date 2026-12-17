@@ -776,6 +776,12 @@ impl X11Keys {
         self.log.latch();
     }
 
+    /// Write Prompt (Ctrl+I / Cmd+I) opened the composer: an X11 repeat of that key stays latched,
+    /// so it does not type into the draft the chord just focused.
+    pub fn latch_write_prompt(&mut self) {
+        self.latch();
+    }
+
     /// Whether the key `code` is down, as of the reports taken.
     pub fn is_down(&self, code: u8) -> bool {
         self.log.down.contains(code)

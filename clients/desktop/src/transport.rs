@@ -629,6 +629,24 @@ fn note_request(id: &str, board: Option<&str>) -> Result<Vec<u8>, TransportError
     Ok(line)
 }
 
+/// One NDJSON request line: `id`, `method`, and `params`, as easld reads them.
+pub fn encode_rpc(
+    id: &str,
+    method: &str,
+    params: &impl Serialize,
+) -> Result<Vec<u8>, TransportError> {
+    #[derive(Serialize)]
+    struct Request<'a, T> {
+        id: &'a str,
+        method: &'a str,
+        params: &'a T,
+    }
+
+    let mut line = serde_json::to_vec(&Request { id, method, params }).map_err(TransportError::Json)?;
+    line.push(b'\n');
+    Ok(line)
+}
+
 /// Note `id` whole from `object.get`'s reply. The host's refusal, or an object that is not that
 /// note, is the read's own failure, inside, and the link goes on; a reply it cannot read ends it.
 fn decode_note(
