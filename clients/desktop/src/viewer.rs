@@ -3898,12 +3898,12 @@ impl Render for Viewer {
                 .items_center()
                 .gap_2()
                 .child(self.board_pill(cx))
-                .child(status.flex_1())
+                .child(status.flex_1().min_w_0())
                 .children(self.connection.enabled.then(|| self.host_pill(cx)));
         }
         // With no open asks and the drawer closed, the footer stays as it was.
         if asks > 0 || self.drawer {
-            status = div().flex().gap_3().child(status.flex_1()).child(
+            status = div().flex().gap_3().child(status.flex_1().min_w_0()).child(
                 div()
                     .flex_none()
                     .text_size(px(13.))
