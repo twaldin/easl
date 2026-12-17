@@ -179,6 +179,9 @@ func imagePathWarning(path string) string {
 	return fmt.Sprintf("%q: image path refused by host. If the image is outside the board root, copy it into that folder on the host and use the copy's absolute path.", path)
 }
 
+// classifyQuestionImages runs outside the registry lock. Tests replace it to act in that gap.
+var classifyQuestionImages = refusedImageWarnings
+
 func refusedImageWarnings(root string, paths []string) []string {
 	var warnings []string
 	for _, path := range paths {

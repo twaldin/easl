@@ -298,7 +298,7 @@ func (r *Router) HandleConn(req any, c Conn) any {
 		return r.replyChangesPreview(c, read)
 	}
 	if prep, ok := reply.(questionImagePrep); ok {
-		warnings := refusedImageWarnings(prep.root, prep.paths)
+		warnings := classifyQuestionImages(prep.root, prep.paths)
 		var wroteBefore, wroteAfter uint64
 		reply, wroteBefore, wroteAfter = r.commitQuestionImages(prep, warnings)
 		if wroteAfter != wroteBefore && !measuredRead(req) {
