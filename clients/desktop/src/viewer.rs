@@ -2069,11 +2069,11 @@ impl Viewer {
         self.updates = None;
         self.answers = None;
         let images = self.images.stop();
+        let terminals = self.terminals.stop(&self.browsers);
         let browsers = self.browsers.stop();
         let code = self.code.stop();
         let changes = self.changes.stop();
         let notes = self.notes.stop();
-        let terminals = self.terminals.stop();
         let stopped = self.live.take().map(|live| live.stopped());
         let clipboard = clipboard::stop(cx);
         async move {
@@ -2946,7 +2946,7 @@ impl Viewer {
     }
 
     fn reset_edits(&mut self, reason: &str) {
-        self.terminals.reset();
+        self.terminals.reset(&self.browsers);
         self.browsers.blur();
         self.tool = Tool::Select;
         if self.drag.take().is_some_and(|drag| drag.canvas()) {
@@ -3226,13 +3226,13 @@ impl Viewer {
         if self.dialogs().into_iter().any(|open| open) {
             return;
         }
-        if self.zoom_clamp.take().is_none() {
-            let enabled = !self.camera.expanded_zoom();
-            if !enabled && self.camera.zoom() > 1. {
-                self.zoom_clamp = Some((Instant::now(), self.camera.zoom()));
-            } else {
-                self.set_expanded_zoom(enabled, center(self.viewport(window)), cx);
-            }
+        let anchor = center(self.viewport(window));
+        if self.zoom_clamp.take().is_some() {
+            self.set_expanded_zoom(false, anchor, cx);
+        } else if self.camera.expanded_zoom() && self.camera.zoom() > 1. {
+            self.zoom_clamp = Some((Instant::now(), self.camera.zoom()));
+        } else {
+            self.set_expanded_zoom(!self.camera.expanded_zoom(), anchor, cx);
         }
         cx.notify();
     }
@@ -3869,8 +3869,9 @@ impl Render for Viewer {
                 }
             }))
             .on_scroll(cx.listener(|viewer, event: &gpui::ScrollEvent, window, cx| {
-                if viewer.dialogs().into_iter().any(|open| open)
-                    || viewer.drag.as_ref().is_some_and(Drag::canvas)
+                if event.touch_phase != gpui::TouchPhase::Cancelled
+                    && (viewer.dialogs().into_iter().any(|open| open)
+                        || viewer.drag.as_ref().is_some_and(Drag::canvas))
                 {
                     return;
                 }
@@ -3986,6 +3987,37 @@ mod tests {
 
     use easl_desktop::BoardSnapshot;
     use serde_json::json;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn second_zoom_limit_toggle_finishes_clamping_at_the_viewport_center() {
+        gpui_platform::headless().run(|cx| {
+            let window = cx.open_window(gpui::WindowOptions::default(), |window, cx| {
+                open(
+                    Launch { source: Source::Reply(Default::default()), board: Some("brd_zoom".into()), no_recent: true },
+                    window, cx,
+                )
+            }).unwrap();
+            window.update(cx, |viewer, window, cx| {
+                let anchor = center(viewer.viewport(window));
+                viewer.toggle_zoom_limit(&ToggleZoomLimit, window, cx);
+                viewer.camera.zoom_to(2., anchor);
+                let anchored = viewer.camera.world(anchor);
+                viewer.cameras.insert("brd_other".into(), viewer.camera);
+                viewer.toggle_zoom_limit(&ToggleZoomLimit, window, cx);
+                assert_eq!(viewer.camera.zoom(), 2.);
+                assert!(viewer.camera.expanded_zoom());
+
+                viewer.toggle_zoom_limit(&ToggleZoomLimit, window, cx);
+                for camera in [viewer.camera, viewer.cameras["brd_other"]] {
+                    assert_eq!(camera.zoom(), 1.);
+                    assert!(!camera.expanded_zoom());
+                    assert_eq!(camera.world(anchor), anchored);
+                }
+            }).unwrap();
+            cx.spawn(async |cx| cx.update(|cx| cx.quit())).detach();
+        });
+    }
 
     #[test]
     fn a_pending_move_commit_hit_tests_tiles_where_they_are_drawn() {

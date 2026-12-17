@@ -80,7 +80,7 @@ pub(super) struct Target {
 pub(super) struct Wheel {
     ticket: u64,
     point: [f64; 2],
-    phase: WheelPhase,
+    phase: Option<WheelPhase>,
     gesture: Option<u64>,
     pending_pan: [f64; 2],
     shift: bool,
@@ -125,11 +125,11 @@ impl Target {
 }
 
 impl Wheel {
-    pub(super) fn new(ticket: u64, point: [f64; 2], gesture: Option<u64>, shift: bool, started: bool) -> Self {
+    pub(super) fn new(ticket: u64, point: [f64; 2], gesture: Option<u64>, shift: bool, precise: bool, started: bool) -> Self {
         Self {
             ticket,
             point,
-            phase: if started { WheelPhase::Starting } else { WheelPhase::Touch },
+            phase: precise.then_some(if started { WheelPhase::Starting } else { WheelPhase::Touch }),
             gesture,
             pending_pan: [0.; 2],
             shift,
@@ -411,7 +411,7 @@ impl Browsers {
         match input.try_send(event) {
             Ok(()) => true,
             Err(TrySendError::Full(Input::Event(event)))
-                if event["kind"] == "scroll"
+                if (event["kind"] == "scroll" && event["phase"] != 16 && event["momentum"] != 16)
                     || (event["kind"] == "mouse" && matches!(event["action"].as_str(), Some("move" | "drag"))) =>
             {
                 false
@@ -438,6 +438,26 @@ impl Browsers {
             && let Some(event) = key(stroke, false, false)
         {
             self.send(owner, event);
+        }
+    }
+
+    fn release_page_keys(&mut self) {
+        let mut fallback = std::mem::take(&mut self.fallback_releases);
+        for (name, ticket) in fallback.drain() {
+            let stroke = Keystroke { key: name, modifiers: Modifiers::default(), key_char: None };
+            if let Some(up) = key(&stroke, false, false) {
+                self.send(ticket, up);
+            }
+        }
+        self.fallback_releases = fallback;
+
+        #[cfg(target_os = "linux")]
+        {
+            let mut releases = std::mem::take(&mut self.releases);
+            for (_, (ticket, up)) in releases.drain() {
+                self.send(ticket, up);
+            }
+            self.releases = releases;
         }
     }
 
@@ -482,7 +502,8 @@ impl Browsers {
         } else {
             None
         };
-        Wheel::new(target.ticket, target.point(xy(event.position)), gesture, event.modifiers.shift, started)
+        let precise = matches!(event.delta, ScrollDelta::Pixels(_));
+        Wheel::new(target.ticket, target.point(xy(event.position)), gesture, event.modifiers.shift, precise, started)
     }
 
     pub(super) fn pan_delta(delta: ScrollDelta, shift: bool) -> [f64; 2] {
@@ -490,27 +511,37 @@ impl Browsers {
         if shift && x == 0. && matches!(delta, ScrollDelta::Lines(_)) { [y, 0.] } else { [x, y] }
     }
 
+    pub(super) fn cancel_wheel(&self, mut wheel: Wheel) {
+        if matches!(wheel.phase, Some(WheelPhase::Touch | WheelPhase::Momentum)) {
+            self.wheel(&mut wheel, &ScrollEvent {
+                delta: ScrollDelta::Pixels(gpui::point(px(0.), px(0.))),
+                touch_phase: TouchPhase::Cancelled,
+                ..Default::default()
+            });
+        }
+    }
+
     pub(super) fn wheel(&self, wheel: &mut Wheel, event: &ScrollEvent) {
         let [x, y] = wheel.point;
         let [dx, dy] = xy(event.delta.pixel_delta(px(1.)));
-        let precise = matches!(event.delta, ScrollDelta::Pixels(_));
-        let (phase, momentum) = if precise {
+        let precise = wheel.phase.is_some();
+        let (phase, momentum) = if let Some(phase) = &mut wheel.phase {
             use WheelPhase::*;
-            match (event.touch_phase, &wheel.phase) {
+            match (event.touch_phase, &*phase) {
                 (TouchPhase::Started | TouchPhase::Moved, Starting) => {
-                    wheel.phase = Touch;
+                    *phase = Touch;
                     (1, 0)
                 }
                 (TouchPhase::Moved, Released) => {
-                    wheel.phase = Momentum;
+                    *phase = Momentum;
                     (0, 1)
                 }
                 (TouchPhase::Moved, Momentum) => (0, 4),
                 (TouchPhase::Moved, Touch) => (4, 0),
-                (TouchPhase::Ended, Momentum) => (0, 8),
-                (TouchPhase::Ended, _) => {
-                    wheel.phase = Released;
-                    (8, 0)
+                (TouchPhase::Ended, previous) => {
+                    let ending = if matches!(previous, Momentum) { (0, 8) } else { (8, 0) };
+                    *phase = Released;
+                    ending
                 }
                 (TouchPhase::Cancelled, Momentum) => (0, 16),
                 (TouchPhase::Cancelled, _) => (16, 0),
@@ -573,7 +604,7 @@ impl Viewer {
                     self.drag = None;
                     self.space_down = false;
                     self.browsers.space = false;
-                    self.terminals.cancel_scroll();
+                    self.browsers.release_page_keys();
                     self.keyboard.focus(window, cx);
                     window.notify_text_input_changed(&self.keyboard);
                     cx.notify();
@@ -1064,6 +1095,161 @@ mod tests {
             assert_eq!(sent["momentum"], expected_momentum);
         }
         assert_eq!(wheel.handoff(1, 1), Some(([0., 12.], false)));
+    }
+
+    #[cfg(target_os = "linux")]
+    fn with_page(
+        test: impl FnOnce(&mut gpui::App, gpui::WindowHandle<Viewer>, Receiver<Input>) + 'static,
+    ) {
+        gpui_platform::headless().run(move |cx| {
+            let window = cx.open_window(gpui::WindowOptions::default(), |window, cx| {
+                super::super::open(
+                    crate::Launch { source: crate::Source::Reply(Default::default()), board: Some("brd_page".into()), no_recent: true },
+                    window, cx,
+                )
+            }).unwrap();
+            let (mut job, events) = job(1, "obj_page", 8);
+            job.scroll_gestures = true;
+            let (painted, _) = channel::bounded(1);
+            let image = std::sync::Arc::new(gpui::RenderImage::new([image::Frame::new(image::RgbaImage::new(1, 1))]));
+            job.picture = Some(Picture { image, size: [300., 160.], painted });
+            window.update(cx, |viewer, window, _| {
+                viewer.updates = None;
+                viewer.scene = Some(Scene::from_snapshot(serde_json::from_str(&json!({
+                    "board":"brd_page", "root":"/board", "revision":1,
+                    "objects":[{"id":"obj_page", "type":"browser", "rev":1, "z":0,
+                        "frame":{"x":0, "y":0, "w":300, "h":200}, "props":{}}]
+                }).to_string()).unwrap()));
+                viewer.availability = super::super::Availability::Live;
+                viewer.camera = Default::default();
+                viewer.sync_previews(window);
+                viewer.selection.select("obj_page");
+                viewer.browsers.typing = Some(1);
+                viewer.browsers.jobs[0] = Some(job);
+            }).unwrap();
+            test(cx, window, events);
+            cx.spawn(async |cx| cx.update(|cx| cx.quit())).detach();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    fn alert() -> Output {
+        Output::Dialog(easl_desktop::browser_surface::Dialog {
+            id: "dlg_alert".into(), origin: "https://example.com".into(),
+            message: "Pressed a page key".into(), kind: DialogKind::Alert,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn page_dialog_releases_held_keys_before_mouse_or_keyboard_answer() {
+        use gpui::{KeyUpEvent, MouseButton, PlatformInput, point};
+        with_page(|cx, handle, events| {
+            for click in [true, false] {
+                let enter = Keystroke::parse("enter").unwrap();
+                let tab = Keystroke::parse("shift-tab").unwrap();
+                handle.update(cx, |viewer, window, cx| {
+                    let browsers = &mut viewer.browsers;
+                    browsers.fallback_down(1, &enter, key(&enter, true, false).unwrap());
+                    assert!(browsers.send(1, key(&tab, true, false).unwrap()));
+                    browsers.releases.insert(23, (1, key(&tab, false, false).unwrap()));
+                    for code in [36, 48] {
+                        let down = next_event(&events);
+                        assert_eq!(down["action"], "down");
+                        assert_eq!(down["code"], code);
+                    }
+
+                    viewer.browser_output(0, alert(), window, cx);
+                    let mut released = [next_event(&events), next_event(&events)].map(|up| {
+                        assert_eq!(up["action"], "up");
+                        up["code"].as_u64().unwrap()
+                    });
+                    released.sort_unstable();
+                    assert_eq!(released, [36, 48]);
+                }).unwrap();
+
+                let handle: gpui::AnyWindowHandle = handle.into();
+                handle.update(cx, |_, window, cx| {
+                    window.draw(cx).clear(cx);
+                    assert!(window.dispatch_keystroke(Keystroke::parse("x").unwrap(), cx));
+                    assert!(events.is_empty(), "dialog typing reached the page");
+                    if click {
+                        window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent {
+                            button: MouseButton::Left,
+                            position: point(window.viewport_size().width / 2. + px(195.), px(137.)),
+                            modifiers: Modifiers::default(), click_count: 1, first_mouse: false,
+                        }), cx);
+                    } else {
+                        assert!(window.dispatch_keystroke(Keystroke::parse("escape").unwrap(), cx));
+                    }
+                    let Input::Answer(answer) = events.try_recv().unwrap() else { panic!("expected the dialog answer") };
+                    assert_eq!(answer.dialog, "dlg_alert");
+                    assert!(answer.accept);
+                    for keystroke in [enter, tab, Keystroke::parse("escape").unwrap()] {
+                        window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+                    }
+                    assert!(events.is_empty(), "a physical release sent a second key-up");
+                }).unwrap();
+            }
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scroll_handoff_survives_a_dialog_but_a_cancelled_gesture_cannot_pan() {
+        with_page(|cx, window, events| {
+            window.update(cx, |viewer, window, cx| {
+                let mut scroll = ScrollEvent {
+                    position: gpui::point(px(100.), px(100.)),
+                    delta: ScrollDelta::Pixels(gpui::point(px(0.), px(12.))),
+                    touch_phase: TouchPhase::Started,
+                    ..Default::default()
+                };
+                let viewport = viewer.viewport(window);
+                let offset = viewer.camera.offset;
+                assert!(viewer.content_scroll(&scroll, false, viewport, cx));
+                let id = next_event(&events)["gesture"].as_u64().unwrap();
+                viewer.browser_output(0, alert(), window, cx);
+                assert!(events.is_empty());
+                viewer.browser_output(0, Output::ScrollUnhandled(id), window, cx);
+                assert_eq!(viewer.camera.offset, [offset[0], offset[1] + 12.]);
+
+                viewer.browser_output(0, Output::DialogClosed("dlg_alert".into()), window, cx);
+                let offset = viewer.camera.offset;
+                assert!(viewer.content_scroll(&scroll, false, viewport, cx));
+                let id = next_event(&events)["gesture"].as_u64().unwrap();
+                scroll.touch_phase = TouchPhase::Cancelled;
+                assert!(viewer.content_scroll(&scroll, false, viewport, cx));
+                let cancelled = next_event(&events);
+                assert_eq!(cancelled["gesture"], id);
+                assert_eq!(cancelled["phase"], 16);
+                assert_eq!(cancelled["dx"], 0.);
+                assert_eq!(cancelled["dy"], 0.);
+                viewer.browser_output(0, Output::ScrollUnhandled(id), window, cx);
+                assert_eq!(viewer.camera.offset, offset);
+
+                scroll.touch_phase = TouchPhase::Started;
+                assert!(viewer.content_scroll(&scroll, false, viewport, cx));
+                let id = next_event(&events)["gesture"].as_u64().unwrap();
+                scroll.touch_phase = TouchPhase::Ended;
+                assert!(viewer.content_scroll(&scroll, false, viewport, cx));
+                assert_eq!(next_event(&events)["phase"], 8);
+                scroll.touch_phase = TouchPhase::Moved;
+                assert!(viewer.content_scroll(&scroll, false, viewport, cx));
+                assert_eq!(next_event(&events)["momentum"], 1);
+
+                scroll.touch_phase = TouchPhase::Started;
+                assert!(viewer.content_scroll(&scroll, false, viewport, cx));
+                let cancelled = next_event(&events);
+                assert_eq!(cancelled["gesture"], id);
+                assert_eq!(cancelled["momentum"], 16);
+                let restarted = next_event(&events);
+                assert_ne!(restarted["gesture"], id);
+                assert_eq!(restarted["phase"], 1);
+                viewer.browser_output(0, Output::ScrollUnhandled(id), window, cx);
+                assert_eq!(viewer.camera.offset, offset);
+            }).unwrap();
+        });
     }
 
     #[test]
