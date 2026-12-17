@@ -218,12 +218,16 @@ impl Terminals {
         }
     }
 
+    pub(super) fn cancel_scroll(&mut self, browsers: &Browsers) -> bool {
+        ScrollGesture::cancel(&mut self.scroll, browsers)
+    }
+
     pub(super) fn reset(&mut self, browsers: &Browsers) {
         self.blur();
         self.failed.clear();
         self.retry_wake = None;
         self.reveal = None;
-        ScrollGesture::cancel(&mut self.scroll, browsers);
+        self.cancel_scroll(browsers);
         for (id, attached) in self.attached.drain() {
             attached.session.stop();
             self.retiring.push((id, attached.session));
@@ -634,7 +638,7 @@ impl Viewer {
         use TouchPhase::*;
         let terms = &mut self.terminals;
         if event.touch_phase == Cancelled {
-            return ScrollGesture::cancel(&mut terms.scroll, &self.browsers);
+            return terms.cancel_scroll(&self.browsers);
         }
         let delta = event.delta.pixel_delta(px(1.));
         let position = xy(event.position);
@@ -704,10 +708,9 @@ impl Viewer {
             return true;
         }
         let [dx, vertical] = xy(delta);
-        if dx == 0. && vertical == 0. {
-            return false;
-        }
-        if !zooming && self.tool != super::Tool::Move && !self.space_down
+        let moving = dx != 0. || vertical != 0.;
+        if (moving || event.touch_phase == Started)
+            && !zooming && self.tool != super::Tool::Move && !self.space_down
             && let Some(target) = self.browser_at(position, false)
         {
             let started = self.terminals.scroll.as_ref().unwrap().started;
@@ -715,6 +718,9 @@ impl Viewer {
             self.browsers.wheel(&mut wheel, event);
             self.terminals.scroll.as_mut().unwrap().route = Some(ScrollRoute::Browser(wheel));
             return true;
+        }
+        if !moving {
+            return false;
         }
         let mut route = ScrollRoute::Canvas;
         let content_first = !zooming && self.tool != super::Tool::Move

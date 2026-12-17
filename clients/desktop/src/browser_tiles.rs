@@ -528,6 +528,7 @@ impl Browsers {
         let (phase, momentum) = if let Some(phase) = &mut wheel.phase {
             use WheelPhase::*;
             match (event.touch_phase, &*phase) {
+                (_, Starting) if dx == 0. && dy == 0. => return,
                 (TouchPhase::Started | TouchPhase::Moved, Starting) => {
                     *phase = Touch;
                     (1, 0)
@@ -693,25 +694,27 @@ impl Viewer {
                 target.mouse("down", at, event.click_count, event.modifiers),
             )
         {
-            if self.browsers.typing != Some(target.ticket) {
-                self.browsers.blur();
-                let id = &self.browsers.active(target.ticket).unwrap().id;
-                self.selection.select(id);
-                self.browsers.typing = Some(target.ticket);
-                self.browsers
-                    .send(target.ticket, json!({"kind":"focus", "on":true}));
-            }
-            self.drag = None;
-            self.browsers.drag = Some(Drag {
-                target,
-                last: at,
-                clicks: event.click_count,
-            });
-            true
+            self.capture_browser_press(target, at, event.click_count)
         } else {
             self.browsers.blur();
             false
         }
+    }
+
+    fn capture_browser_press(&mut self, target: Target, at: [f64; 2], clicks: usize) -> bool {
+        let Some(job) = self.browsers.active(target.ticket) else {
+            return true;
+        };
+        if self.browsers.typing != Some(target.ticket) {
+            self.selection.select(&job.id);
+            self.browsers.blur();
+            self.browsers.typing = Some(target.ticket);
+            self.browsers
+                .send(target.ticket, json!({"kind":"focus", "on":true}));
+        }
+        self.drag = None;
+        self.browsers.drag = Some(Drag { target, last: at, clicks });
+        true
     }
 
     pub(super) fn browser_move(&mut self, event: &MouseMoveEvent, window: &Window) -> bool {
@@ -1142,6 +1145,66 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn closing_a_stream_after_mouse_down_does_not_capture_the_pointer() {
+        use gpui::{MouseButton, point};
+        with_page(|cx, handle, events| {
+            handle.update(cx, |viewer, _, _| {
+                let at = [150., 100.];
+                let target = viewer.browser_at(at, true).unwrap();
+                let modifiers = Modifiers::default();
+                viewer.browsers.typing = None;
+                viewer.selection.clear();
+                assert!(viewer.browsers.send(target.ticket, target.mouse("down", at, 1, modifiers)));
+                assert_eq!(next_event(&events)["action"], "down");
+                drop(events);
+
+                assert!(viewer.capture_browser_press(target, at, 1));
+                assert_eq!(viewer.selection.single(), None);
+                assert!(viewer.browsers.typing.is_none());
+                assert!(!viewer.browser_release(&MouseUpEvent {
+                    button: MouseButton::Left, position: point(px(150.), px(100.)),
+                    modifiers, click_count: 1,
+                }));
+            }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_prompt_rejects_an_oversized_ime_commit_without_closing() {
+        with_page(|cx, handle, events| {
+            handle.update(cx, |viewer, window, cx| {
+                let default = "a".repeat(PROMPT_BYTES - 2);
+                let enter = Keystroke::parse("enter").unwrap();
+                let escape = Keystroke::parse("escape").unwrap();
+                for accept in [true, false] {
+                    viewer.browser_output(0, Output::Dialog(easl_desktop::browser_surface::Dialog {
+                        id: "dlg_prompt".into(), origin: String::new(), message: "Name?".into(),
+                        kind: DialogKind::Prompt(default.clone()),
+                    }), window, cx);
+                    let prompt = viewer.browsers.dialog_mut().unwrap().prompt_mut().unwrap();
+                    assert!(prompt.composition.mark(&prompt.input, None, "界", None, false));
+
+                    viewer.browser_dialog_key(&enter, false, window, cx);
+                    assert!(events.is_empty(), "the page received an answer without the composed text");
+                    let prompt = viewer.browsers.dialog_mut().unwrap().prompt_mut().unwrap();
+                    assert_eq!(prompt.composition.text(), "界");
+                    assert_eq!(prompt.input.text(), default);
+                    if accept {
+                        assert!(prompt.composition.mark(&prompt.input, None, "é", None, false));
+                    }
+                    viewer.browser_dialog_key(if accept { &enter } else { &escape }, false, window, cx);
+                    let Input::Answer(answer) = events.try_recv().unwrap() else { panic!("expected the prompt answer") };
+                    assert_eq!(answer.accept, accept);
+                    assert_eq!(answer.text, accept.then(|| format!("{default}é")));
+                    assert!(viewer.browsers.dialog().is_none());
+                }
+            }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn page_dialog_releases_held_keys_before_mouse_or_keyboard_answer() {
         use gpui::{KeyUpEvent, MouseButton, PlatformInput, point};
         with_page(|cx, handle, events| {
@@ -1247,6 +1310,94 @@ mod tests {
                 assert_ne!(restarted["gesture"], id);
                 assert_eq!(restarted["phase"], 1);
                 viewer.browser_output(0, Output::ScrollUnhandled(id), window, cx);
+                assert_eq!(viewer.camera.offset, offset);
+            }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_zero_delta_browser_start_routes_motion_even_after_the_pointer_leaves() {
+        with_page(|cx, handle, events| {
+            handle.update(cx, |viewer, window, cx| {
+                let viewport = viewer.viewport(window);
+                let offset = viewer.camera.offset;
+                let over_page = gpui::point(px(100.), px(100.));
+                let over_canvas = gpui::point(px(350.), px(100.));
+                let zero = ScrollDelta::Pixels(gpui::point(px(0.), px(0.)));
+                let mut scroll = ScrollEvent { position: over_page, delta: zero,
+                    touch_phase: TouchPhase::Started, ..Default::default() };
+                for phase in [TouchPhase::Started, TouchPhase::Moved, TouchPhase::Ended, TouchPhase::Started] {
+                    scroll.touch_phase = phase;
+                    assert!(viewer.content_scroll(&scroll, false, viewport, cx));
+                    assert!(events.is_empty(), "a gesture without motion sent a browser event");
+                    assert_eq!(viewer.camera.offset, offset);
+                }
+                scroll.position = over_canvas;
+                scroll.touch_phase = TouchPhase::Moved;
+                scroll.delta = ScrollDelta::Pixels(gpui::point(px(0.), px(12.)));
+                assert!(viewer.content_scroll(&scroll, false, viewport, cx));
+                let event = next_event(&events);
+                assert_eq!(event["phase"], 1);
+                assert_eq!(event["dy"], 12.);
+                assert_eq!(viewer.camera.offset, offset);
+                viewer.browser_output(0, Output::ScrollUnhandled(event["gesture"].as_u64().unwrap()), window, cx);
+                assert_eq!(viewer.camera.offset, [offset[0], offset[1] + 12.]);
+
+                scroll.position = over_canvas;
+                scroll.touch_phase = TouchPhase::Started;
+                scroll.delta = zero;
+                assert!(!viewer.content_scroll(&scroll, false, viewport, cx));
+                assert!(events.is_empty(), "a zero-delta canvas start reached the browser");
+                scroll.position = over_page;
+                scroll.touch_phase = TouchPhase::Moved;
+                scroll.delta = ScrollDelta::Pixels(gpui::point(px(0.), px(5.)));
+                assert!(viewer.content_scroll(&scroll, false, viewport, cx));
+                assert_eq!(next_event(&events)["dy"], 5.);
+            }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_canvas_edit_drag_invalidates_an_outstanding_browser_handoff() {
+        use gpui::{MouseButton, PlatformInput, point};
+        with_page(|cx, handle, events| {
+            let position = point(px(100.), px(100.));
+            let (gesture, offset) = handle.update(cx, |viewer, window, cx| {
+                let scroll = ScrollEvent { position, touch_phase: TouchPhase::Started,
+                    delta: ScrollDelta::Pixels(point(px(0.), px(12.))), ..Default::default() };
+                assert!(viewer.content_scroll(&scroll, false, viewer.viewport(window), cx));
+                viewer.browsers.typing = None;
+                viewer.scene.as_mut().unwrap().opening = Some("o1".into());
+                viewer.tool = Tool::Move;
+                (next_event(&events)["gesture"].as_u64().unwrap(), viewer.camera.offset)
+            }).unwrap();
+            let window: gpui::AnyWindowHandle = handle.into();
+            window.update(cx, |_, window, cx| {
+                window.draw(cx).clear(cx);
+                window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Left, position, modifiers: Modifiers::default(),
+                    click_count: 1, first_mouse: false,
+                }), cx);
+            }).unwrap();
+
+            handle.update(cx, |viewer, window, cx| {
+                assert!(matches!(viewer.drag, Some(super::super::Drag::Object(_))));
+                let cancel = next_event(&events);
+                assert_eq!(cancel["gesture"], gesture);
+                assert_eq!(cancel["phase"], 16);
+                viewer.browser_output(0, Output::ScrollUnhandled(gesture), window, cx);
+                assert_eq!(viewer.camera.offset, offset);
+            }).unwrap();
+            window.update(cx, |_, window, cx| {
+                window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Left, position, modifiers: Modifiers::default(), click_count: 1,
+                }), cx);
+            }).unwrap();
+            handle.update(cx, |viewer, window, cx| {
+                assert!(viewer.drag.is_none());
+                viewer.browser_output(0, Output::ScrollUnhandled(gesture), window, cx);
                 assert_eq!(viewer.camera.offset, offset);
             }).unwrap();
         });

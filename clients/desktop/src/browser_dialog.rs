@@ -1,9 +1,10 @@
 use super::{Viewer, browser_tiles::PROMPT_BYTES, connect::button, field, modal, short_line, shortcut};
 use crate::answering::Pasted;
 use crate::clipboard;
+use crate::palette::MUTED;
 use crate::text_input::{Commit, Composition, Edit, Key, LINE, TextInput, Waiting};
 use easl_desktop::browser_surface::{Answer, Dialog, DialogKind, Input};
-use gpui::{Context, CursorStyle, Div, Keystroke, MouseButton, MouseDownEvent, Window, div, prelude::*, px};
+use gpui::{Context, CursorStyle, Div, Keystroke, MouseButton, MouseDownEvent, Window, div, prelude::*, px, rgb};
 use std::ops::Range;
 
 pub(super) struct PageDialog {
@@ -24,6 +25,7 @@ pub(super) struct Prompt {
     pub(super) input: TextInput,
     pub(super) composition: Composition,
     waiting: Waiting<TextInput>,
+    limit_hit: bool,
     session: u64,
 }
 
@@ -59,6 +61,13 @@ impl Prompt {
         self.apply(commit)
     }
 
+    fn commit_for_answer(&mut self) -> bool {
+        self.limit_hit = !self.composition.try_accept(|at, text| {
+            self.waiting.type_text(&mut self.input, at, text).is_some()
+        });
+        !self.limit_hit
+    }
+
     fn paste(&mut self, id: u64, text: Option<String>) {
         let mut keep = self.composition.held();
         self.waiting.came(&mut self.input, id, text, keep.as_mut_slice());
@@ -82,6 +91,7 @@ impl PageDialog {
                     input: TextInput::limited(text, LINE, PROMPT_BYTES),
                     composition: Composition::default(),
                     waiting: Waiting::default(),
+                    limit_hit: false,
                     session,
                 }),
             },
@@ -102,10 +112,9 @@ impl PageDialog {
         self.prompt().is_none_or(|prompt| prompt.waiting.is_empty())
     }
 
-    fn answer(mut self, accept: bool) -> Answer {
+    fn answer(self, accept: bool) -> Answer {
         let accept = accept || matches!(self.kind, PageKind::Alert);
-        let text = if accept && let Some(prompt) = self.prompt_mut() {
-            prompt.uncompose(true);
+        let text = if accept && let PageKind::Prompt(prompt) = self.kind {
             Some(prompt.input.text().to_owned())
         } else {
             None
@@ -129,6 +138,9 @@ impl PageDialog {
             .children(self.prompt().map(|prompt| {
                 field(&prompt.input, prompt.composition.composing(), "", cx).cursor(CursorStyle::IBeam)
             }))
+            .when(self.prompt().is_some_and(|prompt| prompt.limit_hit), |panel| {
+                panel.child(div().text_size(px(12.)).text_color(rgb(MUTED)).child("Prompt text is limited to 16 KiB."))
+            })
             .child(actions);
         modal(panel, 48., cx, |_| {})
     }
@@ -148,8 +160,15 @@ fn dialog_button(label: &'static str, accept: bool, enabled: bool, cx: &Context<
 
 impl Viewer {
     fn answer_browser_dialog(&mut self, accept: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.browsers.dialog().is_none_or(|dialog| accept && !dialog.ready()) {
-            return;
+        let Some(dialog) = self.browsers.dialog_mut() else { return };
+        if accept {
+            if !dialog.ready() {
+                return;
+            }
+            if let Some(prompt) = dialog.prompt_mut() && !prompt.commit_for_answer() {
+                cx.notify();
+                return;
+            }
         }
         let Some(dialog) = self.browsers.pop_dialog() else { return };
         self.browsers.enqueue(dialog.ticket, Input::Answer(dialog.answer(accept)));

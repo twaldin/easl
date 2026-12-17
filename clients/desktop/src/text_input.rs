@@ -2052,6 +2052,18 @@ impl Composition {
         self.commit(input, None, &text)
     }
 
+    /// Keeps the composition if the field cannot accept it.
+    pub fn try_accept(&mut self, apply: impl FnOnce(Option<Kept>, &str) -> bool) -> bool {
+        if !self.text.is_empty()
+            && !self.text.chars().any(char::is_control)
+            && !apply(self.held(), &self.text)
+        {
+            return false;
+        }
+        self.unmark();
+        true
+    }
+
     /// Text the platform commits to `input` over `range` of [`Self::visible`], in UTF-16 units, or
     /// else over what an input method composed, in place of what it replaces, or over what is
     /// selected. Over some of what it composed, or next to it, all of it commits, with `text` over

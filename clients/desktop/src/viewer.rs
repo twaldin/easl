@@ -2777,7 +2777,9 @@ impl Viewer {
         let zoom_in = !key.modifiers.control && !key.modifiers.alt && !key.modifiers.platform
             && (key.key == "=" || key.key == "+" || key.key_char.as_deref() == Some("+"));
         if zoom_in || shortcut(key) == Some("-") {
-            self.zoom_by(if zoom_in { 1.25 } else { 0.8 }, center(self.viewport(window)), cx);
+            if !self.drag.as_ref().is_some_and(Drag::canvas) {
+                self.zoom_by(if zoom_in { 1.25 } else { 0.8 }, center(self.viewport(window)), cx);
+            }
             return;
         }
         let Some(key) = shortcut(&event.keystroke) else {
@@ -3851,6 +3853,9 @@ impl Render for Viewer {
                 viewer.drag = Drag::press(pan, position, || {
                     viewer.pick_drag(position, event.click_count, event.modifiers.shift)
                 });
+                if viewer.drag.as_ref().is_some_and(Drag::canvas) {
+                    viewer.terminals.cancel_scroll(&viewer.browsers);
+                }
                 if !pan {
                     cx.notify();
                 }
@@ -4013,6 +4018,49 @@ mod tests {
                     assert_eq!(camera.zoom(), 1.);
                     assert!(!camera.expanded_zoom());
                     assert_eq!(camera.world(anchor), anchored);
+                }
+            }).unwrap();
+            cx.spawn(async |cx| cx.update(|cx| cx.quit())).detach();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn keyboard_zoom_does_not_change_the_camera_during_an_object_drag() {
+        gpui_platform::headless().run(|cx| {
+            let window = cx.open_window(gpui::WindowOptions::default(), |window, cx| {
+                open(
+                    Launch { source: Source::Reply(Default::default()), board: Some("brd_zoom".into()), no_recent: true },
+                    window, cx,
+                )
+            }).unwrap();
+            window.update(cx, |viewer, window, cx| {
+                let snapshot = json!({
+                    "board": "brd_zoom", "root": "/zoom", "revision": 1,
+                    "objects": [{"id":"obj_note", "type":"note", "rev":1, "z":0,
+                        "frame":{"x":0, "y":0, "w":200, "h":120}, "props":{}}]
+                });
+                let scene = Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap());
+                let at = [60., 40.];
+                for (key, key_char, expected) in [("=", None, 0.625), ("+", None, 0.625),
+                    ("plus", Some("+"), 0.625), ("-", None, 0.4)]
+                {
+                    viewer.camera = Camera::default();
+                    viewer.camera.zoom_to(0.5, at);
+                    let offset = viewer.camera.offset;
+                    viewer.drag = Some(Drag::Object(Gesture::new(&scene, &scene.objects[0], at, 0.5, None)));
+                    let event = gpui::KeyDownEvent {
+                        keystroke: gpui::Keystroke { key: key.into(), key_char: key_char.map(String::from),
+                            modifiers: gpui::Modifiers { shift: key_char.is_some(), ..Default::default() } },
+                        is_held: false, prefer_character_input: false,
+                    };
+                    viewer.take_key(&event, false, window, cx);
+                    assert_eq!(viewer.camera.zoom(), 0.5, "{key} zoomed during the drag");
+                    assert_eq!(viewer.camera.offset, offset);
+
+                    viewer.drag = None;
+                    viewer.take_key(&event, false, window, cx);
+                    assert_eq!(viewer.camera.zoom(), expected, "{key} did not zoom after the drag");
                 }
             }).unwrap();
             cx.spawn(async |cx| cx.update(|cx| cx.quit())).detach();
