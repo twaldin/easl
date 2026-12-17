@@ -504,6 +504,18 @@ fn scroll_handoff_is_negotiated_filtered_and_legacy_safe() {
                 peer.event("surface.scrollUnhandled", board, json!({"stream": stream, "gesture": gesture})).await;
             }
             peer.reply(call, json!({"accepted": 1})).await;
+            // A horizontal trackpad gesture carries only scrolling, even on a host that can
+            // hand unhandled scrolls back to the canvas. No history gesture goes to the page.
+            send.try_send(Input::Event(json!({
+                "kind":"scroll", "x":10, "y":20, "dx":40, "dy":0,
+                "precise":true, "phase":4, "momentum":0, "mods":0
+            }))).unwrap();
+            let horizontal = peer.call("surface.input").await;
+            assert_eq!(horizontal["params"], json!({"stream":STREAM, "events":[{
+                "kind":"scroll", "x":10, "y":20, "dx":40, "dy":0, "precise":true,
+                "phase":4, "momentum":0, "mods":0, "seq":2
+            }]}));
+            peer.reply(horizontal, json!({"accepted":1})).await;
             peer.dialog("dlg_next", "alert", None).await;
             if capable {
                 assert!(matches!(output.recv().await, Ok(Output::ScrollUnhandled(17))));

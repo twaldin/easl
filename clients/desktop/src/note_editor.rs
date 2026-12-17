@@ -32,11 +32,6 @@ const CHANGED: &str = "Changed on the host. Save again to replace it with your t
 /// A long note that changed on the host: the editor reads it whole again.
 const REREAD: &str = "The note changed on the host: reading it again.";
 
-/// Ctrl+N, or Cmd+N on macOS, as the Mac app's New Note: `n` alone selects the next open ask.
-pub(super) fn opens(stroke: &Keystroke) -> bool {
-    command(stroke, "n")
-}
-
 /// `key` with Ctrl, or Cmd on macOS, and no other modifier.
 fn command(stroke: &Keystroke, key: &str) -> bool {
     let m = stroke.modifiers;
@@ -1617,7 +1612,7 @@ impl Viewer {
     /// created, and keeps its text, saying why, if the write did not land.
     pub(super) fn finish_edit(&mut self, finished: Finished) {
         match finished {
-            Finished::Grouped(id) | Finished::Drawn(id) => self.selection.select(&id),
+            Finished::Grouped(id) | Finished::Drawn(id) | Finished::Browser(id) => self.selection.select(&id),
             Finished::Terminal(id) => {
                 self.selection.select(&id);
                 self.terminals.reveal(id);
@@ -1916,23 +1911,6 @@ mod tests {
         );
         editor.submit(&action);
         assert!(editor.saved(Some("obj_text")));
-    }
-
-    #[test]
-    fn only_ctrl_n_and_cmd_n_open_a_new_note() {
-        for chord in ["ctrl-n", "cmd-n"] {
-            assert!(opens(&stroke(chord)), "{chord}");
-        }
-        for chord in [
-            "n",
-            "shift-n",
-            "ctrl-shift-n",
-            "ctrl-alt-n",
-            "ctrl-cmd-n",
-            "ctrl-m",
-        ] {
-            assert!(!opens(&stroke(chord)), "{chord}");
-        }
     }
 
     #[test]

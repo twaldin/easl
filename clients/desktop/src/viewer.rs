@@ -13,6 +13,12 @@ use crate::text_input::{self, Composing, LINES, TextInput};
 use crate::{Launch, Source};
 #[cfg(target_os = "linux")]
 use x11rb::errors::ConnectionError;
+#[path = "app_menu.rs"]
+mod app_menu;
+#[path = "browser_chrome.rs"]
+mod browser_chrome;
+#[path = "shortcuts_config.rs"]
+mod shortcuts_config;
 #[path = "canvas_edit.rs"]
 mod canvas_edit;
 #[path = "browser_dialog.rs"]
@@ -66,6 +72,7 @@ use gpui::{
 use image_tiles::{Art as ImageArt, Images};
 use inspector::Inspection;
 use note_editor::{NoteEditor, input_handler};
+use shortcuts_config::{Action, Shortcuts};
 use note_tiles::{Layout as NoteLayout, NoteTiles};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -73,15 +80,6 @@ use std::sync::Arc;
 use std::time::Instant;
 use switcher::Switcher;
 use terminal_view::Terminals;
-
-gpui::actions!(viewer, [ToggleZoomLimit]);
-
-pub(crate) fn set_view_menu(cx: &App, enabled: bool) {
-    cx.set_menus([
-        gpui::Menu::new("Easl").items([gpui::MenuItem::os_submenu("Services", gpui::SystemMenuType::Services)]),
-        gpui::Menu::new("View").items([gpui::MenuItem::action("Allow Zoom >100%", ToggleZoomLimit).checked(enabled)]),
-    ]);
-}
 
 const FOOTER: f64 = 44.;
 const DRAWER_WIDTH: f64 = 300.;
@@ -129,6 +127,7 @@ pub(crate) struct Viewer {
     terminals: Terminals,
     images: Images,
     browsers: Browsers,
+    browser_chrome: browser_chrome::Chrome,
     code: CodeTiles,
     changes: ChangesTiles,
     notes: NoteTiles,
@@ -158,6 +157,8 @@ pub(crate) struct Viewer {
     /// The answers being composed or sent, and where the keys that compose them go.
     answering: Answering,
     keyboard: FocusHandle,
+    shortcuts: Shortcuts,
+    open_menu: Option<usize>,
     space_down: bool,
     tool: Tool,
     drag: Option<Drag>,
@@ -241,6 +242,10 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
             let active = window.is_window_active();
             if !active {
                 viewer.space_down = false;
+                viewer.shortcuts.cancel_recording();
+                if viewer.open_menu.take().is_some() || viewer.shortcuts.is_open() {
+                    cx.notify();
+                }
                 if viewer.drag.take().is_some_and(|drag| drag.canvas()) {
                     cx.notify();
                 }
@@ -260,6 +265,7 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
             terminals: Terminals::default(),
             images: Images::default(),
             browsers: Browsers::default(),
+            browser_chrome: browser_chrome::Chrome::default(),
             code: CodeTiles::default(),
             changes: ChangesTiles::default(),
             notes: NoteTiles::default(),
@@ -287,6 +293,8 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
             drawer_scroll: ScrollHandle::new(),
             answering: Answering::default(),
             keyboard,
+            shortcuts: Shortcuts::load(),
+            open_menu: None,
             space_down: false,
             tool: Tool::default(),
             drag: None,
@@ -301,6 +309,7 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
             #[cfg(target_os = "linux")]
             space_key: None,
         };
+        viewer.refresh_shortcut_menu(cx);
         match launch.source {
             Source::Live(link) => {
                 if let Some(id) = launch.board {
@@ -537,17 +546,12 @@ fn shortcut(keystroke: &gpui::Keystroke) -> Option<&str> {
     (!control && !alt && !platform && (!shift || key == "n")).then_some(key)
 }
 
-fn canvas_hint(writable: bool) -> SharedString {
-    let controls = if cfg!(target_os = "macos") {
+fn canvas_hint() -> SharedString {
+    if cfg!(target_os = "macos") {
         "1–4 or ⌘ + scroll: Zoom   ·   Scroll or Space + drag: Pan   ·   Home: Fit   ·   /: Find   ·   Enter: Inspect   ·   Esc: Clear selection"
     } else {
         "1–4 or Ctrl + scroll: Zoom   ·   Scroll or Space + drag: Pan   ·   Home: Fit   ·   /: Find   ·   Enter: Inspect   ·   Esc: Clear selection"
-    };
-    if writable {
-        format!("{}   ·   {controls}", crate::LIVE_SHORTCUTS).into()
-    } else {
-        controls.into()
-    }
+    }.into()
 }
 
 /// What a key opens from the board.
@@ -557,14 +561,12 @@ enum Opens {
     Inspector,
 }
 
-/// What `keystroke` opens from the board, if anything: `/`, Ctrl+F or Cmd+F open Find, and `i`, or
-/// Enter while the drawer is closed, inspect the selection. A key that `repeats` one held down
-/// opens nothing.
+/// Unmodified palette shortcuts are separate from the configurable menu chords.
 fn opens(keystroke: &gpui::Keystroke, repeats: bool, drawer: bool) -> Option<Opens> {
     if repeats {
         return None;
     }
-    if find::opens(keystroke) {
+    if shortcut(keystroke) == Some("/") {
         return Some(Opens::Find);
     }
     match shortcut(keystroke)? {
@@ -2091,6 +2093,7 @@ impl Viewer {
         }
         self.updates = None;
         self.answers = None;
+        self.browser_chrome.reset();
         let images = self.images.stop();
         let terminals = self.terminals.stop(&self.browsers);
         let browsers = self.browsers.stop();
@@ -2194,6 +2197,7 @@ impl Viewer {
         {
             self.inspector = None;
         }
+        self.sync_browser_chrome();
         self.generation += 1;
         if self.drawer {
             let asks = self.open_asks();
@@ -2511,11 +2515,7 @@ impl Viewer {
         cx: &mut Context<Self>,
     ) {
         let Some(held) = self.held(event) else {
-            if self.browsers.dialog().is_some()
-                || self.editor.is_some()
-                || self.connection.sheet.is_some()
-                || self.find.is_some()
-                || self.switcher.is_some()
+            if self.dialogs().into_iter().any(|open| open)
                 || self.answering.typing_note().is_some()
                 || self.terminals.typing().is_some()
                 || self.browsers.typing(self.selection.single())
@@ -2529,14 +2529,53 @@ impl Viewer {
             self.browser_dialog_key(&typed_key(event), held, window, cx);
             return;
         }
-        if self.terminal_key(event, held, cx) {
-            return;
-        }
-        if self.browser_key(event, held, window, cx) {
-            return;
-        }
         let dialogs = self.dialogs();
-        self.take_key(event, held, window, cx);
+        if self.shortcuts.is_open() {
+            cx.stop_propagation();
+            if self.shortcuts.handle_key(&event.keystroke, held) {
+                self.refresh_shortcut_menu(cx);
+            }
+            cx.notify();
+        } else if self.open_menu.is_some() {
+            cx.stop_propagation();
+            self.menu_key(&event.keystroke, window, cx);
+        } else if self.browser_chrome.active() {
+            let held = self.answering.held(&event.keystroke, held);
+            self.browser_chrome_key(&typed_key(event), held, window, cx);
+        } else if dialogs.into_iter().any(|open| open) {
+            self.take_key(event, held, window, cx);
+        } else {
+            let key = &event.keystroke;
+            if self.tool == Tool::Move && shortcut(key) == Some("escape") {
+                cx.stop_propagation();
+                if !held {
+                    self.cancel_tool(cx);
+                    self.latch_key();
+                }
+                return;
+            }
+            // The physical editing chords still belong to the page after a canvas rebind.
+            if Replay::shortcut(key).is_some() && self.browser_key(event, held, window, cx) {
+                return;
+            }
+            let typing = self.terminals.typing().is_some() || self.browsers.typing(self.selection.single());
+            let action = self.app_shortcut(key).filter(|action| {
+                !action.is_drawing()
+                    && !(typing && matches!(action, Action::Delete | Action::Group | Action::Ungroup | Action::Find))
+                    && !(self.terminals.typing().is_some() && matches!(action, Action::Undo | Action::Redo))
+            });
+            if let Some(action) = action
+                && self.keyboard.is_focused(window)
+                && matches!(self.answering.keys(), Keys::Browse)
+            {
+                cx.stop_propagation();
+                if !held && !self.answering.repeats(key) {
+                    self.app_action(action, window, cx);
+                }
+            } else if !(self.terminal_key(event, held, cx) || self.browser_key(event, held, window, cx)) {
+                self.take_key(event, held, window, cx);
+            }
+        }
         if self.dialogs() != dialogs {
             self.latch_key();
         }
@@ -2673,7 +2712,7 @@ impl Viewer {
         .absolute()
     }
 
-    fn dialogs(&self) -> [bool; 6] {
+    fn dialogs(&self) -> [bool; 9] {
         [
             self.switcher.is_some(),
             self.find.is_some(),
@@ -2681,6 +2720,9 @@ impl Viewer {
             self.editor.is_some(),
             self.connection.sheet.is_some(),
             self.browsers.dialog().is_some(),
+            self.shortcuts.is_open(),
+            self.browser_chrome.active(),
+            self.open_menu.is_some(),
         ]
     }
 
@@ -2784,15 +2826,6 @@ impl Viewer {
                 return;
             }
         }
-        if self.connection.enabled && connect::opens(&event.keystroke) {
-            if matches!(self.answering.keys(), Keys::Browse) && self.keyboard.is_focused(window) {
-                cx.stop_propagation();
-                if !repeats {
-                    self.open_connect(window, cx);
-                }
-            }
-            return;
-        }
         if nav_history::History::shortcut(&event.keystroke) {
             cx.stop_propagation();
             if !repeats {
@@ -2804,13 +2837,6 @@ impl Viewer {
             cx.stop_propagation();
             return;
         }
-        if switcher::opens(&event.keystroke) {
-            cx.stop_propagation();
-            if !repeats && matches!(self.answering.keys(), Keys::Browse) {
-                self.open_switcher(window, cx);
-            }
-            return;
-        }
         if let Some(open) = opens(&event.keystroke, repeats, self.drawer) {
             cx.stop_propagation();
             // Neither takes the keys from an answer being composed.
@@ -2819,48 +2845,6 @@ impl Viewer {
                     Opens::Find => self.open_find(window, cx),
                     Opens::Inspector => self.inspect_selection(),
                 }
-                cx.notify();
-            }
-            return;
-        }
-        if let Some(direction) = Replay::shortcut(&event.keystroke) {
-            if !repeats
-                && !self.drawer
-                && self.keyboard.is_focused(window)
-                && matches!(self.answering.keys(), Keys::Browse)
-                && !self.drag.as_ref().is_some_and(Drag::canvas)
-            {
-                if let Some(epoch) = self.edit_scene().map(|scene| scene.epoch) {
-                    if let Some(edit) = self.edits.replay(epoch, direction) {
-                        self.send_edit(edit);
-                    }
-                } else {
-                    self.edits.notice = Some("Board editing is unavailable.".into());
-                }
-                cx.notify();
-            }
-            return;
-        }
-        if let Some(command) = GroupCommand::shortcut(&event.keystroke) {
-            if !repeats
-                && !self.drawer
-                && self.keyboard.is_focused(window)
-                && matches!(self.answering.keys(), Keys::Browse)
-                && self.drag.is_none()
-            {
-                self.group_selection(command);
-                cx.notify();
-            }
-            return;
-        }
-        if note_editor::opens(&event.keystroke) {
-            if !repeats
-                && !self.drawer
-                && self.keyboard.is_focused(window)
-                && matches!(self.answering.keys(), Keys::Browse)
-                && !matches!(self.drag, Some(Drag::Object(_)))
-            {
-                self.new_note(window);
                 cx.notify();
             }
             return;
@@ -2885,7 +2869,10 @@ impl Viewer {
             cx.notify();
             return;
         }
-        if let Some(tool) = Tool::shortcut(&event.keystroke, blocked, self.edit_scene().is_some()) {
+        if !blocked
+            && let Some(tool) = self.app_shortcut(&event.keystroke)
+                .and_then(|action| app_menu::tool(action, self.edit_scene().is_some()))
+        {
             if tool != self.tool {
                 self.set_tool(tool);
                 cx.notify();
@@ -2918,10 +2905,7 @@ impl Viewer {
             return;
         }
         if key == "escape" && !repeats && self.tool != Tool::Select {
-            if self.set_tool(Tool::Select) {
-                self.edits.notice = Some("Drag canceled.".into());
-            }
-            cx.notify();
+            self.cancel_tool(cx);
             return;
         }
         if self.drag.as_ref().is_some_and(Drag::canvas) {
@@ -2968,7 +2952,7 @@ impl Viewer {
                 };
                 self.activate_ask(index, viewport);
             }
-            "t" if !blocked && self.drag.is_none() => self.create_terminal(viewport),
+            "b" if !repeats => self.open_switcher(window, cx),
             "escape" if self.drawer => self.set_drawer(false),
             "e" if !self.drawer && !repeats => self.edit_selected(),
             "delete" | "backspace" if !blocked && self.drag.is_none() => {
@@ -2983,11 +2967,21 @@ impl Viewer {
     }
 
     fn set_tool(&mut self, tool: Tool) -> bool {
+        if self.tool != tool {
+            self.terminals.cancel_scroll(&self.browsers);
+        }
         self.tool = tool;
         if tool != Tool::Select {
             self.edits.notice = None;
         }
         Drag::cancel_canvas(&mut self.drag).is_some()
+    }
+
+    fn cancel_tool(&mut self, cx: &mut Context<Self>) {
+        if self.set_tool(Tool::Select) {
+            self.edits.notice = Some("Drag canceled.".into());
+        }
+        cx.notify();
     }
 
     /// The object at `point` where the viewer draws it: moved by `preview`, a move commit's
@@ -3071,6 +3065,8 @@ impl Viewer {
         self.link_notice = None;
         self.terminals.reset(&self.browsers);
         self.browsers.blur();
+        self.browser_chrome.reset();
+        self.open_menu = None;
         self.tool = Tool::Select;
         if self.drag.take().is_some_and(|drag| drag.canvas()) {
             self.edits.notice = Some(format!("{reason}. Drag canceled.").into());
@@ -3145,8 +3141,14 @@ impl Viewer {
             Tool::Move => {
                 let scene = scene?;
                 let object = Self::object_at(scene, self.camera, CanvasHit::Move, None, position)?;
-                return movable(object)
-                    .then(|| Drag::Object(Gesture::new(scene, object, position, zoom, None)));
+                if !movable(object) {
+                    return None;
+                }
+                return Some(Drag::Object(if self.selection.len() > 1 && self.selection.contains(&object.id) {
+                    Gesture::multi(scene, &self.selection, object, position, zoom)
+                } else {
+                    Gesture::new(scene, object, position, zoom, None)
+                }));
             }
             Tool::Shape(kind) => {
                 scene?;
@@ -3231,6 +3233,32 @@ impl Viewer {
         })
     }
 
+    fn press_board(&mut self, event: &MouseDownEvent, position: [f64; 2], cx: &mut Context<Self>) {
+        // A Move press does not go through the content handlers, including their blur paths.
+        if self.tool != Tool::Move {
+            if self.browser_press(event) {
+                self.terminals.blur();
+                cx.notify();
+                return;
+            }
+            if self.terminal_press(position, event.modifiers.shift) {
+                cx.notify();
+                return;
+            }
+        }
+        let pan = self.space_down;
+        self.drag = Drag::press(pan, position, || {
+            self.pick_drag(position, event.click_count, event.modifiers.shift)
+                .or_else(|| (self.tool == Tool::Move).then_some(Drag::Pan(position)))
+        });
+        if self.drag.as_ref().is_some_and(Drag::canvas) {
+            self.terminals.cancel_scroll(&self.browsers);
+        }
+        if !pan {
+            cx.notify();
+        }
+    }
+
     fn release_drag(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.browser_release(event, cx) {
             return;
@@ -3240,7 +3268,9 @@ impl Viewer {
             Some(Drag::Object(mut gesture)) => {
                 gesture.motion(at);
                 if let Some(id) = gesture.clicked() {
-                    self.selection.select(id);
+                    if self.tool == Tool::Select {
+                        self.selection.select(id);
+                    }
                 } else if let Some(scene) = self.edit_scene() {
                     if gesture.changed(scene) {
                         self.edits.notice =
@@ -3345,7 +3375,7 @@ impl Viewer {
         }
     }
 
-    fn toggle_zoom_limit(&mut self, _: &ToggleZoomLimit, window: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_zoom_limit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.dialogs().into_iter().any(|open| open) {
             return;
         }
@@ -3367,7 +3397,7 @@ impl Viewer {
                 camera.set_expanded_zoom(false, anchor);
             }
         }
-        set_view_menu(cx, enabled);
+        app_menu::install(&self.shortcuts, enabled, cx);
     }
 
     fn zoom_by(&mut self, factor: f64, anchor: [f64; 2], cx: &mut Context<Self>) {
@@ -3557,7 +3587,7 @@ impl Viewer {
                 && viewport.intersects(body)
             {
                 browsers.push((object, browser_tiles::scale(object, body, scale)));
-                if let Some(painted) = self.browsers.paint(object, image_body(frame)) {
+                if let Some(painted) = self.browsers.paint(object, browser_tiles::local_body(frame)) {
                     content = Some(div().absolute().top_0().left_0().size_full().child(painted));
                 }
                 notice = self.browser_notice(object, cx);
@@ -3601,6 +3631,7 @@ impl Viewer {
                 drawn(object, frame, zoom, is_selected, live_path.as_deref())
             } else {
                 card(object, frame, zoom, is_selected, browser_typing && is_selected, terminal, art, content)
+                    .children(self.browser_chrome_tile(object, frame, zoom, cx))
                     .children(notice)
             };
             children.push(tile.into_any_element());
@@ -3945,7 +3976,7 @@ impl Render for Viewer {
             .font_family(".SystemUIFont")
             .text_color(rgb(INK))
             .track_focus(&self.keyboard)
-            .on_action(cx.listener(Self::toggle_zoom_limit))
+            .on_action(cx.listener(Self::menu_invoke))
             .on_key_down(cx.listener(Self::key_down))
             .on_key_up(cx.listener(|viewer, event: &gpui::KeyUpEvent, window, cx| {
                 viewer.browser_key_up(&event.keystroke, window, cx);
@@ -3963,6 +3994,11 @@ impl Render for Viewer {
             }))
             .on_mouse_down(MouseButton::Left, cx.listener(|viewer, event: &gpui::MouseDownEvent, window, cx| {
                 let overlay_click = std::mem::take(&mut viewer.overlay_click);
+                viewer.dismiss_browser_address(window, cx);
+                if viewer.open_menu.take().is_some() {
+                    cx.notify();
+                    return;
+                }
                 if viewer.dialogs().into_iter().any(|open| open)
                     || (overlay_click && event.click_count > 1)
                 {
@@ -3976,25 +4012,7 @@ impl Render for Viewer {
                     }
                     return;
                 }
-                if viewer.browser_press(event) {
-                    viewer.terminals.blur();
-                    cx.notify();
-                    return;
-                }
-                if viewer.terminal_press(position, event.modifiers.shift) {
-                    cx.notify();
-                    return;
-                }
-                let pan = viewer.space_down;
-                viewer.drag = Drag::press(pan, position, || {
-                    viewer.pick_drag(position, event.click_count, event.modifiers.shift)
-                });
-                if viewer.drag.as_ref().is_some_and(Drag::canvas) {
-                    viewer.terminals.cancel_scroll(&viewer.browsers);
-                }
-                if !pan {
-                    cx.notify();
-                }
+                viewer.press_board(event, position, cx);
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::release_drag))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::release_drag))
@@ -4094,31 +4112,42 @@ impl Render for Viewer {
                                         }
                                     })),
                             ))
+                            .children(self.edit_scene().is_some().then(|| {
+                                div().flex_none().px_1().rounded(px(4.)).text_size(px(11.))
+                                    .text_color(rgb(if self.tool == Tool::Move { ACCENT } else { MUTED }))
+                                    .hover(|label| label.bg(rgb(HIGHLIGHT))).cursor_pointer().child("Move")
+                                    .on_mouse_down(MouseButton::Left, cx.listener(|viewer, event: &MouseDownEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        if event.click_count == 1 {
+                                            let action = if viewer.tool == Tool::Move { Action::Select } else { Action::Move };
+                                            viewer.menu_invoke(&app_menu::Invoke(action), window, cx);
+                                        }
+                                    }))
+                            }))
                             .child(
                                 div().flex_none().px_1().rounded(px(4.)).text_size(px(11.))
-                                    .text_color(rgb(if self.camera.expanded_zoom() { ACCENT } else { MUTED }))
+                                    .text_color(rgb(if self.expanded_zoom() { ACCENT } else { MUTED }))
                                     .hover(|label| label.bg(rgb(HIGHLIGHT)))
                                     .cursor_pointer().child("Zoom >100%")
                                     .on_mouse_down(MouseButton::Left, cx.listener(|viewer, event: &MouseDownEvent, window, cx| {
                                         cx.stop_propagation();
                                         if event.click_count == 1 {
-                                            viewer.toggle_zoom_limit(&ToggleZoomLimit, window, cx);
+                                            viewer.menu_invoke(&app_menu::Invoke(Action::AllowExpandedZoom), window, cx);
                                         }
                                     })),
                             ),
                     )
                     .child(
-                        div()
-                            .truncate()
-                            .text_size(px(11.))
-                            .text_color(rgb(MUTED))
-                            .child(if let Some(hint) = drawer_hint(self.drawer, asks > 0, self.answer_mode()) {
-                                SharedString::from(hint)
-                            } else if let Some(hint) = edit_hint(self.edits.notice.as_ref(), self.tool) {
-                                hint
-                            } else {
-                                canvas_hint(self.edit_scene().is_some())
-                            }),
+                        div().flex().items_center().gap_2().text_size(px(11.))
+                            .children(self.menu_strip(cx))
+                            .child(div().min_w_0().truncate().text_color(rgb(MUTED))
+                                .child(if let Some(hint) = drawer_hint(self.drawer, asks > 0, self.answer_mode()) {
+                                    SharedString::from(hint)
+                                } else if let Some(hint) = edit_hint(self.edits.notice.as_ref(), self.tool) {
+                                    hint
+                                } else {
+                                    canvas_hint()
+                                })),
                     ),
             )
             .children(self.inspector.as_ref().map(|inspector| inspector.render(self.selection.len(), self.can_answer(), f32::from(window.viewport_size().width), cx)))
@@ -4126,6 +4155,9 @@ impl Render for Viewer {
             .children(self.switcher.as_ref().map(|switcher| switcher.render(self.active_board(), cx)))
             .children(self.note_editor(cx))
             .children(self.connection.sheet.as_ref().map(|sheet| sheet.render(cx)))
+            .children(self.menu_popup(cx))
+            .children(self.browser_chrome_overlay(cx))
+            .children(self.shortcuts.is_open().then(|| self.shortcuts.render(cx)))
             .children(self.browsers.dialog().map(|dialog| dialog.render(cx)));
         #[cfg(target_os = "linux")]
         let root = root.child(Self::follow_clicks(cx));
@@ -4142,7 +4174,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn second_zoom_limit_toggle_finishes_clamping_at_the_viewport_center() {
+    fn zoom_limit_defaults_off_and_clamps_cached_and_current_cameras() {
         gpui_platform::headless().run(|cx| {
             let window = cx.open_window(gpui::WindowOptions::default(), |window, cx| {
                 open(
@@ -4152,15 +4184,18 @@ mod tests {
             }).unwrap();
             window.update(cx, |viewer, window, cx| {
                 let anchor = center(viewer.viewport(window));
-                viewer.toggle_zoom_limit(&ToggleZoomLimit, window, cx);
+                assert!(!viewer.expanded_zoom());
+                viewer.camera.zoom_to(4., anchor);
+                assert_eq!(viewer.camera.zoom(), 1.);
+                viewer.toggle_zoom_limit(window, cx);
                 viewer.camera.zoom_to(2., anchor);
                 let anchored = viewer.camera.world(anchor);
                 viewer.cameras.insert("brd_other".into(), viewer.camera);
-                viewer.toggle_zoom_limit(&ToggleZoomLimit, window, cx);
+                viewer.toggle_zoom_limit(window, cx);
                 assert_eq!(viewer.camera.zoom(), 2.);
                 assert!(viewer.camera.expanded_zoom());
 
-                viewer.toggle_zoom_limit(&ToggleZoomLimit, window, cx);
+                viewer.toggle_zoom_limit(window, cx);
                 for camera in [viewer.camera, viewer.cameras["brd_other"]] {
                     assert_eq!(camera.zoom(), 1.);
                     assert!(!camera.expanded_zoom());
@@ -4832,50 +4867,45 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
-    fn tool_keys_require_canvas_keyboard_ownership_and_live_edits() {
-        use gpui::Keystroke;
-        for (key, tool) in [
-            ("v", Tool::Select),
-            ("m", Tool::Move),
-            ("r", Tool::Shape(ShapeTool::Rect)),
-            ("o", Tool::Shape(ShapeTool::Ellipse)),
-            ("shift-t", Tool::Shape(ShapeTool::Text)),
-            ("a", Tool::Arrow),
-        ] {
-            let stroke = Keystroke::parse(key).unwrap();
-            assert_eq!(Tool::shortcut(&stroke, false, true), Some(tool));
-            assert_eq!(Tool::shortcut(&stroke, true, true), None);
-            assert_eq!(
-                Tool::shortcut(&stroke, false, false),
-                (tool == Tool::Select).then_some(tool)
-            );
-            let mut modified = stroke;
-            modified.modifiers.shift = true;
-            assert_eq!(Tool::shortcut(&modified, false, true), Some(tool));
-            for modifiers in [
-                gpui::Modifiers {
-                    control: true,
-                    ..Default::default()
-                },
-                gpui::Modifiers {
-                    platform: true,
-                    ..Default::default()
-                },
-                gpui::Modifiers {
-                    alt: true,
-                    ..Default::default()
-                },
-                gpui::Modifiers {
-                    function: true,
-                    ..Default::default()
-                },
-            ] {
-                modified.modifiers = modifiers;
-                assert_eq!(Tool::shortcut(&modified, false, true), None);
-            }
-        }
-        assert_eq!(Tool::shortcut(&Keystroke::parse("t").unwrap(), false, true), None);
+    fn move_cancels_a_held_body_drag_without_sending_browser_input() {
+        use gpui::{KeyDownEvent, Keystroke, Modifiers, point};
+
+        browser_tiles::tests::with_page(|cx, handle, events| {
+            handle.update(cx, |viewer, window, cx| {
+                viewer.scene.as_mut().unwrap().opening = Some("opening".into());
+                viewer.set_tool(Tool::Move);
+                let object = &viewer.scene.as_ref().unwrap().objects[0];
+                let original = object.frame;
+                let press = MouseDownEvent {
+                    button: MouseButton::Left, position: point(px(140.), px(100.)),
+                    modifiers: Modifiers::default(), click_count: 1, first_mouse: false,
+                };
+                viewer.press_board(&press, xy(press.position), cx);
+                let Some(Drag::Object(gesture)) = &mut viewer.drag else { panic!("body drag did not start") };
+                gesture.motion([160., 115.]);
+                let object = &viewer.scene.as_ref().unwrap().objects[0];
+                assert_eq!(gesture.shown(object, original).x, original.x + 20.);
+                assert_eq!(gesture.shown(object, original).y, original.y + 15.);
+
+                viewer.key_down(&KeyDownEvent {
+                    keystroke: Keystroke::parse("escape").unwrap(),
+                    is_held: false, prefer_character_input: false,
+                }, window, cx);
+                viewer.release_drag(&MouseUpEvent {
+                    button: MouseButton::Left, position: point(px(160.), px(115.)),
+                    modifiers: Modifiers::default(), click_count: 1,
+                }, window, cx);
+
+                assert_eq!(viewer.tool, Tool::Select);
+                assert!(viewer.drag.is_none() && viewer.edits.preview().is_none() && !viewer.edits.busy());
+                assert_eq!(viewer.scene.as_ref().unwrap().objects[0].frame, original);
+                assert_eq!(viewer.selection.single(), Some("obj_page"));
+                assert!(viewer.browsers.typing(viewer.selection.single()));
+                assert!(events.try_recv().is_err());
+            }).unwrap();
+        });
     }
 
     #[test]
@@ -4901,10 +4931,8 @@ mod tests {
             (Availability::EmptyHost, true),
         ] {
             let writable = editable(&state, &board).is_some();
-            let hint = canvas_hint(writable);
-            assert_eq!(hint.contains("t: Terminal") && hint.contains("Shift+T: Text"), writable);
             assert_eq!(
-                Tool::shortcut(&key, false, writable),
+                app_menu::tool(Action::Rectangle, writable),
                 matches!(state, Availability::Live).then_some(Tool::Shape(ShapeTool::Rect))
             );
             assert_eq!(state.retries() && shortcut(&key) == Some("r"), retry);
@@ -5276,13 +5304,11 @@ mod tests {
     }
 
     #[test]
-    fn slash_and_ctrl_f_open_find_and_i_or_enter_inspect_unless_held() {
+    fn slash_opens_find_and_i_or_enter_inspect_unless_held() {
         let key = |text| gpui::Keystroke::parse(text).unwrap();
         for (text, drawer, opened) in [
             ("/", false, Some(Opens::Find)),
             ("/", true, Some(Opens::Find)),
-            ("ctrl-f", false, Some(Opens::Find)),
-            ("cmd-f", true, Some(Opens::Find)),
             ("i", false, Some(Opens::Inspector)),
             ("i", true, Some(Opens::Inspector)),
             ("enter", false, Some(Opens::Inspector)),

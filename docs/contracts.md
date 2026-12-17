@@ -1053,6 +1053,10 @@ Stored question answers are normalized when board files are read, snapshots beco
 - **Load cleanup**: before constructing a live board, the host archives saved closed questions whose deadlines have passed. It saves only a changed snapshot, preserving board revision, object revisions, timestamps, status, and answer, without adding an undo step. Recent closed questions retain their remaining delay. Kept questions remain visible.
 - **Needs you**: an open question not past `expiresAt` is a `NeedsYouItem` with reason `.question`, after blocked terminals and before markers, so ⌘J (which gives it the keyboard: 1–9 pick, Return answers, Tab to the note, Esc back) and Go to's flagged rows visit it; `AsksChip` beside the drawing toolbar counts `Board.waitingQuestions` and goes to the next on a click. `object.find` with `type` (and `status`) lists them, oldest first.
 
+## Desktop keyboard settings
+
+The GPUI desktop viewer stores keyboard overrides in `easl/shortcuts.json` under the user config directory (`$XDG_CONFIG_HOME` or `~/.config` on Linux, `~/Library/Application Support` on macOS, `%APPDATA%` on Windows). An absolute `EASL_DESKTOP_CONFIG_DIR` overrides the containing `easl` directory. Bindings are per user, not per board, and changes replace the JSON file atomically.
+
 ## Ownership rules for slices
 
 - The schema file is the only place API shape changes. Changing it means regenerating clients (`bun scripts/gen-clients.ts`) in the same change.

@@ -1,0 +1,327 @@
+use super::shortcuts_config::{Action, Shortcuts};
+use super::{
+    ACCENT, Drag, GroupCommand, HIGHLIGHT, Keys, MUTED, PANEL, Replay, ShapeTool, Tool, Viewer,
+    center, pixels, shortcut,
+};
+use gpui::{
+    App, Context, Div, Menu, MenuItem, MouseButton, MouseDownEvent, Window, div, prelude::*, px,
+    rgb,
+};
+
+#[derive(Clone, PartialEq, gpui::Action)]
+#[action(namespace = desktop, no_json)]
+pub(super) struct Invoke(pub Action);
+
+const MENUS: &[&str] = &["Easl", "File", "Edit", "View", "Board", "Window"];
+
+fn actions(menu: &str) -> impl Iterator<Item = Action> + '_ {
+    Action::ALL
+        .iter()
+        .copied()
+        .filter(move |action| action.group() == menu)
+}
+
+fn checked(action: Action, expanded: bool) -> bool {
+    action == Action::AllowExpandedZoom && expanded
+}
+
+pub(super) fn install(shortcuts: &Shortcuts, expanded: bool, cx: &App) {
+    cx.set_menus(MENUS.iter().map(|&name| {
+        let items = actions(name).map(|action| {
+            // Display the chord without AppKit taking it away from a typing tile or recorder.
+            let label = shortcuts.display(action).map_or_else(
+                || action.label().to_owned(),
+                |key| format!("{}    {key}", action.label()),
+            );
+            MenuItem::action(label, Invoke(action)).checked(checked(action, expanded))
+        });
+        Menu::new(name).items(
+            items.chain(
+                (name == "Easl")
+                    .then(|| MenuItem::os_submenu("Services", gpui::SystemMenuType::Services)),
+            ),
+        )
+    }));
+}
+
+pub(super) fn tool(action: Action, writable: bool) -> Option<Tool> {
+    if action == Action::Select {
+        return Some(Tool::Select);
+    }
+    writable.then_some(())?;
+    Some(match action {
+        Action::Move => Tool::Move,
+        Action::Rectangle => Tool::Shape(ShapeTool::Rect),
+        Action::Ellipse => Tool::Shape(ShapeTool::Ellipse),
+        Action::Arrow => Tool::Arrow,
+        Action::Text => Tool::Shape(ShapeTool::Text),
+        _ => return None,
+    })
+}
+
+impl Viewer {
+    pub(super) fn refresh_shortcut_menu(&self, cx: &mut Context<Self>) {
+        install(&self.shortcuts, self.expanded_zoom(), cx);
+    }
+
+    pub(super) fn expanded_zoom(&self) -> bool {
+        self.camera.expanded_zoom()
+    }
+
+    pub(super) fn menu_invoke(
+        &mut self,
+        command: &Invoke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.open_menu.take().is_some() {
+            self.overlay_click = true;
+        }
+        self.app_action(command.0, window, cx);
+    }
+
+    pub(super) fn app_action(
+        &mut self,
+        action: Action,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.dialogs().into_iter().any(|open| open) {
+            return;
+        }
+        let viewport = self.viewport(window);
+        let typing =
+            self.terminals.typing().is_some() || self.browsers.typing(self.selection.single());
+        let browse = matches!(self.answering.keys(), Keys::Browse);
+        match action {
+            Action::Settings => {
+                self.shortcuts.open();
+                self.keyboard.focus(window, cx);
+                self.space_down = false;
+                self.drag = None;
+                self.terminals.cancel_scroll(&self.browsers);
+            }
+            Action::Quit | Action::Close => window.remove_window(),
+            Action::Minimize => window.minimize_window(),
+            Action::OpenBoard if browse => self.open_switcher(window, cx),
+            Action::OpenRemote if browse => self.open_connect(window, cx),
+            Action::Find | Action::GoTo if browse => self.open_find(window, cx),
+            Action::LeaveTile => {
+                self.answering.release();
+                self.terminals.blur();
+                self.browsers.blur();
+                self.keyboard.focus(window, cx);
+            }
+            Action::NewBrowser if browse && self.drag.is_none() => self.new_browser(window, cx),
+            Action::NewTerminal if browse && self.drag.is_none() => self.create_terminal(viewport),
+            Action::NewNote if browse && self.drag.is_none() => self.new_note(window),
+            Action::Address => self.focus_browser_address(window, cx),
+            Action::ReloadPage => self.reload_browser(window, cx),
+            Action::Undo | Action::Redo if browse && !self.drawer => {
+                let replay = if action == Action::Undo {
+                    Replay::Undo
+                } else {
+                    Replay::Redo
+                };
+                if !self.browser_replay(replay, false, window, cx)
+                    && !typing
+                    && !self.drag.as_ref().is_some_and(Drag::canvas)
+                {
+                    if let Some(epoch) = self.edit_scene().map(|scene| scene.epoch) {
+                        if let Some(edit) = self.edits.replay(epoch, replay) {
+                            self.send_edit(edit);
+                        }
+                    } else {
+                        self.edits.notice = Some("Board editing is unavailable.".into());
+                    }
+                }
+            }
+            Action::Delete if browse && !typing && self.drag.is_none() && !self.drawer => {
+                self.delete_selection()
+            }
+            Action::Group | Action::Ungroup
+                if browse && !typing && self.drag.is_none() && !self.drawer =>
+            {
+                self.group_selection(if action == Action::Group {
+                    GroupCommand::Group
+                } else {
+                    GroupCommand::Ungroup
+                });
+            }
+            Action::AllowExpandedZoom => self.toggle_zoom_limit(window, cx),
+            Action::ActualSize
+                if self.zoom_clamp.is_none() && !self.drag.as_ref().is_some_and(Drag::canvas) =>
+            {
+                self.camera.zoom_to(1., center(viewport));
+            }
+            Action::ZoomIn | Action::ZoomOut if !self.drag.as_ref().is_some_and(Drag::canvas) => {
+                self.zoom_by(
+                    if action == Action::ZoomIn { 1.25 } else { 0.8 },
+                    center(viewport),
+                    cx,
+                );
+            }
+            Action::ZoomFit
+                if self.zoom_clamp.is_none() && !self.drag.as_ref().is_some_and(Drag::canvas) =>
+            {
+                self.fit_board(viewport)
+            }
+            drawing if drawing.is_drawing() && browse && !self.drawer => {
+                if let Some(tool) = tool(drawing, self.edit_scene().is_some())
+                    && self.tool != tool
+                {
+                    self.set_tool(tool);
+                }
+            }
+            _ => return,
+        }
+        cx.notify();
+    }
+
+    pub(super) fn app_shortcut(&self, key: &gpui::Keystroke) -> Option<Action> {
+        self.shortcuts.lookup(key).or_else(|| {
+            (self.shortcuts.is_default(Action::Redo)
+                && Replay::shortcut(key) == Some(Replay::Redo)
+                && key.key == "y")
+                .then_some(Action::Redo)
+        })
+    }
+
+    pub(super) fn menu_key(
+        &mut self,
+        key: &gpui::Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(name) = shortcut(key) {
+            match name {
+                "escape" => self.open_menu = None,
+                "left" | "right" => {
+                    if let Some(index) = self.open_menu.as_mut() {
+                        *index = (*index + if name == "right" { 1 } else { MENUS.len() - 1 })
+                            % MENUS.len();
+                    }
+                }
+                _ => return,
+            }
+            self.keyboard.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    // GPUI publishes menus but does not display a system menu bar on Linux or Windows.
+    pub(super) fn menu_strip(&self, cx: &Context<Self>) -> Option<Div> {
+        if cfg!(target_os = "macos") {
+            return None;
+        }
+        Some(
+            div()
+                .flex()
+                .flex_none()
+                .children(MENUS.iter().enumerate().map(|(index, &name)| {
+                    div()
+                        .w(px(44.))
+                        .text_center()
+                        .rounded(px(3.))
+                        .cursor_pointer()
+                        .text_color(rgb(if self.open_menu == Some(index) {
+                            ACCENT
+                        } else {
+                            MUTED
+                        }))
+                        .hover(|button| button.bg(rgb(HIGHLIGHT)))
+                        .child(name)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |viewer, event: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                if event.click_count == 1
+                                    && (viewer.open_menu.is_some()
+                                        || !viewer.dialogs().into_iter().any(|open| open))
+                                {
+                                    viewer.open_menu =
+                                        (viewer.open_menu != Some(index)).then_some(index);
+                                    cx.notify();
+                                }
+                            }),
+                        )
+                })),
+        )
+    }
+
+    pub(super) fn menu_popup(&self, cx: &Context<Self>) -> Option<Div> {
+        let index = self.open_menu?;
+        Some(
+            div()
+                .absolute()
+                .bottom(pixels(super::FOOTER))
+                .left(px(12. + 44. * index as f32))
+                .w(px(275.))
+                .p_1()
+                .rounded(px(5.))
+                .border_1()
+                .border_color(rgb(super::HAIRLINE))
+                .bg(rgb(PANEL))
+                .text_size(px(12.))
+                .children(actions(MENUS[index]).map(|action| {
+                    div()
+                        .px_2()
+                        .py_1()
+                        .flex()
+                        .justify_between()
+                        .gap_2()
+                        .cursor_pointer()
+                        .rounded(px(3.))
+                        .hover(|row| row.bg(rgb(HIGHLIGHT)))
+                        .child(format!(
+                            "{}{}",
+                            if checked(action, self.expanded_zoom()) {
+                                "✓ "
+                            } else {
+                                ""
+                            },
+                            action.label()
+                        ))
+                        .children(
+                            self.shortcuts
+                                .display(action)
+                                .map(|key| div().text_color(rgb(MUTED)).child(key)),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |viewer, event: &MouseDownEvent, window, cx| {
+                                cx.stop_propagation();
+                                if event.click_count == 1 {
+                                    viewer.menu_invoke(&Invoke(action), window, cx);
+                                    cx.notify();
+                                }
+                            }),
+                        )
+                })),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use easl_desktop::Camera;
+
+    #[test]
+    fn zoom_menu_starts_unchecked_and_tracks_the_camera_limit() {
+        let mut camera = Camera::default();
+        let anchor = [320., 240.];
+        let world = camera.world(anchor);
+        assert!(!checked(Action::AllowExpandedZoom, camera.expanded_zoom()));
+        camera.zoom_to(4., anchor);
+        assert_eq!(camera.zoom(), 1.);
+        camera.set_expanded_zoom(true, anchor);
+        assert!(checked(Action::AllowExpandedZoom, camera.expanded_zoom()));
+        camera.zoom_to(6., anchor);
+        assert_eq!(camera.zoom(), 4.);
+        camera.set_expanded_zoom(false, anchor);
+        assert_eq!(camera.zoom(), 1.);
+        assert_eq!(camera.world(anchor), world);
+        assert!(!checked(Action::AllowExpandedZoom, camera.expanded_zoom()));
+    }
+}

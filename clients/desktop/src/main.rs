@@ -18,7 +18,6 @@ use std::{ffi::OsString, path::PathBuf, process::ExitCode};
 use viewer::Viewer;
 
 const USAGE: &str = "Usage: easl-desktop [--connect | --socket ABSOLUTE_PATH | --ssh TARGET [--host-socket PATH] | --relay COMMAND] [--board BOARD_ID] [--no-recent]\n       easl-desktop --reply FILE --board BOARD_ID\n       easl-desktop -V | --version";
-const LIVE_SHORTCUTS: &str = "t: Terminal   ·   Shift+T: Text";
 const SOURCES: &str = "--socket, --ssh, --relay or --reply";
 
 #[derive(Debug, PartialEq)]
@@ -149,7 +148,7 @@ fn main() -> ExitCode {
         .peek()
         .is_some_and(|arg| arg == "--help" || arg == "-h")
     {
-        println!("{USAGE}\n\nWritable boards: {LIVE_SHORTCUTS}\n--reply is read-only.");
+        println!("{USAGE}\n\n--reply is read-only.");
         return ExitCode::SUCCESS;
     }
     if args
@@ -169,7 +168,6 @@ fn main() -> ExitCode {
     gpui_platform::application().run(move |cx: &mut App| {
         // Grayscale like macOS: subpixel text fringes light ink on the near-black board with color.
         cx.set_text_rendering_mode(TextRenderingMode::Grayscale);
-        viewer::set_view_menu(cx, false);
         let bounds = Bounds::centered(None, size(px(960.), px(660.)), cx);
         let window = match cx.open_window(
             WindowOptions {

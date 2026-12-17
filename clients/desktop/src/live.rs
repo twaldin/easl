@@ -531,6 +531,100 @@ async fn follow_stream(
     }
 }
 
+#[cfg(feature = "viewer")]
+pub enum BrowserCommand {
+    Navigate(String),
+    Back,
+    Forward,
+    Reload,
+}
+
+#[cfg(feature = "viewer")]
+const BROWSER_ID: &str = "easl-viewer-browser";
+
+/// A page command can wait for its drawing Mac, so it must not stop the board follower
+/// from reading lifecycle events. Dropping the cancel sender closes this request's link.
+/// A command that already reached the host may still act; it is never retried.
+#[cfg(feature = "viewer")]
+pub async fn browser_call(
+    link: &Link,
+    tile: &str,
+    command: BrowserCommand,
+    cancel: Receiver<()>,
+) -> Result<(), TransportError> {
+    if cancel.is_closed() {
+        return Err(TransportError::Unsent);
+    }
+    let line = browser_request(tile, command)?;
+    match link {
+        #[cfg(unix)]
+        Link::Socket(socket) => future::or(
+            async {
+                let _ = cancel.recv().await;
+                Err(TransportError::Unconfirmed)
+            },
+            async {
+                let stream = open_socket(socket, RPC_TIMEOUT).await?;
+                browser_rpc(stream, &line).await?
+            },
+        ).await,
+        Link::Relay(relay) => {
+            let mut result = Err(TransportError::Unconfirmed);
+            relay.run(|pipe| future::or(
+                async {
+                    let _ = cancel.recv().await;
+                    Ok(())
+                },
+                async {
+                    result = browser_rpc(pipe, &line).await?;
+                    Ok(())
+                },
+            )).await?;
+            result
+        }
+    }
+}
+
+#[cfg(feature = "viewer")]
+fn browser_request(tile: &str, command: BrowserCommand) -> Result<Vec<u8>, TransportError> {
+    use serde_json::json;
+    let (method, params) = match command {
+        BrowserCommand::Navigate(url) => ("browser.navigate", json!({"url": url})),
+        BrowserCommand::Back => ("browser.back", json!({})),
+        BrowserCommand::Forward => ("browser.forward", json!({})),
+        BrowserCommand::Reload => ("browser.reload", json!({})),
+    };
+    let mut line = serde_json::to_vec(&json!({
+        "id": BROWSER_ID, "method": "browser.call",
+        "params": {"id": tile, "method": method, "params": params}
+    })).map_err(TransportError::Json)?;
+    line.push(b'\n');
+    Ok(line)
+}
+
+#[cfg(feature = "viewer")]
+async fn browser_rpc(
+    stream: impl AsyncRead + AsyncWrite + Unpin,
+    request: &[u8],
+) -> Result<Result<(), TransportError>, TransportError> {
+    let mut wire = Wire { stream: BufReader::new(stream), line: Vec::new(), batch: 0 };
+    // easld allows 30 seconds for delegation, plus its grace period.
+    wire.preview_rpc("", request, "browser.call", Duration::from_secs(40), |reply| {
+        let result = match reply.rpc_result(BROWSER_ID) {
+            Ok(result) => result,
+            Err(refusal @ TransportError::Server { .. }) => return Ok(Err(refusal)),
+            Err(error) => return Err(error),
+        };
+        #[derive(Deserialize)]
+        struct Location<'a> {
+            #[serde(borrow, rename = "url")]
+            _url: WireString<'a>,
+        }
+        parse_object::<Location<'_>>(result.get().as_bytes()).map_err(TransportError::Json)?;
+        Ok(Ok(()))
+    }).await
+}
+
 /// Reads a note on a separate preview connection. Older hosts may read by ID alone, so their
 /// fallback subscribes to lifecycle events for every board before checking that this board is alone.
 #[cfg(feature = "viewer")]
@@ -1552,6 +1646,68 @@ mod tests {
     use serde_json::{Value, json};
     use smol::Async;
     use std::net::{Shutdown, TcpListener, TcpStream};
+
+    #[test]
+    fn browser_create_names_the_viewer_step_and_board_opening() {
+        let edit = Edit {
+            epoch: 91,
+            viewer: "vw_desktop".into(),
+            step: 6,
+            action: crate::EditAction::CreateBrowser {
+                frame: crate::Frame { x: -36., y: 24., w: 720., h: 460. },
+                url: "https://example.com/a#section".into(),
+            },
+        };
+        let (_, line) = edit_request(&edit, "brd_example", "opening123").unwrap();
+        let request: Value = serde_json::from_slice(&line).unwrap();
+        assert_eq!(request["method"], "object.create");
+        assert_eq!(request["params"], json!({
+            "board":"brd_example", "opening":"opening123", "viewer":"vw_desktop", "step":6,
+            "type":"browser", "frame":{"x":-36., "y":24., "w":720., "h":460.},
+            "props":{"url":"https://example.com/a#section"}
+        }));
+    }
+
+    #[cfg(all(feature = "viewer", unix))]
+    #[test]
+    fn browser_commands_use_the_api_v2_page_call_and_keep_the_hosts_refusal() {
+        use std::os::unix::net::UnixStream;
+        let url = "https://example.com/a?b=%22#ç";
+        for (command, method, params) in [
+            (BrowserCommand::Navigate(url.into()), "browser.navigate", json!({"url":url})),
+            (BrowserCommand::Back, "browser.back", json!({})),
+            (BrowserCommand::Forward, "browser.forward", json!({})),
+            (BrowserCommand::Reload, "browser.reload", json!({})),
+        ] {
+            let (client, peer) = UnixStream::pair().unwrap();
+            let mut peer = BufReader::new(Async::new(peer).unwrap());
+            let bytes = browser_request("obj_page", command).unwrap();
+            smol::block_on(future::or(async move {
+                let call = smol::spawn(async move { browser_rpc(Async::new(client).unwrap(), &bytes).await });
+                let mut line = String::new();
+                peer.read_line(&mut line).await.unwrap();
+                let request: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(request, json!({"id":BROWSER_ID,"method":"browser.call",
+                    "params":{"id":"obj_page","method":method,"params":params}}));
+                let refusing = method == "browser.navigate";
+                let message = if refusing {
+                    json!({"id":BROWSER_ID,"ok":false,"error":{"code":"unavailable","message":"The drawing Mac is offline"}})
+                } else {
+                    json!({"id":BROWSER_ID,"ok":true,"result":{"url":url}})
+                };
+                peer.get_mut().write_all(format!("{message}\n").as_bytes()).await.unwrap();
+                let result = call.await.unwrap();
+                if refusing {
+                    assert!(matches!(result, Err(TransportError::Server { code, message }) if code == "unavailable" && message == "The drawing Mac is offline"));
+                } else {
+                    result.unwrap();
+                }
+            }, async {
+                Timer::after(Duration::from_secs(1)).await;
+                panic!("browser.call stalled");
+            }));
+        }
+    }
 
     #[test]
     fn an_answer_that_none_of_reaches_the_wire_is_unsent_not_unconfirmed() {
