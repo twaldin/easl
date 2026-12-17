@@ -2774,15 +2774,14 @@ def prove_device_pixels(box, display, viewer, endpoint, receipt):
                         start = None
                 return rows
 
-            # Each context chip selects its object and centers it left of the drawer, at 100%.
+            # These context targets fit left of the drawer, so the chips select them without moving the camera.
             window.xdo("key", "h")
             image = shows("the drawer shows three context chips", lambda image: len(chips(image)) == 3)
             rows = chips(image) if image else []
             targets = ("obj_edge1", "tile", TILE_SIDES), ("obj_rect", "shape", BARE_SIDES), \
                 ("obj_arrow", "arrow", BARE_SIDES)
             for row, (id, label, inside) in zip(rows, targets):
-                w, h = frames[id][2:]
-                frame = (330 - w / 2, 308 - h / 2, w, h)
+                frame = at(id)
                 window.xdo("mousemove", "--window", window.id, round((960 - 300 + 36) * scale), row, "click", 1)
                 image = shows(f"its chip selects the {label}", lambda image, frame=frame: accent(image, frame))
                 if image is None:
@@ -4517,7 +4516,7 @@ def case_double_scrolled(s):
 
 def case_cancel_context(s):
     """The review of the answer path double-clicked Cancel, 170 ms apart: the first press dropped the answer, and the
-    second landed on the ask's context chip, which had moved up into Cancel's place, and selected and centered its
+    second landed on the ask's context chip, which had moved up into Cancel's place, and selected its
     tile. The second press of a double click does nothing, wherever it lands, so the canvas does not change; a single
     press there is the chip's."""
     run, window = s.run, s.window

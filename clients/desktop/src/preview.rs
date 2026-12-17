@@ -1,11 +1,13 @@
 use super::live::{RELAY_SUBSCRIBE_TIMEOUT, before_deadline, preview_note};
 #[cfg(unix)]
 use super::live::{RPC_TIMEOUT, open_socket};
-use super::{Link, NoteText, Reply, TransportError, WireString, check_line, io_error};
-use crate::model::parse_object;
+use super::{
+    Link, MAX_REPLY_BYTES, NoteText, Reply, TransportError, WireString, check_line, io_error,
+};
+use crate::model::{Frame, parse_object};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use gpui::RenderImage;
-use image::{DynamicImage, ImageDecoder, Limits, codecs::png::PngDecoder};
+use image::{DynamicImage, ImageDecoder, Limits, RgbaImage, codecs::png::PngDecoder};
 use serde::Deserialize;
 use smol::{
     future,
@@ -22,6 +24,9 @@ use std::{
 const IMAGE_ID: &str = "easl-viewer-image";
 const CODE_ID: &str = "easl-viewer-code";
 const CHANGES_ID: &str = "easl-viewer-changes";
+const RENDER_ID: &str = "easl-viewer-tile-render";
+// Swift's RenderMath.tileTitleHeight, in canvas points regardless of the content zoom.
+const HOST_TITLE_HEIGHT: f64 = 26.;
 pub const CODE_WINDOW: usize = 200;
 const CODE_COLUMNS: usize = 512;
 // JSON may escape each source character as six bytes.
@@ -90,6 +95,190 @@ pub async fn image_preview(
     let result = reply.rpc_result(IMAGE_ID)?;
     let preview = parse_object(result.get().as_bytes()).map_err(TransportError::Json)?;
     decode(preview, opening, max_pixels)
+}
+
+/// Reads a static HTML body or video still, capped at `max_pixels` on its longest side.
+pub async fn tile_render_preview(
+    link: &Link,
+    board: &str,
+    id: &str,
+    frame: Frame,
+    max_pixels: u32,
+    cancel: impl Future<Output = ()> + Send,
+) -> Result<Option<Arc<RenderImage>>, PreviewError> {
+    let Some((canvas, scale)) = tile_render_geometry(frame, max_pixels) else {
+        return Ok(None);
+    };
+    let [width, height] = render_pixel_size(canvas, scale);
+    // Allow an incompressible RGBA raster plus PNG overhead, but never exceed the RPC line cap.
+    let png_limit = (width * height * 4) as usize + 64 * 1024;
+    let wire_limit = (2 * png_limit.div_ceil(3) * 4 + 16 * 1024).min(MAX_REPLY_BYTES);
+    let line = fetch(
+        link,
+        "view.render",
+        wire_limit,
+        tile_render_request(board, id, scale),
+        cancel,
+    )
+    .await?;
+    let id = id.to_owned();
+    smol::unblock(move || decode_tile_render(&line, &id, frame, canvas, scale, png_limit)).await
+}
+
+fn tile_render_request(board: &str, id: &str, scale: f64) -> serde_json::Value {
+    serde_json::json!({
+        "id": RENDER_ID, "method": "view.render", "params": {
+            "board": board, "target": id, "inline": true, "format": "png", "scale": scale,
+            "full": false, "padding": 0, "timeoutMs": 3000,
+            // The host draws the named target even if its type is excluded.
+            "exclude": [
+                "terminal", "browser", "code", "note", "html", "changes", "image", "video",
+                "diagram", "question", "shape", "arrow", "group",
+            ],
+        }
+    })
+}
+
+fn tile_render_geometry(frame: Frame, max_pixels: u32) -> Option<(Frame, f64)> {
+    if frame.w <= 0.
+        || frame.h <= HOST_TITLE_HEIGHT
+        || ![frame.x, frame.y, frame.x + frame.w, frame.y + frame.h]
+            .into_iter()
+            .all(f64::is_finite)
+    {
+        return None;
+    }
+    // The host snaps a single target's outline out to whole points.
+    let x = frame.x.floor();
+    let y = frame.y.floor();
+    let canvas = Frame {
+        x,
+        y,
+        w: ((frame.x + frame.w).ceil() - x).max(1.),
+        h: ((frame.y + frame.h).ceil() - y).max(1.),
+    };
+    let side = max_pixels.min(MAX_SIDE);
+    let scale = (f64::from(side) / canvas.w.max(canvas.h)).clamp(0.1, 1.);
+    let [width, height] = render_pixel_size(canvas, scale);
+    (width.max(height) <= side).then_some((canvas, scale))
+}
+
+fn render_pixel_size(canvas: Frame, scale: f64) -> [u32; 2] {
+    [canvas.w, canvas.h].map(|extent| (extent * scale).round().max(1.) as u32)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TileRenderReply<'a> {
+    #[serde(borrow)]
+    format: WireString<'a>,
+    width: u32,
+    height: u32,
+    canvas_rect: Frame,
+    #[serde(borrow)]
+    scale: &'a serde_json::value::RawValue,
+    #[serde(borrow)]
+    objects: [RenderedTile<'a>; 1],
+    #[serde(borrow)]
+    data: &'a serde_json::value::RawValue,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RenderedTile<'a> {
+    #[serde(borrow)]
+    id: WireString<'a>,
+    #[serde(borrow, rename = "type")]
+    kind: WireString<'a>,
+    state: TileRenderState,
+    pixel_rect: Frame,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum TileRenderState {
+    Rendered,
+    Placeholder,
+    Failed,
+}
+
+fn decode_tile_render(
+    line: &[u8],
+    id: &str,
+    frame: Frame,
+    canvas: Frame,
+    requested_scale: f64,
+    png_limit: usize,
+) -> Result<Option<Arc<RenderImage>>, PreviewError> {
+    let reply: Reply<'_> = parse_object(line).map_err(TransportError::Json)?;
+    let result = match reply.rpc_result(RENDER_ID) {
+        Ok(result) => result,
+        Err(TransportError::Server { code, .. })
+            if matches!(code.as_str(), "unavailable" | "unsupported") =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let reply: TileRenderReply<'_> =
+        parse_object(result.get().as_bytes()).map_err(TransportError::Json)?;
+    let [object] = reply.objects;
+    if object.id.0 != id || !matches!(object.kind.0.as_ref(), "html" | "video") {
+        return Err(PreviewError::Invalid("render belongs to another tile"));
+    }
+    // The exact floating-point scale matters when a pixel edge lands on an integer.
+    let scale = reply
+        .scale
+        .get()
+        .parse::<f64>()
+        .map_err(|_| PreviewError::Invalid("invalid tile render geometry or format"))?;
+    if reply.format.0 != "png"
+        || reply.canvas_rect != canvas
+        || !(scale > 0. && scale <= requested_scale)
+        || [reply.width, reply.height] != render_pixel_size(canvas, scale)
+    {
+        return Err(PreviewError::Invalid(
+            "invalid tile render geometry or format",
+        ));
+    }
+    let x = ((frame.x - canvas.x) * scale).floor().max(0.);
+    let top = ((frame.y - canvas.y) * scale).floor().max(0.);
+    let right = ((frame.x + frame.w - canvas.x) * scale)
+        .ceil()
+        .min(f64::from(reply.width));
+    let bottom = ((frame.y + frame.h - canvas.y) * scale)
+        .ceil()
+        .min(f64::from(reply.height));
+    if object.pixel_rect
+        != (Frame {
+            x,
+            y: top,
+            w: (right - x).max(0.),
+            h: (bottom - top).max(0.),
+        })
+    {
+        return Err(PreviewError::Invalid(
+            "rendered tile bounds do not match the tile frame",
+        ));
+    }
+    // Skip any pixel row that still contains part of the title bar.
+    let y = ((frame.y - canvas.y + HOST_TITLE_HEIGHT) * scale).ceil();
+    if !matches!(object.state, TileRenderState::Rendered) || x >= right || y >= bottom {
+        return Ok(None);
+    }
+    let data: WireString<'_> = serde_json::from_str(reply.data.get()).map_err(TransportError::Json)?;
+    let pixels = decode_png(data.0.as_ref(), [reply.width, reply.height], png_limit)?;
+    let [x, y, right, bottom] = [x, y, right, bottom].map(|edge| edge as u32);
+    let stride = reply.width as usize * 4;
+    let row_bytes = (right - x) as usize * 4;
+    let mut bytes = pixels.into_raw();
+    for (out, row) in (y..bottom).enumerate() {
+        let start = row as usize * stride + x as usize * 4;
+        bytes.copy_within(start..start + row_bytes, out * row_bytes);
+    }
+    bytes.truncate(row_bytes * (bottom - y) as usize);
+    let body = RgbaImage::from_raw(right - x, bottom - y, bytes).unwrap();
+    Ok(Some(render_image(body)))
 }
 
 /// Reads the full text of the given note revision on a separate preview connection.
@@ -493,18 +682,30 @@ fn decode(
     if width == 0 || height == 0 || width.max(height) > side {
         return Err(PreviewError::Invalid("invalid preview dimensions"));
     }
-    if data.0.len() > MAX_BASE64 {
+    Ok(Some(render_image(decode_png(
+        data.0.as_ref(),
+        [width, height],
+        MAX_PNG,
+    )?)))
+}
+
+fn decode_png(
+    data: &str,
+    [width, height]: [u32; 2],
+    max_png: usize,
+) -> Result<RgbaImage, PreviewError> {
+    if data.len() > max_png.div_ceil(3) * 4 {
         return Err(PreviewError::Invalid("encoded preview is too large"));
     }
     let png = STANDARD
-        .decode(data.0.as_bytes())
+        .decode(data.as_bytes())
         .map_err(|_| PreviewError::Invalid("invalid preview base64"))?;
-    if png.len() > MAX_PNG {
+    if png.len() > max_png {
         return Err(PreviewError::Invalid("decoded PNG is too large"));
     }
     let mut limits = Limits::default();
-    limits.max_image_width = Some(side);
-    limits.max_image_height = Some(side);
+    limits.max_image_width = Some(width);
+    limits.max_image_height = Some(height);
     limits.max_alloc = Some(24 * 1024 * 1024);
     let malformed = |_| PreviewError::Invalid("invalid preview PNG");
     let decoder = PngDecoder::with_limits(Cursor::new(png), limits).map_err(malformed)?;
@@ -514,19 +715,21 @@ fn decode(
             "PNG does not fit its preview dimensions",
         ));
     }
-    let mut pixels = DynamicImage::from_decoder(decoder)
+    let pixels = DynamicImage::from_decoder(decoder)
         .map_err(malformed)?
         .into_rgba8();
     if pixels.len() as u64 != rgba_bytes {
         return Err(PreviewError::Invalid("invalid preview pixel length"));
     }
+    Ok(pixels)
+}
+
+fn render_image(mut pixels: RgbaImage) -> Arc<RenderImage> {
     // GPUI's polychrome atlas takes straight-alpha BGRA, despite the buffer type's name.
     for pixel in pixels.chunks_exact_mut(4) {
         pixel.swap(0, 2);
     }
-    Ok(Some(Arc::new(RenderImage::new([image::Frame::new(
-        pixels,
-    )]))))
+    Arc::new(RenderImage::new([image::Frame::new(pixels)]))
 }
 
 #[cfg(test)]
@@ -643,5 +846,130 @@ mod tests {
         ));
         let narrow = STANDARD.encode(encoded(65, &[0; 65 * 4]));
         assert!(decode(result(65, &narrow), "test", 64).is_err());
+    }
+
+    const TILE_FRAME: Frame = Frame {
+        x: 10.25,
+        y: -10.75,
+        w: 5.5,
+        h: 33.5,
+    };
+
+    fn tile_result() -> serde_json::Value {
+        let mut rgba = [255, 0, 0, 255].repeat(3 * 14);
+        rgba.extend([0, 0, 255, 255].repeat(3 * 3));
+        let mut png = Vec::new();
+        PngEncoder::new(&mut png)
+            .write_image(&rgba, 3, 17, ExtendedColorType::Rgba8)
+            .unwrap();
+        serde_json::json!({
+            "format": "png", "data": STANDARD.encode(png), "width": 3, "height": 17, "scale": 0.5,
+            "canvasRect": {"x": 10, "y": -11, "w": 6, "h": 34},
+            "objects": [{
+                "id": "obj_tile", "type": "video", "state": "rendered",
+                "pixelRect": {"x": 0, "y": 0, "w": 3, "h": 17}
+            }]
+        })
+    }
+
+    fn decode_tile(result: serde_json::Value) -> Result<Option<Arc<RenderImage>>, PreviewError> {
+        let (canvas, scale) = tile_render_geometry(TILE_FRAME, 17).unwrap();
+        let line = serde_json::json!({"id": RENDER_ID, "ok": true, "result": result});
+        decode_tile_render(
+            line.to_string().as_bytes(),
+            "obj_tile",
+            TILE_FRAME,
+            canvas,
+            scale,
+            MAX_PNG,
+        )
+    }
+
+    #[test]
+    fn tile_render_requests_only_the_target_inline_and_fits_the_tier() {
+        let (canvas, scale) = tile_render_geometry(TILE_FRAME, 17).unwrap();
+        assert_eq!(render_pixel_size(canvas, scale), [3, 17]);
+        let call = tile_render_request("brd_test", "obj_tile", scale);
+        let params = &call["params"];
+        assert_eq!(call["method"], "view.render");
+        assert_eq!(params["board"], "brd_test");
+        assert_eq!(params["target"], "obj_tile");
+        assert_eq!(params["inline"], true);
+        assert!(params.get("out").is_none());
+        for kind in ["html", "video", "terminal", "shape", "arrow", "group"] {
+            assert!(
+                params["exclude"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|value| value == kind)
+            );
+        }
+        let oversized = Frame {
+            w: 30_000.,
+            ..TILE_FRAME
+        };
+        assert!(tile_render_geometry(oversized, MAX_SIDE).is_none());
+    }
+
+    #[test]
+    fn tile_render_crops_host_title_at_fractional_offset_and_scale() {
+        let image = decode_tile(tile_result()).unwrap().unwrap();
+        assert_eq!(
+            image.as_bytes(0).unwrap(),
+            [255, 0, 0, 255].repeat(3 * 3).as_slice()
+        );
+    }
+
+    #[test]
+    fn tile_render_never_uses_placeholders_or_cross_tile_pixels() {
+        let mut result = tile_result();
+        result["data"] = "not a PNG".into();
+        for state in ["placeholder", "failed"] {
+            result["objects"][0]["state"] = state.into();
+            assert!(decode_tile(result.clone()).unwrap().is_none());
+        }
+        let mut result = tile_result();
+        result["objects"][0]["id"] = "obj_other".into();
+        assert!(decode_tile(result).is_err());
+
+        let mut result = tile_result();
+        let mut other = result["objects"][0].clone();
+        other["id"] = "obj_other".into();
+        result["objects"].as_array_mut().unwrap().push(other);
+        assert!(decode_tile(result).is_err());
+
+        let (canvas, scale) = tile_render_geometry(TILE_FRAME, 17).unwrap();
+        let unavailable = serde_json::json!({
+            "id": RENDER_ID, "ok": false, "error": {"code": "unavailable", "message": "no renderer"}
+        });
+        assert!(
+            decode_tile_render(
+                unavailable.to_string().as_bytes(),
+                "obj_tile",
+                TILE_FRAME,
+                canvas,
+                scale,
+                MAX_PNG,
+            )
+            .unwrap()
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn tile_render_rejects_bad_geometry_before_decoding() {
+        let mut result = tile_result();
+        result["width"] = 129.into();
+        assert!(matches!(
+            decode_tile(result),
+            Err(PreviewError::Invalid("invalid tile render geometry or format"))
+        ));
+        let mut result = tile_result();
+        result["objects"][0]["pixelRect"]["y"] = 1.into();
+        assert!(matches!(
+            decode_tile(result),
+            Err(PreviewError::Invalid("rendered tile bounds do not match the tile frame"))
+        ));
     }
 }

@@ -313,3 +313,28 @@ fn a_closed_outcome_releases_its_slot_but_only_marks_a_current_job_unavailable()
         }
     }
 }
+
+#[test]
+fn disconnected_tiles_keep_their_last_snapshot_but_reject_an_inflight_render() {
+    let mut video = tile("video", "a.mov", 1);
+    video["type"] = json!("video");
+    let board = scene(vec![video]);
+    let object = board.object("video").unwrap();
+    let mut images = Images::default();
+    images.sync(Some((1, 1)), 1, Some(&board), drop);
+    assert!(images.observe(object, 128).1);
+    assert!(images.cache.admit(object, 0, 128 * 128 * 4, drop));
+    let retained = pixels(64);
+    images.cache.finish(&object.id, 128, Ok(Some(retained.clone())), drop);
+    assert!(images.cache.admit(object, 0, 256 * 256 * 4, drop));
+    let (worker, cancel) = channel::bounded(1);
+    images.jobs[0] = Some(Job {
+        cancel: Some(cancel),
+        outcome: channel::bounded(1).1,
+        reserved: 256 * 256 * 4,
+    });
+    images.pause();
+    assert!(worker.is_closed());
+    images.complete(0, &object.id, 256, Ok(Ok(Some(pixels(256)))), drop);
+    assert!(matches!(images.observe(object, 256), (Art::Preview(image), true) if Arc::ptr_eq(&image, &retained)));
+}
