@@ -1,13 +1,13 @@
 use super::{CanvasHit, PREVIEW_HEIGHT, Tool, Viewer, image_body, image_tiles, titled, xy};
 use crate::answering::typed_key;
-use easl_desktop::browser_surface::{Picture, stream};
+use easl_desktop::browser_surface::{Input, Picture, stream};
 use easl_desktop::{BoardObject, Frame, Kind, Link, Scene};
 use gpui::{
     Canvas, Context, KeyDownEvent, Keystroke, Modifiers, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, ScrollDelta, ScrollEvent, TouchPhase, Window, px,
 };
 use serde_json::{Value, json};
-use smol::channel::{self, Receiver, Sender};
+use smol::channel::{self, Receiver, Sender, TrySendError};
 use std::collections::HashMap;
 
 const STREAMS: usize = 4;
@@ -27,13 +27,14 @@ pub(super) struct Browsers {
     space: bool,
     #[cfg(target_os = "linux")]
     releases: HashMap<u8, (u64, Value)>,
+    fallback_releases: HashMap<String, u64>,
 }
 
 struct Job {
     ticket: u64,
     id: String,
     drawer: Option<String>,
-    input: Option<Sender<Value>>,
+    input: Option<Sender<Input>>,
     picture: Option<Picture>,
     done: Receiver<()>,
 }
@@ -54,6 +55,12 @@ impl Job {
         if let Some(input) = self.input.take() {
             input.close();
         }
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.cancel();
     }
 }
 
@@ -248,13 +255,13 @@ impl Browsers {
             ticket: self.next,
             id: object.id.clone(),
             drawer: object.drawing_machine.clone(),
-            input: Some(input),
+            input: Some(input.clone()),
             picture: None,
             done,
         });
         cx.background_executor()
             .spawn(async move {
-                let _ = stream(&link, &board, &id, scale, receive, send.clone()).await;
+                let _ = stream(&link, &board, &id, scale, receive, input, send.clone()).await;
                 drop(finish);
             })
             .detach();
@@ -327,23 +334,51 @@ impl Browsers {
         Some(image_tiles::paint_presented(
             picture.image.clone(),
             body,
-            move || {
-                let _ = painted.try_send(());
+            move |ok| {
+                let _ = painted.try_send(ok);
                 painted.close();
             },
         ))
     }
 
     fn send(&self, ticket: u64, event: Value) -> bool {
+        self.enqueue(ticket, Input::Event(event))
+    }
+
+    fn enqueue(&self, ticket: u64, event: Input) -> bool {
         let Some(input) = self.active(ticket).and_then(|job| job.input.as_ref()) else {
             return false;
         };
-        if input.try_send(event).is_ok() {
-            true
-        } else {
-            // Never leave the host with half of a click or key chord after queue overflow.
-            input.close();
-            false
+        match input.try_send(event) {
+            Ok(()) => true,
+            Err(TrySendError::Full(Input::Event(event)))
+                if event["kind"] == "scroll"
+                    || (event["kind"] == "mouse" && matches!(event["action"].as_str(), Some("move" | "drag"))) =>
+            {
+                false
+            }
+            Err(TrySendError::Full(_)) => {
+                // Never leave the host with half of a click or key chord after queue overflow.
+                input.close();
+                false
+            }
+            Err(TrySendError::Closed(_)) => false,
+        }
+    }
+
+    fn fallback_down(&mut self, ticket: u64, stroke: &Keystroke, event: Value) {
+        let raw = event["kind"] == "key";
+        if self.send(ticket, event) && raw {
+            self.fallback_releases.insert(stroke.key.clone(), ticket);
+        }
+    }
+
+    fn fallback_release(&mut self, typing: Option<u64>, stroke: &Keystroke) {
+        if let Some(owner) = self.fallback_releases.remove(&stroke.key)
+            && typing == Some(owner)
+            && let Some(event) = key(stroke, false, false)
+        {
+            self.send(owner, event);
         }
     }
 
@@ -359,6 +394,7 @@ impl Browsers {
 
     pub(super) fn blur(&mut self) -> bool {
         self.space = false;
+        self.fallback_releases.clear();
         #[cfg(target_os = "linux")]
         self.releases.clear();
         if let Some(Drag {
@@ -448,19 +484,31 @@ impl Viewer {
         {
             return None;
         }
+        let (body, target) = self.browser_target(job, picture, frame)?;
+        (if in_image { target.fit } else { body }).contains(position).then_some(target)
+    }
+
+    fn browser_frame(&self, object: &BoardObject) -> Frame {
+        let frame = self.edits.preview().map_or(object.frame, |moved| moved.shown(object, object.frame));
+        self.camera.screen_frame(frame)
+    }
+
+    fn browser_target(&self, job: &Job, picture: &Picture, frame: Frame) -> Option<(Frame, Target)> {
         let body = body(frame, self.camera.zoom())?;
         let raster = picture.image.size(0);
-        let fit = fit(
-            body,
-            [f64::from(raster.width.0), f64::from(raster.height.0)],
-        );
-        (if in_image { fit } else { body })
-            .contains(position)
-            .then_some(Target {
-                ticket: job.ticket,
-                fit,
-                size: picture.size,
-            })
+        let fit = fit(body, [f64::from(raster.width.0), f64::from(raster.height.0)]);
+        Some((body, Target { ticket: job.ticket, fit, size: picture.size }))
+    }
+
+    fn captured_target(&self, previous: Target) -> Target {
+        self.current_target(previous.ticket).unwrap_or(previous)
+    }
+
+    fn current_target(&self, ticket: u64) -> Option<Target> {
+        let job = self.browsers.active(ticket)?;
+        let object = self.scene.as_ref()?.object(&job.id)?;
+        let (_, target) = self.browser_target(job, job.picture.as_ref()?, self.browser_frame(object))?;
+        Some(target)
     }
 
     pub(super) fn browser_press(&mut self, event: &MouseDownEvent) -> bool {
@@ -501,14 +549,15 @@ impl Viewer {
 
     pub(super) fn browser_move(&mut self, event: &MouseMoveEvent, window: &Window) -> bool {
         let at = xy(event.position);
-        if let Some(drag) = &mut self.browsers.drag {
-            let target = drag.target;
+        if let Some(mut drag) = self.browsers.drag.take() {
+            let target = self.captured_target(drag.target);
             let clicks = drag.clicks;
-            drag.last = at;
             let action = if event.dragging() {
+                drag.target = target;
+                drag.last = at;
+                self.browsers.drag = Some(drag);
                 "drag"
             } else {
-                self.browsers.drag = None;
                 "up"
             };
             self.browsers.send(
@@ -533,6 +582,7 @@ impl Viewer {
 
     pub(super) fn browser_release(&mut self, event: &MouseUpEvent) -> bool {
         if let Some(Drag { target, clicks, .. }) = self.browsers.drag.take() {
+            let target = self.captured_target(target);
             self.browsers.send(
                 target.ticket,
                 target.mouse("up", xy(event.position), clicks, event.modifiers),
@@ -567,18 +617,41 @@ impl Viewer {
             }
         } else {
             self.browser_space_up();
-            if let Some(event) = key(&stroke, true, held)
-                && self.browsers.send(ticket, event)
-            {
-                #[cfg(target_os = "linux")]
-                if let Some(up) = key(&stroke, false, false)
-                    && let Some(code) = self
-                        .keys
-                        .as_mut()
-                        .and_then(crate::keyboard::X11Keys::watch_last_release)
-                {
-                    self.browsers.releases.insert(code, (ticket, up));
+            match page_key_down(&stroke, held, cfg!(target_os = "macos")) {
+                Err(ClipboardChord::Paste) if !held => {
+                    let read = crate::clipboard::text(cx, 0, crate::text_input::clipboard_request_id());
+                    self.browsers.enqueue(ticket, Input::Paste(Box::pin(async move {
+                        let pasted = read.await?;
+                        let len = pasted.len();
+                        let text = pasted.into_text();
+                        (text.len() == len).then_some(text)
+                    })));
                 }
+                Err(ClipboardChord::Copy) if !held => {
+                    let (reply, text) = channel::bounded(1);
+                    if self.browsers.enqueue(ticket, Input::Copy(reply)) {
+                        cx.spawn(async move |_, cx| {
+                            if let Ok(text) = text.recv().await {
+                                let _ = cx.update(|cx| crate::clipboard::write(cx, text).detach());
+                            }
+                        }).detach();
+                    }
+                }
+                Ok(Some(event)) => {
+                    #[cfg(target_os = "linux")]
+                    if let Some(keys) = &mut self.keys {
+                        let raw = event["kind"] == "key";
+                        if self.browsers.send(ticket, event) && raw
+                            && let Some(code) = keys.watch_last_release()
+                            && let Some(up) = key(&stroke, false, false)
+                        {
+                            self.browsers.releases.insert(code, (ticket, up));
+                        }
+                        return true;
+                    }
+                    self.browsers.fallback_down(ticket, &stroke, event);
+                }
+                _ => {}
             }
         }
         true
@@ -592,12 +665,7 @@ impl Viewer {
         if self.keys.is_some() {
             return;
         }
-        if let Some(ticket) = self.browser_typing(window)
-            && super::shortcut(stroke) != Some("space")
-            && let Some(event) = key(stroke, false, false)
-        {
-            self.browsers.send(ticket, event);
-        }
+        self.browsers.fallback_release(self.browser_typing(window), stroke);
     }
 
     #[cfg(target_os = "linux")]
@@ -644,6 +712,35 @@ impl Viewer {
             return None;
         }
         self.browsers.typing_ticket(self.selection.single())
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ClipboardChord {
+    Copy,
+    Paste,
+    Suppress,
+}
+
+fn clipboard_chord(stroke: &Keystroke, macos: bool) -> Option<ClipboardChord> {
+    let m = stroke.modifiers;
+    let shortcut = if macos { m.platform } else { m.control };
+    // Super also maps to Command on the host; never forward its clipboard chords as keys.
+    if !shortcut && !m.platform {
+        return None;
+    }
+    match stroke.key.as_bytes() {
+        [b'c' | b'C'] => Some(if shortcut { ClipboardChord::Copy } else { ClipboardChord::Suppress }),
+        [b'v' | b'V'] => Some(if shortcut { ClipboardChord::Paste } else { ClipboardChord::Suppress }),
+        [b'x' | b'X'] => Some(ClipboardChord::Suppress),
+        _ => None,
+    }
+}
+
+fn page_key_down(stroke: &Keystroke, held: bool, macos: bool) -> Result<Option<Value>, ClipboardChord> {
+    match clipboard_chord(stroke, macos) {
+        Some(chord) => Err(chord),
+        None => Ok(key(stroke, true, held)),
     }
 }
 
@@ -701,6 +798,19 @@ fn key(stroke: &Keystroke, down: bool, repeat: bool) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn job(ticket: u64, id: &str, capacity: usize) -> (Job, Receiver<Input>) {
+        let (input, events) = channel::bounded(capacity);
+        let (_, done) = channel::bounded(1);
+        (Job { ticket, id: id.into(), drawer: None, input: Some(input), picture: None, done }, events)
+    }
+
+    fn next_event(events: &Receiver<Input>) -> Value {
+        match events.try_recv().unwrap() {
+            Input::Event(event) => event,
+            _ => panic!("expected a raw event"),
+        }
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -780,16 +890,8 @@ mod tests {
     #[test]
     fn key_events_require_the_single_selected_typing_stream() {
         let mut tiles = Browsers::default();
-        let (input, events) = channel::bounded(2);
-        let (_finish, done) = channel::bounded(1);
-        tiles.jobs[0] = Some(Job {
-            ticket: 1,
-            id: "obj_page".into(),
-            drawer: None,
-            input: Some(input),
-            picture: None,
-            done,
-        });
+        let (job, events) = job(1, "obj_page", 2);
+        tiles.jobs[0] = Some(job);
         assert_eq!(tiles.typing_ticket(Some("obj_page")), None);
         tiles.typing = Some(1);
         assert_eq!(tiles.typing_ticket(None), None);
@@ -802,7 +904,7 @@ mod tests {
         };
         assert!(tiles.send(ticket, key(&keystroke, true, false).unwrap()));
         assert_eq!(
-            events.try_recv().unwrap(),
+            next_event(&events),
             json!({"kind":"key", "action":"down", "code":0, "plain":"a", "chars":"A", "mods":0, "repeat":false})
         );
         tiles.jobs[0].as_mut().unwrap().cancel();
@@ -827,5 +929,143 @@ mod tests {
         };
         assert_eq!(target.point([320., 240.]), [450., 150.]);
         assert_eq!(target.point([0., 600.]), [0., 300.]);
+    }
+
+    #[test]
+    fn clipboard_chords_never_enter_the_raw_key_path() {
+        for macos in [true, false] {
+            for shift in [false, true] {
+                let modifiers = Modifiers {
+                    platform: macos,
+                    control: !macos,
+                    shift,
+                    ..Default::default()
+                };
+                for (name, expected) in [
+                    ("v", ClipboardChord::Paste),
+                    ("c", ClipboardChord::Copy),
+                    ("x", ClipboardChord::Suppress),
+                ] {
+                    let stroke = Keystroke { key: name.into(), key_char: None, modifiers };
+                    assert_eq!(page_key_down(&stroke, false, macos), Err(expected));
+                }
+            }
+        }
+        let super_v = Keystroke {
+            key: "v".into(),
+            key_char: None,
+            modifiers: Modifiers { platform: true, ..Default::default() },
+        };
+        assert_eq!(page_key_down(&super_v, false, false), Err(ClipboardChord::Suppress));
+    }
+
+    #[test]
+    fn full_input_queue_drops_motion_and_scroll_but_not_a_button_release() {
+        let mut tiles = Browsers::default();
+        let (job, events) = job(1, "obj_page", INPUTS);
+        tiles.jobs[0] = Some(job);
+        for _ in 0..INPUTS {
+            assert!(tiles.send(1, json!({"kind":"mouse", "action":"move"})));
+        }
+        for _ in 0..INPUTS {
+            for event in [
+                json!({"kind":"mouse", "action":"move"}),
+                json!({"kind":"mouse", "action":"drag"}),
+                json!({"kind":"scroll"}),
+            ] {
+                assert!(!tiles.send(1, event));
+            }
+        }
+        assert!(!events.is_closed());
+        assert_eq!(next_event(&events)["action"], "move");
+        assert!(tiles.send(1, json!({"kind":"mouse", "action":"down"})));
+        assert!(!tiles.send(1, json!({"kind":"mouse", "action":"up"})));
+        assert!(events.is_closed());
+    }
+
+    #[test]
+    fn fallback_key_up_goes_only_to_its_key_down_owner() {
+        let mut tiles = Browsers::default();
+        let (first, first_events) = job(1, "obj_first", 2);
+        let (second, second_events) = job(2, "obj_second", 2);
+        tiles.jobs[0] = Some(first);
+        tiles.jobs[1] = Some(second);
+        let stroke = Keystroke { key: "a".into(), key_char: None, modifiers: Modifiers::default() };
+
+        tiles.fallback_down(1, &stroke, key(&stroke, true, false).unwrap());
+        assert_eq!(next_event(&first_events)["action"], "down");
+        tiles.fallback_release(Some(2), &stroke);
+        tiles.fallback_release(Some(1), &stroke);
+        assert!(first_events.is_empty() && second_events.is_empty());
+
+        tiles.fallback_down(2, &stroke, key(&stroke, true, false).unwrap());
+        assert_eq!(next_event(&second_events)["action"], "down");
+        tiles.fallback_release(Some(2), &stroke);
+        let up = next_event(&second_events);
+        assert_eq!(up["action"], "up");
+        assert_eq!(up["plain"], "a");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn captured_drag_uses_current_bounds_even_over_another_tile() {
+        use gpui::{MouseButton, point};
+        use std::sync::Arc;
+        gpui_platform::headless().run(|cx| {
+            let window = cx.open_window(gpui::WindowOptions::default(), |window, cx| {
+                super::super::open(
+                    crate::Launch { source: crate::Source::Reply(Default::default()), board: Some("brd_preview".into()), no_recent: true },
+                    window, cx,
+                )
+            }).unwrap();
+            window.update(cx, |viewer, window, _| {
+                let object = |id, x, z| json!({
+                    "id":id, "type":"browser", "rev":1, "z":z,
+                    "frame":{"x":x, "y":0, "w":300, "h":200}, "props":{}
+                });
+                let snapshot = json!({
+                    "board":"brd_preview", "root":"/board", "revision":1,
+                    "objects":[object("obj_page", 0, 0), object("obj_other", 750, 1)]
+                });
+                viewer.scene = Some(Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap()));
+                viewer.availability = super::super::Availability::Live;
+                viewer.camera = Default::default();
+                let image = Arc::new(gpui::RenderImage::new([image::Frame::new(image::RgbaImage::new(3, 1))]));
+                let [events, other] = [(0, "obj_page"), (1, "obj_other")].map(|(slot, id)| {
+                    let (mut job, events) = job(slot as u64 + 1, id, 4);
+                    let (painted, _) = channel::bounded(1);
+                    job.picture = Some(Picture { image: image.clone(), size: [298., 100.], painted });
+                    viewer.browsers.jobs[slot] = Some(job);
+                    events
+                });
+                let position = point(px(150.), px(110.));
+                let modifiers = Modifiers::default();
+                assert!(viewer.browser_press(&MouseDownEvent {
+                    button: MouseButton::Left, position, modifiers, click_count: 1, first_mouse: false,
+                }));
+                assert_eq!(next_event(&events)["action"], "down");
+                assert_eq!(next_event(&events)["kind"], "focus");
+
+                let scene = viewer.scene.as_mut().unwrap();
+                scene.objects[0].frame.x = 400.;
+                scene.objects[1].frame.x = 0.;
+                assert!(viewer.browser_move(&MouseMoveEvent {
+                    position, pressed_button: Some(MouseButton::Left), modifiers,
+                }, window));
+                let event = next_event(&events);
+                assert_eq!(event["action"], "drag");
+                assert_eq!(event["x"], 0.);
+
+                viewer.scene.as_mut().unwrap().objects[0].frame.x = 75.;
+                assert!(viewer.browser_release(&MouseUpEvent {
+                    button: MouseButton::Left, position, modifiers, click_count: 1,
+                }));
+                let event = next_event(&events);
+                assert_eq!(event["action"], "up");
+                assert!((event["x"].as_f64().unwrap() - 74.).abs() < 1e-9);
+                assert!(other.is_empty());
+            }).unwrap();
+            cx.spawn(async |cx| cx.update(|cx| cx.quit())).detach();
+        });
     }
 }

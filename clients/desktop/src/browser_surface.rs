@@ -29,6 +29,7 @@ const MAX_REFRESH: usize = 576 * 1024;
 const MAX_MOTION: usize = 48 * 1024;
 const MAX_IMAGE: usize = 16 * 1024 * 1024;
 const MAX_PIXELS: u32 = 4_000_000;
+const MAX_EDGE: u32 = 16_384;
 const MAX_INTEGER: u64 = 1 << 53;
 const MAX_INPUT: usize = 128;
 const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
@@ -38,12 +39,19 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_PENDING: usize = 4;
 
 type Result<T, E = TransportError> = std::result::Result<T, E>;
+type PasteText = Pin<Box<dyn Future<Output = Option<String>> + std::marker::Send>>;
+
+pub enum Input {
+    Event(Value),
+    Copy(Sender<String>),
+    Paste(PasteText),
+}
 
 pub struct Picture {
     pub image: Arc<RenderImage>,
     pub size: [f64; 2],
-    /// A closed receipt means the worker no longer needs this picture.
-    pub painted: Sender<()>,
+    /// Report whether the backend accepted the frame. Failure ends the stream without an ACK.
+    pub painted: Sender<bool>,
 }
 
 /// Run on a background executor. The stream owns this connection until the input closes, the
@@ -53,7 +61,8 @@ pub async fn stream(
     board: &str,
     tile: &str,
     scale: f64,
-    input: Receiver<Value>,
+    input: Receiver<Input>,
+    sender: Sender<Input>,
     pictures: Sender<Picture>,
 ) -> Result<()> {
     if board.is_empty() {
@@ -63,7 +72,7 @@ pub async fn stream(
         return Err(invalid("invalid requested surface scale"));
     }
     let scale = scale.min(2.0);
-    let mut inputs = Inputs::new(&input);
+    let mut inputs = Inputs::new(&input, &sender);
     if input.is_closed() {
         return Ok(());
     }
@@ -118,31 +127,61 @@ async fn serve(
 }
 
 struct Inputs<'a> {
-    queue: &'a Receiver<Value>,
+    queue: &'a Receiver<Input>,
+    sender: &'a Sender<Input>,
     batch: Vec<Value>,
+    copy: Option<Sender<String>>,
+    paste: Option<PasteText>,
     sent: u64,
 }
 
 impl<'a> Inputs<'a> {
-    fn new(queue: &'a Receiver<Value>) -> Self {
+    fn new(queue: &'a Receiver<Input>, sender: &'a Sender<Input>) -> Self {
         Self {
             queue,
+            sender,
             batch: Vec::new(),
+            copy: None,
+            paste: None,
             sent: 0,
+        }
+    }
+
+    fn stage(&mut self, event: Input) {
+        match event {
+            Input::Event(event) => self.batch.push(event),
+            Input::Copy(reply) => {
+                self.copy = Some(reply);
+                self.batch.push(json!({"kind":"command", "name":"copy"}));
+            }
+            Input::Paste(read) => self.paste = Some(read),
         }
     }
 
     async fn fill(&mut self) {
         if self.batch.len() == MAX_INPUT {
-            return pending().await;
+            self.sender.closed().await;
+            return;
+        }
+        // Keep input in order while the local clipboard owner responds, without blocking frames.
+        if let Some(read) = &mut self.paste {
+            let text = future::or(read.as_mut(), async {
+                self.sender.closed().await;
+                None
+            }).await;
+            self.paste = None;
+            if let Some(text) = text.filter(|text| !text.is_empty()) {
+                self.batch.push(json!({"kind":"command", "name":"paste", "text":text}));
+            }
+            return;
         }
         if let Ok(event) = self.queue.recv().await {
-            self.batch.push(event);
-            while self.batch.len() < MAX_INPUT {
+            self.stage(event);
+            while self.paste.is_none() && self.batch.len() < MAX_INPUT {
                 let Ok(event) = self.queue.try_recv() else {
                     break;
                 };
-                self.batch.push(event);
+                self.stage(event);
             }
         }
     }
@@ -456,7 +495,7 @@ struct FrameInfo {
 impl Frame<'_> {
     fn info(&self) -> Result<FrameInfo> {
         fn pixels([w, h]: [u32; 2]) -> bool {
-            w != 0 && h != 0 && w <= MAX_PIXELS / h
+            (1..=MAX_EDGE).contains(&w) && (1..=MAX_EDGE).contains(&h) && w <= MAX_PIXELS / h
         }
         let raster = [self.width, self.height];
         let canvas = self.canvas.as_ref().map(|size| [size.w, size.h]);
@@ -528,7 +567,7 @@ enum Credit<'a> {
     Presenting {
         info: FrameInfo,
         delivery: Option<Pin<Box<Send<'a, Picture>>>>,
-        painted: Receiver<()>,
+        painted: Receiver<bool>,
     },
     Abandoned(u64),
 }
@@ -563,7 +602,7 @@ impl<'a> Credit<'a> {
             }
             *delivery = None;
         }
-        painted.recv().await.ok().map(|()| *info)
+        painted.recv().await.ok().filter(|&ok| ok).map(|_| *info)
     }
 }
 
@@ -575,7 +614,7 @@ struct Session<'a> {
     // An ACK sent just after input may be stale. Only a refresh can be superseded in that race.
     may_supersede_from: u64,
     calls: Vec<Call>,
-    input_sent: Option<usize>,
+    input_sent: Option<(usize, Option<Sender<String>>)>,
 }
 
 enum Wake {
@@ -697,7 +736,7 @@ impl<'a> Session<'a> {
             self.credit = Credit::Abandoned(seq);
         }
         self.request(wire, "surface.input", Batch { stream, events: &input.batch }).await?;
-        self.input_sent = Some(input.batch.len());
+        self.input_sent = Some((input.batch.len(), input.copy.take()));
         input.batch.clear();
         Ok(())
     }
@@ -717,10 +756,16 @@ impl<'a> Session<'a> {
                 let result = reply.rpc_result(&call.id)?;
                 if call.method == "surface.input" {
                     #[derive(Deserialize)]
-                    struct Accepted { accepted: usize }
-                    let Accepted { accepted } = object(result)?;
-                    if self.input_sent.take() != Some(accepted) {
+                    struct Accepted { accepted: usize, text: Option<String> }
+                    let Accepted { accepted, text } = object(result)?;
+                    let Some((sent, copied)) = self.input_sent.take() else {
+                        return Err(invalid("unexpected surface input reply"));
+                    };
+                    if sent != accepted {
                         return Err(invalid("surface input batch was not accepted"));
+                    }
+                    if let (Some(reply), Some(text)) = (copied, text) {
+                        let _ = reply.try_send(text);
                     }
                 }
                 Ok(())

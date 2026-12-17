@@ -98,13 +98,14 @@ impl Peer {
 }
 
 fn exercise<F: Future<Output = ()>>(
-    peer: impl FnOnce(Peer, Sender<Value>, Receiver<Picture>) -> F,
+    peer: impl FnOnce(Peer, Sender<Input>, Receiver<Picture>) -> F,
 ) -> Result<()> {
     smol::block_on(async {
         let (client, server) = UnixStream::pair().unwrap();
         let (send, input) = bounded(256);
         let (pictures, receive) = bounded(1);
-        let mut inputs = Inputs::new(&input);
+        let sender = send.clone();
+        let mut inputs = Inputs::new(&input, &sender);
         future::or(
             async {
                 future::zip(
@@ -199,14 +200,14 @@ fn direct_frame_waits_for_paint_and_input_is_batched_in_order() {
         assert_eq!(picture.size, [80.0, 40.0]);
         let pixel = &picture.image.as_bytes(0).unwrap()[..4];
         assert!(pixel[0] < 50 && pixel[2] > 180);
-        send.try_send(json!({"seq": 900, "kind": "text", "text": "1"}))
+        send.try_send(Input::Event(json!({"seq": 900, "kind": "text", "text": "1"})))
             .unwrap();
         let first = input(&mut peer, 1, 1).await;
         peer.reply(zero, json!({})).await;
-        picture.painted.send(()).await.unwrap();
+        picture.painted.send(true).await.unwrap();
         let ack = peer.ack(1).await;
         for seq in 2..=130 {
-            send.try_send(json!({"kind": "text", "text": seq.to_string()}))
+            send.try_send(Input::Event(json!({"kind": "text", "text": seq.to_string()})))
                 .unwrap();
         }
         peer.reply(first, json!({"accepted": 1})).await;
@@ -214,7 +215,7 @@ fn direct_frame_waits_for_paint_and_input_is_batched_in_order() {
         let full = input(&mut peer, 2, 128).await;
         peer.reply(full, json!({"accepted": 128})).await;
         let last = input(&mut peer, 130, 1).await;
-        send.try_send(json!({"kind": "text", "text": "never send"}))
+        send.try_send(Input::Event(json!({"kind": "text", "text": "never send"})))
             .unwrap();
         send.close();
         peer.reply(last, json!({"accepted": 1})).await;
@@ -238,7 +239,7 @@ fn refresh_receipts_include_final_chunk_and_do_not_grant_frame_credit() {
         let picture = pictures.recv().await.unwrap();
         assert_eq!(picture.image.size(0).width, DevicePixels(32));
         assert_eq!(picture.image.size(0).height, DevicePixels(18));
-        send.try_send(json!({"kind": "text", "text": "1"})).unwrap();
+        send.try_send(Input::Event(json!({"kind": "text", "text": "1"}))).unwrap();
         let first = input(&mut peer, 1, 1).await;
         assert!(
             picture.painted.is_closed(),
@@ -249,7 +250,7 @@ fn refresh_receipts_include_final_chunk_and_do_not_grant_frame_credit() {
         peer.frame(replacement).await;
         let picture = pictures.recv().await.unwrap();
         assert_eq!(picture.image.as_bytes(0), Some(&[20, 50, 200, 255][..]));
-        picture.painted.send(()).await.unwrap();
+        picture.painted.send(true).await.unwrap();
         let ack = peer.ack(3).await;
         peer.reply(first, json!({"accepted": 1})).await;
         peer.reply(ack, json!({})).await;
@@ -294,7 +295,7 @@ fn notice_and_open_refusal_end_the_receiver() {
 fn closing_before_open_replies_disconnects_without_sending_input() {
     exercise(|mut peer, send, _pictures| async move {
         let _open = peer.opening().await;
-        send.try_send(json!({"kind": "text", "text": "never send"}))
+        send.try_send(Input::Event(json!({"kind": "text", "text": "never send"})))
             .unwrap();
         send.close();
         peer.eof().await;
@@ -314,4 +315,90 @@ fn undeclared_sequence_gap_stops_without_displaying_the_frame() {
     })
     .unwrap_err();
     assert!(matches!(error, TransportError::InvalidReply(_)));
+}
+
+#[test]
+fn clipboard_commands_use_local_text_and_return_the_page_selection() {
+    exercise(|mut peer, send, pictures| async move {
+        let zero = peer.open().await;
+        peer.reply(zero, json!({})).await;
+        let (read, clipboard) = bounded(1);
+        send.try_send(Input::Paste(Box::pin(async move { clipboard.recv().await.ok() }))).unwrap();
+        let (reply, copied) = bounded(1);
+        send.try_send(Input::Copy(reply)).unwrap();
+        peer.frame(png(1)).await;
+        pictures.recv().await.unwrap().painted.send(true).await.unwrap();
+        let ack = peer.ack(1).await;
+        peer.reply(ack, json!({})).await;
+        read.try_send("viewer clipboard\nsecond line".to_owned()).unwrap();
+        let paste = peer.call("surface.input").await;
+        assert_eq!(paste["params"]["events"], json!([
+            {"seq":1, "kind":"command", "name":"paste", "text":"viewer clipboard\nsecond line"}
+        ]));
+        peer.reply(paste, json!({"accepted":1})).await;
+        let copy = peer.call("surface.input").await;
+        assert_eq!(copy["params"]["events"], json!([{"seq":2, "kind":"command", "name":"copy"}]));
+        peer.reply(copy, json!({"accepted":1, "text":"page selection"})).await;
+        assert_eq!(copied.recv().await.unwrap(), "page selection");
+        send.close();
+        peer.stop().await;
+    }).unwrap();
+}
+
+#[test]
+fn closing_with_a_full_batch_stops_even_without_the_outstanding_input_reply() {
+    exercise(|mut peer, send, pictures| async move {
+        let zero = peer.open().await;
+        peer.reply(zero, json!({})).await;
+        send.try_send(Input::Event(json!({"kind":"text", "text":"1"}))).unwrap();
+        let _unanswered = input(&mut peer, 1, 1).await;
+        for _ in 0..MAX_INPUT {
+            send.try_send(Input::Event(json!({"kind":"text", "text":"never send"}))).unwrap();
+        }
+        while !send.is_empty() {
+            future::yield_now().await;
+        }
+        send.close();
+        peer.stop().await;
+        assert!(pictures.is_empty());
+    }).unwrap();
+}
+
+#[test]
+fn rejects_each_oversized_raster_axis_and_oversized_canvas() {
+    for (width, height, canvas) in [
+        (4_000_000, 1, None),
+        (1, 4_000_000, None),
+        (16, 16, Some(json!({"w": 1, "h": MAX_EDGE + 1}))),
+    ] {
+        let mut data = frame(1, "png", width, height, &[1]);
+        data["canvas"] = json!(canvas);
+        let data = data.to_string();
+        let parsed: Frame<'_> = serde_json::from_str(&data).unwrap();
+        assert!(matches!(parsed.info(), Err(TransportError::InvalidReply(_))));
+    }
+    let bound = frame(1, "png", MAX_EDGE, 1, &[1]).to_string();
+    let frame: Frame<'_> = serde_json::from_str(&bound).unwrap();
+    assert!(frame.info().is_ok());
+}
+
+#[test]
+fn failed_paint_stops_without_returning_credit_for_first_or_later_frame() {
+    for failed in [1, 2] {
+        exercise(|mut peer, _send, pictures| async move {
+            let zero = peer.open().await;
+            peer.reply(zero, json!({})).await;
+            for seq in 1..=failed {
+                peer.frame(png(seq)).await;
+                let picture = pictures.recv().await.unwrap();
+                picture.painted.try_send(seq != failed).unwrap();
+                picture.painted.close();
+                if seq != failed {
+                    let ack = peer.ack(seq).await;
+                    peer.reply(ack, json!({})).await;
+                }
+            }
+            peer.stop().await;
+        }).unwrap();
+    }
 }
