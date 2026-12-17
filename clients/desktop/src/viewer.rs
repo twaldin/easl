@@ -293,7 +293,7 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
             drawer_scroll: ScrollHandle::new(),
             answering: Answering::default(),
             keyboard,
-            shortcuts: Shortcuts::load(),
+            shortcuts: Shortcuts::load(cx),
             open_menu: None,
             space_down: false,
             tool: Tool::default(),
@@ -2532,10 +2532,7 @@ impl Viewer {
         let dialogs = self.dialogs();
         if self.shortcuts.is_open() {
             cx.stop_propagation();
-            if self.shortcuts.handle_key(&event.keystroke, held) {
-                self.refresh_shortcut_menu(cx);
-            }
-            cx.notify();
+            self.shortcut_key(&event.keystroke, held, cx);
         } else if self.open_menu.is_some() {
             cx.stop_propagation();
             self.menu_key(&event.keystroke, window, cx);
@@ -2546,7 +2543,10 @@ impl Viewer {
             self.take_key(event, held, window, cx);
         } else {
             let key = &event.keystroke;
-            if self.tool == Tool::Move && shortcut(key) == Some("escape") {
+            if self.tool == Tool::Move
+                && shortcut(key) == Some("escape")
+                && self.drag.as_ref().is_some_and(Drag::canvas)
+            {
                 cx.stop_propagation();
                 if !held {
                     self.cancel_tool(cx);
@@ -2554,16 +2554,16 @@ impl Viewer {
                 }
                 return;
             }
-            // The physical editing chords still belong to the page after a canvas rebind.
-            if Replay::shortcut(key).is_some() && self.browser_key(event, held, window, cx) {
+            let action = self.app_shortcut(key).filter(|action| !action.is_drawing());
+            let tile_command = action == Some(Action::LeaveTile)
+                || matches!(action, Some(Action::Address | Action::ReloadPage))
+                    && self.browser_typing(window).is_some();
+            // The physical editing chords still belong to the tile after a canvas rebind.
+            if (!tile_command || Replay::shortcut(key).is_some())
+                && (self.terminal_key(event, held, cx) || self.browser_key(event, held, window, cx))
+            {
                 return;
             }
-            let typing = self.terminals.typing().is_some() || self.browsers.typing(self.selection.single());
-            let action = self.app_shortcut(key).filter(|action| {
-                !action.is_drawing()
-                    && !(typing && matches!(action, Action::Delete | Action::Group | Action::Ungroup | Action::Find))
-                    && !(self.terminals.typing().is_some() && matches!(action, Action::Undo | Action::Redo))
-            });
             if let Some(action) = action
                 && self.keyboard.is_focused(window)
                 && matches!(self.answering.keys(), Keys::Browse)
@@ -2572,7 +2572,7 @@ impl Viewer {
                 if !held && !self.answering.repeats(key) {
                     self.app_action(action, window, cx);
                 }
-            } else if !(self.terminal_key(event, held, cx) || self.browser_key(event, held, window, cx)) {
+            } else {
                 self.take_key(event, held, window, cx);
             }
         }
@@ -2964,6 +2964,13 @@ impl Viewer {
             _ => return,
         }
         cx.notify();
+    }
+
+    fn leave_tile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.answering.release();
+        self.terminals.blur();
+        self.browsers.blur();
+        self.keyboard.focus(window, cx);
     }
 
     fn set_tool(&mut self, tool: Tool) -> bool {

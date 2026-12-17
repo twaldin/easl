@@ -446,10 +446,7 @@ impl Viewer {
             return;
         };
         // A click can reach the pill from the composer. It releases the keys but does not send.
-        self.answering.release();
-        self.terminals.blur();
-        self.browsers.blur();
-        self.keyboard.focus(window, cx);
+        self.leave_tile(window, cx);
         self.space_down = false;
         self.drag = None;
         self.zoom_scroll = 0.;

@@ -138,7 +138,7 @@ actions! {
     Redo => ("redoCanvas", "Redo", "Edit", Some(binding("z", PRIMARY_SHIFT)));
     Find => ("findInPage", "Find Tiles…", "Edit", Some(binding("f", PRIMARY)));
     Delete => ("deleteSelection", "Delete Selection", "Edit", Some(binding("backspace", PRIMARY)));
-    GoTo => ("showNavigator", "Go to…", "View", Some(binding("p", PRIMARY)));
+    FindOnBoard => ("showNavigator", "Find on Board…", "View", Some(binding("p", PRIMARY)));
     LeaveTile => ("leaveTile", "Leave Tile", "View", Some(binding("escape", PRIMARY)));
     ActualSize => ("zoomToActual", "Actual Size", "View", Some(binding("0", PRIMARY)));
     ZoomIn => ("zoomIn", "Zoom In", "View", Some(binding("=", PRIMARY)));
@@ -438,34 +438,74 @@ enum Command {
     Done,
 }
 
+#[derive(Clone, Copy)]
+enum Pending {
+    Load,
+    Save,
+}
+
+struct Save {
+    path: PathBuf,
+    overrides: Overrides,
+}
+
+impl Save {
+    fn write(self) -> io::Result<Overrides> {
+        write_bindings(&self.path, &self.overrides)?;
+        Ok(self.overrides)
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Shortcuts {
     path: Option<PathBuf>,
     overrides: Overrides,
     page: Page,
+    pending: Option<Pending>,
+    load_error: Option<String>,
     error: Option<String>,
     scroll: ScrollHandle,
 }
 
 impl Shortcuts {
-    pub(crate) fn load() -> Self {
-        Self::with_path(config_path())
+    pub(super) fn load(cx: &mut Context<Viewer>) -> Self {
+        let path = config_path();
+        let pending = path.clone().map(|path| {
+            let read = cx
+                .background_executor()
+                .spawn(async move { read_bindings(&path) });
+            cx.spawn(async move |this, cx| {
+                let result = read.await;
+                let _ = this.update(cx, |viewer, cx| {
+                    viewer.shortcuts.finish_load(result);
+                    if !viewer.shortcuts.overrides.is_empty() {
+                        viewer.refresh_shortcut_menu(cx);
+                        cx.notify();
+                    } else if viewer.shortcuts.is_open() {
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+            Pending::Load
+        });
+        Self {
+            path,
+            pending,
+            ..Self::default()
+        }
     }
 
-    fn with_path(path: Option<PathBuf>) -> Self {
-        let mut settings = Self {
-            path,
-            ..Self::default()
-        };
-        if let Some(path) = &settings.path {
-            match read_bindings(path) {
-                Ok(overrides) => settings.overrides = overrides,
-                Err(err) => {
-                    settings.error = Some(format!("Could not load keyboard shortcuts: {err}"))
-                }
+    fn finish_load(&mut self, result: io::Result<Overrides>) {
+        self.pending = None;
+        match result {
+            Ok(overrides) => self.overrides = overrides,
+            Err(err) => {
+                self.load_error = Some(format!(
+                    "Could not load keyboard shortcuts: {err}. Restore Defaults to replace the file."
+                ));
             }
         }
-        settings
     }
 
     pub(super) fn cancel_recording(&mut self) {
@@ -503,15 +543,26 @@ impl Shortcuts {
         !matches!(self.page, Page::Closed)
     }
 
-    fn commit(&mut self, candidate: Overrides) -> bool {
-        let result = self
-            .path
-            .as_deref()
-            .ok_or_else(|| io::Error::other("no absolute user config directory is set"))
-            .and_then(|path| write_bindings(path, &candidate));
+    fn begin_save(&mut self, overrides: Overrides) -> Option<Save> {
+        let Some(path) = self.path.clone() else {
+            self.error = Some(
+                "Could not save keyboard shortcuts: no absolute user config directory is set".into(),
+            );
+            return None;
+        };
+        // One writer at a time: even a stale result check cannot undo an out-of-order rename.
+        self.pending = Some(Pending::Save);
+        Some(Save { path, overrides })
+    }
+
+    fn finish_save(&mut self, result: io::Result<Overrides>) -> bool {
+        self.pending = None;
         match result {
-            Ok(()) => {
-                self.page = Page::Browse;
+            Ok(candidate) => {
+                if self.is_open() {
+                    self.page = Page::Browse;
+                }
+                self.load_error = None;
                 let changed = self.overrides != candidate;
                 self.overrides = candidate;
                 changed
@@ -523,14 +574,14 @@ impl Shortcuts {
         }
     }
 
-    fn change(&mut self, action: Action, chord: Option<Binding<&str>>) -> bool {
+    fn change(&mut self, action: Action, chord: Option<Binding<&str>>) -> Option<Save> {
         if let Err(err) = action.validate(chord) {
             self.error = Some(err.into());
-            return false;
+            return None;
         }
         if assigned(&self.overrides, action) == chord {
             self.page = Page::Browse;
-            return false;
+            return None;
         }
         if let Some(chord) = chord
             && let Some(other) = Action::ALL
@@ -543,21 +594,27 @@ impl Shortcuts {
                     "Cannot swap: {} cannot use this action’s current shortcut. Clear that shortcut first.",
                     other.label()
                 ));
-                return false;
+                return None;
             }
             self.page = Page::Conflict(Conflict {
                 action,
                 other,
                 chord: chord.own(),
             });
-            return false;
+            return None;
         }
         let mut candidate = self.overrides.clone();
         set(&mut candidate, action, chord.map(Binding::own));
-        self.commit(candidate)
+        self.begin_save(candidate)
     }
 
-    fn command(&mut self, command: Command) -> bool {
+    fn command(&mut self, command: Command) -> Option<Save> {
+        if !matches!(command, Command::Done)
+            && (self.pending.is_some()
+                || self.load_error.is_some() && !matches!(command, Command::RestoreDefaults))
+        {
+            return None;
+        }
         self.error = None;
         match command {
             Command::Record(action) => {
@@ -575,7 +632,7 @@ impl Shortcuts {
                 self.page = Page::Browse;
                 return self.change(action, action.default_binding());
             }
-            Command::RestoreDefaults => return self.commit(Overrides::new()),
+            Command::RestoreDefaults => return self.begin_save(Overrides::new()),
             Command::Swap => {
                 if let Page::Conflict(conflict) = &self.page {
                     let mut candidate = self.overrides.clone();
@@ -589,26 +646,29 @@ impl Shortcuts {
                         conflict.action,
                         Some(conflict.chord.clone()),
                     );
-                    return self.commit(candidate);
+                    return self.begin_save(candidate);
                 }
             }
             Command::Cancel => self.page = Page::Browse,
             Command::Done => self.page = Page::Closed,
         }
-        false
+        None
     }
 
-    pub(crate) fn handle_key(&mut self, stroke: &Keystroke, held: bool) -> bool {
+    fn handle_key(&mut self, stroke: &Keystroke, held: bool) -> Option<Save> {
         if held || stroke.is_modifier_key() {
-            return false;
+            return None;
         }
         let key = key_name(&stroke.key);
         if stroke.modifiers == PLAIN && key == "escape" {
-            return self.command(if matches!(self.page, Page::Browse) {
+            return self.command(if self.pending.is_some() || matches!(self.page, Page::Browse) {
                 Command::Done
             } else {
                 Command::Cancel
             });
+        }
+        if self.pending.is_some() || self.load_error.is_some() {
+            return None;
         }
         match self.page {
             Page::Record(action) => {
@@ -618,11 +678,21 @@ impl Shortcuts {
             Page::Conflict(_) if stroke.modifiers == PLAIN && key == "enter" => {
                 self.command(Command::Swap)
             }
-            _ => false,
+            _ => None,
         }
     }
 
     pub(super) fn render(&self, cx: &Context<Viewer>) -> Div {
+        if let Some(pending) = self.pending {
+            let panel = div()
+                .child(heading("Keyboard Shortcuts", "Esc to dismiss"))
+                .child(hint(match pending {
+                    Pending::Load => "Loading shortcuts…",
+                    Pending::Save => "Saving shortcuts…",
+                }))
+                .child(control("Done", true, Command::Done, cx));
+            return modal(panel, 48., cx, |_| {});
+        }
         let recording = match self.page {
             Page::Record(action) => Some(action),
             _ => None,
@@ -666,21 +736,19 @@ impl Shortcuts {
                             .map_or_else(|| "None".into(), Binding::display),
                     ))
                     .when(action == Action::Address, |row| row.child(hint("Fixed")))
-                    .when(action != Action::Address && conflict.is_none(), |row| {
-                        row.child(control(
-                            if selected { "Cancel" } else { "Record" },
-                            selected,
-                            Command::Record(action),
-                            cx,
-                        ))
-                        .child(control("Clear", false, Command::Clear(action), cx))
-                        .child(control(
-                            "Reset",
-                            false,
-                            Command::Reset(action),
-                            cx,
-                        ))
-                    });
+                    .when(
+                        action != Action::Address && conflict.is_none() && self.load_error.is_none(),
+                        |row| {
+                            row.child(control(
+                                if selected { "Cancel" } else { "Record" },
+                                selected,
+                                Command::Record(action),
+                                cx,
+                            ))
+                            .child(control("Clear", false, Command::Clear(action), cx))
+                            .child(control("Reset", false, Command::Reset(action), cx))
+                        },
+                    );
                 title.into_iter().chain(std::iter::once(row))
             }));
         let status = if let Some(conflict) = conflict {
@@ -715,6 +783,8 @@ impl Shortcuts {
                 "Press a shortcut for {}. Escape cancels recording.",
                 action.label()
             ))
+        } else if self.load_error.is_some() {
+            hint("Using default shortcuts.")
         } else {
             hint(
                 "Choose Record, then press a shortcut. Plain and Shift-only keys are for drawing tools.",
@@ -731,6 +801,11 @@ impl Shortcuts {
                 },
             ))
             .child(status)
+            .children(
+                self.load_error
+                    .as_ref()
+                    .map(|error| hint(error.clone()).text_color(rgb(ERROR))),
+            )
             .children(
                 self.error
                     .as_ref()
@@ -757,6 +832,30 @@ impl Shortcuts {
     }
 }
 
+impl Viewer {
+    pub(super) fn shortcut_key(&mut self, stroke: &Keystroke, held: bool, cx: &mut Context<Self>) {
+        let save = self.shortcuts.handle_key(stroke, held);
+        self.save_shortcuts(save, cx);
+    }
+
+    fn save_shortcuts(&mut self, save: Option<Save>, cx: &mut Context<Self>) {
+        if let Some(save) = save {
+            let work = cx.background_executor().spawn(async move { save.write() });
+            cx.spawn(async move |this, cx| {
+                let result = work.await;
+                let _ = this.update(cx, |viewer, cx| {
+                    if viewer.shortcuts.finish_save(result) {
+                        viewer.refresh_shortcut_menu(cx);
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+}
+
 fn hint(text: impl IntoElement) -> Div {
     div()
         .flex_none()
@@ -771,11 +870,8 @@ fn control(label: &'static str, highlighted: bool, command: Command, cx: &Contex
         cx.listener(move |viewer, event: &MouseDownEvent, _, cx| {
             cx.stop_propagation();
             if event.click_count == 1 {
-                let changed = viewer.shortcuts.command(command);
-                if changed {
-                    viewer.refresh_shortcut_menu(cx);
-                }
-                cx.notify();
+                let save = viewer.shortcuts.command(command);
+                viewer.save_shortcuts(save, cx);
             }
         }),
     )

@@ -1012,7 +1012,7 @@ impl Viewer {
         true
     }
 
-    fn browser_typing(&self, window: &Window) -> Option<u64> {
+    pub(super) fn browser_typing(&self, window: &Window) -> Option<u64> {
         if self.drawer
             || !window.is_window_active()
             || !self.keyboard.is_focused(window)
@@ -1303,6 +1303,36 @@ pub(crate) mod tests {
             }).unwrap();
             test(cx, window, events);
             cx.spawn(async |cx| cx.update(|cx| cx.quit())).detach();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn opening_find_blurs_the_page_before_selecting_a_result() {
+        use super::super::{app_menu::Invoke, shortcuts_config::Action};
+
+        with_page(|cx, handle, events| {
+            handle.update(cx, |viewer, window, cx| {
+                viewer.scene = Some(Scene::from_snapshot(serde_json::from_str(&json!({
+                    "board":"brd_page", "root":"/board", "revision":1,
+                    "objects":[{"id":"obj_page", "type":"browser", "rev":1, "z":0,
+                        "frame":{"x":0, "y":0, "w":300, "h":200}, "props":{}},
+                        {"id":"obj_note", "type":"note", "rev":1, "z":1,
+                        "frame":{"x":400, "y":0, "w":300, "h":200}, "props":{"title":"Needle"}}]
+                }).to_string()).unwrap()));
+                for action in [Action::Find, Action::FindOnBoard] {
+                    viewer.selection.select("obj_page");
+                    viewer.browsers.typing = Some(1);
+                    viewer.menu_invoke(&Invoke(action), window, cx);
+                    assert_eq!(next_event(&events), json!({"kind":"focus", "on":false}));
+                    assert_eq!(viewer.selection.single(), Some("obj_page"));
+                    assert!(viewer.find_text(None, "Needle"));
+                    viewer.find_key(&Keystroke::parse("enter").unwrap(), false, window, cx);
+                    assert!(viewer.find.is_none());
+                    assert_eq!(viewer.selection.single(), Some("obj_note"));
+                    assert!(events.is_empty());
+                }
+            }).unwrap();
         });
     }
 

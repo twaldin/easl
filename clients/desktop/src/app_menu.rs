@@ -105,13 +105,8 @@ impl Viewer {
             Action::Minimize => window.minimize_window(),
             Action::OpenBoard if browse => self.open_switcher(window, cx),
             Action::OpenRemote if browse => self.open_connect(window, cx),
-            Action::Find | Action::GoTo if browse => self.open_find(window, cx),
-            Action::LeaveTile => {
-                self.answering.release();
-                self.terminals.blur();
-                self.browsers.blur();
-                self.keyboard.focus(window, cx);
-            }
+            Action::Find | Action::FindOnBoard if browse => self.open_find(window, cx),
+            Action::LeaveTile => self.leave_tile(window, cx),
             Action::NewBrowser if browse && self.drag.is_none() => self.new_browser(window, cx),
             Action::NewTerminal if browse && self.drag.is_none() => self.create_terminal(viewport),
             Action::NewNote if browse && self.drag.is_none() => self.new_note(window),
@@ -124,7 +119,6 @@ impl Viewer {
                     Replay::Redo
                 };
                 if !self.browser_replay(replay, false, window, cx)
-                    && !typing
                     && !self.drag.as_ref().is_some_and(Drag::canvas)
                 {
                     if let Some(epoch) = self.edit_scene().map(|scene| scene.epoch) {

@@ -762,9 +762,9 @@ impl Viewer {
             return;
         };
         let mut find = Find::new(scene);
+        self.leave_tile(window, cx);
         find.session = self.answering.stretch();
         self.find = Some(find);
-        self.keyboard.focus(window, cx);
         self.space_down = false;
         self.drag = None;
         self.zoom_scroll = 0.;

@@ -1057,6 +1057,8 @@ Stored question answers are normalized when board files are read, snapshots beco
 
 The GPUI desktop viewer stores keyboard overrides in `easl/shortcuts.json` under the user config directory (`$XDG_CONFIG_HOME` or `~/.config` on Linux, `~/Library/Application Support` on macOS, `%APPDATA%` on Windows). An absolute `EASL_DESKTOP_CONFIG_DIR` overrides the containing `easl` directory. Bindings are per user, not per board, and changes replace the JSON file atomically.
 
+If the viewer cannot read or validate the file, it uses defaults without changing the file. **Restore Defaults** explicitly replaces it; other edits are unavailable until then.
+
 ## Ownership rules for slices
 
 - The schema file is the only place API shape changes. Changing it means regenerating clients (`bun scripts/gen-clients.ts`) in the same change.

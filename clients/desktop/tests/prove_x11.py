@@ -14727,6 +14727,22 @@ def browser_response(window, detail, label, crop, dispatch, check):
             time.sleep(.002)
 
 
+def browser_typing_shortcuts(window, typing):
+    before = len(typing())
+    chords = ("ctrl+t", "ctrl+w", "ctrl+n", "ctrl+p", "ctrl+f", "ctrl+z", "ctrl+y")
+    # Page undo and redo are Command+Z and Command+Shift+Z even on Linux.
+    keys = [(key, 1 << 18) for key in "twnpf"] + [("z", 1 << 20), ("z", (1 << 20) | (1 << 17))]
+    expected = [(key, mods, action) for key, mods in keys for action in ("down", "up")]
+    window.xdo("key", *chords)
+
+    def delivered():
+        received = [(e.get("plain"), e.get("mods"), e.get("action")) for e in typing()[before:]]
+        require(received == expected, f"typing page lost or changed shortcuts: {received}")
+        return received
+
+    return until("canvas chords delivered to the typing page", window.process, delivered)
+
+
 def prove_browser_tiles(box, viewer, easld, receipt, save):
     endpoint = box.scratch / "browser-host.sock"
 
@@ -14858,6 +14874,8 @@ def prove_browser_tiles(box, viewer, easld, receipt, save):
                 until("selected browser typing", proc, typed)
                 quiet(proc)
                 detail["typing"] = typed()
+                detail["typing_shortcuts"] = browser_typing_shortcuts(window, typing)
+                before_dialogs = typing()
                 drag_end = (inside[0] + 72, inside[1] + 36)
                 window.xdo("mousedown", 1, *move, *drag_end, "mouseup", 1)
 
@@ -14948,7 +14966,7 @@ def prove_browser_tiles(box, viewer, easld, receipt, save):
                         f"wrong viewer answers: {traffic('surface.answer')}"), interval=.01)
                     dialog_gone()
                 quiet(proc)
-                require(typing() == detail["typing"], f"dialog keys leaked to the browser: {typing()}")
+                require(typing() == before_dialogs, f"dialog keys leaked to the browser: {typing()}")
                 detail["dialog_answers"] = traffic("surface.answer")
 
                 before = len(inputs())
@@ -14962,7 +14980,7 @@ def prove_browser_tiles(box, viewer, easld, receipt, save):
                 require(not leaked, f"Space-drag leaked into the browser: {leaked}")
                 window.xdo("key", "ctrl+shift+Escape", *move, window.width - 20, 130, "click", 1, "key", "z")
                 quiet(proc)
-                require(typing() == detail["typing"], f"typing after deselection leaked: {typing()}")
+                require(typing() == before_dialogs, f"typing after deselection leaked: {typing()}")
 
                 started = time.monotonic()
                 travel = 540

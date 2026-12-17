@@ -24,7 +24,12 @@ impl Config {
     }
 
     fn open(&self) -> Shortcuts {
-        let mut shortcuts = Shortcuts::with_path(Some(self.path()));
+        let mut shortcuts = Shortcuts {
+            path: Some(self.path()),
+            pending: Some(Pending::Load),
+            ..Shortcuts::default()
+        };
+        shortcuts.finish_load(read_bindings(&self.path()));
         shortcuts.open();
         shortcuts
     }
@@ -44,9 +49,23 @@ fn stroke(key: &str, modifiers: Modifiers) -> Keystroke {
     }
 }
 
-fn record(shortcuts: &mut Shortcuts, action: Action, key: &Keystroke) -> bool {
+fn finish(shortcuts: &mut Shortcuts, save: Option<Save>) -> bool {
+    save.is_some_and(|save| shortcuts.finish_save(save.write()))
+}
+
+fn command(shortcuts: &mut Shortcuts, command: Command) -> bool {
+    let save = shortcuts.command(command);
+    finish(shortcuts, save)
+}
+
+fn key(shortcuts: &mut Shortcuts, stroke: &Keystroke, held: bool) -> bool {
+    let save = shortcuts.handle_key(stroke, held);
+    finish(shortcuts, save)
+}
+
+fn record(shortcuts: &mut Shortcuts, action: Action, stroke: &Keystroke) -> bool {
     shortcuts.command(Command::Record(action));
-    shortcuts.handle_key(key, false)
+    key(shortcuts, stroke, false)
 }
 
 #[test]
@@ -97,7 +116,7 @@ fn saves_layout_symbols_named_keys_and_explicit_clears_then_restores_defaults() 
         Action::ReloadPage,
         &stroke("Page_Down", PRIMARY)
     ));
-    assert!(shortcuts.command(Command::Clear(Action::ZoomIn)));
+    assert!(command(&mut shortcuts, Command::Clear(Action::ZoomIn)));
 
     let mut loaded = config.open();
     assert_eq!(loaded.lookup(&symbol), Some(Action::ZoomOut));
@@ -117,9 +136,9 @@ fn saves_layout_symbols_named_keys_and_explicit_clears_then_restores_defaults() 
     );
     assert_eq!(loaded.display(Action::ZoomIn), None);
 
-    assert!(loaded.command(Command::Reset(Action::ZoomOut)));
+    assert!(command(&mut loaded, Command::Reset(Action::ZoomOut)));
     assert!(!config.open().is_default(Action::ReloadPage));
-    assert!(loaded.command(Command::RestoreDefaults));
+    assert!(command(&mut loaded, Command::RestoreDefaults));
     let loaded = config.open();
     assert_eq!(loaded.lookup(&stroke("-", PRIMARY)), Some(Action::ZoomOut));
     assert_eq!(loaded.lookup(&stroke("=", PRIMARY)), Some(Action::ZoomIn));
@@ -147,7 +166,7 @@ fn rejects_reserved_chords_and_plain_global_keys_without_ending_recording() {
     } else {
         stroke("f4", Modifiers { alt: true, ..PLAIN })
     };
-    for key in [
+    for chord in [
         stroke("l", platform),
         stroke("L", control),
         system,
@@ -160,13 +179,13 @@ fn rejects_reserved_chords_and_plain_global_keys_without_ending_recording() {
             },
         ),
     ] {
-        assert!(!shortcuts.handle_key(&key, false));
-        assert!(shortcuts.error.is_some(), "{key:?}");
+        assert!(!key(&mut shortcuts, &chord, false));
+        assert!(shortcuts.error.is_some(), "{chord:?}");
         assert!(matches!(shortcuts.page, Page::Record(Action::NewTerminal)));
         assert!(!config.path().exists());
     }
-    assert!(!shortcuts.handle_key(&stroke("1", PRIMARY), true));
-    assert!(!shortcuts.handle_key(&stroke("escape", PLAIN), false));
+    assert!(!key(&mut shortcuts, &stroke("1", PRIMARY), true));
+    assert!(!key(&mut shortcuts, &stroke("escape", PLAIN), false));
     assert_eq!(
         shortcuts.lookup(&stroke("l", PRIMARY)),
         Some(Action::Address)
@@ -199,13 +218,13 @@ fn conflict_and_reset_are_transactional_until_swap_is_confirmed() {
     assert_eq!(shortcuts.lookup(&terminal), Some(Action::NewTerminal));
 
     record(&mut shortcuts, Action::NewTerminal, &note);
-    assert!(shortcuts.command(Command::Swap));
+    assert!(command(&mut shortcuts, Command::Swap));
     let mut loaded = config.open();
     assert_eq!(loaded.lookup(&note), Some(Action::NewTerminal));
     assert_eq!(loaded.lookup(&terminal), Some(Action::NewNote));
     let before = fs::read(config.path()).unwrap();
 
-    assert!(!loaded.command(Command::Reset(Action::NewTerminal)));
+    assert!(!command(&mut loaded, Command::Reset(Action::NewTerminal)));
     assert!(matches!(
         &loaded.page,
         Page::Conflict(Conflict {
@@ -213,12 +232,12 @@ fn conflict_and_reset_are_transactional_until_swap_is_confirmed() {
             ..
         })
     ));
-    assert!(!loaded.handle_key(&stroke("escape", PLAIN), false));
+    assert!(!key(&mut loaded, &stroke("escape", PLAIN), false));
     assert_eq!(fs::read(config.path()).unwrap(), before);
     assert_eq!(loaded.lookup(&terminal), Some(Action::NewNote));
 
     loaded.command(Command::Reset(Action::NewTerminal));
-    assert!(loaded.handle_key(&stroke("enter", PLAIN), false));
+    assert!(key(&mut loaded, &stroke("enter", PLAIN), false));
     let loaded = config.open();
     assert_eq!(loaded.lookup(&note), Some(Action::NewNote));
     assert_eq!(loaded.lookup(&terminal), Some(Action::NewTerminal));
@@ -242,9 +261,9 @@ fn drawing_to_global_conflict_rejects_plain_swap_but_unbound_swap_clears_the_oth
     assert_eq!(shortcuts.lookup(&terminal), Some(Action::NewTerminal));
     assert!(!config.path().exists());
 
-    assert!(shortcuts.command(Command::Clear(Action::Move)));
+    assert!(command(&mut shortcuts, Command::Clear(Action::Move)));
     assert!(!record(&mut shortcuts, Action::Move, &terminal));
-    assert!(shortcuts.command(Command::Swap));
+    assert!(command(&mut shortcuts, Command::Swap));
     let loaded = config.open();
     assert_eq!(loaded.lookup(&terminal), Some(Action::Move));
     assert_eq!(loaded.display(Action::NewTerminal), None);
@@ -253,9 +272,9 @@ fn drawing_to_global_conflict_rejects_plain_swap_but_unbound_swap_clears_the_oth
 #[test]
 fn failed_atomic_replace_keeps_live_bindings_and_removes_its_temp_file() {
     let config = Config::new();
-    fs::create_dir(config.path()).unwrap();
     let mut shortcuts = config.open();
-    assert!(!shortcuts.command(Command::Clear(Action::NewNote)));
+    fs::create_dir(config.path()).unwrap();
+    assert!(!command(&mut shortcuts, Command::Clear(Action::NewNote)));
     assert!(
         shortcuts
             .error
@@ -271,4 +290,69 @@ fn failed_atomic_replace_keeps_live_bindings_and_removes_its_temp_file() {
         .map(|entry| entry.unwrap().path())
         .collect();
     assert_eq!(files, [config.path()]);
+}
+
+#[test]
+fn edits_wait_for_load_and_only_one_disk_replace_can_be_pending() {
+    let config = Config::new();
+    let t = stroke("t", PRIMARY);
+    let n = stroke("n", PRIMARY);
+    let mut shortcuts = Shortcuts {
+        pending: Some(Pending::Load),
+        path: Some(config.path()),
+        ..Shortcuts::default()
+    };
+    shortcuts.open();
+    assert!(shortcuts.command(Command::RestoreDefaults).is_none());
+    shortcuts.finish_load(read_bindings(&config.path()));
+
+    let save = shortcuts.command(Command::Clear(Action::NewTerminal)).unwrap();
+    assert!(!config.path().exists());
+    assert_eq!(shortcuts.lookup(&t), Some(Action::NewTerminal));
+    assert!(shortcuts.command(Command::Clear(Action::NewNote)).is_none());
+    shortcuts.handle_key(&stroke("escape", PLAIN), false);
+    assert!(!shortcuts.is_open());
+    let result = save.write();
+    assert_eq!(config.open().lookup(&t), None);
+    assert_eq!(shortcuts.lookup(&t), Some(Action::NewTerminal));
+    assert!(shortcuts.finish_save(result));
+    assert!(!shortcuts.is_open());
+    assert_eq!(shortcuts.lookup(&t), None);
+    assert_eq!(shortcuts.lookup(&n), Some(Action::NewNote));
+
+    shortcuts.open();
+    assert!(command(&mut shortcuts, Command::Clear(Action::NewNote)));
+    let loaded = config.open();
+    assert_eq!(loaded.lookup(&t), None);
+    assert_eq!(loaded.lookup(&n), None);
+}
+
+#[test]
+fn invalid_files_are_preserved_until_explicit_restore() {
+    let duplicate = serde_json::to_vec(&serde_json::json!({
+        "overrides": { "newNote": null, "newTerminal": binding("p", PRIMARY) }
+    })).unwrap();
+    for bytes in [b"{malformed".as_slice(), duplicate.as_slice()] {
+        let config = Config::new();
+        fs::write(config.path(), bytes).unwrap();
+        let mut shortcuts = config.open();
+        assert!(shortcuts.load_error.is_some());
+        assert_eq!(shortcuts.lookup(&stroke("n", PRIMARY)), Some(Action::NewNote));
+
+        assert!(!record(&mut shortcuts, Action::NewTerminal, &stroke("1", PRIMARY)));
+        assert!(!command(&mut shortcuts, Command::Clear(Action::NewNote)));
+        assert!(!command(&mut shortcuts, Command::Reset(Action::NewNote)));
+        assert!(!command(&mut shortcuts, Command::Swap));
+        assert_eq!(fs::read(config.path()).unwrap(), bytes);
+        assert!(shortcuts.load_error.is_some());
+
+        let restore = shortcuts.command(Command::RestoreDefaults).unwrap();
+        assert_eq!(fs::read(config.path()).unwrap(), bytes);
+        assert!(shortcuts.load_error.is_some());
+        shortcuts.finish_save(restore.write());
+        assert!(shortcuts.load_error.is_none());
+        assert!(read_bindings(&config.path()).unwrap().is_empty());
+        assert!(command(&mut shortcuts, Command::Clear(Action::NewNote)));
+        assert_eq!(config.open().lookup(&stroke("n", PRIMARY)), None);
+    }
 }
