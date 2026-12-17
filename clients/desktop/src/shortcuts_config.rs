@@ -131,10 +131,13 @@ macro_rules! actions {
 actions! {
     Settings => ("showSettings", "Settings…", "Easl", Some(binding(",", PRIMARY)));
     Quit => ("terminate", "Quit easl", "Easl", Some(binding("q", PRIMARY)));
+    NewBoard => ("newBoard", "New Board…", "File", Some(binding("n", PRIMARY)));
+    OpenBoardFolder => ("openBoardFolder", "Open Board Folder…", "File", Some(binding("o", PRIMARY)));
+    CloseBoard => ("closeBoard", "Close Board", "File", Some(binding("w", PRIMARY)));
     NewTerminal => ("newTerminal", "New Terminal", "File", Some(binding("t", PRIMARY)));
-    NewNote => ("newNote", "New Note", "File", Some(binding("n", PRIMARY)));
+    NewNote => ("newNote", "New Note", "File", Some(binding("n", PRIMARY_SHIFT)));
     NewBrowser => ("newBrowserTile", "New Browser Tile…", "File", Some(binding("b", PRIMARY_SHIFT)));
-    Close => ("performClose", "Close", "File", Some(binding("w", PRIMARY)));
+    Close => ("performClose", "Close Window", "File", Some(binding("w", PRIMARY_SHIFT)));
     WritePrompt => ("writePrompt", "Write Prompt", "Edit", Some(binding("i", PRIMARY)));
     Undo => ("undoCanvas", "Undo", "Edit", Some(binding("z", PRIMARY)));
     Redo => ("redoCanvas", "Redo", "Edit", Some(binding("z", PRIMARY_SHIFT)));
@@ -388,6 +391,22 @@ fn read_config(path: &Path) -> io::Result<Option<Overrides>> {
             .validate(chord.as_ref().map(Binding::borrow))
             .map_err(io::Error::other)?;
         set(&mut overrides, action, chord);
+    }
+    // Keep existing custom chords when a new board shortcut or a moved default claims one.
+    for action in [
+        Action::NewBoard,
+        Action::OpenBoardFolder,
+        Action::CloseBoard,
+        Action::NewNote,
+        Action::Close,
+    ] {
+        if !overrides.contains_key(&action)
+            && overrides.values().any(|custom| {
+                custom.as_ref().map(Binding::borrow) == action.default_binding()
+            })
+        {
+            overrides.insert(action, None);
+        }
     }
     // Validate the final assignment rather than each override against intermediate defaults.
     for (index, &action) in Action::ALL.iter().enumerate() {

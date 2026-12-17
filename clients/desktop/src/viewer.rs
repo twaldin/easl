@@ -43,6 +43,8 @@ mod graph_tiles;
 mod image_tiles;
 #[path = "inspector.rs"]
 mod inspector;
+#[path = "lifecycle.rs"]
+mod lifecycle;
 #[path = "nav_history.rs"]
 mod nav_history;
 #[path = "note_editor.rs"]
@@ -143,6 +145,7 @@ pub(crate) struct Viewer {
     graphs: GraphTiles,
     target: BoardTarget,
     connection: Connection,
+    lifecycle: lifecycle::Lifecycle,
     host: Option<Host>,
     switcher: Option<Switcher>,
     find: Option<Find>,
@@ -299,6 +302,7 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
                 !matches!(launch.source, Source::Reply(_)),
                 launch.no_recent,
             ),
+            lifecycle: Default::default(),
             host: None,
             switcher: None,
             find: None,
@@ -337,8 +341,18 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
             prior_input: None,
         };
         viewer.refresh_shortcut_menu(cx);
+        #[cfg(unix)]
+        {
+            let daemon = viewer.connection.daemon.clone();
+            cx.on_app_quit(move |_, _| {
+                let daemon = daemon.clone();
+                smol::unblock(move || daemon.stop())
+            })
+            .detach();
+        }
         match launch.source {
             Source::Live(link) => {
+                viewer.connection.explicit(&link);
                 if let Some(id) = launch.board {
                     viewer.target = BoardTarget::Explicit(id);
                 }
@@ -2034,6 +2048,13 @@ impl Viewer {
                             return;
                         }
                         viewer.availability = match update {
+                            BoardUpdate::RestoreRefused { root, message } => {
+                                if viewer.connection.local() {
+                                    viewer.lifecycle.refused(root, message);
+                                    cx.notify();
+                                }
+                                return;
+                            }
                             BoardUpdate::Sample(scene) => {
                                 let closed = scene.closed;
                                 if viewer
@@ -2041,7 +2062,7 @@ impl Viewer {
                                     .as_ref()
                                     .is_none_or(|old| old.board != scene.board)
                                 {
-                                    viewer.connection.ready(Some(&scene.board));
+                                    viewer.connection.ready(Some(&scene.board), Some(&scene.root));
                                 }
                                 viewer.install(scene, viewer.viewport(window));
                                 if closed {
@@ -2066,7 +2087,7 @@ impl Viewer {
                                     viewer.target = BoardTarget::Listed(board);
                                     Availability::Connecting
                                 } else {
-                                    viewer.connection.ready(None);
+                                    viewer.connection.ready(None, None);
                                     Availability::EmptyHost
                                 }
                             }
@@ -2161,6 +2182,8 @@ impl Viewer {
         let notes = self.notes.stop();
         let stopped = self.live.take().map(|live| live.stopped());
         let clipboard = clipboard::stop(cx);
+        #[cfg(unix)]
+        let daemon = self.connection.daemon.clone();
         async move {
             if let Some(stopped) = stopped {
                 stopped.await;
@@ -2172,6 +2195,8 @@ impl Viewer {
             changes.await;
             notes.await;
             clipboard.await;
+            #[cfg(unix)]
+            smol::unblock(move || daemon.stop()).await;
         }
     }
 
@@ -2918,13 +2943,14 @@ impl Viewer {
         .absolute()
     }
 
-    fn dialogs(&self) -> [bool; 9] {
+    fn dialogs(&self) -> [bool; 10] {
         [
             self.switcher.is_some(),
             self.find.is_some(),
             self.inspector.is_some(),
             self.editor.is_some(),
             self.connection.sheet.is_some(),
+            self.lifecycle.showing(),
             self.browsers.dialog().is_some(),
             self.shortcuts.is_open(),
             self.browser_chrome.active(),
@@ -2968,6 +2994,10 @@ impl Viewer {
         if self.connection.sheet.is_some() {
             let held = self.answering.held(&event.keystroke, held);
             self.connect_key(&typed, held, window, cx);
+            return;
+        }
+        if self.lifecycle.showing() {
+            self.lifecycle_key(&typed, held, window, cx);
             return;
         }
         if self.editor.is_some() {
@@ -3678,9 +3708,14 @@ impl Viewer {
         let scene = div().relative().flex_1().overflow_hidden().bg(rgb(BOARD));
         let Some(board) = &self.scene else {
             let notice = match &self.availability {
-                Availability::Unlinked => div(),
+                Availability::Unlinked => message("Connecting…", "Looking for local easld", false),
                 Availability::EmptyHost => {
-                    message("No open boards", "B: Browse boards   ·   R: Retry", false)
+                    let notice = message("No open boards", "B: Browse boards   ·   R: Retry", false);
+                    if self.connection.local() {
+                        notice.child(lifecycle::actions(false, cx))
+                    } else {
+                        notice
+                    }
                 }
                 Availability::Connecting if matches!(self.target, BoardTarget::Discover) => {
                     message(
@@ -4397,8 +4432,9 @@ impl Render for Viewer {
             .children(self.scene.is_some().then(|| self.composer.render(drawer_width, cx)))
             .children(self.inspector.as_ref().map(|inspector| inspector.render(self.selection.len(), self.can_answer(), f32::from(window.viewport_size().width), cx)))
             .children(self.find.as_ref().zip(self.scene.as_ref()).map(|(find, scene)| find.render(scene, cx)))
-            .children(self.switcher.as_ref().map(|switcher| switcher.render(self.active_board(), cx)))
+            .children(self.switcher.as_ref().map(|switcher| switcher.render(self, cx)))
             .children(self.note_editor(cx))
+            .children(self.lifecycle.render(cx))
             .children(self.connection.sheet.as_ref().map(|sheet| sheet.render(cx)))
             .children(self.menu_popup(cx))
             .children(self.browser_chrome_overlay(cx))

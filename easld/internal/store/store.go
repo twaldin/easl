@@ -98,6 +98,7 @@ type Unreadable struct {
 	Path   string
 	Format int // the file's format when it is newer than Format, else 0
 	Err    error
+	data   []byte // complete bytes of a file we read but could not load
 }
 
 func (e *Unreadable) Error() string {
@@ -199,7 +200,7 @@ func (s *Store) read(id string, version *boardFileVersion) (*Snapshot, []byte, e
 		return nil, nil, err
 	}
 	if snap.ID != id {
-		return nil, nil, &Unreadable{Path: path, Err: fmt.Errorf("it holds board %s, not board %s", snap.ID, id)}
+		return nil, nil, &Unreadable{Path: path, Err: fmt.Errorf("it holds board %s, not board %s", snap.ID, id), data: data}
 	}
 	return snap, data, nil
 }
@@ -207,10 +208,10 @@ func (s *Store) read(id string, version *boardFileVersion) (*Snapshot, []byte, e
 func decodeStoredBoard(path string, data []byte) (*Snapshot, error) {
 	snap, err := DecodeSnapshot(data)
 	if err != nil {
-		return nil, &Unreadable{Path: path, Err: err}
+		return nil, &Unreadable{Path: path, Err: err, data: data}
 	}
 	if snap.Format != nil && *snap.Format > Format {
-		return nil, &Unreadable{Path: path, Format: *snap.Format}
+		return nil, &Unreadable{Path: path, Format: *snap.Format, data: data}
 	}
 	return snap, nil
 }
@@ -304,7 +305,7 @@ func (s *Store) saveData(id string, data []byte, n uint64, check func() error) e
 	}
 	start := time.Now()
 	path := s.Path(id)
-	tmp, err := stageAtomic(path, data)
+	tmp, err := stageAtomic(path, data, 0o666)
 	if err != nil {
 		return err
 	}
@@ -331,7 +332,7 @@ func (s *Store) create(id string, data []byte, n uint64) (written bool, err erro
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	path := s.Path(id)
-	tmp, err := stageAtomic(path, data)
+	tmp, err := stageAtomic(path, data, 0o666)
 	if err != nil {
 		return false, err
 	}
@@ -379,7 +380,7 @@ func (s *Store) Flush() {
 // writeAtomic replaces path with data as Data.write(options: .atomic) does: a temporary file
 // beside it (mode 0666 less the umask, as Foundation creates it), synced, then renamed over.
 func writeAtomic(path string, data []byte) error {
-	tmp, err := stageAtomic(path, data)
+	tmp, err := stageAtomic(path, data, 0o666)
 	if err != nil {
 		return err
 	}
@@ -388,7 +389,7 @@ func writeAtomic(path string, data []byte) error {
 
 // stageAtomic is writeAtomic up to its rename: data in a temporary file beside path, synced; the
 // file's name. One that fails leaves nothing behind.
-func stageAtomic(path string, data []byte) (string, error) {
+func stageAtomic(path string, data []byte, mode fs.FileMode) (string, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return "", err
 	}
@@ -397,7 +398,7 @@ func stageAtomic(path string, data []byte) (string, error) {
 		var suffix [tempDigits / 2]byte
 		rand.Read(suffix[:])
 		name := filepath.Join(filepath.Dir(path), saveTempPrefix(filepath.Base(path))+hex.EncodeToString(suffix[:]))
-		f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o666)
+		f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
 		if errors.Is(err, fs.ErrExist) {
 			continue
 		}

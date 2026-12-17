@@ -1,7 +1,7 @@
 use super::shortcuts_config::{Action, Shortcuts};
 use super::{
     ACCENT, Drag, GroupCommand, HIGHLIGHT, Keys, MUTED, PANEL, Replay, ShapeTool, Tool, Viewer,
-    center, pixels, shortcut,
+    center, lifecycle, pixels, shortcut,
 };
 use gpui::{
     App, Context, Div, Menu, MenuItem, MouseButton, MouseDownEvent, Window, div, prelude::*, px,
@@ -104,6 +104,11 @@ impl Viewer {
             }
             Action::Quit | Action::Close => window.remove_window(),
             Action::Minimize => window.minimize_window(),
+            Action::NewBoard if browse => self.board_action(lifecycle::Action::New, window, cx),
+            Action::OpenBoardFolder if browse => {
+                self.board_action(lifecycle::Action::Open, window, cx)
+            }
+            Action::CloseBoard if browse => self.board_action(lifecycle::Action::Close, window, cx),
             Action::OpenBoard if browse => self.open_switcher(window, cx),
             Action::OpenRemote if browse => self.open_connect(window, cx),
             Action::Find | Action::FindOnBoard if browse => self.open_find(window, cx),

@@ -131,6 +131,13 @@ impl Peer {
         self.send(json!({"id": id, "ok": true, "result": {}})).await;
     }
 
+    async fn expect_lifecycle(&mut self, method: &str, params: Value) -> Value {
+        let request = self.read().await;
+        assert_eq!(request["method"], method);
+        assert_eq!(request["params"], params);
+        request["id"].clone()
+    }
+
     async fn expect_get(&mut self) {
         self.expect_get_of(BOARD).await;
     }
@@ -1657,6 +1664,256 @@ fn discovery_follows_the_first_open_board_and_the_switcher_lists_on_the_same_con
                 ..
             })
         ));
+    });
+}
+
+#[test]
+fn a_new_board_opens_on_the_existing_link_but_selection_is_explicit() {
+    const ROOT: &str = "/scratch/New Board";
+    let (_dir, path, listener) = listen();
+    within_deadline(async {
+        let mut follower = Follower::new(Link::Socket(path));
+        let (mut peer, updates, host, _answers, worker) =
+            connect(&mut follower, &listener, BoardTarget::Discover).await;
+        peer.subscribe_host().await;
+        peer.list(json!([])).await;
+        assert!(matches!(
+            updates.recv().await.unwrap(),
+            BoardUpdate::Selected(None)
+        ));
+
+        let mut opened = Box::pin(host.open_board(ROOT.into()));
+        assert!(future::poll_once(&mut opened).await.is_none());
+        let id = peer
+            .expect_lifecycle("board.open", json!({"root": ROOT}))
+            .await;
+        peer.event("board.opened", BOARD).await;
+        peer.send(json!({"id": id, "ok": true, "result": {
+            "board": BOARD, "root": ROOT, "objects": 0
+        }}))
+        .await;
+        let board = opened.await.unwrap();
+        assert_eq!(board, open_board(BOARD, "New Board", Some(0)));
+
+        let mut listed = Box::pin(host.list());
+        assert!(future::poll_once(&mut listed).await.is_none());
+        peer.list(json!([{"board": BOARD, "root": ROOT, "open": true, "objects": 0}]))
+            .await;
+        assert_eq!(listed.await.unwrap(), [board.clone()]);
+        assert!(updates.is_empty());
+
+        let _answers = host.switch(board).unwrap();
+        assert!(matches!(
+            updates.recv().await.unwrap(),
+            BoardUpdate::Selected(Some(board)) if board.id == BOARD
+        ));
+        peer.expect_get().await;
+        peer.snapshot(BOARD, 1, false).await;
+        assert_eq!(next_scene(&updates).await.board, BOARD);
+        drop(updates);
+        worker.await;
+    });
+}
+
+#[test]
+fn restore_refusals_precede_selection_and_a_refused_open_can_be_retried() {
+    const ROOT: &str = "/scratch/unreadable";
+    const MESSAGE: &str = "unreadable.json: unexpected EOF\nRecovery copy: /scratch/unreadable.json.unreadable-a";
+    const FAILED_ROOT: &str = "/scratch/newer";
+    const FAILED_MESSAGE: &str = "newer.json: unsupported format\nRecovery copy failed: permission denied";
+    let (_dir, path, listener) = listen();
+    within_deadline(async {
+        let mut follower = Follower::new(Link::Socket(path));
+        let (mut peer, updates, host, _answers, worker) =
+            connect(&mut follower, &listener, BoardTarget::Discover).await;
+        peer.subscribe_host().await;
+        let listing = json!({"boards": [{"board": BOARD, "open": true}], "refused": [
+            {"root": ROOT, "message": MESSAGE}, {"root": FAILED_ROOT, "message": FAILED_MESSAGE}
+        ]});
+        let id = peer.expect_list().await;
+        peer.send(json!({"id": id, "ok": true, "result": listing}))
+            .await;
+        for (expected_root, expected_message) in [(ROOT, MESSAGE), (FAILED_ROOT, FAILED_MESSAGE)] {
+            assert!(matches!(
+                updates.recv().await.unwrap(),
+                BoardUpdate::RestoreRefused { root, message }
+                    if root == expected_root && message == expected_message
+            ));
+        }
+        assert!(matches!(
+            updates.recv().await.unwrap(),
+            BoardUpdate::Selected(Some(board)) if board.id == BOARD
+        ));
+        peer.expect_get().await;
+        peer.snapshot(BOARD, 1, false).await;
+        assert_eq!(next_scene(&updates).await.board, BOARD);
+
+        let mut listed = Box::pin(host.list());
+        assert!(future::poll_once(&mut listed).await.is_none());
+        let id = peer.expect_list().await;
+        peer.send(json!({"id": id, "ok": true, "result": listing}))
+            .await;
+        assert_eq!(listed.await.unwrap(), [open_board(BOARD, BOARD, None)]);
+        assert!(updates.is_empty());
+
+        let mut refused = Box::pin(host.open_board(ROOT.into()));
+        assert!(future::poll_once(&mut refused).await.is_none());
+        let id = peer
+            .expect_lifecycle("board.open", json!({"root": ROOT}))
+            .await;
+        peer.send(json!({"id": id, "ok": false, "error": {
+            "code": "unavailable", "message": MESSAGE
+        }}))
+        .await;
+        assert!(matches!(
+            refused.await,
+            Err(TransportError::Server { code, message }) if code == "unavailable" && message == MESSAGE
+        ));
+        assert!(updates.is_empty());
+
+        let mut repaired = Box::pin(host.open_board(ROOT.into()));
+        assert!(future::poll_once(&mut repaired).await.is_none());
+        let id = peer
+            .expect_lifecycle("board.open", json!({"root": ROOT}))
+            .await;
+        peer.event("board.opened", OTHER).await;
+        peer.event("object.updated", BOARD).await;
+        peer.send(json!({"id": id, "ok": true, "result": {
+            "board": OTHER, "root": ROOT, "objects": 3
+        }}))
+        .await;
+        assert_eq!(repaired.await.unwrap(), open_board(OTHER, "unreadable", Some(3)));
+        peer.expect_get().await;
+        peer.snapshot(BOARD, 2, false).await;
+        assert_eq!(next_scene(&updates).await.revision, 2);
+        drop(updates);
+        worker.await;
+    });
+}
+
+#[test]
+fn close_keeps_sessions_and_rejects_a_stale_epoch_or_a_different_board() {
+    let (_dir, path, listener) = listen();
+    within_deadline(async {
+        let mut follower = Follower::new(Link::Socket(path));
+        let (mut peer, updates, host, _answers, worker) = connect(
+            &mut follower,
+            &listener,
+            BoardTarget::Explicit(BOARD.into()),
+        )
+        .await;
+        peer.subscribe_host().await;
+        peer.expect_get().await;
+        peer.snapshot(BOARD, 1, false).await;
+        let old = next_scene(&updates).await.epoch;
+
+        let mut listed = Box::pin(host.list());
+        assert!(future::poll_once(&mut listed).await.is_none());
+        let id = peer.expect_list().await;
+        let mut stale = Box::pin(host.close_board(old, BOARD.into()));
+        assert!(future::poll_once(&mut stale).await.is_none());
+        let reply = json!({"id": id, "ok": true, "result": {"boards": []}});
+        let event = json!({"event": "board.closed", "board": BOARD});
+        peer.0
+            .get_mut()
+            .write_all(format!("{reply}\n{event}\n").as_bytes())
+            .await
+            .unwrap();
+        assert!(listed.await.unwrap().is_empty());
+        assert!(matches!(updates.recv().await.unwrap(), BoardUpdate::Closed));
+        assert!(matches!(stale.await, Err(TransportError::Unsent)));
+        peer.event("board.opened", BOARD).await;
+        peer.expect_get().await;
+        peer.snapshot(BOARD, 1, false).await;
+        let epoch = next_scene(&updates).await.epoch;
+        assert_ne!(epoch, old);
+        assert!(matches!(
+            host.close_board(epoch, OTHER.into()).await,
+            Err(TransportError::Unsent)
+        ));
+
+        let params = json!({"board": BOARD, "endSessions": false});
+        let mut refused = Box::pin(host.close_board(epoch, BOARD.into()));
+        assert!(future::poll_once(&mut refused).await.is_none());
+        let id = peer.expect_lifecycle("board.close", params.clone()).await;
+        peer.send(json!({"id": id, "ok": false, "error": {
+            "code": "conflict", "message": "a terminal is restarting"
+        }}))
+        .await;
+        assert!(matches!(
+            refused.await,
+            Err(TransportError::Server { code, message })
+                if code == "conflict" && message == "a terminal is restarting"
+        ));
+        peer.event("object.updated", BOARD).await;
+        peer.expect_get().await;
+        peer.snapshot(BOARD, 2, false).await;
+        assert_eq!(next_scene(&updates).await.epoch, epoch);
+
+        let mut closed = Box::pin(host.close_board(epoch, BOARD.into()));
+        assert!(future::poll_once(&mut closed).await.is_none());
+        let id = peer.expect_lifecycle("board.close", params).await;
+        peer.event("board.closed", BOARD).await;
+        peer.send(json!({"id": id, "ok": true, "result": {
+            "board": BOARD, "root": "/fixture", "kept": [{"id": "obj_terminal"}], "ended": []
+        }}))
+        .await;
+        assert!(matches!(updates.recv().await.unwrap(), BoardUpdate::Closed));
+        closed.await.unwrap();
+        assert!(updates.is_empty());
+        drop(updates);
+        worker.await;
+    });
+}
+
+#[test]
+fn an_invalid_close_reply_is_unconfirmed_and_queued_writes_are_unsent() {
+    let (_dir, path, listener) = listen();
+    within_deadline(async {
+        let mut follower = Follower::new(Link::Socket(path));
+        for wrong_id in [true, false] {
+            let (mut peer, updates, host, _answers, worker) = connect(
+                &mut follower,
+                &listener,
+                BoardTarget::Explicit(BOARD.into()),
+            )
+            .await;
+            peer.subscribe_host().await;
+            peer.expect_get().await;
+            peer.snapshot(BOARD, 1, false).await;
+            let epoch = next_scene(&updates).await.epoch;
+            let mut close = Box::pin(host.close_board(epoch, BOARD.into()));
+            assert!(future::poll_once(&mut close).await.is_none());
+            let id = peer
+                .expect_lifecycle("board.close", json!({"board": BOARD, "endSessions": false}))
+                .await;
+            let mut queued = Box::pin(host.open_board("/scratch/queued".into()));
+            assert!(future::poll_once(&mut queued).await.is_none());
+
+            let (id, board) = if wrong_id {
+                (json!(GET_ID), BOARD)
+            } else {
+                (id, OTHER)
+            };
+            peer.send(json!({"id": id, "ok": true, "result": {"board": board}}))
+                .await;
+            assert!(matches!(close.await, Err(TransportError::Unconfirmed)));
+            assert!(matches!(queued.await, Err(TransportError::Unsent)));
+            if wrong_id {
+                assert!(matches!(
+                    updates.recv().await.unwrap(),
+                    BoardUpdate::Ended(TransportError::InvalidReply("unexpected reply id"))
+                ));
+            } else {
+                assert!(matches!(
+                    updates.recv().await.unwrap(),
+                    BoardUpdate::Ended(TransportError::WrongBoard { expected, received })
+                        if expected == BOARD && received == OTHER
+                ));
+            }
+            assert!(peer.0.fill_buf().await.unwrap().is_empty());
+            worker.await;
+        }
     });
 }
 

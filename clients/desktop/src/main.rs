@@ -1,5 +1,7 @@
 mod answering;
 mod clipboard;
+#[cfg(unix)]
+mod daemon_spawn;
 mod ink;
 #[cfg(target_os = "linux")]
 mod keyboard;

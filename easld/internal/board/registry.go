@@ -103,6 +103,11 @@ func (r *Registry) SortedBoards() []*Board {
 func (r *Registry) Open(root string) (*Board, error) {
 	root = store.Standardized(root)
 	id, worktree := store.Identify(root)
+	if worktree != nil {
+		if err := r.Store.CheckFolderBoard(root); err != nil {
+			return nil, err
+		}
+	}
 	if existing, ok := r.boards[id]; ok {
 		if worktree != nil && existing.openedFrom(worktree) {
 			existing.changed()

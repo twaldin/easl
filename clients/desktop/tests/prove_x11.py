@@ -3404,7 +3404,8 @@ def prove_connect(box, viewer, easld, receipt, save):
         first = host(stack, "first", default, (320, 166))
         second = host(stack, "second", quoted, (488, 268))
         display, viewer_env = software_display(box, stack)
-        env = dict(viewer_env, PATH=f"{bin_dir}:{os.defpath}", EASL_DESKTOP_CONFIG_DIR=str(config))
+        env = dict(viewer_env, PATH=f"{bin_dir}:{os.defpath}", EASL_DESKTOP_CONFIG_DIR=str(config),
+                   EASL_DAEMON_BIN=str(box.scratch / "absent-easld"))
 
         started = time.monotonic()
         with box.child("connect-viewer", viewer, env=env) as (proc, _):
@@ -3541,7 +3542,8 @@ def prove_connect(box, viewer, easld, receipt, save):
                 lock_proof["file_absent_before_unlock"] = True
                 fcntl.flock(lock, fcntl.LOCK_UN)
                 lock_proof["saved_after_unlock"] = saved_recents(
-                    proc, recent, [dict(kind="local", socket=str(default), board=first[0])])
+                    proc, recent, [dict(kind="local", socket=str(default), board=first[0],
+                                        roots=[str(box.scratch / "first" / "board")])])
                 window.quit()
 
 
@@ -9168,7 +9170,7 @@ def prove_notes_socket(run, wire, root, clipboard):
     calm = perf["calm_idle"] = idle(pid)
 
     # Board shortcuts type into the editor or do nothing there, and Esc leaves it without a write.
-    run.act("key", "ctrl+n")
+    run.act("key", "ctrl+shift+n")
     run.editor("02-new-note-editor")
     keys = ["Tab", "Delete", "BackSpace", "Home", "space", "ctrl+z", "ctrl+shift+z", "ctrl+y", "ctrl+n", "ctrl+f",
             "slash", "b", "q", "e", "r", "1", "h", "i", "Return"]
@@ -9190,7 +9192,7 @@ def prove_notes_socket(run, wire, root, clipboard):
     run.look("04-escape-discards-the-new-note", NOTES_KEEP_FRAME, selected=False)
     run.unchanged("escape a new note", current)
 
-    run.act("key", "ctrl+n")
+    run.act("key", "ctrl+shift+n")
     run.editor("05-new-note")
     run.typed("Groceries")
     run.act("key", "Return")
@@ -9301,7 +9303,7 @@ def prove_notes_socket(run, wire, root, clipboard):
     snow, resume = clipboard_owner(clipboard, "⛄", "snowman")
     os.kill(snow.pid, signal.SIGSTOP)
     before = run.snapshot()
-    run.act("key", "ctrl+n")
+    run.act("key", "ctrl+shift+n")
     run.editor("snow-01-new-note")
     run.typed("Snow")
     run.act("key", "Return")
@@ -9354,7 +9356,7 @@ def prove_notes_socket(run, wire, root, clipboard):
                                                                         markdown="the agent's"))
 
     # A board the host closes keeps the draft, sends nothing, and takes it once it reopens.
-    run.act("key", "ctrl+n")
+    run.act("key", "ctrl+shift+n")
     run.editor("14-draft-before-close")
     run.typed("Offline")
     rpc(run.endpoint, "board.close", board=run.board)
@@ -9863,7 +9865,7 @@ def prove_text_editing(box, viewer, endpoint, receipt, stack, display, env):
         # brought `PP`. All of the title, chosen as such, holds what the first paste brings, which the second replaces:
         # `P`, then `!` typed after it.
         landed = stalled_paste("empty-title", "P")
-        run.act("key", "ctrl+n")
+        run.act("key", "ctrl+shift+n")
         run.editor("08d-empty-title")
         run.act("key", "--delay", 20, "ctrl+v", "ctrl+a", "ctrl+v")
         landed()
@@ -10453,7 +10455,7 @@ def prove_text_editing(box, viewer, endpoint, receipt, stack, display, env):
         # and nothing more is sent.
         landed = stalled_paste("saved-again", "AB")
         before = run.snapshot()
-        run.act("key", "ctrl+n")
+        run.act("key", "ctrl+shift+n")
         run.editor("13b16-a-new-note-saved-again-after-backspace")
         run.typed("T")
         run.act("key", "--delay", 20, "Tab", "ctrl+v", "ctrl+Return", "BackSpace", "ctrl+Return", "ctrl+Home", "Right",
@@ -11108,12 +11110,12 @@ def prove_notes(box, viewer, easld, receipt, save):
             run.look("01-fit-after-the-socket-notes", NOTES_KEEP_FRAME, selected=False)
             run.act("key", "ctrl+z")
             run.unchanged("a new viewer cannot undo the socket's notes", current)
-            run.act("key", "ctrl+n")
+            run.act("key", "ctrl+shift+n")
             run.editor("02-relay-editor")
             run.typed("q b")
             run.act("key", "ctrl+z", "Escape")
             run.unchanged("escape over the relay", current)
-            run.act("key", "ctrl+n")
+            run.act("key", "ctrl+shift+n")
             run.typed("Relay")
             run.act("key", "Tab")
             run.typed("via ssh")
@@ -11126,7 +11128,7 @@ def prove_notes(box, viewer, easld, receipt, save):
             delete = run.delete("relay delete", "Delete", note["id"], current["opening"])
             notes_history(run, create, edit, delete, note["id"], "via ssh", "via ssh too")
 
-            run.act("key", "ctrl+n")
+            run.act("key", "ctrl+shift+n")
             run.typed("Lost")
             run.editor("04-draft-before-the-relay-stops")
             followers = board_relays()
@@ -11179,7 +11181,7 @@ def prove_notes(box, viewer, easld, receipt, save):
             run.look("00-capture-ready", NOTES_KEEP_FRAME, selected=False)
             run.mouse(run.point(NOTES_KEEP_FRAME, 60, 70), "click", 1)
             run.look("01-capture-selects", NOTES_KEEP_FRAME)
-            run.act("key", "--delay", 20, "ctrl+n", "e", "Delete", "BackSpace", "ctrl+z")
+            run.act("key", "--delay", 20, "ctrl+shift+n", "e", "Delete", "BackSpace", "ctrl+z")
             time.sleep(SETTLE_S)
             run.look("02-capture-opens-no-editor-and-deletes-nothing", NOTES_KEEP_FRAME)
             run.window.quit()

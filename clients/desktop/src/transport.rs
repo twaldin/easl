@@ -188,6 +188,11 @@ pub enum EditOutcome {
 
 #[derive(Debug)]
 pub enum BoardUpdate {
+    /// A saved board the host could not restore, reported before discovery's selection.
+    RestoreRefused {
+        root: String,
+        message: String,
+    },
     /// The board the link follows from now on, before anything of it: the one discovery picked,
     /// or one [`Host::switch`] asked for. None: the host has no open board.
     Selected(Option<OpenBoard>),
@@ -244,9 +249,9 @@ pub enum TransportError {
         code: String,
         message: String,
     },
-    /// An answer or edit that never reached the wire.
+    /// A request that never reached the wire.
     Unsent,
-    /// The link failed after an answer or edit went to the wire but before confirmation:
+    /// The link failed after a write went to the wire but before confirmation:
     /// the host may or may not have applied it.
     Unconfirmed,
     /// An answer names neither an option nor a note.
@@ -438,18 +443,30 @@ pub struct Answered {
     pub rev: u64,
 }
 
-/// An answer on its way to the host, and whoever waits for the host's verdict on it. It resolves
-/// exactly once: if it is dropped first, as never sent, or, once any of its request has gone to
-/// the wire, as unconfirmed.
 struct Submission {
     answer: Answer,
-    reply: Option<Sender<Result<Answered, TransportError>>>,
-    /// Some of its request has gone to the wire.
+    reply: WriteReply<Answered>,
+}
+
+/// A queued write resolves even if the worker is dropped before its verdict.
+struct WriteReply<T> {
+    reply: Option<Sender<Result<T, TransportError>>>,
     written: bool,
 }
 
-impl Submission {
-    fn resolve(&mut self, outcome: Result<Answered, TransportError>) {
+impl<T> WriteReply<T> {
+    fn channel() -> (Self, Receiver<Result<T, TransportError>>) {
+        let (reply, outcome) = smol::channel::bounded(1);
+        (
+            Self {
+                reply: Some(reply),
+                written: false,
+            },
+            outcome,
+        )
+    }
+
+    fn resolve(&mut self, outcome: Result<T, TransportError>) {
         if let Some(reply) = self.reply.take() {
             // The reply holds one outcome, and this is its only one, so it is never full.
             let _ = reply.try_send(outcome);
@@ -457,7 +474,7 @@ impl Submission {
     }
 }
 
-impl Drop for Submission {
+impl<T> Drop for WriteReply<T> {
     fn drop(&mut self) {
         self.resolve(Err(if self.written {
             TransportError::Unconfirmed
@@ -510,12 +527,8 @@ impl Answers {
         if answer.option.is_none() && answer.note.is_none() {
             return Err(TransportError::EmptyAnswer);
         }
-        let (reply, outcome) = smol::channel::bounded(1);
-        let submission = Submission {
-            answer,
-            reply: Some(reply),
-            written: false,
-        };
+        let (reply, outcome) = WriteReply::channel();
+        let submission = Submission { answer, reply };
         // Queued at once. A refused submission is dropped, and so resolves as unsent.
         let _ = self.0.send(submission).await;
         outcome.recv().await.unwrap_or(Err(TransportError::Unsent))

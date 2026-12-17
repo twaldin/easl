@@ -103,6 +103,42 @@ fn uses_the_documented_drawing_keys_and_os_primary_terminal_chord() {
 }
 
 #[test]
+fn board_lifecycle_defaults_do_not_shadow_note_window_or_switcher_commands() {
+    let shortcuts = Shortcuts::default();
+    for (key, modifiers, action) in [
+        ("n", PRIMARY, Action::NewBoard),
+        ("o", PRIMARY, Action::OpenBoardFolder),
+        ("w", PRIMARY, Action::CloseBoard),
+        ("n", PRIMARY_SHIFT, Action::NewNote),
+        ("w", PRIMARY_SHIFT, Action::Close),
+        ("o", PRIMARY_SHIFT, Action::OpenBoard),
+        ("o", THREE, Action::OpenRemote),
+        ("o", PLAIN, Action::Ellipse),
+    ] {
+        assert_eq!(shortcuts.lookup(&stroke(key, modifiers)), Some(action));
+    }
+}
+
+#[test]
+fn lifecycle_defaults_do_not_invalidate_existing_custom_chords() {
+    let config = Config::new();
+    let original = serde_json::to_vec(&serde_json::json!({
+        "overrides": {
+            "newTerminal": binding("o", PRIMARY),
+            "findInPage": binding("n", PRIMARY_SHIFT)
+        }
+    }))
+    .unwrap();
+    fs::write(config.path(), &original).unwrap();
+    let shortcuts = config.open();
+    assert_eq!(shortcuts.lookup(&stroke("o", PRIMARY)), Some(Action::NewTerminal));
+    assert_eq!(shortcuts.lookup(&stroke("n", PRIMARY_SHIFT)), Some(Action::Find));
+    assert_eq!(shortcuts.display(Action::OpenBoardFolder), None);
+    assert_eq!(shortcuts.display(Action::NewNote), None);
+    assert_eq!(fs::read(config.path()).unwrap(), original);
+}
+
+#[test]
 fn saves_layout_symbols_named_keys_and_explicit_clears_then_restores_defaults() {
     let config = Config::new();
     let mut shortcuts = config.open();
@@ -224,7 +260,7 @@ fn rebinding_write_prompt_persists_and_leaves_typing_tile_keys_alone() {
 
     let config = Config::new();
     let mut shortcuts = config.open();
-    assert!(!record(&mut shortcuts, Action::WritePrompt, &stroke("n", PRIMARY)));
+    assert!(!record(&mut shortcuts, Action::WritePrompt, &stroke("n", PRIMARY_SHIFT)));
     assert!(matches!(shortcuts.page,
         Page::Conflict(Conflict { action: Action::WritePrompt, other: Action::NewNote, .. })));
     assert!(!config.path().exists());
@@ -343,7 +379,7 @@ fn a_saved_move_override_runs_on_canvas_and_find_and_inspect_still_open() {
 fn conflict_and_reset_are_transactional_until_swap_is_confirmed() {
     let config = Config::new();
     let mut shortcuts = config.open();
-    let note = stroke("n", PRIMARY);
+    let note = stroke("n", PRIMARY_SHIFT);
     let terminal = stroke("t", PRIMARY);
 
     assert!(!record(&mut shortcuts, Action::NewTerminal, &note));
@@ -451,7 +487,7 @@ fn failed_atomic_replace_keeps_live_bindings_and_removes_its_temp_file() {
 fn edits_wait_for_load_and_only_one_disk_replace_can_be_pending() {
     let config = Config::new();
     let t = stroke("t", PRIMARY);
-    let n = stroke("n", PRIMARY);
+    let n = stroke("n", PRIMARY_SHIFT);
     let mut shortcuts = Shortcuts {
         pending: Some(Pending::Load),
         path: Some(config.path()),
@@ -672,7 +708,7 @@ fn invalid_files_are_preserved_until_explicit_restore() {
         fs::write(config.path(), bytes).unwrap();
         let mut shortcuts = config.open();
         assert!(shortcuts.load_error.is_some());
-        assert_eq!(shortcuts.lookup(&stroke("n", PRIMARY)), Some(Action::NewNote));
+        assert_eq!(shortcuts.lookup(&stroke("n", PRIMARY_SHIFT)), Some(Action::NewNote));
 
         assert!(!record(&mut shortcuts, Action::NewTerminal, &stroke("1", PRIMARY)));
         assert!(!command(&mut shortcuts, Command::Clear(Action::NewNote)));
@@ -688,6 +724,6 @@ fn invalid_files_are_preserved_until_explicit_restore() {
         assert!(shortcuts.load_error.is_none());
         assert_eq!(read_config(&config.path()).unwrap(), Some(Overrides::new()));
         assert!(command(&mut shortcuts, Command::Clear(Action::NewNote)));
-        assert_eq!(config.open().lookup(&stroke("n", PRIMARY)), None);
+        assert_eq!(config.open().lookup(&stroke("n", PRIMARY_SHIFT)), None);
     }
 }
