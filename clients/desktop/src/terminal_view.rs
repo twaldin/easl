@@ -1,4 +1,4 @@
-use super::{Availability, Browsers, CanvasHit, MONO, TILE_HEADER, Viewer, center, in_card, pixels, xy};
+use super::{Availability, Browsers, CanvasHit, MONO, PREVIEW_HEIGHT, TILE_HEADER, Viewer, center, graph_body, in_card, pixels, titled, xy};
 use super::code_tiles::{CodeTiles, Layout as CodeLayout};
 use super::note_tiles::{Layout as NoteLayout, Scroll as NoteScroll};
 use crate::answering::{NOTE_BYTES, typed_key};
@@ -152,6 +152,7 @@ enum ScrollRoute {
     Code { id: String, rev: u64, layout: CodeLayout },
     Changes { id: String, rev: u64, layout: CodeLayout },
     Note { id: String, rev: u64 },
+    Graph { id: String, rev: u64 },
     Terminal {
         id: String,
         row: u16,
@@ -211,7 +212,7 @@ impl Terminals {
         self.typing.as_ref().map(|(id, _)| id.as_str())
     }
 
-    fn focus(&mut self, id: String) {
+    pub(super) fn focus(&mut self, id: String) {
         if self.typing() != Some(&id) {
             self.blur();
             self.typing = Some((id, self.stamp()));
@@ -692,6 +693,12 @@ impl Viewer {
                     }
                     return true;
                 }
+                ScrollRoute::Graph { id, rev } => {
+                    if self.graphs.scroll(id, *rev, CodeTiles::scroll_delta(event.delta)) == Some(true) {
+                        cx.notify();
+                    }
+                    return true;
+                }
                 ScrollRoute::Terminal { id, row, col, mode, modifiers, remainder } =>
                     (id, row, col, mode, modifiers, remainder),
             };
@@ -801,6 +808,14 @@ impl Viewer {
                         }
                         NoteScroll::Cap => return true,
                         NoteScroll::Edge => {}
+                    }
+                }
+                Kind::Diagram if titled(frame, zoom) && frame.h >= PREVIEW_HEIGHT => {
+                    if let Some(repaint) = self.graphs.scroll_at(id, rev, delta, graph_body(frame), position) {
+                        if repaint {
+                            cx.notify();
+                        }
+                        route = ScrollRoute::Graph { id: id.clone(), rev };
                     }
                 }
                 _ => {}

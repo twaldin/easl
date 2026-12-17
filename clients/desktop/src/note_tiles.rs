@@ -1,11 +1,13 @@
 use super::{PREVIEW_GAP, PREVIEW_HEIGHT, PREVIEW_LINE, TILE_HEADER, Viewer, body_rows, pixels, titled};
-use super::note_markdown::{self, Document, Row};
+use super::note_markdown::{self, DiagramResult, DiagramState, Document, Row, row_count};
+use super::note_mermaid::{Renderer, Theme};
 use easl_desktop::{BoardObject, Frame, Kind, Link, PreviewError, Scene, TransportError, note_preview};
 use gpui::{Context, Div, Window, div, prelude::*};
 use smol::channel::{self, Receiver};
 use std::{
     collections::HashMap,
     future::Future,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -44,16 +46,29 @@ impl Layout {
 }
 
 struct Content {
-    document: Document,
+    document: Arc<Document>,
     width: u16,
     rows: Vec<Row>,
+    diagrams: Vec<DiagramState>,
 }
 
 impl Content {
     fn new(markdown: &str, width: u16) -> Self {
         let document = Document::new(markdown);
         let rows = document.wrap(width);
-        Self { document, width, rows }
+        let diagrams = document.diagrams(width).map(|_| DiagramState::Source).collect();
+        Self { document: Arc::new(document), width, rows, diagrams }
+    }
+
+    fn reflow(&mut self) {
+        self.rows = self.document.wrap_diagrams(self.width, &self.diagrams);
+    }
+
+    fn ready_diagram(&self) -> Option<usize> {
+        if self.diagrams.iter().any(|state| matches!(state, DiagramState::Rendering(_))) {
+            return None;
+        }
+        self.diagrams.iter().position(|state| matches!(state, DiagramState::Source))
     }
 }
 
@@ -132,8 +147,13 @@ impl Entry {
             Ok(content) => self.content = Some(content),
             Err(PreviewError::Transport(TransportError::ReplyTooLarge)) => {
                 let content = self.content.as_mut().unwrap();
-                content.document.mark_truncated();
-                content.rows = content.document.wrap(content.width);
+                Arc::make_mut(&mut content.document).mark_truncated();
+                for state in &mut content.diagrams {
+                    if matches!(state, DiagramState::Rendering(_)) {
+                        *state = DiagramState::Source;
+                    }
+                }
+                content.reflow();
             }
             Err(PreviewError::Transport(
                 TransportError::AmbiguousNote | TransportError::InvalidReply(_),
@@ -155,11 +175,14 @@ impl Entry {
         let content = self.content.get_or_insert_with(|| Content::new(markdown, layout.width));
         if content.width != layout.width {
             content.width = layout.width;
-            content.rows = content.document.wrap(layout.width);
+            for state in &mut content.diagrams {
+                *state = DiagramState::Source;
+            }
+            content.reflow();
         }
         self.visible_rows = layout.count;
         let rows = &content.rows;
-        let offset = self.offset.min(rows.len().saturating_sub(layout.count) as f64);
+        let offset = self.offset.min(row_count(rows).saturating_sub(layout.count) as f64);
         if matches!(self.read, Read::Done) {
             self.offset = offset;
         }
@@ -168,7 +191,7 @@ impl Entry {
 
     fn scroll(&mut self, delta: f64) -> Scroll {
         let Some(content) = self.content.as_ref() else { return Scroll::Edge };
-        let max = content.rows.len().saturating_sub(self.visible_rows) as f64;
+        let max = row_count(&content.rows).saturating_sub(self.visible_rows) as f64;
         let current = self.offset.min(max);
         let next = (current + delta).clamp(0., max);
         if next != current {
@@ -192,6 +215,9 @@ pub(super) struct NoteTiles {
     waiting_for_slot: bool,
     entries: HashMap<String, Entry>,
     jobs: [Option<Job>; PARALLEL],
+    mermaid: Arc<Renderer>,
+    renders: usize,
+    render_serial: u64,
 }
 
 impl NoteTiles {
@@ -281,7 +307,7 @@ impl NoteTiles {
         let (preview, wanted) = self.prepare(object, layout);
         let body = preview.map(|preview| {
             div().pt(pixels(PREVIEW_GAP)).child(note_markdown::paint(
-                preview.rows, preview.first, layout.count, layout.rows.h, &object.id, cx,
+                preview.rows, preview.first, layout.count, layout.rows.h, Some((&object.id, cx)),
             ))
         });
         (body, wanted)
@@ -295,6 +321,60 @@ impl NoteTiles {
         let Some(entry) = self.admit(object) else { return (None, false) };
         let wanted = entry.request(retry_at);
         (entry.prepare(markdown, layout), wanted)
+    }
+
+    pub(super) fn wants_diagram(&self, object: &BoardObject, can_read: bool) -> bool {
+        self.entries.get(&object.id).is_some_and(|entry| {
+            entry.seen == self.frame && (!can_read || matches!(entry.read, Read::Done))
+                && entry.content.as_ref().and_then(Content::ready_diagram).is_some()
+        })
+    }
+
+    pub(super) fn start_diagram(
+        &mut self, object: &BoardObject, window: &mut Window, cx: &mut Context<Viewer>,
+    ) -> bool {
+        if self.renders == PARALLEL {
+            return false;
+        }
+        let content = self.entries.get_mut(&object.id).unwrap().content.as_mut().unwrap();
+        let index = content.ready_diagram().unwrap();
+        let (source, width) = content.document.diagrams(content.width).nth(index).unwrap();
+        let (source, renderer) = (source.clone(), self.mermaid.clone());
+        self.render_serial += 1;
+        let serial = self.render_serial;
+        content.diagrams[index] = DiagramState::Rendering(serial);
+        self.renders += 1;
+        let id = object.id.clone();
+        let layout = content.document.clone();
+        let mut diagrams = content.diagrams.clone();
+        let tile_width = content.width;
+        let render = cx.background_executor().spawn(async move {
+            let result = renderer.render(&source, width, Theme::Dark);
+            diagrams[index] = DiagramState::Shown(result.clone());
+            (result, layout.wrap_diagrams(tile_width, &diagrams))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let (result, rows) = render.await;
+            let _ = this.update_in(cx, |viewer, _, cx| {
+                viewer.sync_note_previews();
+                if viewer.notes.finish_diagram(&id, index, serial, result, rows) {
+                    cx.notify();
+                }
+            });
+        }).detach();
+        true
+    }
+
+    fn finish_diagram(&mut self, id: &str, index: usize, serial: u64, result: DiagramResult, rows: Vec<Row>) -> bool {
+        self.renders -= 1;
+        if let Some(content) = self.entries.get_mut(id).and_then(|entry| entry.content.as_mut())
+            && let Some(state @ DiagramState::Rendering(_)) = content.diagrams.get_mut(index)
+            && matches!(state, DiagramState::Rendering(active) if *active == serial)
+        {
+            *state = DiagramState::Shown(result);
+            content.rows = rows;
+        }
+        self.scope.is_some()
     }
 
     pub(super) fn cancel_hidden(&mut self) {
@@ -625,6 +705,35 @@ mod tests {
         assert_eq!(rows(&tiles), before);
         tiles.prepare(note, layout(330., 80.));
         assert!(rows(&tiles).1 < before.1);
+    }
+
+    #[test]
+    fn a_late_diagram_cannot_replace_rows_after_a_resize_or_reopen() {
+        let board = scene("```mermaid\ngraph TD\nA --> B\n```\nAfter", 1, 1, "one");
+        let note = &board.objects[0];
+        let mut tiles = NoteTiles::default();
+        tiles.sync(1, 1, Some(&board));
+        tiles.begin(&board, |_| true);
+        for (serial, reopen) in [(1, false), (2, true)] {
+            tiles.observe(note, layout(300., 180.));
+            assert!(tiles.wants_diagram(note, false));
+            let content = tiles.entries.get_mut(&note.id).unwrap().content.as_mut().unwrap();
+            let (source, width) = content.document.diagrams(content.width).next().unwrap();
+            let result = tiles.mermaid.render(source, width, Theme::Dark);
+            assert!(result.is_ok());
+            let rows = content.document.wrap_diagrams(content.width, &[DiagramState::Shown(result.clone())]);
+            content.diagrams[0] = DiagramState::Rendering(serial);
+            tiles.renders = 1;
+
+            if reopen {
+                let other = scene(note.preview().unwrap(), 1, 1, "two");
+                tiles.sync(1, 2, Some(&other));
+                tiles.begin(&other, |_| true);
+            }
+            tiles.observe(note, layout(620., 180.));
+            assert!(tiles.finish_diagram(&note.id, 0, serial, result, rows));
+            assert!(tiles.wants_diagram(note, false));
+        }
     }
 
     #[test]

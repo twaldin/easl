@@ -1,12 +1,14 @@
+mod graph_model;
 mod model;
 mod transport;
 
+pub use graph_model::{GraphEdge, GraphNode, GraphSource, GraphStatus, KnowledgeGraph};
 pub use model::{
     Arrow, Ask, AskContext, AskOption, Asked, BODY_COLUMNS, BODY_LINES, BoardObject, BoardSnapshot,
     Body, BodyFont, Camera, Fill, Frame, Kind, RouteStyle, Scene, Shape, ShapeKind, Stroke,
 };
 #[cfg(feature = "viewer")]
-pub use model::{NoteKind, note_lines};
+pub use model::{MermaidLine, NoteKind, note_lines};
 #[cfg(unix)]
 pub use transport::probe_local_socket;
 #[cfg(feature = "viewer")]
