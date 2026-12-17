@@ -1,11 +1,12 @@
-use super::{CanvasHit, PREVIEW_HEIGHT, Tool, Viewer, image_body, image_tiles, titled, xy};
 use super::browser_dialog::PageDialog;
+use super::{CanvasHit, HIGHLIGHT, MUTED, PANEL, PREVIEW_HEIGHT, Tool, Viewer, image_body, image_tiles, titled, xy};
 use crate::answering::typed_key;
-use easl_desktop::browser_surface::{Answer, DialogKind, Input, Output, Picture, stream};
+use easl_desktop::browser_surface::{Answer, AnswerValue, DialogKind, Input, Output, Picture, stream};
 use easl_desktop::{BoardObject, Frame, Kind, Link, Scene};
 use gpui::{
-    Canvas, Context, KeyDownEvent, Keystroke, Modifiers, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ScrollDelta, ScrollEvent, TouchPhase, Window, px,
+    Canvas, Context, KeyDownEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ScrollDelta, ScrollEvent, SharedString, TouchPhase, Window, div,
+    prelude::*, px, rgb,
 };
 use serde_json::{Value, json};
 use smol::channel::{self, Receiver, Sender, TrySendError};
@@ -41,11 +42,16 @@ struct Job {
     drawer: Option<String>,
     input: Option<Sender<Input>>,
     picture: Option<Picture>,
+    notice: Option<SharedString>,
     scroll_gestures: bool,
     done: Receiver<()>,
 }
 
 impl Job {
+    fn active(&self) -> bool {
+        self.input.as_ref().is_some_and(|input| !input.is_closed())
+    }
+
     fn shows(&self, object: &BoardObject) -> bool {
         self.input.is_some() && self.id == object.id && self.drawer == object.drawing_machine
     }
@@ -58,6 +64,7 @@ impl Job {
     }
 
     fn cancel(&mut self) {
+        self.notice = None;
         if let Some(input) = self.input.take() {
             input.close();
         }
@@ -158,18 +165,21 @@ pub(super) fn scale(object: &BoardObject, body: Frame, density: f32) -> f64 {
 }
 
 impl Browsers {
-    pub(super) fn sync(&mut self, scope: Option<(u64, u64)>, window: &mut Window) {
+    pub(super) fn sync(&mut self, scope: Option<(u64, u64)>, window: &mut Window) -> bool {
         if self.scope != scope {
             self.scope = scope;
             self.failed.clear();
             self.drawers.clear();
+            let dialog = !self.dialogs.is_empty();
             self.dialogs.clear();
             self.blur();
             for job in self.jobs.iter_mut().flatten() {
                 job.cancel();
                 job.clear_picture(window);
             }
+            return dialog;
         }
+        false
     }
 
     pub(super) fn prune(&mut self, scene: &Scene) {
@@ -180,7 +190,7 @@ impl Browsers {
         });
     }
 
-    pub(super) fn drawers(&mut self, next: Vec<(String, String)>, window: &mut Window) -> bool {
+    pub(super) fn drawers(&mut self, next: Vec<(String, String)>, window: &mut Window) -> (bool, bool) {
         let changed = |drawer: &Option<String>| {
             drawer.as_ref().is_some_and(|drawer| {
                 let for_drawer = |row: &&(String, String)| row.0 == *drawer;
@@ -202,7 +212,7 @@ impl Browsers {
             }
         }
         self.drawers = next;
-        self.prune_dialogs();
+        let dialog = self.prune_dialogs();
         if redraw
             && self
                 .typing
@@ -210,7 +220,7 @@ impl Browsers {
         {
             self.blur();
         }
-        redraw
+        (redraw, dialog)
     }
 
     pub(super) fn retry(&mut self) -> bool {
@@ -225,9 +235,9 @@ impl Browsers {
         visible: &[(&BoardObject, f64)],
         window: &mut Window,
         cx: &mut Context<Viewer>,
-    ) {
+    ) -> bool {
         if self.scope.is_none() {
-            return;
+            return false;
         }
         for job in self.jobs.iter_mut().flatten() {
             if job.input.is_some() && !visible.iter().any(|(object, _)| job.shows(object)) {
@@ -235,7 +245,7 @@ impl Browsers {
                 job.clear_picture(window);
             }
         }
-        self.prune_dialogs();
+        let dialog = self.prune_dialogs();
         if self
             .typing
             .is_some_and(|ticket| self.active(ticket).is_none())
@@ -253,6 +263,7 @@ impl Browsers {
             }
             self.start(slot, board, object, scale, window, cx);
         }
+        dialog
     }
 
     fn start(
@@ -279,6 +290,7 @@ impl Browsers {
             drawer: object.drawing_machine.clone(),
             input: Some(input.clone()),
             picture: None,
+            notice: None,
             scroll_gestures: false,
             done: done.clone(),
         });
@@ -308,6 +320,7 @@ impl Browsers {
                         .insert(std::mem::take(&mut job.id), job.drawer.take());
                 }
                 let ticket = job.ticket;
+                let notice = job.notice.is_some();
                 job.cancel();
                 let shown = job.clear_picture(window);
                 if browsers.typing == Some(ticket) {
@@ -315,9 +328,9 @@ impl Browsers {
                 }
                 let dialog = browsers.close_dialogs(ticket, None);
                 if dialog {
-                    window.notify_text_input_changed(&viewer.keyboard);
+                    viewer.sync_browser_dialog(window, cx);
                 }
-                if shown || dialog {
+                if shown || dialog || notice {
                     cx.notify();
                 }
             });
@@ -351,13 +364,15 @@ impl Browsers {
         self.jobs
             .iter()
             .flatten()
-            .find(|job| job.ticket == ticket && job.input.as_ref().is_some_and(|input| !input.is_closed()))
+            .find(|job| job.ticket == ticket && job.active())
     }
 
-    fn prune_dialogs(&mut self) {
+    fn prune_dialogs(&mut self) -> bool {
+        let changed = self.dialogs.front().is_some_and(|dialog| self.active(dialog.ticket).is_none());
         self.dialogs.retain(|dialog| self.jobs.iter().flatten().any(|job| {
-            job.ticket == dialog.ticket && job.input.as_ref().is_some_and(|input| !input.is_closed())
+            job.ticket == dialog.ticket && job.active()
         }));
+        changed
     }
 
     fn close_dialogs(&mut self, ticket: u64, id: Option<&str>) -> bool {
@@ -380,6 +395,36 @@ impl Browsers {
     pub(super) fn pop_dialog(&mut self) -> Option<PageDialog> {
         self.dialog()?;
         self.dialogs.pop_front()
+    }
+
+    pub(super) fn set_notice(&mut self, ticket: u64, line: String) -> bool {
+        let Some(job) = self.jobs.iter_mut().flatten().find(|job| job.ticket == ticket && job.active()) else {
+            return false;
+        };
+        if job.notice.as_ref().is_some_and(|notice| &**notice == line.as_str()) {
+            return false;
+        }
+        job.notice = Some(line.into());
+        true
+    }
+
+    fn clear_notice(&mut self, ticket: u64) -> bool {
+        self.jobs.iter_mut().flatten().find(|job| job.ticket == ticket)
+            .is_some_and(|job| job.notice.take().is_some())
+    }
+
+    fn notice(&self, object: &BoardObject) -> Option<(u64, &SharedString)> {
+        let job = self.jobs.iter().flatten().find(|job| job.shows(object) && job.active())?;
+        Some((job.ticket, job.notice.as_ref()?))
+    }
+
+    fn host_label(&self) -> &str {
+        if let Some(Link::Relay(relay)) = &self.link
+            && let Some((target, _)) = relay.ssh_endpoint()
+        {
+            return target.rsplit_once('@').map_or(target, |(_, host)| host);
+        }
+        "the host"
     }
 
     fn picture(&self, object: &BoardObject) -> Option<(&Job, &Picture)> {
@@ -425,11 +470,13 @@ impl Browsers {
         }
     }
 
-    fn fallback_down(&mut self, ticket: u64, stroke: &Keystroke, event: Value) {
+    fn fallback_down(&mut self, ticket: u64, stroke: &Keystroke, event: Value) -> bool {
         let raw = event["kind"] == "key";
-        if self.send(ticket, event) && raw {
+        let sent = self.send(ticket, event);
+        if sent && raw {
             self.fallback_releases.insert(stroke.key.clone(), ticket);
         }
+        sent
     }
 
     fn fallback_release(&mut self, typing: Option<u64>, stroke: &Keystroke) {
@@ -471,11 +518,7 @@ impl Browsers {
         self.typing_ticket(single).is_some()
     }
 
-    pub(super) fn blur(&mut self) -> bool {
-        self.space = false;
-        self.fallback_releases.clear();
-        #[cfg(target_os = "linux")]
-        self.releases.clear();
+    fn release_page_drag(&mut self) {
         if let Some(Drag {
             target,
             last,
@@ -487,6 +530,14 @@ impl Browsers {
                 target.mouse("up", last, clicks, Modifiers::default()),
             );
         }
+    }
+
+    pub(super) fn blur(&mut self) -> bool {
+        self.space = false;
+        self.fallback_releases.clear();
+        #[cfg(target_os = "linux")]
+        self.releases.clear();
+        self.release_page_drag();
         if let Some(ticket) = self.typing.take() {
             self.send(ticket, json!({"kind":"focus", "on":false}));
             true
@@ -521,14 +572,20 @@ impl Browsers {
         }
     }
 
-    pub(super) fn wheel(&self, wheel: &mut Wheel, event: &ScrollEvent) {
+    pub(super) fn scroll(&mut self, wheel: &mut Wheel, event: &ScrollEvent, cx: &mut Context<Viewer>) {
+        if self.wheel(wheel, event) && self.clear_notice(wheel.ticket) {
+            cx.notify();
+        }
+    }
+
+    fn wheel(&self, wheel: &mut Wheel, event: &ScrollEvent) -> bool {
         let [x, y] = wheel.point;
         let [dx, dy] = xy(event.delta.pixel_delta(px(1.)));
         let precise = wheel.phase.is_some();
         let (phase, momentum) = if let Some(phase) = &mut wheel.phase {
             use WheelPhase::*;
             match (event.touch_phase, &*phase) {
-                (_, Starting) if dx == 0. && dy == 0. => return,
+                (_, Starting) if dx == 0. && dy == 0. => return false,
                 (TouchPhase::Started | TouchPhase::Moved, Starting) => {
                     *phase = Touch;
                     (1, 0)
@@ -551,7 +608,7 @@ impl Browsers {
         } else if dx != 0. || dy != 0. {
             (0, 0)
         } else {
-            return;
+            return false;
         };
         let mut input = json!({"kind":"scroll", "x":x, "y":y, "dx":dx, "dy":dy,
             "precise":precise, "phase":phase, "momentum":momentum, "mods":mods(event.modifiers)});
@@ -563,14 +620,14 @@ impl Browsers {
                 wheel.pending_pan[1] += y;
             }
         }
-        self.send(wheel.ticket, input);
+        self.send(wheel.ticket, input) && (dx != 0. || dy != 0.)
     }
 }
 
 impl Viewer {
-    fn browser_output(&mut self, slot: usize, output: Output, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn browser_output(&mut self, slot: usize, output: Output, window: &mut Window, cx: &mut Context<Self>) {
         let job = self.browsers.jobs[slot].as_mut().unwrap();
-        if job.input.as_ref().is_none_or(|input| input.is_closed()) {
+        if !job.active() {
             return;
         }
         let ticket = job.ticket;
@@ -590,13 +647,23 @@ impl Viewer {
                 }
             }
             Output::ScrollUnhandled(_) => {}
+            Output::Notice(notice) => {
+                let line = notice.line(self.browsers.host_label());
+                if self.browsers.set_notice(ticket, line) {
+                    cx.notify();
+                }
+            }
             Output::Dialog(dialog) => {
+                if self.browsers.prune_dialogs() {
+                    self.sync_browser_dialog(window, cx);
+                    cx.notify();
+                }
                 let dialogs = &mut self.browsers.dialogs;
                 if dialogs.iter().any(|d| d.ticket == ticket && d.id == dialog.id) {
                     return;
                 }
                 if dialogs.len() == DIALOGS || matches!(&dialog.kind, DialogKind::Prompt(text) if text.len() > PROMPT_BYTES) {
-                    self.browsers.enqueue(ticket, Input::Answer(Answer { dialog: dialog.id, accept: false, text: None }));
+                    self.browsers.enqueue(ticket, Input::Answer(Answer { dialog: dialog.id, value: AnswerValue::Cancel }));
                     return;
                 }
                 let showing = dialogs.is_empty();
@@ -605,18 +672,47 @@ impl Viewer {
                     self.drag = None;
                     self.space_down = false;
                     self.browsers.space = false;
+                    self.browsers.release_page_drag();
                     self.browsers.release_page_keys();
+                    self.latch_key();
                     self.keyboard.focus(window, cx);
-                    window.notify_text_input_changed(&self.keyboard);
                     cx.notify();
                 }
+                self.sync_browser_dialog(window, cx);
             }
             Output::DialogClosed(id) => {
                 if self.browsers.close_dialogs(ticket, Some(&id)) {
-                    window.notify_text_input_changed(&self.keyboard);
+                    self.sync_browser_dialog(window, cx);
                     cx.notify();
                 }
             }
+            Output::DialogAnswered { id, outcome } => {
+                self.browser_dialog_answered(ticket, &id, outcome, window, cx);
+            }
+        }
+    }
+
+    pub(super) fn browser_notice(&self, object: &BoardObject, cx: &Context<Self>) -> Option<gpui::Div> {
+        let (ticket, line) = self.browsers.notice(object)?;
+        Some(
+            div().absolute().left(px(4.)).right(px(4.)).bottom(px(3.)).h(px(18.))
+                .flex().items_center().px_1().gap_1().rounded(px(3.)).bg(rgb(PANEL))
+                .text_size(px(11.)).line_height(px(16.))
+                .child(div().flex_1().min_w_0().truncate().child(line.clone()))
+                .child(
+                    div().w(px(16.)).flex_none().text_center().text_color(rgb(MUTED))
+                        .cursor_pointer().hover(|button| button.bg(rgb(HIGHLIGHT))).child("×")
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, _: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            viewer.clear_browser_notice(ticket, cx);
+                        })),
+                ),
+        )
+    }
+
+    fn clear_browser_notice(&mut self, ticket: u64, cx: &mut Context<Self>) {
+        if self.browsers.clear_notice(ticket) {
+            cx.notify();
         }
     }
 
@@ -712,12 +808,16 @@ impl Viewer {
             self.browsers
                 .send(target.ticket, json!({"kind":"focus", "on":true}));
         }
+        self.browsers.clear_notice(target.ticket);
         self.drag = None;
         self.browsers.drag = Some(Drag { target, last: at, clicks });
         true
     }
 
-    pub(super) fn browser_move(&mut self, event: &MouseMoveEvent, window: &Window) -> bool {
+    pub(super) fn browser_move(&mut self, event: &MouseMoveEvent, window: &Window, cx: &mut Context<Self>) -> bool {
+        if self.dialogs().into_iter().any(|open| open) {
+            return false;
+        }
         let at = xy(event.position);
         if let Some(mut drag) = self.browsers.drag.take() {
             let target = self.captured_target(drag.target);
@@ -730,17 +830,18 @@ impl Viewer {
             } else {
                 "up"
             };
-            self.browsers.send(
-                target.ticket,
-                target.mouse(action, at, clicks, event.modifiers),
-            );
+            if self.browsers.send(target.ticket, target.mouse(action, at, clicks, event.modifiers))
+                && action == "drag"
+            {
+                self.clear_browser_notice(target.ticket, cx);
+            }
             return true;
         }
         if self.tool == Tool::Select
+            && !event.dragging()
             && self.drag.is_none()
             && !self.space_down
             && !self.drawer
-            && !self.dialogs().into_iter().any(|open| open)
             && self.viewport(window).contains(at)
             && let Some(target) = self.browser_at(at, true)
         {
@@ -750,13 +851,15 @@ impl Viewer {
         false
     }
 
-    pub(super) fn browser_release(&mut self, event: &MouseUpEvent) -> bool {
+    pub(super) fn browser_release(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) -> bool {
         if let Some(Drag { target, clicks, .. }) = self.browsers.drag.take() {
             let target = self.captured_target(target);
-            self.browsers.send(
+            if self.browsers.send(
                 target.ticket,
                 target.mouse("up", xy(event.position), clicks, event.modifiers),
-            );
+            ) {
+                self.clear_browser_notice(target.ticket, cx);
+            }
             true
         } else {
             false
@@ -786,20 +889,23 @@ impl Viewer {
                 self.browsers.space = true;
             }
         } else {
-            self.browser_space_up();
+            self.browser_space_up(cx);
             match page_key_down(&stroke, held, cfg!(target_os = "macos")) {
                 Err(ClipboardChord::Paste) if !held => {
                     let read = crate::clipboard::text(cx, 0, crate::text_input::clipboard_request_id());
-                    self.browsers.enqueue(ticket, Input::Paste(Box::pin(async move {
+                    if self.browsers.enqueue(ticket, Input::Paste(Box::pin(async move {
                         let pasted = read.await?;
                         let len = pasted.len();
                         let text = pasted.into_text();
                         (text.len() == len).then_some(text)
-                    })));
+                    }))) {
+                        self.clear_browser_notice(ticket, cx);
+                    }
                 }
                 Err(ClipboardChord::Copy) if !held => {
                     let (reply, text) = channel::bounded(1);
                     if self.browsers.enqueue(ticket, Input::Copy(reply)) {
+                        self.clear_browser_notice(ticket, cx);
                         cx.spawn(async move |_, cx| {
                             if let Ok(text) = text.recv().await {
                                 let _ = cx.update(|cx| crate::clipboard::write(cx, text).detach());
@@ -811,15 +917,20 @@ impl Viewer {
                     #[cfg(target_os = "linux")]
                     if let Some(keys) = &mut self.keys {
                         let raw = event["kind"] == "key";
-                        if self.browsers.send(ticket, event) && raw
-                            && let Some(code) = keys.watch_last_release()
-                            && let Some(up) = key(&stroke, false, false)
-                        {
-                            self.browsers.releases.insert(code, (ticket, up));
+                        if self.browsers.send(ticket, event) {
+                            if raw
+                                && let Some(code) = keys.watch_last_release()
+                                && let Some(up) = key(&stroke, false, false)
+                            {
+                                self.browsers.releases.insert(code, (ticket, up));
+                            }
+                            self.clear_browser_notice(ticket, cx);
                         }
                         return true;
                     }
-                    self.browsers.fallback_down(ticket, &stroke, event);
+                    if self.browsers.fallback_down(ticket, &stroke, event) {
+                        self.clear_browser_notice(ticket, cx);
+                    }
                 }
                 _ => {}
             }
@@ -827,8 +938,8 @@ impl Viewer {
         true
     }
 
-    pub(super) fn browser_key_up(&mut self, stroke: &Keystroke, window: &Window) {
-        if stroke.key == "space" && self.browser_space_up() {
+    pub(super) fn browser_key_up(&mut self, stroke: &Keystroke, window: &Window, cx: &mut Context<Self>) {
+        if stroke.key == "space" && self.browser_space_up(cx) {
             return;
         }
         #[cfg(target_os = "linux")]
@@ -854,7 +965,7 @@ impl Viewer {
         }
     }
 
-    pub(super) fn browser_space_up(&mut self) -> bool {
+    pub(super) fn browser_space_up(&mut self, cx: &mut Context<Self>) -> bool {
         if !std::mem::take(&mut self.browsers.space) {
             return false;
         }
@@ -865,8 +976,10 @@ impl Viewer {
                 key_char: None,
             };
             for down in [true, false] {
-                if let Some(event) = self::key(&key, down, false) {
-                    self.browsers.send(ticket, event);
+                if let Some(event) = self::key(&key, down, false)
+                    && self.browsers.send(ticket, event) && down
+                {
+                    self.clear_browser_notice(ticket, cx);
                 }
             }
         }
@@ -966,16 +1079,16 @@ fn key(stroke: &Keystroke, down: bool, repeat: bool) -> Option<Value> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn job(ticket: u64, id: &str, capacity: usize) -> (Job, Receiver<Input>) {
         let (input, events) = channel::bounded(capacity);
         let (_, done) = channel::bounded(1);
-        (Job { ticket, id: id.into(), drawer: None, input: Some(input), picture: None, scroll_gestures: false, done }, events)
+        (Job { ticket, id: id.into(), drawer: None, input: Some(input), picture: None, notice: None, scroll_gestures: false, done }, events)
     }
 
-    fn next_event(events: &Receiver<Input>) -> Value {
+    pub(crate) fn next_event(events: &Receiver<Input>) -> Value {
         match events.try_recv().unwrap() {
             Input::Event(event) => event,
             _ => panic!("expected a raw event"),
@@ -1015,6 +1128,7 @@ mod tests {
                                 drawer: None,
                                 input: Some(input),
                                 picture: None,
+                                notice: None,
                                 scroll_gestures: false,
                                 done,
                             });
@@ -1050,10 +1164,10 @@ mod tests {
 
                     browsers.failed.insert(tile.id, Some("mch_drawer".into()));
                     assert!(
-                        !browsers.drawers(vec![("mch_unrelated".into(), "cli_new".into())], window)
+                        !browsers.drawers(vec![("mch_unrelated".into(), "cli_new".into())], window).0
                     );
                     assert!(
-                        browsers.drawers(vec![("mch_drawer".into(), "cli_new".into())], window)
+                        browsers.drawers(vec![("mch_drawer".into(), "cli_new".into())], window).0
                     );
                     assert!(
                         !browsers.retry(),
@@ -1101,7 +1215,7 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    fn with_page(
+    pub(crate) fn with_page(
         test: impl FnOnce(&mut gpui::App, gpui::WindowHandle<Viewer>, Receiver<Input>) + 'static,
     ) {
         gpui_platform::headless().run(move |cx| {
@@ -1116,7 +1230,7 @@ mod tests {
             let (painted, _) = channel::bounded(1);
             let image = std::sync::Arc::new(gpui::RenderImage::new([image::Frame::new(image::RgbaImage::new(1, 1))]));
             job.picture = Some(Picture { image, size: [300., 160.], painted });
-            window.update(cx, |viewer, window, _| {
+            window.update(cx, |viewer, window, cx| {
                 viewer.updates = None;
                 viewer.scene = Some(Scene::from_snapshot(serde_json::from_str(&json!({
                     "board":"brd_page", "root":"/board", "revision":1,
@@ -1125,7 +1239,7 @@ mod tests {
                 }).to_string()).unwrap()));
                 viewer.availability = super::super::Availability::Live;
                 viewer.camera = Default::default();
-                viewer.sync_previews(window);
+                viewer.sync_browser_streams(window, cx);
                 viewer.selection.select("obj_page");
                 viewer.browsers.typing = Some(1);
                 viewer.browsers.jobs[0] = Some(job);
@@ -1136,7 +1250,7 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    fn alert() -> Output {
+    pub(crate) fn alert() -> Output {
         Output::Dialog(easl_desktop::browser_surface::Dialog {
             id: "dlg_alert".into(), origin: "https://example.com".into(),
             message: "Pressed a page key".into(), kind: DialogKind::Alert,
@@ -1145,10 +1259,134 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn a_modal_releases_the_held_page_button_even_on_another_stream() {
+        use gpui::point;
+        with_page(|cx, handle, events| {
+            handle.update(cx, |viewer, window, cx| {
+                let modifiers = Modifiers::default();
+                let press = MouseDownEvent {
+                    button: MouseButton::Left, position: point(px(140.), px(100.)),
+                    modifiers, click_count: 1, first_mouse: false,
+                };
+                let motion = MouseMoveEvent {
+                    position: point(px(160.), px(105.)), pressed_button: Some(MouseButton::Left), modifiers,
+                };
+                let release = MouseUpEvent {
+                    button: MouseButton::Left, position: motion.position, modifiers, click_count: 1,
+                };
+                let (other, other_events) = job(2, "obj_other", 8);
+                viewer.browsers.jobs[1] = Some(other);
+
+                for slot in [0, 1] {
+                    assert!(viewer.browser_press(&press));
+                    assert_eq!(next_event(&events)["action"], "down");
+                    assert!(viewer.browser_move(&motion, window, cx));
+                    let drag = next_event(&events);
+                    assert_eq!(drag["action"], "drag");
+                    viewer.browsers.set_notice(1, "Host refused the camera or microphone".into());
+
+                    viewer.browser_output(slot, alert(), window, cx);
+                    let up = next_event(&events);
+                    assert_eq!(up["action"], "up");
+                    assert_eq!(up["x"], drag["x"]);
+                    assert_eq!(up["y"], drag["y"]);
+                    let page = viewer.scene.as_ref().unwrap().object("obj_page").unwrap();
+                    assert!(viewer.browsers.notice(page).is_some(), "a synthetic release cleared the notice");
+                    viewer.browser_move(&motion, window, cx);
+                    assert!(events.is_empty(), "the held button sent another move behind the modal");
+
+                    viewer.browser_output(slot, Output::DialogClosed("dlg_alert".into()), window, cx);
+                    viewer.browser_move(&motion, window, cx);
+                    assert!(!viewer.browser_release(&release, cx));
+                    assert!(events.is_empty(), "dismissal let the old page drag resume");
+                    assert!(other_events.is_empty(), "the release went to the modal's stream instead of the drag owner");
+                }
+            }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn browser_notices_survive_hover_and_scroll_setup_but_not_page_input_or_stream_reset() {
+        use gpui::point;
+        with_page(|cx, handle, events| {
+            handle.update(cx, |viewer, window, cx| {
+                let notice = |viewer: &Viewer| {
+                    let tile = viewer.scene.as_ref().unwrap().object("obj_page").unwrap();
+                    viewer.browsers.notice(tile).map(|(_, line)| line.clone())
+                };
+                let line = "Saved on drawing.test: report.pdf";
+                let position = point(px(150.), px(100.));
+                let modifiers = Modifiers::default();
+                assert!(viewer.browsers.set_notice(1, line.into()));
+                assert_eq!(notice(viewer).as_deref(), Some(line));
+                viewer.browser_move(&MouseMoveEvent { position, modifiers, pressed_button: None }, window, cx);
+                assert_eq!(next_event(&events)["action"], "move");
+
+                let viewport = viewer.viewport(window);
+                let mut scroll = ScrollEvent { position, touch_phase: TouchPhase::Started,
+                    delta: ScrollDelta::Pixels(point(px(0.), px(0.))), ..Default::default() };
+                assert!(viewer.content_scroll(&scroll, false, viewport, cx));
+                assert_eq!(notice(viewer).as_deref(), Some(line));
+                assert!(events.is_empty());
+                scroll.position = point(px(350.), px(100.));
+                scroll.touch_phase = TouchPhase::Moved;
+                scroll.delta = ScrollDelta::Pixels(point(px(0.), px(12.)));
+                assert!(viewer.content_scroll(&scroll, false, viewport, cx));
+                assert_eq!(next_event(&events)["dy"], 12.);
+                assert!(notice(viewer).is_none(), "motion in the page-owned gesture did not clear its notice");
+
+                viewer.browsers.set_notice(1, line.into());
+                assert!(viewer.browser_press(&MouseDownEvent {
+                    button: MouseButton::Left, position, modifiers, click_count: 1, first_mouse: false,
+                }));
+                assert_eq!(next_event(&events)["action"], "down");
+                assert!(notice(viewer).is_none(), "a page press did not clear its notice");
+
+                viewer.browsers.set_notice(1, line.into());
+                viewer.availability = super::super::Availability::Switching;
+                viewer.sync_browser_streams(window, cx);
+                assert!(notice(viewer).is_none());
+                assert!(!viewer.browsers.set_notice(1, line.into()), "a stopped stream can set a notice");
+            }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_notice_dismiss_button_does_not_click_the_page() {
+        use gpui::{PlatformInput, point};
+        with_page(|cx, handle, events| {
+            let position = point(px(283.), px(188.));
+            handle.update(cx, |viewer, _, _| {
+                viewer.browsers.typing = None;
+                viewer.browsers.jobs[0].as_mut().unwrap().picture.as_mut().unwrap().image =
+                    std::sync::Arc::new(gpui::RenderImage::new([image::Frame::new(image::RgbaImage::new(7, 4))]));
+                viewer.browser_at(xy(position), true).expect("the dismiss button must cover the page");
+                viewer.browsers.set_notice(1, "Host refused the camera or microphone".into());
+            }).unwrap();
+            let window: gpui::AnyWindowHandle = handle.into();
+            window.update(cx, |_, window, cx| {
+                window.draw(cx).clear(cx);
+                window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Left, position,
+                    modifiers: Modifiers::default(), click_count: 1, first_mouse: false,
+                }), cx);
+            }).unwrap();
+            handle.update(cx, |viewer, _, _| {
+                let page = viewer.scene.as_ref().unwrap().object("obj_page").unwrap();
+                assert!(viewer.browsers.notice(page).is_none());
+                assert!(events.is_empty(), "dismissing the notice interacted with the page");
+            }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn closing_a_stream_after_mouse_down_does_not_capture_the_pointer() {
         use gpui::{MouseButton, point};
         with_page(|cx, handle, events| {
-            handle.update(cx, |viewer, _, _| {
+            handle.update(cx, |viewer, _, cx| {
                 let at = [150., 100.];
                 let target = viewer.browser_at(at, true).unwrap();
                 let modifiers = Modifiers::default();
@@ -1164,7 +1402,49 @@ mod tests {
                 assert!(!viewer.browser_release(&MouseUpEvent {
                     button: MouseButton::Left, position: point(px(150.), px(100.)),
                     modifiers, click_count: 1,
-                }));
+                }, cx));
+            }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn late_file_picker_and_read_completions_cannot_answer_a_closed_or_restarted_dialog() {
+        use easl_desktop::browser_surface::{AnswerOutcome, Dialog, SurfaceFile};
+        with_page(|cx, handle, events| {
+            handle.update(cx, |viewer, window, cx| {
+                let stage = |viewer: &mut Viewer, ticket| {
+                    let mut dialog = PageDialog::new(ticket, Dialog {
+                        id: "dlg_file".into(), origin: "example.test".into(), message: String::new(),
+                        kind: DialogKind::File { multiple: false, accept: vec![] },
+                    }, 1);
+                    assert!(dialog.begin_file().is_some());
+                    viewer.browsers.dialogs.push_back(dialog);
+                };
+                let files = || Ok(Some(vec![SurfaceFile {
+                    name: "local.txt".into(), mime: "text/plain", modified: None, data: "YQ==".into(),
+                }]));
+                stage(viewer, 1);
+                assert!(viewer.browser_file_active(1, "dlg_file"));
+                viewer.browser_output(0, Output::DialogClosed("dlg_file".into()), window, cx);
+                assert!(!viewer.browser_file_active(1, "dlg_file"));
+                viewer.browser_files_chosen(1, "dlg_file", files(), window, cx);
+                assert!(events.is_empty());
+
+                let (new_job, new_events) = job(2, "obj_page", 8);
+                viewer.browsers.jobs[0] = Some(new_job);
+                stage(viewer, 2);
+                assert!(!viewer.browser_file_active(1, "dlg_file"));
+                viewer.browser_files_chosen(1, "dlg_file", files(), window, cx);
+                assert!(new_events.is_empty(), "stale file bytes reached the restarted stream");
+
+                viewer.browser_files_chosen(2, "dlg_file", Err("Choose one file."), window, cx);
+                assert!(matches!(new_events.try_recv(), Ok(Input::Answer(Answer { value: AnswerValue::Cancel, .. }))));
+                let page = viewer.scene.as_ref().unwrap().object("obj_page").unwrap();
+                assert_eq!(viewer.browsers.notice(page).unwrap().1.as_ref(), "Upload cancelled. Choose one file.");
+                viewer.browser_dialog_answered(2, "dlg_file", AnswerOutcome::Failed, window, cx);
+                let page = viewer.scene.as_ref().unwrap().object("obj_page").unwrap();
+                assert_eq!(viewer.browsers.notice(page).unwrap().1.as_ref(), "Upload was not completed. Check the page before trying again.");
             }).unwrap();
         });
     }
@@ -1227,8 +1507,12 @@ mod tests {
                         click(window, cx, accept, 201.);
                     }).unwrap();
                     let Input::Answer(answer) = events.try_recv().unwrap() else { panic!("expected the prompt answer") };
-                    assert_eq!(answer.accept, accept);
-                    assert_eq!(answer.text, accept.then(|| format!("{default}é")));
+                    assert_eq!(answer.accept(), accept);
+                    if accept {
+                        assert!(matches!(answer.value, AnswerValue::Text(text) if text == format!("{default}é")));
+                    } else {
+                        assert!(matches!(answer.value, AnswerValue::Cancel));
+                    }
                     handle.update(cx, |viewer, _, _| {
                         assert!(viewer.browsers.dialog().is_none());
                     }).unwrap();
@@ -1281,7 +1565,7 @@ mod tests {
                     }
                     let Input::Answer(answer) = events.try_recv().unwrap() else { panic!("expected the dialog answer") };
                     assert_eq!(answer.dialog, "dlg_alert");
-                    assert!(answer.accept);
+                    assert!(answer.accept());
                     for keystroke in [enter, tab, Keystroke::parse("escape").unwrap()] {
                         window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
                     }
@@ -1568,7 +1852,7 @@ mod tests {
                     window, cx,
                 )
             }).unwrap();
-            window.update(cx, |viewer, window, _| {
+            window.update(cx, |viewer, window, cx| {
                 let object = |id, x, z| json!({
                     "id":id, "type":"browser", "rev":1, "z":z,
                     "frame":{"x":x, "y":0, "w":300, "h":200}, "props":{}
@@ -1601,7 +1885,7 @@ mod tests {
                 scene.objects[1].frame.x = 0.;
                 assert!(viewer.browser_move(&MouseMoveEvent {
                     position, pressed_button: Some(MouseButton::Left), modifiers,
-                }, window));
+                }, window, cx));
                 let event = next_event(&events);
                 assert_eq!(event["action"], "drag");
                 assert_eq!(event["x"], 0.);
@@ -1609,7 +1893,7 @@ mod tests {
                 viewer.scene.as_mut().unwrap().objects[0].frame.x = 75.;
                 assert!(viewer.browser_release(&MouseUpEvent {
                     button: MouseButton::Left, position, modifiers, click_count: 1,
-                }));
+                }, cx));
                 let event = next_event(&events);
                 assert_eq!(event["action"], "up");
                 assert!((event["x"].as_f64().unwrap() - 74.).abs() < 1e-9);

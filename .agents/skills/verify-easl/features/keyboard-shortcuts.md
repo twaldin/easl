@@ -10,6 +10,7 @@ Users invoke menu actions through native key equivalents and change their bindin
 - `keys-drawing` keeps bare drawing letters on the canvas rather than intercepting text input.
 - `keys-rejection` refuses reserved or invalid bindings without changing the saved map.
 - `keys-selection-typing` gives a single user-selected tile typing, keeps board gestures on the board, and preserves typing through programmatic navigation.
+- `keys-desktop-zoom` checks the desktop viewer's **View > Allow Zoom >100%** menu item and matching footer toggle.
 
 ## How to get to it (user POV)
 
@@ -54,6 +55,12 @@ python3 Tests/SelectionTyping/run.py --bin-path "$(swift build --build-system na
 
 The fixture installs production menus and a native board window/controller, activates only its isolated guest process, and tests native key equivalents. Its CLI cases use a real socket and production API router with the same view adapter as the app. Full application startup and registration remain part of the real-app proof. Baseline menu controls are not evidence until the fixture has a key window and the board undo control passes.
 
+
+### Desktop viewer
+
+Start `easl-desktop` on a scratch board. Zoom in with `+` or modifier-scroll and confirm that zoom stops at 100% by default. Choose **View > Allow Zoom >100%** and confirm that the menu checkmark and footer agree. Zoom past 100%, up to the 400% limit. Turn the option off from the footer. Confirm that zoom returns to at most 100% and the point at the center of the viewport stays in place.
+
+In a streamed browser tile, press a page key that opens a dialog. Keep the key down long enough to repeat. The repeat must neither answer the dialog nor type into it. Release the key, then use **Tab** and **Shift+Tab** to switch between **User name** and **Password** in a login dialog. Check the remaining dialog keys in [Browser tiles](browser-tiles.md).
 
 ## Gotchas
 

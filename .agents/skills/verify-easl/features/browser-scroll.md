@@ -14,6 +14,7 @@ Wheel and trackpad scrolling preserve selection and typing. A press inside an HT
 - `scroll-ownership` keeps the original board or content owner across pointer crossings, resize, arrival, drift, edges, and momentum.
 - `scroll-native` applies the directional rule before and after a click to terminal, rendered/editing note, code, changes, HTML, browser, question, image, video, diagram/detail, group header, and shape/text.
 - `scroll-relay` scrolls a streamed browser in viewer B through its drawing viewer A, retaining phases and gesture identity.
+- `scroll-desktop` checks page-first desktop wheel delivery and handoff to the board on a matching rejection from the drawing Mac.
 - `space-pan` pans over every tile with board keys, without selecting it; Space with typing remains one ordinary typed space.
 
 ## How to get to it (user POV)
@@ -47,6 +48,12 @@ scripts/dev.sh input scroll "$X" "$Y" 0 -120 --repeat 4 --interval 8 --gesture -
 These move toward the bottom. Use positive Y for top, negative X for right, and positive X for left. Repeat with bounded attempts until native START/END pixels and independent canvas/page readbacks prove each edge. Keep original frame/viewport readbacks for comparison. The runner uses at most 150 attempts and fails after three unchanged comparisons.
 
 On the scratch remote board, establish [A's drawing identity and B's stream](browser-tiles.md) first. Record A's page offsets or visible markers before B's input. Require page movement in A and matching streamed pixels in B when content can move. At an unhandled starting page limit, only B's board pans after A's matching reply. Crossings and momentum must retain that owner. Keep drawing-client and stream IDs, phase receipts, and separate A/B captures; two local pages are not relay proof. Require first-forward delivery without a blocking capability wait, no `browser.eval`, no navigation credit or drive effects, and rejection of stale replies. Measure page first-movement and board-fallback latency separately over the home–deckbox link; do not infer either from relay correctness.
+
+### Desktop viewer
+
+On a streamed browser tile in `easl-desktop`, scroll a page with room, then start a new gesture at its limit. Require the first gesture to move the page and the second to pan the board only after the matching stream reply. Cross the tile boundary mid-gesture and keep the same owner through momentum. On an older host without gesture support, check that the page still receives the wheel and that the desktop board does not pan on its behalf.
+
+With a tile notice visible, start a zero-delta wheel gesture over that tile. The notice stays until directional motion reaches the browser. A board-owned zoom or pan must not clear it. To test modifier-scroll past 100%, first enable **View > Allow Zoom >100%**.
 
 ## Required matrix and evidence
 
