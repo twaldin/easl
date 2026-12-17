@@ -1173,6 +1173,15 @@ impl EntityInputHandler for Viewer {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<String> {
+        if let Some(prompt) = self.browsers.dialog().and_then(super::browser_dialog::PageDialog::prompt)
+            && prompt.secret
+        {
+            let units = prompt.composition.units(&prompt.input);
+            let start = range.start.min(units);
+            let end = range.end.clamp(start, units);
+            *adjusted = Some(start..end);
+            return Some(text_input::bullets(end - start));
+        }
         let text = self.input_text()?;
         let bytes = utf16_bytes(&text, range);
         let start = text[..bytes.start].encode_utf16().count();
@@ -1277,9 +1286,7 @@ impl EntityInputHandler for Viewer {
         cx: &mut Context<Self>,
     ) {
         let changed = if let Some(dialog) = self.browsers.dialog_mut() {
-            dialog.prompt_mut().is_some_and(|prompt| prompt.composition.mark(
-                &prompt.input, range, text, selected, cfg!(target_os = "macos"),
-            ))
+            dialog.prompt_mut().is_some_and(|prompt| prompt.mark(range, text, selected))
         } else if let Some(editor) = self.editor.as_mut() {
             !self.edits.saving() && editor.whole && editor.mark(range, text, selected)
         } else if let Some(sheet) = &mut self.connection.sheet {

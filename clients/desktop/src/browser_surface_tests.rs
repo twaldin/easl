@@ -186,8 +186,14 @@ async fn shown_dialog(output: &Receiver<Output>, id: &str, kind: DialogKind) {
 }
 
 fn answer(send: &Sender<Input>, id: &str, accept: bool, text: Option<&str>) {
-    send.try_send(Input::Answer(Answer { dialog: id.into(), accept, text: text.map(str::to_owned) }))
-        .unwrap();
+    let value = if !accept { AnswerValue::Cancel } else {
+        text.map_or(AnswerValue::Accept, |text| AnswerValue::Text(text.into()))
+    };
+    send_answer(send, id, value);
+}
+
+fn send_answer(send: &Sender<Input>, id: &str, value: AnswerValue) {
+    send.try_send(Input::Answer(Answer { dialog: id.into(), value })).unwrap();
 }
 
 fn frame(seq: u64, format: &str, w: u32, h: u32, bytes: &[u8]) -> Value {
@@ -583,15 +589,119 @@ fn dialog_scope_close_race_and_prompt_cancellation_keep_the_stream_usable() {
         let cancel = peer.answer("dlg_cancel", false, None).await;
         peer.reply(cancel, json!({})).await;
 
-        for kind in ["login", "select", "file", "unknown"] {
-            peer.dialog(kind, kind, None).await;
-            let dismissed = peer.answer(kind, false, None).await;
-            peer.reply(dismissed, json!({})).await;
-        }
+        peer.dialog("unknown", "unknown", None).await;
+        let dismissed = peer.answer("unknown", false, None).await;
+        peer.reply(dismissed, json!({})).await;
         peer.frame(png(1)).await;
         picture(&output).await.painted.send(true).await.unwrap();
         let ack = peer.ack(1).await;
         peer.reply(ack, json!({})).await;
+        send.close();
+        peer.stop().await;
+    }).unwrap();
+}
+
+#[test]
+fn login_select_and_file_answers_use_exclusive_fields_and_retry_invalid_params() {
+    exercise(|mut peer, send, output| async move {
+        let zero = peer.open(&output).await;
+        peer.reply(zero, json!({})).await;
+        peer.dialog("dlg_login", "login", None).await;
+        shown_dialog(&output, "dlg_login", DialogKind::Login(String::new())).await;
+        send_answer(&send, "dlg_login", AnswerValue::Login {
+            user: "名".into(), password: Secret::new("🦀\u{1}\"".into()),
+        });
+        let login = peer.call("surface.answer").await;
+        assert_eq!(login["params"], json!({
+            "stream": STREAM, "dialog": "dlg_login", "accept": true, "user": "名", "password": "🦀\u{1}\""
+        }));
+        peer.send(json!({"id":login["id"], "ok":false, "error":{"code":"invalid_params", "message":"retry"}})).await;
+        assert!(matches!(output.recv().await, Ok(Output::DialogAnswered { id, outcome: AnswerOutcome::InvalidParams }) if id == "dlg_login"));
+        send_answer(&send, "dlg_login", AnswerValue::Cancel);
+        let cancel = peer.answer("dlg_login", false, None).await;
+        peer.reply(cancel, json!({})).await;
+        assert!(matches!(output.recv().await, Ok(Output::DialogAnswered { id, outcome: AnswerOutcome::Accepted }) if id == "dlg_login"));
+
+        let mut select = dialog_data(STREAM, "dlg_select", "select");
+        select["choices"] = json!(["First", "第二"]);
+        select["selected"] = json!(1);
+        peer.event("surface.dialog", BOARD, select).await;
+        shown_dialog(&output, "dlg_select", DialogKind::Select {
+            choices: vec!["First".into(), "第二".into()], selected: Some(1),
+        }).await;
+        send_answer(&send, "dlg_select", AnswerValue::Choice(1));
+        let pick = peer.call("surface.answer").await;
+        assert_eq!(pick["params"], json!({"stream": STREAM, "dialog": "dlg_select", "accept":true, "choice":1}));
+        peer.send(json!({"id":pick["id"], "ok":false, "error":{"code":"invalid_params", "message":"retry"}})).await;
+        assert!(matches!(output.recv().await, Ok(Output::DialogAnswered { id, outcome: AnswerOutcome::InvalidParams }) if id == "dlg_select"));
+        send_answer(&send, "dlg_select", AnswerValue::Cancel);
+        let cancel = peer.answer("dlg_select", false, None).await;
+        peer.reply(cancel, json!({})).await;
+        assert!(matches!(output.recv().await, Ok(Output::DialogAnswered { outcome: AnswerOutcome::Accepted, .. })));
+
+        let mut file = dialog_data(STREAM, "dlg_file", "file");
+        file["multiple"] = json!(true);
+        file["accept"] = json!([".pdf", "image/*"]);
+        peer.event("surface.dialog", BOARD, file).await;
+        shown_dialog(&output, "dlg_file", DialogKind::File {
+            multiple: true, accept: vec![".pdf".into(), "image/*".into()],
+        }).await;
+        let files = || AnswerValue::Files(vec![SurfaceFile {
+            name: "file.pdf".into(), mime: "application/pdf", modified: Some(2000), data: "YWJj".into(),
+        }]);
+        send_answer(&send, "dlg_file", files());
+        let upload = peer.call("surface.answer").await;
+        assert_eq!(upload["params"], json!({"stream": STREAM, "dialog": "dlg_file", "accept":true,
+            "files":[{"name":"file.pdf","type":"application/pdf","modified":2000,"data":"YWJj"}]}));
+        peer.send(json!({"id":upload["id"], "ok":false, "error":{"code":"unavailable", "message":"lost"}})).await;
+        assert!(matches!(output.recv().await, Ok(Output::DialogAnswered { id, outcome: AnswerOutcome::Failed }) if id == "dlg_file"));
+
+        peer.dialog("dlg_stale", "file", None).await;
+        shown_dialog(&output, "dlg_stale", DialogKind::File { multiple: false, accept: vec![] }).await;
+        peer.event("surface.notice", BOARD, json!({"stream":STREAM, "kind":"dialogClosed", "dialog":"dlg_stale"})).await;
+        assert!(matches!(output.recv().await, Ok(Output::DialogClosed(id)) if id == "dlg_stale"));
+        send_answer(&send, "dlg_stale", files());
+        send.try_send(Input::Event(json!({"kind":"text", "text":"1"}))).unwrap();
+        let next = input(&mut peer, 1, 1).await;
+        peer.reply(next, json!({"accepted":1})).await;
+        send.close();
+        peer.stop().await;
+    }).unwrap();
+}
+
+#[test]
+fn download_and_refusal_notices_are_scoped_and_formatted() {
+    exercise(|mut peer, send, output| async move {
+        let zero = peer.open(&output).await;
+        peer.reply(zero, json!({})).await;
+        for (board, stream) in [("brd_other", STREAM), (BOARD, "str_wrong")] {
+            peer.event("surface.notice", board, json!({"stream":stream,"kind":"refused","reason":"menu"})).await;
+        }
+        let name = "é".repeat(181);
+        for (state, action) in [("running", "Downloading"), ("finished", "Saved"), ("failed", "Download failed"), ("other", "Download")] {
+            peer.event("surface.notice", BOARD, json!({"stream":STREAM,"kind":"download","name":name,"reason":"can't\nsave","state":state})).await;
+            let Ok(Output::Notice(notice)) = output.recv().await else { panic!("missing download notice") };
+            assert_eq!(notice.line("drawing.test"), format!("{action} on drawing.test: {}... (can't save)", "é".repeat(180)));
+        }
+        for (reason, line) in [
+            ("menu", "Host blocked a context menu"),
+            ("select", "Host blocked a select menu"),
+            ("native upload", "The page's file picker could not be relayed."),
+            ("folder upload", "Folder uploads aren't available on a streamed page."),
+            ("upload in a frame", "Uploads from a frame aren't available on a streamed page."),
+            ("media", "Host refused the camera or microphone"),
+            ("certificate", "Host refused a client certificate"),
+            ("app link", "Host refused an app link"),
+            ("text input", "Host refused text input"),
+            ("a new control", "Host refused this (a new control)"),
+        ] {
+            peer.event("surface.notice", BOARD, json!({"stream":STREAM,"kind":"refused","reason":reason})).await;
+            let Ok(Output::Notice(notice)) = output.recv().await else { panic!("missing refusal notice") };
+            assert_eq!(notice.line("drawing.test"), line);
+        }
+        peer.event("surface.notice", BOARD, json!({"stream":STREAM,"kind":"newKind","dialog":"not_a_close"})).await;
+        let Ok(Output::Notice(notice)) = output.recv().await else { panic!("missing fallback notice") };
+        assert_eq!(notice.line("drawing.test"), "Host notice (newKind)");
         send.close();
         peer.stop().await;
     }).unwrap();
@@ -629,7 +739,7 @@ fn unread_dialog_output_does_not_block_host_close() {
         let zero = peer.open_with(Some(true)).await;
         peer.reply(zero, json!({})).await;
         peer.dialog("dlg_waiting", "alert", None).await;
-        peer.dialog("dlg_unsupported", "login", None).await;
+        peer.dialog("dlg_unsupported", "unsupported", None).await;
         let dismissed = peer.answer("dlg_unsupported", false, None).await;
         peer.reply(dismissed, json!({})).await;
         peer.event("surface.notice", BOARD, json!({"stream":STREAM, "kind":"closed"})).await;

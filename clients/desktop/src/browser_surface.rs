@@ -13,7 +13,7 @@ use smol::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
 };
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     future::{Future, pending},
     io,
     pin::{Pin, pin},
@@ -63,6 +63,8 @@ pub enum Output {
     ScrollUnhandled(u64),
     Dialog(Dialog),
     DialogClosed(String),
+    DialogAnswered { id: String, outcome: AnswerOutcome },
+    Notice(SurfaceNotice),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -78,12 +80,136 @@ pub enum DialogKind {
     Alert,
     Confirm,
     Prompt(String),
+    Login(String),
+    Select { choices: Vec<String>, selected: Option<usize> },
+    File { multiple: bool, accept: Vec<String> },
 }
 
 pub struct Answer {
     pub dialog: String,
-    pub accept: bool,
-    pub text: Option<String>,
+    pub value: AnswerValue,
+}
+
+impl Answer {
+    pub fn accept(&self) -> bool {
+        !matches!(self.value, AnswerValue::Cancel)
+    }
+}
+
+pub enum AnswerValue {
+    Cancel,
+    Accept,
+    Text(String),
+    Login { user: String, password: Secret },
+    Choice(usize),
+    Files(Vec<SurfaceFile>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnswerOutcome {
+    Accepted,
+    InvalidParams,
+    Failed,
+}
+
+#[derive(Serialize)]
+pub struct SurfaceFile {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub mime: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modified: Option<u64>,
+    pub data: String,
+}
+
+pub struct Secret(String);
+
+impl Secret {
+    pub fn new(text: String) -> Self {
+        Self(text)
+    }
+
+    pub fn wipe(bytes: &mut [u8]) {
+        for byte in bytes {
+            unsafe { std::ptr::write_volatile(byte, 0) };
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn wipe_string(text: &mut String) {
+        // Include bytes left past the end by deletions.
+        let bytes = unsafe { text.as_mut_vec() };
+        bytes.resize(bytes.capacity(), 0);
+        Self::wipe(bytes);
+        bytes.clear();
+    }
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        Self::wipe_string(&mut self.0);
+    }
+}
+
+pub struct SurfaceNotice {
+    kind: String,
+    reason: Option<String>,
+    name: Option<String>,
+    state: Option<String>,
+}
+
+impl SurfaceNotice {
+    pub fn line(&self, host: &str) -> String {
+        fn clip(text: &str) -> String {
+            let end = text.char_indices().nth(180).map_or(text.len(), |(end, _)| end);
+            let mut line: String = text[..end].chars()
+                .map(|ch| if ch.is_control() { ' ' } else { ch })
+                .collect();
+            if end < text.len() {
+                line.push_str("...");
+            }
+            line
+        }
+
+        match self.kind.as_str() {
+            "download" => {
+                let action = match self.state.as_deref() {
+                    Some("finished") => "Saved",
+                    Some("failed") => "Download failed",
+                    Some("running") => "Downloading",
+                    _ => "Download",
+                };
+                let mut line = format!("{action} on {host}");
+                if let Some(name) = &self.name {
+                    line.push_str(": ");
+                    line.push_str(&clip(name));
+                }
+                if let Some(reason) = &self.reason {
+                    line.push_str(" (");
+                    line.push_str(&clip(reason));
+                    line.push(')');
+                }
+                line
+            }
+            "refused" => match self.reason.as_deref() {
+                Some("menu") => "Host blocked a context menu",
+                Some("select") => "Host blocked a select menu",
+                Some("native upload") => "The page's file picker could not be relayed.",
+                Some("folder upload") => "Folder uploads aren't available on a streamed page.",
+                Some("upload in a frame") => "Uploads from a frame aren't available on a streamed page.",
+                Some("media") => "Host refused the camera or microphone",
+                Some("certificate") => "Host refused a client certificate",
+                Some("app link") => "Host refused an app link",
+                Some("text input") => "Host refused text input",
+                Some(reason) => return format!("Host refused this ({})", clip(reason)),
+                None => "Host refused this",
+            }.into(),
+            kind => format!("Host notice ({})", clip(kind)),
+        }
+    }
 }
 
 /// Run on a background executor. The stream owns this connection until the input closes, the
@@ -343,6 +469,28 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
         params: impl Serialize,
         timeout: Duration,
     ) -> Result<Call> {
+        self.write_request(method, params, timeout, None).await
+    }
+
+    async fn write_request(
+        &mut self,
+        method: &'static str,
+        params: impl Serialize,
+        timeout: Duration,
+        secret_capacity: Option<usize>,
+    ) -> Result<Call> {
+        struct Line {
+            bytes: Vec<u8>,
+            secret: bool,
+        }
+        impl Drop for Line {
+            fn drop(&mut self) {
+                if self.secret {
+                    Secret::wipe(&mut self.bytes);
+                }
+            }
+        }
+
         #[derive(Serialize)]
         struct Request<'a, P> {
             id: &'a str,
@@ -352,15 +500,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
         self.next_id += 1;
         let id = format!("easl-browser-{}", self.next_id);
         let deadline = Instant::now() + timeout;
-        let mut line = serde_json::to_vec(&Request { id: &id, method, params })
+        let mut line = Line {
+            bytes: Vec::with_capacity(secret_capacity.unwrap_or(128)),
+            secret: secret_capacity.is_some(),
+        };
+        serde_json::to_writer(&mut line.bytes, &Request { id: &id, method, params })
             .map_err(TransportError::Json)?;
-        line.push(b'\n');
+        line.bytes.push(b'\n');
         self.writing = true;
         before_deadline(deadline, method, async {
-            self.stream.get_mut().write_all(&line).await.map_err(io_error(method))
+            self.stream.get_mut().write_all(&line.bytes).await.map_err(io_error(method))
         }).await?;
         self.writing = false;
-        Ok(Call { id, method, deadline })
+        Ok(Call { id, method, deadline, dialog: None })
     }
 
     async fn open(
@@ -452,6 +604,7 @@ struct Call {
     id: String,
     method: &'static str,
     deadline: Instant,
+    dialog: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -511,16 +664,7 @@ impl<'a> Message<'a> {
         let data = || envelope.data.ok_or(invalid("missing surface event data"));
         match event {
             "surface.frame" => Ok(Self::Frame(object(data()?)?)),
-            "surface.notice" => {
-                let Ok(notice) = object::<Notice<'_>>(data()?) else {
-                    return Ok(Self::Ignore);
-                };
-                Ok(if matches!(notice.kind.0.as_ref(), "closed" | "dialogClosed") {
-                    Self::Notice(notice)
-                } else {
-                    Self::Ignore
-                })
-            }
+            "surface.notice" => Ok(object(data()?).map_or(Self::Ignore, Self::Notice)),
             "surface.dialog" => Ok(object(data()?).map_or(Self::Ignore, Self::Dialog)),
             "surface.scrollUnhandled" => Ok(object(data()?).map_or(Self::Ignore, Self::ScrollUnhandled)),
             _ => unreachable!(),
@@ -546,6 +690,10 @@ struct Notice<'a> {
     reason: Option<WireString<'a>>,
     #[serde(borrow)]
     dialog: Option<WireString<'a>>,
+    #[serde(borrow)]
+    name: Option<WireString<'a>>,
+    #[serde(borrow)]
+    state: Option<WireString<'a>>,
 }
 
 #[derive(Deserialize)]
@@ -562,6 +710,12 @@ struct WireDialog<'a> {
     message: Option<WireString<'a>>,
     #[serde(borrow)]
     text: Option<WireString<'a>>,
+    #[serde(borrow)]
+    choices: Option<Vec<WireString<'a>>>,
+    selected: Option<i64>,
+    multiple: Option<bool>,
+    #[serde(borrow)]
+    accept: Option<Vec<WireString<'a>>>,
 }
 
 #[derive(Deserialize)]
@@ -777,7 +931,7 @@ struct Session<'a> {
     input_sent: Option<(usize, Option<Sender<String>>)>,
     scroll_gestures: bool,
     controls: Controls<'a>,
-    dialogs: HashSet<String>,
+    dialogs: HashMap<String, bool>,
 }
 
 enum Wake {
@@ -857,8 +1011,15 @@ impl<'a> Session<'a> {
                     result?;
                 }
                 Wake::Input(Some(answer)) => {
-                    if self.retire_dialog(&answer.dialog) {
-                        self.answer(wire, stream, &answer.dialog, answer.accept, answer.text.as_deref()).await?;
+                    match self.dialogs.get(&answer.dialog) {
+                        Some(true) if !self.calls.iter().any(|call| call.dialog.as_deref() == Some(&answer.dialog)) => {
+                            self.answer(wire, stream, answer, true).await?;
+                        }
+                        Some(false) => {
+                            self.retire_dialog(&answer.dialog);
+                            self.answer(wire, stream, answer, false).await?;
+                        }
+                        _ => {}
                     }
                 }
                 Wake::Input(None) if !modal && self.input_sent.is_none() && !input.batch.is_empty() => {
@@ -886,9 +1047,7 @@ impl<'a> Session<'a> {
         method: &'static str,
         params: impl Serialize,
     ) -> Result<()> {
-        // A dialog may block surface.input. Keep a separate budget for answers on the same wire.
-        let answer = method == "surface.answer";
-        if self.calls.iter().filter(|call| (call.method == "surface.answer") == answer).count() == MAX_PENDING {
+        if self.calls.iter().filter(|call| call.method != "surface.answer").count() == MAX_PENDING {
             return Err(invalid("too many unanswered surface requests"));
         }
         self.calls.push(wire.write(method, params, CALL_TIMEOUT).await?);
@@ -908,24 +1067,52 @@ impl<'a> Session<'a> {
         &mut self,
         wire: &mut Wire<impl AsyncRead + AsyncWrite + Unpin>,
         stream: &str,
-        dialog: &str,
-        accept: bool,
-        text: Option<&str>,
+        answer: Answer,
+        report_outcome: bool,
     ) -> Result<()> {
-        #[derive(Serialize)]
+        #[derive(Default, Serialize)]
         struct Params<'a> {
             stream: &'a str,
             dialog: &'a str,
             accept: bool,
             #[serde(skip_serializing_if = "Option::is_none")]
             text: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            user: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            password: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            choice: Option<usize>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            files: Option<&'a [SurfaceFile]>,
         }
-        self.request(wire, "surface.answer", Params { stream, dialog, accept, text: text.filter(|_| accept) }).await
+        if self.calls.iter().filter(|call| call.method == "surface.answer").count() == MAX_PENDING {
+            return Err(invalid("too many unanswered surface requests"));
+        }
+        let mut params = Params { stream, dialog: &answer.dialog, accept: answer.accept(), ..Params::default() };
+        match &answer.value {
+            AnswerValue::Text(text) => params.text = Some(text),
+            AnswerValue::Login { user, password } => {
+                params.user = Some(user);
+                params.password = Some(&password.0);
+            }
+            AnswerValue::Choice(choice) => params.choice = Some(*choice),
+            AnswerValue::Files(files) => params.files = Some(files),
+            AnswerValue::Accept | AnswerValue::Cancel => {}
+        }
+        // Reserve worst-case JSON escaping so a credential-bearing allocation never grows.
+        let secret_capacity = params.password.map(|password| {
+            256 + 6 * (stream.len() + answer.dialog.len() + params.user.unwrap_or_default().len() + password.len())
+        });
+        let mut call = wire.write_request("surface.answer", params, CALL_TIMEOUT, secret_capacity).await?;
+        call.dialog = report_outcome.then_some(answer.dialog);
+        self.calls.push(call);
+        Ok(())
     }
 
-    fn retire_dialog(&mut self, id: &str) -> bool {
-        if !self.dialogs.remove(id) {
-            return false;
+    fn retire_dialog(&mut self, id: &str) {
+        if self.dialogs.remove(id).is_none() {
+            return;
         }
         // The page can hold an input reply while waiting for its dialog to be answered.
         if self.dialogs.is_empty()
@@ -933,7 +1120,24 @@ impl<'a> Session<'a> {
         {
             call.deadline = Instant::now() + CALL_TIMEOUT;
         }
-        true
+    }
+
+    fn answer_result(
+        &mut self,
+        id: Option<String>,
+        result: Result<&RawValue>,
+        output: &'a Sender<Output>,
+    ) -> Result<()> {
+        let Some(id) = id.filter(|id| self.dialogs.contains_key(id)) else { return Ok(()) };
+        let outcome = match result {
+            Ok(_) => AnswerOutcome::Accepted,
+            Err(TransportError::Server { code, .. }) if code == "invalid_params" => AnswerOutcome::InvalidParams,
+            Err(_) => AnswerOutcome::Failed,
+        };
+        if outcome != AnswerOutcome::InvalidParams {
+            self.retire_dialog(&id);
+        }
+        self.controls.push(output, Output::DialogAnswered { id, outcome })
     }
 
     async fn send_input(
@@ -971,10 +1175,11 @@ impl<'a> Session<'a> {
                 let index = self.calls.iter().position(|call| reply.id.0 == call.id)
                     .ok_or(invalid("unexpected surface reply id"))?;
                 let call = self.calls.remove(index);
-                let result = match reply.rpc_result(&call.id) {
-                    Err(TransportError::Server { code, .. }) if call.method == "surface.answer" && code == "not_found" => return Ok(()),
-                    result => result?,
-                };
+                let result = reply.rpc_result(&call.id);
+                if call.method == "surface.answer" {
+                    return self.answer_result(call.dialog, result, output);
+                }
+                let result = result?;
                 if call.method == "surface.input" {
                     #[derive(Deserialize)]
                     struct Accepted { accepted: usize, text: Option<String> }
@@ -998,31 +1203,52 @@ impl<'a> Session<'a> {
                         message: notice.reason.map_or_else(|| "browser stream closed".into(), |reason| reason.0.into_owned()),
                     });
                 }
-                if let Some(id) = notice.dialog.filter(|id| !id.0.is_empty()) {
-                    self.retire_dialog(&id.0);
-                    self.controls.push(output, Output::DialogClosed(id.0.into_owned()))?;
+                if notice.kind.0 == "dialogClosed" {
+                    if let Some(id) = notice.dialog.filter(|id| !id.0.is_empty()) {
+                        self.retire_dialog(&id.0);
+                        self.controls.push(output, Output::DialogClosed(id.0.into_owned()))?;
+                    }
+                } else {
+                    self.controls.push(output, Output::Notice(SurfaceNotice {
+                        kind: notice.kind.0.into_owned(),
+                        reason: notice.reason.map(|reason| reason.0.into_owned()),
+                        name: notice.name.map(|name| name.0.into_owned()),
+                        state: notice.state.map(|state| state.0.into_owned()),
+                    }))?;
                 }
                 Ok(())
             }
             Message::Dialog(dialog) if dialog.stream.0 == stream && !dialog.dialog.0.is_empty() => {
                 let id = dialog.dialog.0.into_owned();
+                if self.dialogs.contains_key(&id) {
+                    return Ok(());
+                }
+                let string = |text: Option<WireString<'_>>| text.map_or_else(String::new, |text| text.0.into_owned());
+                let strings = |items: Option<Vec<WireString<'_>>>| {
+                    items.into_iter().flatten().map(|item| item.0.into_owned()).collect()
+                };
                 let kind = match dialog.kind.0.as_ref() {
                     "alert" => DialogKind::Alert,
                     "confirm" => DialogKind::Confirm,
-                    "prompt" => DialogKind::Prompt(dialog.text.map_or_else(String::new, |text| text.0.into_owned())),
-                    _ => return self.answer(wire, stream, &id, false, None).await,
+                    "prompt" => DialogKind::Prompt(string(dialog.text)),
+                    "login" => DialogKind::Login(string(dialog.text)),
+                    "select" => DialogKind::Select {
+                        choices: strings(dialog.choices),
+                        selected: dialog.selected.and_then(|index| usize::try_from(index).ok()),
+                    },
+                    "file" => DialogKind::File { multiple: dialog.multiple.unwrap_or_default(), accept: strings(dialog.accept) },
+                    _ => return self.answer(wire, stream, Answer { dialog: id, value: AnswerValue::Cancel }, false).await,
                 };
                 if self.dialogs.len() == MAX_CONTROL_QUEUE {
                     return Err(invalid("too many open surface dialogs"));
                 }
-                if self.dialogs.insert(id.clone()) {
-                    self.controls.push(output, Output::Dialog(Dialog {
-                        id,
-                        origin: dialog.origin.0.into_owned(),
-                        message: dialog.message.map_or_else(String::new, |message| message.0.into_owned()),
-                        kind,
-                    }))?;
-                }
+                self.dialogs.insert(id.clone(), matches!(kind, DialogKind::Login(_) | DialogKind::Select { .. } | DialogKind::File { .. }));
+                self.controls.push(output, Output::Dialog(Dialog {
+                    id,
+                    origin: dialog.origin.0.into_owned(),
+                    message: string(dialog.message),
+                    kind,
+                }))?;
                 Ok(())
             }
             Message::ScrollUnhandled(event)

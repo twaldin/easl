@@ -1,6 +1,6 @@
 # Browser tiles
 
-Users browse in native WebKit tiles, automate page controls through the CLI, and interact with a page drawn by another viewer through the relay.
+Users browse in native WebKit tiles, automate page controls through the CLI, and interact with a page drawn by another viewer through the relay. The desktop viewer consumes that stream and handles the page's dialogs and notices.
 
 ## Sub-features
 
@@ -9,6 +9,8 @@ Users browse in native WebKit tiles, automate page controls through the CLI, and
 - `browser-relay` forwards native input from viewer B to a page drawn by viewer A.
 - `browser-gates` distinguishes first visible response from settled sharp assignment.
 - `browser-scroll` uses the separate [native scrolling journey](browser-scroll.md) for oversized-edge reveal, wheel units, phased ownership, and replay limits.
+- `browser-desktop-dialogs` answers streamed alerts, confirms, prompts, logins, select menus, and file pickers without sending dialog input to the page.
+- `browser-desktop-notices` shows download, refusal, and upload notices on the affected tile.
 
 ## How to get to it (user POV)
 
@@ -26,6 +28,17 @@ Preconditions: a guest-local HTTP fixture with unique text, a labelled input, a 
 - Park and restore the browser, then require new page state and native input. A saved card is allowed while parked; the restored live page must not remain a stale picture. Whole-board `view.render` coverage, including unseen browsers assigned to both drawing clients, is a separate contract in `docs/testing.md` and does not replace native relay proof.
 - On a fresh board, place a cold browser far outside the viewport. Confirm preview work is deferred until it approaches the viewport. Separately move a previously live browser out of view and require its departure snapshot, then restore it and require advancing page content. These are distinct deferred-preview cases.
 - For cold first-command admission, configure the fixture to hold its first response headers, then issue a click on a tile with no web view. Require the command to remain pending until release, then click exactly once on the tile URL's document within its existing bound. Use `Tests/BrowserColdResponse/run.py` for native coverage and `scripts/test-browser-cold-response.py` for the app sockets. Keep `BrowserColdCommands` and `BrowserInitialAdmission` unchanged during qualification.
+
+## Desktop viewer on a streamed board
+
+Open a scratch board in the drawing Mac and in `easl-desktop`. Use a page fixture with a button for each dialog kind, a page input, a file input, and a download. Keep the drawing viewer attached and verify that desktop gestures change the same page.
+
+1. Trigger an alert, confirm, and prompt through the desktop tile. Dismiss them by keyboard and by button. Compare the page's actual return values.
+2. Trigger HTTP authentication with disposable credentials. Verify that the password renders as bullets, **Tab** and **Shift+Tab** switch fields, and Copy and Cut do not put the password on the clipboard. Type, paste, and edit both fields. Use **Enter** and **Escape** in separate trials and inspect the fixture's authentication result.
+3. Open a long select menu, then an empty one. Verify the initial selection, arrow and page navigation, **Home**, **End**, click, double-click, and **Enter**. The empty menu allows only cancellation. Confirm the resulting page selection.
+4. Select regular scratch files in the native picker. Test both single and multiple selection. Check the names and bytes on the page. Cancel once, then exceed 8 MiB and check the tile's explanation. In a separate trial, navigate the drawing page while the picker is open. Completing that picker must not upload anything.
+5. Start a download and trigger a refusal. Read the notice on the affected tile without focusing it. Verify that the download names the configured SSH host. Hover and check that the notice remains. Use a page click, key, or directional scroll to clear it in separate trials. Check the dismiss control and close and reopen the stream to rule out a stale notice.
+6. Hold the page's mouse button down when a dialog opens. Move the pointer before and after dismissal without releasing the physical button. The page must receive one release when the modal opens and no further drag until a new press. Repeat with the dialog coming from another streamed tile.
 
 ## Gotchas
 

@@ -9,6 +9,7 @@
 
 use crate::answering::byte_size;
 use crate::palette::{FOCUS_RING, INK, MUTED, SELECTED_TEXT};
+use easl_desktop::browser_surface::Secret;
 use gpui::{
     App, Bounds, ContentMask, Div, ElementId, GlobalElementId, HighlightStyle, Hsla,
     InspectorElementId, Keystroke, LayoutId, Pixels, SharedString, Style, StyledText, TextAlign,
@@ -131,6 +132,27 @@ impl TextInput {
 
     pub fn text(&self) -> &str {
         &self.text
+    }
+
+    pub fn take_secret(&mut self) -> Secret {
+        let text = std::mem::take(&mut self.text);
+        *self = Self::limited(String::new(), self.shape, self.limit);
+        Secret::new(text)
+    }
+
+    pub fn insert_secret(&mut self, at: Option<Kept>, text: &str) -> bool {
+        let range = at.map_or_else(|| self.selection(), |at| at.range);
+        if self.text.len() - range.len() + text.len() > self.limit {
+            return false;
+        }
+        if self.text.capacity() == 0 && !text.is_empty() {
+            self.text.reserve_exact(self.limit);
+        }
+        let caret = range.start + text.len();
+        self.text.replace_range(range.clone(), text);
+        (self.anchor, self.caret) = (caret, caret);
+        self.edited(range.start);
+        true
     }
 
     pub fn len(&self) -> usize {
@@ -1861,6 +1883,15 @@ pub(crate) struct Composition {
     /// a range for it: so it follows the selection as a paste lands under it, and otherwise the
     /// bytes that it replaces.
     selected: bool,
+    secret: bool,
+}
+
+impl Drop for Composition {
+    fn drop(&mut self) {
+        if self.secret {
+            Secret::wipe_string(&mut self.text);
+        }
+    }
 }
 
 /// What the platform committing text does to a field ([`Composition::commit`]).
@@ -1875,6 +1906,21 @@ pub(crate) enum Commit {
 }
 
 impl Composition {
+    pub fn secret() -> Self {
+        let mut composition = Self::default();
+        composition.secret = true;
+        composition
+    }
+
+    pub fn units(&self, input: &TextInput) -> usize {
+        if self.text.is_empty() {
+            return input.text().encode_utf16().count();
+        }
+        input.text()[..self.at.start].encode_utf16().count()
+            + self.text.encode_utf16().count()
+            + input.text()[self.at.end..].encode_utf16().count()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.text.is_empty()
     }
@@ -1906,6 +1952,13 @@ impl Composition {
         }
         let at = &self.at;
         Cow::Owned([&text[..at.start], &self.text, &text[at.end..]].concat())
+    }
+
+    fn with_visible<T>(&self, input: &TextInput, f: impl FnOnce(&str) -> T) -> T {
+        match self.visible(input) {
+            Cow::Owned(text) if self.secret => f(Secret::new(text).as_str()),
+            text => f(&text),
+        }
     }
 
     /// Where what is composed is in [`Self::visible`], in UTF-16 units: none while nothing is.
@@ -1967,7 +2020,7 @@ impl Composition {
             }
             (range, _) => range,
         };
-        let (at, composed, before, over) = match range {
+        let (at, mut composed, before, over) = match range {
             Some(range) => {
                 let (at, composed, before) = self.recompose(input, range, text);
                 // Named over what it composed over what was selected, it still is.
@@ -1996,6 +2049,9 @@ impl Composition {
             && self.selection == selection
             && self.selected == over
         {
+            if self.secret && let Cow::Owned(text) = &mut composed {
+                Secret::wipe_string(text);
+            }
             return false;
         }
         // Widened over more of the field, it still holds on to the bytes it held on to, and to
@@ -2003,8 +2059,14 @@ impl Composition {
         if !(at.start <= self.at.start && self.at.end <= at.end) {
             self.places = None;
         }
+        if self.secret && self.text.capacity() < composed.len() {
+            Secret::wipe_string(&mut self.text);
+        }
         self.text.clear();
         self.text.push_str(&composed);
+        if self.secret && let Cow::Owned(text) = &mut composed {
+            Secret::wipe_string(text);
+        }
         (self.at, self.selection, self.selected) = (at, selection, over);
         true
     }
@@ -2022,7 +2084,7 @@ impl Composition {
         let at = self.field_range(input, range.clone());
         let start = self.at.start;
         let end = start + self.text.len();
-        let bytes = utf16_bytes(&self.visible(input), range);
+        let bytes = self.with_visible(input, |visible| utf16_bytes(visible, range));
         if self.text.is_empty() || bytes.end < start || end < bytes.start {
             return (at, Cow::Borrowed(text), 0);
         }
@@ -2039,7 +2101,13 @@ impl Composition {
     /// field shows as it was. Returns whether what shows changed.
     pub fn unmark(&mut self) -> bool {
         (self.selection, self.places) = (None, None);
-        !std::mem::take(&mut self.text).is_empty()
+        let changed = !self.text.is_empty();
+        if self.secret {
+            Secret::wipe_string(&mut self.text);
+        } else {
+            self.text = String::new();
+        }
+        changed
     }
 
     /// The input method stopped composing, and what it composed stays, as AppKit's `unmarkText`
@@ -2096,14 +2164,18 @@ impl Composition {
         text: &str,
         apply: impl FnOnce(&mut TextInput, Option<Kept>, &str) -> bool,
     ) -> Option<bool> {
-        let Some((target, text)) = self.prepare_commit(input, range, text) else {
+        let Some((target, mut text)) = self.prepare_commit(input, range, text) else {
             return Some(self.unmark());
         };
         let target = target.map(|range| Kept {
             places: if self.covers_mark(&range) { self.places.clone() } else { None },
             range,
         });
-        if !apply(input, target, &text) {
+        let applied = apply(input, target, &text);
+        if self.secret && let Cow::Owned(text) = &mut text {
+            Secret::wipe_string(text);
+        }
+        if !applied {
             return None;
         }
         self.unmark();
@@ -2128,20 +2200,16 @@ impl Composition {
                         composed.start <= range.start && range.end <= composed.end
                     })
                 }));
-        let (target, text) = match (&range, &composed) {
+        let (target, mut text) = match (&range, &composed) {
             (Some(range), Some(composed))
                 if range.start <= composed.end && composed.start <= range.end =>
             {
                 let whole = range.start.min(composed.start)..range.end.max(composed.end);
-                let visible = self.visible(input);
-                let [around, over] =
-                    [whole.clone(), range.clone()].map(|units| utf16_bytes(&visible, units));
-                let text = [
-                    &visible[around.start..over.start],
-                    text,
-                    &visible[over.end..around.end],
-                ]
-                .concat();
+                let text = self.with_visible(input, |visible| {
+                    let [around, over] =
+                        [whole.clone(), range.clone()].map(|units| utf16_bytes(visible, units));
+                    [&visible[around.start..over.start], text, &visible[over.end..around.end]].concat()
+                });
                 let inside = composed.start <= range.start && range.end <= composed.end;
                 let target = (!(self.selected && inside)).then(|| self.field_range(input, whole));
                 (target, Cow::Owned(text))
@@ -2154,6 +2222,9 @@ impl Composition {
         };
         let nothing = target.as_ref().map_or_else(|| input.selection().is_empty(), Range::is_empty);
         if cancel || text.chars().any(char::is_control) || (nothing && text.is_empty()) {
+            if self.secret && let Cow::Owned(text) = &mut text {
+                Secret::wipe_string(text);
+            }
             return None;
         }
         Some((target, text))
@@ -2176,7 +2247,7 @@ impl Composition {
                 place - self.text.len() + at.len()
             }
         };
-        let bytes = utf16_bytes(&self.visible(input), range);
+        let bytes = self.with_visible(input, |visible| utf16_bytes(visible, range));
         snap_range(
             input.text(),
             &(back(bytes.start, at.start)..back(bytes.end, at.end)),
@@ -2225,6 +2296,25 @@ pub(crate) fn render(
     focused: bool,
     placeholder: &str,
 ) -> Div {
+    render_field(input, composing, focused, placeholder, false)
+}
+
+pub(crate) fn render_masked(input: &TextInput, composing: Option<Composing>, focused: bool, placeholder: &str) -> Div {
+    render_field(input, composing, focused, placeholder, true)
+}
+
+pub(crate) fn bullets(count: usize) -> String {
+    "•".repeat(count)
+}
+
+fn render_field(
+    input: &TextInput,
+    composing: Option<Composing>,
+    focused: bool,
+    placeholder: &str,
+    masked: bool,
+) -> Div {
+    let display_len = |text: &str| if masked { text.chars().count() * '•'.len_utf8() } else { text.len() };
     let shown = input.shown();
     let (before, after) = (shown.start > 0, shown.end < input.len());
     let placeholding = input.text.is_empty() && composing.is_none();
@@ -2242,9 +2332,15 @@ pub(crate) fn render(
                         background_color: Some(rgb(SELECTED_TEXT).into()),
                         ..Default::default()
                     };
-                    highlights.push((lit.start - shown.start..lit.end - shown.start, background));
+                    highlights.push((
+                        display_len(&text[..lit.start - shown.start])..display_len(&text[..lit.end - shown.start]),
+                        background,
+                    ));
                 }
-                (text.to_owned(), input.caret - shown.start)
+                (
+                    if masked { bullets(text.chars().count()) } else { text.to_owned() },
+                    display_len(&text[..input.caret - shown.start]),
+                )
             }
             Some(Composing {
                 text: marked,
@@ -2263,11 +2359,23 @@ pub(crate) fn render(
                 let [start, end] = [at.start, at.end].map(|at| {
                     text.floor_char_boundary(at.clamp(shown.start, shown.end) - shown.start)
                 });
-                highlights.push((start..start + marked.len(), underline));
-                (
-                    [&text[..start], marked, &text[end..]].concat(),
-                    start + caret,
-                )
+                let (marked, caret) = if masked {
+                    let start = back(marked, caret, LINE.chars / 2);
+                    let rest = &marked[start..];
+                    let end = rest.char_indices().nth(LINE.chars).map_or(rest.len(), |(end, _)| end);
+                    (&rest[..end], caret - start)
+                } else {
+                    (marked, caret)
+                };
+                let left = display_len(&text[..start]);
+                let marked_len = display_len(marked);
+                highlights.push((left..left + marked_len, underline));
+                let display = if masked {
+                    bullets((left + marked_len + display_len(&text[end..])) / '•'.len_utf8())
+                } else {
+                    [&text[..start], marked, &text[end..]].concat()
+                };
+                (display, left + display_len(&marked[..caret]))
             }
         }
     };

@@ -655,7 +655,7 @@ impl Viewer {
             let (id, row, col, mode, modifiers, remainder) = match route {
                 ScrollRoute::Canvas => return false,
                 ScrollRoute::Browser(wheel) => {
-                    self.browsers.wheel(wheel, event);
+                    self.browsers.scroll(wheel, event, cx);
                     return true;
                 }
                 ScrollRoute::BrowserHandoff { shift } => {
@@ -715,7 +715,7 @@ impl Viewer {
         {
             let started = self.terminals.scroll.as_ref().unwrap().started;
             let mut wheel = self.browsers.begin_wheel(target, event, started);
-            self.browsers.wheel(&mut wheel, event);
+            self.browsers.scroll(&mut wheel, event, cx);
             self.terminals.scroll.as_mut().unwrap().route = Some(ScrollRoute::Browser(wheel));
             return true;
         }

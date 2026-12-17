@@ -19,6 +19,8 @@ mod canvas_edit;
 mod browser_dialog;
 #[path = "browser_tiles.rs"]
 mod browser_tiles;
+#[path = "browser_upload.rs"]
+mod browser_upload;
 #[path = "changes_tiles.rs"]
 mod changes_tiles;
 #[path = "code_tiles.rs"]
@@ -245,7 +247,7 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
                 viewer.answering.blur();
             }
             #[cfg(target_os = "linux")]
-            viewer.follow_keys(|keys| keys.focus(active));
+            viewer.follow_keys(|keys| keys.focus(active), cx);
         });
         let mut viewer = Viewer {
             scene: None,
@@ -650,6 +652,12 @@ fn field(
     placeholder: &'static str,
     cx: &Context<Viewer>,
 ) -> Div {
+    field_frame(true)
+        .child(text_input::render(input, composing, true, placeholder))
+        .child(input_handler(cx))
+}
+
+fn field_frame(focused: bool) -> Div {
     div()
         .h(px(32.))
         .flex_none()
@@ -658,12 +666,10 @@ fn field(
         .items_center()
         .rounded(px(6.))
         .border_1()
-        .border_color(rgb(FOCUS_RING))
+        .border_color(rgb(if focused { FOCUS_RING } else { HAIRLINE }))
         .bg(rgb(TILE))
         .text_size(px(13.))
         .relative()
-        .child(text_input::render(input, composing, true, placeholder))
-        .child(input_handler(cx))
 }
 
 /// The height of a row of a dialog's list.
@@ -1959,6 +1965,7 @@ impl Viewer {
         self.host = Some(host);
         self.link += 1;
         self.answers = Some(answers);
+        self.sync_browser_streams(window, cx);
         // Detached, so that each worker reaches its end, where it reaps any relay it ran.
         cx.background_executor().spawn(worker).detach();
         self.updates = Some(cx.spawn_in(window, async move |this, cx| {
@@ -2026,10 +2033,14 @@ impl Viewer {
                                 Availability::Disconnected(error)
                             }
                             BoardUpdate::BrowserDrawers { board, drawers } => {
-                                if viewer.scene.as_ref().is_some_and(|scene| scene.board == board)
-                                    && viewer.browsers.drawers(drawers, window)
-                                {
-                                    cx.notify();
+                                if viewer.scene.as_ref().is_some_and(|scene| scene.board == board) {
+                                    let (redraw, dialog) = viewer.browsers.drawers(drawers, window);
+                                    if dialog {
+                                        viewer.sync_browser_dialog(window, cx);
+                                    }
+                                    if redraw || dialog {
+                                        cx.notify();
+                                    }
                                 }
                                 return;
                             }
@@ -2049,6 +2060,7 @@ impl Viewer {
                             }
                         };
                         viewer.sync_note_previews();
+                        viewer.sync_browser_streams(window, cx);
                         cx.notify();
                     })
                     .is_err()
@@ -2106,10 +2118,15 @@ impl Viewer {
         self.code.sync(scope, self.generation, scene);
         self.changes.sync(scope, self.generation, scene);
         self.sync_note_previews();
+    }
+
+    fn sync_browser_streams(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let scene = self.scene.as_ref().filter(|scene| {
             matches!(self.availability, Availability::Live) && !scene.closed
         });
-        self.browsers.sync(scene.map(|scene| (self.link, scene.epoch)), window);
+        if self.browsers.sync(scene.map(|scene| (self.link, scene.epoch)), window) {
+            self.sync_browser_dialog(window, cx);
+        }
     }
 
     fn sync_note_previews(&mut self) {
@@ -2516,15 +2533,15 @@ impl Viewer {
     /// Takes the releases that the window's own record of its keys has before its next press or
     /// click, once GPUI has reported a key going up or the modifiers changing, which every release
     /// that GPUI drops is followed by: Space comes up there even when GPUI drops its release.
-    fn settle_keys(&mut self) {
+    fn settle_keys(&mut self, _cx: &mut Context<Self>) {
         #[cfg(target_os = "linux")]
-        self.follow_keys(X11Keys::settle);
+        self.follow_keys(X11Keys::settle, _cx);
     }
 
     /// Follows the window's own record of its keys with `follow`: Space comes up there, as of
     /// what it has taken, even when GPUI drops its release.
     #[cfg(target_os = "linux")]
-    fn follow_keys(&mut self, follow: impl FnOnce(&mut X11Keys) -> Result<(), ConnectionError>) {
+    fn follow_keys(&mut self, follow: impl FnOnce(&mut X11Keys) -> Result<(), ConnectionError>, cx: &mut Context<Self>) {
         let space = self.space_key;
         let up = self.with_keys(|keys| {
             follow(keys)?;
@@ -2534,7 +2551,7 @@ impl Viewer {
         if up == Some(true) {
             self.space_key = None;
             self.space_down = false;
-            self.browser_space_up();
+            self.browser_space_up(cx);
         }
     }
 
@@ -2564,8 +2581,8 @@ impl Viewer {
     /// drag is down for it, though it comes up before GPUI reports the click.
     #[cfg(target_os = "linux")]
     fn follow_clicks(cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let click = cx.listener(|viewer, _: &MouseDownEvent, _, _| {
-            viewer.follow_keys(X11Keys::click);
+        let click = cx.listener(|viewer, _: &MouseDownEvent, _, cx| {
+            viewer.follow_keys(X11Keys::click, cx);
         });
         let scroll = cx.listener(|viewer, _: &gpui::ScrollEvent, _, _| {
             viewer.with_keys(X11Keys::drain);
@@ -3111,7 +3128,7 @@ impl Viewer {
     }
 
     fn release_drag(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.browser_release(event) {
+        if self.browser_release(event, cx) {
             return;
         }
         let at = xy(event.position);
@@ -3179,7 +3196,7 @@ impl Viewer {
     }
 
     fn move_drag(&mut self, event: &gpui::MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.browser_move(event, window) {
+        if self.browser_move(event, window, cx) {
             return;
         }
         if !event.dragging() {
@@ -3427,6 +3444,7 @@ impl Viewer {
                 }
             }
             let mut content = None;
+            let mut notice = None;
             if object.kind == Kind::Browser
                 && let Some(body) = browser_tiles::body(frame, zoom)
                 && viewport.intersects(body)
@@ -3435,6 +3453,7 @@ impl Viewer {
                 if let Some(painted) = self.browsers.paint(object, image_body(frame)) {
                     content = Some(div().absolute().top_0().left_0().size_full().child(painted));
                 }
+                notice = self.browser_notice(object, cx);
             }
             if object.kind == Kind::Code
                 && let Some(layout) = CodeLayout::new(object, frame, zoom)
@@ -3470,10 +3489,11 @@ impl Viewer {
                 drawn(object, frame, zoom, is_selected, live_path.as_deref())
             } else {
                 card(object, frame, zoom, is_selected, browser_typing && is_selected, terminal, art, content)
+                    .children(notice)
             };
             children.push(tile.into_any_element());
         }
-        self.browsers.visible(&board.board, &browsers, window, cx);
+        let browser_dialog = self.browsers.visible(&board.board, &browsers, window, cx);
         for (object, tier) in previews.into_iter().rev() {
             if !self.images.start(board, object, tier, window, cx) {
                 break;
@@ -3556,6 +3576,9 @@ impl Viewer {
                 short_line(object.title()),
                 object.id
             );
+        }
+        if browser_dialog {
+            self.sync_browser_dialog(window, cx);
         }
         (scene, status)
     }
@@ -3728,6 +3751,7 @@ impl Render for Viewer {
         let scale = window.scale_factor();
         self.sync_terminals(viewport, window, cx);
         self.sync_previews(window);
+        self.sync_browser_streams(window, cx);
         let ink = match &self.scene {
             Some(scene) => {
                 let shown = self.ink.show(
@@ -3811,16 +3835,16 @@ impl Render for Viewer {
             .track_focus(&self.keyboard)
             .on_action(cx.listener(Self::toggle_zoom_limit))
             .on_key_down(cx.listener(Self::key_down))
-            .on_key_up(cx.listener(|viewer, event: &gpui::KeyUpEvent, window, _| {
-                viewer.browser_key_up(&event.keystroke, window);
+            .on_key_up(cx.listener(|viewer, event: &gpui::KeyUpEvent, window, cx| {
+                viewer.browser_key_up(&event.keystroke, window, cx);
                 viewer.answering.key_up(&event.keystroke);
                 if event.keystroke.key == "space" {
                     viewer.space_down = false;
                 }
-                viewer.settle_keys();
+                viewer.settle_keys(cx);
             }))
             .on_modifiers_changed(cx.listener(|viewer, event: &gpui::ModifiersChangedEvent, _, cx| {
-                viewer.settle_keys();
+                viewer.settle_keys(cx);
                 if !event.modifiers.secondary(cx) {
                     viewer.zoom_scroll = 0.;
                 }
