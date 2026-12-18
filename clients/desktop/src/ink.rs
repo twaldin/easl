@@ -348,6 +348,11 @@ impl Progress {
     }
 }
 
+pub(crate) struct InkScene<'a> {
+    pub objects: &'a [BoardObject],
+    pub generation: u64,
+}
+
 /// The tiles a board's ink is drawn in, of images of type `I`.
 pub(crate) struct InkTiles<I> {
     /// The scene, by its generation, and the zoom the layers and tiles are for.
@@ -386,8 +391,7 @@ impl<I: Clone> InkTiles<I> {
     /// pan past layers off screen little more for each of them.
     pub(crate) fn show(
         &mut self,
-        objects: &[BoardObject],
-        generation: u64,
+        InkScene { objects, generation }: InkScene<'_>,
         camera: Camera,
         viewport: Frame,
         scale: f32,
@@ -797,8 +801,10 @@ mod tests {
         )]);
         let mut sizes = Vec::new();
         let shown = InkTiles::default().show(
-            &scene.objects,
-            1,
+            InkScene {
+                objects: &scene.objects,
+                generation: 1,
+            },
             camera(1., [-50_000., 0.]),
             VIEWPORT,
             2.,
@@ -821,8 +827,10 @@ mod tests {
         loop {
             let mut count = 0;
             let shown = tiles.show(
-                &waves.objects,
-                1,
+                InkScene {
+                    objects: &waves.objects,
+                    generation: 1,
+                },
                 camera,
                 VIEWPORT,
                 2.,
@@ -849,8 +857,10 @@ mod tests {
         );
         // Once all of it shows, a frame makes none, and asks for no frame after it.
         let shown = tiles.show(
-            &waves.objects,
-            1,
+            InkScene {
+                objects: &waves.objects,
+                generation: 1,
+            },
             camera,
             VIEWPORT,
             2.,
@@ -873,8 +883,10 @@ mod tests {
         let mut show = |camera, scale, generation| {
             let (mut made, mut freed) = (0, 0);
             let shown = tiles.show(
-                &waves.objects,
-                generation,
+                InkScene {
+                    objects: &waves.objects,
+                    generation,
+                },
                 camera,
                 viewport,
                 scale,
@@ -980,8 +992,10 @@ mod tests {
             let mut tiles = InkTiles::default();
             loop {
                 let shown = tiles.show(
-                    &scene.objects,
-                    1,
+                    InkScene {
+                        objects: &scene.objects,
+                        generation: 1,
+                    },
                     camera(zoom, [80., 46.]),
                     VIEWPORT,
                     2.,
@@ -1042,8 +1056,10 @@ mod tests {
             let (mut made, mut freed) = (0, 0);
             for _ in 0..200 {
                 let shown = tiles.show(
-                    &waves.objects,
-                    1,
+                    InkScene {
+                        objects: &waves.objects,
+                        generation: 1,
+                    },
                     camera,
                     VIEWPORT,
                     2.,
@@ -1103,8 +1119,10 @@ mod tests {
         let mut images: Vec<Vec<u8>> = Vec::new();
         for (offset, columns) in [(480., [450..462, 0..0]), (416., [450..462, 497..507])] {
             let shown = tiles.show(
-                &scene.objects,
-                1,
+                InkScene {
+                    objects: &scene.objects,
+                    generation: 1,
+                },
                 camera(1., [offset, 286.]),
                 VIEWPORT,
                 1.,
@@ -1172,7 +1190,17 @@ mod tests {
         let mut tiles = InkTiles::default();
         let mut show = |[x, y]: [f64; 2]| {
             let at = camera(1., [-x, -y]);
-            tiles.show(&board.objects, 1, at, viewport, 2., |_| (), |()| {})
+            tiles.show(
+                InkScene {
+                    objects: &board.objects,
+                    generation: 1,
+                },
+                at,
+                viewport,
+                2.,
+                |_| (),
+                |()| {},
+            )
         };
         // The first frame lays the layers out. Then each of 32 pans of 256 px shows no ink, and
         // finds that each layer reaches none of the view's tiles without a grid of them: none in
@@ -1230,8 +1258,10 @@ mod tests {
             let mut frames = 0;
             let shown = loop {
                 let shown = tiles.show(
-                    &dense.objects,
-                    1,
+                    InkScene {
+                        objects: &dense.objects,
+                        generation: 1,
+                    },
                     camera(1., offset),
                     VIEWPORT,
                     scale,
