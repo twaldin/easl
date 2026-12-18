@@ -4213,8 +4213,10 @@ impl Render for Viewer {
         let ink = match &self.scene {
             Some(scene) => {
                 let shown = self.ink.show(
-                    &scene.objects,
-                    self.generation,
+                    ink::InkScene {
+                        objects: &scene.objects,
+                        generation: self.generation,
+                    },
                     self.camera,
                     viewport,
                     scale,
