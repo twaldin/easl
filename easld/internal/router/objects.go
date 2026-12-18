@@ -3,6 +3,7 @@ package router
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"math"
 	"path/filepath"
@@ -17,6 +18,7 @@ import (
 	"github.com/twaldin/easl/easld/internal/measure"
 	"github.com/twaldin/easl/easld/internal/mention"
 	"github.com/twaldin/easl/easld/internal/model"
+	"github.com/twaldin/easl/easld/internal/question"
 	"github.com/twaldin/easl/easld/internal/route"
 	"github.com/twaldin/easl/easld/internal/store"
 	"github.com/twaldin/easl/easld/internal/swiftjson"
@@ -105,6 +107,18 @@ func (r *Router) write(rid any, method string, p map[string]any, from Conn) (any
 			}
 		}
 	}
+	if !upsert && method == "object.create" {
+		if paths := questionImagePaths(params); len(paths) > 0 {
+			b, err := r.boardOf(params)
+			if err != nil {
+				return nil, err
+			}
+			pinned := copyParams(params)
+			pinned["board"] = b.ID()
+			pinned["opening"] = b.Opening()
+			return questionImagePrep{id: rid, method: method, params: pinned, from: from, root: b.Root(), paths: paths, size: size}, nil
+		}
+	}
 	fitted, err := r.fitted(method, params, size)
 	if err != nil {
 		return nil, err
@@ -113,20 +127,106 @@ func (r *Router) write(rid any, method string, p map[string]any, from Conn) (any
 	if err != nil {
 		return nil, err
 	}
-	return r.sent(rid, method, fitted, from, func(result map[string]any) map[string]any {
+	writeParams := fitted
+	finish := func(result map[string]any) map[string]any {
 		if moved {
 			result["placement"] = "moved"
 		}
 		if size != nil || covered != nil {
-			result = r.withOverlaps(params, result, covered)
+			result = r.withOverlaps(writeParams, result, covered)
 		}
 		if upsert {
 			result["created"] = method == "object.create"
 		}
 		// On the board the write went to, which an upsert's params name once it resolved them.
-		r.reanchorCode(params, asMap(result["object"])["id"])
+		r.reanchorCode(writeParams, asMap(result["object"])["id"])
 		return withApproximate(result, size)
+	}
+	return r.sent(rid, method, fitted, from, finish)
+}
+
+type questionImagePrep struct {
+	id     any
+	method string
+	params map[string]any
+	from   Conn
+	root   string
+	paths  []string
+	size   *fit
+}
+
+func questionImagePaths(params map[string]any) []string {
+	if params["type"] != string(model.Question) {
+		return nil
+	}
+	var paths []string
+	for _, context := range question.Read(asMap(params["props"])).Context {
+		if context.Kind != "path" || context.Lines != nil || !measure.ImageContextPath(context.Value) {
+			continue
+		}
+		paths = append(paths, context.Value)
+	}
+	return paths
+}
+
+func imagePathWarning(path string) string {
+	return fmt.Sprintf("%q: image path refused by host. If the image is outside the board root, copy it into that folder on the host and use the copy's absolute path.", path)
+}
+
+var classifyQuestionImages = refusedImageWarnings
+
+func refusedImageWarnings(root string, paths []string) []string {
+	var warnings []string
+	for _, path := range paths {
+		if measure.BoardImagePathRefused(root, path) {
+			warnings = append(warnings, imagePathWarning(path))
+		}
+	}
+	return warnings
+}
+
+func appendImageWarnings(result map[string]any, warnings []string) map[string]any {
+	if len(warnings) == 0 {
+		return result
+	}
+	list, _ := result["warnings"].([]any)
+	for _, warning := range warnings {
+		list = append(list, warning)
+	}
+	result["warnings"] = list
+	return result
+}
+
+func (r *Router) commitQuestionImages(prep questionImagePrep, warnings []string) (any, uint64, uint64) {
+	r.reg.Mu.Lock()
+	defer r.reg.Mu.Unlock()
+	before := r.queuedSessions()
+	fitted, err := r.fitted(prep.method, prep.params, prep.size)
+	if err != nil {
+		return failureReply(prep.id, err), before, r.queuedSessions()
+	}
+	params, moved, err := r.separateIf(prep.method, prep.params, fitted, false, prep.size)
+	if err != nil {
+		return failureReply(prep.id, err), before, r.queuedSessions()
+	}
+	result, err := r.sent(prep.id, prep.method, params, prep.from, func(result map[string]any) map[string]any {
+		if moved {
+			result["placement"] = "moved"
+		}
+		if prep.size != nil {
+			result = r.withOverlaps(params, result, nil)
+		}
+		r.reanchorCode(params, asMap(result["object"])["id"])
+		return appendImageWarnings(withApproximate(result, prep.size), warnings)
 	})
+	after := r.queuedSessions()
+	if err != nil {
+		return failureReply(prep.id, err), before, after
+	}
+	if nf, bad := nonFinite(result); bad {
+		return errorReply(prep.id, &Failure{api.CodeInvalidParams, nf.Debug()}), before, after
+	}
+	return okReply(prep.id, result), before, after
 }
 
 // sent runs method, an object.create or object.update with params, and finish, what the result

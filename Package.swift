@@ -54,7 +54,7 @@ let package = Package(
         .package(url: "https://github.com/mgriebling/SwiftMath.git", exact: "1.7.3"),
         // Syntax trees for code tiles. Grammar versions are the newest whose manifests depend on
         // ChimeHQ/SwiftTreeSitter, so the graph holds a single SwiftTreeSitter.
-        .package(url: "https://github.com/ChimeHQ/SwiftTreeSitter", exact: "0.25.0"),
+        .package(url: "https://github.com/ChimeHQ/SwiftTreeSitter", exact: "0.10.0"),
         .package(url: "https://github.com/alex-pinkus/tree-sitter-swift", exact: "0.7.3-with-generated-files"),
         .package(url: "https://github.com/tree-sitter/tree-sitter-typescript", exact: "0.23.2"),
         .package(url: "https://github.com/tree-sitter/tree-sitter-javascript", exact: "0.23.1"),

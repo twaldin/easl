@@ -10,7 +10,7 @@ Swift packages linked into easl, pinned in `Package.swift` / `Package.resolved`;
 | [swift-markdown](https://github.com/swiftlang/swift-markdown) | 0.9.0 | Apache-2.0 | (c) 2021 Apple Inc. and the Swift project authors |
 | [SwiftMath](https://github.com/mgriebling/SwiftMath) | 1.7.3 | MIT; math fonts: SIL OFL 1.1, except Latin Modern Math and TeX Gyre Termes Math under the GUST Font License (LPPL-1.3c-or-later) | (c) 2023 Computer Inspirations |
 | [swift-cmark](https://github.com/swiftlang/swift-cmark) (cmark-gfm) | 0.9.0 | BSD-2-Clause, with parts under MIT (see its COPYING below) | (c) 2014 John MacFarlane |
-| [SwiftTreeSitter](https://github.com/ChimeHQ/SwiftTreeSitter) | 0.25.0 | BSD-3-Clause | (c) 2021, Chime |
+| [SwiftTreeSitter](https://github.com/ChimeHQ/SwiftTreeSitter) | 0.10.0 | BSD-3-Clause | (c) 2021, Chime |
 | [tree-sitter](https://github.com/tree-sitter/tree-sitter) | 0.25.10 | MIT | (c) 2018-2024 Max Brunsfeld |
 | [tree-sitter-swift](https://github.com/alex-pinkus/tree-sitter-swift) | 0.7.3-with-generated-files | MIT | (c) 2021 alex-pinkus |
 | [tree-sitter-typescript](https://github.com/tree-sitter/tree-sitter-typescript) | 0.23.2 | MIT | (c) 2017 Max Brunsfeld |

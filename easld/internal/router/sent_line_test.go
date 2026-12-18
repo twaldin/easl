@@ -239,6 +239,61 @@ func TestACodeTilesAnchorWriteBackIsMeasuredWithItsWrite(t *testing.T) {
 	}
 }
 
+// A question whose image paths the host refuses carries those warnings in the create reply.
+// The warnings are measured with the write: a reply that fits without them and not with them
+// is refused, and the question is not posted.
+func TestRefusedImageWarningsAreMeasuredBeforeTheQuestionIsPosted(t *testing.T) {
+	f := newFixture(t)
+	twin := f.twin(nil)
+	ask := func(board string) map[string]any {
+		return map[string]any{
+			"board": board,
+			"type":  "question",
+			"frame": map[string]any{"x": 10.0, "y": 20.0, "w": 460.0, "h": 294.0},
+			"props": questionProps(map[string]any{"context": []any{
+				map[string]any{"path": "../outside-a.png"},
+				map[string]any{"path": "../outside-b.png"},
+			}}),
+		}
+	}
+	full, measured := f.line("object.create", ask(twin))
+	if measured["ok"] != true {
+		t.Fatalf("twin create: %v", measured["error"])
+	}
+	result := measured["result"].(map[string]any)
+	if warnings, _ := result["warnings"].([]any); len(warnings) != 2 {
+		t.Fatalf("twin warnings %v", result["warnings"])
+	}
+	bare := map[string]any{}
+	for k, v := range result {
+		if k != "warnings" {
+			bare[k] = v
+		}
+	}
+	if unwarned := lineLen(okReply(replyID, bare)); unwarned > full-1 {
+		t.Fatalf("unwarned reply is %d bytes, not under the warned %d-byte line", unwarned, full)
+	}
+	board := f.board.ID()
+	revision := f.board.Revision()
+	events := &conn{}
+	f.on(events, "events.subscribe", map[string]any{"board": board, "events": []any{"object.created"}})
+	heard := len(events.messages())
+	f.limited(board, full-1)
+	_, refused := f.line("object.create", ask(board))
+	requireTooLarge(t, refused, "reply")
+	if f.board.Revision() != revision || len(f.board.Objects()) != 0 {
+		t.Fatalf("refused create left revision %d and %d objects", f.board.Revision(), len(f.board.Objects()))
+	}
+	if got := events.messages(); len(got) != heard {
+		t.Fatalf("refused create was heard: %v", got[heard:])
+	}
+	f.limited(board, full)
+	n, reply := f.line("object.create", ask(board))
+	if reply["ok"] != true || n != full {
+		t.Fatalf("exact-limit create answered %v in %d bytes, want the %d-byte reply", reply["error"], n, full)
+	}
+}
+
 // The review of the answer path moved a group's member without growing it, on a board at what
 // board.get can send: the group re-fit around it, and grew board.get past it. A move is measured
 // with the re-fit it makes, and refused, leaving both where they were.

@@ -297,6 +297,14 @@ func (r *Router) HandleConn(req any, c Conn) any {
 	if read, ok := reply.(changesPreviewRead); ok {
 		return r.replyChangesPreview(c, read)
 	}
+	if prep, ok := reply.(questionImagePrep); ok {
+		warnings := classifyQuestionImages(prep.root, prep.paths)
+		var wroteBefore, wroteAfter uint64
+		reply, wroteBefore, wroteAfter = r.commitQuestionImages(prep, warnings)
+		if wroteAfter != wroteBefore && !measuredRead(req) {
+			r.waitSessions(wroteAfter)
+		}
+	}
 	return reply
 }
 
@@ -350,6 +358,9 @@ func (r *Router) handle(req any, c Conn, blankFrom bool) any {
 	if read, ok := result.(changesPreviewRead); ok {
 		read.requestID = id
 		return read
+	}
+	if prep, ok := result.(questionImagePrep); ok {
+		return prep
 	}
 	// Swift encodes every result with JSONEncoder (JSONValue.encode), which throws on NaN and
 	// infinities; the change is made, the reply is that error.
