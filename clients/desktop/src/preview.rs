@@ -34,6 +34,8 @@ const CODE_COLUMNS: usize = 512;
 const MAX_CODE_REPLY: usize = CODE_WINDOW * CODE_COLUMNS * 6 + 16 * 1024;
 // The daemon scans at most 1 MiB of diff output, one byte per empty line at least.
 const MAX_DIFF_LINES: usize = 1024 * 1024;
+// The targets carry unshortened paths, from headers within the same 1 MiB scan.
+const MAX_CHANGES_REPLY: usize = MAX_CODE_REPLY + 6 * MAX_DIFF_LINES;
 // The daemon only sends a PNG smaller than its 4 MiB source limit.
 const MAX_PNG: usize = 4 * 1024 * 1024;
 const MAX_BASE64: usize = MAX_PNG.div_ceil(3) * 4;
@@ -389,6 +391,7 @@ pub struct CodePreview {
     pub highlight: Option<(usize, usize)>,
     pub binary: bool,
     pub truncated: bool,
+    pub changes: Option<Arc<DiffNavigation>>,
 }
 
 pub async fn code_preview(
@@ -463,6 +466,7 @@ impl CodeReply {
             highlight,
             binary: self.binary,
             truncated: self.truncated,
+            changes: None,
         })
     }
 }
@@ -486,6 +490,37 @@ struct ChangesReply {
     offset: usize,
     lines: Vec<String>,
     truncated: bool,
+    worktree: Option<String>,
+    #[serde(default)]
+    targets: Vec<DiffFileTargets>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DiffFileTargets {
+    path: String,
+    first_row: usize,
+    line_numbers: Vec<usize>,
+    missing: bool,
+}
+
+pub struct DiffNavigation {
+    worktree: String,
+    targets: Vec<DiffFileTargets>,
+}
+
+impl DiffNavigation {
+    pub fn worktree(&self) -> &str {
+        &self.worktree
+    }
+
+    /// Row relative to this preview, not the whole diff. A missing file has no line to open.
+    pub fn target(&self, row: usize) -> Option<(&str, Option<usize>)> {
+        let index = self.targets.partition_point(|file| file.first_row <= row).checked_sub(1)?;
+        let file = &self.targets[index];
+        let line = *file.line_numbers.get(row - file.first_row)?;
+        (line != 0).then_some((file.path.as_str(), (!file.missing).then_some(line)))
+    }
 }
 
 /// A window of a changes tile's unified diff, read on a separate preview connection. It comes
@@ -506,7 +541,7 @@ pub async fn changes_preview(
     let line = fetch(
         link,
         "changes.preview",
-        MAX_CODE_REPLY,
+        MAX_CHANGES_REPLY,
         serde_json::json!({
             "id": CHANGES_ID, "method": "changes.preview", "params": {
                 "board": board, "opening": opening, "id": id, "rev": rev,
@@ -540,6 +575,32 @@ impl ChangesReply {
         {
             return Err(PreviewError::Invalid("invalid changes preview window"));
         }
+        let changes = match (self.worktree, self.targets.is_empty()) {
+            (None, true) => None,
+            (Some(worktree), false) if !worktree.is_empty() && !worktree.contains('\0') => {
+                let mut end = 0;
+                for file in &self.targets {
+                    if file.first_row < end
+                        || file.path.is_empty()
+                        || file.path.starts_with('/')
+                        || file.path.contains(['\0', '\n', '\r'])
+                        || file.path.split('/').any(|part| part == "..")
+                        || file.line_numbers.is_empty()
+                        || file.line_numbers.len() > self.lines.len().saturating_sub(file.first_row)
+                    {
+                        return Err(PreviewError::Invalid("invalid changes preview file span"));
+                    }
+                    end = file.first_row + file.line_numbers.len();
+                    for (line, text) in file.line_numbers.iter().zip(&self.lines[file.first_row..end]) {
+                        if *line > 0 && !text.starts_with([' ', '+', '-']) {
+                            return Err(PreviewError::Invalid("invalid changes preview target"));
+                        }
+                    }
+                }
+                Some(Arc::new(DiffNavigation { worktree, targets: self.targets }))
+            }
+            _ => return Err(PreviewError::Invalid("invalid changes preview worktree")),
+        };
         let mut lines = Vec::with_capacity(self.lines.len());
         for line in self.lines {
             if line.chars().count() > CODE_COLUMNS || line.contains(['\0', '\n']) {
@@ -563,6 +624,7 @@ impl ChangesReply {
             highlight: None,
             binary: false,
             truncated: self.truncated,
+            changes,
         })
     }
 }
@@ -825,6 +887,31 @@ mod tests {
             "lines":["+\u0000"],"truncated":false}"#;
         let nul = parse_object::<ChangesReply>(nul).unwrap();
         assert!(nul.prepare("obj_c", "test", 2, 0).is_err());
+    }
+
+    #[test]
+    fn a_mid_hunk_window_keeps_targets_separate_from_headers_and_missing_files() {
+        let wire = br#"{"id":"obj_c","opening":"test","rev":2,"totalLines":306,"offset":300,
+            "lines":["--- a/source","+++ /dev/null"," context","@@ -30 +30 @@","+next","-deleted"],
+            "truncated":false,"worktree":"/linked worktree","targets":[
+              {"path":"sub/name.txt","firstRow":0,"lineNumbers":[22,22,23,0,30],"missing":false},
+              {"path":"deleted.txt","firstRow":5,"lineNumbers":[1],"missing":true}]}"#;
+        let reply = || parse_object::<ChangesReply>(wire).unwrap();
+        let preview = reply().prepare("obj_c", "test", 2, 300).unwrap();
+        let nav = preview.changes.unwrap();
+        assert_eq!(nav.worktree(), "/linked worktree");
+        assert_eq!(nav.target(0), Some(("sub/name.txt", Some(22))));
+        assert_eq!(nav.target(2), Some(("sub/name.txt", Some(23))));
+        assert_eq!(nav.target(3), None);
+        assert_eq!(nav.target(4), Some(("sub/name.txt", Some(30))));
+        assert_eq!(nav.target(5), Some(("deleted.txt", None)));
+
+        let mut overlap = reply();
+        overlap.targets[1].first_row = 4;
+        assert!(overlap.prepare("obj_c", "test", 2, 300).is_err());
+        let mut header_target = reply();
+        header_target.targets[0].line_numbers[3] = 24;
+        assert!(header_target.prepare("obj_c", "test", 2, 300).is_err());
     }
 
     fn encoded(width: u32, data: &[u8]) -> Vec<u8> {

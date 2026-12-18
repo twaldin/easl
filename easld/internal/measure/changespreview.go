@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -47,7 +48,22 @@ func ReadChangesPreview(ctx context.Context, props map[string]any, boardRoot str
 	}
 	window.view.Offset = min(offset, max(0, window.view.TotalLines-1))
 	if window.view.TotalLines != 0 && len(window.view.Lines) == 0 {
-		window.appendLine(window.last)
+		window.appendLine(window.last, window.lastPath, window.lastLine)
+	}
+	if len(window.view.Targets) != 0 {
+		window.view.Worktree = new(window.root)
+		tree, _ := os.OpenRoot(window.root)
+		if tree != nil {
+			defer tree.Close()
+		}
+		for i := range window.view.Targets {
+			target := &window.view.Targets[i]
+			target.Missing = true
+			if tree != nil {
+				info, err := tree.Lstat(target.Path)
+				target.Missing = err != nil || !info.Mode().IsRegular()
+			}
+		}
 	}
 	return window.view, nil
 }
@@ -140,6 +156,7 @@ func (g *changesGit) read(props map[string]any, boardRoot string, window *change
 		}
 	}
 	w.Toplevel = RealPath(w.Toplevel)
+	window.root = w.Toplevel
 	specs, err := changesPathspecs(props["paths"], dir, w.Toplevel)
 	if err != nil {
 		return err
@@ -191,7 +208,7 @@ func (g *changesGit) read(props map[string]any, boardRoot string, window *change
 			baseSHA = strings.TrimSpace(string(out))
 		}
 	}
-	args := []string{"-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false", "-c", "diff.relative=false"}
+	args := []string{"-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false", "-c", "diff.relative=false", "-c", "diff.suppressBlankEmpty=false"}
 	if headSHA == "" {
 		// Working-tree diffs can run configured clean/process filters even with --no-textconv.
 		keys, err := g.run(w, []int{0, 1}, "config", "--null", "--name-only", "--get-regexp", `^filter\..*\.(clean|process|required)$`)
@@ -213,6 +230,8 @@ func (g *changesGit) read(props map[string]any, boardRoot string, window *change
 		}
 	}
 	args = append(args, "diff", "--no-ext-diff", "--no-textconv", "--color=never", "--no-relative", "-M", "-U3", "--src-prefix=a/", "--dst-prefix=b/", "--submodule=short", "--ignore-submodules=dirty")
+	// Navigation uses the standard unified diff markers even with user-configured indicators.
+	args = append(args, "--output-indicator-new=+", "--output-indicator-old=-", "--output-indicator-context= ")
 	diff := append(args, baseSHA)
 	if headSHA != "" {
 		diff = append(diff, headSHA)
@@ -328,10 +347,94 @@ func changesPathspecs(raw any, dir, top string) ([]string, error) {
 type changesWindow struct {
 	view          api.ChangesPreview
 	offset, limit int
+	root          string
 	last          []byte
+	lastPath      string
+	lastLine      int
+}
+
+type changesPatch struct {
+	oldPath, newPath string
+	deleted          bool
+	oldLeft, newLeft int
+	next, end        int
+}
+
+// Read the unshortened patch. A content row can look exactly like a file header.
+func (p *changesPatch) advance(raw []byte) int {
+	if p.oldLeft > 0 || p.newLeft > 0 {
+		if len(raw) == 0 {
+			return 0
+		}
+		switch raw[0] {
+		case '-':
+			p.oldLeft--
+			return max(1, min(p.next, p.end))
+		case '+', ' ':
+			if raw[0] == ' ' {
+				p.oldLeft--
+			}
+			line := p.next
+			p.next++
+			p.newLeft--
+			return line
+		case '\\':
+			return 0 // Git's no-newline marker consumes neither side.
+		}
+	}
+	switch {
+	case bytes.HasPrefix(raw, []byte("diff --git ")):
+		*p = changesPatch{}
+	case bytes.HasPrefix(raw, []byte("--- ")):
+		p.oldPath = changesHeaderPath(raw[4:], "a/")
+	case bytes.HasPrefix(raw, []byte("+++ ")):
+		p.deleted = bytes.Equal(raw[4:], []byte("/dev/null"))
+		p.newPath = changesHeaderPath(raw[4:], "b/")
+	case bytes.HasPrefix(raw, []byte("@@ ")):
+		// @@ -start[,count] +start[,count] @@ optional heading
+		old, rest, _ := bytes.Cut(raw[3:], []byte{' '})
+		right, _, _ := bytes.Cut(rest, []byte{' '})
+		_, p.oldLeft = changesHunkRange(old, '-')
+		p.next, p.newLeft = changesHunkRange(right, '+')
+		p.end = p.next + p.newLeft - 1
+	}
+	return 0
+}
+
+func changesHunkRange(raw []byte, sign byte) (start, count int) {
+	if len(raw) < 2 || raw[0] != sign {
+		return 0, 0
+	}
+	first, length, explicit := bytes.Cut(raw[1:], []byte{','})
+	start, _ = strconv.Atoi(string(first))
+	if !explicit {
+		return start, 1
+	}
+	count, _ = strconv.Atoi(string(length))
+	return start, count
+}
+
+func changesHeaderPath(raw []byte, prefix string) string {
+	text := string(bytes.TrimSuffix(raw, []byte{'\t'}))
+	if strings.HasPrefix(text, `"`) {
+		text, _ = strconv.Unquote(text)
+	}
+	name, ok := strings.CutPrefix(text, prefix)
+	if !ok || !utf8.ValidString(name) || refusedInput(name) || !filepath.IsLocal(name) {
+		return ""
+	}
+	return filepath.Clean(name)
+}
+
+func (p *changesPatch) path() string {
+	if p.deleted {
+		return p.oldPath
+	}
+	return p.newPath
 }
 
 func (w *changesWindow) add(data []byte) {
+	var patch changesPatch
 	for len(data) != 0 {
 		if w.view.TotalLines == ChangesPreviewLineLimit {
 			w.view.Truncated = true
@@ -342,18 +445,31 @@ func (w *changesWindow) add(data []byte) {
 		if newline {
 			raw = bytes.TrimSuffix(raw, []byte{'\r'})
 		}
-		switch {
-		case w.view.TotalLines < w.offset:
-			w.last = raw
-		case len(w.view.Lines) < w.limit:
-			w.appendLine(raw)
-			w.last = nil
+		if len(w.view.Lines) < w.limit {
+			line := patch.advance(raw)
+			if w.view.TotalLines < w.offset {
+				w.last, w.lastPath, w.lastLine = raw, patch.path(), line
+			} else {
+				w.appendLine(raw, patch.path(), line)
+				w.last = nil
+			}
 		}
 		w.view.TotalLines++
 	}
 }
 
-func (w *changesWindow) appendLine(raw []byte) {
+func (w *changesWindow) appendLine(raw []byte, path string, line int) {
+	if path != "" && line > 0 {
+		row := len(w.view.Lines)
+		targets := w.view.Targets
+		if len(targets) == 0 || targets[len(targets)-1].Path != path {
+			targets = append(targets, api.ChangesFileTargets{Path: path, FirstRow: row})
+			w.view.Targets = targets
+		}
+		target := &targets[len(targets)-1]
+		target.LineNumbers = append(target.LineNumbers, make([]int, row-target.FirstRow-len(target.LineNumbers))...)
+		target.LineNumbers = append(target.LineNumbers, line)
+	}
 	scan := min(len(raw), codePreviewRuneLimit*utf8.UTFMax)
 	text := DecodeUTF8(raw[:scan])
 	end, cut := previewRuneLimit(text)

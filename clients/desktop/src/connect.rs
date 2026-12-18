@@ -23,7 +23,7 @@ const DEFAULT_SSH_SOCKET: &str = "~/.local/state/easl/easl.sock";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-enum HostKey {
+pub(super) enum HostKey {
     Local {
         socket: PathBuf,
     },
@@ -82,13 +82,10 @@ fn absolute(var: &str) -> Option<PathBuf> {
         .filter(|p| p.is_absolute())
 }
 
-fn config_path(no_recent: bool) -> Option<PathBuf> {
-    if no_recent {
-        return None;
-    }
+pub(super) fn config_dir() -> Option<PathBuf> {
     if let Some(dir) = env::var_os("EASL_DESKTOP_CONFIG_DIR") {
         let dir = PathBuf::from(dir);
-        return dir.is_absolute().then(|| dir.join("recent.json"));
+        return dir.is_absolute().then_some(dir);
     }
     #[cfg(target_os = "windows")]
     let dir = absolute("APPDATA")?.join("EaslDesktop");
@@ -98,7 +95,7 @@ fn config_path(no_recent: bool) -> Option<PathBuf> {
     let dir = absolute("XDG_CONFIG_HOME")
         .or_else(|| absolute("HOME").map(|p| p.join(".config")))?
         .join("easl-desktop");
-    Some(dir.join("recent.json"))
+    Some(dir)
 }
 
 fn load_recents(path: &Path) -> io::Result<Vec<Recent>> {
@@ -194,17 +191,22 @@ fn store_recents(path: &Path, dir: &Path, entries: &[Recent]) -> io::Result<()> 
             "recent hosts exceed size limit",
         ));
     }
+    atomic_private_write(path, dir, &bytes)
+}
+
+pub(super) fn atomic_private_write(path: &Path, dir: &Path, bytes: &[u8]) -> io::Result<()> {
+    let name = path.file_name().expect("config file has a name").to_string_lossy();
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
     let temp = dir.join(format!(
-        ".recent.{}.{}.tmp",
+        ".{name}.{}.{}.tmp",
         std::process::id(),
         stamp.as_nanos()
     ));
     let mut file = private_write_options().create_new(true).open(&temp)?;
     let result = (|| {
-        file.write_all(&bytes)?;
+        file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
         fs::rename(&temp, path)
@@ -854,7 +856,7 @@ pub(super) struct Connection {
     pub(super) enabled: bool,
     recents: Option<Recents>,
     requested_board: Option<String>,
-    host: Option<HostKey>,
+    pub(super) host: Option<HostKey>,
     #[cfg(unix)]
     pub(super) daemon: crate::daemon_spawn::Daemon,
 }
@@ -863,7 +865,10 @@ impl Connection {
     pub(super) fn new(enabled: bool, no_recent: bool) -> Self {
         Self {
             enabled,
-            recents: config_path(no_recent || !enabled).map(Recents::new),
+            recents: (enabled && !no_recent)
+                .then(config_dir)
+                .flatten()
+                .map(|dir| Recents::new(dir.join("recent.json"))),
             sheet: None,
             requested_board: None,
             host: None,
@@ -886,6 +891,10 @@ impl Connection {
 
     pub(super) fn local(&self) -> bool {
         matches!(self.host, Some(HostKey::Local { .. }))
+    }
+
+    pub(super) fn connect_pending(&self) -> bool {
+        self.sheet.as_ref().is_some_and(|sheet| sheet.pending)
     }
 
     pub(super) fn recent_roots(&self) -> impl Future<Output = Vec<String>> + use<> {
@@ -1138,15 +1147,11 @@ impl Viewer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.park_board();
+        self.clear_active_tab();
+        self.board_tabs.retry_succeeded();
         self.connection.host = Some(host);
         self.lifecycle = Default::default();
-        self.scene = None;
-        self.cameras.clear();
-        self.selection = Default::default();
-        self.set_drawer(false);
-        for session in self.answering.leave_board() {
-            clipboard::abandon(session);
-        }
         self.target = self
             .connection
             .requested_board

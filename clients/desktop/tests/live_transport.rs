@@ -1668,6 +1668,38 @@ fn discovery_follows_the_first_open_board_and_the_switcher_lists_on_the_same_con
 }
 
 #[test]
+fn closing_the_last_view_leaves_the_host_available_without_following_a_board() {
+    let (_dir, path, listener) = listen();
+    within_deadline(async {
+        let mut follower = Follower::new(Link::Socket(path));
+        let (mut peer, updates, host, _answers, worker) =
+            connect(&mut follower, &listener, BoardTarget::HostOnly).await;
+        peer.subscribe_host().await;
+        assert!(matches!(updates.recv().await.unwrap(), BoardUpdate::Selected(None)));
+        peer.event("board.opened", BOARD).await;
+        peer.event("object.updated", BOARD).await;
+        peer.expect_quiet().await;
+
+        let listed = smol::spawn({
+            let host = host.clone();
+            async move { host.list().await }
+        });
+        peer.list(listing()).await;
+        let board = listed.await.unwrap().remove(0);
+        let _answers = host.switch(board).unwrap();
+        assert!(matches!(
+            updates.recv().await.unwrap(),
+            BoardUpdate::Selected(Some(board)) if board.id == BOARD
+        ));
+        peer.expect_get().await;
+        peer.snapshot(BOARD, 4, false).await;
+        assert_eq!(next_scene(&updates).await.revision, 4);
+        drop(updates);
+        worker.await;
+    });
+}
+
+#[test]
 fn a_new_board_opens_on_the_existing_link_but_selection_is_explicit() {
     const ROOT: &str = "/scratch/New Board";
     let (_dir, path, listener) = listen();
@@ -3296,6 +3328,11 @@ with socket.socket(socket.AF_UNIX) as stream:
                 let tail = changes(link, board, &opening, id, rev, Some(300)).await.unwrap();
                 assert_eq!((tail.start, tail.lines.len()), (300, 62));
                 assert_eq!(&*tail.lines[61], "+changed 400");
+                let nav = tail.changes.unwrap();
+                assert_eq!(nav.target(0), Some(("tracked.txt", Some(332))));
+                assert_eq!(nav.target(2), None, "hunk heading is not a source row");
+                assert_eq!(nav.target(6), Some(("tracked.txt", Some(340))), "removed row");
+                assert_eq!(nav.target(7), Some(("tracked.txt", Some(340))), "added row");
                 let past = changes(link, board, &opening, id, rev, Some(9_000)).await.unwrap();
                 assert_eq!((past.start, past.lines.len()), (361, 1));
             }
@@ -3402,8 +3439,8 @@ with socket.socket(socket.AF_UNIX) as stream:
                 peer.read().await;
                 let chunk = [b' '; 8192];
                 let stream = peer.0.get_mut();
-                // Past 200 rows of 512 scalars, each escaped as six bytes.
-                for _ in 0..(200 * 512 * 6 / 8192 + 4) {
+                // Exceed the escaped row and unshortened path budgets.
+                for _ in 0..((200 * 512 * 6 + 6 * (1 << 20)) / 8192 + 4) {
                     if stream.write_all(&chunk).await.is_err() {
                         break;
                     }

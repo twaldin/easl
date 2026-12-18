@@ -111,6 +111,7 @@ impl Viewer {
             Action::CloseBoard if browse => self.board_action(lifecycle::Action::Close, window, cx),
             Action::OpenBoard if browse => self.open_switcher(window, cx),
             Action::OpenRemote if browse => self.open_connect(window, cx),
+            Action::Find if browse && !typing && self.in_code_find(window, cx, true) => {}
             Action::Find | Action::FindOnBoard if browse => self.open_find(window, cx),
             Action::WritePrompt if self.drag.is_none() && !self.composer.focused() => {
                 self.focus_composer(window, cx);

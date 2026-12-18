@@ -1,0 +1,601 @@
+use super::{CodeTiles, Entry, FONT, Layout, ROW, Viewer, gutter};
+use crate::answering::{Keys, typed_key};
+use crate::palette::{HAIRLINE, INK, MUTED, RAISED};
+use crate::viewer::{CanvasHit, MONO, TILE_HEADER, pixels, xy};
+use easl_desktop::{CODE_WINDOW, CodeRequest, Kind, Link, PreviewError, code_preview};
+use gpui::{
+    Context, Div, KeyDownEvent, MouseDownEvent, Pixels, Point, Task, TextRun, Window, div,
+    prelude::*, px, rgb,
+};
+use std::{future::pending, ops::Range, time::Duration};
+use unicode_segmentation::UnicodeSegmentation;
+
+const FIND_HEIGHT: f64 = 23.;
+type Spot = (usize, usize);
+
+struct Selection {
+    id: String,
+    rev: u64,
+    start: Spot,
+    end: Spot,
+    dragging: bool,
+}
+
+impl Selection {
+    fn bounds(&self) -> (Spot, Spot) {
+        (self.start.min(self.end), self.start.max(self.end))
+    }
+
+    fn range(&self, line: usize, text: &str) -> Option<Range<usize>> {
+        let (start, end) = self.bounds();
+        if start == end || !(start.0..=end.0).contains(&line) {
+            return None;
+        }
+        let start = if line == start.0 { start.1 } else { 0 };
+        let end = if line == end.0 { end.1 } else { text.len() };
+        text.get(start..end).map(|_| start..end)
+    }
+
+    fn copy(&self, code: &CodeTiles) -> Option<String> {
+        let entry = code
+            .entries
+            .get(&self.id)
+            .filter(|e| e.version.0 == self.rev)?;
+        let (start, end) = self.bounds();
+        let mut copy = String::new();
+        for line in start.0..=end.0 {
+            let text = entry.line(line)?;
+            let range = self.range(line, text)?;
+            if line != start.0 {
+                copy.push('\n');
+            }
+            copy.push_str(&text[range]);
+        }
+        Some(copy)
+    }
+}
+
+#[derive(Clone)]
+struct Match {
+    line: usize,
+    bytes: Range<usize>,
+}
+
+enum Search {
+    Empty,
+    Running,
+    Found(Match),
+    Missing,
+    Failed,
+}
+
+struct Find {
+    id: String,
+    rev: u64,
+    query: String,
+    result: Search,
+    task: Option<Task<()>>,
+    replace: bool,
+}
+
+#[derive(Default)]
+pub(in crate::viewer) struct CodeInput {
+    selection: Option<Selection>,
+    find: Option<Find>,
+}
+
+impl CodeInput {
+    pub(super) fn style(
+        &self,
+        id: &str,
+        rev: u64,
+        line: usize,
+        text: &str,
+    ) -> (Option<Range<usize>>, Option<Range<usize>>) {
+        let selected = self
+            .selection
+            .as_ref()
+            .filter(|s| s.id == id && s.rev == rev)
+            .and_then(|s| s.range(line, text));
+        let matched = self
+            .find
+            .as_ref()
+            .filter(|f| f.id == id && f.rev == rev)
+            .and_then(|f| match &f.result {
+                Search::Found(found)
+                    if found.line == line && text.get(found.bytes.clone()) == Some(&f.query) =>
+                {
+                    Some(found.bytes.clone())
+                }
+                _ => None,
+            });
+        (selected, matched)
+    }
+
+    pub(super) fn bar(&self, id: &str, rev: u64) -> Option<Div> {
+        let find = self.find.as_ref().filter(|f| f.id == id && f.rev == rev)?;
+        let status = match &find.result {
+            Search::Empty => "Enter: next · Esc: close".into(),
+            Search::Running => "Searching…".into(),
+            Search::Found(found) => format!("Line {} · Enter: next", found.line),
+            Search::Missing => "No matches in preview".into(),
+            Search::Failed => "Could not search source".into(),
+        };
+        Some(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .top(pixels(-TILE_HEADER + 1.))
+                .h(pixels(FIND_HEIGHT))
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_2()
+                .bg(rgb(RAISED))
+                .border_t_1()
+                .border_color(rgb(HAIRLINE))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(rgb(INK))
+                        .child(if find.query.is_empty() {
+                            "Find: ▏".into()
+                        } else {
+                            format!("Find: {}▏", find.query)
+                        }),
+                )
+                .child(div().flex_none().text_color(rgb(MUTED)).child(status)),
+        )
+    }
+}
+
+impl Entry {
+    fn line(&self, line: usize) -> Option<&gpui::SharedString> {
+        self.windows
+            .iter()
+            .flatten()
+            .find_map(|w| w.lines.get(line.checked_sub(w.start)?))
+    }
+
+    fn point(&self, layout: Layout, at: [f64; 2], window: &mut Window) -> Option<Spot> {
+        let (_, shown, _) = self.position(layout.count)?;
+        let total = self.windows[0].as_ref()?.total;
+        let y = (at[1] - layout.rows.y).clamp(0., layout.rows.h - 0.01);
+        let line = ((shown + y / ROW).floor() as usize + 1).min(total);
+        let text = self.line(line)?;
+        let origin = layout.rows.x + f64::from(gutter(total)) + 8.;
+        let x = pixels(at[0] - origin);
+        let run = TextRun {
+            len: text.len(),
+            font: gpui::font(MONO),
+            color: rgb(INK).into(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let shaped = window
+            .text_system()
+            .shape_line(text.clone(), px(FONT), &[run], None);
+        Some((line, shaped.closest_index_for_x(x)))
+    }
+}
+
+impl Viewer {
+    pub(in crate::viewer) fn code_press(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let hit = (|| {
+            if event.modifiers.shift {
+                return None;
+            }
+            let at = xy(event.position);
+            let object = Self::object_at(
+                self.scene.as_ref()?,
+                self.camera,
+                CanvasHit::Select { shapes: false },
+                self.edits.preview(),
+                at,
+            )?;
+            if object.kind != Kind::Code || !self.content_hit(&object.id, event.position, window) {
+                return None;
+            }
+            let frame = self.camera.screen_frame(object.frame);
+            if self.selection.single() == Some(object.id.as_str())
+                && self.edit_scene().is_some()
+                && !self.edits.busy()
+                && crate::viewer::Handle::at(frame, at).is_some()
+            {
+                return None;
+            }
+            if self
+                .code_input
+                .find
+                .as_ref()
+                .is_some_and(|find| find.id == object.id && find.rev == object.rev)
+                && at[1] < frame.y + 1. + TILE_HEADER
+            {
+                return Some(None);
+            }
+            let layout = Layout::new(object, frame, self.camera.zoom())?;
+            if !layout.rows.contains(at) {
+                return None;
+            }
+            let entry = self.code.entries.get(&object.id)?;
+            let point = entry.point(layout, at, window)?;
+            Some(Some((object.id.clone(), object.rev, point)))
+        })();
+        match hit {
+            Some(Some((id, rev, point))) => {
+                self.leave_tile(window, cx);
+                self.selection.select(&id);
+                self.code_input.selection = Some(Selection {
+                    id,
+                    rev,
+                    start: point,
+                    end: point,
+                    dragging: true,
+                });
+                cx.notify();
+                true
+            }
+            Some(None) => true,
+            None => {
+                self.code_input = CodeInput::default();
+                false
+            }
+        }
+    }
+
+    pub(in crate::viewer) fn code_drag(
+        &mut self,
+        at: Point<Pixels>,
+        down: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(s) = self.code_input.selection.as_mut().filter(|s| s.dragging) else {
+            return false;
+        };
+        s.dragging = down;
+        let point = (|| {
+            let object = self.scene.as_ref()?.object(&s.id)?;
+            if object.rev != s.rev {
+                return None;
+            }
+            let layout = Layout::new(
+                object,
+                self.camera.screen_frame(object.frame),
+                self.camera.zoom(),
+            )?;
+            self.code.entries.get(&s.id)?.point(layout, xy(at), window)
+        })();
+        if let Some(point) = point
+            && point != s.end
+        {
+            s.end = point;
+            cx.notify();
+        }
+        true
+    }
+
+    pub(in crate::viewer) fn in_code_find(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+        open: bool,
+    ) -> bool {
+        let Some(object) = self
+            .selection
+            .single()
+            .and_then(|id| self.scene.as_ref()?.object(id))
+            .filter(|object| object.kind == Kind::Code)
+            .filter(|o| {
+                Layout::new(o, self.camera.screen_frame(o.frame), self.camera.zoom())
+                    .is_some_and(|layout| self.viewport(window).intersects(layout.rows))
+                    && self
+                        .code
+                        .entries
+                        .get(&o.id)
+                        .and_then(|entry| entry.windows[0].as_ref())
+                        .is_some_and(|preview| preview.total > 0)
+            })
+        else {
+            return false;
+        };
+        if open {
+            if let Some(find) = self
+                .code_input
+                .find
+                .as_mut()
+                .filter(|f| f.id == object.id && f.rev == object.rev)
+            {
+                find.replace = true;
+            } else {
+                self.code_input.find = Some(Find {
+                    id: object.id.clone(),
+                    rev: object.rev,
+                    query: String::new(),
+                    task: None,
+                    result: Search::Empty,
+                    replace: false,
+                });
+            }
+            cx.notify();
+        }
+        true
+    }
+
+    pub(in crate::viewer) fn code_key(
+        &mut self,
+        event: &KeyDownEvent,
+        held: bool,
+        find_binding: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.keyboard.is_focused(window) || !matches!(self.answering.keys(), Keys::Browse) {
+            return false;
+        }
+        let typed = typed_key(event);
+        let key = typed.key.as_str();
+        let m = typed.modifiers;
+        let primary = (m.control != m.platform) && !m.alt && !m.function;
+        if find_binding
+            && (m.modified() || self.code_input.find.is_none())
+            && self.in_code_find(window, cx, !held)
+        {
+            cx.stop_propagation();
+            return true;
+        }
+        let object = self
+            .selection
+            .single()
+            .and_then(|id| self.scene.as_ref()?.object(id))
+            .filter(|object| object.kind == Kind::Code);
+        if let Some(find) = &mut self.code_input.find {
+            if !object.is_some_and(|o| o.id == find.id && o.rev == find.rev) {
+                self.code_input.find = None;
+                return false;
+            }
+            cx.stop_propagation();
+            match key {
+                "escape" if !m.modified() => {
+                    self.code_input.find = None;
+                    self.latch_key();
+                }
+                "enter" if !m.control && !m.platform && !m.alt && !held => {
+                    self.search_code(m.shift, false, window, cx)
+                }
+                "a" if primary && !m.shift => find.replace = true,
+                "backspace" if !m.control && !m.platform && !m.alt => {
+                    let end = if find.replace {
+                        0
+                    } else {
+                        find.query
+                            .grapheme_indices(true)
+                            .next_back()
+                            .map_or(0, |(at, _)| at)
+                    };
+                    find.query.truncate(end);
+                    find.replace = false;
+                    self.search_code(false, true, window, cx);
+                }
+                _ if !m.control
+                    && !m.platform
+                    && let Some(text) = typed.key_char.as_deref()
+                    && !text.chars().any(char::is_control) =>
+                {
+                    if std::mem::take(&mut find.replace) {
+                        find.query.clear();
+                    }
+                    if find.query.len() + text.len() <= 512 {
+                        find.query.push_str(text);
+                        self.search_code(false, true, window, cx);
+                    }
+                }
+                _ => {}
+            }
+            cx.notify();
+            return true;
+        }
+        if primary
+            && key == "c"
+            && let Some(s) = self
+                .code_input
+                .selection
+                .as_ref()
+                .filter(|s| object.is_some_and(|o| o.id == s.id))
+            && let Some(text) = s.copy(&self.code)
+        {
+            cx.stop_propagation();
+            if !held {
+                crate::clipboard::write(cx, text).detach();
+            }
+            return true;
+        }
+        false
+    }
+
+    fn search_code(
+        &mut self,
+        reverse: bool,
+        changed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(find) = &mut self.code_input.find else {
+            return;
+        };
+        find.task = None;
+        if find.query.is_empty() {
+            find.result = Search::Empty;
+            return;
+        }
+        let Some((scene, link)) = self.scene.as_ref().zip(self.code.link.as_ref()) else {
+            return;
+        };
+        let Some(opening) = &scene.opening else {
+            return;
+        };
+        let Some(entry) = self.code.entries.get(&find.id) else {
+            return;
+        };
+        let Some(preview) = &entry.windows[0] else {
+            return;
+        };
+        let first = entry.shown.floor() as usize + 1;
+        let from = match &find.result {
+            Search::Found(found) if !changed => (found.line, found.bytes.start),
+            _ if reverse => (first, usize::MAX),
+            _ => (first, 0),
+        };
+        let total = preview.total;
+        let link = link.clone();
+        let (board, opening, id, query, rev) = (
+            scene.board.clone(),
+            opening.clone(),
+            find.id.clone(),
+            find.query.clone(),
+            find.rev,
+        );
+        find.result = Search::Running;
+        let work = cx.background_executor().spawn(async move {
+            if changed {
+                smol::Timer::after(Duration::from_millis(120)).await;
+            }
+            find_source(
+                &link,
+                CodeRequest {
+                    board: &board,
+                    opening: &opening,
+                    id: &id,
+                    rev,
+                    start: None,
+                },
+                &query,
+                total,
+                from,
+                reverse,
+                changed,
+            )
+            .await
+        });
+        find.task = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = work.await;
+            let _ = this.update_in(cx, |viewer, _, cx| {
+                let Some(find) = &mut viewer.code_input.find else {
+                    return;
+                };
+                find.result = match result {
+                    Ok(Some(found)) => {
+                        viewer.code.jump(&find.id, found.line);
+                        Search::Found(found)
+                    }
+                    Ok(None) => Search::Missing,
+                    Err(_) => Search::Failed,
+                };
+                cx.notify();
+            });
+        }));
+    }
+}
+
+fn line_match(
+    text: &str,
+    query: &str,
+    reverse: bool,
+    allowed: impl Fn(usize) -> bool,
+) -> Option<Range<usize>> {
+    let at = if reverse {
+        text.rmatch_indices(query).find(|(at, _)| allowed(*at))?.0
+    } else {
+        text.match_indices(query).find(|(at, _)| allowed(*at))?.0
+    };
+    Some(at..at + query.len())
+}
+
+async fn find_source(
+    link: &Link,
+    mut request: CodeRequest<'_>,
+    query: &str,
+    total: usize,
+    from: Spot,
+    reverse: bool,
+    changed: bool,
+) -> Result<Option<Match>, PreviewError> {
+    if total == 0 {
+        return Ok(None);
+    }
+    let from = (from.0.min(total), from.1);
+    let passes = if reverse {
+        [(1, from.0), (from.0, total)]
+    } else {
+        [(from.0, total), (1, from.0)]
+    };
+    for (pass, (lo, hi)) in passes.into_iter().enumerate() {
+        let (mut left, mut right) = (lo, hi);
+        while left <= right {
+            let start = if reverse {
+                left.max(right.saturating_sub(CODE_WINDOW - 1))
+            } else {
+                left
+            };
+            request.start = Some(start);
+            let preview = code_preview(link, CodeRequest { ..request }, pending()).await?;
+            if preview.start != start || preview.total != total {
+                return Ok(None);
+            }
+            let stop = (preview.lines.len() + start).min(right + 1);
+            let locate = |line: usize| {
+                let text = &preview.lines[line - start];
+                let bytes = line_match(text, query, reverse, |at| {
+                    if line != from.0 {
+                        return true;
+                    }
+                    if pass == 1 {
+                        return if reverse { at >= from.1 } else { at <= from.1 };
+                    }
+                    if reverse {
+                        at < from.1
+                    } else {
+                        at > from.1 || changed && at == from.1
+                    }
+                })?;
+                Some(Match { line, bytes })
+            };
+            let found = if reverse {
+                (start..stop).rev().find_map(locate)
+            } else {
+                (start..stop).find_map(locate)
+            };
+            if found.is_some() {
+                return Ok(found);
+            }
+            if reverse {
+                right = start - 1;
+            } else {
+                left = stop;
+            }
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeat_search_respects_byte_ranges_in_both_directions() {
+        let text = "aπ aπ aπ";
+        assert_eq!(line_match(text, "π", false, |at| at > 1), Some(5..7));
+        assert_eq!(line_match(text, "π", true, |at| at < 9), Some(5..7));
+        assert_eq!(line_match(text, "π", false, |at| at > 9), None);
+    }
+}

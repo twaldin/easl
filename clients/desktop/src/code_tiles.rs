@@ -1,4 +1,9 @@
+#[path = "code_interaction.rs"]
+mod interaction;
+pub(super) use interaction::CodeInput;
+
 use super::{MONO, TILE_HEADER, Viewer, pixels, titled};
+use super::code_syntax::{self, Language};
 use crate::palette::{HAIRLINE, HIGHLIGHT, INK, MUTED, OUTLINE};
 use easl_desktop::{
     BoardObject, CODE_WINDOW, CodePreview, CodeRequest, Frame, Link, PreviewError, Scene,
@@ -14,6 +19,7 @@ use std::{
 };
 
 pub(super) const ROW: f64 = 16.;
+const FONT: f32 = 11.;
 const MAX_ROWS: usize = 40;
 const PREFETCH: f64 = 24.;
 const PARALLEL: usize = 2;
@@ -66,7 +72,7 @@ pub(super) trait Source: Sized + 'static {
         read: Read,
         cancel: Sender<()>,
     ) -> impl Future<Output = ResultCode> + Send + 'static;
-    fn paint(object: &BoardObject, layout: Layout, window: &CodePreview, offset: f64) -> Div;
+    fn paint(object: &BoardObject, layout: Layout, window: &CodePreview, offset: f64, cx: Option<&Context<Viewer>>) -> Div;
 }
 
 pub(super) struct Read {
@@ -104,8 +110,8 @@ impl Source for CodeSource {
         code_preview(&link, request, cancel.closed()).await
     }
 
-    fn paint(object: &BoardObject, layout: Layout, window: &CodePreview, offset: f64) -> Div {
-        paint(object, layout, window, offset)
+    fn paint(object: &BoardObject, layout: Layout, window: &CodePreview, offset: f64, _: Option<&Context<Viewer>>) -> Div {
+        paint(object, layout, window, offset, None, None)
     }
 }
 
@@ -137,6 +143,7 @@ struct Entry {
     windows: [Option<CodePreview>; 2],
     target: Option<f64>,
     shown: f64,
+    revealed: Option<usize>,
     direction: f64,
 }
 
@@ -151,6 +158,7 @@ impl Entry {
             windows: [None, None],
             target: None,
             shown: 0.,
+            revealed: None,
             direction: 1.,
         }
     }
@@ -306,6 +314,7 @@ pub(super) struct PreviewTiles<K> {
     unsupported: bool,
     entries: HashMap<String, Entry>,
     jobs: [Option<Job>; PARALLEL],
+    pending_jump: Option<(String, usize)>,
     source: PhantomData<K>,
 }
 
@@ -321,6 +330,7 @@ impl<K> Default for PreviewTiles<K> {
             unsupported: false,
             entries: HashMap::new(),
             jobs: [None, None],
+            pending_jump: None,
             source: PhantomData,
         }
     }
@@ -338,6 +348,7 @@ impl<K: Source> PreviewTiles<K> {
             self.scope = scope.map(|((link, epoch), opening)| (link, epoch, opening.to_owned()));
             self.unsupported = false;
             self.entries.clear();
+            self.pending_jump = None;
             for job in self.jobs.iter_mut().flatten() {
                 job.cancel = None;
             }
@@ -379,11 +390,27 @@ impl<K: Source> PreviewTiles<K> {
         }
     }
 
-    pub(super) fn observe(
-        &mut self,
-        object: &BoardObject,
-        layout: Layout,
+    pub(super) fn pause(&mut self) {
+        for entry in self.entries.values_mut() {
+            if let Some(slot) = entry.slot.take() {
+                self.jobs[slot].as_mut().unwrap().cancel = None;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn observe(&mut self, object: &BoardObject, layout: Layout) -> (Option<Div>, Option<Request>) {
+        self.observe_interactive(object, layout, None)
+    }
+
+    pub(super) fn observe_interactive(
+        &mut self, object: &BoardObject, layout: Layout, cx: Option<&Context<Viewer>>,
     ) -> (Option<Div>, Option<Request>) {
+        let (shown, request) = self.visible_window(object, layout);
+        (shown.map(|(entry, window)| K::paint(object, layout, window, entry.shown, cx)), request)
+    }
+
+    fn visible_window(&mut self, object: &BoardObject, layout: Layout) -> (Option<(&Entry, &CodePreview)>, Option<Request>) {
         if self.scope.is_none() || self.unsupported || K::key(object).is_none() {
             return (None, None);
         }
@@ -397,10 +424,7 @@ impl<K: Source> PreviewTiles<K> {
             return (None, entry.can_request(retry_at).then_some(Request(None)));
         };
         let window = entry.windows[index].as_ref().unwrap();
-        (
-            Some(K::paint(object, layout, window, entry.shown)),
-            start.map(|start| Request(Some(start))),
-        )
+        (Some((entry, window)), start.map(|start| Request(Some(start))))
     }
 
     pub(super) fn start(
@@ -566,6 +590,39 @@ impl<K: Source> PreviewTiles<K> {
     }
 }
 
+impl CodeTiles {
+    pub(super) fn jump(&mut self, id: &str, line: usize) {
+        if let Some(entry) = self.entries.get_mut(id) {
+            entry.reveal(line);
+        } else {
+            self.pending_jump = Some((id.to_owned(), line));
+        }
+    }
+
+    pub(super) fn observe_code(
+        &mut self, object: &BoardObject, layout: Layout, input: &CodeInput,
+    ) -> (Option<Div>, Option<Request>) {
+        if self.pending_jump.as_ref().is_some_and(|(id, _)| id == &object.id)
+            && let Some(entry) = self.entries.get_mut(&object.id)
+        {
+            entry.reveal(self.pending_jump.take().unwrap().1);
+        }
+        let (shown, request) = self.visible_window(object, layout);
+        (shown.map(|(entry, window)| {
+            paint(object, layout, window, entry.shown, entry.revealed.map(|line| line.min(window.total)), Some(input))
+        }), request)
+    }
+}
+
+impl Entry {
+    fn reveal(&mut self, line: usize) {
+        self.revealed = Some(line);
+        let target = line.saturating_sub(1) as f64;
+        self.target = Some(target);
+        self.direction = if target > self.shown { 1. } else { -1. };
+    }
+}
+
 pub(super) struct Request(Option<usize>);
 
 #[cfg(test)]
@@ -585,11 +642,18 @@ impl<K: Source> PreviewTiles<K> {
     }
 }
 
-fn paint(object: &BoardObject, layout: Layout, window: &CodePreview, offset: f64) -> Div {
-    let mut code = div()
+fn gutter(total: usize) -> f32 {
+    12. + f32::from(total.ilog10().max(3) as u8 + 1) * 7.
+}
+
+fn paint(
+    object: &BoardObject, layout: Layout, window: &CodePreview, offset: f64,
+    revealed: Option<usize>, input: Option<&CodeInput>,
+) -> Div {
+    let mut code = div().relative()
         .pt(px(4.))
         .font_family(MONO)
-        .text_size(px(11.))
+        .text_size(px(FONT))
         .line_height(pixels(ROW));
     if layout.header {
         code = code.child(
@@ -609,8 +673,9 @@ fn paint(object: &BoardObject, layout: Layout, window: &CodePreview, offset: f64
         }));
     }
     let first = offset.floor() as usize + 1;
-    let gutter = 12. + f32::from(window.total.ilog10().max(3) as u8 + 1) * 7.;
-    code.child(
+    let gutter = gutter(window.total);
+    let language = Language::of(object.title());
+    let rows = code.child(
         div()
             .relative()
             .h(pixels(layout.rows.h))
@@ -634,9 +699,12 @@ fn paint(object: &BoardObject, layout: Layout, window: &CodePreview, offset: f64
                                     );
                                 }
                                 let text = window.lines.get(line - window.start)?;
-                                let marked = window
+                                let marked = revealed == Some(line) || window
                                     .highlight
                                     .is_some_and(|(a, b)| (a..=b).contains(&line));
+                                let (selected, found) = input.map_or((None, None), |input| {
+                                    input.style(&object.id, object.rev, line, text)
+                                });
                                 let row =
                                     div().relative().h(pixels(ROW)).flex().when(marked, |row| {
                                         row.bg(rgb(HIGHLIGHT)).child(
@@ -665,15 +733,17 @@ fn paint(object: &BoardObject, layout: Layout, window: &CodePreview, offset: f64
                                             .flex_1()
                                             .min_w_0()
                                             .px_2()
-                                            .truncate()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
                                             .text_color(rgb(INK))
-                                            .child(text.clone()),
+                                            .child(code_syntax::styled(text.clone(), language, selected, found)),
                                     ),
                                 )
                             }),
                     ),
             ),
-    )
+    );
+    rows.children(input.and_then(|input| input.bar(&object.id, object.rev)))
 }
 
 #[cfg(test)]
@@ -688,6 +758,7 @@ mod tests {
             highlight: Some((153, 154)),
             binary: false,
             truncated: false,
+            changes: None,
         }
     }
 
@@ -729,6 +800,7 @@ mod tests {
                 highlight: None,
                 binary: false,
                 truncated: false,
+                changes: None,
             }),
             now,
             CodeSource::PERMANENT,
@@ -814,6 +886,7 @@ mod tests {
             highlight: None,
             binary: false,
             truncated: true,
+            changes: None,
         }), Instant::now(), CodeSource::PERMANENT);
         tile.display(layout.count, None);
         code.entries.insert("tile".into(), tile);

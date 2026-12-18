@@ -22,10 +22,8 @@ import (
 // held or the job queued, and again before the kill.
 func (r *Router) restartOwned(rid any, b *board.Board, terminal model.Object, mode string, args []string, force bool) (any, error) {
 	agent := asMap(terminal.Props["agent"])
-	launch, ok := relaunchOf(terminal, mode, args)
-	if !ok {
-		return nil, fail(api.CodeUnavailable, "%s runs no known agent and has no command to relaunch", terminal.ID)
-	}
+	// A fresh default shell has neither an agent nor a command; Spawn handles its empty argv.
+	launch, _ := relaunchOf(terminal, mode, args)
 	relaunched := relaunchedAgent(agent, mode)
 	tile := terminal.ID
 	// Refuse an unsendable relaunch before holding or killing the terminal. The lifecycle

@@ -1008,6 +1008,23 @@ impl NoteEditor {
         self.sent = None;
     }
 
+    pub(super) fn park(&mut self) {
+        clipboard::abandon(self.session);
+        self.composition.unmark();
+        self.title_waiting.cancel(&mut self.title);
+        self.text_waiting.cancel(&mut self.text);
+        self.sent = None;
+        self.resave = false;
+        self.pending_save = false;
+        if matches!(self.read, Read::Reading(_)) {
+            self.read = Read::Wanted;
+        }
+    }
+
+    pub(super) fn resume(&mut self, session: u64) {
+        self.session = session;
+    }
+
     fn late_verdict(
         &self,
         epoch: u64,
@@ -1633,7 +1650,7 @@ impl Viewer {
     /// created, and keeps its text, saying why, if the write did not land.
     pub(super) fn finish_edit(&mut self, finished: Finished) {
         match finished {
-            Finished::Grouped(id) | Finished::Drawn(id) | Finished::Browser(id) => self.selection.select(&id),
+            Finished::Grouped(id) | Finished::Drawn(id) | Finished::Browser(id) | Finished::Code(id) => self.selection.select(&id),
             Finished::Terminal(id) => {
                 self.selection.select(&id);
                 self.terminals.reveal(id);
@@ -1907,7 +1924,7 @@ mod tests {
                     click_count: 1,
                     first_mouse: false,
                 };
-                viewer.press_board(&click, xy(click.position), cx);
+                viewer.press_board(&click, xy(click.position), window, cx);
                 assert_eq!(next_event(&events)["action"], "down");
                 assert_eq!(viewer.selection.single(), Some("obj_page"));
                 assert!(viewer.browsers.typing(viewer.selection.single()));
@@ -2472,6 +2489,18 @@ mod tests {
                 markdown: Some("old draft ⛄".into()),
             })
         );
+    }
+
+    #[test]
+    fn switching_tabs_keeps_the_note_draft_but_not_a_paste_from_the_old_session() {
+        let mut editor = NoteEditor::create([0., 0.]);
+        editor.commit_text(None, "unsaved title");
+        press(&mut editor, &["ctrl-a"]);
+        let original_paste = editor.paste();
+        editor.park();
+        editor.resume(42);
+        assert!(!editor.pasted(original_paste, Some(Pasted::new("late paste".into()))));
+        assert_eq!(editor.title.text(), "unsaved title");
     }
 
     /// A paste that waits, then two Backspaces and `XY`: the keys do as they would had the paste

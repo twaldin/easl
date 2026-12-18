@@ -2,9 +2,9 @@ use super::lifecycle::{self, Folder};
 use super::{Availability, Viewer, field, heading, list_row, modal, no_rows, short_line};
 use crate::answering::Pasted;
 use crate::clipboard;
-use crate::palette::{HIGHLIGHT, INK, MUTED, RAISED};
+use crate::palette::MUTED;
 use crate::text_input::{Commit, Composition, Edit, Key, LINE, TextInput, Waiting};
-use easl_desktop::{BoardTarget, OpenBoard};
+use easl_desktop::{Answers, BoardTarget, OpenBoard};
 use gpui::{
     Context, Div, Keystroke, MouseButton, MouseDownEvent, ScrollHandle, Task, Window, div,
     prelude::*, px, rgb,
@@ -307,7 +307,7 @@ impl Switcher {
         let active = viewer.active_board();
         let title = div()
             .font_weight(gpui::FontWeight::SEMIBOLD)
-            .child("Switch boards");
+            .child("Open board");
         let rows = match &self.list {
             List::Folder(folder) => {
                 return folder.render(
@@ -398,7 +398,17 @@ impl Switcher {
                     .connection
                     .local()
                     .then(|| lifecycle::actions(viewer.can_close(), cx)),
-            );
+            )
+            .children(viewer.connection.enabled.then(|| {
+                super::connect::button("Another host…", false, false)
+                    .on_mouse_down(MouseButton::Left, cx.listener(|viewer, event: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        if event.click_count == 1 {
+                            viewer.switcher = None;
+                            viewer.open_connect(window, cx);
+                        }
+                    }))
+            }));
         modal(panel, 56., cx, |viewer| viewer.switcher = None)
     }
 }
@@ -406,7 +416,7 @@ impl Switcher {
 impl Viewer {
     pub(super) fn active_board(&self) -> Option<&str> {
         match &self.target {
-            BoardTarget::Discover => None,
+            BoardTarget::Discover | BoardTarget::HostOnly => None,
             BoardTarget::Explicit(id) => Some(id),
             BoardTarget::Listed(board) => Some(&board.id),
         }
@@ -426,34 +436,6 @@ impl Viewer {
             })
             .or_else(|| self.active_board())
             .unwrap_or("Boards")
-    }
-
-    pub(super) fn board_pill(&self, cx: &Context<Self>) -> Div {
-        div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap_1()
-            .max_w(px(140.))
-            .h(px(19.))
-            .px_2()
-            .rounded(px(9.))
-            .bg(rgb(RAISED))
-            .hover(|pill| pill.bg(rgb(HIGHLIGHT)))
-            .cursor_pointer()
-            .text_size(px(11.))
-            .text_color(rgb(INK))
-            .child(div().truncate().child(short_line(self.board_title())))
-            .child(div().flex_none().text_color(rgb(MUTED)).child("⌄"))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|viewer, event: &MouseDownEvent, window, cx| {
-                    cx.stop_propagation();
-                    if event.click_count == 1 {
-                        viewer.open_switcher(window, cx);
-                    }
-                }),
-            )
     }
 
     pub(super) fn open_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -704,32 +686,17 @@ impl Viewer {
             cx.notify();
             return;
         };
-        self.leave_current_board();
-        self.answers = Some(answers);
-        self.target = BoardTarget::Listed(board);
-        self.availability = Availability::Switching;
+        self.switch_board(board, answers);
         cx.notify();
     }
 
-    pub(super) fn leave_current_board(&mut self) {
-        self.edits.notice = None;
-        // A draft never goes from one board to another.
-        if self.editor.is_some() {
-            self.close_editor();
-        }
-        self.reset_edits("Board switched");
-        if let Some(scene) = self.scene.take() {
-            self.cameras.insert(scene.board, self.camera);
-        }
-        self.selection.clear();
-        // What Find lists and what the inspector shows are the board's that the viewer leaves.
-        self.find = None;
-        self.inspector = None;
-        self.set_drawer(false);
-        for session in self.answering.leave_board() {
-            clipboard::abandon(session);
-        }
-        self.switcher = None;
+    pub(super) fn switch_board(&mut self, board: OpenBoard, answers: Answers) {
+        self.park_board();
+        self.clear_active_tab();
+        self.board_tabs.retry_succeeded();
+        self.answers = Some(answers);
+        self.target = BoardTarget::Listed(board);
+        self.availability = Availability::Switching;
     }
 }
 

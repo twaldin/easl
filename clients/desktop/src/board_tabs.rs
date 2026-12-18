@@ -1,0 +1,617 @@
+use super::{Availability, Viewer, center, connect::{self, HostKey}, note_editor::NoteEditor, short_line};
+use crate::answering::{Answering, Draft};
+use crate::clipboard;
+use crate::palette::{ACCENT, HIGHLIGHT, INK, MUTED, RAISED};
+use easl_desktop::{BoardTarget, Camera, Frame, Link, OpenBoard, Scene};
+use gpui::{
+    Context, Div, Keystroke, MouseButton, MouseDownEvent, ScrollHandle, Task, Window, div,
+    prelude::*, px, rgb,
+};
+use serde::{Deserialize, Serialize};
+use std::{collections::HashMap, fs, io::Read, path::{Path, PathBuf}, time::Duration};
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct BoardKey {
+    link: Link,
+    board: String,
+}
+
+impl BoardKey {
+    // A stable filename, not Rust's version-dependent Hash. Never serialize relay arguments:
+    // a custom relay can carry credentials in its command line.
+    fn viewport_id(&self) -> u64 {
+        let mut hash = 0xcbf29ce484222325_u64;
+        let mut add = |bytes: &[u8]| {
+            for byte in (bytes.len() as u64).to_le_bytes().into_iter().chain(bytes.iter().copied()) {
+                hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+            }
+        };
+        match &self.link {
+            #[cfg(unix)]
+            Link::Socket(socket) => {
+                add(b"socket");
+                add(socket.as_os_str().as_encoded_bytes());
+            }
+            Link::Relay(relay) => {
+                if let Some((target, socket)) = relay.ssh_endpoint() {
+                    add(b"ssh");
+                    add(target.as_bytes());
+                    add(socket.as_bytes());
+                } else {
+                    add(b"relay");
+                    add(relay.program().as_bytes());
+                    for arg in relay.args() {
+                        add(arg.as_bytes());
+                    }
+                }
+            }
+        }
+        add(self.board.as_bytes());
+        hash
+    }
+}
+
+struct Tab {
+    key: BoardKey,
+    host: Option<HostKey>,
+    title: String,
+    explicit: bool,
+}
+
+struct Parked {
+    camera: Option<Camera>,
+    drafts: HashMap<String, Draft>,
+    editor: Option<NoteEditor>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+struct SavedViewport {
+    zoom: f64,
+    offset: [f64; 2],
+}
+
+impl SavedViewport {
+    fn of(camera: Camera) -> Self {
+        Self { zoom: camera.zoom(), offset: camera.offset }
+    }
+
+    fn valid(self) -> bool {
+        self.zoom.is_finite() && self.zoom > 0. && self.zoom <= 4.
+            && self.offset.into_iter().all(f64::is_finite)
+    }
+
+    fn restore(self, camera: &mut Camera, [x, y]: [f64; 2]) {
+        camera.zoom_to(self.zoom, [0., 0.]);
+        // The zoom limit is a window preference (off by default), not a file preference.
+        let ratio = camera.zoom() / self.zoom;
+        camera.offset = if ratio == 1. {
+            self.offset
+        } else {
+            [x + (self.offset[0] - x) * ratio, y + (self.offset[1] - y) * ratio]
+        };
+    }
+}
+
+struct Viewport {
+    id: u64,
+    last: SavedViewport,
+    loading: bool,
+}
+
+type ViewportWrite = (u64, SavedViewport);
+
+struct ViewportStore {
+    dir: PathBuf,
+    send: smol::channel::Sender<ViewportWrite>,
+    worker: smol::Task<()>,
+}
+
+fn viewport_path(dir: &Path, id: u64) -> PathBuf {
+    dir.join(format!("{id:016x}.json"))
+}
+
+fn read_viewport(path: &Path) -> Option<SavedViewport> {
+    let mut bytes = Vec::new();
+    fs::File::open(path).ok()?.take(4096).read_to_end(&mut bytes).ok()?;
+    let saved: SavedViewport = serde_json::from_slice(&bytes).ok()?;
+    saved.valid().then_some(saved)
+}
+
+fn write_viewports(dir: &Path, pending: HashMap<u64, SavedViewport>) -> std::io::Result<()> {
+    let mut directories = fs::DirBuilder::new();
+    directories.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        directories.mode(0o700);
+    }
+    directories.create(dir)?;
+    for (id, saved) in pending {
+        let bytes = serde_json::to_vec(&saved)?;
+        connect::atomic_private_write(&viewport_path(dir, id), dir, &bytes)?;
+    }
+    Ok(())
+}
+
+impl ViewportStore {
+    fn new(dir: PathBuf) -> Self {
+        let (send, receive) = smol::channel::unbounded();
+        let mut path = dir.clone();
+        let worker = smol::spawn(async move {
+            while let Ok((id, camera)) = receive.recv().await {
+                // No timer when nobody is moving; at most one write per board in a burst.
+                smol::Timer::after(Duration::from_millis(300)).await;
+                let mut pending = HashMap::from([(id, camera)]);
+                while let Ok((id, camera)) = receive.try_recv() {
+                    pending.insert(id, camera);
+                }
+                path = smol::unblock(move || {
+                    if let Err(error) = write_viewports(&path, pending) {
+                        eprintln!("Couldn't save board view: {error}");
+                    }
+                    path
+                }).await;
+            }
+        });
+        Self { dir, send, worker }
+    }
+
+    async fn stop(self) {
+        drop(self.send);
+        self.worker.await;
+    }
+}
+
+pub(super) struct BoardTabs {
+    tabs: Vec<Tab>,
+    active: Option<usize>,
+    scroll: ScrollHandle,
+    parked: HashMap<BoardKey, Parked>,
+    viewport: Option<Viewport>,
+    read: Option<Task<()>>,
+    store: Option<ViewportStore>,
+    failures: u32,
+    retry: Option<Task<()>>,
+}
+
+impl BoardTabs {
+    pub(super) fn new(persist: bool) -> Self {
+        Self {
+            tabs: Vec::new(),
+            active: None,
+            scroll: ScrollHandle::new(),
+            parked: HashMap::new(),
+            viewport: None,
+            read: None,
+            store: persist.then(connect::config_dir).flatten()
+                .map(|dir| ViewportStore::new(dir.join("viewports"))),
+            failures: 0,
+            retry: None,
+        }
+    }
+
+    fn activate(&mut self, key: BoardKey, host: Option<HostKey>, title: String, explicit: bool) -> Option<Parked> {
+        let parked = self.parked.remove(&key);
+        let index = if let Some(index) = self.tabs.iter().position(|tab| tab.key == key) {
+            let tab = &mut self.tabs[index];
+            tab.host = host;
+            tab.title = title;
+            tab.explicit = explicit;
+            index
+        } else {
+            self.tabs.push(Tab { key, host, title, explicit });
+            self.tabs.len() - 1
+        };
+        self.active = Some(index);
+        self.scroll.scroll_to_item(index);
+        parked
+    }
+
+    // Adjacent tabs take over if the active one closes. Removing a background tab never changes
+    // the current board, even when its position in the strip shifts.
+    fn remove(&mut self, index: usize) -> Option<usize> {
+        self.tabs.remove(index);
+        match self.active {
+            Some(active) if active == index => {
+                self.active = None;
+                (!self.tabs.is_empty()).then(|| index.min(self.tabs.len() - 1))
+            }
+            Some(active) if active > index => {
+                self.active = Some(active - 1);
+                None
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn active_key(&self) -> Option<&BoardKey> {
+        self.active.map(|index| &self.tabs[index].key)
+    }
+
+    pub(super) fn clamp_cameras(&mut self, anchor: [f64; 2]) {
+        for entry in self.parked.values_mut() {
+            if let Some(camera) = &mut entry.camera {
+                camera.set_expanded_zoom(false, anchor);
+            }
+        }
+    }
+
+    pub(super) fn reconnecting(&self) -> bool {
+        self.failures != 0
+    }
+
+    pub(super) fn cancel_retry(&mut self) {
+        self.retry = None;
+    }
+
+    pub(super) fn retry_succeeded(&mut self) {
+        self.cancel_retry();
+        self.failures = 0;
+    }
+
+    pub(super) fn stop(&mut self) -> impl Future<Output = ()> + use<> {
+        self.cancel_retry();
+        self.read = None;
+        let store = self.store.take();
+        async move {
+            if let Some(store) = store {
+                store.stop().await;
+            }
+        }
+    }
+}
+
+fn retry_delay(failures: u32) -> Duration {
+    Duration::from_secs((1_u64 << failures.min(5)).min(30))
+}
+
+fn tab_shortcut(key: &Keystroke) -> Option<usize> {
+    let m = key.modifiers;
+    if m.control == m.platform || m.shift || m.alt || m.function {
+        return None;
+    }
+    match key.key.as_bytes() {
+        [digit @ b'1'..=b'9'] => Some(usize::from(*digit - b'1')),
+        _ => None,
+    }
+}
+
+impl Viewer {
+    pub(super) fn tab_strip(&self, cx: &Context<Self>) -> Div {
+        div().flex().min_w_0().max_w(gpui::relative(0.64)).items_center().gap_1()
+            .child(div().id("board-tabs").flex().min_w_0().items_center().gap_1().overflow_x_scroll()
+                .track_scroll(&self.board_tabs.scroll)
+                .children(self.board_tabs.tabs.iter().enumerate().map(|(index, tab)| {
+                    let active = self.board_tabs.active == Some(index);
+                    div().flex_none().max_w(px(150.)).h(px(20.)).px_1().gap_1().rounded(px(4.))
+                        .flex().items_center().bg(rgb(if active { HIGHLIGHT } else { RAISED }))
+                        .hover(|tab| tab.bg(rgb(HIGHLIGHT))).cursor_pointer().text_size(px(11.))
+                        .text_color(rgb(if active { ACCENT } else { INK }))
+                        .child(div().min_w_0().truncate().child(short_line(&tab.title)))
+                        .child(div().flex_none().px_1().text_color(rgb(MUTED)).child("×")
+                            .hover(|x| x.text_color(rgb(INK)))
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event: &MouseDownEvent, window, cx| {
+                                cx.stop_propagation();
+                                if event.click_count == 1 && !viewer.dialogs().into_iter().any(|open| open) {
+                                    viewer.close_tab(index, window, cx);
+                                }
+                            })))
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            if event.click_count == 1 && !viewer.dialogs().into_iter().any(|open| open) {
+                                viewer.activate_tab(index, window, cx);
+                            }
+                        }))
+                })))
+            .child(div().flex_none().px_2().rounded(px(4.)).text_size(px(14.)).cursor_pointer()
+                .hover(|plus| plus.bg(rgb(HIGHLIGHT))).child("+")
+                .on_mouse_down(MouseButton::Left, cx.listener(|viewer, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    if event.click_count == 1 && !viewer.dialogs().into_iter().any(|open| open) {
+                        viewer.open_switcher(window, cx);
+                    }
+                })))
+    }
+
+    pub(super) fn board_tab_key(&mut self, key: &Keystroke, held: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(index) = tab_shortcut(key).filter(|&index| index < self.board_tabs.tabs.len()) else {
+            return false;
+        };
+        cx.stop_propagation();
+        if !held {
+            self.activate_tab(index, window, cx);
+            self.latch_key();
+        }
+        true
+    }
+
+    fn can_change_tab(&self) -> bool {
+        !matches!(self.availability, Availability::Switching)
+            && (!matches!(self.availability, Availability::Connecting) || self.board_tabs.reconnecting())
+    }
+
+    fn activate_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.board_tabs.active == Some(index) || !self.can_change_tab() {
+            return;
+        }
+        let Some(tab) = self.board_tabs.tabs.get(index) else { return };
+        let link = tab.key.link.clone();
+        let host = tab.host.clone();
+        let board = OpenBoard { id: tab.key.board.clone(), title: tab.title.clone(), objects: None };
+        let explicit = tab.explicit;
+        self.leave_tile(window, cx);
+        if !explicit && !matches!(self.availability, Availability::Connecting)
+            && self.live.as_ref().is_some_and(|live| live.link() == &link)
+            && let Some(answers) = self.host.as_ref().and_then(|host| host.switch(board.clone()).ok())
+        {
+            self.switch_board(board, answers);
+        } else {
+            self.park_board();
+            self.clear_active_tab();
+            self.board_tabs.retry_succeeded();
+            self.connection.host = host;
+            self.target = if explicit { BoardTarget::Explicit(board.id) } else { BoardTarget::Listed(board) };
+            self.connect_link(link, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_change_tab() || index >= self.board_tabs.tabs.len() {
+            return;
+        }
+        let current = self.board_tabs.active == Some(index);
+        if current {
+            self.leave_tile(window, cx);
+            self.park_board();
+        }
+        if let Some(next) = self.board_tabs.remove(index) {
+            self.availability = Availability::EmptyHost;
+            self.activate_tab(next, window, cx);
+        } else if current {
+            self.board_tabs.retry_succeeded();
+            self.target = BoardTarget::HostOnly;
+            self.connect(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn board_was_closed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let active = self.board_tabs.active;
+        self.park_board();
+        if let Some(next) = active.and_then(|index| self.board_tabs.remove(index)) {
+            self.availability = Availability::EmptyHost;
+            self.activate_tab(next, window, cx);
+        } else {
+            self.target = BoardTarget::Discover;
+            self.connect(window, cx);
+        }
+    }
+
+    pub(super) fn park_board(&mut self) {
+        self.save_board_viewport();
+        let editor = self.editor.take().map(|mut editor| {
+            editor.park();
+            editor
+        });
+        self.reset_edits("Board switched");
+        self.edits.notice = None;
+        let scene = self.scene.take();
+        if let Some(key) = self.board_tabs.active_key().cloned() {
+            let load_interrupted = self.board_tabs.viewport.as_ref().is_some_and(|viewport| {
+                viewport.loading && viewport.last == SavedViewport::of(self.camera)
+            });
+            self.board_tabs.parked.insert(key, Parked {
+                camera: (scene.is_some() && !load_interrupted).then_some(self.camera),
+                drafts: self.answering.take_drafts(),
+                editor,
+            });
+        } else {
+            for session in self.answering.leave_board() {
+                clipboard::abandon(session);
+            }
+        }
+        // Removal of a visual tab uses the original index before clearing it.
+        self.board_tabs.viewport = None;
+        self.board_tabs.read = None;
+        self.selection.clear();
+        self.find = None;
+        self.inspector = None;
+        self.set_drawer(false);
+        self.space_down = false;
+        self.zoom_scroll = 0.;
+        self.switcher = None;
+        for session in self.answering.abandoned() {
+            clipboard::abandon(session);
+        }
+    }
+
+    pub(super) fn arrive_board(&mut self, scene: &Scene, viewport: Frame) {
+        let enabled = self.camera.expanded_zoom();
+        let mut cached = None;
+        let mut viewport_id = None;
+        if let Some(live) = &self.live {
+            let key = BoardKey { link: live.link().clone(), board: scene.board.clone() };
+            let title = if let BoardTarget::Listed(board) = &self.target {
+                board.title.clone()
+            } else {
+                Path::new(&scene.root).file_name().and_then(|name| name.to_str()).unwrap_or(&scene.board).to_owned()
+            };
+            viewport_id = self.board_tabs.store.as_ref().map(|_| key.viewport_id());
+            if let Some(parked) = self.board_tabs.activate(
+                key, self.connection.host.clone(), title, matches!(self.target, BoardTarget::Explicit(_)),
+            ) {
+                cached = parked.camera;
+                self.answering.restore_drafts(parked.drafts);
+                self.editor = parked.editor.map(|mut editor| {
+                    editor.resume(self.answering.stretch());
+                    editor
+                });
+            }
+        }
+        self.camera = cached.unwrap_or_else(|| {
+            let mut camera = Camera::default();
+            Self::fit_camera(&mut camera, scene, viewport);
+            camera
+        });
+        self.camera.set_expanded_zoom(enabled, center(viewport));
+        self.board_tabs.viewport = viewport_id.map(|id| Viewport {
+            id,
+            last: SavedViewport::of(self.camera),
+            loading: cached.is_none(),
+        });
+    }
+
+    pub(super) fn clear_active_tab(&mut self) {
+        self.board_tabs.active = None;
+    }
+
+    pub(super) fn settle_board_answer(&mut self, key: Option<&BoardKey>, id: &str, outcome: Result<(), String>) -> bool {
+        match key {
+            None => self.answering.settle(id, outcome),
+            Some(key) if self.scene.is_some() && self.board_tabs.active_key() == Some(key) => self.answering.settle(id, outcome),
+            Some(key) => {
+                if let Some(entry) = self.board_tabs.parked.get_mut(key) {
+                    Answering::settle_draft(&mut entry.drafts, id, outcome);
+                }
+                false
+            }
+        }
+    }
+
+    pub(super) fn load_board_viewport(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(store), Some(viewport)) = (&self.board_tabs.store, &self.board_tabs.viewport) else { return };
+        if !viewport.loading || self.board_tabs.read.is_some() {
+            return;
+        }
+        let path = viewport_path(&store.dir, viewport.id);
+        self.board_tabs.read = Some(cx.spawn_in(window, async move |this, cx| {
+            let saved = smol::unblock(move || read_viewport(&path)).await;
+            let _ = this.update_in(cx, |viewer, window, cx| {
+                let anchor = center(viewer.viewport(window));
+                let Some(viewport) = &mut viewer.board_tabs.viewport else { return };
+                viewport.loading = false;
+                if let Some(saved) = saved
+                    && viewport.last == SavedViewport::of(viewer.camera)
+                {
+                    saved.restore(&mut viewer.camera, anchor);
+                    viewport.last = SavedViewport::of(viewer.camera);
+                    cx.notify();
+                }
+                viewer.board_tabs.read = None;
+            });
+        }));
+    }
+
+    pub(super) fn save_board_viewport(&mut self) {
+        let (Some(store), Some(viewport)) = (&self.board_tabs.store, &mut self.board_tabs.viewport) else { return };
+        let saved = SavedViewport::of(self.camera);
+        if saved != viewport.last && saved.valid() {
+            // A movement during the async read wins over the disk copy.
+            viewport.loading = false;
+            viewport.last = saved;
+            self.board_tabs.read = None;
+            let _ = store.send.try_send((viewport.id, saved));
+        }
+    }
+
+    pub(super) fn schedule_board_retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let delay = retry_delay(self.board_tabs.failures);
+        self.board_tabs.failures = (self.board_tabs.failures + 1).min(6);
+        let timer = cx.background_executor().timer(delay);
+        self.board_tabs.retry = Some(cx.spawn_in(window, async move |this, cx| {
+            timer.await;
+            let _ = this.update_in(cx, |viewer, window, cx| {
+                viewer.connect(window, cx);
+                cx.notify();
+            });
+        }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use easl_desktop::Relay;
+
+    fn key(command: &str, board: &str) -> BoardKey {
+        BoardKey { link: Link::Relay(Relay::command(command).unwrap()), board: board.into() }
+    }
+
+    #[test]
+    fn disk_views_survive_reopening_and_do_not_cross_boards_or_transports() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("easl-desktop-viewport-{}-{stamp}", std::process::id()));
+        let a = key("relay a", "brd_same").viewport_id();
+        let b = key("relay b", "brd_same").viewport_id();
+        let c = key("relay a", "brd_other").viewport_id();
+        let first = SavedViewport { zoom: 0.5, offset: [-20., 30.] };
+        let second = SavedViewport { zoom: 0.25, offset: [200., 70.] };
+        let store = ViewportStore::new(dir.clone());
+        store.send.try_send((a, second)).unwrap();
+        store.send.try_send((a, first)).unwrap();
+        store.send.try_send((b, second)).unwrap();
+        smol::block_on(store.stop());
+        assert_eq!(read_viewport(&viewport_path(&dir, a)), Some(first));
+        assert_eq!(read_viewport(&viewport_path(&dir, b)), Some(second));
+        assert_eq!(read_viewport(&viewport_path(&dir, c)), None);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn closing_background_tabs_does_not_switch_boards_and_closing_active_picks_neighbor() {
+        let mut tabs = BoardTabs::new(false);
+        let a = key("relay a", "brd_same");
+        let b = key("relay b", "brd_same");
+        let c = key("relay b", "brd_other");
+        for board in [&a, &b, &c, &b] {
+            assert!(tabs.activate(board.clone(), None, board.board.clone(), false).is_none());
+        }
+        assert_eq!(tabs.remove(0), None);
+        assert_eq!(tabs.active_key(), Some(&b));
+        assert_eq!(tabs.remove(0), Some(0));
+        assert_eq!(tabs.tabs[0].key, c);
+    }
+
+    #[test]
+    fn same_board_id_on_another_transport_does_not_inherit_the_parked_camera() {
+        let mut tabs = BoardTabs::new(false);
+        let a = key("relay a", "brd_same");
+        let b = key("relay b", "brd_same");
+        let mut camera = Camera::default();
+        camera.pan([-521., 12.]);
+        camera.zoom_to(0.25, [40., 50.]);
+        tabs.parked.insert(a.clone(), Parked { camera: Some(camera), drafts: HashMap::new(), editor: None });
+        assert!(tabs.activate(b, None, "Different host".into(), false).is_none());
+        let restored = tabs.activate(a, None, "Same host".into(), false).unwrap().camera.unwrap();
+        assert_eq!(SavedViewport::of(restored), SavedViewport::of(camera));
+    }
+
+    #[test]
+    fn saved_view_restores_zoom_and_pan_without_opt_in_to_expanded_zoom() {
+        let saved = SavedViewport { zoom: 0.25, offset: [109., -501.] };
+        let mut camera = Camera::default();
+        saved.restore(&mut camera, [400., 225.]);
+        assert_eq!(SavedViewport::of(camera), saved);
+        let zoomed = SavedViewport { zoom: 2., offset: [200., 125.] };
+        zoomed.restore(&mut camera, [400., 225.]);
+        assert_eq!(camera.zoom(), 1.);
+        assert_eq!(camera.world([400., 225.]), [100., 50.]);
+    }
+
+    #[test]
+    fn tab_chords_do_not_take_digits_from_text_or_alternate_bindings() {
+        let mut command = Keystroke::parse("9").unwrap();
+        command.modifiers.platform = true;
+        assert_eq!(tab_shortcut(&command), Some(8));
+        assert_eq!(tab_shortcut(&Keystroke::parse("ctrl-1").unwrap()), Some(0));
+        for chord in ["1", "ctrl-0", "ctrl-shift-2", "ctrl-alt-3"] {
+            assert_eq!(tab_shortcut(&Keystroke::parse(chord).unwrap()), None);
+        }
+    }
+
+    #[test]
+    fn backoff_starts_short_and_caps() {
+        assert_eq!((0..8).map(|i| retry_delay(i).as_secs()).collect::<Vec<_>>(), [1, 2, 4, 8, 16, 30, 30, 30]);
+    }
+}

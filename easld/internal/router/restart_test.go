@@ -87,6 +87,49 @@ func TestAnOwnedTerminalRestartsWithoutAClient(t *testing.T) {
 	}
 }
 
+func TestOwnedPlainShellRestartReplacesTheSessionInItsOriginalDirectory(t *testing.T) {
+	f, state := owning(t)
+	cwd := t.TempDir()
+	tile := idOf(f.result("object.create", terminal(map[string]any{"cwd": cwd})))
+	name := session.Prefix + tile
+	path := filepath.Join(state, name)
+	before, err := zmxtest.Read(state, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const marker = "mark=old shell session\n"
+	if err := os.WriteFile(path, append(data, marker...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, params := range []map[string]any{
+		{"target": tile, "mode": "resume", "force": true},
+		{"target": tile, "mode": "fresh", "force": true, "args": []any{"-c", "exit"}},
+		{"target": tile, "mode": "fresh"},
+	} {
+		if code, _ := errorOf(f.call("agent.restart", params)); code == "" {
+			t.Fatalf("unsafe shell restart was accepted: %v", params)
+		}
+	}
+	if data, err := os.ReadFile(path); err != nil || !strings.Contains(string(data), marker) {
+		t.Fatalf("refused restart replaced the session: %v", err)
+	}
+	got := f.result("agent.restart", map[string]any{"target": tile, "mode": "fresh", "force": true})
+	if argv := got["command"]; !reflect.DeepEqual(argv, []any{}) {
+		t.Errorf("plain shell got a custom command: %v", argv)
+	}
+	after, err := zmxtest.Read(state, name)
+	if err != nil || !reflect.DeepEqual(after, before) {
+		t.Fatalf("restarted shell %+v (%v), want %+v", after, err, before)
+	}
+	if data, err := os.ReadFile(path); err != nil || strings.Contains(string(data), marker) {
+		t.Fatalf("old shell session was not replaced: %v", err)
+	}
+}
+
 // The killed agent's release, sent as it exits after the restart recorded the relaunch, leaves
 // the relaunch's record (Board.relaunchedAgents): the session it resumes, its model and thinking
 // level, its command. Once the relaunched agent has reported (its session or a lifecycle), a

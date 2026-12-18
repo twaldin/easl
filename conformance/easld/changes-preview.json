@@ -14,12 +14,12 @@
     { "writeFile": { "path": "untracked.txt", "content": "new file\n" } },
     {
       "call": "changes.preview", "params": { "id": "{{tile.object.id}}", "board": "{{board}}", "opening": "{{boardRead.opening}}", "rev": "{{tile.object.rev}}", "offset": 5, "limit": 2 },
-      "expect": { "response.ok": true, "response.result.id": "{{tile.object.id}}", "response.result.opening": "{{boardRead.opening}}", "response.result.rev": "{{tile.object.rev}}", "response.result.totalLines": 14, "response.result.offset": 5, "response.result.lines": ["-original", "+modified"], "response.result.truncated": false, "eventCount": 0 },
+      "expect": { "response.ok": true, "response.result.id": "{{tile.object.id}}", "response.result.opening": "{{boardRead.opening}}", "response.result.rev": "{{tile.object.rev}}", "response.result.totalLines": 14, "response.result.offset": 5, "response.result.lines": ["-original", "+modified"], "response.result.targets": [{ "path": "tracked.txt", "firstRow": 0, "lineNumbers": [1, 1], "missing": false }], "response.result.truncated": false, "eventCount": 0 },
       "expectShape": { "response.result": "ChangesPreview" }
     },
     {
       "call": "changes.preview", "params": { "id": "{{tile.object.id}}", "offset": 900 },
-      "expect": { "response.ok": true, "response.result.totalLines": 14, "response.result.offset": 13, "response.result.lines": ["+new file"], "response.result.truncated": false, "eventCount": 0 }
+      "expect": { "response.ok": true, "response.result.totalLines": 14, "response.result.offset": 13, "response.result.lines": ["+new file"], "response.result.targets": [{ "path": "untracked.txt", "firstRow": 0, "lineNumbers": [1], "missing": false }], "response.result.truncated": false, "eventCount": 0 }
     },
     { "call": "changes.preview", "params": { "id": "{{tile.object.id}}", "offset": -1 }, "expect": { "response.error.code": "invalid_params", "eventCount": 0 } },
     { "call": "changes.preview", "params": { "id": "{{tile.object.id}}", "limit": 401 }, "expect": { "response.error.code": "invalid_params", "eventCount": 0 } },

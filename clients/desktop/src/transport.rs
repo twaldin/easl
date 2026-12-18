@@ -30,8 +30,8 @@ pub mod browser_surface;
 mod preview;
 #[cfg(feature = "viewer")]
 pub use preview::{
-    CODE_WINDOW, ChangesRequest, CodePreview, CodeRequest, PreviewError, changes_preview, code_preview,
-    image_preview, note_preview, tile_render_preview,
+    CODE_WINDOW, ChangesRequest, CodePreview, CodeRequest, DiffNavigation, PreviewError,
+    changes_preview, code_preview, image_preview, note_preview, tile_render_preview,
 };
 #[path = "relay.rs"]
 mod relay;
@@ -60,6 +60,8 @@ pub enum Link {
 pub enum BoardTarget {
     /// The first board the host lists as open.
     Discover,
+    /// Connected to the host, with no board selected.
+    HostOnly,
     /// A board the user named (`--board`). It shows closed, and takes answers from a host that
     /// does not name its openings, as a link that follows one board always has.
     Explicit(String),
@@ -109,6 +111,11 @@ pub enum EditAction {
     CreateBrowser {
         frame: Frame,
         url: String,
+    },
+    CreateCode {
+        frame: Frame,
+        path: String,
+        line: usize,
     },
     /// A new note at `frame`, without a title if `title` is empty.
     CreateNote {
@@ -870,6 +877,7 @@ fn edit_request(
         EditAction::CreateNote { .. }
         | EditAction::CreateDrawing { .. }
         | EditAction::CreateBrowser { .. }
+        | EditAction::CreateCode { .. }
         | EditAction::CreateTerminal { .. } => "object.create",
         EditAction::Delete { .. } => "object.delete",
         EditAction::Batch { .. } => "object.batch",
@@ -905,6 +913,16 @@ fn edit_request(
                 opening,
                 kind: "browser",
                 props: serde_json::json!({"url": url}),
+                frame,
+            },
+        ),
+        EditAction::CreateCode { frame, path, line } => encode(
+            method,
+            Create {
+                replay: params,
+                opening,
+                kind: "code",
+                props: serde_json::json!({"path": path, "range": {"start": line, "end": line}}),
                 frame,
             },
         ),
@@ -1086,6 +1104,7 @@ fn decode_edit(reply: Reply<'_>, edit: &Edit) -> Result<EditOutcome, TransportEr
         EditAction::CreateNote { .. }
         | EditAction::CreateDrawing { .. }
         | EditAction::CreateBrowser { .. }
+        | EditAction::CreateCode { .. }
         | EditAction::CreateTerminal { .. } => {
             let object = written(result)?;
             if object.id.0.is_empty() {
