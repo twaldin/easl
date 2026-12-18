@@ -73,36 +73,38 @@ pub(super) fn links(text: &str, code: bool) -> impl Iterator<Item = &str> {
 }
 
 fn code_words(word: &str) -> impl Iterator<Item = &str> {
-    let mut quotes: Vec<_> = code_quotes(word).map(|span| (span, 0)).collect();
-    let (mut start, mut end) = (0, word.len());
-    if !quotes.is_empty() && let Some(target) = code_link(word) {
-        let offset = target.as_ptr() as usize - word.as_ptr() as usize;
-        let path = offset..offset + file_line(target).unwrap().0.len();
-        let peeled = code_wrappers(word, path.clone(), &mut quotes);
-        let inner = path.start + peeled..path.end - peeled;
-        quotes.retain(|(quote, depth)| {
-            quote.start <= inner.start || (*depth == peeled
-                && quote.start < inner.end && starts_code_value(&word[inner.start..quote.start]))
-        });
-        if peeled > 0 && !quotes.is_empty()
-            && quotes.iter().all(|(quote, _)| quote.start >= inner.start && quote.end <= inner.end)
-        {
-            (start, end) = (inner.start, inner.end);
+    let mut quotes = code_quotes(word).peekable();
+    let mut pieces = Vec::new();
+    let mut start = 0;
+    if quotes.peek().is_some() {
+        if let Some(target) = code_link(word) {
+            let offset = target.as_ptr() as usize - word.as_ptr() as usize;
+            let path = offset..offset + file_line(target).unwrap().0.len();
+            start = code_wrappers(word, path, quotes, &mut pieces);
+        } else {
+            for quote in quotes {
+                start = push_code_quote(word, start, quote, &mut pieces);
+            }
         }
     }
+    pieces.into_iter().chain((start < word.len()).then(|| &word[start..]))
+}
 
-    let mut quotes = quotes.into_iter();
-    let mut quoted = None;
-    std::iter::from_fn(move || {
-        if let Some(body) = quoted.take() {
-            return Some(body);
-        }
-        if let Some((quote, _)) = quotes.next() {
-            quoted = Some(&word[quote.start + 1..quote.end - 1]);
-            return Some(&word[std::mem::replace(&mut start, quote.end)..quote.start]);
-        }
-        (start < end).then(|| &word[std::mem::replace(&mut start, end)..end])
-    })
+fn after_code_separator(word: &str, end: usize) -> usize {
+    end + usize::from(matches!(word.as_bytes().get(end), Some(b',' | b';')))
+}
+
+fn push_code_quote<'a>(
+    word: &'a str,
+    start: usize,
+    quote: std::ops::Range<usize>,
+    pieces: &mut Vec<&'a str>,
+) -> usize {
+    if start < quote.start {
+        pieces.push(&word[start..quote.start]);
+    }
+    pieces.push(&word[quote.start + 1..quote.end - 1]);
+    after_code_separator(word, quote.end)
 }
 
 fn code_quotes(word: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
@@ -142,55 +144,86 @@ fn code_quotes(word: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_ 
     })
 }
 
-fn code_wrappers(
-    word: &str,
+fn code_wrappers<'a>(
+    word: &'a str,
     path: std::ops::Range<usize>,
-    quotes: &mut [(std::ops::Range<usize>, usize)],
+    mut quotes: std::iter::Peekable<impl Iterator<Item = std::ops::Range<usize>>>,
+    pieces: &mut Vec<&'a str>,
 ) -> usize {
-    let mut quotes = quotes.iter_mut().peekable();
+    struct Wrapper {
+        close: u8,
+        is_value: bool,
+        prefix: bool,
+        start: usize,
+        value: usize,
+        keep: usize,
+    }
+
     let mut brackets = Vec::new();
-    let (mut matched, mut peeled) = (0, 0);
-    let mut i = path.start;
+    let (mut start, mut value, mut i) = (0, path.start, path.start);
     while i < path.end {
-        if let Some((quote, depth)) = quotes.next_if(|(quote, _)| quote.start <= i) {
-            *depth = brackets.len();
+        if let Some(quote) = quotes.next_if(|quote| quote.start <= i) {
             i = i.max(quote.end);
+            if quote.start <= path.start || quote.start == value
+                || starts_code_assignment(&word[value..quote.start])
+            {
+                start = push_code_quote(word, start, quote, pieces);
+            }
             continue;
         }
         match word.as_bytes()[i] {
-            b'(' => brackets.push((i, b')')),
-            b'[' => brackets.push((i, b']')),
-            b'{' => brackets.push((i, b'}')),
+            byte @ (b'(' | b'[' | b'{') => {
+                let close = match byte {
+                    b'(' => b')',
+                    b'[' => b']',
+                    _ => b'}',
+                };
+                let prefix = start < i;
+                brackets.push(Wrapper {
+                    close, is_value: i == value, prefix, start, value, keep: pieces.len(),
+                });
+                if prefix {
+                    pieces.push(&word[start..i]);
+                }
+                (start, value) = (i + 1, i + 1);
+            }
             byte @ (b')' | b']' | b'}') => {
-                if let Some((open, close)) = brackets.pop() && close == byte {
-                    let depth = brackets.len();
-                    // A wrapper layer must consume one byte at each end.
-                    if open - path.start == depth && path.end - i - 1 == depth {
-                        matched += 1;
-                        if depth == 0 {
-                            peeled = matched;
+                if let Some(wrapper) = brackets.pop() {
+                    value = wrapper.value;
+                    // Keep tentative slices only when the brackets wrap a whole list element.
+                    if wrapper.is_value && wrapper.close == byte
+                        && pieces.len() > wrapper.keep + usize::from(wrapper.prefix)
+                        && (i + 1 == path.end
+                            || matches!(word.as_bytes()[i + 1], b',' | b';')
+                            || brackets.last().is_some_and(|parent| parent.close == word.as_bytes()[i + 1]))
+                    {
+                        if start < i {
+                            pieces.push(&word[start..i]);
                         }
+                        start = after_code_separator(word, i + 1);
+                    } else {
+                        pieces.truncate(wrapper.keep);
+                        start = wrapper.start;
                     }
-                } else {
-                    brackets.clear();
                 }
             }
+            b',' | b';' => value = i + 1,
             _ => {}
         }
         i += 1;
     }
-    peeled
+    if let Some(wrapper) = brackets.first() {
+        pieces.truncate(wrapper.keep);
+        start = wrapper.start;
+    }
+    start
 }
 
-fn starts_code_value(prefix: &str) -> bool {
-    if prefix.ends_with([',', ';']) {
-        return true;
-    }
+fn starts_code_assignment(prefix: &str) -> bool {
     // An identifier can introduce a quoted value; `=` in a path is filename punctuation.
     let Some(lhs) = prefix.strip_suffix('=') else { return false; };
-    let before = lhs.trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_');
-    (before.is_empty() || before.ends_with([',', ';']))
-        && lhs[before.len()..].starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+    lhs.trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_').is_empty()
+        && lhs.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
 }
 
 fn code_link(word: &str) -> Option<&str> {
@@ -451,6 +484,16 @@ pub(super) const CODE_LINK_CASES: &[(&str, &[(&str, &str, usize)])] = {
         (r#"src/a.rs:1,"src/b.rs:2""#, SRC_PAIR),
         (r#"src/a.rs:1,"src/b.rs:2":42"#, SRC_PAIR),
         (r#"src/a.rs:1;"src/b.rs:2":42"#, SRC_PAIR),
+        (r#""src/a.rs:1",["Makefile:2"]:42"#, &[("src/a.rs:1", "src/a.rs", 1), ("Makefile:2", "Makefile", 2)]),
+        (r#"["Makefile:2"],"src/a.rs:1":42"#, &[("Makefile:2", "Makefile", 2), ("src/a.rs:1", "src/a.rs", 1)]),
+        (r#"(["src/a.rs:1";{"Makefile:2"}]):42"#, &[("src/a.rs:1", "src/a.rs", 1), ("Makefile:2", "Makefile", 2)]),
+        (r#"["src/lib.rs:7",other.rs:9]:42"#, &[("src/lib.rs:7", "src/lib.rs", 7), ("other.rs:9", "other.rs", 9)]),
+        (r#"[other.rs:9,"src/lib.rs:7"]:42"#, &[("other.rs:9", "other.rs", 9), ("src/lib.rs:7", "src/lib.rs", 7)]),
+        (r#"[{"src/lib.rs:7";other.rs:9}]:42"#, &[("src/lib.rs:7", "src/lib.rs", 7), ("other.rs:9", "other.rs", 9)]),
+        (r#"[[other.rs:9;'src/lib.rs:7']]:42"#, &[("other.rs:9", "other.rs", 9), ("src/lib.rs:7", "src/lib.rs", 7)]),
+        (r#"[["src/lib.rs:7"],,other.rs:9]:42"#, &[("src/lib.rs:7", "src/lib.rs", 7), (",other.rs:9", ",other.rs", 9)]),
+        (r#""src/a.rs:1",['old.rs:1','new'].rs:7"#, &[("src/a.rs:1", "src/a.rs", 1), ("['old.rs:1','new'].rs:7", "['old.rs:1','new'].rs", 7)]),
+        ("['old.rs:1','new']].rs:7", &[("['old.rs:1','new']].rs:7", "['old.rs:1','new']].rs", 7)]),
     ]
 };
 
