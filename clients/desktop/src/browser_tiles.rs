@@ -962,7 +962,7 @@ impl Viewer {
                         self.clear_browser_notice(ticket, cx);
                         cx.spawn(async move |_, cx| {
                             if let Ok(text) = text.recv().await {
-                                let _ = cx.update(|cx| crate::clipboard::write(cx, text).detach());
+                                cx.update(|cx| crate::clipboard::write(cx, text).detach());
                             }
                         }).detach();
                     }

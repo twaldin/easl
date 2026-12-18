@@ -38,7 +38,9 @@ const RELAY_HOST: &str = "EASL_DESKTOP_TEST_RELAY_HOST";
 /// How long a `--linger` relay runs on after its host hangs up.
 const LINGER: Duration = Duration::from_millis(300);
 
-const TESTS: &[(&str, fn(&TcpListener))] = &[
+type TestCase = (&'static str, fn(&TcpListener));
+
+const TESTS: &[TestCase] = &[
     (
         "follows_a_board_through_a_relay_and_ends_it_when_the_viewer_leaves",
         follows_a_board_through_a_relay_and_ends_it_when_the_viewer_leaves,

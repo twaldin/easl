@@ -273,7 +273,7 @@ pub(crate) const NOTE_BYTES: usize = 1 << 20;
 pub(crate) fn byte_size(bytes: usize) -> String {
     match bytes {
         ..1024 => format!("{bytes} B"),
-        ..0x10_0000 => format!("{} KiB", (bytes + 512) / 1024),
+        1024..0x10_0000 => format!("{} KiB", (bytes + 512) / 1024),
         _ => format!("{:.1} MiB", bytes as f64 / f64::from(0x10_0000)),
     }
 }
@@ -1882,7 +1882,11 @@ mod tests {
     #[test]
     fn sizes_read_in_bytes_kib_or_mib() {
         assert_eq!(byte_size(100), "100 B");
+        assert_eq!(byte_size(1023), "1023 B");
+        assert_eq!(byte_size(1024), "1 KiB");
         assert_eq!(byte_size(128 * 1024), "128 KiB");
+        assert_eq!(byte_size(0x0f_ffff), "1024 KiB");
+        assert_eq!(byte_size(0x10_0000), "1.0 MiB");
         assert_eq!(byte_size(3 << 20), "3.0 MiB");
     }
 
