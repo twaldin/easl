@@ -1,6 +1,7 @@
 use super::{
-    CallKind, Composer, Fault, HostSupport, Item, Phase, Pressed, rfc3339,
+    CallKind, Composer, Fault, Item, Phase, Pressed, rfc3339,
 };
+use crate::answering::{NOTE_BYTES, Pasted};
 use gpui::Keystroke;
 use serde_json::json;
 
@@ -356,6 +357,7 @@ fn delivery_never_claims_success_before_the_host_and_covers_each_failure() {
     let params = &prompts[0].params;
     assert_eq!(params["composer"], true);
     assert_eq!(params["target"], "obj_omp");
+    assert_eq!(params["board"], "brd_desk");
     assert_eq!(params["text"], "ship it");
     assert_eq!(params["submission"]["epoch"], "epoch-1");
     assert_eq!(params["submission"]["createdAt"], rfc3339(CLOCK));
@@ -396,7 +398,7 @@ fn delivery_never_claims_success_before_the_host_and_covers_each_failure() {
     assert_eq!(composer.prompt_calls(), 1);
     assert_eq!(composer.text(), "");
     match composer.phase() {
-        Some(Phase::Delivered { receipt }) => assert_eq!(receipt, "msg_once"),
+        Some(Phase::Delivered { receipt, legacy: false }) => assert_eq!(receipt, "msg_once"),
         other => panic!("expected delivered, got {other:?}"),
     }
 }
@@ -446,7 +448,7 @@ fn reconcile_not_delivered_restores_the_draft_and_retry_is_a_new_send() {
     composer.land(ticket, calls[0].kind.clone(), Ok(json!({"delivery": "typed"})));
     assert_eq!(composer.executions(), 1);
     match composer.phase() {
-        Some(Phase::Delivered { receipt }) => assert!(!receipt.is_empty()),
+        Some(Phase::Delivered { receipt, legacy: false }) => assert!(!receipt.is_empty()),
         other => panic!("{other:?}"),
     }
 }
@@ -465,7 +467,7 @@ fn unknown_is_not_safe_to_resend_and_a_dropped_reply_is_not_delivered() {
     assert!(!composer.can_retry());
     assert!(composer.phase().is_some_and(|phase| matches!(
         phase,
-        Phase::Unconfirmed { safe_retry: false, .. }
+        Phase::Unconfirmed { .. }
     )));
     assert!(composer.retry().is_err());
     assert_eq!(composer.prompt_calls(), 1);
@@ -499,7 +501,6 @@ fn an_unsupported_host_sends_once_without_reconciliation() {
     );
     assert_eq!(calls.len(), 1);
     assert!(calls[0].params.get("submission").is_none());
-    assert_eq!(composer.support(), HostSupport::Unsupported);
     let follow = composer.land(ticket, calls[0].kind.clone(), Err(Fault::Lost));
     assert!(follow.is_empty());
     assert_eq!(composer.prompt_calls(), 1);
@@ -549,7 +550,6 @@ fn a_missing_epoch_method_selects_legacy_delivery() {
             message: "unknown method agent.prompt_epoch".into(),
         }),
     );
-    assert_eq!(composer.support(), HostSupport::Unsupported);
     assert_eq!(prompts.len(), 1);
     assert!(prompts[0].params.get("submission").is_none());
     assert_eq!(composer.prompt_calls(), 1);
@@ -560,7 +560,7 @@ fn a_missing_epoch_method_selects_legacy_delivery() {
     );
     assert_eq!(composer.executions(), 1);
     match composer.phase() {
-        Some(Phase::Delivered { receipt }) => assert!(receipt.contains("typed") || !receipt.is_empty()),
+        Some(Phase::Delivered { receipt, legacy: true }) => assert_eq!(receipt, "typed"),
         other => panic!("{other:?}"),
     }
 }
@@ -708,18 +708,33 @@ fn target_and_chips_are_frozen_then_refusal_restores_only_the_source_board() {
     composer.commit_text(None, "other board");
     let calls = composer.land(ticket, CallKind::Epoch, Ok(json!({"promptEpoch": "live"})));
     assert_eq!(calls[0].params["target"], "obj_omp");
+    assert_eq!(calls[0].params["board"], "brd_desk");
     assert_eq!(calls[0].params["text"], "approved [1]");
     assert_eq!(calls[0].params["staged"][0]["target"]["object"], "obj_note");
     composer.land(ticket, calls[0].kind.clone(), Err(Fault::Unsent));
     assert_eq!(composer.text(), "other board");
+    assert!(composer.banner().is_none());
+    assert!(!composer.can_retry());
+    assert!(composer.retry().is_err());
     composer.sync_items(
         "brd_desk",
         "/repo",
-        vec![item("obj_shell", "terminal", "zsh", 0.)],
+        vec![
+            item("obj_omp", "terminal", "omp", 0.),
+            item("obj_shell", "terminal", "zsh", 1.),
+        ],
         None,
     );
     assert_eq!(composer.prompt_text(), "approved [1] next draft");
     assert_eq!(composer.targets(), ["obj_shell"]);
+    assert!(composer.can_retry());
+    let (retry, probe) = composer.retry().unwrap();
+    let calls = composer.land(retry, probe[0].kind.clone(), Ok(json!({"promptEpoch": "now"})));
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].params["target"], "obj_omp");
+    assert_eq!(calls[0].params["board"], "brd_desk");
+    assert_eq!(calls[0].params["text"], "approved [1]");
+    assert_eq!(composer.text(), "next draft");
 }
 
 #[test]
@@ -735,7 +750,7 @@ fn removing_the_first_adjacent_marker_keeps_the_second_object_through_paste() {
     let Pressed::Paste(id) = composer.press(&key("ctrl-v")) else {
         panic!("paste")
     };
-    composer.paste_landed(id, Some("one\ntwo ".into()));
+    composer.paste_landed(id, Some(Pasted::new("one\ntwo ".into())));
     assert_eq!(composer.prompt_text(), "one\ntwo [1]");
     let (_, calls) = send_ready(&mut composer);
     assert_eq!(calls[0].params["staged"][0]["target"]["object"], "obj_code");
@@ -769,6 +784,157 @@ fn typed_does_not_consume_private_chips_and_late_outcomes_are_idempotent() {
     assert!(!composer.apply_receipt("composer.returned", &viewer, "obj_omp", &ids));
     assert!(composer.apply_receipt("composer.submitted", &viewer, "obj_omp", &[id]));
     assert!(composer.tokens().is_empty());
+}
+
+#[test]
+fn mixed_outcomes_keep_only_refused_targets_for_retry() {
+    for outcome in ["typed", "unknown"] {
+        let mut composer = ready();
+        composer.set_targets(&["obj_omp", "obj_shell"]);
+        composer.commit_text(None, "approved");
+        let (ticket, calls) = send_ready(&mut composer);
+        composer.land(
+            ticket, calls[1].kind.clone(),
+            Err(Fault::Refused { code: "conflict".into(), message: "shell refused".into() }),
+        );
+        assert!(composer.banner().unwrap().contains("shell refused"));
+        composer.land(ticket, calls[0].kind.clone(), Ok(json!({"delivery": outcome})));
+        composer.park(ticket, host("desk"), 1);
+        let banner = composer.banner().unwrap();
+        assert!(banner.contains("shell refused"), "{banner}");
+        assert_eq!(banner.contains("Delivery unknown"), outcome == "unknown");
+        assert_eq!(composer.text(), "approved");
+
+        let (ticket, probe) = composer.retry().unwrap();
+        let calls = composer.land(ticket, probe[0].kind.clone(), Ok(json!({"promptEpoch": "retry"})));
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].params["target"], "obj_shell");
+        assert_eq!(calls[0].params["text"], "approved");
+    }
+}
+
+#[test]
+fn a_resumed_receipt_cannot_inherit_a_legacy_loss_on_another_board() {
+    let mut composer = ready();
+    let original = host("original");
+    composer.commit_text(None, "receipt-backed");
+    let (ticket, calls) = send_ready(&mut composer);
+    composer.land(ticket, calls[0].kind.clone(), Err(Fault::Lost));
+    composer.park(ticket, original.clone(), 1);
+
+    composer.sync_items("brd_second", "/second", vec![item("obj_omp", "terminal", "omp", 0.)], None);
+    composer.set_targets(&["obj_omp"]);
+    composer.commit_text(None, "legacy");
+    let (ticket, probe) = send(&mut composer);
+    let calls = composer.land(
+        ticket, probe[0].kind.clone(),
+        Err(Fault::Refused {
+            code: "invalid_params".into(),
+            message: "unknown method agent.prompt_epoch".into(),
+        }),
+    );
+    composer.land(ticket, calls[0].kind.clone(), Err(Fault::Lost));
+    assert!(composer.can_retry());
+
+    composer.sync_items("brd_desk", "/repo", vec![item("obj_omp", "terminal", "omp", 0.)], None);
+    let (ticket, calls) = composer.take_resume(&original, 2).unwrap();
+    composer.land(ticket, calls[0].kind.clone(), Ok(json!({"delivery": "unknown"})));
+    assert_eq!(composer.text(), "");
+    assert!(composer.banner().unwrap().contains("Not safe to resend"));
+    assert!(composer.retry().is_err());
+    composer.park(ticket, original, 2);
+
+    composer.sync_items("brd_second", "/second", vec![item("obj_omp", "terminal", "omp", 0.)], None);
+    assert_eq!(composer.text(), "legacy");
+    assert!(composer.can_retry());
+}
+
+#[test]
+fn a_refusal_during_paste_keeps_both_the_returned_text_and_the_paste() {
+    let mut composer = ready();
+    composer.commit_text(None, "@au");
+    composer.press(&key("enter"));
+    let (prior, prompts) = send_ready(&mut composer);
+    deliver(&mut composer, prior, &prompts);
+    let ids = [prompts[0].params["staged"][0]["id"].as_str().unwrap().to_owned()];
+    let viewer = composer.viewer().to_owned();
+    composer.commit_text(None, "refused");
+    let (ticket, calls) = send_ready(&mut composer);
+    composer.commit_text(None, "replace me");
+    composer.input.select(0..10);
+    let Pressed::Paste(id) = composer.press(&key("ctrl-v")) else { panic!("paste") };
+    composer.land(ticket, calls[0].kind.clone(), Err(Fault::Unsent));
+    assert!(composer.apply_receipt("composer.returned", &viewer, "obj_omp", &ids));
+    assert!(composer.paste_landed(id, Some(Pasted::new("new\nlines".into()))));
+    assert_eq!(composer.prompt_text(), "[1] refused new\nlines");
+}
+
+#[test]
+fn a_chip_return_during_ime_preserves_the_marked_range() {
+    let mut composer = ready();
+    composer.commit_text(None, "@au");
+    composer.press(&key("enter"));
+    let (ticket, calls) = send_ready(&mut composer);
+    deliver(&mut composer, ticket, &calls);
+    let ids = [calls[0].params["staged"][0]["id"].as_str().unwrap().to_owned()];
+    let viewer = composer.viewer().to_owned();
+    composer.commit_text(None, "x");
+    assert!(composer.compose(None, "文", None));
+    assert!(composer.apply_receipt("composer.returned", &viewer, "obj_omp", &ids));
+    assert_eq!(composer.composition().range(composer.input()), Some(1..2));
+    assert_eq!(composer.visible(), "x文");
+    composer.commit_text(None, "文");
+    assert_eq!(composer.text(), "\u{FFFC} x文");
+    assert_eq!(composer.tokens()[0].object, "obj_note");
+}
+
+#[test]
+fn a_refusal_keeps_a_whitespace_only_newer_draft() {
+    let mut composer = ready();
+    composer.commit_text(None, "refused");
+    let (ticket, calls) = send_ready(&mut composer);
+    composer.commit_text(None, " ");
+    composer.press(&key("enter"));
+    composer.commit_text(None, " ");
+    composer.land(ticket, calls[0].kind.clone(), Err(Fault::Unsent));
+    assert_eq!(composer.text(), "refused  \n ");
+    composer.retry().unwrap();
+    assert_eq!(composer.text(), " \n ");
+}
+
+#[test]
+fn one_receipt_settles_two_sends_to_the_same_terminal() {
+    for event in ["composer.returned", "composer.submitted"] {
+        let mut composer = ready();
+        let mut ids = Vec::new();
+        for query in ["@au", "@src"] {
+            composer.commit_text(None, query);
+            composer.press(&key("enter"));
+            let (ticket, calls) = send_ready(&mut composer);
+            ids.push(calls[0].params["staged"][0]["id"].as_str().unwrap().to_owned());
+            deliver(&mut composer, ticket, &calls);
+        }
+        let viewer = composer.viewer().to_owned();
+        assert!(composer.apply_receipt(event, &viewer, "obj_omp", &ids));
+        let restored: Vec<_> = composer.tokens().iter().map(|token| token.object.as_str()).collect();
+        let expected = if event == "composer.returned" { &["obj_note", "obj_code"][..] } else { &[] };
+        assert_eq!(restored, expected);
+        assert!(!composer.apply_receipt(event, &viewer, "obj_omp", &ids));
+        assert!(!composer.apply_receipt("composer.returned", &viewer, "obj_omp", &ids));
+    }
+}
+
+#[test]
+fn a_native_oversized_multiline_paste_refuses_without_replacing_selection() {
+    let mut composer = ready();
+    composer.commit_text(None, "keep the selected text");
+    composer.input.select(9..17);
+    let Pressed::Paste(id) = composer.press(&key("ctrl-v")) else { panic!("paste") };
+    let paste = Pasted::new(format!("first\n{}", "x".repeat(NOTE_BYTES)));
+    assert!(composer.paste_landed(id, Some(paste)));
+    assert_eq!(composer.text(), "keep the selected text");
+    assert_eq!(composer.input.selected(), "selected");
+    assert!(composer.banner().unwrap().contains("Paste too large"));
 }
 
 #[test]

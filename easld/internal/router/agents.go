@@ -711,6 +711,30 @@ func blankSender(req any) bool {
 	return ok && measure.TrimWS(s) == ""
 }
 
+func (r *Router) resolvePromptTile(p map[string]any) (*board.Board, model.Object, error) {
+	target, err := str(p, "target")
+	if err != nil {
+		return nil, model.Object{}, err
+	}
+	scope, scoped := p["board"]
+	if !scoped {
+		caller, _ := optStr(p, "caller")
+		return r.resolveAgentTile(target, caller)
+	}
+	boardID, ok := scope.(string)
+	if !ok || boardID == "" {
+		return nil, model.Object{}, invalid("board must be an exact board id")
+	}
+	b := r.reg.Boards()[boardID]
+	if b == nil {
+		return nil, model.Object{}, board.NotFound("board %s", boardID)
+	}
+	if terminal, ok := b.Objects()[target]; ok && terminal.Type == model.Terminal {
+		return b, terminal, nil
+	}
+	return nil, model.Object{}, fail(api.CodeNotFound, "no terminal tile with id %s on board %s", target, boardID)
+}
+
 // executePrompt is agent.prompt; blankFrom is blankSender's verdict on p, and ctx ends with the
 // request's connection or easld's shutdown (its mention reads stop then, queueing nothing). rid is
 // the request's id: the reply is measured to it before anything is queued, handed or typed.
@@ -718,19 +742,18 @@ func (r *Router) executePrompt(ctx context.Context, rid any, p map[string]any, b
 	if err := checkComposer(p); err != nil {
 		return nil, err
 	}
-	target, err := str(p, "target")
+	b, terminal, err := r.resolvePromptTile(p)
 	if err != nil {
 		return nil, err
 	}
-	caller, _ := optStr(p, "caller")
-	b, terminal, err := r.agentTile(target, caller)
-	if err != nil {
+	if _, err := r.availableBoard(b); err != nil {
 		return nil, err
 	}
 	text, err := str(p, "text")
 	if err != nil {
 		return nil, err
 	}
+	caller, _ := optStr(p, "caller")
 	mentions, _ := p["mentions"].([]any)
 	when := "now"
 	if value, present := p["when"]; present && value != nil {
@@ -1000,6 +1023,7 @@ func (r *Router) forwardComposer(rid any, p map[string]any, b *board.Board, term
 		return nil, err
 	}
 	params := copyParams(p)
+	delete(params, "board")
 	delete(params, "mentions")
 	delete(params, "staged")
 	delete(params, "viewer")

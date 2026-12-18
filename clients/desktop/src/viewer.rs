@@ -196,7 +196,7 @@ enum PriorInput {
     None,
     Terminal(String),
     Browser(u64),
-    Ask(String),
+    Ask { id: String, typing: bool },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2442,6 +2442,9 @@ impl Viewer {
         };
         if let Some(index) = ask.options.iter().position(|option| option.id == option_id) {
             self.answering.click_option(ask, index);
+            if self.answering.composing(ask_id) {
+                self.yield_to_ask();
+            }
             self.reveal(ask_id);
         }
     }
@@ -2452,22 +2455,22 @@ impl Viewer {
             return;
         }
         if let Some(ask) = Self::open_ask(&self.scene, ask_id) {
-            self.composer.close();
-            self.prior_input = PriorInput::None;
-            self.terminals.blur();
-            self.browsers.blur();
             self.answering.click_note(ask);
+            self.yield_to_ask();
             self.reveal(ask_id);
         }
     }
 
+    fn yield_to_ask(&mut self) {
+        self.composer.close();
+        self.prior_input = PriorInput::None;
+        self.terminals.blur();
+        self.browsers.blur();
+    }
+
     /// Composer is the input owner only when no higher dialog already has the keys and IME.
     pub(super) fn composer_owns_input(&self) -> bool {
-        self.composer.focused()
-            && self.connection.sheet.is_none()
-            && self.editor.is_none()
-            && self.switcher.is_none()
-            && self.browsers.dialog().is_none()
+        self.composer.focused() && !self.dialogs().into_iter().any(|open| open)
     }
 
     fn capture_prior(&self) -> PriorInput {
@@ -2475,11 +2478,11 @@ impl Viewer {
             PriorInput::Terminal(id.to_owned())
         } else if let Some(ticket) = self.browsers.typing_ticket(self.selection.single()) {
             PriorInput::Browser(ticket)
-        } else if let Keys::Compose {
-            ask, typing: true, ..
-        } = self.answering.keys()
-        {
-            PriorInput::Ask(ask.clone())
+        } else if let Keys::Compose { ask, typing, .. } = self.answering.keys() {
+            PriorInput::Ask {
+                id: ask.clone(),
+                typing: *typing,
+            }
         } else {
             PriorInput::None
         }
@@ -2494,15 +2497,13 @@ impl Viewer {
                     .and_then(|scene| scene.object(&id))
                     .is_some_and(|object| object.kind == Kind::Terminal) =>
             {
-                self.terminals.resume(id)
+                self.terminals.focus(id)
             }
             PriorInput::Browser(ticket) => {
                 self.browsers.resume_typing(ticket, self.selection.single())
             }
-            PriorInput::Ask(id) if self.drawer_cursor.as_deref() == Some(&id) => {
-                if let Some(ask) = Self::open_ask(&self.scene, &id) {
-                    self.answering.click_note(ask);
-                }
+            PriorInput::Ask { id, typing } if self.drawer_cursor.as_deref() == Some(&id) => {
+                self.answering.resume(&id, typing);
             }
             _ => {}
         }
@@ -2659,15 +2660,7 @@ impl Viewer {
             self.browser_dialog_key(&typed_key(event), held, window, cx);
             return;
         }
-        if !self.shortcuts.is_open()
-            && self.open_menu.is_none()
-            && !self.browser_chrome.active()
-            && self.connection.sheet.is_none()
-            && self.editor.is_none()
-            && self.switcher.is_none()
-            && self.find.is_none()
-            && composer::opens(&event.keystroke)
-        {
+        if composer::opens(&event.keystroke) && !self.dialogs().into_iter().any(|open| open) {
             cx.stop_propagation();
             if !held && !self.composer.focused() {
                 self.open_composer(window, cx);
@@ -4383,47 +4376,151 @@ mod tests {
     use serde_json::json;
 
     #[cfg(target_os = "linux")]
-    #[test]
-    fn an_ask_reclaims_text_from_the_composer_on_click_or_escape() {
-        use gpui::EntityInputHandler as _;
-
-        gpui_platform::headless().run(|cx| {
+    fn with_composer_keyboard(
+        test: impl FnOnce(&mut Viewer, &mut Window, &mut Context<Viewer>) + 'static,
+    ) {
+        gpui_platform::headless().run(move |cx| {
             let window = cx.open_window(gpui::WindowOptions::default(), |window, cx| {
                 open(
                     Launch { source: Source::Reply(Default::default()), board: Some("brd_ask".into()), no_recent: true },
                     window, cx,
                 )
             }).unwrap();
-            window.update(cx, |viewer, window, cx| {
+            window.update(cx, move |viewer, window, cx| {
                 let snapshot = json!({
                     "board":"brd_ask", "root":"/fixture", "revision":1,
-                    "objects":[{"id":"obj_ask", "type":"question", "rev":1, "z":0,
-                        "frame":{"x":0,"y":0,"w":320,"h":180},
-                        "props":{"status":"open","question":"What now?"}}]
+                    "objects":[
+                        {"id":"obj_ask", "type":"question", "rev":1, "z":0,
+                            "frame":{"x":0,"y":0,"w":320,"h":180},
+                            "props":{"status":"open","question":"What now?",
+                                "options":[{"id":"now","label":"Now"},{"id":"later","label":"Later"}]}},
+                        {"id":"obj_terminal", "type":"terminal", "rev":1, "z":1,
+                            "frame":{"x":360,"y":0,"w":320,"h":180}, "props":{}}
+                    ]
                 });
-                viewer.scene = Some(Scene::from_snapshot(
-                    serde_json::from_str(&snapshot.to_string()).unwrap()
-                ));
+                let scene = Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap());
+                viewer.install(scene, viewer.viewport(window));
                 let (answers, _requests) = easl_desktop::answer_channel();
                 viewer.answers = Some(answers);
-                viewer.drawer = true;
-                viewer.drawer_cursor = Some("obj_ask".into());
-                viewer.click_note("obj_ask");
-                viewer.replace_text_in_range(None, "ask", window, cx);
-
-                viewer.focus_composer(window, cx);
-                viewer.replace_text_in_range(None, "prompt", window, cx);
-                viewer.composer_key(&gpui::Keystroke::parse("escape").unwrap(), window, cx);
-                viewer.replace_text_in_range(None, " again", window, cx);
-                assert_eq!(viewer.answering.typing_note().unwrap().text(), "ask again");
-
-                viewer.focus_composer(window, cx);
-                viewer.click_note("obj_ask");
-                viewer.replace_text_in_range(None, " now", window, cx);
-                assert_eq!(viewer.answering.typing_note().unwrap().text(), "ask again now");
-                assert_eq!(viewer.composer.text(), "prompt");
+                viewer.availability = Availability::Live;
+                viewer.set_drawer(true);
+                test(viewer, window, cx);
             }).unwrap();
             cx.spawn(async |cx| cx.update(|cx| cx.quit())).detach();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    fn press_viewer_key(
+        viewer: &mut Viewer,
+        window: &mut Window,
+        cx: &mut Context<Viewer>,
+        key: &'static str,
+    ) {
+        let keystroke = gpui::Keystroke::parse(key).unwrap();
+        viewer.key_down(
+            &gpui::KeyDownEvent {
+                keystroke: keystroke.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            },
+            window,
+            cx,
+        );
+        viewer.answering.key_up(&keystroke);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_ask_reclaims_text_from_the_composer_on_click_or_escape() {
+        use gpui::EntityInputHandler as _;
+
+        with_composer_keyboard(|viewer, window, cx| {
+            viewer.click_note("obj_ask");
+            viewer.replace_text_in_range(None, "ask", window, cx);
+
+            press_viewer_key(viewer, window, cx, "ctrl-i");
+            viewer.replace_text_in_range(None, "prompt", window, cx);
+            press_viewer_key(viewer, window, cx, "escape");
+            viewer.replace_text_in_range(None, " again", window, cx);
+            assert_eq!(viewer.answering.typing_note().unwrap().text(), "ask again");
+
+            press_viewer_key(viewer, window, cx, "ctrl-i");
+            viewer.click_note("obj_ask");
+            viewer.replace_text_in_range(None, " now", window, cx);
+            assert_eq!(viewer.answering.typing_note().unwrap().text(), "ask again now");
+            assert_eq!(viewer.composer.text(), "prompt");
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn clicking_an_ask_option_takes_digits_and_enter_from_the_composer() {
+        use gpui::EntityInputHandler as _;
+
+        with_composer_keyboard(|viewer, window, cx| {
+            press_viewer_key(viewer, window, cx, "ctrl-i");
+            viewer.replace_text_in_range(None, "prompt", window, cx);
+
+            viewer.click_option("obj_ask", "now");
+            assert!(!viewer.composer.focused());
+            press_viewer_key(viewer, window, cx, "2");
+            let ask = &viewer.open_asks()[0];
+            assert_eq!(viewer.answering.answer(ask).unwrap().option.as_deref(), Some("later"));
+            press_viewer_key(viewer, window, cx, "enter");
+            assert!(matches!(
+                &viewer.answering.draft("obj_ask").unwrap().phase,
+                Phase::Sending
+            ));
+            assert_eq!(viewer.composer.text(), "prompt");
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn escaping_the_composer_returns_digits_to_the_ask_chooser() {
+        use gpui::EntityInputHandler as _;
+
+        with_composer_keyboard(|viewer, window, cx| {
+            viewer.click_option("obj_ask", "later");
+            press_viewer_key(viewer, window, cx, "ctrl-i");
+            viewer.replace_text_in_range(None, "prompt", window, cx);
+            assert!(viewer.composer.focused());
+            press_viewer_key(viewer, window, cx, "escape");
+
+            let ask = &viewer.open_asks()[0];
+            assert_eq!(viewer.answering.answer(ask).unwrap().option.as_deref(), Some("later"));
+            press_viewer_key(viewer, window, cx, "1");
+            let ask = &viewer.open_asks()[0];
+            assert_eq!(viewer.answering.answer(ask).unwrap().option.as_deref(), Some("now"));
+            assert_eq!(viewer.composer.text(), "prompt");
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_inspector_blocks_opening_and_sending_with_the_composer() {
+        use gpui::EntityInputHandler as _;
+
+        with_composer_keyboard(|viewer, window, cx| {
+            viewer.inspect("obj_ask");
+            press_viewer_key(viewer, window, cx, "ctrl-i");
+            assert!(viewer.inspector.is_some());
+            assert!(!viewer.composer.focused());
+            press_viewer_key(viewer, window, cx, "escape");
+
+            press_viewer_key(viewer, window, cx, "ctrl-i");
+            viewer.replace_text_in_range(None, "prompt", window, cx);
+            assert_eq!(viewer.composer.targets(), ["obj_terminal"]);
+            viewer.inspect("obj_ask");
+            press_viewer_key(viewer, window, cx, "ctrl-enter");
+            viewer.replace_text_in_range(None, "hidden text", window, cx);
+            assert!(viewer.composer.notice().is_none());
+            assert_eq!(viewer.composer.text(), "prompt");
+
+            press_viewer_key(viewer, window, cx, "escape");
+            assert!(viewer.inspector.is_none());
+            assert!(viewer.composer.focused());
         });
     }
 

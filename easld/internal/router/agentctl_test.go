@@ -600,3 +600,89 @@ func TestNoRestartWhileAClientTypesAPrompt(t *testing.T) {
 		t.Errorf("the client was asked %v", app.asked)
 	}
 }
+
+func TestPromptScopesDuplicateTerminalIDs(t *testing.T) {
+	f := newFixture(t)
+	tile := f.agentTerminal("", map[string]any{"name": "worker"})
+	other, _ := f.openBoard("duplicate")
+	f.router.reg.Mu.Lock()
+	f.router.reg.Boards()[other].Objects()[tile] = f.board.Objects()[tile]
+	f.router.reg.Mu.Unlock()
+
+	first, scoped := f.board.ID(), other
+	if first > scoped {
+		first, scoped = scoped, first
+	}
+	firstApp := &scriptedClient{router: f.router, replies: []map[string]any{
+		{"ok": true, "result": map[string]any{}},
+		{"ok": true, "result": map[string]any{}},
+	}}
+	scopedApp := &scriptedClient{router: f.router, replies: []map[string]any{
+		{"ok": true, "result": map[string]any{}},
+		{"ok": true, "result": map[string]any{}},
+	}}
+	attachApp(f, firstApp, map[string]any{"serves": []any{"agent.prompt"}, "boards": []any{first}})
+	attachApp(f, scopedApp, map[string]any{"serves": []any{"agent.prompt"}, "boards": []any{scoped}})
+
+	legacy := f.result("agent.prompt", map[string]any{"target": tile, "text": "without scope"})
+	if agent := legacy["agent"].(map[string]any); agent["board"] != first {
+		t.Fatalf("unscoped prompt changed its address resolution: %v", legacy)
+	}
+	ordinary := f.result("agent.prompt", map[string]any{"target": tile, "board": scoped, "composer": true, "text": "with scope"})
+	params := receiptParams(f, tile, "sub_scoped01")
+	params["board"] = scoped
+	composer := receiptResult(t, receiptRequest(f, params))
+	for _, result := range []map[string]any{ordinary, composer} {
+		if agent := result["agent"].(map[string]any); result["delivery"] != "typed" || agent["board"] != scoped || agent["tile"] != tile {
+			t.Fatalf("scoped prompt reached the wrong terminal: %v", result)
+		}
+	}
+	if cached := receiptResult(t, receiptRequest(f, receiptReconcile(params))); !reflect.DeepEqual(cached, composer) {
+		t.Fatalf("reconciled scoped prompt: %v, want %v", cached, composer)
+	}
+	changed := receiptReconcile(params)
+	changed["board"] = first
+	if code, _ := errorOf(receiptRequest(f, changed)); code != api.CodeInvalidParams {
+		t.Fatalf("a receipt accepted a changed board: %s", code)
+	}
+	if len(firstApp.asked) != 1 || len(scopedApp.asked) != 2 {
+		t.Fatalf("delegated requests: unscoped board %v; scoped board %v", firstApp.asked, scopedApp.asked)
+	}
+	for i, want := range []string{"with scope", "inspect this prompt"} {
+		request := scopedApp.asked[i]
+		params := request["params"].(map[string]any)
+		if _, hasScope := params["board"]; hasScope || request["method"] != "agent.prompt" || params["target"] != tile || params["text"] != want {
+			t.Fatalf("wrong delegated prompt: %v", request)
+		}
+	}
+}
+
+func TestScopedPromptNeverFallsBack(t *testing.T) {
+	f := newFixture(t)
+	tile := f.agentTerminal("", map[string]any{"name": "worker"})
+	other, _ := f.openBoard("other")
+	app := &scriptedClient{router: f.router, replies: []map[string]any{{"ok": true, "result": map[string]any{}}}}
+	attachApp(f, app, map[string]any{"serves": []any{"agent.prompt"}})
+
+	for _, test := range []struct {
+		board    any
+		target   string
+		composer bool
+		code     string
+	}{
+		{other, tile, true, api.CodeNotFound},
+		{"brd_missing", tile, true, api.CodeNotFound},
+		{"root", tile, true, api.CodeNotFound},
+		{f.board.ID(), "worker", true, api.CodeNotFound},
+		{f.board.ID(), tile, false, api.CodeInvalidParams},
+		{"", tile, true, api.CodeInvalidParams},
+		{nil, tile, true, api.CodeInvalidParams},
+	} {
+		reply := f.call("agent.prompt", map[string]any{
+			"board": test.board, "target": test.target, "composer": test.composer, "text": "must not be delivered",
+		})
+		if code, _ := errorOf(reply); code != test.code || len(app.asked) != 0 {
+			t.Fatalf("board %v, target %q, composer %v: want %s and no dispatch, got %v, delegated %v", test.board, test.target, test.composer, test.code, reply, app.asked)
+		}
+	}
+}

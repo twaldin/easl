@@ -914,6 +914,12 @@ impl Answering {
         }
     }
 
+    pub fn resume(&mut self, ask: &str, typing: bool) {
+        if self.draft(ask).is_some_and(|draft| !draft.busy()) {
+            self.compose(ask, typing);
+        }
+    }
+
     /// A click on an option picks it, or unpicks it, and gives the ask the keys. It sends nothing.
     pub fn click_option(&mut self, ask: &Ask, index: usize) {
         let view = self.view;

@@ -564,7 +564,8 @@ func checkParams(method string, raw any) error {
 	}
 	var unknown []string
 	for k := range given {
-		if !accepted[k] {
+		// The Swift router must still reject easld's composer board selector.
+		if !accepted[k] && !(method == "agent.prompt" && k == "board" && boolParam(given, "composer")) {
 			unknown = append(unknown, k)
 		}
 	}
