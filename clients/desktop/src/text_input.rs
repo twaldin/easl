@@ -456,6 +456,11 @@ impl TextInput {
 pub(crate) trait Paste {
     fn text(&self) -> &str;
 
+    /// Whether this replaces the selection without changing its text or metadata.
+    fn matches_selection(&self, taken: &str, selection: &str) -> bool {
+        taken == selection
+    }
+
     /// How much room it takes in a field: more than its text, for one too long to read whole.
     fn len(&self) -> usize {
         self.text().len()
@@ -489,6 +494,17 @@ pub(crate) trait Doc: Clone {
     fn input(&self) -> &TextInput;
 
     fn input_mut(&mut self) -> &mut TextInput;
+
+    /// Filters platform text before it becomes new document bytes.
+    fn scrub_text(&self, _text: &str) -> Option<String> {
+        None
+    }
+
+    /// Whether replacing the whole field can skip earlier clipboard answers. Documents that
+    /// preserve metadata on an identical replacement may need those answers even then.
+    fn can_skip_before_replacement(&self) -> bool {
+        true
+    }
 
     /// Document metadata that is visible separately from the field's text and selection.
     fn same_visible_metadata(&self, _other: &Self) -> bool {
@@ -885,13 +901,21 @@ impl Kept {
 
 /// What a step did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Did {
+pub(crate) enum Did {
     /// It changed the text.
     Changed,
+    /// Same bytes and metadata; only the selection moved.
+    Selected,
     /// It left the text as it was.
     Kept,
-    /// It would take the field past what it holds: it did nothing.
+    /// It would take the field past what it holds.
     Full,
+}
+
+impl Did {
+    pub fn redraw(self) -> bool {
+        matches!(self, Self::Changed | Self::Selected)
+    }
 }
 
 /// A field that steps go through: with the tag of each byte of its text while something waits.
@@ -924,16 +948,33 @@ impl<D: Doc> Field<'_, D> {
             self.doc.input_mut().text.insert_str(at, text);
             self.doc.inserted(at, text.len(), paste);
         }
-        if let Some(tags) = self.tags.as_deref_mut() {
+        self.land(range, text.len(), seq, true);
+    }
+
+    fn land(&mut self, range: Range<usize>, len: usize, seq: u64, edited: bool) -> Did {
+        let at = range.start;
+        // Replay can turn a replacement that appeared to change bytes into an identical one.
+        // Keep the same byte tags so later steps still find what that replacement put there.
+        if let Some(tags) = self.tags.as_deref_mut() && (!range.is_empty() || len != 0) {
             tags.splice(
                 range,
-                (0..text.len() as u64).map(|offset| seq << 32 | offset),
+                (0..len as u64).map(|offset| seq << 32 | offset),
             );
         }
         let input = self.doc.input_mut();
-        input.caret = at + text.len();
-        input.anchor = input.caret;
-        input.edited(at);
+        if edited {
+            (input.caret, input.anchor) = (at + len, at + len);
+            input.edited(at);
+            return Did::Changed;
+        }
+        let caret = joined(&input.text, at + len);
+        if (input.caret, input.anchor) != (caret, caret) {
+            input.select(caret..caret);
+            input.scroll();
+            Did::Selected
+        } else {
+            Did::Kept
+        }
     }
 
     /// Whether `more` bytes fit in place of `less`, with the room that what waits keeps: over all
@@ -999,6 +1040,15 @@ impl<D: Doc> Field<'_, D> {
                     },
                 };
                 self.doc.constrain_removal(intent, &mut range, &mut rest);
+                let before = &self.doc.input().text[range.clone()];
+                if rest.is_empty() && before == text {
+                    return self.land(range, text.len(), seq, false);
+                }
+                let scrubbed = self.doc.scrub_text(text);
+                if rest.is_empty() && scrubbed.as_deref() == Some(before) {
+                    return self.land(range, before.len(), seq, false);
+                }
+                let text = scrubbed.as_deref().unwrap_or(text);
                 let less = range.len() + rest.iter().map(ExactSizeIterator::len).sum::<usize>();
                 if !self.fits(less, text.len(), whole && at.is_none()) {
                     self.settled.full = true;
@@ -1009,7 +1059,7 @@ impl<D: Doc> Field<'_, D> {
                 let end = rest.last().map_or(range.end, |run| run.end);
                 let kept = std::iter::once(&range).chain(&rest).zip(&rest)
                     .flat_map(|(left, right)| input.text[left.end..right.start].bytes());
-                let text_changed = less != text.len()
+                let text_changed = rest.is_empty() || less != text.len()
                     || !input.text[range.start..end].bytes().eq(text.bytes().chain(kept));
                 for run in rest.into_iter().rev().filter(|run| !run.is_empty()) {
                     self.splice(run, "", seq, None, intent);
@@ -1031,9 +1081,11 @@ impl<D: Doc> Field<'_, D> {
                         // A paste that waits shows as nothing, over what it replaces, which comes
                         // back should it bring nothing.
                         self.reserved += selection.len();
-                        let some = !selection.is_empty();
+                        if selection.is_empty() {
+                            return Did::Kept;
+                        }
                         self.splice(selection, "", seq, None, intent);
-                        return changed(some);
+                        return Did::Changed;
                     }
                 };
                 let (text, need) = self.doc.input().taking(paste);
@@ -1046,6 +1098,10 @@ impl<D: Doc> Field<'_, D> {
                 if text.is_empty() {
                     self.settled.empty = true;
                     return Did::Kept;
+                }
+                if paste.matches_selection(text, self.doc.input().selected()) {
+                    let len = selection.len();
+                    return self.land(selection, len, seq, false);
                 }
                 self.splice(selection, text, seq, Some(paste), intent);
                 Did::Changed
@@ -1224,17 +1280,18 @@ impl<D: Doc> Log<D> {
     fn overwrites(&self, step: &Step<D::Paste>) -> bool {
         step.sure
             && match &step.op {
-                Op::Type { at: None, .. } | Op::Edit(Edit::Erase(_)) => true,
+                Op::Edit(Edit::Erase(_)) => true,
+                Op::Type { at: None, .. } => self.base.can_skip_before_replacement(),
                 Op::Paste {
                     came: Came::Text(paste),
                     ..
-                } => self.lands(paste),
+                } => self.base.can_skip_before_replacement() && self.lands(paste),
                 _ => false,
             }
     }
 
     /// Does the first `count` steps again, from the base, each paste and Cut as it came.
-    fn run(&self, count: usize) -> Run<D> {
+    fn run(&self, count: usize, same_paste: &mut Option<(u64, bool)>) -> Run<D> {
         let mut doc = self.base.clone();
         let mut tags = self.base_tags.clone();
         let mut field = Field {
@@ -1245,6 +1302,11 @@ impl<D: Doc> Log<D> {
         };
         for step in &self.steps[..count] {
             let did = field.step(step.seq, &step.op, step.whole, step.intent);
+            if let Some((answer, same)) = same_paste
+                && step.id() == Some(*answer)
+            {
+                *same = matches!(step.op, Op::Paste { .. }) && did != Did::Changed;
+            }
             field.settled.erased |= step.watch && did == Did::Changed;
             if !step.said {
                 step.failed(&mut field.settled);
@@ -1261,16 +1323,13 @@ impl<D: Doc> Log<D> {
         }
     }
 
-    /// Makes the first `count` steps part of the base, telling `settled`, if given, what came to
-    /// nothing in them.
-    fn drain(&mut self, count: usize, settled: Option<&mut Settled>) {
+    /// Makes the first `count` steps part of the base, reporting what came to nothing in them.
+    fn drain(&mut self, count: usize, settled: &mut Settled, same_paste: &mut Option<(u64, bool)>) {
         if count == 0 {
             return;
         }
-        let run = self.run(count);
-        if let Some(settled) = settled {
-            settled.add(run.settled);
-        }
+        let run = self.run(count, same_paste);
+        settled.add(run.settled);
         (self.base, self.base_tags) = (run.doc, run.tags);
         self.steps.drain(..count);
     }
@@ -1279,7 +1338,7 @@ impl<D: Doc> Log<D> {
     /// what waited before it comes out ([`Self::overwrites`]): what waited goes, and its reads of
     /// the clipboard stop. Returns whether an erase watched among them, before which nothing
     /// waits, erased something.
-    fn let_go(&mut self, count: usize) -> bool {
+    fn let_go(&mut self, count: usize, same_paste: &mut Option<(u64, bool)>) -> bool {
         for step in &self.steps[..count] {
             if let Op::Paste {
                 id,
@@ -1290,7 +1349,7 @@ impl<D: Doc> Log<D> {
             }
         }
         let mut settled = Settled::default();
-        self.drain(count, Some(&mut settled));
+        self.drain(count, &mut settled, same_paste);
         settled.erased
     }
 
@@ -1313,7 +1372,8 @@ impl<D: Doc> Log<D> {
     /// same however what waited before it then comes out ([`Self::overwrites`]), where what came
     /// to nothing is no matter, what waited goes, and its reads of the clipboard stop. What is in
     /// `keep` follows the bytes it covers ([`Kept`]).
-    fn redo(&mut self, doc: &mut D, keep: &mut [Kept]) -> Heard {
+    fn redo(&mut self, doc: &mut D, keep: &mut [Kept], answer: Option<u64>) -> Heard {
+        let mut same_paste = answer.map(|id| (id, false));
         for kept in keep.iter_mut() {
             let span = self.span(doc.input(), &kept.range, kept.places.take());
             kept.places = Some(Places::Tagged(self.id, span));
@@ -1332,7 +1392,7 @@ impl<D: Doc> Log<D> {
                 .iter()
                 .rposition(|step| self.overwrites(step))
             {
-                let erased = self.let_go(last + 1);
+                let erased = self.let_go(last + 1, &mut same_paste);
                 settled = Settled {
                     erased: settled.erased || erased,
                     ..Settled::default()
@@ -1343,7 +1403,7 @@ impl<D: Doc> Log<D> {
             if count == 0 {
                 break;
             }
-            self.drain(count, Some(&mut settled));
+            self.drain(count, &mut settled, &mut same_paste);
         }
         // A step that leaves the field the same however what waits before it comes out, which an
         // erase watched before it keeps from letting go of that ([`Step::watch`]), makes what
@@ -1368,7 +1428,7 @@ impl<D: Doc> Log<D> {
                 step.said = step.failed(&mut settled);
             }
         }
-        let run = self.run(self.steps.len());
+        let run = self.run(self.steps.len(), &mut same_paste);
         let (was, now) = (doc.input(), run.doc.input());
         let field_changed = !was.same_field(now);
         let changed = field_changed || was.goal != now.goal
@@ -1389,6 +1449,7 @@ impl<D: Doc> Log<D> {
         Heard {
             field_changed,
             changed,
+            paste_kept_text: same_paste.is_some_and(|(_, same)| same),
             refused: settled.refused.pop(),
             full: settled.full,
             empty: settled.empty,
@@ -1406,6 +1467,8 @@ pub(crate) struct Heard {
     pub field_changed: bool,
     /// Its field, vertical navigation goal, or visible document metadata changed.
     pub changed: bool,
+    /// The answered paste left the text as it was before its provisional deletion.
+    pub paste_kept_text: bool,
     /// The size of a paste that the field had no room for, which landed nowhere.
     pub refused: Option<String>,
     /// Something typed had no room, and went nowhere.
@@ -1521,7 +1584,7 @@ impl<D: Doc> Waiting<D> {
             return;
         }
         if let Some(last) = log.steps.iter().rposition(|step| log.overwrites(step)) {
-            log.let_go(last + 1);
+            log.let_go(last + 1, &mut None);
             if !log.waits() {
                 self.log = None;
             }
@@ -1550,12 +1613,12 @@ impl<D: Doc> Waiting<D> {
     /// Types `text` over `at`, bytes of the text as it shows that the platform names, by the
     /// bytes they were when it named them if they were kept ([`Kept`]), over those of them that
     /// are left once what waits lands, and no others ([`Span`]), or else over what is selected:
-    /// whether the text changed; None, and nothing changes, if the field has no room for it.
+    /// whether the field needs a redraw; None, and nothing changes, if it has no room.
     /// While something waits, typing is kept even if it shows no room for it yet, unless it is
     /// longer than the field holds, and whether it had room is for the answers to settle
     /// ([`Heard::full`]).
     pub fn type_text(&mut self, doc: &mut D, at: Option<Kept>, text: &str) -> Option<bool> {
-        self.type_with_intent(doc, at, text, EditIntent::UserEdit)
+        self.type_with_intent(doc, at, text, EditIntent::UserEdit).map(Did::redraw)
     }
 
     pub fn type_with_intent(
@@ -1564,8 +1627,10 @@ impl<D: Doc> Waiting<D> {
         at: Option<Kept>,
         text: &str,
         intent: EditIntent,
-    ) -> Option<bool> {
-        if text.len() > doc.input().limit {
+    ) -> Option<Did> {
+        if text.len() > doc.input().limit
+            && doc.scrub_text(text).is_none_or(|text| text.len() > doc.input().limit)
+        {
             return None;
         }
         let at = at.map(|at| match (&self.log, at.places) {
@@ -1587,7 +1652,7 @@ impl<D: Doc> Waiting<D> {
         let waits = self.log.is_some();
         match self.record(doc, Op::Type { at, text }, false, intent) {
             Did::Full if !waits => None,
-            did => Some(did == Did::Changed),
+            did => Some(did),
         }
     }
 
@@ -1705,7 +1770,7 @@ impl<D: Doc> Waiting<D> {
         if !answer(&mut step.op) {
             return Some(Heard::default());
         }
-        let heard = log.redo(doc, keep);
+        let heard = log.redo(doc, keep, Some(id));
         if !log.waits() {
             self.log = None;
         }
@@ -1725,7 +1790,7 @@ impl<D: Doc> Waiting<D> {
                 _ => {}
             }
         }
-        log.redo(doc, &mut []);
+        log.redo(doc, &mut [], None);
     }
 
     /// Whether `id` is a paste or a Cut of this field that the clipboard may still answer.

@@ -2899,7 +2899,7 @@ fn split_click(cut: bool) {
     c.remove_mention(0);
     if cut {
         c.finish_clipboard(|waiting, draft, keep| {
-            waiting.came(draft, id, back.map(super::Insert::Text), keep)
+            waiting.came(draft, id, back.map(super::Insert::from_clipboard), keep)
         });
     } else {
         c.paste_landed(id, None);
@@ -3027,7 +3027,7 @@ fn r12_clipboard_rollback_protects_restored_space_from_a_chip_click() {
         c.remove_mention(0);
         if let Some(text) = back {
             c.finish_clipboard(|waiting, draft, keep| {
-                waiting.came(draft, id, Some(super::Insert::Text(text)), keep)
+                waiting.came(draft, id, Some(super::Insert::from_clipboard(text)), keep)
             });
         } else {
             c.paste_landed(id, None);
@@ -3361,6 +3361,213 @@ mod r14_probes {
                     rpc.params["target"].as_str().unwrap()
                 }).collect();
                 assert_eq!(targets, ["obj_shell"], "{removal}, early={early}");
+            }
+        }
+    }
+}
+
+mod unchanged_replacements {
+    use super::*;
+
+    fn partial(text: &str) -> Composer {
+        let mut c = ready();
+        c.set_targets(&["obj_omp", "obj_shell"]);
+        for (i, line) in text.split('\n').enumerate() {
+            if i != 0 {
+                c.press(&key("enter"));
+            }
+            c.commit_text(None, line);
+        }
+        let (ticket, calls) = send_ready(&mut c);
+        deliver(&mut c, ticket, &calls[..1]);
+        c.land(ticket, calls[1].kind.clone(), Err(Fault::Unsent));
+        c.press(&key("end"));
+        assert_eq!(c.text(), text);
+        c
+    }
+
+    fn start_paste(c: &mut Composer) -> u64 {
+        let Pressed::Paste(id) = c.press(&key("ctrl-v")) else { panic!("paste") };
+        id
+    }
+
+    fn assert_send_targets(c: &mut Composer, text: &str, expected: &[&str]) {
+        let (_, calls) = send_ready(c);
+        let targets: Vec<_> = calls.iter().map(|call| {
+            assert_eq!(call.params["text"], text);
+            call.params["target"].as_str().unwrap()
+        }).collect();
+        assert_eq!(targets, expected);
+    }
+
+    #[test]
+    fn same_platform_replacement_or_paste_preserves_send_scope_and_retry_cleanup() {
+        for replace in ["range", "selection", "paste"] {
+            for retry in [false, true] {
+                let mut c = partial("approved");
+                match replace {
+                    "range" => assert!(!c.commit_text(Some(7..8), "d")),
+                    "selection" => {
+                        c.press(&key("shift-left"));
+                        assert!(c.commit_text(None, "d"));
+                    }
+                    "paste" => {
+                        c.press(&key("shift-left"));
+                        let id = start_paste(&mut c);
+                        assert!(c.paste_landed(id, Some(Pasted::new("d".into()))));
+                    }
+                    _ => unreachable!(),
+                }
+                assert_eq!(c.input.selection(), 8..8);
+                if retry {
+                    let (ticket, calls) = r9_retry(&mut c, &["obj_shell"]);
+                    assert_eq!(calls[0].params["text"], "approved");
+                    deliver(&mut c, ticket, &calls);
+                    assert_eq!(c.text(), "", "{replace}");
+                } else {
+                    assert_send_targets(&mut c, "approved", &["obj_shell"]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn real_byte_change_authorizes_a_new_send() {
+        let mut c = partial("approved");
+        assert!(c.commit_text(Some(7..8), "s"));
+        assert_send_targets(&mut c, "approves", &["obj_omp", "obj_shell"]);
+    }
+
+    #[test]
+    fn utf16_ranges_and_boundary_no_ops_preserve_restored_utf8() {
+        let mut c = partial("界é🦀");
+        assert!(!c.commit_text(Some(0..4), "界é🦀"));
+        for chord in ["delete", "ctrl-x", "ctrl-z", "ctrl-shift-z", "home", "backspace"] {
+            assert!(matches!(c.press(&key(chord)), Pressed::Handled), "{chord}");
+        }
+        assert_eq!(c.input.selection(), 0..0);
+        assert!(!c.commit_text(Some(4..4), ""));
+        assert_eq!(c.input.selection(), 0..0);
+        assert_send_targets(&mut c, "界é🦀", &["obj_shell"]);
+    }
+
+    #[test]
+    fn ime_overlay_can_cancel_or_land_identical_text_without_reauthorizing() {
+        for (mark, explicit, finish) in [
+            ("仮", true, "range"),
+            ("仮", true, "commit"),
+            ("仮", false, "commit"),
+            ("🦀", true, "accept"),
+            ("仮", true, "cancel"),
+            ("仮", false, "empty mark"),
+            ("仮", false, "empty commit"),
+        ] {
+            let mut c = partial("界é🦀");
+            c.press(&key("shift-left"));
+            assert!(c.compose(explicit.then_some(2..4), mark, Some(0..0)));
+            assert_eq!(c.composition().selected(c.input()), Some(2..2));
+            assert_eq!(c.composition().range(c.input()), Some(2..2 + mark.encode_utf16().count()));
+            assert_eq!(c.visible(), format!("界é{mark}"));
+            assert!(match finish {
+                "range" => c.commit_text(Some(2..3), "🦀"),
+                "commit" => c.commit_text(None, "🦀"),
+                "accept" => c.uncompose(true),
+                "cancel" => c.uncompose(false),
+                "empty mark" => c.compose(None, "", None),
+                "empty commit" => c.commit_text(None, ""),
+                _ => unreachable!(),
+            });
+            assert_eq!(c.composition().range(c.input()), None);
+            let selected = matches!(finish, "cancel" | "empty mark" | "empty commit");
+            assert_eq!(c.input.selection(), if selected { 5..9 } else { 9..9 }, "{finish}");
+            assert_send_targets(&mut c, "界é🦀", &["obj_shell"]);
+        }
+    }
+
+    #[test]
+    fn keyboard_insertion_over_an_identical_selection_keeps_retry_scope() {
+        let mut c = partial("ap\nproved");
+        c.press(&key("home"));
+        c.press(&key("shift-left"));
+        assert_eq!(c.input.selected(), "\n");
+        c.press(&key("enter"));
+        assert_eq!(c.input.selection(), 3..3);
+        assert_send_targets(&mut c, "ap\nproved", &["obj_shell"]);
+    }
+
+    #[test]
+    fn unchanged_replacement_keeps_chip_identity_and_picker_dismissal() {
+        for replace in ["plain", "chip", "span", "paste", "paste span", "empty paste", "ime", "cancel"] {
+            let mut c = ready();
+            c.commit_text(None, "@au");
+            c.press(&key("enter"));
+            let id = c.tokens()[0].id.clone();
+            c.commit_text(None, " @src");
+            c.press(&key(if replace == "paste span" { "ctrl-a" } else { "shift-left" }));
+            assert!(c.picker_open());
+            c.press(&key("escape"));
+            match replace {
+                "plain" => assert!(c.commit_text(None, "c")),
+                "chip" => assert!(c.commit_text(Some(0..1), "\u{FFFC}")),
+                "span" => assert!(c.commit_text(Some(0..6), "\u{FFFC} @src")),
+                "paste" | "paste span" => {
+                    let req = start_paste(&mut c);
+                    let text = if replace == "paste" { "c" } else { "\u{FFFC} @src" };
+                    assert!(c.paste_landed(req, Some(Pasted::new(text.into()))));
+                }
+                "empty paste" => {
+                    let req = start_paste(&mut c);
+                    assert!(c.paste_landed(req, Some(Pasted::new(String::new()))));
+                    assert_eq!(c.input.selected(), "c");
+                }
+                "ime" | "cancel" => {
+                    assert!(c.compose(Some(0..6), "仮", None));
+                    if replace == "ime" {
+                        assert!(c.commit_text(Some(0..1), "\u{FFFC} @src"));
+                    } else {
+                        assert!(c.uncompose(false));
+                    }
+                }
+                _ => unreachable!(),
+            }
+            assert!(!c.picker_open(), "{replace}");
+            assert_eq!(c.tokens()[0].id, id);
+            assert_eq!(c.prompt_text(), "[1] @src");
+            let (_, calls) = send_ready(&mut c);
+            assert_eq!(calls[0].params["text"], "[1] @src");
+            assert_eq!(calls[0].params["staged"].as_array().unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn real_replacement_spanning_a_chip_removes_it_and_scrubs_raw_markers() {
+        let mut c = ready();
+        c.commit_text(None, "@au");
+        c.press(&key("enter"));
+        c.commit_text(None, " tail");
+        assert!(c.commit_text(Some(0..6), "\u{FFFC} plain"));
+        let (_, calls) = send_ready(&mut c);
+        assert_eq!(calls[0].params["text"], "plain");
+        assert!(calls[0].params.get("staged").is_none());
+    }
+
+    #[test]
+    fn a_whole_field_replacement_waits_if_earlier_paste_can_change_ownership() {
+        for later_paste in [false, true] {
+            for first in ["d", "s"] {
+                let mut c = partial("approved");
+                c.press(&key("shift-left"));
+                let earlier = start_paste(&mut c);
+                c.press(&key("ctrl-a"));
+                if later_paste {
+                    let later = start_paste(&mut c);
+                    assert!(c.paste_landed(later, Some(Pasted::new("approved".into()))));
+                } else {
+                    assert!(c.commit_text(None, "approved"));
+                }
+                c.paste_landed(earlier, Some(Pasted::new(first.into())));
+                let expected: &[_] = if first == "d" { &["obj_shell"] } else { &["obj_omp", "obj_shell"] };
+                assert_send_targets(&mut c, "approved", expected);
             }
         }
     }

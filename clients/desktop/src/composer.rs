@@ -9,7 +9,7 @@ use super::{FOOTER, field_frame, heading, input_handler, list_row, no_rows};
 use crate::answering::{NOTE_BYTES, Pasted};
 use crate::palette::{ACCENT, ERROR, HAIRLINE, INK, MUTED, PANEL, TILE};
 use crate::text_input::{
-    self, Commit, Composition, Doc, Edit, EditIntent, Heard, Kept, Key, LINES, Paste, TextInput,
+    self, Commit, Composition, Did, Doc, Edit, EditIntent, Heard, Kept, Key, LINES, Paste, TextInput,
     Waiting,
 };
 use easl_desktop::{BoardObject, Kind, Link, Scene, TransportError};
@@ -749,15 +749,31 @@ impl Draft {
 
 #[derive(Clone)]
 enum Insert {
-    Text(String),
+    Text { text: String, original: Option<String> },
     Chip(Box<Staged>),
+}
+
+impl Insert {
+    fn from_clipboard(text: String) -> Self {
+        match scrub_marks(&text) {
+            Some(clean) => Self::Text { text: clean, original: Some(text) },
+            None => Self::Text { text, original: None },
+        }
+    }
 }
 
 impl Paste for Insert {
     fn text(&self) -> &str {
         match self {
-            Self::Text(text) => text,
+            Self::Text { text, .. } => text,
             Self::Chip(_) => "\u{FFFC}",
+        }
+    }
+
+    fn matches_selection(&self, taken: &str, selection: &str) -> bool {
+        match self {
+            Self::Text { original, .. } => taken == selection || original.as_deref() == Some(selection),
+            Self::Chip(_) => false,
         }
     }
 }
@@ -771,6 +787,14 @@ impl Doc for Draft {
 
     fn input_mut(&mut self) -> &mut TextInput {
         &mut self.input
+    }
+
+    fn scrub_text(&self, text: &str) -> Option<String> {
+        scrub_marks(text)
+    }
+
+    fn can_skip_before_replacement(&self) -> bool {
+        self.restored.is_empty() && self.tokens.is_empty() && self.anchors.is_empty()
     }
 
     fn same_visible_metadata(&self, other: &Self) -> bool {
@@ -1326,14 +1350,7 @@ impl Composer {
             Some(paste) if paste.len() > NOTE_BYTES => {
                 waiting.too_long(draft, id, paste.size(), keep)
             }
-            Some(paste) => {
-                let text = paste.into_text();
-                let text = match scrub_marks(&text) {
-                    std::borrow::Cow::Borrowed(_) => text,
-                    std::borrow::Cow::Owned(text) => text,
-                };
-                waiting.came(draft, id, Some(Insert::Text(text)), keep)
-            }
+            Some(paste) => waiting.came(draft, id, Some(Insert::from_clipboard(paste.into_text())), keep),
             None => waiting.came(draft, id, None, keep),
         })
     }
@@ -1354,7 +1371,7 @@ impl Composer {
             Some(input) => !input.same_field(&self.input),
             None => heard.field_changed || restored.field_changed,
         };
-        if field_changed {
+        if field_changed && (!heard.paste_kept_text || self.picker || restored.field_changed) {
             self.sync_picker();
         }
         if let Some(size) = heard.refused {
@@ -1439,7 +1456,8 @@ impl Composer {
                 self.stage_cursor();
                 return Pressed::Handled;
             }
-            self.insert("\n");
+            self.composition.unmark();
+            self.insert(None, "\n");
             return Pressed::Handled;
         }
         if matches!(key, "up" | "down")
@@ -1472,7 +1490,7 @@ impl Composer {
                 self.composition.unmark();
                 let selected = !self.input.selection().is_empty();
                 let id = self.edit_draft(Waiting::paste);
-                if selected {
+                if selected && self.picker {
                     self.sync_picker();
                 }
                 Pressed::Paste(id)
@@ -1950,21 +1968,17 @@ impl Composer {
 
     fn apply_commit(&mut self, commit: Commit) -> bool {
         match commit {
-            Commit::Type(at, text) => {
-                let text = scrub_marks(&text);
-                let field_changed = self.edit_draft(|waiting, draft| waiting.type_text(draft, at, &text))
-                    .unwrap_or(false);
-                self.finish_edit(field_changed)
-            }
+            Commit::Type(at, text) => self.insert(at, &text),
             Commit::Kept(changed) => self.finish_edit(false) || changed,
         }
     }
 
-    fn insert(&mut self, text: &str) {
-        self.composition.unmark();
-        let field_changed = self.edit_draft(|waiting, draft| waiting.type_text(draft, None, text))
-            .unwrap_or(false);
-        self.finish_edit(field_changed);
+    fn insert(&mut self, at: Option<Kept>, text: &str) -> bool {
+        let did = self.edit_draft(|waiting, draft| {
+            waiting.type_with_intent(draft, at, text, EditIntent::UserEdit)
+        }).unwrap_or(Did::Kept);
+        let refresh_picker = did == Did::Changed || (did == Did::Selected && self.picker);
+        self.finish_edit(refresh_picker) || did.redraw()
     }
 
     fn finish_edit(&mut self, field_changed: bool) -> bool {
@@ -2084,7 +2098,7 @@ impl Composer {
                 let mut bytes = chip_range(draft.input.text(), at);
                 // Capture only owned bytes; replay checks again if a rollback changes ownership.
                 draft.constrain_removal(intent, &mut bytes, &mut []);
-                waiting.type_with_intent(draft, Some(Kept::new(bytes)), "", intent).unwrap_or(false)
+                waiting.type_with_intent(draft, Some(Kept::new(bytes)), "", intent).is_some_and(Did::redraw)
             })
         })
     }
@@ -2969,12 +2983,8 @@ fn marks_in(text: &str) -> usize {
     text.chars().filter(|ch| *ch == MARK).count()
 }
 
-fn scrub_marks(text: &str) -> std::borrow::Cow<'_, str> {
-    if text.contains(MARK) {
-        text.replace(MARK, "").into()
-    } else {
-        text.into()
-    }
+fn scrub_marks(text: &str) -> Option<String> {
+    text.contains(MARK).then(|| text.replace(MARK, ""))
 }
 
 fn clip(text: &str, limit: usize) -> String {
@@ -3120,7 +3130,7 @@ impl super::Viewer {
                 Self::cut(window, cx, text, move |viewer, back, _, _| {
                     viewer.composer.session() == session
                         && viewer.composer.finish_clipboard(|waiting, draft, keep| {
-                            waiting.came(draft, id, back.map(Insert::Text), keep)
+                            waiting.came(draft, id, back.map(Insert::from_clipboard), keep)
                         })
                 });
             }
