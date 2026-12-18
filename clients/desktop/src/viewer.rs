@@ -4683,7 +4683,7 @@ mod tests {
                 let switched = keyboard_scene("brd_keyboard", None, objects);
                 viewer.install(switched, viewer.viewport(window));
                 viewer.availability = Availability::Live;
-                viewer.connection.ready(Some("brd_keyboard"));
+                viewer.connection.ready(Some("brd_keyboard"), None);
                 press_viewer_key(viewer, window, cx, "escape");
                 assert_eq!(viewer.selection.single(), None);
                 assert_eq!(viewer.terminals.typing(), None);

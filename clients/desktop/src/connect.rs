@@ -432,6 +432,7 @@ impl Connect {
         self.recents.push(Recent {
             host: HostKey::Local { socket: socket.into() },
             board: Some("brd_keyboard".into()),
+            roots: Vec::new(),
         });
     }
 
