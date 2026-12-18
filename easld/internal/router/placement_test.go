@@ -487,3 +487,45 @@ func TestBatchKeepsAnObjectOverItsOldPartnerButNotOverANewOne(t *testing.T) {
 		t.Fatalf("a over the new c: %v stored %v", res, got)
 	}
 }
+
+func TestBatchSnapshotsOverlapsOnlyForPlacement(t *testing.T) {
+	f := newFixture(t)
+	id := idOf(f.result("object.create", note(0, map[string]any{"key": "edited", "markdown": "original"})))
+	var neighbors [24]string
+	for i := range neighbors {
+		neighbors[i] = idOf(f.result("object.create", note(300*float64(i+1), map[string]any{"markdown": "neighbor"})))
+	}
+
+	update := func(markdown string) map[string]any {
+		return map[string]any{"method": "object.update", "params": map[string]any{
+			"id": id, "props": map[string]any{"markdown": markdown},
+		}}
+	}
+	edit := 0
+	allocs := func() float64 {
+		return testing.AllocsPerRun(10, func() {
+			edit++
+			f.result("object.batch", map[string]any{"ops": []any{update([]string{"even", "odd"}[edit%2])}})
+		})
+	}
+	spread := allocs()
+	for _, other := range neighbors {
+		f.result("object.update", map[string]any{"id": other, "frame": map[string]any{"x": 50.0}, "overlap": "allow"})
+	}
+	// The same writes must not pay for enumerating the hundreds of pairs on the crowded board.
+	if crowded := allocs(); crowded > spread+32 {
+		t.Fatalf("content-only batch allocs/op: %.0f with overlaps, %.0f without", crowded, spread)
+	}
+
+	want := model.Frame{X: 30, W: 200, H: 100}
+	batch := f.result("object.batch", map[string]any{"ops": []any{
+		update("mixed"),
+		map[string]any{"method": "object.upsert", "params": map[string]any{
+			"key": "edited", "type": "note", "props": map[string]any{}, "frame": want.JSON(),
+		}},
+	}})
+	moved := batch["results"].([]any)[1].(map[string]any)
+	if got := f.board.Objects()[id].Frame; got != want || frameAt(moved) != want || moved["placement"] != nil {
+		t.Fatalf("move over old partners: stored %v, result %v, want %v without relocation", got, moved, want)
+	}
+}

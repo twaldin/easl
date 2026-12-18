@@ -201,6 +201,7 @@ func (r *Router) batch(rid any, p map[string]any, from Conn) (any, error) {
 		}
 	}
 	resolvedOps := make([]map[string]any, len(ops))
+	hasPlacement := false
 	for index, op := range ops {
 		method := names[index]
 		if !contains(batchMethods, method) {
@@ -297,6 +298,8 @@ func (r *Router) batch(rid any, p map[string]any, from Conn) (any, error) {
 			return nil, labelled(err, index, names[index])
 		}
 		method = resolvedOps[index]["method"].(string)
+		// Later $n resolution substitutes object IDs, not frame coordinates.
+		hasPlacement = hasPlacement || recordsPlacement(method, params)
 		switch method {
 		case "object.create":
 			pending[index] = params
@@ -346,7 +349,9 @@ func (r *Router) batch(rid any, p map[string]any, from Conn) (any, error) {
 		if err := checkBatchTerminalExpiry(b, resolvedOps, names); err != nil {
 			return nil, err
 		}
-		pre = overlapsBeforeBatch(b.Objects())
+		if hasPlacement {
+			pre = overlapsBeforeBatch(b.Objects())
+		}
 	} else {
 		send = b.SendingOrRollback
 	}
