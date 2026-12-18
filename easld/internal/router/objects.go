@@ -111,6 +111,18 @@ func (r *Router) write(rid any, method string, p map[string]any, from Conn) (any
 	if err != nil {
 		return nil, err
 	}
+	if !upsert && method == "object.create" {
+		if paths := questionImagePaths(fitted); len(paths) > 0 {
+			b, err := r.boardOf(fitted)
+			if err != nil {
+				return nil, err
+			}
+			pinned := copyParams(fitted)
+			pinned["board"] = b.ID()
+			pinned["opening"] = b.Opening()
+			return questionImagePrep{id: rid, method: method, params: pinned, from: from, root: b.Root(), paths: paths, size: size}, nil
+		}
+	}
 	fitted, moved, err := r.separateIf(method, params, fitted, upsert, size)
 	if err != nil {
 		return nil, err
@@ -130,27 +142,9 @@ func (r *Router) write(rid any, method string, p map[string]any, from Conn) (any
 		r.reanchorCode(writeParams, asMap(result["object"])["id"])
 		return withApproximate(result, size)
 	}
-	// Image checks read the filesystem, so they run after this lock is released. The write
-	// then uses this board and these already-normalized paths, and Sending measures the reply
-	// with the warnings in it.
-	if !upsert && method == "object.create" {
-		if paths := questionImagePaths(fitted); len(paths) > 0 {
-			b, err := r.boardOf(fitted)
-			if err != nil {
-				return nil, err
-			}
-			pinned := copyParams(fitted)
-			pinned["board"] = b.ID()
-			writeParams = pinned
-			return questionImagePrep{id: rid, method: method, params: pinned, from: from, root: b.Root(), paths: paths, finish: finish}, nil
-		}
-	}
 	return r.sent(rid, method, fitted, from, finish)
 }
 
-// questionImagePrep is an object.create of a question whose image context paths are already
-// normalized. The filesystem check runs outside the registry lock; the write then includes
-// those warnings in the reply Sending measures.
 type questionImagePrep struct {
 	id     any
 	method string
@@ -158,7 +152,7 @@ type questionImagePrep struct {
 	from   Conn
 	root   string
 	paths  []string
-	finish func(map[string]any) map[string]any
+	size   *fit
 }
 
 func questionImagePaths(params map[string]any) []string {
@@ -179,7 +173,6 @@ func imagePathWarning(path string) string {
 	return fmt.Sprintf("%q: image path refused by host. If the image is outside the board root, copy it into that folder on the host and use the copy's absolute path.", path)
 }
 
-// classifyQuestionImages runs outside the registry lock. Tests replace it to act in that gap.
 var classifyQuestionImages = refusedImageWarnings
 
 func refusedImageWarnings(root string, paths []string) []string {
@@ -204,14 +197,23 @@ func appendImageWarnings(result map[string]any, warnings []string) map[string]an
 	return result
 }
 
-// commitQuestionImages writes prep under the registry lock. warnings were classified outside it.
 func (r *Router) commitQuestionImages(prep questionImagePrep, warnings []string) (any, uint64, uint64) {
 	r.reg.Mu.Lock()
 	defer r.reg.Mu.Unlock()
 	before := r.queuedSessions()
-	result, err := r.sent(prep.id, prep.method, prep.params, prep.from, func(result map[string]any) map[string]any {
-		result = prep.finish(result)
-		return appendImageWarnings(result, warnings)
+	params, moved, err := r.separateIf(prep.method, prep.params, prep.params, false, prep.size)
+	if err != nil {
+		return failureReply(prep.id, err), before, r.queuedSessions()
+	}
+	result, err := r.sent(prep.id, prep.method, params, prep.from, func(result map[string]any) map[string]any {
+		if moved {
+			result["placement"] = "moved"
+		}
+		if prep.size != nil {
+			result = r.withOverlaps(params, result, nil)
+		}
+		r.reanchorCode(params, asMap(result["object"])["id"])
+		return appendImageWarnings(withApproximate(result, prep.size), warnings)
 	})
 	after := r.queuedSessions()
 	if err != nil {
