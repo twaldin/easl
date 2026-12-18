@@ -103,6 +103,32 @@ fn bracket_pair(open: u8, close: u8) -> bool {
     matches!((open, close), (b'(', b')') | (b'[', b']') | (b'{', b'}'))
 }
 
+fn opens_group(byte: u8) -> bool {
+    matches!(byte, b'(' | b'[' | b'{')
+}
+
+fn ends_group_value(tail: &str) -> bool {
+    let boundary = |at| tail.as_bytes().get(at).is_none_or(|&b| separator(b) || closer(b));
+    boundary(0) || code_postfix(tail, 0).is_some_and(boundary)
+}
+
+fn quote_crosses_value(word: &str, open: usize, sibling: usize, bracket: u8, group_end: usize) -> bool {
+    let Some((left, prefix)) = word[open + 1..sibling].rsplit_once([',', ';']) else {
+        return false;
+    };
+    if !prefix.is_empty() && !starts_code_assignment(prefix) {
+        return false;
+    }
+    // A completed bare path before the sibling is stronger evidence than an opening quote.
+    if code_link(left).is_some() {
+        return true;
+    }
+    group_end == 0 && left.bytes().rposition(|b| bracket_pair(bracket, b)).is_some_and(|close| {
+        let tail = left[close + 1..].trim_start_matches([')', ']', '}']);
+        tail.is_empty() || code_postfix(tail, 0) == Some(tail.len())
+    })
+}
+
 fn code_postfix(word: &str, at: usize) -> Option<usize> {
     let suffix = word.get(at..)?.strip_prefix(':')?;
     let digits = suffix.strip_prefix('+').unwrap_or(suffix);
@@ -135,7 +161,14 @@ struct CodeList<'a> {
 struct CodeFrame<'a> {
     next: usize,
     end: usize,
-    bare: Option<(usize, Option<&'a str>)>,
+    bare: Option<Bare<'a>>,
+    list: bool,
+}
+
+struct Bare<'a> {
+    start: usize,
+    target: Option<&'a str>,
+    quoted: bool,
 }
 
 impl<'a> CodeList<'a> {
@@ -143,7 +176,7 @@ impl<'a> CodeList<'a> {
         let bytes = word.as_bytes();
         let mut syntax = vec![CodeByte::default(); bytes.len()];
         let mut quotes = [(0, 0); 3];
-        let mut brackets = Vec::new();
+        let mut competing = false;
         let mut boundary = true;
         // Find quote ends from the right. Several opener-looking bytes can share an end.
         for (i, byte) in bytes.iter().copied().enumerate().rev() {
@@ -167,48 +200,62 @@ impl<'a> CodeList<'a> {
                 } else if opens && close != 0 {
                     syntax[i].mate = close;
                     syntax[i].marker = later;
+                    competing |= later != 0;
                     quotes[kind].1 = i;
                 }
-            } else if closer(byte) {
-                brackets.push((i, 0));
-            } else if let Some(&(close, _)) = brackets.last()
-                && bracket_pair(byte, bytes[close])
-            {
-                brackets.pop();
-                syntax[i].marker = close;
             }
             boundary = separator(byte) || (closer(byte) && boundary);
         }
 
-        brackets.clear();
-        let (mut marker, mut invalid, mut quoted_until) = (0, 0, 0);
-        for (i, byte) in bytes.iter().copied().enumerate() {
-            if i >= quoted_until {
-                if syntax[i].mate != 0 {
-                    let later = syntax[i].marker;
-                    // A tentative opener inside a group must not claim a quoted sibling beyond it.
-                    if later != 0 && brackets.last().is_some_and(|&(_, raw_close)| raw_close != 0 && raw_close < later) {
-                        syntax[i].mate = 0;
-                    } else {
-                        quoted_until = syntax[i].mate;
+        let mut brackets = Vec::new();
+        let (mut marker, mut invalid) = (0, 0);
+        // Index group ends outside complete quotes before resolving competing openers.
+        // `marker` holds the tentative group end or competing quote until the final pass.
+        for tentative in [true, false] {
+            if tentative && !competing {
+                continue;
+            }
+            let mut quoted_until = 0;
+            for (i, byte) in bytes.iter().copied().enumerate() {
+                if i >= quoted_until {
+                    if syntax[i].mate != 0 {
+                        let later = syntax[i].marker;
+                        if !tentative && later != 0
+                            && brackets.last().is_some_and(|&(open, end)| {
+                                quote_crosses_value(word, i, later, bytes[open], end)
+                            })
+                        {
+                            syntax[i].mate = 0;
+                        } else {
+                            quoted_until = syntax[i].mate;
+                        }
+                    } else if opens_group(byte) {
+                        brackets.push((i, syntax[i].marker));
+                    } else if let Some(&(open, _)) = brackets.last()
+                        && bracket_pair(bytes[open], byte)
+                    {
+                        brackets.pop();
+                        if tentative {
+                            if ends_group_value(&word[i + 1..]) {
+                                syntax[open].marker = i;
+                            }
+                        } else {
+                            syntax[open].mate = i;
+                        }
                     }
-                } else if matches!(byte, b'(' | b'[' | b'{') {
-                    brackets.push((i, syntax[i].marker));
-                } else if let Some(&(open, _)) = brackets.last()
-                    && bracket_pair(bytes[open], byte)
-                {
-                    brackets.pop();
-                    syntax[open].mate = i;
+                }
+                if !tentative {
+                    match byte {
+                        b'/' | b'\\' | b'.' => marker = i + 1,
+                        b'\0' | b'\r' | b'\n' => invalid = i + 1,
+                        b':' if i > 0 && bytes[i - 1] == b':' => invalid = i,
+                        _ => {}
+                    }
+                    syntax[i].marker = marker;
+                    syntax[i].invalid = invalid;
                 }
             }
-            match byte {
-                b'/' | b'\\' | b'.' => marker = i + 1,
-                b'\0' | b'\r' | b'\n' => invalid = i + 1,
-                b':' if i > 0 && bytes[i - 1] == b':' => invalid = i,
-                _ => {}
-            }
-            syntax[i].marker = marker;
-            syntax[i].invalid = invalid;
+            brackets.clear();
         }
         Self {
             word,
@@ -257,8 +304,9 @@ impl<'a> CodeList<'a> {
     }
 
     fn finish_bare(&mut self, frame: &mut CodeFrame<'a>) {
-        if let Some((_, Some(target))) = frame.bare.take() {
+        if let Some(Bare { target: Some(target), .. }) = frame.bare.take() {
             self.emit(target);
+            frame.list = true;
         }
     }
 
@@ -266,7 +314,9 @@ impl<'a> CodeList<'a> {
         let start = frame.next;
         let value = &self.word[start..end];
         let digits = value.strip_prefix(['+', '-']).unwrap_or(value);
-        if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+        if (frame.list || frame.bare.as_ref().is_some_and(|bare| bare.target.is_some()))
+            && !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+        {
             self.finish_bare(frame);
             return;
         }
@@ -291,23 +341,23 @@ impl<'a> CodeList<'a> {
                 .then(|| &self.word[at..end])
         };
         let right = target(start);
-        if let Some((left, before)) = frame.bare {
-            // Join ambiguous filename punctuation only if it doesn't erase a valid target.
-            if before.is_none() || right.is_none() {
-                let joined = target(left);
-                if before.is_none() || joined.is_some() {
-                    frame.bare = Some((left, joined));
+        if let Some(before) = &mut frame.bare {
+            // A quoted fragment can supply the missing path, not absorb another target.
+            if right.is_none() || (!before.quoted && before.target.is_none()) {
+                let joined = target(before.start);
+                if joined.is_some() || (before.target.is_none() && right.is_none()) {
+                    before.target = joined;
                     return;
                 }
             }
             self.finish_bare(frame);
         }
-        frame.bare = Some((start, right));
+        frame.bare = Some(Bare { start, target: right, quoted: false });
     }
 
     fn parse(mut self) -> Vec<CodeByte> {
         let bytes = self.word.as_bytes();
-        let mut frame = CodeFrame { next: 0, end: bytes.len(), bare: None };
+        let mut frame = CodeFrame { next: 0, end: bytes.len(), bare: None, list: false };
         let mut parents = Vec::new();
         loop {
             let end;
@@ -318,6 +368,7 @@ impl<'a> CodeList<'a> {
                 end = after;
                 if links != self.links {
                     self.finish_bare(&mut frame);
+                    frame.list = true;
                 } else {
                     self.bare(&mut frame, end);
                 }
@@ -330,13 +381,21 @@ impl<'a> CodeList<'a> {
                         if end != frame.end || end != close + 1 || frame.bare.is_some() {
                             parents.push((frame, end, self.links));
                         }
-                        frame = CodeFrame { next: open + 1, end: close, bare: None };
+                        frame = CodeFrame { next: open + 1, end: close, bare: None, list: true };
                         continue;
                     }
                     Some((open, close)) => {
-                        self.finish_bare(&mut frame);
                         if let Some(link) = code_link(&self.word[open + 1..close]) {
+                            self.finish_bare(&mut frame);
                             self.emit(link);
+                            frame.list = true;
+                        } else {
+                            if frame.bare.as_ref().is_some_and(|bare| bare.target.is_some()) {
+                                self.finish_bare(&mut frame);
+                            }
+                            frame.bare.get_or_insert(Bare {
+                                start: frame.next, target: None, quoted: true,
+                            }).quoted = true;
                         }
                     }
                     None => self.bare(&mut frame, end),
@@ -711,6 +770,28 @@ pub(super) const CODE_LINK_CASES: &[(&str, &[(&str, &str, usize)])] = {
         (r#"["a,"b.rs:1";"c.rs:2"]:42"#, &[("a,\"b.rs:1", "a,\"b.rs", 1), C]),
         ("[`a;`b.rs:1`;`c.rs:2`]:42", &[("a;`b.rs:1", "a;`b.rs", 1), C]),
         ("['old.rs:1','new',leaf].rs:7,'src/a.rs:1'", &[BRACKET_FIELDS, SRC_A]),
+        ("['[x].rs:7,'b.rs:2'", &[("['[x].rs:7", "['[x].rs", 7), B]),
+        ("['[x].rs:7,'b.rs:2']:42", &[("'[x].rs:7", "'[x].rs", 7), B]),
+        ("[{\"[x].rs:7;\"b.rs:2\"}]:42", &[(r#""[x].rs:7"#, r#""[x].rs"#, 7), B]),
+        ("['open.rs:7,'b.rs:2']", &[("'open.rs:7", "'open.rs", 7), B]),
+        ("{'[x].rs:7;'b.rs:2'", &[("{'[x].rs:7", "{'[x].rs", 7), B]),
+        ("['a];'b.rs:1']:42", &[("a];'b.rs:1", "a];'b.rs", 1)]),
+        ("['a];'b.rs:1']", &[("a];'b.rs:1", "a];'b.rs", 1)]),
+        ("['a],'b.rs:1']:42", &[("a],'b.rs:1", "a],'b.rs", 1)]),
+        ("['a,'b.rs:1']", &[QUOTE_COMMA]),
+        ("([a.rs:1];'b);'c.rs:2'):42", &[A, ("b);'c.rs:2", "b);'c.rs", 2)]),
+        ("1,2.rs:7", &[("1,2.rs:7", "1,2.rs", 7)]),
+        ("1;2.rs:7", &[("1;2.rs:7", "1;2.rs", 7)]),
+        ("1;Makefile:7", &[("Makefile:7", "Makefile", 7)]),
+        ("[2,a.rs:1]", &[A]),
+        ("a.rs:1,2,b.rs:3", &[A, ("b.rs:3", "b.rs", 3)]),
+        ("'a.rs',tail:9", &[("'a.rs',tail:9", "'a.rs',tail", 9)]),
+        (r#""a.rs";tail:9"#, &[(r#""a.rs";tail:9"#, r#""a.rs";tail"#, 9)]),
+        ("[`a.rs`,tail:9]:42", &[("`a.rs`,tail:9", "`a.rs`,tail", 9)]),
+        ("['a.rs',tail:9]", &[("'a.rs',tail:9", "'a.rs',tail", 9)]),
+        ("[a.rs:1,'x.rs',b.rs:2]", ROOT_PAIR),
+        (r#""a.rs",b.rs:2"#, &[B]),
+        (r#"a.rs:1,"n:1""#, &[A]),
     ]
 };
 
@@ -789,6 +870,53 @@ mod tests {
                 expected,
                 "{text}"
             );
+        }
+    }
+
+    #[test]
+    fn code_value_boundaries_generalize_across_delimiters() {
+        fn check(text: &str, expected: &[(&str, &str, usize)]) {
+            let actual = links(text, true).map(|label| {
+                let (path, line) = file_line(label).unwrap();
+                (label, path, line)
+            }).collect::<Vec<_>>();
+            assert_eq!(actual, expected, "{text}");
+        }
+
+        for quote in ['\'', '"', '`'] {
+            for (open, close) in [('(', ')'), ('[', ']'), ('{', '}')] {
+                for sep in [',', ';'] {
+                    let unfinished_path = format!("{open}{quote}[x].rs");
+                    let unfinished = format!("{unfinished_path}:7");
+                    check(&format!("{unfinished}{sep}{quote}b.rs:2{quote}"),
+                        &[(&unfinished, &unfinished_path, 7), ("b.rs:2", "b.rs", 2)]);
+                    let unfinished_path = format!("{quote}[x].rs");
+                    let unfinished = format!("{unfinished_path}:7");
+                    check(&format!("[x={open}{unfinished}{sep}{quote}b.rs:2{quote}{close}]:42"),
+                        &[(&unfinished, &unfinished_path, 7), ("b.rs:2", "b.rs", 2)]);
+                    for inside in [format!("{close}{sep}"), sep.to_string(), "=".to_owned()] {
+                        let path = format!("a{inside}{quote}b.rs");
+                        let label = format!("{path}:1");
+                        for postfix in ["", ":42"] {
+                            check(&format!("x={open}{quote}{label}{quote}{close}{postfix}"),
+                                &[(&label, &path, 1)]);
+                        }
+                        check(&format!("[a.rs:1{sep}x={open}{quote}{label}{quote}{close}]:42"),
+                            &[("a.rs:1", "a.rs", 1), (&label, &path, 1)]);
+                    }
+                    let path = format!("{quote}a.rs{quote}{sep}tail");
+                    let label = format!("{path}:9");
+                    check(&label, &[(&label, &path, 9)]);
+                    check(&format!("[x={open}{label}{close}]:42"), &[(&label, &path, 9)]);
+                    check(&format!("{open}{quote}a.rs{quote}{sep}b.rs:2{close}:42"),
+                        &[("b.rs:2", "b.rs", 2)]);
+                    check(&format!("{open}a.rs:1{sep}{quote}x.rs{quote}{sep}b.rs:2{close}:42"),
+                        &[("a.rs:1", "a.rs", 1), ("b.rs:2", "b.rs", 2)]);
+                    check(&format!("{open}+2{sep}a.rs:1{sep}-2{close}:42"), &[("a.rs:1", "a.rs", 1)]);
+                    let path = format!("+1{sep}2.rs");
+                    check(&format!("{path}:7"), &[(&format!("{path}:7"), &path, 7)]);
+                }
+            }
         }
     }
 
