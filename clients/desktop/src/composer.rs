@@ -150,6 +150,8 @@ type BoardScope = (Option<Link>, String);
 struct Draft {
     input: TextInput,
     tokens: Vec<Staged>,
+    // Receipts own their chips independently of the authored span around them.
+    returned: HashSet<String>,
     restored: Vec<Restored>,
     anchors: Vec<Anchor>,
 }
@@ -189,6 +191,28 @@ impl Anchor {
     }
 }
 
+struct ByteSplice {
+    removed: Range<usize>,
+    inserted: usize,
+}
+
+impl ByteSplice {
+    fn map(&self, at: usize, after: bool) -> usize {
+        if at < self.removed.start || at == self.removed.start && !after {
+            at
+        } else {
+            self.removed.start + self.inserted + at.saturating_sub(self.removed.end)
+        }
+    }
+}
+
+enum Insertion {
+    Prepend,
+    Typed,
+    Anchor { after: usize, before: usize },
+    Refusal { order: usize, slot: usize },
+}
+
 struct Restoring {
     saved: Saved,
     batch: Option<u64>,
@@ -199,6 +223,7 @@ impl Default for Draft {
         Self {
             input: TextInput::new(String::new(), LINES),
             tokens: Vec::new(),
+            returned: HashSet::new(),
             restored: Vec::new(),
             anchors: Vec::new(),
         }
@@ -212,6 +237,7 @@ impl Draft {
         if batch.is_none() {
             let prior = self.tokens.len();
             for token in saved.tokens.drain(..) {
+                self.returned.insert(token.id.clone());
                 if let Some(index) = self.tokens.iter().position(|kept| kept.id == token.id) {
                     if index >= prior {
                         continue;
@@ -287,19 +313,9 @@ impl Draft {
                 saved.text.push(' ');
             }
         }
-        let len = saved.text.len();
-        if len != 0 {
-            self.input.replace_preserving_view(0..0, &saved.text);
-        }
+        self.insert_bytes(0, &saved.text, Insertion::Prepend);
         self.tokens.splice(..0, saved.tokens);
-        for anchor in &mut self.anchors {
-            anchor.at += len;
-        }
         self.anchors.splice(..0, prefix);
-        for restored in &mut self.restored {
-            restored.bytes.start += len;
-            restored.bytes.end += len;
-        }
         if let Some(batch) = batch {
             self.restored.push(Restored {
                 batch,
@@ -339,7 +355,7 @@ impl Draft {
                 unreachable!("chip anchor");
             };
             self.tokens.insert(marks_in(&self.input.text()[..at]), token);
-            self.insert_anchor_bytes(slot, at, before, fragment);
+            self.insert_bytes(at, fragment, Insertion::Anchor { after: slot, before });
             return;
         }
         // Restorations are kept in reverse draft order, including empty ones.
@@ -350,36 +366,49 @@ impl Draft {
         let (offset, _) = owner.hidden_chips.remove(slot);
         let at = owner.bytes.start + offset;
         let order = owner.order;
-        let len = MARK.len_utf8();
-        owner.bytes.end += len;
-        for (offset, _) in &mut owner.hidden_chips[slot..] {
-            *offset += len;
-        }
-        for restored in &mut self.restored[..index] {
-            restored.bytes.start += len;
-            restored.bytes.end += len;
-        }
-        for anchor in &mut self.anchors {
-            if anchor.at > at || anchor.at == at && anchor.before < order {
-                anchor.at += len;
-            }
-        }
         self.tokens.insert(marks_in(&self.input.text()[..at]), token);
-        self.input.replace_preserving_view(at..at, "\u{FFFC}");
+        self.insert_bytes(at, "\u{FFFC}", Insertion::Refusal { order, slot });
     }
 
-    fn insert_anchor_bytes(&mut self, after: usize, at: usize, before: usize, text: &str) {
-        let len = text.len();
-        for anchor in &mut self.anchors[after..] {
-            anchor.at += len;
+    fn insert_bytes(&mut self, at: usize, text: &str, insertion: Insertion) {
+        if !text.is_empty() {
+            self.move_metadata_for_insert(at, text.len(), insertion);
+            self.input.replace_preserving_view(at..at, text);
+        }
+    }
+
+    fn move_metadata_for_insert(&mut self, at: usize, len: usize, insertion: Insertion) {
+        let edit = ByteSplice { removed: at..at, inserted: len };
+        for (index, anchor) in self.anchors.iter_mut().enumerate() {
+            let after = match insertion {
+                Insertion::Prepend => true,
+                Insertion::Typed => anchor.at != anchor.end(),
+                Insertion::Anchor { after, .. } => index >= after,
+                Insertion::Refusal { order, .. } => anchor.before < order,
+            };
+            anchor.at = edit.map(anchor.at, after);
         }
         for restored in &mut self.restored {
-            if restored.bytes.start > at || restored.bytes.start == at && restored.order <= before {
-                restored.bytes.start += len;
-                restored.bytes.end += len;
+            let start = restored.bytes.start;
+            let end = restored.bytes.end;
+            let after = match insertion {
+                Insertion::Prepend | Insertion::Typed => true,
+                Insertion::Anchor { before, .. } => restored.order <= before,
+                Insertion::Refusal { order, .. } => restored.order < order,
+            };
+            let owner_slot = match insertion {
+                Insertion::Refusal { order, slot } if restored.order == order => Some(slot),
+                _ => None,
+            };
+            if owner_slot.is_some() || start < at && at < end {
+                for (index, (offset, _)) in restored.hidden_chips.iter_mut().enumerate() {
+                    *offset = edit.map(start + *offset, owner_slot.is_none_or(|slot| index >= slot)) - start;
+                }
+                restored.bytes.end = edit.map(end, true);
+            } else if start > at || start == at && after {
+                restored.bytes = edit.map(start, true)..edit.map(end, true);
             }
         }
-        self.input.replace_preserving_view(at..at, text);
     }
 
     // Consecutive synthetic joins display as one space. Hidden chips between them can split the run.
@@ -424,7 +453,7 @@ impl Draft {
                 if shown && !display {
                     self.remove_restored_bytes(at..at + 1);
                 } else if !shown && display {
-                    self.insert_anchor_bytes(slot + 1, at, before, " ");
+                    self.insert_bytes(at, " ", Insertion::Anchor { after: slot + 1, before });
                 }
                 if keep {
                     self.anchors[slot].kind = AnchorKind::Separator { shown: display };
@@ -438,8 +467,18 @@ impl Draft {
 
     fn remove_restored_bytes(&mut self, bytes: Range<usize>) {
         self.input.replace_preserving_view(bytes.clone(), "");
-        let shift = |at: usize| at - at.saturating_sub(bytes.start).min(bytes.len());
+        self.move_metadata_for_delete(bytes);
+    }
+
+    fn move_metadata_for_delete(&mut self, bytes: Range<usize>) {
+        let edit = ByteSplice { removed: bytes, inserted: 0 };
+        let shift = |at| edit.map(at, false);
         for anchor in &mut self.anchors {
+            if edit.removed.contains(&anchor.at)
+                && matches!(anchor.kind, AnchorKind::Separator { shown: true })
+            {
+                anchor.kind = AnchorKind::Separator { shown: false };
+            }
             anchor.at = shift(anchor.at);
         }
         for restored in &mut self.restored {
@@ -454,12 +493,17 @@ impl Draft {
     }
 
     fn remove_metadata(&mut self, bytes: Range<usize>) {
+        let mut removed_chips = 0;
         if !self.tokens.is_empty() {
             let text = self.input.text();
             let first = marks_in(&text[..bytes.start]);
             let removed = self.tokens.len() - marks_in(text);
+            removed_chips = removed;
             if removed != 0 {
                 let erased = &self.tokens[first..first + removed];
+                for token in erased {
+                    self.returned.remove(&token.id);
+                }
                 self.anchors.retain(|anchor| !erased.iter().any(|token| anchor.owns(&token.id)));
                 for restored in &mut self.restored {
                     restored.hidden_chips.retain(|(_, id)| !erased.iter().any(|token| token.id == *id));
@@ -470,7 +514,11 @@ impl Draft {
         if !self.anchors.is_empty() {
             let joined = |left, right| left == right || left + 1 == right
                 && self.anchors.iter().any(|a| a.at == left && a.end() == right);
-            let whole_span = (bytes.start == 0 || self.restored.iter().any(|r| joined(r.bytes.end, bytes.start)))
+            // Selecting a whole displaced text span can erase its hidden chips. Selecting
+            // visible chips or their joins only erases the chip IDs explicitly selected.
+            let whole_span = removed_chips == 0
+                && !self.anchors.iter().any(|a| a.end() > a.at && bytes.contains(&a.at))
+                && (bytes.start == 0 || self.restored.iter().any(|r| joined(r.bytes.end, bytes.start)))
                 && (bytes.start == self.input.len() || self.restored.iter().any(|r| joined(bytes.end, r.bytes.start)));
             let mut run_end = self.anchors.len();
             while run_end != 0 {
@@ -482,15 +530,15 @@ impl Draft {
                     bytes.contains(&anchor.at) && anchor.end() > anchor.at
                 });
                 for slot in (first..run_end).rev() {
-                    let anchor = &mut self.anchors[slot];
-                    if match anchor.kind {
-                        AnchorKind::Separator { shown } => erased_join && (!shown || bytes.contains(&anchor.at)),
-                        AnchorKind::Chip { .. } => bytes.start < anchor.at && anchor.at < bytes.end
-                            || whole_span && (anchor.at == bytes.start || anchor.at == bytes.end),
-                    } {
+                    let anchor = &self.anchors[slot];
+                    let erase = match anchor.kind {
+                        AnchorKind::Separator { shown } => bytes.contains(&anchor.at) || erased_join && !shown,
+                        AnchorKind::Chip { ref id, .. } => {
+                            whole_span && (bytes.start..=bytes.end).contains(&anchor.at) && !self.returned.contains(id)
+                        }
+                    };
+                    if erase {
                         self.anchors.remove(slot);
-                    } else if bytes.end <= anchor.at {
-                        anchor.at -= bytes.len();
                     }
                 }
                 run_end = first;
@@ -499,16 +547,76 @@ impl Draft {
         let prior = self.restored.len();
         self.restored.retain_mut(|restored| {
             restored.text_edited = true;
-            if bytes.end <= restored.bytes.start {
-                restored.bytes.start -= bytes.len();
-                restored.bytes.end -= bytes.len();
-                true
-            } else {
-                bytes.start >= restored.bytes.end
-            }
+            bytes.end <= restored.bytes.start || bytes.start >= restored.bytes.end
         });
+        self.move_metadata_for_delete(bytes);
         if self.restored.len() != prior {
             self.drop_visible_chip_anchors();
+        }
+    }
+
+    #[cfg(test)]
+    fn assert_metadata_invariants(&self) {
+        Self::assert_metadata(&self.input, &self.tokens, &self.returned, &self.restored, &self.anchors);
+    }
+
+    #[cfg(test)]
+    fn assert_metadata(
+        input: &TextInput,
+        tokens: &[Staged],
+        returned: &HashSet<String>,
+        restored: &[Restored],
+        anchors: &[Anchor],
+    ) {
+        let text = input.text();
+        let boundary = |at| assert!(text.is_char_boundary(at), "offset {at} in {text:?}");
+        let span = |range: Range<usize>| {
+            assert!(range.start <= range.end, "{range:?} in {text:?}");
+            boundary(range.start);
+            boundary(range.end);
+        };
+        span(input.selection());
+        assert_eq!(marks_in(text), tokens.len(), "{text:?}");
+        let ids: HashSet<_> = tokens.iter().map(|token| &token.id).collect();
+        assert_eq!(ids.len(), tokens.len());
+        for (token, (at, _)) in tokens.iter().zip(text.match_indices(MARK)) {
+            if returned.contains(&token.id) && restored.iter().any(|r| r.bytes.contains(&at)) {
+                assert!(anchors.iter().any(|a| a.owns(&token.id)), "{token:?} in {text:?}");
+            }
+        }
+        assert!(returned.iter().all(|id| ids.contains(id)), "{returned:?} in {text:?}");
+        let mut anchor_ids = HashSet::new();
+        let mut end = 0;
+        for anchor in anchors {
+            span(anchor.at..anchor.end());
+            assert!(end <= anchor.at, "{anchors:?} in {text:?}");
+            end = anchor.end();
+            match &anchor.kind {
+                AnchorKind::Separator { shown: true } => assert_eq!(&text[anchor.at..end], " "),
+                AnchorKind::Separator { shown: false } => {}
+                AnchorKind::Chip { id, fragment } => {
+                    assert!(ids.contains(id) && anchor_ids.insert(id), "{anchor:?} in {text:?}");
+                    assert_eq!(marks_in(fragment), 1);
+                }
+            }
+        }
+        let mut end = 0;
+        let mut order = usize::MAX;
+        let mut batches = HashSet::new();
+        for refusal in restored.iter().rev() {
+            span(refusal.bytes.clone());
+            assert!(end <= refusal.bytes.start && order > refusal.order, "{restored:?} in {text:?}");
+            assert!(batches.insert(refusal.batch));
+            end = refusal.bytes.end;
+            order = refusal.order;
+            let mut prior = 0;
+            let mut hidden = HashSet::new();
+            for (offset, id) in &refusal.hidden_chips {
+                assert!(prior <= *offset && *offset <= refusal.bytes.len(), "{refusal:?} in {text:?}");
+                boundary(refusal.bytes.start + offset);
+                assert!(ids.contains(id) && hidden.insert(id), "{refusal:?} in {text:?}");
+                prior = *offset;
+            }
         }
     }
 
@@ -555,22 +663,12 @@ impl Doc for Draft {
 
     fn inserted(&mut self, at: usize, len: usize, paste: Option<&Insert>) {
         // A hidden marker stays before text typed at its collapsed position.
-        for anchor in &mut self.anchors {
-            if at < anchor.at || at == anchor.at && anchor.end() != at {
-                anchor.at += len;
-            }
-        }
         let prior = self.restored.len();
         self.restored.retain_mut(|restored| {
             restored.text_edited = true;
-            if at <= restored.bytes.start {
-                restored.bytes.start += len;
-                restored.bytes.end += len;
-                true
-            } else {
-                at >= restored.bytes.end
-            }
+            at <= restored.bytes.start || at >= restored.bytes.end
         });
+        self.move_metadata_for_insert(at, len, Insertion::Typed);
         if let Some(Insert::Chip(token)) = paste {
             let index = marks_in(&self.input.text()[..at]);
             self.tokens.insert(index, (**token).clone());
@@ -686,6 +784,7 @@ pub(super) struct Composer {
     waiting: Waiting<Draft>,
     composition: Composition,
     tokens: Vec<Staged>,
+    returned: HashSet<String>,
     restored: Vec<Restored>,
     anchors: Vec<Anchor>,
     focused: bool,
@@ -758,6 +857,7 @@ impl Composer {
             waiting: Waiting::default(),
             composition: Composition::default(),
             tokens: Vec::new(),
+            returned: HashSet::new(),
             restored: Vec::new(),
             anchors: Vec::new(),
             focused: false,
@@ -799,6 +899,15 @@ impl Composer {
 
     pub(super) fn focused(&self) -> bool {
         self.focused
+    }
+
+    #[cfg(test)]
+    fn assert_metadata_invariants(&self) {
+        Draft::assert_metadata(&self.input, &self.tokens, &self.returned, &self.restored, &self.anchors);
+        assert_eq!(self.recall.is_some(), self.live.is_some());
+        if let Some(live) = &self.live {
+            live.assert_metadata_invariants();
+        }
     }
 
     #[cfg(test)]
@@ -1677,6 +1786,7 @@ impl Composer {
         Draft {
             input: std::mem::replace(&mut self.input, TextInput::new(String::new(), LINES)),
             tokens: std::mem::take(&mut self.tokens),
+            returned: std::mem::take(&mut self.returned),
             restored: std::mem::take(&mut self.restored),
             anchors: std::mem::take(&mut self.anchors),
         }
@@ -1685,6 +1795,7 @@ impl Composer {
     fn put_draft(&mut self, draft: Draft) {
         self.input = draft.input;
         self.tokens = draft.tokens;
+        self.returned = draft.returned;
         self.restored = draft.restored;
         self.anchors = draft.anchors;
     }
@@ -1843,6 +1954,7 @@ impl Composer {
     fn apply_saved(&mut self, saved: &Saved) {
         self.input.set(saved.text.clone());
         self.tokens.clone_from(&saved.tokens);
+        self.returned.clear();
         self.restored.clear();
         self.anchors.clear();
     }

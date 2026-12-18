@@ -2128,3 +2128,313 @@ fn r8_retry_keeps_authored_adjacent_chips_and_whitespace() {
         assert_eq!(next[0].params["text"], format!("[1][2]{suffix}"));
     }
 }
+
+#[test]
+fn r9_one_return_does_not_split_an_edited_word() {
+    r9_edited_word("abcdefghij");
+}
+
+#[test]
+fn r9_return_after_a_short_edit_keeps_the_draft() {
+    r9_edited_word("ab");
+}
+
+#[test]
+fn r9_multibyte_edit_across_a_hidden_join_keeps_the_word() {
+    r9_edited_word("é界🦀mot");
+}
+
+fn r9_edited_word(word: &str) {
+    let mut c = ready();
+    c.set_targets(&["obj_omp", "obj_shell"]);
+    c.commit_text(None, "first @au");
+    c.press(&key("enter"));
+    let (ticket, calls) = send_ready(&mut c);
+    let ids = [chip_id(&calls[0])];
+    c.land(ticket, calls[0].kind.clone(), Ok(json!({"delivery":"typed"})));
+    c.press(&key("up"));
+    c.input.select(0.."first ".len());
+    c.press(&key("backspace"));
+    c.land(ticket, calls[1].kind.clone(), Err(Fault::Unsent));
+    assert_eq!(c.prompt_text(), "first [1]");
+    c.press(&key("end"));
+    c.commit_text(None, word);
+    let first = word.chars().next().unwrap().len_utf8();
+    let start = "first ".len();
+    c.input.select(start..start + super::MARK.len_utf8() + first);
+    c.press(&key("backspace"));
+    c.assert_metadata_invariants();
+    let expected = format!("first {}", &word[first..]);
+    assert_eq!(c.prompt_text(), expected);
+    let viewer = c.viewer().to_owned();
+    assert!(c.apply_receipt("composer.returned", &viewer, "obj_omp", &ids));
+    c.assert_metadata_invariants();
+    let visible = c.prompt_text();
+    let (_, next) = send_ready(&mut c);
+    assert_eq!(next[0].params["text"], visible);
+    assert_eq!(visible, format!("[1] {expected}"));
+}
+
+#[test]
+fn r9_remove_code_does_not_drop_an_independently_returned_note() {
+    for retry_first in [true, false] {
+        let (mut c, [code, note], [code_id, note_id], ticket, calls) = r9_shared_refusal();
+        deliver(&mut c, ticket, &calls[..1]);
+        c.land(ticket, calls[1].kind.clone(), Err(Fault::Unsent));
+        r9_return(&mut c, "obj_omp", &note_id);
+        r9_return(&mut c, "obj_shell", &code_id);
+        assert_eq!(c.prompt_text(), "[1] [2] second");
+        assert_eq!(c.tokens(), &[code, note.clone()]);
+        if !retry_first {
+            c.remove_mention(0);
+            c.assert_metadata_invariants();
+            assert_eq!(c.prompt_text(), "[1] second");
+        }
+        let (ticket, resend) = r9_retry(&mut c, &["obj_shell"]);
+        assert_eq!(resend[0].params["text"], "[1] second");
+        deliver(&mut c, ticket, &resend);
+        if retry_first {
+            c.remove_mention(0);
+        }
+        let viewer = c.viewer().to_owned();
+        assert!(!c.apply_receipt("composer.returned", &viewer, "obj_omp", &[note_id]));
+        assert_eq!(c.prompt_text(), "[1]", "retry_first={retry_first}");
+        assert_eq!(c.tokens(), &[note]);
+        c.assert_metadata_invariants();
+    }
+}
+
+fn r9_shared_refusal() -> (Composer, [super::Staged; 2], [String; 2], u64, Vec<super::Call>) {
+    let mut c = ready();
+    c.set_targets(&["obj_shell"]);
+    c.commit_text(None, "@src");
+    c.press(&key("enter"));
+    let code = c.tokens()[0].clone();
+    let (ticket, calls) = send_ready(&mut c);
+    let code_id = chip_id(&calls[0]);
+    deliver(&mut c, ticket, &calls);
+    c.set_targets(&["obj_omp"]);
+    c.commit_text(None, "@au");
+    c.press(&key("enter"));
+    let note = c.tokens()[0].clone();
+    let (ticket, calls) = send_ready(&mut c);
+    let note_id = chip_id(&calls[0]);
+    deliver(&mut c, ticket, &calls);
+    c.press(&key("up"));
+    c.commit_text(None, " second");
+    c.set_targets(&["obj_omp", "obj_shell"]);
+    let (ticket, calls) = send_ready(&mut c);
+    (c, [code, note], [code_id, note_id], ticket, calls)
+}
+
+fn r9_return(c: &mut Composer, terminal: &str, id: &str) {
+    let viewer = c.viewer().to_owned();
+    assert!(c.apply_receipt("composer.returned", &viewer, terminal, &[id.into()]));
+    c.assert_metadata_invariants();
+}
+
+fn r9_retry(c: &mut Composer, expected: &[&str]) -> (u64, Vec<super::Call>) {
+    let (ticket, probes) = c.retry().unwrap();
+    c.assert_metadata_invariants();
+    let calls = c.land(ticket, probes[0].kind.clone(), Ok(json!({"promptEpoch":"ok"})));
+    c.assert_metadata_invariants();
+    let mut actual: Vec<_> = calls.iter().map(|call| call.params["target"].as_str().unwrap()).collect();
+    actual.sort_unstable();
+    assert_eq!(actual, expected);
+    (ticket, calls)
+}
+
+#[test]
+fn r9_editing_only_a_join_preserves_both_chips_through_retry() {
+    for paste in [None, Some("界🦀")] {
+        let (mut c, chips, [code_id, note_id], ticket, calls) = r9_shared_refusal();
+        deliver(&mut c, ticket, &calls[..1]);
+        c.land(ticket, calls[1].kind.clone(), Err(Fault::Unsent));
+        r9_return(&mut c, "obj_omp", &note_id);
+        r9_return(&mut c, "obj_shell", &code_id);
+        let join = super::MARK.len_utf8();
+        c.input.select(join..join + 1);
+        c.press(&key("backspace"));
+        c.assert_metadata_invariants();
+        assert_eq!(c.prompt_text(), "[1][2] second");
+        if let Some(text) = paste {
+            let Pressed::Paste(id) = c.press(&key("ctrl-v")) else { panic!("paste") };
+            assert!(c.paste_landed(id, Some(Pasted::new(text.into()))));
+            c.assert_metadata_invariants();
+        }
+        let (ticket, calls) = r9_retry(&mut c, &["obj_shell"]);
+        deliver(&mut c, ticket, &calls);
+        c.assert_metadata_invariants();
+        assert_eq!(c.tokens(), &chips);
+        assert_eq!(c.prompt_text(), format!("[1][2]{}", paste.unwrap_or_default()));
+    }
+}
+
+#[test]
+fn r9_adjacent_chips_can_be_removed_in_either_order() {
+    for first in [0, 1] {
+        let (mut c, chips, [code_id, note_id], ticket, calls) = r9_shared_refusal();
+        deliver(&mut c, ticket, &calls[..1]);
+        c.land(ticket, calls[1].kind.clone(), Err(Fault::Unsent));
+        r9_return(&mut c, "obj_omp", &note_id);
+        r9_return(&mut c, "obj_shell", &code_id);
+        c.remove_mention(first);
+        c.assert_metadata_invariants();
+        assert_eq!(c.tokens(), &chips[1 - first..2 - first]);
+        c.remove_mention(0);
+        c.assert_metadata_invariants();
+        let (ticket, calls) = r9_retry(&mut c, &["obj_shell"]);
+        deliver(&mut c, ticket, &calls);
+        c.assert_metadata_invariants();
+        assert!(c.tokens().is_empty());
+    }
+}
+
+#[test]
+fn r9_deleting_adjacent_text_does_not_erase_an_independent_return() {
+    for return_first in [false, true] {
+        let (mut c, [_, note], [_, note_id], ticket, calls) = r9_shared_refusal();
+        deliver(&mut c, ticket, &calls[..1]);
+        if return_first {
+            r9_return(&mut c, "obj_omp", &note_id);
+        }
+        c.land(ticket, calls[1].kind.clone(), Err(Fault::Unsent));
+        if !return_first {
+            r9_return(&mut c, "obj_omp", &note_id);
+        }
+        c.press(&key(if return_first { "end" } else { "home" }));
+        c.commit_text(None, "界🦀");
+        c.assert_metadata_invariants();
+        let start = c.text().find("界🦀").unwrap();
+        c.input.select(start..start + "界🦀".len());
+        c.press(&key("backspace"));
+        c.assert_metadata_invariants();
+        let (ticket, calls) = r9_retry(&mut c, &["obj_shell"]);
+        deliver(&mut c, ticket, &calls);
+        c.assert_metadata_invariants();
+        assert_eq!(c.tokens(), &[note], "return_first={return_first}");
+        assert_eq!(c.prompt_text(), "[1]");
+    }
+}
+
+#[test]
+fn r9_metadata_and_retry_state_machine() {
+    use std::collections::{BTreeSet, HashSet};
+
+    const TARGETS: [&str; 2] = ["obj_omp", "obj_shell"];
+    const TEXT: [&str; 5] = ["a", "é", "界", "🦀", " two\nlines"];
+    let mut rng = 0x93c4_79b2_1f20_097d_u64;
+    let mut pick = |n: usize| {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        (rng % n as u64) as usize
+    };
+    let mut retries = 0;
+    let mut early_returns = 0;
+    for sequence in 0..256 {
+        let (mut c, [code, note], [code_id, note_id], mut ticket, calls) = r9_shared_refusal();
+        let mut pending: Vec<_> = calls.into_iter().zip([false, true]).collect();
+        let mut returns = vec![(1, code.id, code_id), (0, note.id, note_id)];
+        let mut owned = HashSet::new();
+        let mut refused = BTreeSet::new();
+        for step in 0..48 {
+            let action = pick(13);
+            match action {
+                0 | 1 if !pending.is_empty() => {
+                    let pos = pick(pending.len());
+                    let (call, refuse) = pending.swap_remove(pos);
+                    let result = if refuse {
+                        let target = TARGETS.iter().copied().find(|id| call.params["target"] == *id).unwrap();
+                        refused.insert(target);
+                        Err(Fault::Unsent)
+                    } else {
+                        Ok(json!({"delivery":"typed"}))
+                    };
+                    assert!(c.land(ticket, call.kind, result).is_empty());
+                }
+                2 if !returns.is_empty() => {
+                    early_returns += usize::from(!pending.is_empty());
+                    let pos = pick(returns.len());
+                    let (terminal, chip, wire) = returns.swap_remove(pos);
+                    r9_return(&mut c, TARGETS[terminal], &wire);
+                    owned.insert(chip);
+                }
+                3 if pending.is_empty() && !refused.is_empty() => {
+                    retries += 1;
+                    let expected: Vec<_> = std::mem::take(&mut refused).into_iter().collect();
+                    let (next, calls) = r9_retry(&mut c, &expected);
+                    ticket = next;
+                    pending.extend(calls.into_iter().map(|call| (call, pick(3) == 0)));
+                }
+                4 if pending.is_empty() => {
+                    let targets = match pick(3) {
+                        0 => &TARGETS[..1],
+                        1 => &TARGETS[1..],
+                        _ => &TARGETS[..],
+                    };
+                    c.set_targets(targets);
+                    c.assert_metadata_invariants();
+                    if let Ok((next, epoch)) = c.begin() {
+                        owned.clear(); // An ordinary send transfers the live draft on purpose.
+                        refused.clear();
+                        c.assert_metadata_invariants();
+                        let calls = c.land(next, epoch[0].kind.clone(), Ok(json!({"promptEpoch":"ok"})));
+                        ticket = next;
+                        pending.extend(calls.into_iter().map(|call| (call, pick(2) == 0)));
+                    }
+                }
+                5 if !c.tokens().is_empty() => {
+                    let index = pick(c.tokens().len());
+                    if c.recall.is_none() {
+                        owned.remove(&c.tokens()[index].id);
+                    }
+                    c.remove_mention(index);
+                }
+                6 => { c.press(&key("up")); }
+                7 => { c.press(&key("down")); }
+                8..=11 => {
+                    let mut boundaries: Vec<_> = c.text().char_indices().map(|(at, _)| at).collect();
+                    boundaries.push(c.text().len());
+                    let a = boundaries[pick(boundaries.len())];
+                    let b = if action == 8 { a } else { boundaries[pick(boundaries.len())] };
+                    let range = a.min(b)..a.max(b);
+                    if c.recall.is_none() {
+                        for ((at, _), token) in c.text().match_indices(super::MARK).zip(c.tokens()) {
+                            if range.contains(&at) {
+                                owned.remove(&token.id);
+                            }
+                        }
+                    }
+                    c.input.select(range.clone());
+                    if action == 9 {
+                        c.commit_text(None, "");
+                    } else if action == 10 {
+                        let Pressed::Paste(id) = c.press(&key("ctrl-v")) else { panic!("paste") };
+                        c.assert_metadata_invariants();
+                        assert!(c.paste_landed(id, Some(Pasted::new(TEXT[pick(TEXT.len())].into()))));
+                    } else {
+                        c.commit_text(None, TEXT[pick(TEXT.len())]);
+                    }
+                }
+                12 if !c.tokens().iter().any(|chip| chip.object == "obj_shell") => {
+                    c.press(&key("end"));
+                    c.commit_text(None, " @zsh");
+                    c.assert_metadata_invariants();
+                    c.press(&key("enter"));
+                }
+                _ => {}
+            }
+            c.assert_metadata_invariants();
+            let live = c.live.as_ref().map_or(c.tokens(), |live| &live.tokens);
+            for id in &owned {
+                assert!(
+                    live.iter().chain(c.deferred.iter().flat_map(|r| &r.saved.tokens)).any(|chip| chip.id == *id),
+                    "lost {id} in sequence {sequence}, step {step}, action {action}: {:?}",
+                    c.text(),
+                );
+            }
+        }
+    }
+    assert!(retries >= 200 && early_returns >= 100);
+}
