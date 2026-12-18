@@ -31,12 +31,6 @@ struct MathRun {
     formula: Option<Arc<Formula>>,
 }
 
-impl MathRun {
-    fn inline_formula(&self) -> Option<&Arc<Formula>> {
-        self.formula.as_ref().filter(|_| self.at.len() <= MAX_ROW_BYTES)
-    }
-}
-
 #[derive(Clone, Debug)]
 struct Fence {
     source: Arc<str>,
@@ -480,6 +474,7 @@ fn math_blocks(blocks: Vec<Block>) -> Vec<Block> {
         }
         if block.kind != NoteKind::Code && block.text.contains('$') {
             let mut spans = note_math::spans(&block.text);
+            // Keep each math span within a single link label or outside links.
             let mut links = block.links.iter().peekable();
             spans.retain(|span| {
                 while links.peek().is_some_and(|link| link.label.end <= span.range.start) {
@@ -539,7 +534,7 @@ fn wrap_text(
         while runs_at_breaks.peek().is_some_and(|run| run.at.end <= at) {
             runs_at_breaks.next();
         }
-        !runs_at_breaks.peek().is_some_and(|run| run.at.start < at && run.inline_formula().is_some())
+        !runs_at_breaks.peek().is_some_and(|run| run.at.start < at && run.formula.is_some())
     });
     let mut base = 0;
     for line_end in breaks.chain(std::iter::once(text.len())) {
@@ -566,30 +561,40 @@ fn wrap_text(
                     next += 1;
                 }
                 let tail = text.get(at..).filter(|tail| !tail.is_empty())?;
-                let run = runs.get(next).filter(|run| run.at.start <= position);
+                let next_run = runs.get(next);
+                let run = next_run.filter(|run| run.at.start <= position);
                 let unit = if let Some(run) = run
                     && run.at.start == position
-                    && let Some(formula) = run.inline_formula()
+                    && let Some(formula) = &run.formula
                 {
-                    let width = (formula.width() as usize).min(usize::from(inset.room.max(1)));
-                    (at, run.at.len(), width, false)
+                    Unit {
+                        source_bytes: run.at.len(),
+                        painted_bytes: 0,
+                        width: (formula.width() as usize).min(usize::from(inset.room.max(1))),
+                        space: false,
+                    }
                 } else {
                     let style = if run.is_some() { NoteKind::Code } else { kind };
-                    if ascii {
+                    let (len, width, space) = if ascii {
                         let byte = tail.as_bytes()[0];
-                        (at, 1, ascii_advance(byte, style), run.is_none() && byte.is_ascii_whitespace())
+                        (1, ascii_advance(byte, style), byte.is_ascii_whitespace())
                     } else {
-                        let cluster = tail.graphemes(true).next().unwrap();
+                        let boundary = next_run.map_or(tail.len(), |run| {
+                            let end = if position < run.at.start { run.at.start } else { run.at.end };
+                            (end - position).min(tail.len())
+                        });
+                        let cluster = tail[..boundary].graphemes(true).next().unwrap();
                         let first = cluster.as_bytes()[0];
                         let width = if first.is_ascii() && !cluster.contains('\u{fe0f}') {
                             ascii_advance(first, style)
                         } else {
                             16
                         };
-                        (at, cluster.len(), width, run.is_none() && cluster.chars().all(break_space))
-                    }
+                        (cluster.len(), width, cluster.chars().all(break_space))
+                    };
+                    Unit { source_bytes: len, painted_bytes: len, width, space: run.is_none() && space }
                 };
-                at += unit.1;
+                at += unit.source_bytes;
                 Some(unit)
             });
             let (end, cut) = row_end(units, inset.room, prose);
@@ -599,9 +604,7 @@ fn wrap_text(
                     .map(|run| {
                         let start = run.at.start.max(start_at);
                         let end = run.at.end.min(finish);
-                        let formula = (start == run.at.start && end == run.at.end)
-                            .then(|| run.inline_formula().cloned()).flatten();
-                        (start - start_at..end - start_at, formula)
+                        (start - start_at..end - start_at, run.formula.clone())
                     })
                     .collect();
                 let art = if inline.is_empty() { Art::Text } else { Art::Inline(inline.into_boxed_slice()) };
@@ -691,29 +694,40 @@ fn break_space(c: char) -> bool {
     c.is_whitespace() && !matches!(c, '\u{a0}' | '\u{2007}' | '\u{202f}')
 }
 
+struct Unit {
+    source_bytes: usize,
+    painted_bytes: usize,
+    width: usize,
+    space: bool,
+}
+
 fn row_end(
-    units: impl Iterator<Item = (usize, usize, usize, bool)>,
+    units: impl Iterator<Item = Unit>,
     room: u16,
     prose: bool,
 ) -> (usize, bool) {
     let mut end = 0;
-    let mut used = 0;
+    let mut used_width = 0;
+    let mut used_bytes = 0;
     let mut word_end = 0;
     let mut was_space = false;
-    for (at, len, width, whitespace) in units {
-        if len > MAX_ROW_BYTES {
+    for unit in units {
+        if unit.painted_bytes > MAX_ROW_BYTES {
             return (end, true);
         }
-        let space = prose && whitespace;
-        if space && !was_space && at != 0 {
-            word_end = at;
+        let space = prose && unit.space;
+        if space && !was_space && end != 0 {
+            word_end = end;
         }
-        if end > 0 && (used + width > usize::from(room) || at + len > MAX_ROW_BYTES) {
+        if end > 0 && (used_width + unit.width > usize::from(room)
+            || used_bytes + unit.painted_bytes > MAX_ROW_BYTES)
+        {
             return (if word_end > 0 { word_end } else { end }, false);
         }
-        end = at + len;
+        end += unit.source_bytes;
         was_space = space;
-        used += width;
+        used_width += unit.width;
+        used_bytes += unit.painted_bytes;
     }
     (end, false)
 }
@@ -1155,6 +1169,67 @@ mod tests {
         assert_eq!(row.text.as_ref(), raw);
         assert!(matches!(&row.art, Art::Inline(parts) if parts.len() == 1 && parts[0].1.is_some()
             && &row.text[parts[0].0.clone()] == "$$x +\ny$$"));
+    }
+
+    #[test]
+    fn long_mixed_display_math_uses_the_parser_limit_not_the_painted_text_limit() {
+        for body_bytes in [1022, 2048] {
+            let span = format!("$$x{}y$$", " ".repeat(body_bytes - 2));
+            let raw = format!("See {span} today.");
+            let rows = Document::new(&raw).wrap(640);
+            let [row] = rows.as_slice() else { panic!("mixed display math wrapped: {rows:?}") };
+            assert_eq!(row.text.as_ref(), raw);
+            assert!(matches!(&row.art, Art::Inline(parts)
+                if matches!(parts.as_ref(), [(range, Some(_))] if row.text[range.clone()] == span)));
+        }
+
+        let span = format!("$$x{}y$$", " ".repeat(2047));
+        let doc = Document::new(&format!("See {span} today."));
+        for width in [640, u16::MAX] {
+            let rows = doc.wrap(width);
+            let mut source = String::new();
+            for row in &rows {
+                assert!(!row.is_footer() && row.text.len() <= MAX_ROW_BYTES);
+                match &row.art {
+                    Art::Text => {}
+                    Art::Inline(parts) => {
+                        let [(range, None)] = parts.as_ref() else { panic!("not literal math: {row:?}") };
+                        source.push_str(&row.text[range.clone()]);
+                    }
+                    art => panic!("not literal math: {art:?}"),
+                }
+            }
+            assert_eq!(source, span);
+        }
+    }
+
+    #[test]
+    fn painted_text_budget_counts_both_sides_of_an_atomic_formula() {
+        let span = format!("$$x{}y$$", " ".repeat(1020));
+        let a = "a".repeat(600);
+        let b = "b".repeat(600);
+        let rows = Document::new(&format!("{a}{span}{b}")).wrap(u16::MAX);
+        let [first, second] = rows.as_slice() else { panic!("{rows:?}") };
+        assert_eq!(first.text.as_ref(), format!("{a}{span}{}", &b[..424]));
+        assert!(matches!(&first.art, Art::Inline(parts)
+            if matches!(parts.as_ref(), [(range, Some(_))] if first.text[range.clone()] == span)));
+        assert_eq!(second.text.as_ref(), &b[424..]);
+    }
+
+    #[test]
+    fn note_links_keep_their_labels_across_mermaid_and_math() {
+        let doc = Document::new(concat!(
+            "[Before](easl:key/before)\n",
+            "```mermaid\ngraph TD\nA --> B\n```\n",
+            "Cost: \\$5 and $$x+y$$.\n",
+            "[Open $z$ for \\$2](easl:key/after)",
+        ));
+        assert_eq!(doc.diagrams(640).count(), 1);
+        let rows = doc.wrap(640);
+        assert_eq!(linked_text(&rows), [("Before", "easl:key/before"), ("Open $z$ for $2", "easl:key/after")]);
+        let row = rows.last().unwrap();
+        assert!(matches!(&row.art, Art::Inline(parts)
+            if matches!(parts.as_ref(), [(range, Some(_))] if &row.text[range.clone()] == "$z$")));
     }
 
     #[test]

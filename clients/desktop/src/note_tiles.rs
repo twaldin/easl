@@ -715,7 +715,7 @@ mod tests {
         tiles.sync(1, 1, Some(&board));
         tiles.begin(&board, |_| true);
         for (serial, reopen) in [(1, false), (2, true)] {
-            tiles.observe(note, layout(300., 180.));
+            tiles.prepare(note, layout(300., 180.));
             assert!(tiles.wants_diagram(note, false));
             let content = tiles.entries.get_mut(&note.id).unwrap().content.as_mut().unwrap();
             let (source, width) = content.document.diagrams(content.width).next().unwrap();
@@ -730,7 +730,7 @@ mod tests {
                 tiles.sync(1, 2, Some(&other));
                 tiles.begin(&other, |_| true);
             }
-            tiles.observe(note, layout(620., 180.));
+            tiles.prepare(note, layout(620., 180.));
             assert!(tiles.finish_diagram(&note.id, 0, serial, result, rows));
             assert!(tiles.wants_diagram(note, false));
         }
