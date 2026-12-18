@@ -147,6 +147,37 @@ func (s *Store) Loading(id, commonDir string, now time.Time) (*Load, error) {
 	return l, nil
 }
 
+// CheckFolderBoard refuses an unreadable canonical folder board at the exact opening root.
+// A truncated file has no header for the repository adoption scan to find.
+func (s *Store) CheckFolderBoard(root string) error {
+	id := PathID(root)
+	path := s.Path(id)
+	data, _, _, err := readRegular(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return &Unreadable{Path: path, Err: err}
+	}
+	h, err := boardHeader(data)
+	if err == nil {
+		if h.id != id || h.repo {
+			return nil
+		}
+		err = h.exactFormat()
+	}
+	if err == nil {
+		if format := h.version(); format > Format {
+			return &Unreadable{Path: path, Format: format, data: data}
+		}
+		_, err = decodeTakenIn(withoutCommas(h.text, h.commas))
+	}
+	if err != nil {
+		return &Unreadable{Path: path, Err: err, data: data}
+	}
+	return nil
+}
+
 // Load is a board as Loading reads it, to be opened, and what its opening commits.
 type Load struct {
 	// Snapshot is the board as its file will load it; nil when none is stored.
@@ -746,9 +777,9 @@ func (s *Store) mergeIntoRepositoryBoard(l *Load, commonDir string) error {
 			// isn't taken apart; but a format easld can't read as the app does (exactFormat) fails
 			// the opening, every file as it is.
 			if err := h.exactFormat(); err != nil {
-				return &Unreadable{Path: file, Err: err}
+				return &Unreadable{Path: file, Err: err, data: data}
 			}
-			if h.newer() {
+			if h.version() > Format {
 				continue
 			}
 			if taken != nil {
@@ -772,7 +803,7 @@ func (s *Store) mergeIntoRepositoryBoard(l *Load, commonDir string) error {
 				// value nothing in the app decodes holding what JSON has none of, a member named
 				// twice, text a decoder reads as U+FFFD, a revision past 2^53) fails the opening, as
 				// one the app can't decode fails the app's: every file is left as it is.
-				return &Unreadable{Path: file, Err: err}
+				return &Unreadable{Path: file, Err: err, data: data}
 			}
 			sum := sha256.Sum256(data)
 			taken = &pathBoard{file: file, stamp: stamp, sum: hex.EncodeToString(sum[:]), snap: snap, top: w.Toplevel,
@@ -896,10 +927,10 @@ func (s *Store) repositoryBoard(id, commonDir string, scan *storeScan, version *
 		snap, err = decodeTakenIn(text)
 	}
 	if err != nil {
-		return nil, "", none, &Unreadable{Path: path, Err: err}
+		return nil, "", none, &Unreadable{Path: path, Err: err, data: data}
 	}
 	if snap.Format != nil && *snap.Format > Format {
-		return nil, "", none, &Unreadable{Path: path, Format: *snap.Format}
+		return nil, "", none, &Unreadable{Path: path, Format: *snap.Format, data: data}
 	}
 	if snap.ID != id || snap.Repo != nil && !sameString(snap.Repo.CommonDir, commonDir) || snap.Repo == nil && name != id+".json" {
 		return nil, "", none, fmt.Errorf("board file %s holds board %s, not repository board %s of %s: easld neither opens it as that board nor takes a folder board into it, and leaves every file as it is", path, snap.ID, id, commonDir)
@@ -1387,22 +1418,21 @@ func boardHeader(data []byte) (h header, err error) {
 	return h, nil
 }
 
-// newer is whether the board's format, as the app's BoardFile.read reads it, is newer than easld
-// reads.
-func (h header) newer() bool {
+// version is the board's format as the app's BoardFile.read reads it.
+func (h header) version() int {
 	var v any
 	if h.format == nil || json.Unmarshal(h.format, &v) != nil {
-		return false
+		return 0
 	}
-	f, ok := intOf(v)
-	return ok && f > Format
+	f, _ := intOf(v)
+	return f
 }
 
 // exactFormat is an error when the board's format is a number but no whole number within ±2^53
 // (`9007199254740993`, `9.007199254740993e15`), however it is written: the app's BoardFile.read
 // reads the integer it spells, easld a double (newer), so easld can't tell the format the app
-// reads. Asked before newer, which a format as exact as a double holds it (`4`, `4.0`, `4e0`)
-// answers as the app does.
+// reads. Asked before version, so a format as exact as a double holds it (`4`, `4.0`, `4e0`)
+// reads as the app does.
 func (h header) exactFormat() error {
 	if len(h.format) == 0 || h.format[0] != '-' && (h.format[0] < '0' || h.format[0] > '9') {
 		return nil
@@ -2991,7 +3021,7 @@ func stageLedger(p *pendingRun, path string, version *ledgerVersion) (string, er
 	if err != nil {
 		return "", err
 	}
-	staged, err := stageAtomic(path, data)
+	staged, err := stageAtomic(path, data, 0o666)
 	if err != nil {
 		return "", fmt.Errorf("migration ledger %s can't be written (%w)", path, err)
 	}

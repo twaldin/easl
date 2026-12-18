@@ -1,3 +1,4 @@
+use super::lifecycle::{self, Folder};
 use super::{Availability, Viewer, field, heading, list_row, modal, no_rows, short_line};
 use crate::answering::Pasted;
 use crate::clipboard;
@@ -15,6 +16,7 @@ enum List {
     Loading,
     Ready(Vec<OpenBoard>),
     Failed(String),
+    Folder(Folder),
 }
 
 pub(super) struct Switcher {
@@ -93,6 +95,11 @@ impl Switcher {
             if !self.matches.is_empty() {
                 self.scroll.scroll_to_item(self.cursor);
             }
+        }
+        if let List::Folder(Folder::Open(roots)) = &self.list
+            && self.filter.text().is_empty()
+        {
+            self.matches.extend(0..roots.len());
         }
     }
 
@@ -232,7 +239,8 @@ impl Switcher {
             "p" | "n" if mods.control && !mods.platform && plain => self.step(key == "p"),
             "up" | "down" if list && plain => self.step(key == "up"),
             "k" | "j"
-                if list
+                if !matches!(self.list, List::Folder(_))
+                    && list
                     && plain
                     && self.filter.len() == 0
                     && self.composition.is_empty()
@@ -295,11 +303,21 @@ impl Switcher {
         Some(SwitcherKey::Changed)
     }
 
-    pub(super) fn render(&self, active: Option<&str>, cx: &Context<Viewer>) -> Div {
+    pub(super) fn render(&self, viewer: &Viewer, cx: &Context<Viewer>) -> Div {
+        let active = viewer.active_board();
         let title = div()
             .font_weight(gpui::FontWeight::SEMIBOLD)
             .child("Switch boards");
         let rows = match &self.list {
+            List::Folder(folder) => {
+                return folder.render(
+                    &self.filter,
+                    &self.composition,
+                    self.cursor,
+                    &self.scroll,
+                    cx,
+                );
+            }
             List::Loading => vec![no_rows("Listing boards…".into())],
             List::Failed(error) => vec![no_rows(format!("Could not list boards: {error}"))],
             List::Ready(boards) if boards.is_empty() => vec![no_rows("No open boards".into())],
@@ -374,6 +392,12 @@ impl Switcher {
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
                     .children(rows),
+            )
+            .children(
+                viewer
+                    .connection
+                    .local()
+                    .then(|| lifecycle::actions(viewer.can_close(), cx)),
             );
         modal(panel, 56., cx, |viewer| viewer.switcher = None)
     }
@@ -451,18 +475,9 @@ impl Viewer {
         self.drag = None;
         self.zoom_scroll = 0.;
         self.overlay_click = false;
-        self.switcher = Some(Switcher {
-            list: List::Loading,
-            filter: TextInput::new(String::new(), LINE),
-            waiting: Waiting::default(),
-            composition: Composition::default(),
-            session: self.answering.stretch(),
-            matches: Vec::new(),
-            cursor: 0,
-            edited: false,
-            choosing: false,
-            scroll: ScrollHandle::new(),
-            _load: cx.spawn(async move |this, cx| {
+        self.show_switcher(
+            List::Loading,
+            cx.spawn(async move |this, cx| {
                 let listed = host.list().await;
                 let _ = this.update(cx, |viewer, cx| {
                     let active = viewer.active_board().map(str::to_owned);
@@ -480,6 +495,44 @@ impl Viewer {
                     }
                 });
             }),
+            cx,
+        );
+    }
+
+    pub(super) fn folder_switcher(&mut self, folder: Folder, cx: &mut Context<Self>) {
+        let load = if matches!(folder, Folder::Open(_)) {
+            let roots = self.connection.recent_roots();
+            cx.spawn(async move |this, cx| {
+                let roots = roots.await;
+                let _ = this.update(cx, |viewer, cx| {
+                    if let Some(sheet) = &mut viewer.switcher
+                        && let List::Folder(Folder::Open(recent)) = &mut sheet.list
+                    {
+                        *recent = roots;
+                        sheet.refilter(None);
+                        cx.notify();
+                    }
+                });
+            })
+        } else {
+            Task::ready(())
+        };
+        self.show_switcher(List::Folder(folder), load, cx);
+    }
+
+    fn show_switcher(&mut self, list: List, load: Task<()>, cx: &mut Context<Self>) {
+        self.switcher = Some(Switcher {
+            list,
+            filter: TextInput::new(String::new(), LINE),
+            waiting: Waiting::default(),
+            composition: Composition::default(),
+            session: self.answering.stretch(),
+            matches: Vec::new(),
+            cursor: 0,
+            edited: false,
+            choosing: false,
+            scroll: ScrollHandle::new(),
+            _load: load,
         });
         cx.notify();
     }
@@ -597,7 +650,32 @@ impl Viewer {
             .is_some_and(|switcher| switcher.uncompose(accept))
     }
 
+    pub(super) fn submit_folder(&mut self, row: Option<usize>, cx: &mut Context<Self>) {
+        let Some(switcher) = &mut self.switcher else {
+            return;
+        };
+        if !switcher.waiting.is_empty() {
+            switcher.choosing = true;
+            return;
+        }
+        let List::Folder(folder) = &switcher.list else {
+            return;
+        };
+        let Some(root) = folder.root(switcher.filter.text(), row.unwrap_or(switcher.cursor)) else {
+            return;
+        };
+        let create = matches!(folder, Folder::New);
+        self.open_root(root, create, cx);
+    }
+
     fn choose_board(&mut self, row: usize, cx: &mut Context<Self>) {
+        if matches!(
+            self.switcher.as_ref().map(|s| &s.list),
+            Some(List::Folder(_))
+        ) {
+            self.submit_folder(Some(row), cx);
+            return;
+        }
         let Some(board) = self
             .switcher
             .as_ref()
@@ -610,17 +688,30 @@ impl Viewer {
             cx.notify();
             return;
         }
-        let board = board.clone();
+        self.select_board(board.clone(), cx);
+    }
+
+    pub(super) fn select_board(&mut self, board: OpenBoard, cx: &mut Context<Self>) {
         let Some(answers) = self
             .host
             .as_ref()
             .and_then(|host| host.switch(board.clone()).ok())
         else {
-            self.switcher.as_mut().unwrap().list =
-                List::Failed("Disconnected from the host. Press Esc, then R to retry.".into());
+            self.board_error(
+                "Could not switch boards",
+                "Disconnected. Press Esc, then R to retry.".into(),
+            );
             cx.notify();
             return;
         };
+        self.leave_current_board();
+        self.answers = Some(answers);
+        self.target = BoardTarget::Listed(board);
+        self.availability = Availability::Switching;
+        cx.notify();
+    }
+
+    pub(super) fn leave_current_board(&mut self) {
         self.edits.notice = None;
         // A draft never goes from one board to another.
         if self.editor.is_some() {
@@ -638,11 +729,7 @@ impl Viewer {
         for session in self.answering.leave_board() {
             clipboard::abandon(session);
         }
-        self.answers = Some(answers);
-        self.target = BoardTarget::Listed(board);
-        self.availability = Availability::Switching;
         self.switcher = None;
-        cx.notify();
     }
 }
 

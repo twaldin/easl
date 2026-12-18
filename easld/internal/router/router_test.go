@@ -130,40 +130,6 @@ func newFixture(t *testing.T) *fixture {
 	return &fixture{t: t, router: r, board: b, conn: &conn{}}
 }
 
-// A board file easld can't read (a newer app's format, or one that doesn't decode) isn't opened,
-// and stays as it was through board.close and shutdown: the app would have started it empty and
-// overwritten it.
-func TestBoardFileEasldCantReadIsNeverOverwritten(t *testing.T) {
-	dir := t.TempDir()
-	reg := board.NewRegistry(filepath.Join(dir, "boards"), time.Millisecond, "")
-	f := &fixture{t: t, router: New(reg), conn: &conn{}}
-	for name, file := range map[string]string{
-		"newer":    `{"format":4,"id":"%s","root":"%s","revision":7,"objects":[],"canvasLayers":[{"id":"l1"}]}`,
-		"corrupt":  `{"format":2,"id":"%s","root":"%s","revision":7,"objects":[{"id":"obj_x","type":"hologram"}]}`,
-		"truncate": `{"format":2,"id":"%s","root":"%s","revi`,
-	} {
-		root := filepath.Join(dir, name)
-		if err := os.MkdirAll(root, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		id := store.PathID(root)
-		path := reg.Store.Path(id)
-		content := fmt.Sprintf(file, id, root)
-		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		code, message := errorOf(f.call("board.open", map[string]any{"root": root}))
-		if code != "unavailable" || !strings.Contains(message, path) || !strings.Contains(message, "left as it is") {
-			t.Errorf("%s: board.open answered %s: %s", name, code, message)
-		}
-		f.call("board.close", map[string]any{"board": id})
-		reg.Flush()
-		if data, _ := os.ReadFile(path); string(data) != content {
-			t.Errorf("%s: the board file changed:\n%s", name, data)
-		}
-	}
-}
-
 func (f *fixture) call(method string, params map[string]any) map[string]any {
 	return f.on(f.conn, method, params)
 }

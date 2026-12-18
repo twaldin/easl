@@ -3350,7 +3350,7 @@ def prove_connect(box, viewer, easld, receipt, save):
         left, top = math.floor(x), math.floor(y)
 
         def probe():
-            image = layout.check(window, camera)
+            image = layout.check(window, camera, composer=True)
             ink = bright_pixels(image, (left + 8, top + 4, left + 160, top + 25))
             require(ink >= 20, f"no title ink for {note['id']}")
             return image, dict(board=box.normalize(board), object=note["id"], title_ink_pixels=ink,
@@ -3404,7 +3404,8 @@ def prove_connect(box, viewer, easld, receipt, save):
         first = host(stack, "first", default, (320, 166))
         second = host(stack, "second", quoted, (488, 268))
         display, viewer_env = software_display(box, stack)
-        env = dict(viewer_env, PATH=f"{bin_dir}:{os.defpath}", EASL_DESKTOP_CONFIG_DIR=str(config))
+        env = dict(viewer_env, PATH=f"{bin_dir}:{os.defpath}", EASL_DESKTOP_CONFIG_DIR=str(config),
+                   EASL_DAEMON_BIN=str(box.scratch / "absent-easld"))
 
         started = time.monotonic()
         with box.child("connect-viewer", viewer, env=env) as (proc, _):
@@ -3541,7 +3542,8 @@ def prove_connect(box, viewer, easld, receipt, save):
                 lock_proof["file_absent_before_unlock"] = True
                 fcntl.flock(lock, fcntl.LOCK_UN)
                 lock_proof["saved_after_unlock"] = saved_recents(
-                    proc, recent, [dict(kind="local", socket=str(default), board=first[0])])
+                    proc, recent, [dict(kind="local", socket=str(default), board=first[0],
+                                        roots=[str(box.scratch / "first" / "board")])])
                 window.quit()
 
 
@@ -6097,15 +6099,26 @@ class PerfBoard:
         require(min(counts) >= 1000, f"camera {camera} shows too few tile or backdrop pixels to check: {counts}")
         return painted, bare, colors
 
-    def check(self, window, camera):
+    def check(self, window, camera, *, composer=False):
         """A capture of `window` that shows the board under `camera`."""
         image = window.capture()
         painted, bare, colors = self.view(window, camera)
         canvas = image.crop((0, 0, window.width, window.canvas_height))
         red, green, blue = ImageChops.difference(canvas, Image.new("RGB", canvas.size, COLORS["background"])).split()
         backdrop = ImageChops.lighter(ImageChops.lighter(red, green), blue).point(lambda v: 255 if v <= 4 else 0)
-        hidden = ImageChops.multiply(painted, backdrop).histogram()[255]
-        stray = ImageChops.multiply(bare, ImageChops.invert(backdrop)).histogram()[255]
+        hidden = ImageChops.multiply(painted, backdrop)
+        stray = ImageChops.multiply(bare, ImageChops.invert(backdrop))
+        if composer:
+            # The prompt overlays the canvas; check every pixel and tile sample outside its panel.
+            bottom = window.canvas_height - 8
+            require(match(image.getpixel((20, bottom - 10)), "panel"), "no prompt panel at the canvas bottom")
+            top = next(y for y in range(bottom - 10, 0, -1) if not match(image.getpixel((20, y)), "panel")) - 4
+            right = window.width - 13
+            for mask in (hidden, stray):
+                ImageDraw.Draw(mask).rectangle((12, top, right, bottom - 1), fill=0)
+            colors = [(point, color) for point, color in colors
+                      if not (12 <= point[0] <= right and top <= point[1] < bottom)]
+        hidden, stray = hidden.histogram()[255], stray.histogram()[255]
         wrong = [f"{color} at {point} is {image.getpixel(point)}" for point, color in colors
                  if not match(image.getpixel(point), color)]
         require(not (hidden or stray or wrong),
@@ -6356,9 +6369,9 @@ def switcher_state(window, image):
     """The open board switcher's panel, its filter, and its rows top to bottom as drawn, with the row the cursor is on
     and those that say Active; None when it is closed.
 
-    Down a column 16 px in from the panel's left edge, the filter is the first run of tile color 20 px or taller, and
-    each row after it is a run of tile color, or of the highlight on the cursor's row. A row that the scrolled list cuts
-    to under 20 px is left out. Active is the one text at a row's right end brighter than muted text.
+    Along the panel's padded edges, the filter is the first full-width run of tile color 20 px or taller; board
+    rows are the following full-width runs of tile or highlight color. This excludes the lifecycle buttons.
+    A row cut to under 20 px is left out. Active is the one text at a row's right end brighter than muted text.
     """
     if not scrimmed(window, image):
         return None
@@ -6381,8 +6394,8 @@ def switcher_state(window, image):
             abs(top - SWITCHER_TOP) <= 1, f"the switcher's panel spans {(left, top, right, bottom)}")
     runs, start, kind = [], None, None
     for row in range(top + 1, bottom + 1):
-        rgb = image.getpixel((left + 16, row))
-        now = next((name for name in ("body", "focus") if match(rgb, name)), None)
+        a, b = (image.getpixel((x, row)) for x in (left + 16, right - 16))
+        now = next((name for name in ("body", "focus") if match(a, name) and match(b, name)), None)
         if now != kind:
             if kind is not None and row - start >= 20:
                 runs.append((start, row, kind))
@@ -6425,9 +6438,8 @@ def board_pill(window, image):
 
 
 def status_ink(window, image, pill):
-    """Pixels of the footer's first line right of the board pill as bright as the status's ink, and as bright as muted
-    text at least."""
-    pixels = list(image.crop((pill[2] + 4, window.canvas_height + 1, window.width - 8, pill[3])).getdata())
+    """Count status ink just after the board pill, excluding the host selector on the right."""
+    pixels = image.crop((pill[2] + 4, window.canvas_height + 1, pill[2] + 134, pill[3])).getdata()
     return sum(min(rgb) >= 0xc0 for rgb in pixels), sum(min(rgb) >= 0x80 for rgb in pixels)
 
 
@@ -6460,7 +6472,7 @@ def listing(rows):
 def prove_switcher(box, viewer, easld, receipt, save):
     """Start the viewer without --board on a host with no open board, then switch among the boards that open there from
     the board switcher, in the same window: the empty host's neutral notice and R on it, discovery by another viewer
-    once boards are open, the footer's pill, B and Ctrl+K, filters by title and ID, keys and clicks that move the
+    once boards are open, the footer's pill, B and Ctrl+Shift+O, filters by title and ID, keys and clicks that move the
     cursor, switch, dismiss, or do neither, each board's camera kept, a list long enough to scroll, an edit on the
     board shown and one on the other, and keys that a draft answer keeps. A closed board and an archived one are never
     listed. Every switch goes over the one connection that R made, and the viewer sends nothing but events.subscribe,
@@ -6618,7 +6630,7 @@ def prove_switcher(box, viewer, easld, receipt, save):
                 require(re.search(rf"^board\.get loaded board={board} revision={snapshot['revision']} ",
                                   log.read_text(), re.M),
                         f"the viewer has not loaded revision {snapshot['revision']} of {box.normalize(board)}")
-                image = layout.check(window, camera)
+                image = layout.check(window, camera, composer=True)
                 require(not scrimmed(window, image), "the switcher is open")
                 require(canvas_outline(image, window.width, window.canvas_height) is None, "an object is selected")
                 return image, dict(board=box.normalize(board), revision=snapshot["revision"], camera=camera,
@@ -6683,7 +6695,7 @@ def prove_switcher(box, viewer, easld, receipt, save):
             def opened():
                 require(f"board.get loaded board={discovered} revision={REVISION} " in other_log.read_text(),
                         "the viewer has not loaded the first open board")
-                return layout.check(other_window, layout.fit(other_window))
+                return layout.check(other_window, layout.fit(other_window), composer=True)
 
             until("switcher-06-discovered", other, opened).save(box.out / "switcher-06-discovered.png")
             receipt["frames"]["switcher-06-discovered"] = dict(first_verified_capture_ms=elapsed(started),
@@ -9168,7 +9180,7 @@ def prove_notes_socket(run, wire, root, clipboard):
     calm = perf["calm_idle"] = idle(pid)
 
     # Board shortcuts type into the editor or do nothing there, and Esc leaves it without a write.
-    run.act("key", "ctrl+n")
+    run.act("key", "ctrl+shift+n")
     run.editor("02-new-note-editor")
     keys = ["Tab", "Delete", "BackSpace", "Home", "space", "ctrl+z", "ctrl+shift+z", "ctrl+y", "ctrl+n", "ctrl+f",
             "slash", "b", "q", "e", "r", "1", "h", "i", "Return"]
@@ -9190,7 +9202,7 @@ def prove_notes_socket(run, wire, root, clipboard):
     run.look("04-escape-discards-the-new-note", NOTES_KEEP_FRAME, selected=False)
     run.unchanged("escape a new note", current)
 
-    run.act("key", "ctrl+n")
+    run.act("key", "ctrl+shift+n")
     run.editor("05-new-note")
     run.typed("Groceries")
     run.act("key", "Return")
@@ -9301,7 +9313,7 @@ def prove_notes_socket(run, wire, root, clipboard):
     snow, resume = clipboard_owner(clipboard, "⛄", "snowman")
     os.kill(snow.pid, signal.SIGSTOP)
     before = run.snapshot()
-    run.act("key", "ctrl+n")
+    run.act("key", "ctrl+shift+n")
     run.editor("snow-01-new-note")
     run.typed("Snow")
     run.act("key", "Return")
@@ -9354,7 +9366,7 @@ def prove_notes_socket(run, wire, root, clipboard):
                                                                         markdown="the agent's"))
 
     # A board the host closes keeps the draft, sends nothing, and takes it once it reopens.
-    run.act("key", "ctrl+n")
+    run.act("key", "ctrl+shift+n")
     run.editor("14-draft-before-close")
     run.typed("Offline")
     rpc(run.endpoint, "board.close", board=run.board)
@@ -9863,7 +9875,7 @@ def prove_text_editing(box, viewer, endpoint, receipt, stack, display, env):
         # brought `PP`. All of the title, chosen as such, holds what the first paste brings, which the second replaces:
         # `P`, then `!` typed after it.
         landed = stalled_paste("empty-title", "P")
-        run.act("key", "ctrl+n")
+        run.act("key", "ctrl+shift+n")
         run.editor("08d-empty-title")
         run.act("key", "--delay", 20, "ctrl+v", "ctrl+a", "ctrl+v")
         landed()
@@ -10453,7 +10465,7 @@ def prove_text_editing(box, viewer, endpoint, receipt, stack, display, env):
         # and nothing more is sent.
         landed = stalled_paste("saved-again", "AB")
         before = run.snapshot()
-        run.act("key", "ctrl+n")
+        run.act("key", "ctrl+shift+n")
         run.editor("13b16-a-new-note-saved-again-after-backspace")
         run.typed("T")
         run.act("key", "--delay", 20, "Tab", "ctrl+v", "ctrl+Return", "BackSpace", "ctrl+Return", "ctrl+Home", "Right",
@@ -11108,12 +11120,12 @@ def prove_notes(box, viewer, easld, receipt, save):
             run.look("01-fit-after-the-socket-notes", NOTES_KEEP_FRAME, selected=False)
             run.act("key", "ctrl+z")
             run.unchanged("a new viewer cannot undo the socket's notes", current)
-            run.act("key", "ctrl+n")
+            run.act("key", "ctrl+shift+n")
             run.editor("02-relay-editor")
             run.typed("q b")
             run.act("key", "ctrl+z", "Escape")
             run.unchanged("escape over the relay", current)
-            run.act("key", "ctrl+n")
+            run.act("key", "ctrl+shift+n")
             run.typed("Relay")
             run.act("key", "Tab")
             run.typed("via ssh")
@@ -11126,7 +11138,7 @@ def prove_notes(box, viewer, easld, receipt, save):
             delete = run.delete("relay delete", "Delete", note["id"], current["opening"])
             notes_history(run, create, edit, delete, note["id"], "via ssh", "via ssh too")
 
-            run.act("key", "ctrl+n")
+            run.act("key", "ctrl+shift+n")
             run.typed("Lost")
             run.editor("04-draft-before-the-relay-stops")
             followers = board_relays()
@@ -11179,7 +11191,7 @@ def prove_notes(box, viewer, easld, receipt, save):
             run.look("00-capture-ready", NOTES_KEEP_FRAME, selected=False)
             run.mouse(run.point(NOTES_KEEP_FRAME, 60, 70), "click", 1)
             run.look("01-capture-selects", NOTES_KEEP_FRAME)
-            run.act("key", "--delay", 20, "ctrl+n", "e", "Delete", "BackSpace", "ctrl+z")
+            run.act("key", "--delay", 20, "ctrl+shift+n", "e", "Delete", "BackSpace", "ctrl+z")
             time.sleep(SETTLE_S)
             run.look("02-capture-opens-no-editor-and-deletes-nothing", NOTES_KEEP_FRAME)
             run.window.quit()

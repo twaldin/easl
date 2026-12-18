@@ -13,6 +13,39 @@ import (
 	"github.com/twaldin/easl/easld/internal/store"
 )
 
+type restoreRefusal struct {
+	Root    string `json:"root"`
+	Message string `json:"message"`
+	board   string
+}
+
+func (r *Router) restoreFailure(e store.Reopened, err error) error {
+	err, refused := store.WithRecoveryCopy(err)
+	if refused {
+		r.restoreRefusals = append(r.restoreRefusals, restoreRefusal{Root: e.Root, Message: err.Error(), board: e.Board})
+	}
+	return err
+}
+
+// openBoard opens a board and clears resolved startup refusals, under the registry lock.
+func (r *Router) openBoard(root string) (*board.Board, error) {
+	b, err := r.reg.Open(root)
+	if err == nil && len(r.restoreRefusals) != 0 {
+		var opened string
+		if b.Repo != nil {
+			// Match the opening directory, not the repository board's root.
+			opened = store.Normalized(root)
+		}
+		r.restoreRefusals = slices.DeleteFunc(r.restoreRefusals, func(refusal restoreRefusal) bool {
+			return refusal.board == b.ID() || (b.Repo != nil && slices.Contains(b.Repo.Merged, refusal.board)) ||
+				(b.Repo != nil && refusal.board == store.PathID(refusal.Root) &&
+					store.Normalized(refusal.Root) == opened &&
+					r.reg.Store.CheckFolderBoard(refusal.Root) == nil)
+		})
+	}
+	return b, err
+}
+
 // Restore reopens the boards easld owned when it stopped (Reopens), in the order they first
 // opened, replaying what their agents spooled meanwhile (Registry.Open), and has each reconciled
 // (opened): after a reboot their terminals' sessions start again, resuming their agents; after
@@ -33,12 +66,13 @@ func (r *Router) Restore() []error {
 	if err != nil {
 		return []error{fmt.Errorf("can't read the boards to reopen (%s): %w", r.Reopens, err)}
 	}
+	r.restoreRefusals = nil
 	var errs []error
 	var kept []store.Reopened
 	for _, e := range listed {
 		root, err := r.rootOf(e.Board, e.Root)
 		if err != nil {
-			errs = append(errs, err)
+			errs = append(errs, r.restoreFailure(e, err))
 		}
 		if root == "" {
 			if !errors.Is(err, errNowhere) {
@@ -46,10 +80,10 @@ func (r *Router) Restore() []error {
 			}
 			continue
 		}
-		b, err := r.reg.Open(root)
+		b, err := r.openBoard(root)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("can't reopen board %s at %s: %w", e.Board, root, err))
-			kept = append(kept, store.Reopened{Root: root, Board: e.Board})
+			errs = append(errs, r.restoreFailure(e, fmt.Errorf("can't reopen board %s at %s: %w", e.Board, root, err)))
+			kept = append(kept, e)
 			continue
 		}
 		// The board root opens: e.Board, or the repository board that took it in (adopter).
@@ -103,7 +137,9 @@ func (r *Router) rootOf(id, opener string) (string, error) {
 			}
 		}
 	}
-	if dir, ok := r.adopter(id, opener, snap); ok {
+	if dir, err := r.adopter(id, opener, snap); err != nil {
+		return "", fmt.Errorf("board %s: can't read the repository board that may have taken it in from %s: %w", id, opener, err)
+	} else if dir != "" {
 		into, _ := store.Identify(dir)
 		return dir, fmt.Errorf("board %s reopened as board %s from %s: its folder is in that repository now, whose board takes it in", id, into, dir)
 	}
@@ -114,25 +150,28 @@ func (r *Router) rootOf(id, opener string) (string, error) {
 // (store.Loading: a board made for a folder before the folder was in git), or took it in
 // already: the folder as its board file has it, in git now; else, its file gone, `opener` when
 // the board it opens lists id in `repo.merged`.
-func (r *Router) adopter(id, opener string, snap *store.Snapshot) (string, bool) {
+func (r *Router) adopter(id, opener string, snap *store.Snapshot) (string, error) {
 	if snap != nil {
 		if snap.Repo == nil && snap.ID == store.PathID(snap.Root) && store.IsDirectory(snap.Root) && store.Containing(snap.Root) != nil {
-			return store.Standardized(snap.Root), true
+			return store.Standardized(snap.Root), nil
 		}
-		return "", false
+		return "", nil
 	}
 	if opener == "" || !store.IsDirectory(opener) {
-		return "", false
+		return "", nil
 	}
 	into, w := store.Identify(opener)
 	if w == nil {
-		return "", false
+		return "", nil
 	}
 	repo, err := r.reg.Store.Read(into)
-	if err != nil || repo == nil || repo.Repo == nil || !slices.Contains(repo.Repo.Merged, id) {
-		return "", false
+	if err != nil {
+		return "", err
 	}
-	return opener, true
+	if repo == nil || repo.Repo == nil || !slices.Contains(repo.Repo.Merged, id) {
+		return "", nil
+	}
+	return opener, nil
 }
 
 // worktreesOf lists a repository's worktrees for rootOf (store.Worktrees; tests count calls).

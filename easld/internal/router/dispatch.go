@@ -576,7 +576,11 @@ func (r *Router) boardList() any {
 		}
 		boards = append(boards, info)
 	}
-	return map[string]any{"boards": boards}
+	result := map[string]any{"boards": boards}
+	if len(r.restoreRefusals) != 0 {
+		result["refused"] = append([]restoreRefusal(nil), r.restoreRefusals...)
+	}
+	return result
 }
 
 func expandTilde(path string) string {
@@ -609,12 +613,13 @@ func (r *Router) boardOpen(p map[string]any) (any, error) {
 			}
 		}
 	}
-	b, err := r.reg.Open(root)
+	b, err := r.openBoard(root)
 	if err != nil {
 		// A board easld couldn't send as its file loads is refused too_large (Registry.Open).
 		if refused, ok := err.(*board.Error); ok {
 			return nil, refused
 		}
+		err, _ = store.WithRecoveryCopy(err)
 		return nil, fail(api.CodeUnavailable, "%v", err)
 	}
 	result := map[string]any{"board": b.ID(), "root": b.Root(), "objects": float64(len(b.Objects()))}

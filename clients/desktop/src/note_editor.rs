@@ -1390,7 +1390,6 @@ fn offline(availability: &Availability) -> &'static str {
 }
 
 impl Viewer {
-    /// Ctrl+N: the editor for a new note in the middle of the view.
     pub(super) fn new_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.edit_scene().is_none() {
             self.edits.notice = Some("Board editing is unavailable.".into());

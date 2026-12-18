@@ -19,6 +19,7 @@ use std::{
 
 const RECENT_LIMIT: usize = 12;
 const RECENT_BYTES: u64 = 64 * 1024;
+const DEFAULT_SSH_SOCKET: &str = "~/.local/state/easl/easl.sock";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -36,6 +37,13 @@ enum HostKey {
 }
 
 impl HostKey {
+    fn ssh(target: &str, socket: &str) -> Self {
+        Self::Ssh {
+            target: target.into(),
+            socket: (!socket.is_empty() && socket != DEFAULT_SSH_SOCKET).then(|| socket.into()),
+        }
+    }
+
     fn label(&self) -> &str {
         match self {
             Self::Local { .. } => "Local easld",
@@ -64,6 +72,8 @@ struct Recent {
     host: HostKey,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     board: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    roots: Vec<String>,
 }
 
 fn absolute(var: &str) -> Option<PathBuf> {
@@ -139,10 +149,23 @@ fn open_recents_lock(path: &Path) -> io::Result<fs::File> {
         .open(path.with_file_name("recent.lock"))
 }
 
-fn record_recent(path: &Path, recent: Recent) -> io::Result<()> {
+fn record_recent(path: &Path, mut recent: Recent) -> io::Result<()> {
     update_recents(path, |entries| {
-        if entries.first() == Some(&recent) {
+        if entries.first().is_some_and(|old| {
+            old.host == recent.host
+                && old.board == recent.board
+                && (recent.roots.is_empty() || recent.roots.first() == old.roots.first())
+        }) {
             return false;
+        }
+        if matches!(recent.host, HostKey::Local { .. })
+            && let Some(old) = entries.iter_mut().find(|row| row.host == recent.host)
+        {
+            if let Some(root) = recent.roots.first() {
+                old.roots.retain(|path| path != root);
+            }
+            recent.roots.append(&mut old.roots);
+            recent.roots.truncate(RECENT_LIMIT);
         }
         entries.retain(|row| row.host != recent.host);
         entries.insert(0, recent);
@@ -243,21 +266,22 @@ struct Local {
 }
 
 impl Local {
+    #[cfg(unix)]
     fn detect() -> Self {
-        #[cfg(not(unix))]
-        return Self::default();
-        #[cfg(unix)]
-        {
-            let hint = absolute("EASL_SOCKET");
-            #[cfg(target_os = "macos")]
-            let default = absolute("HOME")
-                .map(|home| home.join("Library/Application Support/Easl/easl.sock"));
-            #[cfg(not(target_os = "macos"))]
-            let default = absolute("XDG_STATE_HOME")
-                .or_else(|| absolute("HOME").map(|home| home.join(".local/state")))
-                .map(|state| state.join("easl/easl.sock"));
-            Self::probe(hint, default)
-        }
+        let hint = absolute("EASL_SOCKET");
+        let default = absolute("EASL_HOME")
+            .map(|home| home.join("easl.sock"))
+            .or_else(|| {
+                #[cfg(target_os = "macos")]
+                let default = absolute("HOME")
+                    .map(|home| home.join("Library/Application Support/Easl/easl.sock"));
+                #[cfg(not(target_os = "macos"))]
+                let default = absolute("XDG_STATE_HOME")
+                    .or_else(|| absolute("HOME").map(|home| home.join(".local/state")))
+                    .map(|state| state.join("easl/easl.sock"));
+                default
+            });
+        Self::probe(hint, default)
     }
 
     #[cfg(unix)]
@@ -278,7 +302,7 @@ impl Local {
             }
         }
         Self {
-            path: default.or(hint),
+            path: default,
             ready: false,
         }
     }
@@ -330,7 +354,7 @@ impl FieldName {
     fn hint(self) -> &'static str {
         match self {
             Self::Target => "tim@deckbox",
-            Self::Socket => "~/.local/state/easl/easl.sock",
+            Self::Socket => DEFAULT_SSH_SOCKET,
             Self::Command => "wsl.exe -e nc -U -N /path/to/easl.sock",
         }
     }
@@ -408,6 +432,7 @@ impl Connect {
         self.recents.push(Recent {
             host: HostKey::Local { socket: socket.into() },
             board: Some("brd_keyboard".into()),
+            roots: Vec::new(),
         });
     }
 
@@ -554,28 +579,14 @@ impl Connect {
             }
             let text = |name: FieldName| self.fields[name as usize].input.text();
             let host = match self.method {
-                Method::Local => {
-                    self.local = Local::detect();
-                    let socket = self.local.path.clone().filter(|_| self.local.ready).ok_or(
-                        if cfg!(unix) {
-                            "No private local easld socket is listening."
-                        } else {
-                            "Local easld is unavailable on Windows."
-                        },
-                    )?;
-                    HostKey::Local { socket }
-                }
-                Method::Ssh => HostKey::Ssh {
-                    target: text(FieldName::Target).into(),
-                    socket: Some(text(FieldName::Socket))
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned),
-                },
+                Method::Local => return Err("Local easld is unavailable on Windows.".into()),
+                Method::Ssh => HostKey::ssh(text(FieldName::Target), text(FieldName::Socket)),
                 Method::Relay => HostKey::Relay,
             };
             Recent {
                 host,
                 board: self.relay_board.clone(),
+                roots: Vec::new(),
             }
         };
         let link = recent
@@ -667,7 +678,7 @@ impl Connect {
             let status = if self.local.ready {
                 "Ready"
             } else if cfg!(unix) {
-                "Unavailable"
+                "Connect to start easld"
             } else {
                 "Unavailable on Windows"
             };
@@ -684,7 +695,12 @@ impl Connect {
                         .child(path.display().to_string())
                 }))
         });
-        let connect = button("Connect", self.focus == Focus::Submit, true).on_mouse_down(
+        let label = if cfg!(unix) && self.method == Method::Local && !self.local.ready {
+            "Start local host"
+        } else {
+            "Connect"
+        };
+        let connect = button(label, self.focus == Focus::Submit, true).on_mouse_down(
             MouseButton::Left,
             cx.listener(|viewer, e: &MouseDownEvent, window, cx| {
                 cx.stop_propagation();
@@ -786,6 +802,8 @@ impl Connect {
             .child(
                 div().flex().items_center().gap_2().child(connect).child(
                     div()
+                        .min_w_0()
+                        .flex_1()
                         .min_h(px(20.))
                         .text_size(px(12.))
                         .text_color(rgb(if self.error.is_some() { ERROR } else { MUTED }))
@@ -838,6 +856,8 @@ pub(super) struct Connection {
     recents: Option<Recents>,
     requested_board: Option<String>,
     host: Option<HostKey>,
+    #[cfg(unix)]
+    pub(super) daemon: crate::daemon_spawn::Daemon,
 }
 
 impl Connection {
@@ -848,10 +868,42 @@ impl Connection {
             sheet: None,
             requested_board: None,
             host: None,
+            #[cfg(unix)]
+            daemon: Default::default(),
         }
     }
 
-    pub(super) fn ready(&mut self, board: Option<&str>) {
+    pub(super) fn explicit(&mut self, link: &Link) {
+        self.host = match link {
+            #[cfg(unix)]
+            Link::Socket(socket) => Some(HostKey::Local {
+                socket: socket.clone(),
+            }),
+            Link::Relay(relay) => relay
+                .ssh_endpoint()
+                .map(|(target, socket)| HostKey::ssh(target, socket)),
+        };
+    }
+
+    pub(super) fn local(&self) -> bool {
+        matches!(self.host, Some(HostKey::Local { .. }))
+    }
+
+    pub(super) fn recent_roots(&self) -> impl Future<Output = Vec<String>> + use<> {
+        let reply = self.recents.as_ref().map(Recents::refresh);
+        let host = self.host.clone();
+        async move {
+            if let (Some(reply), Some(host)) = (reply, host)
+                && let Ok(rows) = reply.recv().await
+                && let Some(row) = rows.into_iter().find(|row| row.host == host)
+            {
+                return row.roots;
+            }
+            Vec::new()
+        }
+    }
+
+    pub(super) fn ready(&mut self, board: Option<&str>, root: Option<&str>) {
         self.requested_board = None;
         if self.sheet.as_ref().is_some_and(|sheet| sheet.pending) {
             self.sheet = None;
@@ -860,6 +912,11 @@ impl Connection {
             recents.record(Recent {
                 host: host.clone(),
                 board: board.map(str::to_owned),
+                roots: root
+                    .filter(|path| self.local() && Path::new(path).is_absolute())
+                    .map(str::to_owned)
+                    .into_iter()
+                    .collect(),
             });
         }
     }
@@ -893,25 +950,76 @@ impl Viewer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let local = Local::detect();
         self.connection.requested_board = board;
         #[cfg(unix)]
-        if !force && local.ready {
-            let socket = local.path.expect("a ready socket has a path");
-            self.start_host(
-                HostKey::Local {
-                    socket: socket.clone(),
-                },
-                Link::Socket(socket),
-                None,
-                window,
-                cx,
-            );
+        if !force {
+            self.find_local(true, window, cx);
             return;
         }
         #[cfg(not(unix))]
         let _ = force;
-        self.show_connect(local, window, cx);
+        self.show_connect(Local::default(), window, cx);
+        #[cfg(unix)]
+        self.find_local(false, window, cx);
+    }
+
+    #[cfg(unix)]
+    fn find_local(&mut self, connect: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let session = self.connection.sheet.as_mut().map(|sheet| {
+            if connect {
+                sheet.pending = true;
+                sheet.error = None;
+            }
+            sheet.session
+        });
+        let daemon = self.connection.daemon.clone();
+        let probe = smol::unblock(move || {
+            let mut local = Local::detect();
+            let mut error = None;
+            if connect && !local.ready {
+                match local.path.as_deref() {
+                    Some(socket) => match daemon.start(socket) {
+                        Ok(()) => local.ready = true,
+                        Err(reason) => error = Some(reason),
+                    },
+                    None => error = Some("Set an absolute EASL_HOME to start easld.".into()),
+                }
+            }
+            (local, error)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let (local, error) = probe.await;
+            let _ = this.update_in(cx, |viewer, window, cx| {
+                if viewer.connection.sheet.as_ref().map(|sheet| sheet.session) != session {
+                    return;
+                }
+                if connect && local.ready {
+                    let socket = local.path.expect("a ready socket has a path");
+                    viewer.start_host(
+                        HostKey::Local {
+                            socket: socket.clone(),
+                        },
+                        Link::Socket(socket),
+                        None,
+                        window,
+                        cx,
+                    );
+                } else {
+                    if let Some(sheet) = &mut viewer.connection.sheet {
+                        sheet.local = local;
+                    } else {
+                        viewer.show_connect(local, window, cx);
+                    }
+                    if let Some(error) = error {
+                        let sheet = viewer.connection.sheet.as_mut().unwrap();
+                        sheet.pending = false;
+                        sheet.error = Some(error);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn show_connect(&mut self, local: Local, window: &mut Window, cx: &mut Context<Self>) {
@@ -961,7 +1069,9 @@ impl Viewer {
             && !self.dialogs().into_iter().any(|open| open)
             && matches!(self.answering.keys(), super::Keys::Browse)
         {
-            self.show_connect(Local::detect(), window, cx);
+            self.show_connect(Local::default(), window, cx);
+            #[cfg(unix)]
+            self.find_local(false, window, cx);
         }
     }
 
@@ -1002,6 +1112,12 @@ impl Viewer {
         else {
             return;
         };
+        #[cfg(unix)]
+        if row.is_none() && sheet.method == Method::Local {
+            self.find_local(true, window, cx);
+            cx.notify();
+            return;
+        }
         match sheet.link(row) {
             Ok(Some((recent, link))) => {
                 sheet.uncompose(false);
@@ -1024,6 +1140,7 @@ impl Viewer {
         cx: &mut Context<Self>,
     ) {
         self.connection.host = Some(host);
+        self.lifecycle = Default::default();
         self.scene = None;
         self.cameras.clear();
         self.selection = Default::default();
@@ -1149,6 +1266,7 @@ mod tests {
                 socket: None,
             },
             board: Some(format!("brd_{index}")),
+            roots: Vec::new(),
         }
     }
 
@@ -1167,6 +1285,7 @@ mod tests {
             Recent {
                 host: HostKey::Relay,
                 board: None,
+                roots: Vec::new(),
             },
         )
         .unwrap();
@@ -1180,6 +1299,44 @@ mod tests {
             serde_json::from_slice::<serde_json::Value>(&saved).unwrap()[0],
             serde_json::json!({"kind":"relay"})
         );
+    }
+
+    #[test]
+    fn local_roots_survive_closure_without_crossing_hosts_or_replacing_ssh() {
+        let dir = temp();
+        let path = dir.join("recent.json");
+        let local = |socket: &str, root: Option<&str>| Recent {
+            host: HostKey::Local {
+                socket: socket.into(),
+            },
+            board: root.map(|_| "brd_test".into()),
+            roots: root.map(str::to_owned).into_iter().collect(),
+        };
+        for root in ["/one", "/two", "/one"] {
+            record_recent(&path, local("/a", Some(root))).unwrap();
+        }
+        record_recent(&path, ssh(3)).unwrap();
+        record_recent(&path, local("/b", Some("/three"))).unwrap();
+        record_recent(&path, local("/a", None)).unwrap();
+        let rows = read_recents(&path);
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(rows[0].roots, ["/one", "/two"]);
+        assert_eq!(rows[0].board, None);
+        assert_eq!(rows[1], local("/b", Some("/three")));
+        assert_eq!(rows[2], ssh(3));
+    }
+
+    #[test]
+    fn cli_and_launcher_share_a_recent_host_except_for_distinct_sockets() {
+        let mut connection = Connection::new(true, true);
+        let target = "tim@host";
+        let default = HostKey::ssh(target, "");
+        connection.explicit(&Link::Relay(Relay::ssh("ssh", target, None).unwrap()));
+        assert_eq!(connection.host.as_ref(), Some(&default));
+        let other = HostKey::ssh(target, "~/other.sock");
+        connection.explicit(&other.build("").unwrap());
+        assert_ne!(other, default);
+        assert_eq!(connection.host, Some(other));
     }
 
     #[test]
@@ -1268,9 +1425,9 @@ mod tests {
                     ..Connection::new(true, true)
                 };
                 let replies = [1, 2].map(|index| {
-                    let Recent { host, board } = ssh(index);
+                    let Recent { host, board, .. } = ssh(index);
                     connection.host = Some(host);
-                    connection.ready(board.as_deref());
+                    connection.ready(board.as_deref(), None);
                     connection.sheet = Some(Connect::new(Local::default(), index.into(), true));
                     connection.refresh().unwrap().1
                 });

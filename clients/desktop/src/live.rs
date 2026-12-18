@@ -1,8 +1,8 @@
 use super::{
-    AnswerRequests, Answers, BoardTarget, BoardUpdate, Edit, EditOutcome, Link, NoteText,
-    OpenBoard, READ_LIMIT, REQUEST_ID, Reply, Submission, TransportError, WireString,
-    answer_channel, answer_request, check_line, decode_answered, decode_edit, decode_note,
-    decode_snapshot, edit_request, io_error, note_request,
+    AnswerRequests, Answers, BoardTarget, BoardUpdate, Edit, EditOutcome, Link, NoteText, OpenBoard,
+    READ_LIMIT, REQUEST_ID, Reply, Submission, TransportError, WireString, WriteReply, answer_channel,
+    answer_request, check_line, decode_answered, decode_edit, decode_note, decode_snapshot,
+    edit_request, io_error, note_request,
 };
 use crate::model::{BoardSnapshot, Scene, parse_object};
 use serde::{Deserialize, Serialize, de::IgnoredAny};
@@ -22,6 +22,8 @@ use std::{
 
 const SUBSCRIBE_ID: &str = "easl-viewer-events";
 const LIST_ID: &str = "easl-viewer-boards";
+const OPEN_ID: &str = "easl-viewer-open-board";
+const CLOSE_ID: &str = "easl-viewer-close-board";
 pub(super) const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 // ssh gives up on an unreachable host after 10 s; the rest is for its login and the host's first
 // reply.
@@ -65,7 +67,7 @@ enum Follows<'a> {
     /// One board, whose events alone it subscribes to.
     Board(&'a str),
     /// The boards a [`Host`] picks, from `target` on, subscribing to every board's events once.
-    Host(BoardTarget, Receiver<Command>, &'a Receiver<Edit>),
+    Host(BoardTarget, Commands, &'a Receiver<Edit>),
 }
 
 #[cfg(unix)]
@@ -271,6 +273,7 @@ impl Follower {
         let (send, updates) = smol::channel::bounded(1);
         let (answers, requests) = answer_channel();
         let (host, commands) = smol::channel::unbounded();
+        let commands = Commands(commands);
         let (send_edits, edits) = smol::channel::unbounded();
         let (alive, ended) = smol::channel::bounded::<()>(1);
         let last = self.last.replace(ended);
@@ -312,16 +315,27 @@ impl Follower {
     }
 }
 
-/// The host a [`Follower`] link reaches: it lists the host's open boards and switches the link
-/// between them, each in its turn between the link's other requests, on its one connection.
+/// The host a [`Follower`] link reaches. Board lifecycle requests and switches take turns with
+/// the other requests on its one connection.
 #[derive(Clone, Debug)]
 pub struct Host {
     commands: Sender<Command>,
     edits: Sender<Edit>,
 }
 
+struct Commands(Receiver<Command>);
+
+impl Drop for Commands {
+    fn drop(&mut self) {
+        self.0.close();
+        while self.0.try_recv().is_ok() {}
+    }
+}
+
 enum Command {
     List(Sender<Result<Vec<OpenBoard>, TransportError>>),
+    Open(String, WriteReply<OpenBoard>),
+    Close(u64, String, WriteReply<()>),
     Switch(OpenBoard, AnswerRequests),
     Note(u64, String, Sender<Result<NoteText, TransportError>>),
 }
@@ -336,6 +350,22 @@ impl Host {
             .recv()
             .await
             .unwrap_or_else(|_| Err(not_connected("list boards")))
+    }
+
+    /// Opens a board at `root` on the host, creating one there if none is saved. The link's
+    /// selection is unchanged. A host refusal, including recovery information, is returned as is.
+    pub async fn open_board(&self, root: String) -> Result<OpenBoard, TransportError> {
+        let (reply, opened) = WriteReply::channel();
+        let _ = self.commands.send(Command::Open(root, reply)).await;
+        opened.recv().await.unwrap_or(Err(TransportError::Unsent))
+    }
+
+    /// Closes the followed board without ending its terminal sessions or selecting another
+    /// board. If `epoch` and `board` no longer describe the followed opening, nothing is sent.
+    pub async fn close_board(&self, epoch: u64, board: String) -> Result<(), TransportError> {
+        let (reply, closed) = WriteReply::channel();
+        let _ = self.commands.send(Command::Close(epoch, board, reply)).await;
+        closed.recv().await.unwrap_or(Err(TransportError::Unsent))
     }
 
     /// Note `id` whole, as `object.get` reads it from the board the link follows, in the opening
@@ -675,45 +705,48 @@ async fn follow_stream(
         let kept = &mut follow.kept;
         let requests = &follow.requests.0;
         let next = future::or(
+            async { Next::Message(wire.message(board).await) },
             future::or(
                 async {
                     let Some(commands) = &commands else {
                         return future::pending().await;
                     };
-                    match commands.recv().await {
+                    match commands.0.recv().await {
                         Ok(command) => Next::Command(command),
-                        // Nobody can list or switch any more; the board is still followed.
+                        // Nobody can send more host commands; the board is still followed.
                         Err(_) => future::pending().await,
                     }
                 },
-                future::or(async { Next::Message(wire.message(board).await) }, async {
-                    match due {
-                        Some(at) => drop(Timer::at(at).await),
-                        None => future::pending().await,
-                    }
-                    Next::Due
-                }),
-            ),
-            future::or(
-                async {
-                    // What was kept as the opening changed was queued before anything still queued.
-                    if let Some(submission) = kept.pop_front() {
-                        return Next::Answer(submission);
-                    }
-                    match requests.recv().await {
-                        Ok(submission) => Next::Answer(submission),
-                        // Nobody can answer any more; the board is still followed.
-                        Err(_) => future::pending().await,
-                    }
-                },
-                async {
-                    if let Some(edits) = edits
-                        && let Ok(edit) = edits.recv().await
-                    {
-                        return Next::Edit(edit);
-                    }
-                    future::pending().await
-                },
+                future::or(
+                    async {
+                        match due {
+                            Some(at) => drop(Timer::at(at).await),
+                            None => future::pending().await,
+                        }
+                        Next::Due
+                    },
+                    future::or(
+                        async {
+                            // Kept answers were queued before anything still queued.
+                            if let Some(submission) = kept.pop_front() {
+                                return Next::Answer(submission);
+                            }
+                            match requests.recv().await {
+                                Ok(submission) => Next::Answer(submission),
+                                // Nobody can answer any more; the board is still followed.
+                                Err(_) => future::pending().await,
+                            }
+                        },
+                        async {
+                            if let Some(edits) = edits
+                                && let Ok(edit) = edits.recv().await
+                            {
+                                return Next::Edit(edit);
+                            }
+                            future::pending().await
+                        },
+                    ),
+                ),
             ),
         )
         .await;
@@ -726,13 +759,53 @@ async fn follow_stream(
             Next::Due => {}
             Next::Answer(submission) => follow.answer(&mut wire, submission).await?,
             Next::Edit(edit) => follow.edit(&mut wire, edit, &mut next_read).await?,
-            Next::Command(Command::List(reply)) => match follow.list(&mut wire).await {
+            Next::Command(Command::List(reply)) => match follow.list(&mut wire, false).await {
                 // A refusal goes to whoever asked, and the link goes on.
-                listed @ (Ok(_) | Err(TransportError::Server { .. })) => {
-                    let _ = reply.try_send(listed);
+                Ok(listing) => {
+                    let _ = reply.try_send(Ok(listing.boards));
+                }
+                Err(refused @ TransportError::Server { .. }) => {
+                    let _ = reply.try_send(Err(refused));
                 }
                 Err(error) => return Err(error),
             },
+            Next::Command(Command::Open(root, reply)) => {
+                #[derive(Serialize)]
+                struct Params<'a> {
+                    root: &'a str,
+                }
+                let request = rpc_request(OPEN_ID, "board.open", Params { root: &root })?;
+                follow
+                    .board_write(&mut wire, &request, "board.open", reply, decode_opened)
+                    .await?;
+            }
+            Next::Command(Command::Close(epoch, board, reply)) => {
+                if epoch != follow.epoch
+                    || follow.board.as_deref() != Some(board.as_str())
+                    || !matches!(follow.status, Status::Tracking { .. })
+                {
+                    continue;
+                }
+                #[derive(Serialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Params<'a> {
+                    board: &'a str,
+                    end_sessions: bool,
+                }
+                let request = rpc_request(
+                    CLOSE_ID,
+                    "board.close",
+                    Params {
+                        board: &board,
+                        end_sessions: false,
+                    },
+                )?;
+                follow
+                    .board_write(&mut wire, &request, "board.close", reply, |reply, _| {
+                        decode_closed(reply, &board)
+                    })
+                    .await?;
+            }
             Next::Command(Command::Switch(board, requests)) => {
                 follow.switch(board, requests).await?;
             }
@@ -898,13 +971,6 @@ fn request(
     events: Option<&[&str]>,
 ) -> Result<Vec<u8>, TransportError> {
     #[derive(Serialize)]
-    struct Request<'a> {
-        id: &'a str,
-        method: &'a str,
-        params: Params<'a>,
-    }
-
-    #[derive(Serialize)]
     struct Params<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         board: Option<&'a str>,
@@ -912,12 +978,19 @@ fn request(
         events: Option<&'a [&'a str]>,
     }
 
-    let mut line = serde_json::to_vec(&Request {
-        id,
-        method,
-        params: Params { board, events },
-    })
-    .map_err(TransportError::Json)?;
+    rpc_request(id, method, Params { board, events })
+}
+
+fn rpc_request(id: &str, method: &str, params: impl Serialize) -> Result<Vec<u8>, TransportError> {
+    #[derive(Serialize)]
+    struct Request<'a, T> {
+        id: &'a str,
+        method: &'a str,
+        params: T,
+    }
+
+    let mut line = serde_json::to_vec(&Request { id, method, params })
+        .map_err(TransportError::Json)?;
     line.push(b'\n');
     Ok(line)
 }
@@ -1277,6 +1350,33 @@ impl Follow<'_> {
         .await
     }
 
+    async fn board_write<T>(
+        &mut self,
+        wire: &mut Wire<impl AsyncRead + AsyncWrite + Unpin>,
+        request: &[u8],
+        action: &'static str,
+        mut pending: WriteReply<T>,
+        decode: impl FnOnce(Reply<'_>, &str) -> Result<T, TransportError>,
+    ) -> Result<(), TransportError> {
+        match self
+            .exchange(
+                wire,
+                request,
+                action,
+                RPC_TIMEOUT,
+                &mut pending.written,
+                decode,
+            )
+            .await
+        {
+            outcome @ (Ok(_) | Err(TransportError::Server { .. })) => {
+                pending.resolve(outcome);
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Writes an answer and waits for the host's verdict, which goes to whoever submitted it. A
     /// refusal leaves the link as it was; a link that fails ends it, as for any other request.
     async fn answer(
@@ -1290,7 +1390,7 @@ impl Follow<'_> {
         // closed since the answer was composed.
         if !matches!(self.status, Status::Tracking { .. }) || submission.answer.epoch != self.epoch
         {
-            submission.resolve(Err(TransportError::Unsent));
+            submission.reply.resolve(Err(TransportError::Unsent));
             return Ok(());
         }
         let scope = self.board.as_deref().zip(self.opening.as_deref());
@@ -1298,13 +1398,13 @@ impl Follow<'_> {
         // either, so nothing keeps it to the board it was composed on, once the link has switched.
         // Only the board the user named takes such an answer.
         if scope.is_none() && !self.named {
-            submission.resolve(Err(TransportError::Unscoped));
+            submission.reply.resolve(Err(TransportError::Unscoped));
             return Ok(());
         }
         let request = match answer_request(&submission.answer, scope) {
             Ok(request) => request,
             Err(error) => {
-                submission.resolve(Err(error));
+                submission.reply.resolve(Err(error));
                 return Ok(());
             }
         };
@@ -1314,7 +1414,7 @@ impl Follow<'_> {
                 &request,
                 "object.update",
                 RPC_TIMEOUT,
-                &mut submission.written,
+                &mut submission.reply.written,
                 |reply, _| decode_answered(reply, &submission.answer.ask),
             )
             .await;
@@ -1323,13 +1423,13 @@ impl Follow<'_> {
                 // The host announces what it changed, but the board must show an answer even if
                 // this connection's events do not carry the write that it made.
                 self.refresh_soon();
-                submission.resolve(Ok(answered));
+                submission.reply.resolve(Ok(answered));
                 Ok(())
             }
             // The host closed the board, and maybe opened it again, before the answer reached it,
             // and refused it for the opening that it was composed in: nothing was written.
             Err(TransportError::Server { .. }) if submission.answer.epoch != self.epoch => {
-                submission.resolve(Err(TransportError::Unsent));
+                submission.reply.resolve(Err(TransportError::Unsent));
                 Ok(())
             }
             Err(TransportError::Server { code, message }) => {
@@ -1339,18 +1439,12 @@ impl Follow<'_> {
                 if matches!(code.as_str(), "conflict" | "invalid_params" | "not_found") {
                     self.refresh_now();
                 }
-                submission.resolve(Err(TransportError::Server { code, message }));
+                submission
+                    .reply
+                    .resolve(Err(TransportError::Server { code, message }));
                 Ok(())
             }
-            Err(failed) => {
-                // A link that failed before any of the request went out carried none of it.
-                submission.resolve(Err(if submission.written {
-                    TransportError::Unconfirmed
-                } else {
-                    TransportError::Unsent
-                }));
-                Err(failed)
-            }
+            Err(failed) => Err(failed),
         }
     }
 
@@ -1572,9 +1666,15 @@ impl Follow<'_> {
         &mut self,
         wire: &mut Wire<impl AsyncRead + AsyncWrite + Unpin>,
     ) -> Result<(), TransportError> {
-        let update = match self.list(wire).await {
-            Ok(boards) => {
-                let first = boards.into_iter().next();
+        let update = match self.list(wire, true).await {
+            Ok(listing) => {
+                for RestoreRefusal { root, message } in listing.refused {
+                    let _ = self
+                        .updates
+                        .send(BoardUpdate::RestoreRefused { root, message })
+                        .await;
+                }
+                let first = listing.boards.into_iter().next();
                 if let Some(board) = &first {
                     self.select(board.id.clone())?;
                 }
@@ -1590,10 +1690,11 @@ impl Follow<'_> {
     async fn list(
         &mut self,
         wire: &mut Wire<impl AsyncRead + AsyncWrite + Unpin>,
-    ) -> Result<Vec<OpenBoard>, TransportError> {
+        discover: bool,
+    ) -> Result<BoardListing, TransportError> {
         let list = request(LIST_ID, "board.list", None, None)?;
         self.rpc(wire, &list, "board.list", RPC_TIMEOUT, |reply, _| {
-            decode_boards(reply)
+            decode_boards(reply, discover)
         })
         .await
     }
@@ -1841,33 +1942,70 @@ impl Follow<'_> {
     }
 }
 
-/// The boards open on the host, in its order, from `board.list`, which also names closed ones,
-/// archived ones (whose root is gone), and other hosts' boards that the host shows.
-fn decode_boards(reply: Reply<'_>) -> Result<Vec<OpenBoard>, TransportError> {
+struct BoardListing {
+    boards: Vec<OpenBoard>,
+    refused: Vec<RestoreRefusal>,
+}
+
+#[derive(Deserialize)]
+struct RestoreRefusal {
+    root: String,
+    message: String,
+}
+
+#[derive(Deserialize)]
+struct BoardInfo {
+    board: String,
+    title: Option<String>,
+    root: Option<String>,
+    objects: Option<u64>,
+    #[serde(default)]
+    open: bool,
+    #[serde(default)]
+    closed: bool,
+    #[serde(default)]
+    archived: bool,
+    #[serde(default)]
+    remote: bool,
+}
+
+impl BoardInfo {
+    fn into_open_board(self) -> OpenBoard {
+        let base = self
+            .root
+            .as_deref()
+            .and_then(|root| root.trim_end_matches('/').rsplit('/').next());
+        let title = match (self.title, base) {
+            (Some(title), _) if !title.is_empty() => title,
+            (_, Some(base)) if !base.is_empty() => base.to_owned(),
+            _ => self.board.clone(),
+        };
+        OpenBoard {
+            id: self.board,
+            title,
+            objects: self.objects,
+        }
+    }
+}
+
+/// The boards open on the host, in its order, and any restore refusals needed for discovery.
+fn decode_boards(reply: Reply<'_>, discover: bool) -> Result<BoardListing, TransportError> {
     #[derive(Deserialize)]
-    struct Listing {
-        boards: Vec<Listed>,
+    struct Listing<'a> {
+        boards: Vec<BoardInfo>,
+        #[serde(borrow)]
+        refused: Option<&'a RawValue>,
     }
 
-    #[derive(Deserialize)]
-    struct Listed {
-        board: String,
-        title: Option<String>,
-        root: Option<String>,
-        objects: Option<u64>,
-        #[serde(default)]
-        open: bool,
-        #[serde(default)]
-        closed: bool,
-        #[serde(default)]
-        archived: bool,
-        #[serde(default)]
-        remote: bool,
-    }
-
-    let Listing { boards } =
+    let Listing { boards, refused } =
         parse_object(reply.rpc_result(LIST_ID)?.get().as_bytes()).map_err(TransportError::Json)?;
-    Ok(boards
+    let refused = match refused {
+        Some(refused) if discover => {
+            serde_json::from_str(refused.get()).map_err(TransportError::Json)?
+        }
+        _ => Vec::new(),
+    };
+    let boards = boards
         .into_iter()
         .filter(|listed| {
             listed.open
@@ -1876,23 +2014,36 @@ fn decode_boards(reply: Reply<'_>) -> Result<Vec<OpenBoard>, TransportError> {
                 && !listed.remote
                 && !listed.board.is_empty()
         })
-        .map(|listed| {
-            let base = listed
-                .root
-                .as_deref()
-                .and_then(|root| root.trim_end_matches('/').rsplit('/').next());
-            let title = match (listed.title, base) {
-                (Some(title), _) if !title.is_empty() => title,
-                (_, Some(base)) if !base.is_empty() => base.to_owned(),
-                _ => listed.board.clone(),
-            };
-            OpenBoard {
-                id: listed.board,
-                title,
-                objects: listed.objects,
-            }
-        })
-        .collect())
+        .map(BoardInfo::into_open_board)
+        .collect();
+    Ok(BoardListing { boards, refused })
+}
+
+fn decode_opened(reply: Reply<'_>, _: &str) -> Result<OpenBoard, TransportError> {
+    let opened: BoardInfo =
+        parse_object(reply.rpc_result(OPEN_ID)?.get().as_bytes()).map_err(TransportError::Json)?;
+    if opened.board.is_empty() {
+        return Err(TransportError::InvalidReply("missing opened board id"));
+    }
+    Ok(opened.into_open_board())
+}
+
+fn decode_closed(reply: Reply<'_>, expected: &str) -> Result<(), TransportError> {
+    #[derive(Deserialize)]
+    struct Closed<'a> {
+        #[serde(borrow)]
+        board: WireString<'a>,
+    }
+
+    let Closed { board } =
+        parse_object(reply.rpc_result(CLOSE_ID)?.get().as_bytes()).map_err(TransportError::Json)?;
+    if board.0 != expected {
+        return Err(TransportError::WrongBoard {
+            expected: expected.to_owned(),
+            received: board.0.into_owned(),
+        });
+    }
+    Ok(())
 }
 
 /// Whether `board.list` lists `board` as the one board open on the host. Any open board counts,

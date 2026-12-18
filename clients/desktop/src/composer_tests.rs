@@ -1104,7 +1104,8 @@ fn clicking_chip_remove_during_a_paste_stays_removed_when_the_paste_lands() {
 fn switching_boards_rolls_back_a_provisional_clipboard_deletion() {
     let mut composer = ready();
     composer.commit_text(None, "keep selected text");
-    composer.input.select(13..5);
+    let start = composer.text().find("selected").unwrap();
+    composer.input.select(start + "selected".len()..start);
     let Pressed::Paste(id) = composer.press(&key("ctrl-v")) else { panic!("paste") };
     composer.sync_items("brd_other", "/other", vec![], None);
     let oversized = Pasted::new(format!("first\n{}", "x".repeat(NOTE_BYTES)));
