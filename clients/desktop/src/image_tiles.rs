@@ -1,14 +1,28 @@
 use super::Viewer;
-use easl_desktop::{BoardObject, Frame, Kind, Link, PreviewError, Scene, TransportError, image_preview, tile_render_preview};
+use easl_desktop::{
+    BoardObject, Frame, Kind, Link, PreviewError, Scene, TransportError, image_preview,
+    tile_render_preview,
+};
 use gpui::{
     Bounds, Canvas, Context, Corners, RenderImage, Window, canvas, point, prelude::*, px, size,
 };
-use smol::channel::{self, Receiver};
-use std::{collections::HashMap, sync::Arc};
+use smol::{
+    Timer,
+    channel::{self, Receiver},
+    future,
+};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 const CACHE_BYTES: usize = 64 * 1024 * 1024;
 const CACHE_ENTRIES: usize = 256;
 const PARALLEL: usize = 2;
+const RENDER_SLOT: usize = PARALLEL;
+const SNAPSHOT_SIDE: u32 = 512;
+const REFRESH: Duration = Duration::from_millis(500);
 
 pub(super) fn tier(body: Frame, scale: f32) -> u32 {
     let extent = body.w.max(body.h) * f64::from(scale);
@@ -16,6 +30,10 @@ pub(super) fn tier(body: Frame, scale: f32) -> u32 {
         .into_iter()
         .find(|&side| f64::from(side) >= extent)
         .unwrap_or(2048)
+}
+
+pub(super) fn snapshot_tier(body: Frame, scale: f32) -> u32 {
+    tier(body, scale).min(SNAPSHOT_SIDE)
 }
 
 pub(super) fn rendered(kind: &Kind) -> bool {
@@ -68,9 +86,15 @@ pub(super) fn paint_presented(
     .h(px(body.h as f32))
 }
 
+struct Snapshot {
+    frame: Frame,
+    requested: Instant,
+}
+
 struct Entry {
     path: Option<String>,
     rev: u64,
+    snapshot: Option<Snapshot>,
     sample: u64,
     seen: u64,
     pending: Option<usize>,
@@ -90,7 +114,12 @@ impl Entry {
     }
 
     fn matches(&self, object: &BoardObject) -> bool {
-        self.rev == object.rev && self.path == object.image_path
+        self.rev == object.rev
+            && self.path == object.image_path
+            && match &self.snapshot {
+                Some(snapshot) => rendered(&object.kind) && snapshot.frame == object.frame,
+                None => object.kind == Kind::Image,
+            }
     }
 }
 
@@ -173,7 +202,12 @@ impl Cache {
         reserved: usize,
         mut drop_image: impl FnMut(Arc<RenderImage>),
     ) -> bool {
-        let new_entry = !self.entries.contains_key(&object.id);
+        let new_entry = if let Some(entry) = self.entries.get_mut(&object.id) {
+            entry.seen = self.frame;
+            false
+        } else {
+            true
+        };
         let fits = |cache: &Self| {
             cache.bytes + reserved <= CACHE_BYTES
                 && (!new_entry || cache.entries.len() < CACHE_ENTRIES)
@@ -218,6 +252,10 @@ impl Cache {
                 Entry {
                     path: object.image_path.clone(),
                     rev: object.rev,
+                    snapshot: rendered(&object.kind).then(|| Snapshot {
+                        frame: object.frame,
+                        requested: Instant::now(),
+                    }),
                     sample: self.sample,
                     seen: self.frame,
                     pending: Some(slot),
@@ -228,7 +266,11 @@ impl Cache {
                 },
             );
         } else {
-            self.entries.get_mut(&object.id).unwrap().pending = Some(slot);
+            let entry = self.entries.get_mut(&object.id).unwrap();
+            entry.pending = Some(slot);
+            if let Some(snapshot) = &mut entry.snapshot {
+                snapshot.requested = Instant::now();
+            }
         }
         true
     }
@@ -239,7 +281,7 @@ impl Cache {
         tier: u32,
         result: Result<Option<Arc<RenderImage>>, PreviewError>,
         drop_image: impl FnOnce(Arc<RenderImage>),
-    ) {
+    ) -> bool {
         let entry = self.entries.get_mut(id).unwrap();
         entry.pending = None;
         match result {
@@ -247,7 +289,10 @@ impl Cache {
                 release(entry.image.take(), &mut self.bytes, drop_image);
                 self.bytes += image.as_bytes(0).unwrap().len();
                 entry.image = Some((tier, image));
+                return true;
             }
+            Err(PreviewError::RenderGeometry) => entry.unavailable_tiers |= tier,
+            _ if entry.snapshot.is_some() => {}
             Ok(None) => entry.original_tiers |= tier,
             Err(PreviewError::Transport(TransportError::Server { code, .. }))
                 if code == "not_found" =>
@@ -256,22 +301,32 @@ impl Cache {
             }
             Err(_) => entry.unavailable_tiers |= tier,
         }
+        entry.snapshot.is_none()
     }
 }
 
 type ResultImage = Result<Option<Arc<RenderImage>>, PreviewError>;
 
+struct RenderJob {
+    id: String,
+    tier: u32,
+    abort: Receiver<()>,
+}
+
 struct Job {
     cancel: Option<Receiver<()>>,
     outcome: Receiver<ResultImage>,
     reserved: usize,
+    render: Option<RenderJob>,
 }
 
 #[derive(Default)]
 pub(super) struct Images {
     pub(super) link: Option<Link>,
     cache: Cache,
-    jobs: [Option<Job>; PARALLEL],
+    jobs: [Option<Job>; PARALLEL + 1],
+    render_ready: Option<Instant>,
+    no_renderer: bool,
 }
 
 impl Images {
@@ -282,6 +337,9 @@ impl Images {
         scene: Option<&Scene>,
         mut drop_image: impl FnMut(Arc<RenderImage>),
     ) {
+        if scope != self.cache.scope {
+            self.no_renderer = false;
+        }
         self.cache
             .sync(scope, sample, scene, |pending, image, bytes| {
                 if let Some(slot) = pending {
@@ -304,11 +362,65 @@ impl Images {
 
     pub(super) fn begin(&mut self) -> bool {
         self.cache.frame += 1;
-        self.cache.scope.is_some() && self.jobs.iter().any(Option::is_none)
+        self.cache.scope.is_some() && self.jobs[..PARALLEL].iter().any(Option::is_none)
     }
 
     pub(super) fn observe(&mut self, object: &BoardObject, tier: u32) -> (Art, bool) {
         self.cache.observe(object, tier)
+    }
+
+    pub(super) fn renderer_changed(&mut self) {
+        self.no_renderer = false;
+        self.cancel_hidden_render(|_, _| false);
+    }
+
+    fn cancel_hidden_render(&mut self, visible: impl FnOnce(&str, u32) -> bool) {
+        if let Some(job) = &mut self.jobs[RENDER_SLOT]
+            && let Some(render) = &job.render
+            && job.cancel.is_some()
+            && !visible(&render.id, render.tier)
+        {
+            job.cancel = None;
+            self.cache.entries.get_mut(&render.id).unwrap().pending = None;
+        }
+    }
+
+    fn next_snapshot<'a>(
+        &self,
+        visible: impl Iterator<Item = (&'a BoardObject, u32)>,
+    ) -> Option<(&'a BoardObject, u32)> {
+        if self.cache.scope.is_none() || self.no_renderer || self.jobs[RENDER_SLOT].is_some() {
+            return None;
+        }
+        visible
+            .filter(|(object, tier)| {
+                self.cache.entries.get(&object.id)
+                    .is_none_or(|entry| entry.unavailable_tiers & tier == 0)
+            })
+            .min_by_key(|(object, _)| {
+                self.cache.entries.get(&object.id)
+                    .and_then(|entry| entry.snapshot.as_ref())
+                    .map(|snapshot| snapshot.requested)
+            })
+    }
+
+    pub(super) fn refresh(
+        &mut self,
+        scene: &Scene,
+        tier_for: impl Fn(&BoardObject) -> Option<u32>,
+        window: &mut Window,
+        cx: &mut Context<Viewer>,
+    ) {
+        if self.link.is_none() {
+            return;
+        }
+        self.cancel_hidden_render(|id, tier| {
+            scene.object(id).and_then(&tier_for) == Some(tier)
+        });
+        let visible = scene.objects.iter().rev().filter_map(|object| Some((object, tier_for(object)?)));
+        if let Some((object, tier)) = self.next_snapshot(visible) {
+            self.start_at(RENDER_SLOT, scene, object, tier, window, cx);
+        }
     }
 
     pub(super) fn start(
@@ -319,10 +431,35 @@ impl Images {
         window: &mut Window,
         cx: &mut Context<Viewer>,
     ) -> bool {
-        let Some(slot) = self.jobs.iter().position(Option::is_none) else {
+        if self.link.is_none() {
+            return false;
+        }
+        let Some(slot) = self.jobs[..PARALLEL].iter().position(Option::is_none) else {
             return false;
         };
-        let reserved = (tier * tier * 4) as usize;
+        self.start_at(slot, scene, object, tier, window, cx);
+        true
+    }
+
+    fn start_at(
+        &mut self,
+        slot: usize,
+        scene: &Scene,
+        object: &BoardObject,
+        tier: u32,
+        window: &mut Window,
+        cx: &mut Context<Viewer>,
+    ) {
+        let render = slot == RENDER_SLOT;
+        let previous = render
+            .then(|| {
+                let (_, image) = self.cache.entries.get(&object.id)?.image.as_ref()?;
+                Some(Arc::clone(image))
+            })
+            .flatten();
+        // The worker can still hold the prior image after its cache entry is invalidated.
+        let reserved = (tier * tier * 4) as usize
+            + previous.as_ref().map_or(0, |image| image.as_bytes(0).unwrap().len());
         let total_reserved = reserved
             + self
                 .jobs
@@ -333,30 +470,52 @@ impl Images {
         if !self.cache.admit(object, slot, total_reserved, |image| {
             let _ = window.drop_image(image);
         }) {
-            return true;
+            return;
         }
         let link = self.link.as_ref().unwrap().clone();
         let board = scene.board.clone();
         let opening = scene.opening.clone();
         let frame = object.frame;
-        let rendered = rendered(&object.kind);
         let id = object.id.clone();
         let rev = object.rev;
         let (canceled, cancel) = channel::bounded::<()>(1);
         let (send, outcome) = channel::bounded(1);
+        let (abort, render_job) = if render {
+            let (sender, abort) = channel::bounded(1);
+            (Some(sender), Some(RenderJob { id: id.clone(), tier, abort }))
+        } else {
+            (None, None)
+        };
+        let ready = self.render_ready;
         self.jobs[slot] = Some(Job {
             cancel: Some(cancel),
             outcome: outcome.clone(),
             reserved,
+            render: render_job,
         });
         cx.background_executor()
             .spawn({
                 let id = id.clone();
                 async move {
-                    let result = if rendered {
-                        tile_render_preview(&link, &board, &id, frame, tier, canceled.closed()).await
+                    let result = if let Some(abort) = abort {
+                        if let Some(ready) = ready {
+                            future::or(canceled.closed(), async {
+                                Timer::at(ready).await;
+                            })
+                            .await;
+                        }
+                        let result = tile_render_preview(
+                            &link, &board, &id, frame, tier, &canceled, abort.closed(),
+                        ).await;
+                        result.map(|frame| frame.filter(|frame| {
+                            previous.as_ref().is_none_or(|last| {
+                                last.size(0) != frame.size(0) || last.as_bytes(0) != frame.as_bytes(0)
+                            })
+                        }))
                     } else {
-                        image_preview(&link, &board, opening.as_deref().unwrap(), &id, rev, tier, canceled.closed()).await
+                        image_preview(
+                            &link, &board, opening.as_deref().unwrap(), &id, rev, tier, canceled.closed(),
+                        ).await
                     };
                     let _ = send.try_send(result);
                 }
@@ -366,17 +525,21 @@ impl Images {
             let result = outcome.recv().await;
             let _ = this.update_in(cx, |viewer, window, cx| {
                 viewer.sync_previews(window);
+                if render {
+                    viewer.refresh_snapshots(window, cx);
+                }
                 let images = &mut viewer.images;
-                images.complete(slot, &id, tier, result, |image| {
+                let changed = images.complete(slot, &id, tier, result, |image| {
                     let _ = window.drop_image(image);
                 });
-                if images.cache.scope.is_some() {
+                if changed && images.cache.scope.is_some() {
                     cx.notify();
+                } else if render {
+                    viewer.refresh_snapshots(window, cx);
                 }
             });
         })
         .detach();
-        true
     }
 
     fn complete(
@@ -386,18 +549,30 @@ impl Images {
         tier: u32,
         result: Result<ResultImage, channel::RecvError>,
         drop_image: impl FnOnce(Arc<RenderImage>),
-    ) {
-        // A finished worker drops its sender too; only the viewer can invalidate its job.
-        if self.jobs[slot].take().unwrap().cancel.is_some() {
-            let result = result.unwrap_or(Err(PreviewError::Invalid("image preview worker closed")));
-            self.cache.finish(id, tier, result, drop_image);
+    ) -> bool {
+        let job = self.jobs[slot].take().unwrap();
+        if slot == RENDER_SLOT {
+            self.render_ready = Some(Instant::now() + REFRESH);
         }
+        // A finished worker drops its sender too; only the viewer can invalidate its job.
+        if job.cancel.is_none() {
+            return false;
+        }
+        let result = result.unwrap_or(Err(PreviewError::Invalid("image preview worker closed")));
+        if matches!(result, Err(PreviewError::NoRenderer)) {
+            self.no_renderer = true;
+        }
+        self.cache.finish(id, tier, result, drop_image)
     }
 
     pub(super) fn stop(&mut self) -> impl Future<Output = ()> + use<> {
+        self.link = None;
+        self.pause();
         let outcomes = self.jobs.each_mut().map(|job| {
             job.as_mut().map(|job| {
-                job.cancel = None;
+                if let Some(render) = &job.render {
+                    render.abort.close();
+                }
                 job.outcome.clone()
             })
         });

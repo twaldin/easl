@@ -10,6 +10,7 @@ use gpui::RenderImage;
 use image::{DynamicImage, ImageDecoder, Limits, RgbaImage, codecs::png::PngDecoder};
 use serde::Deserialize;
 use smol::{
+    channel::Sender,
     future,
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
 };
@@ -39,11 +40,17 @@ const MAX_BASE64: usize = MAX_PNG.div_ceil(3) * 4;
 // swiftjson escapes each base64 slash as `\/`; reserve the worst case plus the envelope.
 const MAX_WIRE_LINE: usize = 2 * MAX_BASE64 + 16 * 1024;
 const MAX_SIDE: u32 = 2048;
+const RENDER_MAX_SIDE: u32 = 512;
+const RENDER_TIMEOUT_MS: u64 = 3000;
+// easld keeps an already delegated view.render alive for its timeout plus 30 s.
+const RENDER_DEADLINE: Duration = Duration::from_millis(RENDER_TIMEOUT_MS + 31_000);
 
 #[derive(Debug)]
 pub enum PreviewError {
     Transport(TransportError),
     Invalid(&'static str),
+    NoRenderer,
+    RenderGeometry,
     /// The board may have changed since the snapshot. Retry only on a later observation.
     RevisionChanged { expected: u64, received: u64 },
 }
@@ -59,6 +66,8 @@ impl fmt::Display for PreviewError {
         match self {
             Self::Transport(error) => error.fmt(f),
             Self::Invalid(reason) => f.write_str(reason),
+            Self::NoRenderer => f.write_str("no attached app can render snapshots"),
+            Self::RenderGeometry => f.write_str("tile cannot be rendered at the requested size"),
             Self::RevisionChanged { expected, received } => {
                 write!(f, "expected note revision {expected}, got {received}")
             }
@@ -97,39 +106,44 @@ pub async fn image_preview(
     decode(preview, opening, max_pixels)
 }
 
-/// Reads a static HTML body or video still, capped at `max_pixels` on its longest side.
+/// Reads one bounded HTML or video snapshot. A stale request skips decode, but keeps its
+/// connection until the delegated call settles: closing it would not cancel work at the host.
 pub async fn tile_render_preview(
     link: &Link,
     board: &str,
     id: &str,
     frame: Frame,
     max_pixels: u32,
-    cancel: impl Future<Output = ()> + Send,
+    canceled: &Sender<()>,
+    abort: impl Future<Output = ()> + Send,
 ) -> Result<Option<Arc<RenderImage>>, PreviewError> {
     let Some((canvas, scale)) = tile_render_geometry(frame, max_pixels) else {
-        return Ok(None);
+        return Err(PreviewError::RenderGeometry);
     };
     let [width, height] = render_pixel_size(canvas, scale);
     // Allow an incompressible RGBA raster plus PNG overhead, but never exceed the RPC line cap.
     let png_limit = (width * height * 4) as usize + 64 * 1024;
     let wire_limit = (2 * png_limit.div_ceil(3) * 4 + 16 * 1024).min(MAX_REPLY_BYTES);
-    let line = fetch(
+    let line = fetch_inner(
         link,
         "view.render",
         wire_limit,
         tile_render_request(board, id, scale),
-        cancel,
+        abort,
+        Some(canceled),
     )
     .await?;
-    let id = id.to_owned();
-    smol::unblock(move || decode_tile_render(&line, &id, frame, canvas, scale, png_limit)).await
+    if canceled.is_closed() {
+        return Ok(None);
+    }
+    decode_tile_render(&line, id, frame, canvas, scale, png_limit)
 }
 
 fn tile_render_request(board: &str, id: &str, scale: f64) -> serde_json::Value {
     serde_json::json!({
         "id": RENDER_ID, "method": "view.render", "params": {
             "board": board, "target": id, "inline": true, "format": "png", "scale": scale,
-            "full": false, "padding": 0, "timeoutMs": 3000,
+            "full": false, "padding": 0, "timeoutMs": RENDER_TIMEOUT_MS,
             // The host draws the named target even if its type is excluded.
             "exclude": [
                 "terminal", "browser", "code", "note", "html", "changes", "image", "video",
@@ -157,7 +171,7 @@ fn tile_render_geometry(frame: Frame, max_pixels: u32) -> Option<(Frame, f64)> {
         w: ((frame.x + frame.w).ceil() - x).max(1.),
         h: ((frame.y + frame.h).ceil() - y).max(1.),
     };
-    let side = max_pixels.min(MAX_SIDE);
+    let side = max_pixels.min(RENDER_MAX_SIDE);
     let scale = (f64::from(side) / canvas.w.max(canvas.h)).clamp(0.1, 1.);
     let [width, height] = render_pixel_size(canvas, scale);
     (width.max(height) <= side).then_some((canvas, scale))
@@ -213,10 +227,11 @@ fn decode_tile_render(
     let reply: Reply<'_> = parse_object(line).map_err(TransportError::Json)?;
     let result = match reply.rpc_result(RENDER_ID) {
         Ok(result) => result,
-        Err(TransportError::Server { code, .. })
-            if matches!(code.as_str(), "unavailable" | "unsupported") =>
+        Err(TransportError::Server { code, message })
+            if code == "unsupported"
+                || (code == "unavailable" && message.starts_with("no app shows board ")) =>
         {
-            return Ok(None);
+            return Err(PreviewError::NoRenderer);
         }
         Err(error) => return Err(error.into()),
     };
@@ -277,6 +292,7 @@ fn decode_tile_render(
         bytes.copy_within(start..start + row_bytes, out * row_bytes);
     }
     bytes.truncate(row_bytes * (bottom - y) as usize);
+    bytes.shrink_to_fit();
     let body = RgbaImage::from_raw(right - x, bottom - y, bytes).unwrap();
     Ok(Some(render_image(body)))
 }
@@ -581,6 +597,20 @@ async fn fetch(
     request: serde_json::Value,
     cancel: impl Future<Output = ()> + Send,
 ) -> Result<Vec<u8>, TransportError> {
+    fetch_inner(link, method, limit, request, cancel, None).await
+}
+
+async fn fetch_inner(
+    link: &Link,
+    method: &'static str,
+    limit: usize,
+    request: serde_json::Value,
+    cancel: impl Future<Output = ()> + Send,
+    render_cancel: Option<&Sender<()>>,
+) -> Result<Vec<u8>, TransportError> {
+    if render_cancel.is_some_and(Sender::is_closed) {
+        return Err(TransportError::Unsent);
+    }
     let mut request = serde_json::to_vec(&request).map_err(TransportError::Json)?;
     request.push(b'\n');
     let mut line = Vec::new();
@@ -593,7 +623,8 @@ async fn fetch(
         Link::Socket(socket) => {
             future::or(stop, async {
                 let stream = open_socket(socket, RPC_TIMEOUT).await?;
-                exchange(stream, method, &request, &mut line, limit, RPC_TIMEOUT).await
+                exchange(stream, method, &request, &mut line, limit, RPC_TIMEOUT, render_cancel)
+                    .await
             })
             .await?
         }
@@ -609,6 +640,7 @@ async fn fetch(
                             &mut line,
                             limit,
                             RELAY_SUBSCRIBE_TIMEOUT,
+                            render_cancel,
                         ),
                     )
                 })
@@ -629,18 +661,27 @@ async fn exchange(
     line: &mut Vec<u8>,
     limit: usize,
     timeout: Duration,
+    render_cancel: Option<&Sender<()>>,
 ) -> Result<(), TransportError> {
-    before_deadline(Instant::now() + timeout, method, async {
+    let deadline = Instant::now() + render_cancel.map_or(timeout, |_| RENDER_DEADLINE);
+    before_deadline(deadline, method, async {
+        if render_cancel.is_some_and(Sender::is_closed) {
+            return Err(TransportError::Unsent);
+        }
         stream
             .write_all(request)
             .await
             .map_err(io_error("request preview"))?;
-        BufReader::new(stream)
+        let read = BufReader::new(stream)
             .take(limit as u64 + 1)
             .read_until(b'\n', line)
             .await
-            .map_err(io_error("read preview"))?;
-        Ok(())
+            .map_err(io_error("read preview"));
+        // If the transport lost an already-sent request, keep its slot for the host deadline.
+        if render_cancel.is_some() && line.is_empty() {
+            future::pending::<()>().await;
+        }
+        read.map(|_| ())
     })
     .await
 }
@@ -910,6 +951,9 @@ mod tests {
             ..TILE_FRAME
         };
         assert!(tile_render_geometry(oversized, MAX_SIDE).is_none());
+        let bounded = Frame { w: 1600., h: 800., ..TILE_FRAME };
+        let (canvas, scale) = tile_render_geometry(bounded, MAX_SIDE).unwrap();
+        assert_eq!(render_pixel_size(canvas, scale), [512, 256]);
     }
 
     #[test]
@@ -941,9 +985,9 @@ mod tests {
 
         let (canvas, scale) = tile_render_geometry(TILE_FRAME, 17).unwrap();
         let unavailable = serde_json::json!({
-            "id": RENDER_ID, "ok": false, "error": {"code": "unavailable", "message": "no renderer"}
+            "id": RENDER_ID, "ok": false, "error": {"code": "unavailable", "message": "no app shows board brd_test: view.render requires a renderer"}
         });
-        assert!(
+        assert!(matches!(
             decode_tile_render(
                 unavailable.to_string().as_bytes(),
                 "obj_tile",
@@ -951,10 +995,9 @@ mod tests {
                 canvas,
                 scale,
                 MAX_PNG,
-            )
-            .unwrap()
-            .is_none()
-        );
+            ),
+            Err(PreviewError::NoRenderer)
+        ));
     }
 
     #[test]

@@ -14573,6 +14573,204 @@ def prove_changes_tiles(box, viewer, easld, receipt, save):
             rpc(endpoint, "board.close", board=board)
 
 
+@contextmanager
+def snapshot_drawer(endpoint, board, tiles, colors, hold, seen):
+    schema = (Path(__file__).resolve().parents[3] / "schema/easl-api.json").read_bytes()
+    stop, failures = threading.Event(), []
+    with socket.socket(socket.AF_UNIX) as client, client.makefile("rb") as wire:
+        def send(message):
+            client.sendall(json.dumps(message).encode() + b"\n")
+
+        def serve():
+            try:
+                for line in wire:
+                    req = json.loads(line)
+                    params = req["params"]
+                    target, scale = params["target"], params["scale"]
+                    require(req["method"] == "view.render" and params["board"] == board
+                            and params["inline"] and params["format"] == "png" and "out" not in params,
+                            f"unexpected snapshot request: {req}")
+                    kind, (x, y, w, h) = tiles[target]
+                    width, height = round(w * scale), round(h * scale)
+                    require(0 < width <= 512 and 0 < height <= 512, f"unbounded snapshot: {width}x{height}")
+                    color = colors[target]
+                    seen.append(dict(target=target, at=time.monotonic(), size=(width, height), color=color))
+                    require(hold.wait(timeout=6), "proof did not release the renderer")
+                    if stop.is_set():
+                        return
+                    if color is None:
+                        send(dict(id=req["id"], ok=False, error=dict(code="internal", message="fixture render failed")))
+                        continue
+                    raster = Image.new("RGBA", (width, height), color)
+                    ImageDraw.Draw(raster).rectangle((0, 0, width - 1, math.ceil(26 * scale) - 1),
+                                                     fill=(255, 255, 0))
+                    png = BytesIO()
+                    raster.save(png, format="PNG")
+                    send(dict(id=req["id"], ok=True, result=dict(
+                        format="png", width=width, height=height, scale=scale,
+                        canvasRect=dict(zip("xywh", (x, y, w, h))),
+                        objects=[dict(id=target, type=kind, state="rendered",
+                                      pixelRect=dict(zip("xywh", (0, 0, width, height))))],
+                        data=base64.b64encode(png.getvalue()).decode("ascii"))))
+            except (AssertionError, KeyError, OSError, ValueError) as error:
+                if not stop.is_set():
+                    failures.append(error)
+
+        client.settimeout(4)
+        client.connect(str(endpoint))
+        send(dict(id="attach", method="client.attach", params=dict(
+            version=json.loads(schema)["version"], schema=hashlib.sha256(schema).hexdigest()[:16],
+            host="snapshot-fixture", identity="mch_X11Snapshots", boards=[board], serves=["view.render"])))
+        reply = json.loads(wire.readline())
+        require(reply.get("id") == "attach" and reply.get("ok") is True, f"snapshot drawer attach: {reply}")
+        client.settimeout(None)
+        worker = threading.Thread(target=serve)
+        with interrupts:
+            worker.start()
+        try:
+            yield
+        finally:
+            with interrupts:
+                stop.set()
+                hold.set()
+                client.shutdown(socket.SHUT_RDWR)
+                worker.join()
+        require(not failures, f"snapshot renderer failed: {failures}")
+
+
+def prove_html_video(box, viewer, easld, receipt, save):
+    root = box.scratch / "snapshots"
+    root.mkdir()
+    html, video, fallback = "obj_html", "obj_video", "obj_fallback"
+    tiles = {html: ("html", (80, 100, 300, 180)), video: ("video", (500, 100, 300, 180)),
+             fallback: ("video", (80, 345, 300, 90))}
+    cards = [card(id, kind, rect, index + 2, 1, title=title, **props)
+             for index, (id, (kind, rect), title, props) in enumerate(zip(
+                 tiles, tiles.values(), ("HTML fixture", "Video fixture", "Static fallback"),
+                 (dict(html="<p>Snapshot fixture</p>"), dict(path="clip.mp4"), dict(path="missing.mp4"))))]
+    cards += [card("obj_fit_start", "note", (0, 0, 32, 40), 1, 1),
+              card("obj_fit_end", "note", (848, 440, 32, 40), 1, 1)]
+    board = seed(box.home, root, cards)
+    box.identities[board] = "<snapshot-board>"
+    endpoint, proxy = box.scratch / "snapshots.sock", box.scratch / "snapshot-proxy.sock"
+    trace, seen = [], []
+    detail = receipt["html_video"]
+    hold = threading.Event()
+    hold.set()
+    first = {html: (215, 53, 42), video: (23, 145, 215)}
+    second = {html: (16, 170, 83), video: (138, 64, 216)}
+    colors = {**first, fallback: None}
+
+    def traffic():
+        return [req["params"]["target"] for req in trace if req["method"] == "view.render"]
+
+    with ExitStack() as stack:
+        stack.enter_context(box.daemon("snapshot-easld", easld, endpoint))
+        require(rpc(endpoint, "board.open", root=str(root))["board"] == board, "snapshot board did not open")
+        display, env = software_display(box, stack)
+        _, total = stack.enter_context(changes_proxy(proxy, endpoint, trace=trace))
+        started = time.monotonic()
+        proc, _ = stack.enter_context(box.child("snapshot-viewer", viewer, "--socket", proxy,
+                                                "--board", board, "--no-recent", env=env))
+        window = Window(box, display, proc)
+        delta = (window.width // 2 - 440, window.canvas_height // 2 - 240)
+        rects = {id: translated(rect, delta) for id, (_, rect) in tiles.items()}
+
+        def pixels(image, expected):
+            samples = {}
+            for id, color in expected.items():
+                x, y, w, h = rects[id]
+                sample = image.getpixel((x + w // 2, y + (h + 26) // 2))
+                require(sample == color, f"{id}: snapshot body is {sample}, want {color}")
+                require(match(image.getpixel((x + w - 7, y + 18)), "header"), f"{id}: host title painted in body")
+                samples[id] = sample
+            return dict(body_samples=samples)
+
+        def look(label, expected):
+            frame(window, receipt, label, lambda image: pixels(image, expected), started)
+            save()
+
+        flat = COLORS["body"]
+        look("01-no-renderer", dict.fromkeys(tiles, flat))
+        until("initial renderer probe", proc, lambda: require(len(traffic()) == 1, f"render traffic: {traffic()}"))
+        detail["no_renderer_idle"] = browser_idle(window, total)
+
+        away = rpc(endpoint, "object.create", board=board, type="html",
+                   props=dict(title="Offscreen HTML", html="<p>Offscreen</p>"), overlap="allow",
+                   frame=dict(x=80, y=1800, w=300, h=180))["object"]["id"]
+        with snapshot_drawer(endpoint, board, tiles, colors, hold, seen):
+            look("02-first-snapshots", {**first, fallback: flat})
+            colors.update(second)
+            look("03-refreshed-snapshots", {**second, fallback: flat})
+            with terminal_damage(window) as damage:
+                damage()
+                before = len(traffic())
+                time.sleep(1.1)
+                detail["unchanged"] = dict(redraws=damage(), render_reads=len(traffic()) - before)
+            require(detail["unchanged"]["redraws"] == 0 and detail["unchanged"]["render_reads"] >= 1,
+                    f"unchanged frames redrew or stopped sampling: {detail['unchanged']}")
+            colors[html] = None
+            until("transient HTML render failure", proc, lambda: require(
+                any(row["target"] == html and row["color"] is None for row in seen), "no failed HTML request"))
+            look("04-last-good-snapshot", {**second, fallback: flat})
+
+            hold.clear()
+            first_held = len(seen)
+            until("renderer held", proc, lambda: require(len(seen) > first_held, "no pending delegated render"))
+            held_count = len(traffic())
+            x, y, w, h = rects[html]
+            move = ("mousemove", "--window", window.id)
+            crop = (x - 4, y - 4, x + w + 4, y + h + 4)
+            window.xdo(*move, x + w // 2, y + 13)
+
+            def selected(image):
+                outline = canvas_outline(image, *image.size)
+                require(outline and outline[2] - outline[0] >= w - 4
+                        and outline[3] - outline[1] >= h - 4, f"missing full selection ring: {outline}")
+
+            browser_response(window, detail, "select-during-render", crop,
+                             lambda: window.xdo("click", "--delay", 0, 1), selected)
+            host = object_on(endpoint, board, html)
+            # Start away from the selection click so the second press is not a double click.
+            window.xdo(*move, x + w // 2 - 50, y + 13, "mousedown", 1,
+                       *move, x + w // 2 - 20, y + 13, "mouseup", 1)
+
+            def moved_tile():
+                moved = object_on(endpoint, board, html)
+                target = tuple(moved["frame"][key] for key in "xywh")
+                dx = target[0] - host["frame"]["x"]
+                require(moved["rev"] > host["rev"] and 24 <= dx <= 36,
+                        f"tile did not move by the drag (with grid snapping): {moved['frame']}")
+                return target
+
+            target = until("HTML tile moved while a snapshot is pending", proc, moved_tile)
+            x, y, w, h = map(round, translated(target, delta))
+            tiles[html] = ("html", target)
+            colors[html] = second[html]
+            detail["moved_frame"] = target
+            browser_response(window, detail, "scroll-during-render", (x + 12, y + h - 9, x + 16, y + h - 4),
+                             lambda: window.xdo(*move, x + 14, y + 100, "click", "--delay", 0, 5),
+                             lambda image: require(match(image.getpixel((2, 2)), "background"),
+                                                   "wheel did not pan the canvas over HTML"))
+            time.sleep(.55)
+            require(len(traffic()) == held_count, "a render was dispatched while the first was still delegated")
+            window.drag((940, 500), (940, 1))
+            quiet(proc)
+            hold.set()
+            detail["hidden_idle"] = browser_idle(window, total)
+            require(len(traffic()) == held_count and away not in traffic(), "a hidden tile requested a render")
+            detail["smallest_render_interval_ms"] = round(min(
+                b["at"] - a["at"] for a, b in zip(seen, seen[1:])) * 1000, 2)
+            require(detail["smallest_render_interval_ms"] >= 470, "render dispatch exceeded its cadence")
+            detail["render_requests"] = len(seen)
+            detail["idle_cpu_delta_ms"] = round(
+                detail["hidden_idle"]["cpu_ms"] - detail["no_renderer_idle"]["cpu_ms"], 3)
+            baseline, hidden = detail["no_renderer_idle"], detail["hidden_idle"]
+            require(hidden["cpu_ms"] <= baseline["cpu_ms"] + 1 and hidden["slices"] <= baseline["slices"] + 4,
+                    f"hidden snapshots increased idle CPU or scheduling slices: {baseline} → {hidden}")
+            window.quit()
+
+
 BROWSER_FRAME = (72, 100, 480, 260)
 BROWSER_OFFSCREEN = (72, 760, 480, 260)
 BROWSER_SIZE = (320, 80)
@@ -15230,6 +15428,8 @@ def record(args, proof, done, receipt, name):
             receipt["changes_tiles"]["scratch_removed"] = True
         if args.browser_only:
             receipt["browser_tiles"]["scratch_removed"] = True
+        if args.html_video:
+            receipt["html_video"]["scratch_removed"] = True
         # A print that fails or is interrupted fails the proof, so `ok` is true only once PASS is out.
         say(f"PASS: {done} in {args.out}")
         receipt["ok"] = True
@@ -15290,6 +15490,8 @@ def run():
                        help="replay the drawing and Move tools, and undo and redo, against a private easld")
     modes.add_argument("--images", action="store_true",
                        help="prove real daemon Image tile pixels, camera, edits and idle over a socket and relay")
+    modes.add_argument("--html-video", action="store_true",
+                       help="prove refreshed HTML/video snapshots, fallback, responsiveness and idle on X11")
     modes.add_argument("--code", action="store_true",
                        help="prove live Code tile pixels, wheel ownership, preview windows and idle on X11")
     modes.add_argument("--notes-only", action="store_true",
@@ -15378,6 +15580,11 @@ def run():
     if args.images:
         record(args, prove_images, "real Image tile pixels, tiers, edits and idle",
                {"ok": False, "frames": {}, "images": {}}, "receipt.json")
+        return
+    if args.html_video:
+        record(args, prove_html_video, "visible HTML and video snapshots, fallback and idle",
+               {"ok": False, "frames": {}, "html_video": dict(
+                   stalls_ge_50ms=0, response_ms={}, response_damage_events=0)}, "receipt.json")
         return
     if args.code:
         record(args, prove_code, "live Code tile pixels, content scrolling and idle",

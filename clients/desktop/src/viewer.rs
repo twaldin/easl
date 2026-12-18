@@ -1059,7 +1059,7 @@ fn card(
                 )
                 .when(image_tiles::rendered(&object.kind), |header| {
                     header.child(terminal_label(
-                        if matches!(image, ImageArt::Preview(_)) { "Snapshot" } else { "Live unavailable" }.into(),
+                        if matches!(image, ImageArt::Preview(_)) { "Snapshot" } else { "Snapshot unavailable" }.into(),
                         false,
                     ))
                 })
@@ -2030,6 +2030,7 @@ impl Viewer {
         self.host = Some(host);
         self.link += 1;
         self.answers = Some(answers);
+        self.sync_previews(window);
         self.sync_browser_streams(window, cx);
         // Detached, so that each worker reaches its end, where it reaps any relay it ran.
         cx.background_executor().spawn(worker).detach();
@@ -2111,6 +2112,8 @@ impl Viewer {
                             }
                             BoardUpdate::BrowserDrawers { board, drawers } => {
                                 if viewer.scene.as_ref().is_some_and(|scene| scene.board == board) {
+                                    viewer.images.renderer_changed();
+                                    viewer.refresh_snapshots(window, cx);
                                     let (redraw, dialog) = viewer.browsers.drawers(drawers, window);
                                     if dialog {
                                         viewer.sync_browser_dialog(window, cx);
@@ -2152,7 +2155,7 @@ impl Viewer {
                             }
                         };
                         viewer.resume_prompts(cx);
-                        viewer.sync_note_previews();
+                        viewer.sync_previews(window);
                         viewer.sync_browser_streams(window, cx);
                         cx.notify();
                     })
@@ -2214,12 +2217,41 @@ impl Viewer {
         self.images.sync(retained.map(|scene| (self.link, scene.epoch)), self.generation, retained, |image| {
             let _ = window.drop_image(image);
         });
-        if !matches!(self.availability, Availability::Live) {
+        if !matches!(self.availability, Availability::Live) || retained.is_some_and(|scene| scene.closed) {
             self.images.pause();
         }
         self.code.sync(scope, self.generation, scene);
         self.changes.sync(scope, self.generation, scene);
         self.sync_note_previews();
+    }
+
+    fn refresh_snapshots(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(scene) = self.scene.as_ref().filter(|scene| {
+            matches!(self.availability, Availability::Live) && !scene.closed
+        }) else {
+            return;
+        };
+        let viewport = self.viewport(window);
+        let scale = window.scale_factor();
+        let camera = self.camera;
+        let preview = match &self.drag {
+            Some(Drag::Object(gesture)) => gesture.preview(),
+            _ => self.edits.preview(),
+        };
+        self.images.refresh(scene, |object| {
+            if !image_tiles::rendered(&object.kind) {
+                return None;
+            }
+            let frame = object.drawable_frame()?;
+            // A host snapshot cannot follow an uncommitted move or resize.
+            if preview.is_some_and(|gesture| gesture.shown(object, frame) != frame) {
+                return None;
+            }
+            let frame = camera.screen_frame(frame);
+            let body = graph_body(frame);
+            (titled(frame, camera.zoom()) && frame.h >= PREVIEW_HEIGHT && viewport.intersects(body))
+                .then(|| image_tiles::snapshot_tier(body, scale))
+        }, window, cx);
     }
 
     fn sync_browser_streams(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3832,7 +3864,7 @@ impl Viewer {
                     let tier = image_tiles::tier(body, scale);
                     let (shown, wanted) = self.images.observe(object, tier);
                     art = shown;
-                    if can_fetch && wanted && (rendered || board.opening.is_some())
+                    if can_fetch && wanted && !rendered && board.opening.is_some()
                         && matches!(self.availability, Availability::Live) && !board.closed
                     {
                         previews.push((object, tier));
@@ -4196,6 +4228,7 @@ impl Render for Viewer {
             None => Vec::new(),
         };
         let (mut board, mut status) = self.draw_board(viewport, label, ink, window, cx);
+        self.refresh_snapshots(window, cx);
         if self.live.is_none() {
             status = format!("{}   ·   {status}", short_line(self.board_title()));
         }
