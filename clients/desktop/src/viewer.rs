@@ -860,6 +860,8 @@ enum Surface {
     Edge,
 }
 
+type SurfaceRect = ([f32; 4], Surface);
+
 /// Where a titled tile's surface lies at display `scale`, for the tile's logical `[left, top,
 /// right, bottom]` and corner `radius`, all as device pixel `[left, top, right, bottom]`: a quad
 /// for each corner, top left, top right, bottom left, then bottom right, and the opaque
@@ -874,7 +876,7 @@ fn surface(
     radius: f32,
     scale: f32,
     edged: bool,
-) -> ([[f32; 4]; 4], [([f32; 4], Surface); 8]) {
+) -> ([[f32; 4]; 4], [SurfaceRect; 8]) {
     use Surface::*;
     let snap = |logical| device_pixel(logical, scale);
     let line = if edged { snap(1.).max(1.) } else { 0. };
@@ -970,15 +972,19 @@ fn drawing(kind: &Kind) -> bool {
     matches!(kind, Kind::Shape | Kind::Arrow)
 }
 
+struct CardContent<'a> {
+    terminal: Option<terminal_view::Card<'a>>,
+    image: ImageArt,
+    preview: Option<Div>,
+}
+
 fn card(
     object: &BoardObject,
     frame: Frame,
     zoom: f64,
     selected: bool,
     browser_typing: bool,
-    terminal: Option<terminal_view::Card<'_>>,
-    image: ImageArt,
-    preview: Option<Div>,
+    CardContent { terminal, image, preview }: CardContent<'_>,
 ) -> Div {
     let group = object.kind == Kind::Group;
     let positioned = div().absolute().left(pixels(frame.x)).top(pixels(frame.y));
@@ -3094,7 +3100,9 @@ impl Viewer {
                 return;
             }
         }
-        if nav_history::History::shortcut(&event.keystroke.key, event.keystroke.modifiers) {
+        if matches!(self.answering.keys(), Keys::Browse)
+            && nav_history::History::shortcut(&event.keystroke.key, event.keystroke.modifiers)
+        {
             cx.stop_propagation();
             if !repeats {
                 self.navigate_back(window, cx);
@@ -3930,7 +3938,9 @@ impl Viewer {
             let tile = if drawing(&object.kind) {
                 drawn(object, frame, zoom, is_selected, live_path.as_deref())
             } else {
-                card(object, frame, zoom, is_selected, browser_typing && is_selected, terminal, art, content)
+                card(object, frame, zoom, is_selected, browser_typing && is_selected, CardContent {
+                    terminal, image: art, preview: content,
+                })
                     .children(self.browser_chrome_tile(object, frame, zoom, cx))
                     .children(notice)
             };
@@ -4577,6 +4587,57 @@ mod tests {
                     assert_eq!(draft.note.input().text(), text);
                 }
             }
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn navigate_back_waits_until_an_answer_releases_the_keys() {
+        use gpui::EntityInputHandler as _;
+
+        with_composer_keyboard(|viewer, window, cx| {
+            viewer.selection.select("obj_terminal");
+            viewer.camera.pan([4000., 0.]);
+            let original = viewer.camera;
+            let target = viewer.scene.as_ref().unwrap().object("obj_ask").unwrap().frame;
+            viewer.show_link_target("obj_ask", target, window);
+            let linked = viewer.camera;
+            assert!(viewer.navigation.can_back());
+
+            viewer.click_option("obj_ask", "later");
+            viewer.click_note("obj_ask");
+            viewer.replace_text_in_range(None, "keep my draft", window, cx);
+            for typing in [true, false] {
+                if !typing {
+                    press_viewer_key(viewer, window, cx, "escape");
+                }
+                assert_eq!(viewer.answering.typing("obj_ask"), typing);
+                press_viewer_key(viewer, window, cx, "ctrl-[");
+                assert!(viewer.answering.composing("obj_ask"));
+                assert_eq!(viewer.answering.typing("obj_ask"), typing);
+                let draft = viewer.answering.draft("obj_ask").unwrap();
+                assert_eq!(draft.picked(&viewer.open_asks()[0]), Some(1));
+                assert_eq!(draft.note.input().text(), "keep my draft");
+                assert_eq!(viewer.selection.single(), Some("obj_ask"));
+                assert_eq!(viewer.camera.offset, linked.offset);
+                assert_eq!(viewer.camera.zoom(), linked.zoom());
+            }
+
+            viewer.set_drawer(false);
+            assert!(matches!(viewer.answering.keys(), Keys::Browse));
+            viewer.take_key(&gpui::KeyDownEvent {
+                keystroke: gpui::Keystroke::parse("ctrl-[").unwrap(),
+                is_held: true,
+                prefer_character_input: false,
+            }, true, window, cx);
+            assert_eq!(viewer.selection.single(), Some("obj_ask"));
+            assert_eq!(viewer.camera.offset, linked.offset);
+
+            press_viewer_key(viewer, window, cx, "ctrl-[");
+            assert_eq!(viewer.selection.single(), Some("obj_terminal"));
+            assert_eq!(viewer.camera.offset, original.offset);
+            assert_eq!(viewer.camera.zoom(), original.zoom());
+            assert!(!viewer.navigation.can_back());
         });
     }
 
