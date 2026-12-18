@@ -2826,7 +2826,7 @@ impl Viewer {
                 return;
             }
         }
-        if nav_history::History::shortcut(&event.keystroke) {
+        if nav_history::History::shortcut(&event.keystroke.key, event.keystroke.modifiers) {
             cx.stop_propagation();
             if !repeats {
                 self.navigate_back(window, cx);
@@ -2954,7 +2954,7 @@ impl Viewer {
             }
             "b" if !repeats => self.open_switcher(window, cx),
             "escape" if self.drawer => self.set_drawer(false),
-            "e" if !self.drawer && !repeats => self.edit_selected(),
+            "e" if !self.drawer && !repeats => self.edit_selected(window, cx),
             "delete" | "backspace" if !blocked && self.drag.is_none() => {
                 self.delete_selection();
             }
@@ -3298,7 +3298,7 @@ impl Viewer {
                     let epoch = scene.epoch;
                     if let DrawingDraft::Shape(ShapeTool::Text, frame) = draft {
                         self.tool = Tool::Select;
-                        self.new_shape_text(frame, (self.link, epoch), window);
+                        self.new_shape_text(frame, (self.link, epoch), window, cx);
                     } else if let Some(action) = draft.action() {
                         self.tool = Tool::Select;
                         let edit = self.edits.author(epoch, action);

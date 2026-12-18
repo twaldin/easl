@@ -1375,19 +1375,25 @@ fn offline(availability: &Availability) -> &'static str {
 
 impl Viewer {
     /// Ctrl+N: the editor for a new note in the middle of the view.
-    pub(super) fn new_note(&mut self, window: &Window) {
+    pub(super) fn new_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.edit_scene().is_none() {
             self.edits.notice = Some("Board editing is unavailable.".into());
         } else if !self.edits.busy() {
             let middle = self.camera.world(center(self.viewport(window)));
-            self.open_editor(NoteEditor::create(middle));
+            self.open_editor(NoteEditor::create(middle), window, cx);
         }
     }
 
-    pub(super) fn new_shape_text(&mut self, frame: Frame, view: View, window: &mut Window) {
+    pub(super) fn new_shape_text(
+        &mut self,
+        frame: Frame,
+        view: View,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let mut editor = NoteEditor::new(Subject::Shape, None, frame);
         editor.view = view;
-        self.open_editor(editor);
+        self.open_editor(editor, window, cx);
         self.latch_key();
         window.notify_text_input_changed(&self.keyboard);
     }
@@ -1395,7 +1401,7 @@ impl Viewer {
     /// `e`: the editor for the selected note, group, or rectangle, ellipse or text shape. The host
     /// lists only the start of a long note, which the editor reads whole before anything is typed
     /// into it.
-    pub(super) fn edit_selected(&mut self) {
+    pub(super) fn edit_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(scene) = self.edit_scene() else {
             self.edits.notice = Some("Board editing is unavailable.".into());
             return;
@@ -1409,7 +1415,7 @@ impl Viewer {
             Some(_) if self.edits.busy() => {}
             Some(subject) => {
                 let editor = NoteEditor::edit(object, subject, view);
-                self.open_editor(editor);
+                self.open_editor(editor, window, cx);
             }
             None => {
                 self.edits.notice = Some(
@@ -1419,12 +1425,13 @@ impl Viewer {
         }
     }
 
-    fn open_editor(&mut self, mut editor: NoteEditor) {
+    fn open_editor(&mut self, mut editor: NoteEditor, window: &mut Window, cx: &mut Context<Self>) {
         editor.session = self.answering.stretch();
         self.editor = Some(editor);
         self.terminals.blur();
         self.browsers.blur();
         self.answering.release();
+        self.keyboard.focus(window, cx);
         self.space_down = false;
         self.drag = None;
         self.zoom_scroll = 0.;
@@ -1860,8 +1867,12 @@ mod tests {
                 scene.opening = Some("o1".into());
                 let view = (viewer.link, scene.epoch);
                 assert!(viewer.browsers.typing(viewer.selection.single()));
+                let previous_focus = cx.focus_handle();
+                previous_focus.focus(window, cx);
+                assert!(!viewer.keyboard.is_focused(window));
 
                 viewer.menu_invoke(&Invoke(Action::NewNote), window, cx);
+                assert!(viewer.keyboard.is_focused(window));
                 assert_eq!(next_event(&events), json!({"kind":"focus", "on":false}));
 
                 let editor = viewer.editor.as_mut().unwrap();
@@ -1908,7 +1919,7 @@ mod tests {
                 })
                 .unwrap();
             window
-                .update(cx, |viewer, window, _| {
+                .update(cx, |viewer, window, cx| {
                     let mut event = gpui::KeyDownEvent {
                         keystroke: stroke("t"),
                         is_held: true,
@@ -1921,7 +1932,7 @@ mod tests {
                         w: 240.,
                         h: 64.,
                     };
-                    viewer.new_shape_text(frame, FIRST, window);
+                    viewer.new_shape_text(frame, FIRST, window, cx);
                     assert_eq!(viewer.held(&event), None);
                     viewer.answering.key_up(&event.keystroke);
                     event.is_held = false;

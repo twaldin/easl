@@ -198,6 +198,26 @@ fn rejects_reserved_chords_and_plain_global_keys_without_ending_recording() {
 }
 
 #[test]
+fn navigate_back_cannot_be_recorded_or_loaded_as_another_action() {
+    let config = Config::new();
+    let mut shortcuts = config.open();
+    let back = stroke("[", PRIMARY);
+    assert!(!record(&mut shortcuts, Action::Find, &back));
+    assert!(matches!(shortcuts.page, Page::Record(Action::Find)));
+    assert!(shortcuts.error.as_deref().unwrap().contains("Navigate Back"));
+    assert!(!config.path().exists());
+
+    let bytes = serde_json::to_vec(&serde_json::json!({
+        "overrides": { "findInPage": binding("[", PRIMARY) }
+    })).unwrap();
+    fs::write(config.path(), &bytes).unwrap();
+    let loaded = config.open();
+    assert!(loaded.load_error.as_deref().unwrap().contains("Navigate Back"));
+    assert_eq!(loaded.lookup(&back), None);
+    assert_eq!(fs::read(config.path()).unwrap(), bytes);
+}
+
+#[test]
 fn conflict_and_reset_are_transactional_until_swap_is_confirmed() {
     let config = Config::new();
     let mut shortcuts = config.open();
@@ -274,9 +294,20 @@ fn failed_atomic_replace_keeps_live_bindings_and_removes_its_temp_file() {
     let config = Config::new();
     let mut shortcuts = config.open();
     assert!(command(&mut shortcuts, Command::Clear(Action::NewTerminal)));
-    fs::remove_file(config.path()).unwrap();
-    fs::create_dir(config.path()).unwrap();
-    assert!(!command(&mut shortcuts, Command::RestoreDefaults));
+    let restore = shortcuts.command(Command::RestoreDefaults).unwrap();
+    let result = write_bindings(
+        &restore.path,
+        &restore.overrides,
+        restore.baseline.as_deref(),
+        |step| {
+            if matches!(step, WriteStep::Replace) {
+                fs::remove_file(&restore.path).unwrap();
+                fs::create_dir(&restore.path).unwrap();
+            }
+        },
+    );
+    assert!(result.is_err());
+    assert!(!shortcuts.finish_save(result.map(|()| restore.overrides)));
     assert!(
         shortcuts
             .error
@@ -352,6 +383,76 @@ fn a_second_viewer_cannot_restore_a_binding_cleared_after_it_loaded() {
     assert_eq!(loaded.lookup(&n), None);
 }
 
+#[test]
+fn restore_defaults_rejects_a_stale_valid_baseline() {
+    let config = Config::new();
+    let mut first = config.open();
+    assert!(command(&mut first, Command::Clear(Action::NewTerminal)));
+    let mut second = config.open();
+    assert!(command(&mut first, Command::Clear(Action::NewNote)));
+    let current = fs::read(config.path()).unwrap();
+
+    assert!(!command(&mut second, Command::RestoreDefaults));
+    assert!(second.error.as_deref().unwrap().contains("Another viewer"));
+    assert_eq!(fs::read(config.path()).unwrap(), current);
+}
+
+#[test]
+fn concurrent_saves_hold_the_sibling_lock_from_validation_through_rename() {
+    use std::{sync::mpsc::channel, thread, time::Duration};
+
+    let config = Config::new();
+    let mut first = config.open();
+    let mut second = config.open();
+    let first_save = first.command(Command::Clear(Action::NewTerminal)).unwrap();
+    let second_save = second.command(Command::Clear(Action::NewNote)).unwrap();
+    let lock_path = config.path().with_extension("lock");
+    let assert_locked = || {
+        let rival = fs::OpenOptions::new().write(true).open(&lock_path).unwrap();
+        assert!(matches!(rival.try_lock(), Err(fs::TryLockError::WouldBlock)));
+    };
+    let timeout = Duration::from_secs(5);
+
+    let (first_result, second_result) = thread::scope(|scope| {
+        let (replacing, wait_for_replace) = channel();
+        let (contending, wait_for_contender) = channel();
+        let second = scope.spawn(move || {
+            wait_for_replace.recv_timeout(timeout).unwrap();
+            write_bindings(
+                &second_save.path,
+                &second_save.overrides,
+                second_save.baseline.as_deref(),
+                |step| {
+                    if matches!(step, WriteStep::Lock) {
+                        assert_locked();
+                        contending.send(()).unwrap();
+                    }
+                },
+            )
+        });
+        let first = write_bindings(
+            &first_save.path,
+            &first_save.overrides,
+            first_save.baseline.as_deref(),
+            move |step| match step {
+                WriteStep::Lock => {}
+                WriteStep::Read => assert_locked(),
+                WriteStep::Replace => {
+                    replacing.send(()).unwrap();
+                    wait_for_contender.recv_timeout(timeout).unwrap();
+                }
+            },
+        );
+        (first, second.join().unwrap())
+    });
+
+    first_result.unwrap();
+    assert!(second_result.unwrap_err().to_string().contains("Another viewer"));
+    let loaded = config.open();
+    assert_eq!(loaded.lookup(&stroke("t", PRIMARY)), None);
+    assert_eq!(loaded.lookup(&stroke("n", PRIMARY)), Some(Action::NewNote));
+}
+
 #[cfg(unix)]
 #[test]
 fn a_dangling_config_symlink_survives_until_restore_defaults() {
@@ -373,6 +474,30 @@ fn a_dangling_config_symlink_survives_until_restore_defaults() {
     assert!(fs::symlink_metadata(&path).unwrap().is_file());
     assert!(read_bindings(&path).unwrap().is_empty());
     assert!(!target.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn recovery_restore_cannot_overwrite_a_config_repaired_by_another_viewer() {
+    let config = Config::new();
+    let path = config.path();
+    std::os::unix::fs::symlink(config.0.join("unavailable.json"), &path).unwrap();
+    let mut first = config.open();
+    let mut second = config.open();
+    assert!(first.load_error.is_some());
+
+    assert!(!command(&mut second, Command::RestoreDefaults));
+    assert!(second.load_error.is_none());
+    assert!(!command(&mut first, Command::RestoreDefaults));
+    assert!(first.error.as_deref().unwrap().contains("Another viewer"));
+
+    let custom = stroke("1", PRIMARY);
+    assert!(record(&mut second, Action::NewNote, &custom));
+    let current = fs::read(&path).unwrap();
+    assert!(!command(&mut first, Command::RestoreDefaults));
+    assert!(first.error.as_deref().unwrap().contains("Another viewer"));
+    assert_eq!(fs::read(&path).unwrap(), current);
+    assert_eq!(config.open().lookup(&custom), Some(Action::NewNote));
 }
 
 #[test]

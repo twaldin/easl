@@ -13732,7 +13732,24 @@ def prove_note_link_keys(box, viewer, easld, receipt, save):
             "note-link-keys", viewer, "--socket", endpoint, "--board", board, "--no-recent", env=env))
         window = Window(box, env, proc)
         dx, dy = (window.width - 880) // 2, (window.canvas_height - 480) // 2
-        perf = receipt["perf"] = dict(ui_ms={})
+        perf = receipt["perf"] = dict(ui_ms={}, input_to_redraw_ms={}, stalls_ge_50ms=0)
+        damage = stack.enter_context(terminal_damage(window))
+
+        def dispatch(label, *args):
+            damage()
+            began = time.monotonic()
+            window.xdo(*args)
+            while not damage() and elapsed(began) < 50:
+                time.sleep(.002)
+            ms = perf["input_to_redraw_ms"][label] = elapsed(began)
+            perf["stalls_ge_50ms"] += ms >= 50
+            require(ms < 50, f"{label}: no redraw within 50 ms ({ms} ms)")
+
+        def sample_idle():
+            quiet(proc)
+            damage()
+            sample = idle(proc.pid)
+            return dict(sample, redraws=damage())
 
         def look(label, picked=None, focus=None, *, keys=()):
             def check(image):
@@ -13750,7 +13767,7 @@ def prove_note_link_keys(box, viewer, easld, receipt, save):
 
             began, cpu = time.monotonic(), ui_cpu_ms(proc.pid)
             if keys:
-                window.xdo("key", *keys)
+                dispatch(label, "key", "--delay", 0, *keys)
             image = frame(window, receipt, label, check, began)
             if keys:
                 spent = perf["ui_ms"][label] = round(ui_cpu_ms(proc.pid) - cpu, 3)
@@ -13760,13 +13777,12 @@ def prove_note_link_keys(box, viewer, easld, receipt, save):
         look("note-links-fit")
         window.xdo("mousemove", "--window", window.id, dx + 580, dy + 80, "click", 1)
         picked = look("note-links-selected", selected)
-        quiet(proc)
-        perf["canvas_idle"] = idle(proc.pid)
+        perf["canvas_idle"] = sample_idle()
         focused = look("note-links-tab", selected, 0, keys=("Tab",))
-        quiet(proc)
-        rest = perf["link_idle"] = idle(proc.pid)
+        rest = perf["link_idle"] = sample_idle()
         base = perf["canvas_idle"]
-        require(rest["cpu_ms"] <= base["cpu_ms"] + IDLE_SLACK_MS
+        require(rest["redraws"] == base["redraws"] == 0
+                and rest["cpu_ms"] <= base["cpu_ms"] + IDLE_SLACK_MS
                 and rest["slices"] <= base["slices"] + IDLE_SLACK_SLICES,
                 f"focused link idle {rest} exceeded canvas idle {base}")
 
@@ -13789,6 +13805,31 @@ def prove_note_link_keys(box, viewer, easld, receipt, save):
         window.xdo("key", "BackSpace")
         until("canvas Backspace deletes the selected target after Escape", proc, lambda: require(
             {o["id"] for o in snapshot()["objects"]} == {source, selected}, "unexpected objects on the host"))
+
+        look("note-links-before-file-menu", focus=0, keys=("Tab",))
+        window.xdo("mousemove", "--window", window.id, 78, window.height - 10)
+        dispatch("file-menu-clears-link-focus", "click", "--delay", 0, 1)
+        look("file-menu-clears-link-focus")
+        window.xdo("mousemove", "--window", window.id, 100, window.canvas_height - 64)
+        dispatch("file-menu-new-note", "click", "--delay", 0, 1)
+        dispatch("new-note-first-key", "key", "--delay", 0, "n")
+        window.xdo("type", "--delay", 0, "ote from File")
+        dispatch("save-note-from-file", "key", "--delay", 0, "ctrl+Return")
+
+        def saved():
+            notes = [obj for obj in rpc(endpoint, "board.get", board=board)["objects"]
+                     if obj["id"] not in {source, selected}]
+            require(len(notes) == 1, "File ▸ New Note did not save a note")
+            note = notes[0]
+            require(note["type"] == "note" and note["props"].get("title") == "note from File",
+                    f"the editor lost the first key or saved the wrong note: {note}")
+
+        until("File ▸ New Note saves first key without Escape", proc, saved)
+        rest = perf["after_save_idle"] = sample_idle()
+        require(rest["redraws"] == 0
+                and rest["cpu_ms"] <= base["cpu_ms"] + IDLE_SLACK_MS
+                and rest["slices"] <= base["slices"] + IDLE_SLACK_SLICES,
+                f"post-save idle {rest} exceeded canvas idle {base}")
         window.quit()
         save()
 
@@ -14875,7 +14916,6 @@ def prove_browser_tiles(box, viewer, easld, receipt, save):
                 quiet(proc)
                 detail["typing"] = typed()
                 detail["typing_shortcuts"] = browser_typing_shortcuts(window, typing)
-                before_dialogs = typing()
                 drag_end = (inside[0] + 72, inside[1] + 36)
                 window.xdo("mousedown", 1, *move, *drag_end, "mouseup", 1)
 
@@ -14946,6 +14986,40 @@ def prove_browser_tiles(box, viewer, easld, receipt, save):
                         after_handoff[-1]["gesture"] not in gestures,
                         f"the page should receive only the first notch of the new burst: {after_handoff}")
                 detail["handoff"] = dict(event=after_handoff[-1], board_pan_px=pan, reverse_stayed_on_board=True)
+
+                # The save selects the note. A single return click must deliver the next key.
+                click = ("click", "--delay", 0, 1)
+                window.xdo(*move, *inside, *click)
+                before_note, before_input = len(typing()), len(inputs())
+                window.xdo(*move, 78, window.height - 10, *click)
+                quiet(proc)
+                window.xdo(*move, 100, window.canvas_height - 64, *click)
+                until("New Note blurs the page", proc, lambda: require(
+                    any(event["kind"] == "focus" and not event["on"] for event in inputs()[before_input:]),
+                    "page still focused"))
+                window.xdo("type", "--delay", 0, "Back to the page")
+                window.xdo("key", "--delay", 0, "ctrl+Return")
+
+                def saved_note():
+                    notes = [obj["id"] for obj in rpc(endpoint, "board.get", board=board)["objects"]
+                             if obj["type"] == "note" and obj["props"].get("title") == "Back to the page"]
+                    require(len(notes) == 1, f"expected one saved note: {notes}")
+                    return notes[0]
+
+                note = until("New Note saved", proc, saved_note)
+                dialog_gone()
+                window.xdo(*move, x + 55, inside[1], *click, "key", "--delay", 0, "a")
+
+                def first_key():
+                    events = [(event.get("action"), event.get("chars")) for event in typing()[before_note:]]
+                    require(events == [("down", "a"), ("up", "a")], f"wrong page keys after return click: {events}")
+                    return events
+
+                detail["new_note_first_page_key"] = until("first key after return to page", proc, first_key)
+                rpc(endpoint, "object.delete", board=board, id=note)
+                look("after-note-return", rect, 5)
+                window.xdo(*move, *inside)
+                before_dialogs = typing()
 
                 expected_answers = []
                 for label, kind, answer, keys, fields in (

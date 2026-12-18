@@ -1151,6 +1151,32 @@ mod tests {
         });
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn new_note_from_the_file_menu_releases_a_typing_terminal() {
+        use super::super::{app_menu::Invoke, browser_tiles::tests::with_page, shortcuts_config::Action};
+        use easl_desktop::Scene;
+        use serde_json::json;
+
+        with_page(|cx, handle, _| {
+            handle.update(cx, |viewer, window, cx| {
+                viewer.browsers.blur();
+                viewer.scene = Some(Scene::from_snapshot(serde_json::from_str(&json!({
+                    "board": "brd_page", "root": "/board", "revision": 1, "opening": "o1",
+                    "objects": [{"id": "obj_term", "type": "terminal", "rev": 1, "z": 0,
+                        "frame": {"x": 0, "y": 0, "w": 300, "h": 200}, "props": {}}]
+                }).to_string()).unwrap()));
+                viewer.selection.select("obj_term");
+                viewer.terminals.focus("obj_term".into());
+                assert_eq!(viewer.terminals.typing(), Some("obj_term"));
+
+                viewer.menu_invoke(&Invoke(Action::NewNote), window, cx);
+                assert!(viewer.editor.is_some());
+                assert_eq!(viewer.terminals.typing(), None);
+            }).unwrap();
+        });
+    }
+
     #[test]
     fn phaseless_scroll_ends_at_a_250ms_gap_not_at_a_tile_boundary() {
         let browsers = Browsers::default();

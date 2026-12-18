@@ -109,7 +109,7 @@ impl Viewer {
             Action::LeaveTile => self.leave_tile(window, cx),
             Action::NewBrowser if browse && self.drag.is_none() => self.new_browser(window, cx),
             Action::NewTerminal if browse && self.drag.is_none() => self.create_terminal(viewport),
-            Action::NewNote if browse && self.drag.is_none() => self.new_note(window),
+            Action::NewNote if browse && self.drag.is_none() => self.new_note(window, cx),
             Action::Address => self.focus_browser_address(window, cx),
             Action::ReloadPage => self.reload_browser(window, cx),
             Action::Undo | Action::Redo if browse && !self.drawer => {
@@ -227,7 +227,7 @@ impl Viewer {
                         .child(name)
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(move |viewer, event: &MouseDownEvent, _, cx| {
+                            cx.listener(move |viewer, event: &MouseDownEvent, window, cx| {
                                 cx.stop_propagation();
                                 if event.click_count == 1
                                     && (viewer.open_menu.is_some()
@@ -235,6 +235,9 @@ impl Viewer {
                                 {
                                     viewer.open_menu =
                                         (viewer.open_menu != Some(index)).then_some(index);
+                                    if viewer.open_menu.is_some() {
+                                        viewer.keyboard.focus(window, cx);
+                                    }
                                     cx.notify();
                                 }
                             }),

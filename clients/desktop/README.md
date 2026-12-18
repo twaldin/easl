@@ -280,6 +280,7 @@ Add `--code` to check live code-tile pixels, range highlights, wheel ownership, 
 Add `--notes-only` to check live Markdown note tiles over a local socket and a relay. The proof checks pixels past the snapshot preview, wheel ownership, edit refresh, viewport-gated reads, and idle work. Use `--notes` for the note editor journey.
 
 Add `--note-link-keys` to check that Tab and Shift+Tab move among note links, Enter follows a link, and board shortcuts cannot delete, edit, or quit while a link has focus. Escape gives the canvas its keyboard shortcuts back without clearing the selection.
+The same replay opens **File ▸ New Note** with a link focused and checks that the first typed character and the save shortcut reach the editor without Escape.
 
 Add `--changes-only` to check live changes tiles over a local socket and a relay against a real git repository. The proof checks each visible row's kind and number against `git diff`, wheel ownership, the window past the first 200 rows, revision refresh, viewport-gated reads, idle work, and the static fallback when the host refuses `changes.preview`.
 

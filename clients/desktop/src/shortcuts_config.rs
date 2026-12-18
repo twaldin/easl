@@ -1,4 +1,4 @@
-use super::{Viewer, connect::button, heading, list_row, modal};
+use super::{Viewer, connect::button, heading, list_row, modal, nav_history::History};
 use crate::palette::{ERROR, HAIRLINE, MUTED};
 use gpui::{
     Context, Div, Keystroke, Modifiers, MouseButton, MouseDownEvent, ScrollHandle, div, prelude::*,
@@ -206,6 +206,9 @@ impl Action {
         if key == "l" && !m.alt && !m.shift && m.control != m.platform {
             return Err("This shortcut is reserved for the browser address field.");
         }
+        if History::shortcut(key, m) {
+            return Err("This shortcut is reserved for Navigate Back.");
+        }
         if key == "enter" && m == PRIMARY {
             return Err("This shortcut is reserved for submitting and committing edits.");
         }
@@ -336,11 +339,15 @@ fn set(overrides: &mut Overrides, action: Action, chord: Option<Binding<String>>
 }
 
 fn read_bindings(path: &Path) -> io::Result<Overrides> {
+    Ok(read_config(path)?.unwrap_or_default())
+}
+
+fn read_config(path: &Path) -> io::Result<Option<Overrides>> {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == io::ErrorKind::NotFound => match fs::symlink_metadata(path) {
             Err(missing) if missing.kind() == io::ErrorKind::NotFound => {
-                return Ok(Overrides::new());
+                return Ok(None);
             }
             Err(metadata) => return Err(metadata),
             Ok(_) => return Err(err),
@@ -383,13 +390,14 @@ fn read_bindings(path: &Path) -> io::Result<Overrides> {
             )));
         }
     }
-    Ok(overrides)
+    Ok(Some(overrides))
 }
 
 fn write_bindings(
     path: &Path,
     overrides: &Overrides,
     baseline: Option<&Overrides>,
+    #[cfg(test)] probe: impl Fn(WriteStep),
 ) -> io::Result<()> {
     let dir = path
         .parent()
@@ -401,10 +409,23 @@ fn write_bindings(
         .create(true)
         .truncate(false)
         .open(path.with_extension("lock"))?;
+    #[cfg(test)]
+    probe(WriteStep::Lock);
     lock.lock()?;
-    if let Some(baseline) = baseline
-        && read_bindings(path)? != *baseline
-    {
+    let current = {
+        #[cfg(test)]
+        probe(WriteStep::Read);
+        read_config(path)
+    };
+    let changed = match baseline {
+        Some(baseline) => match current? {
+            Some(current) => current != *baseline,
+            None => !baseline.is_empty(),
+        },
+        // A recovery restore may replace a bad file, not a config repaired by another viewer.
+        None => matches!(current, Ok(Some(_))),
+    };
+    if changed {
         return Err(io::Error::other(
             "Another viewer changed these shortcuts. Restart this viewer and try again.",
         ));
@@ -430,11 +451,22 @@ fn write_bindings(
     let mut file = options.open(&temp)?;
     let result = file.write_all(&bytes).and_then(|_| file.sync_all());
     drop(file);
-    let result = result.and_then(|_| fs::rename(&temp, path));
+    let result = result.and_then(|_| {
+        #[cfg(test)]
+        probe(WriteStep::Replace);
+        fs::rename(&temp, path)
+    });
     if result.is_err() {
         let _ = fs::remove_file(temp);
     }
     result
+}
+
+#[cfg(test)]
+enum WriteStep {
+    Lock,
+    Read,
+    Replace,
 }
 
 struct Conflict {
@@ -477,7 +509,13 @@ struct Save {
 
 impl Save {
     fn write(self) -> io::Result<Overrides> {
-        write_bindings(&self.path, &self.overrides, self.baseline.as_deref())?;
+        write_bindings(
+            &self.path,
+            &self.overrides,
+            self.baseline.as_deref(),
+            #[cfg(test)]
+            |_| {},
+        )?;
         Ok(self.overrides)
     }
 }
@@ -569,7 +607,7 @@ impl Shortcuts {
         !matches!(self.page, Page::Closed)
     }
 
-    fn begin_save(&mut self, overrides: Overrides, restore: bool) -> Option<Save> {
+    fn begin_save(&mut self, overrides: Overrides) -> Option<Save> {
         let Some(path) = self.path.clone() else {
             self.error = Some(
                 "Could not save keyboard shortcuts: no absolute user config directory is set".into(),
@@ -580,8 +618,7 @@ impl Shortcuts {
         self.pending = Some(Pending::Save);
         Some(Save {
             path,
-            // Restore Defaults explicitly replaces even an unreadable file.
-            baseline: (!restore).then(|| self.overrides.clone()),
+            baseline: self.load_error.is_none().then(|| self.overrides.clone()),
             overrides,
         })
     }
@@ -636,7 +673,7 @@ impl Shortcuts {
         }
         let mut candidate = (*self.overrides).clone();
         set(&mut candidate, action, chord.map(Binding::own));
-        self.begin_save(candidate, false)
+        self.begin_save(candidate)
     }
 
     fn command(&mut self, command: Command) -> Option<Save> {
@@ -663,7 +700,7 @@ impl Shortcuts {
                 self.page = Page::Browse;
                 return self.change(action, action.default_binding());
             }
-            Command::RestoreDefaults => return self.begin_save(Overrides::new(), true),
+            Command::RestoreDefaults => return self.begin_save(Overrides::new()),
             Command::Swap => {
                 if let Page::Conflict(conflict) = &self.page {
                     let mut candidate = (*self.overrides).clone();
@@ -677,7 +714,7 @@ impl Shortcuts {
                         conflict.action,
                         Some(conflict.chord.clone()),
                     );
-                    return self.begin_save(candidate, false);
+                    return self.begin_save(candidate);
                 }
             }
             Command::Cancel => self.page = Page::Browse,
