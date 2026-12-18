@@ -1505,6 +1505,18 @@ impl<D: Doc> Waiting<D> {
         }
     }
 
+    /// Inserts a paste already available to the field, including its document metadata.
+    pub fn insert_paste(&mut self, doc: &mut D, paste: D::Paste) -> bool {
+        self.record(
+            doc,
+            Op::Paste {
+                id: clipboard_request_id(),
+                came: Came::Text(paste),
+            },
+            false,
+        ) == Did::Changed
+    }
+
     /// Ctrl+V: a paste over what is selected, which shows as nothing until the clipboard answers
     /// it ([`Self::came`]). Its ID.
     pub fn paste(&mut self, doc: &mut D) -> u64 {

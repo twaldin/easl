@@ -42,6 +42,8 @@ const EVENTS: &[&str] = &[
     "board.opened",
     #[cfg(feature = "viewer")]
     "client.changed",
+    "composer.returned",
+    "composer.submitted",
 ];
 
 /// Follows `board` on the host `link` reaches, sending each change to `updates` until the link
@@ -55,7 +57,7 @@ pub async fn follow_board(
     updates: Sender<BoardUpdate>,
     requests: AnswerRequests,
 ) -> Result<(), TransportError> {
-    follow_link(link, Follows::Board(board), updates, requests).await
+    follow_link(link, Follows::Board(board), updates, requests, "").await
 }
 
 /// What a link follows.
@@ -167,6 +169,7 @@ async fn follow_link(
     follows: Follows<'_>,
     updates: Sender<BoardUpdate>,
     requests: AnswerRequests,
+    viewer: &str,
 ) -> Result<(), TransportError> {
     let known = match &follows {
         Follows::Board(board) => Some(*board),
@@ -190,7 +193,7 @@ async fn follow_link(
         Link::Socket(socket) => {
             future::or(cancel, async {
                 let stream = open_socket(socket, RPC_TIMEOUT).await?;
-                follow_stream(stream, follows, &updates, requests, RPC_TIMEOUT).await
+                follow_stream(stream, follows, &updates, requests, RPC_TIMEOUT, viewer).await
             })
             .await
         }
@@ -199,7 +202,14 @@ async fn follow_link(
                 .run(|pipe| {
                     future::or(
                         cancel,
-                        follow_stream(pipe, follows, &updates, requests, RELAY_SUBSCRIBE_TIMEOUT),
+                        follow_stream(
+                            pipe,
+                            follows,
+                            &updates,
+                            requests,
+                            RELAY_SUBSCRIBE_TIMEOUT,
+                            viewer,
+                        ),
                     )
                 })
                 .await
@@ -213,11 +223,27 @@ pub struct Follower {
     link: Link,
     /// Closes when the last link's worker ends.
     last: Option<Receiver<()>>,
+    /// Window identity for `board.get {viewer}`. Empty omits the field.
+    viewer: String,
 }
 
 impl Follower {
     pub fn new(link: Link) -> Self {
-        Self { link, last: None }
+        Self {
+            link,
+            last: None,
+            viewer: String::new(),
+        }
+    }
+
+    pub fn link(&self) -> &Link {
+        &self.link
+    }
+
+    /// `board.get` for later connections includes `viewer`, so the host returns this window's
+    /// composer receipts. An empty id leaves the request unchanged.
+    pub fn set_viewer(&mut self, viewer: &str) {
+        self.viewer = viewer.to_owned();
     }
 
     /// The next connection uses this host, but still waits for the old worker to be reaped.
@@ -249,13 +275,14 @@ impl Follower {
         let (alive, ended) = smol::channel::bounded::<()>(1);
         let last = self.last.replace(ended);
         let link = self.link.clone();
+        let viewer = self.viewer.clone();
         let worker = async move {
             let _alive = alive;
             if let Some(last) = last {
                 let _ = last.recv().await;
             }
             let follows = Follows::Host(target, commands, &edits);
-            let result = follow_link(&link, follows, send.clone(), requests).await;
+            let result = follow_link(&link, follows, send.clone(), requests, &viewer).await;
             edits.close();
             reject_edits(&send, &edits).await;
             if let Err(error) = result {
@@ -297,13 +324,6 @@ enum Command {
     List(Sender<Result<Vec<OpenBoard>, TransportError>>),
     Switch(OpenBoard, AnswerRequests),
     Note(u64, String, Sender<Result<NoteText, TransportError>>),
-    Call {
-        id: String,
-        method: String,
-        params: serde_json::Value,
-        timeout: Duration,
-        reply: Sender<Result<serde_json::Value, TransportError>>,
-    },
 }
 
 impl Host {
@@ -355,10 +375,23 @@ impl Host {
             .try_send(edit)
             .map_err(|_| TransportError::Unsent)
     }
+}
 
-    /// One request on the board link, in its turn. A host refusal is [`TransportError::Server`]
-    /// and leaves the link up. [`TransportError::Unsent`] means the call never reached the worker.
-    /// [`TransportError::Unconfirmed`] means the link died after the call was handed off.
+/// A connection used only for prompt RPCs. It is not the board worker, so a slow
+/// `agent.prompt` cannot hold ask answers, board switches, or snapshot reads.
+pub struct PromptLink {
+    commands: Sender<PromptCommand>,
+}
+
+struct PromptCommand {
+    id: String,
+    method: String,
+    params: serde_json::Value,
+    timeout: Duration,
+    reply: Sender<Result<serde_json::Value, TransportError>>,
+}
+
+impl PromptLink {
     pub async fn call(
         &self,
         id: String,
@@ -369,7 +402,7 @@ impl Host {
         let (reply, outcome) = smol::channel::bounded(1);
         if self
             .commands
-            .send(Command::Call {
+            .send(PromptCommand {
                 id,
                 method,
                 params,
@@ -379,12 +412,152 @@ impl Host {
             .await
             .is_err()
         {
-            return Err(not_connected("agent.prompt"));
+            return Err(TransportError::Unsent);
         }
-        outcome
-            .recv()
-            .await
-            .unwrap_or_else(|_| Err(not_connected("agent.prompt")))
+        outcome.recv().await.unwrap_or(Err(TransportError::Unsent))
+    }
+}
+
+/// Opens `link` when the first call arrives and keeps that stream for later calls on this
+/// handle. The future ends when the stream dies or the handle is dropped. It does not retry.
+pub fn spawn_prompt(link: Link) -> (PromptLink, impl Future<Output = ()> + Send) {
+    let (send, commands) = smol::channel::unbounded();
+    let worker = async move {
+        let _ = prompt_session(&link, commands).await;
+    };
+    (PromptLink { commands: send }, worker)
+}
+
+async fn prompt_session(
+    link: &Link,
+    commands: Receiver<PromptCommand>,
+) -> Result<(), TransportError> {
+    match link {
+        #[cfg(unix)]
+        Link::Socket(socket) => prompt_socket(socket, &commands).await,
+        Link::Relay(relay) => relay.run(|pipe| prompt_loop_from(pipe, &commands)).await,
+    }
+}
+
+#[cfg(unix)]
+async fn prompt_socket(
+    socket: &std::path::Path,
+    commands: &Receiver<PromptCommand>,
+) -> Result<(), TransportError> {
+    let Some(first) = commands.recv().await.ok() else {
+        return Ok(());
+    };
+    let stream = match open_socket(socket, RPC_TIMEOUT).await {
+        Ok(stream) => stream,
+        Err(error) => {
+            let _ = first.reply.send(Err(TransportError::Unsent)).await;
+            fail_pending(commands).await;
+            return Err(error);
+        }
+    };
+    prompt_loop(stream, Some(first), commands).await
+}
+
+async fn prompt_loop_from(
+    stream: impl AsyncRead + AsyncWrite + Unpin,
+    commands: &Receiver<PromptCommand>,
+) -> Result<(), TransportError> {
+    let Some(first) = commands.recv().await.ok() else {
+        return Ok(());
+    };
+    prompt_loop(stream, Some(first), commands).await
+}
+
+async fn fail_pending(commands: &Receiver<PromptCommand>) {
+    while let Ok(command) = commands.try_recv() {
+        let _ = command.reply.send(Err(TransportError::Unsent)).await;
+    }
+}
+
+async fn prompt_loop<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    first: Option<PromptCommand>,
+    commands: &Receiver<PromptCommand>,
+) -> Result<(), TransportError> {
+    let mut wire = Wire {
+        stream: BufReader::new(stream),
+        line: Vec::new(),
+        batch: 0,
+    };
+    let mut queued = first;
+    loop {
+        let command = match queued.take() {
+            Some(command) => command,
+            None => match commands.recv().await {
+                Ok(command) => command,
+                Err(_) => return Ok(()),
+            },
+        };
+        match prompt_once(&mut wire, &command).await {
+            Ok(result) => {
+                let _ = command.reply.send(result).await;
+            }
+            Err((written, error)) => {
+                let fault = if written {
+                    TransportError::Unconfirmed
+                } else {
+                    TransportError::Unsent
+                };
+                let _ = command.reply.send(Err(fault)).await;
+                fail_pending(commands).await;
+                return Err(error);
+            }
+        }
+    }
+}
+
+/// `Ok` keeps the stream. `Err((written, error))` ends it: `written` is whether any byte of this
+/// call reached the host.
+async fn prompt_once<S: AsyncRead + AsyncWrite + Unpin>(
+    wire: &mut Wire<S>,
+    command: &PromptCommand,
+) -> Result<Result<serde_json::Value, TransportError>, (bool, TransportError)> {
+    let request = match super::encode_rpc(&command.id, &command.method, &command.params) {
+        Ok(request) => request,
+        Err(error) => return Ok(Err(error)),
+    };
+    let mut wrote = false;
+    let action = "agent.prompt";
+    let deadline = Instant::now() + command.timeout;
+    let id = command.id.as_str();
+    let outcome = before_deadline(deadline, action, async {
+        let mut rest = request.as_slice();
+        while !rest.is_empty() {
+            let sent = wire
+                .stream
+                .get_mut()
+                .write(rest)
+                .await
+                .map_err(io_error(action))?;
+            if sent == 0 {
+                return Err(io_error(action)(io::ErrorKind::WriteZero.into()));
+            }
+            wrote = true;
+            rest = &rest[sent..];
+        }
+        loop {
+            if Instant::now() >= deadline {
+                return Err(timed_out(action));
+            }
+            match wire.message(None).await? {
+                Message::Reply(reply) => {
+                    let raw = reply.rpc_result(id)?;
+                    return serde_json::from_str(raw.get()).map_err(TransportError::Json);
+                }
+                Message::Event(_) => {}
+            }
+        }
+    })
+    .await;
+    match outcome {
+        Ok(value) => Ok(Ok(value)),
+        Err(error @ TransportError::Server { .. }) => Ok(Err(error)),
+        Err(error) => Err((wrote, error)),
     }
 }
 
@@ -412,6 +585,7 @@ async fn follow_stream(
     updates: &Sender<BoardUpdate>,
     requests: AnswerRequests,
     subscribe_timeout: Duration,
+    viewer: &str,
 ) -> Result<(), TransportError> {
     let mut wire = Wire {
         stream: BufReader::new(stream),
@@ -439,6 +613,7 @@ async fn follow_stream(
         epoch: 0,
         opening: None,
         others_opened: 0,
+        viewer: viewer.to_owned(),
     };
     // A board known from the start hears of its events from the first.
     let discover = match target {
@@ -565,21 +740,6 @@ async fn follow_stream(
                 let read = follow.note(&mut wire, epoch, &id).await?;
                 let _ = reply.try_send(read);
             }
-            Next::Command(Command::Call {
-                id,
-                method,
-                params,
-                timeout,
-                reply,
-            }) => match follow.call_rpc(&mut wire, &id, &method, &params, timeout).await {
-                Ok(result) => {
-                    let _ = reply.try_send(result);
-                }
-                Err(error) => {
-                    let _ = reply.try_send(Err(TransportError::Unconfirmed));
-                    return Err(error);
-                }
-            },
         }
     }
 }
@@ -762,6 +922,31 @@ fn request(
     Ok(line)
 }
 
+fn board_get(board: &str, viewer: &str) -> Result<Vec<u8>, TransportError> {
+    #[derive(Serialize)]
+    struct Request<'a> {
+        id: &'static str,
+        method: &'static str,
+        params: Params<'a>,
+    }
+
+    #[derive(Serialize)]
+    struct Params<'a> {
+        board: &'a str,
+        #[serde(skip_serializing_if = "str::is_empty")]
+        viewer: &'a str,
+    }
+
+    let mut line = serde_json::to_vec(&Request {
+        id: REQUEST_ID,
+        method: "board.get",
+        params: Params { board, viewer },
+    })
+    .map_err(TransportError::Json)?;
+    line.push(b'\n');
+    Ok(line)
+}
+
 fn timed_out(action: &'static str) -> TransportError {
     io_error(action)(io::ErrorKind::TimedOut.into())
 }
@@ -838,6 +1023,18 @@ impl<S: AsyncRead + Unpin> Wire<S> {
                 Event::Ignore
             }));
         }
+        #[cfg(feature = "viewer")]
+        if matches!(event.0.as_ref(), "composer.returned" | "composer.submitted") {
+            let receipt = envelope.data.and_then(|raw| {
+                let mut receipt =
+                    parse_object::<super::ComposerReceipt>(raw.get().as_bytes()).ok()?;
+                receipt.event = event.0.into_owned();
+                Some(receipt)
+            });
+            return Ok(Message::Event(
+                receipt.map(Event::Composer).unwrap_or(Event::Ignore),
+            ));
+        }
         let event = match event.0.as_ref() {
             "object.created" | "object.updated" | "object.deleted" => Event::Changed,
             "board.closed" => Event::Closed,
@@ -888,6 +1085,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
                     }
                     #[cfg(feature = "viewer")]
                     Message::Event(Event::BrowserDrawers(..)) => {}
+                    #[cfg(feature = "viewer")]
+                    Message::Event(Event::Composer(_)) => {}
                     Message::Event(Event::Changed | Event::Ignore) => {}
                 }
             }
@@ -934,6 +1133,8 @@ enum Event {
     OpenedElsewhere,
     #[cfg(feature = "viewer")]
     BrowserDrawers(String, Vec<(String, String)>),
+    #[cfg(feature = "viewer")]
+    Composer(super::ComposerReceipt),
     Ignore,
 }
 
@@ -989,6 +1190,7 @@ struct Follow<'a> {
     opening: Option<String>,
     /// How many times the link has heard of another board opening than the one it follows.
     others_opened: u64,
+    viewer: String,
 }
 
 enum Status {
@@ -1266,10 +1468,16 @@ impl Follow<'_> {
         let started = Instant::now();
         // A switch waits its turn, so this request can be lent out to the exchange.
         let get = std::mem::take(&mut self.get);
-        let snapshot = self
+        let mut snapshot = self
             .rpc(wire, &get, "board.get", RPC_TIMEOUT, decode_snapshot)
             .await;
         self.get = get;
+        let mut receipts = snapshot
+            .as_mut()
+            .ok()
+            .map(|snapshot| std::mem::take(&mut snapshot.composer_receipts))
+            .unwrap_or_default();
+        receipts.retain(|receipt| !self.viewer.is_empty() && receipt.viewer == self.viewer);
         let rest = started.elapsed() * REST_PER_READ;
         *next_read = Instant::now()
             + if rest <= COALESCE {
@@ -1277,7 +1485,14 @@ impl Follow<'_> {
             } else {
                 rest.min(MAX_REST)
             };
-        self.complete(snapshot, started).await
+        self.complete(snapshot, started).await?;
+        if !receipts.is_empty() {
+            let _ = self
+                .updates
+                .send(BoardUpdate::ComposerReceipts(receipts))
+                .await;
+        }
+        Ok(())
     }
 
     /// Reads the board once the coalescing window passes, unless a read is already due.
@@ -1323,7 +1538,7 @@ impl Follow<'_> {
 
     /// Follows `board` from a read that is due at once: the user waits on it.
     fn select(&mut self, board: String) -> Result<(), TransportError> {
-        self.get = request(REQUEST_ID, "board.get", Some(board.as_str()), None)?;
+        self.get = board_get(board.as_str(), &self.viewer)?;
         self.board = Some(board);
         self.opening = None;
         self.status = Status::Tracking {
@@ -1419,29 +1634,6 @@ impl Follow<'_> {
         Ok(read)
     }
 
-    /// One composer request. A host refusal stays inside; a broken link ends the follow.
-    async fn call_rpc(
-        &mut self,
-        wire: &mut Wire<impl AsyncRead + AsyncWrite + Unpin>,
-        id: &str,
-        method: &str,
-        params: &serde_json::Value,
-        timeout: Duration,
-    ) -> Result<Result<serde_json::Value, TransportError>, TransportError> {
-        let request = super::encode_rpc(id, method, params)?;
-        match self
-            .rpc(wire, &request, "agent.prompt", timeout, |reply, _| {
-                let raw = reply.rpc_result(id)?;
-                serde_json::from_str(raw.get()).map_err(TransportError::Json)
-            })
-            .await
-        {
-            Ok(value) => Ok(Ok(value)),
-            Err(error @ TransportError::Server { .. }) => Ok(Err(error)),
-            Err(error) => Err(error),
-        }
-    }
-
     /// Note `id` read by ID alone, from whichever open board holds one: only while the host lists
     /// the board the link follows as its one open board, before the read and after it, and the
     /// link hears of no other board opening meanwhile, which the host would announce before its
@@ -1526,6 +1718,17 @@ impl Follow<'_> {
             Event::BrowserDrawers(board, drawers) => {
                 let _ = self.updates.send(BoardUpdate::BrowserDrawers { board, drawers }).await;
             }
+            #[cfg(feature = "viewer")]
+            Event::Composer(receipt)
+                if !self.viewer.is_empty() && receipt.viewer == self.viewer =>
+            {
+                let _ = self
+                    .updates
+                    .send(BoardUpdate::ComposerReceipts(vec![receipt]))
+                    .await;
+            }
+            #[cfg(feature = "viewer")]
+            Event::Composer(_) => {}
             Event::Ignore => {}
         }
     }
@@ -1804,6 +2007,7 @@ mod tests {
                         &updates,
                         requests,
                         RPC_TIMEOUT,
+                        "",
                     )
                     .await
                 });

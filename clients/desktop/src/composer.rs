@@ -7,11 +7,11 @@
 use super::find::rank_query;
 use super::{FOOTER, field_frame, heading, input_handler, list_row, no_rows};
 use crate::palette::{ACCENT, ERROR, HAIRLINE, INK, MUTED, PANEL, TILE};
-use crate::text_input::{self, Commit, Composition, Edit, Key, LINES, TextInput, Waiting};
-use easl_desktop::{BoardObject, Kind, Scene};
-use gpui::{
-    Context, Div, Keystroke, MouseButton, Window, div, prelude::*, px, rgb,
+use crate::text_input::{
+    self, Commit, Composition, Doc, Edit, Key, LINES, Paste, TextInput, Waiting,
 };
+use easl_desktop::{BoardObject, Kind, Link, Scene, TransportError};
+use gpui::{Context, Div, Keystroke, MouseButton, Window, div, prelude::*, px, rgb};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::time::Duration;
@@ -58,7 +58,7 @@ impl Item {
             kind: object.kind.as_str().to_owned(),
             title: object.own_title().unwrap_or("").to_owned(),
             path,
-            excerpt: clip(&excerpt.replace('\n', " "), 160),
+            excerpt: excerpt_of(excerpt),
             terminal: object.kind == Kind::Terminal,
             agent: object.kind == Kind::Terminal && object.model().is_some(),
             x: object.frame.x,
@@ -121,9 +121,9 @@ pub(super) struct Staged {
 }
 
 impl Staged {
-    fn wire(&self) -> Value {
+    fn wire(&self, id: &str) -> Value {
         json!({
-            "id": self.id,
+            "id": id,
             "target": {"kind": "object", "object": self.object},
             "label": self.label,
             "stagedAt": self.staged_at,
@@ -136,6 +136,73 @@ impl Staged {
 struct Saved {
     text: String,
     tokens: Vec<Staged>,
+    board: BoardScope,
+}
+
+type BoardScope = (Option<Link>, String);
+
+#[derive(Clone)]
+struct Draft {
+    input: TextInput,
+    tokens: Vec<Staged>,
+}
+
+#[derive(Clone)]
+enum Insert {
+    Text(String),
+    Chip(Box<Staged>),
+}
+
+impl Paste for Insert {
+    fn text(&self) -> &str {
+        match self {
+            Self::Text(text) => text,
+            Self::Chip(_) => "\u{FFFC}",
+        }
+    }
+}
+
+impl Doc for Draft {
+    type Paste = Insert;
+
+    fn input(&self) -> &TextInput {
+        &self.input
+    }
+
+    fn input_mut(&mut self) -> &mut TextInput {
+        &mut self.input
+    }
+
+    fn removed(&mut self, range: std::ops::Range<usize>) {
+        if !self.tokens.is_empty() {
+            let text = self.input.text();
+            let first = marks_in(&text[..range.start]);
+            let removed = self.tokens.len() - marks_in(text);
+            self.tokens.drain(first..first + removed);
+        }
+    }
+
+    fn inserted(&mut self, at: usize, _: usize, paste: Option<&Insert>) {
+        if let Some(Insert::Chip(token)) = paste {
+            let index = marks_in(&self.input.text()[..at]);
+            self.tokens.insert(index, (**token).clone());
+        }
+    }
+}
+
+/// What Send froze. Later edits, target changes, and board switches do not rewrite it.
+#[derive(Clone, Debug)]
+struct Approved {
+    targets: Vec<String>,
+    created_at: String,
+}
+
+/// Original chips held until a matching composer outcome names them.
+#[derive(Clone, Debug)]
+struct Hold {
+    board: BoardScope,
+    terminal: String,
+    tokens: Vec<(String, Staged)>,
 }
 
 /// What one `agent.prompt` or `agent.prompt_epoch` call is.
@@ -182,6 +249,7 @@ pub(super) enum HostSupport {
     Unsupported,
 }
 
+#[derive(Clone, Debug)]
 enum TargetState {
     Sending,
     Checking,
@@ -191,10 +259,20 @@ enum TargetState {
     Unsent,
 }
 
+#[derive(Clone, Debug)]
 struct Inflight {
     submission: Option<String>,
     params: Value,
     state: TargetState,
+}
+
+/// A receipt query waiting for the next live connection to the same host. Not a resend.
+#[derive(Clone, Debug)]
+struct Resume {
+    host: Link,
+    generation: u64,
+    inflight: Vec<Inflight>,
+    submitted: Option<Saved>,
 }
 
 #[derive(Clone, Debug)]
@@ -202,6 +280,7 @@ struct BoardMemory {
     text: String,
     tokens: Vec<Staged>,
     targets: Vec<String>,
+    targets_chosen: bool,
     history: HashMap<String, Vec<Saved>>,
     last_agent: Option<String>,
     last_terminal: Option<String>,
@@ -209,19 +288,21 @@ struct BoardMemory {
 
 pub(super) struct Composer {
     input: TextInput,
-    waiting: Waiting<TextInput>,
+    waiting: Waiting<Draft>,
     composition: Composition,
     tokens: Vec<Staged>,
     focused: bool,
-    board: String,
+    board: BoardScope,
     root: String,
     viewer: String,
     items: Vec<Item>,
     targets: Vec<String>,
+    /// False until the user picks targets, including an explicit empty selection.
+    targets_chosen: bool,
     last_agent: Option<String>,
     last_terminal: Option<String>,
     history: HashMap<String, Vec<Saved>>,
-    boards: HashMap<String, BoardMemory>,
+    boards: HashMap<BoardScope, BoardMemory>,
     /// None: the live draft. Some: index into the primary target's history, newest last.
     recall: Option<usize>,
     live: Option<Saved>,
@@ -232,24 +313,31 @@ pub(super) struct Composer {
     target_menu: bool,
     menu_cursor: usize,
     support: HostSupport,
-    epoch: Option<String>,
     phase: Option<Phase>,
     notice: Option<String>,
     inflight: Vec<Inflight>,
     submitted: Option<Saved>,
+    approved: Option<Approved>,
+    holds: Vec<Hold>,
+    parked: Vec<Resume>,
     /// `agent.prompt` calls emitted. Reconcile and epoch probes are not dispatches.
     prompt_calls: u32,
     /// Host answers that confirmed `typed` or `message`.
     executions: u32,
     ticket: u64,
     seq: u64,
-    clock: i64,
+    /// `Some` pins stamps for tests. `None` reads the wall clock at each stamp.
+    clock: Option<i64>,
     session: u64,
     unsupported_loss: bool,
 }
 
 pub(super) enum Pressed {
     Handled,
+    /// Printable text. The platform commits it; the composer does not swallow the key.
+    Input,
+    /// Escape left the dock. The viewer restores the previous key owner.
+    Closed,
     Send(u64, Vec<Call>),
     Paste(u64),
     Copy(String),
@@ -258,22 +346,28 @@ pub(super) enum Pressed {
 
 impl Composer {
     pub(super) fn new() -> Self {
-        Self::at(unix_now())
+        Self::with_clock(None)
     }
 
-    /// `clock` is the unix seconds stamped on mentions and submissions.
+    /// `clock` pins every stamp. Production uses [`Self::new`], which reads the wall clock.
+    #[cfg(test)]
     pub(super) fn at(clock: i64) -> Self {
+        Self::with_clock(Some(clock))
+    }
+
+    fn with_clock(clock: Option<i64>) -> Self {
         Self {
             input: TextInput::new(String::new(), LINES),
             waiting: Waiting::default(),
             composition: Composition::default(),
             tokens: Vec::new(),
             focused: false,
-            board: String::new(),
+            board: BoardScope::default(),
             root: String::new(),
-            viewer: "vw_desktopcomposer".into(),
+            viewer: window_id(),
             items: Vec::new(),
             targets: Vec::new(),
+            targets_chosen: false,
             last_agent: None,
             last_terminal: None,
             history: HashMap::new(),
@@ -287,11 +381,13 @@ impl Composer {
             target_menu: false,
             menu_cursor: 0,
             support: HostSupport::Unknown,
-            epoch: None,
             phase: None,
             notice: None,
             inflight: Vec::new(),
             submitted: None,
+            approved: None,
+            holds: Vec::new(),
+            parked: Vec::new(),
             prompt_calls: 0,
             executions: 0,
             ticket: 0,
@@ -385,19 +481,6 @@ impl Composer {
         self.session = session;
     }
 
-    /// Cache a receipt epoch so the next send does not probe again.
-    #[cfg(test)]
-    pub(super) fn assume_epoch(&mut self, epoch: &str) {
-        self.epoch = Some(epoch.to_owned());
-        self.support = HostSupport::Receipts;
-    }
-
-    #[cfg(test)]
-    pub(super) fn assume_unsupported(&mut self) {
-        self.epoch = None;
-        self.support = HostSupport::Unsupported;
-    }
-
     pub(super) fn open(&mut self) {
         self.focused = true;
         self.notice = self.notice.take().filter(|_| self.inflight.is_empty());
@@ -411,10 +494,36 @@ impl Composer {
         self.composition.unmark();
     }
 
-    pub(super) fn sync_scene(&mut self, scene: &Scene, selected: Option<&str>) {
-        self.sync_items(&scene.board, &scene.root, items(scene), selected);
+    pub(super) fn sync_scene(
+        &mut self,
+        scene: &Scene,
+        selected: Option<&str>,
+        host: Option<&Link>,
+    ) {
+        self.switch_scope(&scene.board, &scene.root, host);
+        if self.focused {
+            self.install_items(items(scene), selected);
+        } else {
+            self.drop_gone(scene);
+        }
     }
 
+    fn switch_scope(&mut self, board: &str, root: &str, host: Option<&Link>) {
+        if self.board.1 == board && self.board.0.as_ref() == host {
+            return;
+        }
+        if !self.board.1.is_empty() {
+            self.stash();
+        }
+        self.board = (host.cloned(), board.to_owned());
+        self.root = root.to_owned();
+        self.load();
+        self.items.clear();
+        self.notice = None;
+        self.target_menu = false;
+    }
+
+    #[cfg(test)]
     pub(super) fn sync_items(
         &mut self,
         board: &str,
@@ -422,25 +531,23 @@ impl Composer {
         items: Vec<Item>,
         selected: Option<&str>,
     ) {
-        if self.viewer.is_empty() {
-            self.viewer = format!("vw_{:016x}", self.fresh());
-        }
-        if !self.board.is_empty() && self.board != board {
-            self.stash();
-            self.load(board);
-        }
-        self.board = board.to_owned();
-        self.root = root.to_owned();
-        let gone = self.targets.iter().any(|id| {
-            !items.iter().any(|item| item.terminal && item.id == *id)
-        });
+        self.switch_scope(board, root, None);
+        self.install_items(items, selected);
+    }
+
+    fn install_items(&mut self, items: Vec<Item>, selected: Option<&str>) {
+        let gone = self
+            .targets
+            .iter()
+            .any(|id| !items.iter().any(|item| item.terminal && item.id == *id));
         self.items = items;
         if gone {
             self.targets.retain(|id| {
                 self.items.iter().any(|item| item.terminal && item.id == *id)
             });
             self.attachment_changed();
-        } else if self.targets.is_empty()
+        } else if !self.targets_chosen
+            && self.targets.is_empty()
             && self.inflight.is_empty()
             && !self
                 .notice
@@ -467,6 +574,7 @@ impl Composer {
 
     pub(super) fn toggle_target(&mut self, id: &str) {
         self.exit_recall();
+        self.targets_chosen = true;
         if let Some(index) = self.targets.iter().position(|target| target == id) {
             self.targets.remove(index);
         } else if self.items.iter().any(|item| item.terminal && item.id == id) {
@@ -478,6 +586,7 @@ impl Composer {
     #[cfg(test)]
     pub(super) fn set_targets(&mut self, ids: &[&str]) {
         self.exit_recall();
+        self.targets_chosen = true;
         self.targets = ids
             .iter()
             .filter(|id| self.items.iter().any(|item| item.terminal && item.id == **id))
@@ -515,10 +624,16 @@ impl Composer {
     }
 
     pub(super) fn paste_landed(&mut self, id: u64, pasted: Option<String>) -> bool {
+        self.land_insert(
+            id,
+            pasted.map(|text| Insert::Text(scrub_marks(&text).into_owned())),
+        )
+    }
+
+    fn land_insert(&mut self, id: u64, pasted: Option<Insert>) -> bool {
         let mut keep = self.composition.held();
         let changed = self
-            .waiting
-            .came(&mut self.input, id, pasted, keep.as_mut_slice())
+            .edit_draft(|waiting, draft| waiting.came(draft, id, pasted, keep.as_mut_slice()))
             .is_some_and(|heard| heard.changed);
         let moved = self.composition.moved(&self.input, keep);
         if changed {
@@ -536,7 +651,12 @@ impl Composer {
     /// The `<canvas-mentions>` block the drain builds from these staged mentions.
     #[cfg(test)]
     pub(super) fn mention_block(&self) -> String {
-        mention_block(&self.board, &self.root, self.targets.first(), &self.tokens)
+        mention_block(
+            &self.board.1,
+            &self.root,
+            self.targets.first(),
+            &self.tokens,
+        )
     }
 
     pub(super) fn press(&mut self, stroke: &Keystroke) -> Pressed {
@@ -561,7 +681,7 @@ impl Composer {
                 return Pressed::Handled;
             }
             self.close();
-            return Pressed::Handled;
+            return Pressed::Closed;
         }
         if self.target_menu && plain && !mods.platform && !mods.control {
             match key {
@@ -615,49 +735,56 @@ impl Composer {
             }
             return Pressed::Handled;
         }
-        match self.input.key(stroke) {
+        let key = self.input.key(stroke);
+        match key {
             Some(Key::Edit(edit)) => {
                 if self.composition.unmark() && matches!(edit, Edit::Erase(_)) {
                     self.after_edit();
                     return Pressed::Handled;
                 }
-                self.waiting.edit(&mut self.input, edit);
+                self.edit_draft(|waiting, draft| waiting.edit(draft, edit));
                 self.after_edit();
                 Pressed::Handled
             }
             Some(Key::Kept) => Pressed::Handled,
             Some(Key::Paste) => {
                 self.composition.unmark();
-                let id = self.waiting.paste(&mut self.input);
+                let id = self.edit_draft(Waiting::paste);
+                self.after_edit();
                 Pressed::Paste(id)
             }
             Some(Key::Copy) => Pressed::Copy(self.input.selected().to_owned()),
             Some(Key::Cut) => {
                 self.composition.unmark();
                 let cut = self.input.selected().to_owned();
-                let id = self.waiting.cut(&mut self.input);
+                let id = self.edit_draft(Waiting::cut);
                 self.after_edit();
                 Pressed::Cut(cut, id)
             }
-            None => Pressed::Handled,
+            None if mods.control || mods.platform || mods.function => Pressed::Handled,
+            None => Pressed::Input,
         }
     }
 
-    /// Start a send. Nothing is cleared until a prompt call is actually built.
+    /// Start a send. The approved text, chips, targets, host generation, and board are frozen
+    /// here. An epoch probe does not re-read them.
     pub(super) fn begin(&mut self) -> Result<(u64, Vec<Call>), ()> {
-        if !self.inflight.is_empty() {
+        if self.approved.is_some() || !self.inflight.is_empty() {
             self.notice = Some("A prompt is still in flight.".into());
             return Err(());
         }
-        if !self.composition.is_empty() {
-            self.notice = Some("Finish the composition before sending. The draft was kept.".into());
+        if !self.composition.is_empty() || !self.waiting.is_empty() {
+            self.notice = Some(
+                "Finish the composition or clipboard edit before sending. The draft was kept."
+                    .into(),
+            );
             return Err(());
         }
         if self.targets.is_empty() {
             self.notice = Some("No terminal to send to. The draft was kept.".into());
             return Err(());
         }
-        if numbered(self.input.text()).is_empty() {
+        if self.input.text().trim().is_empty() {
             self.notice = Some("Nothing to send.".into());
             return Err(());
         }
@@ -668,18 +795,25 @@ impl Composer {
         self.unsupported_loss = false;
         self.phase = Some(Phase::Sending);
         self.notice = None;
-        if self.support == HostSupport::Unknown {
-            return Ok((
-                self.ticket,
-                vec![Call {
-                    kind: CallKind::Epoch,
-                    method: "agent.prompt_epoch",
-                    params: json!({}),
-                    timeout: EPOCH_TIMEOUT,
-                }],
-            ));
-        }
-        Ok((self.ticket, self.dispatch_calls()))
+        self.approved = Some(Approved {
+            targets: self.targets.clone(),
+            created_at: rfc3339(self.now()),
+        });
+        self.submitted = Some(Saved {
+            text: self.input.text().to_owned(),
+            tokens: std::mem::take(&mut self.tokens),
+            board: self.board.clone(),
+        });
+        self.input.set(String::new());
+        Ok((
+            self.ticket,
+            vec![Call {
+                kind: CallKind::Epoch,
+                method: "agent.prompt_epoch",
+                params: json!({}),
+                timeout: EPOCH_TIMEOUT,
+            }],
+        ))
     }
 
     pub(super) fn land(
@@ -716,21 +850,12 @@ impl Composer {
     }
 
     pub(super) fn clear_status(&mut self) {
-        if matches!(self.phase, Some(Phase::Sending | Phase::Checking)) {
-            self.ticket += 1;
-            self.inflight.clear();
-            self.phase = Some(Phase::Unconfirmed {
-                detail: "Delivery unknown. Not safe to resend.".into(),
-                safe_retry: false,
-            });
-            return;
-        }
         self.phase = None;
         self.notice = None;
         self.unsupported_loss = false;
     }
 
-    pub(super) fn render(&self, cx: &Context<super::Viewer>) -> Div {
+    pub(super) fn render(&self, drawer_width: f32, cx: &Context<super::Viewer>) -> Div {
         let title = self.target_label();
         let mut panel = div()
             .w_full()
@@ -741,8 +866,7 @@ impl Composer {
             .rounded(px(10.))
             .border_1()
             .border_color(rgb(HAIRLINE))
-            .bg(rgb(PANEL))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+            .bg(rgb(PANEL));
         if let Some(banner) = self.banner() {
             panel = panel.child(self.banner_row(banner, cx));
         }
@@ -769,9 +893,12 @@ impl Composer {
                     .child(title)
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|viewer, event: &gpui::MouseDownEvent, _, cx| {
+                        cx.listener(|viewer, event: &gpui::MouseDownEvent, window, cx| {
                             cx.stop_propagation();
                             if event.click_count == 1 {
+                                if !viewer.composer.focused() {
+                                    viewer.focus_composer(window, cx);
+                                }
                                 viewer.composer.target_menu = !viewer.composer.target_menu;
                                 viewer.composer.picker = false;
                                 cx.notify();
@@ -783,7 +910,7 @@ impl Composer {
         if self.target_menu {
             panel = panel.child(self.target_rows(cx));
         }
-        if self.targets.is_empty() && self.items.iter().all(|item| !item.terminal) {
+        if self.focused && self.targets.is_empty() && self.items.iter().all(|item| !item.terminal) {
             panel = panel.child(no_rows(
                 "No terminal on this board. The draft stays here until one is open.".into(),
             ));
@@ -810,7 +937,7 @@ impl Composer {
             .absolute()
             .bottom(px(FOOTER as f32))
             .left_0()
-            .right_0()
+            .right(px(drawer_width))
             .px_3()
             .pb_2()
             .child(panel)
@@ -1031,9 +1158,9 @@ impl Composer {
         let Commit::Type(at, text) = commit else {
             return commit == Commit::Kept(true);
         };
+        let text = scrub_marks(&text);
         let changed = self
-            .waiting
-            .type_text(&mut self.input, at, &text)
+            .edit_draft(|waiting, draft| waiting.type_text(draft, at, &text))
             .unwrap_or(false);
         if changed {
             self.after_edit();
@@ -1042,28 +1169,26 @@ impl Composer {
     }
 
     fn insert(&mut self, text: &str) {
-        self.exit_recall();
         self.composition.unmark();
-        self.waiting.type_text(&mut self.input, None, text);
+        self.exit_recall();
+        self.edit_draft(|waiting, draft| waiting.type_text(draft, None, text));
         self.after_edit();
     }
 
     fn after_edit(&mut self) {
         self.exit_recall();
-        self.repair_tokens();
         self.sync_picker();
     }
 
-    fn repair_tokens(&mut self) {
-        let marks = self.input.text().chars().filter(|ch| *ch == MARK).count();
-        if marks < self.tokens.len() {
-            self.tokens.truncate(marks);
-        } else if marks > self.tokens.len() {
-            // A paste of a mark without a mention is not a mention.
-            let text = self.input.text().replace(MARK, "");
-            self.input.set(text);
-            self.tokens.clear();
-        }
+    fn edit_draft<R>(&mut self, edit: impl FnOnce(&mut Waiting<Draft>, &mut Draft) -> R) -> R {
+        let mut draft = Draft {
+            input: std::mem::replace(&mut self.input, TextInput::new(String::new(), LINES)),
+            tokens: std::mem::take(&mut self.tokens),
+        };
+        let result = edit(&mut self.waiting, &mut draft);
+        self.input = draft.input;
+        self.tokens = draft.tokens;
+        result
     }
 
     fn sync_picker(&mut self) {
@@ -1101,8 +1226,8 @@ impl Composer {
         };
         let item = self.items[index].clone();
         if let Some(existing) = self.tokens.iter().position(|token| token.object == item.id) {
-            self.remove_token(existing);
             self.delete_query();
+            self.remove_token(existing);
             self.picker = false;
             return;
         }
@@ -1114,19 +1239,17 @@ impl Composer {
             label: item.label(),
             location: item.location(),
             excerpt: item.excerpt.clone(),
-            staged_at: rfc3339(self.clock),
+            staged_at: rfc3339(self.now()),
             edited: false,
             terminal: item.terminal,
         };
         let caret = self.input.caret();
         let at = self.picker_at.min(caret);
         self.input.select(at..caret);
-        let mark_index = self.input.text()[..at].chars().filter(|ch| *ch == MARK).count();
-        self.waiting
-            .type_text(&mut self.input, None, &format!("{MARK}"));
-        self.tokens.insert(mark_index.min(self.tokens.len()), staged);
+        self.edit_draft(|waiting, draft| {
+            waiting.insert_paste(draft, Insert::Chip(Box::new(staged)))
+        });
         self.picker = false;
-        self.repair_tokens();
     }
 
     fn delete_query(&mut self) {
@@ -1134,13 +1257,12 @@ impl Composer {
         let at = self.picker_at.min(caret);
         if at < caret {
             self.input.select(at..caret);
-            self.waiting.type_text(&mut self.input, None, "");
+            self.edit_draft(|waiting, draft| waiting.type_text(draft, None, ""));
         }
     }
 
     fn remove_token(&mut self, index: usize) {
-        let Some(at) = mark_offset(self.input.text(), index) else {
-            self.tokens.truncate(index);
+        let Some(mut at) = mark_offset(self.input.text(), index) else {
             return;
         };
         let text = self.input.text();
@@ -1148,19 +1270,10 @@ impl Composer {
         if text[end..].starts_with(' ') {
             end += 1;
         } else if at > 0 && text[..at].ends_with(' ') {
-            let start = at - 1;
-            self.input.select(start..end);
-            self.waiting.type_text(&mut self.input, None, "");
-            if index < self.tokens.len() {
-                self.tokens.remove(index);
-            }
-            return;
+            at -= 1;
         }
         self.input.select(at..end);
-        self.waiting.type_text(&mut self.input, None, "");
-        if index < self.tokens.len() {
-            self.tokens.remove(index);
-        }
+        self.edit_draft(|waiting, draft| waiting.type_text(draft, None, ""));
     }
 
     fn history_nav(&self) -> bool {
@@ -1218,13 +1331,13 @@ impl Composer {
     fn apply_saved(&mut self, saved: &Saved) {
         self.input.set(saved.text.clone());
         self.tokens = saved.tokens.clone();
-        self.repair_tokens();
     }
 
     fn snapshot(&self) -> Saved {
         Saved {
             text: self.input.text().to_owned(),
             tokens: self.tokens.clone(),
+            board: self.board.clone(),
         }
     }
 
@@ -1235,66 +1348,91 @@ impl Composer {
             .unwrap_or(&[])
     }
 
-
-
-    fn push_history(&mut self, saved: Saved) {
-        let keys: Vec<String> = if self.targets.is_empty() {
-            vec![String::new()]
+    fn record_delivery(&mut self, index: usize) {
+        let Some(saved) = &self.submitted else { return };
+        let target = self.inflight[index].params["target"]
+            .as_str()
+            .expect("prompt target");
+        let history = if saved.board == self.board {
+            &mut self.history
         } else {
-            self.targets.clone()
-        };
-        for key in keys {
-            let history = self.history.entry(key).or_default();
-            if history.last().is_some_and(|last| last.text == saved.text && last.tokens == saved.tokens)
-            {
-                continue;
+            &mut self
+                .boards
+                .get_mut(&saved.board)
+                .expect("previous board")
+                .history
+        }
+        .entry(target.to_owned())
+        .or_default();
+        if history.last() != Some(saved) {
+            if history.len() == HISTORY_LIMIT {
+                history.remove(0);
             }
             history.push(saved.clone());
-            if history.len() > HISTORY_LIMIT {
-                history.drain(0..history.len() - HISTORY_LIMIT);
-            }
         }
     }
 
-    fn dispatch_calls(&mut self) -> Vec<Call> {
-        let saved = self.snapshot();
-        self.push_history(saved.clone());
-        self.submitted = Some(saved);
-        let text = numbered(&self.submitted.as_ref().unwrap().text);
-        let tokens = self.submitted.as_ref().unwrap().tokens.clone();
-        self.input.set(String::new());
-        self.tokens.clear();
-        let created_at = rfc3339(self.clock);
-        self.targets
-            .clone()
-            .into_iter()
-            .map(|target| {
-                self.prompt_calls += 1;
-                let submission = (self.support == HostSupport::Receipts).then(|| {
-                    format!("sub_{:08x}", self.fresh())
-                });
-                let params = prompt_params(
-                    &target,
-                    &text,
-                    &tokens,
-                    &self.viewer,
-                    self.epoch.as_deref(),
-                    submission.as_deref(),
-                    &created_at,
-                );
-                self.inflight.push(Inflight {
-                    submission: submission.clone(),
-                    params: params.clone(),
-                    state: TargetState::Sending,
-                });
-                Call {
-                    kind: CallKind::Prompt { submission },
-                    method: "agent.prompt",
-                    params,
-                    timeout: PROMPT_TIMEOUT,
+    fn release_refused_chips(&mut self, index: usize) {
+        let params = &self.inflight[index].params;
+        if let Some(staged) = params["staged"].as_array() {
+            self.holds.retain_mut(|hold| {
+                if params["target"].as_str() == Some(hold.terminal.as_str()) {
+                    hold.tokens.retain(|(id, _)| {
+                        !staged.iter().any(|item| item["id"].as_str() == Some(id))
+                    });
                 }
-            })
-            .collect()
+                !hold.tokens.is_empty()
+            });
+        }
+    }
+
+    fn dispatch_calls(&mut self, epoch: Option<&str>) -> Vec<Call> {
+        let Some(approved) = self.approved.take() else {
+            return Vec::new();
+        };
+        let saved = self.submitted.as_ref().expect("approved draft");
+        let text = numbered(&saved.text);
+        let mut calls = Vec::with_capacity(approved.targets.len());
+        for target in approved.targets {
+            let submission = epoch.map(|_| submission_id());
+            let staged = saved
+                .tokens
+                .iter()
+                .map(|token| {
+                    let id = format!("men_{}", unique_tail());
+                    (id, token.clone())
+                })
+                .collect::<Vec<_>>();
+            let params = prompt_params(
+                &target,
+                &text,
+                &staged,
+                &self.viewer,
+                epoch,
+                submission.as_deref(),
+                &approved.created_at,
+            );
+            if !staged.is_empty() {
+                self.holds.push(Hold {
+                    board: saved.board.clone(),
+                    terminal: target,
+                    tokens: staged,
+                });
+            }
+            self.prompt_calls += 1;
+            self.inflight.push(Inflight {
+                submission: submission.clone(),
+                params: params.clone(),
+                state: TargetState::Sending,
+            });
+            calls.push(Call {
+                kind: CallKind::Prompt { submission },
+                method: "agent.prompt",
+                params,
+                timeout: PROMPT_TIMEOUT,
+            });
+        }
+        calls
     }
 
     fn land_epoch(&mut self, result: Result<Value, Fault>) -> Vec<Call> {
@@ -1307,14 +1445,12 @@ impl Composer {
                     );
                     return Vec::new();
                 }
-                self.epoch = Some(epoch.to_owned());
                 self.support = HostSupport::Receipts;
-                self.dispatch_calls()
+                self.dispatch_calls(Some(epoch))
             }
             Err(Fault::Refused { code, message }) if missing_epoch(&code, &message) => {
                 self.support = HostSupport::Unsupported;
-                self.epoch = None;
-                self.dispatch_calls()
+                self.dispatch_calls(None)
             }
             Err(Fault::Unsent) => {
                 self.fail_before_dispatch("Not connected. The prompt was not sent.");
@@ -1336,14 +1472,14 @@ impl Composer {
             Err(Fault::Unsent) => {
                 if let Some(index) = index {
                     self.inflight[index].state = TargetState::Unsent;
+                    self.release_refused_chips(index);
                 }
                 self.finish_batch();
                 None
             }
             Err(Fault::Lost) => {
                 if let Some(index) = index {
-                    if self.inflight[index].submission.is_some() && self.support == HostSupport::Receipts
-                    {
+                    if self.inflight[index].submission.is_some() {
                         self.inflight[index].state = TargetState::Checking;
                         self.phase = Some(Phase::Checking);
                         return self.reconcile_call(index);
@@ -1359,6 +1495,7 @@ impl Composer {
                     self.inflight[index].state = TargetState::NotDelivered {
                         detail: format!("{code}: {message}"),
                     };
+                    self.release_refused_chips(index);
                 }
                 self.finish_batch();
                 None
@@ -1407,6 +1544,7 @@ impl Composer {
                 };
                 if !matches!(self.inflight[index].state, TargetState::Delivered { .. }) {
                     self.executions += 1;
+                    self.record_delivery(index);
                 }
                 self.inflight[index].state = TargetState::Delivered { receipt };
                 self.finish_batch();
@@ -1419,6 +1557,7 @@ impl Composer {
                     .unwrap_or("The host confirmed this prompt was not delivered.")
                     .to_owned();
                 self.inflight[index].state = TargetState::NotDelivered { detail };
+                self.release_refused_chips(index);
                 self.finish_batch();
                 None
             }
@@ -1439,8 +1578,7 @@ impl Composer {
             }
             _ => {
                 // A result with no confirmed delivery is not a delivery. Reconcile if we can.
-                if self.inflight[index].submission.is_some() && self.support == HostSupport::Receipts
-                {
+                if self.inflight[index].submission.is_some() {
                     self.inflight[index].state = TargetState::Checking;
                     self.phase = Some(Phase::Checking);
                     self.reconcile_call(index)
@@ -1518,7 +1656,10 @@ impl Composer {
                     safe_retry: false,
                 });
             }
-            self.inflight.clear();
+            if !self.inflight.iter().any(needs_reconcile) {
+                self.inflight.clear();
+                self.submitted = None;
+            }
             return;
         }
         if !failed.is_empty() && !any_delivered {
@@ -1545,6 +1686,7 @@ impl Composer {
                 ),
             });
             self.inflight.clear();
+            self.submitted = None;
             return;
         }
         let receipt = self
@@ -1565,49 +1707,69 @@ impl Composer {
         self.phase = Some(Phase::NotDelivered {
             detail: detail.to_owned(),
         });
-        self.inflight.clear();
-        self.submitted = None;
+        self.approved = None;
+        self.restore_submitted();
     }
 
     fn restore_submitted(&mut self) {
         let Some(saved) = self.submitted.take() else {
             return;
         };
-        if self.input.text().trim().is_empty() && self.tokens.is_empty() {
-            self.apply_saved(&saved);
-        } else {
-            let mut text = saved.text;
-            if !text.is_empty() && !self.input.text().is_empty() {
-                text.push(' ');
-            }
-            text.push_str(self.input.text());
-            let mut tokens = saved.tokens;
-            tokens.extend(self.tokens.clone());
-            self.input.set(text);
-            self.tokens = tokens;
-            self.repair_tokens();
+        if saved.board != self.board {
+            self.merge_memory(&saved);
+            return;
         }
+        self.merge_live(&saved);
+    }
+
+    fn merge_live(&mut self, saved: &Saved) {
+        if self.input.text().trim().is_empty() && self.tokens.is_empty() {
+            self.apply_saved(saved);
+            return;
+        }
+        let mut text = saved.text.clone();
+        if !text.is_empty() && !self.input.text().is_empty() {
+            text.push(' ');
+        }
+        text.push_str(self.input.text());
+        let mut tokens = saved.tokens.clone();
+        tokens.extend(self.tokens.clone());
+        self.input.set(text);
+        self.tokens = tokens;
+    }
+
+    fn merge_memory(&mut self, saved: &Saved) {
+        let memory = self
+            .boards
+            .entry(saved.board.clone())
+            .or_insert_with(|| BoardMemory {
+                text: String::new(),
+                tokens: Vec::new(),
+                targets: Vec::new(),
+                targets_chosen: false,
+                history: HashMap::new(),
+                last_agent: None,
+                last_terminal: None,
+            });
+        if memory.text.trim().is_empty() && memory.tokens.is_empty() {
+            memory.text = saved.text.clone();
+            memory.tokens = saved.tokens.clone();
+            return;
+        }
+        let mut text = saved.text.clone();
+        if !text.is_empty() && !memory.text.is_empty() {
+            text.push(' ');
+        }
+        text.push_str(&memory.text);
+        let mut tokens = saved.tokens.clone();
+        tokens.extend(memory.tokens.iter().cloned());
+        memory.text = text;
+        memory.tokens = tokens;
     }
 
     fn attachment_changed(&mut self) {
         let warning = "The terminal changed. Text may already be present. Nothing was replayed.";
         self.notice = Some(warning.into());
-        if self.inflight.is_empty() {
-            return;
-        }
-        let delivered = self
-            .inflight
-            .iter()
-            .any(|inflight| matches!(inflight.state, TargetState::Delivered { .. }));
-        self.ticket += 1;
-        self.inflight.clear();
-        if !delivered {
-            self.restore_submitted();
-        }
-        self.phase = Some(Phase::Unconfirmed {
-            detail: warning.into(),
-            safe_retry: false,
-        });
     }
 
     fn remember_targets(&mut self) {
@@ -1626,20 +1788,24 @@ impl Composer {
             self.board.clone(),
             BoardMemory {
                 text: self.input.text().to_owned(),
-                tokens: self.tokens.clone(),
-                targets: self.targets.clone(),
-                history: self.history.clone(),
-                last_agent: self.last_agent.clone(),
-                last_terminal: self.last_terminal.clone(),
+                tokens: std::mem::take(&mut self.tokens),
+                targets: std::mem::take(&mut self.targets),
+                targets_chosen: self.targets_chosen,
+                history: std::mem::take(&mut self.history),
+                last_agent: self.last_agent.take(),
+                last_terminal: self.last_terminal.take(),
             },
         );
     }
 
-    fn load(&mut self, board: &str) {
-        if let Some(memory) = self.boards.remove(board) {
+    fn load(&mut self) {
+        self.waiting = Waiting::default();
+        self.composition.unmark();
+        if let Some(memory) = self.boards.remove(&self.board) {
             self.input.set(memory.text);
             self.tokens = memory.tokens;
             self.targets = memory.targets;
+            self.targets_chosen = memory.targets_chosen;
             self.history = memory.history;
             self.last_agent = memory.last_agent;
             self.last_terminal = memory.last_terminal;
@@ -1647,6 +1813,7 @@ impl Composer {
             self.input.set(String::new());
             self.tokens.clear();
             self.targets.clear();
+            self.targets_chosen = false;
             self.history.clear();
             self.last_agent = None;
             self.last_terminal = None;
@@ -1654,6 +1821,137 @@ impl Composer {
         self.recall = None;
         self.live = None;
         self.picker = false;
+    }
+
+    pub(super) fn viewer(&self) -> &str {
+        &self.viewer
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_clock(&mut self, clock: i64) {
+        self.clock = Some(clock);
+    }
+
+    fn now(&self) -> i64 {
+        self.clock.unwrap_or_else(unix_now)
+    }
+
+    fn park(&mut self, ticket: u64, host: Link, generation: u64) {
+        if ticket != self.ticket || !self.inflight.iter().any(needs_reconcile) {
+            return;
+        }
+        self.parked.push(Resume {
+            host,
+            generation,
+            inflight: std::mem::take(&mut self.inflight),
+            submitted: self.submitted.take(),
+        });
+        if matches!(self.phase, Some(Phase::Checking)) {
+            self.phase = Some(Phase::Unconfirmed {
+                detail: "Waiting for a connection to check delivery. Ctrl+R / Cmd+R: Reconnect".into(),
+                safe_retry: false,
+            });
+        }
+    }
+
+    pub(super) fn checking(&self, host: &Link) -> bool {
+        self.parked.iter().any(|batch| batch.host == *host)
+    }
+
+    pub(super) fn take_resume(&mut self, host: &Link, generation: u64) -> Option<(u64, Vec<Call>)> {
+        if self.approved.is_some() || !self.inflight.is_empty() {
+            return None;
+        }
+        let index = self
+            .parked
+            .iter()
+            .position(|batch| batch.host == *host && batch.generation != generation)?;
+        let batch = self.parked.remove(index);
+        self.inflight = batch.inflight;
+        self.submitted = batch.submitted;
+        self.ticket += 1;
+        self.phase = Some(Phase::Checking);
+        let calls = self
+            .inflight
+            .iter()
+            .enumerate()
+            .filter(|(_, target)| needs_reconcile(target))
+            .filter_map(|(index, _)| self.reconcile_call(index))
+            .collect();
+        Some((self.ticket, calls))
+    }
+
+    /// `composer.submitted` drops the hold. `composer.returned` puts those chips back.
+    pub(super) fn apply_receipt(
+        &mut self,
+        event: &str,
+        viewer: &str,
+        terminal: &str,
+        ids: &[String],
+    ) -> bool {
+        if viewer != self.viewer || !matches!(event, "composer.returned" | "composer.submitted") {
+            return false;
+        }
+        let Some(index) = self.holds.iter().position(|hold| {
+            hold.terminal == terminal && hold.tokens.iter().any(|(wire, _)| ids.contains(wire))
+        }) else {
+            return false;
+        };
+        let board = self.holds[index].board.clone();
+        let mut restored = Vec::new();
+        self.holds[index].tokens.retain(|(wire, token)| {
+            if ids.contains(wire) {
+                if event == "composer.returned" {
+                    restored.push(token.clone());
+                }
+                false
+            } else {
+                true
+            }
+        });
+        if self.holds[index].tokens.is_empty() {
+            self.holds.remove(index);
+        }
+        if !restored.is_empty() {
+            self.restore_chips(&board, restored);
+        }
+        true
+    }
+
+    fn restore_chips(&mut self, board: &BoardScope, mut tokens: Vec<Staged>) {
+        let kept = if self.board == *board {
+            &self.tokens
+        } else if let Some(memory) = self.boards.get(board) {
+            &memory.tokens
+        } else {
+            return;
+        };
+        tokens.retain(|token| !kept.iter().any(|existing| existing.id == token.id));
+        if tokens.is_empty() {
+            return;
+        }
+        let saved = Saved {
+            text: tokens.iter().map(|_| MARK).collect(),
+            tokens,
+            board: board.clone(),
+        };
+        if self.board == *board {
+            self.merge_live(&saved);
+        } else {
+            self.merge_memory(&saved);
+        }
+    }
+
+    fn drop_gone(&mut self, scene: &Scene) {
+        let present = |id: &str| {
+            scene.on_board().any(|object| {
+                !object.archived() && object.kind == Kind::Terminal && object.id == id
+            })
+        };
+        if self.targets.iter().any(|id| !present(id)) {
+            self.targets.retain(|id| present(id));
+            self.attachment_changed();
+        }
     }
 
     fn fresh(&mut self) -> u64 {
@@ -1830,7 +2128,7 @@ fn mention_block(board: &str, root: &str, caller: Option<&String>, tokens: &[Sta
 fn prompt_params(
     target: &str,
     text: &str,
-    tokens: &[Staged],
+    tokens: &[(String, Staged)],
     viewer: &str,
     epoch: Option<&str>,
     submission: Option<&str>,
@@ -1850,13 +2148,18 @@ fn prompt_params(
     }
     if !tokens.is_empty() {
         params["viewer"] = json!(viewer);
-        params["staged"] = Value::Array(tokens.iter().map(Staged::wire).collect());
+        params["staged"] = Value::Array(tokens.iter().map(|(id, token)| token.wire(id)).collect());
     }
     params
 }
 
 fn missing_epoch(code: &str, message: &str) -> bool {
-    code == "invalid_params" && message.contains("unknown method") && message.contains("agent.prompt_epoch")
+    code == "invalid_params" && message == "unknown method agent.prompt_epoch"
+}
+
+fn needs_reconcile(target: &Inflight) -> bool {
+    target.submission.is_some()
+        && matches!(target.state, TargetState::Checking | TargetState::Unknown)
 }
 
 fn detail_of(inflight: &Inflight) -> String {
@@ -1877,6 +2180,62 @@ fn attr(value: &str) -> String {
             other => other,
         })
         .collect()
+}
+
+fn window_id() -> String {
+    format!("vw_{}", unique_tail())
+}
+
+fn submission_id() -> String {
+    format!("sub_{}", unique_tail())
+}
+
+fn unique_tail() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::BuildHasher;
+    use std::sync::{
+        LazyLock,
+        atomic::{AtomicU64, Ordering},
+    };
+    static NONCE: LazyLock<(u64, u64)> = LazyLock::new(|| {
+        let random = RandomState::new();
+        (random.hash_one(0u8), random.hash_one(1u8))
+    });
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let (a, b) = *NONCE;
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{a:016x}{b:016x}{n:016x}")
+}
+
+/// First 160 characters, newlines as spaces, without reading the rest of a long excerpt.
+fn excerpt_of(text: &str) -> String {
+    let mut out = String::new();
+    let mut count = 0;
+    let mut chars = text.chars();
+    while count < 160 {
+        let Some(ch) = chars.next() else {
+            return out;
+        };
+        out.push(if ch == '\n' { ' ' } else { ch });
+        count += 1;
+    }
+    if chars.next().is_some() {
+        out.pop();
+        out.push('…');
+    }
+    out
+}
+
+fn marks_in(text: &str) -> usize {
+    text.chars().filter(|ch| *ch == MARK).count()
+}
+
+fn scrub_marks(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains(MARK) {
+        text.replace(MARK, "").into()
+    } else {
+        text.into()
+    }
 }
 
 fn clip(text: &str, limit: usize) -> String {
@@ -1968,13 +2327,22 @@ impl Drop for Composer {
 
 impl super::Viewer {
     pub(super) fn focus_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.composer.focused() || self.scene.is_none() {
+            return;
+        }
         if self.composer.session() == 0 {
             self.composer.set_session(self.answering.stretch());
         }
+        self.prior_input = self.capture_prior();
         self.composer.open();
+        if let Some(scene) = &self.scene {
+            self.composer
+                .install_items(items(scene), self.selection.single());
+        }
         self.keyboard.focus(window, cx);
         self.terminals.blur();
         self.browsers.blur();
+        self.answering.release();
         self.space_down = false;
         self.drag = None;
         cx.notify();
@@ -1998,74 +2366,122 @@ impl super::Viewer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        cx.stop_propagation();
         let session = self.composer.session();
         match self.composer.press(stroke) {
-            Pressed::Send(ticket, calls) => self.pump_composer(ticket, calls, cx),
-            Pressed::Paste(id) => self.paste_composer(session, id, window, cx),
+            Pressed::Input => return,
+            Pressed::Closed => {
+                cx.stop_propagation();
+                self.restore_prior();
+            }
+            Pressed::Send(ticket, calls) => {
+                cx.stop_propagation();
+                self.pump_composer(ticket, calls, cx);
+            }
+            Pressed::Paste(id) => {
+                cx.stop_propagation();
+                self.paste_composer(session, id, window, cx);
+            }
             Pressed::Copy(text) => {
+                cx.stop_propagation();
                 crate::clipboard::write(cx, text).detach();
             }
             Pressed::Cut(text, id) => {
+                cx.stop_propagation();
                 Self::cut(window, cx, text, move |viewer, back, _, _| {
                     viewer.composer.session() == session && viewer.composer.paste_landed(id, back)
                 });
             }
-            Pressed::Handled => {}
+            Pressed::Handled => cx.stop_propagation(),
         }
+        window.notify_text_input_changed(&self.keyboard);
         cx.notify();
     }
 
     pub(super) fn pump_composer(&mut self, ticket: u64, calls: Vec<Call>, cx: &mut Context<Self>) {
-        let Some(host) = self.host.clone() else {
+        let Some(link) = self
+            .live
+            .as_ref()
+            .filter(|live| {
+                self.host.is_some()
+                    && (self.composer.approved.is_none()
+                        || (matches!(self.availability, super::Availability::Live)
+                            && self.composer.board.0.as_ref() == Some(live.link())))
+            })
+            .map(|live| live.link().clone())
+        else {
             for call in calls {
                 self.composer
                     .land(ticket, call.kind, Err(Fault::Unsent));
             }
             return;
         };
+        let generation = self.link;
+        let (prompt, worker) = easl_desktop::spawn_prompt(link.clone());
+        cx.background_executor().spawn(worker).detach();
         cx.spawn(async move |this, cx| {
-            let mut pending = calls;
-            while !pending.is_empty() {
-                let mut next = Vec::new();
-                for call in pending {
-                    let pause = matches!(call.kind, CallKind::Reconcile { .. });
-                    let kind = call.kind.clone();
-                    let id = format!("composer-{ticket}-{}", composer_rpc());
-                    let result = host
+            let mut pending = std::collections::VecDeque::from(calls);
+            while let Some(call) = pending.pop_front() {
+                let reconcile = matches!(call.kind, CallKind::Reconcile { .. });
+                let Ok(current) = this.update(cx, |viewer, _| {
+                    viewer.link == generation && viewer.host.is_some()
+                }) else {
+                    return;
+                };
+                let result = if current {
+                    prompt
                         .call(
-                            id,
+                            format!("composer-{}", composer_rpc()),
                             call.method.to_owned(),
                             call.params,
                             call.timeout,
                         )
-                        .await;
-                    let fault = match result {
-                        Ok(value) => Ok(value),
-                        Err(easl_desktop::TransportError::Unsent) => Err(Fault::Unsent),
-                        Err(easl_desktop::TransportError::Server { code, message }) => {
-                            Err(Fault::Refused { code, message })
-                        }
-                        Err(_) => Err(Fault::Lost),
-                    };
-                    let more = this
-                        .update(cx, |viewer, cx| {
-                            let more = viewer.composer.land(ticket, kind, fault);
-                            cx.notify();
-                            more
-                        })
-                        .unwrap_or_default();
-                    if pause
-                        && more
-                            .iter()
-                            .any(|follow| matches!(follow.kind, CallKind::Reconcile { .. }))
-                    {
-                        smol::Timer::after(Duration::from_millis(500)).await;
+                        .await
+                } else {
+                    Err(TransportError::Unsent)
+                };
+                let (fault, dead) = match result {
+                    Ok(value) => (Ok(value), false),
+                    Err(TransportError::Server { code, message }) => {
+                        (Err(Fault::Refused { code, message }), false)
                     }
-                    next.extend(more);
+                    Err(TransportError::Unconfirmed) => (Err(Fault::Lost), true),
+                    Err(_) => (Err(Fault::Unsent), true),
+                };
+                let Ok(more) = this.update(cx, |viewer, cx| {
+                    let old = viewer.composer.phase.clone();
+                    let more = viewer.composer.land(ticket, call.kind, fault);
+                    if dead {
+                        for unsent in pending.drain(..) {
+                            if !matches!(unsent.kind, CallKind::Reconcile { .. }) {
+                                viewer
+                                    .composer
+                                    .land(ticket, unsent.kind, Err(Fault::Unsent));
+                            }
+                        }
+                    }
+                    if old != viewer.composer.phase {
+                        cx.notify();
+                    }
+                    more
+                }) else {
+                    return;
+                };
+                if dead {
+                    break;
                 }
-                pending = next;
+                if reconcile && !more.is_empty() {
+                    smol::Timer::after(Duration::from_millis(500)).await;
+                }
+                pending.extend(more);
             }
+            let _ = this.update(cx, |viewer, cx| {
+                let old = viewer.composer.phase.clone();
+                viewer.composer.park(ticket, link, generation);
+                viewer.resume_prompts(cx);
+                if old != viewer.composer.phase {
+                    cx.notify();
+                }
+            });
         })
         .detach();
     }
@@ -2073,7 +2489,7 @@ impl super::Viewer {
     fn paste_composer(&self, session: u64, id: u64, window: &Window, cx: &mut Context<Self>) {
         let pasted = crate::clipboard::text(cx, session, id);
         cx.spawn_in(window, async move |this, cx| {
-            let pasted = pasted.await.map(crate::answering::Pasted::into_line);
+            let pasted = pasted.await.map(crate::answering::Pasted::into_text);
             let _ = this.update(cx, |viewer, cx| {
                 if viewer.composer.session() == session && viewer.composer.paste_landed(id, pasted)
                 {

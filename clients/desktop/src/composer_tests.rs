@@ -48,6 +48,17 @@ fn send(composer: &mut Composer) -> (u64, Vec<super::Call>) {
     }
 }
 
+fn send_ready(composer: &mut Composer) -> (u64, Vec<super::Call>) {
+    let (ticket, calls) = send(composer);
+    assert_eq!(calls[0].kind, CallKind::Epoch);
+    let calls = composer.land(
+        ticket,
+        CallKind::Epoch,
+        Ok(json!({"promptEpoch": "epoch-1"})),
+    );
+    (ticket, calls)
+}
+
 #[test]
 fn ctrl_or_cmd_i_opens_and_escape_keeps_the_draft() {
     assert!(super::opens(&key("ctrl-i")));
@@ -100,7 +111,7 @@ fn targets_default_to_the_selected_then_the_last_agent_and_stay_empty_without_on
         Some("obj_note"),
     );
     assert_eq!(composer.targets(), ["obj_shell"]);
-    composer.set_targets(&[]);
+    composer.toggle_target("obj_shell");
     composer.sync_items(
         "brd_desk",
         "/repo",
@@ -110,7 +121,8 @@ fn targets_default_to_the_selected_then_the_last_agent_and_stay_empty_without_on
         ],
         Some("obj_note"),
     );
-    assert_eq!(composer.targets(), ["obj_omp"]);
+    assert!(composer.targets().is_empty());
+    assert!(composer.begin().is_err());
 
     composer.set_targets(&["obj_shell", "obj_omp"]);
     assert_eq!(composer.targets(), ["obj_shell", "obj_omp"]);
@@ -245,13 +257,12 @@ fn mention_rank_is_prefix_then_word_then_title_then_the_rest_in_reading_order() 
 #[test]
 fn history_is_per_target_and_up_down_walk_it() {
     let mut composer = board();
-    composer.assume_epoch("epoch-1");
     composer.open();
     composer.commit_text(None, "first");
-    let (ticket, calls) = send(&mut composer);
+    let (ticket, calls) = send_ready(&mut composer);
     deliver(&mut composer, ticket, &calls);
     composer.commit_text(None, "second");
-    let (ticket, calls) = send(&mut composer);
+    let (ticket, calls) = send_ready(&mut composer);
     deliver(&mut composer, ticket, &calls);
     assert_eq!(composer.text(), "");
     composer.press(&key("up"));
@@ -267,7 +278,7 @@ fn history_is_per_target_and_up_down_walk_it() {
     composer.press(&key("up"));
     assert_eq!(composer.text(), "");
     composer.commit_text(None, "shell only");
-    let (ticket, calls) = send(&mut composer);
+    let (ticket, calls) = send_ready(&mut composer);
     deliver(&mut composer, ticket, &calls);
     composer.press(&key("up"));
     assert_eq!(composer.text(), "shell only");
@@ -309,7 +320,7 @@ fn delivery_never_claims_success_before_the_host_and_covers_each_failure() {
     assert_eq!(calls[0].method, "agent.prompt_epoch");
     assert_eq!(composer.prompt_calls(), 0);
     assert!(matches!(composer.phase(), Some(Phase::Sending)));
-    assert_eq!(composer.text(), "ship it");
+    assert_eq!(composer.text(), "");
 
     let prompts = composer.land(ticket, CallKind::Epoch, Err(Fault::Unsent));
     assert!(prompts.is_empty());
@@ -396,9 +407,9 @@ fn reconcile_not_delivered_restores_the_draft_and_retry_is_a_new_send() {
     composer.commit_text(None, "see @au");
     composer.press(&key("enter"));
     assert_eq!(composer.tokens().len(), 1);
-    let (ticket, calls) = send(&mut composer);
+    let (ticket, calls) = send_ready(&mut composer);
     assert!(calls[0].params.get("staged").is_some());
-    assert_eq!(calls[0].params["viewer"], "vw_desktopcomposer");
+    assert_eq!(calls[0].params["viewer"], composer.viewer());
     let staged = &calls[0].params["staged"][0];
     assert_eq!(staged["target"]["kind"], "object");
     assert_eq!(staged["target"]["object"], "obj_note");
@@ -419,7 +430,13 @@ fn reconcile_not_delivered_restores_the_draft_and_retry_is_a_new_send() {
     assert_eq!(composer.prompt_text(), "see [1]");
     assert_eq!(composer.tokens().len(), 1);
     assert!(composer.can_retry());
-    let (ticket, calls) = composer.retry().unwrap();
+    let (ticket, probe) = composer.retry().unwrap();
+    let calls = composer.land(
+        ticket,
+        probe[0].kind.clone(),
+        Ok(json!({"promptEpoch": "epoch-2"})),
+    );
+    assert_eq!(calls[0].params["submission"]["epoch"], "epoch-2");
     assert_eq!(composer.prompt_calls(), 2);
     let new_id = calls[0].params["submission"]["id"].as_str().unwrap();
     assert_ne!(
@@ -438,7 +455,7 @@ fn reconcile_not_delivered_restores_the_draft_and_retry_is_a_new_send() {
 fn unknown_is_not_safe_to_resend_and_a_dropped_reply_is_not_delivered() {
     let mut composer = ready();
     composer.commit_text(None, "once");
-    let (ticket, calls) = send(&mut composer);
+    let (ticket, calls) = send_ready(&mut composer);
     let follow = composer.land(ticket, calls[0].kind.clone(), Err(Fault::Lost));
     composer.land(
         ticket,
@@ -453,10 +470,11 @@ fn unknown_is_not_safe_to_resend_and_a_dropped_reply_is_not_delivered() {
     assert!(composer.retry().is_err());
     assert_eq!(composer.prompt_calls(), 1);
     assert_eq!(composer.text(), "");
+    composer.park(ticket, host("same"), 1);
 
     composer.clear_status();
     composer.commit_text(None, "before");
-    let (ticket, calls) = send(&mut composer);
+    let (ticket, calls) = send_ready(&mut composer);
     let follow = composer.land(ticket, calls[0].kind.clone(), Err(Fault::Unsent));
     assert!(follow.is_empty());
     assert_eq!(composer.executions(), 0);
@@ -467,11 +485,18 @@ fn unknown_is_not_safe_to_resend_and_a_dropped_reply_is_not_delivered() {
 #[test]
 fn an_unsupported_host_sends_once_without_reconciliation() {
     let mut composer = board();
-    composer.assume_unsupported();
     composer.open();
     composer.set_targets(&["obj_shell"]);
     composer.commit_text(None, "legacy");
     let (ticket, calls) = send(&mut composer);
+    let calls = composer.land(
+        ticket,
+        calls[0].kind.clone(),
+        Err(Fault::Refused {
+            code: "invalid_params".into(),
+            message: "unknown method agent.prompt_epoch".into(),
+        }),
+    );
     assert_eq!(calls.len(), 1);
     assert!(calls[0].params.get("submission").is_none());
     assert_eq!(composer.support(), HostSupport::Unsupported);
@@ -495,7 +520,7 @@ fn an_unsupported_host_sends_once_without_reconciliation() {
 fn a_host_refusal_restores_the_draft_and_does_not_count_as_delivery() {
     let mut composer = ready();
     composer.commit_text(None, "nope");
-    let (ticket, calls) = send(&mut composer);
+    let (ticket, calls) = send_ready(&mut composer);
     composer.land(
         ticket,
         calls[0].kind.clone(),
@@ -562,7 +587,6 @@ fn switching_boards_keeps_each_draft() {
 
 fn ready() -> Composer {
     let mut composer = board();
-    composer.assume_epoch("epoch-1");
     composer.open();
     composer.set_targets(&["obj_omp"]);
     composer
@@ -615,4 +639,155 @@ impl PhaseText for Phase {
     fn to_string_lossy(&self) -> String {
         format!("{self:?}")
     }
+}
+
+fn host(name: &str) -> easl_desktop::Link {
+    easl_desktop::Link::Relay(easl_desktop::Relay::command(name).unwrap())
+}
+
+#[test]
+fn reconnect_checks_the_same_submission_only_on_a_new_connection_to_its_host() {
+    let mut composer = ready();
+    composer.commit_text(None, "once");
+    let (ticket, prompts) = send_ready(&mut composer);
+    composer.land(ticket, prompts[0].kind.clone(), Err(Fault::Lost));
+    let original = host("original");
+    composer.park(ticket, original.clone(), 10);
+    composer.clear_status();
+    assert!(composer.take_resume(&original, 10).is_none());
+    assert!(composer.take_resume(&host("different"), 11).is_none());
+    let (ticket, mut calls) = composer.take_resume(&original, 12).unwrap();
+    assert_eq!(calls.len(), 1);
+    let call = calls.pop().unwrap();
+    let mut params = prompts[0].params.clone();
+    params["reconcile"] = json!(true);
+    assert_eq!(call.params, params);
+    composer.land(ticket, call.kind, Ok(json!({"delivery": "typed"})));
+    assert!(matches!(composer.phase(), Some(Phase::Delivered { .. })));
+    assert_eq!(composer.prompt_calls(), 1);
+    assert_eq!(composer.executions(), 1);
+}
+
+#[test]
+fn first_sends_in_two_windows_use_unique_ids_and_keypress_time() {
+    let mut first = ready();
+    let mut second = ready();
+    assert_ne!(first.viewer(), second.viewer());
+    first.set_clock(CLOCK + 90_000);
+    first.commit_text(None, "first");
+    let (ticket, _) = send(&mut first);
+    first.set_clock(CLOCK + 91_000);
+    let one = first.land(ticket, CallKind::Epoch, Ok(json!({"promptEpoch": "new"})));
+    second.commit_text(None, "second");
+    let (_, two) = send_ready(&mut second);
+    assert_eq!(
+        one[0].params["submission"]["createdAt"],
+        rfc3339(CLOCK + 90_000)
+    );
+    assert_eq!(one[0].params["submission"]["epoch"], "new");
+    assert_ne!(
+        one[0].params["submission"]["id"],
+        two[0].params["submission"]["id"]
+    );
+}
+
+#[test]
+fn target_and_chips_are_frozen_then_refusal_restores_only_the_source_board() {
+    let mut composer = ready();
+    composer.commit_text(None, "approved @au");
+    composer.press(&key("enter"));
+    let (ticket, _) = send(&mut composer);
+    composer.set_targets(&["obj_shell"]);
+    composer.commit_text(None, "next draft");
+    composer.sync_items(
+        "brd_other",
+        "/other",
+        vec![item("obj_shell", "terminal", "zsh", 0.)],
+        None,
+    );
+    composer.commit_text(None, "other board");
+    let calls = composer.land(ticket, CallKind::Epoch, Ok(json!({"promptEpoch": "live"})));
+    assert_eq!(calls[0].params["target"], "obj_omp");
+    assert_eq!(calls[0].params["text"], "approved [1]");
+    assert_eq!(calls[0].params["staged"][0]["target"]["object"], "obj_note");
+    composer.land(ticket, calls[0].kind.clone(), Err(Fault::Unsent));
+    assert_eq!(composer.text(), "other board");
+    composer.sync_items(
+        "brd_desk",
+        "/repo",
+        vec![item("obj_shell", "terminal", "zsh", 0.)],
+        None,
+    );
+    assert_eq!(composer.prompt_text(), "approved [1] next draft");
+    assert_eq!(composer.targets(), ["obj_shell"]);
+}
+
+#[test]
+fn removing_the_first_adjacent_marker_keeps_the_second_object_through_paste() {
+    let mut composer = ready();
+    composer.commit_text(None, "@au");
+    composer.press(&key("enter"));
+    composer.commit_text(None, "@src");
+    composer.press(&key("enter"));
+    assert_eq!(composer.text(), "\u{FFFC}\u{FFFC}");
+    assert!(matches!(composer.press(&key("a")), Pressed::Input));
+    composer.input.select(0..super::MARK.len_utf8());
+    let Pressed::Paste(id) = composer.press(&key("ctrl-v")) else {
+        panic!("paste")
+    };
+    composer.paste_landed(id, Some("one\ntwo ".into()));
+    assert_eq!(composer.prompt_text(), "one\ntwo [1]");
+    let (_, calls) = send_ready(&mut composer);
+    assert_eq!(calls[0].params["staged"][0]["target"]["object"], "obj_code");
+}
+
+#[test]
+fn typed_does_not_consume_private_chips_and_late_outcomes_are_idempotent() {
+    let mut composer = ready();
+    composer.commit_text(None, "@au");
+    composer.press(&key("enter"));
+    let (one, calls) = send_ready(&mut composer);
+    let id = calls[0].params["staged"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    deliver(&mut composer, one, &calls);
+    assert!(composer.tokens().is_empty());
+    let viewer = composer.viewer().to_owned();
+    let ids = [id];
+    assert!(!composer.apply_receipt("composer.returned", "another", "obj_omp", &ids));
+    assert!(!composer.apply_receipt("composer.returned", &viewer, "obj_shell", &ids));
+    assert!(composer.apply_receipt("composer.returned", &viewer, "obj_omp", &ids));
+    assert_eq!(composer.tokens()[0].object, "obj_note");
+    let (two, calls) = send_ready(&mut composer);
+    let id = calls[0].params["staged"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(id, ids[0]);
+    deliver(&mut composer, two, &calls);
+    assert!(!composer.apply_receipt("composer.returned", &viewer, "obj_omp", &ids));
+    assert!(composer.apply_receipt("composer.submitted", &viewer, "obj_omp", &[id]));
+    assert!(composer.tokens().is_empty());
+}
+
+#[test]
+fn unfocused_snapshots_do_not_build_the_index_and_excerpts_are_bounded() {
+    let reply = json!({
+        "board": "brd_test", "root": "/repo", "revision": 1, "objects": [{
+            "id": "obj_note", "type": "note", "rev": 1, "z": 1,
+            "frame": {"x":0,"y":0,"w":200,"h":200},
+            "props": {"title": "long", "markdown": "é\n".repeat(100_000)}
+        }]
+    })
+    .to_string();
+    let scene = easl_desktop::Scene::from_snapshot(serde_json::from_str(&reply).unwrap());
+    let mut composer = Composer::at(CLOCK);
+    composer.sync_scene(&scene, None, None);
+    assert!(composer.items.is_empty());
+    composer.open();
+    composer.sync_scene(&scene, None, None);
+    assert_eq!(composer.items[0].excerpt.chars().count(), 160);
+    assert!(composer.items[0].excerpt.ends_with('…'));
+    assert!(!composer.items[0].excerpt.contains('\n'));
 }

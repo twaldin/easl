@@ -19,26 +19,26 @@ mod app_menu;
 mod browser_chrome;
 #[path = "shortcuts_config.rs"]
 mod shortcuts_config;
-#[path = "canvas_edit.rs"]
-mod canvas_edit;
 #[path = "browser_dialog.rs"]
 mod browser_dialog;
 #[path = "browser_tiles.rs"]
 mod browser_tiles;
 #[path = "browser_upload.rs"]
 mod browser_upload;
+#[path = "canvas_edit.rs"]
+mod canvas_edit;
 #[path = "changes_tiles.rs"]
 mod changes_tiles;
 #[path = "code_tiles.rs"]
 mod code_tiles;
+#[path = "composer.rs"]
+mod composer;
 #[path = "connect.rs"]
 mod connect;
 #[path = "find.rs"]
 mod find;
 #[path = "graph_tiles.rs"]
 mod graph_tiles;
-#[path = "composer.rs"]
-mod composer;
 #[path = "image_tiles.rs"]
 mod image_tiles;
 #[path = "inspector.rs"]
@@ -187,6 +187,16 @@ pub(crate) struct Viewer {
     /// release.
     #[cfg(target_os = "linux")]
     space_key: Option<u8>,
+    prior_input: PriorInput,
+}
+
+#[derive(Default)]
+enum PriorInput {
+    #[default]
+    None,
+    Terminal(String),
+    Browser(u64),
+    Ask(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -321,6 +331,7 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
             keys,
             #[cfg(target_os = "linux")]
             space_key: None,
+            prior_input: PriorInput::None,
         };
         viewer.refresh_shortcut_menu(cx);
         match launch.source {
@@ -1994,6 +2005,7 @@ impl Viewer {
         let Some(live) = &mut self.live else {
             return;
         };
+        live.set_viewer(self.composer.viewer());
         self.availability = Availability::Connecting;
         // Closes the last link's updates, which ends its worker; the next link waits for that.
         self.updates = None;
@@ -2009,7 +2021,12 @@ impl Viewer {
                 if this
                     .update_in(cx, |viewer, window, cx| {
                         if matches!(viewer.availability, Availability::Switching)
-                            && !matches!(&update, BoardUpdate::Selected(_) | BoardUpdate::Ended(_))
+                            && !matches!(
+                                &update,
+                                BoardUpdate::Selected(_)
+                                    | BoardUpdate::Ended(_)
+                                    | BoardUpdate::ComposerReceipts(_)
+                            )
                         {
                             return;
                         }
@@ -2080,6 +2097,21 @@ impl Viewer {
                                 }
                                 return;
                             }
+                            BoardUpdate::ComposerReceipts(receipts) => {
+                                let mut changed = false;
+                                for receipt in receipts {
+                                    changed |= viewer.composer.apply_receipt(
+                                        &receipt.event,
+                                        &receipt.viewer,
+                                        &receipt.terminal,
+                                        &receipt.ids,
+                                    );
+                                }
+                                if changed {
+                                    cx.notify();
+                                }
+                                return;
+                            }
                             BoardUpdate::Edited { epoch, result } => {
                                 let current = viewer
                                     .scene
@@ -2095,6 +2127,7 @@ impl Viewer {
                                 return;
                             }
                         };
+                        viewer.resume_prompts(cx);
                         viewer.sync_note_previews();
                         viewer.sync_browser_streams(window, cx);
                         cx.notify();
@@ -2211,8 +2244,9 @@ impl Viewer {
         if let Some(find) = &mut self.find {
             find.reindex(scene, found.as_deref());
         }
-        let selected = self.selection.single().map(str::to_owned);
-        self.composer.sync_scene(scene, selected.as_deref());
+        let selected = self.selection.single();
+        self.composer
+            .sync_scene(scene, selected, self.live.as_ref().map(Follower::link));
         if self
             .inspector
             .as_mut()
@@ -2418,9 +2452,81 @@ impl Viewer {
             return;
         }
         if let Some(ask) = Self::open_ask(&self.scene, ask_id) {
+            self.composer.close();
+            self.prior_input = PriorInput::None;
+            self.terminals.blur();
+            self.browsers.blur();
             self.answering.click_note(ask);
             self.reveal(ask_id);
         }
+    }
+
+    /// Composer is the input owner only when no higher dialog already has the keys and IME.
+    pub(super) fn composer_owns_input(&self) -> bool {
+        self.composer.focused()
+            && self.connection.sheet.is_none()
+            && self.editor.is_none()
+            && self.switcher.is_none()
+            && self.browsers.dialog().is_none()
+    }
+
+    fn capture_prior(&self) -> PriorInput {
+        if let Some(id) = self.terminals.typing() {
+            PriorInput::Terminal(id.to_owned())
+        } else if let Some(ticket) = self.browsers.typing_ticket(self.selection.single()) {
+            PriorInput::Browser(ticket)
+        } else if let Keys::Compose {
+            ask, typing: true, ..
+        } = self.answering.keys()
+        {
+            PriorInput::Ask(ask.clone())
+        } else {
+            PriorInput::None
+        }
+    }
+
+    pub(super) fn restore_prior(&mut self) {
+        match std::mem::take(&mut self.prior_input) {
+            PriorInput::Terminal(id)
+                if self
+                    .scene
+                    .as_ref()
+                    .and_then(|scene| scene.object(&id))
+                    .is_some_and(|object| object.kind == Kind::Terminal) =>
+            {
+                self.terminals.resume(id)
+            }
+            PriorInput::Browser(ticket) => {
+                self.browsers.resume_typing(ticket, self.selection.single())
+            }
+            PriorInput::Ask(id) if self.drawer_cursor.as_deref() == Some(&id) => {
+                if let Some(ask) = Self::open_ask(&self.scene, &id) {
+                    self.answering.click_note(ask);
+                }
+            }
+            _ => {}
+        }
+        self.latch_key();
+    }
+
+    /// One reconcile of parked receipts on this live connection. No timer while offline.
+    pub(super) fn resume_prompts(&mut self, cx: &mut Context<Self>) {
+        if self.host.is_none()
+            || !matches!(
+                self.availability,
+                Availability::Live | Availability::Closed | Availability::EmptyHost
+            )
+        {
+            return;
+        }
+        let Some((ticket, calls)) = self
+            .live
+            .as_ref()
+            .and_then(|live| self.composer.take_resume(live.link(), self.link))
+        else {
+            return;
+        };
+        self.pump_composer(ticket, calls, cx);
     }
 
     /// The Answer button: sends, or keeps an answer for a question that changed, as Enter does.
@@ -2557,18 +2663,41 @@ impl Viewer {
             && self.open_menu.is_none()
             && !self.browser_chrome.active()
             && self.connection.sheet.is_none()
+            && self.editor.is_none()
+            && self.switcher.is_none()
+            && self.find.is_none()
+            && composer::opens(&event.keystroke)
         {
-            if composer::opens(&event.keystroke) {
+            cx.stop_propagation();
+            if !held && !self.composer.focused() {
+                self.open_composer(window, cx);
+            }
+            return;
+        }
+        if self.composer_owns_input() {
+            let typed = typed_key(event);
+            let held = self.answering.held(&event.keystroke, held);
+            if (typed.modifiers.control != typed.modifiers.platform)
+                && !typed.modifiers.alt
+                && !typed.modifiers.shift
+                && !typed.modifiers.function
+                && typed.key == "r"
+                && (self.availability.retries()
+                    || self.live.as_ref().is_some_and(|live| self.composer.checking(live.link())))
+            {
                 cx.stop_propagation();
                 if !held {
-                    self.open_composer(window, cx);
+                    self.connect(window, cx);
+                    cx.notify();
                 }
-                return;
+            } else if held && (typed.key == "escape"
+                || (typed.key == "enter" && (typed.modifiers.control || typed.modifiers.platform)))
+            {
+                cx.stop_propagation();
+            } else {
+                self.composer_key(&typed, window, cx);
             }
-            if self.composer.focused() {
-                self.composer_key(&event.keystroke, window, cx);
-                return;
-            }
+            return;
         }
         let dialogs = self.dialogs();
         if self.shortcuts.is_open() {
@@ -2940,7 +3069,14 @@ impl Viewer {
             self.space_down = true;
             return;
         }
-        if key == RETRY_KEY && !repeats && self.availability.retries() {
+        if key == RETRY_KEY
+            && !repeats
+            && (self.availability.retries()
+                || self
+                    .live
+                    .as_ref()
+                    .is_some_and(|live| self.composer.checking(live.link())))
+        {
             self.connect(window, cx);
             cx.notify();
             return;
@@ -3996,10 +4132,13 @@ impl Render for Viewer {
             .text_color(rgb(status_color))
             .child(status);
         let asks = self.open_asks().len();
-        if self.drawer {
+        let drawer_width = if self.drawer {
             let width = drawer_width(window.viewport_size().width.into());
             board = board.child(self.needs_you(width, cx));
-        }
+            width as f32
+        } else {
+            0.
+        };
         if self.live.is_some() {
             status = div()
                 .flex()
@@ -4071,6 +4210,7 @@ impl Render for Viewer {
                 viewer.keyboard.focus(window, cx);
                 if viewer.composer.focused() {
                     viewer.composer.close();
+                    viewer.prior_input = PriorInput::None;
                 }
                 let position = xy(event.position);
                 if !viewer.viewport(window).contains(position) {
@@ -4094,67 +4234,69 @@ impl Render for Viewer {
                     viewer.zoom_by(1. + f64::from(event.delta), anchor, cx);
                 }
             }))
-            .on_scroll(cx.listener(|viewer, event: &gpui::ScrollEvent, window, cx| {
-                if event.touch_phase != gpui::TouchPhase::Cancelled
-                    && (viewer.dialogs().into_iter().any(|open| open)
-                        || viewer.drag.as_ref().is_some_and(Drag::canvas))
-                {
-                    return;
-                }
-                let viewport = viewer.viewport(window);
-                let zooming = event.modifiers.secondary(cx);
-                if viewer.content_scroll(event, zooming, viewport, cx) {
-                    cx.stop_propagation();
-                    return;
-                }
-                if event.touch_phase == gpui::TouchPhase::Cancelled {
-                    viewer.zoom_scroll = 0.;
-                    return;
-                }
-                let anchor = xy(event.position);
-                let delta = xy(event.delta.pixel_delta(px(16.)));
-                if !zooming {
-                    viewer.zoom_scroll = 0.;
-                    if delta != [0., 0.] {
-                        viewer.camera.pan(delta);
-                        cx.notify();
+            .on_scroll(
+                cx.listener(|viewer, event: &gpui::ScrollEvent, window, cx| {
+                    if event.touch_phase != gpui::TouchPhase::Cancelled
+                        && (viewer.dialogs().into_iter().any(|open| open)
+                            || viewer.drag.as_ref().is_some_and(Drag::canvas))
+                    {
+                        return;
                     }
-                    return;
-                }
-                if viewer.camera.expanded_zoom() {
-                    viewer.zoom_by(f64::exp2(delta[1] / 96.), anchor, cx);
-                    return;
-                }
-                use gpui::TouchPhase::*;
-                match event.touch_phase {
-                    Started => viewer.zoom_scroll = 0.,
-                    Cancelled | Ended => {
+                    let viewport = viewer.viewport(window);
+                    let zooming = event.modifiers.secondary(cx);
+                    if viewer.content_scroll(event, zooming, viewport, cx) {
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if event.touch_phase == gpui::TouchPhase::Cancelled {
                         viewer.zoom_scroll = 0.;
                         return;
                     }
-                    Moved => {}
-                }
-                viewer.zoom_scroll += delta[1];
-                if viewer.zoom_scroll.abs() < ZOOM_SCROLL_STEP {
-                    return;
-                }
-                let current = viewer.camera.zoom();
-                let presets = Camera::ZOOM_PRESETS;
-                let next = if viewer.zoom_scroll > 0. {
-                    if current < presets[0] {
-                        Some((current * 2.).min(presets[0]))
-                    } else {
-                        presets.into_iter().find(|zoom| *zoom > current)
+                    let anchor = xy(event.position);
+                    let delta = xy(event.delta.pixel_delta(px(16.)));
+                    if !zooming {
+                        viewer.zoom_scroll = 0.;
+                        if delta != [0., 0.] {
+                            viewer.camera.pan(delta);
+                            cx.notify();
+                        }
+                        return;
                     }
-                } else {
-                    presets.into_iter().rev().find(|zoom| *zoom < current)
-                };
-                viewer.zoom_scroll %= ZOOM_SCROLL_STEP;
-                if let Some(next) = next {
-                    viewer.camera.zoom_to(next, anchor);
-                    cx.notify();
-                }
-            }))
+                    if viewer.camera.expanded_zoom() {
+                        viewer.zoom_by(f64::exp2(delta[1] / 96.), anchor, cx);
+                        return;
+                    }
+                    use gpui::TouchPhase::*;
+                    match event.touch_phase {
+                        Started => viewer.zoom_scroll = 0.,
+                        Cancelled | Ended => {
+                            viewer.zoom_scroll = 0.;
+                            return;
+                        }
+                        Moved => {}
+                    }
+                    viewer.zoom_scroll += delta[1];
+                    if viewer.zoom_scroll.abs() < ZOOM_SCROLL_STEP {
+                        return;
+                    }
+                    let current = viewer.camera.zoom();
+                    let presets = Camera::ZOOM_PRESETS;
+                    let next = if viewer.zoom_scroll > 0. {
+                        if current < presets[0] {
+                            Some((current * 2.).min(presets[0]))
+                        } else {
+                            presets.into_iter().find(|zoom| *zoom > current)
+                        }
+                    } else {
+                        presets.into_iter().rev().find(|zoom| *zoom < current)
+                    };
+                    viewer.zoom_scroll %= ZOOM_SCROLL_STEP;
+                    if let Some(next) = next {
+                        viewer.camera.zoom_to(next, anchor);
+                        cx.notify();
+                    }
+                }),
+            )
             .child(board)
             .child(
                 div()
@@ -4217,7 +4359,7 @@ impl Render for Viewer {
                                 })),
                     ),
             )
-            .children(self.scene.is_some().then(|| self.composer.render(cx)))
+            .children(self.scene.is_some().then(|| self.composer.render(drawer_width, cx)))
             .children(self.inspector.as_ref().map(|inspector| inspector.render(self.selection.len(), self.can_answer(), f32::from(window.viewport_size().width), cx)))
             .children(self.find.as_ref().zip(self.scene.as_ref()).map(|(find, scene)| find.render(scene, cx)))
             .children(self.switcher.as_ref().map(|switcher| switcher.render(self.active_board(), cx)))
@@ -4239,6 +4381,51 @@ mod tests {
 
     use easl_desktop::BoardSnapshot;
     use serde_json::json;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_ask_reclaims_text_from_the_composer_on_click_or_escape() {
+        use gpui::EntityInputHandler as _;
+
+        gpui_platform::headless().run(|cx| {
+            let window = cx.open_window(gpui::WindowOptions::default(), |window, cx| {
+                open(
+                    Launch { source: Source::Reply(Default::default()), board: Some("brd_ask".into()), no_recent: true },
+                    window, cx,
+                )
+            }).unwrap();
+            window.update(cx, |viewer, window, cx| {
+                let snapshot = json!({
+                    "board":"brd_ask", "root":"/fixture", "revision":1,
+                    "objects":[{"id":"obj_ask", "type":"question", "rev":1, "z":0,
+                        "frame":{"x":0,"y":0,"w":320,"h":180},
+                        "props":{"status":"open","question":"What now?"}}]
+                });
+                viewer.scene = Some(Scene::from_snapshot(
+                    serde_json::from_str(&snapshot.to_string()).unwrap()
+                ));
+                let (answers, _requests) = easl_desktop::answer_channel();
+                viewer.answers = Some(answers);
+                viewer.drawer = true;
+                viewer.drawer_cursor = Some("obj_ask".into());
+                viewer.click_note("obj_ask");
+                viewer.replace_text_in_range(None, "ask", window, cx);
+
+                viewer.focus_composer(window, cx);
+                viewer.replace_text_in_range(None, "prompt", window, cx);
+                viewer.composer_key(&gpui::Keystroke::parse("escape").unwrap(), window, cx);
+                viewer.replace_text_in_range(None, " again", window, cx);
+                assert_eq!(viewer.answering.typing_note().unwrap().text(), "ask again");
+
+                viewer.focus_composer(window, cx);
+                viewer.click_note("obj_ask");
+                viewer.replace_text_in_range(None, " now", window, cx);
+                assert_eq!(viewer.answering.typing_note().unwrap().text(), "ask again now");
+                assert_eq!(viewer.composer.text(), "prompt");
+            }).unwrap();
+            cx.spawn(async |cx| cx.update(|cx| cx.quit())).detach();
+        });
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -4986,6 +5173,7 @@ mod tests {
             opening: Some("opening".into()),
             merged: vec![],
             terminal_home: None,
+            composer_receipts: Vec::new(),
             objects: vec![],
         }));
         let key = gpui::Keystroke::parse("r").unwrap();
@@ -5055,6 +5243,7 @@ mod tests {
             opening: None,
             merged: vec![],
             terminal_home: None,
+            composer_receipts: Vec::new(),
             objects: vec![],
         });
         for (state, text) in [

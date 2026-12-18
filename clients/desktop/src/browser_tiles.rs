@@ -515,7 +515,7 @@ impl Browsers {
         }
     }
 
-    fn typing_ticket(&self, single: Option<&str>) -> Option<u64> {
+    pub(super) fn typing_ticket(&self, single: Option<&str>) -> Option<u64> {
         let ticket = self.typing?;
         (self.active(ticket).map(|job| job.id.as_str()) == single && single.is_some())
             .then_some(ticket)
@@ -523,6 +523,13 @@ impl Browsers {
 
     pub(super) fn typing(&self, single: Option<&str>) -> bool {
         self.typing_ticket(single).is_some()
+    }
+
+    pub(super) fn resume_typing(&mut self, ticket: u64, single: Option<&str>) {
+        if single.is_some() && self.active(ticket).map(|job| job.id.as_str()) == single {
+            self.typing = Some(ticket);
+            self.send(ticket, json!({"kind":"focus", "on":true}));
+        }
     }
 
     fn release_page_drag(&mut self) {

@@ -1108,7 +1108,7 @@ impl Viewer {
             Some((editor.active(), &editor.composition))
         } else if let Some(switcher) = &self.switcher {
             Some((switcher.filter(), switcher.composition()))
-        } else if self.composer.focused() {
+        } else if self.composer_owns_input() {
             Some((self.composer.input(), self.composer.composition()))
         } else if let Some(find) = &self.find {
             Some((find.query(), find.composition()))
@@ -1133,7 +1133,7 @@ impl Viewer {
             dialog.prompt_mut().is_some_and(|prompt| prompt.uncompose(accept))
         } else if let Some(sheet) = &mut self.connection.sheet {
             sheet.uncompose(accept)
-        } else if self.composer.focused() {
+        } else if self.composer_owns_input() {
             self.composer.uncompose(accept)
         } else if self.switcher.is_some() {
             self.switcher_uncompose(accept)
@@ -1156,7 +1156,7 @@ impl EntityInputHandler for Viewer {
             dialog.prompt().is_some()
         } else if let Some(sheet) = &self.connection.sheet {
             sheet.input().is_some()
-        } else if self.composer.focused() {
+        } else if self.composer_owns_input() {
             true
         } else if let Some(editor) = &self.editor {
             editor.whole && !self.edits.saving()
@@ -1253,7 +1253,7 @@ impl EntityInputHandler for Viewer {
             dialog.prompt_mut().is_some_and(|prompt| {
                 if text_input::chorded(modifiers) { prompt.uncompose(false) } else { prompt.commit(range, text) }
             })
-        } else if self.composer.focused() {
+        } else if self.composer_owns_input() {
             if text_input::chorded(modifiers) {
                 self.composer.uncompose(false)
             } else {
@@ -1293,8 +1293,10 @@ impl EntityInputHandler for Viewer {
         cx: &mut Context<Self>,
     ) {
         let changed = if let Some(dialog) = self.browsers.dialog_mut() {
-            dialog.prompt_mut().is_some_and(|prompt| prompt.mark(range, text, selected))
-        } else if self.composer.focused() {
+            dialog
+                .prompt_mut()
+                .is_some_and(|prompt| prompt.mark(range, text, selected))
+        } else if self.composer_owns_input() {
             self.composer.compose(range, text, selected)
         } else if let Some(editor) = self.editor.as_mut() {
             !self.edits.saving() && editor.whole && editor.mark(range, text, selected)

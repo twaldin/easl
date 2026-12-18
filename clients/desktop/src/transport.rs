@@ -37,7 +37,7 @@ pub use preview::{
 mod relay;
 #[cfg(unix)]
 pub use live::probe_local_socket;
-pub use live::{Follower, Host, follow_board};
+pub use live::{Follower, Host, PromptLink, follow_board, spawn_prompt};
 #[cfg(feature = "viewer")]
 pub use live::{BrowserCommand, browser_call};
 pub use relay::Relay;
@@ -45,7 +45,7 @@ pub use relay::Relay;
 pub use relay::{LinuxProcessGroup, RunningRelay as LinuxSshProbe, spawn_group_leader};
 
 /// How the viewer reaches the host's API.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Link {
     /// The host's own private socket.
     #[cfg(unix)]
@@ -210,6 +210,18 @@ pub enum BoardUpdate {
     },
     /// The link failed. A [`Follower`] link's last update.
     Ended(TransportError),
+    /// IDs-only composer outcomes for this viewer. Applied even while the board is closed.
+    ComposerReceipts(Vec<ComposerReceipt>),
+}
+
+/// An IDs-only `composer.submitted` or `composer.returned` outcome.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct ComposerReceipt {
+    #[serde(default)]
+    pub event: String,
+    pub viewer: String,
+    pub terminal: String,
+    pub ids: Vec<String>,
 }
 
 #[derive(Debug)]

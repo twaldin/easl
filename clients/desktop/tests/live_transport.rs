@@ -92,6 +92,8 @@ impl Peer {
                 "board.opened",
                 #[cfg(feature = "viewer")]
                 "client.changed",
+                "composer.returned",
+                "composer.submitted",
                 "object.created",
                 "object.deleted",
                 "object.updated",
@@ -657,6 +659,125 @@ fn pick(option: &str) -> Answer {
         note: None,
         epoch: 0,
     }
+}
+
+#[test]
+fn a_lost_prompt_reply_does_not_block_answers_and_a_fresh_link_checks_the_receipt() {
+    let (_dir, path, listener) = listen();
+    within_deadline(async {
+        let (mut board, updates, answers, worker) = follow_answering(&listener, &path).await;
+        load_ask(&mut board, &updates).await;
+        let link = Link::Socket(path.clone());
+        let params = json!({"target":"obj_term", "text":"once", "composer":true,
+            "submission":{"id":"sub_once","epoch":"live","createdAt":"2026-01-01T00:00:00Z"}});
+        let (prompt, task) = easl_desktop::spawn_prompt(link.clone());
+        let first_worker = smol::spawn(task);
+        let original = params.clone();
+        let send = smol::spawn(async move {
+            prompt
+                .call(
+                    "send".into(),
+                    "agent.prompt".into(),
+                    original,
+                    Duration::from_secs(2),
+                )
+                .await
+        });
+        let mut peer = Peer(BufReader::new(listener.accept().await.unwrap().0));
+        assert_eq!(peer.read().await["params"], params);
+
+        let answer = smol::spawn(async move { answers.submit(pick("later")).await });
+        board.expect_answer().await;
+        board.answered("obj_a", 4).await;
+        assert_eq!(answer.await.unwrap().rev, 4);
+        board.expect_get().await;
+        board.snapshot(BOARD, 6, false).await;
+        assert_eq!(next_scene(&updates).await.revision, 6);
+
+        // The host has executed the prompt but the reply never reached the client.
+        drop(peer);
+        assert!(matches!(send.await, Err(TransportError::Unconfirmed)));
+        first_worker.await;
+        let (prompt, task) = easl_desktop::spawn_prompt(link);
+        let fresh_worker = smol::spawn(task);
+        let mut query = params.clone();
+        query["reconcile"] = json!(true);
+        let check = smol::spawn(async move {
+            prompt
+                .call(
+                    "check".into(),
+                    "agent.prompt".into(),
+                    query,
+                    Duration::from_secs(2),
+                )
+                .await
+        });
+        let mut fresh = Peer(BufReader::new(listener.accept().await.unwrap().0));
+        let mut received = fresh.read().await;
+        assert_eq!(received["method"], "agent.prompt");
+        assert_eq!(
+            received["params"]
+                .as_object_mut()
+                .unwrap()
+                .remove("reconcile"),
+            Some(json!(true))
+        );
+        assert_eq!(received["params"], params);
+        fresh
+            .send(json!({"id":"check","ok":true,"result":{"delivery":"typed"}}))
+            .await;
+        assert_eq!(check.await.unwrap()["delivery"], "typed");
+        fresh_worker.await;
+        drop(updates);
+        worker.await.unwrap();
+    });
+}
+
+#[cfg(feature = "viewer")]
+#[test]
+fn a_window_recovers_its_snapshotted_chips_and_hears_live_outcomes_from_other_boards() {
+    let (_dir, path, listener) = listen();
+    within_deadline(async {
+        let mut follower = Follower::new(Link::Socket(path));
+        follower.set_viewer("vw_origin");
+        let (mut peer, updates, _, _, worker) = connect(
+            &mut follower,
+            &listener,
+            BoardTarget::Explicit(BOARD.into()),
+        )
+        .await;
+        peer.subscribe_host().await;
+        let get = peer.read().await;
+        assert_eq!(get["method"], "board.get");
+        assert_eq!(
+            get["params"],
+            json!({"board": BOARD, "viewer": "vw_origin"})
+        );
+        let receipt = json!({
+            "event":"composer.returned","viewer":"vw_origin","terminal":"obj_term","ids":["men_first"]
+        });
+        peer.send(json!({"id": GET_ID, "ok": true, "result": {
+            "board":BOARD,"root":"/fixture","revision":1,"objects":[],"composerReceipts":[receipt]
+        }}))
+        .await;
+        next_scene(&updates).await;
+        assert!(
+            matches!(updates.recv().await.unwrap(), BoardUpdate::ComposerReceipts(outcomes)
+            if outcomes[0].ids == ["men_first"])
+        );
+        peer.send(json!({"event":"composer.submitted","board":OTHER,
+            "data":{"viewer":"vw_other","terminal":"obj_term","ids":["men_ignore"]}}))
+            .await;
+        peer.send(json!({"event":"composer.submitted","board":OTHER,
+            "data":{"viewer":"vw_origin","terminal":"obj_term","ids":["men_second"]}}))
+            .await;
+        assert!(
+            matches!(updates.recv().await.unwrap(), BoardUpdate::ComposerReceipts(outcomes)
+            if outcomes[0].ids == ["men_second"] && outcomes[0].event == "composer.submitted")
+        );
+        drop(updates);
+        worker.await;
+    });
 }
 
 #[test]

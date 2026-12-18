@@ -53,7 +53,7 @@ const DRAIN_POLL: Duration = Duration::from_millis(10);
 /// The end of a relay's stderr kept for a diagnostic: room for ssh's last words, never a flood.
 const STDERR_TAIL: usize = 4096;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Relay {
     program: String,
     args: Vec<String>,

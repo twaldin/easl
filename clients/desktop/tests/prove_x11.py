@@ -1772,7 +1772,8 @@ def prove_live(box, display, viewer, easld, endpoint, daemon, manifest, receipt)
     proxy = box.scratch / "viewer.sock"
     stats = receipt["viewers"]["live"] = {}
     live = receipt["live"] = {"revisions": {"initial": manifest["revision"]}}
-    events = {"object.created", "object.updated", "object.deleted", "board.closed", "board.opened", "client.changed"}
+    events = {"object.created", "object.updated", "object.deleted", "board.closed", "board.opened", "client.changed",
+              "composer.returned", "composer.submitted"}
     x, width, height = 756, 156, 112
     original, intermediate, final, offline = 120, 250, 402, 294
 
@@ -2042,7 +2043,8 @@ def prove_live(box, display, viewer, easld, endpoint, daemon, manifest, receipt)
                 require(set(params) == {"events"} and len(params["events"]) == len(events) and
                         set(params["events"]) == events, "viewer did not subscribe to exactly the live board events")
             else:
-                require(params == {"board": board}, "board.get did not name only the exact board")
+                require(set(params) == {"board", "viewer"} and params["board"] == board
+                        and params["viewer"].startswith("vw_"), "board.get did not name the board and viewer")
             by_connection.setdefault(connection, []).append(method)
         require(by_connection == {1: ["events.subscribe"] + ["board.get"] * 8, 2: ["events.subscribe", "board.get"]} and
                 sum(kind == "connect" for _, kind, _ in records) == 2,
@@ -6339,7 +6341,8 @@ SWITCHER_FILLERS = 10
 # All that the viewer may send while it browses and switches boards, and the events of the whole host that its one
 # subscription asks for.
 SWITCHER_READS = {"events.subscribe", "board.list", "board.get"}
-SWITCHER_EVENTS = {"object.created", "object.updated", "object.deleted", "board.closed", "board.opened", "client.changed"}
+SWITCHER_EVENTS = {"object.created", "object.updated", "object.deleted", "board.closed", "board.opened", "client.changed",
+                   "composer.returned", "composer.submitted"}
 # Where `message` in src/viewer.rs draws the canvas's notice, such as the empty host's.
 NOTICE = (24, 24, 600, 116)
 
@@ -6444,7 +6447,8 @@ def switcher_reads(requests, boards):
         elif method == "board.list":
             require(not params, f"the viewer's board list carries parameters: {request}")
         else:
-            require(set(params) == {"board"} and params["board"] in boards, f"the viewer read another board: {request}")
+            require(set(params) == {"board", "viewer"} and params["board"] in boards
+                    and params["viewer"].startswith("vw_"), f"the viewer read another board: {request}")
 
 
 def listing(rows):
