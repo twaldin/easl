@@ -996,6 +996,24 @@ enum Picker {
     HiddenByPaste,
 }
 
+struct PastePicker {
+    range: Kept,
+    query: String,
+    highlight: PasteHighlight,
+}
+
+enum PasteHighlight {
+    Open(Option<String>),
+    Dismissed { deferred_refresh: bool },
+}
+
+impl PastePicker {
+    fn at_caret(&self, input: &TextInput) -> bool {
+        self.range.range.end == input.caret()
+            && input.text().get(self.range.range.clone()) == Some(self.query.as_str())
+    }
+}
+
 pub(super) struct Composer {
     input: TextInput,
     waiting: Waiting<Draft>,
@@ -1022,6 +1040,7 @@ pub(super) struct Composer {
     live: Option<Draft>,
     picker: Picker,
     picker_at: usize,
+    paste_picker: Option<PastePicker>,
     matches: Vec<usize>,
     cursor: usize,
     target_menu: bool,
@@ -1093,6 +1112,7 @@ impl Composer {
             live: None,
             picker: Picker::Closed,
             picker_at: 0,
+            paste_picker: None,
             matches: Vec::new(),
             cursor: 0,
             target_menu: false,
@@ -1204,7 +1224,7 @@ impl Composer {
     pub(super) fn close(&mut self) {
         self.focused = false;
         self.uncompose(false);
-        self.picker = Picker::Closed;
+        self.dismiss_picker();
         self.target_menu = false;
     }
 
@@ -1370,32 +1390,84 @@ impl Composer {
         answer: impl FnOnce(&mut Waiting<Draft>, &mut Draft, &mut [Kept]) -> Option<Heard>,
     ) -> bool {
         let before = (!self.deferred.is_empty()).then(|| self.input.clone());
-        let mut keep = self.composition.held();
-        let Some(heard) = self.edit_draft(|waiting, draft| answer(waiting, draft, keep.as_mut_slice()))
-        else {
+        let marked = self.composition.held();
+        let mut picker = self.paste_picker.take();
+        let start = usize::from(marked.is_none());
+        let end = 1 + usize::from(picker.is_some());
+        let empty = || Kept::new(0..0);
+        let mut keep = [
+            marked.unwrap_or_else(empty),
+            picker.as_mut().map_or_else(empty, |picker| std::mem::replace(&mut picker.range, empty())),
+        ];
+        let heard = self.edit_draft(|waiting, draft| answer(waiting, draft, &mut keep[start..end]));
+        let [marked, query] = keep;
+        if let Some(picker) = &mut picker {
+            picker.range = query;
+        }
+        let Some(heard) = heard else {
+            self.paste_picker = picker;
             return false;
         };
-        let moved = self.composition.moved(&self.input, keep);
+        let moved = self.composition.moved(&self.input, (start == 0).then_some(marked));
+        let settled = self.waiting.is_empty();
+        let restored_query = picker.as_ref().filter(|picker| picker.at_caret(&self.input));
         let restored = self.settle_edit();
+        let same_query = restored_query.is_some_and(|picker| {
+            let text = self.input.text();
+            let caret = self.input.caret();
+            mention_query(text, caret).is_some_and(|(at, _)| text[at..caret] == picker.query)
+        });
         let field_changed = match before {
             Some(input) => !input.same_field(&self.input),
             None => heard.field_changed || restored.field_changed,
         };
-        if field_changed && (!heard.paste_kept_text || self.picker != Picker::Closed || restored.field_changed) {
-            let absent = if self.picker == Picker::HiddenByPaste && !self.waiting.is_empty() {
+        let was_open = self.picker_open();
+        let mut refresh = field_changed
+            && (!heard.paste_kept_text || self.picker != Picker::Closed || restored.field_changed || same_query);
+        let mut keep_closed = false;
+        if let Some(PastePicker { highlight: PasteHighlight::Dismissed { deferred_refresh }, .. }) = &mut picker {
+            keep_closed = same_query || (!settled && !was_open);
+            if settled {
+                refresh |= *deferred_refresh;
+            } else if keep_closed && !same_query {
+                *deferred_refresh |= refresh;
+            }
+        }
+        if keep_closed {
+            self.picker = Picker::Closed;
+        } else if refresh {
+            let absent = if self.picker == Picker::HiddenByPaste && !settled {
                 Picker::HiddenByPaste
             } else {
                 Picker::Closed
             };
             self.sync_picker_or(absent);
-        } else if self.picker == Picker::HiddenByPaste && self.waiting.is_empty() {
+        } else if self.picker == Picker::HiddenByPaste && settled {
             self.picker = Picker::Closed;
+        }
+        let mut cursor_changed = false;
+        // A later reply can still change what an already answered paste replaced.
+        if !settled {
+            self.paste_picker = picker;
+        } else if let Some(picker) = picker
+            && self.picker_open()
+        {
+            let row = if same_query
+                && let PasteHighlight::Open(Some(id)) = picker.highlight
+            {
+                self.matches.iter().position(|&index| self.items[index].id == id)
+            } else {
+                None
+            };
+            let cursor = row.unwrap_or(0);
+            cursor_changed = self.cursor != cursor;
+            self.cursor = cursor;
         }
         if let Some(size) = heard.refused {
             self.notice = Some(format!("Paste too large ({size}). The draft was kept."));
             return true;
         }
-        heard.changed || moved || restored.redraw()
+        heard.changed || moved || restored.redraw() || cursor_changed || was_open != self.picker_open()
     }
 
     /// The prompt as the host matches it: each token is `[n]` in order, trimmed.
@@ -1429,7 +1501,7 @@ impl Composer {
                 return Pressed::Handled;
             }
             if self.picker != Picker::Closed {
-                self.picker = Picker::Closed;
+                self.dismiss_picker();
                 return Pressed::Handled;
             }
             if self.target_menu {
@@ -1506,7 +1578,31 @@ impl Composer {
             Some(Key::Paste) => {
                 self.composition.unmark();
                 let selected = !self.input.selection().is_empty();
-                let id = self.edit_draft(Waiting::paste);
+                let snapshot = if self.paste_picker.is_none()
+                    && let Some((at, _)) = mention_query(self.input.text(), self.input.caret())
+                {
+                    let range = at..self.input.caret();
+                    let query = self.input.text()[range.clone()].to_owned();
+                    let highlight = if self.picker_open() {
+                        PasteHighlight::Open(self.matches.get(self.cursor).map(|&index| self.items[index].id.clone()))
+                    } else {
+                        PasteHighlight::Dismissed { deferred_refresh: false }
+                    };
+                    Some((range, query, highlight))
+                } else {
+                    None
+                };
+                let (id, picker) = self.edit_draft(|waiting, draft| {
+                    let picker = snapshot.map(|(range, query, highlight)| PastePicker {
+                        range: waiting.keep(draft, range),
+                        query,
+                        highlight,
+                    });
+                    (waiting.paste(draft), picker)
+                });
+                if let Some(picker) = picker {
+                    self.paste_picker = Some(picker);
+                }
                 if selected && self.picker_open() {
                     self.sync_picker_or(Picker::HiddenByPaste);
                 }
@@ -1556,7 +1652,7 @@ impl Composer {
             self.notice = Some("Nothing to send.".into());
             return Err(());
         }
-        self.picker = Picker::Closed;
+        self.dismiss_picker();
         self.target_menu = false;
         let draft = self.take_draft();
         let draft = Saved {
@@ -1729,7 +1825,7 @@ impl Composer {
                                     viewer.focus_composer(window, cx);
                                 }
                                 viewer.composer.target_menu = !viewer.composer.target_menu;
-                                viewer.composer.picker = Picker::Closed;
+                                viewer.composer.dismiss_picker();
                                 cx.notify();
                             }
                         }),
@@ -1893,7 +1989,7 @@ impl Composer {
                         cx.listener(move |viewer, event: &gpui::MouseDownEvent, _, cx| {
                             cx.stop_propagation();
                             if event.click_count == 1 {
-                                viewer.composer.cursor = row;
+                                viewer.composer.point_picker_at(row);
                                 viewer.composer.stage_cursor();
                                 cx.notify();
                             }
@@ -2005,6 +2101,9 @@ impl Composer {
         } else if self.picker == Picker::HiddenByPaste && self.waiting.is_empty() {
             self.picker = Picker::Closed;
         }
+        if self.waiting.is_empty() {
+            self.paste_picker = None;
+        }
         field_changed || restored.redraw()
     }
 
@@ -2037,6 +2136,13 @@ impl Composer {
         self.sync_picker_or(Picker::Closed);
     }
 
+    fn dismiss_picker(&mut self) {
+        self.picker = Picker::Closed;
+        if let Some(picker) = &mut self.paste_picker {
+            picker.highlight = PasteHighlight::Dismissed { deferred_refresh: false };
+        }
+    }
+
     fn sync_picker_or(&mut self, absent: Picker) {
         let Some((at, query)) = mention_query(self.input.text(), self.input.caret()) else {
             self.picker = absent;
@@ -2051,7 +2157,7 @@ impl Composer {
             .iter()
             .enumerate()
             .filter_map(|(index, item)| {
-                let rank = rank_query(&item.title, &item.rest(), &query)?;
+                let rank = rank_query(&item.title, &item.rest(), query)?;
                 Some((rank, index, item.y, item.x))
             })
             .collect();
@@ -2078,7 +2184,7 @@ impl Composer {
             self.delete_query();
             self.remove_token(existing);
             self.settle_edit();
-            self.picker = Picker::Closed;
+            self.dismiss_picker();
             return;
         }
         let staged = Staged {
@@ -2100,7 +2206,7 @@ impl Composer {
             waiting.insert_paste(draft, Insert::Chip(Box::new(staged)), EditIntent::PickerReplace)
         });
         self.settle_edit();
-        self.picker = Picker::Closed;
+        self.dismiss_picker();
     }
 
     fn delete_query(&mut self) {
@@ -2611,7 +2717,8 @@ impl Composer {
         }
         self.recall = None;
         self.live = None;
-        self.picker = Picker::Closed;
+        self.dismiss_picker();
+        self.paste_picker = None;
     }
 
     pub(super) fn viewer(&self) -> &str {
@@ -2732,11 +2839,21 @@ impl Composer {
         if count == 0 {
             return;
         }
-        self.cursor = if previous {
+        let row = if previous {
             (self.cursor + count - 1) % count
         } else {
             (self.cursor + 1) % count
         };
+        self.point_picker_at(row);
+    }
+
+    fn point_picker_at(&mut self, row: usize) {
+        self.cursor = row;
+        if let Some(picker) = &mut self.paste_picker
+            && picker.at_caret(&self.input)
+        {
+            picker.highlight = PasteHighlight::Open(self.matches.get(row).map(|&index| self.items[index].id.clone()));
+        }
     }
 
     fn step_menu(&mut self, previous: bool) {
@@ -2803,7 +2920,7 @@ fn choose_targets(
     Vec::new()
 }
 
-fn mention_query(text: &str, caret: usize) -> Option<(usize, String)> {
+fn mention_query(text: &str, caret: usize) -> Option<(usize, &str)> {
     let head = &text[..caret];
     let at = head.rfind('@')?;
     if at > 0 {
@@ -2816,7 +2933,7 @@ fn mention_query(text: &str, caret: usize) -> Option<(usize, String)> {
     if query.chars().any(char::is_whitespace) || query.contains(MARK) {
         return None;
     }
-    Some((at, query.to_owned()))
+    Some((at, query))
 }
 
 fn mark_offset(text: &str, index: usize) -> Option<usize> {

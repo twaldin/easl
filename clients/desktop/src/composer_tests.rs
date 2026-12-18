@@ -3587,6 +3587,12 @@ mod r17_checks {
         text
     }
 
+    fn cut(c: &mut Composer, expected: &str) {
+        let Pressed::Cut(text, id) = c.press(&key("ctrl-x")) else { panic!("expected cut") };
+        assert_eq!(text, expected);
+        c.finish_clipboard(|w, d, keep| w.came(d, id, None, keep));
+    }
+
     fn stage(c: &mut Composer, queries: &[&str]) {
         for query in queries {
             c.commit_text(None, query);
@@ -3615,9 +3621,7 @@ mod r17_checks {
                     c.press(&key("right"));
                 }
                 c.press(&key("shift-right"));
-                let Pressed::Cut(text, id) = c.press(&key("ctrl-x")) else { panic!("expected cut") };
-                assert_eq!(text, "a");
-                c.finish_clipboard(|w, d, keep| w.came(d, id, None, keep));
+                cut(&mut c, "a");
                 if delayed {
                     c.paste_landed(first, Some(Pasted::new(copied)));
                 }
@@ -3661,11 +3665,7 @@ mod r17_checks {
                     _ => { c.press(&key("shift-left")); }
                 }
                 match edit {
-                    "cut" => {
-                        let Pressed::Cut(text, id) = c.press(&key("ctrl-x")) else { panic!("expected cut") };
-                        assert_eq!(text, "é");
-                        c.finish_clipboard(|w, d, keep| w.came(d, id, None, keep));
-                    }
+                    "cut" => cut(&mut c, "é"),
                     "type" => { c.commit_text(None, "X"); }
                     "commit" => {
                         let start = c.text()[..c.input.selection().start].encode_utf16().count();
@@ -3682,6 +3682,95 @@ mod r17_checks {
                 assert!(calls[0].params.get("staged").is_none());
             }
         }
+    }
+
+    #[test]
+    fn cut_keeps_identically_pasted_chips_removed_when_an_older_paste_lands() {
+        for queries in [&["@au"][..], &["@au", "@src"][..]] {
+            let mut c = ready();
+            stage(&mut c, queries);
+            c.press(&key("home"));
+            let older = paste(&mut c);
+            let copied = copy_all(&mut c);
+            assert_eq!(copied, "\u{fffc}".repeat(queries.len()));
+            let same = paste(&mut c);
+            c.paste_landed(same, Some(Pasted::new(copied.clone())));
+            c.press(&key("ctrl-a"));
+            cut(&mut c, &copied);
+            assert_eq!(c.text(), "");
+
+            c.paste_landed(older, Some(Pasted::new("X".into())));
+            let (_, calls) = send_ready(&mut c);
+            assert_eq!(calls[0].params["text"], "X", "{queries:?}");
+            assert!(calls[0].params.get("staged").is_none());
+        }
+    }
+
+    #[test]
+    fn cutting_chips_and_utf8_after_an_identical_paste_leaves_the_uncut_suffix() {
+        let mut c = ready();
+        stage(&mut c, &["@au"]);
+        c.commit_text(None, "界 ");
+        stage(&mut c, &["@src"]);
+        c.commit_text(None, "é🦀");
+        c.press(&key("home"));
+        let older = paste(&mut c);
+        let copied = copy_all(&mut c);
+        let same = paste(&mut c);
+        c.paste_landed(same, Some(Pasted::new(copied)));
+        c.press(&key("left"));
+        c.press(&key("shift-home"));
+        cut(&mut c, "\u{fffc}界 \u{fffc}é");
+        assert_eq!(c.text(), "🦀");
+
+        c.paste_landed(older, Some(Pasted::new("X".into())));
+        let (_, calls) = send_ready(&mut c);
+        assert_eq!(calls[0].params["text"], "🦀");
+        assert!(calls[0].params.get("staged").is_none());
+    }
+
+    #[test]
+    fn cut_still_takes_the_pasted_byte_when_replay_makes_the_paste_identical() {
+        let mut c = ready();
+        c.commit_text(None, "b!");
+        c.press(&key("home"));
+        let older = paste(&mut c);
+        // Select the prefix, not the whole field: a full replacement can cancel the older paste.
+        for k in ["end", "left", "shift-home"] {
+            c.press(&key(k));
+        }
+        let newer = paste(&mut c);
+        c.paste_landed(newer, Some(Pasted::new("ab".into())));
+        assert_eq!(c.text(), "ab!");
+        c.press(&key("home"));
+        c.press(&key("shift-right"));
+        cut(&mut c, "a");
+
+        c.paste_landed(older, Some(Pasted::new("a".into())));
+        let (_, calls) = send_ready(&mut c);
+        assert_eq!(calls[0].params["text"], "b!");
+        assert!(calls[0].params.get("staged").is_none());
+    }
+
+    #[test]
+    fn a_no_op_platform_commit_anchors_to_the_same_chip_after_an_earlier_paste() {
+        let mut c = ready();
+        stage(&mut c, &["@au"]);
+        c.commit_text(None, "🦀 ");
+        stage(&mut c, &["@src"]);
+        c.press(&key("home"));
+        let older = paste(&mut c);
+        // This explicit UTF-16 range names the code chip, not the current selection at Home.
+        c.commit_text(Some(4..5), "\u{fffc}");
+        c.press(&key("shift-left"));
+        cut(&mut c, "\u{fffc}");
+
+        c.paste_landed(older, Some(Pasted::new("X".into())));
+        let (_, calls) = send_ready(&mut c);
+        assert_eq!(calls[0].params["text"], "X[1]🦀");
+        let staged = calls[0].params["staged"].as_array().unwrap();
+        assert_eq!(staged.len(), 1);
+        assert_eq!(staged[0]["target"]["object"], "obj_note");
     }
 
     #[test]
@@ -3726,6 +3815,137 @@ mod r17_checks {
                 let (_, calls) = send_ready(&mut c);
                 assert_eq!(calls[0].params["text"], "@au");
                 assert!(calls[0].params.get("staged").is_none());
+            }
+        }
+    }
+
+    fn highlight_code_in_trailing_mention(c: &mut Composer) {
+        for k in ["end", "left", "left", "shift-right", "shift-right"] {
+            c.press(&key(k));
+        }
+        assert_eq!(c.input().selected(), " @");
+        c.press(&key("down"));
+        assert_eq!(match_id(c, c.matches()[c.cursor]), "obj_code");
+    }
+
+    #[test]
+    fn an_unchanged_trailing_mention_keeps_its_highlight_unless_dismissed() {
+        for answer in [Some(" @"), Some(""), None] {
+            for escape in [None, Some("before"), Some("during"), Some("after")] {
+                let mut c = ready();
+                c.commit_text(None, "@au @");
+                highlight_code_in_trailing_mention(&mut c);
+                if escape == Some("before") {
+                    c.press(&key("escape"));
+                }
+                let id = paste(&mut c);
+                if escape == Some("during") {
+                    c.press(&key("escape"));
+                }
+                c.paste_landed(id, answer.map(|text| Pasted::new(text.into())));
+                if escape == Some("after") {
+                    c.press(&key("escape"));
+                }
+                assert_eq!(c.text(), "@au @");
+                assert_eq!(c.picker_open(), escape.is_none(), "{answer:?}, Escape {escape:?}");
+                c.press(&key("end"));
+                c.press(&key("enter"));
+                let (_, calls) = send_ready(&mut c);
+                if escape.is_none() {
+                    assert_eq!(calls[0].params["text"], "@au [1]");
+                    assert_eq!(calls[0].params["staged"][0]["target"]["object"], "obj_code");
+                } else {
+                    assert_eq!(calls[0].params["text"], "@au @");
+                    assert!(calls[0].params.get("staged").is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_paste_that_changes_the_query_selects_the_first_new_match() {
+        for dismissed in [false, true] {
+            let mut c = ready();
+            c.commit_text(None, "@au @");
+            let older = dismissed.then(|| {
+                c.press(&key("home"));
+                paste(&mut c)
+            });
+            highlight_code_in_trailing_mention(&mut c);
+            let id = paste(&mut c);
+            if dismissed {
+                assert!(matches!(c.press(&key("escape")), Pressed::Handled));
+            }
+            c.paste_landed(id, Some(Pasted::new(" @a".into())));
+            if let Some(older) = older {
+                assert!(!c.picker_open());
+                c.paste_landed(older, None);
+            }
+            c.press(&key("enter"));
+            let (_, calls) = send_ready(&mut c);
+            assert_eq!(calls[0].params["text"], "@au [1]");
+            assert_eq!(calls[0].params["staged"][0]["target"]["object"], "obj_note");
+        }
+    }
+
+    #[test]
+    fn overlapping_pastes_preserve_the_original_highlight_in_either_reply_order() {
+        for newer_first in [false, true] {
+            let mut c = ready();
+            c.commit_text(None, "@au @");
+            highlight_code_in_trailing_mention(&mut c);
+            let older = paste(&mut c);
+            c.press(&key("ctrl-a"));
+            let newer = paste(&mut c);
+            if newer_first {
+                c.paste_landed(newer, None);
+            }
+            c.paste_landed(older, Some(Pasted::new(" @".into())));
+            if !newer_first {
+                c.paste_landed(newer, None);
+            }
+            assert_eq!(c.text(), "@au @");
+            c.press(&key("enter"));
+            let (_, calls) = send_ready(&mut c);
+            assert_eq!(calls[0].params["text"], "@au [1]", "newer reply first: {newer_first}");
+            assert_eq!(calls[0].params["staged"][0]["target"]["object"], "obj_code");
+        }
+    }
+
+    #[test]
+    fn an_earlier_paste_can_shift_the_query_without_overriding_the_highlight_or_escape() {
+        for newer_first in [false, true] {
+            for dismissed in [false, true] {
+                let mut c = ready();
+                c.commit_text(None, "@au @");
+                c.press(&key("home"));
+                let older = paste(&mut c);
+                highlight_code_in_trailing_mention(&mut c);
+                let newer = paste(&mut c);
+                if dismissed {
+                    assert!(matches!(c.press(&key("escape")), Pressed::Handled));
+                }
+
+                let mut replies = [(older, "lead "), (newer, " @")];
+                if newer_first {
+                    replies.reverse();
+                }
+                for (id, text) in replies {
+                    c.paste_landed(id, Some(Pasted::new(text.into())));
+                    if dismissed {
+                        assert!(!c.picker_open(), "newer reply first: {newer_first}");
+                    }
+                }
+                assert_eq!(c.text(), "lead @au @");
+                c.press(&key("enter"));
+                let (_, calls) = send_ready(&mut c);
+                if dismissed {
+                    assert_eq!(calls[0].params["text"], "lead @au @");
+                    assert!(calls[0].params.get("staged").is_none());
+                } else {
+                    assert_eq!(calls[0].params["text"], "lead @au [1]");
+                    assert_eq!(calls[0].params["staged"][0]["target"]["object"], "obj_code");
+                }
             }
         }
     }

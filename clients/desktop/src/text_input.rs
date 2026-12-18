@@ -17,6 +17,7 @@ use gpui::{
 };
 use std::{
     borrow::Cow,
+    collections::HashMap,
     ops::Range,
     sync::atomic::{self, AtomicU64},
 };
@@ -597,13 +598,13 @@ struct Log<D: Doc> {
     /// The field as it was before every step that it keeps.
     base: D,
     /// The tag of each byte of `base`'s text: see [`Self::tags`].
-    base_tags: Vec<u64>,
+    base_tags: Tags,
     steps: Vec<Step<D::Paste>>,
     /// The tag of each byte of the field's text as it shows now, which tells where it came from: a
     /// byte of the base's text, or one that a step brought, by its number, `seq`, and where in
     /// what it brought, each in 32 bits. Typing over a place that the platform names, and a taken
     /// Cut, go by tags, as places move when the steps before them come out otherwise.
-    tags: Vec<u64>,
+    tags: Tags,
     /// How many bytes what waits may bring back, which the field shows room for: what a paste that
     /// waits replaces, and the text of a Cut that waits.
     reserved: usize,
@@ -656,7 +657,7 @@ enum Op<P> {
     /// clipboard took it, once it says.
     Cut {
         id: u64,
-        took: Vec<u64>,
+        took: Tags,
         taken: Option<bool>,
     },
 }
@@ -769,6 +770,64 @@ fn whole([anchor, caret]: [Pin; 2]) -> bool {
     (anchor.start && caret.end) || (anchor.end && caret.start)
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Tags {
+    bytes: Vec<u64>,
+    // An unchanged replacement keeps the byte's identity. Its source offset is a fallback
+    // for anchors if replay turns the same step into a real replacement, or vice versa.
+    sources: Vec<(u64, u64)>,
+}
+
+impl Tags {
+    fn capture(&mut self, live: &Self, range: Range<usize>, place: Option<Place>) {
+        self.bytes.extend_from_slice(&live.bytes[range]);
+        self.bytes.sort_unstable();
+        self.sources.extend(live.sources.iter().copied().filter(|(id, _)| {
+            self.bytes.binary_search(id).is_ok()
+                || place.is_some_and(|at| at.after == Some(*id) || at.before == Some(*id))
+        }));
+        self.sources.sort_unstable();
+        self.sources.dedup();
+    }
+
+    fn locate(&self, id: u64, find: impl Fn(u64) -> Option<usize>) -> Option<usize> {
+        find(id).or_else(|| {
+            let end = self.sources.partition_point(|&(byte, _)| byte <= id);
+            self.sources[..end].iter().rev().take_while(|&&(byte, _)| byte == id)
+                .find_map(|&(_, source)| find(source))
+        })
+    }
+
+    fn position(&self, id: u64) -> Option<usize> {
+        let id = self.sources.iter().find(|&&(_, source)| source == id)
+            .map_or(id, |&(byte, _)| byte);
+        self.bytes.iter().position(|&byte| byte == id)
+    }
+
+    fn runs(&self, of: &Self) -> Vec<Range<usize>> {
+        if of.bytes.is_empty() {
+            return Vec::new();
+        }
+        if self.sources.is_empty() && of.sources.is_empty() {
+            return runs(self.bytes.iter().enumerate()
+                .filter(|(_, tag)| of.bytes.binary_search(tag).is_ok()).map(|(index, _)| index));
+        }
+        let mut positions = HashMap::with_capacity(self.bytes.len() + self.sources.len());
+        positions.extend(self.bytes.iter().copied().zip(0..));
+        for &(byte, source) in &self.sources {
+            if let Some(&at) = positions.get(&byte) {
+                positions.insert(source, at);
+            }
+        }
+        let mut indices: Vec<_> = of.bytes.iter()
+            .filter_map(|&id| of.locate(id, |tag| positions.get(&tag).copied()))
+            .collect();
+        indices.sort_unstable();
+        indices.dedup();
+        runs(indices)
+    }
+}
+
 /// A place in the text, by the tags of the bytes on either side of it ([`Log::tags`]): after the
 /// one before it, if that is still there, else before the one after it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -787,15 +846,15 @@ impl Place {
     }
 
     /// Where it is among `tags`: None if both bytes went.
-    fn locate(&self, tags: &[u64]) -> Option<usize> {
-        let find = |tag| tags.iter().position(|&other| other == tag);
+    fn locate(&self, tags: &Tags, captured: &Tags) -> Option<usize> {
+        let find = |tag| captured.locate(tag, |id| tags.position(id));
         self.after
             .and_then(find)
             .map(|index| index + 1)
             .or_else(|| self.before.and_then(find))
             .or(match (self.after, self.before) {
                 (None, _) => Some(0),
-                (_, None) => Some(tags.len()),
+                (_, None) => Some(tags.bytes.len()),
                 _ => None,
             })
     }
@@ -807,28 +866,26 @@ impl Place {
 /// where they were: never over a byte that they did not cover.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Span {
-    tags: Vec<u64>,
+    tags: Tags,
     at: Place,
 }
 
 impl Span {
     /// `range` of the bytes tagged `tags`.
-    fn of(tags: &[u64], range: &Range<usize>) -> Self {
-        let mut covered = tags[range.clone()].to_vec();
-        covered.sort_unstable();
-        Self {
-            tags: covered,
-            at: Place::around(tags, range),
-        }
+    fn of(tags: &Tags, range: &Range<usize>) -> Self {
+        let at = Place::around(&tags.bytes, range);
+        let mut covered = Tags::default();
+        covered.capture(tags, range.clone(), Some(at));
+        Self { tags: covered, at }
     }
 
     /// Where it is among `tags`, the tags of `input`'s text: the first run of its bytes that are
     /// left, and the runs after it; or else, if none are, where they were, at the caret should
     /// the bytes on either side of them have gone too, and out of the inside of a `\r\n`.
-    fn runs(&self, tags: &[u64], input: &TextInput) -> (Range<usize>, Vec<Range<usize>>) {
-        let mut runs = runs(tags, &self.tags);
+    fn runs(&self, tags: &Tags, input: &TextInput) -> (Range<usize>, Vec<Range<usize>>) {
+        let mut runs = tags.runs(&self.tags);
         if runs.is_empty() {
-            let at = snap(&input.text, self.at.locate(tags).unwrap_or(input.caret));
+            let at = snap(&input.text, self.at.locate(tags, &self.tags).unwrap_or(input.caret));
             return (at..at, runs);
         }
         let first = runs.remove(0);
@@ -838,7 +895,7 @@ impl Span {
     /// What of `input`'s text, whose bytes are tagged `tags`, it is: from the first of its bytes
     /// that are left through the last, or else where they were ([`Self::runs`]), out of the
     /// inside of a `\r\n`.
-    fn range(&self, tags: &[u64], input: &TextInput) -> Range<usize> {
+    fn range(&self, tags: &Tags, input: &TextInput) -> Range<usize> {
         let (first, rest) = self.runs(tags, input);
         let end = rest.last().map_or(first.end, |last| last.end);
         snap_range(&input.text, &(first.start..end))
@@ -847,27 +904,23 @@ impl Span {
     /// It, widened over `range` of `input`'s text, whose bytes are tagged `tags`, as an input
     /// method widens what it composes over more of the field: the bytes of `range` on either
     /// side of what it is now ([`Self::range`]) are its own too, and it is where all of it is.
-    fn widened(mut self, tags: &[u64], range: &Range<usize>, input: &TextInput) -> Self {
+    fn widened(mut self, tags: &Tags, range: &Range<usize>, input: &TextInput) -> Self {
         let now = self.range(tags, input);
         if now.start <= range.start && range.end <= now.end {
             return self;
         }
         let [start, end] = [now.start, now.end].map(|at| at.clamp(range.start, range.end));
-        self.tags.extend(&tags[range.start..start]);
-        self.tags.extend(&tags[end..range.end]);
-        self.tags.sort_unstable();
-        self.at = Place::around(tags, &(range.start.min(now.start)..range.end.max(now.end)));
+        self.at = Place::around(&tags.bytes, &(range.start.min(now.start)..range.end.max(now.end)));
+        self.tags.capture(tags, range.start..start, Some(self.at));
+        self.tags.capture(tags, end..range.end, None);
         self
     }
 }
 
-/// The runs of the bytes among `tags` that are tagged one of `of`, which is sorted, in order.
-fn runs(tags: &[u64], of: &[u64]) -> Vec<Range<usize>> {
+/// The contiguous runs of sorted, distinct byte positions.
+fn runs(positions: impl IntoIterator<Item = usize>) -> Vec<Range<usize>> {
     let mut runs: Vec<Range<usize>> = Vec::new();
-    for (index, tag) in tags.iter().enumerate() {
-        if of.binary_search(tag).is_err() {
-            continue;
-        }
+    for index in positions {
         match runs.last_mut() {
             Some(run) if run.end == index => run.end += 1,
             _ => runs.push(index..index + 1),
@@ -878,6 +931,7 @@ fn runs(tags: &[u64], of: &[u64]) -> Vec<Range<usize>> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Places {
+    Fixed(u64, Span),
     Tagged(u64, Span),
     Split(Range<usize>, Vec<Range<usize>>),
 }
@@ -926,7 +980,7 @@ impl Did {
 /// A field that steps go through: with the tag of each byte of its text while something waits.
 struct Field<'a, D: Doc> {
     doc: &'a mut D,
-    tags: Option<&'a mut Vec<u64>>,
+    tags: Option<&'a mut Tags>,
     /// See [`Log::reserved`].
     reserved: usize,
     /// What came to nothing in it.
@@ -954,30 +1008,25 @@ impl<D: Doc> Field<'_, D> {
             self.doc.input_mut().text.insert_str(at, text);
             self.doc.inserted(at, text.len(), paste);
         }
-        self.land(range, text, source, seq, true);
-    }
-
-    fn land(&mut self, range: Range<usize>, text: &str, source: &str, seq: u64, edited: bool) -> Did {
-        let (at, len) = (range.start, text.len());
-        if let Some(tags) = self.tags.as_deref_mut() && (!range.is_empty() || len != 0) {
-            let tag = |offset: usize| seq << 32 | offset as u64;
-            // Keep source offsets even when replay drops markers or skips an identical replacement.
-            if source.as_ptr() == text.as_ptr() || source.len() == len {
-                tags.splice(range, (0..len).map(tag));
-            } else {
-                let mut kept = text.chars().peekable();
-                let offsets = source.char_indices().filter_map(|(at, ch)| {
-                    kept.next_if_eq(&ch).map(|_| at..at + ch.len_utf8())
-                }).flatten().take(len);
-                tags.splice(range, offsets.map(tag));
-            }
+        if let Some(tags) = self.tags.as_deref_mut() {
+            let offsets = source_offsets(text, source);
+            tags.bytes.splice(range, offsets.map(|offset| byte_tag(seq, offset)));
         }
         let input = self.doc.input_mut();
-        if edited {
-            (input.caret, input.anchor) = (at + len, at + len);
-            input.edited(at);
-            return Did::Changed;
+        (input.caret, input.anchor) = (at + text.len(), at + text.len());
+        input.edited(at);
+    }
+
+    fn unchanged(&mut self, at: usize, text: &str, source: &str, seq: u64, exact_source: bool) -> Did {
+        if let Some(tags) = self.tags.as_deref_mut() {
+            let offsets = source_offsets(text, source);
+            tags.sources.extend(offsets.enumerate().map(|(index, offset)| {
+                let index = if exact_source { offset } else { index };
+                (tags.bytes[at + index], byte_tag(seq, offset))
+            }));
         }
+        let input = self.doc.input_mut();
+        let len = if exact_source { source.len() } else { text.len() };
         let caret = joined(&input.text, at + len);
         if (input.caret, input.anchor) != (caret, caret) {
             input.select(caret..caret);
@@ -1002,13 +1051,13 @@ impl<D: Doc> Field<'_, D> {
 
     /// Erases the bytes tagged `took`, sorted: what a Cut took, which earlier steps that came out
     /// otherwise than the field showed may have parted. Returns how many bytes it erased.
-    fn take(&mut self, took: &[u64], seq: u64, intent: EditIntent) -> usize {
+    fn take(&mut self, took: &Tags, seq: u64, intent: EditIntent) -> usize {
         let Some(tags) = self.tags.as_deref() else {
             return 0;
         };
         let mut erased = 0;
         // From the last, so that the caret ends where the first was.
-        for run in runs(tags, took).into_iter().rev() {
+        for run in tags.runs(took).into_iter().rev() {
             erased += run.len();
             self.splice(run, "", "", seq, None, intent);
         }
@@ -1053,11 +1102,11 @@ impl<D: Doc> Field<'_, D> {
                 self.doc.constrain_removal(intent, &mut range, &mut rest);
                 let before = &self.doc.input().text[range.clone()];
                 if rest.is_empty() && before == text {
-                    return self.land(range, text, text, seq, false);
+                    return self.unchanged(range.start, text, text, seq, false);
                 }
                 let scrubbed = self.doc.scrub_text(text);
                 if let Some(clean) = scrubbed.as_deref() && rest.is_empty() && clean == before {
-                    return self.land(range, clean, text, seq, false);
+                    return self.unchanged(range.start, clean, text, seq, false);
                 }
                 let source = text;
                 let text = scrubbed.as_deref().unwrap_or(source);
@@ -1067,18 +1116,19 @@ impl<D: Doc> Field<'_, D> {
                     return Did::Full;
                 }
                 let input = self.doc.input();
-                let before = (input.caret, input.anchor);
                 let end = rest.last().map_or(range.end, |run| run.end);
                 let kept = std::iter::once(&range).chain(&rest).zip(&rest)
                     .flat_map(|(left, right)| input.text[left.end..right.start].bytes());
-                let text_changed = rest.is_empty() || less != text.len()
-                    || !input.text[range.start..end].bytes().eq(text.bytes().chain(kept));
+                if !rest.is_empty() && less == text.len()
+                    && input.text[range.start..end].bytes().eq(text.bytes().chain(kept))
+                {
+                    return self.unchanged(range.start, text, source, seq, false);
+                }
                 for run in rest.into_iter().rev().filter(|run| !run.is_empty()) {
                     self.splice(run, "", "", seq, None, intent);
                 }
                 self.splice(range, text, source, seq, None, intent);
-                let input = self.doc.input();
-                changed(text_changed || before != (input.caret, input.anchor))
+                Did::Changed
             }
             Op::Paste { came, .. } => {
                 // What its answer alone says came to nothing says so of itself ([`Step::failed`]).
@@ -1110,7 +1160,7 @@ impl<D: Doc> Field<'_, D> {
                 let original = paste.original_text();
                 let selected = self.doc.input().selected();
                 if let Some(original) = original.filter(|&text| text == selected) {
-                    return self.land(selection, original, original, seq, false);
+                    return self.unchanged(selection.start, text, original, seq, true);
                 }
                 if text.is_empty() {
                     self.settled.empty = true;
@@ -1118,7 +1168,7 @@ impl<D: Doc> Field<'_, D> {
                 }
                 let source = original.unwrap_or(text);
                 if paste.matches_selection(text, selected) {
-                    return self.land(selection, text, source, seq, false);
+                    return self.unchanged(selection.start, text, source, seq, false);
                 }
                 self.splice(selection, text, source, seq, Some(paste), intent);
                 Did::Changed
@@ -1137,10 +1187,23 @@ impl<D: Doc> Field<'_, D> {
     }
 }
 
+fn byte_tag(seq: u64, offset: usize) -> u64 {
+    seq << 32 | offset as u64
+}
+
+fn source_offsets<'a>(text: &'a str, source: &'a str) -> impl Iterator<Item = usize> + 'a {
+    let direct = source.as_ptr() == text.as_ptr() || source.len() == text.len();
+    let (prefix, filtered) = if direct { (text.len(), "") } else { (0, source) };
+    let mut kept = text.chars().peekable();
+    (0..prefix).chain(filtered.char_indices().filter_map(move |(at, ch)| {
+        kept.next_if_eq(&ch).map(|_| at..at + ch.len_utf8())
+    }).flatten().take(text.len()))
+}
+
 /// A field as a run of the steps left it.
 struct Run<D> {
     doc: D,
-    tags: Vec<u64>,
+    tags: Tags,
     reserved: usize,
     settled: Settled,
 }
@@ -1170,7 +1233,7 @@ impl Settled {
 
 impl<D: Doc> Log<D> {
     fn new(doc: &D) -> Self {
-        let tags: Vec<u64> = (0..doc.input().len() as u64).collect();
+        let tags = Tags { bytes: (0..doc.input().len() as u64).collect(), ..Tags::default() };
         Self {
             base: doc.clone(),
             base_tags: tags.clone(),
@@ -1387,6 +1450,9 @@ impl<D: Doc> Log<D> {
     fn redo(&mut self, doc: &mut D, keep: &mut [Kept], answer: Option<u64>) -> Heard {
         let mut same_paste = answer.map(|id| (id, false));
         for kept in keep.iter_mut() {
+            if matches!(&kept.places, Some(Places::Fixed(log, _)) if *log == self.id) {
+                continue;
+            }
             let span = self.span(doc.input(), &kept.range, kept.places.take());
             kept.places = Some(Places::Tagged(self.id, span));
         }
@@ -1447,7 +1513,7 @@ impl<D: Doc> Log<D> {
             || !doc.same_visible_metadata(&run.doc);
         let waits = self.waits();
         for kept in keep.iter_mut() {
-            if let Some(Places::Tagged(_, span)) = &kept.places {
+            if let Some(Places::Tagged(_, span) | Places::Fixed(_, span)) = &kept.places {
                 let (first, rest) = span.runs(&run.tags, now);
                 let end = rest.last().map_or(first.end, |run| run.end);
                 kept.range = snap_range(now.text(), &(first.start..end));
@@ -1681,6 +1747,13 @@ impl<D: Doc> Waiting<D> {
         ) == Did::Changed
     }
 
+    /// Tracks exactly these bytes through later clipboard replies, without widening the range.
+    pub(crate) fn keep(&mut self, doc: &D, range: Range<usize>) -> Kept {
+        let log = self.begin(doc);
+        let places = Some(Places::Fixed(log.id, Span::of(&log.tags, &range)));
+        Kept { range, places }
+    }
+
     /// Ctrl+V: a paste over what is selected, which shows as nothing until the clipboard answers
     /// it ([`Self::came`]). Its ID.
     pub fn paste(&mut self, doc: &mut D) -> u64 {
@@ -1703,8 +1776,8 @@ impl<D: Doc> Waiting<D> {
     pub fn cut(&mut self, doc: &mut D) -> u64 {
         let id = clipboard_request_id();
         let log = self.begin(doc);
-        let mut took = log.tags[doc.input().selection()].to_vec();
-        took.sort_unstable();
+        let mut took = Tags::default();
+        took.capture(&log.tags, doc.input().selection(), None);
         self.record(
             doc,
             Op::Cut {
