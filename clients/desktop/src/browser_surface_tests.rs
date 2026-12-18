@@ -492,33 +492,46 @@ fn scroll_handoff_is_negotiated_filtered_and_legacy_safe() {
             }
             assert_eq!(call["params"], json!({"stream": STREAM, "events": [expected]}));
             for (board, stream, gesture) in [
-                ("brd_other", STREAM, json!(14)),
-                (BOARD, "str_stale", json!(15)),
-                (BOARD, "", json!(16)),
+                ("brd_other", STREAM, json!(17)),
+                (BOARD, "str_stale", json!(17)),
+                (BOARD, "", json!(17)),
                 (BOARD, STREAM, json!(0)),
                 (BOARD, STREAM, json!(MAX_INTEGER + 1)),
                 (BOARD, STREAM, json!(1.5)),
-                (BOARD, STREAM, json!(17)),
                 (BOARD, STREAM, json!(MAX_INTEGER)),
             ] {
                 peer.event("surface.scrollUnhandled", board, json!({"stream": stream, "gesture": gesture})).await;
             }
-            peer.reply(call, json!({"accepted": 1})).await;
-            // A horizontal trackpad gesture carries only scrolling, even on a host that can
-            // hand unhandled scrolls back to the canvas. No history gesture goes to the page.
-            send.try_send(Input::Event(json!({
-                "kind":"scroll", "x":10, "y":20, "dx":40, "dy":0,
-                "precise":true, "phase":4, "momentum":0, "mods":0
-            }))).unwrap();
-            let horizontal = peer.call("surface.input").await;
-            assert_eq!(horizontal["params"], json!({"stream":STREAM, "events":[{
-                "kind":"scroll", "x":10, "y":20, "dx":40, "dy":0, "precise":true,
-                "phase":4, "momentum":0, "mods":0, "seq":2
-            }]}));
-            peer.reply(horizontal, json!({"accepted":1})).await;
-            peer.dialog("dlg_next", "alert", None).await;
+            peer.event("surface.notice", BOARD, json!({"stream":STREAM,"kind":"refused","reason":"menu"})).await;
+            assert!(matches!(output.recv().await, Ok(Output::Notice(_))));
+            for _ in 0..2 {
+                peer.event("surface.scrollUnhandled", BOARD, json!({"stream":STREAM,"gesture":17})).await;
+            }
             if capable {
                 assert!(matches!(output.recv().await, Ok(Output::ScrollUnhandled(17))));
+                send.try_send(Input::Event(json!({
+                    "kind":"scroll", "x":10, "y":20, "dx":0, "dy":-3, "precise":true,
+                    "phase":0, "momentum":4, "mods":0, "gesture":17
+                }))).unwrap();
+            }
+            let horizontal = json!({
+                "kind":"scroll", "x":10, "y":20, "dx":40, "dy":0,
+                "precise":true, "phase":1, "momentum":0, "mods":0, "gesture":MAX_INTEGER
+            });
+            send.try_send(Input::Event(horizontal.clone())).unwrap();
+            peer.reply(call, json!({"accepted": 1})).await;
+            let call = peer.call("surface.input").await;
+            let mut expected = horizontal;
+            expected["seq"] = json!(2);
+            if !capable {
+                expected.as_object_mut().unwrap().remove("gesture");
+            }
+            assert_eq!(call["params"], json!({"stream":STREAM, "events":[expected]}));
+            peer.event("surface.scrollUnhandled", BOARD, json!({"stream": STREAM, "gesture": 17})).await;
+            peer.event("surface.scrollUnhandled", BOARD, json!({"stream": STREAM, "gesture": MAX_INTEGER})).await;
+            peer.reply(call, json!({"accepted":1})).await;
+            peer.dialog("dlg_next", "alert", None).await;
+            if capable {
                 assert!(matches!(output.recv().await, Ok(Output::ScrollUnhandled(MAX_INTEGER))));
             }
             shown_dialog(&output, "dlg_next", DialogKind::Alert).await;

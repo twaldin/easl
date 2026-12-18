@@ -30,7 +30,6 @@ pub(super) struct Browsers {
     drawers: Vec<(String, String)>,
     typing: Option<u64>,
     drag: Option<Drag>,
-    space: bool,
     #[cfg(target_os = "linux")]
     releases: HashMap<u8, (u64, Value)>,
     fallback_releases: HashMap<String, (u64, Value)>,
@@ -99,6 +98,7 @@ enum WheelPhase {
     Touch,
     Released,
     Momentum,
+    Finished,
 }
 
 struct Drag {
@@ -490,8 +490,8 @@ impl Browsers {
         sent
     }
 
-    fn fallback_release(&mut self, typing: Option<u64>, stroke: &Keystroke) {
-        if let Some((owner, event)) = self.fallback_releases.remove(&stroke.key)
+    fn fallback_release(&mut self, typing: Option<u64>, key: &str) {
+        if let Some((owner, event)) = self.fallback_releases.remove(key)
             && typing == Some(owner)
         {
             self.send(owner, event);
@@ -547,7 +547,6 @@ impl Browsers {
     }
 
     pub(super) fn blur(&mut self) -> bool {
-        self.space = false;
         self.fallback_releases.clear();
         #[cfg(target_os = "linux")]
         self.releases.clear();
@@ -593,13 +592,15 @@ impl Browsers {
     }
 
     fn wheel(&self, wheel: &mut Wheel, event: &ScrollEvent) -> bool {
-        let [x, y] = wheel.point;
-        let [dx, dy] = xy(event.delta.pixel_delta(px(1.)));
+        let delta = xy(event.delta.pixel_delta(px(1.)));
+        let moving = delta != [0.; 2];
+        let mut tail = None;
         let precise = wheel.phase.is_some();
         let (phase, momentum) = if let Some(phase) = &mut wheel.phase {
             use WheelPhase::*;
             match (event.touch_phase, &*phase) {
-                (_, Starting) if dx == 0. && dy == 0. => return false,
+                (_, Finished) => return false,
+                (_, Starting) if !moving => return false,
                 (TouchPhase::Started | TouchPhase::Moved, Starting) => {
                     *phase = Touch;
                     (1, 0)
@@ -611,30 +612,49 @@ impl Browsers {
                 (TouchPhase::Moved, Momentum) => (0, 4),
                 (TouchPhase::Moved, Touch) => (4, 0),
                 (TouchPhase::Ended, previous) => {
-                    let ending = if matches!(previous, Momentum) { (0, 8) } else { (8, 0) };
-                    *phase = Released;
-                    ending
+                    let (motion, end, next) = match previous {
+                        Momentum => ((0, 4), (0, 8), Finished),
+                        Starting => ((1, 0), (8, 0), Released),
+                        Touch | Released => ((4, 0), (8, 0), Released),
+                        Finished => unreachable!(),
+                    };
+                    // The final GPUI sample can carry motion. Send it before closing the phase.
+                    tail = moving.then_some(motion);
+                    *phase = next;
+                    end
                 }
                 (TouchPhase::Cancelled, Momentum) => (0, 16),
                 (TouchPhase::Cancelled, _) => (16, 0),
                 (TouchPhase::Started, _) => (1, 0),
             }
-        } else if dx != 0. || dy != 0. {
+        } else if moving {
             (0, 0)
         } else {
             return false;
         };
-        let mut input = json!({"kind":"scroll", "x":x, "y":y, "dx":dx, "dy":dy,
-            "precise":precise, "phase":phase, "momentum":momentum, "mods":mods(event.modifiers)});
-        if let Some(gesture) = wheel.gesture {
-            input["gesture"] = gesture.into();
-            if event.touch_phase != TouchPhase::Cancelled {
-                let [x, y] = Self::pan_delta(event.delta, wheel.shift);
-                wheel.pending_pan[0] += x;
-                wheel.pending_pan[1] += y;
-            }
+        if wheel.gesture.is_some() && moving && event.touch_phase != TouchPhase::Cancelled {
+            let [x, y] = Self::pan_delta(event.delta, wheel.shift);
+            wheel.pending_pan[0] += x;
+            wheel.pending_pan[1] += y;
         }
-        self.send(wheel.ticket, input) && (dx != 0. || dy != 0.)
+        let [x, y] = wheel.point;
+        let mods = mods(event.modifiers);
+        let send = |[dx, dy]: [f64; 2], (phase, momentum)| {
+            // Horizontal input is wheel motion, never a Back/Forward command.
+            let mut input = json!({"kind":"scroll", "x":x, "y":y, "dx":dx, "dy":dy,
+                "precise":precise, "phase":phase, "momentum":momentum, "mods":mods});
+            if let Some(gesture) = wheel.gesture {
+                input["gesture"] = gesture.into();
+            }
+            self.send(wheel.ticket, input)
+        };
+        if let Some(tail) = tail {
+            let moved = send(delta, tail);
+            send([0.; 2], (phase, momentum));
+            moved
+        } else {
+            send(delta, (phase, momentum)) && moving
+        }
     }
 }
 
@@ -685,7 +705,6 @@ impl Viewer {
                 if showing {
                     self.drag = None;
                     self.space_down = false;
-                    self.browsers.space = false;
                     self.browsers.release_page_drag();
                     self.browsers.release_page_keys();
                     self.latch_key();
@@ -790,11 +809,8 @@ impl Viewer {
     }
 
     pub(super) fn browser_press(&mut self, event: &MouseDownEvent) -> bool {
-        if self.space_down {
-            self.browsers.space = false;
-            return false;
-        }
-        if self.tool == Tool::Move {
+        // GPUI can report native swipes as Navigate buttons. Never turn them into page clicks.
+        if event.button != MouseButton::Left || self.space_down || self.tool == Tool::Move {
             return false;
         }
         let at = xy(event.position);
@@ -894,19 +910,23 @@ impl Viewer {
             return false;
         };
         cx.stop_propagation();
+        self.browser_page_key(ticket, event, held, cx);
+        true
+    }
+
+    fn browser_page_key(
+        &mut self,
+        ticket: u64,
+        event: &KeyDownEvent,
+        held: bool,
+        cx: &mut Context<Self>,
+    ) {
         let stroke = typed_key(event);
         if crate::terminal::release_focus(&stroke) {
             self.browsers.blur();
             self.latch_key();
             cx.notify();
-        } else if super::shortcut(&stroke) == Some("space") {
-            // A click while Space is down turns this into a canvas drag, not page text.
-            self.space_down = true;
-            if !held {
-                self.browsers.space = true;
-            }
-        } else {
-            self.browser_space_up(cx);
+        } else if stroke.key != "space" || !self.space_down {
             match page_key_down(&stroke, held, cfg!(target_os = "macos")) {
                 Err(ClipboardChord::Paste) if !held => {
                     let read = crate::clipboard::text(cx, 0, crate::text_input::clipboard_request_id());
@@ -943,7 +963,7 @@ impl Viewer {
                             }
                             self.clear_browser_notice(ticket, cx);
                         }
-                        return true;
+                        return;
                     }
                     if self.browsers.fallback_down(ticket, &stroke, event) {
                         self.clear_browser_notice(ticket, cx);
@@ -952,7 +972,6 @@ impl Viewer {
                 _ => {}
             }
         }
-        true
     }
 
     pub(super) fn browser_replay(
@@ -963,7 +982,6 @@ impl Viewer {
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(ticket) = self.browser_typing(window) else { return false };
-        self.browser_space_up(cx);
         for down in [true, false] {
             self.browsers.send(ticket, replay_key(replay, down, held && down));
         }
@@ -972,14 +990,15 @@ impl Viewer {
     }
 
     pub(super) fn browser_key_up(&mut self, stroke: &Keystroke, window: &Window, cx: &mut Context<Self>) {
-        if stroke.key == "space" && self.browser_space_up(cx) {
+        if stroke.key == "space" {
+            self.browser_space_up(cx);
             return;
         }
         #[cfg(target_os = "linux")]
         if self.keys.is_some() {
             return;
         }
-        self.browsers.fallback_release(self.browser_typing(window), stroke);
+        self.browsers.fallback_release(self.browser_typing(window), &stroke.key);
     }
 
     #[cfg(target_os = "linux")]
@@ -998,25 +1017,9 @@ impl Viewer {
         }
     }
 
-    pub(super) fn browser_space_up(&mut self, cx: &mut Context<Self>) -> bool {
-        if !std::mem::take(&mut self.browsers.space) {
-            return false;
-        }
-        if let Some(ticket) = self.browsers.typing_ticket(self.selection.single()) {
-            let key = Keystroke {
-                key: "space".into(),
-                modifiers: Modifiers::default(),
-                key_char: None,
-            };
-            for down in [true, false] {
-                if let Some(event) = self::key(&key, down, false)
-                    && self.browsers.send(ticket, event) && down
-                {
-                    self.clear_browser_notice(ticket, cx);
-                }
-            }
-        }
-        true
+    pub(super) fn browser_space_up(&mut self, _: &mut Context<Self>) {
+        let typing = self.browsers.typing_ticket(self.selection.single());
+        self.browsers.fallback_release(typing, "space");
     }
 
     pub(super) fn browser_typing(&self, window: &Window) -> Option<u64> {
@@ -1141,11 +1144,15 @@ fn key(stroke: &Keystroke, down: bool, repeat: bool) -> Option<Value> {
     )
 }
 
+#[cfg(all(test, target_os = "linux"))]
+#[path = "browser_tiles_tests.rs"]
+mod gesture_tests;
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
 
-    fn job(ticket: u64, id: &str, capacity: usize) -> (Job, Receiver<Input>) {
+    pub(super) fn job(ticket: u64, id: &str, capacity: usize) -> (Job, Receiver<Input>) {
         let (input, events) = channel::bounded(capacity);
         let (_, done) = channel::bounded(1);
         (Job { ticket, id: id.into(), drawer: None, input: Some(input), picture: None, notice: None, scroll_gestures: false, done }, events)
@@ -1706,10 +1713,12 @@ pub(crate) mod tests {
                 scroll.touch_phase = TouchPhase::Started;
                 assert!(viewer.content_scroll(&scroll, false, viewport, cx));
                 let id = next_event(&events)["gesture"].as_u64().unwrap();
+                scroll.delta = ScrollDelta::Pixels(gpui::point(px(0.), px(0.)));
                 scroll.touch_phase = TouchPhase::Ended;
                 assert!(viewer.content_scroll(&scroll, false, viewport, cx));
                 assert_eq!(next_event(&events)["phase"], 8);
                 scroll.touch_phase = TouchPhase::Moved;
+                scroll.delta = ScrollDelta::Pixels(gpui::point(px(0.), px(12.)));
                 assert!(viewer.content_scroll(&scroll, false, viewport, cx));
                 assert_eq!(next_event(&events)["momentum"], 1);
 
@@ -1922,13 +1931,13 @@ pub(crate) mod tests {
 
         tiles.fallback_down(1, &stroke, key(&stroke, true, false).unwrap());
         assert_eq!(next_event(&first_events)["action"], "down");
-        tiles.fallback_release(Some(2), &stroke);
-        tiles.fallback_release(Some(1), &stroke);
+        tiles.fallback_release(Some(2), &stroke.key);
+        tiles.fallback_release(Some(1), &stroke.key);
         assert!(first_events.is_empty() && second_events.is_empty());
 
         tiles.fallback_down(2, &stroke, key(&stroke, true, false).unwrap());
         assert_eq!(next_event(&second_events)["action"], "down");
-        tiles.fallback_release(Some(2), &stroke);
+        tiles.fallback_release(Some(2), &stroke.key);
         let up = next_event(&second_events);
         assert_eq!(up["action"], "up");
         assert_eq!(up["plain"], "a");
@@ -1956,18 +1965,17 @@ pub(crate) mod tests {
 
     #[cfg(not(target_os = "macos"))]
     #[test]
-    fn releasing_control_before_y_still_releases_the_redo_key_sent_to_the_page() {
+    fn redo_release_uses_the_key_down_chord() {
         let mut tiles = Browsers::default();
         let (job, events) = job(1, "obj_page", 2);
         tiles.jobs[0] = Some(job);
-        let mut stroke = Keystroke {
+        let stroke = Keystroke {
             key: "y".into(),
             key_char: None,
             modifiers: Modifiers { control: true, ..Modifiers::default() },
         };
         assert!(tiles.fallback_down(1, &stroke, page_key_down(&stroke, false, false).unwrap().unwrap()));
-        stroke.modifiers = Modifiers::default();
-        tiles.fallback_release(Some(1), &stroke);
+        tiles.fallback_release(Some(1), &stroke.key);
         let down = next_event(&events);
         let up = next_event(&events);
         assert_eq!((down["action"].as_str(), up["action"].as_str()), (Some("down"), Some("up")));
