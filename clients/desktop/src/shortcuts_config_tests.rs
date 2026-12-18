@@ -273,23 +273,25 @@ fn drawing_to_global_conflict_rejects_plain_swap_but_unbound_swap_clears_the_oth
 fn failed_atomic_replace_keeps_live_bindings_and_removes_its_temp_file() {
     let config = Config::new();
     let mut shortcuts = config.open();
+    assert!(command(&mut shortcuts, Command::Clear(Action::NewTerminal)));
+    fs::remove_file(config.path()).unwrap();
     fs::create_dir(config.path()).unwrap();
-    assert!(!command(&mut shortcuts, Command::Clear(Action::NewNote)));
+    assert!(!command(&mut shortcuts, Command::RestoreDefaults));
     assert!(
         shortcuts
             .error
             .as_ref()
             .is_some_and(|error| error.starts_with("Could not save"))
     );
-    assert_eq!(
-        shortcuts.lookup(&stroke("n", PRIMARY)),
-        Some(Action::NewNote)
-    );
-    let files: Vec<_> = fs::read_dir(&config.0)
+    assert_eq!(shortcuts.lookup(&stroke("t", PRIMARY)), None);
+    let files: std::collections::BTreeSet<_> = fs::read_dir(&config.0)
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .collect();
-    assert_eq!(files, [config.path()]);
+    assert_eq!(
+        files,
+        [config.path(), config.path().with_extension("lock")].into()
+    );
 }
 
 #[test]
@@ -325,6 +327,52 @@ fn edits_wait_for_load_and_only_one_disk_replace_can_be_pending() {
     let loaded = config.open();
     assert_eq!(loaded.lookup(&t), None);
     assert_eq!(loaded.lookup(&n), None);
+}
+
+#[test]
+fn a_second_viewer_cannot_restore_a_binding_cleared_after_it_loaded() {
+    let config = Config::new();
+    let mut first = config.open();
+    let mut second = config.open();
+    let t = stroke("t", PRIMARY);
+    let n = stroke("n", PRIMARY);
+    let stale = second.command(Command::Clear(Action::NewNote)).unwrap();
+
+    assert!(command(&mut first, Command::Clear(Action::NewTerminal)));
+    assert!(!second.finish_save(stale.write()));
+    assert!(second.error.as_deref().unwrap().contains("Another viewer"));
+    assert_eq!(second.lookup(&n), Some(Action::NewNote));
+    let mut reopened = config.open();
+    assert_eq!(reopened.lookup(&t), None);
+    assert_eq!(reopened.lookup(&n), Some(Action::NewNote));
+
+    assert!(command(&mut reopened, Command::Clear(Action::NewNote)));
+    let loaded = config.open();
+    assert_eq!(loaded.lookup(&t), None);
+    assert_eq!(loaded.lookup(&n), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_dangling_config_symlink_survives_until_restore_defaults() {
+    let config = Config::new();
+    let path = config.path();
+    let target = config.0.join("unavailable.json");
+    let mut already_open = config.open();
+    std::os::unix::fs::symlink(&target, &path).unwrap();
+    let mut shortcuts = config.open();
+
+    assert!(shortcuts.load_error.is_some());
+    assert!(shortcuts.command(Command::Clear(Action::NewNote)).is_none());
+    assert!(!command(&mut already_open, Command::Clear(Action::NewNote)));
+    assert_eq!(fs::read_link(&path).unwrap(), target);
+
+    let restore = shortcuts.command(Command::RestoreDefaults).unwrap();
+    shortcuts.finish_save(restore.write());
+    assert!(shortcuts.load_error.is_none());
+    assert!(fs::symlink_metadata(&path).unwrap().is_file());
+    assert!(read_bindings(&path).unwrap().is_empty());
+    assert!(!target.exists());
 }
 
 #[test]

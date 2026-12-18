@@ -1422,6 +1422,8 @@ impl Viewer {
     fn open_editor(&mut self, mut editor: NoteEditor) {
         editor.session = self.answering.stretch();
         self.editor = Some(editor);
+        self.terminals.blur();
+        self.browsers.blur();
         self.answering.release();
         self.space_down = false;
         self.drag = None;
@@ -1840,6 +1842,55 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn clicking_back_into_the_browser_after_saving_a_new_note_restores_typing() {
+        use super::super::{
+            app_menu::Invoke,
+            browser_tiles::tests::{next_event, with_page},
+            shortcuts_config::Action,
+            xy,
+        };
+
+        with_page(|cx, handle, events| {
+            handle.update(cx, |viewer, window, cx| {
+                let scene = viewer.scene.as_mut().unwrap();
+                scene.opening = Some("o1".into());
+                let view = (viewer.link, scene.epoch);
+                assert!(viewer.browsers.typing(viewer.selection.single()));
+
+                viewer.menu_invoke(&Invoke(Action::NewNote), window, cx);
+                assert_eq!(next_event(&events), json!({"kind":"focus", "on":false}));
+
+                let editor = viewer.editor.as_mut().unwrap();
+                editor.observe_opening(view);
+                assert!(editor.commit_text(None, "New note"));
+                let Save::Write(action) = editor.save(viewer.scene.as_ref().unwrap()) else {
+                    panic!("expected a note create");
+                };
+                editor.submit(&action);
+                viewer.edits.author(view.1, action);
+                let saved = viewer.edits.finish(Ok(EditOutcome::Created("obj_new".into())));
+                viewer.finish_edit(saved);
+                assert!(viewer.editor.is_none());
+                assert_eq!(viewer.selection.single(), Some("obj_new"));
+
+                let click = MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: gpui::point(px(150.), px(100.)),
+                    modifiers: gpui::Modifiers::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                };
+                viewer.press_board(&click, xy(click.position), cx);
+                assert_eq!(next_event(&events)["action"], "down");
+                assert_eq!(viewer.selection.single(), Some("obj_page"));
+                assert!(viewer.browsers.typing(viewer.selection.single()));
+                assert_eq!(next_event(&events), json!({"kind":"focus", "on":true}));
+            }).unwrap();
+        });
     }
 
     #[cfg(target_os = "linux")]

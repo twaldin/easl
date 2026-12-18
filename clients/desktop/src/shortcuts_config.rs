@@ -11,6 +11,7 @@ use std::{
     env, fs,
     io::{self, Write},
     path::{Path, PathBuf},
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -337,7 +338,13 @@ fn set(overrides: &mut Overrides, action: Action, chord: Option<Binding<String>>
 fn read_bindings(path: &Path) -> io::Result<Overrides> {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Overrides::new()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => match fs::symlink_metadata(path) {
+            Err(missing) if missing.kind() == io::ErrorKind::NotFound => {
+                return Ok(Overrides::new());
+            }
+            Err(metadata) => return Err(metadata),
+            Ok(_) => return Err(err),
+        },
         Err(err) => return Err(err),
     };
     let disk: File<BTreeMap<String, Option<Binding<String>>>> = serde_json::from_slice(&bytes)?;
@@ -379,17 +386,35 @@ fn read_bindings(path: &Path) -> io::Result<Overrides> {
     Ok(overrides)
 }
 
-fn write_bindings(path: &Path, overrides: &Overrides) -> io::Result<()> {
+fn write_bindings(
+    path: &Path,
+    overrides: &Overrides,
+    baseline: Option<&Overrides>,
+) -> io::Result<()> {
+    let dir = path
+        .parent()
+        .expect("shortcut file lives in a config directory");
+    fs::create_dir_all(dir)?;
+    // Lock a stable sibling: replacing the config changes its inode.
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path.with_extension("lock"))?;
+    lock.lock()?;
+    if let Some(baseline) = baseline
+        && read_bindings(path)? != *baseline
+    {
+        return Err(io::Error::other(
+            "Another viewer changed these shortcuts. Restart this viewer and try again.",
+        ));
+    }
     let bytes = serde_json::to_vec_pretty(&File {
         overrides: overrides
             .iter()
             .map(|(action, chord)| (action.id(), chord))
             .collect::<BTreeMap<_, _>>(),
     })?;
-    let dir = path
-        .parent()
-        .expect("shortcut file lives in a config directory");
-    fs::create_dir_all(dir)?;
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -446,12 +471,13 @@ enum Pending {
 
 struct Save {
     path: PathBuf,
+    baseline: Option<Arc<Overrides>>,
     overrides: Overrides,
 }
 
 impl Save {
     fn write(self) -> io::Result<Overrides> {
-        write_bindings(&self.path, &self.overrides)?;
+        write_bindings(&self.path, &self.overrides, self.baseline.as_deref())?;
         Ok(self.overrides)
     }
 }
@@ -459,7 +485,7 @@ impl Save {
 #[derive(Default)]
 pub(crate) struct Shortcuts {
     path: Option<PathBuf>,
-    overrides: Overrides,
+    overrides: Arc<Overrides>,
     page: Page,
     pending: Option<Pending>,
     load_error: Option<String>,
@@ -499,7 +525,7 @@ impl Shortcuts {
     fn finish_load(&mut self, result: io::Result<Overrides>) {
         self.pending = None;
         match result {
-            Ok(overrides) => self.overrides = overrides,
+            Ok(overrides) => self.overrides = Arc::new(overrides),
             Err(err) => {
                 self.load_error = Some(format!(
                     "Could not load keyboard shortcuts: {err}. Restore Defaults to replace the file."
@@ -543,7 +569,7 @@ impl Shortcuts {
         !matches!(self.page, Page::Closed)
     }
 
-    fn begin_save(&mut self, overrides: Overrides) -> Option<Save> {
+    fn begin_save(&mut self, overrides: Overrides, restore: bool) -> Option<Save> {
         let Some(path) = self.path.clone() else {
             self.error = Some(
                 "Could not save keyboard shortcuts: no absolute user config directory is set".into(),
@@ -552,7 +578,12 @@ impl Shortcuts {
         };
         // One writer at a time: even a stale result check cannot undo an out-of-order rename.
         self.pending = Some(Pending::Save);
-        Some(Save { path, overrides })
+        Some(Save {
+            path,
+            // Restore Defaults explicitly replaces even an unreadable file.
+            baseline: (!restore).then(|| self.overrides.clone()),
+            overrides,
+        })
     }
 
     fn finish_save(&mut self, result: io::Result<Overrides>) -> bool {
@@ -563,8 +594,8 @@ impl Shortcuts {
                     self.page = Page::Browse;
                 }
                 self.load_error = None;
-                let changed = self.overrides != candidate;
-                self.overrides = candidate;
+                let changed = *self.overrides != candidate;
+                self.overrides = Arc::new(candidate);
                 changed
             }
             Err(err) => {
@@ -603,9 +634,9 @@ impl Shortcuts {
             });
             return None;
         }
-        let mut candidate = self.overrides.clone();
+        let mut candidate = (*self.overrides).clone();
         set(&mut candidate, action, chord.map(Binding::own));
-        self.begin_save(candidate)
+        self.begin_save(candidate, false)
     }
 
     fn command(&mut self, command: Command) -> Option<Save> {
@@ -632,10 +663,10 @@ impl Shortcuts {
                 self.page = Page::Browse;
                 return self.change(action, action.default_binding());
             }
-            Command::RestoreDefaults => return self.begin_save(Overrides::new()),
+            Command::RestoreDefaults => return self.begin_save(Overrides::new(), true),
             Command::Swap => {
                 if let Page::Conflict(conflict) = &self.page {
-                    let mut candidate = self.overrides.clone();
+                    let mut candidate = (*self.overrides).clone();
                     set(
                         &mut candidate,
                         conflict.other,
@@ -646,7 +677,7 @@ impl Shortcuts {
                         conflict.action,
                         Some(conflict.chord.clone()),
                     );
-                    return self.begin_save(candidate);
+                    return self.begin_save(candidate, false);
                 }
             }
             Command::Cancel => self.page = Page::Browse,

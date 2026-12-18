@@ -122,6 +122,8 @@ Zoom is capped at 100% at startup. Click **Zoom >100%** in the footer or choose 
 
 Open **Easl ▸ Settings…** to record, clear, or reset a binding. If two actions want the same chord, swap the bindings or cancel. The menus show your current shortcuts. On Linux and Windows the menu strip is in the footer.
 
+If another viewer saves first, restart this viewer before retrying your edit. If the shortcut file cannot be read, the viewer uses default bindings without replacing the file. Choose **Restore Defaults** to explicitly replace it.
+
 Live updates and retry keep your pan and zoom. Retry uses the host's current revision, even if the board file was restored from an older copy. When the host deletes or archives an object, the viewer removes it from the selection.
 
 ### Use a live terminal
