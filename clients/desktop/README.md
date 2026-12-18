@@ -10,7 +10,7 @@ Live image tiles show a centered, aspect-fit preview in the tile body. They requ
 
 When the body is visible and large enough, the viewer requests a preview sized to the display and keeps the last good image while a sharper one loads. Reads use a separate socket or relay from board events and edits. An `original` reply or a failed preview can block that size while the result is cached, but the viewer can try another size as you zoom. A missing file blocks every size until the cache entry is removed. The viewer keeps already loaded images when the link drops. Without a loaded preview, it shows static text.
 
-HTML and video tiles can show a **Snapshot** when an attached app can render them. These are still images, not interactive pages or playable videos. Without a rendered image, the tile says **Live unavailable**.
+HTML and video tiles show **Snapshots** when an attached app can render them. The desktop requests fresh stills only for visible tile bodies, one at a time, at most twice per second across the board, and at most 512 pixels per side. An unchanged still does not redraw the canvas. If a render fails, the last good still remains; without one, the tile says **Snapshot unavailable** and shows its static preview. Snapshots are not interactive pages and do not play video or audio.
 
 Live code tiles show line numbers and highlight the resolved range. They open at the range with a few lines of context, or at line 1. A vertical scroll that can move the code stays with that tile through momentum; a new gesture at the edge can pan the board. The viewer reads bounded windows ahead over a separate socket or relay. Binary files show a notice. Missing or refused files, old hosts without `opening` or `code.preview`, and captured or disconnected boards show the same static metadata as before.
 
@@ -422,6 +422,17 @@ The command captures the 960×660 viewer window in authenticated Xvfb at 96 DPI,
 Use `manifest.json` to match the fixture, display settings, and checkpoints across variants. Compare PNG hashes for repeated runs of the same binaries on the same rendering and font stack, not across variants. The manifest records the workspace's Rust and GPUI pins and the supplied executable hashes. It does not attest how the executables were built.
 
 The command publishes `manifest.json` only after the whole journey passes. If the command fails, use a new output directory for the next run. Use the default replay above for the strict pixel and API checks.
+
+### Check HTML and video snapshots
+
+```sh
+python3 tests/prove_x11.py --html-video \
+  --viewer "$(realpath "${CARGO_TARGET_DIR:-target}")/release/easl-desktop" \
+  --easld /absolute/path/to/easld \
+  --out /absolute/path/to/new-html-video-run
+```
+
+The private X11 journey attaches a test drawing client to a real `easld`. It checks both tiles' refreshed pixels, fallback and last-good stills, selection and scrolling while a render is held, and idle when the tiles leave view. It writes screenshots and timings to the new output directory.
 
 ### Check the pan and zoom budget
 

@@ -261,6 +261,7 @@ fn a_finished_worker_can_install_its_image_but_an_ended_opening_cannot() {
             cancel: Some(cancel),
             outcome: channel::bounded(1).1,
             reserved: 128 * 128 * 4,
+            render: None,
         });
         if let Some(next) = next {
             images.sync(Some(next), 2, Some(&board), drop);
@@ -296,6 +297,7 @@ fn a_closed_outcome_releases_its_slot_but_only_marks_a_current_job_unavailable()
                 cancel: Some(cancel),
                 outcome,
                 reserved,
+                render: None,
             });
         }
         if invalidate {
@@ -314,27 +316,140 @@ fn a_closed_outcome_releases_its_slot_but_only_marks_a_current_job_unavailable()
     }
 }
 
-#[test]
-fn disconnected_tiles_keep_their_last_snapshot_but_reject_an_inflight_render() {
-    let mut video = tile("video", "a.mov", 1);
-    video["type"] = json!("video");
-    let board = scene(vec![video]);
-    let object = board.object("video").unwrap();
-    let mut images = Images::default();
-    images.sync(Some((1, 1)), 1, Some(&board), drop);
-    assert!(images.observe(object, 128).1);
-    assert!(images.cache.admit(object, 0, 128 * 128 * 4, drop));
-    let retained = pixels(64);
-    images.cache.finish(&object.id, 128, Ok(Some(retained.clone())), drop);
-    assert!(images.cache.admit(object, 0, 256 * 256 * 4, drop));
+fn render_tile(id: &str, kind: &str) -> Value {
+    let mut object = tile(id, "fixture", 1);
+    object["type"] = json!(kind);
+    object
+}
+
+fn start_snapshot(images: &mut Images, object: &BoardObject) -> channel::Sender<()> {
+    let reserved = (SNAPSHOT_SIDE * SNAPSHOT_SIDE * 4) as usize;
+    assert!(images.cache.admit(object, RENDER_SLOT, reserved, drop));
     let (worker, cancel) = channel::bounded(1);
-    images.jobs[0] = Some(Job {
+    images.jobs[RENDER_SLOT] = Some(Job {
         cancel: Some(cancel),
         outcome: channel::bounded(1).1,
-        reserved: 256 * 256 * 4,
+        reserved,
+        render: Some(RenderJob {
+            id: object.id.clone(),
+            tier: SNAPSHOT_SIDE,
+            abort: channel::bounded(1).1,
+        }),
     });
-    images.pause();
-    assert!(worker.is_closed());
-    images.complete(0, &object.id, 256, Ok(Ok(Some(pixels(256)))), drop);
-    assert!(matches!(images.observe(object, 256), (Art::Preview(image), true) if Arc::ptr_eq(&image, &retained)));
+    worker
+}
+
+#[test]
+fn snapshots_queue_only_visible_tiles_and_rotate_after_each_attempt() {
+    let board = scene(vec![
+        render_tile("html", "html"),
+        render_tile("video", "video"),
+        render_tile("outside", "html"),
+    ]);
+    let html = board.object("html").unwrap();
+    let video = board.object("video").unwrap();
+    let visible = [(html, SNAPSHOT_SIDE), (video, SNAPSHOT_SIDE)];
+    let mut images = Images::default();
+    assert!(images.next_snapshot(visible.into_iter()).is_none());
+    images.sync(Some((1, 1)), 1, Some(&board), drop);
+    assert!(images.next_snapshot(std::iter::empty()).is_none());
+    assert!(images.render_ready.is_none());
+    let (first, _) = images.next_snapshot(visible.into_iter()).unwrap();
+    let _worker = start_snapshot(&mut images, first);
+    assert!(images.next_snapshot(visible.into_iter()).is_none());
+    assert!(images.begin(), "a render must not take an image preview slot");
+    let completed_after = Instant::now();
+    assert!(!images.complete(RENDER_SLOT, &first.id, SNAPSHOT_SIDE, Ok(Ok(None)), drop));
+    assert!(images.render_ready.unwrap() >= completed_after + REFRESH);
+    let (second, _) = images.next_snapshot(visible.into_iter()).unwrap();
+    assert_ne!(first.id, second.id);
+    assert!(images.next_snapshot(std::iter::empty()).is_none());
+    assert_eq!(snapshot_tier(Frame { w: 4096., ..html.frame }, 2.), SNAPSHOT_SIDE);
+}
+
+#[test]
+fn snapshots_cancel_stale_jobs_but_wait_for_the_worker_before_replacing_them() {
+    let board = scene(vec![render_tile("video", "video")]);
+    let video = board.object("video").unwrap();
+    for reason in ["hidden", "tier", "revision", "geometry", "close", "disconnect", "switch"] {
+        let mut images = Images::default();
+        images.sync(Some((1, 1)), 1, Some(&board), drop);
+        let retained = pixels(128);
+        let _worker = start_snapshot(&mut images, video);
+        assert!(images.complete(RENDER_SLOT, &video.id, SNAPSHOT_SIDE, Ok(Ok(Some(retained.clone()))), drop));
+        let worker = start_snapshot(&mut images, video);
+        match reason {
+            "hidden" | "tier" => images.cancel_hidden_render(|_, tier| reason == "tier" && tier == 128),
+            "revision" | "geometry" => {
+                let mut updated = render_tile("video", "video");
+                if reason == "revision" {
+                    updated["rev"] = json!(2);
+                } else {
+                    updated["frame"]["x"] = json!(30);
+                }
+                images.sync(Some((1, 1)), 2, Some(&scene(vec![updated])), drop);
+            }
+            "close" | "disconnect" => images.pause(),
+            "switch" => images.sync(Some((1, 2)), 2, Some(&board), drop),
+            _ => unreachable!(),
+        }
+        assert!(worker.is_closed(), "{reason}");
+        assert!(images.next_snapshot([(video, SNAPSHOT_SIDE)].into_iter()).is_none());
+        assert!(!images.complete(RENDER_SLOT, &video.id, SNAPSHOT_SIDE, Ok(Ok(Some(pixels(256)))), drop));
+        if matches!(reason, "revision" | "geometry" | "switch") {
+            assert!(matches!(images.observe(video, SNAPSHOT_SIDE).0, Art::Static));
+        } else {
+            assert!(matches!(images.observe(video, SNAPSHOT_SIDE).0,
+                Art::Preview(image) if Arc::ptr_eq(&image, &retained)), "{reason}");
+        }
+    }
+}
+
+#[test]
+fn snapshot_failures_keep_last_good_pixels_or_static_fallback_without_redrawing() {
+    let board = scene(vec![render_tile("html", "html")]);
+    let html = board.object("html").unwrap();
+    let mut images = Images::default();
+    images.sync(Some((1, 1)), 1, Some(&board), drop);
+    let _worker = start_snapshot(&mut images, html);
+    assert!(!images.complete(RENDER_SLOT, &html.id, SNAPSHOT_SIDE, Ok(Err(PreviewError::NoRenderer)), drop));
+    assert!(matches!(images.observe(html, SNAPSHOT_SIDE).0, Art::Static));
+    let visible = || [(html, SNAPSHOT_SIDE)].into_iter();
+    assert!(images.next_snapshot(visible()).is_none());
+    images.renderer_changed();
+    assert!(images.next_snapshot(visible()).is_some());
+    let retained = pixels(SNAPSHOT_SIDE);
+    let _worker = start_snapshot(&mut images, html);
+    assert!(images.complete(RENDER_SLOT, &html.id, SNAPSHOT_SIDE, Ok(Ok(Some(retained.clone()))), drop));
+    for result in [Ok(None), Err(PreviewError::Invalid("invalid PNG"))] {
+        let _worker = start_snapshot(&mut images, html);
+        assert!(!images.complete(RENDER_SLOT, &html.id, SNAPSHOT_SIDE, Ok(result), drop));
+        assert!(matches!(images.observe(html, SNAPSHOT_SIDE).0,
+            Art::Preview(image) if Arc::ptr_eq(&image, &retained)));
+    }
+    assert_eq!(images.cache.bytes, retained.as_bytes(0).unwrap().len());
+    assert!(images.next_snapshot(visible()).is_some());
+}
+
+#[test]
+fn repeated_snapshots_share_the_raster_budget_and_evict_oldest_offscreen() {
+    let board = scene((0..=64).map(|id| render_tile(&id.to_string(), "html")).collect());
+    let object = |id: usize| board.object(&id.to_string()).unwrap();
+    let mut cache = Cache::default();
+    let image = pixels(SNAPSHOT_SIDE);
+    let bytes = image.as_bytes(0).unwrap().len();
+    let count = CACHE_BYTES / bytes;
+    for i in 0..count {
+        cache.frame += 1;
+        assert!(cache.admit(object(i), RENDER_SLOT, bytes, drop));
+        cache.finish(&object(i).id, SNAPSHOT_SIDE, Ok(Some(image.clone())), drop);
+    }
+    for i in 1..count {
+        cache.observe(object(i), SNAPSHOT_SIDE);
+    }
+    assert!(cache.admit(object(count), RENDER_SLOT, bytes, drop));
+    assert!(!cache.entries.contains_key("0"));
+    cache.finish(&object(count).id, SNAPSHOT_SIDE, Ok(Some(image)), drop);
+    assert_eq!(cache.bytes, CACHE_BYTES);
+    assert!(!cache.admit(object(count), RENDER_SLOT, bytes, drop));
 }
