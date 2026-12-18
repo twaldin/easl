@@ -101,7 +101,8 @@ fn code_words(mut word: &str) -> impl Iterator<Item = &str> {
                             || body.trim_end_matches(|c: char| c.is_ascii_digit()).ends_with(':'));
                     if tail.trim_start_matches(['.', ',', ';', '!', '*', '~']).is_empty() || column || separator {
                         // A quote after filename punctuation can still be part of the path.
-                        let inside_path = (prefix.ends_with(['(', '[', '{']) || prefix.contains(['/', '\\', '.']))
+                        let path_prefix = prefix.trim_start_matches(['(', '[', '{']);
+                        let inside_path = (path_prefix.ends_with(['(', '[', '{']) || path_prefix.contains(['/', '\\', '.']))
                             && whole_link.get_or_insert_with(|| code_link(word))
                                 .is_some_and(|target| target.as_ptr() < word[start..].as_ptr());
                         if inside_path {
@@ -385,7 +386,7 @@ mod tests {
 
     #[test]
     fn quoted_code_links_stop_before_an_external_number_and_keep_inner_quotes() {
-        let text = r#""src/lib.rs:7":42 call("src/lib.rs:7":42) path="src/lib.rs:7":42
+        let text = r#""src/lib.rs:7":42 call("src/lib.rs:7":42) path="src/lib.rs:7":42 src/O'Neil.rs:7
             src/schema['old','new'].rs:7 call(src/schema['old.rs:1','new'].rs:7)
             src/schema['old.rs:1']:42 call(src/schema['old.rs:1']:42) src/schema='old.rs:1':42"#;
         assert_eq!(
@@ -394,6 +395,7 @@ mod tests {
                 ("src/lib.rs:7", ("src/lib.rs", 7)),
                 ("src/lib.rs:7", ("src/lib.rs", 7)),
                 ("src/lib.rs:7", ("src/lib.rs", 7)),
+                ("src/O'Neil.rs:7", ("src/O'Neil.rs", 7)),
                 ("src/schema['old','new'].rs:7", ("src/schema['old','new'].rs", 7)),
                 ("src/schema['old.rs:1','new'].rs:7", ("src/schema['old.rs:1','new'].rs", 7)),
                 ("src/schema['old.rs:1']:42", ("src/schema['old.rs:1']", 42)),
@@ -401,6 +403,24 @@ mod tests {
                 ("src/schema='old.rs:1':42", ("src/schema='old.rs:1'", 42)),
             ]
         );
+    }
+
+    #[test]
+    fn wrapper_only_code_link_prefixes_are_not_filenames() {
+        for text in [
+            r#"["src/lib.rs:7"]:42"#,
+            r#"("src/lib.rs:7"):42"#,
+            r#"{"src/lib.rs:7"}:42"#,
+            "['src/lib.rs:7']:42",
+            r#"(["src/lib.rs:7"]):42"#,
+            "[src/lib.rs:7]",
+        ] {
+            assert_eq!(
+                links(text, true).map(|label| (label, file_line(label).unwrap())).collect::<Vec<_>>(),
+                [("src/lib.rs:7", ("src/lib.rs", 7))],
+                "{text}"
+            );
+        }
     }
 
     #[test]

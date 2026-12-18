@@ -1728,24 +1728,29 @@ mod tests {
 
     #[test]
     fn inline_and_fenced_code_links_keep_filename_quotes_but_exclude_wrappers() {
-        let code = concat!(
-            r#"src/O'Neil.rs:7 'src/O'Neil.rs:7' 'src/bar.rs:7' "src/bar.rs:7" "#,
-            r#""src/lib.rs:7":42 src/schema['old','new'].rs:7 src/schema['old.rs:1']:42"#,
-        );
-        let doc = Document::new(&format!("`{code}`\n\n```text\n{code}\n```"));
-        let rows = doc.wrap(1200);
-        let targets = [
-            ("src/O'Neil.rs:7", "src/O'Neil.rs:7"),
-            ("src/O'Neil.rs:7", "src/O'Neil.rs:7"),
-            ("src/bar.rs:7", "src/bar.rs:7"),
-            ("src/bar.rs:7", "src/bar.rs:7"),
-            ("src/lib.rs:7", "src/lib.rs:7"),
-            ("src/schema['old','new'].rs:7", "src/schema['old','new'].rs:7"),
-            ("src/schema['old.rs:1']:42", "src/schema['old.rs:1']:42"),
-        ];
-        let fence = rows.iter().position(|row| row.kind == NoteKind::Code).unwrap();
-        assert_eq!(linked_text(&rows[..fence]), targets);
-        assert_eq!(linked_text(&rows[fence..]), targets);
+        for (code, label, path, line) in [
+            (r#"["src/lib.rs:7"]:42"#, "src/lib.rs:7", "src/lib.rs", 7),
+            (r#"("src/lib.rs:7"):42"#, "src/lib.rs:7", "src/lib.rs", 7),
+            (r#"{"src/lib.rs:7"}:42"#, "src/lib.rs:7", "src/lib.rs", 7),
+            ("['src/lib.rs:7']:42", "src/lib.rs:7", "src/lib.rs", 7),
+            (r#"(["src/lib.rs:7"]):42"#, "src/lib.rs:7", "src/lib.rs", 7),
+            ("[src/lib.rs:7]", "src/lib.rs:7", "src/lib.rs", 7),
+            (r#""src/lib.rs:7":42"#, "src/lib.rs:7", "src/lib.rs", 7),
+            ("src/O'Neil.rs:7", "src/O'Neil.rs:7", "src/O'Neil.rs", 7),
+            ("'src/O'Neil.rs:7'", "src/O'Neil.rs:7", "src/O'Neil.rs", 7),
+            ("'src/bar.rs:7'", "src/bar.rs:7", "src/bar.rs", 7),
+            (r#""src/bar.rs:7""#, "src/bar.rs:7", "src/bar.rs", 7),
+            ("src/schema['old','new'].rs:7", "src/schema['old','new'].rs:7", "src/schema['old','new'].rs", 7),
+            ("src/schema['old.rs:1']:42", "src/schema['old.rs:1']:42", "src/schema['old.rs:1']", 42),
+        ] {
+            let rows = Document::new(&format!("`{code}`\n\n```text\n{code}\n```")).wrap(1200);
+            let fence = rows.iter().position(|row| row.kind == NoteKind::Code).unwrap();
+            for rendered in [&rows[..fence], &rows[fence..]] {
+                let links = linked_text(rendered);
+                assert_eq!(links, [(label, label)], "{code}");
+                assert_eq!(content_links::file_line(links[0].1), Some((path, line)), "{code}");
+            }
+        }
     }
 
     #[test]

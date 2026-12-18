@@ -1766,7 +1766,7 @@ mod tests {
         let mut writer = std::pin::pin!(async {
             assert_eq!(writes.recv().await.unwrap(), DA1_REPLY);
             paused.recv().await.unwrap();
-            for _ in 0..MAX_QUEUED_REPLIES {
+            for _ in 0..64 {
                 assert_eq!(writes.recv().await.unwrap(), b"\x1b[0n");
             }
             assert_eq!(writes.recv().await.unwrap(), b"\x1b[<0;2;2M");
