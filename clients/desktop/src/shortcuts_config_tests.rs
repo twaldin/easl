@@ -524,7 +524,7 @@ fn a_second_viewer_cannot_restore_a_binding_cleared_after_it_loaded() {
     let mut first = config.open();
     let mut second = config.open();
     let t = stroke("t", PRIMARY);
-    let n = stroke("n", PRIMARY);
+    let n = stroke("n", PRIMARY_SHIFT);
     let stale = second.command(Command::Clear(Action::NewNote)).unwrap();
 
     assert!(command(&mut first, Command::Clear(Action::NewTerminal)));
@@ -648,7 +648,7 @@ fn concurrent_saves_hold_the_sibling_lock_from_validation_through_rename() {
     assert!(second_result.unwrap_err().to_string().contains("Another viewer"));
     let loaded = config.open();
     assert_eq!(loaded.lookup(&stroke("t", PRIMARY)), None);
-    assert_eq!(loaded.lookup(&stroke("n", PRIMARY)), Some(Action::NewNote));
+    assert_eq!(loaded.lookup(&stroke("n", PRIMARY_SHIFT)), Some(Action::NewNote));
 }
 
 #[cfg(unix)]
