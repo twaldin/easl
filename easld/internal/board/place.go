@@ -143,10 +143,8 @@ func (b *Board) RefitFrame(id string, w, h float64) (model.Frame, error) {
 	cur := current.Frame
 	grown := model.Frame{X: cur.X, Y: cur.Y, W: w, H: h}
 	containers := map[string]bool{}
-	for gid, g := range b.objects {
-		if g.Type == model.Group && contains(route.LeafMembers(gid, b.objects), id) {
-			containers[gid] = true
-		}
+	if current.Type != model.Group {
+		b.collectGroupAncestors(id, containers)
 	}
 	var neighbours []model.Frame
 	for _, o := range b.objects {
@@ -157,12 +155,9 @@ func (b *Board) RefitFrame(id string, w, h float64) (model.Frame, error) {
 	if corner, ok := LayoutRefit(cur, w, h, neighbours); ok {
 		return corner, nil
 	}
-	ignoring := map[string]bool{id: true}
-	for k := range containers {
-		ignoring[k] = true
-	}
+	containers[id] = true
 	within := math.Max(grown.W, grown.H)
-	if nearby, ok := b.freeSlot(grown.W, grown.H, grown, false, nil, []side{sideRight, sideBelow, sideLeft, sideAbove}, ignoring, &within); ok {
+	if nearby, ok := b.freeSlot(grown.W, grown.H, grown, false, nil, []side{sideRight, sideBelow, sideLeft, sideAbove}, containers, &within); ok {
 		return nearby, nil
 	}
 	fallback := model.Frame{X: math.Round(grown.X), Y: math.Round(grown.Y), W: grown.W, H: grown.H}
@@ -576,28 +571,22 @@ func (b *Board) PlacementIgnore(subject, caller, group string) map[string]bool {
 		ignoring[subject] = true
 	}
 	consider := map[string]bool{}
+	if subject != "" {
+		b.collectGroupAncestors(subject, consider)
+	}
 	if group != "" {
+		b.collectGroupAncestors(group, consider)
 		consider[group] = true
-		ignoring[group] = true
-	}
-	for _, g := range b.objects {
-		if g.Type != model.Group {
-			continue
-		}
-		if (subject != "" && memberOf(g.ID, subject, b.objects)) || (group != "" && memberOf(g.ID, group, b.objects)) {
-			consider[g.ID] = true
-			ignoring[g.ID] = true
-		}
-	}
-	if caller == "" {
-		return ignoring
 	}
 	for id := range consider {
+		ignoring[id] = true
+		if caller == "" {
+			continue
+		}
 		g, ok := b.objects[id]
 		if !ok || g.Type != model.Group || g.CreatedBy.Kind != "agent" || g.CreatedBy.Tile != caller {
 			continue
 		}
-		ignoring[id] = true
 		ignoreOwnedMembers(id, b.objects, ignoring)
 	}
 	return ignoring
@@ -634,28 +623,6 @@ func (b *Board) BlockingFrames(ignoring, keep map[string]bool) []model.Frame {
 		blocked = append(blocked, o.Frame)
 	}
 	return blocked
-}
-
-func memberOf(group, id string, objects map[string]model.Object) bool {
-	seen := map[string]bool{}
-	var walk func(string) bool
-	walk = func(gid string) bool {
-		if seen[gid] {
-			return false
-		}
-		seen[gid] = true
-		g, ok := objects[gid]
-		if !ok || g.Type != model.Group {
-			return false
-		}
-		for _, m := range groupMembers(g) {
-			if m == id || walk(m) {
-				return true
-			}
-		}
-		return false
-	}
-	return walk(group)
 }
 
 // ignoreOwnedMembers drops sibling tiles and nested group frames inside an agent-owned group.
