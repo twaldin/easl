@@ -2748,6 +2748,14 @@ pub struct Scene {
     undrawn: Vec<BoardObject>,
     /// Open asks in reading order, including ones with nothing to draw.
     pub asks: Vec<Ask>,
+    // Keep both maps out of the inline BoardUpdate::Sample payload.
+    index: Option<Box<SceneIndex>>,
+}
+
+#[derive(Debug)]
+struct SceneIndex {
+    /// Positions in `on_board()` order, fixed when the snapshot is laid out.
+    terminal_indices: HashMap<String, usize>,
     context_targets: HashMap<String, ContextTarget>,
 }
 
@@ -2878,7 +2886,7 @@ impl AskContext {
 
 impl Scene {
     pub fn ask_context_target(&self, id: &str) -> Option<(&str, Option<Frame>)> {
-        let (id, target) = self.context_targets.get_key_value(id)?;
+        let (id, target) = self.index.as_ref()?.context_targets.get_key_value(id)?;
         Some((target.title.as_deref().unwrap_or(id), target.frame))
     }
 
@@ -2906,10 +2914,15 @@ impl Scene {
                 .map(Asked::from);
         };
         // Only the terminal it names may label it or lend it a model, as for an open one.
-        let terminal = kept.tile.as_deref().and_then(|tile| {
-            self.on_board()
-                .find(|other| other.kind == Kind::Terminal && other.id == tile)
-        });
+        let terminal = kept
+            .tile
+            .as_ref()
+            .and_then(|tile| self.index.as_ref()?.terminal_indices.get(tile))
+            .map(|&index| {
+                self.objects
+                    .get(index)
+                    .unwrap_or_else(|| &self.undrawn[index - self.objects.len()])
+            });
         Some(Asked {
             asker: kept
                 .name
@@ -2936,11 +2949,16 @@ impl Scene {
         } = snapshot;
         // The asks take what Needs you shows from the open questions, which keep only what they
         // draw. A closed question keeps who asked it and what it offered.
-        let mut waiting: Vec<_> = objects
-            .iter_mut()
-            .enumerate()
-            .filter_map(|(index, object)| Some((index, object.ask.take_if(|ask| ask.open)?)))
-            .collect();
+        let mut terminal_indices = HashMap::new();
+        let mut waiting = Vec::new();
+        for (index, object) in objects.iter_mut().enumerate() {
+            if object.kind == Kind::Terminal {
+                terminal_indices.entry(object.id.clone()).or_insert(index);
+            }
+            if let Some(ask) = object.ask.take_if(|ask| ask.open) {
+                waiting.push((index, ask));
+            }
+        }
         waiting.sort_unstable_by(|(a, _), (b, _)| {
             let (a, b) = (&objects[*a], &objects[*b]);
             a.frame
@@ -2954,11 +2972,11 @@ impl Scene {
             .map(|(index, waiting)| {
                 let object = &objects[index];
                 // Only the terminal the ask names may label it or lend it a model.
-                let terminal = waiting.tile.as_deref().and_then(|tile| {
-                    objects
-                        .iter()
-                        .find(|other| other.kind == Kind::Terminal && other.id == tile)
-                });
+                let terminal = waiting
+                    .tile
+                    .as_ref()
+                    .and_then(|tile| terminal_indices.get(tile))
+                    .map(|&index| &objects[index]);
                 Ask {
                     board: board.clone(),
                     id: object.id.clone(),
@@ -3002,7 +3020,7 @@ impl Scene {
                 })
                 .collect()
         };
-        let undrawn = objects.extract_if(.., |object| !object.drawn()).collect();
+        let undrawn: Vec<_> = objects.extract_if(.., |object| !object.drawn()).collect();
         objects.sort_unstable_by(
             |a, b| match (a.kind == Kind::Group, b.kind == Kind::Group) {
                 (true, true) => a.id.cmp(&b.id),
@@ -3012,6 +3030,15 @@ impl Scene {
                 (false, false) => a.z.total_cmp(&b.z),
             },
         );
+        // Rebase onto the final order. Walking backwards keeps the first match in that order.
+        if !terminal_indices.is_empty() {
+            let indices = (0..objects.len() + undrawn.len()).rev();
+            for (index, object) in indices.zip(objects.iter().chain(&undrawn).rev()) {
+                if object.kind == Kind::Terminal {
+                    *terminal_indices.get_mut(&object.id).unwrap() = index;
+                }
+            }
+        }
         Self {
             board,
             root,
@@ -3024,7 +3051,12 @@ impl Scene {
             objects,
             undrawn,
             asks,
-            context_targets,
+            index: (!terminal_indices.is_empty() || !context_targets.is_empty()).then(|| {
+                Box::new(SceneIndex {
+                    terminal_indices,
+                    context_targets,
+                })
+            }),
         }
     }
 }
@@ -5198,5 +5230,79 @@ mod tests {
             .collect();
         assert_eq!(hidden, ["obj_hidden"]);
         assert_eq!((scene.asks.len(), scene.asks[0].frame), (1, None));
+    }
+
+    #[test]
+    fn scene_resolves_many_asks_from_terminal_index() {
+        for count in [256, 2048] {
+            let mut objects = Vec::new();
+            let mut expected = Vec::new();
+            for i in 0..count {
+                let case = i % 9;
+                let tile = format!("obj_terminal_{i}");
+                let title = (case != 3).then(|| format!("Terminal {i}"));
+                let model = (case != 7).then(|| format!("Model {i}"));
+                if case == 5 {
+                    objects.push(object(
+                        &tile,
+                        "note",
+                        [0., 0., 100., 80.],
+                        json!({"title": "Not a terminal"}),
+                    ));
+                } else if !matches!(case, 4 | 8) {
+                    let props = if case == 1 {
+                        json!({"name": title, "agent": {"model": model}})
+                    } else {
+                        json!({"title": title, "agent": {"model": model}})
+                    };
+                    let width = if case == 1 { 0. } else { 100. };
+                    objects.push(object(&tile, "terminal", [0., 0., width, 80.], props));
+                }
+
+                let asker = match case {
+                    2 | 4 => json!({"tile": tile, "name": "Operator", "host": "desk"}),
+                    6 => json!({}),
+                    _ => json!({"tile": tile}),
+                };
+                for status in ["open", "answered"] {
+                    objects.push(object(
+                        &format!("obj_{status}_{i}"),
+                        "question",
+                        [i as f64, 100., 100., 80.],
+                        json!({"status": status, "question": "Ship?", "asker": asker}),
+                    ));
+                }
+                let name = match case {
+                    2 | 4 => Some("Operator@desk".into()),
+                    5 | 6 | 8 => None,
+                    _ => title,
+                };
+                let model = if matches!(case, 4..=6 | 8) {
+                    None
+                } else {
+                    model
+                };
+                expected.push((name, model));
+            }
+
+            let scene = scene(objects);
+            let mut open = scene.asks.iter();
+            let mut answered = scene
+                .on_board()
+                .filter(|object| object.id.starts_with("obj_answered_"));
+            for (i, (name, model)) in expected.iter().enumerate() {
+                let expected = (name.as_deref(), model.as_deref());
+                let ask = open.next().unwrap();
+                assert_eq!(
+                    (ask.asker.as_deref(), ask.model.as_deref()),
+                    expected,
+                    "open {i}"
+                );
+                let asked = scene.asked(answered.next().unwrap()).unwrap();
+                assert_eq!((asked.asker, asked.model), expected, "answered {i}");
+                assert!(!asked.open, "answered {i}");
+            }
+            assert!(open.next().is_none() && answered.next().is_none());
+        }
     }
 }
