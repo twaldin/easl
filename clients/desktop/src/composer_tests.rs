@@ -1932,3 +1932,199 @@ fn r7_retry_during_recall_consumes_only_its_waiting_refusal() {
     assert_eq!(c.prompt_text(), "[1] first edited");
     assert_eq!(c.tokens()[0].object, "obj_note");
 }
+
+#[test]
+fn r8_return_ownership_survives_retry_inside_and_outside_recall() {
+    for (return_first, recall, suffix) in [false, true].into_iter()
+        .flat_map(|first| [None, Some(false), Some(true)].map(|recall| (first, recall, "")))
+        .chain([(false, None, "next")])
+    {
+        let mut c = ready();
+        c.commit_text(None, "@au");
+        c.press(&key("enter"));
+        let original = c.tokens()[0].clone();
+        let (ticket, first) = send_ready(&mut c);
+        let ids = [chip_id(&first[0])];
+        deliver(&mut c, ticket, &first);
+        c.press(&key("up"));
+        c.commit_text(None, " second");
+        c.set_targets(&["obj_omp", "obj_shell"]);
+        let (ticket, second) = send_ready(&mut c);
+        c.land(ticket, second[0].kind.clone(), Ok(json!({"delivery":"typed"})));
+        if recall.is_some() {
+            c.press(&key("up"));
+        }
+        let viewer = c.viewer().to_owned();
+        if return_first {
+            assert!(c.apply_receipt("composer.returned", &viewer, "obj_omp", &ids));
+        }
+        c.land(ticket, second[1].kind.clone(), Err(Fault::Unsent));
+        if !return_first {
+            assert!(c.apply_receipt("composer.returned", &viewer, "obj_omp", &ids));
+        }
+        if recall == Some(false) {
+            c.press(&key("down"));
+            assert_eq!(c.prompt_text(), "[1] second");
+        }
+        if !suffix.is_empty() {
+            c.press(&key("end"));
+            c.commit_text(None, suffix);
+        }
+        let (ticket, probe) = c.retry().unwrap();
+        let calls = c.land(ticket, probe[0].kind.clone(), Ok(json!({"promptEpoch":"ok"})));
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].params["target"], "obj_shell");
+        assert_eq!(calls[0].params["text"], "[1] second");
+        deliver(&mut c, ticket, &calls);
+        if recall == Some(true) {
+            c.press(&key("down"));
+        }
+        assert!(!c.apply_receipt("composer.returned", &viewer, "obj_omp", &ids));
+        let suffix = if suffix.is_empty() { "" } else { " next" };
+        assert_eq!(c.text(), format!("\u{FFFC}{suffix}"), "return_first={return_first}, recall={recall:?}");
+        assert_eq!(c.tokens(), std::slice::from_ref(&original));
+    }
+}
+
+#[test]
+fn r8_return_next_to_a_displaced_chip_keeps_the_separator_across_retry() {
+    for returns in [0, 1, 2, 3] {
+        let mut c = ready();
+        c.commit_text(None, "@src");
+        c.press(&key("enter"));
+        let other = c.tokens()[0].clone();
+        let (ticket, earlier) = send_ready(&mut c);
+        let ids = [chip_id(&earlier[0])];
+        deliver(&mut c, ticket, &earlier);
+        c.commit_text(None, "@zsh");
+        c.press(&key("enter"));
+        let third = c.tokens()[0].clone();
+        let (ticket, earlier) = send_ready(&mut c);
+        let third_ids = [chip_id(&earlier[0])];
+        deliver(&mut c, ticket, &earlier);
+
+        c.set_targets(&["obj_omp", "obj_shell"]);
+        c.commit_text(None, "first @au");
+        c.press(&key("enter"));
+        let shared = c.tokens()[0].clone();
+        let (ticket, calls) = send_ready(&mut c);
+        c.land(ticket, calls[0].kind.clone(), Ok(json!({"delivery":"typed"})));
+        c.press(&key("up"));
+        c.input.select(0.."first ".len());
+        c.press(&key("backspace"));
+        assert_eq!(c.prompt_text(), "[1]");
+        let viewer = c.viewer().to_owned();
+        if returns == 3 {
+            assert!(c.apply_receipt("composer.returned", &viewer, "obj_omp", &ids));
+        }
+        c.land(ticket, calls[1].kind.clone(), Err(Fault::Unsent));
+        if matches!(returns, 1 | 2) {
+            assert!(c.apply_receipt("composer.returned", &viewer, "obj_omp", &ids));
+        }
+        if returns == 2 {
+            assert!(c.apply_receipt("composer.returned", &viewer, "obj_omp", &third_ids));
+        }
+        let (ticket, probe) = c.retry().unwrap();
+        let calls = c.land(ticket, probe[0].kind.clone(), Ok(json!({"promptEpoch":"ok"})));
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].params["target"], "obj_shell");
+        assert_eq!(calls[0].params["text"], "first [1]");
+        deliver(&mut c, ticket, &calls);
+        if returns == 0 {
+            assert!(c.apply_receipt("composer.returned", &viewer, "obj_omp", &ids));
+        }
+        let expected = if returns == 2 {
+            assert_eq!(c.tokens(), &[third, other, shared]);
+            "[1] [2] [3]"
+        } else {
+            assert_eq!(c.tokens(), &[other, shared]);
+            "[1] [2]"
+        };
+        let visible = c.prompt_text();
+        let (_, next) = send_ready(&mut c);
+        assert_eq!(next[0].params["text"], visible);
+        assert_eq!(next[0].params["text"], expected, "returns before Retry={returns}");
+    }
+}
+
+#[test]
+fn r8_multiple_refusals_share_returned_chips_without_owning_their_order() {
+    use super::{Draft, Restoring, Saved};
+
+    let mut c = ready();
+    for query in ["@au", "@src", "@zsh"] {
+        c.commit_text(None, query);
+        c.press(&key("enter"));
+    }
+    let [a, b, c] = c.tokens().to_vec().try_into().unwrap();
+    let restore = |draft: &mut Draft, batch, text: &str, tokens| {
+        draft.prepend(Restoring {
+            batch,
+            saved: Saved { text: text.into(), tokens, board: Default::default() },
+        });
+    };
+    for retry_newest_first in [false, true] {
+        let mut draft = Draft::default();
+        restore(&mut draft, Some(1), "\u{FFFC}", vec![b.clone()]);
+        restore(&mut draft, Some(2), "\u{FFFC}\u{FFFC}", vec![b.clone(), a.clone()]);
+        restore(&mut draft, None, "", vec![a.clone()]);
+        restore(&mut draft, None, "", vec![b.clone(), c.clone(), a.clone()]);
+
+        let batches = if retry_newest_first { [2, 1] } else { [1, 2] };
+        for batch in batches {
+            draft.consume(batch);
+        }
+        assert_eq!(draft.tokens, [b.clone(), c.clone(), a.clone()]);
+        assert_eq!(draft.input.text(), "\u{FFFC}\u{FFFC} \u{FFFC}");
+    }
+
+    for middle in [false, true] {
+        let mut draft = Draft::default();
+        restore(&mut draft, Some(1), "\u{FFFC}", vec![b.clone()]);
+        if middle {
+            restore(&mut draft, Some(2), "older", vec![]);
+        }
+        restore(&mut draft, Some(3), "\u{FFFC}\u{FFFC}", vec![b.clone(), a.clone()]);
+        restore(&mut draft, None, "", vec![a.clone()]);
+        draft.consume(3);
+        assert_eq!(draft.tokens, [a.clone(), b.clone()]);
+        let expected = if middle { "\u{FFFC} older \u{FFFC}" } else { "\u{FFFC} \u{FFFC}" };
+        assert_eq!(draft.input.text(), expected);
+        draft.consume(2);
+        draft.consume(1);
+        assert_eq!(draft.tokens, [a.clone()]);
+        assert_eq!(draft.input.text(), "\u{FFFC}");
+    }
+}
+
+#[test]
+fn r8_retry_keeps_authored_adjacent_chips_and_whitespace() {
+    for suffix in ["", "  next"] {
+        let mut c = ready();
+        c.set_targets(&["obj_omp", "obj_shell"]);
+        c.commit_text(None, "first @au");
+        c.press(&key("enter"));
+        c.commit_text(None, "@src");
+        c.press(&key("enter"));
+        let original = c.tokens().to_vec();
+        let (ticket, calls) = send_ready(&mut c);
+        c.land(ticket, calls[0].kind.clone(), Ok(json!({"delivery":"typed"})));
+        c.press(&key("up"));
+        c.input.select(0.."first ".len());
+        c.press(&key("backspace"));
+        c.press(&key("end"));
+        c.commit_text(None, suffix);
+        c.land(ticket, calls[1].kind.clone(), Err(Fault::Unsent));
+
+        let (ticket, probe) = c.retry().unwrap();
+        let calls = c.land(ticket, probe[0].kind.clone(), Ok(json!({"promptEpoch":"ok"})));
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].params["target"], "obj_shell");
+        assert_eq!(calls[0].params["text"], "first [1][2]");
+        deliver(&mut c, ticket, &calls);
+        assert_eq!(c.tokens(), original);
+        assert_eq!(c.text(), format!("\u{FFFC}\u{FFFC}{suffix}"));
+        let (_, next) = send_ready(&mut c);
+        assert_eq!(next[0].params["text"], format!("[1][2]{suffix}"));
+    }
+}
