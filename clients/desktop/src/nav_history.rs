@@ -1,5 +1,5 @@
 use easl_desktop::{BoardObject, Camera, Frame, Scene};
-use gpui::Keystroke;
+use gpui::Modifiers;
 use std::{borrow::Cow, collections::VecDeque};
 
 const TARGET_BYTES: usize = 1024;
@@ -113,14 +113,13 @@ impl History {
         !self.0.is_empty()
     }
 
-    pub(super) fn shortcut(stroke: &Keystroke) -> bool {
-        let mods = stroke.modifiers;
+    pub(super) fn shortcut(key: &str, mods: Modifiers) -> bool {
         let (primary, other) = if cfg!(target_os = "macos") {
             (mods.platform, mods.control)
         } else {
             (mods.control, mods.platform)
         };
-        stroke.key == "[" && primary && !other && !mods.shift && !mods.alt && !mods.function
+        key == "[" && primary && !other && !mods.shift && !mods.alt && !mods.function
     }
 }
 
@@ -165,6 +164,53 @@ mod tests {
         for id in ["obj_hidden", "obj_other_board"] {
             assert!(Target::Id(id.into()).resolve(&open, "obj_source").is_err());
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn navigate_back_key_restores_the_pre_jump_selection_and_camera() {
+        use crate::viewer::{Availability, open};
+        use gpui::{KeyDownEvent, Keystroke};
+
+        gpui_platform::headless().run(|cx| {
+            let window = cx.open_window(gpui::WindowOptions::default(), |window, cx| {
+                open(crate::Launch {
+                    source: crate::Source::Reply(Default::default()),
+                    board: Some("brd_links".into()),
+                    no_recent: true,
+                }, window, cx)
+            }).unwrap();
+            window.update(cx, |viewer, window, cx| {
+                viewer.availability = Availability::Live;
+                viewer.scene = Some(Scene::from_snapshot(serde_json::from_str(&json!({
+                    "board": "brd_links", "root": "/links", "revision": 1,
+                    "objects": [
+                        {"id": "obj_source", "type": "note", "rev": 1, "z": 0,
+                         "frame": {"x": 0, "y": 0, "w": 100, "h": 100}, "props": {}},
+                        {"id": "obj_far", "type": "note", "rev": 1, "z": 1,
+                         "frame": {"x": 4000, "y": 0, "w": 4000, "h": 100}, "props": {}}
+                    ]
+                }).to_string()).unwrap()));
+                viewer.selection.select("obj_source");
+                viewer.camera.pan([30., 40.]);
+                let previous = viewer.camera;
+                viewer.open_note_link("obj_source", "easl:object/obj_far", window, cx);
+                assert_eq!(viewer.selection.single(), Some("obj_far"));
+                assert_ne!(viewer.camera.zoom(), previous.zoom());
+                assert_ne!(viewer.camera.offset, previous.offset);
+
+                viewer.key_down(&KeyDownEvent {
+                    keystroke: Keystroke::parse("ctrl-[").unwrap(),
+                    is_held: false,
+                    prefer_character_input: false,
+                }, window, cx);
+                assert_eq!(viewer.selection.single(), Some("obj_source"));
+                assert_eq!(viewer.camera.zoom(), previous.zoom());
+                assert_eq!(viewer.camera.offset, previous.offset);
+                assert!(!viewer.navigation.can_back());
+            }).unwrap();
+            cx.spawn(async |cx| cx.update(|cx| cx.quit())).detach();
+        });
     }
 
     #[test]

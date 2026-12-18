@@ -877,19 +877,6 @@ impl Connection {
     }
 }
 
-pub(super) fn opens(key: &Keystroke) -> bool {
-    let m = key.modifiers;
-    key.key == "o"
-        && m.shift
-        && !m.alt
-        && !m.function
-        && if cfg!(target_os = "macos") {
-            m.platform && !m.control
-        } else {
-            m.control && !m.platform
-        }
-}
-
 impl Viewer {
     pub(super) fn open_default_host(
         &mut self,

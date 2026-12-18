@@ -1,4 +1,5 @@
 use super::browser_dialog::PageDialog;
+use super::canvas_edit::Replay;
 use super::{CanvasHit, HIGHLIGHT, MUTED, PANEL, PREVIEW_HEIGHT, Tool, Viewer, image_body, image_tiles, titled, xy};
 use crate::answering::typed_key;
 use easl_desktop::browser_surface::{Answer, AnswerValue, DialogKind, Input, Output, Picture, stream};
@@ -32,7 +33,7 @@ pub(super) struct Browsers {
     space: bool,
     #[cfg(target_os = "linux")]
     releases: HashMap<u8, (u64, Value)>,
-    fallback_releases: HashMap<String, u64>,
+    fallback_releases: HashMap<String, (u64, Value)>,
     dialogs: VecDeque<PageDialog>,
 }
 
@@ -152,10 +153,20 @@ pub(super) fn body(frame: Frame, zoom: f64) -> Option<Frame> {
     if !titled(frame, zoom) || frame.h < PREVIEW_HEIGHT {
         return None;
     }
-    let mut body = image_body(frame);
+    let mut body = local_body(frame);
     body.x += frame.x;
     body.y += frame.y;
     Some(body)
+}
+
+pub(super) fn local_body(frame: Frame) -> Frame {
+    let mut body = image_body(frame);
+    // The visual bounds are local to the card; body() applies the canvas offset for input.
+    if super::browser_chrome::visible(frame, 0.5) {
+        body.y += super::browser_chrome::HEIGHT;
+        body.h -= super::browser_chrome::HEIGHT;
+    }
+    body
 }
 
 pub(super) fn scale(object: &BoardObject, body: Frame, density: f32) -> f64 {
@@ -471,18 +482,17 @@ impl Browsers {
     }
 
     fn fallback_down(&mut self, ticket: u64, stroke: &Keystroke, event: Value) -> bool {
-        let raw = event["kind"] == "key";
+        let up = page_key_up(stroke, cfg!(target_os = "macos"));
         let sent = self.send(ticket, event);
-        if sent && raw {
-            self.fallback_releases.insert(stroke.key.clone(), ticket);
+        if sent && let Some(up) = up {
+            self.fallback_releases.insert(stroke.key.clone(), (ticket, up));
         }
         sent
     }
 
     fn fallback_release(&mut self, typing: Option<u64>, stroke: &Keystroke) {
-        if let Some(owner) = self.fallback_releases.remove(&stroke.key)
+        if let Some((owner, event)) = self.fallback_releases.remove(&stroke.key)
             && typing == Some(owner)
-            && let Some(event) = key(stroke, false, false)
         {
             self.send(owner, event);
         }
@@ -490,11 +500,8 @@ impl Browsers {
 
     fn release_page_keys(&mut self) {
         let mut fallback = std::mem::take(&mut self.fallback_releases);
-        for (name, ticket) in fallback.drain() {
-            let stroke = Keystroke { key: name, modifiers: Modifiers::default(), key_char: None };
-            if let Some(up) = key(&stroke, false, false) {
-                self.send(ticket, up);
-            }
+        for (_, (ticket, up)) in fallback.drain() {
+            self.send(ticket, up);
         }
         self.fallback_releases = fallback;
 
@@ -780,6 +787,9 @@ impl Viewer {
             self.browsers.space = false;
             return false;
         }
+        if self.tool == Tool::Move {
+            return false;
+        }
         let at = xy(event.position);
         if self.tool == Tool::Select
             && !self.drawer
@@ -920,7 +930,7 @@ impl Viewer {
                         if self.browsers.send(ticket, event) {
                             if raw
                                 && let Some(code) = keys.watch_last_release()
-                                && let Some(up) = key(&stroke, false, false)
+                                && let Some(up) = page_key_up(&stroke, cfg!(target_os = "macos"))
                             {
                                 self.browsers.releases.insert(code, (ticket, up));
                             }
@@ -935,6 +945,22 @@ impl Viewer {
                 _ => {}
             }
         }
+        true
+    }
+
+    pub(super) fn browser_replay(
+        &mut self,
+        replay: Replay,
+        held: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(ticket) = self.browser_typing(window) else { return false };
+        self.browser_space_up(cx);
+        for down in [true, false] {
+            self.browsers.send(ticket, replay_key(replay, down, held && down));
+        }
+        self.clear_browser_notice(ticket, cx);
         true
     }
 
@@ -986,7 +1012,7 @@ impl Viewer {
         true
     }
 
-    fn browser_typing(&self, window: &Window) -> Option<u64> {
+    pub(super) fn browser_typing(&self, window: &Window) -> Option<u64> {
         if self.drawer
             || !window.is_window_active()
             || !self.keyboard.is_focused(window)
@@ -1023,8 +1049,38 @@ fn clipboard_chord(stroke: &Keystroke, macos: bool) -> Option<ClipboardChord> {
 fn page_key_down(stroke: &Keystroke, held: bool, macos: bool) -> Result<Option<Value>, ClipboardChord> {
     match clipboard_chord(stroke, macos) {
         Some(chord) => Err(chord),
-        None => Ok(key(stroke, true, held)),
+        None => Ok(if let Some(replay) = page_replay(stroke, macos) {
+            Some(replay_key(replay, true, held))
+        } else {
+            key(stroke, true, held)
+        }),
     }
+}
+
+fn page_key_up(stroke: &Keystroke, macos: bool) -> Option<Value> {
+    if clipboard_chord(stroke, macos).is_some() {
+        return None;
+    }
+    page_replay(stroke, macos).map_or_else(|| key(stroke, false, false), |replay| {
+        Some(replay_key(replay, false, false))
+    })
+}
+
+fn page_replay(stroke: &Keystroke, macos: bool) -> Option<Replay> {
+    // Match the default physical chord before canvas handling. On Linux control is Command for
+    // page undo/redo only; other Ctrl chords keep their original NSEvent modifiers.
+    if if macos { stroke.modifiers.platform } else { stroke.modifiers.control } {
+        Replay::shortcut(stroke)
+    } else {
+        None
+    }
+}
+
+fn replay_key(replay: Replay, down: bool, repeat: bool) -> Value {
+    let shift = replay == Replay::Redo;
+    json!({"kind":"key", "action":if down {"down"} else {"up"}, "code":6,
+        "chars":if shift {"Z"} else {"z"}, "plain":"z", "repeat":repeat,
+        "mods":mods(Modifiers { platform: true, shift, ..Modifiers::default() })})
 }
 
 fn mods(m: Modifiers) -> u32 {
@@ -1241,11 +1297,42 @@ pub(crate) mod tests {
                 viewer.camera = Default::default();
                 viewer.sync_browser_streams(window, cx);
                 viewer.selection.select("obj_page");
+                viewer.tool = Tool::Select;
                 viewer.browsers.typing = Some(1);
                 viewer.browsers.jobs[0] = Some(job);
             }).unwrap();
             test(cx, window, events);
             cx.spawn(async |cx| cx.update(|cx| cx.quit())).detach();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn opening_find_blurs_the_page_before_selecting_a_result() {
+        use super::super::{app_menu::Invoke, shortcuts_config::Action};
+
+        with_page(|cx, handle, events| {
+            handle.update(cx, |viewer, window, cx| {
+                viewer.scene = Some(Scene::from_snapshot(serde_json::from_str(&json!({
+                    "board":"brd_page", "root":"/board", "revision":1,
+                    "objects":[{"id":"obj_page", "type":"browser", "rev":1, "z":0,
+                        "frame":{"x":0, "y":0, "w":300, "h":200}, "props":{}},
+                        {"id":"obj_note", "type":"note", "rev":1, "z":1,
+                        "frame":{"x":400, "y":0, "w":300, "h":200}, "props":{"title":"Needle"}}]
+                }).to_string()).unwrap()));
+                for action in [Action::Find, Action::FindOnBoard] {
+                    viewer.selection.select("obj_page");
+                    viewer.browsers.typing = Some(1);
+                    viewer.menu_invoke(&Invoke(action), window, cx);
+                    assert_eq!(next_event(&events), json!({"kind":"focus", "on":false}));
+                    assert_eq!(viewer.selection.single(), Some("obj_page"));
+                    assert!(viewer.find_text(None, "Needle"));
+                    viewer.find_key(&Keystroke::parse("enter").unwrap(), false, window, cx);
+                    assert!(viewer.find.is_none());
+                    assert_eq!(viewer.selection.single(), Some("obj_note"));
+                    assert!(events.is_empty());
+                }
+            }).unwrap();
         });
     }
 
@@ -1361,7 +1448,7 @@ pub(crate) mod tests {
             handle.update(cx, |viewer, _, _| {
                 viewer.browsers.typing = None;
                 viewer.browsers.jobs[0].as_mut().unwrap().picture.as_mut().unwrap().image =
-                    std::sync::Arc::new(gpui::RenderImage::new([image::Frame::new(image::RgbaImage::new(7, 4))]));
+                    std::sync::Arc::new(gpui::RenderImage::new([image::Frame::new(image::RgbaImage::new(2, 1))]));
                 viewer.browser_at(xy(position), true).expect("the dismiss button must cover the page");
                 viewer.browsers.set_notice(1, "Host refused the camera or microphone".into());
             }).unwrap();
@@ -1840,6 +1927,48 @@ pub(crate) mod tests {
         assert_eq!(up["plain"], "a");
     }
 
+    #[test]
+    fn browser_undo_and_redo_use_the_drawers_command_z_keys() {
+        for (name, shift, replay) in [("z", false, Replay::Undo), ("z", true, Replay::Redo), ("y", false, Replay::Redo)] {
+            let stroke = Keystroke {
+                key: name.into(),
+                key_char: Some("\u{1a}".into()),
+                modifiers: Modifiers { control: true, shift, ..Modifiers::default() },
+            };
+            let (down, up) = (page_key_down(&stroke, true, false).unwrap().unwrap(), page_key_up(&stroke, false).unwrap());
+            let redo = replay == Replay::Redo;
+            for (event, action, repeating) in [(down, "down", true), (up, "up", false)] {
+                assert_eq!(event, json!({"kind":"key","code":6,"plain":"z",
+                    "chars":if redo {"Z"} else {"z"}, "mods":(1 << 20) | (u32::from(redo) << 17),
+                    "action":action,"repeat":repeating}));
+            }
+        }
+        let unrelated = Keystroke { key: "b".into(), key_char: None, modifiers: Modifiers { control: true, ..Modifiers::default() } };
+        assert_eq!(page_key_down(&unrelated, false, false).unwrap().unwrap()["mods"], 1 << 18);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn releasing_control_before_y_still_releases_the_redo_key_sent_to_the_page() {
+        let mut tiles = Browsers::default();
+        let (job, events) = job(1, "obj_page", 2);
+        tiles.jobs[0] = Some(job);
+        let mut stroke = Keystroke {
+            key: "y".into(),
+            key_char: None,
+            modifiers: Modifiers { control: true, ..Modifiers::default() },
+        };
+        assert!(tiles.fallback_down(1, &stroke, page_key_down(&stroke, false, false).unwrap().unwrap()));
+        stroke.modifiers = Modifiers::default();
+        tiles.fallback_release(Some(1), &stroke);
+        let down = next_event(&events);
+        let up = next_event(&events);
+        assert_eq!((down["action"].as_str(), up["action"].as_str()), (Some("down"), Some("up")));
+        assert_eq!(down["code"], 6);
+        assert_eq!(down["code"], up["code"]);
+        assert_eq!(down["mods"], up["mods"]);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn captured_drag_uses_current_bounds_even_over_another_tile() {
@@ -1863,6 +1992,7 @@ pub(crate) mod tests {
                 });
                 viewer.scene = Some(Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap()));
                 viewer.availability = super::super::Availability::Live;
+                viewer.tool = Tool::Select;
                 viewer.camera = Default::default();
                 let image = Arc::new(gpui::RenderImage::new([image::Frame::new(image::RgbaImage::new(3, 1))]));
                 let [events, other] = [(0, "obj_page"), (1, "obj_other")].map(|(slot, id)| {

@@ -574,6 +574,9 @@ impl Viewer {
         let Some((id, session)) = self.terminals.typing.as_ref() else {
             return false;
         };
+        if self.selection.single() != Some(id.as_str()) {
+            return false;
+        }
         cx.stop_propagation();
         if terminal::release_focus(&event.keystroke) {
             self.terminals.blur();
@@ -590,6 +593,7 @@ impl Viewer {
                             let terms = &viewer.terminals;
                             if let Some((id, stamp)) = &terms.typing
                                 && *stamp == session
+                                && viewer.selection.single() == Some(id.as_str())
                                 && let Some(entry) = terms.attached.get(id)
                             {
                                 let snapshot = entry.session.snapshot();
@@ -1123,6 +1127,70 @@ fn ansi(color: Color, default: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn terminal_gets_keys_but_explicit_edit_menu_replays_the_board() {
+        use super::super::{app_menu::Invoke, browser_tiles::tests::with_page, shortcuts_config::Action};
+        use gpui::Keystroke;
+
+        with_page(|cx, handle, _| {
+            handle.update(cx, |viewer, window, cx| {
+                viewer.browsers.blur();
+                viewer.scene.as_mut().unwrap().opening = Some("opening".into());
+                viewer.selection.select("obj_term");
+                viewer.terminals.focus("obj_term".into());
+                for chord in ["ctrl-t", "ctrl-w", "ctrl-n", "ctrl-p", "ctrl-z", "ctrl-shift-z"] {
+                    let event = KeyDownEvent {
+                        keystroke: Keystroke::parse(chord).unwrap(),
+                        is_held: false,
+                        prefer_character_input: false,
+                    };
+                    viewer.key_down(&event, window, cx);
+                    assert!(viewer.edits.notice.is_none(), "{chord}");
+                    assert!(viewer.editor.is_none() && viewer.find.is_none(), "{chord}");
+                    assert_eq!(viewer.terminals.typing(), Some("obj_term"), "{chord}");
+                }
+                for (action, notice) in [
+                    (Action::Undo, "Nothing to undo."),
+                    (Action::Redo, "Nothing to redo."),
+                ] {
+                    viewer.menu_invoke(&Invoke(action), window, cx);
+                    assert_eq!(viewer.edits.notice.as_deref(), Some(notice));
+                    assert_eq!(viewer.terminals.typing(), Some("obj_term"));
+                }
+                viewer.menu_invoke(&Invoke(Action::Find), window, cx);
+                assert!(viewer.find.is_some());
+                assert!(viewer.terminals.typing().is_none());
+            }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn new_note_from_the_file_menu_releases_a_typing_terminal() {
+        use super::super::{app_menu::Invoke, browser_tiles::tests::with_page, shortcuts_config::Action};
+        use easl_desktop::Scene;
+        use serde_json::json;
+
+        with_page(|cx, handle, _| {
+            handle.update(cx, |viewer, window, cx| {
+                viewer.browsers.blur();
+                viewer.scene = Some(Scene::from_snapshot(serde_json::from_str(&json!({
+                    "board": "brd_page", "root": "/board", "revision": 1, "opening": "o1",
+                    "objects": [{"id": "obj_term", "type": "terminal", "rev": 1, "z": 0,
+                        "frame": {"x": 0, "y": 0, "w": 300, "h": 200}, "props": {}}]
+                }).to_string()).unwrap()));
+                viewer.selection.select("obj_term");
+                viewer.terminals.focus("obj_term".into());
+                assert_eq!(viewer.terminals.typing(), Some("obj_term"));
+
+                viewer.menu_invoke(&Invoke(Action::NewNote), window, cx);
+                assert!(viewer.editor.is_some());
+                assert_eq!(viewer.terminals.typing(), None);
+            }).unwrap();
+        });
+    }
 
     #[test]
     fn phaseless_scroll_ends_at_a_250ms_gap_not_at_a_tile_boundary() {

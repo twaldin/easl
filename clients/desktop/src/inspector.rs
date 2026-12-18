@@ -2,7 +2,7 @@
 //! and its text, which a tile on the board cuts to the rows it has room for, or hides when zoomed
 //! out. It writes nothing: an open ask's answer goes through the Needs-you drawer.
 
-use super::{MONO, Viewer, ask_index, heading, modal, short_line, shortcut, switcher};
+use super::{Action, MONO, Viewer, ask_index, heading, modal, short_line, shortcut};
 use crate::answering::byte_size;
 use crate::clipboard;
 use crate::palette::{HAIRLINE, INK, MUTED, RAISED, STALE, TILE};
@@ -734,7 +734,7 @@ impl Viewer {
         cx: &mut Context<Self>,
     ) {
         // The switcher opens over the inspector, which closes once the board switches.
-        if switcher::opens(stroke) {
+        if shortcut(stroke) == Some("b") || self.app_shortcut(stroke) == Some(Action::OpenBoard) {
             if !held {
                 self.open_switcher(window, cx);
             }

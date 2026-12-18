@@ -185,15 +185,6 @@ pub(super) enum GroupCommand {
 }
 
 impl GroupCommand {
-    pub fn shortcut(key: &Keystroke) -> Option<Self> {
-        let m = key.modifiers;
-        (!m.alt && !m.function && m.control != m.platform && key.key == "g").then_some(if m.shift {
-            Self::Ungroup
-        } else {
-            Self::Group
-        })
-    }
-
     pub fn action(self, selection: &Selection, scene: &Scene) -> Result<GroupEdit, &'static str> {
         let (edit, pending) = match self {
             Self::Group => {
@@ -308,27 +299,6 @@ pub(super) enum ShapeTool {
 }
 
 impl Tool {
-    pub fn shortcut(key: &Keystroke, blocked: bool, writable: bool) -> Option<Self> {
-        let m = key.modifiers;
-        if blocked || m.control || m.platform || m.alt || m.function {
-            return None;
-        }
-        if key.key == "v" {
-            return Some(Self::Select);
-        }
-        writable.then_some(())?;
-        if m.shift && key.key.eq_ignore_ascii_case("t") {
-            return Some(Self::Shape(ShapeTool::Text));
-        }
-        match key.key.as_str() {
-            "m" => Some(Self::Move),
-            "r" => Some(Self::Shape(ShapeTool::Rect)),
-            "o" => Some(Self::Shape(ShapeTool::Ellipse)),
-            "a" => Some(Self::Arrow),
-            _ => None,
-        }
-    }
-
     pub fn hint(self) -> Option<&'static str> {
         Some(match self {
             Self::Select => return None,
@@ -712,6 +682,7 @@ enum PendingAction {
     /// notice says once the host takes it.
     Note(&'static str),
     Terminal,
+    Browser,
     Drawing,
     Delete,
     Group,
@@ -741,6 +712,7 @@ pub(super) enum Finished {
     Grouped(String),
     Terminal(String),
     Drawn(String),
+    Browser(String),
     Ungrouped(Selection),
     /// The editor's write landed: the ID of the note it created, if it created one.
     Saved(Option<String>),
@@ -853,6 +825,7 @@ impl Edits {
                 drawing: Drawing::Rect | Drawing::Ellipse | Drawing::Arrow { .. },
                 ..
             } => PendingAction::Drawing,
+            EditAction::CreateBrowser { .. } => PendingAction::Browser,
             _ => PendingAction::Note(saved(&action)),
         };
         self.request(epoch, self.next, action, pending)
@@ -919,6 +892,11 @@ impl Edits {
                 self.landed(pending.step);
                 self.notice = Some("Terminal created.".into());
                 return Finished::Terminal(id);
+            }
+            (PendingAction::Browser, Ok(EditOutcome::Created(id))) => {
+                self.landed(pending.step);
+                self.notice = Some("Browser created.".into());
+                return Finished::Browser(id);
             }
             (PendingAction::Drawing, Ok(EditOutcome::Created(id))) => {
                 self.landed(pending.step);
@@ -1446,27 +1424,6 @@ mod tests {
         }));
         assert!(edits.replay(1, Replay::Undo).is_none());
         assert_eq!(edits.replay(1, Replay::Redo).unwrap().step, moved.step);
-    }
-
-    #[test]
-    fn grouping_shortcuts_require_one_command_modifier_with_optional_shift() {
-        for (chord, expected) in [
-            ("ctrl-g", Some(GroupCommand::Group)),
-            ("cmd-g", Some(GroupCommand::Group)),
-            ("ctrl-shift-g", Some(GroupCommand::Ungroup)),
-            ("cmd-shift-g", Some(GroupCommand::Ungroup)),
-            ("g", None),
-            ("shift-g", None),
-            ("ctrl-cmd-g", None),
-            ("ctrl-alt-g", None),
-            ("ctrl-fn-g", None),
-        ] {
-            assert_eq!(
-                GroupCommand::shortcut(&Keystroke::parse(chord).unwrap()),
-                expected,
-                "{chord}"
-            );
-        }
     }
 
     #[test]

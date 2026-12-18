@@ -38,6 +38,8 @@ mod relay;
 #[cfg(unix)]
 pub use live::probe_local_socket;
 pub use live::{Follower, Host, follow_board};
+#[cfg(feature = "viewer")]
+pub use live::{BrowserCommand, browser_call};
 pub use relay::Relay;
 #[cfg(all(target_os = "linux", feature = "viewer"))]
 pub use relay::{LinuxProcessGroup, RunningRelay as LinuxSshProbe, spawn_group_leader};
@@ -104,6 +106,10 @@ pub enum EditAction {
     CreateTerminal {
         frame: Frame,
     },
+    CreateBrowser {
+        frame: Frame,
+        url: String,
+    },
     /// A new note at `frame`, without a title if `title` is empty.
     CreateNote {
         frame: Frame,
@@ -169,7 +175,7 @@ pub enum BatchEdit {
 #[derive(Debug, PartialEq, Eq)]
 pub enum EditOutcome {
     Updated,
-    /// The ID of the note or group the host created.
+    /// The ID of the object the host created.
     Created(String),
     Deleted,
     Replayed {
@@ -820,6 +826,7 @@ fn edit_request(
         }
         EditAction::CreateNote { .. }
         | EditAction::CreateDrawing { .. }
+        | EditAction::CreateBrowser { .. }
         | EditAction::CreateTerminal { .. } => "object.create",
         EditAction::Delete { .. } => "object.delete",
         EditAction::Batch { .. } => "object.batch",
@@ -845,6 +852,16 @@ fn edit_request(
                 opening,
                 kind: "terminal",
                 props: std::collections::BTreeMap::<&str, &str>::new(),
+                frame,
+            },
+        ),
+        EditAction::CreateBrowser { frame, url } => encode(
+            method,
+            Create {
+                replay: params,
+                opening,
+                kind: "browser",
+                props: serde_json::json!({"url": url}),
                 frame,
             },
         ),
@@ -1025,6 +1042,7 @@ fn decode_edit(reply: Reply<'_>, edit: &Edit) -> Result<EditOutcome, TransportEr
         }
         EditAction::CreateNote { .. }
         | EditAction::CreateDrawing { .. }
+        | EditAction::CreateBrowser { .. }
         | EditAction::CreateTerminal { .. } => {
             let object = written(result)?;
             if object.id.0.is_empty() {

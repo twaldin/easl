@@ -65,17 +65,6 @@ enum SwitcherKey {
     Paste(u64),
 }
 
-pub(super) fn opens(stroke: &Keystroke) -> bool {
-    let mods = stroke.modifiers;
-    if mods.alt || mods.shift {
-        return false;
-    }
-    match stroke.key.as_str() {
-        "b" => !mods.control && !mods.platform,
-        "k" => mods.control != mods.platform,
-        _ => false,
-    }
-}
 
 impl Switcher {
     pub(super) fn fail_loading(&mut self, error: String) {
@@ -457,10 +446,7 @@ impl Viewer {
             return;
         };
         // A click can reach the pill from the composer. It releases the keys but does not send.
-        self.answering.release();
-        self.terminals.blur();
-        self.browsers.blur();
-        self.keyboard.focus(window, cx);
+        self.leave_tile(window, cx);
         self.space_down = false;
         self.drag = None;
         self.zoom_scroll = 0.;
@@ -663,16 +649,6 @@ impl Viewer {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn only_the_switcher_shortcuts_open_it() {
-        for key in ["b", "ctrl-k", "cmd-k"] {
-            assert!(opens(&Keystroke::parse(key).unwrap()), "{key}");
-        }
-        for key in ["k", "ctrl-b", "alt-k", "ctrl-shift-k", "cmd-ctrl-k"] {
-            assert!(!opens(&Keystroke::parse(key).unwrap()), "{key}");
-        }
-    }
 
     #[test]
     fn matches_title_and_id_and_moves_within_filtered_rows() {

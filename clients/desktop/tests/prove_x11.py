@@ -3415,7 +3415,7 @@ def prove_connect(box, viewer, easld, receipt, save):
             first_pid, = relays(None)
 
             started = time.monotonic()
-            window.xdo("key", "ctrl+shift+o")
+            window.xdo("key", "ctrl+alt+super+o")
             launcher(window, "connect-03-switch-host", started, title)
             require(relays(None) == [first_pid] and Path(f"/proc/{first_pid}").exists(),
                     "opening Switch Host replaced or stopped the current relay")
@@ -3488,7 +3488,7 @@ def prove_connect(box, viewer, easld, receipt, save):
             helper = os.pidfd_open(custom["helper"])
             try:
                 started = time.monotonic()
-                window.xdo("key", "ctrl+shift+o")
+                window.xdo("key", "ctrl+alt+super+o")
                 launcher(window, "connect-11-switch-custom", started)
                 started = time.monotonic()
                 ssh(window, SSH_QUOTED_SOCKET)
@@ -3520,7 +3520,7 @@ def prove_connect(box, viewer, easld, receipt, save):
                 lock_proof["quitting_viewer"] = lock_contention(proc)
                 live(window, "connect-13-board-while-locked", first, started)
                 started = time.monotonic()
-                window.xdo("key", "ctrl+shift+o")
+                window.xdo("key", "ctrl+alt+super+o")
                 launcher(window, "connect-14-sheet-while-locked", started)
                 started = time.monotonic()
                 window.xdo("key", "Escape")
@@ -6722,7 +6722,7 @@ def prove_switcher(box, viewer, easld, receipt, save):
         press("4", "Right")
         a_camera = layout_a.after(window, layout_a.after(window, a_fit, "4"), (-64, 0))
         view("switcher-13-alpha-at-100-panned", alpha, a_camera)
-        open_by("key", "ctrl+k")
+        open_by("key", "ctrl+shift+o")
         switcher("switcher-14-ctrl-k-starts-on-alpha", rows=2, focused=a, active=a)
         for step, (key, row) in enumerate((("j", b), ("k", a), ("ctrl+n", b), ("Up", a), ("Down", b), ("ctrl+p", a))):
             press(key)
@@ -6740,8 +6740,8 @@ def prove_switcher(box, viewer, easld, receipt, save):
         switcher("switcher-19-enter-without-a-row-stays", rows=0)
         press("Escape")
         view("switcher-20-escape-keeps-the-camera", alpha, a_camera)
-        open_by("key", "super+k")
-        state = switcher("switcher-21-super-k-starts-on-alpha", rows=2, focused=a, active=a)
+        open_by("key", "b")
+        state = switcher("switcher-21-b-starts-on-alpha", rows=2, focused=a, active=a)
         # Outside the panel, on alpha's note, which a press that reached the canvas would select.
         note = (round(210 * a_camera[0] + a_camera[1]), round(130 * a_camera[0] + a_camera[2]))
         require(note[0] < state["panel"][0], f"alpha's note at {note} is under the panel")
@@ -6844,11 +6844,11 @@ def prove_switcher(box, viewer, easld, receipt, save):
         composer.look("01-drawer", 1, typing=False, written=False)
         composer.keys("a")
         composer.look("02-a-picks-the-recommended", 1, picked=0)
-        composer.keys("b", "ctrl+k", "super+k")
+        composer.keys("b", "ctrl+shift+o")
         composer.look("03-switcher-shortcuts-stay-with-the-draft", 1, picked=0)
         composer.keys("Tab")
         composer.type("board b")
-        composer.keys("ctrl+k", "super+k")
+        composer.keys("ctrl+shift+o")
         composer.look("04-the-note-types-b", 1, typing=True, written=True)
         time.sleep(SETTLE_S)
         require(len(requests("board.list")) == lists, "a key that the draft keeps opened the switcher")
@@ -11751,25 +11751,25 @@ def prove_draw_tools_socket(run, wire, log):
 
         show(label, check)
 
-    run.act("key", "shift+t")
+    run.act("key", "t")
     run.mouse(point(text[:2]), "click", 1)
     editor("empty-text-editor")
     run.act("key", "Escape")
     editor("empty-text-cancelled", open=False)
     run.unchanged("escape from empty text", current)
 
-    run.act("keydown", "shift+t")
+    run.act("keydown", "t")
     try:
         run.mouse(point(text[:2]), "click", 1)
         editor("held-t-opens-editor")
         time.sleep(HOLD_S)
     finally:
-        run.act("keyup", "shift+t")
+        run.act("keyup", "t")
     run.act("key", "ctrl+Return")
     run.unchanged("saving after held t writes nothing", current)
     editor("held-t-empty-save-closes-editor", open=False)
 
-    run.act("key", "shift+t")
+    run.act("key", "t")
     gesture(text[:2], (632, 248))
     pixels("text-box-preview", (point((545, 202)), "outline"), (point((545, 225)), "background"))
     run.unchanged("text box preview", current)
@@ -11915,7 +11915,7 @@ def prove_draw_tools_socket(run, wire, log):
     drawer.keys("h")
     run.unchanged("drawer A writes nothing", current)
 
-    run.act("key", "shift+t")
+    run.act("key", "t")
     run.mouse(point(text[:2]), "click", 1)
     editor("text-before-disconnect")
     run.act("type", "--delay", 25, "Discard this")
@@ -12056,7 +12056,7 @@ def prove_draw_tools(box, viewer, easld, receipt, save):
                 return no_tool(image)
 
             frame(window, receipt, "draw-capture-select-released", no_preview, saved.started)
-            for key in ("r", "o", "shift+t", "a", "t"):
+            for key in ("r", "o", "t", "a", "ctrl+t"):
                 saved.act("key", key)
                 saved.mouse(start, "mousedown", 1)
                 saved.mouse(end)
@@ -12321,11 +12321,11 @@ def prove_terminal(box, viewer, easld, receipt, save, *, zmx):
             until("empty live board", proc, ready)
             frame(window, receipt, "terminal-empty", lambda image: footer(window, image), time.monotonic())
             started = time.monotonic()
-            window.xdo("key", "t")
+            window.xdo("key", "ctrl+t")
 
             def created():
                 objects = snapshot()["objects"]
-                require(len(objects) == 1 and objects[0]["type"] == "terminal", "canvas t did not create a terminal")
+                require(len(objects) == 1 and objects[0]["type"] == "terminal", "New Terminal did not create a terminal")
                 return objects[0]
 
             try:
@@ -12546,7 +12546,7 @@ def prove_terminal(box, viewer, easld, receipt, save, *, zmx):
                 return reopened(window, image)
 
             frame(window, receipt, "terminal-custom-relay-static", custom_relay, time.monotonic())
-            window.xdo("key", "--delay", 25, "ctrl+shift+o", "Return", "Return")
+            window.xdo("key", "--delay", 25, "ctrl+alt+super+o", "Return", "Return")
             require(until("local host switch reattaches", proc, lambda: attached(1)) == pid,
                     "switching back to local replaced the owned session")
             zoom_pids = until("attach child after host switch", proc,
@@ -12710,14 +12710,6 @@ TERMINAL_CAPTIONS = {
         0x1f9f9f8e7ec1e3f03e467e7e7cc47c70000, 0x00001800000000000000006000000000000,
         0x00001800000000000000006000000000000, 0x00001800000000000000006000000000000,
     )),
-    "t: Terminal": (57, (
-        0x000000000000001, 0x0803f8000020001, 0x080060000000001, 0x1ec0679ff727cf1, 0x08006c999926409,
-        0x08006fd199244f9, 0x080068119924489, 0x08006c119924499, 0x0ec0679199244f9,
-    )),
-    "Shift+T: Text": (68, (
-        0x01803800000000000, 0x798324003f83f8004, 0xcd80240c0c0060004, 0xc1f37f0c0cc067b3f, 0x719b240c0c006c9e4,
-        0x1d9b247f8c006fcc4, 0x0d9b240c0c00680c4, 0xcd9b260c0c006c1e6, 0x799b230c0cc067b33,
-    )),
     "Terminal session belongs to another Easl board, instance, or tile": (384, (
         0x000000000000c00000000000008001000000000000000000060000000000302000000060000000000000000000000300,
         0xff0000020000c0000000200000800100000000100000000046000007e000302000000060080006000000000000031b00,
@@ -12808,16 +12800,7 @@ os.execv(argv[0], argv)
         def check(image):
             status_error = terminal_caption_error(image, (left, y, right, y + 23), caption)
             require(status_error == 0, f"footer does not say {caption!r}: glyph error {status_error:.2f}")
-            hint_errors = {text: terminal_caption_error(image, (0, y + 23, window.width, window.height), text)
-                           for text in ("t: Terminal", "Shift+T: Text")}
-            for text, error in hint_errors.items():
-                if writable:
-                    require(error == 0, f"live footer is missing {text!r}: glyph error {error:.2f}")
-                else:
-                    # A leaked hint can start at a different subpixel position in the read-only row.
-                    require(error >= .5, f"read-only footer shows {text!r}: glyph error {error:.2f}")
-            return dict(footer(window, image), status=caption, creation_hints_visible=writable,
-                        hint_glyph_errors=hint_errors)
+            return dict(footer(window, image), status=caption)
 
         image = frame(window, receipt, f"{name}-rest", check, time.monotonic())
         band = image.crop((0, window.canvas_height, window.width, window.height))
@@ -12833,12 +12816,12 @@ os.execv(argv[0], argv)
             window = Window(box, display, proc)
 
             footer_shot(window, "live", writable=True)
-            window.xdo("key", "t")
+            window.xdo("key", "ctrl+t")
 
             def created():
                 snapshot = rpc(endpoint, "board.get", board=board)
                 objects = snapshot["objects"]
-                require(len(objects) == 1 and objects[0]["type"] == "terminal", "canvas t did not create one terminal")
+                require(len(objects) == 1 and objects[0]["type"] == "terminal", "New Terminal did not create one terminal")
                 return snapshot, objects[0]
 
             original, tile = until("terminal created at split socket", proc, created)
@@ -13749,7 +13732,24 @@ def prove_note_link_keys(box, viewer, easld, receipt, save):
             "note-link-keys", viewer, "--socket", endpoint, "--board", board, "--no-recent", env=env))
         window = Window(box, env, proc)
         dx, dy = (window.width - 880) // 2, (window.canvas_height - 480) // 2
-        perf = receipt["perf"] = dict(ui_ms={})
+        perf = receipt["perf"] = dict(ui_ms={}, input_to_redraw_ms={}, stalls_ge_50ms=0)
+        damage = stack.enter_context(terminal_damage(window))
+
+        def dispatch(label, *args):
+            damage()
+            began = time.monotonic()
+            window.xdo(*args)
+            while not damage() and elapsed(began) < 50:
+                time.sleep(.002)
+            ms = perf["input_to_redraw_ms"][label] = elapsed(began)
+            perf["stalls_ge_50ms"] += ms >= 50
+            require(ms < 50, f"{label}: no redraw within 50 ms ({ms} ms)")
+
+        def sample_idle():
+            quiet(proc)
+            damage()
+            sample = idle(proc.pid)
+            return dict(sample, redraws=damage())
 
         def look(label, picked=None, focus=None, *, keys=()):
             def check(image):
@@ -13767,7 +13767,7 @@ def prove_note_link_keys(box, viewer, easld, receipt, save):
 
             began, cpu = time.monotonic(), ui_cpu_ms(proc.pid)
             if keys:
-                window.xdo("key", *keys)
+                dispatch(label, "key", "--delay", 0, *keys)
             image = frame(window, receipt, label, check, began)
             if keys:
                 spent = perf["ui_ms"][label] = round(ui_cpu_ms(proc.pid) - cpu, 3)
@@ -13777,13 +13777,12 @@ def prove_note_link_keys(box, viewer, easld, receipt, save):
         look("note-links-fit")
         window.xdo("mousemove", "--window", window.id, dx + 580, dy + 80, "click", 1)
         picked = look("note-links-selected", selected)
-        quiet(proc)
-        perf["canvas_idle"] = idle(proc.pid)
+        perf["canvas_idle"] = sample_idle()
         focused = look("note-links-tab", selected, 0, keys=("Tab",))
-        quiet(proc)
-        rest = perf["link_idle"] = idle(proc.pid)
+        rest = perf["link_idle"] = sample_idle()
         base = perf["canvas_idle"]
-        require(rest["cpu_ms"] <= base["cpu_ms"] + IDLE_SLACK_MS
+        require(rest["redraws"] == base["redraws"] == 0
+                and rest["cpu_ms"] <= base["cpu_ms"] + IDLE_SLACK_MS
                 and rest["slices"] <= base["slices"] + IDLE_SLACK_SLICES,
                 f"focused link idle {rest} exceeded canvas idle {base}")
 
@@ -13806,6 +13805,31 @@ def prove_note_link_keys(box, viewer, easld, receipt, save):
         window.xdo("key", "BackSpace")
         until("canvas Backspace deletes the selected target after Escape", proc, lambda: require(
             {o["id"] for o in snapshot()["objects"]} == {source, selected}, "unexpected objects on the host"))
+
+        look("note-links-before-file-menu", focus=0, keys=("Tab",))
+        window.xdo("mousemove", "--window", window.id, 78, window.height - 10)
+        dispatch("file-menu-clears-link-focus", "click", "--delay", 0, 1)
+        look("file-menu-clears-link-focus")
+        window.xdo("mousemove", "--window", window.id, 100, window.canvas_height - 64)
+        dispatch("file-menu-new-note", "click", "--delay", 0, 1)
+        dispatch("new-note-first-key", "key", "--delay", 0, "n")
+        window.xdo("type", "--delay", 0, "ote from File")
+        dispatch("save-note-from-file", "key", "--delay", 0, "ctrl+Return")
+
+        def saved():
+            notes = [obj for obj in rpc(endpoint, "board.get", board=board)["objects"]
+                     if obj["id"] not in {source, selected}]
+            require(len(notes) == 1, "File ▸ New Note did not save a note")
+            note = notes[0]
+            require(note["type"] == "note" and note["props"].get("title") == "note from File",
+                    f"the editor lost the first key or saved the wrong note: {note}")
+
+        until("File ▸ New Note saves first key without Escape", proc, saved)
+        rest = perf["after_save_idle"] = sample_idle()
+        require(rest["redraws"] == 0
+                and rest["cpu_ms"] <= base["cpu_ms"] + IDLE_SLACK_MS
+                and rest["slices"] <= base["slices"] + IDLE_SLACK_SLICES,
+                f"post-save idle {rest} exceeded canvas idle {base}")
         window.quit()
         save()
 
@@ -14536,6 +14560,7 @@ def prove_changes_tiles(box, viewer, easld, receipt, save):
 BROWSER_FRAME = (72, 100, 480, 260)
 BROWSER_OFFSCREEN = (72, 760, 480, 260)
 BROWSER_SIZE = (320, 80)
+BROWSER_TOOLBAR = 28
 BROWSER_SWATCHES = ((230, 52, 39), (20, 187, 80), (44, 99, 230), (226, 165, 28))
 BROWSER_DRAWER = dict(id="mch_X11Proof", host="x11-proof")
 
@@ -14690,12 +14715,12 @@ def browser_drawer(endpoint, board, ids, *, handoff_tile=None):
 
 def browser_tile_pixels(image, rect, seq):
     x, y, w, h = rect
-    center_x, center_y = x + w // 2, y + (TILE_HEADER + h) // 2
+    center_x, center_y = x + w // 2, y + (TILE_HEADER + BROWSER_TOOLBAR + h) // 2
     samples = [image.getpixel((center_x + dx, center_y + dy)) for dy in (-23, 23) for dx in (-72, 72)]
     require(all(max(abs(a - b) for a, b in zip(got, want)) <= 4
                 for got, want in zip(samples, browser_swatches(seq))),
             f"frame {seq} at {rect} has the wrong pixels: {samples}")
-    for row in (y + TILE_HEADER + 17, y + h - 17):
+    for row in (y + TILE_HEADER + BROWSER_TOOLBAR + 12, y + h - 17):
         rgb = image.getpixel((center_x + 72, row))
         require(max(rgb) - min(rgb) <= 4, f"frame {seq} fills its letterbox at row {row}: {rgb}")
     require(match(image.getpixel((x + w - 20, y + 8)), "header") and
@@ -14741,6 +14766,22 @@ def browser_response(window, detail, label, crop, dispatch, check):
                 detail["stalls_ge_50ms"] += 1
                 raise AssertionError(f"{label}: no matching X11 frame before 50 ms: {last}")
             time.sleep(.002)
+
+
+def browser_typing_shortcuts(window, typing):
+    before = len(typing())
+    chords = ("ctrl+t", "ctrl+w", "ctrl+n", "ctrl+p", "ctrl+f", "ctrl+z", "ctrl+y")
+    # Page undo and redo are Command+Z and Command+Shift+Z even on Linux.
+    keys = [(key, 1 << 18) for key in "twnpf"] + [("z", 1 << 20), ("z", (1 << 20) | (1 << 17))]
+    expected = [(key, mods, action) for key, mods in keys for action in ("down", "up")]
+    window.xdo("key", *chords)
+
+    def delivered():
+        received = [(e.get("plain"), e.get("mods"), e.get("action")) for e in typing()[before:]]
+        require(received == expected, f"typing page lost or changed shortcuts: {received}")
+        return received
+
+    return until("canvas chords delivered to the typing page", window.process, delivered)
 
 
 def prove_browser_tiles(box, viewer, easld, receipt, save):
@@ -14874,6 +14915,7 @@ def prove_browser_tiles(box, viewer, easld, receipt, save):
                 until("selected browser typing", proc, typed)
                 quiet(proc)
                 detail["typing"] = typed()
+                detail["typing_shortcuts"] = browser_typing_shortcuts(window, typing)
                 drag_end = (inside[0] + 72, inside[1] + 36)
                 window.xdo("mousedown", 1, *move, *drag_end, "mouseup", 1)
 
@@ -14945,6 +14987,40 @@ def prove_browser_tiles(box, viewer, easld, receipt, save):
                         f"the page should receive only the first notch of the new burst: {after_handoff}")
                 detail["handoff"] = dict(event=after_handoff[-1], board_pan_px=pan, reverse_stayed_on_board=True)
 
+                # The save selects the note. A single return click must deliver the next key.
+                click = ("click", "--delay", 0, 1)
+                window.xdo(*move, *inside, *click)
+                before_note, before_input = len(typing()), len(inputs())
+                window.xdo(*move, 78, window.height - 10, *click)
+                quiet(proc)
+                window.xdo(*move, 100, window.canvas_height - 64, *click)
+                until("New Note blurs the page", proc, lambda: require(
+                    any(event["kind"] == "focus" and not event["on"] for event in inputs()[before_input:]),
+                    "page still focused"))
+                window.xdo("type", "--delay", 0, "Back to the page")
+                window.xdo("key", "--delay", 0, "ctrl+Return")
+
+                def saved_note():
+                    notes = [obj["id"] for obj in rpc(endpoint, "board.get", board=board)["objects"]
+                             if obj["type"] == "note" and obj["props"].get("title") == "Back to the page"]
+                    require(len(notes) == 1, f"expected one saved note: {notes}")
+                    return notes[0]
+
+                note = until("New Note saved", proc, saved_note)
+                dialog_gone()
+                window.xdo(*move, x + 55, inside[1], *click, "key", "--delay", 0, "a")
+
+                def first_key():
+                    events = [(event.get("action"), event.get("chars")) for event in typing()[before_note:]]
+                    require(events == [("down", "a"), ("up", "a")], f"wrong page keys after return click: {events}")
+                    return events
+
+                detail["new_note_first_page_key"] = until("first key after return to page", proc, first_key)
+                rpc(endpoint, "object.delete", board=board, id=note)
+                look("after-note-return", rect, 5)
+                window.xdo(*move, *inside)
+                before_dialogs = typing()
+
                 expected_answers = []
                 for label, kind, answer, keys, fields in (
                         ("alert-escape", "alert", dict(accept=True), ("Escape",), dict(origin="")),
@@ -14964,7 +15040,7 @@ def prove_browser_tiles(box, viewer, easld, receipt, save):
                         f"wrong viewer answers: {traffic('surface.answer')}"), interval=.01)
                     dialog_gone()
                 quiet(proc)
-                require(typing() == detail["typing"], f"dialog keys leaked to the browser: {typing()}")
+                require(typing() == before_dialogs, f"dialog keys leaked to the browser: {typing()}")
                 detail["dialog_answers"] = traffic("surface.answer")
 
                 before = len(inputs())
@@ -14978,7 +15054,7 @@ def prove_browser_tiles(box, viewer, easld, receipt, save):
                 require(not leaked, f"Space-drag leaked into the browser: {leaked}")
                 window.xdo("key", "ctrl+shift+Escape", *move, window.width - 20, 130, "click", 1, "key", "z")
                 quiet(proc)
-                require(typing() == detail["typing"], f"typing after deselection leaked: {typing()}")
+                require(typing() == before_dialogs, f"typing after deselection leaked: {typing()}")
 
                 started = time.monotonic()
                 travel = 540
@@ -15002,8 +15078,9 @@ def prove_browser_tiles(box, viewer, easld, receipt, save):
                 window.xdo("key", "Return")
 
                 def fallback_pixels(image):
-                    metadata = bright_pixels(image, (x + 6, y + TILE_HEADER + 1, x + w - 8, y + TILE_HEADER + 34))
-                    below = bright_pixels(image, (x + 6, y + TILE_HEADER + 34, x + w - 8, y + h - 5))
+                    bar = y + TILE_HEADER + 1
+                    metadata = bright_pixels(image, (x + 84, bar, x + w - 8, bar + BROWSER_TOOLBAR))
+                    below = bright_pixels(image, (x + 6, bar + BROWSER_TOOLBAR, x + w - 8, y + h - 5))
                     require(metadata >= 35 and not below and match(image.getpixel((x + w - 12, y + 115)), "body"),
                             f"no static browser URL preview: {metadata} metadata pixels, {below} below")
                     return dict(metadata_ink=metadata, unexpected_ink=below)

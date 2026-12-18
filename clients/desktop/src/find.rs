@@ -25,18 +25,6 @@ const DETAIL_BYTES: usize = 400;
 /// How many rows the list shows whole: as far as Page Up and Page Down move the cursor.
 const PAGE: usize = (LIST_HEIGHT / (LIST_ROW + ROW_GAP)) as usize;
 
-/// `/`, Ctrl+F, or Cmd+F.
-pub(super) fn opens(stroke: &Keystroke) -> bool {
-    let mods = stroke.modifiers;
-    if mods.alt || mods.shift {
-        return false;
-    }
-    match stroke.key.as_str() {
-        "/" => !mods.control && !mods.platform,
-        "f" => mods.control != mods.platform,
-        _ => false,
-    }
-}
 
 /// What Find matches an object by, folded by `fold`: its title, and the rest of what it says but the
 /// titles of the groups it is a member of, which it matches by those groups' own entries, and a
@@ -774,9 +762,9 @@ impl Viewer {
             return;
         };
         let mut find = Find::new(scene);
+        self.leave_tile(window, cx);
         find.session = self.answering.stretch();
         self.find = Some(find);
-        self.keyboard.focus(window, cx);
         self.space_down = false;
         self.drag = None;
         self.zoom_scroll = 0.;
@@ -1216,24 +1204,6 @@ mod tests {
     fn typed(find: &mut Find, scene: &Scene, query: &str) {
         find.query.set(query.into());
         find.refilter(scene, None);
-    }
-
-    #[test]
-    fn only_slash_ctrl_f_and_cmd_f_open_find() {
-        for key in ["/", "ctrl-f", "cmd-f"] {
-            assert!(opens(&Keystroke::parse(key).unwrap()), "{key}");
-        }
-        for key in [
-            "f",
-            "shift-/",
-            "alt-/",
-            "ctrl-/",
-            "ctrl-shift-f",
-            "alt-ctrl-f",
-            "cmd-ctrl-f",
-        ] {
-            assert!(!opens(&Keystroke::parse(key).unwrap()), "{key}");
-        }
     }
 
     #[test]

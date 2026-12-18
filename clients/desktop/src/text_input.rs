@@ -349,7 +349,7 @@ impl TextInput {
         self.scroll();
     }
 
-    fn select_all(&mut self) {
+    pub fn select_all(&mut self) {
         (self.anchor, self.caret) = (0, self.text.len());
         self.goal = None;
         self.scroll();
