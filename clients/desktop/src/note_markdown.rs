@@ -1728,27 +1728,17 @@ mod tests {
 
     #[test]
     fn inline_and_fenced_code_links_keep_filename_quotes_but_exclude_wrappers() {
-        for (code, label, path, line) in [
-            (r#"["src/lib.rs:7"]:42"#, "src/lib.rs:7", "src/lib.rs", 7),
-            (r#"("src/lib.rs:7"):42"#, "src/lib.rs:7", "src/lib.rs", 7),
-            (r#"{"src/lib.rs:7"}:42"#, "src/lib.rs:7", "src/lib.rs", 7),
-            ("['src/lib.rs:7']:42", "src/lib.rs:7", "src/lib.rs", 7),
-            (r#"(["src/lib.rs:7"]):42"#, "src/lib.rs:7", "src/lib.rs", 7),
-            ("[src/lib.rs:7]", "src/lib.rs:7", "src/lib.rs", 7),
-            (r#""src/lib.rs:7":42"#, "src/lib.rs:7", "src/lib.rs", 7),
-            ("src/O'Neil.rs:7", "src/O'Neil.rs:7", "src/O'Neil.rs", 7),
-            ("'src/O'Neil.rs:7'", "src/O'Neil.rs:7", "src/O'Neil.rs", 7),
-            ("'src/bar.rs:7'", "src/bar.rs:7", "src/bar.rs", 7),
-            (r#""src/bar.rs:7""#, "src/bar.rs:7", "src/bar.rs", 7),
-            ("src/schema['old','new'].rs:7", "src/schema['old','new'].rs:7", "src/schema['old','new'].rs", 7),
-            ("src/schema['old.rs:1']:42", "src/schema['old.rs:1']:42", "src/schema['old.rs:1']", 42),
-        ] {
-            let rows = Document::new(&format!("`{code}`\n\n```text\n{code}\n```")).wrap(1200);
+        for &(code, expected) in content_links::CODE_LINK_CASES {
+            let tick = if code.contains('`') { "``" } else { "`" };
+            let rows = Document::new(&format!("{tick}{code}{tick}\n\n```text\n{code}\n```")).wrap(1200);
             let fence = rows.iter().position(|row| row.kind == NoteKind::Code).unwrap();
             for rendered in [&rows[..fence], &rows[fence..]] {
-                let links = linked_text(rendered);
-                assert_eq!(links, [(label, label)], "{code}");
-                assert_eq!(content_links::file_line(links[0].1), Some((path, line)), "{code}");
+                let links: Vec<_> = linked_text(rendered).into_iter().map(|(label, url)| {
+                    assert_eq!(label, url, "{code}");
+                    let (path, line) = content_links::file_line(url).unwrap();
+                    (label, path, line)
+                }).collect();
+                assert_eq!(links, expected, "{code}");
             }
         }
     }

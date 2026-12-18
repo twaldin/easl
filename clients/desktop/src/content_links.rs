@@ -82,7 +82,7 @@ fn code_words(mut word: &str) -> impl Iterator<Item = &str> {
             return None;
         }
         let mut opening = None;
-        let mut whole_link = None;
+        let mut inside_path = None;
         for (i, byte) in word.bytes().enumerate() {
             if !matches!(byte, b'\'' | b'"' | b'`') {
                 continue;
@@ -100,12 +100,7 @@ fn code_words(mut word: &str) -> impl Iterator<Item = &str> {
                         next.starts_with(['\'', '"', '`'])
                             || body.trim_end_matches(|c: char| c.is_ascii_digit()).ends_with(':'));
                     if tail.trim_start_matches(['.', ',', ';', '!', '*', '~']).is_empty() || column || separator {
-                        // A quote after filename punctuation can still be part of the path.
-                        let path_prefix = prefix.trim_start_matches(['(', '[', '{']);
-                        let inside_path = (path_prefix.ends_with(['(', '[', '{']) || path_prefix.contains(['/', '\\', '.']))
-                            && whole_link.get_or_insert_with(|| code_link(word))
-                                .is_some_and(|target| target.as_ptr() < word[start..].as_ptr());
-                        if inside_path {
+                        if *inside_path.get_or_insert_with(|| quote_in_code_path(word, start)) {
                             continue;
                         }
                         quoted = Some(body);
@@ -113,12 +108,99 @@ fn code_words(mut word: &str) -> impl Iterator<Item = &str> {
                         return Some(prefix);
                     }
                 }
-            } else if i == 0 || matches!(word.as_bytes()[i - 1], b'(' | b'[' | b'{' | b'=' | b',' | b';') {
+            } else if i == 0 || code_quote_prefix(word.as_bytes()[i - 1]) {
                 opening = Some((i, byte));
             }
         }
         Some(std::mem::take(&mut word))
     })
+}
+
+fn code_quote_prefix(byte: u8) -> bool {
+    matches!(byte, b'(' | b'[' | b'{' | b'=' | b',' | b';')
+}
+
+fn unquoted_code_bytes(text: &str) -> impl Iterator<Item = u8> + '_ {
+    let mut previous = None;
+    let mut quote = None;
+    text.bytes().filter(move |&byte| {
+        let can_open = previous.replace(byte).is_none_or(code_quote_prefix);
+        if let Some(close) = quote {
+            if byte == close {
+                quote = None;
+            }
+            false
+        } else if matches!(byte, b'\'' | b'"' | b'`') && can_open {
+            quote = Some(byte);
+            false
+        } else {
+            true
+        }
+    })
+}
+
+fn quote_in_code_path(word: &str, quote: usize) -> bool {
+    let Some(target) = code_link(word) else { return false; };
+    let start = target.as_ptr() as usize - word.as_ptr() as usize;
+    if start >= quote || ends_with_code_separator(&word[start..quote]) {
+        return false;
+    }
+    !quoted_code_wrapper(file_line(target).unwrap().0)
+}
+
+fn ends_with_code_separator(prefix: &str) -> bool {
+    // An identifier can introduce a quoted value; `=` in a path is filename punctuation.
+    if let Some(name) = prefix.strip_suffix('=') {
+        return name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    }
+    if !prefix.ends_with([',', ';']) {
+        return false;
+    }
+    let mut depth = 0usize;
+    for byte in unquoted_code_bytes(prefix) {
+        match byte {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    depth == 0
+}
+
+fn enclosing_code_pair(path: &str) -> Option<&str> {
+    let (open, close) = match *path.as_bytes().first()? {
+        b'(' => (b'(', b')'),
+        b'[' => (b'[', b']'),
+        b'{' => (b'{', b'}'),
+        _ => return None,
+    };
+    let inner = path[1..].strip_suffix(close as char)?;
+    let mut depth = 0usize;
+    for byte in unquoted_code_bytes(inner) {
+        if byte == open {
+            depth += 1;
+        } else if byte == close {
+            depth = depth.checked_sub(1)?;
+        }
+    }
+    (depth == 0).then_some(inner)
+}
+
+fn quoted_code_wrapper(mut path: &str) -> bool {
+    while let Some(inner) = enclosing_code_pair(path) {
+        path = inner;
+    }
+    while let Some(quote) = path.chars().next().filter(|c| matches!(c, '\'' | '"' | '`')) {
+        if path[1..].ends_with(quote) {
+            return true;
+        }
+        let Some(rest) = path[1..].match_indices(quote).find_map(|(i, _)| {
+            path[i + 2..].strip_prefix([',', ';']).filter(|next| next.starts_with(['\'', '"', '`']))
+        }) else { return false; };
+        path = rest;
+    }
+    false
 }
 
 fn code_link(word: &str) -> Option<&str> {
@@ -342,6 +424,42 @@ impl Viewer {
 }
 
 #[cfg(test)]
+pub(super) const CODE_LINK_CASES: &[(&str, &[(&str, &str, usize)])] = {
+    const LIB: &[(&str, &str, usize)] = &[("src/lib.rs:7", "src/lib.rs", 7)];
+    const ONEIL: &[(&str, &str, usize)] = &[("src/O'Neil.rs:7", "src/O'Neil.rs", 7)];
+    const ROOT_PAIR: &[(&str, &str, usize)] = &[("a.rs:1", "a.rs", 1), ("b.rs:2", "b.rs", 2)];
+    const SRC_PAIR: &[(&str, &str, usize)] = &[("src/a.rs:1", "src/a.rs", 1), ("src/b.rs:2", "src/b.rs", 2)];
+    &[
+        ("['old','new'].rs:7", &[("['old','new'].rs:7", "['old','new'].rs", 7)]),
+        ("['old.rs:1','new'].rs:7", &[("['old.rs:1','new'].rs:7", "['old.rs:1','new'].rs", 7)]),
+        ("['old.rs:1'].rs:7", &[("['old.rs:1'].rs:7", "['old.rs:1'].rs", 7)]),
+        ("[a]['old.rs:1']:42", &[("[a]['old.rs:1']:42", "[a]['old.rs:1']", 42)]),
+        ("src/schema['old.rs:1']:42", &[("src/schema['old.rs:1']:42", "src/schema['old.rs:1']", 42)]),
+        ("src/schema['old','new'].rs:7", &[("src/schema['old','new'].rs:7", "src/schema['old','new'].rs", 7)]),
+        ("src/O'Neil.rs:7", ONEIL),
+        (r#""src/O'Neil.rs:7""#, ONEIL),
+        ("'src/O'Neil.rs:7'", ONEIL),
+        ("'src/bar.rs:7'", &[("src/bar.rs:7", "src/bar.rs", 7)]),
+        (r#""src/bar.rs:7""#, &[("src/bar.rs:7", "src/bar.rs", 7)]),
+        (r#""src/lib.rs:7":42"#, LIB),
+        (r#"["src/lib.rs:7"]:42"#, LIB),
+        (r#"["src/lib].rs:7"]:42"#, &[("src/lib].rs:7", "src/lib].rs", 7)]),
+        (r#"("src/lib.rs:7"):42"#, LIB),
+        (r#"{"src/lib.rs:7"}:42"#, LIB),
+        (r#"(["src/lib.rs:7"]):42"#, LIB),
+        ("['src/lib.rs:7']:42", LIB),
+        ("[`src/lib.rs:7`]:42", LIB),
+        ("[src/lib.rs:7]", LIB),
+        (r#"["a.rs:1","b.rs:2"]"#, ROOT_PAIR),
+        (r#"["a.rs:1","b.rs:2"]:42"#, ROOT_PAIR),
+        (r#"["a.rs:1",'b.rs:2']:42"#, ROOT_PAIR),
+        (r#"src/a.rs:1,"src/b.rs:2""#, SRC_PAIR),
+        (r#"src/a.rs:1,"src/b.rs:2":42"#, SRC_PAIR),
+        (r#"src/a.rs:1;"src/b.rs:2":42"#, SRC_PAIR),
+    ]
+};
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -406,18 +524,14 @@ mod tests {
     }
 
     #[test]
-    fn wrapper_only_code_link_prefixes_are_not_filenames() {
-        for text in [
-            r#"["src/lib.rs:7"]:42"#,
-            r#"("src/lib.rs:7"):42"#,
-            r#"{"src/lib.rs:7"}:42"#,
-            "['src/lib.rs:7']:42",
-            r#"(["src/lib.rs:7"]):42"#,
-            "[src/lib.rs:7]",
-        ] {
+    fn code_link_quote_ownership_distinguishes_paths_from_wrappers_and_lists() {
+        for &(text, expected) in CODE_LINK_CASES {
             assert_eq!(
-                links(text, true).map(|label| (label, file_line(label).unwrap())).collect::<Vec<_>>(),
-                [("src/lib.rs:7", ("src/lib.rs", 7))],
+                links(text, true).map(|label| {
+                    let (path, line) = file_line(label).unwrap();
+                    (label, path, line)
+                }).collect::<Vec<_>>(),
+                expected,
                 "{text}"
             );
         }
