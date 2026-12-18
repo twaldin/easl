@@ -479,6 +479,7 @@ impl Paste for String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EditIntent {
     UserEdit,
+    CaretErase,
     ChipRemoval,
     PickerReplace,
 }
@@ -984,6 +985,7 @@ impl<D: Doc> Field<'_, D> {
                 if range.is_empty() {
                     return Did::Kept;
                 }
+                let intent = if selection.is_empty() { EditIntent::CaretErase } else { intent };
                 self.splice(range, "", seq, None, intent);
                 Did::Changed
             }
@@ -1432,6 +1434,7 @@ impl<D: Doc> Waiting<D> {
         let whole = whole(log.pins);
         let seq = log.next;
         log.next += 1;
+        let unselected = doc.input().selection().is_empty();
         let mut field = Field {
             doc: &mut *doc,
             tags: Some(&mut log.tags),
@@ -1439,6 +1442,13 @@ impl<D: Doc> Waiting<D> {
             settled: Settled::default(),
         };
         let did = field.step(seq, &op, whole, intent);
+        // Preserve an applied caret erase across rollback. A no-op can still reach a
+        // selection on replay, for example when a Shift move was clamped at the end.
+        let intent = if unselected && did == Did::Changed && matches!(op, Op::Edit(Edit::Erase(_))) {
+            EditIntent::CaretErase
+        } else {
+            intent
+        };
         log.reserved = field.reserved;
         log.pins = log.pinned(log.pins, &op, whole);
         let step = Step {

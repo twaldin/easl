@@ -3039,3 +3039,196 @@ fn r12_clipboard_rollback_protects_restored_space_from_a_chip_click() {
         assert!(c.text().is_empty(), "{chord}: {:?}", c.text());
     }
 }
+
+#[test]
+fn r13_backspacing_one_new_character_does_not_drop_an_authored_note() {
+    for early in [false, true] {
+        let mut c = ready();
+        c.set_targets(&["obj_omp", "obj_shell"]);
+        c.commit_text(None, "first @au");
+        c.press(&key("enter"));
+        let (t, sent) = send_ready(&mut c);
+        deliver(&mut c, t, &sent[..1]);
+        c.press(&key("up"));
+        for k in ["home", "ctrl-shift-right", "shift-right", "backspace", "end"] {
+            c.press(&key(k));
+        }
+        assert_eq!(c.prompt_text(), "[1]");
+        if early { c.land(t, sent[1].kind.clone(), Err(Fault::Unsent)); }
+        c.press(&key("end"));
+        c.commit_text(None, "界");
+        c.press(&key("backspace"));
+        if !early { c.land(t, sent[1].kind.clone(), Err(Fault::Unsent)); }
+        let (t, retry) = r9_retry(&mut c, &["obj_shell"]);
+        assert_eq!(retry[0].params["text"], "first [1]");
+        deliver(&mut c, t, &retry);
+        c.assert_metadata_invariants();
+        assert_eq!(c.prompt_text(), "[1]", "early={early}");
+        let (_, next) = send_ready(&mut c);
+        assert_eq!(next[0].params["staged"][0]["target"]["object"], "obj_note");
+    }
+}
+
+#[test]
+fn r13_removing_a_middle_returned_chip_does_not_duplicate_the_join() {
+    let mut c = ready();
+    let mut ids = Vec::new();
+    for query in ["@au", "@src"] {
+        c.commit_text(None, query);
+        c.press(&key("enter"));
+        let (t, calls) = send_ready(&mut c);
+        ids.push(chip_id(&calls[0]));
+        deliver(&mut c, t, &calls);
+    }
+    c.commit_text(None, "tail");
+    r9_return(&mut c, "obj_omp", &ids[0]);
+    r9_return(&mut c, "obj_omp", &ids[1]);
+    assert_eq!(c.prompt_text(), "[1] [2] tail");
+    assert_eq!(c.tokens()[1].object, "obj_note");
+    c.remove_mention(1);
+    c.assert_metadata_invariants();
+    let (_, next) = send_ready(&mut c);
+    assert_eq!(next[0].params["staged"][0]["target"]["object"], "obj_code");
+    assert_eq!(next[0].params["text"], "[1] tail");
+}
+
+#[test]
+fn r13_empty_clipboard_reply_does_not_undo_picker_dismissal() {
+    let mut c = ready();
+    c.commit_text(None, "@au");
+    let Pressed::Paste(id) = c.press(&key("ctrl-v")) else { panic!("paste") };
+    c.press(&key("escape"));
+    assert!(!c.picker_open());
+    let redraw = c.paste_landed(id, None);
+    let reopened = c.picker_open();
+    c.press(&key("enter"));
+    let (_, calls) = send_ready(&mut c);
+    assert_eq!(calls[0].params["text"], "@au", "redraw={redraw}, reopened={reopened}, staged={}", calls[0].params["staged"]);
+    assert!(calls[0].params.get("staged").is_none());
+}
+
+#[test]
+fn r13_dismissing_an_unrelated_return_does_not_reauthorize_a_confirmed_target() {
+    for refuse_before_click in [false, true] {
+        let mut c = ready();
+        c.commit_text(None, "@au");
+        c.press(&key("enter"));
+        let (t, note) = send_ready(&mut c);
+        let id = chip_id(&note[0]);
+        deliver(&mut c, t, &note);
+        c.set_targets(&["obj_omp", "obj_shell"]);
+        c.commit_text(None, "approved");
+        let (t, calls) = send_ready(&mut c);
+        deliver(&mut c, t, &calls[..1]);
+        if refuse_before_click { c.land(t, calls[1].kind.clone(), Err(Fault::Unsent)); }
+        r9_return(&mut c, "obj_omp", &id);
+        assert_eq!(c.tokens()[0].object, "obj_note");
+        c.remove_mention(0);
+        if !refuse_before_click { c.land(t, calls[1].kind.clone(), Err(Fault::Unsent)); }
+        assert_eq!(c.prompt_text(), "approved");
+        let (_, next) = send_ready(&mut c);
+        let targets: Vec<_> = next.iter().map(|call| {
+            assert_eq!(call.params["text"], "approved");
+            assert!(call.params.get("staged").is_none());
+            call.params["target"].as_str().unwrap()
+        }).collect();
+        assert_eq!(targets, vec!["obj_shell"], "refuse_before_click={refuse_before_click}");
+    }
+}
+
+#[test]
+fn r13_delete_and_selection_replacement_keep_their_intent_during_clipboard_replay() {
+    for (erase, selected) in [("delete", false), ("backspace", false), ("backspace", true)] {
+        let mut c = ready();
+        c.set_targets(&["obj_omp", "obj_shell"]);
+        c.commit_text(None, "first @au");
+        c.press(&key("enter"));
+        let (t, sent) = send_ready(&mut c);
+        deliver(&mut c, t, &sent[..1]);
+        c.press(&key("up"));
+        c.input.select(0.."first ".len());
+        c.press(&key("backspace"));
+        c.land(t, sent[1].kind.clone(), Err(Fault::Unsent));
+        c.press(&key("end"));
+        c.commit_text(None, "界");
+        let Pressed::Paste(id) = c.press(&key("ctrl-v")) else { panic!("paste") };
+        if erase == "delete" {
+            c.press(&key("left"));
+        } else if selected {
+            c.press(&key("shift-left"));
+        }
+        c.press(&key(erase));
+        c.paste_landed(id, None);
+        let (t, retry) = r9_retry(&mut c, &["obj_shell"]);
+        assert_eq!(retry[0].params["text"], "first [1]");
+        deliver(&mut c, t, &retry);
+        c.assert_metadata_invariants();
+        assert_eq!(c.prompt_text(), if selected { "" } else { "[1]" }, "{erase}");
+    }
+}
+
+#[test]
+fn r13_removing_adjacent_returns_collapses_only_the_generated_joins() {
+    for order in [[0, 0, 0], [1, 1, 0]] {
+        let mut c = ready();
+        let mut ids = Vec::new();
+        for query in ["@au", "@src", "@zsh"] {
+            c.commit_text(None, query);
+            c.press(&key("enter"));
+            let (t, calls) = send_ready(&mut c);
+            ids.push(chip_id(&calls[0]));
+            deliver(&mut c, t, &calls);
+        }
+        c.commit_text(None, "  tail");
+        for id in ids {
+            r9_return(&mut c, "obj_omp", &id);
+        }
+        let Pressed::Paste(id) = c.press(&key("ctrl-v")) else { panic!("paste") };
+        for (index, remaining) in order.into_iter().zip([
+            "\u{FFFC} \u{FFFC}   tail",
+            "\u{FFFC}   tail",
+            "  tail",
+        ]) {
+            c.remove_mention(index);
+            c.assert_metadata_invariants();
+            assert_eq!(c.text(), remaining, "order={order:?}");
+        }
+        assert!(!c.paste_landed(id, None));
+        assert_eq!(c.text(), "  tail");
+        c.assert_metadata_invariants();
+    }
+}
+
+#[test]
+fn r13_removing_the_restored_prompts_own_mention_allows_a_new_send() {
+    let mut c = ready();
+    c.set_targets(&["obj_omp", "obj_shell"]);
+    c.commit_text(None, "approved @au");
+    c.press(&key("enter"));
+    let (t, sent) = send_ready(&mut c);
+    deliver(&mut c, t, &sent[..1]);
+    c.land(t, sent[1].kind.clone(), Err(Fault::Unsent));
+    c.remove_mention(0);
+    let (_, next) = send_ready(&mut c);
+    let targets: Vec<_> = next.iter().map(|call| {
+        assert_eq!(call.params["text"], "approved");
+        assert!(call.params.get("staged").is_none());
+        call.params["target"].as_str().unwrap()
+    }).collect();
+    assert_eq!(targets, ["obj_omp", "obj_shell"]);
+}
+
+#[test]
+fn r13_clipboard_only_redraws_and_reopens_the_picker_when_the_query_changes() {
+    let mut c = ready();
+    c.commit_text(None, "@au");
+    for (text, changed) in [("", false), ("d", true)] {
+        let Pressed::Paste(id) = c.press(&key("ctrl-v")) else { panic!("paste") };
+        c.press(&key("escape"));
+        assert_eq!(c.paste_landed(id, Some(Pasted::new(text.into()))), changed);
+        assert_eq!(c.picker_open(), changed);
+    }
+    c.press(&key("enter"));
+    let (_, calls) = send_ready(&mut c);
+    assert_eq!(calls[0].params["staged"][0]["target"]["object"], "obj_note");
+}

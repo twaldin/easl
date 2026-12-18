@@ -505,7 +505,9 @@ impl Draft {
                 }
                 self.anchors.retain(|anchor| !erased.iter().any(|token| anchor.owns(&token.id)));
                 for restored in &mut self.restored {
+                    let prior = restored.hidden_chips.len();
                     restored.hidden_chips.retain(|(_, id)| !erased.iter().any(|token| token.id == *id));
+                    restored.text_edited |= restored.hidden_chips.len() != prior;
                 }
                 self.tokens.drain(first..first + removed);
             }
@@ -525,13 +527,17 @@ impl Draft {
                 for slot in first..run_end {
                     let anchor = &self.anchors[slot];
                     let erase = match anchor.kind {
-                        AnchorKind::Separator { shown: true } => bytes.contains(&anchor.at),
+                        // A chip click can hide a synthetic join without deleting its anchor.
+                        AnchorKind::Separator { shown: true } => {
+                            intent != EditIntent::ChipRemoval && bytes.contains(&anchor.at)
+                        }
                         AnchorKind::Separator { shown: false } => {
                             // A hidden join sits before the byte at its offset.
-                            erased_join || bytes.start < anchor.at && anchor.at < bytes.end
+                            intent != EditIntent::ChipRemoval
+                                && (erased_join || bytes.start < anchor.at && anchor.at < bytes.end)
                         }
                         AnchorKind::Chip { ref id, .. } => {
-                            // Only a user edit over a whole authored span discards its hidden chips.
+                            // A directional erase can cover the span without selecting it.
                             intent == EditIntent::UserEdit
                                 && !self.returned.contains(id)
                                 && self.authored_span_covered(slot, old_len, &bytes)
@@ -550,7 +556,10 @@ impl Draft {
         }
         let prior = self.restored.len();
         self.restored.retain_mut(|restored| {
-            restored.text_edited = true;
+            restored.text_edited |= intent != EditIntent::ChipRemoval;
+            if intent == EditIntent::ChipRemoval && restored.bytes.is_empty() {
+                return true;
+            }
             bytes.end <= restored.bytes.start || bytes.start >= restored.bytes.end
         });
         self.move_metadata_for_delete(bytes);
@@ -707,12 +716,17 @@ impl Doc for Draft {
         }
         let text = self.input.text();
         let owner_at = |at| self.restored.iter().position(|r| r.bytes.contains(&at));
-        let owner = std::iter::once(&*first)
+        let marker = std::iter::once(&*first)
             .chain(rest.iter())
-            .find_map(|range| text[range.clone()].find(MARK).map(|offset| range.start + offset))
-            .and_then(owner_at);
+            .find_map(|range| text[range.clone()].find(MARK).map(|offset| range.start + offset));
+        let owner = marker.and_then(owner_at);
         let owns_space = |at| {
             owner_at(at) == owner && !self.anchors.iter().any(|a| a.at <= at && at < a.end())
+        };
+        let generated_join = |at| {
+            owner_at(at).is_none() && self.anchors.iter().any(|anchor| {
+                anchor.at == at && matches!(anchor.kind, AnchorKind::Separator { shown: true })
+            })
         };
         for range in std::iter::once(first).chain(rest) {
             if text[range.clone()].starts_with(' ') && !owns_space(range.start) {
@@ -720,6 +734,20 @@ impl Doc for Draft {
             }
             if text[range.clone()].ends_with(' ') && !owns_space(range.end - 1) {
                 range.end -= 1;
+            }
+            // Only generated joins can extend a click's range. Recheck against the live
+            // neighbors on replay: a restored selection may separate the chip from its join.
+            if let Some(at) = marker {
+                let end = at + MARK.len_utf8();
+                if *range == (at..end) {
+                    if at == 0 && generated_join(end) {
+                        range.end += 1;
+                    } else if let Some(left) = at.checked_sub(1)
+                        && generated_join(left) && (end == text.len() || generated_join(end))
+                    {
+                        range.start = left;
+                    }
+                }
             }
         }
     }
@@ -1231,7 +1259,10 @@ impl Composer {
             return false;
         };
         let moved = self.composition.moved(&self.input, keep);
-        let restored = self.after_edit();
+        let restored = self.settle_edit();
+        if heard.changed && !restored {
+            self.sync_picker();
+        }
         if let Some(size) = heard.refused {
             self.notice = Some(format!("Paste too large ({size}). The draft was kept."));
             return true;
