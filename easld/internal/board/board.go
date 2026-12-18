@@ -83,9 +83,11 @@ type Board struct {
 
 	terminalHome string
 
-	objects  map[string]model.Object
-	revision int
-	tray     []model.Mention
+	objects      map[string]model.Object
+	groups       map[string]bool
+	memberGroups map[string]map[string]bool // member ID to direct parent group IDs
+	revision     int
+	tray         []model.Mention
 	// Delivered counts mentions that left the tray with a prompt or a commit since the board opened.
 	Delivered int
 	attention map[string]store.Attention
@@ -260,6 +262,7 @@ func New(id, root string) *Board {
 	return &Board{
 		id: id, root: root,
 		objects: map[string]model.Object{}, attention: map[string]store.Attention{}, handoffs: map[string][]Handoff{},
+		groups: map[string]bool{}, memberGroups: map[string]map[string]bool{},
 		composerPrompts: map[string][]ComposerPrompt{},
 		finalAnswers:    map[string]string{}, turnErrors: map[string]string{}, changedAt: map[string]int{},
 		keyHolders: map[string]map[string]bool{}, seenSinceWorking: map[string]bool{}, lifecycleSeq: map[string]int{},
@@ -333,6 +336,41 @@ func (b *Board) indexed(was, now *model.Object) {
 				b.names[len(name)] = map[string]string{}
 			}
 			b.names[len(name)][now.ID] = name
+		}
+	}
+	wasGroup := was != nil && was.Type == model.Group
+	isGroup := now != nil && now.Type == model.Group
+	if !wasGroup && !isGroup {
+		return
+	}
+	if wasGroup && isGroup && model.Equal(was.Props["members"], now.Props["members"]) {
+		return
+	}
+	if wasGroup {
+		delete(b.groups, was.ID)
+		for _, id := range groupMembers(*was) {
+			parents := b.memberGroups[id]
+			delete(parents, was.ID)
+			if len(parents) == 0 {
+				delete(b.memberGroups, id)
+			}
+		}
+	}
+	if isGroup {
+		if b.groups == nil {
+			b.groups = map[string]bool{}
+		}
+		b.groups[now.ID] = true
+		for _, id := range groupMembers(*now) {
+			parents := b.memberGroups[id]
+			if parents == nil {
+				if b.memberGroups == nil {
+					b.memberGroups = map[string]map[string]bool{}
+				}
+				parents = map[string]bool{}
+				b.memberGroups[id] = parents
+			}
+			parents[now.ID] = true
 		}
 	}
 }

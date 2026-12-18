@@ -9,9 +9,9 @@ use crate::terminal_pty::{AttachFailure, TerminalHost};
 use easl_desktop::{BoardObject, EditAction, Frame, Kind, Link};
 use gpui::prelude::*;
 use gpui::{
-    Canvas, Context, Div, Font, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ScrollDelta, ScrollEvent, ScrollSource, SharedString, Task, TextAlign, TextRun, TouchPhase, Window,
-    div, point, px, rgb, size,
+    Canvas, Context, Div, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ScrollDelta, ScrollEvent, ScrollSource, ShapedLine, SharedString, Task, TextAlign,
+    TextRun, TouchPhase, Window, WindowTextSystem, div, point, px, rgb, size,
 };
 use portable_pty::PtySize;
 use std::{
@@ -348,8 +348,8 @@ impl Terminals {
     }
 
     pub(super) fn install(&mut self, board: &easl_desktop::Scene) {
-        self.failed.retain(|id, _| board.object(id).is_some());
-        self.suspended.retain(|id, _| board.object(id).is_some());
+        self.failed.retain(|id, _| board.terminal(id).is_some());
+        self.suspended.retain(|id, _| board.terminal(id).is_some());
     }
 
     pub(super) fn retry(&mut self, id: &str) -> bool {
@@ -420,7 +420,7 @@ impl Viewer {
         };
         let Some(link) = &terms.link else { return };
         let Some(host) = &link.host else { return };
-        if let Some(object) = terms.reveal.as_deref().and_then(|id| board.object(id)) {
+        if let Some(object) = terms.reveal.as_deref().and_then(|id| board.terminal(id)) {
             terms.reveal = None;
             let on_screen = self.camera.screen_frame(object.frame);
             if self.camera.zoom() < MIN_ZOOM {
@@ -448,7 +448,7 @@ impl Viewer {
             {
                 clipboard::abandon(stamp);
             }
-            if board.object(&id).is_some() {
+            if board.terminal(&id).is_some() {
                 Terminals::record_exit(&mut terms.failed, id, &entry.session, now);
             }
         }
@@ -476,19 +476,14 @@ impl Viewer {
         };
         let mut retry_at = None;
         for (id, failure) in &mut terms.failed {
-            let visible = board.object(id).and_then(&visible).is_some();
+            let visible = board.terminal(id).and_then(&visible).is_some();
             failure.retry.observe(visible);
             if visible && let Retry::Backoff(at) = failure.retry && now < at {
                 retry_at = Some(retry_at.map_or(at, |earliest: Instant| earliest.min(at)));
             }
         }
         if zoom >= MIN_ZOOM {
-            for object in board
-                .objects
-                .iter()
-                .rev()
-                .filter(|object| object.kind == Kind::Terminal)
-            {
+            for object in board.drawn_terminals().rev() {
                 if terms.failed.get(&object.id).is_some_and(|f| !f.retry.ready(now))
                     && !terms.attached.contains_key(&object.id)
                 {
@@ -562,8 +557,9 @@ impl Viewer {
                                 terms.pointer = None;
                             }
                         }
-                        let picture = Arc::new(Picture::new(&snapshot.screen, terms.cell, snapshot.scrollback));
-                        entry.picture = Some((snapshot.screen, picture));
+                        let mut picture = Picture::new(&snapshot.screen, cell, snapshot.scrollback);
+                        picture.shape(window.text_system());
+                        entry.picture = Some((snapshot.screen, Arc::new(picture)));
                     }
                 }
             } else if terms.attached.len() + terms.retiring.len() < MAX_ATTACHED
@@ -1311,10 +1307,42 @@ struct Run {
     text: SharedString,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct BgRun {
+    row: u16,
+    col: u16,
+    cols: u16,
+    bg: u32,
+}
+
+impl Run {
+    fn background(&self) -> Option<BgRun> {
+        (self.style.bg != TILE).then_some(BgRun {
+            row: self.row,
+            col: self.col,
+            cols: self.cols,
+            bg: self.style.bg,
+        })
+    }
+}
+
+struct ShapedRun {
+    row: u16,
+    col: u16,
+    line: ShapedLine,
+}
+
+#[cfg(test)]
+thread_local! {
+    static SHAPE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) struct Picture {
     cell: f32,
     cols: u16,
     runs: Vec<Run>,
+    backgrounds: Vec<BgRun>,
+    shaped: Vec<ShapedRun>,
     cursor: Option<(u16, u16)>,
     scrollback: usize,
 }
@@ -1376,9 +1404,46 @@ impl Picture {
             cell,
             cols,
             runs,
+            backgrounds: Vec::new(),
+            shaped: Vec::new(),
             cursor,
             scrollback,
         }
+    }
+
+    fn shape(&mut self, text: &WindowTextSystem) {
+        self.backgrounds = self.runs.iter().filter_map(Run::background).collect();
+        self.shaped = self.shape_runs(text).collect();
+        self.runs = Vec::new();
+    }
+
+    fn shape_runs<'a>(&'a self, text: &'a WindowTextSystem) -> impl Iterator<Item = ShapedRun> + 'a {
+        let regular = gpui::font(MONO);
+        let bold = regular.clone().bold();
+        let mut styles = [regular.clone(), bold.clone(), regular.italic(), bold.italic()]
+            .map(|font| TextRun { font, ..TextRun::default() });
+        self.runs.iter().filter_map(move |run| {
+            if run.text.trim().is_empty() && !run.style.underline {
+                return None;
+            }
+            let style = &mut styles[usize::from(run.style.bold) + 2 * usize::from(run.style.italic)];
+            style.len = run.text.len();
+            style.color = rgb(run.style.fg).into();
+            style.underline = run.style.underline.then_some(gpui::UnderlineStyle {
+                color: None,
+                thickness: px(1.),
+                wavy: false,
+            });
+            #[cfg(test)]
+            SHAPE_CALLS.set(SHAPE_CALLS.get() + 1);
+            let line = text.shape_line(
+                run.text.clone(),
+                px(FONT_SIZE),
+                std::slice::from_ref(style),
+                Some(px(self.cell)),
+            );
+            Some(ShapedRun { row: run.row, col: run.col, line })
+        })
     }
 
     fn paint(
@@ -1391,59 +1456,15 @@ impl Picture {
     ) {
         let at =
             |row, col| origin + point(px(f32::from(col) * self.cell), px(f32::from(row) * ROW));
-        let regular = gpui::font(MONO);
-        let bold = regular.clone().bold();
         let bounds = |row, col, cols| {
             gpui::Bounds::new(at(row, col), size(px(f32::from(cols) * self.cell), px(ROW)))
         };
         let cursor = self.cursor.map(|(row, col)| bounds(row, col, 1));
-        for run in &self.runs {
-            if run.style.bg != TILE {
-                window.paint_quad(gpui::fill(
-                    bounds(run.row, run.col, run.cols),
-                    rgb(run.style.bg),
-                ));
-            }
-        }
-        if let Some(selection) = selection {
-            for (row, columns) in selection.rows(self.cols) {
-                window.paint_quad(gpui::fill(bounds(row, columns.start, columns.end - columns.start), rgb(SELECTED_TEXT)));
-            }
-        }
-        for run in &self.runs {
-            if run.text.trim().is_empty() && !run.style.underline {
-                continue;
-            }
-            let mut font: Font = if run.style.bold {
-                bold.clone()
-            } else {
-                regular.clone()
-            };
-            if run.style.italic {
-                font.style = gpui::FontStyle::Italic;
-            }
-            let mut style = TextRun {
-                len: run.text.len(),
-                font,
-                color: rgb(run.style.fg).into(),
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            if run.style.underline {
-                style.underline = Some(gpui::UnderlineStyle {
-                    color: None,
-                    thickness: px(1.),
-                    wavy: false,
-                });
-            }
-            let line = window.text_system().shape_line(
-                run.text.clone(),
-                px(FONT_SIZE),
-                std::slice::from_ref(&style),
-                Some(px(self.cell)),
-            );
-            let _ = line.paint(
+        let paint_background = |run: &BgRun, window: &mut Window| {
+            window.paint_quad(gpui::fill(bounds(run.row, run.col, run.cols), rgb(run.bg)));
+        };
+        let paint_run = |run: &ShapedRun, window: &mut Window, cx: &mut gpui::App| {
+            let _ = run.line.paint(
                 at(run.row, run.col),
                 px(ROW),
                 TextAlign::Left,
@@ -1451,6 +1472,29 @@ impl Picture {
                 window,
                 cx,
             );
+        };
+        if self.runs.is_empty() {
+            for run in &self.backgrounds {
+                paint_background(run, window);
+            }
+        } else {
+            for run in self.runs.iter().filter_map(Run::background) {
+                paint_background(&run, window);
+            }
+        }
+        if let Some(selection) = selection {
+            for (row, columns) in selection.rows(self.cols) {
+                window.paint_quad(gpui::fill(bounds(row, columns.start, columns.end - columns.start), rgb(SELECTED_TEXT)));
+            }
+        }
+        if self.runs.is_empty() {
+            for run in &self.shaped {
+                paint_run(run, window, cx);
+            }
+        } else {
+            for run in self.shape_runs(&window.text_system().clone()) {
+                paint_run(&run, window, cx);
+            }
         }
         if let Some(bounds) = cursor {
             let color = if active { rgb(INK) } else { rgb(MUTED) };
@@ -1790,5 +1834,196 @@ mod tests {
         assert_eq!(picture.scrollback, 1);
         assert_eq!(picture.runs[0].text.as_ref(), "old");
         assert_eq!(picture.cursor, None);
+    }
+
+    #[cfg(target_os = "linux")]
+    mod picture_proof {
+        use super::*;
+        use std::{cell::Cell, rc::Rc};
+
+        fn dense_screen() -> vt100::Parser {
+            let mut parser = vt100::Parser::new(40, 120, 0);
+            let row = concat!(
+                "\x1b[0mplain\x1b[1;4;48;5;236mbold \x1b[0;3;38;5;109mital",
+                "\x1b[0;1;3;7;38;2;1;2;3m界X\x1b[0;48;2;13;17;23m  \x1b[0;4m \x1b[0m",
+            )
+            .repeat(6);
+            for i in 0..40 {
+                if i != 0 {
+                    parser.process(b"\r\n");
+                }
+                parser.process(row.as_bytes());
+            }
+            parser.process(b"\x1b[40;1H");
+            parser
+        }
+
+        fn assert_parity(raw: &Picture, cached: &Picture, text: &WindowTextSystem) {
+            let backgrounds: Vec<_> = raw
+                .runs
+                .iter()
+                .filter(|run| run.style.bg != TILE)
+                .map(|run| BgRun {
+                    row: run.row,
+                    col: run.col,
+                    cols: run.cols,
+                    bg: run.style.bg,
+                })
+                .collect();
+            assert!(!backgrounds.is_empty() && backgrounds.len() < raw.runs.len());
+            assert_eq!(cached.backgrounds, backgrounds);
+            let regular = gpui::font(MONO);
+            let bold = regular.clone().bold();
+            let mut cached = cached.shaped.iter();
+            for run in raw
+                .runs
+                .iter()
+                .filter(|run| !run.text.trim().is_empty() || run.style.underline)
+            {
+                let mut font = if run.style.bold {
+                    bold.clone()
+                } else {
+                    regular.clone()
+                };
+                if run.style.italic {
+                    font.style = gpui::FontStyle::Italic;
+                }
+                let style = TextRun {
+                    len: run.text.len(),
+                    font,
+                    color: rgb(run.style.fg).into(),
+                    background_color: None,
+                    underline: run.style.underline.then_some(gpui::UnderlineStyle {
+                        color: None,
+                        thickness: px(1.),
+                        wavy: false,
+                    }),
+                    strikethrough: None,
+                };
+                let expected = text.shape_line(run.text.clone(), px(FONT_SIZE), &[style], Some(px(raw.cell)));
+                let shaped = cached.next().unwrap();
+                assert_eq!((shaped.row, shaped.col), (run.row, run.col));
+                assert!(!shaped.line.runs.is_empty());
+                // ShapedLine exposes its decoration runs only through Debug.
+                assert_eq!(format!("{:?}", shaped.line), format!("{expected:?}"));
+            }
+            assert!(cached.next().is_none());
+        }
+
+        #[derive(Default, Clone, Copy)]
+        struct PaintSample {
+            frames: usize,
+            calls: usize,
+            elapsed: Duration,
+        }
+
+        struct PaintProof {
+            pictures: Rc<[Picture]>,
+            active: bool,
+            sample: Rc<Cell<PaintSample>>,
+        }
+
+        impl gpui::Render for PaintProof {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let sample = Rc::clone(&self.sample);
+                let pictures = Rc::clone(&self.pictures);
+                let active = self.active;
+                gpui::canvas(
+                    |_, _, _| (),
+                    move |bounds, (), window, cx| {
+                        let before = SHAPE_CALLS.get();
+                        let began = Instant::now();
+                        for (i, picture) in pictures.iter().enumerate() {
+                            let origin = bounds.origin
+                                + point(px((i % 4) as f32 * 960.), px((i / 4) as f32 * 680.));
+                            picture.paint(origin, active, None, window, cx);
+                        }
+                        let mut current = sample.get();
+                        current.elapsed += began.elapsed();
+                        current.calls += SHAPE_CALLS.get() - before;
+                        current.frames += 1;
+                        sample.set(current);
+                    },
+                )
+                .size_full()
+            }
+        }
+
+        #[test]
+        fn dense_picture_matches_uncached_shaping_and_repaints_without_shape_calls() {
+            gpui_platform::headless().run(|cx| {
+                let sample = Rc::new(Cell::new(PaintSample::default()));
+                let handle = cx
+                    .open_window(
+                        gpui::WindowOptions {
+                            window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds::new(
+                                point(px(0.), px(0.)),
+                                size(px(3842.), px(1362.)),
+                            ))),
+                            ..Default::default()
+                        },
+                        |_, cx| {
+                            cx.new(|_| PaintProof {
+                                pictures: Rc::from([]),
+                                active: false,
+                                sample: Rc::clone(&sample),
+                            })
+                        },
+                    )
+                    .unwrap();
+                let (pictures, setup_calls) = handle
+                    .update(cx, |_, window, _| {
+                        let screen = VisibleScreen::new(dense_screen().screen());
+                        let raw: Rc<[_]> = (0..8).map(|_| Picture::new(&screen, 8., 0)).collect();
+                        let before = SHAPE_CALLS.get();
+                        let cached: Rc<[_]> = (0..8)
+                            .map(|_| {
+                                let mut picture = Picture::new(&screen, 8., 0);
+                                picture.shape(window.text_system());
+                                picture
+                            })
+                            .collect();
+                        let setup_calls = SHAPE_CALLS.get() - before;
+                        assert!(setup_calls > 0);
+                        assert_parity(&raw[0], &cached[0], window.text_system());
+                        ([raw, cached], setup_calls)
+                    })
+                    .unwrap();
+                let window: gpui::AnyWindowHandle = handle.into();
+                let (batches, frames) = if cfg!(debug_assertions) { (1, 4) } else { (5, 40) };
+                for batch in 0..batches {
+                    for (i, pictures) in pictures.iter().enumerate() {
+                        for frame in 0..=frames {
+                            handle
+                                .update(cx, |proof, _, _| {
+                                    proof.pictures = Rc::clone(pictures);
+                                    proof.active = frame % 2 == 0;
+                                })
+                                .unwrap();
+                            window
+                                .update(cx, |_, window, cx| {
+                                    window.refresh();
+                                    window.draw(cx).clear(cx);
+                                })
+                                .unwrap();
+                            if frame == 0 {
+                                sample.set(PaintSample::default());
+                            }
+                        }
+                        let measured = sample.get();
+                        assert_eq!(measured.frames, frames);
+                        assert_eq!(measured.calls, if i == 0 { frames * setup_calls } else { 0 });
+                        eprintln!(
+                            "VERIFY: batch {} {}: {frames} repaints × 8 dense 40×120 terminals, {} shape_line calls, {:.3} ms paint; setup {setup_calls} calls",
+                            batch + 1,
+                            if i == 0 { "on-demand" } else { "pre-shaped" },
+                            measured.calls,
+                            measured.elapsed.as_secs_f64() * 1_000.,
+                        );
+                    }
+                }
+                cx.spawn(async |cx| cx.update(|cx| cx.quit())).detach();
+            });
+        }
     }
 }

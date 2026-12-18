@@ -2803,7 +2803,7 @@ pub struct Scene {
     undrawn: Vec<BoardObject>,
     /// Open asks in reading order, including ones with nothing to draw.
     pub asks: Vec<Ask>,
-    // Keep both maps out of the inline BoardUpdate::Sample payload.
+    // Keep the indexes out of the inline BoardUpdate::Sample payload.
     index: Option<Box<SceneIndex>>,
 }
 
@@ -2811,6 +2811,8 @@ pub struct Scene {
 struct SceneIndex {
     /// Positions in `on_board()` order, fixed when the snapshot is laid out.
     terminal_indices: HashMap<String, usize>,
+    /// Positions in `objects`, in draw order.
+    drawn_terminals: Box<[usize]>,
     context_targets: HashMap<String, ContextTarget>,
 }
 
@@ -2950,6 +2952,24 @@ impl Scene {
         self.on_board().find(|object| object.id == id)
     }
 
+    /// The first terminal named `id`, whether the scene draws it or not.
+    pub fn terminal(&self, id: &str) -> Option<&BoardObject> {
+        let &index = self.index.as_ref()?.terminal_indices.get(id)?;
+        Some(
+            self.objects
+                .get(index)
+                .unwrap_or_else(|| &self.undrawn[index - self.objects.len()]),
+        )
+    }
+
+    pub fn drawn_terminals(&self) -> impl DoubleEndedIterator<Item = &BoardObject> {
+        let indices = self
+            .index
+            .as_deref()
+            .map_or(&[][..], |index| index.drawn_terminals.as_ref());
+        indices.iter().map(|&index| &self.objects[index])
+    }
+
     /// Every object on the board: those the scene draws, then the others.
     pub fn on_board(&self) -> impl Iterator<Item = &BoardObject> {
         self.objects.iter().chain(&self.undrawn)
@@ -2969,15 +2989,7 @@ impl Scene {
                 .map(Asked::from);
         };
         // Only the terminal it names may label it or lend it a model, as for an open one.
-        let terminal = kept
-            .tile
-            .as_ref()
-            .and_then(|tile| self.index.as_ref()?.terminal_indices.get(tile))
-            .map(|&index| {
-                self.objects
-                    .get(index)
-                    .unwrap_or_else(|| &self.undrawn[index - self.objects.len()])
-            });
+        let terminal = kept.tile.as_deref().and_then(|tile| self.terminal(tile));
         Some(Asked {
             asker: kept
                 .name
@@ -3086,14 +3098,19 @@ impl Scene {
             },
         );
         // Rebase onto the final order. Walking backwards keeps the first match in that order.
+        let mut drawn_terminals = Vec::new();
         if !terminal_indices.is_empty() {
             let indices = (0..objects.len() + undrawn.len()).rev();
             for (index, object) in indices.zip(objects.iter().chain(&undrawn).rev()) {
                 if object.kind == Kind::Terminal {
                     *terminal_indices.get_mut(&object.id).unwrap() = index;
+                    if index < objects.len() {
+                        drawn_terminals.push(index);
+                    }
                 }
             }
         }
+        drawn_terminals.reverse();
         Self {
             board,
             root,
@@ -3109,6 +3126,7 @@ impl Scene {
             index: (!terminal_indices.is_empty() || !context_targets.is_empty()).then(|| {
                 Box::new(SceneIndex {
                     terminal_indices,
+                    drawn_terminals: drawn_terminals.into_boxed_slice(),
                     context_targets,
                 })
             }),
@@ -5285,6 +5303,41 @@ mod tests {
             .collect();
         assert_eq!(hidden, ["obj_hidden"]);
         assert_eq!((scene.asks.len(), scene.asks[0].frame), (1, None));
+    }
+
+    #[test]
+    fn scene_drawn_terminals_iterates_only_terminals_in_draw_order() {
+        assert!(scene(Vec::new()).drawn_terminals().next().is_none());
+        for count in [500, 4_000] {
+            let frame = [0., 0., 100., 80.];
+            let mut objects = vec![
+                object("obj_dupe", "terminal", [0., 0., 0., 80.], json!({})),
+                object("obj_bottom", "terminal", frame, json!({})),
+                object("obj_dupe", "terminal", frame, json!({"title": "first drawn"})),
+                object("obj_archived", "question", frame, json!({"archived": true})),
+                object("obj_flat", "terminal", [0., 0., 0., 80.], json!({})),
+                object("obj_dupe", "terminal", frame, json!({"title": "second drawn"})),
+            ];
+            objects.extend((0..count).map(|i| {
+                object(&format!("obj_offscreen_{i}"), "note", [10_000., 0., 100., 80.], json!({}))
+            }));
+            objects.push(object("obj_top", "terminal", frame, json!({})));
+            let scene = scene(objects);
+            let terminals = scene.drawn_terminals();
+            assert_eq!(terminals.size_hint(), (4, Some(4)));
+            assert!(terminals.rev().map(|o| o.id.as_str()).eq([
+                "obj_top", "obj_dupe", "obj_dupe", "obj_bottom",
+            ]));
+            assert!(scene.drawn_terminals().zip(
+                scene.objects.iter().filter(|o| o.kind == Kind::Terminal)
+            ).all(|(indexed, drawn)| std::ptr::eq(indexed, drawn)));
+            for id in ["obj_top", "obj_dupe", "obj_bottom", "obj_flat"] {
+                assert!(std::ptr::eq(scene.terminal(id).unwrap(), scene.object(id).unwrap()));
+            }
+            for id in ["obj_missing", "obj_archived", "obj_offscreen_0"] {
+                assert!(scene.terminal(id).is_none());
+            }
+        }
     }
 
     #[test]
