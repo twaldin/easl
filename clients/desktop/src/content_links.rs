@@ -41,7 +41,7 @@ pub(super) fn links(text: &str, code: bool) -> impl Iterator<Item = &str> {
             let word = word.trim_start_matches(['(', '[', '{', '*', '~']);
             let mut target = word.trim_end_matches(['.', ',', ';', '!', '*', '~']);
             if target.ends_with([')', ']', '}']) {
-                let mut excess = [0i32; 3];
+                let mut excess = [0isize; 3];
                 for byte in target.bytes() {
                     match byte {
                         b'(' => excess[0] -= 1,
@@ -73,20 +73,13 @@ pub(super) fn links(text: &str, code: bool) -> impl Iterator<Item = &str> {
 }
 
 fn code_words(word: &str) -> impl Iterator<Item = &str> {
-    let mut quotes = code_quotes(word).peekable();
+    let end = word.trim_end_matches(['.', ',', ';', '!', '*', '~']).len();
+    let closing = word[..end].trim_end_matches([')', ']', '}']).len();
+    let number_end = word.trim_end_matches(['.', ',', ';', '!', '*', '~', ')', ']', '}']).len();
+    let number = code_number(&word[..number_end]).map(|(prefix, _)| prefix.len());
+    let quotes = code_quotes(word, number).peekable();
     let mut pieces = Vec::new();
-    let mut start = 0;
-    if quotes.peek().is_some() {
-        if let Some(target) = code_link(word) {
-            let offset = target.as_ptr() as usize - word.as_ptr() as usize;
-            let path = offset..offset + file_line(target).unwrap().0.len();
-            start = code_wrappers(word, path, quotes, &mut pieces);
-        } else {
-            for quote in quotes {
-                start = push_code_quote(word, start, quote, &mut pieces);
-            }
-        }
-    }
+    let start = code_wrappers(word, end, closing, number, quotes, &mut pieces);
     pieces.into_iter().chain((start < word.len()).then(|| &word[start..]))
 }
 
@@ -107,8 +100,7 @@ fn push_code_quote<'a>(
     after_code_separator(word, quote.end)
 }
 
-fn code_quotes(word: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
-    let number_end = word.trim_end_matches(['.', ',', ';', '!', '*', '~', ')', ']', '}']).len();
+fn code_quotes(word: &str, number: Option<usize>) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
     let mut bytes = word.bytes().enumerate();
     let mut from = 0;
     std::iter::from_fn(move || {
@@ -122,16 +114,17 @@ fn code_quotes(word: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_ 
                     continue;
                 }
                 let body = &word[start + 1..i];
-                let tail = word[i + 1..].trim_start_matches([')', ']', '}']);
-                // Each lookahead stops at the next quote or non-suffix byte.
+                let after = &word[i + 1..];
+                let tail = after.trim_start_matches([')', ']', '}']);
                 if tail.trim_start_matches(['.', ',', ';', '!', '*', '~']).is_empty()
                     || tail.strip_prefix([',', ';']).is_some_and(|next|
                         next.starts_with(['\'', '"', '`'])
                             || body.trim_end_matches(|c: char| c.is_ascii_digit()).ends_with(':'))
-                    || (tail.starts_with(':')
-                        && word.get(word.len() - tail.len() + 1..number_end)
-                            .is_some_and(|n| n.parse::<usize>().is_ok())
-                        && code_link(body).is_some())
+                    || (number == Some(word.len() - tail.len()) && code_link(body).is_some())
+                    // A quote inside filename brackets must not swallow the next list element.
+                    || (tail.len() < after.len() && tail.split(['\'', '"', '`']).next().unwrap()
+                        .split_inclusive([',', ';']).any(|part| part.strip_suffix([',', ';'])
+                            .is_some_and(|part| code_number(part).is_some())))
                 {
                     from = i + 1;
                     return Some(start..from);
@@ -144,9 +137,49 @@ fn code_quotes(word: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_ 
     })
 }
 
+fn code_number(text: &str) -> Option<(&str, usize)> {
+    let suffix = text.trim_end_matches(|c: char| c.is_ascii_digit());
+    let prefix = suffix.strip_suffix('+').unwrap_or(suffix);
+    Some((prefix.strip_suffix(':')?, text[prefix.len()..].parse().ok()?))
+}
+
+#[derive(Default)]
+struct BarePath {
+    scanned: usize,
+    marker: usize,
+    invalid: usize,
+}
+
+impl BarePath {
+    fn ends_at(&mut self, word: &str, start: usize, end: usize) -> bool {
+        let Some((prefix, line)) = code_number(&word[..end]) else { return false; };
+        let (path, line) = code_number(prefix).unwrap_or((prefix, line));
+        if line == 0 || path.len() <= start {
+            return false;
+        }
+        // Path ends advance past the previous separator, even if a wrapper rolls back start.
+        let bytes = word.as_bytes();
+        for i in self.scanned..path.len() {
+            match bytes[i] {
+                b'/' | b'\\' | b'.' => self.marker = i + 1,
+                b'\0' | b'\r' | b'\n' => self.invalid = i + 1,
+                b':' if i > 0 && bytes[i - 1] == b':' => self.invalid = i,
+                _ => {}
+            }
+        }
+        self.scanned = path.len();
+        self.invalid <= start
+            && (self.marker > start || bytes[start].is_ascii_uppercase())
+            && !["http://", "https://"].iter().any(|scheme|
+                path[start..].strip_prefix(scheme).is_some_and(|host| !host.is_empty()))
+    }
+}
+
 fn code_wrappers<'a>(
     word: &'a str,
-    path: std::ops::Range<usize>,
+    end: usize,
+    closing: usize,
+    number: Option<usize>,
     mut quotes: std::iter::Peekable<impl Iterator<Item = std::ops::Range<usize>>>,
     pieces: &mut Vec<&'a str>,
 ) -> usize {
@@ -160,18 +193,19 @@ fn code_wrappers<'a>(
     }
 
     let mut brackets = Vec::new();
-    let (mut start, mut value, mut i) = (0, path.start, path.start);
-    while i < path.end {
-        if let Some(quote) = quotes.next_if(|quote| quote.start <= i) {
-            i = i.max(quote.end);
-            if quote.start <= path.start || quote.start == value
-                || starts_code_assignment(&word[value..quote.start])
+    let mut bare = BarePath::default();
+    let bytes = word.as_bytes();
+    let (mut start, mut value, mut i) = (0, 0, 0);
+    while i < end {
+        if let Some(quote) = quotes.next_if(|quote| quote.start == i) {
+            i = quote.end;
+            if quote.start == value || starts_code_assignment(&word[value..quote.start])
             {
                 start = push_code_quote(word, start, quote, pieces);
             }
             continue;
         }
-        match word.as_bytes()[i] {
+        match bytes[i] {
             byte @ (b'(' | b'[' | b'{') => {
                 let close = match byte {
                     b'(' => b')',
@@ -191,11 +225,12 @@ fn code_wrappers<'a>(
                 if let Some(wrapper) = brackets.pop() {
                     value = wrapper.value;
                     // Keep tentative slices only when the brackets wrap a whole list element.
-                    if wrapper.is_value && wrapper.close == byte
+                    let next = bytes.get(i + 1).copied();
+                    if (wrapper.is_value || i >= closing) && wrapper.close == byte
                         && pieces.len() > wrapper.keep + usize::from(wrapper.prefix)
-                        && (i + 1 == path.end
-                            || matches!(word.as_bytes()[i + 1], b',' | b';')
-                            || brackets.last().is_some_and(|parent| parent.close == word.as_bytes()[i + 1]))
+                        && (i + 1 == end || number == Some(i + 1)
+                            || matches!(next, Some(b',' | b';'))
+                            || brackets.last().is_some_and(|parent| Some(parent.close) == next))
                     {
                         if start < i {
                             pieces.push(&word[start..i]);
@@ -207,7 +242,13 @@ fn code_wrappers<'a>(
                     }
                 }
             }
-            b',' | b';' => value = i + 1,
+            b',' | b';' => {
+                if start < i && bare.ends_at(word, start, i) {
+                    pieces.push(&word[start..i]);
+                    start = i + 1;
+                }
+                value = i + 1;
+            }
             _ => {}
         }
         i += 1;
@@ -242,7 +283,7 @@ fn code_link(word: &str) -> Option<&str> {
             b']' => b'[',
             _ => b'{',
         };
-        let mut depth = 0;
+        let mut depth = 0usize;
         loop {
             let (i, byte) = before.next()?;
             if byte == close {
@@ -452,6 +493,12 @@ pub(super) const CODE_LINK_CASES: &[(&str, &[(&str, &str, usize)])] = {
     const ONEIL: &[(&str, &str, usize)] = &[("src/O'Neil.rs:7", "src/O'Neil.rs", 7)];
     const ROOT_PAIR: &[(&str, &str, usize)] = &[("a.rs:1", "a.rs", 1), ("b.rs:2", "b.rs", 2)];
     const SRC_PAIR: &[(&str, &str, usize)] = &[("src/a.rs:1", "src/a.rs", 1), ("src/b.rs:2", "src/b.rs", 2)];
+    const LIB_OTHER: &[(&str, &str, usize)] = &[("src/lib.rs:7", "src/lib.rs", 7), ("other.rs:9", "other.rs", 9)];
+    const OTHER_LIB: &[(&str, &str, usize)] = &[("other.rs:9", "other.rs", 9), ("src/lib.rs:7", "src/lib.rs", 7)];
+    const BARE: &[(&str, &str, usize)] = &[("other.rs:9", "other.rs", 9), ("last.rs:5", "last.rs", 5)];
+    const MIXED: &[(&str, &str, usize)] = &[("src/lib.rs:7", "src/lib.rs", 7), ("other.rs:9", "other.rs", 9), ("last.rs:5", "last.rs", 5)];
+    const BRACKETED: (&str, &str, usize) = ("['old.rs:1','new'].rs:7", "['old.rs:1','new'].rs", 7);
+    const SRC_A: (&str, &str, usize) = ("src/a.rs:1", "src/a.rs", 1);
     &[
         ("['old','new'].rs:7", &[("['old','new'].rs:7", "['old','new'].rs", 7)]),
         ("['old.rs:1','new'].rs:7", &[("['old.rs:1','new'].rs:7", "['old.rs:1','new'].rs", 7)]),
@@ -487,12 +534,29 @@ pub(super) const CODE_LINK_CASES: &[(&str, &[(&str, &str, usize)])] = {
         (r#""src/a.rs:1",["Makefile:2"]:42"#, &[("src/a.rs:1", "src/a.rs", 1), ("Makefile:2", "Makefile", 2)]),
         (r#"["Makefile:2"],"src/a.rs:1":42"#, &[("Makefile:2", "Makefile", 2), ("src/a.rs:1", "src/a.rs", 1)]),
         (r#"(["src/a.rs:1";{"Makefile:2"}]):42"#, &[("src/a.rs:1", "src/a.rs", 1), ("Makefile:2", "Makefile", 2)]),
-        (r#"["src/lib.rs:7",other.rs:9]:42"#, &[("src/lib.rs:7", "src/lib.rs", 7), ("other.rs:9", "other.rs", 9)]),
-        (r#"[other.rs:9,"src/lib.rs:7"]:42"#, &[("other.rs:9", "other.rs", 9), ("src/lib.rs:7", "src/lib.rs", 7)]),
+        (r#"["src/lib.rs:7",other.rs:9]:42"#, LIB_OTHER),
+        (r#"["src/lib.rs:7",other.rs:9]"#, LIB_OTHER),
+        (r#"["src/lib.rs:7";other.rs:9]"#, LIB_OTHER),
+        (r#"[other.rs:9,"src/lib.rs:7"]:42"#, OTHER_LIB),
+        (r#"[other.rs:9,"src/lib.rs:7"]"#, OTHER_LIB),
+        (r#"[other.rs:9;"src/lib.rs:7"]"#, OTHER_LIB),
+        (r#"["src/lib.rs:7",other.rs:9,last.rs:5]:42"#, MIXED),
+        (r#"["src/lib.rs:7",other.rs:9,last.rs:5]"#, MIXED),
+        (r#"["src/lib.rs:7";other.rs:9;last.rs:5]:42"#, MIXED),
+        (r#"["src/lib.rs:7";other.rs:9;last.rs:5]"#, MIXED),
+        ("[other.rs:9,last.rs:5]", BARE),
+        ("[other.rs:9;last.rs:5]", BARE),
+        ("[[other.rs:9;last.rs:5]]:42", BARE),
+        ("other.rs:9,last.rs:5", BARE),
+        ("[part:9,other;fragment.rs:5,last.rs:7:2]", &[("part:9,other;fragment.rs:5", "part:9,other;fragment.rs", 5), ("last.rs:7:2", "last.rs", 7)]),
         (r#"[{"src/lib.rs:7";other.rs:9}]:42"#, &[("src/lib.rs:7", "src/lib.rs", 7), ("other.rs:9", "other.rs", 9)]),
         (r#"[[other.rs:9;'src/lib.rs:7']]:42"#, &[("other.rs:9", "other.rs", 9), ("src/lib.rs:7", "src/lib.rs", 7)]),
         (r#"[["src/lib.rs:7"],,other.rs:9]:42"#, &[("src/lib.rs:7", "src/lib.rs", 7), (",other.rs:9", ",other.rs", 9)]),
-        (r#""src/a.rs:1",['old.rs:1','new'].rs:7"#, &[("src/a.rs:1", "src/a.rs", 1), ("['old.rs:1','new'].rs:7", "['old.rs:1','new'].rs", 7)]),
+        (r#""src/a.rs:1",['old.rs:1','new'].rs:7"#, &[SRC_A, BRACKETED]),
+        (r#"['old.rs:1','new'].rs:7,"src/a.rs:1""#, &[BRACKETED, SRC_A]),
+        ("['old.rs:1','new'].rs:7;'src/a.rs:1'", &[BRACKETED, SRC_A]),
+        ("['old.rs:1','new'].rs:7,src/a.rs:1", &[BRACKETED, SRC_A]),
+        (r#"[['old.rs:1','new'].rs:7,"src/a.rs:1"]"#, &[BRACKETED, SRC_A]),
         ("['old.rs:1','new']].rs:7", &[("['old.rs:1','new']].rs:7", "['old.rs:1','new']].rs", 7)]),
     ]
 };
