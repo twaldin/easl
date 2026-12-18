@@ -476,6 +476,13 @@ impl Paste for String {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EditIntent {
+    UserEdit,
+    ChipRemoval,
+    PickerReplace,
+}
+
 /// A field, with what its owner keeps in step with its text, as keys, typing, pastes and Cuts
 /// change it ([`Waiting`]).
 pub(crate) trait Doc: Clone {
@@ -485,8 +492,25 @@ pub(crate) trait Doc: Clone {
 
     fn input_mut(&mut self) -> &mut TextInput;
 
+    /// Document metadata that is visible separately from the field's text and selection.
+    fn same_visible_metadata(&self, _other: &Self) -> bool {
+        true
+    }
+
+    /// Limit the bytes a targeted edit may remove in the current document, including on replay.
+    fn constrain_removal(
+        &self,
+        _intent: EditIntent,
+        _first: &mut Range<usize>,
+        _rest: &mut [Range<usize>],
+    ) {}
+
     /// `range` of the text went.
     fn removed(&mut self, _range: Range<usize>) {}
+
+    fn removed_with_intent(&mut self, range: Range<usize>, _intent: EditIntent) {
+        self.removed(range);
+    }
 
     /// `len` bytes went into the text at `at`: what `paste` brought, or else typed.
     fn inserted(&mut self, _at: usize, _len: usize, _paste: Option<&Self::Paste>) {}
@@ -579,6 +603,7 @@ struct Log<D: Doc> {
 struct Step<P> {
     seq: u64,
     op: Op<P>,
+    intent: EditIntent,
     /// Whether what it goes over is all of the text, however what waits before it comes out, as
     /// what the clipboard has answered so far tells.
     whole: bool,
@@ -884,11 +909,18 @@ struct Field<'a, D: Doc> {
 impl<D: Doc> Field<'_, D> {
     /// Replaces `range` with `text`, which `paste` brought, if any, else step `seq`: the caret
     /// goes after it, and nothing is selected.
-    fn splice(&mut self, range: Range<usize>, text: &str, seq: u64, paste: Option<&D::Paste>) {
+    fn splice(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        seq: u64,
+        paste: Option<&D::Paste>,
+        intent: EditIntent,
+    ) {
         let at = range.start;
         if !range.is_empty() {
             self.doc.input_mut().text.replace_range(range.clone(), "");
-            self.doc.removed(range.clone());
+            self.doc.removed_with_intent(range.clone(), intent);
         }
         if !text.is_empty() {
             self.doc.input_mut().text.insert_str(at, text);
@@ -920,7 +952,7 @@ impl<D: Doc> Field<'_, D> {
 
     /// Erases the bytes tagged `took`, sorted: what a Cut took, which earlier steps that came out
     /// otherwise than the field showed may have parted. Returns how many bytes it erased.
-    fn take(&mut self, took: &[u64], seq: u64) -> usize {
+    fn take(&mut self, took: &[u64], seq: u64, intent: EditIntent) -> usize {
         let Some(tags) = self.tags.as_deref() else {
             return 0;
         };
@@ -928,14 +960,14 @@ impl<D: Doc> Field<'_, D> {
         // From the last, so that the caret ends where the first was.
         for run in runs(tags, took).into_iter().rev() {
             erased += run.len();
-            self.splice(run, "", seq, None);
+            self.splice(run, "", seq, None, intent);
         }
         erased
     }
 
     /// Does step `seq`, `op`, over what is selected, which is all of the text however what waits
     /// comes out if `whole`.
-    fn step(&mut self, seq: u64, op: &Op<D::Paste>, whole: bool) -> Did {
+    fn step(&mut self, seq: u64, op: &Op<D::Paste>, whole: bool, intent: EditIntent) -> Did {
         let selection = self.doc.input().selection();
         let changed = |changed: bool| if changed { Did::Changed } else { Did::Kept };
         match op {
@@ -952,14 +984,14 @@ impl<D: Doc> Field<'_, D> {
                 if range.is_empty() {
                     return Did::Kept;
                 }
-                self.splice(range, "", seq, None);
+                self.splice(range, "", seq, None, intent);
                 Did::Changed
             }
             Op::Type { at, text } => {
                 // Over bytes that the platform names, only those go, whatever is selected: those
                 // of them that are left, which earlier steps that came out otherwise than the
                 // field showed may have parted, with `text` in place of the first ([`Span`]).
-                let (range, rest) = match at {
+                let (mut range, mut rest) = match at {
                     None => (selection, Vec::new()),
                     Some(At::Bytes(range, rest)) => (range.clone(), rest.clone()),
                     Some(At::Tags(span)) => match self.tags.as_deref() {
@@ -967,15 +999,16 @@ impl<D: Doc> Field<'_, D> {
                         None => (selection, Vec::new()),
                     },
                 };
+                self.doc.constrain_removal(intent, &mut range, &mut rest);
                 let less = range.len() + rest.iter().map(ExactSizeIterator::len).sum::<usize>();
                 if !self.fits(less, text.len(), whole && at.is_none()) {
                     self.settled.full = true;
                     return Did::Full;
                 }
-                for run in rest.into_iter().rev() {
-                    self.splice(run, "", seq, None);
+                for run in rest.into_iter().rev().filter(|run| !run.is_empty()) {
+                    self.splice(run, "", seq, None, intent);
                 }
-                self.splice(range, text, seq, None);
+                self.splice(range, text, seq, None, intent);
                 changed(less != 0 || !text.is_empty())
             }
             Op::Paste { came, .. } => {
@@ -992,7 +1025,7 @@ impl<D: Doc> Field<'_, D> {
                         // back should it bring nothing.
                         self.reserved += selection.len();
                         let some = !selection.is_empty();
-                        self.splice(selection, "", seq, None);
+                        self.splice(selection, "", seq, None, intent);
                         return changed(some);
                     }
                 };
@@ -1007,14 +1040,14 @@ impl<D: Doc> Field<'_, D> {
                     self.settled.empty = true;
                     return Did::Kept;
                 }
-                self.splice(selection, text, seq, Some(paste));
+                self.splice(selection, text, seq, Some(paste), intent);
                 Did::Changed
             }
             Op::Cut { took, taken, .. } => {
                 if *taken == Some(false) {
                     return Did::Kept;
                 }
-                let erased = self.take(took, seq);
+                let erased = self.take(took, seq, intent);
                 if taken.is_none() {
                     self.reserved += erased;
                 }
@@ -1204,7 +1237,7 @@ impl<D: Doc> Log<D> {
             settled: Settled::default(),
         };
         for step in &self.steps[..count] {
-            let did = field.step(step.seq, &step.op, step.whole);
+            let did = field.step(step.seq, &step.op, step.whole, step.intent);
             field.settled.erased |= step.watch && did == Did::Changed;
             if !step.said {
                 step.failed(&mut field.settled);
@@ -1330,7 +1363,9 @@ impl<D: Doc> Log<D> {
         }
         let run = self.run(self.steps.len());
         let (was, now) = (doc.input(), run.doc.input());
-        let changed = !was.same(now) || was.reversed() != now.reversed();
+        let changed = !was.same(now)
+            || was.reversed() != now.reversed()
+            || !doc.same_visible_metadata(&run.doc);
         let waits = self.waits();
         for kept in keep.iter_mut() {
             if let Some(Places::Tagged(_, span)) = &kept.places {
@@ -1359,7 +1394,7 @@ impl<D: Doc> Log<D> {
 /// once nothing before it waited, unless a later step made it no matter ([`Waiting`]).
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Heard {
-    /// Its text, or what it selects, changed.
+    /// Its text, selection, or visible document metadata changed.
     pub changed: bool,
     /// The size of a paste that the field had no room for, which landed nowhere.
     pub refused: Option<String>,
@@ -1384,7 +1419,7 @@ impl<D: Doc> Waiting<D> {
     /// watched if `watch` ([`Step::watch`]). A step that leaves the field the same however every
     /// answer comes out ([`Log::overwrites`]) lets go of every step, unless one of them, or it,
     /// is watched: what waited goes, and its reads of the clipboard stop.
-    fn record(&mut self, doc: &mut D, op: Op<D::Paste>, watch: bool) -> Did {
+    fn record(&mut self, doc: &mut D, op: Op<D::Paste>, watch: bool, intent: EditIntent) -> Did {
         let Some(log) = self.log.as_deref_mut() else {
             let mut field = Field {
                 doc,
@@ -1392,7 +1427,7 @@ impl<D: Doc> Waiting<D> {
                 reserved: 0,
                 settled: Settled::default(),
             };
-            return field.step(0, &op, false);
+            return field.step(0, &op, false, intent);
         };
         let whole = whole(log.pins);
         let seq = log.next;
@@ -1403,12 +1438,13 @@ impl<D: Doc> Waiting<D> {
             reserved: log.reserved,
             settled: Settled::default(),
         };
-        let did = field.step(seq, &op, whole);
+        let did = field.step(seq, &op, whole, intent);
         log.reserved = field.reserved;
         log.pins = log.pinned(log.pins, &op, whole);
         let step = Step {
             seq,
             op,
+            intent,
             whole,
             sure: whole,
             watch,
@@ -1434,7 +1470,7 @@ impl<D: Doc> Waiting<D> {
 
     /// Does a key's `edit` to `doc`: whether it changed the text.
     pub fn edit(&mut self, doc: &mut D, edit: Edit) -> bool {
-        self.record(doc, Op::Edit(edit), false) == Did::Changed
+        self.record(doc, Op::Edit(edit), false, EditIntent::UserEdit) == Did::Changed
     }
 
     /// Does a key's `edit` to `doc` while a Save waits for what waits: whether it changed the
@@ -1444,7 +1480,7 @@ impl<D: Doc> Waiting<D> {
     /// erased something ([`Heard::erased`]), over all of the text too.
     pub fn edit_watched(&mut self, doc: &mut D, edit: Edit) -> Option<bool> {
         let watch = matches!(edit, Edit::Erase(to) if self.may_erase(to));
-        let did = self.record(doc, Op::Edit(edit), watch);
+        let did = self.record(doc, Op::Edit(edit), watch, EditIntent::UserEdit);
         (!watch).then_some(did == Did::Changed)
     }
 
@@ -1501,6 +1537,16 @@ impl<D: Doc> Waiting<D> {
     /// longer than the field holds, and whether it had room is for the answers to settle
     /// ([`Heard::full`]).
     pub fn type_text(&mut self, doc: &mut D, at: Option<Kept>, text: &str) -> Option<bool> {
+        self.type_with_intent(doc, at, text, EditIntent::UserEdit)
+    }
+
+    pub fn type_with_intent(
+        &mut self,
+        doc: &mut D,
+        at: Option<Kept>,
+        text: &str,
+        intent: EditIntent,
+    ) -> Option<bool> {
         if text.len() > doc.input().limit {
             return None;
         }
@@ -1521,14 +1567,14 @@ impl<D: Doc> Waiting<D> {
         });
         let text = text.to_owned();
         let waits = self.log.is_some();
-        match self.record(doc, Op::Type { at, text }, false) {
+        match self.record(doc, Op::Type { at, text }, false, intent) {
             Did::Full if !waits => None,
             did => Some(did == Did::Changed),
         }
     }
 
     /// Inserts a paste already available to the field, including its document metadata.
-    pub fn insert_paste(&mut self, doc: &mut D, paste: D::Paste) -> bool {
+    pub fn insert_paste(&mut self, doc: &mut D, paste: D::Paste, intent: EditIntent) -> bool {
         self.record(
             doc,
             Op::Paste {
@@ -1536,6 +1582,7 @@ impl<D: Doc> Waiting<D> {
                 came: Came::Text(paste),
             },
             false,
+            intent,
         ) == Did::Changed
     }
 
@@ -1551,6 +1598,7 @@ impl<D: Doc> Waiting<D> {
                 came: Came::Waiting,
             },
             false,
+            EditIntent::UserEdit,
         );
         id
     }
@@ -1570,6 +1618,7 @@ impl<D: Doc> Waiting<D> {
                 taken: None,
             },
             false,
+            EditIntent::UserEdit,
         );
         id
     }

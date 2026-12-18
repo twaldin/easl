@@ -9,7 +9,8 @@ use super::{FOOTER, field_frame, heading, input_handler, list_row, no_rows};
 use crate::answering::{NOTE_BYTES, Pasted};
 use crate::palette::{ACCENT, ERROR, HAIRLINE, INK, MUTED, PANEL, TILE};
 use crate::text_input::{
-    self, Commit, Composition, Doc, Edit, Heard, Kept, Key, LINES, Paste, TextInput, Waiting,
+    self, Commit, Composition, Doc, Edit, EditIntent, Heard, Kept, Key, LINES, Paste, TextInput,
+    Waiting,
 };
 use easl_desktop::{BoardObject, Kind, Link, Scene, TransportError};
 use gpui::{Context, Div, Keystroke, MouseButton, Window, div, prelude::*, px, rgb};
@@ -154,8 +155,6 @@ struct Draft {
     returned: HashSet<String>,
     restored: Vec<Restored>,
     anchors: Vec<Anchor>,
-    // Chip IDs targeted by identity-specific × removal while waiting clipboard ops replay.
-    chip_removals: Rc<RefCell<HashSet<String>>>,
 }
 
 #[derive(Clone, Debug)]
@@ -228,7 +227,6 @@ impl Default for Draft {
             returned: HashSet::new(),
             restored: Vec::new(),
             anchors: Vec::new(),
-            chip_removals: Rc::default(),
         }
     }
 }
@@ -495,15 +493,13 @@ impl Draft {
         }
     }
 
-    fn remove_metadata(&mut self, bytes: Range<usize>) {
-        let mut chip_removal = false;
+    fn remove_metadata(&mut self, bytes: Range<usize>, intent: EditIntent) {
         if !self.tokens.is_empty() {
             let text = self.input.text();
             let first = marks_in(&text[..bytes.start]);
             let removed = self.tokens.len() - marks_in(text);
             if removed != 0 {
                 let erased = &self.tokens[first..first + removed];
-                chip_removal = removed == 1 && self.chip_removals.borrow().contains(&erased[0].id);
                 for token in erased {
                     self.returned.remove(&token.id);
                 }
@@ -535,12 +531,10 @@ impl Draft {
                             erased_join || bytes.start < anchor.at && anchor.at < bytes.end
                         }
                         AnchorKind::Chip { ref id, .. } => {
-                            // Identity-specific × removal only deletes its targeted chip; replacing
-                            // a whole authored span discards its hidden authored chips even when the
-                            // selection also includes an adjacent visible join separator.
-                            !chip_removal
+                            // Only a user edit over a whole authored span discards its hidden chips.
+                            intent == EditIntent::UserEdit
                                 && !self.returned.contains(id)
-                                && self.authored_span_covered(slot, anchor.at, old_len, &bytes)
+                                && self.authored_span_covered(slot, old_len, &bytes)
                         }
                     };
                     keep[slot] = !erase;
@@ -565,12 +559,16 @@ impl Draft {
         }
     }
 
-    fn authored_span_covered(&self, slot: usize, at: usize, old_len: usize, bytes: &Range<usize>) -> bool {
+    fn authored_span_covered(&self, slot: usize, old_len: usize, bytes: &Range<usize>) -> bool {
+        let Anchor { at, before, .. } = self.anchors[slot];
         let sep_left = self.anchors[..slot].iter().rev()
             .find(|a| matches!(a.kind, AnchorKind::Separator { .. }))
             .map_or(0, Anchor::end);
         let restored_left = self.restored.iter()
-            .filter(|r| r.bytes.end <= at)
+            .filter(|r| {
+                r.bytes.end < at
+                    || r.bytes.end == at && (!r.bytes.is_empty() || r.order > before)
+            })
             .map(|r| r.bytes.end)
             .max()
             .unwrap_or(0);
@@ -580,7 +578,10 @@ impl Draft {
             .find(|a| matches!(a.kind, AnchorKind::Separator { .. }))
             .map_or(old_len, |a| a.at);
         let restored_right = self.restored.iter()
-            .filter(|r| r.bytes.start >= at)
+            .filter(|r| {
+                r.bytes.start > at
+                    || r.bytes.start == at && (!r.bytes.is_empty() || r.order <= before)
+            })
             .map(|r| r.bytes.start)
             .min()
             .unwrap_or(old_len);
@@ -691,8 +692,40 @@ impl Doc for Draft {
         &mut self.input
     }
 
-    fn removed(&mut self, range: Range<usize>) {
-        self.remove_metadata(range);
+    fn same_visible_metadata(&self, other: &Self) -> bool {
+        self.tokens == other.tokens
+    }
+
+    fn constrain_removal(
+        &self,
+        intent: EditIntent,
+        first: &mut Range<usize>,
+        rest: &mut [Range<usize>],
+    ) {
+        if intent != EditIntent::ChipRemoval {
+            return;
+        }
+        let text = self.input.text();
+        let owner_at = |at| self.restored.iter().position(|r| r.bytes.contains(&at));
+        let owner = std::iter::once(&*first)
+            .chain(rest.iter())
+            .find_map(|range| text[range.clone()].find(MARK).map(|offset| range.start + offset))
+            .and_then(owner_at);
+        let owns_space = |at| {
+            owner_at(at) == owner && !self.anchors.iter().any(|a| a.at <= at && at < a.end())
+        };
+        for range in std::iter::once(first).chain(rest) {
+            if text[range.clone()].starts_with(' ') && !owns_space(range.start) {
+                range.start += 1;
+            }
+            if text[range.clone()].ends_with(' ') && !owns_space(range.end - 1) {
+                range.end -= 1;
+            }
+        }
+    }
+
+    fn removed_with_intent(&mut self, range: Range<usize>, intent: EditIntent) {
+        self.remove_metadata(range, intent);
     }
 
     fn inserted(&mut self, at: usize, len: usize, paste: Option<&Insert>) {
@@ -821,7 +854,6 @@ pub(super) struct Composer {
     returned: HashSet<String>,
     restored: Vec<Restored>,
     anchors: Vec<Anchor>,
-    chip_removals: Rc<RefCell<HashSet<String>>>,
     focused: bool,
     board: BoardScope,
     root: String,
@@ -895,7 +927,6 @@ impl Composer {
             returned: HashSet::new(),
             restored: Vec::new(),
             anchors: Vec::new(),
-            chip_removals: Rc::default(),
             focused: false,
             board: BoardScope::default(),
             root: String::new(),
@@ -1814,9 +1845,6 @@ impl Composer {
     fn edit_draft<R>(&mut self, edit: impl FnOnce(&mut Waiting<Draft>, &mut Draft) -> R) -> R {
         let mut draft = self.take_draft();
         let result = edit(&mut self.waiting, &mut draft);
-        if self.waiting.is_empty() {
-            draft.chip_removals.borrow_mut().clear();
-        }
         self.put_draft(draft);
         result
     }
@@ -1828,7 +1856,6 @@ impl Composer {
             returned: std::mem::take(&mut self.returned),
             restored: std::mem::take(&mut self.restored),
             anchors: std::mem::take(&mut self.anchors),
-            chip_removals: std::mem::take(&mut self.chip_removals),
         }
     }
 
@@ -1838,7 +1865,6 @@ impl Composer {
         self.returned = draft.returned;
         self.restored = draft.restored;
         self.anchors = draft.anchors;
-        self.chip_removals = draft.chip_removals;
     }
 
     fn sync_picker(&mut self) {
@@ -1901,7 +1927,7 @@ impl Composer {
         let at = self.picker_at.min(caret);
         self.input.select(at..caret);
         self.edit_draft(|waiting, draft| {
-            waiting.insert_paste(draft, Insert::Chip(Box::new(staged)))
+            waiting.insert_paste(draft, Insert::Chip(Box::new(staged)), EditIntent::PickerReplace)
         });
         self.after_edit();
         self.picker = false;
@@ -1912,17 +1938,20 @@ impl Composer {
         let at = self.picker_at.min(caret);
         if at < caret {
             self.input.select(at..caret);
-            self.edit_draft(|waiting, draft| waiting.type_text(draft, None, ""));
+            self.edit_draft(|waiting, draft| {
+                waiting.type_with_intent(draft, None, "", EditIntent::PickerReplace)
+            });
         }
     }
 
     fn remove_token(&mut self, index: usize) {
-        if let (Some(at), Some(token)) = (mark_offset(self.input.text(), index), self.tokens.get(index)) {
-            let bytes = chip_range(self.input.text(), at);
-            let id = token.id.clone();
+        if let Some(at) = mark_offset(self.input.text(), index) {
             self.edit_draft(|waiting, draft| {
-                draft.chip_removals.borrow_mut().insert(id);
-                waiting.type_text(draft, Some(Kept::new(bytes)), "")
+                let intent = EditIntent::ChipRemoval;
+                let mut bytes = chip_range(draft.input.text(), at);
+                // Capture only owned bytes; replay checks again if a rollback changes ownership.
+                draft.constrain_removal(intent, &mut bytes, &mut []);
+                waiting.type_with_intent(draft, Some(Kept::new(bytes)), "", intent)
             });
         }
     }
@@ -2002,7 +2031,6 @@ impl Composer {
         self.returned.clear();
         self.restored.clear();
         self.anchors.clear();
-        self.chip_removals = Rc::default();
     }
 
     fn primary_history(&self) -> &[Rc<HistoryEntry>] {

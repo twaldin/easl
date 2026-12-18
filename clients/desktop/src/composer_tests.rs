@@ -2723,3 +2723,319 @@ fn r11_replacing_whole_suffix_including_join_keeps_receipt_returned_chip() {
     assert_eq!(staged.len(), 1);
     assert_eq!(staged[0]["target"]["object"], "obj_note");
 }
+
+#[test]
+fn r12_later_click_must_not_change_an_earlier_replayed_selection() {
+    for click in [false, true] {
+        let mut c = ready();
+        c.set_targets(&["obj_omp", "obj_shell"]);
+        c.commit_text(None, "@au");
+        c.press(&key("enter"));
+        let (t, sent) = send_ready(&mut c);
+        deliver(&mut c, t, &sent[..1]);
+        c.press(&key("up"));
+        c.commit_text(None, "@src");
+        c.press(&key("enter"));
+        c.land(t, sent[1].kind.clone(), Err(Fault::Unsent));
+        assert_eq!(c.prompt_text(), "[1] [2]");
+        for k in ["end", "left", "shift-left"] {
+            c.press(&key(k));
+        }
+        assert_eq!(c.input.selected(), " ");
+        let Pressed::Paste(id) = c.press(&key("ctrl-v")) else {
+            panic!("paste");
+        };
+        c.press(&key("right"));
+        c.press(&key("shift-end"));
+        c.commit_text(None, "new");
+        assert_eq!(c.prompt_text(), "[1][2]new");
+        if click {
+            c.remove_mention(1);
+        }
+        c.paste_landed(id, None);
+        c.assert_metadata_invariants();
+        assert_eq!(c.prompt_text(), "[1] new");
+        let (t, resend) = r9_retry(&mut c, &["obj_shell"]);
+        assert_eq!(resend[0].params["text"], "[1]");
+        deliver(&mut c, t, &resend);
+        let (_, next) = send_ready(&mut c);
+        assert_eq!(
+            next[0].params["text"], "new", "click={click}, staged={}", next[0].params["staged"]
+        );
+        assert!(next[0].params.get("staged").is_none());
+    }
+}
+
+#[test]
+fn r12_empty_refusal_does_not_shield_the_deleted_authored_suffix() {
+    let mut c = ready();
+    c.set_targets(&["obj_omp", "obj_shell"]);
+    c.commit_text(None, "@au");
+    c.press(&key("enter"));
+    let note = c.tokens()[0].clone();
+    let h = host("desk");
+    for suffix in ["@src", ""] {
+        let (ticket, calls) = send_ready(&mut c);
+        deliver(&mut c, ticket, &calls[..1]);
+        c.land(ticket, calls[1].kind.clone(), Err(Fault::Lost));
+        c.park(ticket, h.clone(), 1);
+        c.press(&key("up"));
+        if !suffix.is_empty() {
+            c.commit_text(None, suffix);
+            c.press(&key("enter"));
+        }
+    }
+
+    c.remove_mention(0);
+    c.press(&key("end"));
+    c.commit_text(None, "tail @zsh");
+    c.press(&key("enter"));
+    for _ in 0..2 {
+        let (ticket, checks) = c.take_resume(&h, 2).unwrap();
+        c.land(
+            ticket,
+            checks[0].kind.clone(),
+            Ok(json!({"delivery":"not-delivered"})),
+        );
+    }
+    assert_eq!(c.prompt_text(), "[1][2] tail [3]");
+
+    let end = 2 * super::MARK.len_utf8();
+    c.input.select(end..end + 1);
+    c.press(&key("backspace"));
+    c.input.select(end..c.text().len());
+    c.commit_text(None, "replacement");
+
+    let (ticket, calls) = r9_retry(&mut c, &["obj_shell"]);
+    assert_eq!(calls[0].params["text"], "[1][2]");
+    deliver(&mut c, ticket, &calls);
+    c.assert_metadata_invariants();
+    let (_, next) = send_ready(&mut c);
+    let objects: Vec<_> = next[0].params["staged"].as_array().unwrap()
+        .iter().map(|m| &m["target"]["object"]).collect();
+    assert_eq!(objects, vec![&note.object], "text={}", next[0].params["text"]);
+}
+
+#[test]
+fn r12_later_chip_click_does_not_reclassify_an_earlier_selection_on_replay() {
+    for delayed in [false, true] {
+        let mut c = ready();
+        c.set_targets(&["obj_omp", "obj_shell"]);
+        c.commit_text(None, "@au");
+        c.press(&key("enter"));
+        let (ticket, calls) = send_ready(&mut c);
+        deliver(&mut c, ticket, &calls[..1]);
+        c.press(&key("up"));
+        c.commit_text(None, "@src");
+        c.press(&key("enter"));
+        c.land(ticket, calls[1].kind.clone(), Err(Fault::Unsent));
+        assert_eq!(c.prompt_text(), "[1] [2]");
+
+        c.press(&key("home"));
+        let Pressed::Paste(id) = c.press(&key("ctrl-v")) else {
+            panic!("paste");
+        };
+        if !delayed {
+            c.paste_landed(id, Some(Pasted::new("x".into())));
+        }
+        for k in ["home", "right", "right", "right", "shift-right", "delete"] {
+            c.press(&key(k));
+        }
+        if delayed {
+            assert_eq!(c.tokens()[1].object, "obj_code");
+            c.remove_mention(1);
+            c.paste_landed(id, Some(Pasted::new("x".into())));
+        }
+
+        let (ticket, retry) = r9_retry(&mut c, &["obj_shell"]);
+        assert_eq!(retry[0].params["text"], "[1]");
+        deliver(&mut c, ticket, &retry);
+        let (_, next) = send_ready(&mut c);
+        assert_eq!(next[0].params["text"], "x", "delayed={delayed}");
+        assert!(next[0].params.get("staged").is_none(), "delayed={delayed}");
+    }
+}
+
+#[test]
+fn r12_split_chip_click_paste_keeps_the_other_authored_chip() {
+    split_click(false);
+}
+
+#[test]
+fn r12_split_chip_click_cut_keeps_the_other_authored_chip() {
+    split_click(true);
+}
+
+fn split_click(cut: bool) {
+    let mut c = ready();
+    c.commit_text(None, "@src");
+    c.press(&key("enter"));
+    let (ticket, calls) = send_ready(&mut c);
+    let code_id = chip_id(&calls[0]);
+    deliver(&mut c, ticket, &calls);
+
+    c.set_targets(&["obj_omp", "obj_shell"]);
+    c.commit_text(None, "@au");
+    c.press(&key("enter"));
+    let note = c.tokens()[0].clone();
+    let (ticket, calls) = send_ready(&mut c);
+    deliver(&mut c, ticket, &calls[..1]);
+    c.press(&key("up"));
+    c.commit_text(None, "  ");
+    c.land(ticket, calls[1].kind.clone(), Err(Fault::Unsent));
+    r9_return(&mut c, "obj_omp", &code_id);
+    assert_eq!(c.text(), "\u{FFFC} \u{FFFC}  ");
+
+    for k in ["home", "right", "shift-right", "shift-right", "shift-right"] {
+        c.press(&key(k));
+    }
+    let (id, back) = match c.press(&key(if cut { "ctrl-x" } else { "ctrl-v" })) {
+        Pressed::Cut(text, id) => (id, Some(text)),
+        Pressed::Paste(id) => (id, None),
+        _ => panic!("clipboard edit"),
+    };
+    assert_eq!(c.text(), "\u{FFFC} ");
+    assert_eq!(c.tokens()[0].object, "obj_code");
+    c.remove_mention(0);
+    if cut {
+        c.finish_clipboard(|waiting, draft, keep| {
+            waiting.came(draft, id, back.map(super::Insert::Text), keep)
+        });
+    } else {
+        c.paste_landed(id, None);
+    }
+    assert_eq!(c.tokens(), std::slice::from_ref(&note));
+
+    let (ticket, retry) = r9_retry(&mut c, &["obj_shell"]);
+    assert_eq!(retry[0].params["text"], "[1]");
+    deliver(&mut c, ticket, &retry);
+    assert_eq!(c.tokens(), std::slice::from_ref(&note), "cut={cut}");
+    let (_, next) = send_ready(&mut c);
+    assert_eq!(next[0].params["staged"][0]["target"]["object"], "obj_note");
+}
+
+#[test]
+fn r12_paste_replay_redraws_when_the_visible_chip_identity_changes() {
+    let mut c = ready();
+    for query in ["@au", "@src"] {
+        c.commit_text(None, query);
+        c.press(&key("enter"));
+    }
+    assert_eq!(c.prompt_text(), "[1][2]");
+    c.press(&key("home"));
+    c.press(&key("shift-right"));
+    let Pressed::Paste(id) = c.press(&key("ctrl-v")) else {
+        panic!("paste");
+    };
+    c.press(&key("right"));
+    c.press(&key("delete"));
+    assert_eq!(c.prompt_text(), "[1]");
+    assert_eq!(c.tokens()[0].object, "obj_code");
+
+    let redraw = c.paste_landed(id, None);
+    assert_eq!(c.prompt_text(), "[1]");
+    assert_eq!(c.tokens()[0].object, "obj_note");
+    assert!(redraw, "the chip row must redraw even when the field text is unchanged");
+}
+
+#[test]
+fn r12_staging_a_new_mention_keeps_an_existing_authored_note() {
+    for refuse_first in [false, true] {
+        let mut c = ready();
+        c.set_targets(&["obj_omp", "obj_shell"]);
+        c.commit_text(None, "first @au");
+        c.press(&key("enter"));
+        let (t, sent) = send_ready(&mut c);
+        deliver(&mut c, t, &sent[..1]);
+        c.press(&key("up"));
+        for k in ["home", "ctrl-shift-right", "shift-right", "backspace", "end"] {
+            c.press(&key(k));
+        }
+        assert_eq!(c.prompt_text(), "[1]");
+        if refuse_first {
+            c.land(t, sent[1].kind.clone(), Err(Fault::Unsent));
+        }
+        c.press(&key("end"));
+        c.commit_text(None, "@src");
+        assert!(c.picker_open());
+        c.press(&key("enter"));
+        if !refuse_first {
+            c.land(t, sent[1].kind.clone(), Err(Fault::Unsent));
+        }
+        c.assert_metadata_invariants();
+        let (t, resend) = r9_retry(&mut c, &["obj_shell"]);
+        assert_eq!(resend[0].params["text"], "first [1]");
+        deliver(&mut c, t, &resend);
+        let (_, next) = send_ready(&mut c);
+        let objects: Vec<_> = next[0].params["staged"].as_array().unwrap()
+            .iter().map(|m| &m["target"]["object"]).collect();
+        assert_eq!(
+            objects, vec!["obj_note", "obj_code"],
+            "refuse_first={refuse_first}, text={}", next[0].params["text"]
+        );
+    }
+}
+
+#[test]
+fn r12_clicking_authored_chip_does_not_keep_retried_prefix() {
+    for click_first in [false, true] {
+        let mut c = ready();
+        c.commit_text(None, "first ");
+        let (t, sent) = send_ready(&mut c);
+        c.land(t, sent[0].kind.clone(), Err(Fault::Unsent));
+        c.press(&key("end"));
+        c.commit_text(None, "@src");
+        c.press(&key("enter"));
+        assert_eq!(c.prompt_text(), "first [1]");
+        if click_first {
+            c.remove_mention(0);
+        }
+        let (t, resend) = r9_retry(&mut c, &["obj_omp"]);
+        assert_eq!(resend[0].params["text"], "first");
+        deliver(&mut c, t, &resend);
+        if !click_first {
+            c.remove_mention(0);
+        }
+        c.assert_metadata_invariants();
+        let extra = if c.text().is_empty() {
+            None
+        } else {
+            let (_, calls) = send_ready(&mut c);
+            Some(calls[0].params["text"].clone())
+        };
+        assert_eq!(extra, None, "click_first={click_first}");
+    }
+}
+
+#[test]
+fn r12_clipboard_rollback_protects_restored_space_from_a_chip_click() {
+    for chord in ["ctrl-v", "ctrl-x"] {
+        let mut c = ready();
+        c.commit_text(None, "first ");
+        let (t, sent) = send_ready(&mut c);
+        c.land(t, sent[0].kind.clone(), Err(Fault::Unsent));
+        c.press(&key("end"));
+        c.commit_text(None, "@src");
+        c.press(&key("enter"));
+        c.input.select(0.."first".len());
+        let (id, back) = match c.press(&key(chord)) {
+            Pressed::Paste(id) => (id, None),
+            Pressed::Cut(text, id) => (id, Some(text)),
+            _ => panic!("clipboard edit"),
+        };
+        assert_eq!(c.text(), " \u{FFFC}");
+        c.remove_mention(0);
+        if let Some(text) = back {
+            c.finish_clipboard(|waiting, draft, keep| {
+                waiting.came(draft, id, Some(super::Insert::Text(text)), keep)
+            });
+        } else {
+            c.paste_landed(id, None);
+        }
+        assert_eq!(c.text(), "first ", "{chord}");
+        let (t, resend) = r9_retry(&mut c, &["obj_omp"]);
+        assert_eq!(resend[0].params["text"], "first");
+        deliver(&mut c, t, &resend);
+        assert!(c.text().is_empty(), "{chord}: {:?}", c.text());
+    }
+}
