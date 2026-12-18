@@ -467,13 +467,15 @@ impl Browsers {
         match input.try_send(event) {
             Ok(()) => true,
             Err(TrySendError::Full(Input::Event(event)))
-                if (event["kind"] == "scroll" && event["phase"] != 16 && event["momentum"] != 16)
+                if (event["kind"] == "scroll"
+                    && event["phase"] != 8 && event["momentum"] != 8
+                    && event["phase"] != 16 && event["momentum"] != 16)
                     || (event["kind"] == "mouse" && matches!(event["action"].as_str(), Some("move" | "drag"))) =>
             {
                 false
             }
             Err(TrySendError::Full(_)) => {
-                // Never leave the host with half of a click or key chord after queue overflow.
+                // Stopping the stream releases any input the host still holds.
                 input.close();
                 false
             }
@@ -594,7 +596,7 @@ impl Browsers {
     fn wheel(&self, wheel: &mut Wheel, event: &ScrollEvent) -> bool {
         let delta = xy(event.delta.pixel_delta(px(1.)));
         let moving = delta != [0.; 2];
-        let mut tail = None;
+        let mut ending = None;
         let precise = wheel.phase.is_some();
         let (phase, momentum) = if let Some(phase) = &mut wheel.phase {
             use WheelPhase::*;
@@ -618,9 +620,7 @@ impl Browsers {
                         Touch | Released => ((4, 0), (8, 0), Released),
                         Finished => unreachable!(),
                     };
-                    // The final GPUI sample can carry motion. Send it before closing the phase.
-                    tail = moving.then_some(motion);
-                    *phase = next;
+                    ending = Some((motion, next));
                     end
                 }
                 (TouchPhase::Cancelled, Momentum) => (0, 16),
@@ -639,22 +639,27 @@ impl Browsers {
         }
         let [x, y] = wheel.point;
         let mods = mods(event.modifiers);
-        let send = |[dx, dy]: [f64; 2], (phase, momentum)| {
+        let sample = |[dx, dy]: [f64; 2], (phase, momentum)| {
             // Horizontal input is wheel motion, never a Back/Forward command.
             let mut input = json!({"kind":"scroll", "x":x, "y":y, "dx":dx, "dy":dy,
                 "precise":precise, "phase":phase, "momentum":momentum, "mods":mods});
             if let Some(gesture) = wheel.gesture {
                 input["gesture"] = gesture.into();
             }
-            self.send(wheel.ticket, input)
+            input
         };
-        if let Some(tail) = tail {
-            let moved = send(delta, tail);
-            send([0.; 2], (phase, momentum));
-            moved
-        } else {
-            send(delta, (phase, momentum)) && moving
+        let input = match &ending {
+            Some((motion, _)) if moving => Input::ScrollEnd([
+                sample(delta, *motion),
+                sample([0.; 2], (phase, momentum)),
+            ]),
+            _ => Input::Event(sample(delta, (phase, momentum))),
+        };
+        let sent = self.enqueue(wheel.ticket, input);
+        if sent && let Some((_, next)) = ending {
+            wheel.phase = Some(next);
         }
+        sent && moving
     }
 }
 
@@ -914,6 +919,16 @@ impl Viewer {
         true
     }
 
+    fn page_holds_space(&self, ticket: u64) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Some(code) = self.space_key
+            && let Some((owner, _)) = self.browsers.releases.get(&code)
+        {
+            return *owner == ticket;
+        }
+        self.browsers.fallback_releases.get("space").is_some_and(|(owner, _)| *owner == ticket)
+    }
+
     fn browser_page_key(
         &mut self,
         ticket: u64,
@@ -926,7 +941,9 @@ impl Viewer {
             self.browsers.blur();
             self.latch_key();
             cx.notify();
-        } else if stroke.key != "space" || !self.space_down {
+        } else if stroke.key != "space"
+            || (!self.space_down && (!held || self.page_holds_space(ticket)))
+        {
             match page_key_down(&stroke, held, cfg!(target_os = "macos")) {
                 Err(ClipboardChord::Paste) if !held => {
                     let read = crate::clipboard::text(cx, 0, crate::text_input::clipboard_request_id());

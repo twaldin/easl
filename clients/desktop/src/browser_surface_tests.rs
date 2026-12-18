@@ -509,10 +509,12 @@ fn scroll_handoff_is_negotiated_filtered_and_legacy_safe() {
             }
             if capable {
                 assert!(matches!(output.recv().await, Ok(Output::ScrollUnhandled(17))));
-                send.try_send(Input::Event(json!({
-                    "kind":"scroll", "x":10, "y":20, "dx":0, "dy":-3, "precise":true,
-                    "phase":0, "momentum":4, "mods":0, "gesture":17
-                }))).unwrap();
+                send.try_send(Input::ScrollEnd([
+                    json!({"kind":"scroll", "x":10, "y":20, "dx":0, "dy":-3, "precise":true,
+                        "phase":0, "momentum":4, "mods":0, "gesture":17}),
+                    json!({"kind":"scroll", "x":10, "y":20, "dx":0, "dy":0, "precise":true,
+                        "phase":0, "momentum":8, "mods":0, "gesture":17}),
+                ])).unwrap();
             }
             let horizontal = json!({
                 "kind":"scroll", "x":10, "y":20, "dx":40, "dy":0,
@@ -535,6 +537,46 @@ fn scroll_handoff_is_negotiated_filtered_and_legacy_safe() {
                 assert!(matches!(output.recv().await, Ok(Output::ScrollUnhandled(MAX_INTEGER))));
             }
             shown_dialog(&output, "dlg_next", DialogKind::Alert).await;
+            send.close();
+            peer.stop().await;
+        }).unwrap();
+    }
+}
+
+#[test]
+fn scroll_end_pair_stays_adjacent_at_the_wire_batch_boundary() {
+    for capability in [None, Some(true)] {
+        exercise(|mut peer, send, output| async move {
+            let open = peer.open_with(capability).await;
+            peer.reply(open, json!({})).await;
+            assert!(matches!(output.recv().await, Ok(Output::ScrollGestures(_))));
+            send.try_send(Input::Event(json!({"kind":"text", "text":"1"}))).unwrap();
+            let inflight = input(&mut peer, 1, 1).await;
+            for seq in 2..=MAX_INPUT {
+                send.try_send(Input::Event(json!({"kind":"text", "text":seq.to_string()}))).unwrap();
+            }
+            let pair = [(4, -3), (8, 0)].map(|(phase, dy)| json!({
+                "kind":"scroll", "x":10, "y":20, "dx":0, "dy":dy, "precise":true,
+                "phase":phase, "momentum":0, "mods":0, "gesture":17
+            }));
+            send.try_send(Input::ScrollEnd(pair.clone())).unwrap();
+            send.try_send(Input::Event(json!({"kind":"text", "text":"after"}))).unwrap();
+
+            peer.reply(inflight, json!({"accepted":1})).await;
+            let prefix = input(&mut peer, 2, MAX_INPUT - 1).await;
+            peer.reply(prefix, json!({"accepted": MAX_INPUT - 1})).await;
+            let end = peer.call("surface.input").await;
+            let [motion, terminal] = pair.map(|mut event| {
+                event["seq"] = json!(MAX_INPUT + if event["phase"] == 4 { 1 } else { 2 });
+                if capability.is_none() {
+                    event.as_object_mut().unwrap().remove("gesture");
+                }
+                event
+            });
+            assert_eq!(end["params"], json!({"stream": STREAM, "events": [
+                motion, terminal, {"kind":"text", "text":"after", "seq":MAX_INPUT + 3}
+            ]}));
+            peer.reply(end, json!({"accepted":3})).await;
             send.close();
             peer.stop().await;
         }).unwrap();

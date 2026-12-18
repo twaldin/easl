@@ -54,6 +54,7 @@ fn browser_decline_pans_each_sample_once_including_the_final_momentum_delta() {
 
     with_page(|cx, handle, events| {
         handle.update(cx, |viewer, window, cx| {
+            let mut previous = None;
             for (axis, decline_before_end) in [([1., 0.], true), ([0., 1.], false)] {
                 let viewport = viewer.viewport(window);
                 let offset = viewer.camera.offset;
@@ -74,12 +75,34 @@ fn browser_decline_pans_each_sample_once_including_the_final_momentum_delta() {
                         source: ScrollSource::Touch,
                         ..Default::default()
                     };
+                    let filled = phase == Ended && (!decline_before_end || i <= 4);
+                    if filled {
+                        let input = viewer.browsers.jobs[0].as_ref().unwrap().input.as_ref().unwrap();
+                        for _ in 1..input.capacity().unwrap() {
+                            input.try_send(Input::Event(json!({"kind":"mouse", "action":"move"}))).unwrap();
+                        }
+                    }
                     assert!(viewer.content_scroll(&scroll, false, viewport, cx));
                     if !decline_before_end || i <= 4 {
+                        let pair = if filled {
+                            for _ in 1..events.capacity().unwrap() {
+                                assert_eq!(next_event(&events)["action"], "move");
+                            }
+                            let Input::ScrollEnd(pair) = events.try_recv().unwrap() else {
+                                panic!("final motion and end did not fit in the last queue slot");
+                            };
+                            Some(pair)
+                        } else {
+                            None
+                        };
+                        let mut pair = pair.into_iter().flatten();
                         for &(delta, phase, momentum) in wire {
-                            let event = next_event(&events);
+                            let event = pair.next().unwrap_or_else(|| next_event(&events));
                             if gesture == 0 {
                                 gesture = event["gesture"].as_u64().unwrap();
+                                if let Some(previous) = previous {
+                                    viewer.browser_output(0, Output::ScrollUnhandled(previous), window, cx);
+                                }
                             }
                             assert_eq!(event["gesture"], gesture);
                             assert_eq!(event["dx"], f64::from(axis[0] * delta));
@@ -106,9 +129,65 @@ fn browser_decline_pans_each_sample_once_including_the_final_momentum_delta() {
                 viewer.browser_output(0, Output::ScrollUnhandled(gesture), window, cx);
                 assert_eq!(viewer.camera.offset, end);
                 assert!(events.is_empty());
+                previous = Some(gesture);
             }
         }).unwrap();
     });
+}
+
+#[test]
+fn browser_zero_delta_end_and_cancel_survive_the_last_queue_slot() {
+    use TouchPhase::*;
+
+    for (momentum, phase, terminal) in [
+        (false, Ended, (8, 0)),
+        (true, Ended, (0, 8)),
+        (false, Cancelled, (16, 0)),
+        (true, Cancelled, (0, 16)),
+    ] {
+        for full in [false, true] {
+            let mut browsers = Browsers::default();
+            let (job, events) = job(1, "obj_page", 1);
+            browsers.jobs[0] = Some(job);
+            let mut wheel = Wheel::new(1, [10., 20.], None, false, true, true);
+            let mut scroll = ScrollEvent {
+                touch_phase: Started,
+                delta: ScrollDelta::Pixels(point(px(0.), px(8.))),
+                ..Default::default()
+            };
+            browsers.wheel(&mut wheel, &scroll);
+            assert_eq!(next_event(&events)["phase"], 1);
+            if momentum {
+                scroll.touch_phase = Ended;
+                scroll.delta = ScrollDelta::Pixels(point(px(0.), px(0.)));
+                browsers.wheel(&mut wheel, &scroll);
+                assert_eq!(next_event(&events)["phase"], 8);
+                scroll.touch_phase = Moved;
+                scroll.delta = ScrollDelta::Pixels(point(px(0.), px(4.)));
+                browsers.wheel(&mut wheel, &scroll);
+                assert_eq!(next_event(&events)["momentum"], 1);
+            }
+            if full {
+                assert!(browsers.send(1, json!({"kind":"mouse", "action":"move"})));
+            }
+            if phase == Cancelled {
+                browsers.cancel_wheel(wheel);
+            } else {
+                scroll.touch_phase = Ended;
+                scroll.delta = ScrollDelta::Pixels(point(px(0.), px(0.)));
+                browsers.wheel(&mut wheel, &scroll);
+            }
+            if full {
+                assert!(events.is_closed(), "an undeliverable end left the host stream open");
+            } else {
+                let event = next_event(&events);
+                assert_eq!(event["dx"], 0.);
+                assert_eq!(event["dy"], 0.);
+                assert_eq!((event["phase"].as_i64().unwrap(), event["momentum"].as_i64().unwrap()), terminal);
+                assert!(events.is_empty() && !events.is_closed());
+            }
+        }
+    }
 }
 
 #[test]
@@ -161,6 +240,12 @@ fn browser_space_drag_and_typing_keep_their_key_down_owner() {
                 }
                 let ticket = viewer.browsers.typing_ticket(viewer.selection.single()).unwrap();
                 assert_eq!(ticket, expected);
+                if expected == 2 {
+                    viewer.browser_page_key(ticket, &space, true, cx);
+                    viewer.browser_key_up(&space.keystroke, window, cx);
+                    assert!(events.is_empty(), "tile B received Space without owning the press");
+                    assert!(old.is_empty(), "tile A had already released Space on blur");
+                }
                 // The headless platform never marks its window active. Route from the selected page ticket.
                 for (stroke, code) in [(space.clone(), 49), (KeyDownEvent {
                     keystroke: Keystroke::parse("alt-left").unwrap(), ..space.clone()
@@ -182,6 +267,13 @@ fn browser_space_drag_and_typing_keep_their_key_down_owner() {
                     assert_eq!(up["action"], "up");
                     assert_eq!(up["code"], code);
                     assert!(old.is_empty());
+                }
+                if expected == 1 {
+                    viewer.browser_page_key(ticket, &space, false, cx);
+                    let down = next_event(events);
+                    assert_eq!(down["action"], "down");
+                    assert_eq!(down["code"], 49);
+                    assert_eq!(down["repeat"], false);
                 }
             }
         }).unwrap();

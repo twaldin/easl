@@ -45,6 +45,7 @@ type PasteText = Pin<Box<dyn Future<Output = Option<String>> + std::marker::Send
 
 pub enum Input {
     Event(Value),
+    ScrollEnd([Value; 2]),
     Copy(Sender<String>),
     Paste(PasteText),
     Answer(Answer),
@@ -323,6 +324,10 @@ impl<'a> Inputs<'a> {
     fn stage(&mut self, event: Input) -> Option<Answer> {
         match event {
             Input::Event(event) => self.batch.push(event),
+            Input::ScrollEnd(events) if self.batch.len() == MAX_INPUT - 1 => {
+                self.deferred.push_front(Input::ScrollEnd(events));
+            }
+            Input::ScrollEnd(events) => self.batch.extend(events),
             Input::Copy(reply) => {
                 self.copy = Some(reply);
                 self.batch.push(json!({"kind":"command", "name":"copy"}));
@@ -333,8 +338,14 @@ impl<'a> Inputs<'a> {
         None
     }
 
+    fn batch_full(&self) -> bool {
+        self.batch.len() == MAX_INPUT
+            || (self.batch.len() == MAX_INPUT - 1
+                && matches!(self.deferred.front(), Some(Input::ScrollEnd(_))))
+    }
+
     async fn fill(&mut self) -> Option<Answer> {
-        if self.batch.len() == MAX_INPUT {
+        if self.batch_full() {
             self.sender.closed().await;
             return None;
         }
@@ -357,7 +368,7 @@ impl<'a> Inputs<'a> {
         if let Some(answer) = self.stage(event) {
             return Some(answer);
         }
-        while self.paste.is_none() && self.batch.len() < MAX_INPUT {
+        while self.paste.is_none() && !self.batch_full() {
             let Some(event) = self.deferred.pop_front().or_else(|| self.queue.try_recv().ok()) else {
                 break;
             };
