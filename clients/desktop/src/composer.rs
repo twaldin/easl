@@ -137,6 +137,13 @@ struct Saved {
     board: BoardScope,
 }
 
+struct HistoryEntry {
+    id: u64,
+    saved: Saved,
+}
+
+type History = HashMap<String, Vec<Rc<HistoryEntry>>>;
+
 type BoardScope = (Option<Link>, String);
 
 #[derive(Clone, Debug)]
@@ -150,7 +157,10 @@ struct Draft {
 struct Restored {
     batch: u64,
     bytes: Range<usize>,
-    untouched: bool,
+    text_edited: bool,
+    trailing_separator: bool,
+    // A deduplicated chip still belongs at this byte offset if its visible copy is consumed.
+    hidden_chips: Vec<(usize, String)>,
 }
 
 struct Restoring {
@@ -186,9 +196,28 @@ impl Draft {
             saved.text.extend(std::iter::repeat_n(MARK, added));
         } else if !saved.tokens.is_empty() {
             for index in (0..self.tokens.len()).rev() {
-                if saved.tokens.iter().any(|token| token.id == self.tokens[index].id) {
-                    let bytes = chip_range(self.input.text(), index).expect("chip in draft");
-                    self.remove(bytes);
+                let token = &self.tokens[index];
+                if saved.tokens.iter().any(|incoming| incoming.id == token.id) {
+                    let text = self.input.text();
+                    let at = mark_offset(text, index).expect("chip in draft");
+                    let marker = at..at + MARK.len_utf8();
+                    let bytes = if let Some(owner) = self.restored.iter_mut().find(|r| r.bytes.contains(&at)) {
+                        let offset = at - owner.bytes.start;
+                        let slot = owner.hidden_chips.partition_point(|(at, _)| *at <= offset);
+                        owner.hidden_chips.insert(slot, (offset, token.id.clone()));
+                        marker
+                    } else {
+                        let with_space = chip_range(text, at);
+                        if self.restored.iter().any(|r| {
+                            with_space.start < r.bytes.end && r.bytes.start < with_space.end
+                        }) {
+                            marker
+                        } else {
+                            with_space
+                        }
+                    };
+                    self.tokens.remove(index);
+                    self.remove_restored_bytes(bytes);
                 }
             }
         }
@@ -201,28 +230,85 @@ impl Draft {
         self.tokens.splice(..0, saved.tokens);
         for restored in &mut self.restored {
             // A chip returned before a whole restoration leaves no trailing space after Retry.
-            let separator = usize::from(batch.is_none() && restored.bytes == (0..prior));
+            let separator = usize::from(batch.is_none() && prior != 0 && restored.bytes == (0..prior));
             restored.bytes.start += len - separator;
             restored.bytes.end += len;
+            for (at, _) in &mut restored.hidden_chips {
+                *at += separator;
+            }
         }
         if let Some(batch) = batch {
-            self.restored.push(Restored { batch, bytes: 0..len, untouched: true });
+            self.restored.push(Restored {
+                batch,
+                bytes: 0..len,
+                text_edited: false,
+                trailing_separator: prior != 0,
+                hidden_chips: Vec::new(),
+            });
         }
     }
 
     fn consume(&mut self, batch: u64) {
-        if let Some(index) = self.restored.iter().position(|restored| restored.batch == batch) {
-            let restored = self.restored.swap_remove(index);
-            self.remove(restored.bytes);
+        let Some(index) = self.restored.iter().position(|restored| restored.batch == batch) else {
+            return;
+        };
+        let bytes = self.restored.remove(index).bytes;
+        let text = self.input.text();
+        let first = marks_in(&text[..bytes.start]);
+        let count = marks_in(&text[bytes.clone()]);
+        let restored = &self.restored;
+        let shared: Vec<_> = self.tokens.drain(first..first + count)
+            .filter(|token| restored.iter().any(|r| r.hidden_chips.iter().any(|(_, id)| *id == token.id)))
+            .collect();
+        self.remove_restored_bytes(bytes);
+        for token in shared {
+            self.rehome_chip(token);
+        }
+        while let Some(tail) = self.restored.iter().find_map(|restored| {
+            (restored.trailing_separator && restored.bytes.end == self.input.len())
+                .then_some(restored.bytes.end)
+        }) {
+            self.remove_restored_bytes(tail - 1..tail);
         }
     }
 
-    fn remove(&mut self, bytes: Range<usize>) {
-        self.input.replace_preserving_view(bytes.clone(), "");
-        self.remove_metadata(bytes, false);
+    fn rehome_chip(&mut self, token: Staged) {
+        // Restorations are kept in reverse draft order, including empty ones.
+        let (index, slot) = self.restored.iter().enumerate().rev().find_map(|(index, restored)| {
+            restored.hidden_chips.iter().position(|(_, id)| *id == token.id).map(|slot| (index, slot))
+        }).expect("shared chip");
+        let owner = &mut self.restored[index];
+        let (offset, _) = owner.hidden_chips.remove(slot);
+        let at = owner.bytes.start + offset;
+        let len = MARK.len_utf8();
+        owner.bytes.end += len;
+        for (offset, _) in &mut owner.hidden_chips[slot..] {
+            *offset += len;
+        }
+        for restored in &mut self.restored[..index] {
+            restored.bytes.start += len;
+            restored.bytes.end += len;
+        }
+        self.tokens.insert(marks_in(&self.input.text()[..at]), token);
+        self.input.replace_preserving_view(at..at, "\u{FFFC}");
     }
 
-    fn remove_metadata(&mut self, bytes: Range<usize>, edited: bool) {
+    fn remove_restored_bytes(&mut self, bytes: Range<usize>) {
+        self.input.replace_preserving_view(bytes.clone(), "");
+        let shift = |at: usize| at - at.saturating_sub(bytes.start).min(bytes.len());
+        for restored in &mut self.restored {
+            let start = restored.bytes.start;
+            let new_start = shift(start);
+            for (offset, _) in &mut restored.hidden_chips {
+                *offset = shift(start + *offset) - new_start;
+            }
+            let end = restored.bytes.end;
+            restored.trailing_separator &= !(bytes.start < end && end <= bytes.end);
+            restored.bytes = new_start..shift(end);
+        }
+    }
+
+    fn remove_metadata(&mut self, bytes: Range<usize>) {
         if !self.tokens.is_empty() {
             let text = self.input.text();
             let first = marks_in(&text[..bytes.start]);
@@ -230,7 +316,7 @@ impl Draft {
             self.tokens.drain(first..first + removed);
         }
         self.restored.retain_mut(|restored| {
-            restored.untouched &= !edited;
+            restored.text_edited = true;
             if bytes.end <= restored.bytes.start {
                 restored.bytes.start -= bytes.len();
                 restored.bytes.end -= bytes.len();
@@ -269,12 +355,12 @@ impl Doc for Draft {
     }
 
     fn removed(&mut self, range: Range<usize>) {
-        self.remove_metadata(range, true);
+        self.remove_metadata(range);
     }
 
     fn inserted(&mut self, at: usize, len: usize, paste: Option<&Insert>) {
         self.restored.retain_mut(|restored| {
-            restored.untouched = false;
+            restored.text_edited = true;
             if at <= restored.bytes.start {
                 restored.bytes.start += len;
                 restored.bytes.end += len;
@@ -384,7 +470,8 @@ struct BoardMemory {
     draft: Draft,
     targets: Vec<String>,
     targets_chosen: bool,
-    history: HashMap<String, Vec<Rc<Saved>>>,
+    targets_edited_at: u64,
+    history: History,
     last_agent: Option<String>,
     last_terminal: Option<String>,
 }
@@ -403,12 +490,13 @@ pub(super) struct Composer {
     targets: Vec<String>,
     /// False until the user picks targets, including an explicit empty selection.
     targets_chosen: bool,
+    // Submission lineages at or below this cutoff cannot implicitly retry.
+    targets_edited_at: u64,
     last_agent: Option<String>,
     last_terminal: Option<String>,
-    history: HashMap<String, Vec<Rc<Saved>>>,
+    history: History,
     boards: HashMap<BoardScope, BoardMemory>,
-    /// Recalled index and original contents, even if late delivery updates history.
-    recall: Option<(usize, Rc<Saved>)>,
+    recall: Option<Rc<HistoryEntry>>,
     live: Option<Draft>,
     picker: bool,
     picker_at: usize,
@@ -472,6 +560,7 @@ impl Composer {
             items: Vec::new(),
             targets: Vec::new(),
             targets_chosen: false,
+            targets_edited_at: 0,
             last_agent: None,
             last_terminal: None,
             history: HashMap::new(),
@@ -582,8 +671,7 @@ impl Composer {
     /// Escape: leave the dock. The draft, mentions, and any unsettled receipt stay.
     pub(super) fn close(&mut self) {
         self.focused = false;
-        self.composition.unmark();
-        self.flush_restored();
+        self.uncompose(false);
         self.picker = false;
         self.target_menu = false;
     }
@@ -691,13 +779,12 @@ impl Composer {
         if self.recall.is_some() {
             self.composition.unmark();
             self.edit_draft(Waiting::cancel);
-            self.finish_recall_edit();
-            self.flush_restored();
+            self.settle_edit();
             if self.recall.is_some() {
                 self.restore_live();
             }
         }
-        self.allow_fresh_send();
+        self.targets_edited_at = self.ticket;
         self.targets_chosen = true;
     }
 
@@ -711,8 +798,7 @@ impl Composer {
 
     pub(super) fn commit_text(&mut self, range: Option<std::ops::Range<usize>>, text: &str) -> bool {
         let commit = self.composition.commit(&self.input, range, text);
-        let changed = self.take(commit);
-        self.flush_restored() || changed
+        self.apply_commit(commit)
     }
 
     pub(super) fn compose(
@@ -722,17 +808,17 @@ impl Composer {
         selected: Option<std::ops::Range<usize>>,
     ) -> bool {
         let changed = self.composition.mark(&self.input, range, text, selected, cfg!(target_os = "macos"));
-        self.flush_restored() || changed
+        self.settle_edit() || changed
     }
 
     pub(super) fn uncompose(&mut self, accept: bool) -> bool {
-        let changed = if accept {
+        if accept {
             let commit = self.composition.accept(&self.input);
-            self.take(commit)
+            self.apply_commit(commit)
         } else {
-            self.composition.unmark()
-        };
-        self.flush_restored() || changed
+            let changed = self.composition.unmark();
+            self.settle_edit() || changed
+        }
     }
 
     fn paste_landed(&mut self, id: u64, pasted: Option<Pasted>) -> bool {
@@ -797,8 +883,7 @@ impl Composer {
         let command = (mods.platform != mods.control) && plain;
         if key == "escape" && plain && !mods.platform && !mods.control {
             if !self.composition.is_empty() {
-                self.composition.unmark();
-                self.flush_restored();
+                self.uncompose(false);
                 return Pressed::Handled;
             }
             if self.picker {
@@ -869,12 +954,10 @@ impl Composer {
         match key {
             Some(Key::Edit(edit)) => {
                 let canceled_mark = self.composition.unmark() && matches!(edit, Edit::Erase(_));
-                if !canceled_mark && self.edit_draft(|waiting, draft| waiting.edit(draft, edit)) {
-                    self.after_edit();
-                } else {
-                    self.flush_restored();
-                    self.sync_picker();
+                if !canceled_mark {
+                    self.edit_draft(|waiting, draft| waiting.edit(draft, edit));
                 }
+                self.after_edit();
                 Pressed::Handled
             }
             Some(Key::Kept) => Pressed::Handled,
@@ -901,12 +984,19 @@ impl Composer {
     /// here. An epoch probe does not re-read them.
     pub(super) fn begin(&mut self) -> Result<(u64, Vec<Call>), ()> {
         self.ready_to_send()?;
-        if self.recall.is_none() && self.restored.iter().any(|restored| restored.untouched) {
+        if self.targets.is_empty() {
+            self.notice = Some("No terminal to send to. The draft was kept.".into());
+            return Err(());
+        }
+        let implicit = |restored: &Restored| !restored.text_edited && restored.batch > self.targets_edited_at;
+        if self.recall.is_none() && self.restored.iter().any(implicit) {
             if let Some(status) = self.status.get(&self.board)
-                && status.retry.is_some()
-                && self.restored.iter().any(|restored| {
-                    restored.untouched && restored.batch == status.lineage
+                && status.retry.as_ref().is_some_and(|ledger| {
+                    ledger.borrow().targets.iter().all(|(id, state)| {
+                        !matches!(state, TargetState::Refused { .. }) || self.targets.contains(id)
+                    })
                 })
+                && self.restored.iter().any(|restored| implicit(restored) && restored.batch == status.lineage)
             {
                 return self.retry();
             }
@@ -915,10 +1005,6 @@ impl Composer {
             } else {
                 "Edit or clear the restored draft before sending."
             }.into());
-            return Err(());
-        }
-        if self.targets.is_empty() {
-            self.notice = Some("No terminal to send to. The draft was kept.".into());
             return Err(());
         }
         if self.input.text().trim().is_empty() {
@@ -1348,18 +1434,16 @@ impl Composer {
         }
     }
 
-    fn take(&mut self, commit: Commit) -> bool {
-        let Commit::Type(at, text) = commit else {
-            return commit == Commit::Kept(true);
+    fn apply_commit(&mut self, commit: Commit) -> bool {
+        let changed = match commit {
+            Commit::Type(at, text) => {
+                let text = scrub_marks(&text);
+                self.edit_draft(|waiting, draft| waiting.type_text(draft, at, &text))
+                    .unwrap_or(false)
+            }
+            Commit::Kept(changed) => changed,
         };
-        let text = scrub_marks(&text);
-        let changed = self
-            .edit_draft(|waiting, draft| waiting.type_text(draft, at, &text))
-            .unwrap_or(false);
-        if changed {
-            self.after_edit();
-        }
-        changed
+        self.after_edit() || changed
     }
 
     fn insert(&mut self, text: &str) {
@@ -1369,8 +1453,7 @@ impl Composer {
     }
 
     fn after_edit(&mut self) -> bool {
-        self.finish_recall_edit();
-        let restored = self.flush_restored();
+        let restored = self.settle_edit();
         self.sync_picker();
         restored
     }
@@ -1394,13 +1477,6 @@ impl Composer {
         self.input = draft.input;
         self.tokens = draft.tokens;
         self.restored = draft.restored;
-    }
-
-    fn allow_fresh_send(&mut self) {
-        let restored = self.live.as_mut().map_or(&mut self.restored, |live| &mut live.restored);
-        for restoration in restored {
-            restoration.untouched = false;
-        }
     }
 
     fn sync_picker(&mut self) {
@@ -1479,7 +1555,8 @@ impl Composer {
     }
 
     fn remove_token(&mut self, index: usize) {
-        if let Some(bytes) = chip_range(self.input.text(), index) {
+        if let Some(at) = mark_offset(self.input.text(), index) {
+            let bytes = chip_range(self.input.text(), at);
             self.edit_draft(|waiting, draft| waiting.type_text(draft, Some(Kept::new(bytes)), ""));
         }
     }
@@ -1489,35 +1566,32 @@ impl Composer {
     }
 
     fn recall_older(&mut self) {
-        let len = self.primary_history().len();
-        if len == 0 {
+        let current = self.recall.as_ref().map(|entry| entry.id);
+        let Some(entry) = self.primary_history().iter().rev()
+            .find(|entry| current.is_none_or(|id| entry.id < id)).cloned()
+        else {
             return;
-        }
-        if self.recall.is_none() {
+        };
+        if current.is_none() {
             self.live = Some(self.take_draft());
         }
-        let next = self.recall.as_ref().map_or(len - 1, |(index, _)| index.saturating_sub(1));
-        self.show_recall(next);
+        self.show_recall(entry);
     }
 
     fn recall_newer(&mut self) {
-        let Some((index, _)) = self.recall.as_ref() else {
+        let Some(current) = &self.recall else {
             return;
         };
-        let len = self.primary_history().len();
-        if index + 1 >= len {
-            self.restore_live();
+        if let Some(entry) = self.primary_history().iter().find(|entry| entry.id > current.id).cloned() {
+            self.show_recall(entry);
         } else {
-            self.show_recall(index + 1);
+            self.restore_live();
         }
     }
 
-    fn show_recall(&mut self, index: usize) {
-        let Some(saved) = self.primary_history().get(index).cloned() else {
-            return;
-        };
-        self.recall = Some((index, Rc::clone(&saved)));
-        self.apply_saved(&saved);
+    fn show_recall(&mut self, entry: Rc<HistoryEntry>) {
+        self.apply_saved(&entry.saved);
+        self.recall = Some(entry);
     }
 
     fn restore_live(&mut self) {
@@ -1526,15 +1600,22 @@ impl Composer {
         self.recall = None;
     }
 
-    fn finish_recall_edit(&mut self) {
-        if self.waiting.is_empty() && self.composition.is_empty()
-            && self.recall.as_ref().is_some_and(|(_, saved)| {
-                saved.text != self.input.text() || saved.tokens != self.tokens
-            })
-        {
+    fn settle_edit(&mut self) -> bool {
+        if !self.waiting.is_empty() || !self.composition.is_empty() {
+            return false;
+        }
+        if self.recall.as_ref().is_some_and(|entry| {
+            entry.saved.text != self.input.text() || entry.saved.tokens != self.tokens
+        }) {
             self.recall = None;
             self.live = None;
         }
+        let deferred = std::mem::take(&mut self.deferred);
+        let changed = !deferred.is_empty();
+        for restoring in deferred {
+            self.merge_live(restoring);
+        }
+        changed
     }
 
     fn apply_saved(&mut self, saved: &Saved) {
@@ -1543,7 +1624,7 @@ impl Composer {
         self.restored.clear();
     }
 
-    fn primary_history(&self) -> &[Rc<Saved>] {
+    fn primary_history(&self) -> &[Rc<HistoryEntry>] {
         self.history
             .get(self.targets.first().map(String::as_str).unwrap_or(""))
             .map(Vec::as_slice)
@@ -1562,11 +1643,12 @@ impl Composer {
         }
         .entry(target.to_owned())
         .or_default();
-        if history.last().map(Rc::as_ref) != Some(saved) {
+        if history.last().map(|entry| &entry.saved) != Some(saved) {
             if history.len() == HISTORY_LIMIT {
                 history.remove(0);
             }
-            history.push(Rc::new(saved.clone()));
+            self.seq += 1;
+            history.push(Rc::new(HistoryEntry { id: self.seq, saved: saved.clone() }));
         }
     }
 
@@ -1866,16 +1948,6 @@ impl Composer {
         }
     }
 
-    fn flush_restored(&mut self) -> bool {
-        if self.deferred.is_empty() || !self.waiting.is_empty() || !self.composition.is_empty() {
-            return false;
-        }
-        for restoring in std::mem::take(&mut self.deferred) {
-            self.merge_live(restoring);
-        }
-        true
-    }
-
     fn merge_live(&mut self, restoring: Restoring) {
         if let Some(live) = &mut self.live {
             live.prepend(restoring);
@@ -1904,8 +1976,7 @@ impl Composer {
     fn stash(&mut self) {
         self.composition.unmark();
         self.edit_draft(Waiting::cancel);
-        self.finish_recall_edit();
-        self.flush_restored();
+        self.settle_edit();
         if self.recall.is_some() {
             self.restore_live();
         }
@@ -1916,6 +1987,7 @@ impl Composer {
                 draft,
                 targets: std::mem::take(&mut self.targets),
                 targets_chosen: self.targets_chosen,
+                targets_edited_at: self.targets_edited_at,
                 history: std::mem::take(&mut self.history),
                 last_agent: self.last_agent.take(),
                 last_terminal: self.last_terminal.take(),
@@ -1928,6 +2000,7 @@ impl Composer {
             self.put_draft(memory.draft);
             self.targets = memory.targets;
             self.targets_chosen = memory.targets_chosen;
+            self.targets_edited_at = memory.targets_edited_at;
             self.history = memory.history;
             self.last_agent = memory.last_agent;
             self.last_terminal = memory.last_terminal;
@@ -1935,6 +2008,7 @@ impl Composer {
             self.put_draft(Draft::default());
             self.targets.clear();
             self.targets_chosen = false;
+            self.targets_edited_at = 0;
             self.history.clear();
             self.last_agent = None;
             self.last_terminal = None;
@@ -2266,15 +2340,14 @@ fn failures(targets: &[(String, TargetState)]) -> String {
     }).collect::<Vec<_>>().join("; ")
 }
 
-fn chip_range(text: &str, index: usize) -> Option<Range<usize>> {
-    let mut at = mark_offset(text, index)?;
+fn chip_range(text: &str, mut at: usize) -> Range<usize> {
     let mut end = at + MARK.len_utf8();
     if text[end..].starts_with(' ') {
         end += 1;
     } else if text[..at].ends_with(' ') {
         at -= 1;
     }
-    Some(at..end)
+    at..end
 }
 
 #[cfg(test)]

@@ -1465,3 +1465,245 @@ fn r5_refused_paste_into_recall_preserves_unrelated_live_draft() {
         assert_eq!(c.tokens()[0].id, original);
     }
 }
+
+#[test]
+fn r6_deselect_during_refused_paste_does_not_send_to_an_unselected_terminal() {
+    let mut c = ready();
+    c.commit_text(None, "approved");
+    let (ticket, calls) = send_ready(&mut c);
+    c.land(ticket, calls[0].kind.clone(), Err(Fault::Unsent));
+    c.clear_status();
+    c.press(&key("ctrl-a"));
+    let Pressed::Paste(id) = c.press(&key("ctrl-v")) else { panic!("paste") };
+    c.toggle_target("obj_omp");
+    assert!(c.targets().is_empty());
+    c.paste_landed(id, Some(Pasted::new("x".repeat(NOTE_BYTES + 1))));
+    assert_eq!(c.text(), "approved");
+    if let Pressed::Send(ticket, probe) = c.press(&key("ctrl-enter")) {
+        let calls = c.land(ticket, probe[0].kind.clone(), Ok(json!({"promptEpoch":"ok"})));
+        panic!(
+            "No target selected, but Send issued {:?}",
+            calls.iter().map(|call| &call.params["target"]).collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn r6_target_edit_during_paste_cannot_restore_implicit_retry() {
+    for targets in [&["obj_shell"][..], &["obj_omp", "obj_shell"]] {
+        let mut c = ready();
+        c.set_targets(&["obj_omp", "obj_shell"]);
+        c.commit_text(None, "approved");
+        let (ticket, calls) = send_ready(&mut c);
+        c.land(ticket, calls[0].kind.clone(), Err(Fault::Unsent));
+        c.land(ticket, calls[1].kind.clone(), Ok(json!({"delivery":"typed"})));
+        c.clear_status();
+        c.press(&key("ctrl-a"));
+        let Pressed::Paste(id) = c.press(&key("ctrl-v")) else { panic!("paste") };
+        c.set_targets(&[]);
+        c.set_targets(targets);
+        c.paste_landed(id, None);
+        assert_eq!(c.text(), "approved");
+        let (ticket, calls) = send_ready(&mut c);
+        let sent: Vec<_> = calls.iter().map(|call| call.params["target"].as_str().unwrap()).collect();
+        assert_eq!(sent, targets);
+        deliver(&mut c, ticket, &calls);
+    }
+}
+
+#[test]
+fn r6_scene_pruning_a_refused_target_does_not_retry_it_on_send() {
+    let mut c = ready();
+    c.set_targets(&["obj_omp", "obj_shell"]);
+    c.commit_text(None, "approved");
+    let (ticket, calls) = send_ready(&mut c);
+    c.land(ticket, calls[0].kind.clone(), Err(Fault::Unsent));
+    c.land(ticket, calls[1].kind.clone(), Ok(json!({"delivery":"typed"})));
+    c.sync_items("brd_desk", "/repo", vec![item("obj_shell", "terminal", "zsh", 40.)], None);
+    assert_eq!(c.targets(), ["obj_shell"]);
+    assert!(matches!(c.press(&key("ctrl-enter")), Pressed::Handled));
+    assert_eq!(c.text(), "approved");
+}
+
+#[test]
+fn r6_ime_cancel_after_clipboard_commit_keeps_the_edited_recalled_draft() {
+    let mut c = ready();
+    c.commit_text(None, "plain");
+    let (ticket, calls) = send_ready(&mut c);
+    deliver(&mut c, ticket, &calls);
+    c.press(&key("up"));
+    let Pressed::Paste(id) = c.press(&key("ctrl-v")) else { panic!("paste") };
+    assert!(c.compose(None, "文", None));
+    c.paste_landed(id, Some(Pasted::new(" pasted".into())));
+    assert_eq!(c.text(), "plain pasted");
+    c.press(&key("escape"));
+    assert_eq!(c.text(), "plain pasted");
+    c.press(&key("down"));
+    assert_eq!(c.text(), "plain pasted");
+}
+
+#[test]
+fn r6_platform_ime_cancel_after_paste_keeps_the_edited_recalled_draft() {
+    for cancel in ["unmark", "empty mark", "empty commit", "backspace"] {
+        let mut c = ready();
+        c.commit_text(None, "plain");
+        let (ticket, calls) = send_ready(&mut c);
+        deliver(&mut c, ticket, &calls);
+        c.press(&key("up"));
+        let Pressed::Paste(id) = c.press(&key("ctrl-v")) else { panic!("paste") };
+        c.compose(None, "文", None);
+        c.paste_landed(id, Some(Pasted::new(" pasted".into())));
+        match cancel {
+            "unmark" => { c.uncompose(false); }
+            "empty mark" => { c.compose(None, "", None); }
+            "empty commit" => { c.commit_text(None, ""); }
+            _ => { c.press(&key("backspace")); }
+        }
+        c.press(&key("down"));
+        assert_eq!(c.text(), "plain pasted", "{cancel}");
+    }
+}
+
+#[test]
+fn r6_ime_commit_and_paste_rollback_settle_in_either_order() {
+    for paste_first in [false, true] {
+        for commit in [false, true] {
+            let mut c = ready();
+            c.commit_text(None, "plain");
+            let (ticket, calls) = send_ready(&mut c);
+            deliver(&mut c, ticket, &calls);
+            c.press(&key("up"));
+            let Pressed::Paste(id) = c.press(&key("ctrl-v")) else { panic!("paste") };
+            c.compose(None, "文", None);
+            if paste_first {
+                c.paste_landed(id, None);
+            }
+            c.uncompose(commit);
+            if !paste_first {
+                c.paste_landed(id, None);
+            }
+            assert_eq!(c.text(), if commit { "plain文" } else { "plain" });
+            c.press(&key("down"));
+            assert_eq!(c.text(), if commit { "plain文" } else { "" });
+        }
+    }
+}
+
+#[test]
+fn r6_history_down_after_eviction_shows_the_new_delivery() {
+    let mut c = ready();
+    for i in 1..=100 {
+        c.commit_text(None, &format!("prompt {i}"));
+        let (ticket, calls) = send_ready(&mut c);
+        deliver(&mut c, ticket, &calls);
+    }
+    c.commit_text(None, "prompt 101");
+    let (ticket, calls) = send_ready(&mut c);
+    c.press(&key("up"));
+    assert_eq!(c.text(), "prompt 100");
+    deliver(&mut c, ticket, &calls);
+    c.press(&key("down"));
+    assert_eq!(c.text(), "prompt 101");
+    c.press(&key("down"));
+    assert_eq!(c.text(), "");
+}
+
+#[test]
+fn r6_evicted_recall_stays_pinned_then_steps_to_oldest_retained() {
+    let mut c = ready();
+    for i in 1..=100 {
+        c.commit_text(None, &format!("prompt {i}"));
+        let (ticket, calls) = send_ready(&mut c);
+        deliver(&mut c, ticket, &calls);
+    }
+    c.commit_text(None, "prompt 101");
+    let (ticket, calls) = send_ready(&mut c);
+    for _ in 0..100 {
+        c.press(&key("up"));
+    }
+    assert_eq!(c.text(), "prompt 1");
+    deliver(&mut c, ticket, &calls);
+    c.press(&key("up"));
+    assert_eq!(c.text(), "prompt 1");
+    c.press(&key("down"));
+    assert_eq!(c.text(), "prompt 2");
+    c.press(&key("down"));
+    assert_eq!(c.text(), "prompt 3");
+}
+
+#[test]
+fn r6_late_refusal_with_reused_chip_does_not_leave_retried_text_in_the_draft() {
+    let mut c = ready();
+    c.set_targets(&["obj_omp", "obj_shell"]);
+    c.commit_text(None, "first @au");
+    c.press(&key("enter"));
+    let original = c.tokens()[0].id.clone();
+    let (ticket, calls) = send_ready(&mut c);
+    c.land(ticket, calls[0].kind.clone(), Ok(json!({"delivery":"typed"})));
+    c.land(ticket, calls[1].kind.clone(), Err(Fault::Lost));
+    let h = host("desk");
+    c.park(ticket, h.clone(), 1);
+
+    c.press(&key("up"));
+    c.commit_text(None, " second");
+    let (ticket, calls) = send_ready(&mut c);
+    assert_eq!(calls[0].params["text"], "first [1] second");
+    c.land(ticket, calls[0].kind.clone(), Ok(json!({"delivery":"typed"})));
+    c.land(ticket, calls[1].kind.clone(), Ok(json!({"delivery":"not-delivered"})));
+    assert_eq!(c.prompt_text(), "first [1] second");
+
+    let (ticket, checks) = c.take_resume(&h, 2).unwrap();
+    c.land(ticket, checks[0].kind.clone(), Ok(json!({"delivery":"not-delivered"})));
+    let (ticket, probe) = c.retry().unwrap();
+    let calls = c.land(ticket, probe[0].kind.clone(), Ok(json!({"promptEpoch":"ok"})));
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].params["target"], "obj_shell");
+    assert_eq!(calls[0].params["text"], "first [1] second");
+    deliver(&mut c, ticket, &calls);
+    assert_eq!(c.tokens()[0].id, original);
+    assert_eq!(c.prompt_text(), "first [1]");
+    assert_eq!(c.text(), "first \u{FFFC}");
+}
+
+#[test]
+fn r6_retry_moves_shared_chips_back_to_the_earlier_refusal() {
+    for surrounding_text in [false, true] {
+        let mut c = ready();
+        c.set_targets(&["obj_omp", "obj_shell"]);
+        c.commit_text(None, if surrounding_text { "first @au" } else { "@au" });
+        c.press(&key("enter"));
+        c.commit_text(None, "@src");
+        c.press(&key("enter"));
+        if surrounding_text {
+            c.commit_text(None, " tail ");
+        }
+        let original = c.text().to_owned();
+        let ids: Vec<_> = c.tokens().iter().map(|chip| chip.id.clone()).collect();
+        let h = host("desk");
+        let (ticket, calls) = send_ready(&mut c);
+        c.land(ticket, calls[0].kind.clone(), Ok(json!({"delivery":"typed"})));
+        c.land(ticket, calls[1].kind.clone(), Err(Fault::Lost));
+        c.park(ticket, h.clone(), 1);
+
+        c.press(&key("up"));
+        c.commit_text(None, " second");
+        let (ticket, calls) = send_ready(&mut c);
+        let newer = calls[0].params["text"].clone();
+        c.land(ticket, calls[0].kind.clone(), Ok(json!({"delivery":"typed"})));
+        c.land(ticket, calls[1].kind.clone(), Err(Fault::Lost));
+        c.park(ticket, h.clone(), 1);
+        for _ in 0..2 {
+            let (ticket, checks) = c.take_resume(&h, 2).unwrap();
+            c.land(ticket, checks[0].kind.clone(), Ok(json!({"delivery":"not-delivered"})));
+        }
+
+        let (ticket, probe) = c.retry().unwrap();
+        let calls = c.land(ticket, probe[0].kind.clone(), Ok(json!({"promptEpoch":"ok"})));
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].params["target"], "obj_shell");
+        assert_eq!(calls[0].params["text"], newer);
+        deliver(&mut c, ticket, &calls);
+        assert_eq!(c.text(), original);
+        assert!(c.tokens().iter().map(|chip| &chip.id).eq(&ids));
+    }
+}
