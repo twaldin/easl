@@ -58,6 +58,7 @@ func (w *codeWrite) read(ctx context.Context, props map[string]any, root string)
 	w.sources[key] = got
 	return got
 }
+
 // prepareCodeWrite runs before any transaction starts. original is the pre-transaction
 // object (if any); prior is the effective object after the earlier ops of a batch.
 func (r *Router) prepareCodeWrite(w *codeWrite, b *board.Board, method string, p map[string]any, prior, original model.Object, substitute func(map[string]any) map[string]any, recheck func() error) (map[string]any, *measure.CodeSnapshot, bool, error) {

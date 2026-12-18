@@ -99,6 +99,10 @@ fn closer(byte: u8) -> bool {
     matches!(byte, b')' | b']' | b'}')
 }
 
+fn bracket_pair(open: u8, close: u8) -> bool {
+    matches!((open, close), (b'(', b')') | (b'[', b']') | (b'{', b'}'))
+}
+
 fn code_postfix(word: &str, at: usize) -> Option<usize> {
     let suffix = word.get(at..)?.strip_prefix(':')?;
     let digits = suffix.strip_prefix('+').unwrap_or(suffix);
@@ -138,41 +142,60 @@ impl<'a> CodeList<'a> {
     fn new(word: &'a str) -> Self {
         let bytes = word.as_bytes();
         let mut syntax = vec![CodeByte::default(); bytes.len()];
-        let mut quotes = [None; 3];
+        let mut quotes = [(0, 0); 3];
+        let mut brackets = Vec::new();
         let mut boundary = true;
-        // Match from the right so an unfinished quote cannot claim a later quoted element.
+        // Find quote ends from the right. Several opener-looking bytes can share an end.
         for (i, byte) in bytes.iter().copied().enumerate().rev() {
             if let Some(kind) = quote_kind(byte) {
                 let opens = i == 0 || matches!(bytes[i - 1], b'(' | b'[' | b'{' | b'=' | b',' | b';');
-                let next = bytes.get(i + 1).copied();
-                if opens && let Some(close) = quotes[kind].take() {
-                    syntax[i].mate = close;
+                let (close, later) = quotes[kind];
+                let ends = if opens && close != 0 && later == 0 {
+                    false
                 } else {
+                    let next = bytes.get(i + 1).copied();
                     let at_separator = next.is_some_and(separator);
                     let strong = (boundary && !at_separator)
                         || (at_separator && (code_number(&word[..i]).is_some()
                             || bytes.get(i + 2).copied().and_then(quote_kind).is_some()))
                         || code_postfix(word, i + 1).is_some_and(|end|
                             bytes.get(end).is_none_or(|&b| separator(b) || closer(b)));
-                    // A delimiter inside a filename can look like a close; prefer an element end.
-                    if strong || (quotes[kind].is_none() && next.is_some_and(|b| separator(b) || closer(b))) {
-                        quotes[kind] = Some(i);
-                    }
+                    strong || ((close == 0 || later != 0) && next.is_some_and(|b| separator(b) || closer(b)))
+                };
+                if ends {
+                    quotes[kind] = (i, 0);
+                } else if opens && close != 0 {
+                    syntax[i].mate = close;
+                    syntax[i].marker = later;
+                    quotes[kind].1 = i;
                 }
+            } else if closer(byte) {
+                brackets.push((i, 0));
+            } else if let Some(&(close, _)) = brackets.last()
+                && bracket_pair(byte, bytes[close])
+            {
+                brackets.pop();
+                syntax[i].marker = close;
             }
             boundary = separator(byte) || (closer(byte) && boundary);
         }
 
-        let mut brackets = Vec::new();
+        brackets.clear();
         let (mut marker, mut invalid, mut quoted_until) = (0, 0, 0);
         for (i, byte) in bytes.iter().copied().enumerate() {
             if i >= quoted_until {
                 if syntax[i].mate != 0 {
-                    quoted_until = syntax[i].mate;
+                    let later = syntax[i].marker;
+                    // A tentative opener inside a group must not claim a quoted sibling beyond it.
+                    if later != 0 && brackets.last().is_some_and(|&(_, raw_close)| raw_close != 0 && raw_close < later) {
+                        syntax[i].mate = 0;
+                    } else {
+                        quoted_until = syntax[i].mate;
+                    }
                 } else if matches!(byte, b'(' | b'[' | b'{') {
-                    brackets.push(i);
-                } else if let Some(&open) = brackets.last()
-                    && matches!((bytes[open], byte), (b'(', b')') | (b'[', b']') | (b'{', b'}'))
+                    brackets.push((i, syntax[i].marker));
+                } else if let Some(&(open, _)) = brackets.last()
+                    && bracket_pair(bytes[open], byte)
                 {
                     brackets.pop();
                     syntax[open].mate = i;
@@ -205,9 +228,7 @@ impl<'a> CodeList<'a> {
                 continue;
             }
             let quoted = quote_kind(bytes[i]).is_some();
-            if i == start || bytes[i] == b'('
-                || (quoted && starts_code_assignment(&self.word[start..i]))
-            {
+            if i == start || bytes[i] == b'(' || starts_code_assignment(&self.word[start..i]) {
                 let after = close + 1;
                 let boundary = |at| at == end || (at < end && separator(bytes[at]));
                 // A quote can end before an orphan closer from a preceding whitespace token.
@@ -243,8 +264,14 @@ impl<'a> CodeList<'a> {
 
     fn bare(&mut self, frame: &mut CodeFrame<'a>, end: usize) {
         let start = frame.next;
+        let value = &self.word[start..end];
+        let digits = value.strip_prefix(['+', '-']).unwrap_or(value);
+        if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+            self.finish_bare(frame);
+            return;
+        }
         // Only the newest chunk can supply the suffix; validity of its path prefix is O(1).
-        let chunk = self.word[start..end].trim_end_matches(['.', '!', '*', '~'])
+        let chunk = value.trim_end_matches(['.', '!', '*', '~'])
             .trim_end_matches(['.', '!', ':']);
         let tail = code_number(chunk).map(|(prefix, line)| {
             let (path, line) = code_number(prefix).unwrap_or((prefix, line));
@@ -264,21 +291,18 @@ impl<'a> CodeList<'a> {
                 .then(|| &self.word[at..end])
         };
         let right = target(start);
-        // A separator divides bare links only when both sides can stand on their own.
-        let keep = match frame.bare {
-            Some((_, Some(left))) if right.is_some() => Some(left),
-            _ => None,
-        };
-        frame.bare = if keep.is_some() {
-            Some((start, right))
-        } else if let Some((left, _)) = frame.bare {
-            Some((left, target(left)))
-        } else {
-            Some((start, right))
-        };
-        if let Some(left) = keep {
-            self.emit(left);
+        if let Some((left, before)) = frame.bare {
+            // Join ambiguous filename punctuation only if it doesn't erase a valid target.
+            if before.is_none() || right.is_none() {
+                let joined = target(left);
+                if before.is_none() || joined.is_some() {
+                    frame.bare = Some((left, joined));
+                    return;
+                }
+            }
+            self.finish_bare(frame);
         }
+        frame.bare = Some((start, right));
     }
 
     fn parse(mut self) -> Vec<CodeByte> {
@@ -310,11 +334,9 @@ impl<'a> CodeList<'a> {
                         continue;
                     }
                     Some((open, close)) => {
+                        self.finish_bare(&mut frame);
                         if let Some(link) = code_link(&self.word[open + 1..close]) {
-                            self.finish_bare(&mut frame);
                             self.emit(link);
-                        } else {
-                            self.bare(&mut frame, end);
                         }
                     }
                     None => self.bare(&mut frame, end),
@@ -327,7 +349,7 @@ impl<'a> CodeList<'a> {
 }
 
 fn starts_code_assignment(prefix: &str) -> bool {
-    // An identifier can introduce a quoted value; `=` in a path is filename punctuation.
+    // An identifier can introduce a wrapped value; `=` in a path is filename punctuation.
     let Some(lhs) = prefix.strip_suffix('=') else { return false; };
     lhs.trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_').is_empty()
         && lhs.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
@@ -571,6 +593,11 @@ pub(super) const CODE_LINK_CASES: &[(&str, &[(&str, &str, usize)])] = {
     const BRACKET_FIELDS: (&str, &str, usize) = ("['old.rs:1','new',leaf].rs:7", "['old.rs:1','new',leaf].rs", 7);
     const OTHER: (&str, &str, usize) = ("other.rs:9", "other.rs", 9);
     const LAST: (&str, &str, usize) = ("last.rs:5", "last.rs", 5);
+    const A: (&str, &str, usize) = ROOT_PAIR[0];
+    const B: (&str, &str, usize) = ROOT_PAIR[1];
+    const QUOTE_COMMA: (&str, &str, usize) = ("a,'b.rs:1", "a,'b.rs", 1);
+    const QUOTE_SEMI: (&str, &str, usize) = ("a;'b.rs:1", "a;'b.rs", 1);
+    const C: (&str, &str, usize) = ("c.rs:2", "c.rs", 2);
     &[
         ("['old','new'].rs:7", &[("['old','new'].rs:7", "['old','new'].rs", 7)]),
         ("['old.rs:1','new'].rs:7", &[("['old.rs:1','new'].rs:7", "['old.rs:1','new'].rs", 7)]),
@@ -657,6 +684,33 @@ pub(super) const CODE_LINK_CASES: &[(&str, &[(&str, &str, usize)])] = {
         (r#"[{last.rs:5};(([other.rs:9]));"src/lib.rs:7"]"#, &[LAST, OTHER, LIB[0]]),
         (r#"[[("src/lib.rs:7");(other.rs:9)];last.rs:5]:42"#, MIXED),
         ("[[other.rs]]:42", &[("[[other.rs]]:42", "[[other.rs]]", 42)]),
+        ("f(a.rs:1,2)", &[A]),
+        ("f(2;a.rs:1)", &[A]),
+        ("[a.rs:1,2]:42", &[A]),
+        ("[{+2;a.rs:1}]:42", &[A]),
+        ("[a.rs:1;0:0]:42", &[A]),
+        ("[a.rs:1,-2,b.rs:2]:42", ROOT_PAIR),
+        (r#"[a.rs:1,"n:1",b.rs:2]"#, ROOT_PAIR),
+        (r#"{[b.rs:2;'n:1';a.rs:1]}:42"#, &[B, A]),
+        (r#"[a.rs:1;"label":42;2]:42"#, &[A]),
+        (r#"["n:1",a.rs:1]:42"#, &[A]),
+        ("x=[a.rs:1]", &[A]),
+        (r#"x=["a.rs:1","b.rs:2"]"#, ROOT_PAIR),
+        (r#"x={a.rs:1};"b.rs:2""#, ROOT_PAIR),
+        (r#"["b.rs:2";_x1={x=[a.rs:1]:42}]:42"#, &[B, A]),
+        (r#"x={'a.rs:1';b.rs:2}:42"#, ROOT_PAIR),
+        ("x=[a.rs:1].rs:42", &[("x=[a.rs:1].rs:42", "x=[a.rs:1].rs", 42)]),
+        ("x={a.rs:1}.rs:42", &[("x={a.rs:1}.rs:42", "x={a.rs:1}.rs", 42)]),
+        ("src/x=[a.rs:1]:42", &[("src/x=[a.rs:1]:42", "src/x=[a.rs:1]", 42)]),
+        ("'a,'b.rs:1'", &[QUOTE_COMMA]),
+        ("'a='b.rs:1'", &[("a='b.rs:1", "a='b.rs", 1)]),
+        ("'a];'b.rs:1'", &[("a];'b.rs:1", "a];'b.rs", 1)]),
+        (r#"["c.rs:2";'a;'b.rs:1']:42"#, &[C, QUOTE_SEMI]),
+        (r#"{['a,'b.rs:1',"c.rs:2"]}:42"#, &[QUOTE_COMMA, C]),
+        ("x={'c.rs:2';'a='b.rs:1'}:42", &[C, ("a='b.rs:1", "a='b.rs", 1)]),
+        (r#"["a,"b.rs:1";"c.rs:2"]:42"#, &[("a,\"b.rs:1", "a,\"b.rs", 1), C]),
+        ("[`a;`b.rs:1`;`c.rs:2`]:42", &[("a;`b.rs:1", "a;`b.rs", 1), C]),
+        ("['old.rs:1','new',leaf].rs:7,'src/a.rs:1'", &[BRACKET_FIELDS, SRC_A]),
     ]
 };
 

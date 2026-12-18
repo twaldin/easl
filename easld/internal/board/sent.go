@@ -1114,9 +1114,9 @@ type sending struct {
 	// events and after are the events the write announced (heldEvent) and the work it left for
 	// once it is let go (afterSent); changed, whether it changed what the board saves (OnChange);
 	// written, what it wrote of each object (WrittenLen).
-	events  []heldEvent
-	after   []func()
-	changed bool
+	events      []heldEvent
+	after       []func()
+	changed     bool
 	written     map[writtenAt]int
 	codeSources measure.CodeSources
 }
