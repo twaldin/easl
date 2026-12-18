@@ -410,7 +410,7 @@ fn part_of(part: usize, whole: usize) -> String {
 }
 
 pub(super) enum Inspection {
-    Object(Inspector),
+    Object(Box<Inspector>),
     Selection,
 }
 
@@ -713,7 +713,7 @@ impl Viewer {
         let Some(object) = scene.object(id) else {
             return;
         };
-        self.open_inspector(Inspection::Object(Inspector::new(scene, object)));
+        self.open_inspector(Inspection::Object(Box::new(Inspector::new(scene, object))));
     }
 
     fn open_inspector(&mut self, inspector: Inspection) {

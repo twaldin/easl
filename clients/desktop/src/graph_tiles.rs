@@ -164,7 +164,7 @@ impl GraphTiles {
             .children(drawer)
             .children(banner)
             .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event: &MouseDownEvent, window, cx| {
-                viewer.graph_press(&id, rev, layout.detail, placement, event, window, cx);
+                viewer.graph_press((&id, rev), layout.detail, placement, event, window, cx);
             })))
     }
 
@@ -406,7 +406,15 @@ fn source_problem(source: &GraphSource, scene: &Scene) -> String {
 }
 
 impl Viewer {
-    fn graph_press(&mut self, id: &str, rev: u64, drawer: Option<Frame>, placement: Option<Placement>, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn graph_press(
+        &mut self,
+        (id, rev): (&str, u64),
+        drawer: Option<Frame>,
+        placement: Option<Placement>,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let position = xy(event.position);
         let viewport = self.viewport(window);
         if self.tool != Tool::Select || self.space_down || self.drag.is_some()

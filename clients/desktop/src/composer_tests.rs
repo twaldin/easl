@@ -2098,7 +2098,7 @@ fn r8_multiple_refusals_share_returned_chips_without_owning_their_order() {
         assert_eq!(draft.input.text(), expected);
         draft.consume(2);
         draft.consume(1);
-        assert_eq!(draft.tokens, [a.clone()]);
+        assert_eq!(draft.tokens, std::slice::from_ref(&a));
         assert_eq!(draft.input.text(), "\u{FFFC}");
     }
 }

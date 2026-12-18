@@ -151,7 +151,7 @@ fn still(data: &[u8], [w, h]: [u32; 2], format: ImageFormat) -> Result<RgbaImage
         .map_err(|_| BAD_STILL)?
         .into_rgba8();
     // GPUI reads straight-alpha BGRA from its RGBA-typed buffer.
-    for pixel in pixels.chunks_exact_mut(4) {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
     Ok(pixels)
@@ -196,7 +196,7 @@ fn bgra(
         let y = &y.data[row * y.stride..][..w];
         let u = &u.data[(row >> sy) * u.stride..][..cw];
         let v = &v.data[(row >> sy) * v.stride..][..cw];
-        for (x, (luma, bgra)) in y.iter().zip(output.chunks_exact_mut(4)).enumerate() {
+        for (x, (luma, bgra)) in y.iter().zip(output.as_chunks_mut::<4>().0).enumerate() {
             let (u, v) = (u[x >> sx], v[x >> sx]);
             let y = scale(*luma);
             let pixel = if matrix == MatrixCoefficients::IDENTITY {
@@ -211,7 +211,7 @@ fn bgra(
                     255,
                 ]
             };
-            bgra.copy_from_slice(&pixel);
+            *bgra = pixel;
         }
     }
     Ok(pixels)
