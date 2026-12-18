@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/twaldin/easl/easld/internal/board"
 	"github.com/twaldin/easl/easld/internal/model"
 	"github.com/twaldin/easl/easld/internal/store"
 )
@@ -106,6 +107,54 @@ func TestQuestionMovesClearOfATileCreatedDuringTheImageCheck(t *testing.T) {
 	got := frameAt(created)
 	if created["placement"] != "moved" || got == requested || got.Intersects(f.board.Objects()[note].Frame) {
 		t.Fatalf("question %v at %v, note at %v", created["placement"], got, f.board.Objects()[note].Frame)
+	}
+}
+
+func TestViewerQuestionFitsClearOfATileCreatedDuringTheImageCheck(t *testing.T) {
+	f := newFixture(t)
+	var note model.Frame
+	prev := classifyQuestionImages
+	t.Cleanup(func() { classifyQuestionImages = prev })
+	classifyQuestionImages = func(root string, paths []string) []string {
+		note = frameAt(f.result("object.create", map[string]any{
+			"type": "note", "props": map[string]any{"markdown": "claimed the center"},
+			"frame": model.Frame{X: -400, Y: -400, W: 800, H: 800}.JSON(),
+		}))
+		return refusedImageWarnings(root, paths)
+	}
+
+	created := f.result("object.create", map[string]any{
+		"type": "question", "size": "fit", "viewer": testViewer, "step": 1.0,
+		"props": questionProps(map[string]any{"context": []any{map[string]any{"path": "../outside.png"}}}),
+	})
+	if note.W == 0 {
+		t.Fatal("the image check did not create the note")
+	}
+	if got := frameAt(created); got.Intersects(note) {
+		t.Fatalf("question at %v covers the intervening note at %v", got, note)
+	}
+}
+
+func TestQuestionFitsBesideACallerMovedDuringTheImageCheck(t *testing.T) {
+	f := newFixture(t)
+	start := model.Frame{W: 1000, H: 500}
+	caller := idOf(f.result("object.create", map[string]any{
+		"type": "terminal", "props": map[string]any{}, "frame": start.JSON(),
+	}))
+	moved := model.Frame{X: 20000, Y: 20000, W: start.W, H: start.H}
+	prev := classifyQuestionImages
+	t.Cleanup(func() { classifyQuestionImages = prev })
+	classifyQuestionImages = func(root string, paths []string) []string {
+		f.result("object.update", map[string]any{"id": caller, "frame": moved.JSON()})
+		return refusedImageWarnings(root, paths)
+	}
+
+	created := f.result("object.create", map[string]any{
+		"type": "question", "size": "fit", "caller": caller,
+		"props": questionProps(map[string]any{"context": []any{map[string]any{"path": "../outside.png"}}}),
+	})
+	if got := frameAt(created); got.X != moved.MaxX()+board.PlacementGap || got.Y != moved.Y {
+		t.Fatalf("question at %v did not land beside the moved caller at %v", got, moved)
 	}
 }
 

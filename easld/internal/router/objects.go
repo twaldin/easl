@@ -107,21 +107,21 @@ func (r *Router) write(rid any, method string, p map[string]any, from Conn) (any
 			}
 		}
 	}
-	fitted, err := r.fitted(method, params, size)
-	if err != nil {
-		return nil, err
-	}
 	if !upsert && method == "object.create" {
-		if paths := questionImagePaths(fitted); len(paths) > 0 {
-			b, err := r.boardOf(fitted)
+		if paths := questionImagePaths(params); len(paths) > 0 {
+			b, err := r.boardOf(params)
 			if err != nil {
 				return nil, err
 			}
-			pinned := copyParams(fitted)
+			pinned := copyParams(params)
 			pinned["board"] = b.ID()
 			pinned["opening"] = b.Opening()
 			return questionImagePrep{id: rid, method: method, params: pinned, from: from, root: b.Root(), paths: paths, size: size}, nil
 		}
+	}
+	fitted, err := r.fitted(method, params, size)
+	if err != nil {
+		return nil, err
 	}
 	fitted, moved, err := r.separateIf(method, params, fitted, upsert, size)
 	if err != nil {
@@ -201,7 +201,11 @@ func (r *Router) commitQuestionImages(prep questionImagePrep, warnings []string)
 	r.reg.Mu.Lock()
 	defer r.reg.Mu.Unlock()
 	before := r.queuedSessions()
-	params, moved, err := r.separateIf(prep.method, prep.params, prep.params, false, prep.size)
+	fitted, err := r.fitted(prep.method, prep.params, prep.size)
+	if err != nil {
+		return failureReply(prep.id, err), before, r.queuedSessions()
+	}
+	params, moved, err := r.separateIf(prep.method, prep.params, fitted, false, prep.size)
 	if err != nil {
 		return failureReply(prep.id, err), before, r.queuedSessions()
 	}
