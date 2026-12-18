@@ -4014,6 +4014,145 @@ mod r17_checks {
     }
 }
 
+mod r19_checks {
+    use super::*;
+
+    fn paste(c: &mut Composer) -> u64 {
+        let Pressed::Paste(id) = c.press(&key("ctrl-v")) else { panic!("expected paste") };
+        id
+    }
+
+    fn reply(c: &mut Composer, id: u64, text: Option<&str>) {
+        c.paste_landed(id, text.map(|text| Pasted::new(text.into())));
+    }
+
+    #[test]
+    fn earlier_paste_does_not_override_down_in_a_later_query() {
+        for (answer, query, expected, object) in [
+            (None, " @", "@au [1]", "obj_code"),
+            (Some(""), " @", "@au [1]", "obj_code"),
+            (Some("x"), " @src", "@aux [1]", "obj_other"),
+        ] {
+            for delayed in [false, true] {
+                let mut c = ready();
+                c.items.push(item("obj_other", "code", "src/lib.rs", 25.));
+                c.commit_text(None, "@au");
+                let id = paste(&mut c);
+                if !delayed {
+                    reply(&mut c, id, answer);
+                }
+                c.commit_text(None, query);
+                c.press(&key("down"));
+                if delayed {
+                    reply(&mut c, id, answer);
+                }
+                c.press(&key("enter"));
+                let (_, calls) = send_ready(&mut c);
+                assert_eq!(calls[0].params["text"], expected, "{answer:?}, delayed={delayed}");
+                assert_eq!(calls[0].params["staged"][0]["target"]["object"], object);
+            }
+        }
+    }
+
+    #[test]
+    fn selecting_a_paste_suffix_refilters_the_visible_query_while_waiting() {
+        let mut c = ready();
+        c.commit_text(None, "@src");
+        for k in ["left", "left", "left", "shift-right", "shift-right", "shift-right"] {
+            c.press(&key(k));
+        }
+        let id = paste(&mut c);
+        assert!(c.picker_open());
+        assert_eq!(c.items[c.matches[c.cursor]].id, "obj_note");
+        reply(&mut c, id, Some("src"));
+        c.press(&key("enter"));
+        let (_, calls) = send_ready(&mut c);
+        assert_eq!(calls[0].params["text"], "[1]");
+        assert_eq!(calls[0].params["staged"][0]["target"]["object"], "obj_code");
+    }
+
+    #[test]
+    fn empty_paste_does_not_close_a_reopened_picker() {
+        for answer in [None, Some("")] {
+            for delayed in [false, true] {
+                let mut c = ready();
+                c.commit_text(None, "@au");
+                c.press(&key("escape"));
+                let id = paste(&mut c);
+                if !delayed {
+                    reply(&mut c, id, answer);
+                }
+                c.press(&key("left"));
+                c.press(&key("end"));
+                if delayed {
+                    reply(&mut c, id, answer);
+                }
+                c.press(&key("enter"));
+                let (_, calls) = send_ready(&mut c);
+                assert_eq!(calls[0].params["text"], "[1]", "{answer:?}, delayed={delayed}");
+                assert_eq!(calls[0].params["staged"][0]["target"]["object"], "obj_note");
+            }
+        }
+    }
+
+    #[test]
+    fn earlier_paste_does_not_undo_escape_in_a_later_query() {
+        for delayed in [false, true] {
+            let mut c = ready();
+            c.commit_text(None, "@au");
+            let id = paste(&mut c);
+            if !delayed {
+                reply(&mut c, id, Some("x"));
+            }
+            c.commit_text(None, " @src");
+            c.press(&key("escape"));
+            if delayed {
+                reply(&mut c, id, Some("x"));
+            }
+            c.press(&key("enter"));
+            let (_, calls) = send_ready(&mut c);
+            assert_eq!(calls[0].params["text"], "@aux @src", "delayed={delayed}");
+            assert!(calls[0].params.get("staged").is_none());
+        }
+    }
+
+    #[test]
+    fn overlapping_pastes_only_reopen_escape_for_a_changed_query() {
+        for answer in [None, Some("src"), Some("au")] {
+            for newer_first in [false, true] {
+                let mut c = ready();
+                c.commit_text(None, "@au");
+                let older = paste(&mut c);
+                c.commit_text(None, " @src");
+                for k in ["left", "left", "left", "shift-right", "shift-right", "shift-right"] {
+                    c.press(&key(k));
+                }
+                assert_eq!(c.input.selected(), "src");
+                c.press(&key("escape"));
+                let newer = paste(&mut c);
+                if newer_first {
+                    reply(&mut c, newer, answer);
+                }
+                reply(&mut c, older, Some("x"));
+                if !newer_first {
+                    reply(&mut c, newer, answer);
+                }
+                // An empty reply restores the selection; accept at its end without overwriting it.
+                c.press(&key("end"));
+                c.press(&key("enter"));
+                let (_, calls) = send_ready(&mut c);
+                if answer == Some("au") {
+                    assert_eq!(calls[0].params["text"], "@aux [1]", "newer_first={newer_first}");
+                    assert_eq!(calls[0].params["staged"][0]["target"]["object"], "obj_note");
+                } else {
+                    assert_eq!(calls[0].params["text"], "@aux @src", "{answer:?}, newer_first={newer_first}");
+                    assert!(calls[0].params.get("staged").is_none());
+                }
+            }
+        }
+    }
+}
+
 mod r15_checks {
     use super::*;
 
