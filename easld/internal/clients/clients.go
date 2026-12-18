@@ -483,6 +483,18 @@ func (r *Registry) call(ctx context.Context, c *Client, board, method string, pa
 		r.mu.Unlock()
 		return nil, &Failure{Code: api.CodeNotFound, Message: "board " + board + " was closed"}
 	}
+	if method == "agent.prompt" {
+		if !c.serves[method] {
+			name := c.Name()
+			r.mu.Unlock()
+			return nil, &Failure{Code: api.CodeUnavailable, Message: name + " no longer serves " + method}
+		}
+		if len(c.boards) > 1 {
+			name := c.Name()
+			r.mu.Unlock()
+			return nil, &Failure{Code: api.CodeUnavailable, Message: name + " serves more than one board and cannot safely type a prompt on board " + board}
+		}
+	}
 	request := map[string]any{"method": method, "params": params}
 	if open != nil {
 		if r.exact(open.identity, open.board, method) != c {

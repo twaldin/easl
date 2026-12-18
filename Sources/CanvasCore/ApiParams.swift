@@ -5,7 +5,7 @@
 enum ApiParams {
     /// The schema's `version` and the hash of the file this was generated from (`client.attach`).
     static let schemaVersion = 2
-    static let schemaHash = "7e1311fb63e180c9"
+    static let schemaHash = "5ee46739ed742d73"
 
     static let methods: [String: (accepted: [String], required: [String])] = [
         "image.preview": (["id", "maxPixels", "board", "opening", "rev"], ["id", "maxPixels"]),
@@ -54,7 +54,7 @@ enum ApiParams {
         "agent.report_session": (["tile", "kind", "sessionId", "sessionPath", "model", "thinking"], ["tile", "kind"]),
         "agent.release": (["tile", "kind", "source"], ["tile", "kind"]),
         "agent.list": ([], []),
-        "agent.prompt": (["target", "text", "mentions", "staged", "viewer", "caller", "from", "when", "message", "force", "composer", "submission", "reconcile", "answer"], ["target", "text"]),
+        "agent.prompt": (["target", "board", "text", "mentions", "staged", "viewer", "caller", "from", "when", "message", "force", "composer", "submission", "reconcile", "answer"], ["target", "text"]),
         "agent.wait": (["target", "caller", "until", "timeoutMs"], ["target"]),
         "agent.read": (["target", "caller", "lines", "since", "block", "final"], ["target"]),
         "agent.inbox": (["tile", "protocol", "wakeOnly", "ack", "noticeAck", "started", "waitMs"], ["tile"]),

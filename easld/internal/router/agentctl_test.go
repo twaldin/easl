@@ -657,6 +657,45 @@ func TestPromptScopesDuplicateTerminalIDs(t *testing.T) {
 	}
 }
 
+func TestPromptRefusesMultiBoardTypingDelegate(t *testing.T) {
+	f := newFixture(t)
+	tile := f.agentTerminal("", map[string]any{"name": "worker"})
+	other, _ := f.openBoard("duplicate")
+	f.router.reg.Mu.Lock()
+	f.router.reg.Boards()[other].Objects()[tile] = f.board.Objects()[tile]
+	f.router.reg.Mu.Unlock()
+
+	app := &scriptedClient{router: f.router, replies: []map[string]any{{"ok": true, "result": map[string]any{}}}}
+	attachApp(f, app, map[string]any{"serves": []any{"agent.prompt"}, "boards": []any{f.board.ID(), other}})
+	for _, boardID := range []string{f.board.ID(), other} {
+		reply := f.call("agent.prompt", map[string]any{
+			"board": boardID, "target": tile, "composer": true, "text": "same prompt",
+		})
+		if code, _ := errorOf(reply); code != api.CodeUnavailable || len(app.asked) != 0 {
+			t.Fatalf("expected refusal without dispatch on %s: reply %v, delegated %v", boardID, reply, app.asked)
+		}
+	}
+	params := receiptParams(f, tile, "sub_multiboard")
+	params["board"] = other
+	if code, _ := errorOf(receiptRequest(f, params)); code != api.CodeUnavailable || len(app.asked) != 0 {
+		t.Fatalf("a receipted prompt must also be refused without dispatch: code %s, delegated %v", code, app.asked)
+	}
+	settled := receiptResult(t, receiptRequest(f, receiptReconcile(params)))
+	if settled["delivery"] != "not-delivered" || asMap(settled["error"])["code"] != api.CodeUnavailable {
+		t.Fatalf("a dispatch refusal must be definite: %v", settled)
+	}
+
+	attachApp(f, app, map[string]any{"serves": []any{"agent.prompt"}, "boards": []any{other}})
+	result := f.result("agent.prompt", map[string]any{"board": other, "target": tile, "composer": true, "text": "same prompt"})
+	if result["delivery"] != "typed" || asMap(result["agent"])["board"] != other || len(app.asked) != 1 {
+		t.Fatalf("the same delegate should type once it serves only the requested board: result %v, delegated %v", result, app.asked)
+	}
+	delegated := asMap(app.asked[0]["params"])
+	if _, scoped := delegated["board"]; scoped || delegated["target"] != tile || delegated["text"] != "same prompt" {
+		t.Fatalf("incompatible single-board delegated prompt: %v", app.asked[0])
+	}
+}
+
 func TestScopedPromptNeverFallsBack(t *testing.T) {
 	f := newFixture(t)
 	tile := f.agentTerminal("", map[string]any{"name": "worker"})
@@ -676,6 +715,7 @@ func TestScopedPromptNeverFallsBack(t *testing.T) {
 		{f.board.ID(), "worker", true, api.CodeNotFound},
 		{f.board.ID(), tile, false, api.CodeInvalidParams},
 		{"", tile, true, api.CodeInvalidParams},
+		{42, tile, true, api.CodeInvalidParams},
 		{nil, tile, true, api.CodeInvalidParams},
 	} {
 		reply := f.call("agent.prompt", map[string]any{

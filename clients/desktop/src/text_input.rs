@@ -140,6 +140,10 @@ impl TextInput {
         Secret::new(text)
     }
 
+    pub fn into_text(self) -> String {
+        self.text
+    }
+
     pub fn insert_secret(&mut self, at: Option<Kept>, text: &str) -> bool {
         let range = at.map_or_else(|| self.selection(), |at| at.range);
         if self.text.len() - range.len() + text.len() > self.limit {
@@ -198,6 +202,25 @@ impl TextInput {
         } else {
             text
         }
+    }
+
+    /// A background edit moves the selection and viewport with the text they were on.
+    pub fn replace_preserving_view(&mut self, range: Range<usize>, text: &str) {
+        let moved = |at: usize| {
+            if at < range.start {
+                at
+            } else {
+                range.start + text.len() + at.saturating_sub(range.end)
+            }
+        };
+        let [anchor, caret, top] = [moved(self.anchor), moved(self.caret), moved(self.top)];
+        self.text.replace_range(range, text);
+        self.anchor = joined(&self.text, anchor);
+        self.caret = joined(&self.text, caret);
+        if self.top != 0 {
+            self.top = whole_char(&self.text, top, true);
+        }
+        self.scroll();
     }
 
     /// What the field takes of `paste` ([`Self::fit`]), and how much room it counts that for: a
@@ -829,7 +852,6 @@ pub(crate) struct Kept {
 
 impl Kept {
     /// `range`, by its bytes as the field shows them now.
-    #[cfg(test)]
     pub fn new(range: Range<usize>) -> Self {
         Self {
             range,
@@ -1621,6 +1643,22 @@ impl<D: Doc> Waiting<D> {
             self.log = None;
         }
         Some(heard)
+    }
+
+    /// Leaves the edits already made, but rolls back clipboard operations still waiting.
+    pub fn cancel(&mut self, doc: &mut D) {
+        let Some(mut log) = self.log.take() else { return };
+        for step in &mut log.steps {
+            match &mut step.op {
+                Op::Paste { id, came: came @ Came::Waiting } => {
+                    crate::clipboard::forget(*id);
+                    *came = Came::Nothing;
+                }
+                Op::Cut { taken: taken @ None, .. } => *taken = Some(false),
+                _ => {}
+            }
+        }
+        log.redo(doc, &mut []);
     }
 
     /// Whether `id` is a paste or a Cut of this field that the clipboard may still answer.

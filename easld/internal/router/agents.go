@@ -958,6 +958,9 @@ func checkComposer(p map[string]any) error {
 		return invalid("answer is the user's answer from a composer: it needs composer: true (an agent or script sends force: true instead)")
 	}
 	if !composer {
+		if _, scoped := p["board"]; scoped {
+			return invalid("board is only for a composer's prompt")
+		}
 		if _, ok := p["staged"]; ok && p["staged"] != nil {
 			return invalid("staged is only for a composer's prompt")
 		}

@@ -95,6 +95,7 @@ impl Viewer {
         let browse = matches!(self.answering.keys(), Keys::Browse);
         match action {
             Action::Settings => {
+                self.release_composer();
                 self.shortcuts.open();
                 self.keyboard.focus(window, cx);
                 self.space_down = false;
@@ -106,6 +107,10 @@ impl Viewer {
             Action::OpenBoard if browse => self.open_switcher(window, cx),
             Action::OpenRemote if browse => self.open_connect(window, cx),
             Action::Find | Action::FindOnBoard if browse => self.open_find(window, cx),
+            Action::WritePrompt if self.drag.is_none() && !self.composer.focused() => {
+                self.focus_composer(window, cx);
+                self.latch_key();
+            }
             Action::LeaveTile => self.leave_tile(window, cx),
             Action::NewBrowser if browse && self.drag.is_none() => self.new_browser(window, cx),
             Action::NewTerminal if browse && self.drag.is_none() => self.create_terminal(viewport),

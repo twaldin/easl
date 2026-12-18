@@ -1444,10 +1444,7 @@ impl Viewer {
     fn open_editor(&mut self, mut editor: NoteEditor, window: &mut Window, cx: &mut Context<Self>) {
         editor.session = self.answering.stretch();
         self.editor = Some(editor);
-        self.terminals.blur();
-        self.browsers.blur();
-        self.answering.release();
-        self.keyboard.focus(window, cx);
+        self.leave_tile(window, cx);
         self.space_down = false;
         self.drag = None;
         self.zoom_scroll = 0.;

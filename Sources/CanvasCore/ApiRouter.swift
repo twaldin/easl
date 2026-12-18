@@ -664,6 +664,9 @@ public final class ApiRouter {
         if method == "object.update" || method == "object.delete", given["board"] != nil || given["opening"] != nil {
             throw Failure("invalid_params", "\(method) on the Mac host does not accept board or opening")
         }
+        if method == "agent.prompt", given["board"] != nil {
+            throw Failure("invalid_params", "agent.prompt on the Mac host does not accept board")
+        }
         if method == "object.create", given["opening"] != nil {
             throw Failure("invalid_params", "object.create on the Mac host does not accept opening")
         }

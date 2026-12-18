@@ -15,6 +15,8 @@ use easl_desktop::{BoardObject, Kind, Link, Scene, TransportError};
 use gpui::{Context, Div, Keystroke, MouseButton, Window, div, prelude::*, px, rgb};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use std::rc::Rc;
 use std::time::Duration;
 
 const MARK: char = '\u{FFFC}';
@@ -22,12 +24,6 @@ const HISTORY_LIMIT: usize = 100;
 const PICKER_ROWS: usize = 8;
 const EPOCH_TIMEOUT: Duration = Duration::from_secs(10);
 const PROMPT_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Ctrl+I or Cmd+I, not both, and not with Shift or Alt: Edit › Write Prompt.
-pub(super) fn opens(stroke: &Keystroke) -> bool {
-    let mods = stroke.modifiers;
-    !mods.alt && !mods.shift && !mods.function && stroke.key == "i" && mods.control != mods.platform
-}
 
 /// A board object the mention picker can stage.
 #[derive(Clone, Debug)]
@@ -142,10 +138,93 @@ struct Saved {
 
 type BoardScope = (Option<Link>, String);
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct Draft {
     input: TextInput,
     tokens: Vec<Staged>,
+    restored: Vec<Restored>,
+}
+
+#[derive(Clone, Debug)]
+struct Restored {
+    batch: u64,
+    bytes: Range<usize>,
+    untouched: bool,
+}
+
+struct Restoring {
+    saved: Saved,
+    batch: Option<u64>,
+}
+
+impl Default for Draft {
+    fn default() -> Self {
+        Self {
+            input: TextInput::new(String::new(), LINES),
+            tokens: Vec::new(),
+            restored: Vec::new(),
+        }
+    }
+}
+
+impl Draft {
+    fn prepend(&mut self, Restoring { mut saved, batch }: Restoring) {
+        if batch.is_some() && !saved.tokens.is_empty() {
+            for index in (0..self.tokens.len()).rev() {
+                if saved.tokens.iter().any(|token| token.id == self.tokens[index].id) {
+                    let bytes = chip_range(self.input.text(), index).expect("chip in draft");
+                    self.remove(bytes);
+                }
+            }
+        }
+        let prior = self.input.len();
+        if prior != 0 {
+            saved.text.push(' ');
+        }
+        let len = saved.text.len();
+        self.input.replace_preserving_view(0..0, &saved.text);
+        self.tokens.splice(..0, saved.tokens);
+        for restored in &mut self.restored {
+            // A chip returned before a whole restoration leaves no trailing space after Retry.
+            let separator = usize::from(batch.is_none() && restored.bytes == (0..prior));
+            restored.bytes.start += len - separator;
+            restored.bytes.end += len;
+        }
+        if let Some(batch) = batch {
+            self.restored.push(Restored { batch, bytes: 0..len, untouched: true });
+        }
+    }
+
+    fn consume(&mut self, batch: u64) {
+        if let Some(index) = self.restored.iter().position(|restored| restored.batch == batch) {
+            let restored = self.restored.swap_remove(index);
+            self.remove(restored.bytes);
+        }
+    }
+
+    fn remove(&mut self, bytes: Range<usize>) {
+        self.input.replace_preserving_view(bytes.clone(), "");
+        self.remove_metadata(bytes, false);
+    }
+
+    fn remove_metadata(&mut self, bytes: Range<usize>, edited: bool) {
+        if !self.tokens.is_empty() {
+            let text = self.input.text();
+            let first = marks_in(&text[..bytes.start]);
+            let removed = self.tokens.len() - marks_in(text);
+            self.tokens.drain(first..first + removed);
+        }
+        self.restored.retain_mut(|restored| {
+            restored.untouched &= !edited;
+            if bytes.end <= restored.bytes.start {
+                restored.bytes.start -= bytes.len();
+                restored.bytes.end -= bytes.len();
+                true
+            } else {
+                bytes.start >= restored.bytes.end
+            }
+        });
+    }
 }
 
 #[derive(Clone)]
@@ -174,16 +253,21 @@ impl Doc for Draft {
         &mut self.input
     }
 
-    fn removed(&mut self, range: std::ops::Range<usize>) {
-        if !self.tokens.is_empty() {
-            let text = self.input.text();
-            let first = marks_in(&text[..range.start]);
-            let removed = self.tokens.len() - marks_in(text);
-            self.tokens.drain(first..first + removed);
-        }
+    fn removed(&mut self, range: Range<usize>) {
+        self.remove_metadata(range, true);
     }
 
-    fn inserted(&mut self, at: usize, _: usize, paste: Option<&Insert>) {
+    fn inserted(&mut self, at: usize, len: usize, paste: Option<&Insert>) {
+        self.restored.retain_mut(|restored| {
+            restored.untouched = false;
+            if at <= restored.bytes.start {
+                restored.bytes.start += len;
+                restored.bytes.end += len;
+                true
+            } else {
+                at >= restored.bytes.end
+            }
+        });
         if let Some(Insert::Chip(token)) = paste {
             let index = marks_in(&self.input.text()[..at]);
             self.tokens.insert(index, (**token).clone());
@@ -196,6 +280,12 @@ impl Doc for Draft {
 struct Approved {
     targets: Vec<String>,
     created_at: String,
+}
+
+struct Submission {
+    id: u64,
+    draft: Rc<Saved>,
+    restored: bool,
 }
 
 /// Original chips held until a matching composer outcome names them.
@@ -243,14 +333,14 @@ pub(super) enum Phase {
 }
 
 struct Status {
+    batch: u64,
     phase: Phase,
     retry: Option<Retry>,
 }
 
 struct Retry {
-    draft: Saved,
+    draft: Rc<Saved>,
     targets: Vec<String>,
-    restored: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -267,23 +357,22 @@ enum TargetState {
 #[derive(Clone, Debug)]
 struct Inflight {
     submission: Option<String>,
-    params: Value,
+    target: String,
+    params: Option<Value>,
     state: TargetState,
 }
 
 /// A receipt query waiting for the next live connection to the same host. Not a resend.
-#[derive(Clone, Debug)]
 struct Resume {
     host: Link,
     generation: u64,
     inflight: Vec<Inflight>,
-    submitted: Option<Saved>,
+    submitted: Submission,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Default)]
 struct BoardMemory {
-    text: String,
-    tokens: Vec<Staged>,
+    draft: Draft,
     targets: Vec<String>,
     targets_chosen: bool,
     history: HashMap<String, Vec<Saved>>,
@@ -296,6 +385,7 @@ pub(super) struct Composer {
     waiting: Waiting<Draft>,
     composition: Composition,
     tokens: Vec<Staged>,
+    restored: Vec<Restored>,
     focused: bool,
     board: BoardScope,
     root: String,
@@ -310,7 +400,7 @@ pub(super) struct Composer {
     boards: HashMap<BoardScope, BoardMemory>,
     /// None: the live draft. Some: index into the primary target's history, newest last.
     recall: Option<usize>,
-    live: Option<Saved>,
+    live: Option<Draft>,
     picker: bool,
     picker_at: usize,
     matches: Vec<usize>,
@@ -320,9 +410,9 @@ pub(super) struct Composer {
     status: HashMap<BoardScope, Status>,
     notice: Option<String>,
     inflight: Vec<Inflight>,
-    submitted: Option<Saved>,
+    submitted: Option<Submission>,
     approved: Option<Approved>,
-    deferred: Vec<Saved>,
+    deferred: Vec<Restoring>,
     holds: Vec<Hold>,
     parked: Vec<Resume>,
     /// `agent.prompt` calls emitted. Reconcile and epoch probes are not dispatches.
@@ -365,6 +455,7 @@ impl Composer {
             waiting: Waiting::default(),
             composition: Composition::default(),
             tokens: Vec::new(),
+            restored: Vec::new(),
             focused: false,
             board: BoardScope::default(),
             root: String::new(),
@@ -567,7 +658,10 @@ impl Composer {
     }
 
     pub(super) fn toggle_target(&mut self, id: &str) {
-        self.exit_recall();
+        if self.recall.is_some() {
+            self.restore_live();
+        }
+        self.allow_fresh_send();
         self.targets_chosen = true;
         if let Some(index) = self.targets.iter().position(|target| target == id) {
             self.targets.remove(index);
@@ -579,7 +673,10 @@ impl Composer {
 
     #[cfg(test)]
     pub(super) fn set_targets(&mut self, ids: &[&str]) {
-        self.exit_recall();
+        if self.recall.is_some() {
+            self.restore_live();
+        }
+        self.allow_fresh_send();
         self.targets_chosen = true;
         self.targets = ids
             .iter()
@@ -590,8 +687,11 @@ impl Composer {
     }
 
     pub(super) fn remove_mention(&mut self, index: usize) {
-        self.exit_recall();
+        if !self.composition.is_empty() {
+            return;
+        }
         self.remove_token(index);
+        self.after_edit();
     }
 
     pub(super) fn commit_text(&mut self, range: Option<std::ops::Range<usize>>, text: &str) -> bool {
@@ -742,6 +842,7 @@ impl Composer {
             && !mods.platform
             && !mods.control
             && self.composition.is_empty()
+            && self.waiting.is_empty()
             && !self.picker
             && self.history_nav()
         {
@@ -787,6 +888,24 @@ impl Composer {
     /// here. An epoch probe does not re-read them.
     pub(super) fn begin(&mut self) -> Result<(u64, Vec<Call>), ()> {
         self.ready_to_send()?;
+        if self.recall.is_none()
+            && let Some(status) = self.status.get(&self.board)
+            && self.restored.iter().any(|restored| restored.untouched)
+        {
+            if status.retry.is_some() && matches!(status.phase, Phase::NotDelivered { .. })
+                && self.restored.iter().any(|restored| {
+                    restored.untouched && restored.batch == status.batch
+                })
+            {
+                return self.retry();
+            }
+            self.notice = Some(if status.retry.is_some() {
+                "Use Retry, or edit the restored draft before sending."
+            } else {
+                "Edit or clear the restored draft before sending."
+            }.into());
+            return Err(());
+        }
         if self.targets.is_empty() {
             self.notice = Some("No terminal to send to. The draft was kept.".into());
             return Err(());
@@ -795,16 +914,18 @@ impl Composer {
             self.notice = Some("Nothing to send.".into());
             return Err(());
         }
-        self.exit_recall();
         self.picker = false;
         self.target_menu = false;
+        let draft = self.take_draft();
         let draft = Saved {
-            text: self.input.text().to_owned(),
-            tokens: std::mem::take(&mut self.tokens),
+            text: draft.input.into_text(),
+            tokens: draft.tokens,
             board: self.board.clone(),
         };
-        self.input.set(String::new());
-        Ok(self.start(draft, self.targets.clone()))
+        if self.recall.is_some() {
+            self.restore_live();
+        }
+        Ok(self.start(Rc::new(draft), self.targets.clone()))
     }
 
     fn ready_to_send(&mut self) -> Result<(), ()> {
@@ -822,15 +943,19 @@ impl Composer {
         Ok(())
     }
 
-    fn start(&mut self, draft: Saved, targets: Vec<String>) -> (u64, Vec<Call>) {
+    fn start(&mut self, draft: Rc<Saved>, targets: Vec<String>) -> (u64, Vec<Call>) {
         self.ticket += 1;
-        self.status.insert(draft.board.clone(), Status { phase: Phase::Sending, retry: None });
+        self.status.insert(draft.board.clone(), Status {
+            batch: self.ticket,
+            phase: Phase::Sending,
+            retry: None,
+        });
         self.notice = None;
         self.approved = Some(Approved {
             targets,
             created_at: rfc3339(self.now()),
         });
-        self.submitted = Some(draft);
+        self.submitted = Some(Submission { id: self.ticket, draft, restored: false });
         (
             self.ticket,
             vec![Call {
@@ -868,18 +993,13 @@ impl Composer {
             return Err(());
         }
         self.ready_to_send()?;
-        let Retry { draft, targets, restored } = self
-            .status
-            .get_mut(&self.board)
-            .and_then(|status| status.retry.take())
-            .expect("retry for this board");
-        if restored && self.recall.is_none()
-            && self.tokens.starts_with(&draft.tokens)
-            && let Some(rest) = self.input.text().strip_prefix(&draft.text)
-            && let Some(newer) = rest.strip_prefix(' ').or_else(|| rest.is_empty().then_some(rest))
-        {
-            self.input.set(newer.to_owned());
-            self.tokens.drain(..draft.tokens.len());
+        let status = self.status.get_mut(&self.board).expect("status for this board");
+        let batch = status.batch;
+        let Retry { draft, targets } = status.retry.take().expect("retry for this board");
+        if let Some(live) = &mut self.live {
+            live.consume(batch);
+        } else {
+            self.edit_draft(|_, draft| draft.consume(batch));
             self.sync_picker();
         }
         Ok(self.start(draft, targets))
@@ -887,6 +1007,7 @@ impl Composer {
 
     pub(super) fn clear_status(&mut self) {
         self.status.remove(&self.board);
+        self.allow_fresh_send();
         self.notice = None;
     }
 
@@ -911,7 +1032,11 @@ impl Composer {
                     .text_size(px(13.))
                     .font_weight(gpui::FontWeight::MEDIUM)
                     .child("Prompt"),
-                "Ctrl+I or ⌘I · ⌘↩ sends · Esc keeps the draft",
+                if cfg!(target_os = "macos") {
+                    "⌘↩ sends · Esc keeps the draft"
+                } else {
+                    "Ctrl+Enter sends · Esc keeps the draft"
+                },
             )
             .child(
                 div()
@@ -1211,23 +1336,37 @@ impl Composer {
     }
 
     fn after_edit(&mut self) {
-        if let Some(retry) = self.status.get_mut(&self.board).and_then(|status| status.retry.as_mut()) {
-            retry.restored = false;
-        }
         self.exit_recall();
         self.flush_restored();
         self.sync_picker();
     }
 
     fn edit_draft<R>(&mut self, edit: impl FnOnce(&mut Waiting<Draft>, &mut Draft) -> R) -> R {
-        let mut draft = Draft {
+        let mut draft = self.take_draft();
+        let result = edit(&mut self.waiting, &mut draft);
+        self.put_draft(draft);
+        result
+    }
+
+    fn take_draft(&mut self) -> Draft {
+        Draft {
             input: std::mem::replace(&mut self.input, TextInput::new(String::new(), LINES)),
             tokens: std::mem::take(&mut self.tokens),
-        };
-        let result = edit(&mut self.waiting, &mut draft);
+            restored: std::mem::take(&mut self.restored),
+        }
+    }
+
+    fn put_draft(&mut self, draft: Draft) {
         self.input = draft.input;
         self.tokens = draft.tokens;
-        result
+        self.restored = draft.restored;
+    }
+
+    fn allow_fresh_send(&mut self) {
+        let restored = self.live.as_mut().map_or(&mut self.restored, |live| &mut live.restored);
+        for restoration in restored {
+            restoration.untouched = false;
+        }
     }
 
     fn sync_picker(&mut self) {
@@ -1260,6 +1399,9 @@ impl Composer {
     }
 
     fn stage_cursor(&mut self) {
+        if !self.composition.is_empty() || !self.waiting.is_empty() {
+            return;
+        }
         let Some(&index) = self.matches.get(self.cursor) else {
             return;
         };
@@ -1267,6 +1409,7 @@ impl Composer {
         if let Some(existing) = self.tokens.iter().position(|token| token.object == item.id) {
             self.delete_query();
             self.remove_token(existing);
+            self.after_edit();
             self.picker = false;
             return;
         }
@@ -1288,6 +1431,7 @@ impl Composer {
         self.edit_draft(|waiting, draft| {
             waiting.insert_paste(draft, Insert::Chip(Box::new(staged)))
         });
+        self.after_edit();
         self.picker = false;
     }
 
@@ -1301,18 +1445,9 @@ impl Composer {
     }
 
     fn remove_token(&mut self, index: usize) {
-        let Some(mut at) = mark_offset(self.input.text(), index) else {
-            return;
-        };
-        let text = self.input.text();
-        let mut end = at + MARK.len_utf8();
-        if text[end..].starts_with(' ') {
-            end += 1;
-        } else if at > 0 && text[..at].ends_with(' ') {
-            at -= 1;
+        if let Some(bytes) = chip_range(self.input.text(), index) {
+            self.edit_draft(|waiting, draft| waiting.type_text(draft, Some(Kept::new(bytes)), ""));
         }
-        self.input.select(at..end);
-        self.edit_draft(|waiting, draft| waiting.type_text(draft, None, ""));
     }
 
     fn history_nav(&self) -> bool {
@@ -1325,7 +1460,7 @@ impl Composer {
             return;
         }
         if self.recall.is_none() {
-            self.live = Some(self.snapshot());
+            self.live = Some(self.take_draft());
         }
         let next = self.recall.map_or(len - 1, |index| index.saturating_sub(1));
         self.show_recall(next);
@@ -1352,12 +1487,8 @@ impl Composer {
     }
 
     fn restore_live(&mut self) {
-        if let Some(saved) = self.live.take() {
-            self.apply_saved(&saved);
-        } else {
-            self.input.set(String::new());
-            self.tokens.clear();
-        }
+        let draft = self.live.take().unwrap_or_default();
+        self.put_draft(draft);
         self.recall = None;
     }
 
@@ -1369,15 +1500,8 @@ impl Composer {
 
     fn apply_saved(&mut self, saved: &Saved) {
         self.input.set(saved.text.clone());
-        self.tokens = saved.tokens.clone();
-    }
-
-    fn snapshot(&self) -> Saved {
-        Saved {
-            text: self.input.text().to_owned(),
-            tokens: self.tokens.clone(),
-            board: self.board.clone(),
-        }
+        self.tokens.clone_from(&saved.tokens);
+        self.restored.clear();
     }
 
     fn primary_history(&self) -> &[Saved] {
@@ -1388,10 +1512,9 @@ impl Composer {
     }
 
     fn record_delivery(&mut self, index: usize) {
-        let Some(saved) = &self.submitted else { return };
-        let target = self.inflight[index].params["target"]
-            .as_str()
-            .expect("prompt target");
+        let Some(submitted) = &self.submitted else { return };
+        let saved = submitted.draft.as_ref();
+        let target = &self.inflight[index].target;
         let history = if saved.board == self.board {
             &mut self.history
         } else {
@@ -1412,10 +1535,11 @@ impl Composer {
     }
 
     fn release_refused_chips(&mut self, index: usize) {
-        let params = &self.inflight[index].params;
+        let target = &self.inflight[index];
+        let params = target.params.as_ref().expect("unsettled prompt");
         if let Some(staged) = params["staged"].as_array() {
             self.holds.retain_mut(|hold| {
-                if params["target"].as_str() == Some(hold.terminal.as_str()) {
+                if target.target == hold.terminal {
                     hold.tokens.retain(|(id, _)| {
                         !staged.iter().any(|item| item["id"].as_str() == Some(id))
                     });
@@ -1429,7 +1553,7 @@ impl Composer {
         let Some(approved) = self.approved.take() else {
             return Vec::new();
         };
-        let saved = self.submitted.as_ref().expect("approved draft");
+        let saved = &self.submitted.as_ref().expect("approved draft").draft;
         let text = numbered(&saved.text);
         let mut calls = Vec::with_capacity(approved.targets.len());
         for target in approved.targets {
@@ -1455,14 +1579,15 @@ impl Composer {
             if !staged.is_empty() {
                 self.holds.push(Hold {
                     board: saved.board.clone(),
-                    terminal: target,
+                    terminal: target.clone(),
                     tokens: staged,
                 });
             }
             self.prompt_calls += 1;
             self.inflight.push(Inflight {
                 submission: submission.clone(),
-                params: params.clone(),
+                target,
+                params: Some(params.clone()),
                 state: TargetState::Sending,
             });
             calls.push(Call {
@@ -1619,7 +1744,7 @@ impl Composer {
     fn reconcile_call(&self, index: usize) -> Option<Call> {
         let inflight = self.inflight.get(index)?;
         let submission = inflight.submission.clone()?;
-        let mut params = inflight.params.clone();
+        let mut params = inflight.params.as_ref()?.clone();
         params["reconcile"] = json!(true);
         Some(Call {
             kind: CallKind::Reconcile { submission },
@@ -1634,7 +1759,9 @@ impl Composer {
             return self
                 .inflight
                 .iter()
-                .position(|inflight| inflight.submission.as_deref() == Some(submission));
+                .position(|inflight| {
+                    inflight.params.is_some() && inflight.submission.as_deref() == Some(submission)
+                });
         }
         self.inflight.iter().position(|inflight| {
             inflight.submission.is_none() && matches!(inflight.state, TargetState::Sending)
@@ -1642,32 +1769,37 @@ impl Composer {
     }
 
     fn checking_phase(&mut self) {
-        let board = &self.submitted.as_ref().expect("in-flight draft").board;
+        let submitted = self.submitted.as_ref().expect("in-flight draft");
         let detail = failures(&self.inflight);
         let phase = if detail.is_empty() {
             if self.inflight.iter().any(needs_reconcile) { Phase::Checking } else { Phase::Sending }
         } else {
             Phase::NotDelivered { detail: format!("{detail}. Still checking other targets.") }
         };
-        self.report(board.clone(), phase, None);
+        self.report(submitted.id, submitted.draft.board.clone(), phase, None);
     }
 
     fn finish_batch(&mut self, parking: bool) {
+        for target in &mut self.inflight {
+            if !matches!(target.state, TargetState::Sending) && !needs_reconcile(target) {
+                target.params = None;
+            }
+        }
         if !parking && self.inflight.iter().any(|target| {
             matches!(target.state, TargetState::Sending | TargetState::Checking)
         }) {
             self.checking_phase();
             return;
         }
-        let Some(draft) = self.submitted.take() else { return };
-        let board = draft.board.clone();
+        let submitted = self.submitted.as_ref().expect("in-flight draft");
+        let (batch, board) = (submitted.id, submitted.draft.board.clone());
         let refused: Vec<_> = self.inflight.iter()
             .filter(|target| matches!(target.state, TargetState::NotDelivered { .. } | TargetState::Unsent))
-            .filter_map(|target| target.params["target"].as_str().map(str::to_owned))
+            .map(|target| target.target.clone())
             .collect();
         let legacy_lost: Vec<_> = self.inflight.iter()
             .filter(|target| matches!(target.state, TargetState::LegacyLost))
-            .filter_map(|target| target.params["target"].as_str().map(str::to_owned))
+            .map(|target| target.target.clone())
             .collect();
         let unknown = self.inflight.iter().any(|target| {
             matches!(target.state, TargetState::Checking | TargetState::Unknown)
@@ -1701,39 +1833,50 @@ impl Composer {
             let legacy = self.inflight.iter().all(|target| target.submission.is_none());
             (Phase::Delivered { receipt, legacy }, Vec::new())
         };
-        self.inflight.retain(needs_reconcile);
-        let retry = if retry_targets.is_empty() {
-            self.submitted = (!self.inflight.is_empty()).then_some(draft);
-            None
-        } else {
-            self.submitted = (!self.inflight.is_empty()).then(|| draft.clone());
-            self.restore(draft.clone());
-            Some(Retry { draft, targets: retry_targets, restored: true })
-        };
-        self.report(board, phase, retry);
+        let retry = (!retry_targets.is_empty()).then(|| Retry {
+            draft: Rc::clone(&submitted.draft),
+            targets: retry_targets,
+        });
+        let restore = !submitted.restored && retry.is_some();
+        let keep = self.inflight.iter().any(needs_reconcile);
+        self.report(batch, board, phase, retry);
+        if restore {
+            let submitted = self.submitted.as_mut().expect("in-flight draft");
+            submitted.restored = true;
+            let saved = submitted.draft.as_ref().clone();
+            self.restore(Restoring { saved, batch: Some(batch) });
+        }
+        if !keep {
+            self.inflight.clear();
+            self.submitted = None;
+        }
     }
 
-    fn report(&mut self, board: BoardScope, phase: Phase, retry: Option<Retry>) {
-        if retry.is_some() || self.status.get(&board).is_none_or(|status| status.retry.is_none()) {
-            self.status.insert(board, Status { phase, retry });
+    fn report(&mut self, batch: u64, board: BoardScope, phase: Phase, retry: Option<Retry>) {
+        if self.status.get(&board).is_some_and(|status| {
+            status.batch > batch || (status.retry.is_some() && retry.is_none())
+        }) {
+            return;
         }
+        self.status.insert(board, Status { batch, phase, retry });
     }
 
     fn fail_before_dispatch(&mut self, detail: &str) {
         let approved = self.approved.take().expect("approved targets");
-        let draft = self.submitted.take().expect("approved draft");
-        self.restore(draft.clone());
-        self.report(draft.board.clone(), Phase::NotDelivered { detail: detail.into() },
-            Some(Retry { draft, targets: approved.targets, restored: true }));
+        let submitted = self.submitted.take().expect("approved draft");
+        let saved = submitted.draft.as_ref().clone();
+        self.report(submitted.id, saved.board.clone(), Phase::NotDelivered { detail: detail.into() },
+            Some(Retry { draft: submitted.draft, targets: approved.targets }));
+        self.restore(Restoring { saved, batch: Some(submitted.id) });
     }
 
-    fn restore(&mut self, saved: Saved) {
-        if saved.board != self.board {
-            self.merge_memory(saved);
+    fn restore(&mut self, restoring: Restoring) {
+        if restoring.saved.board != self.board {
+            self.boards.entry(restoring.saved.board.clone()).or_default().draft.prepend(restoring);
         } else if !self.waiting.is_empty() || !self.composition.is_empty() {
-            self.deferred.push(saved);
+            self.deferred.push(restoring);
         } else {
-            self.merge_live(saved);
+            self.merge_live(restoring);
         }
     }
 
@@ -1741,54 +1884,19 @@ impl Composer {
         if self.deferred.is_empty() || !self.waiting.is_empty() || !self.composition.is_empty() {
             return false;
         }
-        for saved in std::mem::take(&mut self.deferred) {
-            if let Some(retry) = self.status.get_mut(&self.board).and_then(|status| status.retry.as_mut())
-                && retry.draft == saved
-            {
-                retry.restored = true;
-            }
-            self.merge_live(saved);
+        for restoring in std::mem::take(&mut self.deferred) {
+            self.merge_live(restoring);
         }
         true
     }
 
-    fn merge_live(&mut self, mut saved: Saved) {
+    fn merge_live(&mut self, restoring: Restoring) {
         if let Some(live) = &mut self.live {
-            prepend(saved, &mut live.text, &mut live.tokens);
+            live.prepend(restoring);
         } else {
-            if !saved.text.is_empty() && !self.input.text().is_empty() {
-                saved.text.push(' ');
-            }
-            let offset = saved.text.len();
-            let selected = self.input.selection();
-            let reversed = self.input.reversed();
-            let empty = self.input.text().is_empty();
-            saved.text.push_str(self.input.text());
-            saved.tokens.append(&mut self.tokens);
-            self.input.set(saved.text);
-            self.tokens = saved.tokens;
-            if !empty {
-                let (start, end) = (selected.start + offset, selected.end + offset);
-                self.input.select(if reversed { end..start } else { start..end });
-            }
+            self.edit_draft(|_, draft| draft.prepend(restoring));
             self.sync_picker();
         }
-    }
-
-    fn merge_memory(&mut self, saved: Saved) {
-        let memory = self
-            .boards
-            .entry(saved.board.clone())
-            .or_insert_with(|| BoardMemory {
-                text: String::new(),
-                tokens: Vec::new(),
-                targets: Vec::new(),
-                targets_chosen: false,
-                history: HashMap::new(),
-                last_agent: None,
-                last_terminal: None,
-            });
-        prepend(saved, &mut memory.text, &mut memory.tokens);
     }
 
     fn attachment_changed(&mut self) {
@@ -1808,17 +1916,17 @@ impl Composer {
     }
 
     fn stash(&mut self) {
-        self.waiting = Waiting::default();
         self.composition.unmark();
+        self.edit_draft(Waiting::cancel);
         self.flush_restored();
         if self.recall.is_some() {
             self.restore_live();
         }
+        let draft = self.take_draft();
         self.boards.insert(
             self.board.clone(),
             BoardMemory {
-                text: self.input.text().to_owned(),
-                tokens: std::mem::take(&mut self.tokens),
+                draft,
                 targets: std::mem::take(&mut self.targets),
                 targets_chosen: self.targets_chosen,
                 history: std::mem::take(&mut self.history),
@@ -1830,16 +1938,14 @@ impl Composer {
 
     fn load(&mut self) {
         if let Some(memory) = self.boards.remove(&self.board) {
-            self.input.set(memory.text);
-            self.tokens = memory.tokens;
+            self.put_draft(memory.draft);
             self.targets = memory.targets;
             self.targets_chosen = memory.targets_chosen;
             self.history = memory.history;
             self.last_agent = memory.last_agent;
             self.last_terminal = memory.last_terminal;
         } else {
-            self.input.set(String::new());
-            self.tokens.clear();
+            self.put_draft(Draft::default());
             self.targets.clear();
             self.targets_chosen = false;
             self.history.clear();
@@ -1873,7 +1979,7 @@ impl Composer {
             host,
             generation,
             inflight: std::mem::take(&mut self.inflight),
-            submitted: self.submitted.take(),
+            submitted: self.submitted.take().expect("parked draft"),
         });
     }
 
@@ -1891,10 +1997,10 @@ impl Composer {
             .position(|batch| batch.host == *host && batch.generation != generation)?;
         let batch = self.parked.remove(index);
         self.inflight = batch.inflight;
-        for target in &mut self.inflight {
+        for target in self.inflight.iter_mut().filter(|target| needs_reconcile(target)) {
             target.state = TargetState::Checking;
         }
-        self.submitted = batch.submitted;
+        self.submitted = Some(batch.submitted);
         self.ticket += 1;
         self.checking_phase();
         let calls = self
@@ -1946,13 +2052,13 @@ impl Composer {
         let kept = if self.board == *board {
             self.live.as_ref().map_or(self.tokens.as_slice(), |live| &live.tokens)
         } else if let Some(memory) = self.boards.get(board) {
-            &memory.tokens
+            &memory.draft.tokens
         } else {
             return;
         };
         let mut ids: HashSet<_> = kept.iter().map(|token| token.id.clone()).collect();
         if self.board == *board {
-            ids.extend(self.deferred.iter().flat_map(|saved| saved.tokens.iter().map(|token| token.id.clone())));
+            ids.extend(self.deferred.iter().flat_map(|restoring| restoring.saved.tokens.iter().map(|token| token.id.clone())));
         }
         tokens.retain(|token| ids.insert(token.id.clone()));
         if tokens.is_empty() {
@@ -1963,7 +2069,7 @@ impl Composer {
             tokens,
             board: board.clone(),
         };
-        self.restore(saved);
+        self.restore(Restoring { saved, batch: None });
     }
 
     fn drop_gone(&mut self, scene: &Scene) {
@@ -2188,20 +2294,21 @@ fn needs_reconcile(target: &Inflight) -> bool {
 
 fn failures(inflight: &[Inflight]) -> String {
     inflight.iter().filter_map(|target| match &target.state {
-        TargetState::NotDelivered { detail } => Some(format!("{}: {detail}", target.params["target"])),
-        TargetState::Unsent => Some(format!("{}: not sent", target.params["target"])),
+        TargetState::NotDelivered { detail } => Some(format!("{}: {detail}", target.target)),
+        TargetState::Unsent => Some(format!("{}: not sent", target.target)),
         _ => None,
     }).collect::<Vec<_>>().join("; ")
 }
 
-fn prepend(mut saved: Saved, text: &mut String, tokens: &mut Vec<Staged>) {
-    if !saved.text.is_empty() && !text.is_empty() {
-        saved.text.push(' ');
+fn chip_range(text: &str, index: usize) -> Option<Range<usize>> {
+    let mut at = mark_offset(text, index)?;
+    let mut end = at + MARK.len_utf8();
+    if text[end..].starts_with(' ') {
+        end += 1;
+    } else if text[..at].ends_with(' ') {
+        at -= 1;
     }
-    saved.text.push_str(text);
-    saved.tokens.append(tokens);
-    *text = saved.text;
-    *tokens = saved.tokens;
+    Some(at..end)
 }
 
 #[cfg(test)]
@@ -2361,7 +2468,11 @@ impl Drop for Composer {
 
 impl super::Viewer {
     pub(super) fn focus_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.composer.focused() || self.scene.is_none() || self.inspector.is_some() {
+        if self.composer.focused()
+            || self.scene.is_none()
+            || self.drag.is_some()
+            || self.dialogs().into_iter().any(|open| open)
+        {
             return;
         }
         if self.composer.session() == 0 {
@@ -2378,23 +2489,7 @@ impl super::Viewer {
         self.browsers.blur();
         self.answering.release();
         self.space_down = false;
-        self.drag = None;
         cx.notify();
-    }
-
-    /// Edit › Write Prompt. The opening chord is latched so its repeat does not type.
-    pub(super) fn open_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.inspector.is_some() {
-            return;
-        }
-        self.find = None;
-        self.switcher = None;
-        self.focus_composer(window, cx);
-        self.answering.latch();
-        #[cfg(target_os = "linux")]
-        if let Some(keys) = &mut self.keys {
-            keys.latch_write_prompt();
-        }
     }
 
     pub(super) fn composer_key(

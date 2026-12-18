@@ -226,6 +226,18 @@ final class AgentBoardApiTests {
         }
     }
 
+    @Test func macHostRejectsPromptBoardBeforeTyping() async throws {
+        let tile = terminal()
+        var typed: [String] = []
+        router.submitToTerminal = { _, _, text in typed.append(text); return true }
+        let refused = try await call("agent.prompt", #"{"target":"\#(tile)","text":"scoped","composer":true,"board":"\#(board.id)"}"#)
+        #expect(refused["error"]?["code"] == .string("invalid_params"))
+        #expect(refused["error"]?["message"] == .string("agent.prompt on the Mac host does not accept board"))
+        let unscoped = try await call("agent.prompt", #"{"target":"\#(tile)","text":"unscoped","composer":true}"#)
+        #expect(unscoped["result"]?["delivery"] == .string("typed"))
+        #expect(typed == ["unscoped"])
+    }
+
     @Test func promptRefusesWhenTheForegroundProgramIsNotTheAgent() async throws {
         let tile = try agent(name: "omp-in-tmux")
         var typed: [String] = []

@@ -403,6 +403,14 @@ impl Drop for Connect {
 }
 
 impl Connect {
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn fixture_recent_socket(&mut self, socket: &str) {
+        self.recents.push(Recent {
+            host: HostKey::Local { socket: socket.into() },
+            board: Some("brd_keyboard".into()),
+        });
+    }
+
     fn new(local: Local, session: u64, switching: bool) -> Self {
         Self {
             local,
@@ -907,9 +915,7 @@ impl Viewer {
     }
 
     fn show_connect(&mut self, local: Local, window: &mut Window, cx: &mut Context<Self>) {
-        self.keyboard.focus(window, cx);
-        self.terminals.blur();
-        self.browsers.blur();
+        self.leave_tile(window, cx);
         self.drag = None;
         self.space_down = false;
         self.zoom_scroll = 0.;
