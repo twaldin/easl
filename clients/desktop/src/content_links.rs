@@ -112,21 +112,147 @@ fn ends_group_value(tail: &str) -> bool {
     boundary(0) || code_postfix(tail, 0).is_some_and(boundary)
 }
 
-fn quote_crosses_value(word: &str, open: usize, sibling: usize, bracket: u8, group_end: usize) -> bool {
-    let Some((left, prefix)) = word[open + 1..sibling].rsplit_once([',', ';']) else {
-        return false;
+enum QuoteOwner {
+    First,
+    Sibling,
+    FirstThrough(usize),
+}
+
+// Find a complete wrapper starting at a separator inside the competing quote.
+// This walk stays between adjacent same-kind openers, even in deeply nested tokens.
+fn sibling_wrapper(
+    word: &str, syntax: &[CodeByte], open: usize, sibling: usize, quote_end: usize, after_quote: usize,
+) -> Option<(usize, usize)> {
+    let bytes = word.as_bytes();
+    let (mut start, mut i) = (open + 1, open + 1);
+    let mut wrapper = None;
+    let mut limit = bytes.len();
+    let mut obstructed = false;
+    while i < sibling {
+        let byte = bytes[i];
+        if separator(byte) {
+            start = i + 1;
+            obstructed = false;
+        } else if opens_group(byte) {
+            let end = syntax[i].invalid;
+            if end > quote_end && end < limit && start > open + 1 && !obstructed
+                && (i == start || byte == b'(' || starts_code_assignment(&word[start..i]))
+            {
+                wrapper.get_or_insert((start - 1, end));
+                start = i + 1;
+                limit = end;
+            } else if end > i && end < sibling {
+                i = end + 1;
+                continue;
+            } else {
+                obstructed = true;
+            }
+        } else if quote_kind(byte).is_some() && syntax[i].mate > i && syntax[i].mate < sibling {
+            i = syntax[i].mate + 1;
+            continue;
+        }
+        i += 1;
+    }
+    let at_boundary = |at| at == limit || (at < limit && separator(bytes[at]));
+    wrapper.filter(|_| {
+        !obstructed && (start == sibling || starts_code_assignment(&word[start..sibling]))
+            && (at_boundary(quote_end + 1) || at_boundary(after_quote))
+    })
+}
+
+fn quote_owner(
+    word: &str, syntax: &[CodeByte], open: usize, sibling: usize,
+    group: usize, lost_enclosure: bool,
+    cache: &mut QuoteCache,
+) -> QuoteOwner {
+    let body = &word[open + 1..sibling];
+    let end = syntax[open].mate;
+    let group_end = syntax[group].mate;
+    let alternate_end = syntax[group].link_end;
+    if cache.end != end {
+        *cache = QuoteCache {
+            end,
+            postfix: code_postfix(word, end + 1).unwrap_or(end + 1),
+            trailing: end + 1 + word.as_bytes()[end + 1..].iter().take_while(|&&b| closer(b)).count(),
+            target: QuoteTarget::new(word, open + 1, end),
+        };
+    }
+    let is_link = |start| cache.target.as_ref().is_some_and(|target| target.accepts(word, start));
+    if !lost_enclosure
+        && let Some((sep, close)) = sibling_wrapper(word, syntax, open, sibling, end, cache.postfix)
+        // A competing opener must not borrow the enclosing group's only closer.
+        && (group_end == 0 || alternate_end > close)
+        && code_link(&word[open + 1..sep]).is_some()
+    {
+        if is_link(sibling + 1) {
+            return QuoteOwner::Sibling;
+        }
+        if close < cache.trailing && is_link(open + 1) {
+            return QuoteOwner::FirstThrough(close + 1);
+        }
+    }
+    let Some((left, prefix)) = body.rsplit_once([',', ';']) else {
+        return QuoteOwner::First;
     };
     if !prefix.is_empty() && !starts_code_assignment(prefix) {
-        return false;
+        return QuoteOwner::First;
     }
-    // A completed bare path before the sibling is stronger evidence than an opening quote.
-    if code_link(left).is_some() {
-        return true;
+    let closes_group = group_end == 0
+        && left.bytes().rposition(|b| bracket_pair(word.as_bytes()[group], b)).is_some_and(|close| {
+            let tail = left[close + 1..].trim_start_matches([')', ']', '}']);
+            tail.is_empty() || code_postfix(tail, 0) == Some(tail.len())
+        });
+    if closes_group || (code_link(left).is_some() && (is_link(sibling + 1) || !is_link(open + 1))) {
+        QuoteOwner::Sibling
+    } else {
+        QuoteOwner::First
     }
-    group_end == 0 && left.bytes().rposition(|b| bracket_pair(bracket, b)).is_some_and(|close| {
-        let tail = left[close + 1..].trim_start_matches([')', ']', '}']);
-        tail.is_empty() || code_postfix(tail, 0) == Some(tail.len())
-    })
+}
+
+#[derive(Default)]
+struct QuoteCache {
+    end: usize,
+    postfix: usize,
+    trailing: usize,
+    target: Option<QuoteTarget>,
+}
+
+// All competing openers of one kind that share a close share its numeric suffix.
+// Index that suffix once rather than revalidating successively shorter bodies.
+enum QuoteTarget {
+    Wrapped { last_start: usize },
+    Bare { path_end: usize, marker: usize, invalid: usize },
+}
+
+impl QuoteTarget {
+    fn new(word: &str, start: usize, end: usize) -> Option<Self> {
+        let (target, wrapper) = code_target(&word[start..end])?;
+        if let Some(wrapper) = wrapper {
+            return valid_code_target(target).then_some(Self::Wrapped { last_start: start + wrapper });
+        }
+        let (path, line) = code_number(target)?;
+        let (path, line) = code_number(path).unwrap_or((path, line));
+        if line == 0 {
+            return None;
+        }
+        let marker = path.rfind(['/', '\\', '.']).map_or(0, |i| start + i + 1);
+        let control = path.rfind(['\0', '\r', '\n']).map_or(0, |i| start + i + 1);
+        let double_colon = path.rfind("::").map_or(0, |i| start + i + 1);
+        Some(Self::Bare { path_end: start + path.len(), marker, invalid: control.max(double_colon) })
+    }
+
+    fn accepts(&self, word: &str, start: usize) -> bool {
+        match *self {
+            Self::Wrapped { last_start } => start <= last_start,
+            Self::Bare { path_end, marker, invalid } => {
+                start < path_end && invalid <= start
+                    && (marker > start || word.as_bytes()[start].is_ascii_uppercase())
+                    // Code words cannot contain whitespace.
+                    && !["http://", "https://"].iter().any(|scheme|
+                        word[start..path_end].strip_prefix(scheme).is_some_and(|host| !host.is_empty()))
+            }
+        }
+    }
 }
 
 fn code_postfix(word: &str, at: usize) -> Option<usize> {
@@ -208,9 +334,34 @@ impl<'a> CodeList<'a> {
         }
 
         let mut brackets = Vec::new();
+        if competing {
+            // Index brackets under the competing interpretation (the later opener owns the quote).
+            let mut quoted_until = 0;
+            for (i, byte) in bytes.iter().copied().enumerate() {
+                if i < quoted_until {
+                    continue;
+                }
+                if syntax[i].mate != 0 && syntax[i].marker == 0 {
+                    quoted_until = syntax[i].mate + 1;
+                } else if opens_group(byte) {
+                    brackets.push(i);
+                } else if let Some(&open) = brackets.last()
+                    && bracket_pair(bytes[open], byte)
+                {
+                    brackets.pop();
+                    if ends_group_value(&word[i + 1..]) {
+                        syntax[open].invalid = i;
+                    }
+                }
+            }
+            brackets.clear();
+        }
+        let mut targets: [QuoteCache; 3] = Default::default();
+        let mut lost_enclosure = None;
         let (mut marker, mut invalid) = (0, 0);
         // Index group ends outside complete quotes before resolving competing openers.
         // `marker` holds the tentative group end or competing quote until the final pass.
+        // On the final bracket stack, `mate` and `link_end` hold the two proposed ends.
         for tentative in [true, false] {
             if tentative && !competing {
                 continue;
@@ -218,20 +369,36 @@ impl<'a> CodeList<'a> {
             let mut quoted_until = 0;
             for (i, byte) in bytes.iter().copied().enumerate() {
                 if i >= quoted_until {
-                    if syntax[i].mate != 0 {
+                    if !opens_group(byte) && syntax[i].mate != 0 {
                         let later = syntax[i].marker;
-                        if !tentative && later != 0
-                            && brackets.last().is_some_and(|&(open, end)| {
-                                quote_crosses_value(word, i, later, bytes[open], end)
-                            })
-                        {
-                            syntax[i].mate = 0;
+                        let owner = if !tentative && later != 0 && let Some(&group) = brackets.last() {
+                            quote_owner(word, &syntax, i, later, group, lost_enclosure.is_some(),
+                                &mut targets[quote_kind(byte).unwrap()])
                         } else {
-                            quoted_until = syntax[i].mate;
+                            QuoteOwner::First
+                        };
+                        match owner {
+                            QuoteOwner::Sibling => syntax[i].mate = 0,
+                            QuoteOwner::First => quoted_until = syntax[i].mate + 1,
+                            QuoteOwner::FirstThrough(end) => {
+                                // A retained quote can own the competing wrapper's closing punctuation.
+                                let after = syntax[i].mate + 1;
+                                syntax[after].mate = end;
+                                quoted_until = end;
+                            }
                         }
                     } else if opens_group(byte) {
-                        brackets.push((i, syntax[i].marker));
-                    } else if let Some(&(open, _)) = brackets.last()
+                        brackets.push(i);
+                        if !tentative && competing {
+                            let end = syntax[i].marker;
+                            let alternate = syntax[i].invalid;
+                            syntax[i].mate = end;
+                            syntax[i].link_end = alternate;
+                            if alternate < end && lost_enclosure.is_none() {
+                                lost_enclosure = Some(i);
+                            }
+                        }
+                    } else if let Some(&open) = brackets.last()
                         && bracket_pair(bytes[open], byte)
                     {
                         brackets.pop();
@@ -241,6 +408,10 @@ impl<'a> CodeList<'a> {
                             }
                         } else {
                             syntax[open].mate = i;
+                            syntax[open].link_end = 0;
+                            if lost_enclosure == Some(open) {
+                                lost_enclosure = None;
+                            }
                         }
                     }
                 }
@@ -253,6 +424,12 @@ impl<'a> CodeList<'a> {
                     }
                     syntax[i].marker = marker;
                     syntax[i].invalid = invalid;
+                }
+            }
+            if !tentative && competing {
+                for &open in &brackets {
+                    syntax[open].mate = 0;
+                    syntax[open].link_end = 0;
                 }
             }
             brackets.clear();
@@ -270,13 +447,16 @@ impl<'a> CodeList<'a> {
         let mut i = start;
         while i < end && !separator(bytes[i]) {
             let close = self.syntax[i].mate;
-            if close == 0 || close >= end {
+            if close == 0 || close >= end || closer(bytes[i]) {
                 i += 1;
                 continue;
             }
             let quoted = quote_kind(bytes[i]).is_some();
             if i == start || bytes[i] == b'(' || starts_code_assignment(&self.word[start..i]) {
-                let after = close + 1;
+                let mut after = close + 1;
+                if quoted && after < end && closer(bytes[after]) {
+                    after = after.max(self.syntax[after].mate);
+                }
                 let boundary = |at| at == end || (at < end && separator(bytes[at]));
                 // A quote can end before an orphan closer from a preceding whitespace token.
                 let orphan = |at| quoted && end == bytes.len() && at == self.trailing_closers;
@@ -414,7 +594,16 @@ fn starts_code_assignment(prefix: &str) -> bool {
         && lhs.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
 }
 
+fn valid_code_target(target: &str) -> bool {
+    file_line(target).is_some_and(|(path, _)| !path.contains("::"))
+}
+
 fn code_link(word: &str) -> Option<&str> {
+    let (target, _) = code_target(word)?;
+    valid_code_target(target).then_some(target)
+}
+
+fn code_target(word: &str) -> Option<(&str, Option<usize>)> {
     let word = word.trim_end_matches(['.', ',', ';', '!', '*', '~']);
     let target = word.trim_end_matches([')', ']', '}']);
     let closing = &word[target.len()..];
@@ -424,6 +613,7 @@ fn code_link(word: &str) -> Option<&str> {
     // Only an opener paired with a closer after the line number can be wrapper syntax.
     let mut before = prefix.bytes().enumerate().rev();
     let mut start = None;
+    let mut outer = None;
     for close in closing.bytes() {
         let open = match close {
             b')' => b'(',
@@ -438,14 +628,14 @@ fn code_link(word: &str) -> Option<&str> {
             } else if byte == open {
                 if depth == 0 {
                     start.get_or_insert(i + 1);
+                    outer = Some(i);
                     break;
                 }
                 depth -= 1;
             }
         }
     }
-    let target = &target[start.unwrap_or(0)..];
-    file_line(target).is_some_and(|(path, _)| !path.contains("::")).then_some(target)
+    Some((&target[start.unwrap_or(0)..], outer))
 }
 
 pub(super) fn link_at(text: &str, byte: usize) -> Option<&str> {
@@ -792,6 +982,12 @@ pub(super) const CODE_LINK_CASES: &[(&str, &[(&str, &str, usize)])] = {
         ("[a.rs:1,'x.rs',b.rs:2]", ROOT_PAIR),
         (r#""a.rs",b.rs:2"#, &[B]),
         (r#"a.rs:1,"n:1""#, &[A]),
+        ("['a.rs:1,'n:2']:42", &[("a.rs:1,'n:2", "a.rs:1,'n", 2)]),
+        ("['a.rs:1,('b.rs:2')]:42", &[("'a.rs:1", "'a.rs", 1), B]),
+        ("['a.rs:1,('b.rs:2','c.rs:3')]:42", &[("'a.rs:1", "'a.rs", 1), B, ("c.rs:3", "c.rs", 3)]),
+        ("['a.rs:1,('b.rs:2']:42", &[("a.rs:1,('b.rs:2", "a.rs:1,('b.rs", 2)]),
+        ("['a.rs:1,('n:2')]:42", &[("a.rs:1,('n:2", "a.rs:1,('n", 2)]),
+        ("['a.rs:1],'n:2'", &[("'a.rs:1", "'a.rs", 1)]),
     ]
 };
 
@@ -915,6 +1111,45 @@ mod tests {
                     check(&format!("{open}+2{sep}a.rs:1{sep}-2{close}:42"), &[("a.rs:1", "a.rs", 1)]);
                     let path = format!("+1{sep}2.rs");
                     check(&format!("{path}:7"), &[(&format!("{path}:7"), &path, 7)]);
+
+                    let left_path = format!("{quote}a.rs");
+                    let left = format!("{left_path}:1");
+                    let recovered = [(&*left, &*left_path, 1), ("b.rs:2", "b.rs", 2)];
+                    let filename = |prefix: &str, right: &str| format!("a.rs:1{sep}{prefix}{quote}{right}");
+                    let unwrapped = filename("", "n");
+                    let label = format!("{unwrapped}:2");
+                    check(&format!("{quote}{label}{quote}"), &[(&label, &unwrapped, 2)]);
+                    for postfix in ["", ":42"] {
+                        let check_wrapped = |body: &str, expected: &[(&str, &str, usize)]| {
+                            check(&format!("{open}{left}{sep}{body}{close}{postfix}"), expected);
+                            check(&format!("{{{open}{left}{sep}{body}{close}}}{postfix}"), expected);
+                        };
+                        check_wrapped(&format!("{quote}n:2{quote}"), &[(&label, &unwrapped, 2)]);
+                        check_wrapped(&format!("{quote}b.rs:2{quote}"), &recovered);
+                        for (prefix, tail) in [
+                            ("(", ")"), ("[", "]"), ("{", "}"), ("((", "))"),
+                            ("f(", ")"), ("x=(", ")"), ("x=[", "]"), ("x={", "}"),
+                            ("(", "):9"),
+                        ] {
+                            check_wrapped(&format!("{prefix}{quote}b.rs:2{quote}{tail}"), &recovered);
+                            let path = filename(prefix, "n");
+                            check_wrapped(&format!("{prefix}{quote}n:2{quote}{tail}"),
+                                &[(&format!("{path}:2"), &path, 2)]);
+                        }
+                        check_wrapped(&format!("(x{sep}{quote}b.rs:2{quote})"), &recovered);
+                        check_wrapped(&format!("({quote}b.rs:2{quote}{sep}{quote}c.rs:3{quote})"),
+                            &[recovered[0], recovered[1], ("c.rs:3", "c.rs", 3)]);
+                        for prefix in ["(", "[", "{"] {
+                            for right in ["b.rs", "n"] {
+                                let path = filename(prefix, right);
+                                let body = format!("{prefix}{quote}{right}:2{quote}");
+                                let label = format!("{path}:2");
+                                check_wrapped(&body, &[(&label, &path, 2)]);
+                                check(&format!("{open}{open}{left}{sep}{body}{close}{close}{postfix}"),
+                                    &[(&label, &path, 2)]);
+                            }
+                        }
+                    }
                 }
             }
         }
