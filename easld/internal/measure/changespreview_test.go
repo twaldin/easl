@@ -45,6 +45,27 @@ func changesRead(t *testing.T, root string, props map[string]any, offset, limit 
 	return got
 }
 
+func TestChangesPreviewDeletionOnlyHunkJumpsToNewBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		header string
+		body   string
+		want   []int
+	}{
+		{"@@ -4 +3,0 @@", "-removed\n", []int{3}},
+		{"@@ -7,2 +6,0 @@", "-removed\n-last line at EOF\n\\ No newline at end of file\n", []int{6, 6}},
+	} {
+		t.Run(tc.header, func(t *testing.T) {
+			window := changesWindow{offset: 5, limit: 3}
+			patch := "diff --git a/a.go b/a.go\nindex 1111111..2222222 100644\n--- a/a.go\n+++ b/a.go\n" + tc.header + "\n" + tc.body
+			window.add([]byte(patch))
+			got := window.view.Targets
+			if len(got) != 1 || got[0].Path != "a.go" || got[0].FirstRow != 0 || !slices.Equal(got[0].LineNumbers, tc.want) {
+				t.Fatalf("deletion targets = %+v, want a.go:%v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestChangesPreviewWorktreeAndPaths(t *testing.T) {
 	root := changesRepo(t)
 	if got := changesRead(t, root, nil, 99, 400); got.TotalLines != 0 || got.Offset != 0 || got.Lines == nil || len(got.Lines) != 0 || got.Truncated {

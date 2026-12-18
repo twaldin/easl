@@ -396,7 +396,7 @@ func (p *changesPatch) advance(raw []byte) int {
 		right, _, _ := bytes.Cut(rest, []byte{' '})
 		_, p.oldLeft = changesHunkRange(old, '-')
 		p.next, p.newLeft = changesHunkRange(right, '+')
-		p.end = p.next + p.newLeft - 1
+		p.end = p.next + max(0, p.newLeft-1)
 	}
 	return 0
 }

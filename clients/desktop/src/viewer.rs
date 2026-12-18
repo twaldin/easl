@@ -3139,8 +3139,14 @@ impl Viewer {
             }
             Act::Cut(text, target) => {
                 cx.stop_propagation();
+                let board = self.board_tabs.active_key().cloned();
                 Self::cut(window, cx, text, move |viewer, lost, _, _| {
-                    viewer.answering.paste(target, lost.map(Pasted::exact))
+                    viewer.board_tabs.settle_cut(
+                        &mut viewer.answering,
+                        board.as_ref(),
+                        target,
+                        lost.map(Pasted::exact),
+                    )
                 });
                 cx.notify();
                 return;

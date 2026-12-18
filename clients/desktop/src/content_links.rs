@@ -1,5 +1,5 @@
 use super::{CanvasHit, Tool, Viewer, center, xy};
-use easl_desktop::{EditAction, Frame, Kind};
+use easl_desktop::{BoardObject, CodeRef, EditAction, Frame, Kind};
 use gpui::{Context, Pixels, Point, Window};
 use std::borrow::Cow;
 
@@ -28,26 +28,51 @@ pub(super) fn file_line(target: &str) -> Option<(&str, usize)> {
 }
 
 /// Links in plain terminal or note text. Leave sentence punctuation and enclosing markup out.
-pub(super) fn links(text: &str) -> impl Iterator<Item = &str> {
-    text.split(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | '`'))
-        .filter_map(|word| {
+pub(super) fn links(text: &str, code: bool) -> impl Iterator<Item = &str> {
+    text.split(move |c: char| c.is_whitespace()
+        || matches!(c, '<' | '>' | '"' | '\'' | '`')
+        || code && matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | '='))
+        .filter_map(move |word| {
+            if !word.contains(':') {
+                return None;
+            }
             let word = word.trim_start_matches(['(', '[', '{', '*', '~']);
             let mut target = word.trim_end_matches(['.', ',', ';', '!', '*', '~']);
-            for (open, close) in [('(', ')'), ('[', ']'), ('{', '}')] {
-                while target.ends_with(close)
-                    && target.bytes().filter(|&b| b == close as u8).count()
-                        > target.bytes().filter(|&b| b == open as u8).count()
-                {
+            if target.ends_with([')', ']', '}']) {
+                let mut excess = [0i32; 3];
+                for byte in target.bytes() {
+                    match byte {
+                        b'(' => excess[0] -= 1,
+                        b')' => excess[0] += 1,
+                        b'[' => excess[1] -= 1,
+                        b']' => excess[1] += 1,
+                        b'{' => excess[2] -= 1,
+                        b'}' => excess[2] += 1,
+                        _ => {}
+                    }
+                }
+                while let Some(index) = match target.as_bytes().last() {
+                    Some(b')') => Some(0),
+                    Some(b']') => Some(1),
+                    Some(b'}') => Some(2),
+                    _ => None,
+                } {
+                    if excess[index] <= 0 {
+                        break;
+                    }
+                    excess[index] -= 1;
                     target = &target[..target.len() - 1];
                 }
             }
             target = target.trim_end_matches(['.', ',', ';', '!', ':']);
-            (web(target) || file_line(target).is_some()).then_some(target)
+            ((!code && web(target))
+                || file_line(target).is_some_and(|(path, _)| !code || !path.contains("::")))
+                .then_some(target)
         })
 }
 
 pub(super) fn link_at(text: &str, byte: usize) -> Option<&str> {
-    links(text).find(|target| {
+    links(text, false).find(|target| {
         let start = target.as_ptr() as usize - text.as_ptr() as usize;
         (start..start + target.len()).contains(&byte)
     })
@@ -80,6 +105,24 @@ fn normalized(path: &str) -> Vec<&str> {
         }
     }
     parts
+}
+
+enum Origin<'a> {
+    Directory(Option<&'a str>),
+    Note(&'a str),
+}
+
+fn note_destination<'a>(
+    note: Option<&'a BoardObject>,
+    path: &'a str,
+    board_root: &str,
+) -> (Cow<'a, str>, Option<&'a CodeRef>) {
+    if let Some(reference) = note.and_then(|note| note.note_ref.as_ref()) {
+        return (path.into(), Some(reference));
+    }
+    let root = note.and_then(|note| note.file_root.as_deref()).filter(|root| !root.is_empty());
+    let root = root.map_or(Cow::Borrowed(board_root), |root| resolved(root, board_root));
+    (resolved(path, &root), None)
 }
 
 impl Viewer {
@@ -116,10 +159,30 @@ impl Viewer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.follow_content_link(target, Origin::Directory(root), window, cx);
+    }
+
+    pub(super) fn open_note_content_link(
+        &mut self,
+        source: &str,
+        target: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.follow_content_link(target, Origin::Note(source), window, cx);
+    }
+
+    fn follow_content_link(
+        &mut self,
+        target: &str,
+        origin: Origin<'_>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if web(target) {
             cx.open_url(target);
         } else if let Some((path, line)) = file_line(target) {
-            self.open_code_at(path, line, root, window, cx);
+            self.jump_code(path, line, origin, window, cx);
         }
     }
 
@@ -131,13 +194,30 @@ impl Viewer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.jump_code(path, line, Origin::Directory(root), window, cx);
+    }
+
+    fn jump_code(
+        &mut self,
+        path: &str,
+        line: usize,
+        origin: Origin<'_>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(scene) = self.edit_scene() else {
             return;
         };
-        let root = root.filter(|root| !root.is_empty()).unwrap_or(&scene.root);
-        let destination = resolved(path, root);
-        let wanted = normalized(&destination);
+        let (destination, reference) = match origin {
+            Origin::Directory(root) => {
+                let root = root.filter(|root| !root.is_empty()).unwrap_or(&scene.root);
+                (resolved(path, root), None)
+            }
+            Origin::Note(id) => note_destination(scene.object(id), path, &scene.root),
+        };
+        let wanted = reference.is_none().then(|| normalized(&destination));
         let existing = scene.on_board().find_map(|object| {
+            let wanted = wanted.as_ref()?;
             if object.kind != Kind::Code || !object.live_code_source || object.archived() {
                 return None;
             }
@@ -145,7 +225,7 @@ impl Viewer {
                 object.title(),
                 object.file_root.as_deref().unwrap_or(&scene.root),
             );
-            if normalized(&file) != wanted {
+            if &normalized(&file) != wanted {
                 return None;
             }
             Some((object.id.clone(), object.drawable_frame()?))
@@ -158,6 +238,7 @@ impl Viewer {
             self.keyboard.focus(window, cx);
         } else if !self.edits.busy() {
             let path = destination.into_owned();
+            let reference = reference.cloned();
             let viewport = self.viewport(window);
             let [x, y] = self.camera.world(center(viewport));
             let frame = Frame {
@@ -169,7 +250,7 @@ impl Viewer {
             self.leave_tile(window, cx);
             let edit = self
                 .edits
-                .author(epoch, EditAction::CreateCode { frame, path, line });
+                .author(epoch, EditAction::CreateCode { frame, path, line, reference });
             self.send_edit(edit);
         }
         cx.notify();
@@ -184,7 +265,7 @@ mod tests {
     fn targets_exclude_wrappers_and_keep_url_parentheses_and_column() {
         let text = "(src/tile.rs:32:9) [https://example.org/Foo_(bar)]. `bad.rs:0`";
         assert_eq!(
-            links(text).collect::<Vec<_>>(),
+            links(text, false).collect::<Vec<_>>(),
             ["src/tile.rs:32:9", "https://example.org/Foo_(bar)"]
         );
         assert_eq!(
@@ -192,6 +273,45 @@ mod tests {
             Some(("src/tile.rs", 32))
         );
         assert_eq!(link_at(text, 0), None);
+    }
+
+    #[test]
+    fn hit_tests_a_24000_cell_token_in_under_four_ms() {
+        const LINK: &str = "https://example.org/Foo_(bar)";
+        let text = format!("{LINK}{}", ")".repeat(24_000 - LINK.len()));
+        let fastest = (0..5)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                let hit = link_at(std::hint::black_box(&text), 8);
+                let elapsed = start.elapsed();
+                assert_eq!(hit, Some(LINK));
+                elapsed
+            })
+            .min()
+            .unwrap();
+        assert!(fastest < std::time::Duration::from_millis(4), "{fastest:?}");
+    }
+
+    #[test]
+    fn note_paths_follow_the_note_worktree_or_ref() {
+        let note = |props| -> BoardObject {
+            serde_json::from_str(&serde_json::json!({
+                "id": "obj_note", "type": "note", "rev": 1, "z": 0,
+                "frame": {"x": 0, "y": 0, "w": 300, "h": 200},
+                "props": props,
+            }).to_string()).unwrap()
+        };
+        let rooted = note(serde_json::json!({"markdown": "src/lib.rs:3", "root": "../review"}));
+        let (path, reference) = note_destination(Some(&rooted), "src/lib.rs", "/repo/board");
+        assert_eq!(normalized(&path), normalized("/repo/review/src/lib.rs"));
+        assert!(reference.is_none());
+
+        let pinned = note(serde_json::json!({
+            "markdown": "src/lib.rs:3", "root": "../review", "ref": "feature", "refSha": "abc123",
+        }));
+        let (path, reference) = note_destination(Some(&pinned), "src/lib.rs", "/repo/board");
+        assert_eq!(path, "src/lib.rs");
+        assert_eq!(reference, Some(&CodeRef { name: "feature".into(), sha: Some("abc123".into()) }));
     }
 
     #[test]

@@ -154,18 +154,28 @@ func CodeExcerpt(props map[string]any, root string) (Excerpt, error) {
 			fence.Symbol = &symbol
 		}
 	}
-	if fence.Commit == nil || *fence.Commit == "" {
-		if ref := RefOf(props); ref != "" {
-			refSha, _ := props["refSha"].(string)
-			source, err := ResolveRef(ref, refSha, root)
-			if err != nil {
-				return Excerpt{}, &Failure{"not_found", DescribeRefFailure(err, ref)}
-			}
-			fence = source.Fence(fence)
-			root = source.Root
+	var excerpt Excerpt
+	if props["range"] != nil {
+		text, err := CodeRangeText(props, root)
+		if err != nil {
+			excerpt = excerptFailure(path, fence.Commit, nil, err)
+		} else {
+			excerpt = interpretExcerpt(fence, path, text, nil, nil)
 		}
+	} else {
+		if fence.Commit == nil || *fence.Commit == "" {
+			if ref := RefOf(props); ref != "" {
+				refSha, _ := props["refSha"].(string)
+				source, err := ResolveRef(ref, refSha, root)
+				if err != nil {
+					return Excerpt{}, &Failure{"not_found", DescribeRefFailure(err, ref)}
+				}
+				fence = source.Fence(fence)
+				root = source.Root
+			}
+		}
+		excerpt = ExcerptFor(fence, root, nil, nil)
 	}
-	excerpt := ExcerptFor(fence, root, nil, nil)
 	if excerpt.Range == nil {
 		if excerpt.Status.Kind == "stale" {
 			if excerpt.Missing {
@@ -212,28 +222,14 @@ func CodeRowsSize(lines []string, fileLineCount int, caption, follow bool, maxWi
 // Reanchor is the code tile's anchor write-back (CodeTile.reanchor → Board.reanchor) done
 // server-side: the range resolved against a policy-authorized source, and its first line;
 // changed false when the tile doesn't anchor, the source is refused, empty or gone, the range
-// is stale, or nothing moved. Display reads remain intentionally broader.
+// is stale, or nothing moved.
 func Reanchor(props map[string]any, root string) (rng model.LineRange, anchor *string, changed bool) {
 	fence, ok := CodeAnchorFence(props)
 	if !ok {
 		return model.LineRange{}, nil, false
 	}
-	readRoot := root
-	if ref := RefOf(props); ref != "" {
-		refSha, _ := props["refSha"].(string)
-		source, err := ResolveRef(ref, refSha, root)
-		if err != nil {
-			return model.LineRange{}, nil, false
-		}
-		fence = source.Fence(fence)
-		readRoot = source.Root
-	}
-	areas := boardAreas(root)
-	if areaOf(areas, readRoot) == nil {
-		return model.LineRange{}, nil, false
-	}
-	text, err := readNoteFile(*fence.Path, fence.Commit, readRoot, areas)
-	if err != nil || len(SideLines(text)) == 0 {
+	text, err := CodeRangeText(props, root)
+	if err != nil || text == "" {
 		return model.LineRange{}, nil, false
 	}
 	source := NoteLines(text)

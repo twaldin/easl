@@ -311,6 +311,8 @@ impl Document {
                 } else if matches!(block.kind, NoteKind::Prose | NoteKind::Heading(_)) {
                     rich::format(block);
                     rich::bare_links(block, partial);
+                } else if block.kind == NoteKind::Code {
+                    rich::bare_links(block, partial);
                 }
             }
         }
@@ -1268,7 +1270,7 @@ fn activate_link(viewer: &mut Viewer, source: &str, target: &str, window: &mut W
     if target.starts_with("easl:") {
         viewer.open_note_link(source, target, window, cx);
     } else {
-        viewer.open_content_link(target, None, window, cx);
+        viewer.open_note_content_link(source, target, window, cx);
     }
 }
 
@@ -1701,14 +1703,23 @@ mod tests {
     }
 
     #[test]
-    fn bare_links_ignore_code_images_and_math_and_do_not_swallow_punctuation() {
+    fn bare_links_include_code_but_ignore_images_and_math() {
         let doc = Document::new(concat!(
-            r"**https://example.org/docs**, (src/main.rs:17). `src/not.rs:3` ",
-            r"![image](https://example.org/hidden) $src/math.rs:5$ \*literal*"
+            r"**https://example.org/docs**, (src/main.rs:17). `read(src/inline.rs:3)` ",
+            r"![image](https://example.org/hidden) $src/math.rs:5$ \*literal*",
+            "\n\n```text\n  [label](src/fenced.rs:42) std::io::File:2 12:30\n```\n",
         ));
         let rows = doc.wrap(1000);
-        assert_eq!(linked_text(&rows), [("https://example.org/docs", "https://example.org/docs"),
-            ("src/main.rs:17", "src/main.rs:17")]);
+        assert_eq!(linked_text(&rows), [
+            ("https://example.org/docs", "https://example.org/docs"),
+            ("src/main.rs:17", "src/main.rs:17"),
+            ("src/inline.rs:3", "src/inline.rs:3"),
+            ("src/fenced.rs:42", "src/fenced.rs:42"),
+        ]);
+        assert!(rows[0].styles.iter().any(|run| run.style & rich::CODE != 0
+            && &rows[0].text[run.at.clone()] == "read(src/inline.rs:3)"));
+        let fence = rows.iter().find(|row| row.kind == NoteKind::Code).unwrap();
+        assert_eq!(&*fence.text, "  [label](src/fenced.rs:42) std::io::File:2 12:30");
         assert!(rows[0].text.contains("*literal*"));
         assert!(linked_text(&Document::excerpt("before https://example.org/pa…").wrap(300)).is_empty());
     }

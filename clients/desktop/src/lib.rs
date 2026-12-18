@@ -21,7 +21,7 @@ pub use transport::{
 #[cfg(all(target_os = "linux", feature = "viewer"))]
 pub use transport::{LinuxProcessGroup, LinuxSshProbe, spawn_group_leader};
 pub use transport::{
-    Answer, AnswerRequests, Answered, Answers, ArrowEndpoint, BatchEdit, BoardTarget, BoardUpdate,
+    Answer, AnswerRequests, Answered, Answers, ArrowEndpoint, BatchEdit, BoardTarget, BoardUpdate, CodeRef,
     ComposerReceipt, Drawing, Edit, EditAction, EditOutcome, Follower, Host, Link, NoteText,
     OpenBoard, PromptLink, Relay, TransportError, answer_channel, decode_reply, encode_rpc,
     follow_board, read_reply, spawn_prompt,

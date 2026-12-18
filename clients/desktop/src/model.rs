@@ -96,6 +96,8 @@ pub struct BoardObject {
     #[cfg(feature = "viewer")]
     pub file_root: Option<String>,
     #[cfg(feature = "viewer")]
+    pub note_ref: Option<crate::CodeRef>,
+    #[cfg(feature = "viewer")]
     pub live_code_source: bool,
     #[cfg(feature = "viewer")]
     terminal_cwd: Option<String>,
@@ -373,7 +375,15 @@ impl<'de> Deserialize<'de> for BoardObject {
         #[cfg(feature = "viewer")]
         let code_source = (kind == Kind::Code).then(|| props.code_source()).flatten();
         #[cfg(feature = "viewer")]
-        let file_root = matches!(kind, Kind::Code | Kind::Changes).then(|| text(props.root)).flatten();
+        let file_root = matches!(kind, Kind::Code | Kind::Changes | Kind::Note)
+            .then(|| text(props.root)).flatten();
+        #[cfg(feature = "viewer")]
+        let note_ref = (kind == Kind::Note).then(|| {
+            text(props.git_ref).filter(|name| !name.is_empty()).map(|name| crate::CodeRef {
+                name,
+                sha: text(props.ref_sha),
+            })
+        }).flatten();
         #[cfg(feature = "viewer")]
         let live_code_source = code_source.is_some()
             && text(props.git_ref).is_none_or(|value| value.is_empty())
@@ -437,6 +447,8 @@ impl<'de> Deserialize<'de> for BoardObject {
             code_source,
             #[cfg(feature = "viewer")]
             file_root,
+            #[cfg(feature = "viewer")]
+            note_ref,
             #[cfg(feature = "viewer")]
             live_code_source,
             #[cfg(feature = "viewer")]

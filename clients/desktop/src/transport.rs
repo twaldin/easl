@@ -98,6 +98,12 @@ pub struct Edit {
     pub action: EditAction,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodeRef {
+    pub name: String,
+    pub sha: Option<String>,
+}
+
 #[derive(Debug, PartialEq)]
 pub enum EditAction {
     Frame {
@@ -116,6 +122,7 @@ pub enum EditAction {
         frame: Frame,
         path: String,
         line: usize,
+        reference: Option<CodeRef>,
     },
     /// A new note at `frame`, without a title if `title` is empty.
     CreateNote {
@@ -916,16 +923,16 @@ fn edit_request(
                 frame,
             },
         ),
-        EditAction::CreateCode { frame, path, line } => encode(
-            method,
-            Create {
-                replay: params,
-                opening,
-                kind: "code",
-                props: serde_json::json!({"path": path, "range": {"start": line, "end": line}}),
-                frame,
-            },
-        ),
+        EditAction::CreateCode { frame, path, line, reference } => {
+            let mut props = serde_json::json!({"path": path, "range": {"start": line, "end": line}});
+            if let Some(reference) = reference {
+                props["ref"] = serde_json::json!(reference.name);
+                if let Some(sha) = &reference.sha {
+                    props["refSha"] = serde_json::json!(sha);
+                }
+            }
+            encode(method, Create { replay: params, opening, kind: "code", props, frame })
+        }
         EditAction::CreateNote {
             frame,
             title,

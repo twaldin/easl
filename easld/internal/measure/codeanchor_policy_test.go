@@ -3,13 +3,12 @@ package measure
 import (
 	"os"
 	"path/filepath"
-	"reflect"
 	"testing"
 
 	"github.com/twaldin/easl/easld/internal/model"
 )
 
-func TestReanchorRefusesOutsideSourcesButKeepsDisplay(t *testing.T) {
+func TestCodeRangesRefuseOutsideSourcesAndSymlinks(t *testing.T) {
 	parent := t.TempDir()
 	board := filepath.Join(parent, "board")
 	if err := os.MkdirAll(board, 0o755); err != nil {
@@ -24,7 +23,7 @@ func TestReanchorRefusesOutsideSourcesButKeepsDisplay(t *testing.T) {
 	if err := os.Symlink("inside.rs", filepath.Join(board, "alias.rs")); err != nil {
 		t.Fatal(err)
 	}
-	for _, path := range []string{outside, "../outside.rs", "escape.rs"} {
+	for _, path := range []string{outside, "../outside.rs", "escape.rs", "alias.rs"} {
 		for _, authored := range []string{"", outsideMarker} {
 			props := map[string]any{"path": path, "range": model.LineRange{Start: 1, End: 1}.JSON()}
 			if authored != "" {
@@ -33,15 +32,15 @@ func TestReanchorRefusesOutsideSourcesButKeepsDisplay(t *testing.T) {
 			if r, anchor, changed := Reanchor(props, board); changed || anchor != nil || r != (model.LineRange{}) {
 				t.Errorf("refused %s authored %q produced %v %v %v", path, authored, r, anchor, changed)
 			}
-			if got, err := CodeExcerpt(props, board); err != nil || !reflect.DeepEqual(got.Lines, []string{outsideMarker}) {
-				t.Errorf("display %s = %+v, %v", path, got, err)
+			if got, err := CodeExcerpt(props, board); err == nil || got.Range != nil || len(got.Lines) != 0 {
+				t.Errorf("ranged measurement %s = %+v, %v", path, got, err)
 			}
 			if props["anchor"] != nil && props["anchor"] != authored {
 				t.Errorf("authored anchor changed in %v", props)
 			}
 		}
 	}
-	for _, path := range []string{"inside.rs", "alias.rs", filepath.Join(board, "inside.rs")} {
+	for _, path := range []string{"inside.rs", filepath.Join(board, "inside.rs")} {
 		props := map[string]any{"path": path, "range": model.LineRange{Start: 1, End: 2}.JSON(), "anchor": "inside anchor"}
 		assertReanchor(t, props, board, model.LineRange{Start: 2, End: 3}, "inside anchor")
 	}

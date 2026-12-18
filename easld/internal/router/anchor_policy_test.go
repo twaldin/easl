@@ -66,18 +66,13 @@ func TestCreateAndUpdateDoNotAnchorOutsideFiles(t *testing.T) {
 		t.Fatalf("allowed update %q", got)
 	}
 
-	code := f.result("object.create", map[string]any{
-		"type": "code",
-		"props": map[string]any{
-			"path":  outside,
-			"range": map[string]any{"start": 1.0, "end": 1.0},
-		},
-		"frame": map[string]any{"x": 0.0, "y": 500.0, "w": 200.0, "h": 100.0},
-	})
-	codeID := code["object"].(map[string]any)["id"].(string)
-	rangeStatus := f.result("object.get", map[string]any{"id": codeID})["rangeStatus"].(map[string]any)
-	if rangeStatus["state"] != "live" || rangeStatus["reason"] != nil {
-		t.Fatalf("code tile outside the board %v", rangeStatus)
+	legacy := codeTile(f, map[string]any{"path": outside})
+	f.result("object.update", map[string]any{"id": legacy, "props": map[string]any{
+		"range": map[string]any{"start": 1.0, "end": 1.0},
+	}})
+	rangeStatus := f.result("object.get", map[string]any{"id": legacy})["rangeStatus"].(map[string]any)
+	if rangeStatus["state"] != "stale" || rangeStatus["range"] != nil {
+		t.Fatalf("existing out-of-board range measured data: %v", rangeStatus)
 	}
 }
 

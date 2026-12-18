@@ -424,6 +424,11 @@ func (r *Router) create(p map[string]any, from Conn) (any, error) {
 	if err := checkProps(p); err != nil {
 		return nil, err
 	}
+	if typ == model.Code {
+		if err := measure.CheckCodeRange(context.Background(), props, b.Root()); err != nil {
+			return nil, codePreviewFailure(err)
+		}
+	}
 	if typ == model.Video {
 		if problem := measure.VideoProblem(props); problem != "" {
 			return nil, invalid("%s", problem)

@@ -4,8 +4,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io/fs"
 	"maps"
+	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/twaldin/easl/easld/internal/api"
@@ -25,12 +29,25 @@ var codePreviewGitSlots = make(chan struct{}, 2)
 // An omitted start is represented by zero.
 func ReadCodePreview(ctx context.Context, props map[string]any, boardRoot string, start, count int) (api.CodePreview, error) {
 	ctx = context.WithValue(ctx, gitSlotsKey{}, codePreviewGitSlots)
-	source, err := codePreviewSource(ctx, props, boardRoot)
+	data, truncated, err := readCodeSource(ctx, props, boardRoot, false)
 	if err != nil {
 		return api.CodePreview{}, err
 	}
+	return codePreviewWindow(props, data, truncated, start, count), nil
+}
+
+func readCodeSource(ctx context.Context, props map[string]any, boardRoot string, complete bool) ([]byte, bool, error) {
+	source, err := codePreviewSource(ctx, props, boardRoot)
+	if err != nil {
+		return nil, false, err
+	}
 	if err := ctx.Err(); err != nil {
-		return api.CodePreview{}, err
+		return nil, false, err
+	}
+	if complete && source.blob == "" {
+		if err := checkCompleteCodeSource(ctx, source); err != nil {
+			return nil, false, err
+		}
 	}
 	var data []byte
 	var truncated bool
@@ -47,12 +64,15 @@ func ReadCodePreview(ctx context.Context, props map[string]any, boardRoot string
 		}
 	}
 	if err != nil {
-		return api.CodePreview{}, err
+		return nil, false, err
 	}
 	if err := ctx.Err(); err != nil {
-		return api.CodePreview{}, err
+		return nil, false, err
 	}
-	return codePreviewWindow(props, data, truncated, start, count), nil
+	if truncated && complete {
+		return nil, false, &SourceError{Kind: "tooLarge"}
+	}
+	return data, truncated, nil
 }
 
 func codePreviewSource(ctx context.Context, props map[string]any, boardRoot string) (noteFileSource, error) {
@@ -67,7 +87,7 @@ func codePreviewSource(ctx context.Context, props map[string]any, boardRoot stri
 	}
 	reading := ReadingFor(ctx, props, boardRoot)
 	if reading.FailedRef != "" {
-		return noteFileSource{}, &SourceError{Kind: "unknownCommit"}
+		return noteFileSource{}, &SourceError{Kind: "unknownCommit", Commit: reading.FailedRef}
 	}
 	fence := Fence{Path: &path, Commit: reading.Commit()}
 	if pin != "" {
@@ -86,6 +106,58 @@ func codePreviewSource(ctx context.Context, props map[string]any, boardRoot stri
 		path = reading.Ref.URLFor(path)
 	}
 	return authorizeNoteFile(ctx, path, fence.Commit, reading.Root, areas, false)
+}
+
+// CheckCodeRange checks a ranged create before the board can measure or write it.
+func CheckCodeRange(ctx context.Context, props map[string]any, boardRoot string) error {
+	if props["range"] == nil {
+		return nil
+	}
+	source, err := codePreviewSource(ctx, props, boardRoot)
+	if err == nil {
+		err = checkCompleteCodeSource(ctx, source)
+	}
+	var failure *SourceError
+	if errors.As(err, &failure) {
+		switch failure.Kind {
+		case "noSuchFile", "unknownCommit", "notAtCommit":
+			return nil // A missing source may become available without rewriting the tile.
+		}
+	}
+	return err
+}
+
+func checkCompleteCodeSource(ctx context.Context, source noteFileSource) error {
+	var size int64
+	if source.blob == "" {
+		if RealPath(source.path) != source.path {
+			return &SourceError{Kind: "refused"}
+		}
+		info, err := os.Lstat(source.path)
+		if errors.Is(err, fs.ErrNotExist) {
+			return &SourceError{Kind: "noSuchFile"}
+		}
+		if err != nil {
+			return &SourceError{Kind: "unreadable"}
+		}
+		if !info.Mode().IsRegular() {
+			return &SourceError{Kind: "refused"}
+		}
+		size = info.Size()
+	} else {
+		out, err := RunGitContext(ctx, []string{"cat-file", "-s", source.blob}, source.path, nil, 32, sourceTimeout)
+		if err != nil {
+			return err
+		}
+		size, err = strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64)
+		if err != nil {
+			return &SourceError{Kind: "unreadable"}
+		}
+	}
+	if size > codePreviewByteLimit {
+		return &SourceError{Kind: "tooLarge"}
+	}
+	return nil
 }
 
 func codePreviewWindow(props map[string]any, data []byte, truncated bool, start, count int) api.CodePreview {

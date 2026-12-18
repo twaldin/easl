@@ -246,21 +246,33 @@ pub(super) fn bare_links(block: &mut Block, partial: bool) {
     if !block.text.contains(':') {
         return;
     }
-    let code = block.styles.iter().filter(|run| run.style & CODE != 0).map(|run| &run.at);
-    let mut code = code.peekable();
+    let text = &*block.text;
     let mut math = block.math.iter().map(|run| &run.at).peekable();
     let mut explicit = block.links.iter().map(|link| &link.label).peekable();
     let mut additions = Vec::new();
     let cutoff = partial.then(|| block.text.rfind(char::is_whitespace).unwrap_or(0));
-    for target in content_links::links(&block.text) {
-        let start = target.as_ptr() as usize - block.text.as_ptr() as usize;
-        let label = start..start + target.len();
-        if cutoff.is_some_and(|cutoff| label.end > cutoff) {
-            continue;
+    let mut recognize = |range: Range<usize>, code| {
+        for target in content_links::links(&text[range], code) {
+            let start = target.as_ptr() as usize - text.as_ptr() as usize;
+            let label = start..start + target.len();
+            if cutoff.is_some_and(|cutoff| label.end > cutoff) {
+                continue;
+            }
+            if !overlaps(&mut explicit, &label) && !overlaps(&mut math, &label) {
+                additions.push(InlineLink { label, url: Some(target.into()) });
+            }
         }
-        if !overlaps(&mut explicit, &label) && !overlaps(&mut code, &label) && !overlaps(&mut math, &label) {
-            additions.push(InlineLink { label, url: Some(target.into()) });
+    };
+    if block.kind == super::NoteKind::Code {
+        recognize(0..text.len(), true);
+    } else {
+        let mut end = 0;
+        for run in block.styles.iter().filter(|run| run.style & CODE != 0) {
+            recognize(end..run.at.start, false);
+            recognize(run.at.clone(), true);
+            end = run.at.end;
         }
+        recognize(end..text.len(), false);
     }
     if !additions.is_empty() {
         block.links.extend(additions);

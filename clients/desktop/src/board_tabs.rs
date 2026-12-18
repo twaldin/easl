@@ -1,5 +1,5 @@
 use super::{Availability, Viewer, center, connect::{self, HostKey}, note_editor::NoteEditor, short_line};
-use crate::answering::{Answering, Draft};
+use crate::answering::{Answering, Draft, PasteTarget, Pasted};
 use crate::clipboard;
 use crate::palette::{ACCENT, HIGHLIGHT, INK, MUTED, RAISED};
 use easl_desktop::{BoardTarget, Camera, Frame, Link, OpenBoard, Scene};
@@ -226,6 +226,25 @@ impl BoardTabs {
 
     pub(super) fn active_key(&self) -> Option<&BoardKey> {
         self.active.map(|index| &self.tabs[index].key)
+    }
+
+    pub(super) fn settle_cut(
+        &mut self,
+        answering: &mut Answering,
+        key: Option<&BoardKey>,
+        target: PasteTarget,
+        refused: Option<Pasted>,
+    ) -> bool {
+        if let Some(key) = key {
+            if let Some(entry) = self.parked.get_mut(key) {
+                Answering::settle_parked_cut(&mut entry.drafts, target, refused);
+                return false;
+            }
+            if self.active_key() != Some(key) {
+                return false;
+            }
+        }
+        answering.paste(target, refused)
     }
 
     pub(super) fn clamp_cameras(&mut self, anchor: [f64; 2]) {
@@ -532,7 +551,8 @@ impl Viewer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use easl_desktop::Relay;
+    use crate::answering::Act;
+    use easl_desktop::{Ask, Relay};
 
     fn key(command: &str, board: &str) -> BoardKey {
         BoardKey { link: Link::Relay(Relay::command(command).unwrap()), board: board.into() }
@@ -585,6 +605,70 @@ mod tests {
         assert!(tabs.activate(b, None, "Different host".into(), false).is_none());
         let restored = tabs.activate(a, None, "Same host".into(), false).unwrap().camera.unwrap();
         assert_eq!(SavedViewport::of(restored), SavedViewport::of(camera));
+    }
+
+    #[test]
+    fn a_cut_completed_on_another_tab_leaves_the_originating_answer_sendable() {
+        let a = key("relay a", "brd_a");
+        let b = key("relay a", "brd_b");
+        let ask = Ask {
+            board: a.board.clone(),
+            id: "obj_ask".into(),
+            rev: 1,
+            question: "What happened?".into(),
+            asker: None,
+            model: None,
+            frame: None,
+            options: vec![],
+            context: vec![],
+            expires_at: None,
+        };
+        let other = Ask { board: b.board.clone(), ..ask.clone() };
+        let asks = std::slice::from_ref(&ask);
+
+        for (refused, expected) in [(false, "AB!"), (true, "AXB!")] {
+            let mut tabs = BoardTabs::new(false);
+            let mut answering = Answering::default();
+            tabs.activate(a.clone(), None, "A".into(), false);
+            answering.install(asks, (1, 0));
+            answering.begin(&ask);
+            assert!(answering.commit_text(None, "AXB"));
+            for key in ["left", "shift-left"] {
+                let stroke = Keystroke::parse(key).unwrap();
+                answering.key(asks, &stroke, false);
+                answering.key_up(&stroke);
+            }
+            let Act::Cut(text, target) =
+                answering.key(asks, &Keystroke::parse("ctrl-x").unwrap(), false)
+            else {
+                panic!("Ctrl+X should cut the selected text");
+            };
+            answering.key(asks, &Keystroke::parse("end").unwrap(), false);
+            assert!(answering.commit_text(None, "!"));
+            assert_eq!(answering.confirm(&ask), Act::Kept);
+
+            tabs.parked.insert(a.clone(), Parked {
+                camera: None,
+                drafts: answering.take_drafts(),
+                editor: None,
+            });
+            tabs.activate(b.clone(), None, "B".into(), false);
+            answering.install(std::slice::from_ref(&other), (2, 0));
+            answering.begin(&other);
+            assert!(answering.commit_text(None, "B's answer"));
+            let lost = refused.then(|| Pasted::exact(text));
+            tabs.settle_cut(&mut answering, Some(&a), target, lost);
+            assert_eq!(answering.answer(&other).unwrap().note.as_deref(), Some("B's answer"));
+
+            drop(answering.take_drafts());
+            let parked = tabs.activate(a.clone(), None, "A".into(), false).unwrap();
+            answering.restore_drafts(parked.drafts);
+            answering.install(asks, (3, 0));
+            assert_eq!(answering.confirm(&ask), Act::Changed);
+            assert!(answering.can_send(&ask));
+            assert_eq!(answering.confirm(&ask), Act::Send(ask.id.clone()));
+            assert_eq!(answering.answer(&ask).unwrap().note.as_deref(), Some(expected));
+        }
     }
 
     #[test]

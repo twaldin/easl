@@ -47,6 +47,7 @@ pub(super) struct Terminals {
     scroll: Option<ScrollGesture>,
     pointer: Option<TerminalPointer>,
     restarting: HashMap<String, u64>,
+    viewport: Option<Frame>,
     suspended: HashMap<String, Arc<Picture>>,
     cell: f32,
 }
@@ -282,7 +283,7 @@ impl Terminals {
         }) = self.pointer.take()
             && let Some(entry) = self.attached.get(&id)
         {
-            entry.session.mouse(MouseAction::Release, button, last, modifiers);
+            entry.session.mouse(MouseAction::Release(button), last, modifiers);
         }
     }
 
@@ -408,6 +409,7 @@ impl Terminals {
 impl Viewer {
     pub(super) fn sync_terminals(&mut self, viewport: Frame, window: &Window, cx: &Context<Self>) {
         let terms = &mut self.terminals;
+        terms.viewport = Some(viewport);
         terms.retiring.retain(|(_, session)| !session.is_finished());
         let Some(board) = self
             .scene
@@ -718,7 +720,7 @@ impl Viewer {
         } else if reporting {
             let last = hit.unwrap();
             let modifiers = event.modifiers;
-            entry.session.mouse(MouseAction::Press, event.button, last, modifiers)
+            entry.session.mouse(MouseAction::Press(event.button), last, modifiers)
                 .then_some(PointerAction::Report { last, modifiers })
         } else {
             hit.map(|anchor| {
@@ -734,7 +736,10 @@ impl Viewer {
 
     pub(super) fn terminal_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) -> bool {
         let terms = &mut self.terminals;
-        let Some(pointer) = terms.pointer.as_mut() else { return false };
+        let Some(pointer) = terms.pointer.as_mut() else {
+            self.terminal_hover(event);
+            return false;
+        };
         if event.pressed_button != Some(pointer.button) {
             terms.cancel_pointer();
             return false;
@@ -745,7 +750,7 @@ impl Viewer {
             PointerAction::Report { last, modifiers } => {
                 let at = pointer.grid.clamp(position);
                 if at != *last {
-                    entry.session.mouse(MouseAction::Drag, pointer.button, at, event.modifiers);
+                    entry.session.mouse(MouseAction::Drag(pointer.button), at, event.modifiers);
                     *last = at;
                     *modifiers = event.modifiers;
                 }
@@ -756,6 +761,29 @@ impl Viewer {
             PointerAction::Link { .. } => (),
         }
         true
+    }
+
+    fn terminal_hover(&self, event: &MouseMoveEvent) {
+        let Some(typing) = self.terminals.typing() else { return };
+        if self.selection.single() != Some(typing) || self.tool != super::Tool::Select
+            || event.dragging() || event.modifiers.shift || self.space_down || self.drawer || self.drag.is_some()
+            || self.dialogs().into_iter().any(|open| open) || self.terminals.restarting.contains_key(typing)
+        {
+            return;
+        }
+        let Some(entry) = self.terminals.attached.get(typing) else { return };
+        let Some((screen, picture)) = &entry.picture else { return };
+        if screen.mouse_mode != MouseProtocolMode::AnyMotion || picture.scrollback != 0 {
+            return;
+        }
+        let position = xy(event.position);
+        if self.terminals.viewport.is_some_and(|viewport| viewport.contains(position))
+            && let Some((object, frame)) = self.terminal_object_at(position)
+            && object.id == typing
+            && let Some(at) = TerminalGrid::new(frame, self.terminals.cell, screen.size()).hit(position)
+        {
+            entry.session.mouse(MouseAction::Hover, at, event.modifiers);
+        }
     }
 
     pub(super) fn terminal_release(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -769,7 +797,7 @@ impl Viewer {
         if let Some(entry) = self.terminals.attached.get_mut(&pointer.id) {
             match &pointer.action {
                 PointerAction::Report { .. } => {
-                    entry.session.mouse(MouseAction::Release, pointer.button, pointer.grid.clamp(position), event.modifiers);
+                    entry.session.mouse(MouseAction::Release(pointer.button), pointer.grid.clamp(position), event.modifiers);
                 }
                 PointerAction::Select { .. } => {
                     if pointer.select(entry, position) { cx.notify(); }
@@ -1521,6 +1549,73 @@ mod tests {
                 viewer.menu_invoke(&Invoke(Action::NewNote), window, cx);
                 assert!(viewer.editor.is_some());
                 assert_eq!(viewer.terminals.typing(), None);
+            }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn all_motion_hover_reports_only_inside_the_selected_typing_terminal() {
+        use super::super::browser_tiles::tests::with_page;
+        use easl_desktop::Scene;
+        use serde_json::json;
+
+        with_page(|cx, handle, _| {
+            handle.update(cx, |viewer, window, cx| {
+                viewer.browsers.blur();
+                viewer.sync_terminals(viewer.viewport(window), window, cx);
+                viewer.scene = Some(Scene::from_snapshot(serde_json::from_str(&json!({
+                    "board": "brd_page", "root": "/board", "revision": 1, "opening": "o1",
+                    "objects": [
+                        {"id": "obj_term", "type": "terminal", "rev": 1, "z": 0,
+                            "frame": {"x": 0, "y": 0, "w": 160, "h": 120}, "props": {}},
+                        {"id": "obj_other", "type": "terminal", "rev": 1, "z": 1,
+                            "frame": {"x": 180, "y": 0, "w": 160, "h": 120}, "props": {}}
+                    ]
+                }).to_string()).unwrap()));
+                viewer.terminals.cell = 8.;
+                let attach = |viewer: &mut Viewer, id: &str, modes: &[u8]| {
+                    let frame = viewer.scene.as_ref().unwrap().object(id).unwrap().frame;
+                    let size = pty_size(frame, viewer.terminals.cell).unwrap();
+                    let mut parser = vt100::Parser::new(size.rows, size.cols, 0);
+                    parser.process(modes);
+                    let screen = Arc::new(VisibleScreen::new(parser.screen()));
+                    let picture = Arc::new(Picture::new(&screen, viewer.terminals.cell, 0));
+                    let (session, writes, stopped) = terminal::record_input(Arc::clone(&screen));
+                    viewer.terminals.attached.insert(id.into(), Attached {
+                        session, size, picture: Some((screen, picture)), selection: None,
+                    });
+                    (writes, stopped)
+                };
+                let (active, _active_stop) = attach(viewer, "obj_term", b"\x1b[?1003h\x1b[?1006h");
+                let (other, _other_stop) = attach(viewer, "obj_other", b"\x1b[?1003h\x1b[?1006h");
+                let motion = |x, y| MouseMoveEvent {
+                    position: point(px(x), px(y)),
+                    modifiers: Modifiers::default(),
+                    pressed_button: None,
+                };
+                let inside = motion(18., TILE_HEADER as f32 + 10.);
+
+                viewer.selection.select("obj_term");
+                viewer.move_drag(&inside, window, cx);
+                assert!(active.try_recv().is_err());
+
+                viewer.terminals.focus("obj_term".into());
+                viewer.move_drag(&inside, window, cx);
+                assert_eq!(active.try_recv().unwrap(), b"\x1b[<35;2;1M");
+                viewer.move_drag(&motion(198., TILE_HEADER as f32 + 10.), window, cx);
+                viewer.move_drag(&motion(18., 8.), window, cx);
+                assert!(other.try_recv().is_err());
+                assert!(active.try_recv().is_err());
+
+                viewer.space_down = true;
+                viewer.move_drag(&inside, window, cx);
+                assert!(active.try_recv().is_err());
+                viewer.space_down = false;
+
+                let (button_motion, _stop) = attach(viewer, "obj_term", b"\x1b[?1002h\x1b[?1006h");
+                viewer.move_drag(&inside, window, cx);
+                assert!(button_motion.try_recv().is_err());
             }).unwrap();
         });
     }

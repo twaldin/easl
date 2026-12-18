@@ -363,14 +363,14 @@ impl TerminalSession {
         }
     }
 
-    pub(crate) fn mouse(&self, action: MouseAction, button: MouseButton, at: CellPoint, modifiers: Modifiers) -> bool {
+    pub(crate) fn mouse(&self, action: MouseAction, at: CellPoint, modifiers: Modifiers) -> bool {
         let frame = self.snapshot();
         if self.stop.is_closed() || frame.status != Status::Ready
-            || (matches!(action, MouseAction::Press) && frame.scrollback != 0)
+            || (matches!(action, MouseAction::Press(_) | MouseAction::Hover) && frame.scrollback != 0)
         {
             return false;
         }
-        let Some(bytes) = mouse_report(action, button, at, modifiers, &frame.screen) else {
+        let Some(bytes) = mouse_report(action, at, modifiers, &frame.screen) else {
             return false;
         };
         self.input.try_send(bytes).is_ok()
@@ -1066,40 +1066,39 @@ pub(crate) fn paste(text: &str, bracketed: bool) -> Vec<u8> {
 
 #[derive(Clone, Copy)]
 pub(crate) enum MouseAction {
-    Press,
-    Drag,
-    Release,
+    Press(MouseButton),
+    Drag(MouseButton),
+    Release(MouseButton),
+    Hover,
 }
 
 fn mouse_report(
     action: MouseAction,
-    button: MouseButton,
     at: CellPoint,
     modifiers: Modifiers,
     screen: &VisibleScreen,
 ) -> Option<Vec<u8>> {
     use MouseAction::*;
     use MouseProtocolMode as Mode;
-    match (screen.mouse_mode, action) {
+    let (button, motion) = match (screen.mouse_mode, action) {
         (Mode::None, _)
-        | (Mode::Press, Drag | Release)
-        | (Mode::PressRelease, Drag) => return None,
-        _ => (),
-    }
+        | (Mode::Press, Drag(_) | Release(_))
+        | (Mode::PressRelease, Drag(_)) => return None,
+        (Mode::AnyMotion, Hover) => return encode_mouse(35, at, modifiers, false, screen),
+        (_, Hover) => return None,
+        (_, Press(button) | Release(button)) => (button, 0),
+        (_, Drag(button)) => (button, 32),
+    };
     let button = match button {
         MouseButton::Left => 0,
         MouseButton::Middle => 1,
         MouseButton::Right => 2,
         MouseButton::Navigate(_) => return None,
     };
-    let code = match action {
-        Press => button,
-        Drag => button + 32,
-        Release if screen.mouse_encoding != MouseProtocolEncoding::Sgr => 3,
-        Release => button,
-    };
+    let release = matches!(action, Release(_));
+    let code = if release && screen.mouse_encoding != MouseProtocolEncoding::Sgr { 3 } else { button + motion };
     let modifiers = if screen.mouse_mode == Mode::Press { Modifiers::default() } else { modifiers };
-    encode_mouse(code, at, modifiers, matches!(action, Release), screen)
+    encode_mouse(code, at, modifiers, release, screen)
 }
 
 fn encode_mouse(
@@ -1118,10 +1117,13 @@ fn encode_mouse(
             let suffix = if release { 'm' } else { 'M' };
             format!("\x1b[<{code};{x};{y}{suffix}").into_bytes()
         }
-        MouseProtocolEncoding::Default if x <= 223 && y <= 223 => {
-            vec![0x1b, b'[', b'M', code + 32, x as u8 + 32, y as u8 + 32]
+        MouseProtocolEncoding::Default => {
+            const MAX: u16 = 223;
+            if !release && (x > MAX || y > MAX) {
+                return None;
+            }
+            vec![0x1b, b'[', b'M', code + 32, x.min(MAX) as u8 + 32, y.min(MAX) as u8 + 32]
         }
-        MouseProtocolEncoding::Default => return None,
         MouseProtocolEncoding::Utf8 => format!("\x1b[M{}{}{}", (code + 32) as char,
             char::from_u32(u32::from(x) + 32).unwrap(), char::from_u32(u32::from(y) + 32).unwrap()).into_bytes(),
     })
@@ -1135,6 +1137,9 @@ fn wheel(lines: i32, row: u16, col: u16, m: Modifiers, screen: &VisibleScreen) -
             if count == 1 { event } else { event.repeat(count) }
         })
 }
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use tests::record_input;
 
 #[cfg(test)]
 mod tests {
@@ -1158,6 +1163,16 @@ mod tests {
             finished: AtomicBool::new(false),
         };
         (shared, input, writes)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn record_input(screen: Arc<VisibleScreen>) -> (TerminalSession, Receiver<Vec<u8>>, Receiver<()>) {
+        let (mut shared, input, writes) = output_fixture();
+        let snapshot = shared.shown.get_mut().unwrap();
+        snapshot.status = Status::Ready;
+        snapshot.screen = screen;
+        let (stop, stopped) = channel::bounded(1);
+        (TerminalSession { shared: Arc::new(shared), input, stop, worker: None }, writes, stopped)
     }
 
     fn output_worker(shared: &Shared, input: Sender<Vec<u8>>) -> Worker<'_> {
@@ -1467,16 +1482,31 @@ mod tests {
         parser.process(b"\x1b[?1002h\x1b[?1006h");
         let screen = VisibleScreen::new(parser.screen());
         let alt = Modifiers { alt: true, ..Modifiers::default() };
-        let report = |action, at| mouse_report(action, MouseButton::Right, at, alt, &screen).unwrap();
-        assert_eq!(report(Press, (0, 240)), b"\x1b[<10;241;1M");
-        assert_eq!(report(Drag, (2, 242)), b"\x1b[<42;243;3M");
-        assert_eq!(report(Release, (2, 242)), b"\x1b[<10;243;3m");
+        let right = MouseButton::Right;
+        let report = |action, at| mouse_report(action, at, alt, &screen).unwrap();
+        assert_eq!(report(Press(right), (0, 240)), b"\x1b[<10;241;1M");
+        assert_eq!(report(Drag(right), (2, 242)), b"\x1b[<42;243;3M");
+        assert_eq!(report(Release(right), (2, 242)), b"\x1b[<10;243;3m");
         parser.process(b"\x1b[?1002l\x1b[?1006l\x1b[?1000h");
         let screen = VisibleScreen::new(parser.screen());
-        let report = |action, at| mouse_report(action, MouseButton::Left, at, Modifiers::default(), &screen);
-        assert_eq!(report(Release, (1, 1)).as_deref(), Some(b"\x1b[M#\"\"".as_slice()));
-        assert!(report(Drag, (1, 1)).is_none());
-        assert!(report(Press, (1, 223)).is_none());
+        let left = MouseButton::Left;
+        let report = |action, at| mouse_report(action, at, Modifiers::default(), &screen);
+        assert_eq!(report(Release(left), (1, 1)).as_deref(), Some(b"\x1b[M#\"\"".as_slice()));
+        assert!(report(Drag(left), (1, 1)).is_none());
+    }
+
+    #[test]
+    fn legacy_mouse_can_release_after_moving_past_column_223() {
+        let mut parser = Parser::new(4, 240, 0);
+        parser.process(b"\x1b[?1000h");
+        let screen = VisibleScreen::new(parser.screen());
+        let left = MouseButton::Left;
+        let report = |action, col| mouse_report(action, (1, col), Modifiers::default(), &screen);
+        assert_eq!(report(MouseAction::Press(left), 222).unwrap(), b"\x1b[M \xff\"");
+        for col in 223..240 {
+            assert!(report(MouseAction::Press(left), col).is_none());
+            assert_eq!(report(MouseAction::Release(left), col).unwrap(), b"\x1b[M#\xff\"");
+        }
     }
 
     #[test]

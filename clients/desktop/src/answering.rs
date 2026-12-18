@@ -1244,6 +1244,25 @@ impl Answering {
         self.latched = false;
     }
 
+    fn waiting_draft(
+        drafts: &mut HashMap<String, Draft>,
+        target: PasteTarget,
+    ) -> Option<(&String, &mut Draft)> {
+        drafts
+            .iter_mut()
+            .find(|(_, draft)| draft.note.waiting.holds(target.id))
+    }
+
+    pub(crate) fn settle_parked_cut(
+        drafts: &mut HashMap<String, Draft>,
+        target: PasteTarget,
+        refused: Option<Pasted>,
+    ) {
+        if let Some((_, draft)) = Self::waiting_draft(drafts, target) {
+            draft.settle(target.id, refused, &mut []);
+        }
+    }
+
     /// The clipboard answered the paste `target` asked for, with `pasted`, or with nothing; or it
     /// did not take a Cut's text, `pasted`, or did. A paste's text replaces what it was asked for
     /// over in its note if the keys still type into that note in the same stretch of typing, once
@@ -1261,10 +1280,7 @@ impl Answering {
             _ => (false, None),
         };
         let composition = &mut self.composition;
-        let changed = self
-            .drafts
-            .iter_mut()
-            .find(|(_, draft)| draft.note.waiting.holds(target.id))
+        let changed = Self::waiting_draft(&mut self.drafts, target)
             .is_some_and(|(ask, draft)| {
                 // What waits for a paste into a note on its way shows nowhere.
                 let shown = target.cut || (typing && !draft.busy());
