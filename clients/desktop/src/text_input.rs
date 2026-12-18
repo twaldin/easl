@@ -456,6 +456,11 @@ impl TextInput {
 pub(crate) trait Paste {
     fn text(&self) -> &str;
 
+    /// Before filtering out characters that do not appear in `text`.
+    fn original_text(&self) -> Option<&str> {
+        None
+    }
+
     /// Whether this replaces the selection without changing its text or metadata.
     fn matches_selection(&self, taken: &str, selection: &str) -> bool {
         taken == selection
@@ -495,7 +500,7 @@ pub(crate) trait Doc: Clone {
 
     fn input_mut(&mut self) -> &mut TextInput;
 
-    /// Filters platform text before it becomes new document bytes.
+    /// Drops characters from platform text; those characters must not appear in the result.
     fn scrub_text(&self, _text: &str) -> Option<String> {
         None
     }
@@ -929,12 +934,13 @@ struct Field<'a, D: Doc> {
 }
 
 impl<D: Doc> Field<'_, D> {
-    /// Replaces `range` with `text`, which `paste` brought, if any, else step `seq`: the caret
-    /// goes after it, and nothing is selected.
+    /// Replaces `range` with `text` from `source`, brought by `paste` if any: the caret goes
+    /// after it, and nothing is selected.
     fn splice(
         &mut self,
         range: Range<usize>,
         text: &str,
+        source: &str,
         seq: u64,
         paste: Option<&D::Paste>,
         intent: EditIntent,
@@ -948,18 +954,23 @@ impl<D: Doc> Field<'_, D> {
             self.doc.input_mut().text.insert_str(at, text);
             self.doc.inserted(at, text.len(), paste);
         }
-        self.land(range, text.len(), seq, true);
+        self.land(range, text, source, seq, true);
     }
 
-    fn land(&mut self, range: Range<usize>, len: usize, seq: u64, edited: bool) -> Did {
-        let at = range.start;
-        // Replay can turn a replacement that appeared to change bytes into an identical one.
-        // Keep the same byte tags so later steps still find what that replacement put there.
+    fn land(&mut self, range: Range<usize>, text: &str, source: &str, seq: u64, edited: bool) -> Did {
+        let (at, len) = (range.start, text.len());
         if let Some(tags) = self.tags.as_deref_mut() && (!range.is_empty() || len != 0) {
-            tags.splice(
-                range,
-                (0..len as u64).map(|offset| seq << 32 | offset),
-            );
+            let tag = |offset: usize| seq << 32 | offset as u64;
+            // Keep source offsets even when replay drops markers or skips an identical replacement.
+            if source.as_ptr() == text.as_ptr() || source.len() == len {
+                tags.splice(range, (0..len).map(tag));
+            } else {
+                let mut kept = text.chars().peekable();
+                let offsets = source.char_indices().filter_map(|(at, ch)| {
+                    kept.next_if_eq(&ch).map(|_| at..at + ch.len_utf8())
+                }).flatten().take(len);
+                tags.splice(range, offsets.map(tag));
+            }
         }
         let input = self.doc.input_mut();
         if edited {
@@ -999,7 +1010,7 @@ impl<D: Doc> Field<'_, D> {
         // From the last, so that the caret ends where the first was.
         for run in runs(tags, took).into_iter().rev() {
             erased += run.len();
-            self.splice(run, "", seq, None, intent);
+            self.splice(run, "", "", seq, None, intent);
         }
         erased
     }
@@ -1024,7 +1035,7 @@ impl<D: Doc> Field<'_, D> {
                     return Did::Kept;
                 }
                 let intent = if selection.is_empty() { EditIntent::CaretErase } else { intent };
-                self.splice(range, "", seq, None, intent);
+                self.splice(range, "", "", seq, None, intent);
                 Did::Changed
             }
             Op::Type { at, text } => {
@@ -1042,13 +1053,14 @@ impl<D: Doc> Field<'_, D> {
                 self.doc.constrain_removal(intent, &mut range, &mut rest);
                 let before = &self.doc.input().text[range.clone()];
                 if rest.is_empty() && before == text {
-                    return self.land(range, text.len(), seq, false);
+                    return self.land(range, text, text, seq, false);
                 }
                 let scrubbed = self.doc.scrub_text(text);
-                if rest.is_empty() && scrubbed.as_deref() == Some(before) {
-                    return self.land(range, before.len(), seq, false);
+                if let Some(clean) = scrubbed.as_deref() && rest.is_empty() && clean == before {
+                    return self.land(range, clean, text, seq, false);
                 }
-                let text = scrubbed.as_deref().unwrap_or(text);
+                let source = text;
+                let text = scrubbed.as_deref().unwrap_or(source);
                 let less = range.len() + rest.iter().map(ExactSizeIterator::len).sum::<usize>();
                 if !self.fits(less, text.len(), whole && at.is_none()) {
                     self.settled.full = true;
@@ -1062,9 +1074,9 @@ impl<D: Doc> Field<'_, D> {
                 let text_changed = rest.is_empty() || less != text.len()
                     || !input.text[range.start..end].bytes().eq(text.bytes().chain(kept));
                 for run in rest.into_iter().rev().filter(|run| !run.is_empty()) {
-                    self.splice(run, "", seq, None, intent);
+                    self.splice(run, "", "", seq, None, intent);
                 }
-                self.splice(range, text, seq, None, intent);
+                self.splice(range, text, source, seq, None, intent);
                 let input = self.doc.input();
                 changed(text_changed || before != (input.caret, input.anchor))
             }
@@ -1084,7 +1096,7 @@ impl<D: Doc> Field<'_, D> {
                         if selection.is_empty() {
                             return Did::Kept;
                         }
-                        self.splice(selection, "", seq, None, intent);
+                        self.splice(selection, "", "", seq, None, intent);
                         return Did::Changed;
                     }
                 };
@@ -1095,15 +1107,20 @@ impl<D: Doc> Field<'_, D> {
                     self.settled.refused.push(paste.size());
                     return Did::Full;
                 }
+                let original = paste.original_text();
+                let selected = self.doc.input().selected();
+                if let Some(original) = original.filter(|&text| text == selected) {
+                    return self.land(selection, original, original, seq, false);
+                }
                 if text.is_empty() {
                     self.settled.empty = true;
                     return Did::Kept;
                 }
-                if paste.matches_selection(text, self.doc.input().selected()) {
-                    let len = selection.len();
-                    return self.land(selection, len, seq, false);
+                let source = original.unwrap_or(text);
+                if paste.matches_selection(text, selected) {
+                    return self.land(selection, text, source, seq, false);
                 }
-                self.splice(selection, text, seq, Some(paste), intent);
+                self.splice(selection, text, source, seq, Some(paste), intent);
                 Did::Changed
             }
             Op::Cut { took, taken, .. } => {
@@ -1237,14 +1254,9 @@ impl<D: Doc> Log<D> {
                 let landed = [Pin { start: false, end }; 2];
                 match came {
                     Came::Nothing | Came::TooLong(_) => pins,
-                    Came::Text(paste) if whole => {
-                        if self.lands(paste) {
-                            landed
-                        } else {
-                            pins
-                        }
-                    }
-                    // It lands, or it does not.
+                    Came::Text(paste) if whole && self.lands(paste) => landed,
+                    Came::Text(paste) if whole && paste.original_text().is_none() => pins,
+                    // Filtered-empty text can still land on an identical selection.
                     Came::Text(_) | Came::Waiting => {
                         [landed[0].meet(anchor), landed[1].meet(caret)]
                     }

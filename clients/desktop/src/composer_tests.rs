@@ -3573,6 +3573,227 @@ mod unchanged_replacements {
     }
 }
 
+mod r17_checks {
+    use super::*;
+
+    fn paste(c: &mut Composer) -> u64 {
+        let Pressed::Paste(id) = c.press(&key("ctrl-v")) else { panic!("expected paste") };
+        id
+    }
+
+    fn copy_all(c: &mut Composer) -> String {
+        c.press(&key("ctrl-a"));
+        let Pressed::Copy(text) = c.press(&key("ctrl-c")) else { panic!("expected copy") };
+        text
+    }
+
+    fn stage(c: &mut Composer, queries: &[&str]) {
+        for query in queries {
+            c.commit_text(None, query);
+            c.press(&key("enter"));
+        }
+    }
+
+    #[test]
+    fn cut_takes_the_copied_byte_when_an_identical_paste_replays_without_the_chip() {
+        for (plain, expected) in [("abcdef", "bcdef"), ("a🦀b", "🦀b")] {
+            for delayed in [false, true] {
+                let mut c = ready();
+                stage(&mut c, &["@au"]);
+                c.commit_text(None, plain);
+                let copied = copy_all(&mut c);
+                c.press(&key("home"));
+                let first = paste(&mut c);
+                if !delayed {
+                    c.paste_landed(first, Some(Pasted::new(copied.clone())));
+                }
+                c.press(&key("ctrl-a"));
+                let second = paste(&mut c);
+                c.paste_landed(second, Some(Pasted::new(copied.clone())));
+                c.press(&key("home"));
+                if delayed {
+                    c.press(&key("right"));
+                }
+                c.press(&key("shift-right"));
+                let Pressed::Cut(text, id) = c.press(&key("ctrl-x")) else { panic!("expected cut") };
+                assert_eq!(text, "a");
+                c.finish_clipboard(|w, d, keep| w.came(d, id, None, keep));
+                if delayed {
+                    c.paste_landed(first, Some(Pasted::new(copied)));
+                }
+                let (_, calls) = send_ready(&mut c);
+                assert_eq!(calls[0].params["text"], expected, "{plain}, delayed={delayed}");
+                assert!(calls[0].params.get("staged").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn edits_replay_after_paste_strips_interleaved_chips_from_utf8() {
+        for (edit, expected) in [
+            ("cut", "界 🦀"),
+            ("backspace", "界 🦀"),
+            ("delete", "界 🦀"),
+            ("type", "界 X🦀"),
+            ("commit", "界 X🦀"),
+        ] {
+            for delayed in [false, true] {
+                let mut c = ready();
+                stage(&mut c, &["@au"]);
+                c.commit_text(None, "界 ");
+                stage(&mut c, &["@src"]);
+                c.commit_text(None, "é🦀");
+                let copied = copy_all(&mut c);
+                assert_eq!(copied, "\u{fffc}界 \u{fffc}é🦀");
+                c.press(&key("home"));
+                let first = paste(&mut c);
+                if !delayed {
+                    c.paste_landed(first, Some(Pasted::new(copied.clone())));
+                }
+                c.press(&key("ctrl-a"));
+                let second = paste(&mut c);
+                c.paste_landed(second, Some(Pasted::new(copied.clone())));
+                c.press(&key("end"));
+                c.press(&key("left"));
+                match edit {
+                    "backspace" => {}
+                    "delete" => { c.press(&key("left")); }
+                    _ => { c.press(&key("shift-left")); }
+                }
+                match edit {
+                    "cut" => {
+                        let Pressed::Cut(text, id) = c.press(&key("ctrl-x")) else { panic!("expected cut") };
+                        assert_eq!(text, "é");
+                        c.finish_clipboard(|w, d, keep| w.came(d, id, None, keep));
+                    }
+                    "type" => { c.commit_text(None, "X"); }
+                    "commit" => {
+                        let start = c.text()[..c.input.selection().start].encode_utf16().count();
+                        let len = c.input.selected().encode_utf16().count();
+                        c.commit_text(Some(start..start + len), "X");
+                    }
+                    key_name => { c.press(&key(key_name)); }
+                }
+                if delayed {
+                    c.paste_landed(first, Some(Pasted::new(copied)));
+                }
+                let (_, calls) = send_ready(&mut c);
+                assert_eq!(calls[0].params["text"], expected, "{edit}, delayed={delayed}");
+                assert!(calls[0].params.get("staged").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn an_open_picker_can_accept_its_query_after_an_identical_or_empty_paste() {
+        for answer in [Some("@au"), Some(""), None] {
+            let mut c = ready();
+            c.commit_text(None, "@au");
+            c.press(&key("ctrl-a"));
+            assert!(c.picker_open());
+            let id = paste(&mut c);
+            assert!(!c.picker_open());
+            c.paste_landed(id, answer.map(|text| Pasted::new(text.into())));
+            assert!(c.picker_open(), "{answer:?}");
+            c.press(&key("enter"));
+            let (_, calls) = send_ready(&mut c);
+            assert_eq!(calls[0].params["text"], "[1]");
+            assert_eq!(calls[0].params["staged"][0]["target"]["object"], "obj_note");
+        }
+    }
+
+    #[test]
+    fn escape_dismisses_the_picker_before_during_or_after_an_unchanged_paste() {
+        for answer in [Some("@au"), Some(""), None] {
+            for escape in ["before", "during", "after"] {
+                let mut c = ready();
+                c.commit_text(None, "@au");
+                if escape == "before" {
+                    assert!(matches!(c.press(&key("escape")), Pressed::Handled));
+                }
+                c.press(&key("ctrl-a"));
+                let id = paste(&mut c);
+                if escape == "during" {
+                    assert!(matches!(c.press(&key("escape")), Pressed::Handled));
+                }
+                c.paste_landed(id, answer.map(|text| Pasted::new(text.into())));
+                if escape == "after" {
+                    assert!(matches!(c.press(&key("escape")), Pressed::Handled));
+                }
+                assert!(!c.picker_open(), "{answer:?}, Escape {escape}");
+                c.press(&key("end"));
+                c.press(&key("enter"));
+                let (_, calls) = send_ready(&mut c);
+                assert_eq!(calls[0].params["text"], "@au");
+                assert!(calls[0].params.get("staged").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn typing_after_pasting_selected_chips_continues_after_the_selection() {
+        for (queries, tail, chip_only, expected) in [
+            (&["@au"][..], "", false, "[1] next"),
+            (&["@au", "@src"][..], "", false, "[1][2] next"),
+            (&["@au"][..], " rest", false, "[1] rest next"),
+            (&["@au"][..], " rest", true, "[1] next rest"),
+        ] {
+            let mut c = ready();
+            stage(&mut c, queries);
+            c.commit_text(None, tail);
+            if chip_only {
+                c.input.select(0..3);
+            } else {
+                c.press(&key("ctrl-a"));
+            }
+            let Pressed::Copy(copied) = c.press(&key("ctrl-c")) else { panic!("expected copy") };
+            let end = copied.len();
+            let id = paste(&mut c);
+            c.paste_landed(id, Some(Pasted::new(copied)));
+            assert_eq!(c.input.selection(), end..end);
+            c.commit_text(None, " next");
+            let (_, calls) = send_ready(&mut c);
+            assert_eq!(calls[0].params["text"], expected);
+            let staged = calls[0].params["staged"].as_array().unwrap();
+            assert_eq!(staged[0]["target"]["object"], "obj_note");
+            if queries.len() == 2 {
+                assert_eq!(staged[1]["target"]["object"], "obj_code");
+            }
+        }
+    }
+
+    #[test]
+    fn empty_or_nonmatching_marker_only_paste_keeps_the_selection() {
+        for (draft, range, answer) in [
+            ("plain", 0..5, ""),
+            ("plain", 0..5, "\u{fffc}"),
+            ("plain", 1..3, "\u{fffc}\u{fffc}"),
+            ("\u{fffc}", 0..3, ""),
+            ("\u{fffc}", 0..3, "\u{fffc}\u{fffc}"),
+        ] {
+            let mut c = ready();
+            if draft == "\u{fffc}" {
+                stage(&mut c, &["@au"]);
+            } else {
+                c.commit_text(None, draft);
+            }
+            c.input.select(range.clone());
+            let id = paste(&mut c);
+            c.paste_landed(id, Some(Pasted::new(answer.into())));
+            assert_eq!(c.text(), draft);
+            assert_eq!(c.input.selection(), range, "{draft:?}, pasted {answer:?}");
+            let (_, calls) = send_ready(&mut c);
+            if draft == "\u{fffc}" {
+                assert_eq!(calls[0].params["text"], "[1]");
+                assert_eq!(calls[0].params["staged"][0]["target"]["object"], "obj_note");
+            } else {
+                assert_eq!(calls[0].params["text"], draft);
+                assert!(calls[0].params.get("staged").is_none());
+            }
+        }
+    }
+}
+
 mod r15_checks {
     use super::*;
 

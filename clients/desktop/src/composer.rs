@@ -770,11 +770,15 @@ impl Paste for Insert {
         }
     }
 
-    fn matches_selection(&self, taken: &str, selection: &str) -> bool {
+    fn original_text(&self) -> Option<&str> {
         match self {
-            Self::Text { original, .. } => taken == selection || original.as_deref() == Some(selection),
-            Self::Chip(_) => false,
+            Self::Text { original, .. } => original.as_deref(),
+            Self::Chip(_) => None,
         }
+    }
+
+    fn matches_selection(&self, taken: &str, selection: &str) -> bool {
+        matches!(self, Self::Text { .. }) && taken == selection
     }
 }
 
@@ -985,6 +989,13 @@ struct BoardMemory {
     last_terminal: Option<String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Picker {
+    Closed,
+    Open,
+    HiddenByPaste,
+}
+
 pub(super) struct Composer {
     input: TextInput,
     waiting: Waiting<Draft>,
@@ -1009,7 +1020,7 @@ pub(super) struct Composer {
     boards: HashMap<BoardScope, BoardMemory>,
     recall: Option<Rc<HistoryEntry>>,
     live: Option<Draft>,
-    picker: bool,
+    picker: Picker,
     picker_at: usize,
     matches: Vec<usize>,
     cursor: usize,
@@ -1080,7 +1091,7 @@ impl Composer {
             boards: HashMap::new(),
             recall: None,
             live: None,
-            picker: false,
+            picker: Picker::Closed,
             picker_at: 0,
             matches: Vec::new(),
             cursor: 0,
@@ -1150,9 +1161,8 @@ impl Composer {
         self.executions
     }
 
-    #[cfg(test)]
     pub(super) fn picker_open(&self) -> bool {
-        self.picker
+        self.picker == Picker::Open
     }
 
     #[cfg(test)]
@@ -1194,7 +1204,7 @@ impl Composer {
     pub(super) fn close(&mut self) {
         self.focused = false;
         self.uncompose(false);
-        self.picker = false;
+        self.picker = Picker::Closed;
         self.target_menu = false;
     }
 
@@ -1371,8 +1381,15 @@ impl Composer {
             Some(input) => !input.same_field(&self.input),
             None => heard.field_changed || restored.field_changed,
         };
-        if field_changed && (!heard.paste_kept_text || self.picker || restored.field_changed) {
-            self.sync_picker();
+        if field_changed && (!heard.paste_kept_text || self.picker != Picker::Closed || restored.field_changed) {
+            let absent = if self.picker == Picker::HiddenByPaste && !self.waiting.is_empty() {
+                Picker::HiddenByPaste
+            } else {
+                Picker::Closed
+            };
+            self.sync_picker_or(absent);
+        } else if self.picker == Picker::HiddenByPaste && self.waiting.is_empty() {
+            self.picker = Picker::Closed;
         }
         if let Some(size) = heard.refused {
             self.notice = Some(format!("Paste too large ({size}). The draft was kept."));
@@ -1411,8 +1428,8 @@ impl Composer {
                 self.uncompose(false);
                 return Pressed::Handled;
             }
-            if self.picker {
-                self.picker = false;
+            if self.picker != Picker::Closed {
+                self.picker = Picker::Closed;
                 return Pressed::Handled;
             }
             if self.target_menu {
@@ -1441,7 +1458,7 @@ impl Composer {
                 _ => {}
             }
         }
-        if self.picker && plain && !mods.platform && !mods.control && matches!(key, "up" | "down") {
+        if self.picker_open() && plain && !mods.platform && !mods.control && matches!(key, "up" | "down") {
             self.step_picker(key == "up");
             return Pressed::Handled;
         }
@@ -1452,7 +1469,7 @@ impl Composer {
             };
         }
         if key == "enter" && !mods.platform && !mods.control && !mods.alt && !mods.function {
-            if self.picker && !mods.shift && !self.matches.is_empty() {
+            if self.picker_open() && !mods.shift && !self.matches.is_empty() {
                 self.stage_cursor();
                 return Pressed::Handled;
             }
@@ -1466,7 +1483,7 @@ impl Composer {
             && !mods.control
             && self.composition.is_empty()
             && self.waiting.is_empty()
-            && !self.picker
+            && !self.picker_open()
             && self.history_nav()
         {
             if key == "up" {
@@ -1480,9 +1497,9 @@ impl Composer {
         match key {
             Some(Key::Edit(edit)) => {
                 let canceled_mark = self.composition.unmark() && matches!(edit, Edit::Erase(_));
-                let before = (self.input.caret(), self.input.selection());
+                let before = self.input.caret();
                 let erased = !canceled_mark && self.edit_draft(|waiting, draft| waiting.edit(draft, edit));
-                self.finish_edit(erased || before != (self.input.caret(), self.input.selection()));
+                self.finish_edit(erased || before != self.input.caret());
                 Pressed::Handled
             }
             Some(Key::Kept) => Pressed::Handled,
@@ -1490,8 +1507,8 @@ impl Composer {
                 self.composition.unmark();
                 let selected = !self.input.selection().is_empty();
                 let id = self.edit_draft(Waiting::paste);
-                if selected && self.picker {
-                    self.sync_picker();
+                if selected && self.picker_open() {
+                    self.sync_picker_or(Picker::HiddenByPaste);
                 }
                 Pressed::Paste(id)
             }
@@ -1539,7 +1556,7 @@ impl Composer {
             self.notice = Some("Nothing to send.".into());
             return Err(());
         }
-        self.picker = false;
+        self.picker = Picker::Closed;
         self.target_menu = false;
         let draft = self.take_draft();
         let draft = Saved {
@@ -1712,7 +1729,7 @@ impl Composer {
                                     viewer.focus_composer(window, cx);
                                 }
                                 viewer.composer.target_menu = !viewer.composer.target_menu;
-                                viewer.composer.picker = false;
+                                viewer.composer.picker = Picker::Closed;
                                 cx.notify();
                             }
                         }),
@@ -1742,7 +1759,7 @@ impl Composer {
             ))
             .when(self.focused, |field| field.child(input_handler(cx)));
         panel = panel.child(field);
-        if self.picker {
+        if self.picker_open() {
             panel = panel.child(self.picker_rows(cx));
         }
         div()
@@ -1977,7 +1994,7 @@ impl Composer {
         let did = self.edit_draft(|waiting, draft| {
             waiting.type_with_intent(draft, at, text, EditIntent::UserEdit)
         }).unwrap_or(Did::Kept);
-        let refresh_picker = did == Did::Changed || (did == Did::Selected && self.picker);
+        let refresh_picker = did == Did::Changed || (did == Did::Selected && self.picker_open());
         self.finish_edit(refresh_picker) || did.redraw()
     }
 
@@ -1985,6 +2002,8 @@ impl Composer {
         let restored = self.settle_edit();
         if field_changed || restored.field_changed {
             self.sync_picker();
+        } else if self.picker == Picker::HiddenByPaste && self.waiting.is_empty() {
+            self.picker = Picker::Closed;
         }
         field_changed || restored.redraw()
     }
@@ -2015,12 +2034,16 @@ impl Composer {
     }
 
     fn sync_picker(&mut self) {
+        self.sync_picker_or(Picker::Closed);
+    }
+
+    fn sync_picker_or(&mut self, absent: Picker) {
         let Some((at, query)) = mention_query(self.input.text(), self.input.caret()) else {
-            self.picker = false;
+            self.picker = absent;
             self.matches.clear();
             return;
         };
-        self.picker = true;
+        self.picker = Picker::Open;
         self.picker_at = at;
         self.target_menu = false;
         let mut ranked: Vec<(u8, usize, f64, f64)> = self
@@ -2055,7 +2078,7 @@ impl Composer {
             self.delete_query();
             self.remove_token(existing);
             self.settle_edit();
-            self.picker = false;
+            self.picker = Picker::Closed;
             return;
         }
         let staged = Staged {
@@ -2077,7 +2100,7 @@ impl Composer {
             waiting.insert_paste(draft, Insert::Chip(Box::new(staged)), EditIntent::PickerReplace)
         });
         self.settle_edit();
-        self.picker = false;
+        self.picker = Picker::Closed;
     }
 
     fn delete_query(&mut self) {
@@ -2588,7 +2611,7 @@ impl Composer {
         }
         self.recall = None;
         self.live = None;
-        self.picker = false;
+        self.picker = Picker::Closed;
     }
 
     pub(super) fn viewer(&self) -> &str {
@@ -2737,7 +2760,7 @@ impl Composer {
     }
 
     fn refilter(&mut self) {
-        if self.picker {
+        if self.picker_open() {
             self.sync_picker();
         }
     }
