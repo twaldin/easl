@@ -1450,7 +1450,12 @@ impl Composer {
             if same_query
                 && let Some(PastePicker { highlight: PasteHighlight::Open(Some(id)), .. }) = &picker
             {
-                self.cursor = self.matches.iter().position(|&index| self.items[index].id == *id).unwrap_or(0);
+                self.cursor = self
+                    .matches
+                    .iter()
+                    .take(PICKER_ROWS)
+                    .position(|&index| self.items[index].id == *id)
+                    .unwrap_or(0);
             }
         } else if self.picker == Picker::HiddenByPaste && settled {
             self.picker = Picker::Closed;
@@ -1828,7 +1833,7 @@ impl Composer {
             ))
             .when(self.focused, |field| field.child(input_handler(cx)));
         panel = panel.child(field);
-        if self.picker_open() {
+        if self.focused && self.picker_open() {
             panel = panel.child(self.picker_rows(cx));
         }
         div()
@@ -2139,6 +2144,11 @@ impl Composer {
     }
 
     fn sync_picker_or(&mut self, absent: Picker) {
+        if !self.focused {
+            self.picker = Picker::Closed;
+            self.matches.clear();
+            return;
+        }
         let Some((at, query)) = mention_query(self.input.text(), self.input.caret()) else {
             self.picker = absent;
             self.matches.clear();
@@ -2162,7 +2172,7 @@ impl Composer {
                 .then(a.3.total_cmp(&b.3))
         });
         self.matches = ranked.into_iter().take(50).map(|(_, index, _, _)| index).collect();
-        if self.cursor >= self.matches.len() {
+        if self.cursor >= self.matches.len().min(PICKER_ROWS) {
             self.cursor = 0;
         }
     }

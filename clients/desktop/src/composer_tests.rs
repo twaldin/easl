@@ -6,6 +6,11 @@ use gpui::Keystroke;
 use serde_json::json;
 
 const CLOCK: i64 = 1_700_000_000;
+const WORD_SELECT_RIGHT: &str = if cfg!(target_os = "macos") {
+    "alt-shift-right"
+} else {
+    "ctrl-shift-right"
+};
 
 fn item(id: &str, kind: &str, title: &str, y: f64) -> Item {
     Item {
@@ -2948,7 +2953,7 @@ fn r12_staging_a_new_mention_keeps_an_existing_authored_note() {
         let (t, sent) = send_ready(&mut c);
         deliver(&mut c, t, &sent[..1]);
         c.press(&key("up"));
-        for k in ["home", "ctrl-shift-right", "shift-right", "backspace", "end"] {
+        for k in ["home", WORD_SELECT_RIGHT, "shift-right", "backspace", "end"] {
             c.press(&key(k));
         }
         assert_eq!(c.prompt_text(), "[1]");
@@ -3050,7 +3055,7 @@ fn r13_backspacing_one_new_character_does_not_drop_an_authored_note() {
         let (t, sent) = send_ready(&mut c);
         deliver(&mut c, t, &sent[..1]);
         c.press(&key("up"));
-        for k in ["home", "ctrl-shift-right", "shift-right", "backspace", "end"] {
+        for k in ["home", WORD_SELECT_RIGHT, "shift-right", "backspace", "end"] {
             c.press(&key(k));
         }
         assert_eq!(c.prompt_text(), "[1]");
@@ -4292,5 +4297,77 @@ mod r15_checks {
             assert_eq!(calls[0].params["text"], "[1] [2] fix tail", "suffix={suffix:?}");
             assert_eq!(calls[0].params["staged"][1]["target"]["object"], "obj_code");
         }
+    }
+}
+
+mod r20_checks {
+    use super::super::PICKER_ROWS;
+    use super::*;
+
+    #[test]
+    fn delayed_paste_does_not_open_picker_after_close() {
+        let mut c = ready();
+        c.commit_text(None, "@au");
+        let Pressed::Paste(id) = c.press(&key("ctrl-v")) else {
+            panic!("expected paste");
+        };
+        c.press(&key("escape"));
+        assert!(matches!(c.press(&key("escape")), Pressed::Closed));
+
+        c.paste_landed(id, Some(Pasted::new("d".into())));
+        assert!(!c.focused());
+        assert!(!c.picker_open());
+        assert!(c.matches().is_empty());
+        assert_eq!(c.text(), "@aud");
+
+        c.open();
+        assert!(!c.picker_open());
+        c.press(&key("enter"));
+        assert_eq!(c.text(), "@aud\n");
+        assert!(c.tokens().is_empty());
+    }
+
+    #[test]
+    fn failed_send_does_not_open_picker_after_close() {
+        let mut c = ready();
+        c.commit_text(None, "@au");
+        c.press(&key("escape"));
+        let (ticket, calls) = send_ready(&mut c);
+        assert!(matches!(c.press(&key("escape")), Pressed::Closed));
+
+        c.land(ticket, calls[0].kind.clone(), Err(Fault::Unsent));
+        assert!(!c.focused());
+        assert!(!c.picker_open());
+        assert!(c.matches().is_empty());
+        assert_eq!(c.text(), "@au");
+
+        c.open();
+        assert!(!c.picker_open());
+        c.press(&key("enter"));
+        assert_eq!(c.text(), "@au\n");
+        assert!(c.tokens().is_empty());
+    }
+
+    #[test]
+    fn empty_paste_restores_highlight_only_if_the_row_is_visible() {
+        let mut c = ready();
+        c.commit_text(None, "@");
+        c.press(&key("down"));
+        assert_eq!(c.items[c.matches()[c.cursor]].id, "obj_code");
+        c.press(&key("ctrl-a"));
+        let Pressed::Paste(id) = c.press(&key("ctrl-v")) else {
+            panic!("expected paste");
+        };
+        let mut items = std::mem::take(&mut c.items);
+        items.extend((0..9).map(|i| item(&format!("obj_ahead_{i}"), "note", "Ahead", f64::from(i))));
+        c.sync_items("brd_desk", "/repo", items, None);
+
+        c.paste_landed(id, None);
+        assert!(c.picker_open());
+        assert!(c.matches()[PICKER_ROWS..].iter().any(|&i| c.items[i].id == "obj_code"));
+        assert!(c.cursor < PICKER_ROWS);
+        assert_eq!(c.items[c.matches()[c.cursor]].id, "obj_ahead_0");
+        c.press(&key("enter"));
+        assert_eq!(c.tokens()[0].object, "obj_ahead_0");
     }
 }
