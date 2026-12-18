@@ -219,6 +219,12 @@ struct Restoring {
     batch: Option<u64>,
 }
 
+impl Restoring {
+    fn can_replace_chip(&self) -> bool {
+        self.batch.is_some() && !self.saved.tokens.is_empty()
+    }
+}
+
 impl Default for Draft {
     fn default() -> Self {
         Self {
@@ -232,7 +238,7 @@ impl Default for Draft {
 }
 
 impl Draft {
-    fn prepend(&mut self, Restoring { mut saved, batch }: Restoring) {
+    fn prepend(&mut self, Restoring { mut saved, batch }: Restoring) -> bool {
         let before = self.restored.last().map_or(0, |r| r.order);
         let mut prefix = Vec::new();
         if batch.is_none() {
@@ -259,7 +265,7 @@ impl Draft {
                 }
             }
             if saved.text.is_empty() && prefix.is_empty() {
-                return;
+                return false;
             }
             let added = self.tokens.len() - prior;
             self.tokens.rotate_right(added);
@@ -326,7 +332,8 @@ impl Draft {
                 hidden_chips: Vec::new(),
             });
         }
-        self.reconcile_separators();
+        let joined = self.reconcile_separators(None);
+        joined || !saved.text.is_empty()
     }
 
     fn consume(&mut self, batch: u64) {
@@ -347,7 +354,7 @@ impl Draft {
         for token in shared {
             self.rehome_chip(token);
         }
-        self.reconcile_separators();
+        self.reconcile_separators(None);
     }
 
     fn rehome_chip(&mut self, token: Staged) {
@@ -413,7 +420,9 @@ impl Draft {
     }
 
     // Consecutive synthetic joins display as one space. Hidden chips between them can split the run.
-    fn reconcile_separators(&mut self) {
+    // A chip edit has already spliced the tagged text; only prune now, without changing other bytes.
+    fn reconcile_separators(&mut self, edit_at: Option<usize>) -> bool {
+        let mut changed = false;
         let mut end = self.anchors.len();
         while end != 0 {
             let mut first = end - 1;
@@ -422,6 +431,10 @@ impl Draft {
             }
             let start = self.anchors[first].at;
             let tail = self.anchors[end - 1].end();
+            if edit_at.is_some_and(|at| at < start || at > tail) {
+                end = first;
+                continue;
+            }
             let visible_left = start != 0;
             let visible_right = tail != self.input.len();
             let mut show = visible_left && visible_right;
@@ -447,14 +460,25 @@ impl Draft {
                 let keep = left && right && right_join.is_none_or(|next| {
                     self.restored.iter().any(|r| !r.hidden_chips.is_empty() && next < r.order && r.order <= before)
                 });
+                if let Some(edited) = edit_at {
+                    let latent = first_chip.is_some() || first_refusal.is_some();
+                    if !shown && at == edited && (!keep || !latent) {
+                        self.anchors.remove(slot);
+                    } else if keep {
+                        right_join = Some(before);
+                    }
+                    continue;
+                }
                 if keep {
                     right_join = Some(before);
                 }
                 let display = keep && std::mem::take(&mut show);
                 if shown && !display {
                     self.remove_restored_bytes(at..at + 1);
+                    changed = true;
                 } else if !shown && display {
                     self.insert_bytes(at, " ", Insertion::Anchor { after: slot + 1, before });
+                    changed = true;
                 }
                 if keep {
                     self.anchors[slot].kind = AnchorKind::Separator { shown: display };
@@ -464,6 +488,7 @@ impl Draft {
             }
             end = first;
         }
+        changed
     }
 
     fn remove_restored_bytes(&mut self, bytes: Range<usize>) {
@@ -527,7 +552,7 @@ impl Draft {
                 for slot in first..run_end {
                     let anchor = &self.anchors[slot];
                     let erase = match anchor.kind {
-                        // A chip click can hide a synthetic join without deleting its anchor.
+                        // A click leaves join layout to reconciliation after the chip is gone.
                         AnchorKind::Separator { shown: true } => {
                             intent != EditIntent::ChipRemoval && bytes.contains(&anchor.at)
                         }
@@ -556,15 +581,18 @@ impl Draft {
         }
         let prior = self.restored.len();
         self.restored.retain_mut(|restored| {
-            restored.text_edited |= intent != EditIntent::ChipRemoval;
             if intent == EditIntent::ChipRemoval && restored.bytes.is_empty() {
                 return true;
             }
             bytes.end <= restored.bytes.start || bytes.start >= restored.bytes.end
         });
+        let start = bytes.start;
         self.move_metadata_for_delete(bytes);
         if self.restored.len() != prior {
             self.drop_visible_chip_anchors();
+        }
+        if intent == EditIntent::ChipRemoval {
+            self.reconcile_separators(Some(start));
         }
     }
 
@@ -760,8 +788,9 @@ impl Doc for Draft {
         // A hidden marker stays before text typed at its collapsed position.
         let prior = self.restored.len();
         self.restored.retain_mut(|restored| {
-            restored.text_edited = true;
-            at <= restored.bytes.start || at >= restored.bytes.end
+            let span = &restored.bytes;
+            restored.text_edited |= span.start <= at && at <= span.end;
+            at <= span.start || at >= span.end
         });
         self.move_metadata_for_insert(at, len, Insertion::Typed);
         if let Some(Insert::Chip(token)) = paste {
@@ -2047,13 +2076,36 @@ impl Composer {
             return false;
         }
         let deferred = std::mem::take(&mut self.deferred);
-        self.edit_draft(|_, draft| {
-            for restoring in deferred {
-                draft.prepend(restoring);
+        let can_replace_chip = deferred.iter().any(Restoring::can_replace_chip);
+        self.apply_restorations(deferred, can_replace_chip)
+    }
+
+    fn apply_restorations(
+        &mut self,
+        restorations: impl IntoIterator<Item = Restoring>,
+        can_replace_chip: bool,
+    ) -> bool {
+        let changed = self.edit_draft(|_, draft| {
+            // A refusal can displace an existing chip without changing the final field at all.
+            let before = (can_replace_chip && !draft.tokens.is_empty()).then(|| {
+                let ids: Vec<_> = draft.tokens.iter().map(|token| token.id.clone()).collect();
+                (draft.input.clone(), ids)
+            });
+            let mut changed = false;
+            for restoring in restorations {
+                changed |= draft.prepend(restoring);
             }
+            before.map_or(changed, |(input, ids)| {
+                input.text() != draft.input.text()
+                    || input.caret() != draft.input.caret()
+                    || input.selection() != draft.input.selection()
+                    || ids.iter().ne(draft.tokens.iter().map(|token| &token.id))
+            })
         });
-        self.sync_picker();
-        true
+        if changed {
+            self.sync_picker();
+        }
+        changed
     }
 
     fn apply_saved(&mut self, saved: &Saved) {
@@ -2385,13 +2437,9 @@ impl Composer {
             // Receipts belong to whichever draft survives recall or the pending edit.
             self.deferred.push(restoring);
         } else {
-            self.prepend(restoring);
+            let can_replace_chip = restoring.can_replace_chip();
+            self.apply_restorations([restoring], can_replace_chip);
         }
-    }
-
-    fn prepend(&mut self, restoring: Restoring) {
-        self.edit_draft(|_, draft| draft.prepend(restoring));
-        self.sync_picker();
     }
 
     fn attachment_changed(&mut self) {
