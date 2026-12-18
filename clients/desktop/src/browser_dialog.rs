@@ -22,7 +22,7 @@ pub(super) struct PageDialog {
 enum PageKind {
     Alert,
     Confirm,
-    Prompt(Prompt),
+    Prompt(Box<Prompt>),
     Login(Box<Login>),
     Select(Select),
     File { multiple: bool, started: bool },
@@ -202,7 +202,7 @@ impl PageDialog {
             kind: match kind {
                 DialogKind::Alert => PageKind::Alert,
                 DialogKind::Confirm => PageKind::Confirm,
-                DialogKind::Prompt(text) => PageKind::Prompt(Prompt::new(text, session, false)),
+                DialogKind::Prompt(text) => PageKind::Prompt(Box::new(Prompt::new(text, session, false))),
                 DialogKind::Login(user) => PageKind::Login(Box::new(Login {
                     user: Prompt::new(user, session, false),
                     password: Prompt::new(String::new(), session, true),
@@ -603,7 +603,7 @@ impl Viewer {
     fn browser_prompt_paste(&mut self, session: u64, id: u64, text: Option<String>) -> bool {
         let Some(dialog) = self.browsers.dialog_mut().filter(|dialog| !dialog.submitting) else { return false };
         let prompt = match &mut dialog.kind {
-            PageKind::Prompt(prompt) => prompt,
+            PageKind::Prompt(prompt) => prompt.as_mut(),
             PageKind::Login(login) => &mut login.user,
             _ => return false,
         };

@@ -283,7 +283,7 @@ impl TerminalSession {
         let worker_state = shared.clone();
         let replies = Replies(input.clone());
         let worker = thread::Builder::new().name("easl-terminal".into()).spawn(move || {
-            let result = run(attach, size, &worker_state, writes, control_events, frames, replies, &stopped);
+            let result = run(attach, size, &worker_state, writes, (control_events, frames), replies, &stopped);
             if !stopped.is_closed() {
                 let failure = result.err().unwrap_or_else(|| "Terminal session disconnected".into());
                 worker_state.shown.lock().unwrap().status = Status::Unavailable(failure);
@@ -390,8 +390,7 @@ fn run(
     size: PtySize,
     shared: &Shared,
     writes: Receiver<Vec<u8>>,
-    controls: Receiver<()>,
-    frames: Receiver<()>,
+    (controls, frames): (Receiver<()>, Receiver<()>),
     replies: Replies,
     stop: &Receiver<()>,
 ) -> Result<(), AttachFailure> {

@@ -11,7 +11,7 @@
 use super::{
     ARROW_GAP, Frame, PARALLEL_SPACING, Target, boundary, clamp, overlap_middle, simplified,
 };
-use std::collections::{HashMap, HashSet};
+use std::{cmp::Ordering, collections::{HashMap, HashSet}};
 
 /// `AvoidMargin`: the clearance an `avoid` route keeps from the tiles it passes. A search starts
 /// and ends this far off an outline.
@@ -473,7 +473,7 @@ fn crossings(
             continue;
         }
         let may = may_cross(arrow, obstacle);
-        if may && holds_port(&rect, &excused) {
+        if may && holds_port(&rect, excused) {
             continue;
         }
         let [from, to] = arrow.objects.map(|object| object == Some(obstacle.id));
@@ -693,7 +693,7 @@ fn end_port(end: Target, heading: Heading, along: Option<f64>, other: Frame) -> 
                 2 => rect.x - by,
                 _ => f64::NAN,
             };
-            return (heading % 2 == 0).then(|| Port {
+            return heading.is_multiple_of(2).then(|| Port {
                 point: [x(ARROW_GAP), y],
                 stub: [x(MARGIN), y],
                 heading,
@@ -702,7 +702,7 @@ fn end_port(end: Target, heading: Heading, along: Option<f64>, other: Frame) -> 
         }
         Target::Outline { rect, ellipse } => (rect, ellipse),
     };
-    let horizontal = heading % 2 == 0;
+    let horizontal = heading.is_multiple_of(2);
     let sign = if heading < 2 { 1. } else { -1. };
     let (low, high, other_low, other_high) = if horizontal {
         (rect.y, rect.y + rect.h, other.y, other.y + other.h)
@@ -768,7 +768,7 @@ fn side_cost(
     if !gaps.iter().any(|&gap| gap > 0.) {
         return 0.;
     }
-    if !(gaps[heading] > 0.) {
+    if gaps[heading].partial_cmp(&0.) != Some(Ordering::Greater) {
         return if gaps[(heading + 2) % 4] > 0. {
             U_TURN
         } else {
@@ -866,7 +866,7 @@ fn base_lines(
 fn grid_lines(mut values: Vec<f64>) -> Vec<f64> {
     values.retain(|value| value.is_finite());
     values.sort_by(f64::total_cmp);
-    values.dedup_by(|value, kept| !(*value - *kept > 0.01));
+    values.dedup_by(|value, kept| *value - *kept <= 0.01);
     values
 }
 
@@ -1409,7 +1409,7 @@ impl Heap {
         let mut child = items.len() - 1;
         while child > 0 {
             let parent = (child - 1) / 2;
-            if !(priority < items[parent].1) {
+            if priority.partial_cmp(&items[parent].1) != Some(Ordering::Less) {
                 break;
             }
             items[child] = items[parent];

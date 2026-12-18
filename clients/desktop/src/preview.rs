@@ -767,7 +767,7 @@ fn decode_png(
 
 fn render_image(mut pixels: RgbaImage) -> Arc<RenderImage> {
     // GPUI's polychrome atlas takes straight-alpha BGRA, despite the buffer type's name.
-    for pixel in pixels.chunks_exact_mut(4) {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
     Arc::new(RenderImage::new([image::Frame::new(pixels)]))

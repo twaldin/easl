@@ -845,7 +845,7 @@ fn layout_network(graph: Network<'_>, direction: Direction, deadline: Deadline) 
     let lanes = graph.groups.len() + 1;
     let horizontal = direction.horizontal();
     let oriented = |[width, height]: [f32; 2]| if horizontal { [width, height] } else { [height, width] };
-    let lane = |node: &Node<'_>| node.group.map_or(lanes - 1, |group| group);
+    let lane = |node: &Node<'_>| node.group.unwrap_or(lanes - 1);
     let mut extents = vec![0f32; span];
     let mut stacked = vec![vec![0f32; lanes]; span];
     let mut sizes = Vec::with_capacity(ranks.len());
@@ -1252,8 +1252,8 @@ mod tests {
         let mut cache = Cache::default();
         let other = "flowchart LR\nA --> B";
         let across = renderer.render(other, 640, Theme::Dark).unwrap();
-        cache.insert(Entry { key, source: FLOW.into(), result: Ok(dark.clone()), bytes: dark.bytes() });
-        cache.insert(Entry { key, source: other.into(), result: Ok(across), bytes: 1024 });
+        cache.insert(Entry { key, source: FLOW.into(), result: Ok(dark.clone()), bytes: dark.bytes() }).unwrap();
+        cache.insert(Entry { key, source: other.into(), result: Ok(across), bytes: 1024 }).unwrap();
         assert_eq!(labels(&cache.get(key, FLOW).unwrap().unwrap()), ["First", "Second"]);
         assert_eq!(labels(&cache.get(key, other).unwrap().unwrap()), ["A", "B"]);
         assert!(cache.get(key, "foreign source").is_none());

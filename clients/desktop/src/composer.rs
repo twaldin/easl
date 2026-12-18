@@ -2896,24 +2896,24 @@ fn choose_targets(
     if terminals.is_empty() {
         return Vec::new();
     }
-    if let Some(id) = selected {
-        if terminals.iter().any(|item| item.id == id) {
-            return vec![id.to_owned()];
-        }
+    if let Some(id) = selected
+        && terminals.iter().any(|item| item.id == id)
+    {
+        return vec![id.to_owned()];
     }
-    if let Some(id) = last_agent {
-        if terminals.iter().any(|item| item.id == id && item.agent) {
-            return vec![id.to_owned()];
-        }
+    if let Some(id) = last_agent
+        && terminals.iter().any(|item| item.id == id && item.agent)
+    {
+        return vec![id.to_owned()];
     }
     let agents: Vec<_> = terminals.iter().filter(|item| item.agent).collect();
     if agents.len() == 1 {
         return vec![agents[0].id.clone()];
     }
-    if let Some(id) = last_terminal {
-        if terminals.iter().any(|item| item.id == id) {
-            return vec![id.to_owned()];
-        }
+    if let Some(id) = last_terminal
+        && terminals.iter().any(|item| item.id == id)
+    {
+        return vec![id.to_owned()];
     }
     if terminals.len() == 1 {
         return vec![terminals[0].id.clone()];

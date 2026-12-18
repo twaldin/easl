@@ -692,7 +692,8 @@ impl Viewer {
             .bg(rgb(RAISED))
             .border_b_1()
             .border_color(rgb(HAIRLINE));
-        let buttons: [(&str, fn() -> BrowserCommand); 3] = [
+        type Button = (&'static str, fn() -> BrowserCommand);
+        let buttons: [Button; 3] = [
             ("←", || BrowserCommand::Back),
             ("→", || BrowserCommand::Forward),
             ("↻", || BrowserCommand::Reload),

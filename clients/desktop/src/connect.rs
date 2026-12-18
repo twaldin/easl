@@ -528,7 +528,7 @@ impl Connect {
     fn tab(&mut self, back: bool) {
         let rows = self.recents.len();
         let fields = self.method.fields();
-        let order = Method::ALL
+        let mut order = Method::ALL
             .into_iter()
             .map(Focus::Method)
             .chain(fields.iter().copied().map(Focus::Field))
@@ -541,8 +541,7 @@ impl Connect {
             .unwrap_or(0);
         self.focus(
             order
-                .skip((index + if back { count - 1 } else { 1 }) % count)
-                .next()
+                .nth((index + if back { count - 1 } else { 1 }) % count)
                 .unwrap(),
         );
     }

@@ -1238,7 +1238,7 @@ fn plain<'a>(line: &'a str, blocks: &mut Blocks<'a>) -> Option<NoteLine<'a>> {
 /// The mark and length of the fence that `text` opens, if it opens one: a run of three or more
 /// backticks or tildes, and for backticks, an info string without one.
 fn fence(text: &str) -> Option<(u8, usize)> {
-    [b'`', b'~'].into_iter().find_map(|mark| {
+    b"`~".iter().copied().find_map(|mark| {
         let length = run(text, mark);
         (length >= 3 && (mark == b'~' || !text[length..].contains('`'))).then_some((mark, length))
     })

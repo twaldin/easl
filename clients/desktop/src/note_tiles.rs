@@ -175,9 +175,7 @@ impl Entry {
         let content = self.content.get_or_insert_with(|| Content::new(markdown, layout.width));
         if content.width != layout.width {
             content.width = layout.width;
-            for state in &mut content.diagrams {
-                *state = DiagramState::Source;
-            }
+            content.diagrams.fill(DiagramState::Source);
             content.reflow();
         }
         self.visible_rows = layout.count;

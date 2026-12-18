@@ -93,21 +93,15 @@ impl Source for CodeSource {
         &mut viewer.code
     }
 
-    fn read(
-        link: Link,
-        read: Read,
-        cancel: Sender<()>,
-    ) -> impl Future<Output = ResultCode> + Send + 'static {
-        async move {
-            let request = CodeRequest {
-                board: &read.board,
-                opening: &read.opening,
-                id: &read.id,
-                rev: read.rev,
-                start: read.start,
-            };
-            code_preview(&link, request, cancel.closed()).await
-        }
+    async fn read(link: Link, read: Read, cancel: Sender<()>) -> ResultCode {
+        let request = CodeRequest {
+            board: &read.board,
+            opening: &read.opening,
+            id: &read.id,
+            rev: read.rev,
+            start: read.start,
+        };
+        code_preview(&link, request, cancel.closed()).await
     }
 
     fn paint(object: &BoardObject, layout: Layout, window: &CodePreview, offset: f64) -> Div {

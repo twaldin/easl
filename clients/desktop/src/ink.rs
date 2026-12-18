@@ -312,12 +312,14 @@ fn reached(strokes: &[Placed], view: [i64; 4]) -> Vec<[i64; 2]> {
     keys
 }
 
+type VisibleLayer<I> = (usize, Vec<(I, [i64; 2])>);
+
 /// What a frame shows of the board's ink.
 pub(crate) struct Shown<I> {
     /// Each layer that shows ink: where among the board's objects it paints, and each of its
     /// tiles that shows ink, with its top left corner in display pixels from the board's on
     /// screen.
-    pub layers: Vec<(usize, Vec<(I, [i64; 2])>)>,
+    pub layers: Vec<VisibleLayer<I>>,
     /// Whether ink that shows was left to the frames after, past `FRAME_WORK`.
     pub pending: bool,
 }
@@ -577,7 +579,7 @@ fn pixels(alpha: Vec<u8>) -> Option<Vec<u8>> {
     }
     let [_, r, g, b] = OUTLINE.to_be_bytes();
     let mut pixels = [b, g, r, 0].repeat(TILE * TILE);
-    for (pixel, covered) in pixels.chunks_exact_mut(4).zip(alpha) {
+    for (pixel, covered) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(alpha) {
         pixel[3] = covered;
     }
     Some(pixels)

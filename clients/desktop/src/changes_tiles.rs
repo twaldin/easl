@@ -4,7 +4,6 @@ use crate::palette::{HAIRLINE, HIGHLIGHT, INK, MUTED, OUTLINE, PANEL, RAISED};
 use easl_desktop::{BoardObject, ChangesRequest, CodePreview, Kind, Link, changes_preview};
 use gpui::{Div, SharedString, div, prelude::*, px, rgb};
 use smol::channel::Sender;
-use std::future::Future;
 
 /// The diff's one-column marker, set apart from its text.
 const MARKER: f32 = 16.;
@@ -30,21 +29,15 @@ impl Source for ChangesSource {
         &mut viewer.changes
     }
 
-    fn read(
-        link: Link,
-        read: Read,
-        cancel: Sender<()>,
-    ) -> impl Future<Output = ResultCode> + Send + 'static {
-        async move {
-            let request = ChangesRequest {
-                board: &read.board,
-                opening: &read.opening,
-                id: &read.id,
-                rev: read.rev,
-                start: read.start,
-            };
-            changes_preview(&link, request, cancel.closed()).await
-        }
+    async fn read(link: Link, read: Read, cancel: Sender<()>) -> ResultCode {
+        let request = ChangesRequest {
+            board: &read.board,
+            opening: &read.opening,
+            id: &read.id,
+            rev: read.rev,
+            start: read.start,
+        };
+        changes_preview(&link, request, cancel.closed()).await
     }
 
     fn paint(object: &BoardObject, layout: Layout, window: &CodePreview, offset: f64) -> Div {

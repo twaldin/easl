@@ -423,10 +423,9 @@ impl Viewer {
                 .typing
                 .as_ref()
                 .is_some_and(|(active, _)| *active == id)
+                && let Some((_, stamp)) = terms.typing.take()
             {
-                if let Some((_, stamp)) = terms.typing.take() {
-                    clipboard::abandon(stamp);
-                }
+                clipboard::abandon(stamp);
             }
             terms.retiring.push((id, entry.session));
         }

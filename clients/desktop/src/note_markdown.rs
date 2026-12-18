@@ -116,19 +116,19 @@ impl Document {
         let mut open: Option<(Block, String)> = None;
         let (mut occurrences, mut requests) = (0, 0);
         for line in note_lines(markdown) {
-            if !matches!(line.mermaid, Some(MermaidLine::Source)) {
-                if let Some((mut block, source)) = open.take() {
-                    let request = if !matches!(line.mermaid, Some(MermaidLine::Close)) {
-                        Err("Unclosed Mermaid fence")
-                    } else if occurrences > MAX_FENCES || source.len() > note_mermaid::MAX_SOURCE_BYTES {
-                        Err("Mermaid diagram exceeds limits")
-                    } else {
-                        requests += 1;
-                        Ok(requests - 1)
-                    };
-                    block.fence = Some(Fence { source: Arc::from(source), request });
-                    blocks.push(block);
-                }
+            if !matches!(line.mermaid, Some(MermaidLine::Source))
+                && let Some((mut block, source)) = open.take()
+            {
+                let request = if !matches!(line.mermaid, Some(MermaidLine::Close)) {
+                    Err("Unclosed Mermaid fence")
+                } else if occurrences > MAX_FENCES || source.len() > note_mermaid::MAX_SOURCE_BYTES {
+                    Err("Mermaid diagram exceeds limits")
+                } else {
+                    requests += 1;
+                    Ok(requests - 1)
+                };
+                block.fence = Some(Fence { source: Arc::from(source), request });
+                blocks.push(block);
             }
             if blocks.len() == row_limit {
                 truncated = true;
