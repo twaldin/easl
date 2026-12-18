@@ -151,6 +151,7 @@ struct Draft {
     input: TextInput,
     tokens: Vec<Staged>,
     restored: Vec<Restored>,
+    displaced: Vec<Displaced>,
 }
 
 #[derive(Clone, Debug)]
@@ -161,6 +162,13 @@ struct Restored {
     trailing_separator: bool,
     // A deduplicated chip still belongs at this byte offset if its visible copy is consumed.
     hidden_chips: Vec<(usize, String)>,
+}
+
+#[derive(Clone, Debug)]
+struct Displaced {
+    at: usize,
+    id: String,
+    fragment: &'static str,
 }
 
 struct Restoring {
@@ -174,6 +182,7 @@ impl Default for Draft {
             input: TextInput::new(String::new(), LINES),
             tokens: Vec::new(),
             restored: Vec::new(),
+            displaced: Vec::new(),
         }
     }
 }
@@ -207,14 +216,28 @@ impl Draft {
                         owner.hidden_chips.insert(slot, (offset, token.id.clone()));
                         marker
                     } else {
-                        let with_space = chip_range(text, at);
+                        let mut bytes = chip_range(text, at);
+                        // A separator on the other side of a hidden chip must stay there.
                         if self.restored.iter().any(|r| {
-                            with_space.start < r.bytes.end && r.bytes.start < with_space.end
+                            bytes.start < r.bytes.end && r.bytes.start < bytes.end
+                        }) || self.displaced.iter().any(|chip| {
+                            (bytes.start < at && chip.at == at)
+                                || (bytes.end > marker.end && chip.at == marker.end)
                         }) {
-                            marker
-                        } else {
-                            with_space
+                            bytes = marker;
                         }
+                        let fragment = match &text[bytes.clone()] {
+                            " \u{FFFC}" => " \u{FFFC}",
+                            "\u{FFFC} " => "\u{FFFC} ",
+                            _ => "\u{FFFC}",
+                        };
+                        let slot = self.displaced.partition_point(|chip| chip.at <= bytes.start);
+                        self.displaced.insert(slot, Displaced {
+                            at: bytes.start,
+                            id: token.id.clone(),
+                            fragment,
+                        });
+                        bytes
                     };
                     self.tokens.remove(index);
                     self.remove_restored_bytes(bytes);
@@ -228,6 +251,9 @@ impl Draft {
         let len = saved.text.len();
         self.input.replace_preserving_view(0..0, &saved.text);
         self.tokens.splice(..0, saved.tokens);
+        for chip in &mut self.displaced {
+            chip.at += len;
+        }
         for restored in &mut self.restored {
             // A chip returned before a whole restoration leaves no trailing space after Retry.
             let separator = usize::from(batch.is_none() && prior != 0 && restored.bytes == (0..prior));
@@ -256,9 +282,11 @@ impl Draft {
         let text = self.input.text();
         let first = marks_in(&text[..bytes.start]);
         let count = marks_in(&text[bytes.clone()]);
-        let restored = &self.restored;
         let shared: Vec<_> = self.tokens.drain(first..first + count)
-            .filter(|token| restored.iter().any(|r| r.hidden_chips.iter().any(|(_, id)| *id == token.id)))
+            .filter(|token| {
+                self.displaced.iter().any(|chip| chip.id == token.id)
+                    || self.restored.iter().any(|r| r.hidden_chips.iter().any(|(_, id)| *id == token.id))
+            })
             .collect();
         self.remove_restored_bytes(bytes);
         for token in shared {
@@ -273,6 +301,22 @@ impl Draft {
     }
 
     fn rehome_chip(&mut self, token: Staged) {
+        if let Some(slot) = self.displaced.iter().position(|chip| chip.id == token.id) {
+            let Displaced { at, fragment, .. } = self.displaced.remove(slot);
+            let len = fragment.len();
+            for chip in &mut self.displaced[slot..] {
+                chip.at += len;
+            }
+            for restored in &mut self.restored {
+                if restored.bytes.start >= at && restored.bytes.end > at {
+                    restored.bytes.start += len;
+                    restored.bytes.end += len;
+                }
+            }
+            self.tokens.insert(marks_in(&self.input.text()[..at]), token);
+            self.input.replace_preserving_view(at..at, fragment);
+            return;
+        }
         // Restorations are kept in reverse draft order, including empty ones.
         let (index, slot) = self.restored.iter().enumerate().rev().find_map(|(index, restored)| {
             restored.hidden_chips.iter().position(|(_, id)| *id == token.id).map(|slot| (index, slot))
@@ -289,6 +333,11 @@ impl Draft {
             restored.bytes.start += len;
             restored.bytes.end += len;
         }
+        for chip in &mut self.displaced {
+            if chip.at >= at {
+                chip.at += len;
+            }
+        }
         self.tokens.insert(marks_in(&self.input.text()[..at]), token);
         self.input.replace_preserving_view(at..at, "\u{FFFC}");
     }
@@ -296,6 +345,9 @@ impl Draft {
     fn remove_restored_bytes(&mut self, bytes: Range<usize>) {
         self.input.replace_preserving_view(bytes.clone(), "");
         let shift = |at: usize| at - at.saturating_sub(bytes.start).min(bytes.len());
+        for chip in &mut self.displaced {
+            chip.at = shift(chip.at);
+        }
         for restored in &mut self.restored {
             let start = restored.bytes.start;
             let new_start = shift(start);
@@ -313,7 +365,29 @@ impl Draft {
             let text = self.input.text();
             let first = marks_in(&text[..bytes.start]);
             let removed = self.tokens.len() - marks_in(text);
-            self.tokens.drain(first..first + removed);
+            if removed != 0 {
+                let erased = &self.tokens[first..first + removed];
+                self.displaced.retain(|chip| !erased.iter().any(|token| token.id == chip.id));
+                for restored in &mut self.restored {
+                    restored.hidden_chips.retain(|(_, id)| !erased.iter().any(|token| token.id == *id));
+                }
+                self.tokens.drain(first..first + removed);
+            }
+        }
+        if !self.displaced.is_empty() {
+            let whole_span = (bytes.start == 0 || self.restored.iter().any(|r| r.bytes.end == bytes.start))
+                && (bytes.start == self.input.len() || self.restored.iter().any(|r| r.bytes.start == bytes.end));
+            self.displaced.retain_mut(|chip| {
+                if bytes.start < chip.at && chip.at < bytes.end
+                    || whole_span && (chip.at == bytes.start || chip.at == bytes.end)
+                {
+                    return false;
+                }
+                if bytes.end <= chip.at {
+                    chip.at -= bytes.len();
+                }
+                true
+            });
         }
         self.restored.retain_mut(|restored| {
             restored.text_edited = true;
@@ -359,6 +433,12 @@ impl Doc for Draft {
     }
 
     fn inserted(&mut self, at: usize, len: usize, paste: Option<&Insert>) {
+        // A hidden marker stays before text typed at its collapsed position.
+        for chip in &mut self.displaced {
+            if at < chip.at {
+                chip.at += len;
+            }
+        }
         self.restored.retain_mut(|restored| {
             restored.text_edited = true;
             if at <= restored.bytes.start {
@@ -482,6 +562,7 @@ pub(super) struct Composer {
     composition: Composition,
     tokens: Vec<Staged>,
     restored: Vec<Restored>,
+    displaced: Vec<Displaced>,
     focused: bool,
     board: BoardScope,
     root: String,
@@ -553,6 +634,7 @@ impl Composer {
             composition: Composition::default(),
             tokens: Vec::new(),
             restored: Vec::new(),
+            displaced: Vec::new(),
             focused: false,
             board: BoardScope::default(),
             root: String::new(),
@@ -1114,6 +1196,7 @@ impl Composer {
         let lineage = ledger.id;
         if std::mem::take(&mut ledger.restored) {
             if let Some(live) = &mut self.live {
+                self.deferred.retain(|restoring| restoring.batch != Some(lineage));
                 live.consume(lineage);
             } else {
                 self.edit_draft(|_, draft| draft.consume(lineage));
@@ -1470,6 +1553,7 @@ impl Composer {
             input: std::mem::replace(&mut self.input, TextInput::new(String::new(), LINES)),
             tokens: std::mem::take(&mut self.tokens),
             restored: std::mem::take(&mut self.restored),
+            displaced: std::mem::take(&mut self.displaced),
         }
     }
 
@@ -1477,6 +1561,7 @@ impl Composer {
         self.input = draft.input;
         self.tokens = draft.tokens;
         self.restored = draft.restored;
+        self.displaced = draft.displaced;
     }
 
     fn sync_picker(&mut self) {
@@ -1598,6 +1683,7 @@ impl Composer {
         let draft = self.live.take().unwrap_or_default();
         self.put_draft(draft);
         self.recall = None;
+        self.flush_restorations();
     }
 
     fn settle_edit(&mut self) -> bool {
@@ -1609,19 +1695,31 @@ impl Composer {
         }) {
             self.recall = None;
             self.live = None;
+        } else if self.recall.is_some() {
+            return false;
+        }
+        self.flush_restorations()
+    }
+
+    fn flush_restorations(&mut self) -> bool {
+        if self.deferred.is_empty() {
+            return false;
         }
         let deferred = std::mem::take(&mut self.deferred);
-        let changed = !deferred.is_empty();
-        for restoring in deferred {
-            self.merge_live(restoring);
-        }
-        changed
+        self.edit_draft(|_, draft| {
+            for restoring in deferred {
+                draft.prepend(restoring);
+            }
+        });
+        self.sync_picker();
+        true
     }
 
     fn apply_saved(&mut self, saved: &Saved) {
         self.input.set(saved.text.clone());
         self.tokens.clone_from(&saved.tokens);
         self.restored.clear();
+        self.displaced.clear();
     }
 
     fn primary_history(&self) -> &[Rc<HistoryEntry>] {
@@ -1941,20 +2039,17 @@ impl Composer {
     fn restore(&mut self, restoring: Restoring) {
         if restoring.saved.board != self.board {
             self.boards.entry(restoring.saved.board.clone()).or_default().draft.prepend(restoring);
-        } else if !self.waiting.is_empty() || !self.composition.is_empty() {
+        } else if self.recall.is_some() || !self.waiting.is_empty() || !self.composition.is_empty() {
+            // Receipts belong to whichever draft survives recall or the pending edit.
             self.deferred.push(restoring);
         } else {
-            self.merge_live(restoring);
+            self.prepend(restoring);
         }
     }
 
-    fn merge_live(&mut self, restoring: Restoring) {
-        if let Some(live) = &mut self.live {
-            live.prepend(restoring);
-        } else {
-            self.edit_draft(|_, draft| draft.prepend(restoring));
-            self.sync_picker();
-        }
+    fn prepend(&mut self, restoring: Restoring) {
+        self.edit_draft(|_, draft| draft.prepend(restoring));
+        self.sync_picker();
     }
 
     fn attachment_changed(&mut self) {

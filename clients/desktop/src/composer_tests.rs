@@ -1707,3 +1707,228 @@ fn r6_retry_moves_shared_chips_back_to_the_earlier_refusal() {
         assert!(c.tokens().iter().map(|chip| &chip.id).eq(&ids));
     }
 }
+
+#[test]
+fn r7_retry_keeps_a_shared_chip_in_the_users_edited_draft() {
+    let mut c = ready();
+    c.set_targets(&["obj_omp", "obj_shell"]);
+    c.commit_text(None, "first @au");
+    c.press(&key("enter"));
+    let chip = c.tokens()[0].id.clone();
+    let (ticket, calls) = send_ready(&mut c);
+    c.land(ticket, calls[0].kind.clone(), Ok(json!({"delivery":"typed"})));
+    c.land(ticket, calls[1].kind.clone(), Err(Fault::Lost));
+    let h = host("desk");
+    c.park(ticket, h.clone(), 1);
+    c.press(&key("up"));
+    c.commit_text(None, " next");
+    assert_eq!(c.prompt_text(), "first [1] next");
+
+    let (ticket, checks) = c.take_resume(&h, 2).unwrap();
+    c.land(ticket, checks[0].kind.clone(), Ok(json!({"delivery":"not-delivered"})));
+    let (ticket, epoch) = c.retry().unwrap();
+    let calls = c.land(ticket, epoch[0].kind.clone(), Ok(json!({"promptEpoch":"ok"})));
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].params["target"], "obj_shell");
+    assert_eq!(calls[0].params["text"], "first [1]");
+    deliver(&mut c, ticket, &calls);
+    assert_eq!(c.prompt_text(), "first [1] next");
+    assert_eq!(c.tokens()[0].id, chip);
+}
+
+#[test]
+fn r7_editing_recall_keeps_a_returned_chip_in_either_receipt_order() {
+    for early in [false, true] {
+        let mut c = ready();
+        c.commit_text(None, "@au");
+        c.press(&key("enter"));
+        let (ticket, calls) = send_ready(&mut c);
+        let ids = [chip_id(&calls[0])];
+        deliver(&mut c, ticket, &calls);
+        c.commit_text(None, "plain");
+        let (ticket, calls) = send_ready(&mut c);
+        deliver(&mut c, ticket, &calls);
+        c.press(&key("up"));
+        let viewer = c.viewer().to_owned();
+        if early {
+            assert!(c.apply_receipt("composer.returned", &viewer, "obj_omp", &ids));
+        }
+        let Pressed::Paste(id) = c.press(&key("ctrl-v")) else { panic!("paste") };
+        c.compose(None, "文", None);
+        if !early {
+            assert!(c.apply_receipt("composer.returned", &viewer, "obj_omp", &ids));
+        }
+        c.paste_landed(id, Some(Pasted::new(" edited".into())));
+        c.press(&key("escape"));
+        let (ticket, calls) = send_ready(&mut c);
+        assert_eq!(calls[0].params["text"], "[1] plain edited", "early={early}");
+        assert_eq!(calls[0].params["staged"].as_array().unwrap().len(), 1);
+        assert_eq!(calls[0].params["staged"][0]["target"]["object"], "obj_note");
+        deliver(&mut c, ticket, &calls);
+        assert!(!c.apply_receipt("composer.returned", &viewer, "obj_omp", &ids));
+        assert!(c.tokens().is_empty());
+    }
+}
+
+#[test]
+fn r7_displaced_adjacent_chips_follow_draft_edits_or_go_with_deleted_text() {
+    for replace_span in [false, true] {
+        let mut c = ready();
+        c.set_targets(&["obj_omp", "obj_shell"]);
+        c.commit_text(None, "élan @au");
+        c.press(&key("enter"));
+        c.commit_text(None, "@src");
+        c.press(&key("enter"));
+        c.commit_text(None, "  tail");
+        let chips = c.tokens().to_vec();
+        let h = host("desk");
+        let (ticket, calls) = send_ready(&mut c);
+        c.land(ticket, calls[0].kind.clone(), Ok(json!({"delivery":"typed"})));
+        c.land(ticket, calls[1].kind.clone(), Err(Fault::Lost));
+        c.park(ticket, h.clone(), 1);
+        c.press(&key("up"));
+        c.commit_text(None, " draft");
+        assert_eq!(c.text(), "élan \u{FFFC}\u{FFFC}  tail draft");
+
+        let (ticket, checks) = c.take_resume(&h, 2).unwrap();
+        c.land(ticket, checks[0].kind.clone(), Ok(json!({"delivery":"not-delivered"})));
+        let start = c.text().rfind("élan").unwrap();
+        if replace_span {
+            c.input.select(start..c.text().len());
+            c.commit_text(None, "replacement");
+        } else {
+            c.input.select(start..start + "é".len());
+            c.commit_text(None, "世界");
+        }
+        c.clear_status();
+        let (ticket, probe) = c.retry().unwrap();
+        let calls = c.land(ticket, probe[0].kind.clone(), Ok(json!({"promptEpoch":"ok"})));
+        assert_eq!(calls[0].params["target"], "obj_shell");
+        assert_eq!(calls[0].params["text"], "élan [1][2]  tail");
+        deliver(&mut c, ticket, &calls);
+        if replace_span {
+            assert_eq!(c.text(), "replacement");
+            assert!(c.tokens().is_empty());
+        } else {
+            assert_eq!(c.text(), "世界lan \u{FFFC}\u{FFFC}  tail draft");
+            assert_eq!(c.tokens(), chips);
+        }
+    }
+}
+
+#[test]
+fn r7_typing_and_paste_promote_recall_with_one_copy_of_a_returned_chip() {
+    for during_paste in [None, Some(false), Some(true)] {
+        let mut c = ready();
+        c.commit_text(None, "@au");
+        c.press(&key("enter"));
+        let chip = c.tokens()[0].clone();
+        let (ticket, calls) = send_ready(&mut c);
+        let ids = [chip_id(&calls[0])];
+        deliver(&mut c, ticket, &calls);
+        if during_paste.is_none() {
+            c.commit_text(None, "plain");
+            let (ticket, calls) = send_ready(&mut c);
+            deliver(&mut c, ticket, &calls);
+        }
+        c.press(&key("up"));
+        let viewer = c.viewer().to_owned();
+        if during_paste != Some(true) {
+            assert!(c.apply_receipt("composer.returned", &viewer, "obj_omp", &ids));
+        }
+        if let Some(during_paste) = during_paste {
+            let Pressed::Paste(id) = c.press(&key("ctrl-v")) else { panic!("paste") };
+            if during_paste {
+                assert!(c.apply_receipt("composer.returned", &viewer, "obj_omp", &ids));
+            }
+            assert!(c.paste_landed(id, Some(Pasted::new(" edited".into()))));
+        } else {
+            c.commit_text(None, " edited");
+        }
+        let expected = if during_paste.is_some() { "[1] edited" } else { "[1] plain edited" };
+        assert_eq!(c.prompt_text(), expected);
+        assert_eq!(c.tokens(), &[chip]);
+    }
+}
+
+#[test]
+fn r7_late_refusal_survives_recall_edit_before_or_during_input() {
+    for (edit, early) in [("typing", true), ("paste", true), ("paste", false), ("ime", true), ("ime", false)] {
+        let mut c = ready();
+        c.set_targets(&["obj_omp", "obj_shell"]);
+        c.commit_text(None, "first @au");
+        c.press(&key("enter"));
+        let chip = c.tokens()[0].clone();
+        let h = host("desk");
+        let (ticket, calls) = send_ready(&mut c);
+        c.land(ticket, calls[0].kind.clone(), Ok(json!({"delivery":"typed"})));
+        c.land(ticket, calls[1].kind.clone(), Err(Fault::Lost));
+        c.park(ticket, h.clone(), 1);
+        c.press(&key("up"));
+
+        let (ticket, checks) = c.take_resume(&h, 2).unwrap();
+        let refuse = |c: &mut Composer| {
+            c.land(ticket, checks[0].kind.clone(), Ok(json!({"delivery":"not-delivered"})));
+        };
+        if early {
+            refuse(&mut c);
+        }
+        match edit {
+            "paste" => {
+                let Pressed::Paste(id) = c.press(&key("ctrl-v")) else { panic!("paste") };
+                if !early {
+                    refuse(&mut c);
+                }
+                assert!(c.paste_landed(id, Some(Pasted::new(" edited".into()))));
+            }
+            "ime" => {
+                c.compose(None, "編", None);
+                if !early {
+                    refuse(&mut c);
+                }
+                c.commit_text(None, " edited");
+            }
+            _ => {
+                c.commit_text(None, " edited");
+            }
+        }
+        assert_eq!(c.prompt_text(), "first [1] first edited", "{edit}, early={early}");
+        assert_eq!(c.tokens(), std::slice::from_ref(&chip));
+        let (ticket, probe) = c.retry().unwrap();
+        let calls = c.land(ticket, probe[0].kind.clone(), Ok(json!({"promptEpoch":"ok"})));
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].params["target"], "obj_shell");
+        assert_eq!(calls[0].params["text"], "first [1]");
+        deliver(&mut c, ticket, &calls);
+        assert_eq!(c.prompt_text(), "first [1] edited");
+        assert_eq!(c.tokens(), &[chip]);
+    }
+}
+
+#[test]
+fn r7_retry_during_recall_consumes_only_its_waiting_refusal() {
+    let mut c = ready();
+    c.commit_text(None, "@au");
+    c.press(&key("enter"));
+    let (ticket, calls) = send_ready(&mut c);
+    let ids = [chip_id(&calls[0])];
+    deliver(&mut c, ticket, &calls);
+    c.set_targets(&["obj_omp", "obj_shell"]);
+    c.commit_text(None, "first");
+    let (ticket, calls) = send_ready(&mut c);
+    c.land(ticket, calls[0].kind.clone(), Ok(json!({"delivery":"typed"})));
+    c.press(&key("up"));
+    let viewer = c.viewer().to_owned();
+    assert!(c.apply_receipt("composer.returned", &viewer, "obj_omp", &ids));
+    c.land(ticket, calls[1].kind.clone(), Err(Fault::Unsent));
+
+    let (ticket, probe) = c.retry().unwrap();
+    let calls = c.land(ticket, probe[0].kind.clone(), Ok(json!({"promptEpoch":"ok"})));
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].params["target"], "obj_shell");
+    assert_eq!(calls[0].params["text"], "first");
+    deliver(&mut c, ticket, &calls);
+    c.commit_text(None, " edited");
+    assert_eq!(c.prompt_text(), "[1] first edited");
+    assert_eq!(c.tokens()[0].object, "obj_note");
+}
