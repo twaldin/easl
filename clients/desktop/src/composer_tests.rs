@@ -2527,3 +2527,199 @@ fn r10_edits_at_hidden_join_only_erase_it_when_crossed() {
         assert_eq!(next[0].params["text"], expected, "{edit:?}");
     }
 }
+
+#[test]
+fn r11_click_one_authored_chip_does_not_discard_another() {
+    for (refuse_first, trailing) in [
+        (false, " "),
+        (true, " "),
+        (false, ""),
+        (true, ""),
+    ] {
+        let mut c = ready();
+        c.set_targets(&["obj_omp", "obj_shell"]);
+        c.commit_text(None, "@au");
+        c.press(&key("enter"));
+        let (t, calls) = send_ready(&mut c);
+        deliver(&mut c, t, &calls[..1]);
+        c.press(&key("up"));
+        c.commit_text(None, "@src");
+        c.press(&key("enter"));
+        if !trailing.is_empty() {
+            c.commit_text(None, trailing);
+        }
+        assert_eq!(c.tokens()[1].object, "obj_code");
+        if refuse_first {
+            c.land(t, calls[1].kind.clone(), Err(Fault::Unsent));
+            c.assert_metadata_invariants();
+        }
+        assert_eq!(c.tokens()[1].object, "obj_code");
+        c.remove_mention(1);
+        c.assert_metadata_invariants();
+        if !refuse_first {
+            c.land(t, calls[1].kind.clone(), Err(Fault::Unsent));
+            c.assert_metadata_invariants();
+        }
+        let (t, resend) = r9_retry(&mut c, &["obj_shell"]);
+        assert_eq!(resend[0].params["text"], "[1]");
+        deliver(&mut c, t, &resend);
+        c.assert_metadata_invariants();
+        assert_eq!(c.prompt_text(), "[1]", "refuse_first={refuse_first}, trailing={trailing:?}");
+        let (_, next) = send_ready(&mut c);
+        assert_eq!(next[0].params["staged"][0]["target"]["object"], "obj_note");
+    }
+}
+
+#[test]
+fn r11_click_one_authored_chip_during_waiting_paste_keeps_another() {
+    for pasted in [None, Some(" hi")] {
+        let mut c = ready();
+        c.set_targets(&["obj_omp", "obj_shell"]);
+        c.commit_text(None, "@au");
+        c.press(&key("enter"));
+        let (t, calls) = send_ready(&mut c);
+        deliver(&mut c, t, &calls[..1]);
+        c.press(&key("up"));
+        c.commit_text(None, "@src");
+        c.press(&key("enter"));
+        c.commit_text(None, " ");
+        c.land(t, calls[1].kind.clone(), Err(Fault::Unsent));
+        c.assert_metadata_invariants();
+        let Pressed::Paste(id) = c.press(&key("ctrl-v")) else { panic!("paste") };
+        c.remove_mention(1);
+        c.assert_metadata_invariants();
+        c.paste_landed(id, pasted.map(|s| Pasted::new(s.into())));
+        c.assert_metadata_invariants();
+        let (t, resend) = r9_retry(&mut c, &["obj_shell"]);
+        assert_eq!(resend[0].params["text"], "[1]");
+        deliver(&mut c, t, &resend);
+        c.assert_metadata_invariants();
+        let (_, next) = send_ready(&mut c);
+        assert_eq!(next[0].params["staged"][0]["target"]["object"], "obj_note", "pasted={pasted:?}");
+    }
+}
+
+#[test]
+fn r11_replacing_whole_suffix_including_space_drops_its_authored_chip() {
+    for (refuse_first, replacement) in [
+        (true, Some(" replacement")),
+        (true, None),
+        (false, Some("replacement")),
+    ] {
+        let mut c = ready();
+        c.set_targets(&["obj_omp", "obj_shell"]);
+        c.commit_text(None, "left @au");
+        c.press(&key("enter"));
+        c.commit_text(None, " right");
+        let (t, calls) = send_ready(&mut c);
+        deliver(&mut c, t, &calls[..1]);
+        c.press(&key("up"));
+        c.commit_text(None, " @src");
+        c.press(&key("enter"));
+        if refuse_first {
+            c.land(t, calls[1].kind.clone(), Err(Fault::Unsent));
+            c.assert_metadata_invariants();
+            assert_eq!(c.prompt_text(), "left [1] right left right [2]");
+            let start = c.text().rfind(" left").unwrap();
+            c.input.select(start..c.text().len());
+        } else {
+            c.input.select(0..c.text().len());
+        }
+        match replacement {
+            Some(text) => {
+                c.commit_text(None, text);
+            }
+            None => {
+                c.press(&key("backspace"));
+            }
+        }
+        c.assert_metadata_invariants();
+        if !refuse_first {
+            c.land(t, calls[1].kind.clone(), Err(Fault::Unsent));
+            c.assert_metadata_invariants();
+        }
+        let (t, resend) = r9_retry(&mut c, &["obj_shell"]);
+        assert_eq!(resend[0].params["text"], "left [1] right");
+        deliver(&mut c, t, &resend);
+        c.assert_metadata_invariants();
+        match replacement {
+            Some(_) => {
+                let (_, next) = send_ready(&mut c);
+                assert_eq!(
+                    next[0].params["text"].as_str().unwrap().trim(),
+                    "replacement",
+                    "refuse_first={refuse_first}, staged={}",
+                    next[0].params["staged"]
+                );
+                assert!(next[0].params.get("staged").is_none());
+            }
+            None => {
+                assert_eq!(c.prompt_text(), "");
+                assert!(c.tokens().is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn r11_partial_selection_including_join_keeps_authored_chip() {
+    for partial in [" left right", " left "] {
+        let mut c = ready();
+        c.set_targets(&["obj_omp", "obj_shell"]);
+        c.commit_text(None, "left @au");
+        c.press(&key("enter"));
+        c.commit_text(None, " right");
+        let (t, calls) = send_ready(&mut c);
+        deliver(&mut c, t, &calls[..1]);
+        c.press(&key("up"));
+        c.commit_text(None, " @src");
+        c.press(&key("enter"));
+        c.land(t, calls[1].kind.clone(), Err(Fault::Unsent));
+        assert_eq!(c.prompt_text(), "left [1] right left right [2]");
+        let start = c.text().rfind(" left").unwrap();
+        c.input.select(start..start + partial.len());
+        c.commit_text(None, " new ");
+        c.assert_metadata_invariants();
+        let (t, resend) = r9_retry(&mut c, &["obj_shell"]);
+        assert_eq!(resend[0].params["text"], "left [1] right");
+        deliver(&mut c, t, &resend);
+        c.assert_metadata_invariants();
+        let (_, next) = send_ready(&mut c);
+        let staged: Vec<_> = next[0].params["staged"]
+            .as_array()
+            .expect("staged mentions")
+            .iter()
+            .map(|m| m["target"]["object"].as_str().unwrap())
+            .collect();
+        assert_eq!(staged, vec!["obj_note", "obj_code"], "partial={partial:?}");
+    }
+}
+
+#[test]
+fn r11_replacing_whole_suffix_including_join_keeps_receipt_returned_chip() {
+    let mut c = ready();
+    c.set_targets(&["obj_omp", "obj_shell"]);
+    c.commit_text(None, "left @au");
+    c.press(&key("enter"));
+    c.commit_text(None, " right");
+    let (t, calls) = send_ready(&mut c);
+    let note_id = chip_id(&calls[0]);
+    deliver(&mut c, t, &calls[..1]);
+    c.press(&key("up"));
+    c.commit_text(None, " @src");
+    c.press(&key("enter"));
+    c.land(t, calls[1].kind.clone(), Err(Fault::Unsent));
+    r9_return(&mut c, "obj_omp", &note_id);
+    let start = c.text().rfind(" left").unwrap();
+    c.input.select(start..c.text().len());
+    c.commit_text(None, " replacement");
+    c.assert_metadata_invariants();
+    let (t, resend) = r9_retry(&mut c, &["obj_shell"]);
+    assert_eq!(resend[0].params["text"], "left [1] right");
+    deliver(&mut c, t, &resend);
+    c.assert_metadata_invariants();
+    let (_, next) = send_ready(&mut c);
+    let staged = next[0].params["staged"].as_array().expect("receipt note stays staged");
+    assert_eq!(staged.len(), 1);
+    assert_eq!(staged[0]["target"]["object"], "obj_note");
+}

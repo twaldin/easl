@@ -154,6 +154,8 @@ struct Draft {
     returned: HashSet<String>,
     restored: Vec<Restored>,
     anchors: Vec<Anchor>,
+    // Chip IDs targeted by identity-specific × removal while waiting clipboard ops replay.
+    chip_removals: Rc<RefCell<HashSet<String>>>,
 }
 
 #[derive(Clone, Debug)]
@@ -226,6 +228,7 @@ impl Default for Draft {
             returned: HashSet::new(),
             restored: Vec::new(),
             anchors: Vec::new(),
+            chip_removals: Rc::default(),
         }
     }
 }
@@ -493,12 +496,14 @@ impl Draft {
     }
 
     fn remove_metadata(&mut self, bytes: Range<usize>) {
+        let mut chip_removal = false;
         if !self.tokens.is_empty() {
             let text = self.input.text();
             let first = marks_in(&text[..bytes.start]);
             let removed = self.tokens.len() - marks_in(text);
             if removed != 0 {
                 let erased = &self.tokens[first..first + removed];
+                chip_removal = removed == 1 && self.chip_removals.borrow().contains(&erased[0].id);
                 for token in erased {
                     self.returned.remove(&token.id);
                 }
@@ -510,12 +515,8 @@ impl Draft {
             }
         }
         if !self.anchors.is_empty() {
-            let joined = |left, right| left == right || left + 1 == right
-                && self.anchors.iter().any(|a| a.at == left && a.end() == right);
-            // A whole authored span can contain visible chips without owning receipt chips.
-            let whole_span = !self.anchors.iter().any(|a| a.end() > a.at && bytes.contains(&a.at))
-                && (bytes.start == 0 || self.restored.iter().any(|r| joined(r.bytes.end, bytes.start)))
-                && (bytes.start == self.input.len() || self.restored.iter().any(|r| joined(bytes.end, r.bytes.start)));
+            let old_len = self.input.len() + bytes.len();
+            let mut keep = vec![true; self.anchors.len()];
             let mut run_end = self.anchors.len();
             while run_end != 0 {
                 let mut first = run_end - 1;
@@ -525,7 +526,7 @@ impl Draft {
                 let erased_join = self.anchors[first..run_end].iter().any(|anchor| {
                     bytes.contains(&anchor.at) && anchor.end() > anchor.at
                 });
-                for slot in (first..run_end).rev() {
+                for slot in first..run_end {
                     let anchor = &self.anchors[slot];
                     let erase = match anchor.kind {
                         AnchorKind::Separator { shown: true } => bytes.contains(&anchor.at),
@@ -534,15 +535,24 @@ impl Draft {
                             erased_join || bytes.start < anchor.at && anchor.at < bytes.end
                         }
                         AnchorKind::Chip { ref id, .. } => {
-                            whole_span && (bytes.start..=bytes.end).contains(&anchor.at) && !self.returned.contains(id)
+                            // Identity-specific × removal only deletes its targeted chip; replacing
+                            // a whole authored span discards its hidden authored chips even when the
+                            // selection also includes an adjacent visible join separator.
+                            !chip_removal
+                                && !self.returned.contains(id)
+                                && self.authored_span_covered(slot, anchor.at, old_len, &bytes)
                         }
                     };
-                    if erase {
-                        self.anchors.remove(slot);
-                    }
+                    keep[slot] = !erase;
                 }
                 run_end = first;
             }
+            let mut index = 0;
+            self.anchors.retain(|_| {
+                let retained = keep[index];
+                index += 1;
+                retained
+            });
         }
         let prior = self.restored.len();
         self.restored.retain_mut(|restored| {
@@ -553,6 +563,30 @@ impl Draft {
         if self.restored.len() != prior {
             self.drop_visible_chip_anchors();
         }
+    }
+
+    fn authored_span_covered(&self, slot: usize, at: usize, old_len: usize, bytes: &Range<usize>) -> bool {
+        let sep_left = self.anchors[..slot].iter().rev()
+            .find(|a| matches!(a.kind, AnchorKind::Separator { .. }))
+            .map_or(0, Anchor::end);
+        let restored_left = self.restored.iter()
+            .filter(|r| r.bytes.end <= at)
+            .map(|r| r.bytes.end)
+            .max()
+            .unwrap_or(0);
+        let span_start = sep_left.max(restored_left);
+
+        let sep_right = self.anchors[slot + 1..].iter()
+            .find(|a| matches!(a.kind, AnchorKind::Separator { .. }))
+            .map_or(old_len, |a| a.at);
+        let restored_right = self.restored.iter()
+            .filter(|r| r.bytes.start >= at)
+            .map(|r| r.bytes.start)
+            .min()
+            .unwrap_or(old_len);
+        let span_end = sep_right.min(restored_right);
+
+        span_start < span_end && bytes.start <= span_start && span_end <= bytes.end
     }
 
     #[cfg(test)]
@@ -787,6 +821,7 @@ pub(super) struct Composer {
     returned: HashSet<String>,
     restored: Vec<Restored>,
     anchors: Vec<Anchor>,
+    chip_removals: Rc<RefCell<HashSet<String>>>,
     focused: bool,
     board: BoardScope,
     root: String,
@@ -860,6 +895,7 @@ impl Composer {
             returned: HashSet::new(),
             restored: Vec::new(),
             anchors: Vec::new(),
+            chip_removals: Rc::default(),
             focused: false,
             board: BoardScope::default(),
             root: String::new(),
@@ -1778,6 +1814,9 @@ impl Composer {
     fn edit_draft<R>(&mut self, edit: impl FnOnce(&mut Waiting<Draft>, &mut Draft) -> R) -> R {
         let mut draft = self.take_draft();
         let result = edit(&mut self.waiting, &mut draft);
+        if self.waiting.is_empty() {
+            draft.chip_removals.borrow_mut().clear();
+        }
         self.put_draft(draft);
         result
     }
@@ -1789,6 +1828,7 @@ impl Composer {
             returned: std::mem::take(&mut self.returned),
             restored: std::mem::take(&mut self.restored),
             anchors: std::mem::take(&mut self.anchors),
+            chip_removals: std::mem::take(&mut self.chip_removals),
         }
     }
 
@@ -1798,6 +1838,7 @@ impl Composer {
         self.returned = draft.returned;
         self.restored = draft.restored;
         self.anchors = draft.anchors;
+        self.chip_removals = draft.chip_removals;
     }
 
     fn sync_picker(&mut self) {
@@ -1876,9 +1917,13 @@ impl Composer {
     }
 
     fn remove_token(&mut self, index: usize) {
-        if let Some(at) = mark_offset(self.input.text(), index) {
+        if let (Some(at), Some(token)) = (mark_offset(self.input.text(), index), self.tokens.get(index)) {
             let bytes = chip_range(self.input.text(), at);
-            self.edit_draft(|waiting, draft| waiting.type_text(draft, Some(Kept::new(bytes)), ""));
+            let id = token.id.clone();
+            self.edit_draft(|waiting, draft| {
+                draft.chip_removals.borrow_mut().insert(id);
+                waiting.type_text(draft, Some(Kept::new(bytes)), "")
+            });
         }
     }
 
@@ -1957,6 +2002,7 @@ impl Composer {
         self.returned.clear();
         self.restored.clear();
         self.anchors.clear();
+        self.chip_removals = Rc::default();
     }
 
     fn primary_history(&self) -> &[Rc<HistoryEntry>] {
