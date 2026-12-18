@@ -242,11 +242,8 @@ impl TextInput {
         snap_range(&self.text, &utf16_bytes(&self.text, range))
     }
 
-    /// Whether `other` has the same text, caret and selection, and keeps the same column for Up
-    /// and Down.
-    fn same(&self, other: &Self) -> bool {
-        (self.caret, self.anchor, self.goal) == (other.caret, other.anchor, other.goal)
-            && self.text == other.text
+    pub(crate) fn same_field(&self, other: &Self) -> bool {
+        (self.caret, self.anchor) == (other.caret, other.anchor) && self.text == other.text
     }
 
     /// The text changed from `at` on: what shows starts no later than its line, as the text before
@@ -1007,11 +1004,19 @@ impl<D: Doc> Field<'_, D> {
                     self.settled.full = true;
                     return Did::Full;
                 }
+                let input = self.doc.input();
+                let before = (input.caret, input.anchor);
+                let end = rest.last().map_or(range.end, |run| run.end);
+                let kept = std::iter::once(&range).chain(&rest).zip(&rest)
+                    .flat_map(|(left, right)| input.text[left.end..right.start].bytes());
+                let text_changed = less != text.len()
+                    || !input.text[range.start..end].bytes().eq(text.bytes().chain(kept));
                 for run in rest.into_iter().rev().filter(|run| !run.is_empty()) {
                     self.splice(run, "", seq, None, intent);
                 }
                 self.splice(range, text, seq, None, intent);
-                changed(less != 0 || !text.is_empty())
+                let input = self.doc.input();
+                changed(text_changed || before != (input.caret, input.anchor))
             }
             Op::Paste { came, .. } => {
                 // What its answer alone says came to nothing says so of itself ([`Step::failed`]).
@@ -1365,8 +1370,8 @@ impl<D: Doc> Log<D> {
         }
         let run = self.run(self.steps.len());
         let (was, now) = (doc.input(), run.doc.input());
-        let changed = !was.same(now)
-            || was.reversed() != now.reversed()
+        let field_changed = !was.same_field(now);
+        let changed = field_changed || was.goal != now.goal
             || !doc.same_visible_metadata(&run.doc);
         let waits = self.waits();
         for kept in keep.iter_mut() {
@@ -1382,6 +1387,7 @@ impl<D: Doc> Log<D> {
         *doc = run.doc;
         (self.tags, self.reserved) = (run.tags, run.reserved);
         Heard {
+            field_changed,
             changed,
             refused: settled.refused.pop(),
             full: settled.full,
@@ -1396,7 +1402,9 @@ impl<D: Doc> Log<D> {
 /// once nothing before it waited, unless a later step made it no matter ([`Waiting`]).
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Heard {
-    /// Its text, selection, or visible document metadata changed.
+    /// Its text, caret, or selection changed.
+    pub field_changed: bool,
+    /// Its field, vertical navigation goal, or visible document metadata changed.
     pub changed: bool,
     /// The size of a paste that the field had no room for, which landed nowhere.
     pub refused: Option<String>,

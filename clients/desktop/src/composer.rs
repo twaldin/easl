@@ -214,6 +214,24 @@ enum Insertion {
     Refusal { order: usize, slot: usize },
 }
 
+enum JoinEdit {
+    Normalize,
+    RemoveChip(usize),
+    RestoreChip(Range<usize>),
+}
+
+#[derive(Default)]
+struct DraftChange {
+    field_changed: bool,
+    chips_changed: bool,
+}
+
+impl DraftChange {
+    fn redraw(&self) -> bool {
+        self.field_changed || self.chips_changed
+    }
+}
+
 struct Restoring {
     saved: Saved,
     batch: Option<u64>,
@@ -332,7 +350,7 @@ impl Draft {
                 hidden_chips: Vec::new(),
             });
         }
-        let joined = self.reconcile_separators(None);
+        let joined = self.reconcile_separators(JoinEdit::Normalize);
         joined || !saved.text.is_empty()
     }
 
@@ -354,7 +372,7 @@ impl Draft {
         for token in shared {
             self.rehome_chip(token);
         }
-        self.reconcile_separators(None);
+        self.reconcile_separators(JoinEdit::Normalize);
     }
 
     fn rehome_chip(&mut self, token: Staged) {
@@ -364,6 +382,7 @@ impl Draft {
             };
             self.tokens.insert(marks_in(&self.input.text()[..at]), token);
             self.insert_bytes(at, fragment, Insertion::Anchor { after: slot, before });
+            self.reconcile_separators(JoinEdit::RestoreChip(at..at + fragment.len()));
             return;
         }
         // Restorations are kept in reverse draft order, including empty ones.
@@ -376,6 +395,7 @@ impl Draft {
         let order = owner.order;
         self.tokens.insert(marks_in(&self.input.text()[..at]), token);
         self.insert_bytes(at, "\u{FFFC}", Insertion::Refusal { order, slot });
+        self.reconcile_separators(JoinEdit::RestoreChip(at..at + MARK.len_utf8()));
     }
 
     fn insert_bytes(&mut self, at: usize, text: &str, insertion: Insertion) {
@@ -419,9 +439,9 @@ impl Draft {
         }
     }
 
-    // Consecutive synthetic joins display as one space. Hidden chips between them can split the run.
-    // A chip edit has already spliced the tagged text; only prune now, without changing other bytes.
-    fn reconcile_separators(&mut self, edit_at: Option<usize>) -> bool {
+    // Unrelated restorations only collapse existing spaces. A dormant join can show again
+    // only at the edge of the chip that just took its displaced position.
+    fn reconcile_separators(&mut self, edit: JoinEdit) -> bool {
         let mut changed = false;
         let mut end = self.anchors.len();
         while end != 0 {
@@ -431,13 +451,37 @@ impl Draft {
             }
             let start = self.anchors[first].at;
             let tail = self.anchors[end - 1].end();
-            if edit_at.is_some_and(|at| at < start || at > tail) {
+            let affected = match &edit {
+                JoinEdit::Normalize => true,
+                JoinEdit::RemoveChip(at) => (start..=tail).contains(at),
+                JoinEdit::RestoreChip(bytes) => tail == bytes.start || start == bytes.end,
+            };
+            if !affected {
                 end = first;
                 continue;
             }
             let visible_left = start != 0;
             let visible_right = tail != self.input.len();
-            let mut show = visible_left && visible_right;
+            let display = if visible_left && visible_right && !matches!(edit, JoinEdit::RemoveChip(_)) {
+                let shown = (first..end).rfind(|&slot| {
+                    matches!(self.anchors[slot].kind, AnchorKind::Separator { shown: true })
+                });
+                shown.or_else(|| {
+                    let text = self.input.text();
+                    if matches!(edit, JoinEdit::RestoreChip(_))
+                        && !text[..start].ends_with(char::is_whitespace)
+                        && !text[tail..].starts_with(char::is_whitespace)
+                    {
+                        (first..end).rfind(|&slot| {
+                            matches!(self.anchors[slot].kind, AnchorKind::Separator { .. })
+                        })
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            };
             let first_chip = (first..end).find(|&i| matches!(self.anchors[i].kind, AnchorKind::Chip { .. }));
             let hidden_refusal = |r: &&Restored| {
                 r.bytes.is_empty() && (start..=tail).contains(&r.bytes.start) && !r.hidden_chips.is_empty()
@@ -457,10 +501,10 @@ impl Draft {
                 let left = visible_left || first_chip.is_some_and(|chip| chip < slot)
                     || first_refusal.is_some_and(|order| order > before);
                 let right = visible_right || right_chip || last_refusal.is_some_and(|order| order <= before);
-                let keep = left && right && right_join.is_none_or(|next| {
+                let keep = left && right && (display == Some(slot) || right_join.is_none_or(|next| {
                     self.restored.iter().any(|r| !r.hidden_chips.is_empty() && next < r.order && r.order <= before)
-                });
-                if let Some(edited) = edit_at {
+                }));
+                if let JoinEdit::RemoveChip(edited) = edit {
                     let latent = first_chip.is_some() || first_refusal.is_some();
                     if !shown && at == edited && (!keep || !latent) {
                         self.anchors.remove(slot);
@@ -472,7 +516,7 @@ impl Draft {
                 if keep {
                     right_join = Some(before);
                 }
-                let display = keep && std::mem::take(&mut show);
+                let display = display == Some(slot);
                 if shown && !display {
                     self.remove_restored_bytes(at..at + 1);
                     changed = true;
@@ -592,7 +636,7 @@ impl Draft {
             self.drop_visible_chip_anchors();
         }
         if intent == EditIntent::ChipRemoval {
-            self.reconcile_separators(Some(start));
+            self.reconcile_separators(JoinEdit::RemoveChip(start));
         }
     }
 
@@ -792,6 +836,20 @@ impl Doc for Draft {
             restored.text_edited |= span.start <= at && at <= span.end;
             at <= span.start || at >= span.end
         });
+        // Typing moves the visible join with the following text, not with the hidden chip.
+        // Preserve that chip's side of the join for rehoming without moving the user's text.
+        let slot = self.anchors.partition_point(|anchor| anchor.end() <= at);
+        if let Some(join) = self.anchors.get(slot)
+            && join.at == at && join.end() > at
+            && slot != 0 && self.anchors[slot - 1].at == at
+            && matches!(self.anchors[slot - 1].kind, AnchorKind::Chip { .. })
+        {
+            self.anchors.insert(slot, Anchor {
+                at,
+                before: join.before,
+                kind: AnchorKind::Separator { shown: false },
+            });
+        }
         self.move_metadata_for_insert(at, len, Insertion::Typed);
         if let Some(Insert::Chip(token)) = paste {
             let index = marks_in(&self.input.text()[..at]);
@@ -1219,7 +1277,7 @@ impl Composer {
         if self.recall.is_some() {
             self.composition.unmark();
             self.edit_draft(Waiting::cancel);
-            self.settle_edit();
+            self.finish_edit(false);
             if self.recall.is_some() {
                 self.restore_live();
             }
@@ -1232,13 +1290,14 @@ impl Composer {
         if !self.composition.is_empty() {
             return;
         }
-        self.remove_token(index);
-        self.after_edit();
+        let field_changed = self.remove_token(index);
+        self.finish_edit(field_changed);
     }
 
     pub(super) fn commit_text(&mut self, range: Option<std::ops::Range<usize>>, text: &str) -> bool {
+        let had_mark = !self.composition.is_empty();
         let commit = self.composition.commit(&self.input, range, text);
-        self.apply_commit(commit)
+        self.apply_commit(commit) || had_mark
     }
 
     pub(super) fn compose(
@@ -1248,16 +1307,17 @@ impl Composer {
         selected: Option<std::ops::Range<usize>>,
     ) -> bool {
         let changed = self.composition.mark(&self.input, range, text, selected, cfg!(target_os = "macos"));
-        self.settle_edit() || changed
+        self.finish_edit(false) || changed
     }
 
     pub(super) fn uncompose(&mut self, accept: bool) -> bool {
         if accept {
+            let had_mark = !self.composition.is_empty();
             let commit = self.composition.accept(&self.input);
-            self.apply_commit(commit)
+            self.apply_commit(commit) || had_mark
         } else {
             let changed = self.composition.unmark();
-            self.settle_edit() || changed
+            self.finish_edit(false) || changed
         }
     }
 
@@ -1282,6 +1342,7 @@ impl Composer {
         &mut self,
         answer: impl FnOnce(&mut Waiting<Draft>, &mut Draft, &mut [Kept]) -> Option<Heard>,
     ) -> bool {
+        let before = (!self.deferred.is_empty()).then(|| self.input.clone());
         let mut keep = self.composition.held();
         let Some(heard) = self.edit_draft(|waiting, draft| answer(waiting, draft, keep.as_mut_slice()))
         else {
@@ -1289,14 +1350,18 @@ impl Composer {
         };
         let moved = self.composition.moved(&self.input, keep);
         let restored = self.settle_edit();
-        if heard.changed && !restored {
+        let field_changed = match before {
+            Some(input) => !input.same_field(&self.input),
+            None => heard.field_changed || restored.field_changed,
+        };
+        if field_changed {
             self.sync_picker();
         }
         if let Some(size) = heard.refused {
             self.notice = Some(format!("Paste too large ({size}). The draft was kept."));
             return true;
         }
-        heard.changed || moved || restored
+        heard.changed || moved || restored.redraw()
     }
 
     /// The prompt as the host matches it: each token is `[n]` in order, trimmed.
@@ -1397,17 +1462,19 @@ impl Composer {
         match key {
             Some(Key::Edit(edit)) => {
                 let canceled_mark = self.composition.unmark() && matches!(edit, Edit::Erase(_));
-                if !canceled_mark {
-                    self.edit_draft(|waiting, draft| waiting.edit(draft, edit));
-                }
-                self.after_edit();
+                let before = (self.input.caret(), self.input.selection());
+                let erased = !canceled_mark && self.edit_draft(|waiting, draft| waiting.edit(draft, edit));
+                self.finish_edit(erased || before != (self.input.caret(), self.input.selection()));
                 Pressed::Handled
             }
             Some(Key::Kept) => Pressed::Handled,
             Some(Key::Paste) => {
                 self.composition.unmark();
+                let selected = !self.input.selection().is_empty();
                 let id = self.edit_draft(Waiting::paste);
-                self.after_edit();
+                if selected {
+                    self.sync_picker();
+                }
                 Pressed::Paste(id)
             }
             Some(Key::Copy) => Pressed::Copy(self.input.selected().to_owned()),
@@ -1415,7 +1482,7 @@ impl Composer {
                 self.composition.unmark();
                 let cut = self.input.selected().to_owned();
                 let id = self.edit_draft(Waiting::cut);
-                self.after_edit();
+                self.sync_picker();
                 Pressed::Cut(cut, id)
             }
             None if mods.control || mods.platform || mods.function => Pressed::Handled,
@@ -1559,9 +1626,12 @@ impl Composer {
             if let Some(live) = &mut self.live {
                 self.deferred.retain(|restoring| restoring.batch != Some(lineage));
                 live.consume(lineage);
-            } else {
+            } else if self.restored.iter().any(|r| r.batch == lineage) {
+                let before = self.input.clone();
                 self.edit_draft(|_, draft| draft.consume(lineage));
-                self.sync_picker();
+                if !before.same_field(&self.input) {
+                    self.sync_picker();
+                }
             }
         }
         drop(ledger);
@@ -1879,27 +1949,30 @@ impl Composer {
     }
 
     fn apply_commit(&mut self, commit: Commit) -> bool {
-        let changed = match commit {
+        match commit {
             Commit::Type(at, text) => {
                 let text = scrub_marks(&text);
-                self.edit_draft(|waiting, draft| waiting.type_text(draft, at, &text))
-                    .unwrap_or(false)
+                let field_changed = self.edit_draft(|waiting, draft| waiting.type_text(draft, at, &text))
+                    .unwrap_or(false);
+                self.finish_edit(field_changed)
             }
-            Commit::Kept(changed) => changed,
-        };
-        self.after_edit() || changed
+            Commit::Kept(changed) => self.finish_edit(false) || changed,
+        }
     }
 
     fn insert(&mut self, text: &str) {
         self.composition.unmark();
-        self.edit_draft(|waiting, draft| waiting.type_text(draft, None, text));
-        self.after_edit();
+        let field_changed = self.edit_draft(|waiting, draft| waiting.type_text(draft, None, text))
+            .unwrap_or(false);
+        self.finish_edit(field_changed);
     }
 
-    fn after_edit(&mut self) -> bool {
+    fn finish_edit(&mut self, field_changed: bool) -> bool {
         let restored = self.settle_edit();
-        self.sync_picker();
-        restored
+        if field_changed || restored.field_changed {
+            self.sync_picker();
+        }
+        field_changed || restored.redraw()
     }
 
     fn edit_draft<R>(&mut self, edit: impl FnOnce(&mut Waiting<Draft>, &mut Draft) -> R) -> R {
@@ -1967,7 +2040,7 @@ impl Composer {
         if let Some(existing) = self.tokens.iter().position(|token| token.object == item.id) {
             self.delete_query();
             self.remove_token(existing);
-            self.after_edit();
+            self.settle_edit();
             self.picker = false;
             return;
         }
@@ -1989,7 +2062,7 @@ impl Composer {
         self.edit_draft(|waiting, draft| {
             waiting.insert_paste(draft, Insert::Chip(Box::new(staged)), EditIntent::PickerReplace)
         });
-        self.after_edit();
+        self.settle_edit();
         self.picker = false;
     }
 
@@ -2004,16 +2077,16 @@ impl Composer {
         }
     }
 
-    fn remove_token(&mut self, index: usize) {
-        if let Some(at) = mark_offset(self.input.text(), index) {
+    fn remove_token(&mut self, index: usize) -> bool {
+        mark_offset(self.input.text(), index).is_some_and(|at| {
             self.edit_draft(|waiting, draft| {
                 let intent = EditIntent::ChipRemoval;
                 let mut bytes = chip_range(draft.input.text(), at);
                 // Capture only owned bytes; replay checks again if a rollback changes ownership.
                 draft.constrain_removal(intent, &mut bytes, &mut []);
-                waiting.type_with_intent(draft, Some(Kept::new(bytes)), "", intent)
-            });
-        }
+                waiting.type_with_intent(draft, Some(Kept::new(bytes)), "", intent).unwrap_or(false)
+            })
+        })
     }
 
     fn history_nav(&self) -> bool {
@@ -2053,12 +2126,14 @@ impl Composer {
         let draft = self.live.take().unwrap_or_default();
         self.put_draft(draft);
         self.recall = None;
-        self.flush_restorations();
+        if self.flush_restorations().field_changed {
+            self.sync_picker();
+        }
     }
 
-    fn settle_edit(&mut self) -> bool {
+    fn settle_edit(&mut self) -> DraftChange {
         if !self.waiting.is_empty() || !self.composition.is_empty() {
-            return false;
+            return DraftChange::default();
         }
         if self.recall.as_ref().is_some_and(|entry| {
             entry.saved.text != self.input.text() || entry.saved.tokens != self.tokens
@@ -2066,14 +2141,14 @@ impl Composer {
             self.recall = None;
             self.live = None;
         } else if self.recall.is_some() {
-            return false;
+            return DraftChange::default();
         }
         self.flush_restorations()
     }
 
-    fn flush_restorations(&mut self) -> bool {
+    fn flush_restorations(&mut self) -> DraftChange {
         if self.deferred.is_empty() {
-            return false;
+            return DraftChange::default();
         }
         let deferred = std::mem::take(&mut self.deferred);
         let can_replace_chip = deferred.iter().any(Restoring::can_replace_chip);
@@ -2084,8 +2159,8 @@ impl Composer {
         &mut self,
         restorations: impl IntoIterator<Item = Restoring>,
         can_replace_chip: bool,
-    ) -> bool {
-        let changed = self.edit_draft(|_, draft| {
+    ) -> DraftChange {
+        self.edit_draft(|_, draft| {
             // A refusal can displace an existing chip without changing the final field at all.
             let before = (can_replace_chip && !draft.tokens.is_empty()).then(|| {
                 let ids: Vec<_> = draft.tokens.iter().map(|token| token.id.clone()).collect();
@@ -2095,17 +2170,14 @@ impl Composer {
             for restoring in restorations {
                 changed |= draft.prepend(restoring);
             }
-            before.map_or(changed, |(input, ids)| {
-                input.text() != draft.input.text()
-                    || input.caret() != draft.input.caret()
-                    || input.selection() != draft.input.selection()
-                    || ids.iter().ne(draft.tokens.iter().map(|token| &token.id))
-            })
-        });
-        if changed {
-            self.sync_picker();
-        }
-        changed
+            before.map_or_else(
+                || DraftChange { field_changed: changed, chips_changed: false },
+                |(input, ids)| DraftChange {
+                    field_changed: !input.same_field(&draft.input),
+                    chips_changed: ids.iter().ne(draft.tokens.iter().map(|token| &token.id)),
+                },
+            )
+        })
     }
 
     fn apply_saved(&mut self, saved: &Saved) {
@@ -2438,7 +2510,9 @@ impl Composer {
             self.deferred.push(restoring);
         } else {
             let can_replace_chip = restoring.can_replace_chip();
-            self.apply_restorations([restoring], can_replace_chip);
+            if self.apply_restorations([restoring], can_replace_chip).field_changed {
+                self.sync_picker();
+            }
         }
     }
 

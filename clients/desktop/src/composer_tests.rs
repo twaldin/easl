@@ -2484,11 +2484,11 @@ fn r10_whole_draft_replacement_and_single_chip_removal_differ_on_retry() {
 }
 
 #[test]
-fn r10_edits_at_hidden_join_only_erase_it_when_crossed() {
+fn r10_unrelated_return_leaves_text_at_a_hidden_join_as_typed() {
     for (edit, expected) in [
-        (None, "[1] first [2] end abcd"),
-        (Some((0, "a")), "[1] first [2] end abcd"),
-        (Some((0, "")), "[1] first [2] end bcd"),
+        (None, "[1] first [2] endabcd"),
+        (Some((0, "a")), "[1] first [2] endabcd"),
+        (Some((0, "")), "[1] first [2] endbcd"),
         (Some((1, "")), "[1] first [2] enbcd"),
     ] {
         let mut c = ready();
@@ -3222,9 +3222,9 @@ fn r13_removing_the_restored_prompts_own_mention_allows_a_new_send() {
 fn r13_clipboard_only_redraws_and_reopens_the_picker_when_the_query_changes() {
     let mut c = ready();
     c.commit_text(None, "@au");
+    c.press(&key("escape"));
     for (text, changed) in [("", false), ("d", true)] {
         let Pressed::Paste(id) = c.press(&key("ctrl-v")) else { panic!("paste") };
-        c.press(&key("escape"));
         assert_eq!(c.paste_landed(id, Some(Pasted::new(text.into()))), changed);
         assert_eq!(c.picker_open(), changed);
     }
@@ -3362,6 +3362,148 @@ mod r14_probes {
                 }).collect();
                 assert_eq!(targets, ["obj_shell"], "{removal}, early={early}");
             }
+        }
+    }
+}
+
+mod r15_checks {
+    use super::*;
+
+    fn staged_and_confirmed(c: &mut Composer, query: &str) -> String {
+        c.commit_text(None, query);
+        c.press(&key("enter"));
+        let (t, calls) = send_ready(c);
+        let id = chip_id(&calls[0]);
+        deliver(c, t, &calls);
+        id
+    }
+
+    #[test]
+    fn identity_swap_repaints_but_does_not_accept_dismissed_code() {
+        let mut c = ready();
+        let note = staged_and_confirmed(&mut c, "@au");
+        c.press(&key("up"));
+        c.commit_text(None, "@src");
+        c.press(&key("enter"));
+        for k in ["home", "shift-right"] {
+            c.press(&key(k));
+        }
+        let Pressed::Paste(req) = c.press(&key("ctrl-v")) else { panic!("paste") };
+        for k in ["right", "delete"] {
+            c.press(&key(k));
+        }
+        c.commit_text(None, " @src");
+        assert_eq!(c.tokens()[0].object, "obj_code");
+        c.press(&key("escape"));
+        assert!(!c.picker_open());
+        let view = (c.text().to_owned(), c.input.caret(), c.input.selection());
+        r9_return(&mut c, "obj_omp", &note);
+        assert!(c.paste_landed(req, None), "a chip-only swap must redraw");
+        assert_eq!(view, (c.text().to_owned(), c.input.caret(), c.input.selection()));
+        assert_eq!(c.tokens()[0].object, "obj_note");
+        assert!(!c.picker_open());
+        c.press(&key("enter"));
+        let (_, calls) = send_ready(&mut c);
+        assert_eq!(calls[0].params["text"], "[1] @src");
+        let staged = calls[0].params["staged"].as_array().unwrap();
+        assert_eq!(staged.len(), 1);
+        assert_eq!(staged[0]["target"]["object"], "obj_note");
+    }
+
+    #[test]
+    fn dismissed_query_stays_dismissed_when_starting_an_empty_paste() {
+        for pasted in [None, Some(Pasted::new(String::new()))] {
+            let mut c = ready();
+            c.commit_text(None, "@au");
+            c.press(&key("escape"));
+            let Pressed::Paste(id) = c.press(&key("ctrl-v")) else { panic!("paste") };
+            assert!(!c.picker_open());
+            assert!(!c.paste_landed(id, pasted));
+            c.press(&key("enter"));
+            let (_, calls) = send_ready(&mut c);
+            assert_eq!(calls[0].params["text"], "@au");
+            assert!(calls[0].params.get("staged").is_none());
+        }
+    }
+
+    #[test]
+    fn empty_cut_copy_and_no_op_edits_do_not_reopen_the_picker() {
+        let mut c = ready();
+        c.commit_text(None, "@au");
+        c.press(&key("escape"));
+        for k in ["ctrl-x", "ctrl-c", "end", "right", "shift-right", "delete"] {
+            assert!(matches!(c.press(&key(k)), Pressed::Handled), "{k}");
+            assert!(!c.picker_open(), "{k}");
+        }
+        assert!(!c.commit_text(None, ""));
+        assert!(!c.commit_text(Some(0..3), "@au"));
+        assert!(!c.uncompose(true));
+        assert!(!c.picker_open());
+        c.press(&key("enter"));
+        let (_, calls) = send_ready(&mut c);
+        assert_eq!(calls[0].params["text"], "@au");
+        assert!(calls[0].params.get("staged").is_none());
+    }
+
+    fn displaced_code_word(replay: bool, suffix: &str) -> Composer {
+        let mut c = ready();
+        let other = staged_and_confirmed(&mut c, "@zsh");
+        for query in ["@au", "@src"] {
+            c.commit_text(None, query);
+            c.press(&key("enter"));
+        }
+        let (t, original) = send_ready(&mut c);
+        let ids: Vec<_> = original[0].params["staged"].as_array().unwrap().iter()
+            .map(|token| token["id"].as_str().unwrap().to_owned()).collect();
+        deliver(&mut c, t, &original);
+        c.press(&key("up"));
+        c.remove_mention(0);
+        c.press(&key("end"));
+        c.commit_text(None, " pre");
+        let (t, pending) = send_ready(&mut c);
+        assert_eq!(pending[0].params["text"], "[1] pre");
+        c.commit_text(None, "tail");
+        let viewer = c.viewer().to_owned();
+        assert!(c.apply_receipt("composer.returned", &viewer, "obj_omp", &ids));
+        assert_eq!(c.prompt_text(), "[1][2] tail");
+        c.land(t, pending[0].kind.clone(), Err(Fault::Unsent));
+        assert_eq!(c.prompt_text(), "[1] pre [2] tail");
+        assert_eq!(c.tokens()[1].object, "obj_note");
+        let paste = replay.then(|| {
+            let Pressed::Paste(id) = c.press(&key("ctrl-v")) else { panic!("paste") };
+            id
+        });
+        c.remove_mention(1);
+        assert_eq!(c.prompt_text(), "[1] pre tail");
+        c.commit_text(None, suffix);
+        assert_eq!(c.prompt_text(), format!("[1] pre{suffix} tail"));
+        r9_return(&mut c, "obj_omp", &other);
+        if let Some(id) = paste {
+            assert!(c.paste_landed(id, None));
+        }
+        c.assert_metadata_invariants();
+        c
+    }
+
+    #[test]
+    fn a_hidden_copy_does_not_split_a_newly_typed_word_on_an_unrelated_return() {
+        for replay in [false, true] {
+            let mut c = displaced_code_word(replay, "fix");
+            let (_, calls) = send_ready(&mut c);
+            assert_eq!(calls[0].params["text"], "[1] [2] prefix tail", "replay={replay}");
+        }
+    }
+
+    #[test]
+    fn retry_rehomes_the_displaced_chip_and_only_restores_a_needed_space() {
+        for suffix in ["fix", " fix"] {
+            let mut c = displaced_code_word(false, suffix);
+            let (t, retry) = r9_retry(&mut c, &["obj_omp"]);
+            assert_eq!(retry[0].params["text"], "[1] pre");
+            deliver(&mut c, t, &retry);
+            let (_, calls) = send_ready(&mut c);
+            assert_eq!(calls[0].params["text"], "[1] [2] fix tail", "suffix={suffix:?}");
+            assert_eq!(calls[0].params["staged"][1]["target"]["object"], "obj_code");
         }
     }
 }
