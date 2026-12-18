@@ -125,6 +125,10 @@ func excerptFailure(path string, commit *string, captured []string, err error) E
 // CodeRangeText reads a complete, bounded source for range anchoring or measurement.
 func CodeRangeText(props map[string]any, boardRoot string) (string, error) {
 	data, _, err := readCodeSource(context.Background(), props, boardRoot, true)
+	return codeText(data, err)
+}
+
+func codeText(data []byte, err error) (string, error) {
 	if err == nil && !utf8.Valid(data) {
 		err = &SourceError{Kind: "unreadable"}
 	}

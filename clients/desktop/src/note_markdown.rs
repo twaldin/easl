@@ -1705,21 +1705,23 @@ mod tests {
     #[test]
     fn bare_links_include_code_but_ignore_images_and_math() {
         let doc = Document::new(concat!(
-            r"**https://example.org/docs**, (src/main.rs:17). `read(src/inline.rs:3)` ",
+            r"**https://example.org/docs**, (src/main.rs:17). `src/foo(bar).rs:7 read(src/inline.rs:3)` ",
             r"![image](https://example.org/hidden) $src/math.rs:5$ \*literal*",
-            "\n\n```text\n  [label](src/fenced.rs:42) std::io::File:2 12:30\n```\n",
+            "\n\n```text\n  [label](src/fenced.rs:42) src/foo[bar]{baz}=v.rs:9 std::io::File:2 12:30\n```\n",
         ));
-        let rows = doc.wrap(1000);
+        let rows = doc.wrap(1400);
         assert_eq!(linked_text(&rows), [
             ("https://example.org/docs", "https://example.org/docs"),
             ("src/main.rs:17", "src/main.rs:17"),
+            ("src/foo(bar).rs:7", "src/foo(bar).rs:7"),
             ("src/inline.rs:3", "src/inline.rs:3"),
             ("src/fenced.rs:42", "src/fenced.rs:42"),
+            ("src/foo[bar]{baz}=v.rs:9", "src/foo[bar]{baz}=v.rs:9"),
         ]);
         assert!(rows[0].styles.iter().any(|run| run.style & rich::CODE != 0
-            && &rows[0].text[run.at.clone()] == "read(src/inline.rs:3)"));
+            && &rows[0].text[run.at.clone()] == "src/foo(bar).rs:7 read(src/inline.rs:3)"));
         let fence = rows.iter().find(|row| row.kind == NoteKind::Code).unwrap();
-        assert_eq!(&*fence.text, "  [label](src/fenced.rs:42) std::io::File:2 12:30");
+        assert_eq!(&*fence.text, "  [label](src/fenced.rs:42) src/foo[bar]{baz}=v.rs:9 std::io::File:2 12:30");
         assert!(rows[0].text.contains("*literal*"));
         assert!(linked_text(&Document::excerpt("before https://example.org/pa…").wrap(300)).is_empty());
     }

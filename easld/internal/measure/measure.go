@@ -30,6 +30,10 @@ func (e *NotPorted) Error() string { return e.What + " is not ported to easld" }
 // caption) is measured by texts; approximate says the glyph table measured it. Errors are
 // *Failure, *NeedsApp for image formats ImageIO alone reads, or *NotPorted (changes tiles).
 func Size(typ model.ObjectType, props map[string]any, width *float64, root string, texts Texts) (w, h float64, approximate bool, err error) {
+	return SizeWithCodeSource(typ, props, width, root, texts, nil)
+}
+
+func SizeWithCodeSource(typ model.ObjectType, props map[string]any, width *float64, root string, texts Texts, source *CodeSnapshot) (w, h float64, approximate bool, err error) {
 	zoom := 1.0
 	if ZoomApplies(typ) {
 		zoom = ZoomOf(props)
@@ -40,7 +44,7 @@ func Size(typ model.ObjectType, props map[string]any, width *float64, root strin
 	}
 	switch typ {
 	case model.Code:
-		excerpt, err := CodeExcerpt(props, root)
+		excerpt, err := source.excerpt(props, root)
 		if err != nil {
 			return 0, 0, false, err
 		}
@@ -135,6 +139,10 @@ func Size(typ model.ObjectType, props map[string]any, width *float64, root strin
 // CodeExcerpt is ObjectMeasure.codeExcerpt: the lines a code tile shows fitted: its range,
 // else its symbol's declaration, else the whole file, at its pinned commit or its ref.
 func CodeExcerpt(props map[string]any, root string) (Excerpt, error) {
+	return (*CodeSnapshot)(nil).excerpt(props, root)
+}
+
+func (s *CodeSnapshot) excerpt(props map[string]any, root string) (Excerpt, error) {
 	path, ok := props["path"].(string)
 	if !ok {
 		return Excerpt{}, &Failure{"invalid_params", "code props need a path"}
@@ -156,7 +164,7 @@ func CodeExcerpt(props map[string]any, root string) (Excerpt, error) {
 	}
 	var excerpt Excerpt
 	if props["range"] != nil {
-		text, err := CodeRangeText(props, root)
+		text, err := s.RangeText(props, root)
 		if err != nil {
 			excerpt = excerptFailure(path, fence.Commit, nil, err)
 		} else {
@@ -224,11 +232,15 @@ func CodeRowsSize(lines []string, fileLineCount int, caption, follow bool, maxWi
 // changed false when the tile doesn't anchor, the source is refused, empty or gone, the range
 // is stale, or nothing moved.
 func Reanchor(props map[string]any, root string) (rng model.LineRange, anchor *string, changed bool) {
+	return (*CodeSnapshot)(nil).Reanchor(props, root)
+}
+
+func (s *CodeSnapshot) Reanchor(props map[string]any, root string) (rng model.LineRange, anchor *string, changed bool) {
 	fence, ok := CodeAnchorFence(props)
 	if !ok {
 		return model.LineRange{}, nil, false
 	}
-	text, err := CodeRangeText(props, root)
+	text, err := s.RangeText(props, root)
 	if err != nil || text == "" {
 		return model.LineRange{}, nil, false
 	}

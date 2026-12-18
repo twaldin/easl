@@ -29,12 +29,13 @@ pub(super) fn file_line(target: &str) -> Option<(&str, usize)> {
 
 /// Links in plain terminal or note text. Leave sentence punctuation and enclosing markup out.
 pub(super) fn links(text: &str, code: bool) -> impl Iterator<Item = &str> {
-    text.split(move |c: char| c.is_whitespace()
-        || matches!(c, '<' | '>' | '"' | '\'' | '`')
-        || code && matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | '='))
+    text.split(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | '`'))
         .filter_map(move |word| {
             if !word.contains(':') {
                 return None;
+            }
+            if code {
+                return code_link(word);
             }
             let word = word.trim_start_matches(['(', '[', '{', '*', '~']);
             let mut target = word.trim_end_matches(['.', ',', ';', '!', '*', '~']);
@@ -65,10 +66,42 @@ pub(super) fn links(text: &str, code: bool) -> impl Iterator<Item = &str> {
                 }
             }
             target = target.trim_end_matches(['.', ',', ';', '!', ':']);
-            ((!code && web(target))
-                || file_line(target).is_some_and(|(path, _)| !code || !path.contains("::")))
-                .then_some(target)
+            (web(target) || file_line(target).is_some()).then_some(target)
         })
+}
+
+fn code_link(word: &str) -> Option<&str> {
+    let word = word.trim_end_matches(['.', ',', ';', '!', '*', '~']);
+    let target = word.trim_end_matches([')', ']', '}']);
+    let closing = &word[target.len()..];
+    let target = target.trim_end_matches(['.', ',', ';', '!', ':']);
+    let (prefix, _) = target.rsplit_once(':')?;
+
+    // Only an opener paired with a closer after the line number can be wrapper syntax.
+    let mut before = prefix.bytes().enumerate().rev();
+    let mut start = None;
+    for close in closing.bytes() {
+        let open = match close {
+            b')' => b'(',
+            b']' => b'[',
+            _ => b'{',
+        };
+        let mut depth = 0;
+        loop {
+            let (i, byte) = before.next()?;
+            if byte == close {
+                depth += 1;
+            } else if byte == open {
+                if depth == 0 {
+                    start.get_or_insert(i + 1);
+                    break;
+                }
+                depth -= 1;
+            }
+        }
+    }
+    let target = &target[start.unwrap_or(0)..];
+    file_line(target).is_some_and(|(path, _)| !path.contains("::")).then_some(target)
 }
 
 pub(super) fn link_at(text: &str, byte: usize) -> Option<&str> {
@@ -273,6 +306,21 @@ mod tests {
             Some(("src/tile.rs", 32))
         );
         assert_eq!(link_at(text, 0), None);
+    }
+
+    #[test]
+    fn code_links_keep_filename_punctuation_but_strip_wrappers() {
+        let text = "src/foo(bar).rs:7 foo(src/bar.rs:7) call([src/foo[bar]{baz}=v.rs:8:2]) (test).rs:9 call(Makefile:1)";
+        assert_eq!(
+            links(text, true).map(|target| file_line(target).unwrap()).collect::<Vec<_>>(),
+            [
+                ("src/foo(bar).rs", 7),
+                ("src/bar.rs", 7),
+                ("src/foo[bar]{baz}=v.rs", 8),
+                ("(test).rs", 9),
+                ("Makefile", 1),
+            ]
+        );
     }
 
     #[test]

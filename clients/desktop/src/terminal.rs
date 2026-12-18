@@ -15,6 +15,7 @@ use smol::{
 };
 use std::time::Duration;
 use std::{
+    collections::VecDeque,
     io::{Read, Write},
     sync::{
         Arc, LazyLock, Mutex,
@@ -100,7 +101,7 @@ mod scroll_tests {
     fn mouse_reporting_requires_typing_at_admission_and_throughout_the_burst() {
         let mut parser = Parser::new(2, 12, 5);
         parser.process(b"\x1b[?1000h\x1b[?1006h");
-        let (input, reports) = channel::bounded(2);
+        let (input, reports) = input_channel();
         let (stop, _stopped) = channel::bounded(1);
         let dummy = channel::bounded(1).0;
         let session = TerminalSession {
@@ -124,12 +125,12 @@ mod scroll_tests {
         };
         let modifiers = Modifiers::default();
         assert_eq!(session.scroll(1, [2, 3], modifiers, false, None), None);
-        assert!(reports.try_recv().is_err());
+        assert!(reports.try_recv().is_none());
         let owner = session.scroll(1, [2, 3], modifiers, true, None);
         assert_eq!(owner, Some(ScrollMode::Mouse));
         assert_eq!(reports.try_recv().unwrap(), b"\x1b[<64;4;2M");
         assert_eq!(session.scroll(1, [2, 3], modifiers, false, owner), owner);
-        assert!(reports.try_recv().is_err());
+        assert!(reports.try_recv().is_none());
     }
 }
 
@@ -145,7 +146,7 @@ struct Pending {
     scroll: i32,
 }
 
-struct Replies(Sender<Vec<u8>>, Option<Arc<str>>);
+struct Replies(InputSender, Option<Arc<str>>);
 
 impl vt100::Callbacks for Replies {
     fn unhandled_osc(&mut self, _: &mut Screen, params: &[&[u8]]) {
@@ -301,9 +302,98 @@ impl Worker<'_> {
     }
 }
 
+const RELIABLE_INPUT_CAPACITY: usize = 64;
+
+struct InputQueue {
+    reliable: VecDeque<Vec<u8>>,
+    hover: Option<MouseReport>,
+    last_hover: Option<(CellPoint, MouseProtocolEncoding)>,
+}
+
+#[derive(Clone)]
+struct InputSender {
+    queue: Arc<Mutex<InputQueue>>,
+    ready: Sender<()>,
+}
+
+pub(crate) struct InputReceiver {
+    queue: Arc<Mutex<InputQueue>>,
+    ready: Receiver<()>,
+}
+
+fn input_channel() -> (InputSender, InputReceiver) {
+    let queue = Arc::new(Mutex::new(InputQueue {
+        reliable: VecDeque::with_capacity(RELIABLE_INPUT_CAPACITY),
+        hover: None,
+        last_hover: None,
+    }));
+    let (wake, ready) = channel::bounded(1);
+    (InputSender { queue: Arc::clone(&queue), ready: wake }, InputReceiver { queue, ready })
+}
+
+impl InputSender {
+    fn try_send(&self, bytes: Vec<u8>) -> bool {
+        let mut queue = self.queue.lock().unwrap();
+        if self.ready.is_closed() || queue.reliable.len() == RELIABLE_INPUT_CAPACITY {
+            return false;
+        }
+        // An older hover must not reach the terminal after newer reliable input.
+        queue.hover = None;
+        queue.last_hover = None;
+        queue.reliable.push_back(bytes);
+        drop(queue);
+        let _ = self.ready.try_send(());
+        true
+    }
+
+    fn hover(&self, report: MouseReport) {
+        let cell = (report.cell, report.encoding);
+        let mut queue = self.queue.lock().unwrap();
+        if queue.last_hover == Some(cell) || self.ready.is_closed() {
+            return;
+        }
+        queue.last_hover = Some(cell);
+        let wake = queue.hover.replace(report).is_none();
+        drop(queue);
+        if wake {
+            let _ = self.ready.try_send(());
+        }
+    }
+}
+
+impl InputReceiver {
+    pub(crate) fn try_recv(&self) -> Option<Vec<u8>> {
+        let mut queue = self.queue.lock().unwrap();
+        if let Some(bytes) = queue.reliable.pop_front() {
+            return Some(bytes);
+        }
+        let hover = queue.hover.take();
+        drop(queue);
+        hover.map(MouseReport::into_bytes)
+    }
+
+    async fn recv(&self) -> Option<Vec<u8>> {
+        loop {
+            if let Some(bytes) = self.try_recv() {
+                return Some(bytes);
+            }
+            if self.ready.recv().await.is_err() {
+                return self.try_recv();
+            }
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    fn close(&self) {
+        let mut queue = self.queue.lock().unwrap();
+        self.ready.close();
+        queue.hover = None;
+    }
+}
+
 pub(crate) struct TerminalSession {
     shared: Arc<Shared>,
-    input: Sender<Vec<u8>>,
+    input: InputSender,
     stop: Sender<()>,
     worker: Option<JoinHandle<()>>,
 }
@@ -311,7 +401,7 @@ pub(crate) struct TerminalSession {
 impl TerminalSession {
     pub(crate) fn start(attach: Attach, size: PtySize, wake: Sender<()>) -> Result<Self, String> {
         let size = bounded_size(size);
-        let (input, writes) = channel::bounded(64);
+        let (input, writes) = input_channel();
         let (controls, control_events) = channel::bounded(1);
         let (dirty, frames) = channel::bounded(1);
         let (stop, stopped) = channel::bounded(1);
@@ -355,7 +445,7 @@ impl TerminalSession {
         if self.stop.is_closed() || bytes.is_empty() {
             return;
         }
-        if self.shared.shown.lock().unwrap().status == Status::Ready && self.input.try_send(bytes).is_ok() {
+        if self.shared.shown.lock().unwrap().status == Status::Ready && self.input.try_send(bytes) {
             self.shared.control(|pending| {
                 pending.to_live = true;
                 pending.scroll = 0;
@@ -366,14 +456,27 @@ impl TerminalSession {
     pub(crate) fn mouse(&self, action: MouseAction, at: CellPoint, modifiers: Modifiers) -> bool {
         let frame = self.snapshot();
         if self.stop.is_closed() || frame.status != Status::Ready
-            || (matches!(action, MouseAction::Press(_) | MouseAction::Hover) && frame.scrollback != 0)
+            || (matches!(action, MouseAction::Press(_)) && frame.scrollback != 0)
         {
             return false;
         }
-        let Some(bytes) = mouse_report(action, at, modifiers, &frame.screen) else {
-            return false;
+        mouse_report(action, at, modifiers, &frame.screen)
+            .is_some_and(|report| self.input.try_send(report.into_bytes()))
+    }
+
+    pub(crate) fn hover(&self, at: CellPoint, modifiers: Modifiers) {
+        let report = {
+            let frame = self.shared.shown.lock().unwrap();
+            if self.stop.is_closed() || frame.status != Status::Ready
+                || frame.scrollback != 0 || frame.screen.mouse_mode != MouseProtocolMode::AnyMotion
+            {
+                return;
+            }
+            MouseReport::new(35, at, modifiers, false, &frame.screen)
         };
-        self.input.try_send(bytes).is_ok()
+        if let Some(report) = report {
+            self.input.hover(report);
+        }
     }
 
     pub(crate) fn scroll(
@@ -451,7 +554,7 @@ fn run(
     attach: Attach,
     size: PtySize,
     shared: &Shared,
-    writes: Receiver<Vec<u8>>,
+    writes: InputReceiver,
     (controls, frames): (Receiver<()>, Receiver<()>),
     replies: Replies,
     stop: &Receiver<()>,
@@ -829,7 +932,7 @@ fn run_pty(
     PtyPair { master, slave }: PtyPair,
     command: CommandBuilder,
     worker: &Worker<'_>,
-    writes: Receiver<Vec<u8>>,
+    writes: InputReceiver,
     events: Receiver<()>,
     frames: Receiver<()>,
     stop: &Receiver<()>,
@@ -859,7 +962,7 @@ fn run_pty(
         end.classify(exit)
     };
     let writer = async {
-        while let Ok(bytes) = writes.recv().await {
+        while let Some(bytes) = writes.recv().await {
             let mut remaining = bytes.as_slice();
             while !remaining.is_empty() {
                 match io.write_with(|mut file| file.write(remaining)).await {
@@ -884,7 +987,7 @@ fn run_pty(
     PtyPair { master, slave }: PtyPair,
     command: CommandBuilder,
     worker: &Worker<'_>,
-    writes: Receiver<Vec<u8>>,
+    writes: InputReceiver,
     events: Receiver<()>,
     frames: Receiver<()>,
     stop: &Receiver<()>,
@@ -941,14 +1044,14 @@ fn with_conpty_io(
     mut reader: impl Read + Send,
     mut writer: impl Write + Send,
     worker: &Worker<'_>,
-    writes: Receiver<Vec<u8>>,
+    writes: InputReceiver,
     run: impl FnOnce(Receiver<()>, Receiver<Result<OutputEnd, AttachFailure>>) -> Result<(), AttachFailure>,
 ) -> Result<(), AttachFailure> {
     let (ready, connected) = channel::bounded(1);
     let (ended, end) = channel::bounded(1);
     thread::scope(|scope| {
         let reader_end = ended.clone();
-        let reader_writes = writes.clone();
+        let writes = &writes;
         scope.spawn(move || {
             let mut output = Output::new(worker, ready, true);
             let mut buf = [0; 8192];
@@ -961,18 +1064,17 @@ fn with_conpty_io(
                 }
             };
             // Keep accepting terminal replies until ConPTY closes the output pipe.
-            reader_writes.close();
+            writes.close();
             let _ = reader_end.try_send(Ok(result));
         });
-        let writer_input = writes;
-        scope.spawn(move || {
-            while let Ok(bytes) = writer_input.recv_blocking() {
+        scope.spawn(move || smol::block_on(async {
+            while let Some(bytes) = writes.recv().await {
                 if let Err(err) = writer.write_all(&bytes) {
                     let _ = ended.try_send(Err(format!("Write terminal PTY: {err}").into()));
                     break;
                 }
             }
-        });
+        }));
         run(connected, end)
     })
 }
@@ -1069,7 +1171,6 @@ pub(crate) enum MouseAction {
     Press(MouseButton),
     Drag(MouseButton),
     Release(MouseButton),
-    Hover,
 }
 
 fn mouse_report(
@@ -1077,15 +1178,13 @@ fn mouse_report(
     at: CellPoint,
     modifiers: Modifiers,
     screen: &VisibleScreen,
-) -> Option<Vec<u8>> {
+) -> Option<MouseReport> {
     use MouseAction::*;
     use MouseProtocolMode as Mode;
     let (button, motion) = match (screen.mouse_mode, action) {
         (Mode::None, _)
         | (Mode::Press, Drag(_) | Release(_))
         | (Mode::PressRelease, Drag(_)) => return None,
-        (Mode::AnyMotion, Hover) => return encode_mouse(35, at, modifiers, false, screen),
-        (_, Hover) => return None,
         (_, Press(button) | Release(button)) => (button, 0),
         (_, Drag(button)) => (button, 32),
     };
@@ -1098,41 +1197,60 @@ fn mouse_report(
     let release = matches!(action, Release(_));
     let code = if release && screen.mouse_encoding != MouseProtocolEncoding::Sgr { 3 } else { button + motion };
     let modifiers = if screen.mouse_mode == Mode::Press { Modifiers::default() } else { modifiers };
-    encode_mouse(code, at, modifiers, release, screen)
+    MouseReport::new(code, at, modifiers, release, screen)
 }
 
-fn encode_mouse(
+struct MouseReport {
     code: u8,
-    (row, col): CellPoint,
-    m: Modifiers,
+    cell: CellPoint,
+    encoding: MouseProtocolEncoding,
     release: bool,
-    screen: &VisibleScreen,
-) -> Option<Vec<u8>> {
-    let (rows, cols) = screen.size();
-    let x = col.min(cols - 1) + 1;
-    let y = row.min(rows - 1) + 1;
-    let code = code + 4 * u8::from(m.shift) + 8 * u8::from(m.alt) + 16 * u8::from(m.control);
-    Some(match screen.mouse_encoding {
-        MouseProtocolEncoding::Sgr => {
-            let suffix = if release { 'm' } else { 'M' };
-            format!("\x1b[<{code};{x};{y}{suffix}").into_bytes()
-        }
-        MouseProtocolEncoding::Default => {
-            const MAX: u16 = 223;
-            if !release && (x > MAX || y > MAX) {
+}
+
+impl MouseReport {
+    fn new(
+        code: u8,
+        (row, col): CellPoint,
+        m: Modifiers,
+        release: bool,
+        screen: &VisibleScreen,
+    ) -> Option<Self> {
+        const LEGACY_MAX: u16 = 223;
+        let (rows, cols) = screen.size();
+        let x = col.min(cols - 1) + 1;
+        let y = row.min(rows - 1) + 1;
+        let encoding = screen.mouse_encoding;
+        let cell = if encoding == MouseProtocolEncoding::Default {
+            if !release && (x > LEGACY_MAX || y > LEGACY_MAX) {
                 return None;
             }
-            vec![0x1b, b'[', b'M', code + 32, x.min(MAX) as u8 + 32, y.min(MAX) as u8 + 32]
+            (y.min(LEGACY_MAX), x.min(LEGACY_MAX))
+        } else {
+            (y, x)
+        };
+        let code = code + 4 * u8::from(m.shift) + 8 * u8::from(m.alt) + 16 * u8::from(m.control);
+        Some(Self { code, cell, encoding, release })
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        let Self { code, cell: (y, x), encoding, release } = self;
+        match encoding {
+            MouseProtocolEncoding::Sgr => {
+                let suffix = if release { 'm' } else { 'M' };
+                format!("\x1b[<{code};{x};{y}{suffix}").into_bytes()
+            }
+            MouseProtocolEncoding::Default => vec![0x1b, b'[', b'M', code + 32, x as u8 + 32, y as u8 + 32],
+            MouseProtocolEncoding::Utf8 => format!("\x1b[M{}{}{}", (code + 32) as char,
+                char::from_u32(u32::from(x) + 32).unwrap(), char::from_u32(u32::from(y) + 32).unwrap()).into_bytes(),
         }
-        MouseProtocolEncoding::Utf8 => format!("\x1b[M{}{}{}", (code + 32) as char,
-            char::from_u32(u32::from(x) + 32).unwrap(), char::from_u32(u32::from(y) + 32).unwrap()).into_bytes(),
-    })
+    }
 }
 
 fn wheel(lines: i32, row: u16, col: u16, m: Modifiers, screen: &VisibleScreen) -> Vec<u8> {
     let code = if lines > 0 { 64 } else { 65 };
-    encode_mouse(code, (row, col), m, false, screen)
-        .map_or_else(Vec::new, |event| {
+    MouseReport::new(code, (row, col), m, false, screen)
+        .map_or_else(Vec::new, |report| {
+            let event = report.into_bytes();
             let count = lines.unsigned_abs().min(64) as usize;
             if count == 1 { event } else { event.repeat(count) }
         })
@@ -1146,8 +1264,8 @@ mod tests {
     use super::*;
     use vt100::Color;
 
-    fn output_fixture() -> (Shared, Sender<Vec<u8>>, Receiver<Vec<u8>>) {
-        let (input, writes) = channel::bounded(64);
+    fn output_fixture() -> (Shared, InputSender, InputReceiver) {
+        let (input, writes) = input_channel();
         let shared = Shared {
             shown: Mutex::new(Snapshot {
                 status: Status::Connecting,
@@ -1165,8 +1283,7 @@ mod tests {
         (shared, input, writes)
     }
 
-    #[cfg(target_os = "linux")]
-    pub(crate) fn record_input(screen: Arc<VisibleScreen>) -> (TerminalSession, Receiver<Vec<u8>>, Receiver<()>) {
+    pub(crate) fn record_input(screen: Arc<VisibleScreen>) -> (TerminalSession, InputReceiver, Receiver<()>) {
         let (mut shared, input, writes) = output_fixture();
         let snapshot = shared.shown.get_mut().unwrap();
         snapshot.status = Status::Ready;
@@ -1175,7 +1292,7 @@ mod tests {
         (TerminalSession { shared: Arc::new(shared), input, stop, worker: None }, writes, stopped)
     }
 
-    fn output_worker(shared: &Shared, input: Sender<Vec<u8>>) -> Worker<'_> {
+    fn output_worker(shared: &Shared, input: InputSender) -> Worker<'_> {
         Worker {
             shared,
             state: Mutex::new(State {
@@ -1208,7 +1325,7 @@ mod tests {
                 for reply in expected {
                     assert_eq!(writes.try_recv().unwrap(), reply);
                 }
-                assert!(writes.try_recv().is_err());
+                assert!(writes.try_recv().is_none());
                 assert_eq!(worker.state.lock().unwrap().parser.screen().contents(), "");
             }
             let (first, second) = parts[2].split_at(split.min(parts[2].len()));
@@ -1217,7 +1334,7 @@ mod tests {
             assert_eq!(connected.try_recv(), Ok(()));
             assert_eq!(writes.try_recv().unwrap(), b"\x1b[1;6R");
             assert_eq!(writes.try_recv().unwrap(), b"\x1b[?1;2c");
-            assert!(writes.try_recv().is_err());
+            assert!(writes.try_recv().is_none());
             let state = worker.state.lock().unwrap();
             let screen = state.parser.screen();
             assert!(state.ready);
@@ -1241,7 +1358,7 @@ mod tests {
                 assert_eq!(writes.try_recv().unwrap(), b"\x1b[1;1R");
             }
             assert_eq!(writes.try_recv().unwrap(), b"\x1b[1;2R");
-            assert!(writes.try_recv().is_err());
+            assert!(writes.try_recv().is_none());
         }
     }
 
@@ -1483,14 +1600,14 @@ mod tests {
         let screen = VisibleScreen::new(parser.screen());
         let alt = Modifiers { alt: true, ..Modifiers::default() };
         let right = MouseButton::Right;
-        let report = |action, at| mouse_report(action, at, alt, &screen).unwrap();
+        let report = |action, at| mouse_report(action, at, alt, &screen).unwrap().into_bytes();
         assert_eq!(report(Press(right), (0, 240)), b"\x1b[<10;241;1M");
         assert_eq!(report(Drag(right), (2, 242)), b"\x1b[<42;243;3M");
         assert_eq!(report(Release(right), (2, 242)), b"\x1b[<10;243;3m");
         parser.process(b"\x1b[?1002l\x1b[?1006l\x1b[?1000h");
         let screen = VisibleScreen::new(parser.screen());
         let left = MouseButton::Left;
-        let report = |action, at| mouse_report(action, at, Modifiers::default(), &screen);
+        let report = |action, at| mouse_report(action, at, Modifiers::default(), &screen).map(MouseReport::into_bytes);
         assert_eq!(report(Release(left), (1, 1)).as_deref(), Some(b"\x1b[M#\"\"".as_slice()));
         assert!(report(Drag(left), (1, 1)).is_none());
     }
@@ -1501,12 +1618,50 @@ mod tests {
         parser.process(b"\x1b[?1000h");
         let screen = VisibleScreen::new(parser.screen());
         let left = MouseButton::Left;
-        let report = |action, col| mouse_report(action, (1, col), Modifiers::default(), &screen);
+        let report = |action, col| mouse_report(action, (1, col), Modifiers::default(), &screen).map(MouseReport::into_bytes);
         assert_eq!(report(MouseAction::Press(left), 222).unwrap(), b"\x1b[M \xff\"");
         for col in 223..240 {
             assert!(report(MouseAction::Press(left), col).is_none());
             assert_eq!(report(MouseAction::Release(left), col).unwrap(), b"\x1b[M#\xff\"");
         }
+    }
+
+    #[test]
+    fn stalled_terminal_input_keeps_latest_hover_and_delivers_key_and_release() {
+        let mut parser = Parser::new(4, 128, 0);
+        parser.process(b"\x1b[?1003h\x1b[?1006h");
+        let (session, writes, _stopped) = record_input(Arc::new(VisibleScreen::new(parser.screen())));
+        let modifiers = Modifiers::default();
+        let burst = |row| {
+            for step in 0..4096 {
+                session.hover((row, step % 128), modifiers);
+            }
+        };
+        let next = || smol::block_on(future::poll_once(writes.recv())).flatten();
+
+        session.write(b"earlier".to_vec());
+        burst(0);
+        assert_eq!(next().unwrap(), b"earlier");
+        assert_eq!(next().unwrap(), b"\x1b[<35;128;1M");
+        assert!(next().is_none());
+
+        let left = MouseButton::Left;
+        assert!(session.mouse(MouseAction::Press(left), (1, 1), modifiers));
+        let (resume, paused) = channel::bounded(1);
+        let mut writer = std::pin::pin!(async {
+            assert_eq!(writes.recv().await.unwrap(), b"\x1b[<0;2;2M");
+            paused.recv().await.unwrap();
+            assert_eq!(writes.recv().await.unwrap(), b"k");
+            assert_eq!(writes.recv().await.unwrap(), b"\x1b[<0;2;2m");
+        });
+        assert_eq!(smol::block_on(future::poll_once(writer.as_mut())), None);
+
+        burst(1);
+        session.write(b"k".to_vec());
+        assert!(session.mouse(MouseAction::Release(left), (1, 1), modifiers));
+        resume.try_send(()).unwrap();
+        assert_eq!(smol::block_on(future::poll_once(writer)), Some(()));
+        assert!(next().is_none());
     }
 
     #[test]
@@ -1523,7 +1678,7 @@ mod tests {
 
     #[test]
     fn the_last_valid_reported_directory_resolves_percent_encoded_paths() {
-        let (input, _) = channel::bounded(1);
+        let (input, _) = input_channel();
         let mut parser = Parser::new_with_callbacks(2, 12, 0, Replies(input, None));
         parser.process(b"\x1b]7;file://host/worktree/a%20b/%E7%95%8C\x07");
         assert_eq!(parser.callbacks().1.as_deref(), Some("/worktree/a b/界"));

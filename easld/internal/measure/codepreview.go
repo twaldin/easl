@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/twaldin/easl/easld/internal/api"
@@ -24,6 +25,85 @@ const (
 
 // Preview subprocesses must not occupy slots used by calls holding the board lock.
 var codePreviewGitSlots = make(chan struct{}, 2)
+
+// Writes must not wait for, or take the slots of, Git callers holding the board lock.
+var codeWriteGitSlots = make(chan struct{}, 2)
+
+// CodeWriteContext bounds a whole write's Git work, including waits for a subprocess slot.
+func CodeWriteContext(parent context.Context, started time.Time) (context.Context, context.CancelFunc) {
+	return context.WithDeadline(context.WithValue(parent, gitSlotsKey{}, codeWriteGitSlots), started.Add(sourceTimeout))
+}
+
+// CodeSources holds the snapshots for one write on one board. Ranges and anchors
+// can change within the write without changing which source they read.
+type CodeSources map[CodeSourceKey]*CodeSnapshot
+
+type CodeSourceKey struct {
+	path, root, ref, sha, pin string
+}
+
+func CodeSourceOf(props map[string]any) CodeSourceKey {
+	path, _ := props["path"].(string)
+	if pin, _ := props["pinnedCommit"].(string); pin != "" {
+		root, _ := props["root"].(string)
+		return CodeSourceKey{path: path, root: root, pin: pin}
+	}
+	if ref := RefOf(props); ref != "" {
+		sha, _ := props["refSha"].(string)
+		return CodeSourceKey{path: path, ref: ref, sha: sha}
+	}
+	root, _ := props["root"].(string)
+	return CodeSourceKey{path: path, root: root}
+}
+
+func (k CodeSourceKey) Git() bool { return k.ref != "" || k.pin != "" }
+
+// CodeSnapshot is the result of checking and reading a ranged code source.
+// A file that isn't UTF-8 may be created but does not supply anchor text.
+type CodeSnapshot struct {
+	text  string
+	err   error
+	check error
+}
+
+func SnapshotCodeRange(ctx context.Context, props map[string]any, root string, ref *RefSource, refErr error) *CodeSnapshot {
+	if refErr != nil && !refusedInput(CodeSourceOf(props).path) {
+		err := &SourceError{Kind: "unknownCommit", Commit: RefOf(props)}
+		return &CodeSnapshot{err: err, check: err}
+	}
+	source, err := codePreviewSourceAtRef(ctx, props, root, ref)
+	if err == nil && source.blob == "" {
+		err = checkLiveCodeSource(source)
+	}
+	if err != nil {
+		return &CodeSnapshot{err: err, check: err}
+	}
+	data, _, err := readAuthorizedCode(ctx, source, true)
+	check := err
+	var failure *SourceError
+	if source.blob == "" && errors.As(err, &failure) && failure.Kind == "unreadable" {
+		check = nil // The live file passed the precheck; a read may still lack permission.
+	}
+	text, err := codeText(data, err)
+	return &CodeSnapshot{text: text, err: err, check: check}
+}
+
+func (s *CodeSnapshot) RangeText(props map[string]any, root string) (string, error) {
+	if s == nil {
+		return CodeRangeText(props, root)
+	}
+	return s.text, s.err
+}
+
+func (s *CodeSnapshot) CheckRange(props map[string]any, root string) error {
+	if props["range"] == nil {
+		return nil
+	}
+	if s == nil {
+		return CheckCodeRange(context.Background(), props, root)
+	}
+	return codeRangeRefusal(s.check)
+}
 
 // ReadCodePreview reads only the authorized prefix, then resolves and displays a window of it.
 // An omitted start is represented by zero.
@@ -41,16 +121,21 @@ func readCodeSource(ctx context.Context, props map[string]any, boardRoot string,
 	if err != nil {
 		return nil, false, err
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, false, err
-	}
 	if complete && source.blob == "" {
-		if err := checkCompleteCodeSource(ctx, source); err != nil {
+		if err := checkLiveCodeSource(source); err != nil {
 			return nil, false, err
 		}
 	}
+	return readAuthorizedCode(ctx, source, complete)
+}
+
+func readAuthorizedCode(ctx context.Context, source noteFileSource, complete bool) ([]byte, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
 	var data []byte
 	var truncated bool
+	var err error
 	if source.blob == "" {
 		data, err = readRegular(source.path, codePreviewByteLimit+1)
 		if len(data) > codePreviewByteLimit {
@@ -76,6 +161,10 @@ func readCodeSource(ctx context.Context, props map[string]any, boardRoot string,
 }
 
 func codePreviewSource(ctx context.Context, props map[string]any, boardRoot string) (noteFileSource, error) {
+	return codePreviewSourceAtRef(ctx, props, boardRoot, nil)
+}
+
+func codePreviewSourceAtRef(ctx context.Context, props map[string]any, boardRoot string, ref *RefSource) (noteFileSource, error) {
 	path, _ := props["path"].(string)
 	if refusedInput(path) {
 		return noteFileSource{}, &SourceError{Kind: "refused"}
@@ -85,7 +174,12 @@ func codePreviewSource(ctx context.Context, props map[string]any, boardRoot stri
 		props = maps.Clone(props)
 		delete(props, "ref")
 	}
-	reading := ReadingFor(ctx, props, boardRoot)
+	var reading LinkReading
+	if ref != nil {
+		reading = LinkReading{Root: ref.Root, Board: boardRoot, Ref: ref}
+	} else {
+		reading = ReadingFor(ctx, props, boardRoot)
+	}
 	if reading.FailedRef != "" {
 		return noteFileSource{}, &SourceError{Kind: "unknownCommit", Commit: reading.FailedRef}
 	}
@@ -115,8 +209,16 @@ func CheckCodeRange(ctx context.Context, props map[string]any, boardRoot string)
 	}
 	source, err := codePreviewSource(ctx, props, boardRoot)
 	if err == nil {
-		err = checkCompleteCodeSource(ctx, source)
+		if source.blob == "" {
+			err = checkLiveCodeSource(source)
+		} else {
+			err = checkBlobSize(ctx, source)
+		}
 	}
+	return codeRangeRefusal(err)
+}
+
+func codeRangeRefusal(err error) error {
 	var failure *SourceError
 	if errors.As(err, &failure) {
 		switch failure.Kind {
@@ -127,34 +229,36 @@ func CheckCodeRange(ctx context.Context, props map[string]any, boardRoot string)
 	return err
 }
 
-func checkCompleteCodeSource(ctx context.Context, source noteFileSource) error {
-	var size int64
-	if source.blob == "" {
-		if RealPath(source.path) != source.path {
-			return &SourceError{Kind: "refused"}
-		}
-		info, err := os.Lstat(source.path)
-		if errors.Is(err, fs.ErrNotExist) {
-			return &SourceError{Kind: "noSuchFile"}
-		}
-		if err != nil {
-			return &SourceError{Kind: "unreadable"}
-		}
-		if !info.Mode().IsRegular() {
-			return &SourceError{Kind: "refused"}
-		}
-		size = info.Size()
-	} else {
-		out, err := RunGitContext(ctx, []string{"cat-file", "-s", source.blob}, source.path, nil, 32, sourceTimeout)
-		if err != nil {
-			return err
-		}
-		size, err = strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64)
-		if err != nil {
-			return &SourceError{Kind: "unreadable"}
-		}
+func checkBlobSize(ctx context.Context, source noteFileSource) error {
+	out, err := RunGitContext(ctx, []string{"cat-file", "-s", source.blob}, source.path, nil, 32, sourceTimeout)
+	if err != nil {
+		return err
+	}
+	size, err := strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64)
+	if err != nil {
+		return &SourceError{Kind: "unreadable"}
 	}
 	if size > codePreviewByteLimit {
+		return &SourceError{Kind: "tooLarge"}
+	}
+	return nil
+}
+
+func checkLiveCodeSource(source noteFileSource) error {
+	if RealPath(source.path) != source.path {
+		return &SourceError{Kind: "refused"}
+	}
+	info, err := os.Lstat(source.path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return &SourceError{Kind: "noSuchFile"}
+	}
+	if err != nil {
+		return &SourceError{Kind: "unreadable"}
+	}
+	if !info.Mode().IsRegular() {
+		return &SourceError{Kind: "refused"}
+	}
+	if info.Size() > codePreviewByteLimit {
 		return &SourceError{Kind: "tooLarge"}
 	}
 	return nil

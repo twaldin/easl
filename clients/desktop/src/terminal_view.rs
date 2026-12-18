@@ -782,7 +782,7 @@ impl Viewer {
             && object.id == typing
             && let Some(at) = TerminalGrid::new(frame, self.terminals.cell, screen.size()).hit(position)
         {
-            entry.session.mouse(MouseAction::Hover, at, event.modifiers);
+            entry.session.hover(at, event.modifiers);
         }
     }
 
@@ -1598,24 +1598,28 @@ mod tests {
 
                 viewer.selection.select("obj_term");
                 viewer.move_drag(&inside, window, cx);
-                assert!(active.try_recv().is_err());
+                assert!(active.try_recv().is_none());
 
                 viewer.terminals.focus("obj_term".into());
                 viewer.move_drag(&inside, window, cx);
                 assert_eq!(active.try_recv().unwrap(), b"\x1b[<35;2;1M");
+                viewer.move_drag(&motion(19., TILE_HEADER as f32 + 11.), window, cx);
+                assert!(active.try_recv().is_none());
+                viewer.move_drag(&motion(26., TILE_HEADER as f32 + 10.), window, cx);
+                assert_eq!(active.try_recv().unwrap(), b"\x1b[<35;3;1M");
                 viewer.move_drag(&motion(198., TILE_HEADER as f32 + 10.), window, cx);
                 viewer.move_drag(&motion(18., 8.), window, cx);
-                assert!(other.try_recv().is_err());
-                assert!(active.try_recv().is_err());
+                assert!(other.try_recv().is_none());
+                assert!(active.try_recv().is_none());
 
                 viewer.space_down = true;
                 viewer.move_drag(&inside, window, cx);
-                assert!(active.try_recv().is_err());
+                assert!(active.try_recv().is_none());
                 viewer.space_down = false;
 
                 let (button_motion, _stop) = attach(viewer, "obj_term", b"\x1b[?1002h\x1b[?1006h");
                 viewer.move_drag(&inside, window, cx);
-                assert!(button_motion.try_recv().is_err());
+                assert!(button_motion.try_recv().is_none());
             }).unwrap();
         });
     }

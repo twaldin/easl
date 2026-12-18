@@ -721,7 +721,7 @@ func (b *Board) extraOf(o model.Object) (n int, files bool) {
 		fences := mention.NoteFences(markdown, measure.ReadingFor(context.Background(), o.Props, b.root))
 		return len(`"fences":,`) + valueLen(fences), len(fences) > 0
 	case model.Code:
-		if status, ok := measure.CodeRangeStatus(o.Props, b.root); ok {
+		if status, ok := b.CodeSource(o.Props).RangeStatus(o.Props, b.root); ok {
 			return len(`,"rangeStatus":`) + valueLen(status), true
 		}
 	}
@@ -1117,7 +1117,8 @@ type sending struct {
 	events  []heldEvent
 	after   []func()
 	changed bool
-	written map[writtenAt]int
+	written     map[writtenAt]int
+	codeSources measure.CodeSources
 }
 
 // heldEvent is an event a write running (Sending) announced, held until it is let go, and its
@@ -1157,6 +1158,18 @@ type original struct {
 // that writes nothing goes on. A Sending inside another is part of it.
 func (b *Board) Sending(body func() error, reply func(exact bool) int) error {
 	return b.sending(body, reply, sendWrite)
+}
+
+// WithCodeSources supplies the preflight reads for the active Sending transaction.
+func (b *Board) WithCodeSources(sources measure.CodeSources) {
+	b.tx.codeSources = sources
+}
+
+func (b *Board) CodeSource(props map[string]any) *measure.CodeSnapshot {
+	if b.tx == nil || len(b.tx.codeSources) == 0 {
+		return nil
+	}
+	return b.tx.codeSources[measure.CodeSourceOf(props)]
 }
 
 // SendingOrRollback is Sending without publishing failed writes or their reversals.

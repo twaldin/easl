@@ -146,7 +146,7 @@ func (e batchEdit) checkRevision(b *board.Board) error {
 // write (Board.Sending) replying to request rid: refused, with nothing changed, should it leave
 // an object or the board too long for object.get or board.get to send, or its reply too long to
 // send. Fits measure sequential planned state; `$n` names the object returned by op n.
-func (r *Router) batch(rid any, p map[string]any, from Conn) (any, error) {
+func (r *Router) batch(rid any, p map[string]any, from Conn, started time.Time) (any, error) {
 	ops, ok := p["ops"].([]any)
 	if !ok || len(ops) == 0 {
 		return nil, invalid("ops must be a non-empty array")
@@ -180,12 +180,53 @@ func (r *Router) batch(rid any, p map[string]any, from Conn) (any, error) {
 		}
 		return params
 	}
+	code := codeWrite{started: started, from: from}
+	root, opening, revision := b.Root(), b.Opening(), b.Revision()
+	var codeInputs map[string]model.Object
+	var readObjects map[string]model.Object
+	var reservedIDs map[int]string
+	checkCodePlan := func() error {
+		current, ok := r.reg.Board(b.ID())
+		if !ok || current != b || b.Opening() != opening || b.Root() != root || b.Revision() != revision {
+			return board.Conflict("board %s changed while preparing code sources for the batch: retry", b.ID())
+		}
+		for _, o := range readObjects {
+			if err := checkCodeWriteObject(b, o); err != nil {
+				return err
+			}
+		}
+		_, err := r.availableBoard(b)
+		return err
+	}
 	pending := map[int]map[string]any{}
 	var held *fitGuard
 	var sizes []*fit
 	plan := keyPlan{given: map[string]plannedHolder{}}
 	upserts := map[int]upsertPlan{}
 	updating := map[int]string{}
+	codeProps := func(props map[string]any) map[string]any {
+		var out map[string]any
+		for _, key := range []string{"path", "root", "ref", "refSha", "pinnedCommit"} {
+			n, isRef := reference(stringOf(props[key]))
+			if !isRef || pending[n] == nil {
+				continue
+			}
+			if reservedIDs == nil {
+				reservedIDs = map[int]string{}
+			}
+			if reservedIDs[n] == "" {
+				reservedIDs[n] = model.NewID("obj")
+			}
+			if out == nil {
+				out = copyParams(props)
+			}
+			out[key] = reservedIDs[n]
+		}
+		if out == nil {
+			return props
+		}
+		return out
+	}
 	names := make([]string, len(ops))
 	var state *batchState
 	for i, op := range ops {
@@ -262,15 +303,67 @@ func (r *Router) batch(rid any, p map[string]any, from Conn) (any, error) {
 					updating[index] = holder
 				}
 			}
-			x, err := r.inCallersCheckout(method, raw, pending)
+			var prior, original model.Object
+			if method == "object.update" {
+				id := stringOf(raw["id"])
+				if n, isRef := reference(id); isRef {
+					id = "$" + itoa(n)
+				}
+				original = b.Objects()[id]
+				prior = original
+				if planned, ok := codeInputs[id]; ok {
+					prior = planned
+				}
+				if original.Type == model.Code {
+					if readObjects == nil {
+						readObjects = map[string]model.Object{}
+					}
+					if _, noted := readObjects[id]; !noted {
+						readObjects[id] = original
+					}
+				}
+			}
+			var x map[string]any
+			if prior.Type == model.Code {
+				x = raw
+				if props := asMap(raw["props"]); props != nil && r.callerOf(raw) != "" {
+					x = copyParams(raw)
+					x["props"] = b.InCallersCheckout(props, model.Code, r.callerOf(raw), prior.Props)
+				}
+			} else if x, err = r.inCallersCheckout(method, raw, pending); err != nil {
+				return err
+			}
+			x, snapshot, handled, err := r.prepareCodeWrite(&code, b, method, x, prior, original, codeProps, checkCodePlan)
 			if err != nil {
 				return err
 			}
-			if x, err = r.referenced(method, x, pending); err != nil {
-				return err
+			if !handled {
+				if x, err = r.referenced(method, x, pending); err != nil {
+					return err
+				}
 			}
 			if x, err = r.anchored(method, x, pending); err != nil {
 				return err
+			}
+			if (method == "object.create" && x["type"] == string(model.Code)) || prior.Type == model.Code {
+				if codeInputs == nil {
+					codeInputs = map[string]model.Object{}
+				}
+				id := stringOf(x["id"])
+				props := codeProps(asMap(x["props"]))
+				if method == "object.create" {
+					id = "$" + itoa(index)
+				} else {
+					if n, isRef := reference(id); isRef {
+						id = "$" + itoa(n)
+					}
+					if props != nil {
+						props = model.MergeProps(model.Code, prior.Props, props)
+					} else {
+						props = prior.Props
+					}
+				}
+				codeInputs[id] = model.Object{ID: id, Type: model.Code, Props: props}
 			}
 			params = x
 			if _, err := overlapAllow(params); err != nil {
@@ -282,7 +375,7 @@ func (r *Router) batch(rid any, p map[string]any, from Conn) (any, error) {
 					held.note(b, id)
 				}
 			}
-			size, err := r.fitSize(method, params, state, held)
+			size, err := r.fitSize(method, params, state, held, snapshot)
 			if err != nil {
 				return err
 			}
@@ -343,6 +436,11 @@ func (r *Router) batch(rid any, p map[string]any, from Conn) (any, error) {
 			}
 		}
 	}
+	if code.prepared {
+		if err := checkCodePlan(); err != nil {
+			return nil, err
+		}
+	}
 	var pre overlapsBefore
 	send := b.Sending
 	if !scoped {
@@ -358,6 +456,9 @@ func (r *Router) batch(rid any, p map[string]any, from Conn) (any, error) {
 	var results []map[string]any
 	var reply map[string]any
 	err = send(func() error {
+		if len(code.sources) != 0 {
+			b.WithCodeSources(code.sources)
+		}
 		if scoped {
 			// A fit can release the registry lock. Check the opening and revision at commit.
 			if current, ok := r.reg.Board(stringOf(p["board"])); !ok || current != b {
@@ -369,7 +470,7 @@ func (r *Router) batch(rid any, p map[string]any, from Conn) (any, error) {
 		}
 		if err := b.AsViewerEdit(edit.viewer, func() error {
 			var err error
-			results, err = r.batchOps(b, resolvedOps, upserts, names, sizes, pre, prepared, from, scoped)
+			results, err = r.batchOps(b, resolvedOps, upserts, names, sizes, pre, prepared, from, scoped, reservedIDs)
 			return err
 		}); err != nil {
 			return err
@@ -395,7 +496,7 @@ func (r *Router) batch(rid any, p map[string]any, from Conn) (any, error) {
 }
 
 // batchOps applies a batch's resolved ops to b as one step (Board.Atomically): each op's result.
-func (r *Router) batchOps(b *board.Board, resolvedOps []map[string]any, upserts map[int]upsertPlan, names []string, sizes []*fit, pre overlapsBefore, prepared func(any) map[string]any, from Conn, scoped bool) ([]map[string]any, error) {
+func (r *Router) batchOps(b *board.Board, resolvedOps []map[string]any, upserts map[int]upsertPlan, names []string, sizes []*fit, pre overlapsBefore, prepared func(any) map[string]any, from Conn, scoped bool, reservedIDs map[int]string) ([]map[string]any, error) {
 	var results []map[string]any
 	err := b.Atomically(func() error {
 		var last map[string]geomOp
@@ -464,7 +565,12 @@ func (r *Router) batchOps(b *board.Board, resolvedOps []map[string]any, upserts 
 				if err != nil {
 					return err
 				}
-				res, err := r.dispatch(nil, method, fitted, from)
+				var res any
+				if id := reservedIDs[index]; id != "" {
+					res, err = r.create(fitted, from, id)
+				} else {
+					res, err = r.dispatch(nil, method, fitted, from)
+				}
 				if err != nil {
 					return err
 				}

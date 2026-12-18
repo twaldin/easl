@@ -1,0 +1,157 @@
+package router
+
+import (
+	"context"
+	"time"
+
+	"github.com/twaldin/easl/easld/internal/api"
+	"github.com/twaldin/easl/easld/internal/board"
+	"github.com/twaldin/easl/easld/internal/measure"
+	"github.com/twaldin/easl/easld/internal/model"
+)
+
+type codeRefResult struct {
+	source *measure.RefSource
+	err    error
+}
+
+// codeWrite is local to one object write or batch on one board.
+type codeWrite struct {
+	started  time.Time
+	from     Conn
+	sources  measure.CodeSources
+	refs     map[[2]string]codeRefResult
+	prepared bool
+}
+
+func (w *codeWrite) resolve(ctx context.Context, ref, sha, root string) (*measure.RefSource, error) {
+	key := [2]string{ref, sha}
+	if got, ok := w.refs[key]; ok {
+		return got.source, got.err
+	}
+	source, err := measure.ResolveRefContext(ctx, ref, sha, root)
+	if w.refs == nil {
+		w.refs = make(map[[2]string]codeRefResult)
+	}
+	got := codeRefResult{source, err}
+	w.refs[key] = got
+	if source != nil {
+		w.refs[[2]string{ref, source.SHA}] = got
+	}
+	return source, err
+}
+
+func (w *codeWrite) read(ctx context.Context, props map[string]any, root string) *measure.CodeSnapshot {
+	key := measure.CodeSourceOf(props)
+	if got := w.sources[key]; got != nil {
+		return got
+	}
+	var ref *measure.RefSource
+	var err error
+	if name := measure.RefOf(props); name != "" && stringOf(props["pinnedCommit"]) == "" {
+		ref, err = w.resolve(ctx, name, stringOf(props["refSha"]), root)
+	}
+	got := measure.SnapshotCodeRange(ctx, props, root, ref, err)
+	if w.sources == nil {
+		w.sources = make(measure.CodeSources)
+	}
+	w.sources[key] = got
+	return got
+}
+// prepareCodeWrite runs before any transaction starts. original is the pre-transaction
+// object (if any); prior is the effective object after the earlier ops of a batch.
+func (r *Router) prepareCodeWrite(w *codeWrite, b *board.Board, method string, p map[string]any, prior, original model.Object, substitute func(map[string]any) map[string]any, recheck func() error) (map[string]any, *measure.CodeSnapshot, bool, error) {
+	props := asMap(p["props"])
+	effective := props
+	if method == "object.update" {
+		if prior.Type != model.Code {
+			return p, nil, false, nil
+		}
+		effective = prior.Props
+		if props != nil {
+			effective = model.MergeProps(model.Code, effective, props)
+		}
+	} else if p["type"] != string(model.Code) {
+		return p, nil, false, nil
+	}
+	handled := effective["range"] != nil && measure.CodeSourceOf(effective).Git()
+	_, tracks := measure.CodeAnchorFence(effective)
+	read := handled && (method == "object.create" || p["size"] == "fit" || tracks)
+	_, oldTracks := measure.CodeAnchorFence(original.Props)
+	readOriginal := b.MaxLine > 0 && oldTracks && measure.CodeSourceOf(original.Props).Git()
+	_, writesRef := props["ref"]
+	resolve := handled && writesRef && (read || stringOf(effective["pinnedCommit"]) == "")
+	if !read && !readOriginal && !resolve {
+		return p, nil, false, nil
+	}
+	w.prepared = true
+	root, opening := b.Root(), b.Opening()
+	parent := r.stopping
+	if w.from != nil {
+		parent = w.from.Context()
+	}
+	ctx, cancel := measure.CodeWriteContext(parent, w.started)
+	defer cancel()
+	stop := context.AfterFunc(r.stopping, cancel)
+	defer stop()
+	var snapshot *measure.CodeSnapshot
+	var prepErr error
+	r.reg.Mu.Unlock()
+	func() {
+		defer r.reg.Mu.Lock()
+		if resolve {
+			fields, err := writtenRefProps(props, prior.Props, model.Code, root, func(ref, sha string) (*measure.RefSource, error) {
+				return w.resolve(ctx, ref, sha, root)
+			})
+			if err != nil {
+				prepErr = err
+				return
+			}
+			if fields != nil {
+				p = copyParams(p)
+				p["props"] = fields
+				effective = fields
+				if method == "object.update" {
+					effective = model.MergeProps(model.Code, prior.Props, fields)
+				}
+			}
+		}
+		if read {
+			if substitute != nil {
+				patch := substitute(asMap(p["props"]))
+				if method != "object.update" {
+					effective = patch
+				} else if patch != nil {
+					effective = model.MergeProps(model.Code, prior.Props, patch)
+				}
+			}
+			snapshot = w.read(ctx, effective, root)
+		}
+		if readOriginal {
+			w.read(ctx, original.Props, root)
+		}
+	}()
+	if err := ctx.Err(); err != nil {
+		return nil, nil, false, fail(api.CodeTimeout, "code source lookup timed out or was cancelled")
+	}
+	if current, ok := r.reg.Board(b.ID()); !ok || current != b || b.Opening() != opening || b.Root() != root {
+		return nil, nil, false, board.Conflict("board %s changed while resolving code source: retry", b.ID())
+	}
+	if _, err := r.availableBoard(b); err != nil {
+		return nil, nil, false, err
+	}
+	if err := recheck(); err != nil {
+		return nil, nil, false, err
+	}
+	return p, snapshot, resolve, prepErr
+}
+
+func checkCodeWriteObject(b *board.Board, was model.Object) error {
+	if was.ID != "" {
+		now, ok := b.Objects()[was.ID]
+		if !ok || now.Type != was.Type || now.CreatedAt != was.CreatedAt || now.Rev != was.Rev || !model.Equal(now.Props, was.Props) {
+			return board.Conflict("object %s changed while resolving code source: retry", was.ID)
+		}
+	}
+	return nil
+}

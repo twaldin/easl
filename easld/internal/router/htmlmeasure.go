@@ -89,7 +89,7 @@ func (r *Router) checkFit(g *fitGuard) error {
 // serves object.measure for the board; everything else uses measure.Size.
 // guard nil is a read-only measure: the requested props are the size, even if
 // the board changes while the client works.
-func (r *Router) measuredSize(typ model.ObjectType, props map[string]any, width *float64, b *board.Board, caller string, guard *fitGuard) (float64, float64, bool, error) {
+func (r *Router) measuredSize(typ model.ObjectType, props map[string]any, width *float64, b *board.Board, caller string, guard *fitGuard, source *measure.CodeSnapshot) (float64, float64, bool, error) {
 	if typ == model.Diagram && diagramKindOf(props) == "graph" && model.DiagramGraphValue(props) == nil {
 		graph, problem := graphOf(props)
 		if problem != "" {
@@ -101,7 +101,7 @@ func (r *Router) measuredSize(typ model.ObjectType, props map[string]any, width 
 	if typ == model.HTML {
 		return r.measureHTML(props, width, b, caller, guard)
 	}
-	return measure.Size(typ, props, width, pathRoot(b, typ, props), r.clients)
+	return measure.SizeWithCodeSource(typ, props, width, pathRoot(b, typ, props), r.clients, source)
 }
 
 func (r *Router) measureHTML(props map[string]any, width *float64, b *board.Board, caller string, guard *fitGuard) (float64, float64, bool, error) {
