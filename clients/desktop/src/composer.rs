@@ -169,7 +169,14 @@ impl Default for Draft {
 
 impl Draft {
     fn prepend(&mut self, Restoring { mut saved, batch }: Restoring) {
-        if batch.is_some() && !saved.tokens.is_empty() {
+        if batch.is_none() {
+            // Clipboard rollback can restore a chip before its sibling return is applied.
+            saved.tokens.retain(|token| !self.tokens.iter().any(|kept| kept.id == token.id));
+            if saved.tokens.is_empty() {
+                return;
+            }
+            saved.text.extend(std::iter::repeat_n(MARK, saved.tokens.len()));
+        } else if !saved.tokens.is_empty() {
             for index in (0..self.tokens.len()).rev() {
                 if saved.tokens.iter().any(|token| token.id == self.tokens[index].id) {
                     let bytes = chip_range(self.input.text(), index).expect("chip in draft");
@@ -336,6 +343,7 @@ struct Status {
     batch: u64,
     phase: Phase,
     retry: Option<Retry>,
+    dismissed: bool,
 }
 
 struct Retry {
@@ -512,7 +520,7 @@ impl Composer {
     }
 
     pub(super) fn phase(&self) -> Option<&Phase> {
-        self.status.get(&self.board).map(|status| &status.phase)
+        self.status.get(&self.board).filter(|status| !status.dismissed).map(|status| &status.phase)
     }
 
     #[cfg(test)]
@@ -856,12 +864,13 @@ impl Composer {
         let key = self.input.key(stroke);
         match key {
             Some(Key::Edit(edit)) => {
-                if self.composition.unmark() && matches!(edit, Edit::Erase(_)) {
+                let canceled_mark = self.composition.unmark() && matches!(edit, Edit::Erase(_));
+                if !canceled_mark && self.edit_draft(|waiting, draft| waiting.edit(draft, edit)) {
                     self.after_edit();
-                    return Pressed::Handled;
+                } else {
+                    self.flush_restored();
+                    self.sync_picker();
                 }
-                self.edit_draft(|waiting, draft| waiting.edit(draft, edit));
-                self.after_edit();
                 Pressed::Handled
             }
             Some(Key::Kept) => Pressed::Handled,
@@ -888,18 +897,16 @@ impl Composer {
     /// here. An epoch probe does not re-read them.
     pub(super) fn begin(&mut self) -> Result<(u64, Vec<Call>), ()> {
         self.ready_to_send()?;
-        if self.recall.is_none()
-            && let Some(status) = self.status.get(&self.board)
-            && self.restored.iter().any(|restored| restored.untouched)
-        {
-            if status.retry.is_some() && matches!(status.phase, Phase::NotDelivered { .. })
+        if self.recall.is_none() && self.restored.iter().any(|restored| restored.untouched) {
+            if let Some(status) = self.status.get(&self.board)
+                && status.retry.is_some() && matches!(status.phase, Phase::NotDelivered { .. })
                 && self.restored.iter().any(|restored| {
                     restored.untouched && restored.batch == status.batch
                 })
             {
                 return self.retry();
             }
-            self.notice = Some(if status.retry.is_some() {
+            self.notice = Some(if self.phase().is_some() && self.can_retry() {
                 "Use Retry, or edit the restored draft before sending."
             } else {
                 "Edit or clear the restored draft before sending."
@@ -949,6 +956,7 @@ impl Composer {
             batch: self.ticket,
             phase: Phase::Sending,
             retry: None,
+            dismissed: false,
         });
         self.notice = None;
         self.approved = Some(Approved {
@@ -1006,8 +1014,9 @@ impl Composer {
     }
 
     pub(super) fn clear_status(&mut self) {
-        self.status.remove(&self.board);
-        self.allow_fresh_send();
+        if let Some(status) = self.status.get_mut(&self.board) {
+            status.dismissed = true;
+        }
         self.notice = None;
     }
 
@@ -1142,7 +1151,7 @@ impl Composer {
                 ERROR
             }))
             .child(div().flex_1().child(text));
-        if self.can_retry() {
+        if self.phase().is_some() && self.can_retry() {
             let board = self.board.clone();
             row = row.child(action_button("Retry", cx, move |viewer, cx| {
                 if viewer.composer.board == board && viewer.inspector.is_none()
@@ -1826,6 +1835,16 @@ impl Composer {
             };
             (Phase::Unconfirmed { detail: detail.into() }, Vec::new())
         } else {
+            // A delivered retry replaces only the attempted targets, not their siblings' receipts.
+            for parked in &mut self.parked {
+                if Rc::ptr_eq(&parked.submitted.draft, &submitted.draft) {
+                    parked.inflight.retain(|target| {
+                        !self.inflight.iter().any(|sent| sent.target == target.target)
+                    });
+                    parked.submitted.id = batch;
+                    parked.submitted.restored = false;
+                }
+            }
             let receipt = self.inflight.iter().filter_map(|target| match &target.state {
                 TargetState::Delivered { receipt } => Some(receipt.as_str()),
                 _ => None,
@@ -1858,7 +1877,7 @@ impl Composer {
         }) {
             return;
         }
-        self.status.insert(board, Status { batch, phase, retry });
+        self.status.insert(board, Status { batch, phase, retry, dismissed: false });
     }
 
     fn fail_before_dispatch(&mut self, detail: &str) {
@@ -2065,7 +2084,7 @@ impl Composer {
             return;
         }
         let saved = Saved {
-            text: tokens.iter().map(|_| MARK).collect(),
+            text: String::new(),
             tokens,
             board: board.clone(),
         };

@@ -1215,3 +1215,112 @@ fn unfocused_snapshots_do_not_build_the_index_and_excerpts_are_bounded() {
     assert!(composer.items[0].excerpt.ends_with('…'));
     assert!(!composer.items[0].excerpt.contains('\n'));
 }
+
+#[test]
+fn receipt_regression_clearing_status_preserves_safe_send_targets() {
+    for change in ["none", "text", "targets"] {
+        let mut composer = ready();
+        park_mixed_receipts(&mut composer);
+        composer.clear_status();
+        assert!(composer.banner().is_none());
+        assert_eq!(composer.text(), "approved");
+        match change {
+            "text" => assert!(composer.commit_text(None, " again")),
+            "targets" => composer.set_targets(&["obj_shell"]),
+            _ => {}
+        }
+        let (ticket, calls) = send_ready(&mut composer);
+        let targets: Vec<_> = calls.iter().map(|call| call.params["target"].as_str().unwrap()).collect();
+        let expected = match change {
+            "text" => &["obj_omp", "obj_shell"][..],
+            "targets" => &["obj_shell"][..],
+            _ => &["obj_omp"][..],
+        };
+        assert_eq!(targets, expected, "{change}");
+        deliver(&mut composer, ticket, &calls);
+        assert_eq!(composer.text(), "");
+    }
+}
+
+#[test]
+fn receipt_regression_second_refusal_after_retry_restores_only_the_parked_target() {
+    let mut composer = ready();
+    let original = park_mixed_receipts(&mut composer);
+    let (ticket, calls) = send_ready(&mut composer);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].params["target"], "obj_omp");
+    deliver(&mut composer, ticket, &calls);
+
+    let (ticket, checks) = composer.take_resume(&original, 2).unwrap();
+    assert_eq!(checks.len(), 1);
+    assert_eq!(checks[0].params["target"], "obj_shell");
+    assert_eq!(checks[0].params["reconcile"], true);
+    composer.land(ticket, checks[0].kind.clone(), Ok(json!({
+        "delivery": "not-delivered", "error": {"message": "shell refused"}
+    })));
+    assert_eq!(composer.text(), "approved");
+    let banner = composer.banner().unwrap();
+    assert!(banner.contains("shell refused") && !banner.contains("omp refused"), "{banner}");
+    assert!(composer.can_retry());
+    let (ticket, probe) = composer.retry().unwrap();
+    let calls = composer.land(ticket, probe[0].kind.clone(), Ok(json!({"promptEpoch": "retry-shell"})));
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].params["target"], "obj_shell");
+    assert_eq!(calls[0].params["text"], "approved");
+    deliver(&mut composer, ticket, &calls);
+    assert_eq!(composer.text(), "");
+}
+
+#[test]
+fn receipt_regression_recalled_prompt_caret_moves_keep_the_returned_chip() {
+    for movement in ["left", "right", "home", "end"] {
+        let mut composer = ready();
+        composer.commit_text(None, "@au");
+        composer.press(&key("enter"));
+        let (ticket, calls) = send_ready(&mut composer);
+        let ids = [chip_id(&calls[0])];
+        deliver(&mut composer, ticket, &calls);
+
+        composer.commit_text(None, "plain");
+        let (ticket, calls) = send_ready(&mut composer);
+        deliver(&mut composer, ticket, &calls);
+        composer.press(&key("up"));
+        let viewer = composer.viewer().to_owned();
+        assert!(composer.apply_receipt("composer.returned", &viewer, "obj_omp", &ids));
+        composer.press(&key(movement));
+        let (ticket, calls) = send_ready(&mut composer);
+        assert_eq!(calls[0].params["text"], "plain");
+        assert!(calls[0].params.get("staged").is_none());
+        deliver(&mut composer, ticket, &calls);
+        assert_eq!(composer.prompt_text(), "[1]", "{movement}");
+        assert_eq!(composer.tokens()[0].object, "obj_note");
+        assert!(!composer.apply_receipt("composer.returned", &viewer, "obj_omp", &ids));
+    }
+}
+
+#[test]
+fn receipt_regression_sibling_chip_returns_do_not_duplicate_after_paste_rollback() {
+    let mut composer = ready();
+    composer.sync_items("brd_desk", "/repo", vec![
+        item("obj_note", "note", "Audit log", 10.),
+        item("obj_omp", "terminal", "omp A", 30.),
+        item("obj_shell", "terminal", "omp B", 40.),
+    ], None);
+    composer.set_targets(&["obj_omp", "obj_shell"]);
+    composer.commit_text(None, "@au");
+    composer.press(&key("enter"));
+    let original = composer.tokens()[0].id.clone();
+    let (ticket, calls) = send_ready(&mut composer);
+    deliver(&mut composer, ticket, &calls);
+    let viewer = composer.viewer().to_owned();
+    assert!(composer.apply_receipt("composer.returned", &viewer, "obj_omp", &[chip_id(&calls[0])]));
+    assert_eq!(composer.prompt_text(), "[1]");
+    composer.press(&key("ctrl-a"));
+    let Pressed::Paste(id) = composer.press(&key("ctrl-v")) else { panic!("paste") };
+    assert!(composer.apply_receipt("composer.returned", &viewer, "obj_shell", &[chip_id(&calls[1])]));
+    let oversized = Pasted::new(format!("first\n{}", "x".repeat(NOTE_BYTES)));
+    assert!(composer.paste_landed(id, Some(oversized)));
+    let ids: Vec<_> = composer.tokens().iter().map(|token| &token.id).collect();
+    assert_eq!(ids, [&original], "draft: {:?}", composer.prompt_text());
+    assert_eq!(composer.prompt_text(), "[1]");
+}
