@@ -1,4 +1,4 @@
-use super::{Viewer, connect::button, heading, list_row, modal, nav_history::History};
+use super::{RETRY_KEY, Viewer, connect::button, heading, list_row, modal, nav_history::History};
 use crate::palette::{ERROR, HAIRLINE, MUTED};
 use gpui::{
     Context, Div, Keystroke, Modifiers, MouseButton, MouseDownEvent, ScrollHandle, div, prelude::*,
@@ -154,7 +154,7 @@ actions! {
     Ungroup => ("ungroupSelection", "Ungroup", "Board", Some(binding("g", PRIMARY_SHIFT)));
     Select => ("selectTool", "Select", "Board", Some(binding("v", PLAIN)));
     Move => ("moveTool", "Move", "Board", Some(binding("m", PLAIN)));
-    Rectangle => ("rectangleTool", "Rectangle", "Board", Some(binding("r", PLAIN)));
+    Rectangle => ("rectangleTool", "Rectangle", "Board", Some(binding(RETRY_KEY, PLAIN)));
     Ellipse => ("ellipseTool", "Ellipse", "Board", Some(binding("o", PLAIN)));
     Arrow => ("arrowTool", "Arrow", "Board", Some(binding("a", PLAIN)));
     Text => ("textTool", "Text", "Board", Some(binding("t", PLAIN)));
@@ -208,6 +208,15 @@ impl Action {
         }
         if History::shortcut(key, m) {
             return Err("This shortcut is reserved for Navigate Back.");
+        }
+        if m == PLAIN {
+            if super::palette_shortcut(key, false).is_some() {
+                return Err("This shortcut is reserved for Find or Inspect on the canvas.");
+            }
+            // R retries unavailable tiles before falling back to the default Rectangle tool.
+            if key == RETRY_KEY && self != Self::Rectangle {
+                return Err("This shortcut is reserved for retrying tiles.");
+            }
         }
         if key == "enter" && m == PRIMARY {
             return Err("This shortcut is reserved for submitting and committing edits.");
@@ -318,6 +327,14 @@ fn config_path() -> Option<PathBuf> {
 
 type Overrides = BTreeMap<Action, Option<Binding<String>>>;
 
+#[derive(Clone, Default)]
+enum Baseline {
+    #[default]
+    Absent,
+    Present(Arc<Overrides>),
+    Recovery,
+}
+
 #[derive(Serialize, Deserialize)]
 struct File<T> {
     overrides: T,
@@ -336,10 +353,6 @@ fn set(overrides: &mut Overrides, action: Action, chord: Option<Binding<String>>
     } else {
         overrides.insert(action, chord);
     }
-}
-
-fn read_bindings(path: &Path) -> io::Result<Overrides> {
-    Ok(read_config(path)?.unwrap_or_default())
 }
 
 fn read_config(path: &Path) -> io::Result<Option<Overrides>> {
@@ -396,7 +409,7 @@ fn read_config(path: &Path) -> io::Result<Option<Overrides>> {
 fn write_bindings(
     path: &Path,
     overrides: &Overrides,
-    baseline: Option<&Overrides>,
+    baseline: &Baseline,
     #[cfg(test)] probe: impl Fn(WriteStep),
 ) -> io::Result<()> {
     let dir = path
@@ -417,18 +430,19 @@ fn write_bindings(
         probe(WriteStep::Read);
         read_config(path)
     };
-    let changed = match baseline {
-        Some(baseline) => match current? {
-            Some(current) => current != *baseline,
-            None => !baseline.is_empty(),
-        },
+    let unchanged = match baseline {
+        Baseline::Absent => current?.is_none(),
+        Baseline::Present(loaded) => current?.as_ref() == Some(loaded.as_ref()),
         // A recovery restore may replace a bad file, not a config repaired by another viewer.
-        None => matches!(current, Ok(Some(_))),
+        Baseline::Recovery => !matches!(current, Ok(Some(_))),
     };
-    if changed {
+    if !unchanged {
         return Err(io::Error::other(
             "Another viewer changed these shortcuts. Restart this viewer and try again.",
         ));
+    }
+    if matches!(baseline, Baseline::Present(loaded) if loaded.as_ref() == overrides) {
+        return Ok(());
     }
     let bytes = serde_json::to_vec_pretty(&File {
         overrides: overrides
@@ -503,7 +517,7 @@ enum Pending {
 
 struct Save {
     path: PathBuf,
-    baseline: Option<Arc<Overrides>>,
+    baseline: Baseline,
     overrides: Overrides,
 }
 
@@ -512,7 +526,7 @@ impl Save {
         write_bindings(
             &self.path,
             &self.overrides,
-            self.baseline.as_deref(),
+            &self.baseline,
             #[cfg(test)]
             |_| {},
         )?;
@@ -523,7 +537,7 @@ impl Save {
 #[derive(Default)]
 pub(crate) struct Shortcuts {
     path: Option<PathBuf>,
-    overrides: Arc<Overrides>,
+    baseline: Baseline,
     page: Page,
     pending: Option<Pending>,
     load_error: Option<String>,
@@ -537,12 +551,12 @@ impl Shortcuts {
         let pending = path.clone().map(|path| {
             let read = cx
                 .background_executor()
-                .spawn(async move { read_bindings(&path) });
+                .spawn(async move { read_config(&path) });
             cx.spawn(async move |this, cx| {
                 let result = read.await;
                 let _ = this.update(cx, |viewer, cx| {
                     viewer.shortcuts.finish_load(result);
-                    if !viewer.shortcuts.overrides.is_empty() {
+                    if !viewer.shortcuts.overrides().is_empty() {
                         viewer.refresh_shortcut_menu(cx);
                         cx.notify();
                     } else if viewer.shortcuts.is_open() {
@@ -560,15 +574,25 @@ impl Shortcuts {
         }
     }
 
-    fn finish_load(&mut self, result: io::Result<Overrides>) {
+    fn finish_load(&mut self, result: io::Result<Option<Overrides>>) {
         self.pending = None;
-        match result {
-            Ok(overrides) => self.overrides = Arc::new(overrides),
+        self.baseline = match result {
+            Ok(None) => Baseline::Absent,
+            Ok(Some(overrides)) => Baseline::Present(Arc::new(overrides)),
             Err(err) => {
                 self.load_error = Some(format!(
                     "Could not load keyboard shortcuts: {err}. Restore Defaults to replace the file."
                 ));
+                Baseline::Recovery
             }
+        };
+    }
+
+    fn overrides(&self) -> &Overrides {
+        static DEFAULTS: Overrides = Overrides::new();
+        match &self.baseline {
+            Baseline::Present(overrides) => overrides,
+            _ => &DEFAULTS,
         }
     }
 
@@ -585,15 +609,15 @@ impl Shortcuts {
         Action::ALL
             .iter()
             .copied()
-            .find(|&action| assigned(&self.overrides, action) == Some(chord))
+            .find(|&action| assigned(self.overrides(), action) == Some(chord))
     }
 
     pub(super) fn display(&self, action: Action) -> Option<String> {
-        assigned(&self.overrides, action).map(Binding::display)
+        assigned(self.overrides(), action).map(Binding::display)
     }
 
     pub(crate) fn is_default(&self, action: Action) -> bool {
-        !self.overrides.contains_key(&action)
+        !self.overrides().contains_key(&action)
     }
 
     pub(crate) fn open(&mut self) {
@@ -618,7 +642,7 @@ impl Shortcuts {
         self.pending = Some(Pending::Save);
         Some(Save {
             path,
-            baseline: self.load_error.is_none().then(|| self.overrides.clone()),
+            baseline: self.baseline.clone(),
             overrides,
         })
     }
@@ -631,8 +655,10 @@ impl Shortcuts {
                     self.page = Page::Browse;
                 }
                 self.load_error = None;
-                let changed = *self.overrides != candidate;
-                self.overrides = Arc::new(candidate);
+                let changed = *self.overrides() != candidate;
+                if changed || !matches!(self.baseline, Baseline::Present(_)) {
+                    self.baseline = Baseline::Present(Arc::new(candidate));
+                }
                 changed
             }
             Err(err) => {
@@ -647,7 +673,7 @@ impl Shortcuts {
             self.error = Some(err.into());
             return None;
         }
-        if assigned(&self.overrides, action) == chord {
+        if assigned(self.overrides(), action) == chord {
             self.page = Page::Browse;
             return None;
         }
@@ -655,9 +681,9 @@ impl Shortcuts {
             && let Some(other) = Action::ALL
                 .iter()
                 .copied()
-                .find(|&other| other != action && assigned(&self.overrides, other) == Some(chord))
+                .find(|&other| other != action && assigned(self.overrides(), other) == Some(chord))
         {
-            if other.validate(assigned(&self.overrides, action)).is_err() {
+            if other.validate(assigned(self.overrides(), action)).is_err() {
                 self.error = Some(format!(
                     "Cannot swap: {} cannot use this action’s current shortcut. Clear that shortcut first.",
                     other.label()
@@ -671,7 +697,7 @@ impl Shortcuts {
             });
             return None;
         }
-        let mut candidate = (*self.overrides).clone();
+        let mut candidate = self.overrides().clone();
         set(&mut candidate, action, chord.map(Binding::own));
         self.begin_save(candidate)
     }
@@ -703,11 +729,11 @@ impl Shortcuts {
             Command::RestoreDefaults => return self.begin_save(Overrides::new()),
             Command::Swap => {
                 if let Page::Conflict(conflict) = &self.page {
-                    let mut candidate = (*self.overrides).clone();
+                    let mut candidate = self.overrides().clone();
                     set(
                         &mut candidate,
                         conflict.other,
-                        assigned(&self.overrides, conflict.action).map(Binding::own),
+                        assigned(self.overrides(), conflict.action).map(Binding::own),
                     );
                     set(
                         &mut candidate,
@@ -800,7 +826,7 @@ impl Shortcuts {
                             .child(action.label()),
                     )
                     .child(hint(
-                        assigned(&self.overrides, action)
+                        assigned(self.overrides(), action)
                             .map_or_else(|| "None".into(), Binding::display),
                     ))
                     .when(action == Action::Address, |row| row.child(hint("Fixed")))

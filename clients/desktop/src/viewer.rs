@@ -532,6 +532,8 @@ fn select_ask(ask: &Ask, selection: &mut Selection, camera: &mut Camera, viewpor
     }
 }
 
+const RETRY_KEY: &str = "r";
+
 /// The viewer's shortcuts are bare keys, and Shift only reverses `n`: a chord such as Ctrl+H,
 /// Alt+R, Cmd+Q or Shift+Q is not one of them.
 fn shortcut(keystroke: &gpui::Keystroke) -> Option<&str> {
@@ -566,10 +568,12 @@ fn opens(keystroke: &gpui::Keystroke, repeats: bool, drawer: bool) -> Option<Ope
     if repeats {
         return None;
     }
-    if shortcut(keystroke) == Some("/") {
-        return Some(Opens::Find);
-    }
-    match shortcut(keystroke)? {
+    palette_shortcut(shortcut(keystroke)?, drawer)
+}
+
+fn palette_shortcut(key: &str, drawer: bool) -> Option<Opens> {
+    match key {
+        "/" => Some(Opens::Find),
         "i" => Some(Opens::Inspector),
         "enter" if !drawer => Some(Opens::Inspector),
         _ => None,
@@ -2857,7 +2861,7 @@ impl Viewer {
             || !matches!(self.answering.keys(), Keys::Browse);
         if !blocked
             && !event.keystroke.modifiers.function
-            && shortcut(&event.keystroke) == Some("r")
+            && shortcut(&event.keystroke) == Some(RETRY_KEY)
             && matches!(self.availability, Availability::Live)
             && let Some(id) = self.selection.single()
             && self.terminals.retry(id)
@@ -2865,7 +2869,7 @@ impl Viewer {
             cx.notify();
             return;
         }
-        if !blocked && shortcut(&event.keystroke) == Some("r") && self.browsers.retry() {
+        if !blocked && shortcut(&event.keystroke) == Some(RETRY_KEY) && self.browsers.retry() {
             cx.notify();
             return;
         }
@@ -2899,7 +2903,7 @@ impl Viewer {
             self.space_down = true;
             return;
         }
-        if key == "r" && !repeats && self.availability.retries() {
+        if key == RETRY_KEY && !repeats && self.availability.retries() {
             self.connect(window, cx);
             cx.notify();
             return;

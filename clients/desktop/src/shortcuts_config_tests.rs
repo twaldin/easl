@@ -29,7 +29,7 @@ impl Config {
             pending: Some(Pending::Load),
             ..Shortcuts::default()
         };
-        shortcuts.finish_load(read_bindings(&self.path()));
+        shortcuts.finish_load(read_config(&self.path()));
         shortcuts.open();
         shortcuts
     }
@@ -218,6 +218,91 @@ fn navigate_back_cannot_be_recorded_or_loaded_as_another_action() {
 }
 
 #[test]
+fn fixed_canvas_keys_cannot_be_recorded_or_loaded_for_move() {
+    let shift = Modifiers { shift: true, ..PLAIN };
+    for chord in [
+        stroke("/", PLAIN),
+        stroke("i", PLAIN),
+        stroke("enter", PLAIN),
+        stroke("tab", PLAIN),
+        stroke("tab", shift),
+        stroke("escape", PLAIN),
+        stroke("[", PRIMARY),
+        stroke("r", PLAIN),
+    ] {
+        let config = Config::new();
+        let mut shortcuts = config.open();
+        assert!(!record(&mut shortcuts, Action::Move, &chord), "{chord:?}");
+        if chord.key != "escape" {
+            assert!(shortcuts.error.is_some(), "{chord:?}");
+        }
+        assert!(!config.path().exists(), "{chord:?}");
+
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "overrides": { "moveTool": binding(&chord.key, chord.modifiers) }
+        })).unwrap();
+        fs::write(config.path(), &bytes).unwrap();
+        assert!(config.open().load_error.is_some(), "{chord:?}");
+        assert_eq!(fs::read(config.path()).unwrap(), bytes);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_saved_move_override_runs_on_canvas_and_find_and_inspect_still_open() {
+    use crate::{Launch, Source, viewer::{Availability, Tool, open}};
+    use easl_desktop::Scene;
+    use gpui::{KeyDownEvent, Window};
+
+    let config = Config::new();
+    assert!(record(&mut config.open(), Action::Move, &stroke("u", PLAIN)));
+    gpui_platform::headless().run(move |cx| {
+        let window = cx.open_window(gpui::WindowOptions::default(), |window, cx| {
+            open(Launch {
+                source: Source::Reply(Default::default()),
+                board: Some("brd_shortcuts".into()),
+                no_recent: true,
+            }, window, cx)
+        }).unwrap();
+        window.update(cx, |viewer, window, cx| {
+            let snapshot = r#"{
+                "board": "brd_shortcuts", "root": "/shortcuts", "revision": 1,
+                "objects": [{"id":"obj_note", "type":"note", "rev":1, "z":0,
+                    "frame":{"x":0, "y":0, "w":200, "h":120}, "props":{}}]
+            }"#;
+            let mut scene = Scene::from_snapshot(serde_json::from_str(snapshot).unwrap());
+            scene.opening = Some("o1".into());
+            viewer.scene = Some(scene);
+            viewer.availability = Availability::Live;
+            viewer.shortcuts = config.open();
+            viewer.shortcuts.command(Command::Done);
+            assert!(viewer.keyboard.is_focused(window));
+            assert!(viewer.tool == Tool::Select);
+
+            let press = |viewer: &mut Viewer, key, window: &mut Window, cx: &mut Context<Viewer>| {
+                let event = KeyDownEvent {
+                    keystroke: stroke(key, PLAIN),
+                    is_held: false,
+                    prefer_character_input: false,
+                };
+                viewer.key_down(&event, window, cx);
+                viewer.answering.key_up(&event.keystroke);
+            };
+            press(viewer, "u", window, cx);
+            assert!(viewer.tool == Tool::Move);
+            press(viewer, "/", window, cx);
+            assert!(viewer.find.is_some());
+            press(viewer, "escape", window, cx);
+            assert!(viewer.find.is_none());
+            viewer.selection.select("obj_note");
+            press(viewer, "i", window, cx);
+            assert!(viewer.inspector.is_some());
+        }).unwrap();
+        cx.spawn(async |cx| cx.update(|cx| cx.quit())).detach();
+    });
+}
+
+#[test]
 fn conflict_and_reset_are_transactional_until_swap_is_confirmed() {
     let config = Config::new();
     let mut shortcuts = config.open();
@@ -298,7 +383,7 @@ fn failed_atomic_replace_keeps_live_bindings_and_removes_its_temp_file() {
     let result = write_bindings(
         &restore.path,
         &restore.overrides,
-        restore.baseline.as_deref(),
+        &restore.baseline,
         |step| {
             if matches!(step, WriteStep::Replace) {
                 fs::remove_file(&restore.path).unwrap();
@@ -337,7 +422,7 @@ fn edits_wait_for_load_and_only_one_disk_replace_can_be_pending() {
     };
     shortcuts.open();
     assert!(shortcuts.command(Command::RestoreDefaults).is_none());
-    shortcuts.finish_load(read_bindings(&config.path()));
+    shortcuts.finish_load(read_config(&config.path()));
 
     let save = shortcuts.command(Command::Clear(Action::NewTerminal)).unwrap();
     assert!(!config.path().exists());
@@ -397,6 +482,46 @@ fn restore_defaults_rejects_a_stale_valid_baseline() {
     assert_eq!(fs::read(config.path()).unwrap(), current);
 }
 
+#[cfg(unix)]
+#[test]
+fn restore_defaults_rejects_a_defaults_file_created_after_loading() {
+    use std::os::unix::fs::MetadataExt;
+
+    let config = Config::new();
+    let path = config.path();
+    let mut first = config.open();
+    let mut second = config.open();
+    assert!(!path.exists());
+
+    let restore = second.command(Command::RestoreDefaults).unwrap();
+    assert!(!second.finish_save(Ok(restore.write().unwrap())));
+    let inode = fs::metadata(&path).unwrap().ino();
+    assert!(!command(&mut first, Command::RestoreDefaults));
+    assert!(first.error.as_deref().unwrap().contains("Another viewer"));
+    assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+}
+
+#[cfg(unix)]
+#[test]
+fn restore_defaults_keeps_an_equivalent_config_file() {
+    use std::os::unix::fs::MetadataExt;
+
+    let config = Config::new();
+    let path = config.path();
+    let bytes = serde_json::to_vec(&serde_json::json!({
+        "overrides": { "moveTool": binding("m", PLAIN) }
+    })).unwrap();
+    fs::write(&path, &bytes).unwrap();
+    let inode = fs::metadata(&path).unwrap().ino();
+
+    let mut shortcuts = config.open();
+    assert!(shortcuts.load_error.is_none());
+    let restore = shortcuts.command(Command::RestoreDefaults).unwrap();
+    assert!(!shortcuts.finish_save(Ok(restore.write().unwrap())));
+    assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+}
+
 #[test]
 fn concurrent_saves_hold_the_sibling_lock_from_validation_through_rename() {
     use std::{sync::mpsc::channel, thread, time::Duration};
@@ -421,7 +546,7 @@ fn concurrent_saves_hold_the_sibling_lock_from_validation_through_rename() {
             write_bindings(
                 &second_save.path,
                 &second_save.overrides,
-                second_save.baseline.as_deref(),
+                &second_save.baseline,
                 |step| {
                     if matches!(step, WriteStep::Lock) {
                         assert_locked();
@@ -433,7 +558,7 @@ fn concurrent_saves_hold_the_sibling_lock_from_validation_through_rename() {
         let first = write_bindings(
             &first_save.path,
             &first_save.overrides,
-            first_save.baseline.as_deref(),
+            &first_save.baseline,
             move |step| match step {
                 WriteStep::Lock => {}
                 WriteStep::Read => assert_locked(),
@@ -472,7 +597,7 @@ fn a_dangling_config_symlink_survives_until_restore_defaults() {
     shortcuts.finish_save(restore.write());
     assert!(shortcuts.load_error.is_none());
     assert!(fs::symlink_metadata(&path).unwrap().is_file());
-    assert!(read_bindings(&path).unwrap().is_empty());
+    assert_eq!(read_config(&path).unwrap(), Some(Overrides::new()));
     assert!(!target.exists());
 }
 
@@ -524,7 +649,7 @@ fn invalid_files_are_preserved_until_explicit_restore() {
         assert!(shortcuts.load_error.is_some());
         shortcuts.finish_save(restore.write());
         assert!(shortcuts.load_error.is_none());
-        assert!(read_bindings(&config.path()).unwrap().is_empty());
+        assert_eq!(read_config(&config.path()).unwrap(), Some(Overrides::new()));
         assert!(command(&mut shortcuts, Command::Clear(Action::NewNote)));
         assert_eq!(config.open().lookup(&stroke("n", PRIMARY)), None);
     }
