@@ -19,6 +19,8 @@ mod app_menu;
 mod browser_chrome;
 #[path = "shortcuts_config.rs"]
 mod shortcuts_config;
+#[path = "board_view.rs"]
+mod board_view;
 #[path = "browser_dialog.rs"]
 mod browser_dialog;
 #[path = "browser_tiles.rs"]
@@ -61,6 +63,7 @@ mod note_tiles;
 mod switcher;
 #[path = "terminal_view.rs"]
 mod terminal_view;
+use board_view::{BoardView, Bounds as PaintBounds, Paint, paint_order};
 use browser_tiles::Browsers;
 use canvas_edit::{
     Draft as DrawingDraft, Drag, DrawGesture, Edits, Gesture, GroupCommand, Handle, Pointer,
@@ -85,6 +88,7 @@ use inspector::Inspection;
 use note_editor::{NoteEditor, input_handler};
 use shortcuts_config::{Action, Shortcuts};
 use note_tiles::{Layout as NoteLayout, NoteTiles};
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -133,6 +137,7 @@ const CAPTION_CLEARANCE: f32 = 6.;
 
 pub(crate) struct Viewer {
     scene: Option<Scene>,
+    board_view: OnceCell<BoardView>,
     availability: Availability,
     live: Option<Follower>,
     terminals: Terminals,
@@ -287,6 +292,7 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
         });
         let mut viewer = Viewer {
             scene: None,
+            board_view: OnceCell::new(),
             availability: Availability::Connecting,
             live: None,
             terminals: Terminals::default(),
@@ -394,34 +400,22 @@ fn canvas(width: f64, height: f64, drawer: bool) -> Frame {
     }
 }
 
-fn paints_in(camera: Camera, viewport: Frame) -> impl Fn(Frame) -> bool {
-    // Pad in screen pixels before inverting the camera, so the margin does not shrink with zoom.
-    let pad = 8.;
-    let [left, top] = camera
-        .world([viewport.x - pad, viewport.y - pad])
-        .map(f64::next_down);
-    let [right, bottom] = camera
-        .world([viewport.x + viewport.w + pad, viewport.y + viewport.h + pad])
-        .map(f64::next_up);
-    let nonempty = viewport.w > 0. && viewport.h > 0.;
-    move |frame| {
-        nonempty
-            && frame.x <= right
-            && frame.x + frame.w >= left
-            && frame.y <= bottom
-            && frame.y + frame.h >= top
-    }
+fn paints_in(bounds: Option<PaintBounds>) -> impl Fn(Frame) -> bool {
+    move |frame| bounds.is_some_and(|bounds| bounds.overlaps(frame.into()))
 }
 
 /// The board area an arrow's caption chip covers at `zoom`, if it shows one there. It can reach
 /// past the arrow's frame: a chip is wider than an upright segment, and sits beside a short one.
 pub(crate) fn chip_bounds(object: &BoardObject, zoom: f64) -> Option<Frame> {
     let arrow = object.arrow()?;
-    let width = chip_width(arrow.caption()?);
-    let [left, top, w, h] = chip_spot(object.frame, arrow.path(), zoom, width)?.map(f64::from);
+    caption_bounds(object.frame, arrow.path(), zoom, chip_width(arrow.caption()?))
+}
+
+fn caption_bounds(frame: Frame, path: &[[f64; 2]], zoom: f64, width: f32) -> Option<Frame> {
+    let [left, top, w, h] = chip_spot(frame, path, zoom, width)?.map(f64::from);
     Some(Frame {
-        x: object.frame.x + left / zoom,
-        y: object.frame.y + top / zoom,
+        x: frame.x + left / zoom,
+        y: frame.y + top / zoom,
         w: w / zoom,
         h: h / zoom,
     })
@@ -431,6 +425,14 @@ pub(crate) fn chip_bounds(object: &BoardObject, zoom: f64) -> Option<Frame> {
 /// its frame, with the room `paints` leaves for an arrow's head, or on an arrow's caption chip.
 fn shows(object: &BoardObject, frame: Frame, zoom: f64, paints: impl Fn(Frame) -> bool) -> bool {
     paints(frame) || chip_bounds(object, zoom).is_some_and(&paints)
+}
+
+fn shows_live_route(object: &BoardObject, frame: Frame, path: &[[f64; 2]], zoom: f64, view: PaintBounds) -> bool {
+    view.overlaps(PaintBounds::from(frame).with_path(path))
+        || object.arrow().and_then(|arrow| arrow.caption()).is_some_and(|caption| {
+            caption_bounds(object.frame, path, zoom, chip_width(caption))
+                .is_some_and(|chip| view.overlaps(chip.into()))
+        })
 }
 
 /// Whether a marquee over the screen `area` selects `object`, on its screen `frame`. A marquee
@@ -2306,6 +2308,7 @@ impl Viewer {
             self.camera.set_expanded_zoom(enabled, center(viewport));
         }
         let scene = self.scene.insert(scene);
+        self.board_view.take();
         self.graphs.sync(self.link, Some(scene));
         if let Some(find) = &mut self.find {
             find.reindex(scene, found.as_deref());
@@ -3747,6 +3750,7 @@ impl Viewer {
     fn draw_board(&mut self, viewport: Frame, label: &str, ink: InkLayers, window: &mut Window, cx: &mut Context<Self>) -> (Div, String) {
         let scene = div().relative().flex_1().overflow_hidden().bg(rgb(BOARD));
         let Some(board) = &self.scene else {
+            self.board_view.take();
             let notice = match &self.availability {
                 Availability::Unlinked => message("Connecting…", "Looking for local easld", false),
                 Availability::EmptyHost => {
@@ -3775,7 +3779,9 @@ impl Viewer {
             return (scene.child(notice), label.to_owned());
         };
         let zoom = self.camera.zoom();
-        let paints = paints_in(self.camera, viewport);
+        let view = PaintBounds::viewport(self.camera, viewport);
+        let paints = paints_in(view);
+        let index = self.board_view.get_or_init(|| BoardView::new(&board.objects));
         let can_fetch = self.images.begin();
         self.code.begin();
         self.changes.begin();
@@ -3788,12 +3794,14 @@ impl Viewer {
         let mut diagrams = Vec::new();
         let can_read_notes = matches!(self.availability, Availability::Live) && !board.closed;
         let mut in_view = 0;
-        let mut selected = None;
         let mut handles = None;
         let marquee = match &self.drag {
             Some(Drag::Marquee(pointer)) => pointer.bounds(viewport),
             _ => None,
         };
+        let mut selected = marquee.is_none().then(|| {
+            index.object(&board.objects, self.selection.single()?)
+        }).flatten();
         let mut selected_count = marquee.map_or(self.selection.len(), |_| 0);
         let browser_typing = self.browsers.typing(self.selection.single());
         let resize = self.tool == Tool::Select
@@ -3806,44 +3814,39 @@ impl Viewer {
             Some(Drag::Object(gesture)) => gesture.preview(),
             _ => self.edits.preview(),
         };
-        self.notes.begin(board, |object| {
+        let candidates = view.map_or_else(Vec::new, |view| index.candidates(&board.objects, view, preview));
+        let objects = candidates.iter().map(|&i| &board.objects[i]);
+        self.notes.begin(board.objects.len(), objects, |object| {
             let Some(frame) = object.drawable_frame() else { return false };
             let frame = preview.map_or(frame, |gesture| gesture.shown(object, frame));
             NoteLayout::new(self.camera.screen_frame(frame), zoom)
                 .is_some_and(|layout| viewport.intersects(layout.rows))
         });
-        let mut layers = ink.into_iter().peekable();
-        let mut children: Vec<AnyElement> = Vec::with_capacity(board.objects.len());
-        for (index, object) in board.objects.iter().enumerate() {
-            // A layer of ink paints where its first stroke is among the board's objects.
-            if let Some((_, tiles)) = layers.next_if(|(at, _)| *at == index) {
-                children.push(ink_layer(tiles).into_any_element());
-            }
-            let was_selected = self.selection.contains(&object.id);
-            if marquee.is_none() && was_selected {
-                selected = Some(object);
-            }
-            let Some(frame) = object.drawable_frame() else {
-                continue;
+        let mut children: Vec<AnyElement> = Vec::with_capacity(candidates.len() + ink.len());
+        for item in paint_order(candidates, ink) {
+            let object = match item {
+                Paint::Ink(tiles) => {
+                    children.push(ink_layer(tiles).into_any_element());
+                    continue;
+                }
+                Paint::Object(at) => &board.objects[at],
             };
+            let Some(frame) = object.drawable_frame() else { continue };
             let frame = preview.map_or(frame, |gesture| gesture.shown(object, frame));
             let live_path = object.arrow().filter(|_| zoom >= 0.5).and_then(|arrow| {
                 arrow.with_code_anchors(|id, line| {
                     let y = self.code.anchor(id, line, || {
-                        let code = board.object(id)?;
+                        let code = index.object(&board.objects, id)?;
                         CodeLayout::new(code, self.camera.screen_frame(code.frame), zoom)
                     })?;
                     Some(self.camera.world([0., y])[1])
                 })
             });
             if !shows(object, frame, zoom, &paints) && !live_path.as_ref().is_some_and(|path| {
-                let (top, bottom) = path.iter().fold((frame.y, frame.y + frame.h), |(top, bottom), p| {
-                    (top.min(p[1]), bottom.max(p[1]))
-                });
-                paints(Frame { y: top, h: bottom - top, ..frame })
+                view.is_some_and(|view| shows_live_route(object, frame, path, zoom, view))
             }) {
                 continue;
-            };
+            }
             let frame = self.camera.screen_frame(frame);
             let is_selected = if let Some(area) = marquee {
                 let hit = marquee_hits(area, object, frame, self.camera);
@@ -3853,7 +3856,7 @@ impl Viewer {
                 }
                 hit
             } else {
-                was_selected
+                self.selection.contains(&object.id)
             };
             if is_selected && resize && resizable(object) {
                 handles = Some(frame);
@@ -5362,7 +5365,8 @@ mod tests {
         let mut camera = Camera::default();
         camera.zoom_to(0.25, [0., 0.]);
         camera.pan([-40., 30.]);
-        let paints = paints_in(camera, canvas(960., 660., true));
+        let view = PaintBounds::viewport(camera, canvas(960., 660., true));
+        let paints = paints_in(view);
         for (x, y, paints_tile) in [
             (160., -120., true),
             (144., 0., true),
@@ -5377,7 +5381,7 @@ mod tests {
             let frame = Frame { x, y, w: 8., h: 8. };
             assert_eq!(paints(frame), paints_tile, "{frame:?}");
         }
-        let no_canvas = paints_in(camera, canvas(220., 660., true));
+        let no_canvas = paints_in(PaintBounds::viewport(camera, canvas(220., 660., true)));
         let frame = Frame {
             x: 160.,
             y: 0.,
@@ -5385,6 +5389,125 @@ mod tests {
             h: 8.,
         };
         assert!(!no_canvas(frame));
+    }
+
+    fn viewport_scene(objects: Vec<serde_json::Value>) -> Scene {
+        Scene::from_snapshot(serde_json::from_str(&json!({
+            "board": "brd_viewport", "root": "/fixture", "revision": 1, "objects": objects,
+        }).to_string()).unwrap())
+    }
+
+    fn viewport_tile(id: &str, kind: &str, z: i32, [x, y, w, h]: [f64; 4], props: serde_json::Value) -> serde_json::Value {
+        json!({"id": id, "type": kind, "rev": 1, "z": z, "frame": {"x": x, "y": y, "w": w, "h": h}, "props": props})
+    }
+
+    #[test]
+    fn large_board_viewport_query_scales_with_visible_tiles() {
+        let mut camera = Camera::default();
+        camera.zoom_to(0.5, [0., 0.]);
+        camera.pan([-40., 30.]);
+        let view = PaintBounds::viewport(camera, at([0., 0., 400., 300.])).unwrap();
+        for offscreen in [512, 8192] {
+            let mut objects = vec![
+                viewport_tile("obj_front", "note", 5, [90., 40., 40., 40.], json!({})),
+                viewport_tile("obj_back", "note", 1, [820., 40., 40., 40.], json!({})),
+                viewport_tile("obj_edge", "note", 3, [892., 40., 40., 40.], json!({})),
+            ];
+            objects.extend((0..offscreen).map(|i| {
+                let x = 2500. + f64::from(i % 128) * 80.;
+                let y = -1000. + f64::from(i / 128) * 100.;
+                viewport_tile(&format!("obj_far_{i}"), "note", 2, [x, y, 40., 40.], json!({}))
+            }));
+            let scene = viewport_scene(objects);
+            let index = BoardView::new(&scene.objects);
+            let mut checks = 0;
+            let candidates = index.query(|bounds| {
+                checks += 1;
+                view.overlaps(bounds)
+            });
+            let actual = index.candidates(&scene.objects, view, None);
+            let full_scan: Vec<_> = scene.objects.iter().enumerate()
+                .filter(|(_, object)| shows(object, object.frame, camera.zoom(), paints_in(Some(view))))
+                .map(|(i, _)| i).collect();
+            assert_eq!(actual, full_scan);
+            assert_eq!(actual.iter().map(|&i| scene.objects[i].id.as_str()).collect::<Vec<_>>(),
+                ["obj_back", "obj_edge", "obj_front"]);
+            assert_eq!(candidates.len(), 3);
+            assert!(candidates.capacity() <= 8 && checks <= 64, "{checks} bounds checks");
+            eprintln!("{} board objects: {checks} bounds checks, {} candidates (capacity {})",
+                scene.objects.len(), candidates.len(), candidates.capacity());
+        }
+    }
+
+    #[test]
+    fn viewport_keeps_crossing_arrows_and_live_code_routes() {
+        let mut objects = vec![
+            viewport_tile("obj_left", "code", 1, [-400., -600., 200., 1000.], json!({"path": "left.rs"})),
+            viewport_tile("obj_right", "code", 2, [400., -600., 200., 1000.], json!({"path": "right.rs"})),
+        ];
+        for (id, y) in [("obj_crossing", 40.), ("obj_live", -500.)] {
+            objects.push(viewport_tile(id, "arrow", 3, [-200., y, 600., 0.], json!({
+                "from": {"object": "obj_left", "lines": {"start": 1, "end": 1}},
+                "to": {"object": "obj_right", "lines": {"start": 1, "end": 1}},
+            })));
+        }
+        let scene = viewport_scene(objects);
+        let view = PaintBounds::viewport(Camera::default(), at([0., 0., 200., 150.])).unwrap();
+        let candidates = BoardView::new(&scene.objects).candidates(&scene.objects, view, None);
+        let [crossing, live] = candidates.as_slice() else { panic!("expected just two arrows") };
+        let (crossing, live) = (&scene.objects[*crossing], &scene.objects[*live]);
+        assert_eq!(crossing.id, "obj_crossing");
+        assert_eq!(live.id, "obj_live");
+        assert!(view.overlaps(crossing.drawable_frame().unwrap().into()));
+        let frame = live.drawable_frame().unwrap();
+        assert!(!view.overlaps(frame.into()));
+        let route = live.arrow().unwrap().with_code_anchors(|_, _| Some(60.)).unwrap();
+        assert!(shows_live_route(live, frame, &route, 1., view));
+    }
+
+    #[test]
+    fn viewport_includes_dragged_group_members_in_board_order() {
+        let scene = viewport_scene(vec![
+            viewport_tile("obj_foreground", "note", 3, [40., 0., 40., 40.], json!({})),
+            viewport_tile("obj_group", "group", 2, [1000., 0., 100., 100.], json!({"members": ["obj_member"]})),
+            viewport_tile("obj_member", "note", 1, [1050., 40., 40., 40.], json!({})),
+        ]);
+        let index = BoardView::new(&scene.objects);
+        let view = PaintBounds::viewport(Camera::default(), at([0., 0., 200., 150.])).unwrap();
+        assert_eq!(index.candidates(&scene.objects, view, None), [2]);
+        let mut gesture = Gesture::new(&scene, &scene.objects[0], [0., 0.], 1., None);
+        gesture.motion([-1000., 0.]);
+        assert_eq!(index.candidates(&scene.objects, view, gesture.preview()), [0, 1, 2]);
+    }
+
+    #[test]
+    fn viewport_keeps_ink_between_visible_tiles_when_layer_starts_are_culled() {
+        let order: Vec<_> = paint_order(vec![2, 5, 9], vec![(0, "first"), (5, "same"), (6, "between"), (10, "last")])
+            .map(|item| match item {
+                Paint::Ink(layer) => layer,
+                Paint::Object(2) => "back",
+                Paint::Object(5) => "middle",
+                Paint::Object(9) => "front",
+                Paint::Object(_) => unreachable!(),
+            }).collect();
+        assert_eq!(order, ["first", "back", "same", "middle", "between", "front", "last"]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn viewport_refreshes_after_scene_replacement_at_same_revision() {
+        let tiles = |x| vec![viewport_tile("obj_note", "note", 1, [x, 30., 100., 100.], json!({}))];
+        with_keyboard_board(json!(tiles(400.)), move |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                let viewport = at([0., 0., 200., 150.]);
+                viewer.selection.select("obj_note");
+                let (_, status) = viewer.draw_board(viewport, "Live", vec![], window, cx);
+                assert!(status.contains("0 of 1 in view") && status.contains("Selected:"));
+                viewer.install(keyboard_scene("brd_keyboard", Some("open_keyboard"), json!(tiles(30.))), viewport);
+                let (_, status) = viewer.draw_board(viewport, "Live", vec![], window, cx);
+                assert!(status.contains("1 of 1 in view") && status.contains("Selected:"));
+            }).unwrap();
+        });
     }
 
     #[test]
@@ -6029,7 +6152,9 @@ mod tests {
         let scene = Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap());
         let arrow = &scene.objects[0];
         let frame = arrow.drawable_frame().unwrap();
-        let paints = paints_in(Camera::default(), canvas(960., 704., false));
+        let view = PaintBounds::viewport(Camera::default(), canvas(960., 704., false)).unwrap();
+        let paints = paints_in(Some(view));
+        assert_eq!(BoardView::new(&scene.objects).candidates(&scene.objects, view, None), [0]);
         // Just past the right edge of a 960 px view, with room for a head, the line is out of
         // view but its chip, centered on it, is not.
         assert!(!paints(frame));

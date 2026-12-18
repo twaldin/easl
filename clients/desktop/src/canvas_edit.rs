@@ -606,6 +606,10 @@ impl Gesture {
         unchanged != self.members.len()
     }
 
+    pub(super) fn affected(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.id.as_str()).chain(self.members.keys().map(String::as_str))
+    }
+
     /// Where `object` shows on its board `frame` while the gesture previews: moved with it, as
     /// the host moves it, unless it is an arrow bound to an object, which the host routes again
     /// once its ends have moved.
