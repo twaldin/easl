@@ -500,7 +500,9 @@ fn an_unsupported_host_sends_once_without_reconciliation() {
     assert!(follow.is_empty());
     assert_eq!(composer.prompt_calls(), 1);
     assert_eq!(composer.text(), "legacy");
-    assert!(composer.can_retry());
+    assert!(!composer.can_retry());
+    assert!(composer.retry().is_err());
+    assert!(matches!(composer.press(&key("ctrl-enter")), Pressed::Handled));
     assert!(composer.notice().unwrap_or("").contains("twice") || composer.phase().is_some_and(|phase| {
         matches!(phase, Phase::Unconfirmed { detail, .. } if detail.contains("twice"))
     }));
@@ -829,7 +831,7 @@ fn a_resumed_receipt_cannot_inherit_a_legacy_loss_on_another_board() {
         }),
     );
     composer.land(ticket, calls[0].kind.clone(), Err(Fault::Lost));
-    assert!(composer.can_retry());
+    assert!(!composer.can_retry());
 
     composer.sync_items("brd_desk", "/repo", vec![item("obj_omp", "terminal", "omp", 0.)], None);
     let (ticket, calls) = composer.take_resume(&original, 2).unwrap();
@@ -841,7 +843,7 @@ fn a_resumed_receipt_cannot_inherit_a_legacy_loss_on_another_board() {
 
     composer.sync_items("brd_second", "/second", vec![item("obj_omp", "terminal", "omp", 0.)], None);
     assert_eq!(composer.text(), "legacy");
-    assert!(composer.can_retry());
+    assert!(!composer.can_retry());
 }
 
 #[test]
@@ -1323,4 +1325,143 @@ fn receipt_regression_sibling_chip_returns_do_not_duplicate_after_paste_rollback
     let ids: Vec<_> = composer.tokens().iter().map(|token| &token.id).collect();
     assert_eq!(ids, [&original], "draft: {:?}", composer.prompt_text());
     assert_eq!(composer.prompt_text(), "[1]");
+}
+
+#[test]
+fn r5_partial_retry_must_not_reauthorize_an_already_delivered_target() {
+    for reconcile_early in [false, true] {
+        let mut c = ready();
+        c.sync_items("brd_desk", "/repo", vec![
+            item("a", "terminal", "omp A", 1.),
+            item("c", "terminal", "omp C", 2.),
+            item("b", "terminal", "omp B", 3.),
+        ], None);
+        c.set_targets(&["a", "c", "b"]);
+        c.commit_text(None, "approved");
+        let (ticket, calls) = send_ready(&mut c);
+        let refused = json!({"delivery":"not-delivered"});
+        c.land(ticket, calls[0].kind.clone(), Ok(refused.clone()));
+        c.land(ticket, calls[1].kind.clone(), Ok(refused.clone()));
+        c.land(ticket, calls[2].kind.clone(), Err(Fault::Lost));
+        let h = host("desk");
+        c.park(ticket, h.clone(), 1);
+        c.clear_status();
+
+        let (ticket, calls) = send_ready(&mut c);
+        assert_eq!(calls.iter().map(|x| &x.params["target"]).collect::<Vec<_>>(), ["a", "c"]);
+        c.land(ticket, calls[0].kind.clone(), Ok(json!({"delivery":"typed"})));
+        c.land(ticket, calls[1].kind.clone(), Ok(refused.clone()));
+        if !reconcile_early {
+            let (ticket, calls) = send_ready(&mut c);
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].params["target"], "c");
+            deliver(&mut c, ticket, &calls);
+        }
+        let (ticket, calls) = c.take_resume(&h, 2).unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].params["target"], "b");
+        assert_eq!(calls[0].params["reconcile"], true);
+        c.land(ticket, calls[0].kind.clone(), Ok(refused));
+        assert_eq!(c.text(), "approved");
+        let (ticket, calls) = send_ready(&mut c);
+        let expected = if reconcile_early { &["c", "b"][..] } else { &["b"][..] };
+        assert_eq!(calls.iter().map(|x| &x.params["target"]).collect::<Vec<_>>(), expected);
+        deliver(&mut c, ticket, &calls);
+        assert_eq!(c.text(), "");
+        assert!(!c.can_retry());
+    }
+}
+
+#[test]
+fn r5_retry_that_refuses_again_must_not_swallow_sibling_refusal() {
+    let mut c = ready();
+    let h = park_mixed_receipts(&mut c);
+    let (ticket, probe) = c.retry().unwrap();
+    let calls = c.land(ticket, probe[0].kind.clone(), Ok(json!({"promptEpoch": "retry"})));
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].params["target"], "obj_omp");
+    c.land(ticket, calls[0].kind.clone(), Ok(json!({
+        "delivery":"not-delivered","error":{"message":"A again"}
+    })));
+    let (ticket, calls) = c.take_resume(&h, 2).unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].params["target"], "obj_shell");
+    c.land(ticket, calls[0].kind.clone(), Ok(json!({
+        "delivery":"not-delivered","error":{"message":"B refused"}
+    })));
+    let (ticket, calls) = send_ready(&mut c);
+    deliver(&mut c, ticket, &calls);
+    assert_eq!(calls.iter().map(|x| &x.params["target"]).collect::<Vec<_>>(), ["obj_omp", "obj_shell"]);
+    assert_eq!(c.text(), "");
+    assert!(!c.can_retry());
+}
+
+#[test]
+fn r5_receipt_waits_for_clipboard_replay_before_discarding_a_return() {
+    for delayed in [false, true] {
+        let mut c = ready();
+        c.sync_items("brd_desk", "/repo", vec![
+            item("obj_note", "note", "Audit log", 10.),
+            item("a", "terminal", "omp A", 30.),
+            item("b", "terminal", "omp B", 40.),
+        ], None);
+        c.set_targets(&["a", "b"]);
+        c.commit_text(None, "@au");
+        c.press(&key("enter"));
+        let orig = c.tokens()[0].id.clone();
+        let (ticket, calls) = send_ready(&mut c);
+        deliver(&mut c, ticket, &calls);
+        let v = c.viewer().to_owned();
+        assert!(c.apply_receipt("composer.returned", &v, "a", &[chip_id(&calls[0])]));
+        c.press(&key("home"));
+        let Pressed::Paste(id) = c.press(&key("ctrl-v")) else { panic!("paste") };
+        if !delayed {
+            assert!(c.paste_landed(id, Some(Pasted::new("x".to_string()))));
+        }
+        for k in ["home", "right", "delete"] {
+            c.press(&key(k));
+        }
+        assert!(c.apply_receipt("composer.returned", &v, "b", &[chip_id(&calls[1])]));
+        if delayed {
+            assert!(c.paste_landed(id, Some(Pasted::new("x".to_string()))));
+        }
+        assert!(!c.apply_receipt("composer.returned", &v, "b", &[chip_id(&calls[1])]));
+        assert_eq!(c.prompt_text(), "[1] x", "delayed={delayed}");
+        assert_eq!(c.tokens()[0].id, orig);
+    }
+}
+
+#[test]
+fn r5_refused_paste_into_recall_preserves_unrelated_live_draft() {
+    for return_during_paste in [false, true] {
+        let mut c = ready();
+        c.commit_text(None, "@au");
+        c.press(&key("enter"));
+        let original = c.tokens()[0].id.clone();
+        let (ticket, calls) = send_ready(&mut c);
+        let ids = [chip_id(&calls[0])];
+        deliver(&mut c, ticket, &calls);
+        c.commit_text(None, "plain");
+        let (ticket, calls) = send_ready(&mut c);
+        deliver(&mut c, ticket, &calls);
+        c.press(&key("up"));
+        let v = c.viewer().to_owned();
+        if !return_during_paste {
+            assert!(c.apply_receipt("composer.returned", &v, "obj_omp", &ids));
+        }
+        c.press(&key("ctrl-a"));
+        let Pressed::Paste(id) = c.press(&key("ctrl-v")) else { panic!("paste") };
+        if return_during_paste {
+            assert!(c.apply_receipt("composer.returned", &v, "obj_omp", &ids));
+        }
+        assert!(c.paste_landed(id, Some(Pasted::new(format!("first\n{}", "x".repeat(NOTE_BYTES))))));
+        assert_eq!(c.text(), "plain");
+        let (ticket, calls) = send_ready(&mut c);
+        assert_eq!(calls[0].params["text"], "plain");
+        assert!(calls[0].params.get("staged").is_none());
+        deliver(&mut c, ticket, &calls);
+        assert!(!c.apply_receipt("composer.returned", &v, "obj_omp", &ids));
+        assert_eq!(c.prompt_text(), "[1]");
+        assert_eq!(c.tokens()[0].id, original);
+    }
 }

@@ -14,6 +14,7 @@ use crate::text_input::{
 use easl_desktop::{BoardObject, Kind, Link, Scene, TransportError};
 use gpui::{Context, Div, Keystroke, MouseButton, Window, div, prelude::*, px, rgb};
 use serde_json::{Value, json};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
@@ -170,12 +171,19 @@ impl Default for Draft {
 impl Draft {
     fn prepend(&mut self, Restoring { mut saved, batch }: Restoring) {
         if batch.is_none() {
-            // Clipboard rollback can restore a chip before its sibling return is applied.
-            saved.tokens.retain(|token| !self.tokens.iter().any(|kept| kept.id == token.id));
-            if saved.tokens.is_empty() {
+            let prior = self.tokens.len();
+            for token in saved.tokens.drain(..) {
+                if !self.tokens.iter().any(|kept| kept.id == token.id) {
+                    self.tokens.push(token);
+                }
+            }
+            let added = self.tokens.len() - prior;
+            if added == 0 {
                 return;
             }
-            saved.text.extend(std::iter::repeat_n(MARK, saved.tokens.len()));
+            // Deduplicate against the settled draft, including returns in this same receipt.
+            self.tokens.rotate_right(added);
+            saved.text.extend(std::iter::repeat_n(MARK, added));
         } else if !saved.tokens.is_empty() {
             for index in (0..self.tokens.len()).rev() {
                 if saved.tokens.iter().any(|token| token.id == self.tokens[index].id) {
@@ -282,16 +290,18 @@ impl Doc for Draft {
     }
 }
 
-/// What Send froze. Later edits, target changes, and board switches do not rewrite it.
-#[derive(Clone, Debug)]
 struct Approved {
-    targets: Vec<String>,
+    targets: Vec<usize>,
     created_at: String,
 }
 
+/// Retries and parked receipt checks share this ledger; tickets identify only RPC batches.
+type Ledger = Rc<RefCell<Submission>>;
+
 struct Submission {
     id: u64,
-    draft: Rc<Saved>,
+    draft: Saved,
+    targets: Vec<(String, TargetState)>,
     restored: bool,
 }
 
@@ -340,34 +350,25 @@ pub(super) enum Phase {
 }
 
 struct Status {
-    batch: u64,
+    lineage: u64,
     phase: Phase,
-    retry: Option<Retry>,
+    retry: Option<Ledger>,
     dismissed: bool,
 }
 
-struct Retry {
-    draft: Rc<Saved>,
-    targets: Vec<String>,
-}
-
-#[derive(Clone, Debug)]
 enum TargetState {
-    Sending,
+    Pending,
     Checking,
-    Delivered { receipt: String },
-    NotDelivered { detail: String },
+    Delivered { receipt: String, legacy: bool },
+    Refused { detail: String },
     Unknown,
     LegacyLost,
-    Unsent,
 }
 
-#[derive(Clone, Debug)]
 struct Inflight {
     submission: Option<String>,
-    target: String,
-    params: Option<Value>,
-    state: TargetState,
+    target: usize,
+    params: Value,
 }
 
 /// A receipt query waiting for the next live connection to the same host. Not a resend.
@@ -375,7 +376,7 @@ struct Resume {
     host: Link,
     generation: u64,
     inflight: Vec<Inflight>,
-    submitted: Submission,
+    submitted: Ledger,
 }
 
 #[derive(Default)]
@@ -383,7 +384,7 @@ struct BoardMemory {
     draft: Draft,
     targets: Vec<String>,
     targets_chosen: bool,
-    history: HashMap<String, Vec<Saved>>,
+    history: HashMap<String, Vec<Rc<Saved>>>,
     last_agent: Option<String>,
     last_terminal: Option<String>,
 }
@@ -404,10 +405,10 @@ pub(super) struct Composer {
     targets_chosen: bool,
     last_agent: Option<String>,
     last_terminal: Option<String>,
-    history: HashMap<String, Vec<Saved>>,
+    history: HashMap<String, Vec<Rc<Saved>>>,
     boards: HashMap<BoardScope, BoardMemory>,
-    /// None: the live draft. Some: index into the primary target's history, newest last.
-    recall: Option<usize>,
+    /// Recalled index and original contents, even if late delivery updates history.
+    recall: Option<(usize, Rc<Saved>)>,
     live: Option<Draft>,
     picker: bool,
     picker_at: usize,
@@ -418,7 +419,7 @@ pub(super) struct Composer {
     status: HashMap<BoardScope, Status>,
     notice: Option<String>,
     inflight: Vec<Inflight>,
-    submitted: Option<Submission>,
+    submitted: Option<Ledger>,
     approved: Option<Approved>,
     deferred: Vec<Restoring>,
     holds: Vec<Hold>,
@@ -666,11 +667,7 @@ impl Composer {
     }
 
     pub(super) fn toggle_target(&mut self, id: &str) {
-        if self.recall.is_some() {
-            self.restore_live();
-        }
-        self.allow_fresh_send();
-        self.targets_chosen = true;
+        self.edit_targets();
         if let Some(index) = self.targets.iter().position(|target| target == id) {
             self.targets.remove(index);
         } else if self.items.iter().any(|item| item.terminal && item.id == id) {
@@ -681,17 +678,27 @@ impl Composer {
 
     #[cfg(test)]
     pub(super) fn set_targets(&mut self, ids: &[&str]) {
-        if self.recall.is_some() {
-            self.restore_live();
-        }
-        self.allow_fresh_send();
-        self.targets_chosen = true;
+        self.edit_targets();
         self.targets = ids
             .iter()
             .filter(|id| self.items.iter().any(|item| item.terminal && item.id == **id))
             .map(|id| (*id).to_owned())
             .collect();
         self.remember_targets();
+    }
+
+    fn edit_targets(&mut self) {
+        if self.recall.is_some() {
+            self.composition.unmark();
+            self.edit_draft(Waiting::cancel);
+            self.finish_recall_edit();
+            self.flush_restored();
+            if self.recall.is_some() {
+                self.restore_live();
+            }
+        }
+        self.allow_fresh_send();
+        self.targets_chosen = true;
     }
 
     pub(super) fn remove_mention(&mut self, index: usize) {
@@ -755,10 +762,7 @@ impl Composer {
             return false;
         };
         let moved = self.composition.moved(&self.input, keep);
-        if heard.changed {
-            self.after_edit();
-        }
-        let restored = self.flush_restored();
+        let restored = self.after_edit();
         if let Some(size) = heard.refused {
             self.notice = Some(format!("Paste too large ({size}). The draft was kept."));
             return true;
@@ -899,9 +903,9 @@ impl Composer {
         self.ready_to_send()?;
         if self.recall.is_none() && self.restored.iter().any(|restored| restored.untouched) {
             if let Some(status) = self.status.get(&self.board)
-                && status.retry.is_some() && matches!(status.phase, Phase::NotDelivered { .. })
+                && status.retry.is_some()
                 && self.restored.iter().any(|restored| {
-                    restored.untouched && restored.batch == status.batch
+                    restored.untouched && restored.batch == status.lineage
                 })
             {
                 return self.retry();
@@ -932,7 +936,15 @@ impl Composer {
         if self.recall.is_some() {
             self.restore_live();
         }
-        Ok(self.start(Rc::new(draft), self.targets.clone()))
+        let targets = self.targets.iter().cloned().map(|id| (id, TargetState::Pending)).collect();
+        let targets_to_send = (0..self.targets.len()).collect();
+        let submitted = Rc::new(RefCell::new(Submission {
+            id: self.ticket + 1,
+            draft,
+            targets,
+            restored: false,
+        }));
+        Ok(self.start(submitted, targets_to_send))
     }
 
     fn ready_to_send(&mut self) -> Result<(), ()> {
@@ -950,20 +962,22 @@ impl Composer {
         Ok(())
     }
 
-    fn start(&mut self, draft: Rc<Saved>, targets: Vec<String>) -> (u64, Vec<Call>) {
+    fn start(&mut self, submitted: Ledger, targets: Vec<usize>) -> (u64, Vec<Call>) {
         self.ticket += 1;
-        self.status.insert(draft.board.clone(), Status {
-            batch: self.ticket,
+        let ledger = submitted.borrow();
+        self.status.insert(ledger.draft.board.clone(), Status {
+            lineage: ledger.id,
             phase: Phase::Sending,
             retry: None,
             dismissed: false,
         });
+        drop(ledger);
         self.notice = None;
         self.approved = Some(Approved {
             targets,
             created_at: rfc3339(self.now()),
         });
-        self.submitted = Some(Submission { id: self.ticket, draft, restored: false });
+        self.submitted = Some(submitted);
         (
             self.ticket,
             vec![Call {
@@ -1001,16 +1015,27 @@ impl Composer {
             return Err(());
         }
         self.ready_to_send()?;
-        let status = self.status.get_mut(&self.board).expect("status for this board");
-        let batch = status.batch;
-        let Retry { draft, targets } = status.retry.take().expect("retry for this board");
-        if let Some(live) = &mut self.live {
-            live.consume(batch);
-        } else {
-            self.edit_draft(|_, draft| draft.consume(batch));
-            self.sync_picker();
+        let submitted = Rc::clone(self.status[&self.board].retry.as_ref().expect("retry ledger"));
+        let mut ledger = submitted.borrow_mut();
+        let targets: Vec<_> = ledger.targets.iter_mut().enumerate().filter_map(|(index, (_, state))| {
+            if matches!(state, TargetState::Refused { .. }) {
+                *state = TargetState::Pending;
+                Some(index)
+            } else {
+                None
+            }
+        }).collect();
+        let lineage = ledger.id;
+        if std::mem::take(&mut ledger.restored) {
+            if let Some(live) = &mut self.live {
+                live.consume(lineage);
+            } else {
+                self.edit_draft(|_, draft| draft.consume(lineage));
+                self.sync_picker();
+            }
         }
-        Ok(self.start(draft, targets))
+        drop(ledger);
+        Ok(self.start(submitted, targets))
     }
 
     pub(super) fn clear_status(&mut self) {
@@ -1339,15 +1364,15 @@ impl Composer {
 
     fn insert(&mut self, text: &str) {
         self.composition.unmark();
-        self.exit_recall();
         self.edit_draft(|waiting, draft| waiting.type_text(draft, None, text));
         self.after_edit();
     }
 
-    fn after_edit(&mut self) {
-        self.exit_recall();
-        self.flush_restored();
+    fn after_edit(&mut self) -> bool {
+        self.finish_recall_edit();
+        let restored = self.flush_restored();
         self.sync_picker();
+        restored
     }
 
     fn edit_draft<R>(&mut self, edit: impl FnOnce(&mut Waiting<Draft>, &mut Draft) -> R) -> R {
@@ -1471,12 +1496,12 @@ impl Composer {
         if self.recall.is_none() {
             self.live = Some(self.take_draft());
         }
-        let next = self.recall.map_or(len - 1, |index| index.saturating_sub(1));
+        let next = self.recall.as_ref().map_or(len - 1, |(index, _)| index.saturating_sub(1));
         self.show_recall(next);
     }
 
     fn recall_newer(&mut self) {
-        let Some(index) = self.recall else {
+        let Some((index, _)) = self.recall.as_ref() else {
             return;
         };
         let len = self.primary_history().len();
@@ -1491,7 +1516,7 @@ impl Composer {
         let Some(saved) = self.primary_history().get(index).cloned() else {
             return;
         };
-        self.recall = Some(index);
+        self.recall = Some((index, Rc::clone(&saved)));
         self.apply_saved(&saved);
     }
 
@@ -1501,8 +1526,13 @@ impl Composer {
         self.recall = None;
     }
 
-    fn exit_recall(&mut self) {
-        if self.recall.take().is_some() {
+    fn finish_recall_edit(&mut self) {
+        if self.waiting.is_empty() && self.composition.is_empty()
+            && self.recall.as_ref().is_some_and(|(_, saved)| {
+                saved.text != self.input.text() || saved.tokens != self.tokens
+            })
+        {
+            self.recall = None;
             self.live = None;
         }
     }
@@ -1513,17 +1543,14 @@ impl Composer {
         self.restored.clear();
     }
 
-    fn primary_history(&self) -> &[Saved] {
+    fn primary_history(&self) -> &[Rc<Saved>] {
         self.history
             .get(self.targets.first().map(String::as_str).unwrap_or(""))
             .map(Vec::as_slice)
             .unwrap_or(&[])
     }
 
-    fn record_delivery(&mut self, index: usize) {
-        let Some(submitted) = &self.submitted else { return };
-        let saved = submitted.draft.as_ref();
-        let target = &self.inflight[index].target;
+    fn record_delivery(&mut self, saved: &Saved, target: &str) {
         let history = if saved.board == self.board {
             &mut self.history
         } else {
@@ -1535,26 +1562,11 @@ impl Composer {
         }
         .entry(target.to_owned())
         .or_default();
-        if history.last() != Some(saved) {
+        if history.last().map(Rc::as_ref) != Some(saved) {
             if history.len() == HISTORY_LIMIT {
                 history.remove(0);
             }
-            history.push(saved.clone());
-        }
-    }
-
-    fn release_refused_chips(&mut self, index: usize) {
-        let target = &self.inflight[index];
-        let params = target.params.as_ref().expect("unsettled prompt");
-        if let Some(staged) = params["staged"].as_array() {
-            self.holds.retain_mut(|hold| {
-                if target.target == hold.terminal {
-                    hold.tokens.retain(|(id, _)| {
-                        !staged.iter().any(|item| item["id"].as_str() == Some(id))
-                    });
-                }
-                !hold.tokens.is_empty()
-            });
+            history.push(Rc::new(saved.clone()));
         }
     }
 
@@ -1562,10 +1574,12 @@ impl Composer {
         let Some(approved) = self.approved.take() else {
             return Vec::new();
         };
-        let saved = &self.submitted.as_ref().expect("approved draft").draft;
+        let ledger = self.submitted.as_ref().expect("approved draft").borrow();
+        let saved = &ledger.draft;
         let text = numbered(&saved.text);
         let mut calls = Vec::with_capacity(approved.targets.len());
-        for target in approved.targets {
+        for index in approved.targets {
+            let target = &ledger.targets[index].0;
             let submission = epoch.map(|_| submission_id());
             let staged = saved
                 .tokens
@@ -1576,7 +1590,7 @@ impl Composer {
                 })
                 .collect::<Vec<_>>();
             let mut params = prompt_params(
-                &target,
+                target,
                 &text,
                 &staged,
                 &self.viewer,
@@ -1595,9 +1609,8 @@ impl Composer {
             self.prompt_calls += 1;
             self.inflight.push(Inflight {
                 submission: submission.clone(),
-                target,
-                params: Some(params.clone()),
-                state: TargetState::Sending,
+                target: index,
+                params: params.clone(),
             });
             calls.push(Call {
                 kind: CallKind::Prompt { submission },
@@ -1639,19 +1652,17 @@ impl Composer {
 
     fn land_prompt(&mut self, submission: Option<String>, result: Result<Value, Fault>) -> Option<Call> {
         let index = self.inflight_index(submission.as_deref())?;
+        let handle = Rc::clone(self.submitted.as_ref().expect("in-flight ledger"));
+        let mut ledger = handle.borrow_mut();
+        let target = self.inflight[index].target;
         match result {
-            Ok(value) => return self.settle_value(index, &value, false),
-            Err(Fault::Unsent) => {
-                self.inflight[index].state = TargetState::Unsent;
-                self.release_refused_chips(index);
-            }
+            Ok(value) => return self.settle_value(&mut ledger, index, &value, false),
+            Err(Fault::Unsent) => self.refuse(&mut ledger, index, "not sent".into()),
             Err(Fault::Lost) => {
                 if self.inflight[index].submission.is_some() {
-                    self.inflight[index].state = TargetState::Checking;
-                    self.checking_phase();
-                    return self.reconcile_call(index);
+                    return self.check_target(&mut ledger, index);
                 }
-                self.inflight[index].state = TargetState::LegacyLost;
+                ledger.targets[target].1 = TargetState::LegacyLost;
             }
             Err(Fault::Refused { code, message }) => {
                 let detail = if code == "invalid_params" && message.starts_with("unknown param board") {
@@ -1659,101 +1670,84 @@ impl Composer {
                 } else {
                     format!("{code}: {message}")
                 };
-                self.inflight[index].state = TargetState::NotDelivered { detail };
-                self.release_refused_chips(index);
+                self.refuse(&mut ledger, index, detail);
             }
         }
-        self.finish_batch(false);
+        self.finish_batch(&mut ledger, false);
         None
     }
 
     fn land_reconcile(&mut self, submission: &str, result: Result<Value, Fault>) -> Option<Call> {
         let index = self.inflight_index(Some(submission))?;
+        let handle = Rc::clone(self.submitted.as_ref().expect("in-flight ledger"));
+        let mut ledger = handle.borrow_mut();
         match result {
-            Ok(value) => self.settle_value(index, &value, true),
-            Err(Fault::Lost) | Err(Fault::Unsent) => {
-                self.checking_phase();
-                self.reconcile_call(index)
-            }
+            Ok(value) => self.settle_value(&mut ledger, index, &value, true),
+            Err(Fault::Lost | Fault::Unsent) => self.check_target(&mut ledger, index),
             Err(Fault::Refused { .. }) => {
-                self.inflight[index].state = TargetState::Unknown;
-                self.finish_batch(false);
+                ledger.targets[self.inflight[index].target].1 = TargetState::Unknown;
+                self.finish_batch(&mut ledger, false);
                 None
             }
         }
     }
 
-    fn settle_value(&mut self, index: usize, value: &Value, reconcile: bool) -> Option<Call> {
-        match value.get("delivery").and_then(Value::as_str) {
-            Some("typed" | "message") => {
-                let message = value.get("message").and_then(Value::as_str).unwrap_or("");
-                let receipt = if message.is_empty() {
-                    self.inflight[index]
-                        .submission
-                        .clone()
-                        .unwrap_or_else(|| {
-                            value
-                                .get("delivery")
-                                .and_then(Value::as_str)
-                                .unwrap_or("typed")
-                                .to_owned()
-                        })
-                } else {
-                    message.to_owned()
-                };
-                if !matches!(self.inflight[index].state, TargetState::Delivered { .. }) {
-                    self.executions += 1;
-                    self.record_delivery(index);
+    fn check_target(&mut self, ledger: &mut Submission, index: usize) -> Option<Call> {
+        ledger.targets[self.inflight[index].target].1 = TargetState::Checking;
+        self.checking_phase(ledger);
+        self.reconcile_call(index)
+    }
+
+    fn refuse(&mut self, ledger: &mut Submission, index: usize, detail: String) {
+        let attempt = &self.inflight[index];
+        let (terminal, state) = &mut ledger.targets[attempt.target];
+        *state = TargetState::Refused { detail };
+        if let Some(staged) = attempt.params["staged"].as_array() {
+            self.holds.retain_mut(|hold| {
+                if *terminal == hold.terminal {
+                    hold.tokens.retain(|(id, _)| {
+                        !staged.iter().any(|item| item["id"].as_str() == Some(id))
+                    });
                 }
-                self.inflight[index].state = TargetState::Delivered { receipt };
-                self.finish_batch(false);
-                None
+                !hold.tokens.is_empty()
+            });
+        }
+    }
+
+    fn settle_value(&mut self, ledger: &mut Submission, index: usize, value: &Value, reconcile: bool) -> Option<Call> {
+        let attempt = &self.inflight[index];
+        let (terminal, state) = &mut ledger.targets[attempt.target];
+        let delivery = value.get("delivery").and_then(Value::as_str);
+        match delivery {
+            Some(delivery @ ("typed" | "message")) => {
+                let receipt = value.get("message").and_then(Value::as_str)
+                    .filter(|message| !message.is_empty())
+                    .or(attempt.submission.as_deref())
+                    .unwrap_or(delivery)
+                    .to_owned();
+                *state = TargetState::Delivered { receipt, legacy: attempt.submission.is_none() };
+                self.executions += 1;
+                self.record_delivery(&ledger.draft, terminal);
             }
             Some("not-delivered") => {
-                let detail = value
-                    .pointer("/error/message")
-                    .and_then(Value::as_str)
+                let detail = value.pointer("/error/message").and_then(Value::as_str)
                     .unwrap_or("The host confirmed this prompt was not delivered.")
                     .to_owned();
-                self.inflight[index].state = TargetState::NotDelivered { detail };
-                self.release_refused_chips(index);
-                self.finish_batch(false);
-                None
+                self.refuse(ledger, index, detail);
             }
-            Some("pending") if reconcile => {
-                self.inflight[index].state = TargetState::Checking;
-                self.checking_phase();
-                self.reconcile_call(index)
-            }
-            Some("unknown") => {
-                self.inflight[index].state = TargetState::Unknown;
-                self.finish_batch(false);
-                None
-            }
-            _ if reconcile => {
-                self.inflight[index].state = TargetState::Unknown;
-                self.finish_batch(false);
-                None
-            }
-            _ => {
-                // A result with no confirmed delivery is not a delivery. Reconcile if we can.
-                if self.inflight[index].submission.is_some() {
-                    self.inflight[index].state = TargetState::Checking;
-                    self.checking_phase();
-                    self.reconcile_call(index)
-                } else {
-                    self.inflight[index].state = TargetState::Unknown;
-                    self.finish_batch(false);
-                    None
-                }
-            }
+            Some("pending") if reconcile => return self.check_target(ledger, index),
+            Some("unknown") => *state = TargetState::Unknown,
+            _ if !reconcile && attempt.submission.is_some() => return self.check_target(ledger, index),
+            _ => *state = TargetState::Unknown,
         }
+        self.finish_batch(ledger, false);
+        None
     }
 
     fn reconcile_call(&self, index: usize) -> Option<Call> {
         let inflight = self.inflight.get(index)?;
         let submission = inflight.submission.clone()?;
-        let mut params = inflight.params.as_ref()?.clone();
+        let mut params = inflight.params.clone();
         params["reconcile"] = json!(true);
         Some(Call {
             kind: CallKind::Reconcile { submission },
@@ -1764,129 +1758,102 @@ impl Composer {
     }
 
     fn inflight_index(&self, submission: Option<&str>) -> Option<usize> {
-        if let Some(submission) = submission {
-            return self
-                .inflight
-                .iter()
-                .position(|inflight| {
-                    inflight.params.is_some() && inflight.submission.as_deref() == Some(submission)
-                });
-        }
-        self.inflight.iter().position(|inflight| {
-            inflight.submission.is_none() && matches!(inflight.state, TargetState::Sending)
-        })
+        self.inflight.iter().position(|attempt| attempt.submission.as_deref() == submission)
     }
 
-    fn checking_phase(&mut self) {
-        let submitted = self.submitted.as_ref().expect("in-flight draft");
-        let detail = failures(&self.inflight);
+    fn checking_phase(&mut self, ledger: &Submission) {
+        let detail = failures(&ledger.targets);
         let phase = if detail.is_empty() {
-            if self.inflight.iter().any(needs_reconcile) { Phase::Checking } else { Phase::Sending }
+            if self.inflight.iter().any(|attempt| matches!(ledger.targets[attempt.target].1, TargetState::Checking)) {
+                Phase::Checking
+            } else {
+                Phase::Sending
+            }
         } else {
             Phase::NotDelivered { detail: format!("{detail}. Still checking other targets.") }
         };
-        self.report(submitted.id, submitted.draft.board.clone(), phase, None);
+        self.report(ledger, phase, false);
     }
 
-    fn finish_batch(&mut self, parking: bool) {
-        for target in &mut self.inflight {
-            if !matches!(target.state, TargetState::Sending) && !needs_reconcile(target) {
-                target.params = None;
-            }
-        }
-        if !parking && self.inflight.iter().any(|target| {
-            matches!(target.state, TargetState::Sending | TargetState::Checking)
+    fn finish_batch(&mut self, ledger: &mut Submission, parking: bool) {
+        self.inflight.retain(|attempt| {
+            let state = &ledger.targets[attempt.target].1;
+            matches!(state, TargetState::Pending) || needs_reconcile(attempt, state)
+        });
+        if !parking && self.inflight.iter().any(|attempt| {
+            matches!(ledger.targets[attempt.target].1, TargetState::Pending | TargetState::Checking)
         }) {
-            self.checking_phase();
+            self.checking_phase(ledger);
             return;
         }
-        let submitted = self.submitted.as_ref().expect("in-flight draft");
-        let (batch, board) = (submitted.id, submitted.draft.board.clone());
-        let refused: Vec<_> = self.inflight.iter()
-            .filter(|target| matches!(target.state, TargetState::NotDelivered { .. } | TargetState::Unsent))
-            .map(|target| target.target.clone())
-            .collect();
-        let legacy_lost: Vec<_> = self.inflight.iter()
-            .filter(|target| matches!(target.state, TargetState::LegacyLost))
-            .map(|target| target.target.clone())
-            .collect();
-        let unknown = self.inflight.iter().any(|target| {
-            matches!(target.state, TargetState::Checking | TargetState::Unknown)
-        });
-        let (phase, retry_targets) = if !refused.is_empty() {
-            let detail = if unknown || !legacy_lost.is_empty() {
-                format!("{}. Delivery unknown for other targets. Retry sends only to the refused targets.", failures(&self.inflight))
+        let refused = ledger.targets.iter().any(|(_, state)| matches!(state, TargetState::Refused { .. }));
+        let legacy_lost = ledger.targets.iter().any(|(_, state)| matches!(state, TargetState::LegacyLost));
+        let unknown = ledger.targets.iter().any(|(_, state)| matches!(state, TargetState::Checking | TargetState::Unknown));
+        let phase = if refused {
+            let detail = failures(&ledger.targets);
+            let suffix = if unknown || legacy_lost {
+                "Delivery unknown for other targets. Retry sends only to the refused targets."
             } else {
-                format!("{}. Retry sends only to those targets.", failures(&self.inflight))
+                "Retry sends only to those targets."
             };
-            (Phase::NotDelivered { detail }, refused)
-        } else if !legacy_lost.is_empty() {
-            (
-                Phase::Unconfirmed {
-                    detail: "Unsupported host: delivery unknown. A retry may run the prompt twice.".into(),
-                },
-                legacy_lost,
-            )
+            Phase::NotDelivered { detail: format!("{detail}. {suffix}") }
+        } else if legacy_lost {
+            Phase::Unconfirmed {
+                detail: "Unsupported host: delivery unknown. Resending may run the prompt twice.".into(),
+            }
         } else if unknown {
-            let detail = if parking && self.inflight.iter().any(|target| matches!(target.state, TargetState::Checking)) {
+            let waiting = parking && self.inflight.iter().any(|attempt| {
+                matches!(ledger.targets[attempt.target].1, TargetState::Checking)
+            });
+            let detail = if waiting || self.parked.iter().any(|parked| {
+                Rc::ptr_eq(&parked.submitted, self.submitted.as_ref().expect("in-flight ledger"))
+            }) {
                 "Waiting for a connection to check delivery. Ctrl+R / Cmd+R: Reconnect"
             } else {
                 "Delivery unknown. Not safe to resend."
             };
-            (Phase::Unconfirmed { detail: detail.into() }, Vec::new())
+            Phase::Unconfirmed { detail: detail.into() }
         } else {
-            // A delivered retry replaces only the attempted targets, not their siblings' receipts.
-            for parked in &mut self.parked {
-                if Rc::ptr_eq(&parked.submitted.draft, &submitted.draft) {
-                    parked.inflight.retain(|target| {
-                        !self.inflight.iter().any(|sent| sent.target == target.target)
-                    });
-                    parked.submitted.id = batch;
-                    parked.submitted.restored = false;
-                }
-            }
-            let receipt = self.inflight.iter().filter_map(|target| match &target.state {
-                TargetState::Delivered { receipt } => Some(receipt.as_str()),
+            let receipt = ledger.targets.iter().filter_map(|(_, state)| match state {
+                TargetState::Delivered { receipt, .. } => Some(receipt.as_str()),
                 _ => None,
             }).collect::<Vec<_>>().join(", ");
-            let legacy = self.inflight.iter().all(|target| target.submission.is_none());
-            (Phase::Delivered { receipt, legacy }, Vec::new())
+            let legacy = ledger.targets.iter().all(|(_, state)| matches!(state, TargetState::Delivered { legacy: true, .. }));
+            Phase::Delivered { receipt, legacy }
         };
-        let retry = (!retry_targets.is_empty()).then(|| Retry {
-            draft: Rc::clone(&submitted.draft),
-            targets: retry_targets,
-        });
-        let restore = !submitted.restored && retry.is_some();
-        let keep = self.inflight.iter().any(needs_reconcile);
-        self.report(batch, board, phase, retry);
-        if restore {
-            let submitted = self.submitted.as_mut().expect("in-flight draft");
-            submitted.restored = true;
-            let saved = submitted.draft.as_ref().clone();
-            self.restore(Restoring { saved, batch: Some(batch) });
+        self.report(ledger, phase, refused);
+        if !ledger.restored && (refused || legacy_lost) {
+            ledger.restored = true;
+            self.restore(Restoring { saved: ledger.draft.clone(), batch: Some(ledger.id) });
         }
-        if !keep {
-            self.inflight.clear();
+        if self.inflight.is_empty() {
             self.submitted = None;
         }
     }
 
-    fn report(&mut self, batch: u64, board: BoardScope, phase: Phase, retry: Option<Retry>) {
-        if self.status.get(&board).is_some_and(|status| {
-            status.batch > batch || (status.retry.is_some() && retry.is_none())
-        }) {
+    fn report(&mut self, ledger: &Submission, phase: Phase, retry: bool) {
+        if self.status.get(&ledger.draft.board).is_some_and(|status| status.lineage > ledger.id) {
             return;
         }
-        self.status.insert(board, Status { batch, phase, retry, dismissed: false });
+        self.status.insert(ledger.draft.board.clone(), Status {
+            lineage: ledger.id,
+            phase,
+            retry: retry.then(|| Rc::clone(self.submitted.as_ref().expect("retry ledger"))),
+            dismissed: false,
+        });
     }
 
     fn fail_before_dispatch(&mut self, detail: &str) {
         let approved = self.approved.take().expect("approved targets");
-        let submitted = self.submitted.take().expect("approved draft");
-        let saved = submitted.draft.as_ref().clone();
-        self.report(submitted.id, saved.board.clone(), Phase::NotDelivered { detail: detail.into() },
-            Some(Retry { draft: submitted.draft, targets: approved.targets }));
-        self.restore(Restoring { saved, batch: Some(submitted.id) });
+        let handle = Rc::clone(self.submitted.as_ref().expect("approved ledger"));
+        let mut ledger = handle.borrow_mut();
+        for target in approved.targets {
+            ledger.targets[target].1 = TargetState::Refused { detail: detail.into() };
+        }
+        self.report(&ledger, Phase::NotDelivered { detail: detail.into() }, true);
+        ledger.restored = true;
+        self.restore(Restoring { saved: ledger.draft.clone(), batch: Some(ledger.id) });
+        self.submitted = None;
     }
 
     fn restore(&mut self, restoring: Restoring) {
@@ -1937,6 +1904,7 @@ impl Composer {
     fn stash(&mut self) {
         self.composition.unmark();
         self.edit_draft(Waiting::cancel);
+        self.finish_recall_edit();
         self.flush_restored();
         if self.recall.is_some() {
             self.restore_live();
@@ -1990,10 +1958,14 @@ impl Composer {
     }
 
     fn park(&mut self, ticket: u64, host: Link, generation: u64) {
-        if ticket != self.ticket || !self.inflight.iter().any(needs_reconcile) {
+        if ticket != self.ticket || self.inflight.is_empty() {
             return;
         }
-        self.finish_batch(true);
+        let submitted = Rc::clone(self.submitted.as_ref().expect("parked ledger"));
+        self.finish_batch(&mut submitted.borrow_mut(), true);
+        if self.inflight.is_empty() {
+            return;
+        }
         self.parked.push(Resume {
             host,
             generation,
@@ -2016,17 +1988,18 @@ impl Composer {
             .position(|batch| batch.host == *host && batch.generation != generation)?;
         let batch = self.parked.remove(index);
         self.inflight = batch.inflight;
-        for target in self.inflight.iter_mut().filter(|target| needs_reconcile(target)) {
-            target.state = TargetState::Checking;
+        let mut ledger = batch.submitted.borrow_mut();
+        for attempt in &self.inflight {
+            ledger.targets[attempt.target].1 = TargetState::Checking;
         }
+        self.checking_phase(&ledger);
+        drop(ledger);
         self.submitted = Some(batch.submitted);
         self.ticket += 1;
-        self.checking_phase();
         let calls = self
             .inflight
             .iter()
             .enumerate()
-            .filter(|(_, target)| needs_reconcile(target))
             .filter_map(|(index, _)| self.reconcile_call(index))
             .collect();
         Some((self.ticket, calls))
@@ -2062,33 +2035,9 @@ impl Composer {
             !hold.tokens.is_empty()
         });
         for (board, tokens) in returned {
-            self.restore_chips(&board, tokens);
+            self.restore(Restoring { saved: Saved { text: String::new(), tokens, board }, batch: None });
         }
         applied
-    }
-
-    fn restore_chips(&mut self, board: &BoardScope, mut tokens: Vec<Staged>) {
-        let kept = if self.board == *board {
-            self.live.as_ref().map_or(self.tokens.as_slice(), |live| &live.tokens)
-        } else if let Some(memory) = self.boards.get(board) {
-            &memory.draft.tokens
-        } else {
-            return;
-        };
-        let mut ids: HashSet<_> = kept.iter().map(|token| token.id.clone()).collect();
-        if self.board == *board {
-            ids.extend(self.deferred.iter().flat_map(|restoring| restoring.saved.tokens.iter().map(|token| token.id.clone())));
-        }
-        tokens.retain(|token| ids.insert(token.id.clone()));
-        if tokens.is_empty() {
-            return;
-        }
-        let saved = Saved {
-            text: String::new(),
-            tokens,
-            board: board.clone(),
-        };
-        self.restore(Restoring { saved, batch: None });
     }
 
     fn drop_gone(&mut self, scene: &Scene) {
@@ -2306,15 +2255,13 @@ fn missing_epoch(code: &str, message: &str) -> bool {
     code == "invalid_params" && message == "unknown method agent.prompt_epoch"
 }
 
-fn needs_reconcile(target: &Inflight) -> bool {
-    target.submission.is_some()
-        && matches!(target.state, TargetState::Checking | TargetState::Unknown)
+fn needs_reconcile(attempt: &Inflight, state: &TargetState) -> bool {
+    attempt.submission.is_some() && matches!(state, TargetState::Checking | TargetState::Unknown)
 }
 
-fn failures(inflight: &[Inflight]) -> String {
-    inflight.iter().filter_map(|target| match &target.state {
-        TargetState::NotDelivered { detail } => Some(format!("{}: {detail}", target.target)),
-        TargetState::Unsent => Some(format!("{}: not sent", target.target)),
+fn failures(targets: &[(String, TargetState)]) -> String {
+    targets.iter().filter_map(|(target, state)| match state {
+        TargetState::Refused { detail } => Some(format!("{target}: {detail}")),
         _ => None,
     }).collect::<Vec<_>>().join("; ")
 }
