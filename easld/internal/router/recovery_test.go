@@ -290,6 +290,97 @@ func TestRestoreRefusalClearsOnFreshRepositoryOpen(t *testing.T) {
 	}
 }
 
+func TestRestoreRefusalSurvivesOpeningFolderAlias(t *testing.T) {
+	for _, kind := range []string{"folder", "repository"} {
+		t.Run(kind, func(t *testing.T) {
+			f := newFixture(t)
+			f.router.Owns = &session.Owner{}
+			f.router.Reopens = filepath.Join(t.TempDir(), "open-boards.json")
+			root := t.TempDir()
+			folder := f.result("board.open", map[string]any{"root": root})["board"].(string)
+			f.board, _ = f.router.reg.Board(folder)
+			saveRecoveryNote(t, f)
+
+			alias := filepath.Join(t.TempDir(), "alias")
+			if err := os.Symlink(root, alias); err != nil {
+				t.Fatal(err)
+			}
+			want := store.PathID(alias)
+			if kind == "repository" {
+				git(t, root, "init", "-q", "-b", "main")
+				want, _ = store.Identify(root)
+			}
+			path := f.router.reg.Store.Path(folder)
+			const payload = `{"root":`
+			writeRecoveryFixture(t, path, payload)
+			again, errs := restart(t, f)
+			if len(errs) != 1 || !strings.Contains(errs[0].Error(), path) {
+				t.Fatalf("restore returned %v, want refusal for %s", errs, path)
+			}
+
+			params := map[string]any{"root": alias}
+			if got := again.result("board.open", params)["board"]; got != want {
+				t.Fatalf("opened %v via alias, want %s", got, want)
+			}
+			assertListedRestoreRefusal(t, again, root, errs[0].Error())
+			copy := recoveryName(path, payload)
+			assertOpenRefusal(t, again, root, path, "can't be read", "Recovery copy: "+copy)
+			assertRecoveryBytes(t, path, payload)
+
+			if kind == "repository" {
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+				if got := again.result("board.open", params)["board"]; got != want {
+					t.Fatalf("reopened %v via alias, want repository board %s", got, want)
+				}
+				if list := again.result("board.list", nil); list["refused"] != nil {
+					t.Fatalf("board.list kept the refusal after removing the corrupt folder file: %v", list)
+				}
+				assertRecoveryBytes(t, copy, payload)
+			}
+		})
+	}
+}
+
+func TestRestoreRefusalSurvivesRepositoryReplacement(t *testing.T) {
+	f := newFixture(t)
+	f.router.Owns = &session.Owner{}
+	f.router.Reopens = filepath.Join(t.TempDir(), "open-boards.json")
+	root := t.TempDir()
+	git(t, root, "init", "-q", "-b", "main", "--separate-git-dir", filepath.Join(t.TempDir(), "git"))
+	params := map[string]any{"root": root}
+	oldRepo := f.result("board.open", params)["board"].(string)
+	f.board, _ = f.router.reg.Board(oldRepo)
+	saveRecoveryNote(t, f)
+	path := f.router.reg.Store.Path(oldRepo)
+	const payload = `{"root":`
+	writeRecoveryFixture(t, path, payload)
+	again, errs := restart(t, f)
+	if len(errs) != 1 || !strings.Contains(errs[0].Error(), path) {
+		t.Fatalf("restore returned %v, want refusal for %s", errs, path)
+	}
+
+	if err := os.Remove(filepath.Join(root, ".git")); err != nil {
+		t.Fatal(err)
+	}
+	git(t, root, "init", "-q", "-b", "main")
+	newRepo := store.RepoID(store.Normalized(filepath.Join(root, ".git")))
+	if got := again.result("board.open", params)["board"]; got != newRepo {
+		t.Fatalf("opened %v, want replacement repository board %s", got, newRepo)
+	}
+	assertListedRestoreRefusal(t, again, root, errs[0].Error())
+	assertRecoveryBytes(t, path, payload)
+}
+
+func assertListedRestoreRefusal(t *testing.T, f *fixture, root, message string) {
+	t.Helper()
+	list := f.result("board.list", nil)
+	if refused, _ := list["refused"].([]restoreRefusal); len(refused) != 1 || refused[0].Root != root || refused[0].Message != message {
+		t.Fatalf("board.list = %v, want refusal for %s: %s", list, root, message)
+	}
+}
+
 func recoveryName(path, payload string) string {
 	return fmt.Sprintf("%s.unreadable-%x", path, sha256.Sum256([]byte(payload)))
 }

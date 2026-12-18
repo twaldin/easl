@@ -27,14 +27,20 @@ func (r *Router) restoreFailure(e store.Reopened, err error) error {
 	return err
 }
 
+// openBoard opens a board and clears resolved startup refusals, under the registry lock.
 func (r *Router) openBoard(root string) (*board.Board, error) {
 	b, err := r.reg.Open(root)
 	if err == nil && len(r.restoreRefusals) != 0 {
-		// Match the opening directory, not the repository board's root.
-		opened := store.Normalized(root)
+		var opened string
+		if b.Repo != nil {
+			// Match the opening directory, not the repository board's root.
+			opened = store.Normalized(root)
+		}
 		r.restoreRefusals = slices.DeleteFunc(r.restoreRefusals, func(refusal restoreRefusal) bool {
 			return refusal.board == b.ID() || (b.Repo != nil && slices.Contains(b.Repo.Merged, refusal.board)) ||
-				store.Normalized(refusal.Root) == opened
+				(b.Repo != nil && refusal.board == store.PathID(refusal.Root) &&
+					store.Normalized(refusal.Root) == opened &&
+					r.reg.Store.CheckFolderBoard(refusal.Root) == nil)
 		})
 	}
 	return b, err
