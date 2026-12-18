@@ -1727,6 +1727,21 @@ mod tests {
     }
 
     #[test]
+    fn inline_and_fenced_code_link_apostrophes_in_paths() {
+        let code = "src/O'Neil.rs:7 'src/O'Neil.rs:7' 'src/bar.rs:7'";
+        let doc = Document::new(&format!("`{code}`\n\n```text\n{code}\n```"));
+        let rows = doc.wrap(900);
+        let targets = [
+            ("src/O'Neil.rs:7", "src/O'Neil.rs:7"),
+            ("src/O'Neil.rs:7", "src/O'Neil.rs:7"),
+            ("src/bar.rs:7", "src/bar.rs:7"),
+        ];
+        let fence = rows.iter().position(|row| row.kind == NoteKind::Code).unwrap();
+        assert_eq!(linked_text(&rows[..fence]), targets);
+        assert_eq!(linked_text(&rows[fence..]), targets);
+    }
+
+    #[test]
     fn table_columns_wrap_independently_and_keep_link_targets() {
         let doc = Document::new(concat!(
             "| **Name** | Result | File |\n",

@@ -29,13 +29,14 @@ pub(super) fn file_line(target: &str) -> Option<(&str, usize)> {
 
 /// Links in plain terminal or note text. Leave sentence punctuation and enclosing markup out.
 pub(super) fn links(text: &str, code: bool) -> impl Iterator<Item = &str> {
-    text.split(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | '`'))
-        .filter_map(move |word| {
+    let boundary = |c: char| c.is_whitespace() || matches!(c, '<' | '>');
+    let (code_text, plain_text) = if code { (text, "") } else { ("", text) };
+    let code = code_text.split(boundary)
+        .filter(|word| word.contains(':')).flat_map(code_words).filter_map(code_link);
+    let plain = plain_text.split(move |c| boundary(c) || matches!(c, '"' | '\'' | '`'))
+        .filter_map(|word| {
             if !word.contains(':') {
                 return None;
-            }
-            if code {
-                return code_link(word);
             }
             let word = word.trim_start_matches(['(', '[', '{', '*', '~']);
             let mut target = word.trim_end_matches(['.', ',', ';', '!', '*', '~']);
@@ -67,7 +68,45 @@ pub(super) fn links(text: &str, code: bool) -> impl Iterator<Item = &str> {
             }
             target = target.trim_end_matches(['.', ',', ';', '!', ':']);
             (web(target) || file_line(target).is_some()).then_some(target)
-        })
+        });
+    code.chain(plain)
+}
+
+fn code_words(mut word: &str) -> impl Iterator<Item = &str> {
+    let mut quoted = None;
+    std::iter::from_fn(move || {
+        if let Some(body) = quoted.take() {
+            return Some(body);
+        }
+        if word.is_empty() {
+            return None;
+        }
+        let mut opening = None;
+        for (i, byte) in word.bytes().enumerate() {
+            if !matches!(byte, b'\'' | b'"' | b'`') {
+                continue;
+            }
+            if let Some((start, quote)) = opening {
+                if byte == quote {
+                    let body = &word[start + 1..i];
+                    let tail = word[i + 1..].trim_start_matches([')', ']', '}']);
+                    // Require a closing delimiter, not an apostrophe within the current path.
+                    if tail.trim_start_matches(['.', ',', ';', '!', '*', '~']).is_empty()
+                        || tail.strip_prefix([',', ';']).is_some_and(|next| next.starts_with(['\'', '"', '`'])
+                            || body.trim_end_matches(|c: char| c.is_ascii_digit()).ends_with(':'))
+                    {
+                        quoted = Some(body);
+                        let prefix = &word[..start];
+                        word = &word[i + 1..];
+                        return Some(prefix);
+                    }
+                }
+            } else if i == 0 || matches!(word.as_bytes()[i - 1], b'(' | b'[' | b'{' | b'=' | b',' | b';') {
+                opening = Some((i, byte));
+            }
+        }
+        Some(std::mem::take(&mut word))
+    })
 }
 
 fn code_link(word: &str) -> Option<&str> {
@@ -321,6 +360,16 @@ mod tests {
                 ("Makefile", 1),
             ]
         );
+    }
+
+    #[test]
+    fn code_link_quotes_enclose_targets_without_splitting_filenames() {
+        let text = r#"src/O'Neil.rs:7 call('src/O'Neil.rs:7') "src/O"Neil.rs:8" `src/O`Neil.rs:9` path='src/bar.rs:7'
+            call('label', 'src/a.rs:1') call('src/b.rs:2','src/c.rs:3') src/foo("bar").rs:7 'src/O''Neil.rs:7'"#;
+        assert_eq!(links(text, true).collect::<Vec<_>>(), [
+            "src/O'Neil.rs:7", "src/O'Neil.rs:7", "src/O\"Neil.rs:8", "src/O`Neil.rs:9", "src/bar.rs:7",
+            "src/a.rs:1", "src/b.rs:2", "src/c.rs:3", "src/foo(\"bar\").rs:7", "src/O''Neil.rs:7",
+        ]);
     }
 
     #[test]

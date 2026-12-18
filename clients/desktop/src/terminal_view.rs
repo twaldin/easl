@@ -778,7 +778,7 @@ impl Viewer {
             && object.id == typing
             && let Some(at) = TerminalGrid::new(frame, self.terminals.cell, screen.size()).hit(position)
         {
-            entry.session.hover(at, event.modifiers);
+            entry.session.mouse(MouseAction::Hover, at, event.modifiers);
         }
     }
 

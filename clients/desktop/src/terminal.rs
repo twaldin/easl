@@ -306,8 +306,8 @@ const RELIABLE_INPUT_CAPACITY: usize = 64;
 
 struct InputQueue {
     reliable: VecDeque<Vec<u8>>,
-    hover: Option<MouseReport>,
-    last_hover: Option<(CellPoint, MouseProtocolEncoding)>,
+    motion: Option<MouseReport>,
+    last_motion: Option<MouseReport>,
 }
 
 #[derive(Clone)]
@@ -324,8 +324,8 @@ pub(crate) struct InputReceiver {
 fn input_channel() -> (InputSender, InputReceiver) {
     let queue = Arc::new(Mutex::new(InputQueue {
         reliable: VecDeque::with_capacity(RELIABLE_INPUT_CAPACITY),
-        hover: None,
-        last_hover: None,
+        motion: None,
+        last_motion: None,
     }));
     let (wake, ready) = channel::bounded(1);
     (InputSender { queue: Arc::clone(&queue), ready: wake }, InputReceiver { queue, ready })
@@ -337,27 +337,30 @@ impl InputSender {
         if self.ready.is_closed() || queue.reliable.len() == RELIABLE_INPUT_CAPACITY {
             return false;
         }
-        // An older hover must not reach the terminal after newer reliable input.
-        queue.hover = None;
-        queue.last_hover = None;
+        // Discard older motion before a newer key or button transition can pass it.
+        queue.motion = None;
+        queue.last_motion = None;
         queue.reliable.push_back(bytes);
         drop(queue);
         let _ = self.ready.try_send(());
         true
     }
 
-    fn hover(&self, report: MouseReport) {
-        let cell = (report.cell, report.encoding);
+    fn motion(&self, report: MouseReport) -> bool {
         let mut queue = self.queue.lock().unwrap();
-        if queue.last_hover == Some(cell) || self.ready.is_closed() {
-            return;
+        if self.ready.is_closed() {
+            return false;
         }
-        queue.last_hover = Some(cell);
-        let wake = queue.hover.replace(report).is_none();
+        if queue.last_motion == Some(report) {
+            return true;
+        }
+        queue.last_motion = Some(report);
+        let wake = queue.motion.replace(report).is_none();
         drop(queue);
         if wake {
             let _ = self.ready.try_send(());
         }
+        true
     }
 }
 
@@ -367,9 +370,9 @@ impl InputReceiver {
         if let Some(bytes) = queue.reliable.pop_front() {
             return Some(bytes);
         }
-        let hover = queue.hover.take();
+        let motion = queue.motion.take();
         drop(queue);
-        hover.map(MouseReport::into_bytes)
+        motion.map(MouseReport::into_bytes)
     }
 
     async fn recv(&self) -> Option<Vec<u8>> {
@@ -387,7 +390,7 @@ impl InputReceiver {
     fn close(&self) {
         let mut queue = self.queue.lock().unwrap();
         self.ready.close();
-        queue.hover = None;
+        queue.motion = None;
     }
 }
 
@@ -454,29 +457,19 @@ impl TerminalSession {
     }
 
     pub(crate) fn mouse(&self, action: MouseAction, at: CellPoint, modifiers: Modifiers) -> bool {
-        let frame = self.snapshot();
-        if self.stop.is_closed() || frame.status != Status::Ready
-            || (matches!(action, MouseAction::Press(_)) && frame.scrollback != 0)
-        {
-            return false;
-        }
-        mouse_report(action, at, modifiers, &frame.screen)
-            .is_some_and(|report| self.input.try_send(report.into_bytes()))
-    }
-
-    pub(crate) fn hover(&self, at: CellPoint, modifiers: Modifiers) {
         let report = {
             let frame = self.shared.shown.lock().unwrap();
             if self.stop.is_closed() || frame.status != Status::Ready
-                || frame.scrollback != 0 || frame.screen.mouse_mode != MouseProtocolMode::AnyMotion
+                || (matches!(action, MouseAction::Press(_) | MouseAction::Hover) && frame.scrollback != 0)
             {
-                return;
+                return false;
             }
-            MouseReport::new(35, at, modifiers, false, &frame.screen)
+            mouse_report(action, at, modifiers, &frame.screen)
         };
-        if let Some(report) = report {
-            self.input.hover(report);
-        }
+        report.is_some_and(|report| match action {
+            MouseAction::Hover | MouseAction::Drag(_) => self.input.motion(report),
+            MouseAction::Press(_) | MouseAction::Release(_) => self.input.try_send(report.into_bytes()),
+        })
     }
 
     pub(crate) fn scroll(
@@ -1171,6 +1164,7 @@ pub(crate) enum MouseAction {
     Press(MouseButton),
     Drag(MouseButton),
     Release(MouseButton),
+    Hover,
 }
 
 fn mouse_report(
@@ -1187,6 +1181,8 @@ fn mouse_report(
         | (Mode::PressRelease, Drag(_)) => return None,
         (_, Press(button) | Release(button)) => (button, 0),
         (_, Drag(button)) => (button, 32),
+        (Mode::AnyMotion, Hover) => return MouseReport::new(35, at, modifiers, false, screen),
+        (_, Hover) => return None,
     };
     let button = match button {
         MouseButton::Left => 0,
@@ -1200,6 +1196,7 @@ fn mouse_report(
     MouseReport::new(code, at, modifiers, release, screen)
 }
 
+#[derive(Clone, Copy, PartialEq)]
 struct MouseReport {
     code: u8,
     cell: CellPoint,
@@ -1627,38 +1624,46 @@ mod tests {
     }
 
     #[test]
-    fn stalled_terminal_input_keeps_latest_hover_and_delivers_key_and_release() {
+    fn stalled_terminal_input_keeps_latest_motion_and_delivers_key_and_release() {
         let mut parser = Parser::new(4, 128, 0);
         parser.process(b"\x1b[?1003h\x1b[?1006h");
         let (session, writes, _stopped) = record_input(Arc::new(VisibleScreen::new(parser.screen())));
         let modifiers = Modifiers::default();
-        let burst = |row| {
-            for step in 0..4096 {
-                session.hover((row, step % 128), modifiers);
+        let burst = |action, row| {
+            let count = if matches!(action, MouseAction::Hover) { 4096 } else { 128 };
+            for step in 0..count {
+                assert!(session.mouse(action, (row, step % 128), modifiers));
             }
         };
         let next = || smol::block_on(future::poll_once(writes.recv())).flatten();
 
         session.write(b"earlier".to_vec());
-        burst(0);
+        burst(MouseAction::Hover, 0);
         assert_eq!(next().unwrap(), b"earlier");
         assert_eq!(next().unwrap(), b"\x1b[<35;128;1M");
         assert!(next().is_none());
 
         let left = MouseButton::Left;
+        burst(MouseAction::Hover, 1);
         assert!(session.mouse(MouseAction::Press(left), (1, 1), modifiers));
+        assert_eq!(next().unwrap(), b"\x1b[<0;2;2M");
+        assert!(next().is_none());
+
+        let drag = MouseAction::Drag(left);
+        burst(drag, 1);
         let (resume, paused) = channel::bounded(1);
         let mut writer = std::pin::pin!(async {
-            assert_eq!(writes.recv().await.unwrap(), b"\x1b[<0;2;2M");
+            assert_eq!(writes.recv().await.unwrap(), b"\x1b[<32;128;2M");
             paused.recv().await.unwrap();
             assert_eq!(writes.recv().await.unwrap(), b"k");
-            assert_eq!(writes.recv().await.unwrap(), b"\x1b[<0;2;2m");
+            assert_eq!(writes.recv().await.unwrap(), b"\x1b[<0;128;4m");
         });
         assert_eq!(smol::block_on(future::poll_once(writer.as_mut())), None);
 
-        burst(1);
+        burst(drag, 2);
         session.write(b"k".to_vec());
-        assert!(session.mouse(MouseAction::Release(left), (1, 1), modifiers));
+        burst(drag, 3);
+        assert!(session.mouse(MouseAction::Release(left), (3, 127), modifiers));
         resume.try_send(()).unwrap();
         assert_eq!(smol::block_on(future::poll_once(writer)), Some(()));
         assert!(next().is_none());
