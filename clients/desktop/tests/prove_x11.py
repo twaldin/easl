@@ -3350,7 +3350,7 @@ def prove_connect(box, viewer, easld, receipt, save):
         left, top = math.floor(x), math.floor(y)
 
         def probe():
-            image = layout.check(window, camera)
+            image = layout.check(window, camera, composer=True)
             ink = bright_pixels(image, (left + 8, top + 4, left + 160, top + 25))
             require(ink >= 20, f"no title ink for {note['id']}")
             return image, dict(board=box.normalize(board), object=note["id"], title_ink_pixels=ink,
@@ -6099,15 +6099,26 @@ class PerfBoard:
         require(min(counts) >= 1000, f"camera {camera} shows too few tile or backdrop pixels to check: {counts}")
         return painted, bare, colors
 
-    def check(self, window, camera):
+    def check(self, window, camera, *, composer=False):
         """A capture of `window` that shows the board under `camera`."""
         image = window.capture()
         painted, bare, colors = self.view(window, camera)
         canvas = image.crop((0, 0, window.width, window.canvas_height))
         red, green, blue = ImageChops.difference(canvas, Image.new("RGB", canvas.size, COLORS["background"])).split()
         backdrop = ImageChops.lighter(ImageChops.lighter(red, green), blue).point(lambda v: 255 if v <= 4 else 0)
-        hidden = ImageChops.multiply(painted, backdrop).histogram()[255]
-        stray = ImageChops.multiply(bare, ImageChops.invert(backdrop)).histogram()[255]
+        hidden = ImageChops.multiply(painted, backdrop)
+        stray = ImageChops.multiply(bare, ImageChops.invert(backdrop))
+        if composer:
+            # The prompt overlays the canvas; check every pixel and tile sample outside its panel.
+            bottom = window.canvas_height - 8
+            require(match(image.getpixel((20, bottom - 10)), "panel"), "no prompt panel at the canvas bottom")
+            top = next(y for y in range(bottom - 10, 0, -1) if not match(image.getpixel((20, y)), "panel")) - 4
+            right = window.width - 13
+            for mask in (hidden, stray):
+                ImageDraw.Draw(mask).rectangle((12, top, right, bottom - 1), fill=0)
+            colors = [(point, color) for point, color in colors
+                      if not (12 <= point[0] <= right and top <= point[1] < bottom)]
+        hidden, stray = hidden.histogram()[255], stray.histogram()[255]
         wrong = [f"{color} at {point} is {image.getpixel(point)}" for point, color in colors
                  if not match(image.getpixel(point), color)]
         require(not (hidden or stray or wrong),
@@ -6358,9 +6369,9 @@ def switcher_state(window, image):
     """The open board switcher's panel, its filter, and its rows top to bottom as drawn, with the row the cursor is on
     and those that say Active; None when it is closed.
 
-    Down a column 16 px in from the panel's left edge, the filter is the first run of tile color 20 px or taller, and
-    each row after it is a run of tile color, or of the highlight on the cursor's row. A row that the scrolled list cuts
-    to under 20 px is left out. Active is the one text at a row's right end brighter than muted text.
+    Along the panel's padded edges, the filter is the first full-width run of tile color 20 px or taller; board
+    rows are the following full-width runs of tile or highlight color. This excludes the lifecycle buttons.
+    A row cut to under 20 px is left out. Active is the one text at a row's right end brighter than muted text.
     """
     if not scrimmed(window, image):
         return None
@@ -6383,8 +6394,8 @@ def switcher_state(window, image):
             abs(top - SWITCHER_TOP) <= 1, f"the switcher's panel spans {(left, top, right, bottom)}")
     runs, start, kind = [], None, None
     for row in range(top + 1, bottom + 1):
-        rgb = image.getpixel((left + 16, row))
-        now = next((name for name in ("body", "focus") if match(rgb, name)), None)
+        a, b = (image.getpixel((x, row)) for x in (left + 16, right - 16))
+        now = next((name for name in ("body", "focus") if match(a, name) and match(b, name)), None)
         if now != kind:
             if kind is not None and row - start >= 20:
                 runs.append((start, row, kind))
@@ -6427,9 +6438,8 @@ def board_pill(window, image):
 
 
 def status_ink(window, image, pill):
-    """Pixels of the footer's first line right of the board pill as bright as the status's ink, and as bright as muted
-    text at least."""
-    pixels = list(image.crop((pill[2] + 4, window.canvas_height + 1, window.width - 8, pill[3])).getdata())
+    """Count status ink just after the board pill, excluding the host selector on the right."""
+    pixels = image.crop((pill[2] + 4, window.canvas_height + 1, pill[2] + 134, pill[3])).getdata()
     return sum(min(rgb) >= 0xc0 for rgb in pixels), sum(min(rgb) >= 0x80 for rgb in pixels)
 
 
@@ -6462,7 +6472,7 @@ def listing(rows):
 def prove_switcher(box, viewer, easld, receipt, save):
     """Start the viewer without --board on a host with no open board, then switch among the boards that open there from
     the board switcher, in the same window: the empty host's neutral notice and R on it, discovery by another viewer
-    once boards are open, the footer's pill, B and Ctrl+K, filters by title and ID, keys and clicks that move the
+    once boards are open, the footer's pill, B and Ctrl+Shift+O, filters by title and ID, keys and clicks that move the
     cursor, switch, dismiss, or do neither, each board's camera kept, a list long enough to scroll, an edit on the
     board shown and one on the other, and keys that a draft answer keeps. A closed board and an archived one are never
     listed. Every switch goes over the one connection that R made, and the viewer sends nothing but events.subscribe,
@@ -6620,7 +6630,7 @@ def prove_switcher(box, viewer, easld, receipt, save):
                 require(re.search(rf"^board\.get loaded board={board} revision={snapshot['revision']} ",
                                   log.read_text(), re.M),
                         f"the viewer has not loaded revision {snapshot['revision']} of {box.normalize(board)}")
-                image = layout.check(window, camera)
+                image = layout.check(window, camera, composer=True)
                 require(not scrimmed(window, image), "the switcher is open")
                 require(canvas_outline(image, window.width, window.canvas_height) is None, "an object is selected")
                 return image, dict(board=box.normalize(board), revision=snapshot["revision"], camera=camera,
@@ -6685,7 +6695,7 @@ def prove_switcher(box, viewer, easld, receipt, save):
             def opened():
                 require(f"board.get loaded board={discovered} revision={REVISION} " in other_log.read_text(),
                         "the viewer has not loaded the first open board")
-                return layout.check(other_window, layout.fit(other_window))
+                return layout.check(other_window, layout.fit(other_window), composer=True)
 
             until("switcher-06-discovered", other, opened).save(box.out / "switcher-06-discovered.png")
             receipt["frames"]["switcher-06-discovered"] = dict(first_verified_capture_ms=elapsed(started),

@@ -1699,7 +1699,7 @@ fn a_new_board_opens_on_the_existing_link_but_selection_is_explicit() {
         assert!(future::poll_once(&mut listed).await.is_none());
         peer.list(json!([{"board": BOARD, "root": ROOT, "open": true, "objects": 0}]))
             .await;
-        assert_eq!(listed.await.unwrap(), [board.clone()]);
+        assert_eq!(listed.await.unwrap(), std::slice::from_ref(&board));
         assert!(updates.is_empty());
 
         let _answers = host.switch(board).unwrap();
