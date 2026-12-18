@@ -259,12 +259,15 @@ impl NoteTiles {
         self.sample = sample;
     }
 
-    pub(super) fn begin(&mut self, board: &Scene, visible: impl Fn(&BoardObject) -> bool) {
+    pub(super) fn begin<'a>(
+        &mut self, object_count: usize, candidates: impl Iterator<Item = &'a BoardObject>,
+        visible: impl Fn(&BoardObject) -> bool,
+    ) {
         self.frame += 1;
         self.waiting_for_slot = false;
-        if !self.entries.is_empty() && self.entries.len() + board.objects.len() > CACHE_ENTRIES {
+        if !self.entries.is_empty() && self.entries.len() + object_count > CACHE_ENTRIES {
             // Pin visible entries before admitting new ones, regardless of painting order.
-            for object in &board.objects {
+            for object in candidates {
                 if let Some(entry) = self.entries.get_mut(&object.id) && visible(object) {
                     entry.seen = self.frame;
                 }
@@ -514,7 +517,7 @@ mod tests {
         let board = scene(&format!("{}…", "☀".repeat(399)), 1, 1, "one");
         let mut tiles = NoteTiles::default();
         tiles.sync(1, 1, Some(&board));
-        tiles.begin(&board, |_| true);
+        tiles.begin(board.objects.len(), board.objects.iter(), |_| true);
         assert!(!tiles.prepare(&board.objects[0], layout(190., 90.)).1);
     }
 
@@ -526,7 +529,7 @@ mod tests {
         assert!(note.listed_start());
         let mut tiles = NoteTiles::default();
         tiles.sync(1, 1, None);
-        tiles.begin(&board, |_| true);
+        tiles.begin(board.objects.len(), board.objects.iter(), |_| true);
         let (preview, wanted) = tiles.prepare(note, layout(190., 90.));
         assert!(preview.unwrap().rows.len() > 1);
         assert!(!wanted, "a closed board cannot return full note text");
@@ -544,26 +547,26 @@ mod tests {
         let first = &board.objects[0];
         let rest = &board.objects[1..CACHE_ENTRIES];
         let extra = &board.objects[CACHE_ENTRIES];
-        tiles.begin(&board, |_| true);
+        tiles.begin(board.objects.len(), board.objects.iter(), |_| true);
         assert!(tiles.prepare(first, bounds).1);
         let _send = pending(&mut tiles, &first.id);
         let full = Content::new(&"full line after the listing\n".repeat(95), bounds.width);
         assert!(tiles.complete(0, &first.id, Ok(Ok(full)), Instant::now()));
-        tiles.begin(&board, |_| true);
+        tiles.begin(board.objects.len(), board.objects.iter(), |_| true);
         assert!(!tiles.prepare(first, bounds).1);
         assert!(matches!(tiles.scroll(&first.id, 1, 70.), Scroll::Moved { .. }));
         assert_eq!(tiles.entries[&first.id].offset, 70.);
 
-        tiles.begin(&board, |_| true);
+        tiles.begin(board.objects.len(), board.objects.iter(), |_| true);
         for object in rest {
             assert!(tiles.prepare(object, bounds).1);
         }
-        tiles.begin(&board, |object| object.id != first.id);
+        tiles.begin(board.objects.len(), board.objects.iter(), |object| object.id != first.id);
         assert!(tiles.prepare(extra, bounds).1);
         assert!(!tiles.entries.contains_key(&first.id));
         assert!(tiles.entries.contains_key(&rest[0].id));
         assert_eq!(tiles.entries.len(), CACHE_ENTRIES);
-        tiles.begin(&board, |object| object.id == first.id);
+        tiles.begin(board.objects.len(), board.objects.iter(), |object| object.id == first.id);
         assert!(tiles.prepare(first, bounds).1);
     }
 
@@ -584,7 +587,7 @@ mod tests {
         tiles.sync(1, 1, Some(&board));
 
         // More visible short notes than their bound, then a long one: it still reads.
-        tiles.begin(&board, |_| true);
+        tiles.begin(board.objects.len(), board.objects.iter(), |_| true);
         for object in shorts {
             assert!(!tiles.prepare(object, bounds).1, "short notes never read");
         }
@@ -596,12 +599,12 @@ mod tests {
         assert_eq!((count(&tiles, false), count(&tiles, true)), (SHORT_ENTRIES, 1));
 
         // Fill the long bound with offscreen entries; short notes then cannot evict them.
-        tiles.begin(&board, |object| longs.iter().any(|long| long.id == object.id));
+        tiles.begin(board.objects.len(), board.objects.iter(), |object| longs.iter().any(|long| long.id == object.id));
         for object in &longs[1..CACHE_ENTRIES] {
             assert!(tiles.prepare(object, bounds).1);
         }
         assert_eq!(count(&tiles, true), CACHE_ENTRIES);
-        tiles.begin(&board, |object| shorts.iter().any(|short| short.id == object.id));
+        tiles.begin(board.objects.len(), board.objects.iter(), |object| shorts.iter().any(|short| short.id == object.id));
         for object in shorts {
             tiles.prepare(object, bounds);
         }
@@ -616,7 +619,7 @@ mod tests {
         tiles.sync(1, 1, Some(&board));
         let note = &board.objects[0];
         let bounds = layout(90., 80.);
-        tiles.begin(&board, |_| true);
+        tiles.begin(board.objects.len(), board.objects.iter(), |_| true);
         assert!(tiles.prepare(note, bounds).1);
         let mut now = Instant::now();
         for delay in [250, 500, 1000, 2000, 4000, 4000] {
@@ -642,7 +645,7 @@ mod tests {
         let note = &board.objects[0];
         let bounds = layout(90., 80.);
         tiles.sync(1, 1, Some(&board));
-        tiles.begin(&board, |_| true);
+        tiles.begin(board.objects.len(), board.objects.iter(), |_| true);
         assert!(tiles.prepare(note, bounds).1);
         let _send = pending(&mut tiles, &note.id);
         assert!(matches!(tiles.scroll(&note.id, 1, 3.), Scroll::Moved { .. }));
@@ -668,12 +671,12 @@ mod tests {
         let note = &board.objects[0];
         let bounds = layout(90., 80.);
         tiles.sync(1, 1, Some(&board));
-        tiles.begin(&board, |_| true);
+        tiles.begin(board.objects.len(), board.objects.iter(), |_| true);
         assert!(tiles.prepare(note, bounds).1);
         let _send = pending(&mut tiles, &note.id);
         let refused = PreviewError::Transport(TransportError::AmbiguousNote);
         assert!(!tiles.complete(0, &note.id, Ok(Err(refused)), Instant::now()));
-        tiles.begin(&board, |_| true);
+        tiles.begin(board.objects.len(), board.objects.iter(), |_| true);
         assert!(!tiles.prepare(note, bounds).1);
         assert_eq!(tiles.scroll(&note.id, 1, -1.), Scroll::Edge);
         assert_eq!(tiles.scroll(&note.id, 1, 1000.), Scroll::Moved { repaint: true });
@@ -692,7 +695,7 @@ mod tests {
         let note = &board.objects[0];
         let mut tiles = NoteTiles::default();
         tiles.sync(1, 1, Some(&board));
-        tiles.begin(&board, |_| true);
+        tiles.begin(board.objects.len(), board.objects.iter(), |_| true);
         tiles.prepare(note, layout(90., 80.));
         let rows = |tiles: &NoteTiles| {
             let content = tiles.entries[&note.id].content.as_ref().unwrap();
@@ -711,7 +714,7 @@ mod tests {
         let note = &board.objects[0];
         let mut tiles = NoteTiles::default();
         tiles.sync(1, 1, Some(&board));
-        tiles.begin(&board, |_| true);
+        tiles.begin(board.objects.len(), board.objects.iter(), |_| true);
         for (serial, reopen) in [(1, false), (2, true)] {
             tiles.prepare(note, layout(300., 180.));
             assert!(tiles.wants_diagram(note, false));
@@ -726,7 +729,7 @@ mod tests {
             if reopen {
                 let other = scene(note.preview().unwrap(), 1, 1, "two");
                 tiles.sync(1, 2, Some(&other));
-                tiles.begin(&other, |_| true);
+                tiles.begin(other.objects.len(), other.objects.iter(), |_| true);
             }
             tiles.prepare(note, layout(620., 180.));
             assert!(tiles.finish_diagram(&note.id, 0, serial, result, rows));
@@ -741,7 +744,7 @@ mod tests {
         let bounds = layout(90., 80.);
         let mut tiles = NoteTiles::default();
         tiles.sync(1, 1, Some(&board));
-        tiles.begin(&board, |_| true);
+        tiles.begin(board.objects.len(), board.objects.iter(), |_| true);
         assert!(tiles.prepare(note, bounds).1);
         let _send = pending(&mut tiles, &note.id);
         let oversized = PreviewError::Transport(TransportError::ReplyTooLarge);
