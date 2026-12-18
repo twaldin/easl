@@ -34,6 +34,21 @@ pub struct BoardSnapshot {
     #[serde(default)]
     pub merged: Vec<String>,
     pub objects: Vec<BoardObject>,
+    #[serde(
+        default,
+        rename = "composerReceipts",
+        deserialize_with = "composer_receipts"
+    )]
+    pub composer_receipts: Vec<crate::transport::ComposerReceipt>,
+}
+
+fn composer_receipts<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<crate::transport::ComposerReceipt>, D::Error> {
+    let raw = Option::<&RawValue>::deserialize(deserializer)?;
+    Ok(raw
+        .and_then(|value| serde_json::from_str(value.get()).ok())
+        .unwrap_or_default())
 }
 
 impl BoardSnapshot {
@@ -2917,6 +2932,7 @@ impl Scene {
             terminal_home,
             merged,
             mut objects,
+            composer_receipts: _,
         } = snapshot;
         // The asks take what Needs you shows from the open questions, which keep only what they
         // draw. A closed question keeps who asked it and what it offered.

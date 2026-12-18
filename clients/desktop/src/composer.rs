@@ -1,0 +1,3396 @@
+//! Native prompt composer: a dock for a multi-line prompt, `@` mentions, per-target history,
+//! and delivery receipts that never claim the host took a prompt before it says so.
+//!
+//! Return and Shift+Return insert a newline. Command+Return or Ctrl+Return sends. Escape leaves
+//! the dock and keeps the draft. Up and Down in an empty dock walk that target's sent prompts.
+
+use super::find::rank_query;
+use super::{FOOTER, field_frame, heading, input_handler, list_row, no_rows};
+use crate::answering::{NOTE_BYTES, Pasted};
+use crate::palette::{ACCENT, ERROR, HAIRLINE, INK, MUTED, PANEL, TILE};
+use crate::text_input::{
+    self, Commit, Composition, Did, Doc, Edit, EditIntent, Heard, Kept, Key, LINES, Paste, TextInput,
+    Waiting,
+};
+use easl_desktop::{BoardObject, Kind, Link, Scene, TransportError};
+use gpui::{Context, Div, Keystroke, MouseButton, Window, div, prelude::*, px, rgb};
+use serde_json::{Value, json};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use std::rc::Rc;
+use std::time::Duration;
+
+const MARK: char = '\u{FFFC}';
+const HISTORY_LIMIT: usize = 100;
+const PICKER_ROWS: usize = 8;
+const EPOCH_TIMEOUT: Duration = Duration::from_secs(10);
+const PROMPT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A board object the mention picker can stage.
+#[derive(Clone, Debug)]
+pub(super) struct Item {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub path: String,
+    pub excerpt: String,
+    pub terminal: bool,
+    pub agent: bool,
+    pub x: f64,
+    pub y: f64,
+}
+
+impl Item {
+    fn from(object: &BoardObject) -> Self {
+        let excerpt = object
+            .full_text()
+            .or_else(|| object.preview())
+            .unwrap_or("");
+        let path = if object.kind == Kind::Code {
+            object.title().to_owned()
+        } else {
+            object.image_path.clone().unwrap_or_default()
+        };
+        Self {
+            id: object.id.clone(),
+            kind: object.kind.as_str().to_owned(),
+            title: object.own_title().unwrap_or("").to_owned(),
+            path,
+            excerpt: excerpt_of(excerpt),
+            terminal: object.kind == Kind::Terminal,
+            agent: object.kind == Kind::Terminal && object.model().is_some(),
+            x: object.frame.x,
+            y: object.frame.y,
+        }
+    }
+
+    fn label(&self) -> String {
+        let name = if self.title.is_empty() {
+            self.kind.clone()
+        } else {
+            clip(&self.title, 28)
+        };
+        if name == self.kind {
+            name
+        } else {
+            format!("{} {name}", self.kind)
+        }
+    }
+
+    fn location(&self) -> String {
+        if !self.path.is_empty() {
+            self.path.clone()
+        } else if !self.title.is_empty() {
+            self.title.clone()
+        } else {
+            self.id.clone()
+        }
+    }
+
+    fn rest(&self) -> String {
+        format!(
+            "{}\n{}\n{}\n{}",
+            self.kind, self.id, self.path, self.excerpt
+        )
+    }
+}
+
+pub(super) fn items(scene: &Scene) -> Vec<Item> {
+    scene
+        .on_board()
+        .filter(|object| !object.archived())
+        .map(Item::from)
+        .collect()
+}
+
+/// A staged `@` mention. `staged_at` is RFC 3339, which easld accepts beside API seconds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Staged {
+    pub id: String,
+    pub object: String,
+    pub kind: String,
+    pub title: String,
+    pub label: String,
+    pub location: String,
+    pub excerpt: String,
+    pub staged_at: String,
+    pub edited: bool,
+    pub terminal: bool,
+}
+
+impl Staged {
+    fn wire(&self, id: &str) -> Value {
+        json!({
+            "id": id,
+            "target": {"kind": "object", "object": self.object},
+            "label": self.label,
+            "stagedAt": self.staged_at,
+            "edited": self.edited,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Saved {
+    text: String,
+    tokens: Vec<Staged>,
+    board: BoardScope,
+}
+
+struct HistoryEntry {
+    id: u64,
+    saved: Saved,
+}
+
+type History = HashMap<String, Vec<Rc<HistoryEntry>>>;
+
+type BoardScope = (Option<Link>, String);
+
+#[derive(Clone, Debug)]
+struct Draft {
+    input: TextInput,
+    tokens: Vec<Staged>,
+    // Receipts own their chips independently of the authored span around them.
+    returned: HashSet<String>,
+    restored: Vec<Restored>,
+    anchors: Vec<Anchor>,
+}
+
+#[derive(Clone, Debug)]
+struct Restored {
+    batch: u64,
+    order: usize,
+    bytes: Range<usize>,
+    text_edited: bool,
+    // A deduplicated chip still belongs at this byte offset if its visible copy is consumed.
+    hidden_chips: Vec<(usize, String)>,
+}
+
+#[derive(Clone, Debug)]
+struct Anchor {
+    at: usize,
+    // At equal byte offsets, refusals with order <= before follow this anchor.
+    before: usize,
+    kind: AnchorKind,
+}
+
+#[derive(Clone, Debug)]
+enum AnchorKind {
+    Chip { id: String, fragment: &'static str },
+    // Only synthetic spaces are collapsed or dropped; authored whitespace stays in TextInput.
+    Separator { shown: bool },
+}
+
+impl Anchor {
+    fn owns(&self, id: &str) -> bool {
+        matches!(&self.kind, AnchorKind::Chip { id: owned, .. } if owned == id)
+    }
+
+    fn end(&self) -> usize {
+        self.at + usize::from(matches!(self.kind, AnchorKind::Separator { shown: true }))
+    }
+}
+
+struct ByteSplice {
+    removed: Range<usize>,
+    inserted: usize,
+}
+
+impl ByteSplice {
+    fn map(&self, at: usize, after: bool) -> usize {
+        if at < self.removed.start || at == self.removed.start && !after {
+            at
+        } else {
+            self.removed.start + self.inserted + at.saturating_sub(self.removed.end)
+        }
+    }
+}
+
+enum Insertion {
+    Prepend,
+    Typed,
+    Anchor { after: usize, before: usize },
+    Refusal { order: usize, slot: usize },
+}
+
+enum JoinEdit {
+    Normalize,
+    RemoveChip(usize),
+    RestoreChip(Range<usize>),
+}
+
+#[derive(Default)]
+struct DraftChange {
+    field_changed: bool,
+    chips_changed: bool,
+}
+
+impl DraftChange {
+    fn redraw(&self) -> bool {
+        self.field_changed || self.chips_changed
+    }
+}
+
+struct Restoring {
+    saved: Saved,
+    batch: Option<u64>,
+}
+
+impl Restoring {
+    fn can_replace_chip(&self) -> bool {
+        self.batch.is_some() && !self.saved.tokens.is_empty()
+    }
+}
+
+impl Default for Draft {
+    fn default() -> Self {
+        Self {
+            input: TextInput::new(String::new(), LINES),
+            tokens: Vec::new(),
+            returned: HashSet::new(),
+            restored: Vec::new(),
+            anchors: Vec::new(),
+        }
+    }
+}
+
+impl Draft {
+    fn prepend(&mut self, Restoring { mut saved, batch }: Restoring) -> bool {
+        let before = self.restored.last().map_or(0, |r| r.order);
+        let mut prefix = Vec::new();
+        if batch.is_none() {
+            let prior = self.tokens.len();
+            for token in saved.tokens.drain(..) {
+                self.returned.insert(token.id.clone());
+                if let Some(index) = self.tokens.iter().position(|kept| kept.id == token.id) {
+                    if index >= prior {
+                        continue;
+                    }
+                    let at = mark_offset(self.input.text(), index).expect("chip in draft");
+                    if self.restored.iter().any(|r| r.bytes.contains(&at))
+                        && !self.anchors.iter().chain(&prefix).any(|anchor: &Anchor| anchor.owns(&token.id))
+                    {
+                        prefix.push(Anchor {
+                            at: saved.text.len(),
+                            before,
+                            kind: AnchorKind::Chip { id: token.id, fragment: "\u{FFFC}" },
+                        });
+                    }
+                } else {
+                    saved.text.push(MARK);
+                    self.tokens.push(token);
+                }
+            }
+            if saved.text.is_empty() && prefix.is_empty() {
+                return false;
+            }
+            let added = self.tokens.len() - prior;
+            self.tokens.rotate_right(added);
+        } else if !saved.tokens.is_empty() {
+            for index in (0..self.tokens.len()).rev() {
+                let token = &self.tokens[index];
+                if saved.tokens.iter().any(|incoming| incoming.id == token.id) {
+                    let text = self.input.text();
+                    let at = mark_offset(text, index).expect("chip in draft");
+                    let marker = at..at + MARK.len_utf8();
+                    let bytes = if let Some(owner) = self.restored.iter_mut().find(|r| r.bytes.contains(&at)) {
+                        let offset = at - owner.bytes.start;
+                        let slot = owner.hidden_chips.partition_point(|(at, _)| *at <= offset);
+                        owner.hidden_chips.insert(slot, (offset, token.id.clone()));
+                        marker
+                    } else {
+                        let mut bytes = chip_range(text, at);
+                        if self.restored.iter().any(|r| {
+                            bytes.start < r.bytes.end && r.bytes.start < bytes.end
+                        }) || self.anchors.iter().any(|anchor| {
+                            (bytes.start < at && anchor.end() > bytes.start && anchor.at <= at)
+                                || (bytes.end > marker.end && anchor.at == marker.end)
+                        }) {
+                            bytes = marker;
+                        }
+                        let fragment = match &text[bytes.clone()] {
+                            " \u{FFFC}" => " \u{FFFC}",
+                            "\u{FFFC} " => "\u{FFFC} ",
+                            _ => "\u{FFFC}",
+                        };
+                        let before = self.restored.iter().rev()
+                            .find(|r| bytes.end <= r.bytes.start).map_or(0, |r| r.order);
+                        let slot = self.anchors.partition_point(|anchor| anchor.at <= bytes.start);
+                        self.anchors.insert(slot, Anchor {
+                            at: bytes.start,
+                            before,
+                            kind: AnchorKind::Chip { id: token.id.clone(), fragment },
+                        });
+                        bytes
+                    };
+                    self.tokens.remove(index);
+                    self.remove_restored_bytes(bytes);
+                }
+            }
+        }
+        let body_len = saved.text.len();
+        let prior = self.input.len();
+        if prior != 0 || !self.anchors.is_empty() || self.restored.iter().any(|r| !r.hidden_chips.is_empty()) {
+            let shown = body_len != 0 && prior != 0;
+            prefix.push(Anchor { at: body_len, before, kind: AnchorKind::Separator { shown } });
+            if shown {
+                saved.text.push(' ');
+            }
+        }
+        self.insert_bytes(0, &saved.text, Insertion::Prepend);
+        self.tokens.splice(..0, saved.tokens);
+        self.anchors.splice(..0, prefix);
+        if let Some(batch) = batch {
+            self.restored.push(Restored {
+                batch,
+                order: self.anchors.iter().map(|anchor| anchor.before).max().unwrap_or(0).max(before) + 1,
+                bytes: 0..body_len,
+                text_edited: false,
+                hidden_chips: Vec::new(),
+            });
+        }
+        let joined = self.reconcile_separators(JoinEdit::Normalize);
+        joined || !saved.text.is_empty()
+    }
+
+    fn consume(&mut self, batch: u64) {
+        let Some(index) = self.restored.iter().position(|restored| restored.batch == batch) else {
+            return;
+        };
+        let bytes = self.restored.remove(index).bytes;
+        let text = self.input.text();
+        let first = marks_in(&text[..bytes.start]);
+        let count = marks_in(&text[bytes.clone()]);
+        let shared: Vec<_> = self.tokens.drain(first..first + count)
+            .filter(|token| {
+                self.anchors.iter().any(|anchor| anchor.owns(&token.id))
+                    || self.restored.iter().any(|r| r.hidden_chips.iter().any(|(_, id)| *id == token.id))
+            })
+            .collect();
+        self.remove_restored_bytes(bytes);
+        for token in shared {
+            self.rehome_chip(token);
+        }
+        self.reconcile_separators(JoinEdit::Normalize);
+    }
+
+    fn rehome_chip(&mut self, token: Staged) {
+        if let Some(slot) = self.anchors.iter().position(|anchor| anchor.owns(&token.id)) {
+            let Anchor { at, before, kind: AnchorKind::Chip { fragment, .. } } = self.anchors.remove(slot) else {
+                unreachable!("chip anchor");
+            };
+            self.tokens.insert(marks_in(&self.input.text()[..at]), token);
+            self.insert_bytes(at, fragment, Insertion::Anchor { after: slot, before });
+            self.reconcile_separators(JoinEdit::RestoreChip(at..at + fragment.len()));
+            return;
+        }
+        // Restorations are kept in reverse draft order, including empty ones.
+        let (index, slot) = self.restored.iter().enumerate().rev().find_map(|(index, restored)| {
+            restored.hidden_chips.iter().position(|(_, id)| *id == token.id).map(|slot| (index, slot))
+        }).expect("shared chip");
+        let owner = &mut self.restored[index];
+        let (offset, _) = owner.hidden_chips.remove(slot);
+        let at = owner.bytes.start + offset;
+        let order = owner.order;
+        self.tokens.insert(marks_in(&self.input.text()[..at]), token);
+        self.insert_bytes(at, "\u{FFFC}", Insertion::Refusal { order, slot });
+        self.reconcile_separators(JoinEdit::RestoreChip(at..at + MARK.len_utf8()));
+    }
+
+    fn insert_bytes(&mut self, at: usize, text: &str, insertion: Insertion) {
+        if !text.is_empty() {
+            self.move_metadata_for_insert(at, text.len(), insertion);
+            self.input.replace_preserving_view(at..at, text);
+        }
+    }
+
+    fn move_metadata_for_insert(&mut self, at: usize, len: usize, insertion: Insertion) {
+        let edit = ByteSplice { removed: at..at, inserted: len };
+        for (index, anchor) in self.anchors.iter_mut().enumerate() {
+            let after = match insertion {
+                Insertion::Prepend => true,
+                Insertion::Typed => anchor.at != anchor.end(),
+                Insertion::Anchor { after, .. } => index >= after,
+                Insertion::Refusal { order, .. } => anchor.before < order,
+            };
+            anchor.at = edit.map(anchor.at, after);
+        }
+        for restored in &mut self.restored {
+            let start = restored.bytes.start;
+            let end = restored.bytes.end;
+            let after = match insertion {
+                Insertion::Prepend | Insertion::Typed => true,
+                Insertion::Anchor { before, .. } => restored.order <= before,
+                Insertion::Refusal { order, .. } => restored.order < order,
+            };
+            let owner_slot = match insertion {
+                Insertion::Refusal { order, slot } if restored.order == order => Some(slot),
+                _ => None,
+            };
+            if owner_slot.is_some() || start < at && at < end {
+                for (index, (offset, _)) in restored.hidden_chips.iter_mut().enumerate() {
+                    *offset = edit.map(start + *offset, owner_slot.is_none_or(|slot| index >= slot)) - start;
+                }
+                restored.bytes.end = edit.map(end, true);
+            } else if start > at || start == at && after {
+                restored.bytes = edit.map(start, true)..edit.map(end, true);
+            }
+        }
+    }
+
+    // Unrelated restorations only collapse existing spaces. A dormant join can show again
+    // only at the edge of the chip that just took its displaced position.
+    fn reconcile_separators(&mut self, edit: JoinEdit) -> bool {
+        let mut changed = false;
+        let mut end = self.anchors.len();
+        while end != 0 {
+            let mut first = end - 1;
+            while first != 0 && self.anchors[first - 1].end() == self.anchors[first].at {
+                first -= 1;
+            }
+            let start = self.anchors[first].at;
+            let tail = self.anchors[end - 1].end();
+            let affected = match &edit {
+                JoinEdit::Normalize => true,
+                JoinEdit::RemoveChip(at) => (start..=tail).contains(at),
+                JoinEdit::RestoreChip(bytes) => tail == bytes.start || start == bytes.end,
+            };
+            if !affected {
+                end = first;
+                continue;
+            }
+            let visible_left = start != 0;
+            let visible_right = tail != self.input.len();
+            let display = if visible_left && visible_right && !matches!(edit, JoinEdit::RemoveChip(_)) {
+                let shown = (first..end).rfind(|&slot| {
+                    matches!(self.anchors[slot].kind, AnchorKind::Separator { shown: true })
+                });
+                shown.or_else(|| {
+                    let text = self.input.text();
+                    if matches!(edit, JoinEdit::RestoreChip(_))
+                        && !text[..start].ends_with(char::is_whitespace)
+                        && !text[tail..].starts_with(char::is_whitespace)
+                    {
+                        (first..end).rfind(|&slot| {
+                            matches!(self.anchors[slot].kind, AnchorKind::Separator { .. })
+                        })
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            };
+            let first_chip = (first..end).find(|&i| matches!(self.anchors[i].kind, AnchorKind::Chip { .. }));
+            let hidden_refusal = |r: &&Restored| {
+                r.bytes.is_empty() && (start..=tail).contains(&r.bytes.start) && !r.hidden_chips.is_empty()
+            };
+            let mut hidden = self.restored.iter().filter(hidden_refusal);
+            let first_refusal = hidden.next_back().map(|r| r.order);
+            let last_refusal = hidden.next().map(|r| r.order).or(first_refusal);
+            let mut right_chip = false;
+            let mut right_join = None;
+            for slot in (first..end).rev() {
+                let Anchor { at, before, ref kind } = self.anchors[slot];
+                let AnchorKind::Separator { shown } = *kind else {
+                    right_chip = true;
+                    right_join = None;
+                    continue;
+                };
+                let left = visible_left || first_chip.is_some_and(|chip| chip < slot)
+                    || first_refusal.is_some_and(|order| order > before);
+                let right = visible_right || right_chip || last_refusal.is_some_and(|order| order <= before);
+                let keep = left && right && (display == Some(slot) || right_join.is_none_or(|next| {
+                    self.restored.iter().any(|r| !r.hidden_chips.is_empty() && next < r.order && r.order <= before)
+                }));
+                if let JoinEdit::RemoveChip(edited) = edit {
+                    let latent = first_chip.is_some() || first_refusal.is_some();
+                    if !shown && at == edited && (!keep || !latent) {
+                        self.anchors.remove(slot);
+                    } else if keep {
+                        right_join = Some(before);
+                    }
+                    continue;
+                }
+                if keep {
+                    right_join = Some(before);
+                }
+                let display = display == Some(slot);
+                if shown && !display {
+                    self.remove_restored_bytes(at..at + 1);
+                    changed = true;
+                } else if !shown && display {
+                    self.insert_bytes(at, " ", Insertion::Anchor { after: slot + 1, before });
+                    changed = true;
+                }
+                if keep {
+                    self.anchors[slot].kind = AnchorKind::Separator { shown: display };
+                } else {
+                    self.anchors.remove(slot);
+                }
+            }
+            end = first;
+        }
+        changed
+    }
+
+    fn remove_restored_bytes(&mut self, bytes: Range<usize>) {
+        self.input.replace_preserving_view(bytes.clone(), "");
+        self.move_metadata_for_delete(bytes);
+    }
+
+    fn move_metadata_for_delete(&mut self, bytes: Range<usize>) {
+        let edit = ByteSplice { removed: bytes, inserted: 0 };
+        let shift = |at| edit.map(at, false);
+        for anchor in &mut self.anchors {
+            if edit.removed.contains(&anchor.at)
+                && matches!(anchor.kind, AnchorKind::Separator { shown: true })
+            {
+                anchor.kind = AnchorKind::Separator { shown: false };
+            }
+            anchor.at = shift(anchor.at);
+        }
+        for restored in &mut self.restored {
+            let start = restored.bytes.start;
+            let new_start = shift(start);
+            for (offset, _) in &mut restored.hidden_chips {
+                *offset = shift(start + *offset) - new_start;
+            }
+            let end = restored.bytes.end;
+            restored.bytes = new_start..shift(end);
+        }
+    }
+
+    fn remove_metadata(&mut self, bytes: Range<usize>, intent: EditIntent) {
+        if !self.tokens.is_empty() {
+            let text = self.input.text();
+            let first = marks_in(&text[..bytes.start]);
+            let removed = self.tokens.len() - marks_in(text);
+            if removed != 0 {
+                let erased = &self.tokens[first..first + removed];
+                for token in erased {
+                    self.returned.remove(&token.id);
+                }
+                self.anchors.retain(|anchor| !erased.iter().any(|token| anchor.owns(&token.id)));
+                for restored in &mut self.restored {
+                    let prior = restored.hidden_chips.len();
+                    restored.hidden_chips.retain(|(_, id)| !erased.iter().any(|token| token.id == *id));
+                    restored.text_edited |= restored.hidden_chips.len() != prior;
+                }
+                self.tokens.drain(first..first + removed);
+            }
+        }
+        if !self.anchors.is_empty() {
+            let old_len = self.input.len() + bytes.len();
+            let mut keep = vec![true; self.anchors.len()];
+            let mut run_end = self.anchors.len();
+            while run_end != 0 {
+                let mut first = run_end - 1;
+                while first != 0 && self.anchors[first - 1].end() == self.anchors[first].at {
+                    first -= 1;
+                }
+                let erased_join = self.anchors[first..run_end].iter().any(|anchor| {
+                    bytes.contains(&anchor.at) && anchor.end() > anchor.at
+                });
+                for slot in first..run_end {
+                    let anchor = &self.anchors[slot];
+                    let erase = match anchor.kind {
+                        // A click leaves join layout to reconciliation after the chip is gone.
+                        AnchorKind::Separator { shown: true } => {
+                            intent != EditIntent::ChipRemoval && bytes.contains(&anchor.at)
+                        }
+                        AnchorKind::Separator { shown: false } => {
+                            // A hidden join sits before the byte at its offset.
+                            intent != EditIntent::ChipRemoval
+                                && (erased_join || bytes.start < anchor.at && anchor.at < bytes.end)
+                        }
+                        AnchorKind::Chip { ref id, .. } => {
+                            // A directional erase can cover the span without selecting it.
+                            intent == EditIntent::UserEdit
+                                && !self.returned.contains(id)
+                                && self.authored_span_covered(slot, old_len, &bytes)
+                        }
+                    };
+                    keep[slot] = !erase;
+                }
+                run_end = first;
+            }
+            let mut index = 0;
+            self.anchors.retain(|_| {
+                let retained = keep[index];
+                index += 1;
+                retained
+            });
+        }
+        let prior = self.restored.len();
+        self.restored.retain_mut(|restored| {
+            if intent == EditIntent::ChipRemoval && restored.bytes.is_empty() {
+                return true;
+            }
+            bytes.end <= restored.bytes.start || bytes.start >= restored.bytes.end
+        });
+        let start = bytes.start;
+        self.move_metadata_for_delete(bytes);
+        if self.restored.len() != prior {
+            self.drop_visible_chip_anchors();
+        }
+        if intent == EditIntent::ChipRemoval {
+            self.reconcile_separators(JoinEdit::RemoveChip(start));
+        }
+    }
+
+    fn authored_span_covered(&self, slot: usize, old_len: usize, bytes: &Range<usize>) -> bool {
+        let Anchor { at, before, .. } = self.anchors[slot];
+        let sep_left = self.anchors[..slot].iter().rev()
+            .find(|a| matches!(a.kind, AnchorKind::Separator { .. }))
+            .map_or(0, Anchor::end);
+        let restored_left = self.restored.iter()
+            .filter(|r| {
+                r.bytes.end < at
+                    || r.bytes.end == at && (!r.bytes.is_empty() || r.order > before)
+            })
+            .map(|r| r.bytes.end)
+            .max()
+            .unwrap_or(0);
+        let span_start = sep_left.max(restored_left);
+
+        let sep_right = self.anchors[slot + 1..].iter()
+            .find(|a| matches!(a.kind, AnchorKind::Separator { .. }))
+            .map_or(old_len, |a| a.at);
+        let restored_right = self.restored.iter()
+            .filter(|r| {
+                r.bytes.start > at
+                    || r.bytes.start == at && (!r.bytes.is_empty() || r.order <= before)
+            })
+            .map(|r| r.bytes.start)
+            .min()
+            .unwrap_or(old_len);
+        let span_end = sep_right.min(restored_right);
+
+        span_start < span_end && bytes.start <= span_start && span_end <= bytes.end
+    }
+
+    #[cfg(test)]
+    fn assert_metadata_invariants(&self) {
+        Self::assert_metadata(&self.input, &self.tokens, &self.returned, &self.restored, &self.anchors);
+    }
+
+    #[cfg(test)]
+    fn assert_metadata(
+        input: &TextInput,
+        tokens: &[Staged],
+        returned: &HashSet<String>,
+        restored: &[Restored],
+        anchors: &[Anchor],
+    ) {
+        let text = input.text();
+        let boundary = |at| assert!(text.is_char_boundary(at), "offset {at} in {text:?}");
+        let span = |range: Range<usize>| {
+            assert!(range.start <= range.end, "{range:?} in {text:?}");
+            boundary(range.start);
+            boundary(range.end);
+        };
+        span(input.selection());
+        assert_eq!(marks_in(text), tokens.len(), "{text:?}");
+        let ids: HashSet<_> = tokens.iter().map(|token| &token.id).collect();
+        assert_eq!(ids.len(), tokens.len());
+        for (token, (at, _)) in tokens.iter().zip(text.match_indices(MARK)) {
+            if returned.contains(&token.id) && restored.iter().any(|r| r.bytes.contains(&at)) {
+                assert!(anchors.iter().any(|a| a.owns(&token.id)), "{token:?} in {text:?}");
+            }
+        }
+        assert!(returned.iter().all(|id| ids.contains(id)), "{returned:?} in {text:?}");
+        let mut anchor_ids = HashSet::new();
+        let mut end = 0;
+        for anchor in anchors {
+            span(anchor.at..anchor.end());
+            assert!(end <= anchor.at, "{anchors:?} in {text:?}");
+            end = anchor.end();
+            match &anchor.kind {
+                AnchorKind::Separator { shown: true } => assert_eq!(&text[anchor.at..end], " "),
+                AnchorKind::Separator { shown: false } => {}
+                AnchorKind::Chip { id, fragment } => {
+                    assert!(ids.contains(id) && anchor_ids.insert(id), "{anchor:?} in {text:?}");
+                    assert_eq!(marks_in(fragment), 1);
+                }
+            }
+        }
+        let mut end = 0;
+        let mut order = usize::MAX;
+        let mut batches = HashSet::new();
+        for refusal in restored.iter().rev() {
+            span(refusal.bytes.clone());
+            assert!(end <= refusal.bytes.start && order > refusal.order, "{restored:?} in {text:?}");
+            assert!(batches.insert(refusal.batch));
+            end = refusal.bytes.end;
+            order = refusal.order;
+            let mut prior = 0;
+            let mut hidden = HashSet::new();
+            for (offset, id) in &refusal.hidden_chips {
+                assert!(prior <= *offset && *offset <= refusal.bytes.len(), "{refusal:?} in {text:?}");
+                boundary(refusal.bytes.start + offset);
+                assert!(ids.contains(id) && hidden.insert(id), "{refusal:?} in {text:?}");
+                prior = *offset;
+            }
+        }
+    }
+
+    fn drop_visible_chip_anchors(&mut self) {
+        let text = self.input.text();
+        self.anchors.retain(|anchor| {
+            let AnchorKind::Chip { id, .. } = &anchor.kind else { return true };
+            !self.tokens.iter().zip(text.match_indices(MARK)).any(|(token, (at, _))| {
+                token.id == *id && !self.restored.iter().any(|r| r.bytes.contains(&at))
+            })
+        });
+    }
+}
+
+#[derive(Clone)]
+enum Insert {
+    Text { text: String, original: Option<String> },
+    Chip(Box<Staged>),
+}
+
+impl Insert {
+    fn from_clipboard(text: String) -> Self {
+        match scrub_marks(&text) {
+            Some(clean) => Self::Text { text: clean, original: Some(text) },
+            None => Self::Text { text, original: None },
+        }
+    }
+}
+
+impl Paste for Insert {
+    fn text(&self) -> &str {
+        match self {
+            Self::Text { text, .. } => text,
+            Self::Chip(_) => "\u{FFFC}",
+        }
+    }
+
+    fn original_text(&self) -> Option<&str> {
+        match self {
+            Self::Text { original, .. } => original.as_deref(),
+            Self::Chip(_) => None,
+        }
+    }
+
+    fn matches_selection(&self, taken: &str, selection: &str) -> bool {
+        matches!(self, Self::Text { .. }) && taken == selection
+    }
+}
+
+impl Doc for Draft {
+    type Paste = Insert;
+
+    fn input(&self) -> &TextInput {
+        &self.input
+    }
+
+    fn input_mut(&mut self) -> &mut TextInput {
+        &mut self.input
+    }
+
+    fn scrub_text(&self, text: &str) -> Option<String> {
+        scrub_marks(text)
+    }
+
+    fn can_skip_before_replacement(&self) -> bool {
+        self.restored.is_empty() && self.tokens.is_empty() && self.anchors.is_empty()
+    }
+
+    fn same_visible_metadata(&self, other: &Self) -> bool {
+        self.tokens == other.tokens
+    }
+
+    fn constrain_removal(
+        &self,
+        intent: EditIntent,
+        first: &mut Range<usize>,
+        rest: &mut [Range<usize>],
+    ) {
+        if intent != EditIntent::ChipRemoval {
+            return;
+        }
+        let text = self.input.text();
+        let owner_at = |at| self.restored.iter().position(|r| r.bytes.contains(&at));
+        let marker = std::iter::once(&*first)
+            .chain(rest.iter())
+            .find_map(|range| text[range.clone()].find(MARK).map(|offset| range.start + offset));
+        let owner = marker.and_then(owner_at);
+        let owns_space = |at| {
+            owner_at(at) == owner && !self.anchors.iter().any(|a| a.at <= at && at < a.end())
+        };
+        let generated_join = |at| {
+            owner_at(at).is_none() && self.anchors.iter().any(|anchor| {
+                anchor.at == at && matches!(anchor.kind, AnchorKind::Separator { shown: true })
+            })
+        };
+        for range in std::iter::once(first).chain(rest) {
+            if text[range.clone()].starts_with(' ') && !owns_space(range.start) {
+                range.start += 1;
+            }
+            if text[range.clone()].ends_with(' ') && !owns_space(range.end - 1) {
+                range.end -= 1;
+            }
+            // Only generated joins can extend a click's range. Recheck against the live
+            // neighbors on replay: a restored selection may separate the chip from its join.
+            if let Some(at) = marker {
+                let end = at + MARK.len_utf8();
+                if *range == (at..end) {
+                    if at == 0 && generated_join(end) {
+                        range.end += 1;
+                    } else if let Some(left) = at.checked_sub(1)
+                        && generated_join(left) && (end == text.len() || generated_join(end))
+                    {
+                        range.start = left;
+                    }
+                }
+            }
+        }
+    }
+
+    fn removed_with_intent(&mut self, range: Range<usize>, intent: EditIntent) {
+        self.remove_metadata(range, intent);
+    }
+
+    fn inserted(&mut self, at: usize, len: usize, paste: Option<&Insert>) {
+        // A hidden marker stays before text typed at its collapsed position.
+        let prior = self.restored.len();
+        self.restored.retain_mut(|restored| {
+            let span = &restored.bytes;
+            restored.text_edited |= span.start <= at && at <= span.end;
+            at <= span.start || at >= span.end
+        });
+        // Typing moves the visible join with the following text, not with the hidden chip.
+        // Preserve that chip's side of the join for rehoming without moving the user's text.
+        let slot = self.anchors.partition_point(|anchor| anchor.end() <= at);
+        if let Some(join) = self.anchors.get(slot)
+            && join.at == at && join.end() > at
+            && slot != 0 && self.anchors[slot - 1].at == at
+            && matches!(self.anchors[slot - 1].kind, AnchorKind::Chip { .. })
+        {
+            self.anchors.insert(slot, Anchor {
+                at,
+                before: join.before,
+                kind: AnchorKind::Separator { shown: false },
+            });
+        }
+        self.move_metadata_for_insert(at, len, Insertion::Typed);
+        if let Some(Insert::Chip(token)) = paste {
+            let index = marks_in(&self.input.text()[..at]);
+            self.tokens.insert(index, (**token).clone());
+        }
+        if self.restored.len() != prior {
+            self.drop_visible_chip_anchors();
+        }
+    }
+}
+
+struct Approved {
+    targets: Vec<usize>,
+    created_at: String,
+}
+
+/// Retries and parked receipt checks share this ledger; tickets identify only RPC batches.
+type Ledger = Rc<RefCell<Submission>>;
+
+struct Submission {
+    id: u64,
+    draft: Saved,
+    targets: Vec<(String, TargetState)>,
+    restored: bool,
+}
+
+/// Original chips held until a matching composer outcome names them.
+#[derive(Clone, Debug)]
+struct Hold {
+    board: BoardScope,
+    terminal: String,
+    tokens: Vec<(String, Staged)>,
+}
+
+/// What one `agent.prompt` or `agent.prompt_epoch` call is.
+#[derive(Clone, Debug)]
+pub(super) struct Call {
+    pub kind: CallKind,
+    pub method: &'static str,
+    pub params: Value,
+    pub timeout: Duration,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum CallKind {
+    Epoch,
+    Prompt { submission: Option<String> },
+    Reconcile { submission: String },
+}
+
+/// The host's answer, or why it never arrived. A lost reply is not a refusal and not a delivery.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Fault {
+    /// The call never reached the host.
+    Unsent,
+    /// The link died after the call was handed off. The host may have run it.
+    Lost,
+    /// The host answered with an error. Nothing in that answer is a delivery.
+    Refused { code: String, message: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Phase {
+    Sending,
+    Checking,
+    Delivered { receipt: String, legacy: bool },
+    NotDelivered { detail: String },
+    Unconfirmed { detail: String },
+}
+
+struct Status {
+    lineage: u64,
+    phase: Phase,
+    retry: Option<Ledger>,
+    dismissed: bool,
+}
+
+enum TargetState {
+    Pending,
+    Checking,
+    Delivered { receipt: String, legacy: bool },
+    Refused { detail: String },
+    Unknown,
+    LegacyLost,
+}
+
+struct Inflight {
+    submission: Option<String>,
+    target: usize,
+    params: Value,
+}
+
+/// A receipt query waiting for the next live connection to the same host. Not a resend.
+struct Resume {
+    host: Link,
+    generation: u64,
+    inflight: Vec<Inflight>,
+    submitted: Ledger,
+}
+
+#[derive(Default)]
+struct BoardMemory {
+    draft: Draft,
+    targets: Vec<String>,
+    targets_chosen: bool,
+    targets_edited_at: u64,
+    history: History,
+    last_agent: Option<String>,
+    last_terminal: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Picker {
+    Closed,
+    Open,
+    HiddenByPaste,
+}
+
+// User edits and picker navigation supersede this anchor; provisional clipboard replies do not.
+struct PastePicker {
+    range: Kept,
+    query: String,
+    highlight: PasteHighlight,
+}
+
+enum PasteHighlight {
+    Open(Option<String>),
+    Dismissed { deferred_refresh: bool },
+}
+
+impl PastePicker {
+    fn at_caret(&self, input: &TextInput) -> bool {
+        self.range.range.end == input.caret()
+            && input.text().get(self.range.range.clone()) == Some(self.query.as_str())
+    }
+}
+
+pub(super) struct Composer {
+    input: TextInput,
+    waiting: Waiting<Draft>,
+    composition: Composition,
+    tokens: Vec<Staged>,
+    returned: HashSet<String>,
+    restored: Vec<Restored>,
+    anchors: Vec<Anchor>,
+    focused: bool,
+    board: BoardScope,
+    root: String,
+    viewer: String,
+    items: Vec<Item>,
+    targets: Vec<String>,
+    /// False until the user picks targets, including an explicit empty selection.
+    targets_chosen: bool,
+    // Submission lineages at or below this cutoff cannot implicitly retry.
+    targets_edited_at: u64,
+    last_agent: Option<String>,
+    last_terminal: Option<String>,
+    history: History,
+    boards: HashMap<BoardScope, BoardMemory>,
+    recall: Option<Rc<HistoryEntry>>,
+    live: Option<Draft>,
+    picker: Picker,
+    picker_at: usize,
+    paste_picker: Option<PastePicker>,
+    matches: Vec<usize>,
+    cursor: usize,
+    target_menu: bool,
+    menu_cursor: usize,
+    status: HashMap<BoardScope, Status>,
+    notice: Option<String>,
+    inflight: Vec<Inflight>,
+    submitted: Option<Ledger>,
+    approved: Option<Approved>,
+    deferred: Vec<Restoring>,
+    holds: Vec<Hold>,
+    parked: Vec<Resume>,
+    /// `agent.prompt` calls emitted. Reconcile and epoch probes are not dispatches.
+    prompt_calls: u32,
+    /// Host answers that confirmed `typed` or `message`.
+    executions: u32,
+    ticket: u64,
+    seq: u64,
+    /// `Some` pins stamps for tests. `None` reads the wall clock at each stamp.
+    clock: Option<i64>,
+    session: u64,
+}
+
+pub(super) enum Pressed {
+    Handled,
+    /// Printable text. The platform commits it; the composer does not swallow the key.
+    Input,
+    /// Escape left the dock. The viewer restores the previous key owner.
+    Closed,
+    Send(u64, Vec<Call>),
+    Paste(u64),
+    Copy(String),
+    Cut(String, u64),
+}
+
+impl Composer {
+    pub(super) fn new() -> Self {
+        Self::with_clock(None)
+    }
+
+    /// `clock` pins every stamp. Production uses [`Self::new`], which reads the wall clock.
+    #[cfg(test)]
+    pub(super) fn at(clock: i64) -> Self {
+        Self::with_clock(Some(clock))
+    }
+
+    fn with_clock(clock: Option<i64>) -> Self {
+        Self {
+            input: TextInput::new(String::new(), LINES),
+            waiting: Waiting::default(),
+            composition: Composition::default(),
+            tokens: Vec::new(),
+            returned: HashSet::new(),
+            restored: Vec::new(),
+            anchors: Vec::new(),
+            focused: false,
+            board: BoardScope::default(),
+            root: String::new(),
+            viewer: window_id(),
+            items: Vec::new(),
+            targets: Vec::new(),
+            targets_chosen: false,
+            targets_edited_at: 0,
+            last_agent: None,
+            last_terminal: None,
+            history: HashMap::new(),
+            boards: HashMap::new(),
+            recall: None,
+            live: None,
+            picker: Picker::Closed,
+            picker_at: 0,
+            paste_picker: None,
+            matches: Vec::new(),
+            cursor: 0,
+            target_menu: false,
+            menu_cursor: 0,
+            status: HashMap::new(),
+            notice: None,
+            inflight: Vec::new(),
+            submitted: None,
+            approved: None,
+            deferred: Vec::new(),
+            holds: Vec::new(),
+            parked: Vec::new(),
+            prompt_calls: 0,
+            executions: 0,
+            ticket: 0,
+            seq: 0,
+            clock,
+            session: 0,
+        }
+    }
+
+    pub(super) fn focused(&self) -> bool {
+        self.focused
+    }
+
+    #[cfg(test)]
+    fn assert_metadata_invariants(&self) {
+        Draft::assert_metadata(&self.input, &self.tokens, &self.returned, &self.restored, &self.anchors);
+        assert_eq!(self.recall.is_some(), self.live.is_some());
+        if let Some(live) = &self.live {
+            live.assert_metadata_invariants();
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn text(&self) -> &str {
+        self.input.text()
+    }
+
+    #[cfg(test)]
+    pub(super) fn tokens(&self) -> &[Staged] {
+        &self.tokens
+    }
+
+    #[cfg(test)]
+    pub(super) fn targets(&self) -> &[String] {
+        &self.targets
+    }
+
+    pub(super) fn phase(&self) -> Option<&Phase> {
+        self.status.get(&self.board).filter(|status| !status.dismissed).map(|status| &status.phase)
+    }
+
+    #[cfg(test)]
+    pub(super) fn notice(&self) -> Option<&str> {
+        self.notice.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(super) fn prompt_calls(&self) -> u32 {
+        self.prompt_calls
+    }
+
+    #[cfg(test)]
+    pub(super) fn executions(&self) -> u32 {
+        self.executions
+    }
+
+    pub(super) fn picker_open(&self) -> bool {
+        self.picker == Picker::Open
+    }
+
+    #[cfg(test)]
+    pub(super) fn matches(&self) -> &[usize] {
+        &self.matches
+    }
+
+    pub(super) fn can_retry(&self) -> bool {
+        self.status.get(&self.board).is_some_and(|status| status.retry.is_some())
+    }
+
+    #[cfg(test)]
+    pub(super) fn visible(&self) -> std::borrow::Cow<'_, str> {
+        self.composition.visible(&self.input)
+    }
+
+    pub(super) fn input(&self) -> &TextInput {
+        &self.input
+    }
+
+    pub(super) fn composition(&self) -> &Composition {
+        &self.composition
+    }
+
+    pub(super) fn session(&self) -> u64 {
+        self.session
+    }
+
+    pub(super) fn set_session(&mut self, session: u64) {
+        self.session = session;
+    }
+
+    pub(super) fn open(&mut self) {
+        self.focused = true;
+        self.notice = self.notice.take().filter(|_| self.inflight.is_empty());
+    }
+
+    /// Escape: leave the dock. The draft, mentions, and any unsettled receipt stay.
+    pub(super) fn close(&mut self) {
+        self.focused = false;
+        self.uncompose(false);
+        self.dismiss_picker();
+        self.target_menu = false;
+    }
+
+    pub(super) fn sync_scene(
+        &mut self,
+        scene: &Scene,
+        selected: Option<&str>,
+        host: Option<&Link>,
+    ) {
+        self.switch_scope(&scene.board, &scene.root, host);
+        if self.focused {
+            self.install_items(items(scene), selected);
+        } else {
+            self.drop_gone(scene);
+        }
+    }
+
+    fn switch_scope(&mut self, board: &str, root: &str, host: Option<&Link>) {
+        if self.board.1 == board && self.board.0.as_ref() == host {
+            return;
+        }
+        if !self.board.1.is_empty() {
+            self.stash();
+        }
+        self.board = (host.cloned(), board.to_owned());
+        self.root = root.to_owned();
+        self.load();
+        self.items.clear();
+        self.notice = None;
+        self.target_menu = false;
+    }
+
+    #[cfg(test)]
+    pub(super) fn sync_items(
+        &mut self,
+        board: &str,
+        root: &str,
+        items: Vec<Item>,
+        selected: Option<&str>,
+    ) {
+        self.switch_scope(board, root, None);
+        self.install_items(items, selected);
+    }
+
+    fn install_items(&mut self, items: Vec<Item>, selected: Option<&str>) {
+        let gone = self
+            .targets
+            .iter()
+            .any(|id| !items.iter().any(|item| item.terminal && item.id == *id));
+        self.items = items;
+        if gone {
+            self.targets.retain(|id| {
+                self.items.iter().any(|item| item.terminal && item.id == *id)
+            });
+            self.attachment_changed();
+        } else if !self.targets_chosen
+            && self.targets.is_empty()
+            && self.inflight.is_empty()
+            && !self
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("may already be present"))
+        {
+            self.targets = choose_targets(
+                &self.items,
+                selected,
+                self.last_agent.as_deref(),
+                self.last_terminal.as_deref(),
+            );
+            self.remember_targets();
+            if self
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("No terminal"))
+            {
+                self.notice = None;
+            }
+        }
+        self.refilter();
+    }
+
+    pub(super) fn toggle_target(&mut self, id: &str) {
+        self.edit_targets();
+        if let Some(index) = self.targets.iter().position(|target| target == id) {
+            self.targets.remove(index);
+        } else if self.items.iter().any(|item| item.terminal && item.id == id) {
+            self.targets.push(id.to_owned());
+        }
+        self.remember_targets();
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_targets(&mut self, ids: &[&str]) {
+        self.edit_targets();
+        self.targets = ids
+            .iter()
+            .filter(|id| self.items.iter().any(|item| item.terminal && item.id == **id))
+            .map(|id| (*id).to_owned())
+            .collect();
+        self.remember_targets();
+    }
+
+    fn edit_targets(&mut self) {
+        if self.recall.is_some() {
+            self.composition.unmark();
+            self.edit_draft(Waiting::cancel);
+            self.finish_edit(false);
+            if self.recall.is_some() {
+                self.restore_live();
+            }
+        }
+        self.targets_edited_at = self.ticket;
+        self.targets_chosen = true;
+    }
+
+    pub(super) fn remove_mention(&mut self, index: usize) {
+        if !self.composition.is_empty() {
+            return;
+        }
+        let field_changed = self.remove_token(index);
+        self.finish_edit(field_changed);
+    }
+
+    pub(super) fn commit_text(&mut self, range: Option<std::ops::Range<usize>>, text: &str) -> bool {
+        let had_mark = !self.composition.is_empty();
+        let commit = self.composition.commit(&self.input, range, text);
+        self.apply_commit(commit) || had_mark
+    }
+
+    pub(super) fn compose(
+        &mut self,
+        range: Option<std::ops::Range<usize>>,
+        text: &str,
+        selected: Option<std::ops::Range<usize>>,
+    ) -> bool {
+        let changed = self.composition.mark(&self.input, range, text, selected, cfg!(target_os = "macos"));
+        self.finish_edit(false) || changed
+    }
+
+    pub(super) fn uncompose(&mut self, accept: bool) -> bool {
+        if accept {
+            let had_mark = !self.composition.is_empty();
+            let commit = self.composition.accept(&self.input);
+            self.apply_commit(commit) || had_mark
+        } else {
+            let changed = self.composition.unmark();
+            self.finish_edit(false) || changed
+        }
+    }
+
+    fn paste_landed(&mut self, id: u64, pasted: Option<Pasted>) -> bool {
+        self.finish_clipboard(|waiting, draft, keep| match pasted {
+            Some(paste) if paste.len() > NOTE_BYTES => {
+                waiting.too_long(draft, id, paste.size(), keep)
+            }
+            Some(paste) => waiting.came(draft, id, Some(Insert::from_clipboard(paste.into_text())), keep),
+            None => waiting.came(draft, id, None, keep),
+        })
+    }
+
+    fn finish_clipboard(
+        &mut self,
+        answer: impl FnOnce(&mut Waiting<Draft>, &mut Draft, &mut [Kept]) -> Option<Heard>,
+    ) -> bool {
+        if self.picker_open() && !self.waiting.is_empty() {
+            self.anchor_picker();
+        }
+        let before = (!self.deferred.is_empty()).then(|| self.input.clone());
+        let marked = self.composition.held();
+        let mut picker = self.paste_picker.take();
+        let start = usize::from(marked.is_none());
+        let end = 1 + usize::from(picker.is_some());
+        let empty = || Kept::new(0..0);
+        let mut keep = [
+            marked.unwrap_or_else(empty),
+            picker.as_mut().map_or_else(empty, |picker| std::mem::replace(&mut picker.range, empty())),
+        ];
+        let heard = self.edit_draft(|waiting, draft| answer(waiting, draft, &mut keep[start..end]));
+        let [marked, query] = keep;
+        if let Some(picker) = &mut picker {
+            picker.range = query;
+        }
+        let Some(heard) = heard else {
+            self.paste_picker = picker;
+            return false;
+        };
+        let moved = self.composition.moved(&self.input, (start == 0).then_some(marked));
+        let settled = self.waiting.is_empty();
+        let restored_query = picker.as_ref().filter(|picker| picker.at_caret(&self.input));
+        let restored = self.settle_edit();
+        let same_query = restored_query.is_some_and(|picker| {
+            let text = self.input.text();
+            let caret = self.input.caret();
+            mention_query(text, caret).is_some_and(|(at, _)| text[at..caret] == picker.query)
+        });
+        let field_changed = match before {
+            Some(input) => !input.same_field(&self.input),
+            None => heard.field_changed || restored.field_changed,
+        };
+        let was_open = self.picker_open();
+        let mut refresh = field_changed
+            && (!heard.paste_kept_text || self.picker != Picker::Closed || restored.field_changed || same_query);
+        let mut keep_closed = false;
+        if let Some(PastePicker { highlight: PasteHighlight::Dismissed { deferred_refresh }, .. }) = &mut picker {
+            keep_closed = same_query || (!settled && !was_open);
+            if settled {
+                refresh |= *deferred_refresh;
+            } else if keep_closed && !same_query {
+                *deferred_refresh |= refresh;
+            }
+        }
+        if keep_closed {
+            self.picker = Picker::Closed;
+        } else if refresh {
+            let absent = if self.picker == Picker::HiddenByPaste && !settled {
+                Picker::HiddenByPaste
+            } else {
+                Picker::Closed
+            };
+            self.cursor = 0;
+            self.sync_picker_or(absent);
+            if same_query
+                && let Some(PastePicker { highlight: PasteHighlight::Open(Some(id)), .. }) = &picker
+            {
+                self.cursor = self
+                    .matches
+                    .iter()
+                    .take(PICKER_ROWS)
+                    .position(|&index| self.items[index].id == *id)
+                    .unwrap_or(0);
+            }
+        } else if self.picker == Picker::HiddenByPaste && settled {
+            self.picker = Picker::Closed;
+        }
+        // A later reply can still change what an already answered paste replaced.
+        if !settled {
+            self.paste_picker = picker;
+        }
+        if let Some(size) = heard.refused {
+            self.notice = Some(format!("Paste too large ({size}). The draft was kept."));
+            return true;
+        }
+        heard.changed || moved || restored.redraw() || was_open != self.picker_open()
+    }
+
+    /// The prompt as the host matches it: each token is `[n]` in order, trimmed.
+    #[cfg(test)]
+    pub(super) fn prompt_text(&self) -> String {
+        numbered(self.input.text())
+    }
+
+    /// The `<canvas-mentions>` block the drain builds from these staged mentions.
+    #[cfg(test)]
+    pub(super) fn mention_block(&self) -> String {
+        mention_block(
+            &self.board.1,
+            &self.root,
+            self.targets.first(),
+            &self.tokens,
+        )
+    }
+
+    pub(super) fn press(&mut self, stroke: &Keystroke) -> Pressed {
+        if !self.focused {
+            return Pressed::Handled;
+        }
+        let mods = stroke.modifiers;
+        let key = stroke.key.as_str();
+        let plain = !mods.alt && !mods.shift && !mods.function;
+        let command = (mods.platform != mods.control) && plain;
+        if key == "escape" && plain && !mods.platform && !mods.control {
+            if !self.composition.is_empty() {
+                self.uncompose(false);
+                return Pressed::Handled;
+            }
+            if self.picker != Picker::Closed {
+                self.dismiss_picker();
+                return Pressed::Handled;
+            }
+            if self.target_menu {
+                self.target_menu = false;
+                return Pressed::Handled;
+            }
+            self.close();
+            return Pressed::Closed;
+        }
+        if self.target_menu && plain && !mods.platform && !mods.control {
+            match key {
+                "up" | "down" => {
+                    self.step_menu(key == "up");
+                    return Pressed::Handled;
+                }
+                "enter" => {
+                    self.target_menu = false;
+                    return Pressed::Handled;
+                }
+                "space" => {
+                    if let Some(id) = self.menu_id().map(str::to_owned) {
+                        self.toggle_target(&id);
+                    }
+                    return Pressed::Handled;
+                }
+                _ => {}
+            }
+        }
+        if self.picker_open() && plain && !mods.platform && !mods.control && matches!(key, "up" | "down") {
+            self.step_picker(key == "up");
+            return Pressed::Handled;
+        }
+        if key == "enter" && command {
+            return match self.begin() {
+                Ok((ticket, calls)) => Pressed::Send(ticket, calls),
+                Err(()) => Pressed::Handled,
+            };
+        }
+        if key == "enter" && !mods.platform && !mods.control && !mods.alt && !mods.function {
+            if self.picker_open() && !mods.shift && !self.matches.is_empty() {
+                self.stage_cursor();
+                return Pressed::Handled;
+            }
+            self.composition.unmark();
+            self.insert(None, "\n");
+            return Pressed::Handled;
+        }
+        if matches!(key, "up" | "down")
+            && plain
+            && !mods.platform
+            && !mods.control
+            && self.composition.is_empty()
+            && self.waiting.is_empty()
+            && !self.picker_open()
+            && self.history_nav()
+        {
+            if key == "up" {
+                self.recall_older();
+            } else {
+                self.recall_newer();
+            }
+            return Pressed::Handled;
+        }
+        let key = self.input.key(stroke);
+        match key {
+            Some(Key::Edit(edit)) => {
+                let canceled_mark = self.composition.unmark() && matches!(edit, Edit::Erase(_));
+                let before = self.input.caret();
+                let erased = !canceled_mark && self.edit_draft(|waiting, draft| waiting.edit(draft, edit));
+                self.finish_edit(erased || before != self.input.caret());
+                Pressed::Handled
+            }
+            Some(Key::Kept) => Pressed::Handled,
+            Some(Key::Paste) => {
+                self.composition.unmark();
+                let selected = !self.input.selection().is_empty();
+                self.anchor_picker();
+                let id = self.edit_draft(Waiting::paste);
+                if selected && self.picker_open() {
+                    self.sync_picker_or(Picker::HiddenByPaste);
+                }
+                Pressed::Paste(id)
+            }
+            Some(Key::Copy) => Pressed::Copy(self.input.selected().to_owned()),
+            Some(Key::Cut) => {
+                self.composition.unmark();
+                let cut = self.input.selected().to_owned();
+                let id = self.edit_draft(Waiting::cut);
+                self.sync_picker();
+                Pressed::Cut(cut, id)
+            }
+            None if mods.control || mods.platform || mods.function => Pressed::Handled,
+            None => Pressed::Input,
+        }
+    }
+
+    /// Start a send. The approved text, chips, targets, host generation, and board are frozen
+    /// here. An epoch probe does not re-read them.
+    pub(super) fn begin(&mut self) -> Result<(u64, Vec<Call>), ()> {
+        self.ready_to_send()?;
+        if self.targets.is_empty() {
+            self.notice = Some("No terminal to send to. The draft was kept.".into());
+            return Err(());
+        }
+        let implicit = |restored: &Restored| !restored.text_edited && restored.batch > self.targets_edited_at;
+        if self.recall.is_none() && self.restored.iter().any(implicit) {
+            if let Some(status) = self.status.get(&self.board)
+                && status.retry.as_ref().is_some_and(|ledger| {
+                    ledger.borrow().targets.iter().all(|(id, state)| {
+                        !matches!(state, TargetState::Refused { .. }) || self.targets.contains(id)
+                    })
+                })
+                && self.restored.iter().any(|restored| implicit(restored) && restored.batch == status.lineage)
+            {
+                return self.retry();
+            }
+            self.notice = Some(if self.phase().is_some() && self.can_retry() {
+                "Use Retry, or edit the restored draft before sending."
+            } else {
+                "Edit or clear the restored draft before sending."
+            }.into());
+            return Err(());
+        }
+        if self.input.text().trim().is_empty() {
+            self.notice = Some("Nothing to send.".into());
+            return Err(());
+        }
+        self.dismiss_picker();
+        self.target_menu = false;
+        let draft = self.take_draft();
+        let draft = Saved {
+            text: draft.input.into_text(),
+            tokens: draft.tokens,
+            board: self.board.clone(),
+        };
+        if self.recall.is_some() {
+            self.restore_live();
+        }
+        let targets = self.targets.iter().cloned().map(|id| (id, TargetState::Pending)).collect();
+        let targets_to_send = (0..self.targets.len()).collect();
+        let submitted = Rc::new(RefCell::new(Submission {
+            id: self.ticket + 1,
+            draft,
+            targets,
+            restored: false,
+        }));
+        Ok(self.start(submitted, targets_to_send))
+    }
+
+    fn ready_to_send(&mut self) -> Result<(), ()> {
+        if self.approved.is_some() || !self.inflight.is_empty() {
+            self.notice = Some("A prompt is still in flight.".into());
+            return Err(());
+        }
+        if !self.composition.is_empty() || !self.waiting.is_empty() {
+            self.notice = Some(
+                "Finish the composition or clipboard edit before sending. The draft was kept."
+                    .into(),
+            );
+            return Err(());
+        }
+        Ok(())
+    }
+
+    fn start(&mut self, submitted: Ledger, targets: Vec<usize>) -> (u64, Vec<Call>) {
+        self.ticket += 1;
+        let ledger = submitted.borrow();
+        self.status.insert(ledger.draft.board.clone(), Status {
+            lineage: ledger.id,
+            phase: Phase::Sending,
+            retry: None,
+            dismissed: false,
+        });
+        drop(ledger);
+        self.notice = None;
+        self.approved = Some(Approved {
+            targets,
+            created_at: rfc3339(self.now()),
+        });
+        self.submitted = Some(submitted);
+        (
+            self.ticket,
+            vec![Call {
+                kind: CallKind::Epoch,
+                method: "agent.prompt_epoch",
+                params: json!({}),
+                timeout: EPOCH_TIMEOUT,
+            }],
+        )
+    }
+
+    pub(super) fn land(
+        &mut self,
+        ticket: u64,
+        kind: CallKind,
+        result: Result<Value, Fault>,
+    ) -> Vec<Call> {
+        if ticket != self.ticket {
+            return Vec::new();
+        }
+        match kind {
+            CallKind::Epoch => self.land_epoch(result),
+            CallKind::Prompt { submission } => {
+                self.land_prompt(submission, result).into_iter().collect()
+            }
+            CallKind::Reconcile { submission } => self
+                .land_reconcile(&submission, result)
+                .into_iter()
+                .collect(),
+        }
+    }
+
+    pub(super) fn retry(&mut self) -> Result<(u64, Vec<Call>), ()> {
+        if !self.can_retry() {
+            return Err(());
+        }
+        self.ready_to_send()?;
+        let submitted = Rc::clone(self.status[&self.board].retry.as_ref().expect("retry ledger"));
+        let mut ledger = submitted.borrow_mut();
+        let targets: Vec<_> = ledger.targets.iter_mut().enumerate().filter_map(|(index, (_, state))| {
+            if matches!(state, TargetState::Refused { .. }) {
+                *state = TargetState::Pending;
+                Some(index)
+            } else {
+                None
+            }
+        }).collect();
+        let lineage = ledger.id;
+        if std::mem::take(&mut ledger.restored) {
+            if let Some(live) = &mut self.live {
+                self.deferred.retain(|restoring| restoring.batch != Some(lineage));
+                live.consume(lineage);
+            } else if self.restored.iter().any(|r| r.batch == lineage) {
+                let before = self.input.clone();
+                self.edit_draft(|_, draft| draft.consume(lineage));
+                if !before.same_field(&self.input) {
+                    self.sync_picker();
+                }
+            }
+        }
+        drop(ledger);
+        Ok(self.start(submitted, targets))
+    }
+
+    pub(super) fn clear_status(&mut self) {
+        if let Some(status) = self.status.get_mut(&self.board) {
+            status.dismissed = true;
+        }
+        self.notice = None;
+    }
+
+    pub(super) fn render(&self, drawer_width: f32, cx: &Context<super::Viewer>) -> Div {
+        let title = self.target_label();
+        let mut panel = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded(px(10.))
+            .border_1()
+            .border_color(rgb(HAIRLINE))
+            .bg(rgb(PANEL));
+        if let Some(banner) = self.banner() {
+            panel = panel.child(self.banner_row(banner, cx));
+        }
+        panel = panel.child(
+            heading(
+                div()
+                    .text_size(px(13.))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .child("Prompt"),
+                if cfg!(target_os = "macos") {
+                    "⌘↩ sends · Esc keeps the draft"
+                } else {
+                    "Ctrl+Enter sends · Esc keeps the draft"
+                },
+            )
+            .child(
+                div()
+                    .id("composer-targets")
+                    .flex_none()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(rgb(if self.targets.is_empty() { ERROR } else { HAIRLINE }))
+                    .text_size(px(12.))
+                    .text_color(rgb(if self.targets.is_empty() { ERROR } else { INK }))
+                    .cursor_pointer()
+                    .child(title)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|viewer, event: &gpui::MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            if event.click_count == 1 {
+                                if !viewer.composer.focused() {
+                                    viewer.focus_composer(window, cx);
+                                }
+                                viewer.composer.target_menu = !viewer.composer.target_menu;
+                                viewer.composer.dismiss_picker();
+                                cx.notify();
+                            }
+                        }),
+                    ),
+            ),
+        );
+        if self.target_menu {
+            panel = panel.child(self.target_rows(cx));
+        }
+        if self.focused && self.targets.is_empty() && self.items.iter().all(|item| !item.terminal) {
+            panel = panel.child(no_rows(
+                "No terminal on this board. The draft stays here until one is open.".into(),
+            ));
+        }
+        if !self.tokens.is_empty() {
+            panel = panel.child(self.chips(cx));
+        }
+        let field = field_frame(self.focused)
+            .h(px(if self.focused { 120. } else { 32. }))
+            .items_start()
+            .py_1()
+            .child(text_input::render(
+                &self.input,
+                self.composition.composing(),
+                self.focused,
+                "Write a prompt. @ mentions a tile.",
+            ))
+            .when(self.focused, |field| field.child(input_handler(cx)));
+        panel = panel.child(field);
+        if self.focused && self.picker_open() {
+            panel = panel.child(self.picker_rows(cx));
+        }
+        div()
+            .absolute()
+            .bottom(px(FOOTER as f32))
+            .left_0()
+            .right(px(drawer_width))
+            .px_3()
+            .pb_2()
+            .child(panel)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|viewer, event: &gpui::MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    if event.click_count == 1 && !viewer.composer.focused {
+                        viewer.focus_composer(window, cx);
+                    }
+                }),
+            )
+    }
+
+    fn banner(&self) -> Option<String> {
+        let phase = self.phase().map(|phase| match phase {
+            Phase::Sending => "Sending…".into(),
+            Phase::Checking => "Delivery unknown, checking…".into(),
+            Phase::Delivered { receipt, legacy: true } => {
+                format!("Delivered ({receipt}). This host cannot reconcile a lost reply.")
+            }
+            Phase::Delivered { receipt, legacy: false } => format!("Delivered ({receipt})"),
+            Phase::NotDelivered { detail } => format!("Not delivered. {detail}"),
+            Phase::Unconfirmed { detail, .. } => detail.clone(),
+        });
+        match (&self.notice, phase) {
+            (Some(notice), Some(phase)) => Some(format!("{notice} {phase}")),
+            (Some(notice), None) => Some(notice.clone()),
+            (None, phase) => phase,
+        }
+    }
+
+    fn banner_row(&self, text: String, cx: &Context<super::Viewer>) -> Div {
+        let mut row = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .text_size(px(12.))
+            .text_color(rgb(if self.notice.is_none() && matches!(self.phase(), Some(Phase::Delivered { .. })) {
+                ACCENT
+            } else {
+                ERROR
+            }))
+            .child(div().flex_1().child(text));
+        if self.phase().is_some() && self.can_retry() {
+            let board = self.board.clone();
+            row = row.child(action_button("Retry", cx, move |viewer, cx| {
+                if viewer.composer.board == board && viewer.inspector.is_none()
+                    && let Ok((ticket, calls)) = viewer.composer.retry()
+                {
+                    viewer.pump_composer(ticket, calls, cx);
+                }
+                cx.notify();
+            }));
+        }
+        if self.phase().is_some() || self.notice.is_some() {
+            row = row.child(action_button("Clear", cx, |viewer, cx| {
+                viewer.composer.clear_status();
+                cx.notify();
+            }));
+        }
+        row
+    }
+
+    fn chips(&self, cx: &Context<super::Viewer>) -> Div {
+        let mut row = div().flex().flex_wrap().gap_1();
+        for (index, token) in self.tokens.iter().enumerate() {
+            let detail = if token.excerpt.is_empty() {
+                token.location.clone()
+            } else {
+                format!("{} · {}", token.location, token.excerpt)
+            };
+            row = row.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .py(px(2.))
+                    .rounded(px(6.))
+                    .bg(rgb(TILE))
+                    .border_1()
+                    .border_color(rgb(HAIRLINE))
+                    .text_size(px(11.))
+                    .child(token.label.clone())
+                    .child(
+                        div()
+                            .text_color(rgb(MUTED))
+                            .child(clip(&detail, 48)),
+                    )
+                    .child(
+                        div()
+                            .id(("composer-chip", index))
+                            .cursor_pointer()
+                            .text_color(rgb(MUTED))
+                            .child("×")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |viewer, _: &gpui::MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    viewer.composer.remove_mention(index);
+                                    cx.notify();
+                                }),
+                            ),
+                    ),
+            );
+        }
+        row
+    }
+
+    fn picker_rows(&self, cx: &Context<super::Viewer>) -> Div {
+        if self.matches.is_empty() {
+            return no_rows("No matching tile.".into());
+        }
+        let mut col = div().flex().flex_col().gap_1();
+        for (row, &index) in self.matches.iter().enumerate().take(PICKER_ROWS) {
+            let item = &self.items[index];
+            let cursor = row == self.cursor;
+            col = col.child(
+                list_row(cursor)
+                    .id(("composer-mention", row))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |viewer, event: &gpui::MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            if event.click_count == 1 {
+                                viewer.composer.point_picker_at(row);
+                                viewer.composer.stage_cursor();
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .child(if item.title.is_empty() {
+                                        item.id.clone()
+                                    } else {
+                                        item.title.clone()
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(MUTED))
+                                    .child(format!(
+                                        "{} · {}{}",
+                                        item.kind,
+                                        item.id,
+                                        if item.location().is_empty() {
+                                            String::new()
+                                        } else {
+                                            format!(" · {}", item.location())
+                                        }
+                                    )),
+                            ),
+                    ),
+            );
+        }
+        col
+    }
+
+    fn target_rows(&self, cx: &Context<super::Viewer>) -> Div {
+        let terminals: Vec<_> = self.items.iter().filter(|item| item.terminal).collect();
+        if terminals.is_empty() {
+            return no_rows("No terminal on this board.".into());
+        }
+        let mut col = div().flex().flex_col().gap_1();
+        for (row, item) in terminals.iter().enumerate() {
+            let on = self.targets.iter().any(|id| id == &item.id);
+            let id = item.id.clone();
+            col = col.child(
+                list_row(row == self.menu_cursor)
+                    .id(("composer-target", row))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |viewer, event: &gpui::MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            if event.click_count == 1 {
+                                viewer.composer.menu_cursor = row;
+                                viewer.composer.toggle_target(&id);
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .child(if on { "✓" } else { " " })
+                    .child(item.label())
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(MUTED))
+                            .child(item.id.clone()),
+                    ),
+            );
+        }
+        col
+    }
+
+    fn target_label(&self) -> String {
+        match self.targets.as_slice() {
+            [] => "No target".into(),
+            [one] => self
+                .items
+                .iter()
+                .find(|item| item.id == *one)
+                .map(Item::label)
+                .unwrap_or_else(|| one.clone()),
+            many => format!("{} terminals", many.len()),
+        }
+    }
+
+    fn apply_commit(&mut self, commit: Commit) -> bool {
+        match commit {
+            Commit::Type(at, text) => self.insert(at, &text),
+            Commit::Kept(changed) => self.finish_edit(false) || changed,
+        }
+    }
+
+    fn insert(&mut self, at: Option<Kept>, text: &str) -> bool {
+        let did = self.edit_draft(|waiting, draft| {
+            waiting.type_with_intent(draft, at, text, EditIntent::UserEdit)
+        }).unwrap_or(Did::Kept);
+        let refresh_picker = did == Did::Changed || (did == Did::Selected && self.picker_open());
+        self.finish_edit(refresh_picker) || did.redraw()
+    }
+
+    fn finish_edit(&mut self, field_changed: bool) -> bool {
+        let restored = self.settle_edit();
+        if field_changed || restored.field_changed {
+            self.sync_picker();
+        } else if self.picker == Picker::HiddenByPaste && self.waiting.is_empty() {
+            self.picker = Picker::Closed;
+        }
+        if self.waiting.is_empty() {
+            self.paste_picker = None;
+        }
+        field_changed || restored.redraw()
+    }
+
+    fn edit_draft<R>(&mut self, edit: impl FnOnce(&mut Waiting<Draft>, &mut Draft) -> R) -> R {
+        let mut draft = self.take_draft();
+        let result = edit(&mut self.waiting, &mut draft);
+        self.put_draft(draft);
+        result
+    }
+
+    fn take_draft(&mut self) -> Draft {
+        Draft {
+            input: std::mem::replace(&mut self.input, TextInput::new(String::new(), LINES)),
+            tokens: std::mem::take(&mut self.tokens),
+            returned: std::mem::take(&mut self.returned),
+            restored: std::mem::take(&mut self.restored),
+            anchors: std::mem::take(&mut self.anchors),
+        }
+    }
+
+    fn put_draft(&mut self, draft: Draft) {
+        self.input = draft.input;
+        self.tokens = draft.tokens;
+        self.returned = draft.returned;
+        self.restored = draft.restored;
+        self.anchors = draft.anchors;
+    }
+
+    fn sync_picker(&mut self) {
+        self.paste_picker = None;
+        self.sync_picker_or(Picker::Closed);
+    }
+
+    fn anchor_picker(&mut self) {
+        if self.paste_picker.is_some() {
+            return;
+        }
+        let Some((at, _)) = mention_query(self.input.text(), self.input.caret()) else {
+            return;
+        };
+        let range = at..self.input.caret();
+        let query = self.input.text()[range.clone()].to_owned();
+        let highlight = if self.picker_open() {
+            PasteHighlight::Open(self.matches.get(self.cursor).map(|&index| self.items[index].id.clone()))
+        } else {
+            PasteHighlight::Dismissed { deferred_refresh: false }
+        };
+        let range = self.edit_draft(|waiting, draft| waiting.keep(draft, range));
+        self.paste_picker = Some(PastePicker { range, query, highlight });
+    }
+
+    fn dismiss_picker(&mut self) {
+        self.picker = Picker::Closed;
+        if !self.waiting.is_empty() {
+            self.anchor_picker();
+        }
+        if let Some(picker) = &mut self.paste_picker {
+            picker.highlight = PasteHighlight::Dismissed { deferred_refresh: false };
+        }
+    }
+
+    fn sync_picker_or(&mut self, absent: Picker) {
+        if !self.focused {
+            self.picker = Picker::Closed;
+            self.matches.clear();
+            return;
+        }
+        let Some((at, query)) = mention_query(self.input.text(), self.input.caret()) else {
+            self.picker = absent;
+            self.matches.clear();
+            return;
+        };
+        self.picker = Picker::Open;
+        self.picker_at = at;
+        self.target_menu = false;
+        let mut ranked: Vec<(u8, usize, f64, f64)> = self
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(index, item)| {
+                let rank = rank_query(&item.title, &item.rest(), query)?;
+                Some((rank, index, item.y, item.x))
+            })
+            .collect();
+        ranked.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then(a.2.total_cmp(&b.2))
+                .then(a.3.total_cmp(&b.3))
+        });
+        self.matches = ranked.into_iter().take(50).map(|(_, index, _, _)| index).collect();
+        if self.cursor >= self.matches.len().min(PICKER_ROWS) {
+            self.cursor = 0;
+        }
+    }
+
+    fn stage_cursor(&mut self) {
+        if !self.composition.is_empty() || !self.waiting.is_empty() {
+            return;
+        }
+        let Some(&index) = self.matches.get(self.cursor) else {
+            return;
+        };
+        let item = self.items[index].clone();
+        if let Some(existing) = self.tokens.iter().position(|token| token.object == item.id) {
+            self.delete_query();
+            self.remove_token(existing);
+            self.settle_edit();
+            self.dismiss_picker();
+            return;
+        }
+        let staged = Staged {
+            id: format!("men_{:08x}", self.fresh()),
+            object: item.id.clone(),
+            kind: item.kind.clone(),
+            title: item.title.clone(),
+            label: item.label(),
+            location: item.location(),
+            excerpt: item.excerpt.clone(),
+            staged_at: rfc3339(self.now()),
+            edited: false,
+            terminal: item.terminal,
+        };
+        let caret = self.input.caret();
+        let at = self.picker_at.min(caret);
+        self.input.select(at..caret);
+        self.edit_draft(|waiting, draft| {
+            waiting.insert_paste(draft, Insert::Chip(Box::new(staged)), EditIntent::PickerReplace)
+        });
+        self.settle_edit();
+        self.dismiss_picker();
+    }
+
+    fn delete_query(&mut self) {
+        let caret = self.input.caret();
+        let at = self.picker_at.min(caret);
+        if at < caret {
+            self.input.select(at..caret);
+            self.edit_draft(|waiting, draft| {
+                waiting.type_with_intent(draft, None, "", EditIntent::PickerReplace)
+            });
+        }
+    }
+
+    fn remove_token(&mut self, index: usize) -> bool {
+        mark_offset(self.input.text(), index).is_some_and(|at| {
+            self.edit_draft(|waiting, draft| {
+                let intent = EditIntent::ChipRemoval;
+                let mut bytes = chip_range(draft.input.text(), at);
+                // Capture only owned bytes; replay checks again if a rollback changes ownership.
+                draft.constrain_removal(intent, &mut bytes, &mut []);
+                waiting.type_with_intent(draft, Some(Kept::new(bytes)), "", intent).is_some_and(Did::redraw)
+            })
+        })
+    }
+
+    fn history_nav(&self) -> bool {
+        self.recall.is_some() || (self.input.text().trim().is_empty() && self.tokens.is_empty())
+    }
+
+    fn recall_older(&mut self) {
+        let current = self.recall.as_ref().map(|entry| entry.id);
+        let Some(entry) = self.primary_history().iter().rev()
+            .find(|entry| current.is_none_or(|id| entry.id < id)).cloned()
+        else {
+            return;
+        };
+        if current.is_none() {
+            self.live = Some(self.take_draft());
+        }
+        self.show_recall(entry);
+    }
+
+    fn recall_newer(&mut self) {
+        let Some(current) = &self.recall else {
+            return;
+        };
+        if let Some(entry) = self.primary_history().iter().find(|entry| entry.id > current.id).cloned() {
+            self.show_recall(entry);
+        } else {
+            self.restore_live();
+        }
+    }
+
+    fn show_recall(&mut self, entry: Rc<HistoryEntry>) {
+        self.apply_saved(&entry.saved);
+        self.recall = Some(entry);
+    }
+
+    fn restore_live(&mut self) {
+        let draft = self.live.take().unwrap_or_default();
+        self.put_draft(draft);
+        self.recall = None;
+        if self.flush_restorations().field_changed {
+            self.sync_picker();
+        }
+    }
+
+    fn settle_edit(&mut self) -> DraftChange {
+        if !self.waiting.is_empty() || !self.composition.is_empty() {
+            return DraftChange::default();
+        }
+        if self.recall.as_ref().is_some_and(|entry| {
+            entry.saved.text != self.input.text() || entry.saved.tokens != self.tokens
+        }) {
+            self.recall = None;
+            self.live = None;
+        } else if self.recall.is_some() {
+            return DraftChange::default();
+        }
+        self.flush_restorations()
+    }
+
+    fn flush_restorations(&mut self) -> DraftChange {
+        if self.deferred.is_empty() {
+            return DraftChange::default();
+        }
+        let deferred = std::mem::take(&mut self.deferred);
+        let can_replace_chip = deferred.iter().any(Restoring::can_replace_chip);
+        self.apply_restorations(deferred, can_replace_chip)
+    }
+
+    fn apply_restorations(
+        &mut self,
+        restorations: impl IntoIterator<Item = Restoring>,
+        can_replace_chip: bool,
+    ) -> DraftChange {
+        self.edit_draft(|_, draft| {
+            // A refusal can displace an existing chip without changing the final field at all.
+            let before = (can_replace_chip && !draft.tokens.is_empty()).then(|| {
+                let ids: Vec<_> = draft.tokens.iter().map(|token| token.id.clone()).collect();
+                (draft.input.clone(), ids)
+            });
+            let mut changed = false;
+            for restoring in restorations {
+                changed |= draft.prepend(restoring);
+            }
+            before.map_or_else(
+                || DraftChange { field_changed: changed, chips_changed: false },
+                |(input, ids)| DraftChange {
+                    field_changed: !input.same_field(&draft.input),
+                    chips_changed: ids.iter().ne(draft.tokens.iter().map(|token| &token.id)),
+                },
+            )
+        })
+    }
+
+    fn apply_saved(&mut self, saved: &Saved) {
+        self.input.set(saved.text.clone());
+        self.tokens.clone_from(&saved.tokens);
+        self.returned.clear();
+        self.restored.clear();
+        self.anchors.clear();
+    }
+
+    fn primary_history(&self) -> &[Rc<HistoryEntry>] {
+        self.history
+            .get(self.targets.first().map(String::as_str).unwrap_or(""))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    fn record_delivery(&mut self, saved: &Saved, target: &str) {
+        let history = if saved.board == self.board {
+            &mut self.history
+        } else {
+            &mut self
+                .boards
+                .get_mut(&saved.board)
+                .expect("previous board")
+                .history
+        }
+        .entry(target.to_owned())
+        .or_default();
+        if history.last().map(|entry| &entry.saved) != Some(saved) {
+            if history.len() == HISTORY_LIMIT {
+                history.remove(0);
+            }
+            self.seq += 1;
+            history.push(Rc::new(HistoryEntry { id: self.seq, saved: saved.clone() }));
+        }
+    }
+
+    fn dispatch_calls(&mut self, epoch: Option<&str>) -> Vec<Call> {
+        let Some(approved) = self.approved.take() else {
+            return Vec::new();
+        };
+        let ledger = self.submitted.as_ref().expect("approved draft").borrow();
+        let saved = &ledger.draft;
+        let text = numbered(&saved.text);
+        let mut calls = Vec::with_capacity(approved.targets.len());
+        for index in approved.targets {
+            let target = &ledger.targets[index].0;
+            let submission = epoch.map(|_| submission_id());
+            let staged = saved
+                .tokens
+                .iter()
+                .map(|token| {
+                    let id = format!("men_{}", unique_tail());
+                    (id, token.clone())
+                })
+                .collect::<Vec<_>>();
+            let mut params = prompt_params(
+                target,
+                &text,
+                &staged,
+                &self.viewer,
+                epoch,
+                submission.as_deref(),
+                &approved.created_at,
+            );
+            params["board"] = json!(saved.board.1);
+            if !staged.is_empty() {
+                self.holds.push(Hold {
+                    board: saved.board.clone(),
+                    terminal: target.clone(),
+                    tokens: staged,
+                });
+            }
+            self.prompt_calls += 1;
+            self.inflight.push(Inflight {
+                submission: submission.clone(),
+                target: index,
+                params: params.clone(),
+            });
+            calls.push(Call {
+                kind: CallKind::Prompt { submission },
+                method: "agent.prompt",
+                params,
+                timeout: PROMPT_TIMEOUT,
+            });
+        }
+        calls
+    }
+
+    fn land_epoch(&mut self, result: Result<Value, Fault>) -> Vec<Call> {
+        match result {
+            Ok(value) => {
+                let epoch = value.get("promptEpoch").and_then(Value::as_str).unwrap_or("");
+                if epoch.is_empty() || epoch.chars().count() > 80 {
+                    self.fail_before_dispatch(
+                        "Update easl before sending prompts safely (agent.prompt was not sent).",
+                    );
+                    return Vec::new();
+                }
+                self.dispatch_calls(Some(epoch))
+            }
+            Err(Fault::Refused { code, message }) if missing_epoch(&code, &message) => {
+                self.dispatch_calls(None)
+            }
+            Err(Fault::Unsent) => {
+                self.fail_before_dispatch("Not connected. The prompt was not sent.");
+                Vec::new()
+            }
+            Err(Fault::Lost) | Err(Fault::Refused { .. }) => {
+                self.fail_before_dispatch(
+                    "Could not confirm safe prompt delivery (agent.prompt was not sent).",
+                );
+                Vec::new()
+            }
+        }
+    }
+
+    fn land_prompt(&mut self, submission: Option<String>, result: Result<Value, Fault>) -> Option<Call> {
+        let index = self.inflight_index(submission.as_deref())?;
+        let handle = Rc::clone(self.submitted.as_ref().expect("in-flight ledger"));
+        let mut ledger = handle.borrow_mut();
+        let target = self.inflight[index].target;
+        match result {
+            Ok(value) => return self.settle_value(&mut ledger, index, &value, false),
+            Err(Fault::Unsent) => self.refuse(&mut ledger, index, "not sent".into()),
+            Err(Fault::Lost) => {
+                if self.inflight[index].submission.is_some() {
+                    return self.check_target(&mut ledger, index);
+                }
+                ledger.targets[target].1 = TargetState::LegacyLost;
+            }
+            Err(Fault::Refused { code, message }) => {
+                let detail = if code == "invalid_params" && message.starts_with("unknown param board") {
+                    "Update the host to send prompts to an exact board and terminal. Nothing was sent.".into()
+                } else {
+                    format!("{code}: {message}")
+                };
+                self.refuse(&mut ledger, index, detail);
+            }
+        }
+        self.finish_batch(&mut ledger, false);
+        None
+    }
+
+    fn land_reconcile(&mut self, submission: &str, result: Result<Value, Fault>) -> Option<Call> {
+        let index = self.inflight_index(Some(submission))?;
+        let handle = Rc::clone(self.submitted.as_ref().expect("in-flight ledger"));
+        let mut ledger = handle.borrow_mut();
+        match result {
+            Ok(value) => self.settle_value(&mut ledger, index, &value, true),
+            Err(Fault::Lost | Fault::Unsent) => self.check_target(&mut ledger, index),
+            Err(Fault::Refused { .. }) => {
+                ledger.targets[self.inflight[index].target].1 = TargetState::Unknown;
+                self.finish_batch(&mut ledger, false);
+                None
+            }
+        }
+    }
+
+    fn check_target(&mut self, ledger: &mut Submission, index: usize) -> Option<Call> {
+        ledger.targets[self.inflight[index].target].1 = TargetState::Checking;
+        self.checking_phase(ledger);
+        self.reconcile_call(index)
+    }
+
+    fn refuse(&mut self, ledger: &mut Submission, index: usize, detail: String) {
+        let attempt = &self.inflight[index];
+        let (terminal, state) = &mut ledger.targets[attempt.target];
+        *state = TargetState::Refused { detail };
+        if let Some(staged) = attempt.params["staged"].as_array() {
+            self.holds.retain_mut(|hold| {
+                if *terminal == hold.terminal {
+                    hold.tokens.retain(|(id, _)| {
+                        !staged.iter().any(|item| item["id"].as_str() == Some(id))
+                    });
+                }
+                !hold.tokens.is_empty()
+            });
+        }
+    }
+
+    fn settle_value(&mut self, ledger: &mut Submission, index: usize, value: &Value, reconcile: bool) -> Option<Call> {
+        let attempt = &self.inflight[index];
+        let (terminal, state) = &mut ledger.targets[attempt.target];
+        let delivery = value.get("delivery").and_then(Value::as_str);
+        match delivery {
+            Some(delivery @ ("typed" | "message")) => {
+                let receipt = value.get("message").and_then(Value::as_str)
+                    .filter(|message| !message.is_empty())
+                    .or(attempt.submission.as_deref())
+                    .unwrap_or(delivery)
+                    .to_owned();
+                *state = TargetState::Delivered { receipt, legacy: attempt.submission.is_none() };
+                self.executions += 1;
+                self.record_delivery(&ledger.draft, terminal);
+            }
+            Some("not-delivered") => {
+                let detail = value.pointer("/error/message").and_then(Value::as_str)
+                    .unwrap_or("The host confirmed this prompt was not delivered.")
+                    .to_owned();
+                self.refuse(ledger, index, detail);
+            }
+            Some("pending") if reconcile => return self.check_target(ledger, index),
+            Some("unknown") => *state = TargetState::Unknown,
+            _ if !reconcile && attempt.submission.is_some() => return self.check_target(ledger, index),
+            _ => *state = TargetState::Unknown,
+        }
+        self.finish_batch(ledger, false);
+        None
+    }
+
+    fn reconcile_call(&self, index: usize) -> Option<Call> {
+        let inflight = self.inflight.get(index)?;
+        let submission = inflight.submission.clone()?;
+        let mut params = inflight.params.clone();
+        params["reconcile"] = json!(true);
+        Some(Call {
+            kind: CallKind::Reconcile { submission },
+            method: "agent.prompt",
+            params,
+            timeout: PROMPT_TIMEOUT,
+        })
+    }
+
+    fn inflight_index(&self, submission: Option<&str>) -> Option<usize> {
+        self.inflight.iter().position(|attempt| attempt.submission.as_deref() == submission)
+    }
+
+    fn checking_phase(&mut self, ledger: &Submission) {
+        let detail = failures(&ledger.targets);
+        let phase = if detail.is_empty() {
+            if self.inflight.iter().any(|attempt| matches!(ledger.targets[attempt.target].1, TargetState::Checking)) {
+                Phase::Checking
+            } else {
+                Phase::Sending
+            }
+        } else {
+            Phase::NotDelivered { detail: format!("{detail}. Still checking other targets.") }
+        };
+        self.report(ledger, phase, false);
+    }
+
+    fn finish_batch(&mut self, ledger: &mut Submission, parking: bool) {
+        self.inflight.retain(|attempt| {
+            let state = &ledger.targets[attempt.target].1;
+            matches!(state, TargetState::Pending) || needs_reconcile(attempt, state)
+        });
+        if !parking && self.inflight.iter().any(|attempt| {
+            matches!(ledger.targets[attempt.target].1, TargetState::Pending | TargetState::Checking)
+        }) {
+            self.checking_phase(ledger);
+            return;
+        }
+        let refused = ledger.targets.iter().any(|(_, state)| matches!(state, TargetState::Refused { .. }));
+        let legacy_lost = ledger.targets.iter().any(|(_, state)| matches!(state, TargetState::LegacyLost));
+        let unknown = ledger.targets.iter().any(|(_, state)| matches!(state, TargetState::Checking | TargetState::Unknown));
+        let phase = if refused {
+            let detail = failures(&ledger.targets);
+            let suffix = if unknown || legacy_lost {
+                "Delivery unknown for other targets. Retry sends only to the refused targets."
+            } else {
+                "Retry sends only to those targets."
+            };
+            Phase::NotDelivered { detail: format!("{detail}. {suffix}") }
+        } else if legacy_lost {
+            Phase::Unconfirmed {
+                detail: "Unsupported host: delivery unknown. Resending may run the prompt twice.".into(),
+            }
+        } else if unknown {
+            let waiting = parking && self.inflight.iter().any(|attempt| {
+                matches!(ledger.targets[attempt.target].1, TargetState::Checking)
+            });
+            let detail = if waiting || self.parked.iter().any(|parked| {
+                Rc::ptr_eq(&parked.submitted, self.submitted.as_ref().expect("in-flight ledger"))
+            }) {
+                "Waiting for a connection to check delivery. Ctrl+R / Cmd+R: Reconnect"
+            } else {
+                "Delivery unknown. Not safe to resend."
+            };
+            Phase::Unconfirmed { detail: detail.into() }
+        } else {
+            let receipt = ledger.targets.iter().filter_map(|(_, state)| match state {
+                TargetState::Delivered { receipt, .. } => Some(receipt.as_str()),
+                _ => None,
+            }).collect::<Vec<_>>().join(", ");
+            let legacy = ledger.targets.iter().all(|(_, state)| matches!(state, TargetState::Delivered { legacy: true, .. }));
+            Phase::Delivered { receipt, legacy }
+        };
+        self.report(ledger, phase, refused);
+        if !ledger.restored && (refused || legacy_lost) {
+            ledger.restored = true;
+            self.restore(Restoring { saved: ledger.draft.clone(), batch: Some(ledger.id) });
+        }
+        if self.inflight.is_empty() {
+            self.submitted = None;
+        }
+    }
+
+    fn report(&mut self, ledger: &Submission, phase: Phase, retry: bool) {
+        if self.status.get(&ledger.draft.board).is_some_and(|status| status.lineage > ledger.id) {
+            return;
+        }
+        self.status.insert(ledger.draft.board.clone(), Status {
+            lineage: ledger.id,
+            phase,
+            retry: retry.then(|| Rc::clone(self.submitted.as_ref().expect("retry ledger"))),
+            dismissed: false,
+        });
+    }
+
+    fn fail_before_dispatch(&mut self, detail: &str) {
+        let approved = self.approved.take().expect("approved targets");
+        let handle = Rc::clone(self.submitted.as_ref().expect("approved ledger"));
+        let mut ledger = handle.borrow_mut();
+        for target in approved.targets {
+            ledger.targets[target].1 = TargetState::Refused { detail: detail.into() };
+        }
+        self.report(&ledger, Phase::NotDelivered { detail: detail.into() }, true);
+        ledger.restored = true;
+        self.restore(Restoring { saved: ledger.draft.clone(), batch: Some(ledger.id) });
+        self.submitted = None;
+    }
+
+    fn restore(&mut self, restoring: Restoring) {
+        if restoring.saved.board != self.board {
+            self.boards.entry(restoring.saved.board.clone()).or_default().draft.prepend(restoring);
+        } else if self.recall.is_some() || !self.waiting.is_empty() || !self.composition.is_empty() {
+            // Receipts belong to whichever draft survives recall or the pending edit.
+            self.deferred.push(restoring);
+        } else {
+            let can_replace_chip = restoring.can_replace_chip();
+            if self.apply_restorations([restoring], can_replace_chip).field_changed {
+                self.sync_picker();
+            }
+        }
+    }
+
+    fn attachment_changed(&mut self) {
+        let warning = "The terminal changed. Text may already be present. Nothing was replayed.";
+        self.notice = Some(warning.into());
+    }
+
+    fn remember_targets(&mut self) {
+        for id in &self.targets {
+            if self.items.iter().any(|item| item.id == *id && item.agent) {
+                self.last_agent = Some(id.clone());
+            }
+            if self.items.iter().any(|item| item.id == *id && item.terminal) {
+                self.last_terminal = Some(id.clone());
+            }
+        }
+    }
+
+    fn stash(&mut self) {
+        self.composition.unmark();
+        self.edit_draft(Waiting::cancel);
+        self.settle_edit();
+        if self.recall.is_some() {
+            self.restore_live();
+        }
+        let draft = self.take_draft();
+        self.boards.insert(
+            self.board.clone(),
+            BoardMemory {
+                draft,
+                targets: std::mem::take(&mut self.targets),
+                targets_chosen: self.targets_chosen,
+                targets_edited_at: self.targets_edited_at,
+                history: std::mem::take(&mut self.history),
+                last_agent: self.last_agent.take(),
+                last_terminal: self.last_terminal.take(),
+            },
+        );
+    }
+
+    fn load(&mut self) {
+        if let Some(memory) = self.boards.remove(&self.board) {
+            self.put_draft(memory.draft);
+            self.targets = memory.targets;
+            self.targets_chosen = memory.targets_chosen;
+            self.targets_edited_at = memory.targets_edited_at;
+            self.history = memory.history;
+            self.last_agent = memory.last_agent;
+            self.last_terminal = memory.last_terminal;
+        } else {
+            self.put_draft(Draft::default());
+            self.targets.clear();
+            self.targets_chosen = false;
+            self.targets_edited_at = 0;
+            self.history.clear();
+            self.last_agent = None;
+            self.last_terminal = None;
+        }
+        self.recall = None;
+        self.live = None;
+        self.dismiss_picker();
+        self.paste_picker = None;
+    }
+
+    pub(super) fn viewer(&self) -> &str {
+        &self.viewer
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_clock(&mut self, clock: i64) {
+        self.clock = Some(clock);
+    }
+
+    fn now(&self) -> i64 {
+        self.clock.unwrap_or_else(unix_now)
+    }
+
+    fn park(&mut self, ticket: u64, host: Link, generation: u64) {
+        if ticket != self.ticket || self.inflight.is_empty() {
+            return;
+        }
+        let submitted = Rc::clone(self.submitted.as_ref().expect("parked ledger"));
+        self.finish_batch(&mut submitted.borrow_mut(), true);
+        if self.inflight.is_empty() {
+            return;
+        }
+        self.parked.push(Resume {
+            host,
+            generation,
+            inflight: std::mem::take(&mut self.inflight),
+            submitted: self.submitted.take().expect("parked draft"),
+        });
+    }
+
+    pub(super) fn checking(&self, host: &Link) -> bool {
+        self.parked.iter().any(|batch| batch.host == *host)
+    }
+
+    pub(super) fn take_resume(&mut self, host: &Link, generation: u64) -> Option<(u64, Vec<Call>)> {
+        if self.approved.is_some() || !self.inflight.is_empty() {
+            return None;
+        }
+        let index = self
+            .parked
+            .iter()
+            .position(|batch| batch.host == *host && batch.generation != generation)?;
+        let batch = self.parked.remove(index);
+        self.inflight = batch.inflight;
+        let mut ledger = batch.submitted.borrow_mut();
+        for attempt in &self.inflight {
+            ledger.targets[attempt.target].1 = TargetState::Checking;
+        }
+        self.checking_phase(&ledger);
+        drop(ledger);
+        self.submitted = Some(batch.submitted);
+        self.ticket += 1;
+        let calls = self
+            .inflight
+            .iter()
+            .enumerate()
+            .filter_map(|(index, _)| self.reconcile_call(index))
+            .collect();
+        Some((self.ticket, calls))
+    }
+
+    /// `composer.submitted` drops the hold. `composer.returned` puts those chips back.
+    pub(super) fn apply_receipt(
+        &mut self,
+        event: &str,
+        viewer: &str,
+        terminal: &str,
+        ids: &[String],
+    ) -> bool {
+        if viewer != self.viewer || !matches!(event, "composer.returned" | "composer.submitted") {
+            return false;
+        }
+        let ids: HashSet<_> = ids.iter().collect();
+        let mut applied = false;
+        let mut returned = Vec::<(BoardScope, Vec<Staged>)>::new();
+        self.holds.retain_mut(|hold| {
+            if hold.terminal == terminal {
+                for (_, token) in hold.tokens.extract_if(.., |(wire, _)| ids.contains(wire)) {
+                    applied = true;
+                    if event == "composer.returned" {
+                        if let Some((_, tokens)) = returned.iter_mut().find(|(board, _)| *board == hold.board) {
+                            tokens.push(token);
+                        } else {
+                            returned.push((hold.board.clone(), vec![token]));
+                        }
+                    }
+                }
+            }
+            !hold.tokens.is_empty()
+        });
+        for (board, tokens) in returned {
+            self.restore(Restoring { saved: Saved { text: String::new(), tokens, board }, batch: None });
+        }
+        applied
+    }
+
+    fn drop_gone(&mut self, scene: &Scene) {
+        let present = |id: &str| {
+            scene.on_board().any(|object| {
+                !object.archived() && object.kind == Kind::Terminal && object.id == id
+            })
+        };
+        if self.targets.iter().any(|id| !present(id)) {
+            self.targets.retain(|id| present(id));
+            self.attachment_changed();
+        }
+    }
+
+    fn fresh(&mut self) -> u64 {
+        self.seq += 1;
+        self.seq
+    }
+
+    fn step_picker(&mut self, previous: bool) {
+        let count = self.matches.len().min(PICKER_ROWS);
+        if count == 0 {
+            return;
+        }
+        let row = if previous {
+            (self.cursor + count - 1) % count
+        } else {
+            (self.cursor + 1) % count
+        };
+        self.point_picker_at(row);
+    }
+
+    fn point_picker_at(&mut self, row: usize) {
+        self.cursor = row;
+        self.paste_picker = None;
+    }
+
+    fn step_menu(&mut self, previous: bool) {
+        let count = self.items.iter().filter(|item| item.terminal).count();
+        if count == 0 {
+            return;
+        }
+        self.menu_cursor = if previous {
+            (self.menu_cursor + count - 1) % count
+        } else {
+            (self.menu_cursor + 1) % count
+        };
+    }
+
+    fn menu_id(&self) -> Option<&str> {
+        self.items
+            .iter()
+            .filter(|item| item.terminal)
+            .nth(self.menu_cursor)
+            .map(|item| item.id.as_str())
+    }
+
+    fn refilter(&mut self) {
+        if self.picker_open() {
+            self.sync_picker_or(Picker::Closed);
+        }
+    }
+}
+
+
+
+fn choose_targets(
+    items: &[Item],
+    selected: Option<&str>,
+    last_agent: Option<&str>,
+    last_terminal: Option<&str>,
+) -> Vec<String> {
+    let terminals: Vec<&Item> = items.iter().filter(|item| item.terminal).collect();
+    if terminals.is_empty() {
+        return Vec::new();
+    }
+    if let Some(id) = selected {
+        if terminals.iter().any(|item| item.id == id) {
+            return vec![id.to_owned()];
+        }
+    }
+    if let Some(id) = last_agent {
+        if terminals.iter().any(|item| item.id == id && item.agent) {
+            return vec![id.to_owned()];
+        }
+    }
+    let agents: Vec<_> = terminals.iter().filter(|item| item.agent).collect();
+    if agents.len() == 1 {
+        return vec![agents[0].id.clone()];
+    }
+    if let Some(id) = last_terminal {
+        if terminals.iter().any(|item| item.id == id) {
+            return vec![id.to_owned()];
+        }
+    }
+    if terminals.len() == 1 {
+        return vec![terminals[0].id.clone()];
+    }
+    Vec::new()
+}
+
+fn mention_query(text: &str, caret: usize) -> Option<(usize, &str)> {
+    let head = &text[..caret];
+    let at = head.rfind('@')?;
+    if at > 0 {
+        let before = head[..at].chars().next_back()?;
+        if !before.is_whitespace() && before != MARK {
+            return None;
+        }
+    }
+    let query = &head[at + 1..];
+    if query.chars().any(char::is_whitespace) || query.contains(MARK) {
+        return None;
+    }
+    Some((at, query))
+}
+
+fn mark_offset(text: &str, index: usize) -> Option<usize> {
+    text.char_indices()
+        .filter(|(_, ch)| *ch == MARK)
+        .nth(index)
+        .map(|(offset, _)| offset)
+}
+
+fn numbered(text: &str) -> String {
+    let mut number = 0;
+    let mut out = String::new();
+    for ch in text.chars() {
+        if ch == MARK {
+            number += 1;
+            out.push('[');
+            out.push_str(&number.to_string());
+            out.push(']');
+        } else {
+            out.push(ch);
+        }
+    }
+    out.trim().to_owned()
+}
+
+#[cfg(test)]
+fn mention_block(board: &str, root: &str, caller: Option<&String>, tokens: &[Staged]) -> String {
+    if tokens.is_empty() {
+        return String::new();
+    }
+    let mut out = vec![format!(
+        "<canvas-mentions board=\"{}\" root=\"{}\">",
+        attr(board),
+        attr(root)
+    )];
+    let mut any_terminal = false;
+    let mut any_other = false;
+    for (index, token) in tokens.iter().enumerate() {
+        let yours = if token.terminal && caller.is_some_and(|id| id == &token.object) {
+            " (your terminal)"
+        } else {
+            ""
+        };
+        let title = if token.title.is_empty() {
+            String::new()
+        } else {
+            format!(" \"{}\"", attr(&token.title))
+        };
+        out.push(format!(
+            "[{}] {} {}{title}{yours}",
+            index + 1,
+            token.kind,
+            token.object
+        ));
+        if !token.excerpt.is_empty() {
+            out.push(format!("    {}", token.excerpt));
+        }
+        any_terminal |= token.terminal;
+        any_other |= !token.terminal;
+    }
+    if any_other {
+        out.push(
+            "Read more with the easl SDK or CLI: easl get <id> --as graph; look with easl render <id>"
+                .into(),
+        );
+    }
+    if any_terminal {
+        out.push(
+            "Read more of a terminal: easl agent.read --target <id> (--block -1: its last command's output, -2 the one before)"
+                .into(),
+        );
+    }
+    out.push("</canvas-mentions>".into());
+    out.join("\n")
+}
+
+fn prompt_params(
+    target: &str,
+    text: &str,
+    tokens: &[(String, Staged)],
+    viewer: &str,
+    epoch: Option<&str>,
+    submission: Option<&str>,
+    created_at: &str,
+) -> Value {
+    let mut params = json!({
+        "target": target,
+        "text": text,
+        "composer": true,
+    });
+    if let (Some(epoch), Some(submission)) = (epoch, submission) {
+        params["submission"] = json!({
+            "id": submission,
+            "epoch": epoch,
+            "createdAt": created_at,
+        });
+    }
+    if !tokens.is_empty() {
+        params["viewer"] = json!(viewer);
+        params["staged"] = Value::Array(tokens.iter().map(|(id, token)| token.wire(id)).collect());
+    }
+    params
+}
+
+fn missing_epoch(code: &str, message: &str) -> bool {
+    code == "invalid_params" && message == "unknown method agent.prompt_epoch"
+}
+
+fn needs_reconcile(attempt: &Inflight, state: &TargetState) -> bool {
+    attempt.submission.is_some() && matches!(state, TargetState::Checking | TargetState::Unknown)
+}
+
+fn failures(targets: &[(String, TargetState)]) -> String {
+    targets.iter().filter_map(|(target, state)| match state {
+        TargetState::Refused { detail } => Some(format!("{target}: {detail}")),
+        _ => None,
+    }).collect::<Vec<_>>().join("; ")
+}
+
+fn chip_range(text: &str, mut at: usize) -> Range<usize> {
+    let mut end = at + MARK.len_utf8();
+    if text[end..].starts_with(' ') {
+        end += 1;
+    } else if text[..at].ends_with(' ') {
+        at -= 1;
+    }
+    at..end
+}
+
+#[cfg(test)]
+fn attr(value: &str) -> String {
+    value
+        .chars()
+        .map(|ch| match ch {
+            '"' => '\'',
+            '\n' | '\r' => ' ',
+            other => other,
+        })
+        .collect()
+}
+
+fn window_id() -> String {
+    format!("vw_{}", unique_tail())
+}
+
+fn submission_id() -> String {
+    format!("sub_{}", unique_tail())
+}
+
+fn unique_tail() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::BuildHasher;
+    use std::sync::{
+        LazyLock,
+        atomic::{AtomicU64, Ordering},
+    };
+    static NONCE: LazyLock<(u64, u64)> = LazyLock::new(|| {
+        let random = RandomState::new();
+        (random.hash_one(0u8), random.hash_one(1u8))
+    });
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let (a, b) = *NONCE;
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{a:016x}{b:016x}{n:016x}")
+}
+
+/// First 160 characters, newlines as spaces, without reading the rest of a long excerpt.
+fn excerpt_of(text: &str) -> String {
+    let mut out = String::new();
+    let mut count = 0;
+    let mut chars = text.chars();
+    while count < 160 {
+        let Some(ch) = chars.next() else {
+            return out;
+        };
+        out.push(if ch == '\n' { ' ' } else { ch });
+        count += 1;
+    }
+    if chars.next().is_some() {
+        out.pop();
+        out.push('…');
+    }
+    out
+}
+
+fn marks_in(text: &str) -> usize {
+    text.chars().filter(|ch| *ch == MARK).count()
+}
+
+fn scrub_marks(text: &str) -> Option<String> {
+    text.contains(MARK).then(|| text.replace(MARK, ""))
+}
+
+fn clip(text: &str, limit: usize) -> String {
+    let count = text.chars().count();
+    if count <= limit {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(limit.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn rfc3339(secs: i64) -> String {
+    let secs = secs.max(0) as u64;
+    let days = secs / 86_400;
+    let tod = secs % 86_400;
+    let (year, month, day) = civil(days);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        tod / 3600,
+        (tod % 3600) / 60,
+        tod % 60
+    )
+}
+
+fn civil(mut days: u64) -> (i32, u32, u32) {
+    let mut year = 1970i32;
+    loop {
+        let length = if leap(year) { 366 } else { 365 };
+        if days < length {
+            break;
+        }
+        days -= length;
+        year += 1;
+    }
+    let feb = if leap(year) { 29 } else { 28 };
+    let months = [31, feb, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let mut month = 0;
+    while month < 12 && days >= months[month] {
+        days -= months[month];
+        month += 1;
+    }
+    (year, (month + 1) as u32, (days + 1) as u32)
+}
+
+fn leap(year: i32) -> bool {
+    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn action_button(
+    label: &'static str,
+    cx: &Context<super::Viewer>,
+    on: impl Fn(&mut super::Viewer, &mut Context<super::Viewer>) + 'static,
+) -> Div {
+    div()
+        .flex_none()
+        .px_2()
+        .py(px(2.))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(rgb(HAIRLINE))
+        .text_size(px(11.))
+        .text_color(rgb(INK))
+        .cursor_pointer()
+        .child(label)
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |viewer, event: &gpui::MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                if event.click_count == 1 {
+                    on(viewer, cx);
+                }
+            }),
+        )
+}
+
+impl Drop for Composer {
+    fn drop(&mut self) {
+        crate::clipboard::abandon(self.session);
+    }
+}
+
+impl super::Viewer {
+    pub(super) fn focus_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.composer.focused()
+            || self.scene.is_none()
+            || self.drag.is_some()
+            || self.dialogs().into_iter().any(|open| open)
+        {
+            return;
+        }
+        if self.composer.session() == 0 {
+            self.composer.set_session(self.answering.stretch());
+        }
+        self.prior_input = self.capture_prior();
+        self.composer.open();
+        if let Some(scene) = &self.scene {
+            self.composer
+                .install_items(items(scene), self.selection.single());
+        }
+        self.keyboard.focus(window, cx);
+        self.terminals.blur();
+        self.browsers.blur();
+        self.answering.release();
+        self.space_down = false;
+        cx.notify();
+    }
+
+    pub(super) fn composer_key(
+        &mut self,
+        stroke: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let session = self.composer.session();
+        match self.composer.press(stroke) {
+            Pressed::Input => return,
+            Pressed::Closed => {
+                cx.stop_propagation();
+                self.restore_prior();
+            }
+            Pressed::Send(ticket, calls) => {
+                cx.stop_propagation();
+                self.pump_composer(ticket, calls, cx);
+            }
+            Pressed::Paste(id) => {
+                cx.stop_propagation();
+                self.paste_composer(session, id, window, cx);
+            }
+            Pressed::Copy(text) => {
+                cx.stop_propagation();
+                crate::clipboard::write(cx, text).detach();
+            }
+            Pressed::Cut(text, id) => {
+                cx.stop_propagation();
+                Self::cut(window, cx, text, move |viewer, back, _, _| {
+                    viewer.composer.session() == session
+                        && viewer.composer.finish_clipboard(|waiting, draft, keep| {
+                            waiting.came(draft, id, back.map(Insert::from_clipboard), keep)
+                        })
+                });
+            }
+            Pressed::Handled => cx.stop_propagation(),
+        }
+        window.notify_text_input_changed(&self.keyboard);
+        cx.notify();
+    }
+
+    pub(super) fn pump_composer(&mut self, ticket: u64, calls: Vec<Call>, cx: &mut Context<Self>) {
+        let Some(link) = self
+            .live
+            .as_ref()
+            .filter(|live| {
+                self.host.is_some()
+                    && (self.composer.approved.is_none()
+                        || (matches!(self.availability, super::Availability::Live)
+                            && self.composer.board.0.as_ref() == Some(live.link())))
+            })
+            .map(|live| live.link().clone())
+        else {
+            for call in calls {
+                self.composer
+                    .land(ticket, call.kind, Err(Fault::Unsent));
+            }
+            return;
+        };
+        let generation = self.link;
+        let (prompt, worker) = easl_desktop::spawn_prompt(link.clone());
+        cx.background_executor().spawn(worker).detach();
+        cx.spawn(async move |this, cx| {
+            let mut pending = std::collections::VecDeque::from(calls);
+            while let Some(call) = pending.pop_front() {
+                let reconcile = matches!(call.kind, CallKind::Reconcile { .. });
+                let Ok(current) = this.update(cx, |viewer, _| {
+                    viewer.link == generation && viewer.host.is_some()
+                }) else {
+                    return;
+                };
+                let result = if current {
+                    prompt
+                        .call(
+                            format!("composer-{}", composer_rpc()),
+                            call.method.to_owned(),
+                            call.params,
+                            call.timeout,
+                        )
+                        .await
+                } else {
+                    Err(TransportError::Unsent)
+                };
+                let (fault, dead) = match result {
+                    Ok(value) => (Ok(value), false),
+                    Err(TransportError::Server { code, message }) => {
+                        (Err(Fault::Refused { code, message }), false)
+                    }
+                    Err(TransportError::Unconfirmed) => (Err(Fault::Lost), true),
+                    Err(_) => (Err(Fault::Unsent), true),
+                };
+                let Ok(more) = this.update(cx, |viewer, cx| {
+                    let old = viewer.composer.phase().cloned();
+                    let more = viewer.composer.land(ticket, call.kind, fault);
+                    if dead {
+                        for unsent in pending.drain(..) {
+                            if !matches!(unsent.kind, CallKind::Reconcile { .. }) {
+                                viewer
+                                    .composer
+                                    .land(ticket, unsent.kind, Err(Fault::Unsent));
+                            }
+                        }
+                    }
+                    if old.as_ref() != viewer.composer.phase() {
+                        cx.notify();
+                    }
+                    more
+                }) else {
+                    return;
+                };
+                if dead {
+                    break;
+                }
+                if reconcile && !more.is_empty() {
+                    smol::Timer::after(Duration::from_millis(500)).await;
+                }
+                pending.extend(more);
+            }
+            let _ = this.update(cx, |viewer, cx| {
+                let old = viewer.composer.phase().cloned();
+                viewer.composer.park(ticket, link, generation);
+                viewer.resume_prompts(cx);
+                if old.as_ref() != viewer.composer.phase() {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn paste_composer(&self, session: u64, id: u64, window: &Window, cx: &mut Context<Self>) {
+        let pasted = crate::clipboard::text(cx, session, id);
+        cx.spawn_in(window, async move |this, cx| {
+            let pasted = pasted.await;
+            let _ = this.update(cx, |viewer, cx| {
+                if viewer.composer.session() == session && viewer.composer.paste_landed(id, pasted)
+                {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+}
+
+fn composer_rpc() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+#[cfg(test)]
+#[path = "composer_tests.rs"]
+mod tests;

@@ -135,6 +135,7 @@ actions! {
     NewNote => ("newNote", "New Note", "File", Some(binding("n", PRIMARY)));
     NewBrowser => ("newBrowserTile", "New Browser Tile…", "File", Some(binding("b", PRIMARY_SHIFT)));
     Close => ("performClose", "Close", "File", Some(binding("w", PRIMARY)));
+    WritePrompt => ("writePrompt", "Write Prompt", "Edit", Some(binding("i", PRIMARY)));
     Undo => ("undoCanvas", "Undo", "Edit", Some(binding("z", PRIMARY)));
     Redo => ("redoCanvas", "Redo", "Edit", Some(binding("z", PRIMARY_SHIFT)));
     Find => ("findInPage", "Find Tiles…", "Edit", Some(binding("f", PRIMARY)));

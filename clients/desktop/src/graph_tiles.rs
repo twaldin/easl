@@ -457,6 +457,7 @@ impl Viewer {
                 }
             }
         }
+        self.release_composer();
         cx.stop_propagation();
         cx.notify();
     }

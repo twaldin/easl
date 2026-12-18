@@ -17,6 +17,7 @@ use gpui::{
 };
 use std::{
     borrow::Cow,
+    collections::HashMap,
     ops::Range,
     sync::atomic::{self, AtomicU64},
 };
@@ -140,6 +141,10 @@ impl TextInput {
         Secret::new(text)
     }
 
+    pub fn into_text(self) -> String {
+        self.text
+    }
+
     pub fn insert_secret(&mut self, at: Option<Kept>, text: &str) -> bool {
         let range = at.map_or_else(|| self.selection(), |at| at.range);
         if self.text.len() - range.len() + text.len() > self.limit {
@@ -159,13 +164,12 @@ impl TextInput {
         self.text.len()
     }
 
-    #[cfg(test)]
+    /// Where the caret is, a byte offset on a character boundary.
     pub fn caret(&self) -> usize {
         self.caret
     }
 
     /// Selects `range`, with the caret at its end.
-    #[cfg(test)]
     pub fn select(&mut self, range: Range<usize>) {
         (self.anchor, self.caret) = (range.start, range.end);
         self.goal = None;
@@ -201,6 +205,25 @@ impl TextInput {
         }
     }
 
+    /// A background edit moves the selection and viewport with the text they were on.
+    pub fn replace_preserving_view(&mut self, range: Range<usize>, text: &str) {
+        let moved = |at: usize| {
+            if at < range.start {
+                at
+            } else {
+                range.start + text.len() + at.saturating_sub(range.end)
+            }
+        };
+        let [anchor, caret, top] = [moved(self.anchor), moved(self.caret), moved(self.top)];
+        self.text.replace_range(range, text);
+        self.anchor = joined(&self.text, anchor);
+        self.caret = joined(&self.text, caret);
+        if self.top != 0 {
+            self.top = whole_char(&self.text, top, true);
+        }
+        self.scroll();
+    }
+
     /// What the field takes of `paste` ([`Self::fit`]), and how much room it counts that for: a
     /// field of one line, its first line alone; a field of lines, all of the paste, which counts
     /// for more than its text if it was too long to read whole.
@@ -220,11 +243,8 @@ impl TextInput {
         snap_range(&self.text, &utf16_bytes(&self.text, range))
     }
 
-    /// Whether `other` has the same text, caret and selection, and keeps the same column for Up
-    /// and Down.
-    fn same(&self, other: &Self) -> bool {
-        (self.caret, self.anchor, self.goal) == (other.caret, other.anchor, other.goal)
-            && self.text == other.text
+    pub(crate) fn same_field(&self, other: &Self) -> bool {
+        (self.caret, self.anchor) == (other.caret, other.anchor) && self.text == other.text
     }
 
     /// The text changed from `at` on: what shows starts no later than its line, as the text before
@@ -437,6 +457,16 @@ impl TextInput {
 pub(crate) trait Paste {
     fn text(&self) -> &str;
 
+    /// Before filtering out characters that do not appear in `text`.
+    fn original_text(&self) -> Option<&str> {
+        None
+    }
+
+    /// Whether this replaces the selection without changing its text or metadata.
+    fn matches_selection(&self, taken: &str, selection: &str) -> bool {
+        taken == selection
+    }
+
     /// How much room it takes in a field: more than its text, for one too long to read whole.
     fn len(&self) -> usize {
         self.text().len()
@@ -454,6 +484,14 @@ impl Paste for String {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EditIntent {
+    UserEdit,
+    CaretErase,
+    ChipRemoval,
+    PickerReplace,
+}
+
 /// A field, with what its owner keeps in step with its text, as keys, typing, pastes and Cuts
 /// change it ([`Waiting`]).
 pub(crate) trait Doc: Clone {
@@ -463,8 +501,36 @@ pub(crate) trait Doc: Clone {
 
     fn input_mut(&mut self) -> &mut TextInput;
 
+    /// Drops characters from platform text; those characters must not appear in the result.
+    fn scrub_text(&self, _text: &str) -> Option<String> {
+        None
+    }
+
+    /// Whether replacing the whole field can skip earlier clipboard answers. Documents that
+    /// preserve metadata on an identical replacement may need those answers even then.
+    fn can_skip_before_replacement(&self) -> bool {
+        true
+    }
+
+    /// Document metadata that is visible separately from the field's text and selection.
+    fn same_visible_metadata(&self, _other: &Self) -> bool {
+        true
+    }
+
+    /// Limit the bytes a targeted edit may remove in the current document, including on replay.
+    fn constrain_removal(
+        &self,
+        _intent: EditIntent,
+        _first: &mut Range<usize>,
+        _rest: &mut [Range<usize>],
+    ) {}
+
     /// `range` of the text went.
     fn removed(&mut self, _range: Range<usize>) {}
+
+    fn removed_with_intent(&mut self, range: Range<usize>, _intent: EditIntent) {
+        self.removed(range);
+    }
 
     /// `len` bytes went into the text at `at`: what `paste` brought, or else typed.
     fn inserted(&mut self, _at: usize, _len: usize, _paste: Option<&Self::Paste>) {}
@@ -532,13 +598,13 @@ struct Log<D: Doc> {
     /// The field as it was before every step that it keeps.
     base: D,
     /// The tag of each byte of `base`'s text: see [`Self::tags`].
-    base_tags: Vec<u64>,
+    base_tags: Tags,
     steps: Vec<Step<D::Paste>>,
     /// The tag of each byte of the field's text as it shows now, which tells where it came from: a
     /// byte of the base's text, or one that a step brought, by its number, `seq`, and where in
     /// what it brought, each in 32 bits. Typing over a place that the platform names, and a taken
     /// Cut, go by tags, as places move when the steps before them come out otherwise.
-    tags: Vec<u64>,
+    tags: Tags,
     /// How many bytes what waits may bring back, which the field shows room for: what a paste that
     /// waits replaces, and the text of a Cut that waits.
     reserved: usize,
@@ -557,6 +623,7 @@ struct Log<D: Doc> {
 struct Step<P> {
     seq: u64,
     op: Op<P>,
+    intent: EditIntent,
     /// Whether what it goes over is all of the text, however what waits before it comes out, as
     /// what the clipboard has answered so far tells.
     whole: bool,
@@ -590,7 +657,7 @@ enum Op<P> {
     /// clipboard took it, once it says.
     Cut {
         id: u64,
-        took: Vec<u64>,
+        took: Tags,
         taken: Option<bool>,
     },
 }
@@ -703,6 +770,64 @@ fn whole([anchor, caret]: [Pin; 2]) -> bool {
     (anchor.start && caret.end) || (anchor.end && caret.start)
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Tags {
+    bytes: Vec<u64>,
+    // An unchanged replacement keeps the byte's identity. Its source offset is a fallback
+    // for anchors if replay turns the same step into a real replacement, or vice versa.
+    sources: Vec<(u64, u64)>,
+}
+
+impl Tags {
+    fn capture(&mut self, live: &Self, range: Range<usize>, place: Option<Place>) {
+        self.bytes.extend_from_slice(&live.bytes[range]);
+        self.bytes.sort_unstable();
+        self.sources.extend(live.sources.iter().copied().filter(|(id, _)| {
+            self.bytes.binary_search(id).is_ok()
+                || place.is_some_and(|at| at.after == Some(*id) || at.before == Some(*id))
+        }));
+        self.sources.sort_unstable();
+        self.sources.dedup();
+    }
+
+    fn locate(&self, id: u64, find: impl Fn(u64) -> Option<usize>) -> Option<usize> {
+        find(id).or_else(|| {
+            let end = self.sources.partition_point(|&(byte, _)| byte <= id);
+            self.sources[..end].iter().rev().take_while(|&&(byte, _)| byte == id)
+                .find_map(|&(_, source)| find(source))
+        })
+    }
+
+    fn position(&self, id: u64) -> Option<usize> {
+        let id = self.sources.iter().find(|&&(_, source)| source == id)
+            .map_or(id, |&(byte, _)| byte);
+        self.bytes.iter().position(|&byte| byte == id)
+    }
+
+    fn runs(&self, of: &Self) -> Vec<Range<usize>> {
+        if of.bytes.is_empty() {
+            return Vec::new();
+        }
+        if self.sources.is_empty() && of.sources.is_empty() {
+            return runs(self.bytes.iter().enumerate()
+                .filter(|(_, tag)| of.bytes.binary_search(tag).is_ok()).map(|(index, _)| index));
+        }
+        let mut positions = HashMap::with_capacity(self.bytes.len() + self.sources.len());
+        positions.extend(self.bytes.iter().copied().zip(0..));
+        for &(byte, source) in &self.sources {
+            if let Some(&at) = positions.get(&byte) {
+                positions.insert(source, at);
+            }
+        }
+        let mut indices: Vec<_> = of.bytes.iter()
+            .filter_map(|&id| of.locate(id, |tag| positions.get(&tag).copied()))
+            .collect();
+        indices.sort_unstable();
+        indices.dedup();
+        runs(indices)
+    }
+}
+
 /// A place in the text, by the tags of the bytes on either side of it ([`Log::tags`]): after the
 /// one before it, if that is still there, else before the one after it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -721,15 +846,15 @@ impl Place {
     }
 
     /// Where it is among `tags`: None if both bytes went.
-    fn locate(&self, tags: &[u64]) -> Option<usize> {
-        let find = |tag| tags.iter().position(|&other| other == tag);
+    fn locate(&self, tags: &Tags, captured: &Tags) -> Option<usize> {
+        let find = |tag| captured.locate(tag, |id| tags.position(id));
         self.after
             .and_then(find)
             .map(|index| index + 1)
             .or_else(|| self.before.and_then(find))
             .or(match (self.after, self.before) {
                 (None, _) => Some(0),
-                (_, None) => Some(tags.len()),
+                (_, None) => Some(tags.bytes.len()),
                 _ => None,
             })
     }
@@ -741,28 +866,26 @@ impl Place {
 /// where they were: never over a byte that they did not cover.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Span {
-    tags: Vec<u64>,
+    tags: Tags,
     at: Place,
 }
 
 impl Span {
     /// `range` of the bytes tagged `tags`.
-    fn of(tags: &[u64], range: &Range<usize>) -> Self {
-        let mut covered = tags[range.clone()].to_vec();
-        covered.sort_unstable();
-        Self {
-            tags: covered,
-            at: Place::around(tags, range),
-        }
+    fn of(tags: &Tags, range: &Range<usize>) -> Self {
+        let at = Place::around(&tags.bytes, range);
+        let mut covered = Tags::default();
+        covered.capture(tags, range.clone(), Some(at));
+        Self { tags: covered, at }
     }
 
     /// Where it is among `tags`, the tags of `input`'s text: the first run of its bytes that are
     /// left, and the runs after it; or else, if none are, where they were, at the caret should
     /// the bytes on either side of them have gone too, and out of the inside of a `\r\n`.
-    fn runs(&self, tags: &[u64], input: &TextInput) -> (Range<usize>, Vec<Range<usize>>) {
-        let mut runs = runs(tags, &self.tags);
+    fn runs(&self, tags: &Tags, input: &TextInput) -> (Range<usize>, Vec<Range<usize>>) {
+        let mut runs = tags.runs(&self.tags);
         if runs.is_empty() {
-            let at = snap(&input.text, self.at.locate(tags).unwrap_or(input.caret));
+            let at = snap(&input.text, self.at.locate(tags, &self.tags).unwrap_or(input.caret));
             return (at..at, runs);
         }
         let first = runs.remove(0);
@@ -772,7 +895,7 @@ impl Span {
     /// What of `input`'s text, whose bytes are tagged `tags`, it is: from the first of its bytes
     /// that are left through the last, or else where they were ([`Self::runs`]), out of the
     /// inside of a `\r\n`.
-    fn range(&self, tags: &[u64], input: &TextInput) -> Range<usize> {
+    fn range(&self, tags: &Tags, input: &TextInput) -> Range<usize> {
         let (first, rest) = self.runs(tags, input);
         let end = rest.last().map_or(first.end, |last| last.end);
         snap_range(&input.text, &(first.start..end))
@@ -781,27 +904,23 @@ impl Span {
     /// It, widened over `range` of `input`'s text, whose bytes are tagged `tags`, as an input
     /// method widens what it composes over more of the field: the bytes of `range` on either
     /// side of what it is now ([`Self::range`]) are its own too, and it is where all of it is.
-    fn widened(mut self, tags: &[u64], range: &Range<usize>, input: &TextInput) -> Self {
+    fn widened(mut self, tags: &Tags, range: &Range<usize>, input: &TextInput) -> Self {
         let now = self.range(tags, input);
         if now.start <= range.start && range.end <= now.end {
             return self;
         }
         let [start, end] = [now.start, now.end].map(|at| at.clamp(range.start, range.end));
-        self.tags.extend(&tags[range.start..start]);
-        self.tags.extend(&tags[end..range.end]);
-        self.tags.sort_unstable();
-        self.at = Place::around(tags, &(range.start.min(now.start)..range.end.max(now.end)));
+        self.at = Place::around(&tags.bytes, &(range.start.min(now.start)..range.end.max(now.end)));
+        self.tags.capture(tags, range.start..start, Some(self.at));
+        self.tags.capture(tags, end..range.end, None);
         self
     }
 }
 
-/// The runs of the bytes among `tags` that are tagged one of `of`, which is sorted, in order.
-fn runs(tags: &[u64], of: &[u64]) -> Vec<Range<usize>> {
+/// The contiguous runs of sorted, distinct byte positions.
+fn runs(positions: impl IntoIterator<Item = usize>) -> Vec<Range<usize>> {
     let mut runs: Vec<Range<usize>> = Vec::new();
-    for (index, tag) in tags.iter().enumerate() {
-        if of.binary_search(tag).is_err() {
-            continue;
-        }
+    for index in positions {
         match runs.last_mut() {
             Some(run) if run.end == index => run.end += 1,
             _ => runs.push(index..index + 1),
@@ -812,6 +931,7 @@ fn runs(tags: &[u64], of: &[u64]) -> Vec<Range<usize>> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Places {
+    Fixed(u64, Span),
     Tagged(u64, Span),
     Split(Range<usize>, Vec<Range<usize>>),
 }
@@ -830,7 +950,6 @@ pub(crate) struct Kept {
 
 impl Kept {
     /// `range`, by its bytes as the field shows them now.
-    #[cfg(test)]
     pub fn new(range: Range<usize>) -> Self {
         Self {
             range,
@@ -841,19 +960,27 @@ impl Kept {
 
 /// What a step did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Did {
+pub(crate) enum Did {
     /// It changed the text.
     Changed,
+    /// Same bytes and metadata; only the selection moved.
+    Selected,
     /// It left the text as it was.
     Kept,
-    /// It would take the field past what it holds: it did nothing.
+    /// It would take the field past what it holds.
     Full,
+}
+
+impl Did {
+    pub fn redraw(self) -> bool {
+        matches!(self, Self::Changed | Self::Selected)
+    }
 }
 
 /// A field that steps go through: with the tag of each byte of its text while something waits.
 struct Field<'a, D: Doc> {
     doc: &'a mut D,
-    tags: Option<&'a mut Vec<u64>>,
+    tags: Option<&'a mut Tags>,
     /// See [`Log::reserved`].
     reserved: usize,
     /// What came to nothing in it.
@@ -861,28 +988,53 @@ struct Field<'a, D: Doc> {
 }
 
 impl<D: Doc> Field<'_, D> {
-    /// Replaces `range` with `text`, which `paste` brought, if any, else step `seq`: the caret
-    /// goes after it, and nothing is selected.
-    fn splice(&mut self, range: Range<usize>, text: &str, seq: u64, paste: Option<&D::Paste>) {
+    /// Replaces `range` with `text` from `source`, brought by `paste` if any: the caret goes
+    /// after it, and nothing is selected.
+    fn splice(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        source: &str,
+        seq: u64,
+        paste: Option<&D::Paste>,
+        intent: EditIntent,
+    ) {
         let at = range.start;
         if !range.is_empty() {
             self.doc.input_mut().text.replace_range(range.clone(), "");
-            self.doc.removed(range.clone());
+            self.doc.removed_with_intent(range.clone(), intent);
         }
         if !text.is_empty() {
             self.doc.input_mut().text.insert_str(at, text);
             self.doc.inserted(at, text.len(), paste);
         }
         if let Some(tags) = self.tags.as_deref_mut() {
-            tags.splice(
-                range,
-                (0..text.len() as u64).map(|offset| seq << 32 | offset),
-            );
+            let offsets = source_offsets(text, source);
+            tags.bytes.splice(range, offsets.map(|offset| byte_tag(seq, offset)));
         }
         let input = self.doc.input_mut();
-        input.caret = at + text.len();
-        input.anchor = input.caret;
+        (input.caret, input.anchor) = (at + text.len(), at + text.len());
         input.edited(at);
+    }
+
+    fn unchanged(&mut self, at: usize, text: &str, source: &str, seq: u64, exact_source: bool) -> Did {
+        if let Some(tags) = self.tags.as_deref_mut() {
+            let offsets = source_offsets(text, source);
+            tags.sources.extend(offsets.enumerate().map(|(index, offset)| {
+                let index = if exact_source { offset } else { index };
+                (tags.bytes[at + index], byte_tag(seq, offset))
+            }));
+        }
+        let input = self.doc.input_mut();
+        let len = if exact_source { source.len() } else { text.len() };
+        let caret = joined(&input.text, at + len);
+        if (input.caret, input.anchor) != (caret, caret) {
+            input.select(caret..caret);
+            input.scroll();
+            Did::Selected
+        } else {
+            Did::Kept
+        }
     }
 
     /// Whether `more` bytes fit in place of `less`, with the room that what waits keeps: over all
@@ -899,22 +1051,22 @@ impl<D: Doc> Field<'_, D> {
 
     /// Erases the bytes tagged `took`, sorted: what a Cut took, which earlier steps that came out
     /// otherwise than the field showed may have parted. Returns how many bytes it erased.
-    fn take(&mut self, took: &[u64], seq: u64) -> usize {
+    fn take(&mut self, took: &Tags, seq: u64, intent: EditIntent) -> usize {
         let Some(tags) = self.tags.as_deref() else {
             return 0;
         };
         let mut erased = 0;
         // From the last, so that the caret ends where the first was.
-        for run in runs(tags, took).into_iter().rev() {
+        for run in tags.runs(took).into_iter().rev() {
             erased += run.len();
-            self.splice(run, "", seq, None);
+            self.splice(run, "", "", seq, None, intent);
         }
         erased
     }
 
     /// Does step `seq`, `op`, over what is selected, which is all of the text however what waits
     /// comes out if `whole`.
-    fn step(&mut self, seq: u64, op: &Op<D::Paste>, whole: bool) -> Did {
+    fn step(&mut self, seq: u64, op: &Op<D::Paste>, whole: bool, intent: EditIntent) -> Did {
         let selection = self.doc.input().selection();
         let changed = |changed: bool| if changed { Did::Changed } else { Did::Kept };
         match op {
@@ -931,14 +1083,15 @@ impl<D: Doc> Field<'_, D> {
                 if range.is_empty() {
                     return Did::Kept;
                 }
-                self.splice(range, "", seq, None);
+                let intent = if selection.is_empty() { EditIntent::CaretErase } else { intent };
+                self.splice(range, "", "", seq, None, intent);
                 Did::Changed
             }
             Op::Type { at, text } => {
                 // Over bytes that the platform names, only those go, whatever is selected: those
                 // of them that are left, which earlier steps that came out otherwise than the
                 // field showed may have parted, with `text` in place of the first ([`Span`]).
-                let (range, rest) = match at {
+                let (mut range, mut rest) = match at {
                     None => (selection, Vec::new()),
                     Some(At::Bytes(range, rest)) => (range.clone(), rest.clone()),
                     Some(At::Tags(span)) => match self.tags.as_deref() {
@@ -946,16 +1099,36 @@ impl<D: Doc> Field<'_, D> {
                         None => (selection, Vec::new()),
                     },
                 };
+                self.doc.constrain_removal(intent, &mut range, &mut rest);
+                let before = &self.doc.input().text[range.clone()];
+                if rest.is_empty() && before == text {
+                    return self.unchanged(range.start, text, text, seq, false);
+                }
+                let scrubbed = self.doc.scrub_text(text);
+                if let Some(clean) = scrubbed.as_deref() && rest.is_empty() && clean == before {
+                    return self.unchanged(range.start, clean, text, seq, false);
+                }
+                let source = text;
+                let text = scrubbed.as_deref().unwrap_or(source);
                 let less = range.len() + rest.iter().map(ExactSizeIterator::len).sum::<usize>();
                 if !self.fits(less, text.len(), whole && at.is_none()) {
                     self.settled.full = true;
                     return Did::Full;
                 }
-                for run in rest.into_iter().rev() {
-                    self.splice(run, "", seq, None);
+                let input = self.doc.input();
+                let end = rest.last().map_or(range.end, |run| run.end);
+                let kept = std::iter::once(&range).chain(&rest).zip(&rest)
+                    .flat_map(|(left, right)| input.text[left.end..right.start].bytes());
+                if !rest.is_empty() && less == text.len()
+                    && input.text[range.start..end].bytes().eq(text.bytes().chain(kept))
+                {
+                    return self.unchanged(range.start, text, source, seq, false);
                 }
-                self.splice(range, text, seq, None);
-                changed(less != 0 || !text.is_empty())
+                for run in rest.into_iter().rev().filter(|run| !run.is_empty()) {
+                    self.splice(run, "", "", seq, None, intent);
+                }
+                self.splice(range, text, source, seq, None, intent);
+                Did::Changed
             }
             Op::Paste { came, .. } => {
                 // What its answer alone says came to nothing says so of itself ([`Step::failed`]).
@@ -970,9 +1143,11 @@ impl<D: Doc> Field<'_, D> {
                         // A paste that waits shows as nothing, over what it replaces, which comes
                         // back should it bring nothing.
                         self.reserved += selection.len();
-                        let some = !selection.is_empty();
-                        self.splice(selection, "", seq, None);
-                        return changed(some);
+                        if selection.is_empty() {
+                            return Did::Kept;
+                        }
+                        self.splice(selection, "", "", seq, None, intent);
+                        return Did::Changed;
                     }
                 };
                 let (text, need) = self.doc.input().taking(paste);
@@ -982,18 +1157,27 @@ impl<D: Doc> Field<'_, D> {
                     self.settled.refused.push(paste.size());
                     return Did::Full;
                 }
+                let original = paste.original_text();
+                let selected = self.doc.input().selected();
+                if let Some(original) = original.filter(|&text| text == selected) {
+                    return self.unchanged(selection.start, text, original, seq, true);
+                }
                 if text.is_empty() {
                     self.settled.empty = true;
                     return Did::Kept;
                 }
-                self.splice(selection, text, seq, Some(paste));
+                let source = original.unwrap_or(text);
+                if paste.matches_selection(text, selected) {
+                    return self.unchanged(selection.start, text, source, seq, false);
+                }
+                self.splice(selection, text, source, seq, Some(paste), intent);
                 Did::Changed
             }
             Op::Cut { took, taken, .. } => {
                 if *taken == Some(false) {
                     return Did::Kept;
                 }
-                let erased = self.take(took, seq);
+                let erased = self.take(took, seq, intent);
                 if taken.is_none() {
                     self.reserved += erased;
                 }
@@ -1003,10 +1187,23 @@ impl<D: Doc> Field<'_, D> {
     }
 }
 
+fn byte_tag(seq: u64, offset: usize) -> u64 {
+    seq << 32 | offset as u64
+}
+
+fn source_offsets<'a>(text: &'a str, source: &'a str) -> impl Iterator<Item = usize> + 'a {
+    let direct = source.as_ptr() == text.as_ptr() || source.len() == text.len();
+    let (prefix, filtered) = if direct { (text.len(), "") } else { (0, source) };
+    let mut kept = text.chars().peekable();
+    (0..prefix).chain(filtered.char_indices().filter_map(move |(at, ch)| {
+        kept.next_if_eq(&ch).map(|_| at..at + ch.len_utf8())
+    }).flatten().take(text.len()))
+}
+
 /// A field as a run of the steps left it.
 struct Run<D> {
     doc: D,
-    tags: Vec<u64>,
+    tags: Tags,
     reserved: usize,
     settled: Settled,
 }
@@ -1036,7 +1233,7 @@ impl Settled {
 
 impl<D: Doc> Log<D> {
     fn new(doc: &D) -> Self {
-        let tags: Vec<u64> = (0..doc.input().len() as u64).collect();
+        let tags = Tags { bytes: (0..doc.input().len() as u64).collect(), ..Tags::default() };
         Self {
             base: doc.clone(),
             base_tags: tags.clone(),
@@ -1120,14 +1317,9 @@ impl<D: Doc> Log<D> {
                 let landed = [Pin { start: false, end }; 2];
                 match came {
                     Came::Nothing | Came::TooLong(_) => pins,
-                    Came::Text(paste) if whole => {
-                        if self.lands(paste) {
-                            landed
-                        } else {
-                            pins
-                        }
-                    }
-                    // It lands, or it does not.
+                    Came::Text(paste) if whole && self.lands(paste) => landed,
+                    Came::Text(paste) if whole && paste.original_text().is_none() => pins,
+                    // Filtered-empty text can still land on an identical selection.
                     Came::Text(_) | Came::Waiting => {
                         [landed[0].meet(anchor), landed[1].meet(caret)]
                     }
@@ -1163,17 +1355,18 @@ impl<D: Doc> Log<D> {
     fn overwrites(&self, step: &Step<D::Paste>) -> bool {
         step.sure
             && match &step.op {
-                Op::Type { at: None, .. } | Op::Edit(Edit::Erase(_)) => true,
+                Op::Edit(Edit::Erase(_)) => true,
+                Op::Type { at: None, .. } => self.base.can_skip_before_replacement(),
                 Op::Paste {
                     came: Came::Text(paste),
                     ..
-                } => self.lands(paste),
+                } => self.base.can_skip_before_replacement() && self.lands(paste),
                 _ => false,
             }
     }
 
     /// Does the first `count` steps again, from the base, each paste and Cut as it came.
-    fn run(&self, count: usize) -> Run<D> {
+    fn run(&self, count: usize, same_paste: &mut Option<(u64, bool)>) -> Run<D> {
         let mut doc = self.base.clone();
         let mut tags = self.base_tags.clone();
         let mut field = Field {
@@ -1183,7 +1376,12 @@ impl<D: Doc> Log<D> {
             settled: Settled::default(),
         };
         for step in &self.steps[..count] {
-            let did = field.step(step.seq, &step.op, step.whole);
+            let did = field.step(step.seq, &step.op, step.whole, step.intent);
+            if let Some((answer, same)) = same_paste
+                && step.id() == Some(*answer)
+            {
+                *same = matches!(step.op, Op::Paste { .. }) && did != Did::Changed;
+            }
             field.settled.erased |= step.watch && did == Did::Changed;
             if !step.said {
                 step.failed(&mut field.settled);
@@ -1200,16 +1398,13 @@ impl<D: Doc> Log<D> {
         }
     }
 
-    /// Makes the first `count` steps part of the base, telling `settled`, if given, what came to
-    /// nothing in them.
-    fn drain(&mut self, count: usize, settled: Option<&mut Settled>) {
+    /// Makes the first `count` steps part of the base, reporting what came to nothing in them.
+    fn drain(&mut self, count: usize, settled: &mut Settled, same_paste: &mut Option<(u64, bool)>) {
         if count == 0 {
             return;
         }
-        let run = self.run(count);
-        if let Some(settled) = settled {
-            settled.add(run.settled);
-        }
+        let run = self.run(count, same_paste);
+        settled.add(run.settled);
         (self.base, self.base_tags) = (run.doc, run.tags);
         self.steps.drain(..count);
     }
@@ -1218,7 +1413,7 @@ impl<D: Doc> Log<D> {
     /// what waited before it comes out ([`Self::overwrites`]): what waited goes, and its reads of
     /// the clipboard stop. Returns whether an erase watched among them, before which nothing
     /// waits, erased something.
-    fn let_go(&mut self, count: usize) -> bool {
+    fn let_go(&mut self, count: usize, same_paste: &mut Option<(u64, bool)>) -> bool {
         for step in &self.steps[..count] {
             if let Op::Paste {
                 id,
@@ -1229,7 +1424,7 @@ impl<D: Doc> Log<D> {
             }
         }
         let mut settled = Settled::default();
-        self.drain(count, Some(&mut settled));
+        self.drain(count, &mut settled, same_paste);
         settled.erased
     }
 
@@ -1252,8 +1447,12 @@ impl<D: Doc> Log<D> {
     /// same however what waited before it then comes out ([`Self::overwrites`]), where what came
     /// to nothing is no matter, what waited goes, and its reads of the clipboard stop. What is in
     /// `keep` follows the bytes it covers ([`Kept`]).
-    fn redo(&mut self, doc: &mut D, keep: &mut [Kept]) -> Heard {
+    fn redo(&mut self, doc: &mut D, keep: &mut [Kept], answer: Option<u64>) -> Heard {
+        let mut same_paste = answer.map(|id| (id, false));
         for kept in keep.iter_mut() {
+            if matches!(&kept.places, Some(Places::Fixed(log, _)) if *log == self.id) {
+                continue;
+            }
             let span = self.span(doc.input(), &kept.range, kept.places.take());
             kept.places = Some(Places::Tagged(self.id, span));
         }
@@ -1271,7 +1470,7 @@ impl<D: Doc> Log<D> {
                 .iter()
                 .rposition(|step| self.overwrites(step))
             {
-                let erased = self.let_go(last + 1);
+                let erased = self.let_go(last + 1, &mut same_paste);
                 settled = Settled {
                     erased: settled.erased || erased,
                     ..Settled::default()
@@ -1282,7 +1481,7 @@ impl<D: Doc> Log<D> {
             if count == 0 {
                 break;
             }
-            self.drain(count, Some(&mut settled));
+            self.drain(count, &mut settled, &mut same_paste);
         }
         // A step that leaves the field the same however what waits before it comes out, which an
         // erase watched before it keeps from letting go of that ([`Step::watch`]), makes what
@@ -1307,12 +1506,14 @@ impl<D: Doc> Log<D> {
                 step.said = step.failed(&mut settled);
             }
         }
-        let run = self.run(self.steps.len());
+        let run = self.run(self.steps.len(), &mut same_paste);
         let (was, now) = (doc.input(), run.doc.input());
-        let changed = !was.same(now) || was.reversed() != now.reversed();
+        let field_changed = !was.same_field(now);
+        let changed = field_changed || was.goal != now.goal
+            || !doc.same_visible_metadata(&run.doc);
         let waits = self.waits();
         for kept in keep.iter_mut() {
-            if let Some(Places::Tagged(_, span)) = &kept.places {
+            if let Some(Places::Tagged(_, span) | Places::Fixed(_, span)) = &kept.places {
                 let (first, rest) = span.runs(&run.tags, now);
                 let end = rest.last().map_or(first.end, |run| run.end);
                 kept.range = snap_range(now.text(), &(first.start..end));
@@ -1324,7 +1525,9 @@ impl<D: Doc> Log<D> {
         *doc = run.doc;
         (self.tags, self.reserved) = (run.tags, run.reserved);
         Heard {
+            field_changed,
             changed,
+            paste_kept_text: same_paste.is_some_and(|(_, same)| same),
             refused: settled.refused.pop(),
             full: settled.full,
             empty: settled.empty,
@@ -1338,8 +1541,12 @@ impl<D: Doc> Log<D> {
 /// once nothing before it waited, unless a later step made it no matter ([`Waiting`]).
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Heard {
-    /// Its text, or what it selects, changed.
+    /// Its text, caret, or selection changed.
+    pub field_changed: bool,
+    /// Its field, vertical navigation goal, or visible document metadata changed.
     pub changed: bool,
+    /// The answered paste left the text as it was before its provisional deletion.
+    pub paste_kept_text: bool,
     /// The size of a paste that the field had no room for, which landed nowhere.
     pub refused: Option<String>,
     /// Something typed had no room, and went nowhere.
@@ -1363,7 +1570,7 @@ impl<D: Doc> Waiting<D> {
     /// watched if `watch` ([`Step::watch`]). A step that leaves the field the same however every
     /// answer comes out ([`Log::overwrites`]) lets go of every step, unless one of them, or it,
     /// is watched: what waited goes, and its reads of the clipboard stop.
-    fn record(&mut self, doc: &mut D, op: Op<D::Paste>, watch: bool) -> Did {
+    fn record(&mut self, doc: &mut D, op: Op<D::Paste>, watch: bool, intent: EditIntent) -> Did {
         let Some(log) = self.log.as_deref_mut() else {
             let mut field = Field {
                 doc,
@@ -1371,23 +1578,32 @@ impl<D: Doc> Waiting<D> {
                 reserved: 0,
                 settled: Settled::default(),
             };
-            return field.step(0, &op, false);
+            return field.step(0, &op, false, intent);
         };
         let whole = whole(log.pins);
         let seq = log.next;
         log.next += 1;
+        let unselected = doc.input().selection().is_empty();
         let mut field = Field {
             doc: &mut *doc,
             tags: Some(&mut log.tags),
             reserved: log.reserved,
             settled: Settled::default(),
         };
-        let did = field.step(seq, &op, whole);
+        let did = field.step(seq, &op, whole, intent);
+        // Preserve an applied caret erase across rollback. A no-op can still reach a
+        // selection on replay, for example when a Shift move was clamped at the end.
+        let intent = if unselected && did == Did::Changed && matches!(op, Op::Edit(Edit::Erase(_))) {
+            EditIntent::CaretErase
+        } else {
+            intent
+        };
         log.reserved = field.reserved;
         log.pins = log.pinned(log.pins, &op, whole);
         let step = Step {
             seq,
             op,
+            intent,
             whole,
             sure: whole,
             watch,
@@ -1413,7 +1629,7 @@ impl<D: Doc> Waiting<D> {
 
     /// Does a key's `edit` to `doc`: whether it changed the text.
     pub fn edit(&mut self, doc: &mut D, edit: Edit) -> bool {
-        self.record(doc, Op::Edit(edit), false) == Did::Changed
+        self.record(doc, Op::Edit(edit), false, EditIntent::UserEdit) == Did::Changed
     }
 
     /// Does a key's `edit` to `doc` while a Save waits for what waits: whether it changed the
@@ -1423,7 +1639,7 @@ impl<D: Doc> Waiting<D> {
     /// erased something ([`Heard::erased`]), over all of the text too.
     pub fn edit_watched(&mut self, doc: &mut D, edit: Edit) -> Option<bool> {
         let watch = matches!(edit, Edit::Erase(to) if self.may_erase(to));
-        let did = self.record(doc, Op::Edit(edit), watch);
+        let did = self.record(doc, Op::Edit(edit), watch, EditIntent::UserEdit);
         (!watch).then_some(did == Did::Changed)
     }
 
@@ -1446,7 +1662,7 @@ impl<D: Doc> Waiting<D> {
             return;
         }
         if let Some(last) = log.steps.iter().rposition(|step| log.overwrites(step)) {
-            log.let_go(last + 1);
+            log.let_go(last + 1, &mut None);
             if !log.waits() {
                 self.log = None;
             }
@@ -1475,12 +1691,24 @@ impl<D: Doc> Waiting<D> {
     /// Types `text` over `at`, bytes of the text as it shows that the platform names, by the
     /// bytes they were when it named them if they were kept ([`Kept`]), over those of them that
     /// are left once what waits lands, and no others ([`Span`]), or else over what is selected:
-    /// whether the text changed; None, and nothing changes, if the field has no room for it.
+    /// whether the field needs a redraw; None, and nothing changes, if it has no room.
     /// While something waits, typing is kept even if it shows no room for it yet, unless it is
     /// longer than the field holds, and whether it had room is for the answers to settle
     /// ([`Heard::full`]).
     pub fn type_text(&mut self, doc: &mut D, at: Option<Kept>, text: &str) -> Option<bool> {
-        if text.len() > doc.input().limit {
+        self.type_with_intent(doc, at, text, EditIntent::UserEdit).map(Did::redraw)
+    }
+
+    pub fn type_with_intent(
+        &mut self,
+        doc: &mut D,
+        at: Option<Kept>,
+        text: &str,
+        intent: EditIntent,
+    ) -> Option<Did> {
+        if text.len() > doc.input().limit
+            && doc.scrub_text(text).is_none_or(|text| text.len() > doc.input().limit)
+        {
             return None;
         }
         let at = at.map(|at| match (&self.log, at.places) {
@@ -1500,10 +1728,30 @@ impl<D: Doc> Waiting<D> {
         });
         let text = text.to_owned();
         let waits = self.log.is_some();
-        match self.record(doc, Op::Type { at, text }, false) {
+        match self.record(doc, Op::Type { at, text }, false, intent) {
             Did::Full if !waits => None,
-            did => Some(did == Did::Changed),
+            did => Some(did),
         }
+    }
+
+    /// Inserts a paste already available to the field, including its document metadata.
+    pub fn insert_paste(&mut self, doc: &mut D, paste: D::Paste, intent: EditIntent) -> bool {
+        self.record(
+            doc,
+            Op::Paste {
+                id: clipboard_request_id(),
+                came: Came::Text(paste),
+            },
+            false,
+            intent,
+        ) == Did::Changed
+    }
+
+    /// Tracks exactly these bytes through later clipboard replies, without widening the range.
+    pub(crate) fn keep(&mut self, doc: &D, range: Range<usize>) -> Kept {
+        let log = self.begin(doc);
+        let places = Some(Places::Fixed(log.id, Span::of(&log.tags, &range)));
+        Kept { range, places }
     }
 
     /// Ctrl+V: a paste over what is selected, which shows as nothing until the clipboard answers
@@ -1518,6 +1766,7 @@ impl<D: Doc> Waiting<D> {
                 came: Came::Waiting,
             },
             false,
+            EditIntent::UserEdit,
         );
         id
     }
@@ -1527,8 +1776,8 @@ impl<D: Doc> Waiting<D> {
     pub fn cut(&mut self, doc: &mut D) -> u64 {
         let id = clipboard_request_id();
         let log = self.begin(doc);
-        let mut took = log.tags[doc.input().selection()].to_vec();
-        took.sort_unstable();
+        let mut took = Tags::default();
+        took.capture(&log.tags, doc.input().selection(), None);
         self.record(
             doc,
             Op::Cut {
@@ -1537,6 +1786,7 @@ impl<D: Doc> Waiting<D> {
                 taken: None,
             },
             false,
+            EditIntent::UserEdit,
         );
         id
     }
@@ -1605,11 +1855,27 @@ impl<D: Doc> Waiting<D> {
         if !answer(&mut step.op) {
             return Some(Heard::default());
         }
-        let heard = log.redo(doc, keep);
+        let heard = log.redo(doc, keep, Some(id));
         if !log.waits() {
             self.log = None;
         }
         Some(heard)
+    }
+
+    /// Leaves the edits already made, but rolls back clipboard operations still waiting.
+    pub fn cancel(&mut self, doc: &mut D) {
+        let Some(mut log) = self.log.take() else { return };
+        for step in &mut log.steps {
+            match &mut step.op {
+                Op::Paste { id, came: came @ Came::Waiting } => {
+                    crate::clipboard::forget(*id);
+                    *came = Came::Nothing;
+                }
+                Op::Cut { taken: taken @ None, .. } => *taken = Some(false),
+                _ => {}
+            }
+        }
+        log.redo(doc, &mut [], None);
     }
 
     /// Whether `id` is a paste or a Cut of this field that the clipboard may still answer.

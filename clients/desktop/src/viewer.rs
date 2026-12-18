@@ -19,18 +19,20 @@ mod app_menu;
 mod browser_chrome;
 #[path = "shortcuts_config.rs"]
 mod shortcuts_config;
-#[path = "canvas_edit.rs"]
-mod canvas_edit;
 #[path = "browser_dialog.rs"]
 mod browser_dialog;
 #[path = "browser_tiles.rs"]
 mod browser_tiles;
 #[path = "browser_upload.rs"]
 mod browser_upload;
+#[path = "canvas_edit.rs"]
+mod canvas_edit;
 #[path = "changes_tiles.rs"]
 mod changes_tiles;
 #[path = "code_tiles.rs"]
 mod code_tiles;
+#[path = "composer.rs"]
+mod composer;
 #[path = "connect.rs"]
 mod connect;
 #[path = "find.rs"]
@@ -144,6 +146,7 @@ pub(crate) struct Viewer {
     host: Option<Host>,
     switcher: Option<Switcher>,
     find: Option<Find>,
+    composer: composer::Composer,
     inspector: Option<Inspection>,
     editor: Option<NoteEditor>,
     /// A press dismissed a dialog or chose from it: the second press of its double click, which
@@ -184,6 +187,19 @@ pub(crate) struct Viewer {
     /// release.
     #[cfg(target_os = "linux")]
     space_key: Option<u8>,
+    prior_input: Option<SavedInput>,
+}
+
+struct SavedInput {
+    view: View,
+    board: String,
+    owner: PriorInput,
+}
+
+enum PriorInput {
+    Terminal(String),
+    Browser(u64),
+    Ask { id: String, typing: bool },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -286,6 +302,7 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
             host: None,
             switcher: None,
             find: None,
+            composer: composer::Composer::new(),
             inspector: None,
             editor: None,
             overlay_click: false,
@@ -317,6 +334,7 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
             keys,
             #[cfg(target_os = "linux")]
             space_key: None,
+            prior_input: None,
         };
         viewer.refresh_shortcut_menu(cx);
         match launch.source {
@@ -1990,6 +2008,7 @@ impl Viewer {
         let Some(live) = &mut self.live else {
             return;
         };
+        live.set_viewer(self.composer.viewer());
         self.availability = Availability::Connecting;
         // Closes the last link's updates, which ends its worker; the next link waits for that.
         self.updates = None;
@@ -2005,7 +2024,12 @@ impl Viewer {
                 if this
                     .update_in(cx, |viewer, window, cx| {
                         if matches!(viewer.availability, Availability::Switching)
-                            && !matches!(&update, BoardUpdate::Selected(_) | BoardUpdate::Ended(_))
+                            && !matches!(
+                                &update,
+                                BoardUpdate::Selected(_)
+                                    | BoardUpdate::Ended(_)
+                                    | BoardUpdate::ComposerReceipts(_)
+                            )
                         {
                             return;
                         }
@@ -2076,6 +2100,21 @@ impl Viewer {
                                 }
                                 return;
                             }
+                            BoardUpdate::ComposerReceipts(receipts) => {
+                                let mut changed = false;
+                                for receipt in receipts {
+                                    changed |= viewer.composer.apply_receipt(
+                                        &receipt.event,
+                                        &receipt.viewer,
+                                        &receipt.terminal,
+                                        &receipt.ids,
+                                    );
+                                }
+                                if changed {
+                                    cx.notify();
+                                }
+                                return;
+                            }
                             BoardUpdate::Edited { epoch, result } => {
                                 let current = viewer
                                     .scene
@@ -2091,6 +2130,7 @@ impl Viewer {
                                 return;
                             }
                         };
+                        viewer.resume_prompts(cx);
                         viewer.sync_note_previews();
                         viewer.sync_browser_streams(window, cx);
                         cx.notify();
@@ -2207,6 +2247,9 @@ impl Viewer {
         if let Some(find) = &mut self.find {
             find.reindex(scene, found.as_deref());
         }
+        let selected = self.selection.single();
+        self.composer
+            .sync_scene(scene, selected, self.live.as_ref().map(Follower::link));
         if self
             .inspector
             .as_mut()
@@ -2291,6 +2334,7 @@ impl Viewer {
         {
             return;
         }
+        self.release_composer();
         let target = (|| {
             let scene = self.scene.as_ref().filter(|_| matches!(self.availability, Availability::Live))
                 .ok_or("The source board is not open.")?;
@@ -2316,6 +2360,7 @@ impl Viewer {
         }
         let anchor = center(self.viewport(window));
         let Some(selected) = self.navigation.back(&mut self.camera, anchor) else { return };
+        self.release_composer();
         self.terminals.blur();
         self.browsers.blur();
         self.selection.clear();
@@ -2402,6 +2447,9 @@ impl Viewer {
         };
         if let Some(index) = ask.options.iter().position(|option| option.id == option_id) {
             self.answering.click_option(ask, index);
+            if self.answering.composing(ask_id) {
+                self.yield_to_ask();
+            }
             self.reveal(ask_id);
         }
     }
@@ -2413,8 +2461,98 @@ impl Viewer {
         }
         if let Some(ask) = Self::open_ask(&self.scene, ask_id) {
             self.answering.click_note(ask);
+            self.yield_to_ask();
             self.reveal(ask_id);
         }
+    }
+
+    fn yield_to_ask(&mut self) {
+        self.release_composer();
+        self.terminals.blur();
+        self.browsers.blur();
+    }
+
+    fn release_composer(&mut self) -> bool {
+        self.prior_input = None;
+        let focused = self.composer.focused();
+        if focused {
+            self.composer.close();
+        }
+        focused
+    }
+
+    /// Composer is the input owner only when no higher dialog already has the keys and IME.
+    pub(super) fn composer_owns_input(&self) -> bool {
+        self.composer.focused() && !self.dialogs().into_iter().any(|open| open)
+    }
+
+    fn capture_prior(&self) -> Option<SavedInput> {
+        let scene = self.scene.as_ref()?;
+        let selected = self.selection.single();
+        let owner = if let Some(id) = self.terminals.typing().filter(|id| Some(*id) == selected) {
+            PriorInput::Terminal(id.to_owned())
+        } else if let Some(ticket) = self.browsers.typing_ticket(selected) {
+            PriorInput::Browser(ticket)
+        } else if let Keys::Compose { ask, typing, .. } = self.answering.keys() {
+            PriorInput::Ask {
+                id: ask.clone(),
+                typing: *typing,
+            }
+        } else {
+            return None;
+        };
+        Some(SavedInput {
+            view: (self.link, scene.epoch),
+            board: scene.board.clone(),
+            owner,
+        })
+    }
+
+    pub(super) fn restore_prior(&mut self) {
+        self.latch_key();
+        let Some(saved) = self.prior_input.take().filter(|saved| {
+            self.scene.as_ref().is_some_and(|scene| {
+                !scene.closed && (self.link, scene.epoch) == saved.view && scene.board == saved.board
+            })
+        }) else {
+            return;
+        };
+        match saved.owner {
+            PriorInput::Terminal(id)
+                if self.selection.single() == Some(id.as_str())
+                    && self.scene.as_ref().and_then(|scene| scene.object(&id))
+                        .is_some_and(|object| object.kind == Kind::Terminal) =>
+            {
+                self.terminals.focus(id)
+            }
+            PriorInput::Browser(ticket) => {
+                self.browsers.resume_typing(ticket, self.selection.single())
+            }
+            PriorInput::Ask { id, typing } if self.drawer_cursor.as_deref() == Some(&id) => {
+                self.answering.resume(&id, typing);
+            }
+            _ => {}
+        }
+    }
+
+    /// One reconcile of parked receipts on this live connection. No timer while offline.
+    pub(super) fn resume_prompts(&mut self, cx: &mut Context<Self>) {
+        if self.host.is_none()
+            || !matches!(
+                self.availability,
+                Availability::Live | Availability::Closed | Availability::EmptyHost
+            )
+        {
+            return;
+        }
+        let Some((ticket, calls)) = self
+            .live
+            .as_ref()
+            .and_then(|live| self.composer.take_resume(live.link(), self.link))
+        else {
+            return;
+        };
+        self.pump_composer(ticket, calls, cx);
     }
 
     /// The Answer button: sends, or keeps an answer for a question that changed, as Enter does.
@@ -2533,6 +2671,7 @@ impl Viewer {
     ) {
         let Some(held) = self.held(event) else {
             if self.dialogs().into_iter().any(|open| open)
+                || self.composer.focused()
                 || self.answering.typing_note().is_some()
                 || self.terminals.typing().is_some()
                 || self.browsers.typing(self.selection.single())
@@ -2547,31 +2686,81 @@ impl Viewer {
             return;
         }
         let dialogs = self.dialogs();
+        let key = &event.keystroke;
+        let dialog_open = dialogs.into_iter().any(|open| open);
+        let composing = !dialog_open && self.composer.focused();
+        let action = if dialog_open || (composing && !key.modifiers.modified()) {
+            None
+        } else {
+            self.app_shortcut(key).filter(|action| !action.is_drawing())
+        };
+        if !dialog_open
+            && self.tool == Tool::Move
+            && shortcut(key) == Some("escape")
+            && self.drag.as_ref().is_some_and(Drag::canvas)
+        {
+            cx.stop_propagation();
+            if !held {
+                self.cancel_tool(cx);
+                self.latch_key();
+            }
+            return;
+        }
+        // The default Write Prompt chord deliberately opens even from a typing tile or ask.
+        if action == Some(Action::WritePrompt) && self.shortcuts.is_default(Action::WritePrompt) {
+            cx.stop_propagation();
+            if !held {
+                self.app_action(Action::WritePrompt, window, cx);
+            }
+            return;
+        }
+        if composing {
+            if action == Some(Action::Address) {
+                cx.stop_propagation();
+                if !held {
+                    self.app_action(Action::Address, window, cx);
+                    if self.browser_chrome.active() {
+                        self.latch_key();
+                    }
+                }
+                return;
+            }
+            let typed = typed_key(event);
+            let held = self.answering.held(&event.keystroke, held);
+            if (typed.modifiers.control != typed.modifiers.platform)
+                && !typed.modifiers.alt
+                && !typed.modifiers.shift
+                && !typed.modifiers.function
+                && typed.key == "r"
+                && (self.availability.retries()
+                    || self.live.as_ref().is_some_and(|live| self.composer.checking(live.link())))
+            {
+                cx.stop_propagation();
+                if !held {
+                    self.connect(window, cx);
+                    cx.notify();
+                }
+            } else if held && (typed.key == "escape"
+                || (typed.key == "enter" && (typed.modifiers.control || typed.modifiers.platform)))
+            {
+                cx.stop_propagation();
+            } else {
+                self.composer_key(&typed, window, cx);
+            }
+            return;
+        }
         if self.shortcuts.is_open() {
             cx.stop_propagation();
-            self.shortcut_key(&event.keystroke, held, cx);
+            self.shortcut_key(key, held, cx);
         } else if self.open_menu.is_some() {
             cx.stop_propagation();
             self.menu_key(&event.keystroke, window, cx);
         } else if self.browser_chrome.active() {
             let held = self.answering.held(&event.keystroke, held);
             self.browser_chrome_key(&typed_key(event), held, window, cx);
-        } else if dialogs.into_iter().any(|open| open) {
+        } else if dialog_open {
             self.take_key(event, held, window, cx);
         } else {
-            let key = &event.keystroke;
-            if self.tool == Tool::Move
-                && shortcut(key) == Some("escape")
-                && self.drag.as_ref().is_some_and(Drag::canvas)
-            {
-                cx.stop_propagation();
-                if !held {
-                    self.cancel_tool(cx);
-                    self.latch_key();
-                }
-                return;
-            }
-            let action = self.app_shortcut(key).filter(|action| !action.is_drawing());
             let tile_command = action == Some(Action::LeaveTile)
                 || matches!(action, Some(Action::Address | Action::ReloadPage))
                     && self.browser_typing(window).is_some();
@@ -2916,7 +3105,14 @@ impl Viewer {
             self.space_down = true;
             return;
         }
-        if key == RETRY_KEY && !repeats && self.availability.retries() {
+        if key == RETRY_KEY
+            && !repeats
+            && (self.availability.retries()
+                || self
+                    .live
+                    .as_ref()
+                    .is_some_and(|live| self.composer.checking(live.link())))
+        {
             self.connect(window, cx);
             cx.notify();
             return;
@@ -2984,6 +3180,7 @@ impl Viewer {
     }
 
     fn leave_tile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.release_composer();
         self.answering.release();
         self.terminals.blur();
         self.browsers.blur();
@@ -2992,6 +3189,7 @@ impl Viewer {
 
     fn set_tool(&mut self, tool: Tool) -> bool {
         if self.tool != tool {
+            self.release_composer();
             self.terminals.cancel_scroll(&self.browsers);
         }
         self.tool = tool;
@@ -3972,10 +4170,13 @@ impl Render for Viewer {
             .text_color(rgb(status_color))
             .child(status);
         let asks = self.open_asks().len();
-        if self.drawer {
+        let drawer_width = if self.drawer {
             let width = drawer_width(window.viewport_size().width.into());
             board = board.child(self.needs_you(width, cx));
-        }
+            width as f32
+        } else {
+            0.
+        };
         if self.live.is_some() {
             status = div()
                 .flex()
@@ -4045,9 +4246,10 @@ impl Render for Viewer {
                     return;
                 }
                 viewer.keyboard.focus(window, cx);
+                let released = viewer.release_composer();
                 let position = xy(event.position);
                 if !viewer.viewport(window).contains(position) {
-                    if viewer.terminals.blur() | viewer.browsers.blur() {
+                    if released | viewer.terminals.blur() | viewer.browsers.blur() {
                         cx.notify();
                     }
                     return;
@@ -4067,67 +4269,69 @@ impl Render for Viewer {
                     viewer.zoom_by(1. + f64::from(event.delta), anchor, cx);
                 }
             }))
-            .on_scroll(cx.listener(|viewer, event: &gpui::ScrollEvent, window, cx| {
-                if event.touch_phase != gpui::TouchPhase::Cancelled
-                    && (viewer.dialogs().into_iter().any(|open| open)
-                        || viewer.drag.as_ref().is_some_and(Drag::canvas))
-                {
-                    return;
-                }
-                let viewport = viewer.viewport(window);
-                let zooming = event.modifiers.secondary(cx);
-                if viewer.content_scroll(event, zooming, viewport, cx) {
-                    cx.stop_propagation();
-                    return;
-                }
-                if event.touch_phase == gpui::TouchPhase::Cancelled {
-                    viewer.zoom_scroll = 0.;
-                    return;
-                }
-                let anchor = xy(event.position);
-                let delta = xy(event.delta.pixel_delta(px(16.)));
-                if !zooming {
-                    viewer.zoom_scroll = 0.;
-                    if delta != [0., 0.] {
-                        viewer.camera.pan(delta);
-                        cx.notify();
+            .on_scroll(
+                cx.listener(|viewer, event: &gpui::ScrollEvent, window, cx| {
+                    if event.touch_phase != gpui::TouchPhase::Cancelled
+                        && (viewer.dialogs().into_iter().any(|open| open)
+                            || viewer.drag.as_ref().is_some_and(Drag::canvas))
+                    {
+                        return;
                     }
-                    return;
-                }
-                if viewer.camera.expanded_zoom() {
-                    viewer.zoom_by(f64::exp2(delta[1] / 96.), anchor, cx);
-                    return;
-                }
-                use gpui::TouchPhase::*;
-                match event.touch_phase {
-                    Started => viewer.zoom_scroll = 0.,
-                    Cancelled | Ended => {
+                    let viewport = viewer.viewport(window);
+                    let zooming = event.modifiers.secondary(cx);
+                    if viewer.content_scroll(event, zooming, viewport, cx) {
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if event.touch_phase == gpui::TouchPhase::Cancelled {
                         viewer.zoom_scroll = 0.;
                         return;
                     }
-                    Moved => {}
-                }
-                viewer.zoom_scroll += delta[1];
-                if viewer.zoom_scroll.abs() < ZOOM_SCROLL_STEP {
-                    return;
-                }
-                let current = viewer.camera.zoom();
-                let presets = Camera::ZOOM_PRESETS;
-                let next = if viewer.zoom_scroll > 0. {
-                    if current < presets[0] {
-                        Some((current * 2.).min(presets[0]))
-                    } else {
-                        presets.into_iter().find(|zoom| *zoom > current)
+                    let anchor = xy(event.position);
+                    let delta = xy(event.delta.pixel_delta(px(16.)));
+                    if !zooming {
+                        viewer.zoom_scroll = 0.;
+                        if delta != [0., 0.] {
+                            viewer.camera.pan(delta);
+                            cx.notify();
+                        }
+                        return;
                     }
-                } else {
-                    presets.into_iter().rev().find(|zoom| *zoom < current)
-                };
-                viewer.zoom_scroll %= ZOOM_SCROLL_STEP;
-                if let Some(next) = next {
-                    viewer.camera.zoom_to(next, anchor);
-                    cx.notify();
-                }
-            }))
+                    if viewer.camera.expanded_zoom() {
+                        viewer.zoom_by(f64::exp2(delta[1] / 96.), anchor, cx);
+                        return;
+                    }
+                    use gpui::TouchPhase::*;
+                    match event.touch_phase {
+                        Started => viewer.zoom_scroll = 0.,
+                        Cancelled | Ended => {
+                            viewer.zoom_scroll = 0.;
+                            return;
+                        }
+                        Moved => {}
+                    }
+                    viewer.zoom_scroll += delta[1];
+                    if viewer.zoom_scroll.abs() < ZOOM_SCROLL_STEP {
+                        return;
+                    }
+                    let current = viewer.camera.zoom();
+                    let presets = Camera::ZOOM_PRESETS;
+                    let next = if viewer.zoom_scroll > 0. {
+                        if current < presets[0] {
+                            Some((current * 2.).min(presets[0]))
+                        } else {
+                            presets.into_iter().find(|zoom| *zoom > current)
+                        }
+                    } else {
+                        presets.into_iter().rev().find(|zoom| *zoom < current)
+                    };
+                    viewer.zoom_scroll %= ZOOM_SCROLL_STEP;
+                    if let Some(next) = next {
+                        viewer.camera.zoom_to(next, anchor);
+                        cx.notify();
+                    }
+                }),
+            )
             .child(board)
             .child(
                 div()
@@ -4190,6 +4394,7 @@ impl Render for Viewer {
                                 })),
                     ),
             )
+            .children(self.scene.is_some().then(|| self.composer.render(drawer_width, cx)))
             .children(self.inspector.as_ref().map(|inspector| inspector.render(self.selection.len(), self.can_answer(), f32::from(window.viewport_size().width), cx)))
             .children(self.find.as_ref().zip(self.scene.as_ref()).map(|(find, scene)| find.render(scene, cx)))
             .children(self.switcher.as_ref().map(|switcher| switcher.render(self.active_board(), cx)))
@@ -4211,6 +4416,418 @@ mod tests {
 
     use easl_desktop::BoardSnapshot;
     use serde_json::json;
+
+    #[cfg(target_os = "linux")]
+    fn with_composer_keyboard(
+        test: impl FnOnce(&mut Viewer, &mut Window, &mut Context<Viewer>) + 'static,
+    ) {
+        gpui_platform::headless().run(move |cx| {
+            let window = cx.open_window(gpui::WindowOptions::default(), |window, cx| {
+                open(
+                    Launch { source: Source::Reply(Default::default()), board: Some("brd_ask".into()), no_recent: true },
+                    window, cx,
+                )
+            }).unwrap();
+            window.update(cx, move |viewer, window, cx| {
+                let snapshot = json!({
+                    "board":"brd_ask", "root":"/fixture", "revision":1,
+                    "objects":[
+                        {"id":"obj_ask", "type":"question", "rev":1, "z":0,
+                            "frame":{"x":0,"y":0,"w":320,"h":180},
+                            "props":{"status":"open","question":"What now?",
+                                "options":[{"id":"now","label":"Now"},{"id":"later","label":"Later"}]}},
+                        {"id":"obj_terminal", "type":"terminal", "rev":1, "z":1,
+                            "frame":{"x":360,"y":0,"w":320,"h":180}, "props":{}}
+                    ]
+                });
+                let scene = Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap());
+                viewer.install(scene, viewer.viewport(window));
+                let (answers, _requests) = easl_desktop::answer_channel();
+                viewer.answers = Some(answers);
+                viewer.availability = Availability::Live;
+                viewer.set_drawer(true);
+                test(viewer, window, cx);
+            }).unwrap();
+            cx.spawn(async |cx| cx.update(|cx| cx.quit())).detach();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn press_viewer_key(
+        viewer: &mut Viewer,
+        window: &mut Window,
+        cx: &mut Context<Viewer>,
+        key: &'static str,
+    ) {
+        let keystroke = gpui::Keystroke::parse(key).unwrap();
+        viewer.key_down(
+            &gpui::KeyDownEvent {
+                keystroke: keystroke.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            },
+            window,
+            cx,
+        );
+        viewer.answering.key_up(&keystroke);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_ask_reclaims_text_from_the_composer_on_click_or_escape() {
+        use gpui::EntityInputHandler as _;
+
+        with_composer_keyboard(|viewer, window, cx| {
+            viewer.click_note("obj_ask");
+            viewer.replace_text_in_range(None, "ask", window, cx);
+
+            press_viewer_key(viewer, window, cx, "ctrl-i");
+            viewer.replace_text_in_range(None, "prompt", window, cx);
+            press_viewer_key(viewer, window, cx, "escape");
+            viewer.replace_text_in_range(None, " again", window, cx);
+            assert_eq!(viewer.answering.typing_note().unwrap().text(), "ask again");
+
+            press_viewer_key(viewer, window, cx, "ctrl-i");
+            viewer.click_note("obj_ask");
+            viewer.replace_text_in_range(None, " now", window, cx);
+            assert_eq!(viewer.answering.typing_note().unwrap().text(), "ask again now");
+            assert_eq!(viewer.composer.text(), "prompt");
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn clicking_an_ask_option_takes_digits_and_enter_from_the_composer() {
+        use gpui::EntityInputHandler as _;
+
+        with_composer_keyboard(|viewer, window, cx| {
+            press_viewer_key(viewer, window, cx, "ctrl-i");
+            viewer.replace_text_in_range(None, "prompt", window, cx);
+
+            viewer.click_option("obj_ask", "now");
+            assert!(!viewer.composer.focused());
+            press_viewer_key(viewer, window, cx, "2");
+            let ask = &viewer.open_asks()[0];
+            assert_eq!(viewer.answering.answer(ask).unwrap().option.as_deref(), Some("later"));
+            press_viewer_key(viewer, window, cx, "enter");
+            assert!(matches!(
+                &viewer.answering.draft("obj_ask").unwrap().phase,
+                Phase::Sending
+            ));
+            assert_eq!(viewer.composer.text(), "prompt");
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn escaping_the_composer_returns_digits_to_the_ask_chooser() {
+        use gpui::EntityInputHandler as _;
+
+        with_composer_keyboard(|viewer, window, cx| {
+            viewer.click_option("obj_ask", "later");
+            press_viewer_key(viewer, window, cx, "ctrl-i");
+            viewer.replace_text_in_range(None, "prompt", window, cx);
+            assert!(viewer.composer.focused());
+            press_viewer_key(viewer, window, cx, "escape");
+
+            let ask = &viewer.open_asks()[0];
+            assert_eq!(viewer.answering.answer(ask).unwrap().option.as_deref(), Some("later"));
+            press_viewer_key(viewer, window, cx, "1");
+            let ask = &viewer.open_asks()[0];
+            assert_eq!(viewer.answering.answer(ask).unwrap().option.as_deref(), Some("now"));
+            assert_eq!(viewer.composer.text(), "prompt");
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_inspector_blocks_opening_and_sending_with_the_composer() {
+        use gpui::EntityInputHandler as _;
+
+        with_composer_keyboard(|viewer, window, cx| {
+            viewer.inspect("obj_ask");
+            press_viewer_key(viewer, window, cx, "ctrl-i");
+            assert!(viewer.inspector.is_some());
+            assert!(!viewer.composer.focused());
+            press_viewer_key(viewer, window, cx, "escape");
+
+            press_viewer_key(viewer, window, cx, "ctrl-i");
+            viewer.replace_text_in_range(None, "prompt", window, cx);
+            assert_eq!(viewer.composer.targets(), ["obj_terminal"]);
+            viewer.inspect("obj_ask");
+            press_viewer_key(viewer, window, cx, "ctrl-enter");
+            viewer.replace_text_in_range(None, "hidden text", window, cx);
+            assert!(viewer.composer.notice().is_none());
+            assert_eq!(viewer.composer.text(), "prompt");
+
+            press_viewer_key(viewer, window, cx, "escape");
+            assert!(viewer.inspector.is_none());
+            assert!(viewer.composer.focused());
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    fn keyboard_scene(board: &str, opening: Option<&str>, objects: serde_json::Value) -> Scene {
+        Scene::from_snapshot(serde_json::from_str(&json!({
+            "board": board, "root": "/fixture", "revision": 1,
+            "opening": opening, "objects": objects,
+        }).to_string()).unwrap())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn with_keyboard_board(
+        objects: serde_json::Value,
+        test: impl FnOnce(&mut App, gpui::WindowHandle<Viewer>) + 'static,
+    ) {
+        gpui_platform::headless().run(move |cx| {
+            let handle = cx.open_window(gpui::WindowOptions::default(), |window, cx| {
+                open(Launch {
+                    source: Source::Reply(Default::default()),
+                    board: Some("brd_keyboard".into()),
+                    no_recent: true,
+                }, window, cx)
+            }).unwrap();
+            handle.update(cx, |viewer, window, _| {
+                viewer.updates = None;
+                let scene = keyboard_scene("brd_keyboard", Some("open_keyboard"), objects);
+                viewer.install(scene, viewer.viewport(window));
+                viewer.availability = Availability::Live;
+                viewer.camera = Camera::default();
+            }).unwrap();
+            test(cx, handle);
+            cx.spawn(async |cx| cx.update(|cx| cx.quit())).detach();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    fn viewer_pointer(handle: gpui::WindowHandle<Viewer>, cx: &mut App, at: [f64; 2], click: bool) {
+        use gpui::{Modifiers, PlatformInput, point};
+
+        let window: gpui::AnyWindowHandle = handle.into();
+        window.update(cx, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            let position = point(pixels(at[0]), pixels(at[1]));
+            window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Left, position, click_count: 1,
+                modifiers: Modifiers::default(), first_mouse: false,
+            }), cx);
+            if click {
+                window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Left, position, click_count: 1, modifiers: Modifiers::default(),
+                }), cx);
+            }
+        }).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn switching_hosts_and_escaping_do_not_give_a_reused_terminal_the_keys() {
+        let objects = json!([{
+            "id": "obj_same", "type": "terminal", "rev": 1, "z": 0,
+            "frame": {"x": 40, "y": 40, "w": 300, "h": 190}, "props": {},
+        }]);
+        with_keyboard_board(objects.clone(), move |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                viewer.live = Some(Follower::new(Link::Socket("/fixture/host-a.sock".into())));
+                viewer.connection.enabled = true;
+                viewer.scene.as_mut().unwrap().opening = None;
+                viewer.selection.select("obj_same");
+                viewer.terminals.focus("obj_same".into());
+                press_viewer_key(viewer, window, cx, "ctrl-i");
+                assert!(viewer.composer_owns_input());
+                viewer.open_connect(window, cx);
+                let generation = viewer.link;
+                viewer.connection.sheet.as_mut().expect("Host switcher did not open")
+                    .fixture_recent_socket("/fixture/host-b.sock");
+                press_viewer_key(viewer, window, cx, "down");
+                press_viewer_key(viewer, window, cx, "enter");
+                assert!(viewer.scene.is_none());
+                assert!(viewer.link > generation);
+
+                let switched = keyboard_scene("brd_keyboard", None, objects);
+                viewer.install(switched, viewer.viewport(window));
+                viewer.availability = Availability::Live;
+                viewer.connection.ready(Some("brd_keyboard"));
+                press_viewer_key(viewer, window, cx, "escape");
+                assert_eq!(viewer.selection.single(), None);
+                assert_eq!(viewer.terminals.typing(), None);
+            }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn composer_escape_restores_only_a_single_selected_terminal_in_its_original_view() {
+        let objects = json!([
+            {"id": "obj_same", "type": "terminal", "rev": 1, "z": 0,
+             "frame": {"x": 40, "y": 40, "w": 300, "h": 190}, "props": {}},
+            {"id": "obj_note", "type": "note", "rev": 1, "z": 1,
+             "frame": {"x": 400, "y": 40, "w": 300, "h": 190}, "props": {}},
+        ]);
+        with_keyboard_board(objects.clone(), move |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                for (multi_select, change_host, change_board) in [
+                    (false, false, false), (true, false, false),
+                    (false, true, false), (false, false, true),
+                ] {
+                    viewer.selection.select("obj_same");
+                    viewer.terminals.focus("obj_same".into());
+                    press_viewer_key(viewer, window, cx, "ctrl-i");
+                    assert_eq!(viewer.terminals.typing(), None);
+                    if multi_select {
+                        viewer.selection.toggle("obj_note");
+                    }
+                    if change_host {
+                        viewer.link += 1;
+                    }
+                    if change_board {
+                        let scene = keyboard_scene("brd_other", Some("open_keyboard"), objects.clone());
+                        viewer.install(scene, viewer.viewport(window));
+                    }
+                    press_viewer_key(viewer, window, cx, "escape");
+                    assert_eq!(viewer.terminals.typing(),
+                        (!(multi_select || change_host || change_board)).then_some("obj_same"));
+                }
+            }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn clicking_a_markdown_link_from_the_composer_returns_ctrl_bracket_to_navigate_back() {
+        with_keyboard_board(json!([
+            {"id": "obj_source", "type": "note", "rev": 1, "z": 0,
+             "frame": {"x": 32, "y": 36, "w": 300, "h": 170},
+             "props": {"markdown": "[Show linked note](easl:object/obj_far)"}},
+            {"id": "obj_far", "type": "note", "rev": 1, "z": 1,
+             "frame": {"x": 4000, "y": 36, "w": 300, "h": 170}, "props": {}},
+        ]), |cx, handle| {
+            let (position, original) = handle.update(cx, |viewer, window, cx| {
+                viewer.selection.select("obj_source");
+                press_viewer_key(viewer, window, cx, "ctrl-i");
+                assert!(viewer.composer_owns_input());
+                let source = viewer.scene.as_ref().unwrap().object("obj_source").unwrap();
+                let rows = NoteLayout::new(viewer.camera.screen_frame(source.frame), 1.).unwrap().rows;
+                ([rows.x + 12., rows.y + PREVIEW_LINE / 2.], viewer.camera.offset)
+            }).unwrap();
+            viewer_pointer(handle, cx, position, true);
+            handle.update(cx, |viewer, _, _| {
+                assert_eq!(viewer.selection.single(), Some("obj_far"));
+                assert_ne!(viewer.camera.offset, original);
+            }).unwrap();
+            let window: gpui::AnyWindowHandle = handle.into();
+            window.update(cx, |_, window, cx| {
+                window.draw(cx).clear(cx);
+                assert!(window.dispatch_keystroke(gpui::Keystroke::parse("ctrl-[").unwrap(), cx));
+            }).unwrap();
+            handle.update(cx, |viewer, _, _| {
+                assert_eq!(viewer.selection.single(), Some("obj_source"));
+                assert_eq!(viewer.camera.offset, original);
+            }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn clicking_a_graph_source_from_the_composer_gives_its_terminal_the_keys() {
+        with_keyboard_board(json!([
+            {"id": "obj_previous", "type": "terminal", "rev": 1, "z": 0,
+             "frame": {"x": 1400, "y": 40, "w": 300, "h": 190}, "props": {}},
+            {"id": "obj_target", "type": "terminal", "rev": 1, "z": 1,
+             "frame": {"x": 2400, "y": 40, "w": 300, "h": 190}, "props": {}},
+            {"id": "obj_graph", "type": "diagram", "rev": 1, "z": 2,
+             "frame": {"x": 40, "y": 40, "w": 500, "h": 240},
+             "props": {"kind": "graph", "knowledge": {"nodes": [
+                 {"id": "node", "name": "Premise", "sources": [{"tile": "obj_target"}]},
+             ]}}},
+        ]), |cx, handle| {
+            let position = handle.update(cx, |viewer, window, cx| {
+                viewer.selection.select("obj_previous");
+                viewer.terminals.focus("obj_previous".into());
+                press_viewer_key(viewer, window, cx, "ctrl-i");
+                assert!(viewer.composer_owns_input());
+                let graph = viewer.scene.as_ref().unwrap().object("obj_graph").unwrap();
+                let [x, y] = center(graph_body(viewer.camera.screen_frame(graph.frame)));
+                [x + 100., y]
+            }).unwrap();
+            viewer_pointer(handle, cx, position, true);
+            handle.update(cx, |viewer, window, cx| {
+                assert_eq!(viewer.selection.single(), Some("obj_target"));
+                assert!(!viewer.composer_owns_input());
+                press_viewer_key(viewer, window, cx, "escape");
+                assert_eq!(viewer.terminals.typing(), Some("obj_target"));
+            }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn new_note_and_move_take_the_keys_without_sending_the_composer_draft() {
+        use gpui::EntityInputHandler as _;
+
+        with_keyboard_board(json!([{
+            "id": "obj_note", "type": "note", "rev": 1, "z": 0,
+            "frame": {"x": 40, "y": 40, "w": 300, "h": 190}, "props": {},
+        }]), |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                press_viewer_key(viewer, window, cx, "ctrl-i");
+                viewer.replace_text_in_range(None, "keep this draft", window, cx);
+                viewer.menu_invoke(&app_menu::Invoke(Action::NewNote), window, cx);
+                assert!(viewer.editor.is_some());
+                assert!(!viewer.composer.focused());
+                press_viewer_key(viewer, window, cx, "ctrl-i");
+                viewer.replace_text_in_range(None, "title", window, cx);
+                press_viewer_key(viewer, window, cx, "escape");
+                assert!(viewer.editor.is_none());
+
+                press_viewer_key(viewer, window, cx, "ctrl-i");
+                viewer.menu_invoke(&app_menu::Invoke(Action::Move), window, cx);
+                assert_eq!(viewer.tool, Tool::Move);
+                assert!(!viewer.composer.focused());
+            }).unwrap();
+            viewer_pointer(handle, cx, [100., 80.], false);
+            handle.update(cx, |viewer, window, cx| {
+                assert!(matches!(viewer.drag, Some(Drag::Object(_))));
+                press_viewer_key(viewer, window, cx, "ctrl-i");
+                assert!(!viewer.composer.focused());
+                press_viewer_key(viewer, window, cx, "escape");
+                assert!(viewer.drag.is_none());
+                assert_eq!(viewer.tool, Tool::Select);
+                press_viewer_key(viewer, window, cx, "ctrl-i");
+                assert_eq!(viewer.composer.text(), "keep this draft");
+            }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn browser_address_focus_gets_escape_and_blocks_composer_send_and_open() {
+        use gpui::EntityInputHandler as _;
+
+        with_keyboard_board(json!([
+            {"id": "obj_page", "type": "browser", "rev": 1, "z": 0,
+             "frame": {"x": 40, "y": 40, "w": 300, "h": 190}, "props": {"url": "https://example.com"}},
+            {"id": "obj_terminal", "type": "terminal", "rev": 1, "z": 1,
+             "frame": {"x": 400, "y": 40, "w": 300, "h": 190}, "props": {}},
+        ]), |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                viewer.selection.select("obj_page");
+                press_viewer_key(viewer, window, cx, "ctrl-i");
+                viewer.replace_text_in_range(None, "keep this draft", window, cx);
+                press_viewer_key(viewer, window, cx, "ctrl-l");
+                assert!(viewer.browser_chrome.active());
+                press_viewer_key(viewer, window, cx, "ctrl-i");
+                press_viewer_key(viewer, window, cx, "ctrl-enter");
+                assert!(viewer.browser_chrome.active());
+                assert_eq!(viewer.composer.prompt_calls(), 0);
+                press_viewer_key(viewer, window, cx, "escape");
+                assert!(!viewer.browser_chrome.active());
+                assert!(!viewer.composer.focused());
+                press_viewer_key(viewer, window, cx, "ctrl-i");
+                assert_eq!(viewer.composer.text(), "keep this draft");
+            }).unwrap();
+        });
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -4958,6 +5575,7 @@ mod tests {
             opening: Some("opening".into()),
             merged: vec![],
             terminal_home: None,
+            composer_receipts: Vec::new(),
             objects: vec![],
         }));
         let key = gpui::Keystroke::parse("r").unwrap();
@@ -5027,6 +5645,7 @@ mod tests {
             opening: None,
             merged: vec![],
             terminal_home: None,
+            composer_receipts: Vec::new(),
             objects: vec![],
         });
         for (state, text) in [

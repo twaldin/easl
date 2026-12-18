@@ -2092,6 +2092,8 @@ export type AgentListResult = {
 export type AgentPromptParams = {
   /** a tile id, `name` or `name@board` (the board's name is its root folder's name): a bare name is looked up on the caller's board first, then on every open board; more than one match is `ambiguous` */
   target: string;
+  /** easld only, with `composer: true`: the exact ID of the open board where `target` is an exact terminal tile ID. If that board or terminal is missing, returns `not_found` without trying another board or a name. Never filled from this terminal's board. */
+  board?: Id;
   text: string;
   /** objects on the target's board to attach, e.g. [{"object": "obj_…"}, {"object": "obj_…", "lines": {"start": 41, "end": 48}}] */
   mentions?: PromptMention[];

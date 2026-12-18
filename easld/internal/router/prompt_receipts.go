@@ -168,7 +168,7 @@ func (r *Router) prompt(ctx context.Context, rid any, p map[string]any, blankFro
 // the receipt kept: the same submission asked again with a shorter id is answered. A failure's
 // message is cut to the line instead (cutFailure), its code kept unless it alone leaves no room.
 func (r *Router) replayed(rid any, p map[string]any, receipt *promptReceipt, reconcile bool) (any, error) {
-	b := r.promptBoard(p)
+	b, _, _ := r.resolvePromptTile(p)
 	line := r.reg.MaxLine
 	if b != nil {
 		line = b.MaxLine
@@ -197,16 +197,4 @@ func (r *Router) replayed(rid any, p map[string]any, receipt *promptReceipt, rec
 		return nil, fail(api.CodeTooLarge, "the reply would be a %d-byte line, past the %d that easld can send; nothing was changed", n, line)
 	}
 	return result, nil
-}
-
-// promptBoard is the open board of agent.prompt's target (p), as executePrompt finds it; nil once
-// it is on none.
-func (r *Router) promptBoard(p map[string]any) *board.Board {
-	target, _ := p["target"].(string)
-	caller, _ := p["caller"].(string)
-	b, _, err := r.resolveAgentTile(target, caller)
-	if err != nil {
-		return nil
-	}
-	return b
 }

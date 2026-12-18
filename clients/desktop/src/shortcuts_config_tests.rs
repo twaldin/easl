@@ -217,6 +217,43 @@ fn navigate_back_cannot_be_recorded_or_loaded_as_another_action() {
     assert_eq!(fs::read(config.path()).unwrap(), bytes);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn rebinding_write_prompt_persists_and_leaves_typing_tile_keys_alone() {
+    use super::super::tests::{press_viewer_key, with_keyboard_board};
+
+    let config = Config::new();
+    let mut shortcuts = config.open();
+    assert!(!record(&mut shortcuts, Action::WritePrompt, &stroke("n", PRIMARY)));
+    assert!(matches!(shortcuts.page,
+        Page::Conflict(Conflict { action: Action::WritePrompt, other: Action::NewNote, .. })));
+    assert!(!config.path().exists());
+    assert!(record(&mut shortcuts, Action::WritePrompt, &stroke("a", PRIMARY)));
+    let mut loaded = config.open();
+    assert_eq!(loaded.lookup(&stroke("i", PRIMARY)), None);
+    loaded.command(Command::Done);
+    with_keyboard_board(serde_json::json!([{
+        "type": "terminal", "id": "obj_term", "rev": 1, "z": 0,
+        "frame": {"x": 40, "y": 40, "w": 300, "h": 190}, "props": {},
+    }]), move |cx, handle| {
+        handle.update(cx, |viewer, window, cx| {
+            viewer.shortcuts = loaded;
+            press_viewer_key(viewer, window, cx, "ctrl-i");
+            assert!(!viewer.composer.focused());
+
+            viewer.selection.select("obj_term");
+            viewer.terminals.focus("obj_term".into());
+            press_viewer_key(viewer, window, cx, "ctrl-a");
+            assert_eq!(viewer.terminals.typing(), Some("obj_term"));
+            assert!(!viewer.composer.focused());
+
+            viewer.terminals.blur();
+            press_viewer_key(viewer, window, cx, "ctrl-a");
+            assert!(viewer.composer_owns_input());
+        }).unwrap();
+    });
+}
+
 #[test]
 fn fixed_canvas_keys_cannot_be_recorded_or_loaded_for_move() {
     let shift = Modifiers { shift: true, ..PLAIN };

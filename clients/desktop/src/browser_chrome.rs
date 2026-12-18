@@ -404,9 +404,7 @@ impl Viewer {
         if self.dialogs().into_iter().any(|open| open) && !self.browser_chrome.active() {
             return;
         }
-        self.answering.release();
-        self.terminals.blur();
-        self.browsers.blur();
+        self.leave_tile(window, cx);
         self.space_down = false;
         self.drag = None;
         self.zoom_scroll = 0.;
@@ -421,7 +419,6 @@ impl Viewer {
             error: None,
             submit_after_paste: false,
         });
-        self.keyboard.focus(window, cx);
         window.notify_text_input_changed(&self.keyboard);
         cx.notify();
     }
