@@ -1730,10 +1730,10 @@ mod tests {
     fn inline_and_fenced_code_links_keep_filename_quotes_but_exclude_wrappers() {
         let code = concat!(
             r#"src/O'Neil.rs:7 'src/O'Neil.rs:7' 'src/bar.rs:7' "src/bar.rs:7" "#,
-            r#""src/lib.rs:7":42 src/schema['old','new'].rs:7"#,
+            r#""src/lib.rs:7":42 src/schema['old','new'].rs:7 src/schema['old.rs:1']:42"#,
         );
         let doc = Document::new(&format!("`{code}`\n\n```text\n{code}\n```"));
-        let rows = doc.wrap(900);
+        let rows = doc.wrap(1200);
         let targets = [
             ("src/O'Neil.rs:7", "src/O'Neil.rs:7"),
             ("src/O'Neil.rs:7", "src/O'Neil.rs:7"),
@@ -1741,6 +1741,7 @@ mod tests {
             ("src/bar.rs:7", "src/bar.rs:7"),
             ("src/lib.rs:7", "src/lib.rs:7"),
             ("src/schema['old','new'].rs:7", "src/schema['old','new'].rs:7"),
+            ("src/schema['old.rs:1']:42", "src/schema['old.rs:1']:42"),
         ];
         let fence = rows.iter().position(|row| row.kind == NoteKind::Code).unwrap();
         assert_eq!(linked_text(&rows[..fence]), targets);

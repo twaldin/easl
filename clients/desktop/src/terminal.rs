@@ -35,6 +35,7 @@ const MAX_ROWS: u16 = 160;
 const MAX_COLS: u16 = 256;
 const FRAME: Duration = Duration::from_millis(16);
 const DA1_REPLY: &[u8] = b"\x1b[?1;2c";
+const MAX_QUEUED_REPLIES: usize = 64;
 static BLANK: LazyLock<Arc<VisibleScreen>> =
     LazyLock::new(|| Arc::new(VisibleScreen::new(Parser::new(1, 1, 0).screen())));
 
@@ -170,17 +171,16 @@ impl vt100::Callbacks for Replies {
             return;
         }
         let param = params.first().and_then(|p| p.first()).copied().unwrap_or(0);
-        let reply = match (param, command) {
-            (0, 'c') => DA1_REPLY.to_vec(),
-            (5, 'n') => b"\x1b[0n".to_vec(),
-            (6, 'n') => {
+        match (param, command) {
+            (0, 'c') => self.0.reply(|| DA1_REPLY.to_vec()),
+            (5, 'n') => self.0.reply(|| b"\x1b[0n".to_vec()),
+            (6, 'n') => self.0.reply(|| {
                 let (row, col) = screen.cursor_position();
                 let (_, cols) = screen.size();
                 format!("\x1b[{};{}R", row + 1, col.min(cols - 1) + 1).into_bytes()
-            }
-            _ => return,
-        };
-        let _ = self.0.try_send(reply);
+            }),
+            _ => {}
+        }
     }
 }
 
@@ -308,8 +308,14 @@ enum Motion {
     Drag(MouseReport),
 }
 
+struct QueuedInput {
+    bytes: Vec<u8>,
+    automatic: bool,
+}
+
 struct InputQueue {
-    reliable: VecDeque<Vec<u8>>,
+    fifo: VecDeque<QueuedInput>,
+    queued_replies: usize,
     motion: Option<Motion>,
     last_motion: Option<Motion>,
 }
@@ -327,7 +333,8 @@ pub(crate) struct InputReceiver {
 
 fn input_channel() -> (InputSender, InputReceiver) {
     let queue = Arc::new(Mutex::new(InputQueue {
-        reliable: VecDeque::new(),
+        fifo: VecDeque::new(),
+        queued_replies: 0,
         motion: None,
         last_motion: None,
     }));
@@ -337,16 +344,28 @@ fn input_channel() -> (InputSender, InputReceiver) {
 
 impl InputSender {
     fn try_send(&self, bytes: Vec<u8>) -> bool {
+        self.enqueue(false, || bytes)
+    }
+
+    fn reply(&self, bytes: impl FnOnce() -> Vec<u8>) {
+        self.enqueue(true, bytes);
+    }
+
+    fn enqueue(&self, automatic: bool, bytes: impl FnOnce() -> Vec<u8>) -> bool {
         let mut queue = self.queue.lock().unwrap();
         if self.ready.is_closed() {
             return false;
         }
+        if automatic && queue.queued_replies == MAX_QUEUED_REPLIES {
+            return false;
+        }
         // Preserve the last move of a drag before input that ends its coalescing run.
         if let Some(Motion::Drag(report)) = queue.motion.take() {
-            queue.reliable.push_back(report.into_bytes());
+            queue.fifo.push_back(QueuedInput { bytes: report.into_bytes(), automatic: false });
         }
         queue.last_motion = None;
-        queue.reliable.push_back(bytes);
+        queue.fifo.push_back(QueuedInput { bytes: bytes(), automatic });
+        queue.queued_replies += usize::from(automatic);
         drop(queue);
         let _ = self.ready.try_send(());
         true
@@ -373,8 +392,9 @@ impl InputSender {
 impl InputReceiver {
     pub(crate) fn try_recv(&self) -> Option<Vec<u8>> {
         let mut queue = self.queue.lock().unwrap();
-        if let Some(bytes) = queue.reliable.pop_front() {
-            return Some(bytes);
+        if let Some(item) = queue.fifo.pop_front() {
+            queue.queued_replies -= usize::from(item.automatic);
+            return Some(item.bytes);
         }
         let motion = queue.motion.take();
         drop(queue);
@@ -851,7 +871,7 @@ impl<'a> Output<'a> {
                 };
                 if start + offset + len > previous_len {
                     let state = self.worker.state.lock().unwrap();
-                    let _ = state.parser.callbacks().0.try_send(reply.to_vec());
+                    state.parser.callbacks().0.reply(|| reply.to_vec());
                 }
             }
         }
@@ -1733,6 +1753,50 @@ mod tests {
         resume.try_send(()).unwrap();
         assert_eq!(smol::block_on(future::poll_once(writer)), Some(()));
         assert!(writes.try_recv().is_none());
+    }
+
+    #[test]
+    fn a_stalled_writer_caps_query_replies_without_dropping_user_input() {
+        let mut screen = Parser::new(4, 12, 0);
+        screen.process(b"\x1b[?1002h\x1b[?1006h");
+        let (session, writes, _stopped) = record_input(Arc::new(VisibleScreen::new(screen.screen())));
+        let mut parser = Parser::new_with_callbacks(4, 12, 0, Replies(session.input.clone(), None));
+        let (resume, paused) = channel::bounded(1);
+        let keys = 33..=126;
+        let mut writer = std::pin::pin!(async {
+            assert_eq!(writes.recv().await.unwrap(), DA1_REPLY);
+            paused.recv().await.unwrap();
+            for _ in 0..MAX_QUEUED_REPLIES {
+                assert_eq!(writes.recv().await.unwrap(), b"\x1b[0n");
+            }
+            assert_eq!(writes.recv().await.unwrap(), b"\x1b[<0;2;2M");
+            assert_eq!(writes.recv().await.unwrap(), b"\x1b[<32;4;2M");
+            for byte in keys.clone() {
+                assert_eq!(writes.recv().await.unwrap(), [byte]);
+            }
+            assert_eq!(writes.recv().await.unwrap(), b"\x1b[<0;4;2m");
+        });
+
+        parser.process(b"\x1b[c");
+        assert_eq!(smol::block_on(future::poll_once(writer.as_mut())), None);
+        for _ in 0..600 {
+            parser.process(b"\x1b[5n");
+        }
+        let left = MouseButton::Left;
+        let modifiers = Modifiers::default();
+        assert!(session.mouse(MouseAction::Press(left), (1, 1), modifiers));
+        assert!(session.mouse(MouseAction::Drag(left), (1, 2), modifiers));
+        parser.process(b"\x1b[c");
+        assert!(session.mouse(MouseAction::Drag(left), (1, 3), modifiers));
+        for byte in keys.clone() {
+            session.write(vec![byte]);
+        }
+        assert!(session.mouse(MouseAction::Release(left), (1, 3), modifiers));
+        resume.try_send(()).unwrap();
+        assert_eq!(smol::block_on(future::poll_once(writer)), Some(()));
+        assert!(writes.try_recv().is_none());
+        parser.process(b"\x1b[c");
+        assert_eq!(writes.try_recv().unwrap(), DA1_REPLY);
     }
 
     #[test]

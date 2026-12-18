@@ -99,13 +99,14 @@ fn code_words(mut word: &str) -> impl Iterator<Item = &str> {
                     let separator = tail.strip_prefix([',', ';']).is_some_and(|next|
                         next.starts_with(['\'', '"', '`'])
                             || body.trim_end_matches(|c: char| c.is_ascii_digit()).ends_with(':'));
-                    // A comma inside a bracketed filename is not an argument separator.
-                    let inside_path = separator && prefix.ends_with(['(', '[', '{'])
-                        && whole_link.get_or_insert_with(|| code_link(word))
-                            .is_some_and(|target| target.as_ptr() < word[start..].as_ptr());
-                    if tail.trim_start_matches(['.', ',', ';', '!', '*', '~']).is_empty()
-                        || column || (separator && !inside_path)
-                    {
+                    if tail.trim_start_matches(['.', ',', ';', '!', '*', '~']).is_empty() || column || separator {
+                        // A quote after filename punctuation can still be part of the path.
+                        let inside_path = (prefix.ends_with(['(', '[', '{']) || prefix.contains(['/', '\\', '.']))
+                            && whole_link.get_or_insert_with(|| code_link(word))
+                                .is_some_and(|target| target.as_ptr() < word[start..].as_ptr());
+                        if inside_path {
+                            continue;
+                        }
                         quoted = Some(body);
                         word = &word[i + 1..];
                         return Some(prefix);
@@ -384,13 +385,20 @@ mod tests {
 
     #[test]
     fn quoted_code_links_stop_before_an_external_number_and_keep_inner_quotes() {
-        let text = r#""src/lib.rs:7":42 src/schema['old','new'].rs:7 call(src/schema['old.rs:1','new'].rs:7)"#;
+        let text = r#""src/lib.rs:7":42 call("src/lib.rs:7":42) path="src/lib.rs:7":42
+            src/schema['old','new'].rs:7 call(src/schema['old.rs:1','new'].rs:7)
+            src/schema['old.rs:1']:42 call(src/schema['old.rs:1']:42) src/schema='old.rs:1':42"#;
         assert_eq!(
             links(text, true).map(|label| (label, file_line(label).unwrap())).collect::<Vec<_>>(),
             [
                 ("src/lib.rs:7", ("src/lib.rs", 7)),
+                ("src/lib.rs:7", ("src/lib.rs", 7)),
+                ("src/lib.rs:7", ("src/lib.rs", 7)),
                 ("src/schema['old','new'].rs:7", ("src/schema['old','new'].rs", 7)),
                 ("src/schema['old.rs:1','new'].rs:7", ("src/schema['old.rs:1','new'].rs", 7)),
+                ("src/schema['old.rs:1']:42", ("src/schema['old.rs:1']", 42)),
+                ("src/schema['old.rs:1']:42", ("src/schema['old.rs:1']", 42)),
+                ("src/schema='old.rs:1':42", ("src/schema='old.rs:1'", 42)),
             ]
         );
     }
