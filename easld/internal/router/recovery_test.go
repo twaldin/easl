@@ -235,6 +235,61 @@ func TestRestoreRefusalRemainsListedUntilTheBoardOpens(t *testing.T) {
 	}
 }
 
+func TestRestoreRefusalClearsOnFreshRepositoryOpen(t *testing.T) {
+	for _, kind := range []string{"folder file", "repository file via symlink"} {
+		t.Run(kind, func(t *testing.T) {
+			f := newFixture(t)
+			f.router.Owns = &session.Owner{}
+			f.router.Reopens = filepath.Join(t.TempDir(), "open-boards.json")
+			root := t.TempDir()
+			folder := f.result("board.open", map[string]any{"root": root})["board"].(string)
+			f.board, _ = f.router.reg.Board(folder)
+			saveRecoveryNote(t, f)
+			git(t, root, "init", "-q", "-b", "main")
+			repo, _ := store.Identify(root)
+			path, reopenRoot := f.router.reg.Store.Path(folder), root
+			if kind == "repository file via symlink" {
+				// With the folder file gone, Restore checks the repository file for adoption.
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+				path = f.router.reg.Store.Path(repo)
+				reopenRoot = filepath.Join(t.TempDir(), "alias")
+				if err := os.Symlink(root, reopenRoot); err != nil {
+					t.Fatal(err)
+				}
+			}
+			const payload = `{"root":`
+			writeRecoveryFixture(t, path, payload)
+			copy := recoveryName(path, payload)
+			again, errs := restart(t, f)
+			if len(errs) != 1 || !strings.HasSuffix(errs[0].Error(), "\nRecovery copy: "+copy) {
+				t.Fatalf("restore returned %v, want the refusal and recovery copy", errs)
+			}
+
+			again.result("board.open", map[string]any{"root": t.TempDir()})
+			list := again.result("board.list", map[string]any{})
+			if refused, _ := list["refused"].([]restoreRefusal); len(refused) != 1 || refused[0].Root != root {
+				t.Fatalf("board.list after an unrelated open = %v, want refusal for %s", list, root)
+			}
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			if got := again.result("board.open", map[string]any{"root": reopenRoot})["board"]; got != repo {
+				t.Fatalf("opened %v, want repository board %s", got, repo)
+			}
+			list = again.result("board.list", map[string]any{})
+			if list["refused"] != nil || !slices.ContainsFunc(list["boards"].([]any), func(raw any) bool {
+				row := raw.(map[string]any)
+				return row["board"] == repo && row["open"] == true
+			}) {
+				t.Fatalf("board.list = %v, want open repository board %s and no refusals", list, repo)
+			}
+			assertRecoveryBytes(t, copy, payload)
+		})
+	}
+}
+
 func recoveryName(path, payload string) string {
 	return fmt.Sprintf("%s.unreadable-%x", path, sha256.Sum256([]byte(payload)))
 }

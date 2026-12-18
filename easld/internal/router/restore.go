@@ -29,9 +29,12 @@ func (r *Router) restoreFailure(e store.Reopened, err error) error {
 
 func (r *Router) openBoard(root string) (*board.Board, error) {
 	b, err := r.reg.Open(root)
-	if err == nil {
+	if err == nil && len(r.restoreRefusals) != 0 {
+		// Match the opening directory, not the repository board's root.
+		opened := store.Normalized(root)
 		r.restoreRefusals = slices.DeleteFunc(r.restoreRefusals, func(refusal restoreRefusal) bool {
-			return refusal.board == b.ID() || (b.Repo != nil && slices.Contains(b.Repo.Merged, refusal.board))
+			return refusal.board == b.ID() || (b.Repo != nil && slices.Contains(b.Repo.Merged, refusal.board)) ||
+				store.Normalized(refusal.Root) == opened
 		})
 	}
 	return b, err
