@@ -2438,3 +2438,92 @@ fn r9_metadata_and_retry_state_machine() {
     }
     assert!(retries >= 200 && early_returns >= 100);
 }
+
+#[test]
+fn r10_whole_draft_replacement_and_single_chip_removal_differ_on_retry() {
+    for (refuse_first, replace) in [(false, true), (true, true), (true, false)] {
+        let mut c = ready();
+        c.set_targets(&["obj_omp", "obj_shell"]);
+        c.commit_text(None, "left @au");
+        c.press(&key("enter"));
+        c.commit_text(None, " right");
+        let (t, calls) = send_ready(&mut c);
+        deliver(&mut c, t, &calls[..1]);
+        c.press(&key("up"));
+        c.commit_text(None, " @src");
+        c.press(&key("enter"));
+        assert_eq!(c.prompt_text(), "left [1] right [2]");
+        if refuse_first {
+            c.land(t, calls[1].kind.clone(), Err(Fault::Unsent));
+            assert_eq!(c.prompt_text(), "left [1] right left right [2]");
+        }
+        if replace {
+            let start = c.text().rfind("left").unwrap();
+            c.input.select(start..c.text().len());
+            c.commit_text(None, "replacement");
+        } else {
+            c.remove_mention(1);
+        }
+        if !refuse_first {
+            c.land(t, calls[1].kind.clone(), Err(Fault::Unsent));
+        }
+        let suffix = if replace { "replacement" } else { "left right" };
+        assert_eq!(c.prompt_text(), format!("left [1] right {suffix}"));
+        let (t, resend) = r9_retry(&mut c, &["obj_shell"]);
+        assert_eq!(resend[0].params["text"], "left [1] right");
+        deliver(&mut c, t, &resend);
+        let (_, next) = send_ready(&mut c);
+        if replace {
+            assert_eq!(next[0].params["text"], "replacement", "refuse_first={refuse_first}");
+            assert!(next[0].params.get("staged").is_none());
+        } else {
+            assert_eq!(next[0].params["text"], "left [1] right");
+            assert_eq!(next[0].params["staged"][0]["target"]["object"], "obj_note");
+        }
+    }
+}
+
+#[test]
+fn r10_edits_at_hidden_join_only_erase_it_when_crossed() {
+    for (edit, expected) in [
+        (None, "[1] first [2] end abcd"),
+        (Some((0, "a")), "[1] first [2] end abcd"),
+        (Some((0, "")), "[1] first [2] end bcd"),
+        (Some((1, "")), "[1] first [2] enbcd"),
+    ] {
+        let mut c = ready();
+        c.commit_text(None, "@src");
+        c.press(&key("enter"));
+        let (t, code) = send_ready(&mut c);
+        let id = chip_id(&code[0]);
+        deliver(&mut c, t, &code);
+        c.set_targets(&["obj_omp", "obj_shell"]);
+        c.commit_text(None, "first @au");
+        c.press(&key("enter"));
+        c.commit_text(None, " end");
+        let (t, calls) = send_ready(&mut c);
+        deliver(&mut c, t, &calls[..1]);
+        c.press(&key("up"));
+        c.input.select(0.."first ".len());
+        c.press(&key("backspace"));
+        c.input.select(super::MARK.len_utf8()..c.text().len());
+        c.press(&key("backspace"));
+        assert_eq!(c.prompt_text(), "[1]");
+        c.land(t, calls[1].kind.clone(), Err(Fault::Unsent));
+        assert_eq!(c.prompt_text(), "first [1] end");
+        c.press(&key("end"));
+        c.commit_text(None, if edit.is_some() { "xbcd" } else { "abcd" });
+        if let Some((left, replacement)) = edit {
+            let at = c.text().find("xbcd").unwrap();
+            c.input.select(at - left..at + 1);
+            if replacement.is_empty() {
+                c.press(&key("backspace"));
+            } else {
+                c.commit_text(None, replacement);
+            }
+        }
+        r9_return(&mut c, "obj_omp", &id);
+        let (_, next) = send_ready(&mut c);
+        assert_eq!(next[0].params["text"], expected, "{edit:?}");
+    }
+}

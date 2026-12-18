@@ -493,12 +493,10 @@ impl Draft {
     }
 
     fn remove_metadata(&mut self, bytes: Range<usize>) {
-        let mut removed_chips = 0;
         if !self.tokens.is_empty() {
             let text = self.input.text();
             let first = marks_in(&text[..bytes.start]);
             let removed = self.tokens.len() - marks_in(text);
-            removed_chips = removed;
             if removed != 0 {
                 let erased = &self.tokens[first..first + removed];
                 for token in erased {
@@ -514,10 +512,8 @@ impl Draft {
         if !self.anchors.is_empty() {
             let joined = |left, right| left == right || left + 1 == right
                 && self.anchors.iter().any(|a| a.at == left && a.end() == right);
-            // Selecting a whole displaced text span can erase its hidden chips. Selecting
-            // visible chips or their joins only erases the chip IDs explicitly selected.
-            let whole_span = removed_chips == 0
-                && !self.anchors.iter().any(|a| a.end() > a.at && bytes.contains(&a.at))
+            // A whole authored span can contain visible chips without owning receipt chips.
+            let whole_span = !self.anchors.iter().any(|a| a.end() > a.at && bytes.contains(&a.at))
                 && (bytes.start == 0 || self.restored.iter().any(|r| joined(r.bytes.end, bytes.start)))
                 && (bytes.start == self.input.len() || self.restored.iter().any(|r| joined(bytes.end, r.bytes.start)));
             let mut run_end = self.anchors.len();
@@ -532,7 +528,11 @@ impl Draft {
                 for slot in (first..run_end).rev() {
                     let anchor = &self.anchors[slot];
                     let erase = match anchor.kind {
-                        AnchorKind::Separator { shown } => bytes.contains(&anchor.at) || erased_join && !shown,
+                        AnchorKind::Separator { shown: true } => bytes.contains(&anchor.at),
+                        AnchorKind::Separator { shown: false } => {
+                            // A hidden join sits before the byte at its offset.
+                            erased_join || bytes.start < anchor.at && anchor.at < bytes.end
+                        }
                         AnchorKind::Chip { ref id, .. } => {
                             whole_span && (bytes.start..=bytes.end).contains(&anchor.at) && !self.returned.contains(id)
                         }
