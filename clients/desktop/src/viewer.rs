@@ -3227,7 +3227,7 @@ impl Viewer {
                 };
                 self.activate_ask(index, viewport);
             }
-            "b" if !repeats => self.open_switcher(window, cx),
+            "b" if !repeats => return self.app_action(Action::OpenBoard, window, cx),
             "escape" if self.drawer => self.set_drawer(false),
             "e" if !self.drawer && !repeats => self.edit_selected(window, cx),
             "delete" | "backspace" if !blocked && self.drag.is_none() => {
@@ -4539,6 +4539,45 @@ mod tests {
             cx,
         );
         viewer.answering.key_up(&keystroke);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn switcher_shortcuts_open_while_browsing_but_keep_answer_drafts() {
+        use gpui::EntityInputHandler as _;
+
+        with_composer_keyboard(|viewer, window, cx| {
+            let mut live = Follower::new(Link::Socket("/fixture/host.sock".into()));
+            let (_updates, host, _answers, _worker) = live.connect(viewer.target.clone());
+            viewer.live = Some(live);
+            viewer.host = Some(host);
+            let keys = ["b", "ctrl-shift-o"];
+
+            for key in keys {
+                assert!(matches!(viewer.answering.keys(), Keys::Browse));
+                press_viewer_key(viewer, window, cx, key);
+                assert!(viewer.switcher.is_some(), "{key} did not open while browsing");
+                press_viewer_key(viewer, window, cx, "escape");
+            }
+            viewer.set_drawer(true);
+            viewer.click_option("obj_ask", "now");
+            for (typing, text) in [(false, ""), (true, "keep my draft")] {
+                if typing {
+                    viewer.click_note("obj_ask");
+                    viewer.replace_text_in_range(None, text, window, cx);
+                }
+                for key in keys {
+                    press_viewer_key(viewer, window, cx, key);
+                    assert!(viewer.switcher.is_none(), "{key} opened while typing={typing}");
+                    assert!(viewer.drawer, "{key} closed the drawer");
+                    assert!(viewer.answering.composing("obj_ask"));
+                    assert_eq!(viewer.answering.typing("obj_ask"), typing);
+                    let draft = viewer.answering.draft("obj_ask").unwrap();
+                    assert_eq!(draft.picked(&viewer.open_asks()[0]), Some(0));
+                    assert_eq!(draft.note.input().text(), text);
+                }
+            }
+        });
     }
 
     #[cfg(target_os = "linux")]

@@ -6914,7 +6914,7 @@ def prove_switcher(box, viewer, easld, receipt, save):
         press("Escape")
         view("switcher-34-a-long-list-dismissed", beta, b_camera)
 
-        # The ask obj_ship, at one revision on both boards. A draft on alpha's keeps B and Ctrl+K, and its note types
+        # The ask obj_ship is at one revision on both boards. Its draft keeps B and Ctrl+Shift+O, and its note types
         # the B, but a click on the pill still opens the switcher. Beta's ask shows no draft, nor does alpha's once the
         # viewer comes back, and Return, which would send one, selects the ask.
         def sent():
@@ -6929,15 +6929,34 @@ def prove_switcher(box, viewer, easld, receipt, save):
         composer.keys("h")
         composer.look("01-drawer", 1, typing=False, written=False)
         composer.keys("a")
-        composer.look("02-a-picks-the-recommended", 1, picked=0)
-        composer.keys("b", "ctrl+shift+o")
-        composer.look("03-switcher-shortcuts-stay-with-the-draft", 1, picked=0)
+        composer.look("02-a-picks-the-recommended", 1, picked=0, typing=False, written=False)
+        draft_keys = receipt["switcher_draft_keys"] = {}
+
+        def draft_key(name, key, *, typing, written):
+            before = ui_cpu_ms(proc.pid)
+            composer.keys(key)
+            time.sleep(SETTLE_S)
+            composer.look(name, 1, picked=0, typing=typing, written=written)
+            ms = draft_keys[name] = round(ui_cpu_ms(proc.pid) - before, 3)
+            require(ms < 50, f"{name}: window thread took {ms} ms")
+            require(len(requests("board.list")) == lists, f"{name}: a key that the draft keeps opened the switcher")
+
+        def draft_idle(name, baseline):
+            sample = draft_keys[name] = idle(proc.pid)
+            require(sample["cpu_ms"] <= 2 * baseline["cpu_ms"] + IDLE_SLACK_MS
+                    and sample["slices"] <= 2 * baseline["slices"] + IDLE_SLACK_SLICES,
+                    f"{name}: idle was {sample}, before the keys it was {baseline}")
+
+        baseline = draft_keys["picked_idle_before"] = idle(proc.pid)
+        draft_key("03a-b-stays-with-the-pick", "b", typing=False, written=False)
+        draft_key("03b-open-board-chord-stays-with-the-pick", "ctrl+shift+o", typing=False, written=False)
+        draft_idle("picked_idle_after", baseline)
         composer.keys("Tab")
-        composer.type("board b")
-        composer.keys("ctrl+shift+o")
-        composer.look("04-the-note-types-b", 1, typing=True, written=True)
-        time.sleep(SETTLE_S)
-        require(len(requests("board.list")) == lists, "a key that the draft keeps opened the switcher")
+        composer.look("04a-focus-the-empty-note", 1, picked=0, typing=True, written=False)
+        baseline = draft_keys["typing_idle_before"] = idle(proc.pid)
+        draft_key("04b-the-note-types-b", "b", typing=True, written=True)
+        draft_key("04c-open-board-chord-stays-with-the-note", "ctrl+shift+o", typing=True, written=True)
+        draft_idle("typing_idle_after", baseline)
         pill_click()
         typed("beta")
         switcher("switcher-38-the-pill-opens-it-from-the-draft", rows=1, focused=0)
