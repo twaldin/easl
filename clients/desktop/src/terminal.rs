@@ -302,12 +302,16 @@ impl Worker<'_> {
     }
 }
 
-const RELIABLE_INPUT_CAPACITY: usize = 64;
+#[derive(Clone, Copy, PartialEq)]
+enum Motion {
+    Hover(MouseReport),
+    Drag(MouseReport),
+}
 
 struct InputQueue {
     reliable: VecDeque<Vec<u8>>,
-    motion: Option<MouseReport>,
-    last_motion: Option<MouseReport>,
+    motion: Option<Motion>,
+    last_motion: Option<Motion>,
 }
 
 #[derive(Clone)]
@@ -323,7 +327,7 @@ pub(crate) struct InputReceiver {
 
 fn input_channel() -> (InputSender, InputReceiver) {
     let queue = Arc::new(Mutex::new(InputQueue {
-        reliable: VecDeque::with_capacity(RELIABLE_INPUT_CAPACITY),
+        reliable: VecDeque::new(),
         motion: None,
         last_motion: None,
     }));
@@ -334,11 +338,13 @@ fn input_channel() -> (InputSender, InputReceiver) {
 impl InputSender {
     fn try_send(&self, bytes: Vec<u8>) -> bool {
         let mut queue = self.queue.lock().unwrap();
-        if self.ready.is_closed() || queue.reliable.len() == RELIABLE_INPUT_CAPACITY {
+        if self.ready.is_closed() {
             return false;
         }
-        // Discard older motion before a newer key or button transition can pass it.
-        queue.motion = None;
+        // Preserve the last move of a drag before input that ends its coalescing run.
+        if let Some(Motion::Drag(report)) = queue.motion.take() {
+            queue.reliable.push_back(report.into_bytes());
+        }
         queue.last_motion = None;
         queue.reliable.push_back(bytes);
         drop(queue);
@@ -346,7 +352,7 @@ impl InputSender {
         true
     }
 
-    fn motion(&self, report: MouseReport) -> bool {
+    fn motion(&self, report: Motion) -> bool {
         let mut queue = self.queue.lock().unwrap();
         if self.ready.is_closed() {
             return false;
@@ -372,7 +378,9 @@ impl InputReceiver {
         }
         let motion = queue.motion.take();
         drop(queue);
-        motion.map(MouseReport::into_bytes)
+        motion.map(|motion| match motion {
+            Motion::Hover(report) | Motion::Drag(report) => report.into_bytes(),
+        })
     }
 
     async fn recv(&self) -> Option<Vec<u8>> {
@@ -467,7 +475,8 @@ impl TerminalSession {
             mouse_report(action, at, modifiers, &frame.screen)
         };
         report.is_some_and(|report| match action {
-            MouseAction::Hover | MouseAction::Drag(_) => self.input.motion(report),
+            MouseAction::Hover => self.input.motion(Motion::Hover(report)),
+            MouseAction::Drag(_) => self.input.motion(Motion::Drag(report)),
             MouseAction::Press(_) | MouseAction::Release(_) => self.input.try_send(report.into_bytes()),
         })
     }
@@ -1655,7 +1664,9 @@ mod tests {
         let mut writer = std::pin::pin!(async {
             assert_eq!(writes.recv().await.unwrap(), b"\x1b[<32;128;2M");
             paused.recv().await.unwrap();
+            assert_eq!(writes.recv().await.unwrap(), b"\x1b[<32;128;3M");
             assert_eq!(writes.recv().await.unwrap(), b"k");
+            assert_eq!(writes.recv().await.unwrap(), b"\x1b[<32;128;4M");
             assert_eq!(writes.recv().await.unwrap(), b"\x1b[<0;128;4m");
         });
         assert_eq!(smol::block_on(future::poll_once(writer.as_mut())), None);
@@ -1667,6 +1678,61 @@ mod tests {
         resume.try_send(()).unwrap();
         assert_eq!(smol::block_on(future::poll_once(writer)), Some(()));
         assert!(next().is_none());
+    }
+
+    #[test]
+    fn a_gesture_queued_while_the_writer_is_stalled_delivers_press_latest_drag_and_release() {
+        let mut parser = Parser::new(4, 128, 0);
+        parser.process(b"\x1b[?1002h\x1b[?1006h");
+        let (session, writes, _stopped) = record_input(Arc::new(VisibleScreen::new(parser.screen())));
+        let (resume, paused) = channel::bounded(1);
+        let mut writer = std::pin::pin!(async {
+            paused.recv().await.unwrap();
+            assert_eq!(writes.recv().await.unwrap(), b"\x1b[<0;2;1M");
+            assert_eq!(writes.recv().await.unwrap(), b"\x1b[<32;128;2M");
+            assert_eq!(writes.recv().await.unwrap(), b"\x1b[<0;128;2m");
+        });
+        assert_eq!(smol::block_on(future::poll_once(writer.as_mut())), None);
+
+        let left = MouseButton::Left;
+        let modifiers = Modifiers::default();
+        assert!(session.mouse(MouseAction::Press(left), (0, 1), modifiers));
+        for col in 0..128 {
+            assert!(session.mouse(MouseAction::Drag(left), (1, col), modifiers));
+        }
+        assert!(session.mouse(MouseAction::Release(left), (1, 127), modifiers));
+        resume.try_send(()).unwrap();
+        assert_eq!(smol::block_on(future::poll_once(writer)), Some(()));
+        assert!(writes.try_recv().is_none());
+    }
+
+    #[test]
+    fn a_stalled_writer_delivers_every_key_in_a_burst_before_the_release() {
+        let mut parser = Parser::new(2, 12, 0);
+        parser.process(b"\x1b[?1000h\x1b[?1006h");
+        let (session, writes, _stopped) = record_input(Arc::new(VisibleScreen::new(parser.screen())));
+        let (resume, paused) = channel::bounded(1);
+        let keys = 33..=126;
+        let mut writer = std::pin::pin!(async {
+            assert_eq!(writes.recv().await.unwrap(), b"\x1b[<0;2;2M");
+            paused.recv().await.unwrap();
+            for byte in keys.clone() {
+                assert_eq!(writes.recv().await.unwrap(), [byte]);
+            }
+            assert_eq!(writes.recv().await.unwrap(), b"\x1b[<0;2;2m");
+        });
+
+        let left = MouseButton::Left;
+        let modifiers = Modifiers::default();
+        assert!(session.mouse(MouseAction::Press(left), (1, 1), modifiers));
+        assert_eq!(smol::block_on(future::poll_once(writer.as_mut())), None);
+        for byte in keys.clone() {
+            session.write(vec![byte]);
+        }
+        assert!(session.mouse(MouseAction::Release(left), (1, 1), modifiers));
+        resume.try_send(()).unwrap();
+        assert_eq!(smol::block_on(future::poll_once(writer)), Some(()));
+        assert!(writes.try_recv().is_none());
     }
 
     #[test]

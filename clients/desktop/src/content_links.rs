@@ -82,6 +82,7 @@ fn code_words(mut word: &str) -> impl Iterator<Item = &str> {
             return None;
         }
         let mut opening = None;
+        let mut whole_link = None;
         for (i, byte) in word.bytes().enumerate() {
             if !matches!(byte, b'\'' | b'"' | b'`') {
                 continue;
@@ -90,13 +91,22 @@ fn code_words(mut word: &str) -> impl Iterator<Item = &str> {
                 if byte == quote {
                     let body = &word[start + 1..i];
                     let tail = word[i + 1..].trim_start_matches([')', ']', '}']);
-                    // Require a closing delimiter, not an apostrophe within the current path.
+                    let prefix = &word[..start];
+                    let column = tail.strip_prefix(':').is_some_and(|n| {
+                        n.trim_end_matches(['.', ',', ';', '!', '*', '~', ')', ']', '}'])
+                            .parse::<usize>().is_ok()
+                    }) && code_link(body).is_some();
+                    let separator = tail.strip_prefix([',', ';']).is_some_and(|next|
+                        next.starts_with(['\'', '"', '`'])
+                            || body.trim_end_matches(|c: char| c.is_ascii_digit()).ends_with(':'));
+                    // A comma inside a bracketed filename is not an argument separator.
+                    let inside_path = separator && prefix.ends_with(['(', '[', '{'])
+                        && whole_link.get_or_insert_with(|| code_link(word))
+                            .is_some_and(|target| target.as_ptr() < word[start..].as_ptr());
                     if tail.trim_start_matches(['.', ',', ';', '!', '*', '~']).is_empty()
-                        || tail.strip_prefix([',', ';']).is_some_and(|next| next.starts_with(['\'', '"', '`'])
-                            || body.trim_end_matches(|c: char| c.is_ascii_digit()).ends_with(':'))
+                        || column || (separator && !inside_path)
                     {
                         quoted = Some(body);
-                        let prefix = &word[..start];
                         word = &word[i + 1..];
                         return Some(prefix);
                     }
@@ -370,6 +380,19 @@ mod tests {
             "src/O'Neil.rs:7", "src/O'Neil.rs:7", "src/O\"Neil.rs:8", "src/O`Neil.rs:9", "src/bar.rs:7",
             "src/a.rs:1", "src/b.rs:2", "src/c.rs:3", "src/foo(\"bar\").rs:7", "src/O''Neil.rs:7",
         ]);
+    }
+
+    #[test]
+    fn quoted_code_links_stop_before_an_external_number_and_keep_inner_quotes() {
+        let text = r#""src/lib.rs:7":42 src/schema['old','new'].rs:7 call(src/schema['old.rs:1','new'].rs:7)"#;
+        assert_eq!(
+            links(text, true).map(|label| (label, file_line(label).unwrap())).collect::<Vec<_>>(),
+            [
+                ("src/lib.rs:7", ("src/lib.rs", 7)),
+                ("src/schema['old','new'].rs:7", ("src/schema['old','new'].rs", 7)),
+                ("src/schema['old.rs:1','new'].rs:7", ("src/schema['old.rs:1','new'].rs", 7)),
+            ]
+        );
     }
 
     #[test]
