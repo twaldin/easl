@@ -29,6 +29,8 @@ mod code_tiles;
 mod connect;
 #[path = "find.rs"]
 mod find;
+#[path = "graph_tiles.rs"]
+mod graph_tiles;
 #[path = "image_tiles.rs"]
 mod image_tiles;
 #[path = "inspector.rs"]
@@ -39,6 +41,10 @@ mod nav_history;
 mod note_editor;
 #[path = "note_markdown.rs"]
 mod note_markdown;
+#[path = "note_math.rs"]
+mod note_math;
+#[path = "note_mermaid.rs"]
+mod note_mermaid;
 #[path = "note_tiles.rs"]
 mod note_tiles;
 #[path = "switcher.rs"]
@@ -58,6 +64,7 @@ use easl_desktop::{
     Follower, Frame, Host, Kind, Link, Scene, ShapeKind, TransportError, read_reply,
 };
 use find::Find;
+use graph_tiles::GraphTiles;
 use gpui::{
     AnyElement, App, Bounds, Canvas, Context, Corners, Div, Edges, Entity, FocusHandle,
     MouseButton, MouseDownEvent, MouseUpEvent, PathBuilder, Pixels, Point, Render, RenderImage,
@@ -132,6 +139,7 @@ pub(crate) struct Viewer {
     code: CodeTiles,
     changes: ChangesTiles,
     notes: NoteTiles,
+    graphs: GraphTiles,
     target: BoardTarget,
     connection: Connection,
     host: Option<Host>,
@@ -263,6 +271,7 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
             code: CodeTiles::default(),
             changes: ChangesTiles::default(),
             notes: NoteTiles::default(),
+            graphs: GraphTiles::default(),
             target: BoardTarget::Discover,
             connection: Connection::new(
                 !matches!(launch.source, Source::Reply(_)),
@@ -1063,6 +1072,11 @@ fn terminal_label(label: gpui::SharedString, typing: bool) -> Div {
 
 fn image_body(frame: Frame) -> Frame {
     Frame { x: 1., y: 1. + TILE_HEADER, w: frame.w - 2., h: frame.h - TILE_HEADER - 2. }
+}
+
+fn graph_body(frame: Frame) -> Frame {
+    let body = image_body(frame);
+    Frame { x: frame.x + body.x, y: frame.y + body.y, ..body }
 }
 
 fn short_line(text: &str) -> String {
@@ -1941,6 +1955,7 @@ impl Viewer {
                     }
                     Err(error) => Availability::Failed(error),
                 };
+                viewer.sync_note_previews();
                 cx.notify();
             });
         })
@@ -2145,10 +2160,7 @@ impl Viewer {
     }
 
     fn sync_note_previews(&mut self) {
-        let scene = self.scene.as_ref().filter(|scene| {
-            matches!(self.availability, Availability::Live) && !scene.closed
-        });
-        self.notes.sync(self.link, self.generation, scene);
+        self.notes.sync(self.link, self.generation, self.scene.as_ref());
     }
 
     fn install(&mut self, scene: Scene, viewport: Frame) {
@@ -2184,6 +2196,7 @@ impl Viewer {
             self.camera.set_expanded_zoom(enabled, center(viewport));
         }
         let scene = self.scene.insert(scene);
+        self.graphs.sync(self.link, Some(scene));
         if let Some(find) = &mut self.find {
             find.reindex(scene, found.as_deref());
         }
@@ -3458,6 +3471,8 @@ impl Viewer {
         let mut browsers = Vec::new();
         let mut diffs = Vec::new();
         let mut notes = Vec::new();
+        let mut diagrams = Vec::new();
+        let can_read_notes = matches!(self.availability, Availability::Live) && !board.closed;
         let mut in_view = 0;
         let mut selected = None;
         let mut handles = None;
@@ -3588,8 +3603,17 @@ impl Viewer {
             {
                 let (body, wanted) = self.notes.observe(object, layout, cx);
                 content = body;
-                if wanted {
+                if wanted && can_read_notes {
                     notes.push(object);
+                }
+                if self.notes.wants_diagram(object, can_read_notes) {
+                    diagrams.push(object);
+                }
+            }
+            if object.kind == Kind::Diagram && titled(frame, zoom) && frame.h >= PREVIEW_HEIGHT {
+                let body = graph_body(frame);
+                if viewport.intersects(body) {
+                    content = self.graphs.paint(object, body, board, cx);
                 }
             }
             if let Some((id, message)) = &self.link_notice && id == &object.id {
@@ -3626,6 +3650,11 @@ impl Viewer {
         self.notes.cancel_hidden();
         for object in notes.into_iter().rev() {
             if !self.notes.start(board, object, window, cx) {
+                break;
+            }
+        }
+        for object in diagrams.into_iter().rev() {
+            if !self.notes.start_diagram(object, window, cx) {
                 break;
             }
         }

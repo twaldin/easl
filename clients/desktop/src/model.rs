@@ -1,3 +1,4 @@
+use crate::graph_model::KnowledgeGraph;
 use serde::{
     Deserialize, Deserializer,
     de::{
@@ -66,8 +67,7 @@ pub struct BoardObject {
     ink: bool,
     /// A question's asker, options and expiry: an open one's until `Scene` takes them for its ask.
     ask: Option<Waiting>,
-    /// A terminal agent's model.
-    model: Option<String>,
+    agent: Option<Box<TerminalAgent>>,
     /// Present even if malformed, so a hosted terminal never falls back to the board host.
     pub terminal_host: Option<String>,
     #[cfg(feature = "viewer")]
@@ -91,6 +91,14 @@ pub struct BoardObject {
     rows: Option<Box<CodeRows>>,
     /// A group's members and flow, for the routes of `avoid` arrows.
     group: Option<Box<Group>>,
+    knowledge: Option<Result<Arc<KnowledgeGraph>, String>>,
+}
+
+#[derive(Debug)]
+struct TerminalAgent {
+    model: Option<String>,
+    session_id: Option<String>,
+    session_path: Option<String>,
 }
 
 /// A group's members and the way its diagram reads, as a heading: right, down, left, or up.
@@ -204,7 +212,19 @@ impl BoardObject {
 
     /// A terminal agent's model.
     pub fn model(&self) -> Option<&str> {
-        self.model.as_deref()
+        self.agent.as_ref()?.model.as_deref()
+    }
+
+    pub(crate) fn matches_terminal_session(&self, session: &str) -> bool {
+        self.agent.as_ref().is_some_and(|agent| {
+            agent.session_id.as_deref() == Some(session) || agent.session_path.as_deref() == Some(session)
+        })
+    }
+
+    /// Authored graphs keep their own input and can report invalid knowledge without losing the
+    /// tile or falling back to the computed calls cache.
+    pub fn knowledge(&self) -> Option<Result<&Arc<KnowledgeGraph>, &str>> {
+        self.knowledge.as_ref().map(|graph| graph.as_ref().map_err(String::as_str))
     }
 
     /// A group's members, by ID, as its props list them.
@@ -307,7 +327,11 @@ impl<'de> Deserialize<'de> for BoardObject {
         let (title, preview, archived, ink) = props
             .display(&kind)
             .map_err(<D::Error as de::Error>::custom)?;
-        let (ask, model) = props.needs_you(&kind, archived);
+        let (ask, agent) = props.needs_you(&kind, archived);
+        let knowledge = (kind == Kind::Diagram
+            && parse::<String>(props.kind).as_deref() == Some("graph"))
+            .then(|| KnowledgeGraph::decode(props.knowledge).map(Arc::new));
+        let title = title.or_else(|| knowledge.is_some().then(|| "Graph".into()));
         let terminal_host = if kind == Kind::Terminal {
             props.host.map(|raw| text(Some(raw)).unwrap_or_default())
         } else {
@@ -321,7 +345,11 @@ impl<'de> Deserialize<'de> for BoardObject {
         let drawing_machine = (kind == Kind::Browser)
             .then(|| parse::<DrawingMachine>(props.drawing_machine).map(|machine| machine.id))
             .flatten();
-        let (body, mut whole) = props.body(&kind, preview.as_deref(), ask.as_ref());
+        let (body, mut whole) = if knowledge.is_some() {
+            (None, None)
+        } else {
+            props.body(&kind, preview.as_deref(), ask.as_ref())
+        };
         let arrow = (kind == Kind::Arrow).then(|| {
             let (arrow, caption) = props.arrow();
             whole = caption;
@@ -348,7 +376,7 @@ impl<'de> Deserialize<'de> for BoardObject {
             archived,
             ink,
             ask,
-            model,
+            agent,
             terminal_host,
             #[cfg(feature = "viewer")]
             drawing_machine,
@@ -364,6 +392,7 @@ impl<'de> Deserialize<'de> for BoardObject {
             shape,
             rows,
             group,
+            knowledge,
         })
     }
 }
@@ -407,6 +436,8 @@ struct Props<'a> {
     archived: Option<&'a RawValue>,
     #[serde(borrow)]
     kind: Option<&'a RawValue>,
+    #[serde(borrow)]
+    knowledge: Option<&'a RawValue>,
     #[serde(borrow)]
     status: Option<&'a RawValue>,
     #[serde(borrow)]
@@ -536,9 +567,9 @@ impl Props<'_> {
         ))
     }
 
-    /// A question's asker, options and expiry, open or not, or a terminal agent's model.
+    /// A question's asker, options and expiry, open or not, or a terminal's agent identity.
     /// A malformed value is left out and never fails the snapshot.
-    fn needs_you(&self, kind: &Kind, archived: bool) -> (Option<Waiting>, Option<String>) {
+    fn needs_you(&self, kind: &Kind, archived: bool) -> (Option<Waiting>, Option<Box<TerminalAgent>>) {
         fn text(object: &Map<String, Value>, key: &str) -> Option<String> {
             object.get(key)?.as_str().map(str::to_owned)
         }
@@ -594,7 +625,12 @@ impl Props<'_> {
             }
             Kind::Terminal => {
                 let agent: Map<String, Value> = parse(self.agent).unwrap_or_default();
-                (None, text(&agent, "model"))
+                let model = text(&agent, "model");
+                let session_id = text(&agent, "sessionId");
+                let session_path = text(&agent, "sessionPath");
+                let agent = (model.is_some() || session_id.is_some() || session_path.is_some())
+                    .then(|| Box::new(TerminalAgent { model, session_id, session_path }));
+                (None, agent)
             }
             _ => (None, None),
         }
@@ -694,6 +730,13 @@ pub enum NoteKind {
     Blank,
 }
 
+#[derive(Clone, Copy)]
+pub enum MermaidLine {
+    Open,
+    Source,
+    Close,
+}
+
 #[cfg_attr(not(feature = "viewer"), allow(dead_code))]
 pub struct NoteLine<'a> {
     pub kind: NoteKind,
@@ -702,6 +745,7 @@ pub struct NoteLine<'a> {
     pub quotes: usize,
     pub list_columns: usize,
     pub marker: Option<&'a str>,
+    pub mermaid: Option<MermaidLine>,
     legacy: Option<&'a str>,
 }
 
@@ -859,6 +903,7 @@ struct Fence<'a> {
     length: usize,
     indent: usize,
     marker: Option<&'a str>,
+    mermaid: bool,
 }
 
 /// What the lines of Markdown before a line leave open.
@@ -927,6 +972,7 @@ impl Blocks<'_> {
             list_columns: self.list_columns,
             marker,
             legacy,
+            mermaid: None,
         }
     }
 }
@@ -1063,12 +1109,19 @@ fn plain<'a>(line: &'a str, blocks: &mut Blocks<'a>) -> Option<NoteLine<'a>> {
                 && closing >= open.length
                 && text[closing..].trim_start_matches(BLANK).is_empty()
             {
+                let mermaid = open.mermaid;
                 blocks.fence = None;
-                return None;
+                return mermaid.then(|| {
+                    let mut line = blocks.line(NoteKind::Code, "", 0, None, None);
+                    line.mermaid = Some(MermaidLine::Close);
+                    line
+                });
             }
-            let marker = open.marker.take();
+            let (marker, mermaid) = (open.marker.take(), open.mermaid);
             let (spaces, text) = written(line, indented(bytes, place, indent.min(open.indent)));
-            return Some(blocks.line(NoteKind::Code, text, spaces, marker, Some(text)));
+            let mut line = blocks.line(NoteKind::Code, text, spaces, marker, Some(text));
+            line.mermaid = mermaid.then_some(MermaidLine::Source);
+            return Some(line);
         }
         blocks.fence = None;
     }
@@ -1146,13 +1199,19 @@ fn plain<'a>(line: &'a str, blocks: &mut Blocks<'a>) -> Option<NoteLine<'a>> {
         return Some(blocks.line(NoteKind::Rule, "", 0, marker, None));
     }
     if let Some((mark, length)) = fence(text) {
+        let mermaid = text[length..].trim_matches(BLANK) == "mermaid";
         blocks.fence = Some(Fence {
             mark,
             length,
             indent,
-            marker,
+            marker: if mermaid { None } else { marker },
+            mermaid,
         });
-        return None;
+        return mermaid.then(|| {
+            let mut line = blocks.line(NoteKind::Code, "", 0, marker, None);
+            line.mermaid = Some(MermaidLine::Open);
+            line
+        });
     }
     if let Some((level, heading)) = heading(text) {
         return Some(blocks.line(NoteKind::Heading(level), heading, 0, marker, Some(heading)));
@@ -2892,7 +2951,7 @@ impl Scene {
                     asker: waiting
                         .name
                         .or_else(|| terminal.and_then(|terminal| terminal.title.clone())),
-                    model: terminal.and_then(|terminal| terminal.model.clone()),
+                    model: terminal.and_then(|terminal| terminal.model().map(str::to_owned)),
                     frame: object.drawable_frame(),
                     options: waiting.options,
                     context: waiting.context,
