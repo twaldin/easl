@@ -636,7 +636,8 @@ impl Viewer {
     }
 
     fn chrome_press(&self, id: &str, event: &MouseDownEvent) -> bool {
-        if self.tool != Tool::Select
+        if event.button != MouseButton::Left
+            || self.tool != Tool::Select
             || self.space_down
             || self.drawer
             || event.modifiers.shift
@@ -914,6 +915,44 @@ mod tests {
                     assert_eq!(input.text(), "https://example.com/redirected");
                 })
                 .unwrap();
+        });
+    }
+
+    #[test]
+    fn browser_history_buttons_take_clicks_not_native_swipes() {
+        use gpui::{NavigationDirection, PlatformInput};
+
+        with_page(|cx, handle, events| {
+            handle.update(cx, |viewer, _, _| {
+                viewer.browsers.link = Some(easl_desktop::Link::Socket("/dev/null".into()));
+            }).unwrap();
+            let window: gpui::AnyWindowHandle = handle.into();
+            for (x, direction) in [(16., NavigationDirection::Back), (42., NavigationDirection::Forward)] {
+                let click = MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: point(px(x), pixels(1. + super::super::TILE_HEADER + 11.)),
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                };
+                window.update(cx, |_, window, cx| {
+                    window.draw(cx).clear(cx);
+                    window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent {
+                        button: MouseButton::Navigate(direction), ..click.clone()
+                    }), cx);
+                }).unwrap();
+                handle.update(cx, |viewer, _, _| {
+                    assert!(!viewer.browser_chrome.pending("obj_page"));
+                }).unwrap();
+                window.update(cx, |_, window, cx| {
+                    window.dispatch_event(PlatformInput::MouseDown(click), cx);
+                }).unwrap();
+                handle.update(cx, |viewer, _, _| {
+                    assert!(viewer.browser_chrome.pending("obj_page"));
+                    viewer.browser_chrome.commands.clear();
+                    assert!(events.is_empty());
+                }).unwrap();
+            }
         });
     }
 

@@ -398,13 +398,21 @@ impl<'a> Inputs<'a> {
         None
     }
 
-    fn assign_sequences(&mut self, scroll_gestures: bool) -> Result<()> {
+    fn assign_sequences(&mut self, scroll_gestures: bool, wheel: &mut Option<WheelDelivery>) -> Result<()> {
+        if let Some(WheelDelivery::Declined(gesture)) = *wheel {
+            // The UI owns these deltas now, including samples already waiting in our batch.
+            self.batch.retain(|event| event["kind"] != "scroll" || event["gesture"].as_u64() != Some(gesture));
+        }
         for value in &mut self.batch {
             let event = value
                 .as_object_mut()
                 .ok_or(invalid("surface input is not an object"))?;
             if !scroll_gestures {
                 event.remove("gesture");
+            } else if event.get("kind").and_then(Value::as_str) == Some("scroll")
+                && let Some(gesture) = event.get("gesture").and_then(Value::as_u64)
+            {
+                *wheel = Some(WheelDelivery::Page(gesture));
             }
             self.sent += 1;
             if self.sent > MAX_INTEGER {
@@ -920,6 +928,11 @@ impl<'a> Controls<'a> {
     }
 }
 
+enum WheelDelivery {
+    Page(u64),
+    Declined(u64),
+}
+
 #[derive(Default)]
 struct Session<'a> {
     decoder: Decoder,
@@ -930,6 +943,7 @@ struct Session<'a> {
     calls: Vec<Call>,
     input_sent: Option<(usize, Option<Sender<String>>)>,
     scroll_gestures: bool,
+    wheel: Option<WheelDelivery>,
     controls: Controls<'a>,
     dialogs: HashMap<String, bool>,
 }
@@ -1148,8 +1162,8 @@ impl<'a> Session<'a> {
     ) -> Result<()> {
         #[derive(Serialize)]
         struct Batch<'a> { stream: &'a str, events: &'a [Value] }
-        input.assign_sequences(self.scroll_gestures)?;
-        if input.queue.is_closed() {
+        input.assign_sequences(self.scroll_gestures, &mut self.wheel)?;
+        if input.queue.is_closed() || input.batch.is_empty() {
             return Ok(());
         }
         // The host cancels an outstanding refresh on fresh input. Ignore its late paint receipt
@@ -1252,8 +1266,11 @@ impl<'a> Session<'a> {
                 Ok(())
             }
             Message::ScrollUnhandled(event)
-                if event.stream.0 == stream && (1..=MAX_INTEGER).contains(&event.gesture) =>
+                if event.stream.0 == stream
+                    && (1..=MAX_INTEGER).contains(&event.gesture)
+                    && matches!(self.wheel, Some(WheelDelivery::Page(gesture)) if gesture == event.gesture) =>
             {
+                self.wheel = Some(WheelDelivery::Declined(event.gesture));
                 self.controls.push(output, Output::ScrollUnhandled(event.gesture))
             }
             Message::Frame(frame) if frame.stream.0 == stream => self.frame(frame, wire, stream, output).await,
