@@ -28,6 +28,7 @@ import sys
 import tempfile
 import threading
 import time
+import unittest
 from types import SimpleNamespace
 
 from PIL import Image, ImageChops, ImageDraw
@@ -3350,7 +3351,7 @@ def prove_connect(box, viewer, easld, receipt, save):
         left, top = math.floor(x), math.floor(y)
 
         def probe():
-            image = layout.check(window, camera, composer=True)
+            image = layout.check(window, camera)
             ink = bright_pixels(image, (left + 8, top + 4, left + 160, top + 25))
             require(ink >= 20, f"no title ink for {note['id']}")
             return image, dict(board=box.normalize(board), object=note["id"], title_ink_pixels=ink,
@@ -5937,6 +5938,8 @@ PERF_INSET = 1
 PERF_CORNER_INSET = 1.5
 # An arrow's head and the edge of its stroke reach up to this many px past its frame, as ARROW_REACH in src/viewer.rs.
 PERF_ARROW_REACH = 8
+# Prompt inset and corner radius from src/composer.rs, in the proof's 1× captures.
+PERF_DOCK_X, PERF_DOCK_Y, PERF_DOCK_RADIUS = 12, 8, 10
 PERF_KINDS = ("note", "note", "terminal", "code", "browser", "image", "html", "diagram", "changes")
 PERF_WORDS = ("anchor arrow board budget cache camera canvas drawer frame glyph group host label layout "
               "offset pan pixel preview render revision selection shader snapshot socket stream tile viewer "
@@ -6009,15 +6012,15 @@ def quiet(proc, still=.25, timeout=10):
 class PerfBoard:
     """Where the viewer must draw the perf board under each camera, as `Camera` in src/model.rs places it.
 
-    A camera is (zoom, x, y): board point (bx, by) lands on canvas pixel (bx × zoom + x, by × zoom + y). A capture
-    shows a camera when every canvas pixel whose center is PERF_INSET or more inside a tile, and PERF_CORNER_INSET or
-    more inside its rounded corners, is painted, every pixel whose center is PERF_INSET or more from all tiles and
-    arrows is backdrop, and each tile shows its body color near its lower right corner and, from 50%, where the viewer
-    draws a header, its header color near its upper right corner.
+    A camera is (zoom, x, y): board point (bx, by) lands on canvas pixel (bx × zoom + x, by × zoom + y).
+    Outside the Prompt dock, check the backdrop, the tile interiors and color samples, and ink on each straight
+    arrow whose route has a visible sample clear of the tiles.
     """
 
     def __init__(self, objects):
         self.frames = [(o["type"] == "arrow", *(o["frame"][key] for key in "xywh")) for o in objects]
+        self.arrows = [(o["id"], o["props"]["from"]["point"], o["props"]["to"]["point"]) for o in objects
+                       if o["type"] == "arrow" and all("point" in o["props"].get(end, {}) for end in ("from", "to"))]
         self.views = {}
 
     def fit(self, window):
@@ -6046,18 +6049,18 @@ class PerfBoard:
             return scale, cx - (cx - x) / zoom * scale, cy - (cy - y) / zoom * scale
         return zoom, x + move[0], y + move[1]
 
-    def view(self, window, camera):
-        """Masks of the canvas pixels that must be painted and of those that must be backdrop, and tile colors."""
-        key = window.width, window.canvas_height, camera
+    def view(self, window, camera, dock_top):
+        key = window.width, window.canvas_height, camera, dock_top
         if key not in self.views:
-            self.views[key] = self.draw(window.width, window.canvas_height, camera)
+            self.views[key] = self.draw(*key)
         return self.views[key]
 
-    def draw(self, width, height, camera):
+    def draw(self, width, height, camera, dock_top):
         zoom, dx, dy = camera
         painted, drawn = Image.new("L", (width, height)), Image.new("L", (width, height))
         fill, cover = ImageDraw.Draw(painted), ImageDraw.Draw(drawn)
         colors = []
+        arrow_bounds = []
         for arrow, x, y, w, h in self.frames:
             # The viewer draws an arrow's route inside its frame, at least 1 px wide and high; its head and the edge of
             # its stroke reach up to PERF_ARROW_REACH past it.
@@ -6066,11 +6069,12 @@ class PerfBoard:
             if x >= width or y >= height or x + w <= 0 or y + h <= 0:
                 continue
             # Pixel (i, j) has its center at (i + .5, j + .5).
-            cover.rectangle((math.floor(x - PERF_INSET - reach - .5) + 1, math.floor(y - PERF_INSET - reach - .5) + 1,
-                             math.ceil(x + w + PERF_INSET + reach - .5) - 1,
-                             math.ceil(y + h + PERF_INSET + reach - .5) - 1), fill=255)
+            bounds = (math.floor(x - PERF_INSET - reach - .5) + 1, math.floor(y - PERF_INSET - reach - .5) + 1,
+                      math.ceil(x + w + PERF_INSET + reach - .5) - 1, math.ceil(y + h + PERF_INSET + reach - .5) - 1)
             if arrow:
+                arrow_bounds.append(bounds)
                 continue
+            cover.rectangle(bounds, fill=255)
             # `radius` in src/viewer.rs rounds each corner of a titled tile by up to 8 pixels. A tile too small or far
             # out for its title is square.
             titled = zoom >= .5 and w >= 64 and h >= 20
@@ -6094,38 +6098,104 @@ class PerfBoard:
                 point = tuple(map(math.floor, point))
                 if 0 <= point[0] < width and 0 <= point[1] < height:
                     colors.append((point, color))
+        bottom = height - PERF_DOCK_Y
+        left, right, radius = PERF_DOCK_X, width - PERF_DOCK_X - 1, PERF_DOCK_RADIUS
+        # Include GPUI's half-pixel of antialiasing beyond the rounded border, not the exposed corners.
+        dock_rows = {}
+        for row in range(dock_top, bottom):
+            into = max(radius - (row - dock_top + .5), radius - (bottom - row - .5), 0)
+            inset = max(0, math.ceil(radius - .5 - math.sqrt((radius + .5)**2 - into**2)))
+            dock_rows[row] = (left + inset, right - inset)
+            span = (left + inset, row, right - inset, row)
+            fill.rectangle(span, fill=0)
+            cover.rectangle(span, fill=255)
+        colors = [((x, y), color) for (x, y), color in colors
+                  if y not in dock_rows or not dock_rows[y][0] <= x <= dock_rows[y][1]]
+        arrows = []
+        for id, (ax, ay), (bx, by) in self.arrows:
+            steps = max(2, math.ceil(max(abs(bx - ax), abs(by - ay)) * zoom))
+            for step in range(1, steps):
+                x = math.floor((ax + (bx - ax) * step / steps) * zoom + dx)
+                y = math.floor((ay + (by - ay) * step / steps) * zoom + dy)
+                spot = (x - 1, y - 1, x + 2, y + 2)
+                if 1 <= x < width - 1 and 1 <= y < height - 1 and not drawn.crop(spot).getbbox():
+                    arrows.append((id, spot))
+                    break
+        for bounds in arrow_bounds:
+            cover.rectangle(bounds, fill=255)
         bare = ImageChops.invert(drawn)
         counts = painted.histogram()[255], bare.histogram()[255]
         require(min(counts) >= 1000, f"camera {camera} shows too few tile or backdrop pixels to check: {counts}")
-        return painted, bare, colors
+        return painted, bare, colors, arrows
 
-    def check(self, window, camera, *, composer=False):
+    def check(self, window, camera):
         """A capture of `window` that shows the board under `camera`."""
         image = window.capture()
-        painted, bare, colors = self.view(window, camera)
+        bottom = window.canvas_height - PERF_DOCK_Y
+        gutter = PERF_DOCK_X + PERF_DOCK_RADIUS
+        pixels = image.load()
+        require(match(pixels[gutter, bottom - 1], "edge") and match(pixels[gutter, bottom - 2], "panel"),
+                "no Prompt dock at the canvas bottom")
+        top = next((y for y in range(bottom - 3, -1, -1) if not match(pixels[gutter, y], "panel")), None)
+        require(top is not None and match(pixels[gutter, top], "edge"), "no top edge of Prompt dock")
+        painted, bare, colors, arrows = self.view(window, camera, top)
         canvas = image.crop((0, 0, window.width, window.canvas_height))
         red, green, blue = ImageChops.difference(canvas, Image.new("RGB", canvas.size, COLORS["background"])).split()
         backdrop = ImageChops.lighter(ImageChops.lighter(red, green), blue).point(lambda v: 255 if v <= 4 else 0)
         hidden = ImageChops.multiply(painted, backdrop)
         stray = ImageChops.multiply(bare, ImageChops.invert(backdrop))
-        if composer:
-            # The prompt overlays the canvas; check every pixel and tile sample outside its panel.
-            bottom = window.canvas_height - 8
-            require(match(image.getpixel((20, bottom - 10)), "panel"), "no prompt panel at the canvas bottom")
-            top = next(y for y in range(bottom - 10, 0, -1) if not match(image.getpixel((20, y)), "panel")) - 4
-            right = window.width - 13
-            for mask in (hidden, stray):
-                ImageDraw.Draw(mask).rectangle((12, top, right, bottom - 1), fill=0)
-            colors = [(point, color) for point, color in colors
-                      if not (12 <= point[0] <= right and top <= point[1] < bottom)]
         hidden, stray = hidden.histogram()[255], stray.histogram()[255]
-        wrong = [f"{color} at {point} is {image.getpixel(point)}" for point, color in colors
-                 if not match(image.getpixel(point), color)]
-        require(not (hidden or stray or wrong),
+        wrong = [f"{color} at {point} is {pixels[point]}" for point, color in colors
+                 if not match(pixels[point], color)]
+        missing = [id for id, spot in arrows if backdrop.crop(spot).getextrema()[0] == 255]
+        require(not (hidden or stray or wrong or missing),
                 f"capture is not the board at zoom {camera[0]:g}, offset ({camera[1]:.1f}, {camera[2]:.1f}): "
                 f"{hidden} tile pixels show backdrop, {stray} backdrop pixels show paint, {len(wrong)} of "
-                f"{len(colors)} tile colors differ{'; first ' + wrong[0] if wrong else ''}")
+                f"{len(colors)} tile colors differ{'; first ' + wrong[0] if wrong else ''}"
+                f"{'; missing arrow ink: ' + ', '.join(missing) if missing else ''}")
         return image
+
+
+class TestPerfCheckpoint(unittest.TestCase):
+    def test_only_the_dock_can_hide_board_ink(self):
+        camera = (1., 0., 0.)
+        layout = PerfBoard([
+            card("left", "note", (14, 22, 72, 144), 1, 1),
+            card("right", "note", (108, 30, 70, 60), 2, 1),
+            card("arrow", "arrow", (86, 60, 22, 0), 3, 1,
+                 **{"from": {"point": [86, 60]}, "to": {"point": [108, 60]}}),
+        ])
+        image = Image.new("RGB", (200, 200), COLORS["background"])
+        draw = ImageDraw.Draw(image)
+        for x, y, w, h in [(14, 22, 72, 144), (108, 30, 70, 60)]:
+            draw.rounded_rectangle((x, y, x + w - 1, y + h - 1), 8, fill=COLORS["body"])
+            draw.rectangle((x + 1, y + 8, x + w - 2, y + 24), fill=COLORS["header"])
+        draw.line((86, 60, 107, 60), fill=COLORS["outline"])
+        for row, inset in enumerate((6, 4, 3, 2, 1, 1)):
+            for y in (120 + row, 191 - row):
+                draw.line((12 + inset, y, 187 - inset, y), fill=COLORS["edge" if row == 0 else "panel"])
+        draw.rectangle((12, 126, 187, 185), fill=COLORS["panel"])
+        window = SimpleNamespace(width=200, canvas_height=200, capture=lambda: image)
+        layout.check(window, camera)
+        for wrong_camera in ((1., 2., 0.), (1., 0., 2.), (1.02, 0., 0.)):
+            with self.subTest(camera=wrong_camera), self.assertRaisesRegex(AssertionError, "capture is not the board"):
+                layout.check(window, wrong_camera)
+        original = image
+        for point, color, error in [
+            ((16, 120), "background", "1 tile pixels show backdrop"),  # Exposed rounded dock corner.
+            ((12, 120), "outline", "1 backdrop pixels show paint"),
+            ((100, 192), "outline", "1 backdrop pixels show paint"),
+            ((174, 86), "header", "first body"),
+            ((174, 42), "body", "first header"),
+        ]:
+            with self.subTest(point=point), self.assertRaisesRegex(AssertionError, error):
+                image = original.copy()
+                image.putpixel(point, COLORS[color])
+                layout.check(window, camera)
+        image = original
+        draw.line((86, 60, 107, 60), fill=COLORS["background"])
+        with self.assertRaisesRegex(AssertionError, "missing arrow ink: arrow"):
+            layout.check(window, camera)
 
 
 class PerfViewer:
@@ -6282,10 +6352,10 @@ def prove_perf(box, viewer, easld, manifest, save):
         fixture=dict(id=fixture["id"], seed=PERF_SEED, tiles=len(cards) - PERF_ARROWS, arrows=PERF_ARROWS,
                      sha256=hashlib.sha256(json.dumps(fixture, sort_keys=True).encode()).hexdigest()),
         journey=dict(laps=PERF_LAPS, phases=[dict(phase=name, key=key, lap=moves) for name, key, moves in PERF_PHASES]),
-        checkpoint=f"after each launch, key, and drag, a capture where every canvas pixel whose center is {PERF_INSET} "
-                   f"px or more inside a fixture tile, and {PERF_CORNER_INSET} px or more inside its rounded corners, "
-                   "is painted, every pixel whose center is that far from all tiles and arrows is backdrop, and each "
-                   "tile shows its body color, and from 50% its header color, where the camera puts it",
+        checkpoint=f"after each launch, key, and drag, a capture at the expected camera. Outside the Prompt dock, "
+                   f"tile interiors ({PERF_INSET} px from edges, {PERF_CORNER_INSET} px from rounded corners) "
+                   "must be painted, pixels clear of tiles and arrows must be backdrop, and body, header, and "
+                   "visible arrow ink samples must match",
         timing={"cpu_ms": "user + system time of every viewer thread from /proc/<pid>/stat, in 10 ms ticks: open "
                           "is a run's mean launch until idle on the fitted board; any other phase is the CPU of its "
                           "zoom key, if it has one, plus that of all its laps, each until idle, divided by its laps",
@@ -6630,7 +6700,7 @@ def prove_switcher(box, viewer, easld, receipt, save):
                 require(re.search(rf"^board\.get loaded board={board} revision={snapshot['revision']} ",
                                   log.read_text(), re.M),
                         f"the viewer has not loaded revision {snapshot['revision']} of {box.normalize(board)}")
-                image = layout.check(window, camera, composer=True)
+                image = layout.check(window, camera)
                 require(not scrimmed(window, image), "the switcher is open")
                 require(canvas_outline(image, window.width, window.canvas_height) is None, "an object is selected")
                 return image, dict(board=box.normalize(board), revision=snapshot["revision"], camera=camera,
@@ -6695,7 +6765,7 @@ def prove_switcher(box, viewer, easld, receipt, save):
             def opened():
                 require(f"board.get loaded board={discovered} revision={REVISION} " in other_log.read_text(),
                         "the viewer has not loaded the first open board")
-                return layout.check(other_window, layout.fit(other_window), composer=True)
+                return layout.check(other_window, layout.fit(other_window))
 
             until("switcher-06-discovered", other, opened).save(box.out / "switcher-06-discovered.png")
             receipt["frames"]["switcher-06-discovered"] = dict(first_verified_capture_ms=elapsed(started),
@@ -7920,8 +7990,11 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
         window.quit()
 
         # The viewer only read, over the link it made and the one R made, and changed no board.
-        methods = [request["method"] for request in requests()]
-        require(set(methods) <= FIND_READS, f"the viewer sent more than reads: {sorted(set(methods))}")
+        sent = requests()
+        methods = [request["method"] for request in sent]
+        unexpected = {request["method"] for request in sent if request["method"] not in FIND_READS and not (
+            request["method"] in {"changes.preview", "image.preview"} and request["params"]["board"] == perf_board)}
+        require(not unexpected, f"the viewer sent more than reads: {sorted(unexpected)}")
         require(methods.count("events.subscribe") == 2, f"the viewer subscribed {methods.count('events.subscribe')} times")
         ship = object_on(endpoint, find_board, "obj_ship")["props"]
         require(ship["status"] == "open" and "answer" not in ship, f"the viewer changed the ask: {ship}")
