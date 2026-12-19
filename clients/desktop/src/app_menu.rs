@@ -113,6 +113,8 @@ impl Viewer {
             Action::OpenRemote if browse => self.open_connect(window, cx),
             Action::Find if browse && !typing && self.in_code_find(window, cx, true) => {}
             Action::Find | Action::FindOnBoard if browse => self.open_find(window, cx),
+            Action::NavigateBack => self.navigate(super::nav_history::Step::Back, window, cx),
+            Action::NavigateForward => self.navigate(super::nav_history::Step::Forward, window, cx),
             Action::WritePrompt if self.drag.is_none() && !self.composer.focused() => {
                 self.focus_composer(window, cx);
                 self.latch_key();
@@ -257,14 +259,22 @@ impl Viewer {
         )
     }
 
-    pub(super) fn menu_popup(&self, cx: &Context<Self>) -> Option<Div> {
+    pub(super) fn menu_popup(&self, window: &Window, cx: &Context<Self>) -> Option<impl IntoElement> {
         let index = self.open_menu?;
+        let size = window.viewport_size();
+        let available = size.width;
+        let margin = px(12.).min(available / 2.);
+        let width = px(275.).min(available - margin * 2.);
+        let left = px(12. + 44. * index as f32).min(available - width - margin);
         Some(
             div()
+                .id(("app-menu", index))
                 .absolute()
                 .bottom(pixels(super::FOOTER))
-                .left(px(12. + 44. * index as f32))
-                .w(px(275.))
+                .left(left)
+                .w(width)
+                .max_h((size.height - pixels(super::FOOTER)).max(px(0.)))
+                .overflow_y_scroll()
                 .p_1()
                 .rounded(px(5.))
                 .border_1()

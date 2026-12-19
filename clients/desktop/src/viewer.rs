@@ -268,6 +268,10 @@ impl Availability {
             Self::Disconnected(_) | Self::Unavailable(_) | Self::EmptyHost
         )
     }
+
+    fn records_navigation(&self) -> bool {
+        matches!(self, Self::Live | Self::Captured)
+    }
 }
 
 pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<Viewer> {
@@ -2420,10 +2424,16 @@ impl Viewer {
 
     fn show_link_target(&mut self, id: &str, frame: Frame, window: &Window) {
         let viewport = self.viewport(window);
-        self.navigation.show(&mut self.camera, frame, viewport, self.selection.single());
+        let destination = nav_history::reveal(self.camera, frame, viewport);
+        self.navigation.jump(
+            &mut self.camera,
+            &mut self.selection,
+            destination,
+            id,
+            self.availability.records_navigation(),
+        );
         self.terminals.blur();
         self.browsers.blur();
-        self.selection.select(id);
         self.link_notice = None;
     }
 
@@ -2453,23 +2463,25 @@ impl Viewer {
         cx.notify();
     }
 
-    fn navigate_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dialogs().into_iter().any(|open| open) || self.drag.is_some() {
+    fn navigate(&mut self, step: nav_history::Step, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialogs().into_iter().any(|open| open)
+            || self.drag.is_some()
+            || self.code_input.dragging()
+            || !self.availability.records_navigation()
+            || !matches!(self.answering.keys(), Keys::Browse)
+        {
             return;
         }
         let anchor = center(self.viewport(window));
-        let Some(selected) = self.navigation.back(&mut self.camera, anchor) else { return };
-        self.release_composer();
-        self.terminals.blur();
-        self.browsers.blur();
-        self.selection.clear();
-        if let Some(id) = selected
-            && self.scene.as_ref().and_then(|scene| scene.object(&id)).is_some_and(|o| !o.archived())
+        let Some(scene) = &self.scene else { return };
+        if !self
+            .navigation
+            .step(step, &mut self.camera, &mut self.selection, scene, anchor)
         {
-            self.selection.select(&id);
+            return;
         }
+        self.leave_tile(window, cx);
         self.link_notice = None;
-        self.keyboard.focus(window, cx);
         cx.notify();
     }
 
@@ -3151,15 +3163,6 @@ impl Viewer {
                 cx.notify();
                 return;
             }
-        }
-        if matches!(self.answering.keys(), Keys::Browse)
-            && nav_history::History::shortcut(&event.keystroke.key, event.keystroke.modifiers)
-        {
-            cx.stop_propagation();
-            if !repeats {
-                self.navigate_back(window, cx);
-            }
-            return;
         }
         if self.focus_note_tab(&event.keystroke, repeats, window, cx) {
             cx.stop_propagation();
@@ -4439,7 +4442,7 @@ impl Render for Viewer {
             .on_scroll(
                 cx.listener(|viewer, event: &gpui::ScrollEvent, window, cx| {
                     if event.touch_phase != gpui::TouchPhase::Cancelled
-                        && (viewer.dialogs().into_iter().any(|open| open)
+                        && (viewer.open_menu.is_some() || viewer.dialogs().into_iter().any(|open| open)
                             || viewer.drag.as_ref().is_some_and(Drag::canvas))
                     {
                         return;
@@ -4512,17 +4515,6 @@ impl Render for Viewer {
                     .child(
                         div().flex().items_center().gap_3()
                             .child(status.flex_1().min_w_0())
-                            .when(self.navigation.can_back(), |row| row.child(
-                                div().flex_none().px_1().rounded(px(4.)).text_size(px(11.))
-                                    .hover(|label| label.bg(rgb(HIGHLIGHT)))
-                                    .cursor_pointer().child("Navigate Back")
-                                    .on_mouse_down(MouseButton::Left, cx.listener(|viewer, event: &MouseDownEvent, window, cx| {
-                                        cx.stop_propagation();
-                                        if event.click_count == 1 {
-                                            viewer.navigate_back(window, cx);
-                                        }
-                                    })),
-                            ))
                             .children(self.edit_scene().is_some().then(|| {
                                 div().flex_none().px_1().rounded(px(4.)).text_size(px(11.))
                                     .text_color(rgb(if self.tool == Tool::Move { ACCENT } else { MUTED }))
@@ -4568,7 +4560,7 @@ impl Render for Viewer {
             .children(self.note_editor(cx))
             .children(self.lifecycle.render(cx))
             .children(self.connection.sheet.as_ref().map(|sheet| sheet.render(cx)))
-            .children(self.menu_popup(cx))
+            .children(self.menu_popup(window, cx))
             .children(self.browser_chrome_overlay(cx))
             .children(self.shortcuts.is_open().then(|| self.shortcuts.render(cx)))
             .children(self.browsers.dialog().map(|dialog| dialog.render(cx)));
@@ -4691,7 +4683,7 @@ mod tests {
             let target = viewer.scene.as_ref().unwrap().object("obj_ask").unwrap().frame;
             viewer.show_link_target("obj_ask", target, window);
             let linked = viewer.camera;
-            assert!(viewer.navigation.can_back());
+            assert!(viewer.navigation.can_step(nav_history::Step::Back));
 
             viewer.click_option("obj_ask", "later");
             viewer.click_note("obj_ask");
@@ -4714,11 +4706,11 @@ mod tests {
 
             viewer.set_drawer(false);
             assert!(matches!(viewer.answering.keys(), Keys::Browse));
-            viewer.take_key(&gpui::KeyDownEvent {
+            viewer.key_down(&gpui::KeyDownEvent {
                 keystroke: gpui::Keystroke::parse("ctrl-[").unwrap(),
                 is_held: true,
                 prefer_character_input: false,
-            }, true, window, cx);
+            }, window, cx);
             assert_eq!(viewer.selection.single(), Some("obj_ask"));
             assert_eq!(viewer.camera.offset, linked.offset);
 
@@ -4726,7 +4718,7 @@ mod tests {
             assert_eq!(viewer.selection.single(), Some("obj_terminal"));
             assert_eq!(viewer.camera.offset, original.offset);
             assert_eq!(viewer.camera.zoom(), original.zoom());
-            assert!(!viewer.navigation.can_back());
+            assert!(!viewer.navigation.can_step(nav_history::Step::Back));
         });
     }
 
@@ -4858,6 +4850,39 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    #[test]
+    fn find_on_stale_scenes_does_not_record_history() {
+        let objects = json!([{
+            "id": "obj_note", "type": "note", "rev": 1, "z": 0,
+            "frame": {"x": 40, "y": 40, "w": 300, "h": 190}, "props": {}
+        }]);
+        with_keyboard_board(objects.clone(), move |cx, handle| {
+            handle
+                .update(cx, |viewer, window, cx| {
+                    for availability in [Availability::Connecting, Availability::Closed] {
+                        viewer.availability = availability;
+                        viewer.camera.pan([4000., 0.]);
+                        let before = viewer.camera.offset;
+                        press_viewer_key(viewer, window, cx, "/");
+                        press_viewer_key(viewer, window, cx, "enter");
+                        assert_eq!(viewer.selection.single(), Some("obj_note"));
+                        let landing = viewer.camera.offset;
+                        assert_ne!(before, landing);
+                        assert!(!viewer.navigation.can_step(nav_history::Step::Back));
+
+                        let reopened = keyboard_scene("brd_keyboard", Some("open_new"), objects.clone());
+                        viewer.install(reopened, viewer.viewport(window));
+                        viewer.availability = Availability::Live;
+                        press_viewer_key(viewer, window, cx, "ctrl-[");
+                        assert_eq!(viewer.camera.offset, landing);
+                        assert_eq!(viewer.selection.single(), Some("obj_note"));
+                    }
+                })
+                .unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
     fn viewer_pointer(handle: gpui::WindowHandle<Viewer>, cx: &mut App, at: [f64; 2], click: bool) {
         use gpui::{Modifiers, PlatformInput, point};
 
@@ -4875,6 +4900,40 @@ mod tests {
                 }), cx);
             }
         }).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unavailable_forward_menu_action_keeps_terminal_typing() {
+        with_keyboard_board(
+            json!([{
+                "id": "obj_terminal", "type": "terminal", "rev": 1, "z": 0,
+                "frame": {"x": 4000, "y": 0, "w": 350, "h": 250}, "props": {}
+            }]),
+            |cx, handle| {
+                handle
+                    .update(cx, |viewer, window, cx| {
+                        let frame = viewer
+                            .scene
+                            .as_ref()
+                            .unwrap()
+                            .object("obj_terminal")
+                            .unwrap()
+                            .frame;
+                        viewer.show_link_target("obj_terminal", frame, window);
+                        viewer.terminals.focus("obj_terminal".into());
+
+                        viewer.menu_invoke(&app_menu::Invoke(Action::NavigateForward), window, cx);
+                        assert_eq!(viewer.terminals.typing(), Some("obj_terminal"));
+                        viewer.menu_invoke(&app_menu::Invoke(Action::NavigateBack), window, cx);
+                        assert_eq!(viewer.selection.single(), None);
+                        viewer.menu_invoke(&app_menu::Invoke(Action::NavigateForward), window, cx);
+                        assert_eq!(viewer.selection.single(), Some("obj_terminal"));
+                        assert_eq!(viewer.terminals.typing(), None);
+                    })
+                    .unwrap();
+            },
+        );
     }
 
     #[cfg(target_os = "linux")]

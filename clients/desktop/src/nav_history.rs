@@ -1,9 +1,9 @@
+use super::Selection;
 use easl_desktop::{BoardObject, Camera, Frame, Scene};
-use gpui::Modifiers;
 use std::{borrow::Cow, collections::VecDeque};
 
 const TARGET_BYTES: usize = 1024;
-const BACK_LIMIT: usize = 64;
+const LIMIT: usize = 64;
 const MARGIN: f64 = 20.;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -76,51 +76,114 @@ impl<'a> Target<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Step {
+    Back,
+    Forward,
+}
+
+struct Jump {
+    before: Camera,
+    selected: Selection,
+    after: Camera,
+    target: String,
+}
+
 #[derive(Default)]
-pub(super) struct History(VecDeque<(Camera, Option<String>)>);
+pub(super) struct History {
+    jumps: VecDeque<Jump>,
+    cursor: usize,
+}
 
 impl History {
-    pub(super) fn show(&mut self, camera: &mut Camera, frame: Frame, viewport: Frame, selected: Option<&str>) {
-        let room = |extent: f64| extent - (2. * MARGIN).min(extent / 2.);
-        if viewport.w <= 0. || viewport.h <= 0. {
-            return;
+    pub(super) fn jump(
+        &mut self,
+        camera: &mut Camera,
+        selection: &mut Selection,
+        after: Camera,
+        target: &str,
+        record: bool,
+    ) {
+        if record
+            && (camera.offset != after.offset
+                || camera.zoom() != after.zoom()
+                || selection.single() != Some(target))
+        {
+            self.jumps.truncate(self.cursor);
+            if self.jumps.len() == LIMIT {
+                self.jumps.pop_front();
+            }
+            self.jumps.push_back(Jump {
+                before: *camera,
+                selected: std::mem::take(selection),
+                after,
+                target: target.to_owned(),
+            });
+            self.cursor = self.jumps.len();
         }
-        let (w, h) = (room(viewport.w), room(viewport.h));
-        let x = viewport.x + (viewport.w - w) / 2.;
-        let y = viewport.y + (viewport.h - h) / 2.;
-        let shown = camera.screen_frame(frame);
-        if shown.x >= x && shown.x + shown.w <= x + w && shown.y >= y && shown.y + shown.h <= y + h {
-            return;
-        }
-        if self.0.len() == BACK_LIMIT {
-            self.0.pop_front();
-        }
-        self.0.push_back((*camera, selected.map(str::to_owned)));
-        if shown.w > w || shown.h > h {
-            camera.zoom_to((w / frame.w).min(h / frame.h).min(1.), [x, y]);
-        }
-        camera.center_on(frame, viewport);
+        *camera = after;
+        selection.select(target);
     }
 
-    pub(super) fn back(&mut self, camera: &mut Camera, anchor: [f64; 2]) -> Option<Option<String>> {
-        let (mut previous, selected) = self.0.pop_back()?;
-        previous.set_expanded_zoom(camera.expanded_zoom(), anchor);
-        *camera = previous;
-        Some(selected)
+    pub(super) fn can_step(&self, step: Step) -> bool {
+        match step {
+            Step::Back => self.cursor > 0,
+            Step::Forward => self.cursor < self.jumps.len(),
+        }
     }
 
-    pub(super) fn can_back(&self) -> bool {
-        !self.0.is_empty()
-    }
-
-    pub(super) fn shortcut(key: &str, mods: Modifiers) -> bool {
-        let (primary, other) = if cfg!(target_os = "macos") {
-            (mods.platform, mods.control)
-        } else {
-            (mods.control, mods.platform)
+    pub(super) fn step(
+        &mut self,
+        step: Step,
+        camera: &mut Camera,
+        selection: &mut Selection,
+        scene: &Scene,
+        anchor: [f64; 2],
+    ) -> bool {
+        if !self.can_step(step) {
+            return false;
+        }
+        let mut next = match step {
+            Step::Back => {
+                self.cursor -= 1;
+                let jump = &self.jumps[self.cursor];
+                selection.restore(&jump.selected, scene);
+                jump.before
+            }
+            Step::Forward => {
+                let jump = &self.jumps[self.cursor];
+                self.cursor += 1;
+                if scene.object(&jump.target).is_some_and(|object| !object.archived()) {
+                    selection.select(&jump.target);
+                } else {
+                    selection.clear();
+                }
+                jump.after
+            }
         };
-        key == "[" && primary && !other && !mods.shift && !mods.alt && !mods.function
+        next.set_expanded_zoom(camera.expanded_zoom(), anchor);
+        *camera = next;
+        true
     }
+}
+
+pub(super) fn reveal(mut camera: Camera, frame: Frame, viewport: Frame) -> Camera {
+    let room = |extent: f64| extent - (2. * MARGIN).min(extent / 2.);
+    if viewport.w <= 0. || viewport.h <= 0. {
+        return camera;
+    }
+    let (w, h) = (room(viewport.w), room(viewport.h));
+    let x = viewport.x + (viewport.w - w) / 2.;
+    let y = viewport.y + (viewport.h - h) / 2.;
+    let shown = camera.screen_frame(frame);
+    if shown.x >= x && shown.x + shown.w <= x + w && shown.y >= y && shown.y + shown.h <= y + h {
+        return camera;
+    }
+    if shown.w > w || shown.h > h {
+        camera.zoom_to((w / frame.w).min(h / frame.h).min(1.), [x, y]);
+    }
+    camera.center_on(frame, viewport);
+    camera
 }
 
 #[cfg(test)]
@@ -168,7 +231,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn navigate_back_key_restores_the_pre_jump_selection_and_camera() {
+    fn navigation_keys_restore_each_end_of_a_link_jump() {
         use crate::viewer::{Availability, open};
         use gpui::{KeyDownEvent, Keystroke};
 
@@ -198,6 +261,7 @@ mod tests {
                 assert_eq!(viewer.selection.single(), Some("obj_far"));
                 assert_ne!(viewer.camera.zoom(), previous.zoom());
                 assert_ne!(viewer.camera.offset, previous.offset);
+                let landing = viewer.camera;
 
                 viewer.key_down(&KeyDownEvent {
                     keystroke: Keystroke::parse("ctrl-[").unwrap(),
@@ -207,32 +271,123 @@ mod tests {
                 assert_eq!(viewer.selection.single(), Some("obj_source"));
                 assert_eq!(viewer.camera.zoom(), previous.zoom());
                 assert_eq!(viewer.camera.offset, previous.offset);
-                assert!(!viewer.navigation.can_back());
+                assert!(!viewer.navigation.can_step(Step::Back));
+                viewer.camera.pan([120., 50.]);
+                viewer.key_down(
+                    &KeyDownEvent {
+                        keystroke: Keystroke::parse("ctrl-]").unwrap(),
+                        is_held: false,
+                        prefer_character_input: false,
+                    },
+                    window,
+                    cx,
+                );
+                assert_eq!(viewer.selection.single(), Some("obj_far"));
+                assert_eq!(viewer.camera.offset, landing.offset);
+                assert_eq!(viewer.camera.zoom(), landing.zoom());
+                assert!(!viewer.navigation.can_step(Step::Forward));
             }).unwrap();
             cx.spawn(async |cx| cx.update(|cx| cx.quit())).detach();
         });
     }
 
     #[test]
-    fn visible_target_adds_no_stop_and_back_restores_each_view_changing_jump() {
+    fn link_reveal_preserves_visible_frames_and_fits_oversized_targets() {
+        let camera = Camera::default();
+        let viewport = Frame {
+            x: 0.,
+            y: 0.,
+            w: 400.,
+            h: 300.,
+        };
+        let visible = Frame {
+            x: 20.,
+            y: 20.,
+            w: 100.,
+            h: 100.,
+        };
+        let same = reveal(camera, visible, viewport);
+        assert_eq!(same.offset, camera.offset);
+        assert_eq!(same.zoom(), camera.zoom());
+        let oversized = Frame {
+            x: -5000.,
+            w: 1000.,
+            h: 900.,
+            ..visible
+        };
+        let shown = reveal(camera, oversized, viewport).screen_frame(oversized);
+        assert!(shown.w <= 360. && shown.h <= 260.);
+    }
+
+    #[test]
+    fn history_restores_multiselection_and_drops_the_forward_branch_on_a_new_jump() {
+        let scene = scene(&["obj_a", "obj_b", "obj_c"]);
         let mut history = History::default();
         let mut camera = Camera::default();
-        let viewport = Frame { x: 0., y: 0., w: 400., h: 300. };
-        let visible = Frame { x: 20., y: 20., w: 100., h: 100. };
-        history.show(&mut camera, visible, viewport, None);
-        assert!(!history.can_back());
-        history.show(&mut camera, Frame { x: 2000., ..visible }, viewport, Some("obj_source"));
-        let far = camera;
-        assert_eq!(far.zoom(), 1.);
-        let oversized = Frame { x: -5000., w: 1000., h: 900., ..visible };
-        history.show(&mut camera, oversized, viewport, Some("obj_far"));
-        let shown = camera.screen_frame(oversized);
-        assert!(shown.w <= 360. && shown.h <= 260.);
-        assert_eq!(history.back(&mut camera, [200., 150.]), Some(Some("obj_far".into())));
-        assert_eq!(camera.offset, far.offset);
-        assert_eq!(camera.zoom(), far.zoom());
-        assert_eq!(history.back(&mut camera, [200., 150.]), Some(Some("obj_source".into())));
+        let mut selection = Selection::default();
+        selection.replace(["obj_a", "obj_b"].into_iter());
+        let mut dest = camera;
+        dest.pan([400., 100.]);
+        history.jump(&mut camera, &mut selection, dest, "obj_c", true);
+        assert_eq!(selection.single(), Some("obj_c"));
+
+        assert!(history.step(Step::Back, &mut camera, &mut selection, &scene, [0.; 2]));
         assert_eq!(camera.offset, [0., 0.]);
-        assert_eq!(history.back(&mut camera, [200., 150.]), None);
+        assert_eq!(selection.len(), 2);
+        assert!(selection.contains("obj_a") && selection.contains("obj_b"));
+
+        assert!(history.step(Step::Forward, &mut camera, &mut selection, &scene, [0.; 2]));
+        assert_eq!(camera.offset, dest.offset);
+        assert_eq!(selection.single(), Some("obj_c"));
+        assert!(history.step(Step::Back, &mut camera, &mut selection, &scene, [0.; 2]));
+
+        let unchanged = camera;
+        history.jump(&mut camera, &mut selection, unchanged, "obj_b", true);
+        assert_eq!(selection.single(), Some("obj_b"));
+        assert!(!history.step(Step::Forward, &mut camera, &mut selection, &scene, [0.; 2]));
+        history.jump(&mut camera, &mut selection, unchanged, "obj_b", true);
+        assert!(history.step(Step::Back, &mut camera, &mut selection, &scene, [0.; 2]));
+        assert_eq!(selection.len(), 2);
+        assert!(!history.can_step(Step::Back));
+    }
+
+    #[test]
+    fn history_does_not_reselect_deleted_tiles_or_reenable_expanded_zoom() {
+        let scene = scene(&["obj_a"]);
+        let mut history = History::default();
+        let mut camera = Camera::default();
+        camera.set_expanded_zoom(true, [0.; 2]);
+        camera.zoom_to(2., [0.; 2]);
+        let mut selection = Selection::default();
+        selection.select("obj_a");
+        let mut dest = camera;
+        dest.pan([400., 100.]);
+        history.jump(&mut camera, &mut selection, dest, "obj_deleted", true);
+        camera.set_expanded_zoom(false, [0.; 2]);
+
+        assert!(history.step(Step::Back, &mut camera, &mut selection, &scene, [0.; 2]));
+        assert_eq!(camera.zoom(), 1.);
+        assert_eq!(selection.single(), Some("obj_a"));
+        assert!(history.step(Step::Forward, &mut camera, &mut selection, &scene, [0.; 2]));
+        assert_eq!(camera.zoom(), 1.);
+        assert_eq!(camera.offset, [200., 50.]);
+        assert!(!camera.expanded_zoom());
+        assert_eq!(selection.len(), 0);
+    }
+
+    fn scene(ids: &[&str]) -> Scene {
+        Scene::from_snapshot(
+            serde_json::from_str(
+                &json!({
+                    "board": "brd_links", "root": "/links", "revision": 1,
+                    "objects": ids.iter().map(|id| json!({
+                        "id": id, "type": "note", "rev": 1, "z": 0,
+                        "frame": {"x": 0, "y": 0, "w": 100, "h": 100}, "props": {}
+                    })).collect::<Vec<_>>()
+                })
+                .to_string(),
+            )
+            .unwrap(),
+        )
     }
 }

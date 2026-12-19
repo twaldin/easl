@@ -7498,12 +7498,14 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
         def loads(board):
             return len(re.findall(rf"^board\.get loaded board={board} ", log.read_text(), re.M))
 
-        def board_view(name, selected=None, stale=False, offset=(0, 0)):
+        def board_view(name, selected=None, stale=False, offset=(0, 0), tile_pixel=None):
             """Capture until no dialog is open and the canvas shows `selected`: no selection ring for None, one
             centered on the canvas, or `offset` px from its center, for "centered", one (w, h) px and so centered for a
             pair, or any for "any"."""
             def check(image):
                 require(not scrimmed(window, image), "a dialog is open")
+                if tile_pixel is not None:
+                    require(match(image.getpixel(tile_pixel), "body"), "the fitted tile has not painted")
                 ring = canvas_outline(image, window.width, window.canvas_height)
                 if selected is None:
                     require(ring is None, f"something is selected at {ring}")
@@ -7581,7 +7583,9 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
 
         # Fitted on open: the far note is a speck, and nothing is selected.
         until("the find board's first load", proc, lambda: require(loads(find_board) == 1, "not yet"))
-        board_view("find-01-fit")
+        zoom, x, y = PerfBoard(FIND_CARDS).fit(window)
+        far_pixel = (round(x + 4150 * zoom), round(y + 3100 * zoom))
+        fitted = board_view("find-01-fit", tile_pixel=far_pixel)
         # `/` lists every object; typing narrows to the far note, whose text alone holds the word.
         press("slash")
         finding("find-02-slash-lists-every-object", rows=len(FIND_CARDS))
@@ -7593,6 +7597,40 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
         board_view("find-04-held-enter-jumps-once", selected=(300, 200))
         time.sleep(SETTLE_S)
         board_view("find-05-and-opens-nothing-more", selected=(300, 200))
+        press("ctrl+bracketleft")
+        returned = board_view("find-05a-back-to-fitted-board")
+        canvas = (0, 0, window.width, window.canvas_height)
+        require(identical(fitted.crop(canvas), returned.crop(canvas)), "Back did not restore the fitted canvas")
+        width, height, canvas_height = window.width, window.height, window.canvas_height
+        act("windowsize", "--sync", window.id, 220, 310)
+        window.width, window.height, window.canvas_height = 220, 310, canvas_height + 310 - height
+        act("mousemove", "--window", window.id, 166, window.height - 10, "click", 1)
+
+        def view_menu_top(image):
+            require(match(image.getpixel((20, 8)), "panel"), "the View menu is not fitted vertically")
+            require(bright_pixels(image, (20, 8, 120, 28)) >= 15, "Find on Board is not visible")
+            return {}
+
+        shot("find-05b-short-view-menu-keeps-find-visible", view_menu_top)
+        act("mousemove", "--window", window.id, 50, 18, "click", 1)
+        finding("find-05c-short-menu-opens-find", rows=None)
+        press("Escape")
+        board_view("find-05d-close-short-find")
+        act("mousemove", "--window", window.id, 166, window.height - 10, "click", 1)
+        shot("find-05e-reopen-short-view-menu", view_menu_top)
+        act("mousemove", "--window", window.id, 50, 100, "click", "--repeat", 7, "5")
+
+        def view_menu(image):
+            y = window.canvas_height - 15
+            require(match(image.getpixel((20, y)), "panel"), "the View menu did not open in the window")
+            require(bright_pixels(image, (20, y - 8, 100, y + 8)) >= 15, "Forward is not visible")
+            return {}
+
+        shot("find-05f-scroll-short-menu-to-forward", view_menu)
+        act("mousemove", "--window", window.id, 50, window.canvas_height - 15, "click", 1)
+        act("windowsize", "--sync", window.id, width, height)
+        window.width, window.height, window.canvas_height = width, height, canvas_height
+        board_view("find-05g-view-menu-forward-selects-the-far-note", selected=(300, 200))
         # Enter, pressed again, inspects the selection; Esc closes the inspector and keeps the selection.
         press("Return")
         inspecting("find-06-enter-inspects-the-far-note")

@@ -85,6 +85,10 @@ pub(in crate::viewer) struct CodeInput {
 }
 
 impl CodeInput {
+    pub(in crate::viewer) fn dragging(&self) -> bool {
+        self.selection.as_ref().is_some_and(|s| s.dragging)
+    }
+
     pub(super) fn style(
         &self,
         id: &str,
@@ -597,5 +601,58 @@ mod tests {
         assert_eq!(line_match(text, "π", false, |at| at > 1), Some(5..7));
         assert_eq!(line_match(text, "π", true, |at| at < 9), Some(5..7));
         assert_eq!(line_match(text, "π", false, |at| at > 9), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn forward_leaves_a_code_text_drag_in_place_until_release() {
+        use crate::viewer::tests::{press_viewer_key, with_keyboard_board};
+        use gpui::point;
+        use serde_json::json;
+
+        with_keyboard_board(
+            json!([
+                {"id": "obj_code", "type": "code", "rev": 1, "z": 0,
+                 "frame": {"x": 10, "y": 10, "w": 350, "h": 250}, "props": {"path": "src/main.rs"}},
+                {"id": "obj_note", "type": "note", "rev": 1, "z": 1,
+                 "frame": {"x": 4000, "y": 0, "w": 350, "h": 250}, "props": {}}
+            ]),
+            |cx, handle| {
+                handle
+                    .update(cx, |viewer, window, cx| {
+                        viewer.selection.select("obj_code");
+                        let far = viewer
+                            .scene
+                            .as_ref()
+                            .unwrap()
+                            .object("obj_note")
+                            .unwrap()
+                            .frame;
+                        viewer.show_link_target("obj_note", far, window);
+                        press_viewer_key(viewer, window, cx, "ctrl-[");
+                        viewer.code_input.selection = Some(Selection {
+                            id: "obj_code".into(),
+                            rev: 1,
+                            start: (1, 0),
+                            end: (1, 4),
+                            dragging: true,
+                        });
+                        let camera = viewer.camera.offset;
+
+                        press_viewer_key(viewer, window, cx, "ctrl-]");
+                        assert_eq!(viewer.selection.single(), Some("obj_code"));
+                        assert_eq!(viewer.camera.offset, camera);
+                        assert_eq!(
+                            viewer.code_input.style("obj_code", 1, 1, "fn main()").0,
+                            Some(0..4),
+                        );
+
+                        assert!(viewer.code_drag(point(px(40.), px(40.)), false, window, cx));
+                        press_viewer_key(viewer, window, cx, "ctrl-]");
+                        assert_eq!(viewer.selection.single(), Some("obj_note"));
+                    })
+                    .unwrap();
+            },
+        );
     }
 }

@@ -927,10 +927,17 @@ impl Viewer {
         else {
             return;
         };
+        let mut destination = self.camera;
         if let Some(frame) = object.drawable_frame() {
-            focus(&mut self.camera, frame, viewport);
+            focus(&mut destination, frame, viewport);
         }
-        self.selection.select(&object.id);
+        self.navigation.jump(
+            &mut self.camera,
+            &mut self.selection,
+            destination,
+            &object.id,
+            self.availability.records_navigation(),
+        );
         self.find = None;
     }
 }

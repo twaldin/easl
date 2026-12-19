@@ -131,6 +131,15 @@ impl Selection {
             .filter(|object| !object.archived() && self.contains(&object.id))
     }
 
+    pub(super) fn restore(&mut self, saved: &Self, scene: &Scene) {
+        self.replace(
+            saved
+                .objects(scene)
+                .take(saved.len())
+                .map(|object| object.id.as_str()),
+        );
+    }
+
     pub fn install(&mut self, scene: &Scene) {
         match self.len() {
             0 => {}

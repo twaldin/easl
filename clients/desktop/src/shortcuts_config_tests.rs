@@ -249,7 +249,7 @@ fn navigate_back_cannot_be_recorded_or_loaded_as_another_action() {
     fs::write(config.path(), &bytes).unwrap();
     let loaded = config.open();
     assert!(loaded.load_error.as_deref().unwrap().contains("Navigate Back"));
-    assert_eq!(loaded.lookup(&back), None);
+    assert_eq!(loaded.lookup(&back), Some(Action::NavigateBack));
     assert_eq!(fs::read(config.path()).unwrap(), bytes);
 }
 
@@ -288,6 +288,55 @@ fn rebinding_write_prompt_persists_and_leaves_typing_tile_keys_alone() {
             assert!(viewer.composer_owns_input());
         }).unwrap();
     });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_existing_drawing_shortcut_wins_over_navigate_forward() {
+    use super::super::{
+        Tool,
+        app_menu::Invoke,
+        tests::{press_viewer_key, with_keyboard_board},
+    };
+    use serde_json::json;
+
+    let config = Config::new();
+    let existing = serde_json::to_vec(&json!({
+        "overrides": { "moveTool": binding("]", PRIMARY) }
+    }))
+    .unwrap();
+    fs::write(config.path(), &existing).unwrap();
+    let mut loaded = config.open();
+    assert_eq!(loaded.lookup(&stroke("]", PRIMARY)), Some(Action::Move));
+    loaded.command(Command::Done);
+    with_keyboard_board(
+        json!([{
+            "id": "obj_note", "type": "note", "rev": 1, "z": 0,
+            "frame": {"x": 4000, "y": 0, "w": 350, "h": 250}, "props": {}
+        }]),
+        move |cx, handle| {
+            handle
+                .update(cx, |viewer, window, cx| {
+                    viewer.shortcuts = loaded;
+                    let frame = viewer
+                        .scene
+                        .as_ref()
+                        .unwrap()
+                        .object("obj_note")
+                        .unwrap()
+                        .frame;
+                    viewer.show_link_target("obj_note", frame, window);
+                    press_viewer_key(viewer, window, cx, "ctrl-[");
+                    press_viewer_key(viewer, window, cx, "ctrl-]");
+                    assert!(viewer.tool == Tool::Move);
+                    assert_eq!(viewer.selection.single(), None);
+
+                    viewer.menu_invoke(&Invoke(Action::NavigateForward), window, cx);
+                    assert_eq!(viewer.selection.single(), Some("obj_note"));
+                })
+                .unwrap();
+        },
+    );
 }
 
 #[test]
