@@ -87,7 +87,7 @@ pub(super) fn resizable(object: &BoardObject) -> bool {
     !matches!(object.kind, Kind::Group | Kind::Arrow) && movable(object)
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Selection(HashSet<String>);
 
 impl Selection {
@@ -129,6 +129,15 @@ impl Selection {
         scene
             .on_board()
             .filter(|object| !object.archived() && self.contains(&object.id))
+    }
+
+    pub(super) fn restore(&mut self, saved: &Self, scene: &Scene) {
+        self.replace(
+            saved
+                .objects(scene)
+                .take(saved.len())
+                .map(|object| object.id.as_str()),
+        );
     }
 
     pub fn install(&mut self, scene: &Scene) {

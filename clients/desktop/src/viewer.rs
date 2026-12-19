@@ -2311,6 +2311,10 @@ impl Viewer {
     }
 
     fn install(&mut self, scene: Scene, viewport: Frame) {
+        if matches!(self.availability, Availability::Connecting) {
+            // The new follower can start at the same epoch as the stale scene.
+            self.navigation = nav_history::History::default();
+        }
         self.terminals.install(&scene);
         self.browsers.prune(&scene);
         if scene.closed {
@@ -2457,6 +2461,7 @@ impl Viewer {
     fn navigate(&mut self, step: nav_history::Step, window: &mut Window, cx: &mut Context<Self>) {
         if self.dialogs().into_iter().any(|open| open)
             || self.drag.is_some()
+            || self.code_input.dragging()
             || !matches!(self.answering.keys(), Keys::Browse)
         {
             return;
@@ -3156,6 +3161,7 @@ impl Viewer {
         if matches!(self.answering.keys(), Keys::Browse)
             && let Some(step) =
                 nav_history::Step::shortcut(&event.keystroke.key, event.keystroke.modifiers)
+            && (step == nav_history::Step::Back || self.app_shortcut(&event.keystroke).is_none())
         {
             cx.stop_propagation();
             if !repeats {
@@ -4861,6 +4867,34 @@ mod tests {
             }).unwrap();
             test(cx, handle);
             cx.spawn(async |cx| cx.update(|cx| cx.quit())).detach();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn find_jumps_on_the_stale_scene_do_not_survive_reconnect() {
+        let objects = json!([{
+            "id": "obj_note", "type": "note", "rev": 1, "z": 0,
+            "frame": {"x": 40, "y": 40, "w": 300, "h": 190}, "props": {}
+        }]);
+        with_keyboard_board(objects.clone(), move |cx, handle| {
+            handle
+                .update(cx, |viewer, window, cx| {
+                    viewer.availability = Availability::Connecting;
+                    viewer.camera.pan([4000., 0.]);
+                    press_viewer_key(viewer, window, cx, "/");
+                    press_viewer_key(viewer, window, cx, "enter");
+                    assert_eq!(viewer.selection.single(), Some("obj_note"));
+                    let landing = viewer.camera.offset;
+
+                    let reopened = keyboard_scene("brd_keyboard", Some("open_new"), objects);
+                    viewer.install(reopened, viewer.viewport(window));
+                    viewer.availability = Availability::Live;
+                    press_viewer_key(viewer, window, cx, "ctrl-[");
+                    assert_eq!(viewer.camera.offset, landing);
+                    assert_eq!(viewer.selection.single(), Some("obj_note"));
+                })
+                .unwrap();
         });
     }
 

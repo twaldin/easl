@@ -172,17 +172,20 @@ impl History {
             Step::Back => {
                 self.cursor -= 1;
                 let jump = &self.jumps[self.cursor];
-                selection.clone_from(&jump.selected);
+                selection.restore(&jump.selected, scene);
                 jump.before
             }
             Step::Forward => {
                 let jump = &self.jumps[self.cursor];
                 self.cursor += 1;
-                selection.select(&jump.target);
+                if scene.object(&jump.target).is_some_and(|object| !object.archived()) {
+                    selection.select(&jump.target);
+                } else {
+                    selection.clear();
+                }
                 jump.after
             }
         };
-        selection.install(scene);
         next.set_expanded_zoom(camera.expanded_zoom(), anchor);
         *camera = next;
         true

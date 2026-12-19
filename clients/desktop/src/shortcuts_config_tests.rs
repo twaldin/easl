@@ -290,6 +290,54 @@ fn rebinding_write_prompt_persists_and_leaves_typing_tile_keys_alone() {
     });
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn an_existing_drawing_shortcut_wins_over_navigate_forward() {
+    use super::super::{
+        Tool,
+        nav_history::Step,
+        tests::{press_viewer_key, with_keyboard_board},
+    };
+    use serde_json::json;
+
+    let config = Config::new();
+    assert!(record(
+        &mut config.open(),
+        Action::Move,
+        &stroke("]", PRIMARY)
+    ));
+    let mut loaded = config.open();
+    loaded.command(Command::Done);
+    with_keyboard_board(
+        json!([{
+            "id": "obj_note", "type": "note", "rev": 1, "z": 0,
+            "frame": {"x": 4000, "y": 0, "w": 350, "h": 250}, "props": {}
+        }]),
+        move |cx, handle| {
+            handle
+                .update(cx, |viewer, window, cx| {
+                    viewer.shortcuts = loaded;
+                    let frame = viewer
+                        .scene
+                        .as_ref()
+                        .unwrap()
+                        .object("obj_note")
+                        .unwrap()
+                        .frame;
+                    viewer.show_link_target("obj_note", frame, window);
+                    press_viewer_key(viewer, window, cx, "ctrl-[");
+                    press_viewer_key(viewer, window, cx, "ctrl-]");
+                    assert!(viewer.tool == Tool::Move);
+                    assert_eq!(viewer.selection.single(), None);
+
+                    viewer.navigate(Step::Forward, window, cx);
+                    assert_eq!(viewer.selection.single(), Some("obj_note"));
+                })
+                .unwrap();
+        },
+    );
+}
+
 #[test]
 fn fixed_canvas_keys_cannot_be_recorded_or_loaded_for_move() {
     let shift = Modifiers { shift: true, ..PLAIN };
