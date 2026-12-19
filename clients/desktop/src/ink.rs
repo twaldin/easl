@@ -5,10 +5,9 @@
 //! rest of a tile to the frames after. So a pan moves images that cover the screen at most once a
 //! layer, no frame draws more than a bounded amount of ink however much of it one tile holds, and
 //! the ink held is about what the screen shows. A stroke that a card drawn after it hides whole is
-//! drawn in no layer, and which tiles a layer's strokes reach is found once for each view of them:
-//! at once for a layer whose strokes all lie in a box of tiles off the view, and by a look at each
-//! of its strokes, with no grid of tiles, for one whose box meets the view but whose strokes reach
-//! none of its tiles.
+//! drawn in no layer. Each view collects the strokes that reach its whole tiles, in order.
+//! Layers entirely off the view need no stroke scan, and layers that reach none of its tiles
+//! allocate no buckets.
 
 use crate::palette::OUTLINE;
 use crate::viewer::{ARROW_REACH, ARROW_STROKE, Opaque, chip_bounds, opaque};
@@ -231,14 +230,18 @@ fn place(
 
 /// A layer as a zoom and a display scale place it: where it paints among the board's objects,
 /// its strokes that show a mark there, in their order, the tiles round all that they reach, and
-/// for the tiles of the last view a frame showed, from its first column and row to before its
-/// last, those that they reach.
+/// for the tiles of the last view, the ordered strokes that reach each tile.
 struct Placing {
     at: usize,
     strokes: Vec<Placed>,
     around: [i64; 4],
     view: Option<[i64; 4]>,
-    keys: Vec<[i64; 2]>,
+    visible: Vec<TileStrokes>,
+}
+
+struct TileStrokes {
+    key: [i64; 2],
+    indices: Vec<usize>,
 }
 
 /// The tiles round those of `a` and of `b`, each from its first column and row to before its
@@ -265,51 +268,35 @@ fn meet(a: [i64; 4], b: [i64; 4]) -> Option<[i64; 4]> {
 
 #[cfg(test)]
 thread_local! {
-    /// How many grids `reached` has made on this thread: a count of a pan's work that a test can
-    /// check, where how long the pan takes depends on the machine.
-    static GRIDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BUCKETED_VIEWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BOUNDS_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CANDIDATE_VISITS: std::cell::RefCell<HashMap<[i64; 2], usize>> = Default::default();
 }
 
-/// The tiles of `view`, from its first column and row to before its last, that `strokes` reach,
-/// row by row. Each stroke adds to the corners of its tiles in the view in a grid round all that
-/// they reach there, whose running sums then count the strokes over each tile, so that the work
-/// grows with the strokes and the tiles round those they reach, and not with how many tiles each
-/// stroke reaches. Strokes that reach none of the view's tiles need no grid.
-fn reached(strokes: &[Placed], view: [i64; 4]) -> Vec<[i64; 2]> {
-    let shown = strokes.iter().filter_map(|placed| meet(placed.tiles, view));
-    let Some([left, top, right, bottom]) = shown.clone().reduce(join) else {
-        return Vec::new();
-    };
-    #[cfg(test)]
-    GRIDS.set(GRIDS.get() + 1);
-    let width = (right - left) as usize + 1;
-    let mut counts = vec![0_i64; width * ((bottom - top) as usize + 1)];
-    let at = |column: i64, row: i64| (row - top) as usize * width + (column - left) as usize;
-    for [c0, r0, c1, r1] in shown {
-        counts[at(c0, r0)] += 1;
-        counts[at(c1, r0)] -= 1;
-        counts[at(c0, r1)] -= 1;
-        counts[at(c1, r1)] += 1;
-    }
-    let mut keys = Vec::new();
-    for row in top..bottom {
-        for column in left..right {
-            let n = at(column, row);
-            if row > top {
-                counts[n] += counts[n - width];
-            }
-            if column > left {
-                counts[n] += counts[n - 1];
-            }
-            if row > top && column > left {
-                counts[n] -= counts[n - width - 1];
-            }
-            if counts[n] > 0 {
-                keys.push([row, column]);
+/// The strokes that reach each whole tile of `view`, in stroke order and tile row order.
+fn reached(strokes: &[Placed], view: [i64; 4]) -> Vec<TileStrokes> {
+    let mut tiles = HashMap::<_, Vec<_>>::new();
+    for (index, placed) in strokes.iter().enumerate() {
+        #[cfg(test)]
+        BOUNDS_CHECKS.set(BOUNDS_CHECKS.get() + 1);
+        if let Some([left, top, right, bottom]) = meet(placed.tiles, view) {
+            for row in top..bottom {
+                for column in left..right {
+                    tiles.entry([row, column]).or_default().push(index);
+                }
             }
         }
     }
-    keys
+    #[cfg(test)]
+    if !tiles.is_empty() {
+        BUCKETED_VIEWS.set(BUCKETED_VIEWS.get() + 1);
+    }
+    let mut visible: Vec<_> = tiles
+        .into_iter()
+        .map(|(key, indices)| TileStrokes { key, indices })
+        .collect();
+    visible.sort_unstable_by_key(|tile| tile.key);
+    visible
 }
 
 type VisibleLayer<I> = (usize, Vec<(I, [i64; 2])>);
@@ -331,7 +318,8 @@ enum Tile<I> {
 }
 
 /// A tile being drawn: the coverage of its pixels so far, `TILE` × `TILE`, and the next line or
-/// dot it draws: the stroke, by its index among the board's objects, and the line of it.
+/// dot it draws, by its position in the tile's stroke list and the line of it.
+/// The list for a retained tile is unchanged by a pan: it covers the whole tile.
 struct Progress {
     alpha: Vec<u8>,
     stroke: usize,
@@ -385,10 +373,9 @@ impl<I: Clone> InkTiles<I> {
     /// `free`, as do all of them when the scene, the zoom, or the scale changes. The layers and
     /// their strokes' places are found once for a scene, a zoom and a scale, and the tiles each
     /// layer's strokes reach once for each view of them: at once for a layer whose strokes all lie
-    /// in a box of tiles off the view, and by a look at each of its strokes, with no grid of
-    /// tiles, for one whose box meets the view but whose strokes reach none of its tiles. So a
-    /// frame that shows what the one before it did does little more than show its images, and a
-    /// pan past layers off screen little more for each of them.
+    /// in a box of tiles off the view, and by a look at each of its strokes, with no buckets
+    /// allocated if none reach the view's tiles. A frame that shows what the one before it did
+    /// does little more than show its images, and an offscreen layer needs only its view check.
     pub(crate) fn show(
         &mut self,
         InkScene { objects, generation }: InkScene<'_>,
@@ -418,7 +405,7 @@ impl<I: Clone> InkTiles<I> {
                         around: strokes.iter().map(|placed| placed.tiles).reduce(join)?,
                         strokes,
                         view: None,
-                        keys: Vec::new(),
+                        visible: Vec::new(),
                     })
                 })
                 .collect();
@@ -442,7 +429,7 @@ impl<I: Clone> InkTiles<I> {
         let (mut work, mut pending, mut shown) = (0, false, Vec::new());
         for layer in &mut self.layers {
             if layer.view != Some(view) {
-                layer.keys = if meet(layer.around, view).is_some() {
+                layer.visible = if meet(layer.around, view).is_some() {
                     reached(&layer.strokes, view)
                 } else {
                     Vec::new()
@@ -450,7 +437,8 @@ impl<I: Clone> InkTiles<I> {
                 layer.view = Some(view);
             }
             let mut tiles = Vec::new();
-            for &[row, column] in &layer.keys {
+            for candidates in &layer.visible {
+                let [row, column] = candidates.key;
                 let entry = match self.tiles.entry((layer.at, column, row)) {
                     Entry::Occupied(entry) => entry.into_mut(),
                     Entry::Vacant(entry) if work < FRAME_WORK => {
@@ -465,11 +453,10 @@ impl<I: Clone> InkTiles<I> {
                 entry.1 = frame;
                 let tile = &mut entry.0;
                 if let Tile::Drawing(progress) = tile {
-                    let at = [column, row];
                     if !draw(
                         objects,
                         &layer.strokes,
-                        at,
+                        candidates,
                         zoom,
                         scale,
                         progress,
@@ -511,33 +498,27 @@ impl<I: Clone> InkTiles<I> {
 }
 
 /// Draws into `progress`, the tile at `column` and `row` of the board's display pixels, the ink
-/// of `strokes` of `objects` that reaches it at `zoom` on a display of `scale`, from the line or
+/// of `strokes` selected for `tile` at `zoom` on a display of `scale`, from the line or
 /// dot it reached before, adding what each takes to `work`: see `FRAME_WORK`. A stroke picks its
 /// points at a zoom the first time a tile draws it there, see `Stroke::pick`. Whether it drew the
 /// last before `work` reached that.
 fn draw(
     objects: &[BoardObject],
     strokes: &[Placed],
-    [column, row]: [i64; 2],
+    tile: &TileStrokes,
     zoom: f64,
     scale: f64,
     progress: &mut Progress,
     work: &mut usize,
 ) -> bool {
-    let (tile, ratio) = (TILE as f64, zoom * scale);
-    let corner = [column as f64 * tile, row as f64 * tile];
+    let [row, column] = tile.key;
+    let (side, ratio) = (TILE as f64, zoom * scale);
+    let corner = [column as f64 * side, row as f64 * side];
     let scale = scale as f32;
-    let next = strokes.partition_point(|placed| placed.index < progress.stroke);
-    for placed in strokes[next..].iter().filter(|placed| {
-        let [left, top, right, bottom] = placed.tiles;
-        (left..right).contains(&column) && (top..bottom).contains(&row)
-    }) {
-        let Some(shape) = objects[placed.index].shape() else {
-            continue;
-        };
-        if placed.index > progress.stroke {
-            (progress.stroke, progress.segment) = (placed.index, 0);
-        }
+    for &index in &tile.indices[progress.stroke..] {
+        #[cfg(test)]
+        CANDIDATE_VISITS.with_borrow_mut(|visits| *visits.entry(tile.key).or_default() += 1);
+        let placed = &strokes[index];
         // A point of the stroke, in the tile's pixels from its top left corner.
         let at = |[x, y]: [f32; 2]| {
             [
@@ -554,6 +535,7 @@ fn draw(
                 *work += 1 + cover(&mut progress.alpha, center, center, ARROW_STROKE * scale);
             }
             InkMark::Line => {
+                let shape = objects[placed.index].shape().unwrap();
                 *work += shape.ink.pick(zoom);
                 let points = shape.ink.drawn(zoom);
                 for (segment, pair) in points.windows(2).enumerate().skip(progress.segment) {
@@ -570,7 +552,8 @@ fn draw(
                 }
             }
         }
-        (progress.stroke, progress.segment) = (placed.index + 1, 0);
+        progress.stroke += 1;
+        progress.segment = 0;
     }
     true
 }
@@ -1203,15 +1186,13 @@ mod tests {
             )
         };
         // The first frame lays the layers out. Then each of 32 pans of 256 px shows no ink, and
-        // finds that each layer reaches none of the view's tiles without a grid of them: none in
-        // all, where a grid of the view for each layer made 768,000.
-        assert!(show([0., 0.]).layers.is_empty());
-        let grids = GRIDS.get();
+        // finds that each layer reaches no tiles, so allocates no buckets.
+        let bucketed = BUCKETED_VIEWS.get();
         for step in 1..=32 {
             let shown = show([256. * f64::from(step), 0.]);
             assert!(shown.layers.is_empty() && !shown.pending);
         }
-        assert_eq!(GRIDS.get() - grids, 0);
+        assert_eq!(BUCKETED_VIEWS.get() - bucketed, 0);
         // Panned onto either kind of stroke, the viewport shows the layers of those whose ink
         // reaches its 30 × 17 tiles of 64 px, and no others.
         for [x0, y0] in [[2_624., 3_840.], [33_344., 3_840.]] {
@@ -1232,6 +1213,183 @@ mod tests {
             };
             assert_eq!(reaching.len(), 56);
             assert_eq!(shown, reaching);
+        }
+    }
+
+    #[test]
+    fn a_sparse_layer_checks_only_its_tile_candidates_and_resumes_after_a_pan() {
+        let side = TILE as f64;
+        let viewport = Frame {
+            w: 4. * side - 30.,
+            h: 2. * side,
+            ..VIEWPORT
+        };
+        let mut counts = Vec::new();
+        for offscreen in [512, 8_192] {
+            let mut objects: Vec<_> = (0..offscreen)
+                .map(|i| {
+                    (
+                        "shape",
+                        [4_096. + f64::from(i), 8., 12., 4.],
+                        ink(json!([[0, 2], [12, 2]])),
+                    )
+                })
+                .collect();
+            objects.push((
+                "shape",
+                [8., 4., 4. * side - 16., 4.],
+                ink(json!([[0, 2], [4. * side - 16., 2]])),
+            ));
+            for row in 0..2 {
+                for column in 0..4 {
+                    let [x, y] = [column, row].map(|i| side * f64::from(i));
+                    objects.push((
+                        "shape",
+                        [x + 112., y + 8., 4., 4.],
+                        ink(json!([[2, 2]])),
+                    ));
+                }
+            }
+            for i in 0..32 {
+                let points: Vec<_> = (0..129)
+                    .map(|j| {
+                        let y = if j % 2 == 0 { 8. } else { 110. };
+                        [2. + 0.86 * f64::from(j), y + f64::from(i % 3)]
+                    })
+                    .collect();
+                objects.push(("shape", [0., 0., 120., 120.], ink(json!(points))));
+            }
+            let board = scene(objects);
+            let mut tiles = InkTiles::default();
+            let show = |tiles: &mut InkTiles<_>, y, idle: bool| {
+                tiles.show(
+                    InkScene {
+                        objects: &board.objects,
+                        generation: 1,
+                    },
+                    camera(1., [0., y]),
+                    viewport,
+                    1.,
+                    |pixels| {
+                        assert!(!idle, "idle frame redrew ink");
+                        pixels
+                    },
+                    |_| panic!("no ink tile leaves the view"),
+                )
+            };
+            CANDIDATE_VISITS.with_borrow_mut(HashMap::clear);
+            let before = BOUNDS_CHECKS.get();
+            assert!(show(&mut tiles, 0., false).pending);
+            let scan = BOUNDS_CHECKS.get() - before;
+            assert_eq!(scan, board.objects.len());
+            let Tile::Drawing(progress) = &tiles.tiles[&(0, 0, 0)].0 else {
+                panic!("the first tile must still be drawing when the view changes");
+            };
+            assert!(progress.stroke > 0);
+            let before = BOUNDS_CHECKS.get();
+            let mut shown = show(&mut tiles, 1., false);
+            assert_eq!(BOUNDS_CHECKS.get() - before, scan);
+            let before = BOUNDS_CHECKS.get();
+            for _ in 0..8 {
+                if !shown.pending {
+                    break;
+                }
+                shown = show(&mut tiles, 1., false);
+            }
+            assert!(!shown.pending);
+            assert!(!show(&mut tiles, 1., true).pending);
+            assert_eq!(BOUNDS_CHECKS.get(), before);
+            let visits = CANDIDATE_VISITS.take();
+            assert_eq!(visits.len(), 8);
+
+            let [layer] = shown.layers.as_slice() else {
+                panic!("the fixture paints one layer");
+            };
+            assert_eq!(layer.1.len(), 8);
+            let full_scan = |[row, column]: [i64; 2]| {
+                let mut alpha = vec![0; TILE * TILE];
+                for placed in &tiles.layers[0].strokes {
+                    let [left, top, right, bottom] = placed.tiles;
+                    if !(left..right).contains(&column) || !(top..bottom).contains(&row) {
+                        continue;
+                    }
+                    let at = |[x, y]: [f32; 2]| {
+                        [
+                            (placed.origin[0] + f64::from(x) - column as f64 * side) as f32,
+                            (placed.origin[1] + f64::from(y) - row as f64 * side) as f32,
+                        ]
+                    };
+                    match placed.mark {
+                        InkMark::Dot(point) => {
+                            cover(&mut alpha, at(point), at(point), ARROW_STROKE);
+                        }
+                        InkMark::Line => {
+                            let shape = board.objects[placed.index].shape().unwrap();
+                            for pair in shape.ink.drawn(1.).windows(2) {
+                                cover(&mut alpha, at(pair[0]), at(pair[1]), ARROW_STROKE / 2.);
+                            }
+                        }
+                    }
+                }
+                pixels(alpha).unwrap()
+            };
+            let checks: Vec<_> = layer
+                .1
+                .iter()
+                .enumerate()
+                .map(|(index, (pixels, corner))| {
+                    let [row, column] = [(index / 4) as i64, (index % 4) as i64];
+                    assert_eq!(*corner, [column * TILE as i64, row * TILE as i64 + 1]);
+                    assert!(*pixels == full_scan([row, column]), "tile {row},{column}");
+                    visits[&[row, column]]
+                })
+                .collect();
+            assert!(checks.iter().all(|&count| count <= 64));
+            println!(
+                "{offscreen} offscreen: {checks:?} candidate visits, {scan} bounds checks per changed view"
+            );
+            counts.push(checks);
+        }
+        assert_eq!(counts[0], counts[1]);
+    }
+
+    #[test]
+    fn ink_candidate_lists_follow_appended_replaced_and_cleared_strokes() {
+        let dot = |x| ("shape", [x, 16., 8., 8.], ink(json!([[4, 4]])));
+        let mut tiles = InkTiles::default();
+        for (generation, (objects, marks)) in [
+            (vec![dot(8.)], [true, false, false]),
+            (vec![dot(8.), dot(16.)], [true, true, false]),
+            (vec![dot(24.), dot(16.)], [false, true, true]),
+            (vec![], [false, false, false]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let board = scene(objects);
+            let shown = tiles.show(
+                InkScene {
+                    objects: &board.objects,
+                    generation: generation as u64,
+                },
+                camera(1., [0., 0.]),
+                VIEWPORT,
+                1.,
+                |pixels| pixels,
+                |_| {},
+            );
+            assert!(!shown.pending);
+            if marks == [false; 3] {
+                assert!(shown.layers.is_empty());
+            } else {
+                let [(pixels, [0, 0])] = shown.layers[0].1.as_slice() else {
+                    panic!("expected one tile");
+                };
+                assert_eq!(
+                    [12, 20, 28].map(|x| pixels[(20 * TILE + x) * 4 + 3] > 0),
+                    marks
+                );
+            }
         }
     }
 
