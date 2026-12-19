@@ -22,13 +22,16 @@ pub(super) fn file_line(target: &str) -> Option<(&str, usize)> {
     .then_some((path, line))
 }
 
+fn link_boundary(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '<' | '>')
+}
+
 /// Links in plain terminal or note text. Leave sentence punctuation and enclosing markup out.
 pub(super) fn links(text: &str, code: bool) -> impl Iterator<Item = &str> {
-    let boundary = |c: char| c.is_whitespace() || matches!(c, '<' | '>');
     let (code_text, plain_text) = if code { (text, "") } else { ("", text) };
     let (mut rest, mut label_depth, mut java_frame) = (code_text, 0, false);
     let code = std::iter::from_fn(move || {
-        let word = rest.split_inclusive(boundary).next()?.trim_end_matches(boundary);
+        let word = rest.split_inclusive(link_boundary).next()?.trim_end_matches(link_boundary);
         let mut tail = &rest[word.len()..];
         let links = code_words(word, &mut tail, &mut label_depth, java_frame);
         let boundary = (tail.len() == rest.len() - word.len()).then(|| tail.chars().next()).flatten();
@@ -38,7 +41,7 @@ pub(super) fn links(text: &str, code: bool) -> impl Iterator<Item = &str> {
         rest = tail;
         Some(links)
     }).flatten();
-    let plain = plain_text.split(move |c| boundary(c) || matches!(c, '"' | '\'' | '`'))
+    let plain = plain_text.split(|c| link_boundary(c) || matches!(c, '"' | '\'' | '`'))
         .filter_map(|word| {
             if !word.contains(':') { return None; }
             let mut target = word.trim_start_matches(['(', '[', '{', '*', '~']).trim_end_matches(DIAGNOSTIC);
@@ -231,6 +234,27 @@ fn markdown_extra<'a>(bare: &'a str, tail: &'a str) -> Option<(&'a str, &'a str)
     Some((target, horizontal(after).strip_prefix(')')?))
 }
 
+fn markdown_fallback<'a>(target: &'a str, links: &mut Vec<&'a str>) {
+    if web(target) { return; }
+    let scan = |text: &'a str| {
+        let mut depth = 0;
+        text.split(link_boundary).flat_map(move |word| code_words(word, &mut "", &mut depth, false))
+    };
+    if let Some(quote @ ('"' | '\'' | '`')) = target.chars().next()
+        && let Some(body) = target[1..].strip_suffix(quote)
+    {
+        if web(body) { return; }
+        if body.contains([',', ';']) {
+            // Keep a quoted filename intact unless its body yields a list of links.
+            let start = links.len();
+            links.extend(scan(body));
+            if links.len() - start > 1 { return; }
+            links.truncate(start);
+        }
+    }
+    links.extend(scan(target));
+}
+
 fn code_list<'a>(word: &'a str, tail: &mut &'a str, label_depth: &mut usize, java_frame: bool) -> Vec<&'a str> {
     let bytes = word.as_bytes();
     // Ignore tokens too large for the compact offset table (or its allocation layout).
@@ -247,13 +271,16 @@ fn code_list<'a>(word: &'a str, tail: &mut &'a str, label_depth: &mut usize, jav
             || (i > 0 && bytes[i - 1] == b']' && mates[i - 1] as usize == start + 1));
         if markdown && top as usize == i + 1 {
             let bare = &word[i + 1..];
-            if let Some((target, rest)) = markdown_extra(bare, tail) {
+            // A bounded fallback has no outer tail to probe.
+            if !tail.is_empty() && let Some((target, rest)) = markdown_extra(bare, tail) {
+                *tail = rest;
                 let target = target.trim_end_matches(DIAGNOSTIC);
                 if file_line(target).is_some() {
-                    *tail = rest;
                     links.push(target);
-                    break;
+                } else {
+                    markdown_fallback(target, &mut links);
                 }
+                break;
             }
             // Don't make the label and unclosed opener part of a bare target.
             i += 1;
@@ -622,12 +649,23 @@ pub(super) const CODE_LINK_CASES: &[(&str, &[(&str, &str, usize)])] = {
         (r#"[open]( src/main.rs:7 (title; a.rs:1)) [open](<src/main.rs:7> 'it\'s a.rs:1') b.rs:2"#, &[MAIN, MAIN, B]),
         ("[open](<src/é report;2024.rs:7>)", &[("src/é report;2024.rs:7", "src/é report;2024.rs", 7)]),
         (r#"[open]((src/main.rs:7)) [open]([src/main.rs:7]) [open]("src/main.rs:7") [open file]({src/main.rs:7})"#, &[MAIN; 4]),
-        (r#"[open]( "src/main.rs:7")"#, &[MAIN]),
-        ("[open]( (src/main.rs:7) 'title')", &[MAIN]),
-        (r#"[open](  <src/report,2024.rs:7> "title")"#, &[REPORT]),
-        (r#"[open]( 'src/main.rs:7' "title")"#, &[MAIN]),
-        ("[open]( [src/main.rs:7] )", &[MAIN]),
-        (r#"[open]( "a.rs:1,b.rs:2")"#, &[("a.rs:1,b.rs:2", "a.rs:1,b.rs", 2)]),
+        ("[open]( (src/main.rs:7)) [open]( [src/main.rs:7]) [open]( {src/main.rs:7}) [open]( [src/main.rs:7] )", &[MAIN; 4]),
+        (r#"[open]( (src/main.rs:7) 'a.rs:1') [open]([src/main.rs:7] "a.rs:1") [open]( {src/main.rs:7} (a.rs:1))"#, &[MAIN; 3]),
+        (r#"[open]( [src/main.rs:7] "a.rs:1") [open]((src/main.rs:7) 'a.rs:1') [open]({src/main.rs:7} (a.rs:1))"#, &[MAIN; 3]),
+        (r#"[open]( "src/main.rs:7") [open]( "src/main.rs:7" 'a.rs:1') [open]( 'src/main.rs:7' "a.rs:1")"#, &[MAIN; 3]),
+        (r#"[open]( "a.rs:1,b.rs:2") [open]( "a.rs:1,b.rs:2" 'c.rs:3')"#, &[A, B, A, B]),
+        (r#"[open]( "src/report,2024.rs:7" 'a.rs:1') [open](  <src/report,2024.rs:7> "a.rs:1")"#, &[REPORT; 2]),
+        ("[open]( src/main.rs:7 'a.rs:1') [open]( <src/main.rs:7> 'a.rs:1')", &[MAIN; 2]),
+        (r#"[open]( <"src/main.rs:7"> 'a.rs:1') [open]( <(src/main.rs:7)> 'a.rs:1')"#, &[MAIN; 2]),
+        (r#"[open]( <https://example.org> 'a.rs:1') [open]( https://example.org "a.rs:1") [open]( not-a-file 'a.rs:1')"#, &[]),
+        (r#"[open]( <https://example.org/foo:1> 'a.rs:1') [open]( https://example.org/foo:1 "a.rs:1") [open]( <https://example.org/foo:1,a.rs:2> 'b.rs:2')"#, &[]),
+        ("[open]( [src/main.rs:7] 'c.rs:3'),b.rs:2", &[MAIN, B]),
+        ("[open]( (src/main.rs:7) unclosed", &[MAIN]),
+        (r#"[open]( "src/main.rs:7" unclosed"#, &[MAIN]),
+        ("[a]( [a]( [a]( [a]( [a]( src/main.rs:7)))))", &[MAIN]),
+        ("[a]( [a]( [a]( [a]( [a]( src/main.rs:7", &[MAIN]),
+        ("[a]( (a)(b)(c)(d)(e) ) [a]( [b](src/main.rs:7))", &[MAIN]),
+        (r#"[open]( "x" 'y') [open]( (x)) [open]( <https://example.org> 'y') [open]( [x] "y")"#, &[]),
         ("[open]([x](call(Makefile:1):2):3)", &[("Makefile:1", "Makefile", 1)]),
         ("[inspect](src/report(a);2024.rs:7) [open\tfile](src/report(a);2024.rs:7);b.rs:2", &[
             ("src/report(a);2024.rs:7", "src/report(a);2024.rs", 7), ("src/report(a);2024.rs:7", "src/report(a);2024.rs", 7), B,
