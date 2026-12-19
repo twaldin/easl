@@ -7610,6 +7610,23 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
         require(identical(fitted.crop(canvas), still_fitted.crop(canvas)), "a second Back changed the fitted canvas")
         press("ctrl+bracketright")
         board_view("find-05b-forward-to-the-far-note", selected=(300, 200))
+        width = window.width
+        act("windowsize", "--sync", window.id, 220, window.height)
+        window.width = 220
+        zoom_y = window.canvas_height + 16
+        act("mousemove", "--window", window.id, window.width - 50, zoom_y, "click", 1)
+
+        def zoom_state(image, enabled):
+            right = image.crop((window.width - 91, zoom_y - 8, window.width - 12, zoom_y + 8))
+            active = sum(match(pixel, "selected") for pixel in right.getdata())
+            require((active >= 8) == enabled, "the footer Zoom control did not switch")
+            return dict(enabled=enabled)
+
+        shot("find-05c-zoom-control-fits-narrow-window", lambda image: zoom_state(image, True))
+        act("windowsize", "--sync", window.id, width, window.height)
+        window.width = width
+        act("mousemove", "--window", window.id, window.width - 50, zoom_y, "click", 1)
+        shot("find-05d-zoom-limit-restored", lambda image: zoom_state(image, False))
         # Enter, pressed again, inspects the selection; Esc closes the inspector and keeps the selection.
         press("Return")
         inspecting("find-06-enter-inspects-the-far-note")

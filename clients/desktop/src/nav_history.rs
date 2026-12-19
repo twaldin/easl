@@ -100,10 +100,12 @@ impl Step {
         }
     }
 
-    pub(super) fn label(self) -> &'static str {
-        match self {
-            Self::Back => "Back",
-            Self::Forward => "Forward",
+    pub(super) fn label(self, compact: bool) -> &'static str {
+        match (self, compact) {
+            (Self::Back, false) => "Back",
+            (Self::Forward, false) => "Forward",
+            (Self::Back, true) => "←",
+            (Self::Forward, true) => "→",
         }
     }
 }
