@@ -888,8 +888,16 @@ impl<'a> Output<'a> {
 
     fn ended(&mut self) -> OutputEnd {
         OutputEnd {
-            reason: (self.phase != OutputPhase::Attached)
-                .then(|| diagnostic(&self.prelude).unwrap_or_else(|| "Terminal session is unavailable".into())),
+            reason: (self.phase != OutputPhase::Attached).then(|| {
+                // ConPTY can put cursor escapes on the same line as OpenSSH's error.
+                // Report a fixed message rather than rendering the raw control sequence.
+                if self.phase == OutputPhase::AwaitOwner
+                    && find(&self.prelude, b"PTY allocation request failed").is_some()
+                {
+                    return "SSH denied terminal allocation. Check PTY permissions for this key and host.".into();
+                }
+                diagnostic(&self.prelude).unwrap_or_else(|| "Terminal session is unavailable".into())
+            }),
             refusal: if self.phase == OutputPhase::AwaitOwner {
                 self.refusal
                     .take()
@@ -1435,6 +1443,21 @@ mod tests {
             assert_eq!(result, Err("Terminal session is unavailable".into()));
             assert_eq!(replies, expected);
         }
+    }
+
+    #[test]
+    fn conpty_reports_ssh_pty_denial_even_on_a_repainted_line() {
+        let (shared, input, _) = output_fixture();
+        let worker = output_worker(&shared, input);
+        let (ready, _) = channel::bounded(1);
+        let mut output = Output::new(&worker, ready, true);
+        output.process(b"\x1b[1;1HPTY allocation request ");
+        output.process(b"failed on channel 0\x1b[K\r\nConnection closed.\r\n");
+        let Err(AttachFailure::Transient(reason)) = output.ended().classify(Some(255)) else {
+            panic!("a failed SSH PTY request should be retryable");
+        };
+        assert!(reason.contains("PTY permissions"));
+        assert!(!reason.contains('\x1b'));
     }
 
     #[test]

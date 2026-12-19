@@ -108,6 +108,8 @@ easl-desktop --ssh tim@deckbox --board brd_EXAMPLE
 
 For a Mac running Easl in its default location, use `easl-desktop --ssh tim@mac --host-socket "~/Library/Application Support/Easl/easl.sock"`.
 
+A working board connection does not guarantee terminal access. The board uses SSH without a pseudo-terminal, but live terminal tiles request one. If SSH denies allocation, check the host and key policy with `ssh -tt user@host tty`. A restricted key may allow boards but not terminals.
+
 SSH never prompts: use a key or agent that logs in without one. The target is a tailnet name, an ssh config alias, a host name, or an IP address, optionally after `user@`. The viewer refuses a target that is empty, starts with `-`, or contains whitespace, control characters, shell metacharacters, or a `/`. It also refuses a `:` anywhere but in a host that is an IPv6 address, so it never passes a URI such as `ssh://host` or `ssh:host`. `--host-socket PATH` names another socket on the host. A leading `~/` stands for the host's `$HOME`, and the rest of the path is quoted for the host's shell, so spaces and quotes stay part of the path. The viewer refuses a host socket that is empty, starts with `-`, or contains a control character.
 
 `--relay COMMAND` runs any other command whose stdin and stdout are the host's socket, for example a host in WSL2 on the same Windows PC:
