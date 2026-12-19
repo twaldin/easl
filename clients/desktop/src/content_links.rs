@@ -235,10 +235,16 @@ struct MarkdownTarget<'a> {
     nested: bool,
 }
 
+struct AnglePair {
+    open: usize,
+    close: usize,
+    bare_child: bool,
+}
+
 #[derive(Default)]
 struct AngleMates<'a> {
     text: &'a str,
-    pairs: Vec<(usize, usize)>,
+    pairs: Vec<AnglePair>,
     next: usize,
 }
 
@@ -255,32 +261,33 @@ impl<'a> AngleMates<'a> {
                 _ => return None,
             }
         }
-        while self.pairs.get(self.next).is_some_and(|&(open, _)| open < start) {
+        while self.pairs.get(self.next).is_some_and(|pair| pair.open < start) {
             self.next += 1;
         }
-        let &(open, close) = self.pairs.get(self.next)?;
+        let &AnglePair { open, close, bare_child } = self.pairs.get(self.next)?;
         if open != start || close == 0 || close - open >= tail.len() { return None; }
-        let nested = self.pairs.get(self.next + 1).is_some_and(|&(open, _)| open < close);
+        let nested = bare_child || self.pairs.get(self.next + 1).is_some_and(|pair| pair.open < close);
         let end = close - open;
         Some((MarkdownTarget { text: &tail[1..end], nested }, &tail[end + 1..]))
     }
 
     // Index once in source order. Only a recognized child link can hide angles in its title.
     fn index(&mut self, start: usize) {
-        let mut opens = Vec::new();
+        let mut opens = Vec::<(usize, bool)>::new();
         let mut rest = &self.text[start..];
         let mut label_depth = 0;
         let mut link_angle = None;
         let mut links = Vec::new();
         while !rest.is_empty() {
             let (word, mut tail) = code_word(rest);
-            if !opens.is_empty() && word.contains(['[', ']']) {
+            if let Some(&(open, _)) = opens.last() && word.contains(['[', ']']) {
                 let target = code_list(word.trim_end_matches(DIAGNOSTIC), &mut tail, &mut label_depth, false, |angle| {
                     link_angle = Some(angle.as_ptr());
                     None
                 }, &mut links);
                 links.clear();
                 if target.is_some() {
+                    self.pairs[open].bare_child = true;
                     (rest, label_depth) = (tail, 0);
                     continue;
                 }
@@ -291,11 +298,11 @@ impl<'a> AngleMates<'a> {
             match boundary {
                 '<' => {
                     opens.push((self.pairs.len(), link_angle.take() == Some(tail.as_ptr())));
-                    self.pairs.push((i, 0));
+                    self.pairs.push(AnglePair { open: i, close: 0, bare_child: false });
                 }
                 '>' => {
                     if let Some((open, link)) = opens.pop() {
-                        self.pairs[open].1 = i;
+                        self.pairs[open].close = i;
                         if link && !opens.is_empty() {
                             rest = markdown_end(rest).unwrap_or(rest);
                         }
@@ -808,10 +815,17 @@ pub(super) const CODE_LINK_CASES: &[(&str, &[(&str, &str, usize)])] = {
         ("[x](<[y](a.rs:1 'b.rs:2 <)')>)", &[A]),
         ("[x](<[y](a.rs:1 (b.rs:2 >))>)", &[A]),
         (r"[x](<[y](a.rs:1 'b.rs:2 \'>)')>)", &[A]),
+        ("[x](<[y](a.rs:1 '<') b.rs:2>)", PAIR),
+        ("[x](<[y](a.rs:1 '>') b.rs:2>)", PAIR),
+        (r#"[x](<[y](a.rs:1 "<") b.rs:2>)"#, PAIR),
+        (r#"[x](<[y](a.rs:1 ">") b.rs:2>)"#, PAIR),
+        ("[x](<[y](a.rs:1 (<)) b.rs:2>)", PAIR),
+        ("[x](<[y](a.rs:1 (>)) b.rs:2>)", PAIR),
         ("[x](<[y](<[z](a.rs:1 'b.rs:2 >)')> 'c.rs:3 >)')>)", &[A]),
         ("[x](<[long label]( a.rs:1 'b.rs:2 >)')> 'c.rs:3') d.rs:4", &[A, ("d.rs:4", "d.rs", 4)]),
         ("[x](<src/don't.rs:1>)", &[("src/don't.rs:1", "src/don't.rs", 1)]),
         ("[x](<src/a'b.rs:1> 'c.rs:2')", &[("src/a'b.rs:1", "src/a'b.rs", 1)]),
+        ("[x](<src/[draft](O'Neil) notes.rs:1>)", &[("src/[draft](O'Neil) notes.rs:1", "src/[draft](O'Neil) notes.rs", 1)]),
         (r#"[x](<"src/main.rs:7" 'a.rs:1'>)"#, &[MAIN, A]),
         (r#"[x](<src/a"b.rs:1>)"#, &[(r#"src/a"b.rs:1"#, r#"src/a"b.rs"#, 1)]),
         ("[x](<[y](a.rs:1 'unclosed >)", &[A]),
