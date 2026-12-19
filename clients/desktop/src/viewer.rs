@@ -3164,17 +3164,6 @@ impl Viewer {
                 return;
             }
         }
-        if matches!(self.answering.keys(), Keys::Browse)
-            && let Some(step) =
-                nav_history::Step::shortcut(&event.keystroke.key, event.keystroke.modifiers)
-            && (step == nav_history::Step::Back || self.app_shortcut(&event.keystroke).is_none())
-        {
-            cx.stop_propagation();
-            if !repeats {
-                self.navigate(step, window, cx);
-            }
-            return;
-        }
         if self.focus_note_tab(&event.keystroke, repeats, window, cx) {
             cx.stop_propagation();
             return;
@@ -4345,8 +4334,6 @@ impl Render for Viewer {
             .text_color(rgb(status_color))
             .child(status);
         let asks = self.open_asks().len();
-        let has_history = !self.navigation.is_empty();
-        let compact_footer = has_history && window.viewport_size().width < px(480.);
         let drawer_width = if self.drawer {
             let width = drawer_width(window.viewport_size().width.into());
             board = board.child(self.needs_you(width, cx));
@@ -4363,28 +4350,29 @@ impl Render for Viewer {
                 .child(status.flex_1().min_w_0())
                 .children(self.connection.enabled.then(|| self.host_pill(cx)));
         }
-        let needs = (asks > 0 || self.drawer).then(|| {
-            div()
-                .flex_none()
-                .text_size(px(13.))
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(rgb(ACCENT))
-                .cursor_pointer()
-                .child(if compact_footer {
-                    format!("{asks} · H")
-                } else {
-                    format!("Needs you ({asks})   ·   H")
-                })
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|viewer, event: &gpui::MouseDownEvent, _, cx| {
-                        if event.click_count == 1 {
+        // With no open asks and the drawer closed, the footer stays as it was.
+        if asks > 0 || self.drawer {
+            status = div().flex().gap_3().child(status.flex_1().min_w_0()).child(
+                div()
+                    .flex_none()
+                    .text_size(px(13.))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(rgb(ACCENT))
+                    .cursor_pointer()
+                    .child(format!("Needs you ({asks})   ·   H"))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|viewer, event: &gpui::MouseDownEvent, _, cx| {
+                            // A double click is one press: its second does not undo the first.
+                            if event.click_count > 1 {
+                                return;
+                            }
                             viewer.set_drawer(!viewer.drawer);
                             cx.notify();
-                        }
-                    }),
-                )
-        });
+                        }),
+                    ),
+            );
+        }
         let root = div()
             .size_full()
             .relative()
@@ -4526,29 +4514,7 @@ impl Render for Viewer {
                     .pt_1()
                     .child(
                         div().flex().items_center().gap_3()
-                            .when(compact_footer, |row| row.gap_1())
-                            .child(status.flex_1().min_w_0().when(has_history, |label| label.overflow_hidden()))
-                            .children(needs)
-                            .children(
-                                [nav_history::Step::Back, nav_history::Step::Forward]
-                                    .into_iter()
-                                    .filter(|_| has_history)
-                                    .map(|step| {
-                                        let enabled = self.navigation.can_step(step);
-                                        div().flex_none().px_1().rounded(px(4.)).text_size(px(11.))
-                                            .child(step.label(compact_footer))
-                                            .when(!enabled, |label| label.text_color(rgb(MUTED)))
-                                            .when(enabled, |label| {
-                                                label.hover(|label| label.bg(rgb(HIGHLIGHT))).cursor_pointer()
-                                            })
-                                            .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event: &MouseDownEvent, window, cx| {
-                                                cx.stop_propagation();
-                                                if enabled && event.click_count == 1 {
-                                                    viewer.navigate(step, window, cx);
-                                                }
-                                            }))
-                                    }),
-                            )
+                            .child(status.flex_1().min_w_0())
                             .children(self.edit_scene().is_some().then(|| {
                                 div().flex_none().px_1().rounded(px(4.)).text_size(px(11.))
                                     .text_color(rgb(if self.tool == Tool::Move { ACCENT } else { MUTED }))
@@ -4565,7 +4531,7 @@ impl Render for Viewer {
                                 div().flex_none().px_1().rounded(px(4.)).text_size(px(11.))
                                     .text_color(rgb(if self.expanded_zoom() { ACCENT } else { MUTED }))
                                     .hover(|label| label.bg(rgb(HIGHLIGHT)))
-                                    .cursor_pointer().child(if compact_footer { ">100%" } else { "Zoom >100%" })
+                                    .cursor_pointer().child("Zoom >100%")
                                     .on_mouse_down(MouseButton::Left, cx.listener(|viewer, event: &MouseDownEvent, window, cx| {
                                         cx.stop_propagation();
                                         if event.click_count == 1 {
@@ -4594,7 +4560,7 @@ impl Render for Viewer {
             .children(self.note_editor(cx))
             .children(self.lifecycle.render(cx))
             .children(self.connection.sheet.as_ref().map(|sheet| sheet.render(cx)))
-            .children(self.menu_popup(cx))
+            .children(self.menu_popup(window, cx))
             .children(self.browser_chrome_overlay(cx))
             .children(self.shortcuts.is_open().then(|| self.shortcuts.render(cx)))
             .children(self.browsers.dialog().map(|dialog| dialog.render(cx)));
@@ -4902,6 +4868,7 @@ mod tests {
                         assert_eq!(viewer.selection.single(), Some("obj_note"));
                         let landing = viewer.camera.offset;
                         assert_ne!(before, landing);
+                        assert!(!viewer.navigation.can_step(nav_history::Step::Back));
 
                         let reopened = keyboard_scene("brd_keyboard", Some("open_new"), objects.clone());
                         viewer.install(reopened, viewer.viewport(window));
@@ -4937,15 +4904,15 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn disabled_forward_slot_keeps_terminal_typing() {
+    fn unavailable_forward_menu_action_keeps_terminal_typing() {
         with_keyboard_board(
             json!([{
                 "id": "obj_terminal", "type": "terminal", "rev": 1, "z": 0,
                 "frame": {"x": 4000, "y": 0, "w": 350, "h": 250}, "props": {}
             }]),
             |cx, handle| {
-                let slot = handle
-                    .update(cx, |viewer, window, _| {
+                handle
+                    .update(cx, |viewer, window, cx| {
                         let frame = viewer
                             .scene
                             .as_ref()
@@ -4955,21 +4922,12 @@ mod tests {
                             .frame;
                         viewer.show_link_target("obj_terminal", frame, window);
                         viewer.terminals.focus("obj_terminal".into());
-                        let size = window.viewport_size();
-                        [f64::from(size.width) - 185., f64::from(size.height) - 28.]
-                    })
-                    .unwrap();
-                viewer_pointer(handle, cx, slot, true);
-                handle
-                    .update(cx, |viewer, window, cx| {
+
+                        viewer.menu_invoke(&app_menu::Invoke(Action::NavigateForward), window, cx);
                         assert_eq!(viewer.terminals.typing(), Some("obj_terminal"));
-                        viewer.navigate(nav_history::Step::Back, window, cx);
+                        viewer.menu_invoke(&app_menu::Invoke(Action::NavigateBack), window, cx);
                         assert_eq!(viewer.selection.single(), None);
-                    })
-                    .unwrap();
-                viewer_pointer(handle, cx, slot, true);
-                handle
-                    .update(cx, |viewer, _, _| {
+                        viewer.menu_invoke(&app_menu::Invoke(Action::NavigateForward), window, cx);
                         assert_eq!(viewer.selection.single(), Some("obj_terminal"));
                         assert_eq!(viewer.terminals.typing(), None);
                     })

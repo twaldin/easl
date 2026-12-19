@@ -1,6 +1,5 @@
 use super::Selection;
 use easl_desktop::{BoardObject, Camera, Frame, Scene};
-use gpui::Modifiers;
 use std::{borrow::Cow, collections::VecDeque};
 
 const TARGET_BYTES: usize = 1024;
@@ -77,37 +76,10 @@ impl<'a> Target<'a> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub(super) enum Step {
     Back,
     Forward,
-}
-
-impl Step {
-    pub(super) fn shortcut(key: &str, mods: Modifiers) -> Option<Self> {
-        let (primary, other) = if cfg!(target_os = "macos") {
-            (mods.platform, mods.control)
-        } else {
-            (mods.control, mods.platform)
-        };
-        if !primary || other || mods.shift || mods.alt || mods.function {
-            return None;
-        }
-        match key {
-            "[" => Some(Self::Back),
-            "]" => Some(Self::Forward),
-            _ => None,
-        }
-    }
-
-    pub(super) fn label(self, compact: bool) -> &'static str {
-        match (self, compact) {
-            (Self::Back, false) => "Back",
-            (Self::Forward, false) => "Forward",
-            (Self::Back, true) => "←",
-            (Self::Forward, true) => "→",
-        }
-    }
 }
 
 struct Jump {
@@ -151,10 +123,6 @@ impl History {
         }
         *camera = after;
         selection.select(target);
-    }
-
-    pub(super) fn is_empty(&self) -> bool {
-        self.jumps.is_empty()
     }
 
     pub(super) fn can_step(&self, step: Step) -> bool {

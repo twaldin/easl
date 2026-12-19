@@ -1,4 +1,4 @@
-use super::{RETRY_KEY, Viewer, connect::button, heading, list_row, modal, nav_history::Step};
+use super::{RETRY_KEY, Viewer, connect::button, heading, list_row, modal};
 use crate::palette::{ERROR, HAIRLINE, MUTED};
 use gpui::{
     Context, Div, Keystroke, Modifiers, MouseButton, MouseDownEvent, ScrollHandle, div, prelude::*,
@@ -152,6 +152,8 @@ actions! {
     AllowExpandedZoom => ("toggleBoardZoomPast100", "Allow Zoom Above 100%", "View", None);
     Address => ("focusBrowserAddress", "Focus Browser Address", "View", Some(binding("l", PRIMARY)));
     ReloadPage => ("reloadPage", "Reload Page", "View", Some(binding("r", PRIMARY)));
+    NavigateBack => ("navigateBack", "Back", "View", Some(binding("[", PRIMARY)));
+    NavigateForward => ("navigateForward", "Forward", "View", Some(binding("]", PRIMARY)));
     OpenBoard => ("openBoard", "Open Board…", "Board", Some(binding("o", PRIMARY_SHIFT)));
     OpenRemote => ("openRemote", "Open Remote…", "Board", Some(binding("o", THREE)));
     Group => ("groupSelection", "Group", "Board", Some(binding("g", PRIMARY)));
@@ -210,7 +212,7 @@ impl Action {
         if key == "l" && !m.alt && !m.shift && m.control != m.platform {
             return Err("This shortcut is reserved for the browser address field.");
         }
-        if Step::shortcut(key, m) == Some(Step::Back) {
+        if key == "[" && m == PRIMARY && self != Self::NavigateBack {
             return Err("This shortcut is reserved for Navigate Back.");
         }
         if m == PLAIN {
@@ -399,6 +401,7 @@ fn read_config(path: &Path) -> io::Result<Option<Overrides>> {
         Action::CloseBoard,
         Action::NewNote,
         Action::Close,
+        Action::NavigateForward,
     ] {
         if !overrides.contains_key(&action)
             && overrides.values().any(|custom| {

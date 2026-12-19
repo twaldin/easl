@@ -7596,68 +7596,27 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
         act("keydown", "Return", "sleep", HOLD_S, "keyup", "Return")
         board_view("find-04-held-enter-jumps-once", selected=(300, 200))
         time.sleep(SETTLE_S)
-        landed = board_view("find-05-and-opens-nothing-more", selected=(300, 200))
-        _, top, right, bottom = footer_label(window, landed)
-        back = ("mousemove", "--window", window.id, right + 28, (top + bottom) // 2, "click", 1)
-        act(*back)
+        board_view("find-05-and-opens-nothing-more", selected=(300, 200))
+        press("ctrl+bracketleft")
         returned = board_view("find-05a-back-to-fitted-board")
         canvas = (0, 0, window.width, window.canvas_height)
         require(identical(fitted.crop(canvas), returned.crop(canvas)), "Back did not restore the fitted canvas")
-        time.sleep(.5)
-        act(*back)
-        time.sleep(SETTLE_S)
-        still_fitted = board_view("find-05a-back-does-not-turn-into-forward")
-        require(identical(fitted.crop(canvas), still_fitted.crop(canvas)), "a second Back changed the fitted canvas")
-        press("ctrl+bracketright")
-        board_view("find-05b-forward-to-the-far-note", selected=(300, 200))
         width = window.width
         act("windowsize", "--sync", window.id, 220, window.height)
         window.width = 220
-        zoom_y = window.canvas_height + 16
-        act("mousemove", "--window", window.id, window.width - 36, zoom_y, "click", 1)
+        act("mousemove", "--window", window.id, 166, window.height - 10, "click", 1)
 
-        def zoom_state(image, enabled):
-            right = (window.width - 91, zoom_y - 8, window.width - 12, zoom_y + 8)
-            active = tinted(image, right)
-            require((active >= 8) == enabled, "the footer Zoom control did not switch")
-            return dict(enabled=enabled)
+        def view_menu(image):
+            y = window.canvas_height - 15
+            require(match(image.getpixel((20, y)), "panel"), "the View menu did not open in the window")
+            require(bright_pixels(image, (20, y - 8, 100, y + 8)) >= 15, "Forward is not visible")
+            return {}
 
-        narrow = shot("find-05c-zoom-control-fits-narrow-window", lambda image: zoom_state(image, True))
-        needs_x = max(x for x in range(window.width // 2) for y in range(zoom_y - 8, zoom_y + 8)
-                      if match(narrow.getpixel((x, y)), "selected"))
-        act("mousemove", "--window", window.id, needs_x, zoom_y, "click", 1)
-
-        def drawer_open(image, expected):
-            require(match(image.getpixel((window.width - 6, 32)), "panel") == expected, "Needs you did not toggle")
-            if expected:
-                require(bright_pixels(image, (8, 12, window.width - 12, 34)) >= 60, "the drawer title is missing")
-            return dict(open=expected)
-
-        shot("find-05d-needs-you-has-its-own-slot", lambda image: drawer_open(image, True))
-        press("h")
-        shot("find-05e-close-needs-you", lambda image: drawer_open(image, False))
-        act("mousemove", "--window", window.id, needs_x + 13, zoom_y, "click", 1)
+        shot("find-05b-view-menu-at-220", view_menu)
+        act("mousemove", "--window", window.id, 50, window.canvas_height - 15, "click", 1)
         act("windowsize", "--sync", window.id, width, window.height)
         window.width = width
-        returned = board_view("find-05f-narrow-back-has-its-own-slot")
-        require(identical(fitted.crop(canvas), returned.crop(canvas)), "narrow Back did not restore the fitted canvas")
-        act("mousemove", "--window", window.id, window.width - 50, zoom_y, "click", 1)
-        shot("find-05g-zoom-limit-restored", lambda image: zoom_state(image, False))
-        press("ctrl+bracketright")
-        board_view("find-05h-forward-to-the-far-note-again", selected=(300, 200))
-        for test_width in (360, 479, 480):
-            act("windowsize", "--sync", window.id, test_width, window.height)
-            window.width = test_width
-            zoom_click = ("mousemove", "--window", window.id, window.width - 36, zoom_y, "click", 1)
-            time.sleep(.5)
-            act(*zoom_click)
-            shot(f"find-05i-zoom-at-{test_width}", lambda image: zoom_state(image, True))
-            time.sleep(.5)
-            act(*zoom_click)
-            shot(f"find-05j-zoom-reset-at-{test_width}", lambda image: zoom_state(image, False))
-        act("windowsize", "--sync", window.id, width, window.height)
-        window.width = width
-        board_view("find-05k-restored-window", selected=(300, 200))
+        board_view("find-05c-view-menu-forward-selects-the-far-note", selected=(300, 200))
         # Enter, pressed again, inspects the selection; Esc closes the inspector and keeps the selection.
         press("Return")
         inspecting("find-06-enter-inspects-the-far-note")
