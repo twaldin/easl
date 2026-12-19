@@ -100,13 +100,15 @@ easl-desktop --socket /absolute/private/easl.sock
 
 On Linux and macOS, both `--socket` and automatic discovery apply the same checks. The final path component must be a socket, not a symlink, with no group or other permission bits. The socket file owner and the connected peer must both match the viewer's effective user ID. The viewer rejects other users' sockets even if the OS would allow the connection. Parent directory symlinks are allowed. Use trusted, stable parent directories so the path cannot change between the file check and the connection.
 
-On any platform, including Windows, `--ssh` reaches a host over SSH the way the Mac app opens remote boards. It runs the `ssh` on your `PATH` (OpenSSH; Windows 10 and 11 ship `ssh.exe`) and speaks to the host's socket through `nc -U -N` on the host, so the host needs OpenBSD netcat or another `nc` whose `-N` closes the socket when its input ends:
+On any platform, including Windows, `--ssh` reaches a host over SSH the way the Mac app opens remote boards. It runs the `ssh` on your `PATH` (OpenSSH; Windows 10 and 11 ship `ssh.exe`) and uses `nc -U` on the host. It adds `-N` when the host's `nc -h` describes shutdown on EOF, as on OpenBSD netcat. The built-in macOS `nc` uses `-N` for a different purpose and needs no extra flag:
 
 ```sh
 easl-desktop --ssh tim@deckbox --board brd_EXAMPLE
 ```
 
-This runs `ssh -T -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -- tim@deckbox nc -U -N "$HOME"/.local/state/easl/easl.sock`. SSH never prompts: use a key or agent that logs in without one. The target is a tailnet name, an ssh config alias, a host name, or an IP address, optionally after `user@`. The viewer refuses a target that is empty, starts with `-`, or contains whitespace, control characters, shell metacharacters, or a `/`. It also refuses a `:` anywhere but in a host that is an IPv6 address, so it never passes a URI such as `ssh://host` or `ssh:host`. `--host-socket PATH` names another socket on the host. A leading `~/` stands for the host's `$HOME`, and the rest of the path is quoted for the host's shell, so spaces and quotes stay part of the path. The viewer refuses a host socket that is empty, starts with `-`, or contains a control character.
+For a Mac running Easl in its default location, use `easl-desktop --ssh tim@mac --host-socket "~/Library/Application Support/Easl/easl.sock"`.
+
+SSH never prompts: use a key or agent that logs in without one. The target is a tailnet name, an ssh config alias, a host name, or an IP address, optionally after `user@`. The viewer refuses a target that is empty, starts with `-`, or contains whitespace, control characters, shell metacharacters, or a `/`. It also refuses a `:` anywhere but in a host that is an IPv6 address, so it never passes a URI such as `ssh://host` or `ssh:host`. `--host-socket PATH` names another socket on the host. A leading `~/` stands for the host's `$HOME`, and the rest of the path is quoted for the host's shell, so spaces and quotes stay part of the path. The viewer refuses a host socket that is empty, starts with `-`, or contains a control character.
 
 `--relay COMMAND` runs any other command whose stdin and stdout are the host's socket, for example a host in WSL2 on the same Windows PC:
 

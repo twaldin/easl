@@ -3045,9 +3045,10 @@ def prove_drawer(box, viewer, easld, receipt, save):
 
 
 SSH_TARGET = "proof@remote-host"
-# What the viewer must pass ssh before the socket's word: RemoteHost.relayArguments' options, then `nc -U -N`.
+# The remote shell should only add -N for netcat implementations with shutdown on EOF.
+NC_SHUTDOWN = '$(nc -h </dev/null 2>&1 | grep -q "^[[:space:]]*-N[[:space:]].*EOF" && echo -N)'
 SSH_ARGS = ["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=10",
-            "-o", "ServerAliveCountMax=3", "--", SSH_TARGET, "nc", "-U", "-N"]
+            "-o", "ServerAliveCountMax=3", "--", SSH_TARGET, "nc", "-U", NC_SHUTDOWN]
 SSH_QUOTED_SOCKET = "~/easl state/it's.sock"
 # The socket's word in the remote command, without --host-socket and with SSH_QUOTED_SOCKET.
 SSH_SOCKET_WORDS = {None: '"$HOME"/.local/state/easl/easl.sock',
@@ -3091,11 +3092,14 @@ if args[:-1] != config["prefix"] or args[-1] not in config["sockets"]:
     refuse(f"unexpected arguments {args!r}")
 # sshd joins the words after the target with spaces for the shell to split again.
 command = " ".join(args[len(config["prefix"]) - 3:])
-words = subprocess.run(["/bin/sh", "-c", 'printf "%s\\0" ' + command], env=dict(HOME=config["home"], PATH=os.defpath),
-                       capture_output=True, check=True).stdout.split(b"\0")[:-1]
+for usage, flags in [("  -N  Shutdown the network socket after EOF on stdin", [b"-N"]),
+                     ("  -N num_probes  TCP adaptive write timeout", [])]:
+    script = r'nc() { echo "$usage" >&2; }; printf "%s\0" ' + command
+    words = subprocess.run(["/bin/sh", "-c", script], env=dict(HOME=config["home"], PATH=os.defpath, usage=usage),
+                           capture_output=True, check=True).stdout.split(b"\0")[:-1]
+    if words != [b"nc", b"-U", *flags, os.fsencode(config["sockets"][args[-1]])]:
+        refuse(f"the host's shell read {words!r} for {usage!r}")
 path = config["sockets"][args[-1]]
-if words != [b"nc", b"-U", b"-N", os.fsencode(path)]:
-    refuse(f"the host's shell read {words!r}")
 host = socket.socket(socket.AF_UNIX)
 host.connect(path)
 reading, pending = True, b""

@@ -51,7 +51,7 @@ pub enum Link {
     #[cfg(unix)]
     Socket(std::path::PathBuf),
     /// A process whose stdin and stdout are the host's socket, such as
-    /// `ssh <host> nc -U -N <socket>`.
+    /// `ssh <host> nc -U [-N] <socket>`.
     Relay(Relay),
 }
 

@@ -1,6 +1,6 @@
 //! A relay: a process whose stdin and stdout carry the host's API. `--ssh` builds the one the Mac
 //! app uses for remote boards (`RemoteHost.relayArguments`): the host's socket relayed by
-//! `ssh <target> nc -U -N <socket>`.
+//! `ssh <target> nc -U [-N] <socket>`.
 
 use super::{TransportError, io_error};
 use smol::{
@@ -32,6 +32,10 @@ use windows::Scope;
 
 /// The host's socket unless `--host-socket` names another, in the remote `$HOME`.
 const HOST_SOCKET: &str = "~/.local/state/easl/easl.sock";
+// Match RemoteHost.ncHasShutdown: Apple's -N takes a probe count, not an EOF shutdown.
+// Probe in the same SSH session, without consuming any of the board protocol on stdin.
+const NC_SHUTDOWN: &str =
+    r#"$(nc -h </dev/null 2>&1 | grep -q "^[[:space:]]*-N[[:space:]].*EOF" && echo -N)"#;
 /// Never prompt (there's no terminal to answer in), give up on an unreachable host in 10 s, and
 /// notice a dead link in 30 s instead of waiting for TCP.
 const SSH_OPTIONS: [&str; 8] = [
@@ -70,7 +74,7 @@ impl Relay {
         let socket = remote_path(host_socket)?;
         let mut args = vec!["-T".to_owned()];
         args.extend(SSH_OPTIONS.map(str::to_owned));
-        args.extend(["--", target, "nc", "-U", "-N", &socket].map(str::to_owned));
+        args.extend(["--", target, "nc", "-U", NC_SHUTDOWN, &socket].map(str::to_owned));
         Ok(Self {
             program: program.to_owned(),
             args,
@@ -691,7 +695,7 @@ mod tests {
     fn ssh_args(target: &str, socket: &str) -> Vec<String> {
         OPTIONS
             .iter()
-            .chain(&["--", target, "nc", "-U", "-N", socket])
+            .chain(&["--", target, "nc", "-U", NC_SHUTDOWN, socket])
             .map(|arg| arg.to_string())
             .collect()
     }
