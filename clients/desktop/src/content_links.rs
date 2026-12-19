@@ -34,8 +34,9 @@ pub(super) fn links(text: &str, code: bool) -> impl Iterator<Item = &str> {
     let code = std::iter::from_fn(move || {
         if scan.rest.is_empty() { return None; }
         let mut links = Vec::new();
-        let (single, target) = scan.step(&mut angles, &mut links);
-        if let Some(target) = target { markdown_links(target, &mut angles, &mut links); }
+        let mut angle_destination = |tail| angles.destination(tail);
+        let (single, target) = scan.step(&mut angle_destination, &mut links);
+        if let Some(target) = target { markdown_links(target, angle_destination, &mut links); }
         Some(single.into_iter().chain(links))
     }).flatten();
     let plain = plain_text.split(|c| link_boundary(c) || matches!(c, '"' | '\'' | '`'))
@@ -83,13 +84,16 @@ struct CodeScan<'a> {
 }
 
 impl<'a> CodeScan<'a> {
-    fn step(&mut self, angles: &mut AngleMates<'a>, links: &mut Vec<&'a str>) -> (Option<&'a str>, Option<MarkdownTarget<'a>>) {
+    fn step(
+        &mut self, angle_destination: impl FnMut(&'a str) -> Option<(MarkdownTarget<'a>, &'a str)>,
+        links: &mut Vec<&'a str>,
+    ) -> (Option<&'a str>, Option<MarkdownTarget<'a>>) {
         let (word, mut tail) = code_word(self.rest);
         let token = word.trim_end_matches(DIAGNOSTIC);
         let result = if !token.contains(':') && !token.contains(['[', ']']) {
             (None, None)
         } else if token.contains([',', ';', '"', '\'', '`', '(', '[', ']', '{']) {
-            (None, code_list(token, &mut tail, &mut self.label_depth, self.java_frame, |tail| angles.destination(tail), links))
+            (None, code_list(token, &mut tail, &mut self.label_depth, self.java_frame, angle_destination, links))
         } else {
             (CodePath::default().link(token, 0, token.len(), &[]), None)
         };
@@ -271,7 +275,7 @@ impl<'a> AngleMates<'a> {
         Some((MarkdownTarget { text: &tail[1..end], nested }, &tail[end + 1..]))
     }
 
-    // Index once in source order. Only a recognized child link can hide angles in its title.
+    // Index once in source order. Parsed Markdown titles can hide angles.
     fn index(&mut self, start: usize) {
         let mut opens = Vec::<(usize, bool)>::new();
         let mut rest = &self.text[start..];
@@ -286,8 +290,13 @@ impl<'a> AngleMates<'a> {
                     None
                 }, &mut links);
                 links.clear();
-                if target.is_some() {
-                    self.pairs[open].bare_child = true;
+                if let Some(target) = target {
+                    if !self.pairs[open].bare_child && target.text.contains(':') {
+                        // A bare destination has no angle delimiters to index.
+                        markdown_links(target, |_| None, &mut links);
+                        self.pairs[open].bare_child = !links.is_empty();
+                        links.clear();
+                    }
                     (rest, label_depth) = (tail, 0);
                     continue;
                 }
@@ -373,12 +382,15 @@ impl<'a> MarkdownTarget<'a> {
     }
 }
 
-fn markdown_links<'a>(target: MarkdownTarget<'a>, angles: &mut AngleMates<'a>, links: &mut Vec<&'a str>) {
+fn markdown_links<'a>(
+    target: MarkdownTarget<'a>, mut angle_destination: impl FnMut(&'a str) -> Option<(MarkdownTarget<'a>, &'a str)>,
+    links: &mut Vec<&'a str>,
+) {
     let mut parents = Vec::new();
     let mut scan = target.scan(links);
     loop {
         if !scan.rest.is_empty() {
-            let (single, target) = scan.step(angles, links);
+            let (single, target) = scan.step(&mut angle_destination, links);
             links.extend(single);
             if let Some(target) = target {
                 let child = target.scan(links);
@@ -821,6 +833,15 @@ pub(super) const CODE_LINK_CASES: &[(&str, &[(&str, &str, usize)])] = {
         (r#"[x](<[y](a.rs:1 ">") b.rs:2>)"#, PAIR),
         ("[x](<[y](a.rs:1 (<)) b.rs:2>)", PAIR),
         ("[x](<[y](a.rs:1 (>)) b.rs:2>)", PAIR),
+        ("[x](<[a](b 'c') d.rs:1>)", &[("[a](b 'c') d.rs:1", "[a](b 'c') d.rs", 1)]),
+        ("[x](<[RFC](draft 'v2') notes.md:1>)", &[("[RFC](draft 'v2') notes.md:1", "[RFC](draft 'v2') notes.md", 1)]),
+        ("[x](<[a](b 'c <') d.rs:1>)", &[("[a](b 'c <') d.rs:1", "[a](b 'c <') d.rs", 1)]),
+        ("[x](<[a](b 'c >') d.rs:1>)", &[("[a](b 'c >') d.rs:1", "[a](b 'c >') d.rs", 1)]),
+        ("[x](<[y]((a.rs:1) '<') b.rs:2>)", PAIR),
+        ("[x](<[y [nested](label.rs:3)](a.rs:1 '>') b.rs:2>)", PAIR),
+        ("[x](<[a [nested](label.rs:3)](b 'c >') d.rs:1>)", &[
+            ("[a [nested](label.rs:3)](b 'c >') d.rs:1", "[a [nested](label.rs:3)](b 'c >') d.rs", 1),
+        ]),
         ("[x](<[y](<[z](a.rs:1 'b.rs:2 >)')> 'c.rs:3 >)')>)", &[A]),
         ("[x](<[long label]( a.rs:1 'b.rs:2 >)')> 'c.rs:3') d.rs:4", &[A, ("d.rs:4", "d.rs", 4)]),
         ("[x](<src/don't.rs:1>)", &[("src/don't.rs:1", "src/don't.rs", 1)]),
