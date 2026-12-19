@@ -29,17 +29,14 @@ fn link_boundary(c: char) -> bool {
 /// Links in plain terminal or note text. Leave sentence punctuation and enclosing markup out.
 pub(super) fn links(text: &str, code: bool) -> impl Iterator<Item = &str> {
     let (code_text, plain_text) = if code { (text, "") } else { ("", text) };
-    let (mut rest, mut label_depth, mut java_frame) = (code_text, 0, false);
+    let mut scan = CodeScan { rest: code_text, ..CodeScan::default() };
+    let mut angles = AngleMates { text: code_text, ..AngleMates::default() };
     let code = std::iter::from_fn(move || {
-        let word = rest.split_inclusive(link_boundary).next()?.trim_end_matches(link_boundary);
-        let mut tail = &rest[word.len()..];
-        let links = code_words(word, &mut tail, &mut label_depth, java_frame);
-        let boundary = (tail.len() == rest.len() - word.len()).then(|| tail.chars().next()).flatten();
-        if !word.is_empty() { java_frame = word == "at"; }
-        if let Some(c) = boundary { tail = &tail[c.len_utf8()..]; }
-        if boundary.is_none_or(|c| matches!(c, '\r' | '\n' | '<' | '>')) { (label_depth, java_frame) = (0, false); }
-        rest = tail;
-        Some(links)
+        if scan.rest.is_empty() { return None; }
+        let mut links = Vec::new();
+        let (single, target) = scan.step(&mut angles, &mut links);
+        if let Some(target) = target { markdown_links(target, &mut angles, &mut links); }
+        Some(single.into_iter().chain(links))
     }).flatten();
     let plain = plain_text.split(|c| link_boundary(c) || matches!(c, '"' | '\'' | '`'))
         .filter_map(|word| {
@@ -67,18 +64,35 @@ pub(super) fn links(text: &str, code: bool) -> impl Iterator<Item = &str> {
     code.chain(plain)
 }
 
-// Within a word, split lists outside paired quotes and brackets. Unwrap whole
-// values and call arguments before trying the bare item. Quotes offer only their body.
-fn code_words<'a>(word: &'a str, tail: &mut &'a str, label_depth: &mut usize, java_frame: bool) -> impl Iterator<Item = &'a str> + use<'a> {
-    let word = word.trim_end_matches(DIAGNOSTIC);
-    let (single, list) = if !word.contains(':') && !word.contains(['[', ']']) {
-        (None, Vec::new())
-    } else if word.contains([',', ';', '"', '\'', '`', '(', '[', ']', '{']) {
-        (None, code_list(word, tail, label_depth, java_frame))
-    } else {
-        (CodePath::default().link(word, 0, word.len(), &[]), Vec::new())
-    };
-    single.into_iter().chain(list)
+#[derive(Default)]
+struct CodeScan<'a> {
+    rest: &'a str,
+    label_depth: usize,
+    java_frame: bool,
+    quote_retry: Option<(&'a str, usize)>,
+}
+
+impl<'a> CodeScan<'a> {
+    fn step(&mut self, angles: &mut AngleMates<'a>, links: &mut Vec<&'a str>) -> (Option<&'a str>, Option<MarkdownTarget<'a>>) {
+        let word = &self.rest[..self.rest.find(link_boundary).unwrap_or(self.rest.len())];
+        let mut tail = &self.rest[word.len()..];
+        let token = word.trim_end_matches(DIAGNOSTIC);
+        let result = if !token.contains(':') && !token.contains(['[', ']']) {
+            (None, None)
+        } else if token.contains([',', ';', '"', '\'', '`', '(', '[', ']', '{']) {
+            (None, code_list(token, &mut tail, &mut self.label_depth, self.java_frame, angles, links))
+        } else {
+            (CodePath::default().link(token, 0, token.len(), &[]), None)
+        };
+        let boundary = (tail.len() == self.rest.len() - word.len()).then(|| tail.chars().next()).flatten();
+        if !word.is_empty() { self.java_frame = word == "at"; }
+        if let Some(c) = boundary { tail = &tail[c.len_utf8()..]; }
+        if boundary.is_none_or(|c| matches!(c, '\r' | '\n' | '<' | '>')) {
+            (self.label_depth, self.java_frame) = (0, false);
+        }
+        self.rest = tail;
+        result
+    }
 }
 
 fn separator(byte: u8) -> bool {
@@ -194,26 +208,79 @@ fn horizontal(text: &str) -> &str {
     text.trim_start_matches(|c: char| c.is_whitespace() && !matches!(c, '\r' | '\n'))
 }
 
-// Stop at the first unescaped delimiter or line break. A later candidate with
-// the same opener stops this scan, even when the current destination is invalid.
-fn markdown_delimited(text: &str, open: u8, close: u8) -> Option<(&str, &str)> {
+fn markdown_delimiters(text: &str) -> impl Iterator<Item = (usize, u8)> + '_ {
     let mut escaped = false;
-    for (i, b) in text.bytes().enumerate() {
-        if matches!(b, b'\r' | b'\n') { break; }
-        if std::mem::take(&mut escaped) { continue; }
-        if b == close { return Some((&text[..i], &text[i + 1..])); }
-        if b == open { break; }
+    text.bytes().enumerate().filter(move |&(_, b)| {
+        if matches!(b, b'\r' | b'\n') {
+            escaped = false;
+            return true;
+        }
+        if std::mem::take(&mut escaped) { return false; }
         escaped = b == b'\\';
-    }
-    None
+        !escaped
+    })
 }
 
-fn markdown_extra<'a>(bare: &'a str, tail: &'a str) -> Option<(&'a str, &'a str)> {
+struct MarkdownTarget<'a> {
+    text: &'a str,
+    nested: bool,
+}
+
+#[derive(Default)]
+struct AngleMates<'a> {
+    text: &'a str,
+    pairs: Vec<(usize, usize)>,
+    next: usize,
+}
+
+impl<'a> AngleMates<'a> {
+    fn destination(&mut self, tail: &'a str) -> Option<(MarkdownTarget<'a>, &'a str)> {
+        let start = tail.as_ptr() as usize - self.text.as_ptr() as usize;
+        if self.pairs.is_empty() {
+            let (i, b) = markdown_delimiters(&tail[1..]).find(|&(_, b)| matches!(b, b'<' | b'>' | b'\r' | b'\n'))?;
+            match b {
+                b'>' => return Some((MarkdownTarget { text: &tail[1..i + 1], nested: false }, &tail[i + 2..])),
+                b'<' => self.index(start),
+                _ => return None,
+            }
+        }
+        while self.pairs.get(self.next).is_some_and(|&(open, _)| open < start) {
+            self.next += 1;
+        }
+        let &(open, close) = self.pairs.get(self.next)?;
+        if open != start || close == 0 || close - open >= tail.len() { return None; }
+        let nested = self.pairs.get(self.next + 1).is_some_and(|&(open, _)| open < close);
+        let end = close - open;
+        Some((MarkdownTarget { text: &tail[1..end], nested }, &tail[end + 1..]))
+    }
+
+    // Only nested angles need lookahead across words. Index the remaining openers
+    // once, then visit them in source order even when a candidate is malformed.
+    fn index(&mut self, start: usize) {
+        let mut opens = Vec::new();
+        for (offset, b) in markdown_delimiters(&self.text[start..]) {
+            let i = start + offset;
+            match b {
+                b'<' => {
+                    opens.push(self.pairs.len());
+                    self.pairs.push((i, 0));
+                }
+                b'>' => {
+                    if let Some(open) = opens.pop() { self.pairs[open].1 = i; }
+                }
+                b'\r' | b'\n' => opens.clear(),
+                _ => {}
+            }
+        }
+    }
+}
+
+fn markdown_extra<'a>(bare: &'a str, tail: &'a str, angles: &mut AngleMates<'a>) -> Option<(MarkdownTarget<'a>, &'a str)> {
     let padded = horizontal(tail);
     let (target, tail) = if !bare.is_empty() {
-        (bare, tail)
-    } else if let Some(angle) = padded.strip_prefix('<') {
-        markdown_delimited(angle, b'<', b'>')?
+        (MarkdownTarget { text: bare, nested: false }, tail)
+    } else if padded.starts_with('<') {
+        angles.destination(padded)?
     } else {
         if padded.len() == tail.len() { return None; }
         let mut depth = 0;
@@ -223,46 +290,78 @@ fn markdown_extra<'a>(bare: &'a str, tail: &'a str) -> Option<(&'a str, &'a str)
             _ => c.is_whitespace() || matches!(c, '<' | '>' | ')'),
         }).unwrap_or(padded.len());
         if depth != 0 { return None; }
-        padded.split_at(end)
+        (MarkdownTarget { text: &padded[..end], nested: false }, &padded[end..])
     };
     let padded = horizontal(tail);
     if let Some(rest) = padded.strip_prefix(')') { return Some((target, rest)); }
     if padded.len() == tail.len() { return None; }
     let open = *padded.as_bytes().first()?;
     let close = match open { b'\'' | b'"' => open, b'(' => b')', _ => return None };
-    let (_, after) = markdown_delimited(&padded[1..], open, close)?;
-    Some((target, horizontal(after).strip_prefix(')')?))
+    let (i, b) = markdown_delimiters(&padded[1..]).find(|&(_, b)| b == open || b == close || matches!(b, b'\r' | b'\n'))?;
+    if b != close { return None; }
+    Some((target, horizontal(&padded[i + 2..]).strip_prefix(')')?))
 }
 
-fn markdown_fallback<'a>(target: &'a str, links: &mut Vec<&'a str>) {
-    if web(target) { return; }
-    let scan = |text: &'a str| {
-        let mut depth = 0;
-        text.split(link_boundary).flat_map(move |word| code_words(word, &mut "", &mut depth, false))
-    };
-    if let Some(quote @ ('"' | '\'' | '`')) = target.chars().next()
-        && let Some(body) = target[1..].strip_suffix(quote)
-    {
-        if web(body) { return; }
-        if body.contains([',', ';']) {
-            // Keep a quoted filename intact unless its body yields a list of links.
-            let start = links.len();
-            links.extend(scan(body));
-            if links.len() - start > 1 { return; }
+impl<'a> MarkdownTarget<'a> {
+    fn scan(self, links: &mut Vec<&'a str>) -> CodeScan<'a> {
+        // Probing a whole nested range at each level would rescan its children.
+        if self.nested { return CodeScan { rest: self.text, ..CodeScan::default() }; }
+        let text = self.text.trim_end_matches(DIAGNOSTIC);
+        if file_line(text).is_some() {
+            links.push(text);
+            return CodeScan::default();
+        }
+        if web(text) { return CodeScan::default(); }
+        if let Some(quote @ ('"' | '\'' | '`')) = text.chars().next()
+            && let Some(body) = text[1..].strip_suffix(quote)
+        {
+            if web(body) { return CodeScan::default(); }
+            if body.contains([',', ';']) {
+                // Keep a quoted filename intact unless its body yields a list of links.
+                return CodeScan { rest: body, quote_retry: Some((text, links.len())), ..CodeScan::default() };
+            }
+        }
+        CodeScan { rest: text, ..CodeScan::default() }
+    }
+}
+
+fn markdown_links<'a>(target: MarkdownTarget<'a>, angles: &mut AngleMates<'a>, links: &mut Vec<&'a str>) {
+    let mut parents = Vec::new();
+    let mut scan = target.scan(links);
+    loop {
+        if !scan.rest.is_empty() {
+            let (single, target) = scan.step(angles, links);
+            links.extend(single);
+            if let Some(target) = target {
+                let child = target.scan(links);
+                if !child.rest.is_empty() {
+                    if !scan.rest.is_empty() || scan.quote_retry.is_some() { parents.push(scan); }
+                    scan = child;
+                }
+            }
+        } else if let Some((text, start)) = scan.quote_retry.take() && links.len() - start <= 1 {
             links.truncate(start);
+            scan = CodeScan { rest: text, ..CodeScan::default() };
+        } else if let Some(parent) = parents.pop() {
+            scan = parent;
+        } else {
+            break;
         }
     }
-    links.extend(scan(target));
 }
 
-fn code_list<'a>(word: &'a str, tail: &mut &'a str, label_depth: &mut usize, java_frame: bool) -> Vec<&'a str> {
+// Split lists outside paired quotes and brackets. Unwrap whole values and call
+// arguments before trying the bare item. Quotes offer only their body.
+fn code_list<'a>(
+    word: &'a str, tail: &mut &'a str, label_depth: &mut usize, java_frame: bool,
+    angles: &mut AngleMates<'a>, links: &mut Vec<&'a str>,
+) -> Option<MarkdownTarget<'a>> {
     let bytes = word.as_bytes();
     // Ignore tokens too large for the compact offset table (or its allocation layout).
     if bytes.len() > (u32::MAX as usize).min(isize::MAX as usize / size_of::<u32>()) {
-        return Vec::new();
+        return None;
     }
     let (mut mates, continued_markdown, top) = code_mates(bytes, label_depth);
-    let mut links: Vec<&str> = Vec::new();
     let mut path = CodePath::default();
     let mut probe = CodePath::default();
     let (mut i, mut start, mut end, mut quoted) = (0, 0, bytes.len(), false);
@@ -271,16 +370,9 @@ fn code_list<'a>(word: &'a str, tail: &mut &'a str, label_depth: &mut usize, jav
             || (i > 0 && bytes[i - 1] == b']' && mates[i - 1] as usize == start + 1));
         if markdown && top as usize == i + 1 {
             let bare = &word[i + 1..];
-            // A bounded fallback has no outer tail to probe.
-            if !tail.is_empty() && let Some((target, rest)) = markdown_extra(bare, tail) {
+            if !tail.is_empty() && let Some((target, rest)) = markdown_extra(bare, tail, angles) {
                 *tail = rest;
-                let target = target.trim_end_matches(DIAGNOSTIC);
-                if file_line(target).is_some() {
-                    links.push(target);
-                } else {
-                    markdown_fallback(target, &mut links);
-                }
-                break;
+                return Some(target);
             }
             // Don't make the label and unclosed opener part of a bare target.
             i += 1;
@@ -337,7 +429,7 @@ fn code_list<'a>(word: &'a str, tail: &mut &'a str, label_depth: &mut usize, jav
             i += 1;
         }
     }
-    links
+    None
 }
 
 fn code_number(text: &str, delimiter: char) -> Option<(&str, &str)> {
@@ -657,6 +749,11 @@ pub(super) const CODE_LINK_CASES: &[(&str, &[(&str, &str, usize)])] = {
         (r#"[open]( "src/report,2024.rs:7" 'a.rs:1') [open](  <src/report,2024.rs:7> "a.rs:1")"#, &[REPORT; 2]),
         ("[open]( src/main.rs:7 'a.rs:1') [open]( <src/main.rs:7> 'a.rs:1')", &[MAIN; 2]),
         (r#"[open]( <"src/main.rs:7"> 'a.rs:1') [open]( <(src/main.rs:7)> 'a.rs:1')"#, &[MAIN; 2]),
+        ("[x](<[y](a.rs:1 'b.rs:2')>)", &[A]),
+        ("[x](<at java.base/pkg.Cls.run(a.rs:1)>)", &[A]),
+        ("[x](<[y](<[z](a.rs:1 'b.rs:2')> 'c.rs:3')>)", &[A]),
+        ("[x](<[y](a.rs:1 'b.rs:2')> 'c.rs:3') d.rs:4", &[A, ("d.rs:4", "d.rs", 4)]),
+        (r#"[x](<a.rs:1 at java.base/pkg.Cls.run(b.rs:2) [y](c.rs:3 "d.rs:4")>)"#, &[A, B, ("c.rs:3", "c.rs", 3)]),
         (r#"[open]( <https://example.org> 'a.rs:1') [open]( https://example.org "a.rs:1") [open]( not-a-file 'a.rs:1')"#, &[]),
         (r#"[open]( <https://example.org/foo:1> 'a.rs:1') [open]( https://example.org/foo:1 "a.rs:1") [open]( <https://example.org/foo:1,a.rs:2> 'b.rs:2')"#, &[]),
         ("[open]( [src/main.rs:7] 'c.rs:3'),b.rs:2", &[MAIN, B]),
@@ -796,6 +893,15 @@ mod tests {
         let list = format!("[{}'a.rs:1']:42", "'a.rs:1',".repeat(4095));
         let links: Vec<_> = links(&list, true).collect();
         assert_eq!(links, vec!["a.rs:1"; 4096]);
+    }
+
+    #[test]
+    fn code_links_keep_deep_markdown_titles_out_on_a_small_stack() {
+        std::thread::Builder::new().stack_size(64 * 1024).spawn(|| {
+            let text = format!("{}[y](a.rs:1 'b.rs:2'){} d.rs:4",
+                "[x](<".repeat(20_000), "> 'c.rs:3')".repeat(20_000));
+            assert_eq!(links(&text, true).collect::<Vec<_>>(), ["a.rs:1", "d.rs:4"]);
+        }).unwrap().join().unwrap();
     }
 
     #[test]
