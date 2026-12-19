@@ -3,6 +3,8 @@ use easl_desktop::{BoardObject, CodeRef, EditAction, Frame, Kind};
 use gpui::{Context, Pixels, Point, Window};
 use std::borrow::Cow;
 
+const DIAGNOSTIC: &[char] = &[':', '.', ',', ';', '!', '*', '~'];
+
 fn web(target: &str) -> bool {
     target
         .strip_prefix("https://")
@@ -15,7 +17,7 @@ pub(super) fn file_line(target: &str) -> Option<(&str, usize)> {
     (line > 0
         && !web(path)
         && !path.is_empty()
-        && !path.contains(['\0', '\n', '\r'])
+        && !path.contains(['\0', '\n', '\r']) && !path.contains("::")
         && (path.contains(['/', '\\', '.']) || path.starts_with(|c: char| c.is_ascii_uppercase())))
     .then_some((path, line))
 }
@@ -24,67 +26,52 @@ pub(super) fn file_line(target: &str) -> Option<(&str, usize)> {
 pub(super) fn links(text: &str, code: bool) -> impl Iterator<Item = &str> {
     let boundary = |c: char| c.is_whitespace() || matches!(c, '<' | '>');
     let (code_text, plain_text) = if code { (text, "") } else { ("", text) };
-    let mut label_depth = 0;
-    let code = code_text.split_inclusive(boundary).flat_map(move |piece| {
-        let links = code_words(piece.trim_end_matches(boundary), &mut label_depth);
-        if piece.ends_with(['\r', '\n', '<', '>']) {
-            label_depth = 0;
-        }
-        links
-    });
+    let (mut rest, mut label_depth, mut java_frame) = (code_text, 0, false);
+    let code = std::iter::from_fn(move || {
+        let word = rest.split_inclusive(boundary).next()?.trim_end_matches(boundary);
+        let mut tail = &rest[word.len()..];
+        let links = code_words(word, &mut tail, &mut label_depth, java_frame);
+        let boundary = (tail.len() == rest.len() - word.len()).then(|| tail.chars().next()).flatten();
+        if !word.is_empty() { java_frame = word == "at"; }
+        if let Some(c) = boundary { tail = &tail[c.len_utf8()..]; }
+        if boundary.is_none_or(|c| matches!(c, '\r' | '\n' | '<' | '>')) { (label_depth, java_frame) = (0, false); }
+        rest = tail;
+        Some(links)
+    }).flatten();
     let plain = plain_text.split(move |c| boundary(c) || matches!(c, '"' | '\'' | '`'))
         .filter_map(|word| {
-            if !word.contains(':') {
-                return None;
-            }
-            let word = word.trim_start_matches(['(', '[', '{', '*', '~']);
-            let mut target = word.trim_end_matches(['.', ',', ';', '!', '*', '~']);
+            if !word.contains(':') { return None; }
+            let mut target = word.trim_start_matches(['(', '[', '{', '*', '~']).trim_end_matches(DIAGNOSTIC);
             if target.ends_with([')', ']', '}']) {
                 let mut excess = [0isize; 3];
-                for byte in target.bytes() {
-                    match byte {
-                        b'(' => excess[0] -= 1,
-                        b')' => excess[0] += 1,
-                        b'[' => excess[1] -= 1,
-                        b']' => excess[1] += 1,
-                        b'{' => excess[2] -= 1,
-                        b'}' => excess[2] += 1,
+                for b in target.bytes() {
+                    match b {
+                        b'(' => excess[0] -= 1, b')' => excess[0] += 1,
+                        b'[' => excess[1] -= 1, b']' => excess[1] += 1,
+                        b'{' => excess[2] -= 1, b'}' => excess[2] += 1,
                         _ => {}
                     }
                 }
-                while let Some(index) = match target.as_bytes().last() {
-                    Some(b')') => Some(0),
-                    Some(b']') => Some(1),
-                    Some(b'}') => Some(2),
-                    _ => None,
-                } {
-                    if excess[index] <= 0 {
-                        break;
-                    }
-                    excess[index] -= 1;
-                    target = &target[..target.len() - 1];
-                }
+                target = target.trim_end_matches(|c| {
+                    let n = &mut excess[match c { ')' => 0, ']' => 1, '}' => 2, _ => return false }];
+                    *n -= 1;
+                    *n >= 0
+                });
             }
-            target = target.trim_end_matches(['.', ',', ';', '!', ':']);
+            let target = target.trim_end_matches(DIAGNOSTIC);
             (web(target) || file_line(target).is_some()).then_some(target)
         });
     code.chain(plain)
 }
 
-// Whitespace and angle brackets split words. Within a word, commas and semicolons
-// split items except inside paired quotes or brackets. Quotes start at a word or
-// after an opener, separator, or identifier assignment; the nearest same-kind
-// quote before a separator, closer, or word end wins. A numeric postfix may
-// precede that boundary. Unpaired syntax is literal (trailing closers can be
-// punctuation). Unwrap a group at a separator/frame end, with optional numeric
-// postfix, for a whole value or call/assignment. Markdown destinations are single paths.
-// Keep the item bare if there are no inner links; a paired quote only offers its body.
-fn code_words<'a>(word: &'a str, label_depth: &mut usize) -> impl Iterator<Item = &'a str> + use<'a> {
-    let word = word.trim_end_matches(['.', ',', ';', '!', '*', '~', ':']);
+// Within a word, split lists outside paired quotes and brackets. Unwrap whole
+// values and call arguments before trying the bare item. Quotes offer only their body.
+fn code_words<'a>(word: &'a str, tail: &mut &'a str, label_depth: &mut usize, java_frame: bool) -> impl Iterator<Item = &'a str> + use<'a> {
+    let word = word.trim_end_matches(DIAGNOSTIC);
     let (single, list) = if !word.contains(':') && !word.contains(['[', ']']) {
         (None, Vec::new())
     } else if word.contains([',', ';', '"', '\'', '`', '(', '[', ']', '{']) {
-        (None, code_list(word, label_depth))
+        (None, code_list(word, tail, label_depth, java_frame))
     } else {
         (CodePath::default().link(word, 0, word.len(), &[]), Vec::new())
     };
@@ -99,7 +86,8 @@ fn value_start(prefix: &[u8]) -> bool {
     prefix.last().is_none_or(|&b| matches!(b, b'(' | b'[' | b'{') || separator(b))
 }
 
-fn identifier_value(mut prefix: &[u8], qualified: bool) -> bool {
+fn identifier_value(mut prefix: &[u8], qualified: bool, mut java_frame: bool) -> bool {
+    let mut dotted = false;
     let symbol = |b| b == b'_' || (qualified && b == b'$');
     loop {
         let start = prefix.iter().rposition(|&b| !b.is_ascii_alphanumeric() && !symbol(b))
@@ -110,18 +98,25 @@ fn identifier_value(mut prefix: &[u8], qualified: bool) -> bool {
         prefix = &prefix[..start];
         if !qualified || value_start(prefix) { return value_start(prefix); }
         if let Some(qualifier) = prefix.strip_suffix(b".") {
-            prefix = qualifier;
+            (prefix, dotted) = (qualifier, true);
         } else if let Some(qualifier) = prefix.strip_suffix(b"::") {
             if value_start(qualifier) { return true; }
-            prefix = qualifier;
+            (prefix, java_frame) = (qualifier, false);
         } else {
-            return false;
+            return java_frame && dotted && prefix.strip_suffix(b"/").is_some_and(java_qualifier);
         }
     }
 }
 
+fn java_qualifier(prefix: &[u8]) -> bool {
+    let start = prefix.iter().rposition(|b| !b.is_ascii_alphanumeric() && !b"._$@+-/".contains(b)).map_or(0, |i| i + 1);
+    let module = &prefix[start..];
+    value_start(&prefix[..start]) && !module.is_empty() && module[0] != b'/'
+        && module.iter().filter(|&&b| b == b'/').take(2).count() <= 1
+}
+
 fn assignment_value(prefix: &[u8]) -> bool {
-    prefix.strip_suffix(b"=").is_some_and(|name| identifier_value(name, false))
+    prefix.strip_suffix(b"=").is_some_and(|name| identifier_value(name, false, false))
 }
 
 // Each digit run can be visited only from its own preceding colon.
@@ -132,7 +127,7 @@ fn postfix_end(bytes: &[u8], at: usize) -> usize {
     if count == 0 { at } else { bytes.len() - digits.len() + count }
 }
 
-fn code_mates(bytes: &[u8], label_depth: &mut usize) -> (Vec<u32>, Option<usize>) {
+fn code_mates(bytes: &[u8], label_depth: &mut usize) -> (Vec<u32>, Option<usize>, u32) {
     let mut mates = vec![0; bytes.len()];
     let mut nearest = [0; 3];
     for (i, &b) in bytes.iter().enumerate().rev() {
@@ -168,7 +163,7 @@ fn code_mates(bytes: &[u8], label_depth: &mut usize) -> (Vec<u32>, Option<usize>
         pair_bracket(bytes, &mut mates, i, &mut top);
         i += 1;
     }
-    (mates, markdown)
+    (mates, markdown, top)
 }
 
 fn bracket_pair(open: u8, close: u8) -> bool {
@@ -192,17 +187,76 @@ fn pair_bracket(bytes: &[u8], mates: &mut [u32], i: usize, top: &mut u32) {
     }
 }
 
-fn code_list<'a>(word: &'a str, label_depth: &mut usize) -> Vec<&'a str> {
+fn horizontal(text: &str) -> &str {
+    text.trim_start_matches(|c: char| c.is_whitespace() && !matches!(c, '\r' | '\n'))
+}
+
+// Stop at the first unescaped delimiter or line break. A later candidate with
+// the same opener stops this scan, even when the current destination is invalid.
+fn markdown_delimited(text: &str, open: u8, close: u8) -> Option<(&str, &str)> {
+    let mut escaped = false;
+    for (i, b) in text.bytes().enumerate() {
+        if matches!(b, b'\r' | b'\n') { break; }
+        if std::mem::take(&mut escaped) { continue; }
+        if b == close { return Some((&text[..i], &text[i + 1..])); }
+        if b == open { break; }
+        escaped = b == b'\\';
+    }
+    None
+}
+
+fn markdown_extra<'a>(bare: &'a str, tail: &'a str) -> Option<(&'a str, &'a str)> {
+    let padded = horizontal(tail);
+    let (target, tail) = if !bare.is_empty() {
+        (bare, tail)
+    } else if let Some(angle) = padded.strip_prefix('<') {
+        markdown_delimited(angle, b'<', b'>')?
+    } else {
+        if padded.len() == tail.len() { return None; }
+        let mut depth = 0;
+        let end = padded.find(|c: char| match c {
+            '(' => { depth += 1; false }
+            ')' if depth != 0 => { depth -= 1; false }
+            _ => c.is_whitespace() || matches!(c, '<' | '>' | ')'),
+        }).unwrap_or(padded.len());
+        if depth != 0 { return None; }
+        padded.split_at(end)
+    };
+    let padded = horizontal(tail);
+    if let Some(rest) = padded.strip_prefix(')') { return Some((target, rest)); }
+    if padded.len() == tail.len() { return None; }
+    let open = *padded.as_bytes().first()?;
+    let close = match open { b'\'' | b'"' => open, b'(' => b')', _ => return None };
+    let (_, after) = markdown_delimited(&padded[1..], open, close)?;
+    Some((target, horizontal(after).strip_prefix(')')?))
+}
+
+fn code_list<'a>(word: &'a str, tail: &mut &'a str, label_depth: &mut usize, java_frame: bool) -> Vec<&'a str> {
     let bytes = word.as_bytes();
     // Ignore tokens too large for the compact offset table (or its allocation layout).
     if bytes.len() > (u32::MAX as usize).min(isize::MAX as usize / size_of::<u32>()) {
         return Vec::new();
     }
-    let (mut mates, continued_markdown) = code_mates(bytes, label_depth);
+    let (mut mates, continued_markdown, top) = code_mates(bytes, label_depth);
     let mut links: Vec<&str> = Vec::new();
     let mut path = CodePath::default();
+    let mut probe = CodePath::default();
     let (mut i, mut start, mut end, mut quoted) = (0, 0, bytes.len(), false);
     loop {
+        let markdown = i < end && bytes[i] == b'(' && (continued_markdown == Some(i)
+            || (i > 0 && bytes[i - 1] == b']' && mates[i - 1] as usize == start + 1));
+        if markdown && top as usize == i + 1 {
+            let bare = &word[i + 1..];
+            if let Some((target, rest)) = markdown_extra(bare, tail) {
+                *tail = rest;
+                let target = target.trim_end_matches(DIAGNOSTIC);
+                if file_line(target).is_some() { links.push(target); break; }
+            }
+            // Don't make the label and unclosed opener part of a bare target.
+            i += 1;
+            start = i;
+            continue;
+        }
         if i == end || separator(bytes[i]) {
             if !quoted && start < i {
                 links.extend(path.link(word, start, i, &mates));
@@ -229,36 +283,23 @@ fn code_list<'a>(word: &'a str, label_depth: &mut usize) -> Vec<&'a str> {
             if matches!(b, b'\'' | b'"' | b'`') {
                 links.extend(path.quoted(word, i + 1, close, &mut mates));
                 quoted = true;
-            } else {
-                let markdown = b == b'(' && (continued_markdown == Some(i)
-                    || (i > 0 && bytes[i - 1] == b']' && mates[i - 1] as usize == start + 1));
-                if markdown || value_start(&bytes[..i]) || assignment_value(&bytes[..i])
-                    || (b == b'(' && identifier_value(&bytes[..i], true))
-                {
-                    let after = postfix_end(bytes, close + 1);
-                    if after == end || (after < end && separator(bytes[after])) {
-                        if markdown && !(matches!(bytes[i + 1], b'\'' | b'"' | b'`')
-                            && mates[i + 1] as usize == close - 1)
-                        {
-                            if let Some(link) = path.link(word, i + 1, close, &mates) {
-                                links.push(link);
-                                start = after;
-                            }
-                            i = after;
-                            continue;
-                        }
-                        // Reuse the opener for the return frame and the last postfix
-                        // digit for an optional bare fallback start.
+            } else if markdown || value_start(&bytes[..i]) || assignment_value(&bytes[..i])
+                || (b == b'(' && identifier_value(&bytes[..i], true, java_frame))
+            {
+                let after = postfix_end(bytes, close + 1);
+                if after == end || (after < end && separator(bytes[after])) {
+                    if markdown && let Some(link) = probe.markdown(word, i + 1, close, &mates) {
+                        links.push(link);
+                        (i, start) = (after, after);
+                    } else {
+                        // Save the return frame and optional bare fallback start in the mate table.
                         mates[i] = end as u32;
-                        if !quoted && after > close + 1 {
-                            mates[after - 1] = start as u32 + 1;
-                        }
+                        if !quoted && after > close + 1 { mates[after - 1] = start as u32 + 1; }
                         end = close;
                         i += 1;
-                        start = i;
-                        quoted = false;
-                        continue;
+                        (start, quoted) = (i, false);
                     }
+                    continue;
                 }
             }
             i = close + 1;
@@ -269,19 +310,29 @@ fn code_list<'a>(word: &'a str, label_depth: &mut usize) -> Vec<&'a str> {
     links
 }
 
-fn code_number(text: &str) -> Option<(&str, usize)> {
+fn code_number(text: &str, delimiter: char) -> Option<(&str, &str)> {
     let suffix = text.trim_end_matches(|c: char| c.is_ascii_digit());
+    if suffix.len() == text.len() { return None; }
     let prefix = suffix.strip_suffix('+').unwrap_or(suffix);
-    Some((prefix.strip_suffix(':')?, text[prefix.len()..].parse().ok()?))
+    Some((prefix.strip_suffix(delimiter)?, &text[prefix.len()..]))
 }
 
 fn code_location(target: &str) -> Option<(&str, usize)> {
-    if let Some((path, line)) = code_number(target) {
-        return Some(code_number(path).unwrap_or((path, line)));
-    }
-    let suffix = target.trim_end_matches(|c: char| c.is_ascii_digit());
-    let (path, line) = code_number(suffix.strip_suffix('-')?)?;
-    (line <= target[suffix.len()..].parse::<usize>().ok()?).then_some((path, line))
+    let (path, line) = if let Some((path, last)) = code_number(target, ':') {
+        // Don't mistake a multi-line range end for a column on a different file.
+        if code_number(path, '-').is_some_and(|(head, _)| code_number(head, ':').is_some()) {
+            return None;
+        }
+        last.parse::<usize>().ok()?;
+        code_number(path, ':').unwrap_or((path, last))
+    } else {
+        let (head, last) = code_number(target, '-')?;
+        let (path, first) = code_number(head, ':')?;
+        if first.parse::<usize>().ok()? > last.parse::<usize>().ok()? { return None; }
+        code_number(path, ':').unwrap_or((path, first))
+    };
+    if path.ends_with(':') || code_number(path, ':').is_some() { return None; }
+    Some((path, line.parse().ok()?))
 }
 
 // Candidate path ends advance, even for nested fallbacks: a fallback's path
@@ -296,6 +347,7 @@ struct CodePath {
 impl CodePath {
     fn quoted<'a>(&mut self, word: &'a str, mut start: usize, mut end: usize, mates: &mut [u32]) -> Option<&'a str> {
         let bytes = word.as_bytes();
+        end = start + word[start..end].trim_end_matches(DIAGNOSTIC).len();
         if start < end && bracket_pair(bytes[start], bytes[end - 1]) {
             let mut top = 0;
             for i in start..end {
@@ -309,21 +361,9 @@ impl CodePath {
         self.link(word, start, end, mates)
     }
 
-    fn link<'a>(&mut self, word: &'a str, start: usize, mut end: usize, mates: &[u32]) -> Option<&'a str> {
+    fn link<'a>(&mut self, word: &'a str, start: usize, end: usize, mates: &[u32]) -> Option<&'a str> {
+        let (target, path) = code_target(word, start, end, mates)?;
         let bytes = word.as_bytes();
-        while end > start {
-            let i = end - 1;
-            match bytes[i] {
-                b'.' | b',' | b';' | b'!' | b'*' | b'~' | b':' => end = i,
-                b')' | b']' | b'}' if mates.get(i).is_none_or(|&mate| mate == 0) => end = i,
-                _ => break,
-            }
-        }
-        let target = &word[start..end];
-        let (path, line) = code_location(target)?;
-        if line == 0 || path.is_empty() || path.ends_with(':') {
-            return None;
-        }
         let path_end = start + path.len();
         debug_assert!(self.scanned <= path_end);
         for i in self.scanned..path_end {
@@ -335,13 +375,42 @@ impl CodePath {
             }
         }
         self.scanned = path_end;
-        // A code word never contains whitespace, so URL rejection needs only the prefix.
-        (self.invalid <= start
-            && (self.marker > start || bytes[start].is_ascii_uppercase())
-            && !["http://", "https://"].iter().any(|scheme|
-                path.strip_prefix(scheme).is_some_and(|host| !host.is_empty())))
+        (self.invalid <= start && (self.marker > start || bytes[start].is_ascii_uppercase()))
             .then_some(target)
     }
+
+    // A failed direct match can uncover earlier candidates inside its destination.
+    // These probes have increasing starts, not necessarily increasing ends.
+    fn markdown<'a>(&mut self, word: &'a str, start: usize, end: usize, mates: &[u32]) -> Option<&'a str> {
+        let (target, path) = code_target(word, start, end, mates)?;
+        let bytes = word.as_bytes();
+        let end = start + path.len();
+        let marker = bytes[start].is_ascii_uppercase() || within(&mut self.marker, start, end, |i| matches!(bytes[i], b'/' | b'\\' | b'.'));
+        (marker && !within(&mut self.invalid, start, end, |i| matches!(bytes[i], b'\0' | b'\r' | b'\n')
+            || (i > start && bytes[i - 1..=i] == *b"::"))).then_some(target)
+    }
+}
+
+fn within(at: &mut usize, start: usize, end: usize, hit: impl Fn(usize) -> bool) -> bool {
+    *at = (*at).max(start);
+    while *at < end && !hit(*at) { *at += 1; }
+    *at < end
+}
+
+fn code_target<'a>(word: &'a str, start: usize, mut end: usize, mates: &[u32]) -> Option<(&'a str, &'a str)> {
+    while end > start {
+        let i = end - 1;
+        match word.as_bytes()[i] {
+            b'.' | b',' | b';' | b'!' | b'*' | b'~' | b':' => end = i,
+            b')' | b']' | b'}' if mates.get(i).is_none_or(|&mate| mate == 0) => end = i,
+            _ => break,
+        }
+    }
+    let target = &word[start..end];
+    let (path, line) = code_location(target)?;
+    // Words contain no whitespace, so URL rejection only needs the scheme and a nonempty host.
+    (line > 0 && !path.is_empty() && !["http://", "https://"].iter().any(|scheme|
+        path.strip_prefix(scheme).is_some_and(|host| !host.is_empty()))).then_some((target, path))
 }
 
 pub(super) fn link_at(text: &str, byte: usize) -> Option<&str> {
@@ -537,12 +606,20 @@ pub(super) const CODE_LINK_CASES: &[(&str, &[(&str, &str, usize)])] = {
     const PAIR: &[(&str, &str, usize)] = &[A, B];
     const LIB: &[(&str, &str, usize)] = &[("src/lib.rs:7", "src/lib.rs", 7)];
     const ONEIL: &[(&str, &str, usize)] = &[("src/O'Neil.rs:7", "src/O'Neil.rs", 7)];
+    const MAIN: (&str, &str, usize) = ("src/main.rs:7", "src/main.rs", 7);
+    const REPORT: (&str, &str, usize) = ("src/report,2024.rs:7", "src/report,2024.rs", 7);
+    const RANGE: (&str, &str, usize) = ("src/Lib.hs:8:3-5", "src/Lib.hs", 8);
     &[
         ("src/foo(bar).rs:7", &[("src/foo(bar).rs:7", "src/foo(bar).rs", 7)]),
         ("foo(src/bar.rs:7)", &[("src/bar.rs:7", "src/bar.rs", 7)]),
         ("[label](src/fenced.rs:42)", &[("src/fenced.rs:42", "src/fenced.rs", 42)]),
-        ("[open file](src/main.rs:7) [é [file] name](src/main.rs:7)", &[("src/main.rs:7", "src/main.rs", 7); 2]),
-        ("[inspect](src/report,2024.rs:7) [open file](src/report,2024.rs:7)", &[("src/report,2024.rs:7", "src/report,2024.rs", 7); 2]),
+        ("[open file](src/main.rs:7) [é [file] name](src/main.rs:7)", &[MAIN; 2]),
+        ("[inspect](src/report,2024.rs:7) [open file](src/report,2024.rs:7) [open file](<src/report,2024.rs:7>)", &[REPORT; 3]),
+        (r#"[open](src/main.rs:7 "source") [open file](src/main.rs:7 'title') [open](<src/main.rs:7> "title")"#, &[MAIN; 3]),
+        (r#"[open]( src/main.rs:7 (title; a.rs:1)) [open](<src/main.rs:7> 'it\'s a.rs:1') b.rs:2"#, &[MAIN, MAIN, B]),
+        ("[open](<src/é report;2024.rs:7>)", &[("src/é report;2024.rs:7", "src/é report;2024.rs", 7)]),
+        (r#"[open]((src/main.rs:7)) [open]([src/main.rs:7]) [open]("src/main.rs:7") [open file]({src/main.rs:7})"#, &[MAIN; 4]),
+        ("[open]([x](call(Makefile:1):2):3)", &[("Makefile:1", "Makefile", 1)]),
         ("[inspect](src/report(a);2024.rs:7) [open\tfile](src/report(a);2024.rs:7);b.rs:2", &[
             ("src/report(a);2024.rs:7", "src/report(a);2024.rs", 7), ("src/report(a);2024.rs:7", "src/report(a);2024.rs", 7), B,
         ]),
@@ -550,9 +627,12 @@ pub(super) const CODE_LINK_CASES: &[(&str, &[(&str, &str, usize)])] = {
         ("at com.example.App.main(App.java:42)", &[("App.java:42", "App.java", 42)]),
         ("pkg::mod::fn(src/lib.rs:10),::ns::Worker::run(job.cc:9)", &[("src/lib.rs:10", "src/lib.rs", 10), ("job.cc:9", "job.cc", 9)]),
         ("pkg.$Worker.run(main.js:2:4);pkg.worker.run(task.py:4)", &[("main.js:2:4", "main.js", 2), ("task.py:4", "task.py", 4)]),
-        ("dir/app.run(a.rs:1) app..run(b.rs:2)", &[]),
-        (r#""(src/main.rs:7)" '[src/main.rs:7]' "(src/main.rs:7:3)""#, &[
-            ("src/main.rs:7", "src/main.rs", 7), ("src/main.rs:7", "src/main.rs", 7), ("src/main.rs:7:3", "src/main.rs", 7),
+        ("at java.base/java.lang.Thread.run(Thread.java:840) at app//com.example.App.main(App.java:42) at my.mod@1.0/pkg.Cls.fn(Cls.java:9)", &[
+            ("Thread.java:840", "Thread.java", 840), ("App.java:42", "App.java", 42), ("Cls.java:9", "Cls.java", 9),
+        ]),
+        ("at loader/my.mod@1.0-beta/pkg.Cls$Inner.fn(Cls.java:9) dir/app.run(a.rs:1) at dir/run(b.rs:2) app..run(b.rs:2)", &[("Cls.java:9", "Cls.java", 9)]),
+        (r#""(src/main.rs:7)" '[src/main.rs:7]' "(src/main.rs:7:3)" "(src/main.rs:7):" '[src/main.rs:7]:' "(src/main.rs:7:3):" "(src/Lib.hs:8:3-5):.!~""#, &[
+            MAIN, MAIN, ("src/main.rs:7:3", "src/main.rs", 7), MAIN, MAIN, ("src/main.rs:7:3", "src/main.rs", 7), RANGE,
         ]),
         ("`({a.rs:1})`", &[A]),
         (r#""(demo).rs:7" "a.rs:1,b.rs:2""#, &[("(demo).rs:7", "(demo).rs", 7), ("a.rs:1,b.rs:2", "a.rs:1,b.rs", 2)]),
@@ -560,6 +640,7 @@ pub(super) const CODE_LINK_CASES: &[(&str, &[(&str, &str, usize)])] = {
             ("src/main.rs:7", "src/main.rs", 7), ("src/main.rs:7:3", "src/main.rs", 7), ("src/main.rs:7-9", "src/main.rs", 7),
         ]),
         ("read(a.rs:1-2:): b.rs:2-2 a.rs:2-1: a.rs:0-2: a.rs:1-:", &[("a.rs:1-2", "a.rs", 1), ("b.rs:2-2", "b.rs", 2)]),
+        ("src/Lib.hs:8:3-5: src/Lib.hs:8:3-5 src/Lib.hs:0:3-5 src/Lib.hs:8:5-3 src/Lib.hs:8:3-9:5 src/Lib.hs:8::3-5 src/Lib.hs::8:3-5", &[RANGE; 2]),
         ("call([src/foo[bar]{baz}=v.rs:8:2])", &[("src/foo[bar]{baz}=v.rs:8:2", "src/foo[bar]{baz}=v.rs", 8)]),
         ("(test).rs:9", &[("(test).rs:9", "(test).rs", 9)]),
         ("call(Makefile:1)", &[("Makefile:1", "Makefile", 1)]),
@@ -608,28 +689,19 @@ mod tests {
     #[test]
     fn targets_exclude_wrappers_and_keep_url_parentheses_and_column() {
         let text = "(src/tile.rs:32:9) [https://example.org/Foo_(bar)]. `bad.rs:0`";
-        assert_eq!(
-            links(text, false).collect::<Vec<_>>(),
-            ["src/tile.rs:32:9", "https://example.org/Foo_(bar)"]
-        );
-        assert_eq!(
-            file_line(link_at(text, 6).unwrap()),
-            Some(("src/tile.rs", 32))
-        );
+        assert_eq!(links(text, false).collect::<Vec<_>>(), ["src/tile.rs:32:9", "https://example.org/Foo_(bar)"]);
+        assert_eq!(file_line(link_at(text, 6).unwrap()), Some(("src/tile.rs", 32)));
         assert_eq!(link_at(text, 0), None);
     }
 
     #[test]
     fn code_links_follow_value_boundaries() {
         for &(text, expected) in CODE_LINK_CASES {
-            assert_eq!(
-                links(text, true).map(|label| {
-                    let (path, line) = file_line(label).unwrap();
-                    (label, path, line)
-                }).collect::<Vec<_>>(),
-                expected,
-                "{text}"
-            );
+            let actual: Vec<_> = links(text, true).map(|label| {
+                let (path, line) = file_line(label).unwrap();
+                (label, path, line)
+            }).collect();
+            assert_eq!(actual, expected, "{text}");
         }
     }
 
@@ -646,15 +718,24 @@ mod tests {
     fn code_link_labels_do_not_cross_line_or_angle_boundaries() {
         let text = "[open\nfile](a.rs:1) [open>file](a.rs:1) [open<file](a.rs:1)";
         assert_eq!(links(text, true).next(), None);
+        let text = "[open](a.rs:1 \"title\nb.rs:2 end\") [open](<a.rs:1\r\nb.rs:2>) at\njava.base/pkg.Class.run(a.rs:1)";
+        assert_eq!(links(text, true).collect::<Vec<_>>(), ["a.rs:1", "b.rs:2", "a.rs:1", "b.rs:2"]);
     }
 
     #[test]
     fn code_links_check_line_numbers_without_limiting_wrapper_postfixes() {
         let max = format!("a.rs:{}", usize::MAX);
         let overflow = format!("{max}0");
-        let text = format!(r#"{max} {overflow} a.rs:1-{}0: bad.rs:0 bad.rs:0:1 bad.rs::1 b.rs:+1 c.rs:1:0 ["d.rs:2"]:{}0"#, usize::MAX, usize::MAX);
+        let text = format!(r#"{max} {overflow} a.rs:1-{}0: a.rs:1:2-{}0 a.rs:{}0:2-3 bad.rs:0 bad.rs:0:1 bad.rs::1 b.rs:+1 c.rs:1:0 ["d.rs:2"]:{}0"#, usize::MAX, usize::MAX, usize::MAX, usize::MAX);
         let actual: Vec<_> = links(&text, true).map(|target| file_line(target).unwrap()).collect();
         assert_eq!(actual, [("a.rs", usize::MAX), ("b.rs", 1), ("c.rs", 1), ("d.rs", 2)]);
+    }
+
+    #[test]
+    fn plain_column_ranges_keep_the_line_out_of_the_path() {
+        let text = "src/Lib.hs:8:3-5: src/Lib.hs:8:3-5 a.rs:8:3-3 a.rs:0:3-5 a.rs:8:5-3 a.rs:8:3-9:5 a.rs:8::3-5 a.rs::8:3-5";
+        let actual: Vec<_> = links(text, false).map(|target| file_line(target).unwrap()).collect();
+        assert_eq!(actual, [("src/Lib.hs", 8), ("src/Lib.hs", 8), ("a.rs", 8)]);
     }
 
     #[test]
