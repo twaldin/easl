@@ -551,7 +551,7 @@ fn ssh_arguments_reach_the_relay_as_built(listener: &TcpListener) {
                 "tester@fixture-host",
                 "nc",
                 "-U",
-                "-N",
+                r#"$(nc -h </dev/null 2>&1 | grep -q "^[[:space:]]*-N[[:space:]].*EOF" && echo -N)"#,
                 r#""$HOME"/'easl state/it'\''s "here".sock'"#,
             ]
         );
