@@ -7498,12 +7498,14 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
         def loads(board):
             return len(re.findall(rf"^board\.get loaded board={board} ", log.read_text(), re.M))
 
-        def board_view(name, selected=None, stale=False, offset=(0, 0)):
+        def board_view(name, selected=None, stale=False, offset=(0, 0), tile_pixel=None):
             """Capture until no dialog is open and the canvas shows `selected`: no selection ring for None, one
             centered on the canvas, or `offset` px from its center, for "centered", one (w, h) px and so centered for a
             pair, or any for "any"."""
             def check(image):
                 require(not scrimmed(window, image), "a dialog is open")
+                if tile_pixel is not None:
+                    require(match(image.getpixel(tile_pixel), "body"), "the fitted tile has not painted")
                 ring = canvas_outline(image, window.width, window.canvas_height)
                 if selected is None:
                     require(ring is None, f"something is selected at {ring}")
@@ -7581,7 +7583,9 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
 
         # Fitted on open: the far note is a speck, and nothing is selected.
         until("the find board's first load", proc, lambda: require(loads(find_board) == 1, "not yet"))
-        fitted = board_view("find-01-fit")
+        zoom, x, y = PerfBoard(FIND_CARDS).fit(window)
+        far_pixel = (round(x + 4150 * zoom), round(y + 3100 * zoom))
+        fitted = board_view("find-01-fit", tile_pixel=far_pixel)
         # `/` lists every object; typing narrows to the far note, whose text alone holds the word.
         press("slash")
         finding("find-02-slash-lists-every-object", rows=len(FIND_CARDS))
@@ -7592,11 +7596,18 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
         act("keydown", "Return", "sleep", HOLD_S, "keyup", "Return")
         board_view("find-04-held-enter-jumps-once", selected=(300, 200))
         time.sleep(SETTLE_S)
-        board_view("find-05-and-opens-nothing-more", selected=(300, 200))
-        press("ctrl+bracketleft")
+        landed = board_view("find-05-and-opens-nothing-more", selected=(300, 200))
+        _, top, right, bottom = footer_label(window, landed)
+        back = ("mousemove", "--window", window.id, right + 28, (top + bottom) // 2, "click", 1)
+        act(*back)
         returned = board_view("find-05a-back-to-fitted-board")
         canvas = (0, 0, window.width, window.canvas_height)
         require(identical(fitted.crop(canvas), returned.crop(canvas)), "Back did not restore the fitted canvas")
+        time.sleep(.5)
+        act(*back)
+        time.sleep(SETTLE_S)
+        still_fitted = board_view("find-05a-back-does-not-turn-into-forward")
+        require(identical(fitted.crop(canvas), still_fitted.crop(canvas)), "a second Back changed the fitted canvas")
         press("ctrl+bracketright")
         board_view("find-05b-forward-to-the-far-note", selected=(300, 200))
         # Enter, pressed again, inspects the selection; Esc closes the inspector and keeps the selection.

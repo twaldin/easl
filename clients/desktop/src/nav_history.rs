@@ -128,26 +128,31 @@ impl History {
         selection: &mut Selection,
         after: Camera,
         target: &str,
+        record: bool,
     ) {
-        if camera.offset == after.offset
-            && camera.zoom() == after.zoom()
-            && selection.single() == Some(target)
+        if record
+            && (camera.offset != after.offset
+                || camera.zoom() != after.zoom()
+                || selection.single() != Some(target))
         {
-            return;
+            self.jumps.truncate(self.cursor);
+            if self.jumps.len() == LIMIT {
+                self.jumps.pop_front();
+            }
+            self.jumps.push_back(Jump {
+                before: *camera,
+                selected: std::mem::take(selection),
+                after,
+                target: target.to_owned(),
+            });
+            self.cursor = self.jumps.len();
         }
-        self.jumps.truncate(self.cursor);
-        if self.jumps.len() == LIMIT {
-            self.jumps.pop_front();
-        }
-        self.jumps.push_back(Jump {
-            before: *camera,
-            selected: std::mem::take(selection),
-            after,
-            target: target.to_owned(),
-        });
-        self.cursor = self.jumps.len();
         *camera = after;
         selection.select(target);
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.jumps.is_empty()
     }
 
     pub(super) fn can_step(&self, step: Step) -> bool {
@@ -353,7 +358,7 @@ mod tests {
         selection.replace(["obj_a", "obj_b"].into_iter());
         let mut dest = camera;
         dest.pan([400., 100.]);
-        history.jump(&mut camera, &mut selection, dest, "obj_c");
+        history.jump(&mut camera, &mut selection, dest, "obj_c", true);
         assert_eq!(selection.single(), Some("obj_c"));
 
         assert!(history.step(Step::Back, &mut camera, &mut selection, &scene, [0.; 2]));
@@ -367,10 +372,10 @@ mod tests {
         assert!(history.step(Step::Back, &mut camera, &mut selection, &scene, [0.; 2]));
 
         let unchanged = camera;
-        history.jump(&mut camera, &mut selection, unchanged, "obj_b");
+        history.jump(&mut camera, &mut selection, unchanged, "obj_b", true);
         assert_eq!(selection.single(), Some("obj_b"));
         assert!(!history.step(Step::Forward, &mut camera, &mut selection, &scene, [0.; 2]));
-        history.jump(&mut camera, &mut selection, unchanged, "obj_b");
+        history.jump(&mut camera, &mut selection, unchanged, "obj_b", true);
         assert!(history.step(Step::Back, &mut camera, &mut selection, &scene, [0.; 2]));
         assert_eq!(selection.len(), 2);
         assert!(!history.can_step(Step::Back));
@@ -387,7 +392,7 @@ mod tests {
         selection.select("obj_a");
         let mut dest = camera;
         dest.pan([400., 100.]);
-        history.jump(&mut camera, &mut selection, dest, "obj_deleted");
+        history.jump(&mut camera, &mut selection, dest, "obj_deleted", true);
         camera.set_expanded_zoom(false, [0.; 2]);
 
         assert!(history.step(Step::Back, &mut camera, &mut selection, &scene, [0.; 2]));

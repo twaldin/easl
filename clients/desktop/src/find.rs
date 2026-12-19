@@ -936,6 +936,7 @@ impl Viewer {
             &mut self.selection,
             destination,
             &object.id,
+            self.availability.records_navigation(),
         );
         self.find = None;
     }

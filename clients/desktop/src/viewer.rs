@@ -268,6 +268,10 @@ impl Availability {
             Self::Disconnected(_) | Self::Unavailable(_) | Self::EmptyHost
         )
     }
+
+    fn records_navigation(&self) -> bool {
+        matches!(self, Self::Live | Self::Captured)
+    }
 }
 
 pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<Viewer> {
@@ -2311,10 +2315,6 @@ impl Viewer {
     }
 
     fn install(&mut self, scene: Scene, viewport: Frame) {
-        if matches!(self.availability, Availability::Connecting) {
-            // The new follower can start at the same epoch as the stale scene.
-            self.navigation = nav_history::History::default();
-        }
         self.terminals.install(&scene);
         self.browsers.prune(&scene);
         if scene.closed {
@@ -2425,8 +2425,13 @@ impl Viewer {
     fn show_link_target(&mut self, id: &str, frame: Frame, window: &Window) {
         let viewport = self.viewport(window);
         let destination = nav_history::reveal(self.camera, frame, viewport);
-        self.navigation
-            .jump(&mut self.camera, &mut self.selection, destination, id);
+        self.navigation.jump(
+            &mut self.camera,
+            &mut self.selection,
+            destination,
+            id,
+            self.availability.records_navigation(),
+        );
         self.terminals.blur();
         self.browsers.blur();
         self.link_notice = None;
@@ -2462,6 +2467,7 @@ impl Viewer {
         if self.dialogs().into_iter().any(|open| open)
             || self.drag.is_some()
             || self.code_input.dragging()
+            || !self.availability.records_navigation()
             || !matches!(self.answering.keys(), Keys::Browse)
         {
             return;
@@ -4523,17 +4529,22 @@ impl Render for Viewer {
                             .children(
                                 [nav_history::Step::Back, nav_history::Step::Forward]
                                     .into_iter()
-                                    .filter(|&step| self.navigation.can_step(step))
+                                    .filter(|_| !self.navigation.is_empty())
                                     .map(|step| {
+                                        let enabled = self.navigation.can_step(step);
                                         div().flex_none().px_1().rounded(px(4.)).text_size(px(11.))
-                                            .hover(|label| label.bg(rgb(HIGHLIGHT)))
-                                            .cursor_pointer().child(step.label())
-                                            .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event: &MouseDownEvent, window, cx| {
-                                                cx.stop_propagation();
-                                                if event.click_count == 1 {
-                                                    viewer.navigate(step, window, cx);
-                                                }
-                                            }))
+                                            .child(step.label())
+                                            .when(!enabled, |label| label.text_color(rgb(MUTED)))
+                                            .when(enabled, |label| {
+                                                label.hover(|label| label.bg(rgb(HIGHLIGHT)))
+                                                    .cursor_pointer()
+                                                    .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event: &MouseDownEvent, window, cx| {
+                                                        cx.stop_propagation();
+                                                        if event.click_count == 1 {
+                                                            viewer.navigate(step, window, cx);
+                                                        }
+                                                    }))
+                                            })
                                     }),
                             )
                             .children(self.edit_scene().is_some().then(|| {
@@ -4872,7 +4883,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn find_jumps_on_the_stale_scene_do_not_survive_reconnect() {
+    fn find_on_stale_scenes_does_not_record_history() {
         let objects = json!([{
             "id": "obj_note", "type": "note", "rev": 1, "z": 0,
             "frame": {"x": 40, "y": 40, "w": 300, "h": 190}, "props": {}
@@ -4880,19 +4891,23 @@ mod tests {
         with_keyboard_board(objects.clone(), move |cx, handle| {
             handle
                 .update(cx, |viewer, window, cx| {
-                    viewer.availability = Availability::Connecting;
-                    viewer.camera.pan([4000., 0.]);
-                    press_viewer_key(viewer, window, cx, "/");
-                    press_viewer_key(viewer, window, cx, "enter");
-                    assert_eq!(viewer.selection.single(), Some("obj_note"));
-                    let landing = viewer.camera.offset;
+                    for availability in [Availability::Connecting, Availability::Closed] {
+                        viewer.availability = availability;
+                        viewer.camera.pan([4000., 0.]);
+                        let before = viewer.camera.offset;
+                        press_viewer_key(viewer, window, cx, "/");
+                        press_viewer_key(viewer, window, cx, "enter");
+                        assert_eq!(viewer.selection.single(), Some("obj_note"));
+                        let landing = viewer.camera.offset;
+                        assert_ne!(before, landing);
 
-                    let reopened = keyboard_scene("brd_keyboard", Some("open_new"), objects);
-                    viewer.install(reopened, viewer.viewport(window));
-                    viewer.availability = Availability::Live;
-                    press_viewer_key(viewer, window, cx, "ctrl-[");
-                    assert_eq!(viewer.camera.offset, landing);
-                    assert_eq!(viewer.selection.single(), Some("obj_note"));
+                        let reopened = keyboard_scene("brd_keyboard", Some("open_new"), objects.clone());
+                        viewer.install(reopened, viewer.viewport(window));
+                        viewer.availability = Availability::Live;
+                        press_viewer_key(viewer, window, cx, "ctrl-[");
+                        assert_eq!(viewer.camera.offset, landing);
+                        assert_eq!(viewer.selection.single(), Some("obj_note"));
+                    }
                 })
                 .unwrap();
         });
