@@ -2420,10 +2420,11 @@ impl Viewer {
 
     fn show_link_target(&mut self, id: &str, frame: Frame, window: &Window) {
         let viewport = self.viewport(window);
-        self.navigation.show(&mut self.camera, frame, viewport, self.selection.single());
+        let destination = nav_history::reveal(self.camera, frame, viewport);
+        self.navigation
+            .jump(&mut self.camera, &mut self.selection, destination, id);
         self.terminals.blur();
         self.browsers.blur();
-        self.selection.select(id);
         self.link_notice = None;
     }
 
@@ -2453,23 +2454,23 @@ impl Viewer {
         cx.notify();
     }
 
-    fn navigate_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dialogs().into_iter().any(|open| open) || self.drag.is_some() {
+    fn navigate(&mut self, step: nav_history::Step, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialogs().into_iter().any(|open| open)
+            || self.drag.is_some()
+            || !matches!(self.answering.keys(), Keys::Browse)
+        {
             return;
         }
         let anchor = center(self.viewport(window));
-        let Some(selected) = self.navigation.back(&mut self.camera, anchor) else { return };
-        self.release_composer();
-        self.terminals.blur();
-        self.browsers.blur();
-        self.selection.clear();
-        if let Some(id) = selected
-            && self.scene.as_ref().and_then(|scene| scene.object(&id)).is_some_and(|o| !o.archived())
+        let Some(scene) = &self.scene else { return };
+        if !self
+            .navigation
+            .step(step, &mut self.camera, &mut self.selection, scene, anchor)
         {
-            self.selection.select(&id);
+            return;
         }
+        self.leave_tile(window, cx);
         self.link_notice = None;
-        self.keyboard.focus(window, cx);
         cx.notify();
     }
 
@@ -3153,11 +3154,12 @@ impl Viewer {
             }
         }
         if matches!(self.answering.keys(), Keys::Browse)
-            && nav_history::History::shortcut(&event.keystroke.key, event.keystroke.modifiers)
+            && let Some(step) =
+                nav_history::Step::shortcut(&event.keystroke.key, event.keystroke.modifiers)
         {
             cx.stop_propagation();
             if !repeats {
-                self.navigate_back(window, cx);
+                self.navigate(step, window, cx);
             }
             return;
         }
@@ -4512,17 +4514,22 @@ impl Render for Viewer {
                     .child(
                         div().flex().items_center().gap_3()
                             .child(status.flex_1().min_w_0())
-                            .when(self.navigation.can_back(), |row| row.child(
-                                div().flex_none().px_1().rounded(px(4.)).text_size(px(11.))
-                                    .hover(|label| label.bg(rgb(HIGHLIGHT)))
-                                    .cursor_pointer().child("Navigate Back")
-                                    .on_mouse_down(MouseButton::Left, cx.listener(|viewer, event: &MouseDownEvent, window, cx| {
-                                        cx.stop_propagation();
-                                        if event.click_count == 1 {
-                                            viewer.navigate_back(window, cx);
-                                        }
-                                    })),
-                            ))
+                            .children(
+                                [nav_history::Step::Back, nav_history::Step::Forward]
+                                    .into_iter()
+                                    .filter(|&step| self.navigation.can_step(step))
+                                    .map(|step| {
+                                        div().flex_none().px_1().rounded(px(4.)).text_size(px(11.))
+                                            .hover(|label| label.bg(rgb(HIGHLIGHT)))
+                                            .cursor_pointer().child(step.label())
+                                            .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event: &MouseDownEvent, window, cx| {
+                                                cx.stop_propagation();
+                                                if event.click_count == 1 {
+                                                    viewer.navigate(step, window, cx);
+                                                }
+                                            }))
+                                    }),
+                            )
                             .children(self.edit_scene().is_some().then(|| {
                                 div().flex_none().px_1().rounded(px(4.)).text_size(px(11.))
                                     .text_color(rgb(if self.tool == Tool::Move { ACCENT } else { MUTED }))
@@ -4691,7 +4698,7 @@ mod tests {
             let target = viewer.scene.as_ref().unwrap().object("obj_ask").unwrap().frame;
             viewer.show_link_target("obj_ask", target, window);
             let linked = viewer.camera;
-            assert!(viewer.navigation.can_back());
+            assert!(viewer.navigation.can_step(nav_history::Step::Back));
 
             viewer.click_option("obj_ask", "later");
             viewer.click_note("obj_ask");
@@ -4726,7 +4733,7 @@ mod tests {
             assert_eq!(viewer.selection.single(), Some("obj_terminal"));
             assert_eq!(viewer.camera.offset, original.offset);
             assert_eq!(viewer.camera.zoom(), original.zoom());
-            assert!(!viewer.navigation.can_back());
+            assert!(!viewer.navigation.can_step(nav_history::Step::Back));
         });
     }
 

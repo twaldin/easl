@@ -7581,7 +7581,7 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
 
         # Fitted on open: the far note is a speck, and nothing is selected.
         until("the find board's first load", proc, lambda: require(loads(find_board) == 1, "not yet"))
-        board_view("find-01-fit")
+        fitted = board_view("find-01-fit")
         # `/` lists every object; typing narrows to the far note, whose text alone holds the word.
         press("slash")
         finding("find-02-slash-lists-every-object", rows=len(FIND_CARDS))
@@ -7593,6 +7593,12 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
         board_view("find-04-held-enter-jumps-once", selected=(300, 200))
         time.sleep(SETTLE_S)
         board_view("find-05-and-opens-nothing-more", selected=(300, 200))
+        press("ctrl+bracketleft")
+        returned = board_view("find-05a-back-to-fitted-board")
+        canvas = (0, 0, window.width, window.canvas_height)
+        require(identical(fitted.crop(canvas), returned.crop(canvas)), "Back did not restore the fitted canvas")
+        press("ctrl+bracketright")
+        board_view("find-05b-forward-to-the-far-note", selected=(300, 200))
         # Enter, pressed again, inspects the selection; Esc closes the inspector and keeps the selection.
         press("Return")
         inspecting("find-06-enter-inspects-the-far-note")

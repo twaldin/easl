@@ -1,4 +1,4 @@
-use super::{RETRY_KEY, Viewer, connect::button, heading, list_row, modal, nav_history::History};
+use super::{RETRY_KEY, Viewer, connect::button, heading, list_row, modal, nav_history::Step};
 use crate::palette::{ERROR, HAIRLINE, MUTED};
 use gpui::{
     Context, Div, Keystroke, Modifiers, MouseButton, MouseDownEvent, ScrollHandle, div, prelude::*,
@@ -210,7 +210,7 @@ impl Action {
         if key == "l" && !m.alt && !m.shift && m.control != m.platform {
             return Err("This shortcut is reserved for the browser address field.");
         }
-        if History::shortcut(key, m) {
+        if Step::shortcut(key, m) == Some(Step::Back) {
             return Err("This shortcut is reserved for Navigate Back.");
         }
         if m == PLAIN {

@@ -87,7 +87,7 @@ pub(super) fn resizable(object: &BoardObject) -> bool {
     !matches!(object.kind, Kind::Group | Kind::Arrow) && movable(object)
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Selection(HashSet<String>);
 
 impl Selection {
