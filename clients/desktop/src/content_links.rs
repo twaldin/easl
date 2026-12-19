@@ -248,9 +248,12 @@ fn code_list<'a>(word: &'a str, tail: &mut &'a str, label_depth: &mut usize, jav
         if markdown && top as usize == i + 1 {
             let bare = &word[i + 1..];
             if let Some((target, rest)) = markdown_extra(bare, tail) {
-                *tail = rest;
                 let target = target.trim_end_matches(DIAGNOSTIC);
-                if file_line(target).is_some() { links.push(target); break; }
+                if file_line(target).is_some() {
+                    *tail = rest;
+                    links.push(target);
+                    break;
+                }
             }
             // Don't make the label and unclosed opener part of a bare target.
             i += 1;
@@ -619,6 +622,12 @@ pub(super) const CODE_LINK_CASES: &[(&str, &[(&str, &str, usize)])] = {
         (r#"[open]( src/main.rs:7 (title; a.rs:1)) [open](<src/main.rs:7> 'it\'s a.rs:1') b.rs:2"#, &[MAIN, MAIN, B]),
         ("[open](<src/é report;2024.rs:7>)", &[("src/é report;2024.rs:7", "src/é report;2024.rs", 7)]),
         (r#"[open]((src/main.rs:7)) [open]([src/main.rs:7]) [open]("src/main.rs:7") [open file]({src/main.rs:7})"#, &[MAIN; 4]),
+        (r#"[open]( "src/main.rs:7")"#, &[MAIN]),
+        ("[open]( (src/main.rs:7) 'title')", &[MAIN]),
+        (r#"[open](  <src/report,2024.rs:7> "title")"#, &[REPORT]),
+        (r#"[open]( 'src/main.rs:7' "title")"#, &[MAIN]),
+        ("[open]( [src/main.rs:7] )", &[MAIN]),
+        (r#"[open]( "a.rs:1,b.rs:2")"#, &[("a.rs:1,b.rs:2", "a.rs:1,b.rs", 2)]),
         ("[open]([x](call(Makefile:1):2):3)", &[("Makefile:1", "Makefile", 1)]),
         ("[inspect](src/report(a);2024.rs:7) [open\tfile](src/report(a);2024.rs:7);b.rs:2", &[
             ("src/report(a);2024.rs:7", "src/report(a);2024.rs", 7), ("src/report(a);2024.rs:7", "src/report(a);2024.rs", 7), B,
