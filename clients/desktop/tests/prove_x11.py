@@ -7645,6 +7645,19 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
         shot("find-05g-zoom-limit-restored", lambda image: zoom_state(image, False))
         press("ctrl+bracketright")
         board_view("find-05h-forward-to-the-far-note-again", selected=(300, 200))
+        for test_width in (360, 479, 480):
+            act("windowsize", "--sync", window.id, test_width, window.height)
+            window.width = test_width
+            zoom_click = ("mousemove", "--window", window.id, window.width - 36, zoom_y, "click", 1)
+            time.sleep(.5)
+            act(*zoom_click)
+            shot(f"find-05i-zoom-at-{test_width}", lambda image: zoom_state(image, True))
+            time.sleep(.5)
+            act(*zoom_click)
+            shot(f"find-05j-zoom-reset-at-{test_width}", lambda image: zoom_state(image, False))
+        act("windowsize", "--sync", window.id, width, window.height)
+        window.width = width
+        board_view("find-05k-restored-window", selected=(300, 200))
         # Enter, pressed again, inspects the selection; Esc closes the inspector and keeps the selection.
         press("Return")
         inspecting("find-06-enter-inspects-the-far-note")

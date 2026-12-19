@@ -4345,7 +4345,8 @@ impl Render for Viewer {
             .text_color(rgb(status_color))
             .child(status);
         let asks = self.open_asks().len();
-        let compact_footer = !self.navigation.is_empty() && window.viewport_size().width < px(360.);
+        let has_history = !self.navigation.is_empty();
+        let compact_footer = has_history && window.viewport_size().width < px(480.);
         let drawer_width = if self.drawer {
             let width = drawer_width(window.viewport_size().width.into());
             board = board.child(self.needs_you(width, cx));
@@ -4526,12 +4527,12 @@ impl Render for Viewer {
                     .child(
                         div().flex().items_center().gap_3()
                             .when(compact_footer, |row| row.gap_1())
-                            .child(status.flex_1().min_w_0().when(compact_footer, |label| label.overflow_hidden()))
+                            .child(status.flex_1().min_w_0().when(has_history, |label| label.overflow_hidden()))
                             .children(needs)
                             .children(
                                 [nav_history::Step::Back, nav_history::Step::Forward]
                                     .into_iter()
-                                    .filter(|_| !self.navigation.is_empty())
+                                    .filter(|_| has_history)
                                     .map(|step| {
                                         let enabled = self.navigation.can_step(step);
                                         div().flex_none().px_1().rounded(px(4.)).text_size(px(11.))
