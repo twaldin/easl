@@ -4442,7 +4442,7 @@ impl Render for Viewer {
             .on_scroll(
                 cx.listener(|viewer, event: &gpui::ScrollEvent, window, cx| {
                     if event.touch_phase != gpui::TouchPhase::Cancelled
-                        && (viewer.dialogs().into_iter().any(|open| open)
+                        && (viewer.open_menu.is_some() || viewer.dialogs().into_iter().any(|open| open)
                             || viewer.drag.as_ref().is_some_and(Drag::canvas))
                     {
                         return;
@@ -4706,11 +4706,11 @@ mod tests {
 
             viewer.set_drawer(false);
             assert!(matches!(viewer.answering.keys(), Keys::Browse));
-            viewer.take_key(&gpui::KeyDownEvent {
+            viewer.key_down(&gpui::KeyDownEvent {
                 keystroke: gpui::Keystroke::parse("ctrl-[").unwrap(),
                 is_held: true,
                 prefer_character_input: false,
-            }, true, window, cx);
+            }, window, cx);
             assert_eq!(viewer.selection.single(), Some("obj_ask"));
             assert_eq!(viewer.camera.offset, linked.offset);
 

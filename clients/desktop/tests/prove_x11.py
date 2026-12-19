@@ -7601,10 +7601,24 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
         returned = board_view("find-05a-back-to-fitted-board")
         canvas = (0, 0, window.width, window.canvas_height)
         require(identical(fitted.crop(canvas), returned.crop(canvas)), "Back did not restore the fitted canvas")
-        width = window.width
-        act("windowsize", "--sync", window.id, 220, window.height)
-        window.width = 220
+        width, height, canvas_height = window.width, window.height, window.canvas_height
+        act("windowsize", "--sync", window.id, 220, 310)
+        window.width, window.height, window.canvas_height = 220, 310, canvas_height + 310 - height
         act("mousemove", "--window", window.id, 166, window.height - 10, "click", 1)
+
+        def view_menu_top(image):
+            require(match(image.getpixel((20, 8)), "panel"), "the View menu is not fitted vertically")
+            require(bright_pixels(image, (20, 8, 120, 28)) >= 15, "Find on Board is not visible")
+            return {}
+
+        shot("find-05b-short-view-menu-keeps-find-visible", view_menu_top)
+        act("mousemove", "--window", window.id, 50, 18, "click", 1)
+        finding("find-05c-short-menu-opens-find", rows=None)
+        press("Escape")
+        board_view("find-05d-close-short-find")
+        act("mousemove", "--window", window.id, 166, window.height - 10, "click", 1)
+        shot("find-05e-reopen-short-view-menu", view_menu_top)
+        act("mousemove", "--window", window.id, 50, 100, "click", "--repeat", 7, "5")
 
         def view_menu(image):
             y = window.canvas_height - 15
@@ -7612,11 +7626,11 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
             require(bright_pixels(image, (20, y - 8, 100, y + 8)) >= 15, "Forward is not visible")
             return {}
 
-        shot("find-05b-view-menu-at-220", view_menu)
+        shot("find-05f-scroll-short-menu-to-forward", view_menu)
         act("mousemove", "--window", window.id, 50, window.canvas_height - 15, "click", 1)
-        act("windowsize", "--sync", window.id, width, window.height)
-        window.width = width
-        board_view("find-05c-view-menu-forward-selects-the-far-note", selected=(300, 200))
+        act("windowsize", "--sync", window.id, width, height)
+        window.width, window.height, window.canvas_height = width, height, canvas_height
+        board_view("find-05g-view-menu-forward-selects-the-far-note", selected=(300, 200))
         # Enter, pressed again, inspects the selection; Esc closes the inspector and keeps the selection.
         press("Return")
         inspecting("find-06-enter-inspects-the-far-note")

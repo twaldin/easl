@@ -259,18 +259,22 @@ impl Viewer {
         )
     }
 
-    pub(super) fn menu_popup(&self, window: &Window, cx: &Context<Self>) -> Option<Div> {
+    pub(super) fn menu_popup(&self, window: &Window, cx: &Context<Self>) -> Option<impl IntoElement> {
         let index = self.open_menu?;
-        let available = window.viewport_size().width;
+        let size = window.viewport_size();
+        let available = size.width;
         let margin = px(12.).min(available / 2.);
         let width = px(275.).min(available - margin * 2.);
         let left = px(12. + 44. * index as f32).min(available - width - margin);
         Some(
             div()
+                .id(("app-menu", index))
                 .absolute()
                 .bottom(pixels(super::FOOTER))
                 .left(left)
                 .w(width)
+                .max_h((size.height - pixels(super::FOOTER)).max(px(0.)))
+                .overflow_y_scroll()
                 .p_1()
                 .rounded(px(5.))
                 .border_1()
