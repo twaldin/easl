@@ -7614,19 +7614,37 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
         act("windowsize", "--sync", window.id, 220, window.height)
         window.width = 220
         zoom_y = window.canvas_height + 16
-        act("mousemove", "--window", window.id, window.width - 50, zoom_y, "click", 1)
+        act("mousemove", "--window", window.id, window.width - 36, zoom_y, "click", 1)
 
         def zoom_state(image, enabled):
-            right = image.crop((window.width - 91, zoom_y - 8, window.width - 12, zoom_y + 8))
-            active = sum(match(pixel, "selected") for pixel in right.getdata())
+            right = (window.width - 91, zoom_y - 8, window.width - 12, zoom_y + 8)
+            active = tinted(image, right)
             require((active >= 8) == enabled, "the footer Zoom control did not switch")
             return dict(enabled=enabled)
 
-        shot("find-05c-zoom-control-fits-narrow-window", lambda image: zoom_state(image, True))
+        narrow = shot("find-05c-zoom-control-fits-narrow-window", lambda image: zoom_state(image, True))
+        needs_x = max(x for x in range(window.width // 2) for y in range(zoom_y - 8, zoom_y + 8)
+                      if match(narrow.getpixel((x, y)), "selected"))
+        act("mousemove", "--window", window.id, needs_x, zoom_y, "click", 1)
+
+        def drawer_open(image, expected):
+            require(match(image.getpixel((window.width - 6, 32)), "panel") == expected, "Needs you did not toggle")
+            if expected:
+                require(bright_pixels(image, (8, 12, window.width - 12, 34)) >= 60, "the drawer title is missing")
+            return dict(open=expected)
+
+        shot("find-05d-needs-you-has-its-own-slot", lambda image: drawer_open(image, True))
+        press("h")
+        shot("find-05e-close-needs-you", lambda image: drawer_open(image, False))
+        act("mousemove", "--window", window.id, needs_x + 13, zoom_y, "click", 1)
         act("windowsize", "--sync", window.id, width, window.height)
         window.width = width
+        returned = board_view("find-05f-narrow-back-has-its-own-slot")
+        require(identical(fitted.crop(canvas), returned.crop(canvas)), "narrow Back did not restore the fitted canvas")
         act("mousemove", "--window", window.id, window.width - 50, zoom_y, "click", 1)
-        shot("find-05d-zoom-limit-restored", lambda image: zoom_state(image, False))
+        shot("find-05g-zoom-limit-restored", lambda image: zoom_state(image, False))
+        press("ctrl+bracketright")
+        board_view("find-05h-forward-to-the-far-note-again", selected=(300, 200))
         # Enter, pressed again, inspects the selection; Esc closes the inspector and keeps the selection.
         press("Return")
         inspecting("find-06-enter-inspects-the-far-note")

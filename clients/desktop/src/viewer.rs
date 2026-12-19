@@ -4362,31 +4362,28 @@ impl Render for Viewer {
                 .child(status.flex_1().min_w_0())
                 .children(self.connection.enabled.then(|| self.host_pill(cx)));
         }
-        // With no open asks and the drawer closed, the footer stays as it was.
-        if asks > 0 || self.drawer {
-            status = div().flex().gap_3().when(compact_footer, |row| row.gap_1()).child(
-                status.flex_1().min_w_0().when(compact_footer, |status| status.overflow_hidden())
-            ).child(
-                div()
-                    .flex_none()
-                    .text_size(px(13.))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(rgb(ACCENT))
-                    .cursor_pointer()
-                    .child(if compact_footer { format!("{asks} · H") } else { format!("Needs you ({asks})   ·   H") })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|viewer, event: &gpui::MouseDownEvent, _, cx| {
-                            // A double click is one press: its second does not undo the first.
-                            if event.click_count > 1 {
-                                return;
-                            }
+        let needs = (asks > 0 || self.drawer).then(|| {
+            div()
+                .flex_none()
+                .text_size(px(13.))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(rgb(ACCENT))
+                .cursor_pointer()
+                .child(if compact_footer {
+                    format!("{asks} · H")
+                } else {
+                    format!("Needs you ({asks})   ·   H")
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|viewer, event: &gpui::MouseDownEvent, _, cx| {
+                        if event.click_count == 1 {
                             viewer.set_drawer(!viewer.drawer);
                             cx.notify();
-                        }),
-                    ),
-            );
-        }
+                        }
+                    }),
+                )
+        });
         let root = div()
             .size_full()
             .relative()
@@ -4529,7 +4526,8 @@ impl Render for Viewer {
                     .child(
                         div().flex().items_center().gap_3()
                             .when(compact_footer, |row| row.gap_1())
-                            .child(status.flex_1().min_w_0())
+                            .child(status.flex_1().min_w_0().when(compact_footer, |label| label.overflow_hidden()))
+                            .children(needs)
                             .children(
                                 [nav_history::Step::Back, nav_history::Step::Forward]
                                     .into_iter()
@@ -4566,7 +4564,7 @@ impl Render for Viewer {
                                 div().flex_none().px_1().rounded(px(4.)).text_size(px(11.))
                                     .text_color(rgb(if self.expanded_zoom() { ACCENT } else { MUTED }))
                                     .hover(|label| label.bg(rgb(HIGHLIGHT)))
-                                    .cursor_pointer().child("Zoom >100%")
+                                    .cursor_pointer().child(if compact_footer { ">100%" } else { "Zoom >100%" })
                                     .on_mouse_down(MouseButton::Left, cx.listener(|viewer, event: &MouseDownEvent, window, cx| {
                                         cx.stop_propagation();
                                         if event.click_count == 1 {
