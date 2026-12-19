@@ -54,6 +54,8 @@ COLORS = {
     "panel": (0x10, 0x10, 0x10),
     "focus": (0x2e, 0x2e, 0x2e),
     "ring": (0x8a, 0x8a, 0x8a),
+    "diff_added": (0x18, 0x34, 0x27),
+    "diff_removed": (0x38, 0x23, 0x26),
 }
 
 
@@ -6483,33 +6485,27 @@ def switcher_state(window, image):
                 active_ink=lit)
 
 
-def board_pill(window, image):
-    """The bounds of the footer's board pill: the raised chip, lit while the pointer is on it, that starts the footer's
-    first line. Each of its rows is a run of its color from its rounded left end, cut short only by its title."""
-    def chip(x, y):
-        rgb = image.getpixel((x, y))
-        return match(rgb, "header") or match(rgb, "focus")
-
-    rows = []
-    for y in range(window.canvas_height + 1, window.canvas_height + 28):
-        start = next((x for x in range(8, 24) if chip(x, y)), None)
-        if start is None:
-            continue
-        end = start
-        while end < window.width and chip(end, y):
-            end += 1
-        if end - start >= 6:
-            rows.append((y, start, end))
-    require(rows, "the footer shows no board pill")
-    bounds = [min(start for _, start, _ in rows), rows[0][0], max(end for _, _, end in rows), rows[-1][0] + 1]
-    require(abs(bounds[0] - 12) <= 2 and bounds[3] - bounds[1] >= 12 and bounds[2] - bounds[0] >= 24,
-            f"the board pill is at {bounds}")
-    return bounds
+def tab_chips(window, image):
+    """Read the solid band above the tab labels, not anti-aliased pixels from status text."""
+    y = window.canvas_height + 10
+    pixels = [(x, image.getpixel((x, y))) for x in range(8, window.width // 2)]
+    for color, points in groupby(pixels, key=lambda pixel: pixel[1]):
+        points = list(points)
+        if len(points) >= 20 and color in (COLORS["focus"], COLORS["header"]):
+            yield color, points[0][0], points[-1][0] + 1
 
 
-def status_ink(window, image, pill):
-    """Count status ink just after the board pill, excluding the host selector on the right."""
-    pixels = image.crop((pill[2] + 4, window.canvas_height + 1, pill[2] + 134, pill[3])).getdata()
+def active_tab(window, image):
+    tab = next(((left, right) for color, left, right in tab_chips(window, image)
+                if color == COLORS["focus"]), None)
+    require(tab, "the footer shows no active tab")
+    left, right = tab
+    return [left, window.canvas_height + 6, right, window.canvas_height + 26]
+
+
+def status_ink(window, image):
+    """Count the empty-host status ink, after + and before the host label."""
+    pixels = image.crop((44, window.canvas_height + 1, 175, window.canvas_height + 24)).getdata()
     return sum(min(rgb) >= 0xc0 for rgb in pixels), sum(min(rgb) >= 0x80 for rgb in pixels)
 
 
@@ -6638,9 +6634,10 @@ def prove_switcher(box, viewer, easld, receipt, save):
             act(*args)
             lists += 1
 
-        def pill_click():
-            pill = board_pill(window, window.capture())
-            open_by("mousemove", "--window", window.id, pill[0] + 12, (pill[1] + pill[3]) // 2, "click", 1)
+        def plus_click():
+            park()
+            right = max(right for _, _, right in tab_chips(window, window.capture()))
+            open_by("mousemove", "--window", window.id, right + 15, window.canvas_height + 16, "click", 1)
 
         def row_click(state, row, repeat=1):
             top, bottom = state["rows"][row]
@@ -6659,17 +6656,15 @@ def prove_switcher(box, viewer, easld, receipt, save):
                 require(match(rgb, "body"), f"expected the neutral notice of an empty host, got {rgb}")
                 heading, detail = bright_pixels(image, (39, 40, 600, 62)), bright_pixels(image, (39, 62, 600, 116))
                 require(heading >= 12 and detail >= 12, f"the empty host's notice says nothing: {heading}, {detail}")
-                pill = board_pill(window, image)
                 # Muted, where the status says Opening… in ink while the viewer looks for a board.
-                bright, muted = status_ink(window, image, pill)
+                bright, muted = status_ink(window, image)
                 require(bright == 0 and muted >= 10, f"the status does not say, muted, that no board is open: "
                                                      f"{bright} bright and {muted} muted pixels")
                 status_line = image.crop((8, window.canvas_height, window.width - 8, window.canvas_height + 23))
                 require(not any(match(rgb, "stale") for rgb in status_line.getdata()), "stale status ink in the footer")
                 if notice is not None:
                     require(identical(image.crop(NOTICE), notice.crop(NOTICE)), "the empty host's notice changed")
-                return dict(notice_rgb=rgb, heading_ink=heading, detail_ink=detail, status_ink=[bright, muted],
-                            pill=pill)
+                return dict(notice_rgb=rgb, heading_ink=heading, detail_ink=detail, status_ink=[bright, muted])
             return check
 
         def switcher(name, rows=None, focused=None, active=None):
@@ -6692,7 +6687,7 @@ def prove_switcher(box, viewer, easld, receipt, save):
 
         def view(name, board, camera):
             """Capture until the window shows the host's latest snapshot of `board`, which the viewer loaded, under
-            `camera`, with nothing selected and the switcher closed; return its board pill."""
+            `camera`, with nothing selected and the switcher closed; return the active tab."""
             snapshot = snapshots[board]
             layout = PerfBoard(snapshot["objects"])
 
@@ -6704,12 +6699,12 @@ def prove_switcher(box, viewer, easld, receipt, save):
                 require(not scrimmed(window, image), "the switcher is open")
                 require(canvas_outline(image, window.width, window.canvas_height) is None, "an object is selected")
                 return image, dict(board=box.normalize(board), revision=snapshot["revision"], camera=camera,
-                                   pill=board_pill(window, image), **footer(window, image))
+                                   tab=active_tab(window, image), **footer(window, image))
 
             image, observations = until(name, proc, probe)
             receipt["frames"][name] = dict(first_verified_capture_ms=elapsed(started), **observations)
             image.save(box.out / f"{name}.png")
-            return image.crop(observations["pill"])
+            return image.crop(observations["tab"])
 
         # An empty host: a neutral notice, and nothing read but the list of its boards.
         first = frame(window, receipt, "switcher-01-empty-host", empty(), started)
@@ -6836,10 +6831,9 @@ def prove_switcher(box, viewer, easld, receipt, save):
         view("switcher-22-click-outside-dismisses", alpha, a_camera)
         require(len(requests("board.get")) == reads, "the switcher read a board without switching")
 
-        # The footer's pill opens the switcher, and a double click on beta's row switches once: its second press, on
-        # the canvas, selects nothing. Beta's first view is fitted.
-        pill_click()
-        row_click(switcher("switcher-23-the-pill-opens-it", rows=2, focused=a, active=a), b, repeat=2)
+        # + opens the picker; the second press of a double click must not select a canvas object.
+        plus_click()
+        row_click(switcher("switcher-23-plus-opens-it", rows=2, focused=a, active=a), b, repeat=2)
         layout_b = PerfBoard(snapshots[beta]["objects"])
         b_fit = layout_b.fit(window)
         pill_beta = view("switcher-24-double-click-opens-beta-fitted", beta, b_fit)
@@ -6875,8 +6869,8 @@ def prove_switcher(box, viewer, easld, receipt, save):
         press("Return")
         require(identical(view("switcher-30-alpha-keeps-its-camera", alpha, a_camera), pill_alpha),
                 "alpha's pill changed")
-        pill_click()
-        row_click(switcher("switcher-31-the-pill-on-alpha", rows=2, focused=a, active=a), b)
+        plus_click()
+        row_click(switcher("switcher-31-plus-on-alpha", rows=2, focused=a, active=a), b)
         require(identical(view("switcher-32-beta-keeps-its-camera", beta, b_camera), pill_beta), "beta's pill changed")
 
         # More boards open, and the list scrolls: whichever row Down moves the cursor to is in view.
@@ -6915,8 +6909,7 @@ def prove_switcher(box, viewer, easld, receipt, save):
         view("switcher-34-a-long-list-dismissed", beta, b_camera)
 
         # The ask obj_ship is at one revision on both boards. Its draft keeps B and Ctrl+Shift+O, and its note types
-        # the B, but a click on the pill still opens the switcher. Beta's ask shows no draft, nor does alpha's once the
-        # viewer comes back, and Return, which would send one, selects the ask.
+        # the B, but + still opens the picker. Beta must not inherit alpha's draft.
         def sent():
             return [payload for _, payload in requests()]
 
@@ -6957,9 +6950,9 @@ def prove_switcher(box, viewer, easld, receipt, save):
         draft_key("04b-the-note-types-b", "b", typing=True, written=True)
         draft_key("04c-open-board-chord-stays-with-the-note", "ctrl+shift+o", typing=True, written=True)
         draft_idle("typing_idle_after", baseline)
-        pill_click()
+        plus_click()
         typed("beta")
-        switcher("switcher-38-the-pill-opens-it-from-the-draft", rows=1, focused=0)
+        switcher("switcher-38-plus-opens-it-from-the-draft", rows=1, focused=0)
         press("Return")
         view("switcher-39-beta-again", beta, b_camera)
         clean = Answering(receipt, "switcher-40-beta-same-ask", window, proc, endpoint, beta, sent)
@@ -6997,12 +6990,11 @@ def prove_switcher(box, viewer, easld, receipt, save):
         resume()
         owns(filter_paste, owner, "alpha")
         view("switcher-42-alpha-last", alpha, a_camera)
-        dropped = Answering(receipt, "switcher-43-alpha-draft-dropped", window, proc, endpoint, alpha, sent)
-        dropped.keys("h")
-        dropped.look("01-drawer", 1, typing=False, written=False)
-        dropped.look("02-the-draft-left-with-alpha", 1, picked=-1, typing=False, written=False)
-        dropped.keys("Return")
-        dropped.settled(0)
+        restored = Answering(receipt, "switcher-43-alpha-draft-restored", window, proc, endpoint, alpha, sent)
+        restored.keys("h")
+        restored.offsets = composer.offsets
+        restored.look("01-the-draft-returned-with-alpha", 1, typing=False, written=True, picked=0, review=True)
+        restored.settled(0)
         # As the review found it: the switcher opened while the host had not yet answered its board.list, a paste of
         # `beta` that lands before the list does, and Return, which the switcher took while it listed no rows, so that
         # the viewer never read beta. Return waits for the list, then switches to beta, which the pasted filter
@@ -14292,7 +14284,7 @@ CHANGES_BODY_TOP = TILE_HEADER + 1 + 4 + 16
 CHANGES_LINES = 400
 # Each tenth line is replaced by the line 512 later, so a row's number says whether it was removed or added.
 CHANGES_EDITED = 512
-CHANGES_BG = {"file": "header", "added": "focus", "removed": "panel"}
+CHANGES_BG = {"file": "header", "added": "diff_added", "removed": "diff_removed"}
 
 
 def changes_source(edited=(), first=False):
@@ -14342,7 +14334,7 @@ def changes_tile_pixels(image, rect, expected):
     for index in range(count):
         row_top = top + index * 16
         rgb = image.getpixel((x + w - 12, row_top + 8))
-        bg = next((name for name in ("body", "header", "focus", "panel") if match(rgb, name)), None)
+        bg = next((name for name in ("body", *CHANGES_BG.values()) if match(rgb, name)), None)
         require(bg is not None, f"changes row {index} has an unexpected background {rgb}")
         mask = image.crop((x + 18, row_top, x + w - 14, row_top + 16)).getchannel("R").point(CODE_INK)
         groups = ink_bands(mask.getprojection()[0], gap=12)
@@ -14632,6 +14624,30 @@ def prove_changes_tiles(box, viewer, easld, receipt, save):
                       lambda image: changes_tile_pixels(image, shown, revised), started)
                 wanted["offscreen"] = 1
                 checkpoint("visible_reads")
+
+                # Open from a later window whose file header is no longer in the reply.
+                sx, sy, sw, sh = shown
+                target = sx + sw // 2, sy + CHANGES_BODY_TOP + ((sh - CHANGES_BODY_TOP - 1) // 16 - 1) * 16 + 8
+                window.xdo(*move, *target, "click", "--repeat", len(revised) // step + 2, "--delay", 2, 5)
+                def scrolled_to_click():
+                    result = changes_tile_pixels(window.capture(), shown, revised)
+                    require(result["last_row"] == len(revised) - 1, f"not at the last addition: {result}")
+                until("last addition is visible", proc, scrolled_to_click)
+                window.xdo(*move, *target, "click", 1)
+
+                def opened_code():
+                    objects = rpc(endpoint, "board.get", board=board)["objects"]
+                    code = [tile for tile in objects if tile["type"] == "code"]
+                    require(len(code) == 1, f"diff row did not open a Code tile: {code}")
+                    props = code[0]["props"]
+                    require(props["path"] == os.path.realpath(root / "diffed.txt")
+                            and props["range"] == {"start": CHANGES_LINES, "end": CHANGES_LINES},
+                            f"wrong diff row destination: {props}")
+                    return code[0]["id"]
+
+                code_id = until("clicking the last addition opens its Code tile", proc, opened_code)
+                detail["opened_line"] = CHANGES_LINES
+                rpc(endpoint, "object.delete", board=board, id=code_id)
                 detail["peak_rss_kib"] = peak_rss_kib(proc.pid)
                 window.quit()
             save()

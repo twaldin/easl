@@ -60,6 +60,21 @@ export type ChangesPreview = {
   truncated: boolean;
   /** At least one returned line was shortened. */
   truncatedLine?: boolean;
+  /** Absolute host path of the worktree, when row targets are available. */
+  worktree?: string;
+  /** Nonoverlapping file spans in returned row order; absent on older hosts. */
+  targets?: ChangesFileTargets[];
+};
+
+export type ChangesFileTargets = {
+  /** Repository-relative path on the new side, or the old path for a deleted file. */
+  path: string;
+  /** Zero-based index into the returned lines, not into the full diff. */
+  firstRow: number;
+  /** One-based new-side line numbers, zero for non-text rows. Removed rows use the nearest new-side line. */
+  lineNumbers: number[];
+  /** There is no current regular file to open. */
+  missing: boolean;
 };
 
 /** A remote window's in-memory identity, retained across reconnects and scoped to that window's edits and composer returns. */

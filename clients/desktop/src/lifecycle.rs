@@ -3,7 +3,7 @@ use super::shortcuts_config;
 use crate::clipboard;
 use crate::palette::{ERROR, MUTED};
 use crate::text_input::{Composition, TextInput};
-use easl_desktop::{BoardTarget, TransportError};
+use easl_desktop::TransportError;
 use gpui::{
     Context, Div, Keystroke, MouseButton, MouseDownEvent, PathPromptOptions, ScrollHandle, Window,
     div, prelude::*, px, rgb,
@@ -429,11 +429,7 @@ impl Viewer {
             let _ = this.update_in(cx, |viewer, window, cx| {
                 viewer.lifecycle.0.pop_front();
                 match closed {
-                    Ok(()) => {
-                        viewer.leave_current_board();
-                        viewer.target = BoardTarget::Discover;
-                        viewer.connect(window, cx);
-                    }
+                    Ok(()) => viewer.board_was_closed(window, cx),
                     Err(err) => viewer.board_error("Could not close board", problem(err)),
                 }
                 cx.notify();

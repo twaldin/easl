@@ -1,12 +1,18 @@
 use super::code_tiles::{Layout, PreviewTiles, ROW, Read, ResultCode, Source, preview_rows};
 use super::{MONO, Viewer, pixels};
-use crate::palette::{HAIRLINE, HIGHLIGHT, INK, MUTED, OUTLINE, PANEL, RAISED};
+use crate::palette::{HAIRLINE, INK, MUTED, OUTLINE, RAISED};
 use easl_desktop::{BoardObject, ChangesRequest, CodePreview, Kind, Link, changes_preview};
-use gpui::{Div, SharedString, div, prelude::*, px, rgb};
+use gpui::{
+    ClickEvent, Context, Div, MouseButton, MouseDownEvent, SharedString, div, prelude::*, px, rgb,
+};
 use smol::channel::Sender;
 
 /// The diff's one-column marker, set apart from its text.
 const MARKER: f32 = 16.;
+const ADDED_SURFACE: u32 = 0x183427;
+const ADDED_MARK: u32 = 0x7bd89c;
+const REMOVED_SURFACE: u32 = 0x382326;
+const REMOVED_MARK: u32 = 0xe88e91;
 
 pub(super) struct ChangesSource;
 
@@ -40,8 +46,14 @@ impl Source for ChangesSource {
         changes_preview(&link, request, cancel.closed()).await
     }
 
-    fn paint(object: &BoardObject, layout: Layout, window: &CodePreview, offset: f64) -> Div {
-        paint(object, layout, window, offset)
+    fn paint(
+        object: &BoardObject,
+        layout: Layout,
+        window: &CodePreview,
+        offset: f64,
+        cx: Option<&Context<Viewer>>,
+    ) -> Div {
+        paint(object, layout, window, offset, cx)
     }
 }
 
@@ -58,11 +70,11 @@ enum Line {
     Removed,
 }
 
-fn kind(text: &str) -> Line {
+fn kind(text: &str, in_hunk: bool) -> Line {
     const HEADERS: [&str; 6] = ["--- a/", "+++ b/", "--- \"a/", "+++ \"b/", "--- /dev/null", "+++ /dev/null"];
     if text.starts_with("diff --git ") || text.starts_with("diff --cc ") {
         Line::File
-    } else if HEADERS.iter().any(|header| text.starts_with(header)) {
+    } else if !in_hunk && HEADERS.iter().any(|header| text.starts_with(header)) {
         Line::Meta
     } else if text.starts_with("@@") {
         Line::Hunk
@@ -89,13 +101,13 @@ fn file_name(text: &str) -> String {
     }
 }
 
-fn row(text: &SharedString) -> Div {
+fn row(text: &SharedString, in_hunk: bool) -> Div {
     let row = div().relative().h(pixels(ROW)).flex();
     let line = |text: SharedString| div().flex_1().min_w_0().pr_2().truncate().child(text);
-    let marked = |marker: &'static str| {
-        div().w(px(MARKER)).flex_none().flex().justify_center().child(marker)
+    let marked = |marker: &'static str, color| {
+        div().w(px(MARKER)).flex_none().flex().justify_center().text_color(rgb(color)).child(marker)
     };
-    match kind(text) {
+    match kind(text, in_hunk) {
         Line::File => row
             .bg(rgb(RAISED))
             .px_2()
@@ -113,20 +125,26 @@ fn row(text: &SharedString) -> Div {
             .child(div().w(px(MARKER)).flex_none())
             .child(line(text[1..].to_owned().into())),
         Line::Added => row
-            .bg(rgb(HIGHLIGHT))
+            .bg(rgb(ADDED_SURFACE))
             .text_color(rgb(INK))
-            .child(div().absolute().left_0().w(px(2.)).h(pixels(ROW)).bg(rgb(OUTLINE)))
-            .child(marked("+"))
+            .child(div().absolute().left_0().w(px(2.)).h(pixels(ROW)).bg(rgb(ADDED_MARK)))
+            .child(marked("+", ADDED_MARK))
             .child(line(text[1..].to_owned().into())),
         Line::Removed => row
-            .bg(rgb(PANEL))
-            .text_color(rgb(MUTED))
-            .child(marked("-"))
+            .bg(rgb(REMOVED_SURFACE))
+            .text_color(rgb(INK))
+            .child(marked("-", REMOVED_MARK))
             .child(line(text[1..].to_owned().into())),
     }
 }
 
-fn paint(object: &BoardObject, layout: Layout, window: &CodePreview, offset: f64) -> Div {
+fn paint(
+    object: &BoardObject,
+    layout: Layout,
+    window: &CodePreview,
+    offset: f64,
+    cx: Option<&Context<Viewer>>,
+) -> Div {
     let mut diff = div()
         .pt(px(4.))
         .font_family(MONO)
@@ -147,6 +165,9 @@ fn paint(object: &BoardObject, layout: Layout, window: &CodePreview, offset: f64
     }
     let first = offset.floor() as usize + 1;
     let total = preview_rows(window);
+    let interaction = cx.zip(window.changes.as_ref()).map(|(cx, nav)| {
+        (cx, nav, SharedString::from(object.id.clone()))
+    });
     let mut rows = div().relative().h(pixels(layout.rows.h)).overflow_hidden().child(
         div()
             .absolute()
@@ -161,10 +182,53 @@ fn paint(object: &BoardObject, layout: Layout, window: &CodePreview, offset: f64
                                 .px_2()
                                 .truncate()
                                 .text_color(rgb(MUTED))
-                                .child("Diff cut at preview limit"),
+                                .child("Diff cut at preview limit")
+                                .into_any_element(),
                         );
                     }
-                    Some(row(window.lines.get(line.checked_sub(window.start)?)?))
+                    let index = line.checked_sub(window.start)?;
+                    let target = window.changes.as_ref().and_then(|nav| nav.target(index));
+                    let item = row(window.lines.get(index)?, target.is_some());
+                    let Some((cx, nav, source)) = interaction.as_ref().filter(|_| target.is_some()) else {
+                        return Some(item.into_any_element());
+                    };
+                    let nav = (*nav).clone();
+                    let source = source.clone();
+                    Some(
+                        item.id((source.clone(), line))
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, cx.listener({
+                                let source = source.clone();
+                                move |viewer, event: &MouseDownEvent, window, cx| {
+                                    if !event.modifiers.shift
+                                        && viewer.content_hit(&source, event.position, window)
+                                    {
+                                        cx.stop_propagation();
+                                    }
+                                }
+                            }))
+                            .on_click(cx.listener(move |viewer, event: &ClickEvent, window, cx| {
+                                if let ClickEvent::Mouse(event) = event
+                                    && event.down.click_count == 1
+                                    && !event.down.modifiers.shift
+                                    && viewer.content_hit(&source, event.down.position, window)
+                                    && viewer.content_hit(&source, event.up.position, window)
+                                    && let Some((path, line)) = nav.target(index)
+                                {
+                                    cx.stop_propagation();
+                                    if let Some(line) = line {
+                                        viewer.open_code_at(path, line, Some(nav.worktree()), window, cx);
+                                    } else {
+                                        viewer.link_notice = Some((
+                                            source.to_string(),
+                                            "This file has no working-tree version to open.",
+                                        ));
+                                        cx.notify();
+                                    }
+                                }
+                            }))
+                            .into_any_element(),
+                    )
                 }),
             ),
     );
@@ -226,6 +290,7 @@ mod tests {
             highlight: None,
             binary: false,
             truncated: false,
+            changes: None,
         }
     }
 
@@ -328,8 +393,10 @@ mod tests {
             ("new file mode 100644", Line::Meta),
         ];
         for (text, expected) in kinds {
-            assert_eq!(kind(text), expected, "{text:?}");
+            assert_eq!(kind(text, false), expected, "{text:?}");
         }
+        assert_eq!(kind("--- a/source", true), Line::Removed);
+        assert_eq!(kind("+++ /dev/null", true), Line::Added);
     }
 
     #[test]
@@ -349,15 +416,17 @@ mod tests {
     }
 
     #[test]
-    fn diff_rows_use_untinted_surfaces_with_readable_ink() {
-        for (ink, surface) in [(INK, TILE), (INK, HIGHLIGHT), (MUTED, PANEL), (INK, RAISED), (MUTED, TILE)] {
-            assert!(contrast(ink, surface) >= 4.5, "#{ink:06x} on #{surface:06x}");
+    fn diff_colors_keep_text_and_markers_readable() {
+        for (ink, surface) in [
+            (INK, TILE),
+            (INK, RAISED),
+            (MUTED, TILE),
+            (INK, ADDED_SURFACE),
+            (ADDED_MARK, ADDED_SURFACE),
+            (INK, REMOVED_SURFACE),
+            (REMOVED_MARK, REMOVED_SURFACE),
+        ] {
+            assert!(contrast(ink, surface) >= 4.5, "{ink:06x} on #{surface:06x}");
         }
-        for surface in [HIGHLIGHT, PANEL, RAISED] {
-            let [r, g, b] = [(surface >> 16) & 0xff, (surface >> 8) & 0xff, surface & 0xff];
-            assert!(r == g && g == b, "#{surface:06x} is tinted");
-        }
-        // The added-row bar stands out from the row it marks.
-        assert!(contrast(OUTLINE, HIGHLIGHT) >= 2.);
     }
 }

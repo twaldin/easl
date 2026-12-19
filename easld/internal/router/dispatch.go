@@ -99,7 +99,7 @@ func (r *Router) dispatch(rid any, method string, p map[string]any, from Conn) (
 	case "changes.preview":
 		return r.changesPreview(p)
 	case "object.create":
-		return r.create(p, from)
+		return r.create(p, from, "")
 	case "object.update":
 		return r.update(p)
 	case "object.delete":

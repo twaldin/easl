@@ -230,7 +230,7 @@ fn browser_space_drag_and_typing_keep_their_key_down_owner() {
             assert!(!viewer.space_down && first.is_empty() && second.is_empty());
 
             for (at, expected, old, events) in [(start, 1, &second, &first), (point(px(460.), px(100.)), 2, &first, &second)] {
-                viewer.press_board(&press(MouseButton::Left, at), xy(at), cx);
+                viewer.press_board(&press(MouseButton::Left, at), xy(at), window, cx);
                 assert_eq!(next_event(events)["action"], "down");
                 assert_eq!(next_event(events), json!({"kind":"focus", "on":true}));
                 viewer.release_drag(&MouseUpEvent { button: MouseButton::Left, position: at, modifiers, click_count: 1 }, window, cx);

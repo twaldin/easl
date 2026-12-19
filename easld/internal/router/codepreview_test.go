@@ -171,6 +171,57 @@ func TestCodePreviewRefusesUnauthorizedPathsAndMalformedRequests(t *testing.T) {
 	}
 }
 
+func TestCreateRangedCodeRefusesUnscopedNonRegularAndOversizeSources(t *testing.T) {
+	f := newFixture(t)
+	root := f.board.Root()
+	outside := filepath.Join(filepath.Dir(root), "outside.go")
+	codeFile(t, filepath.Dir(root), "outside.go", "private\n")
+	codeFile(t, root, "inside.go", "visible\n")
+	if err := os.Symlink(outside, filepath.Join(root, "escape.go")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("inside.go", filepath.Join(root, "alias.go")); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Mkfifo(filepath.Join(root, "fifo.go"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(root, "directory"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	codeFile(t, root, "large.go", "visible\n"+strings.Repeat("x", 1<<20))
+
+	for _, tc := range []struct{ path, code string }{
+		{outside, "refused"}, {"../outside.go", "refused"}, {"escape.go", "refused"},
+		{"alias.go", "refused"}, {"fifo.go", "refused"}, {"directory", "refused"},
+		{"large.go", "unreadable"},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			props := map[string]any{"path": tc.path, "range": map[string]any{"start": 1.0, "end": 1.0}}
+			p := map[string]any{"type": "code", "props": props}
+			if code, message := errorOf(f.call("object.create", p)); code != tc.code {
+				t.Errorf("create: %s %s, want %s", code, message, tc.code)
+			}
+			p["size"] = "fit"
+			if got := f.call("object.create", p); got["ok"] != false {
+				t.Errorf("fit bypassed the source boundary: %v", got)
+			}
+			if len(f.board.Objects()) != 0 {
+				t.Fatal("refused create changed the board")
+			}
+			status, ok := measure.CodeRangeStatus(props, root)
+			if !ok || status["state"] != "stale" || status["range"] != nil {
+				t.Errorf("write-path range status used refused source: %v", status)
+			}
+		})
+	}
+	id := codeTile(f, map[string]any{"path": "inside.go", "range": map[string]any{"start": 1.0, "end": 1.0}})
+	got := f.result("object.get", map[string]any{"id": id})
+	if status := asMap(got["rangeStatus"]); status["state"] != "live" {
+		t.Fatalf("allowed source did not resolve its range: %v", got)
+	}
+}
+
 func TestCodePreviewCapsAndDecodesSource(t *testing.T) {
 	f := newFixture(t)
 	root := f.board.Root()

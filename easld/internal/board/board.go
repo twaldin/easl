@@ -857,6 +857,14 @@ type Expiry struct {
 // write, a group around members that reach past the float range has no frame a board file
 // holds: its create is refused before anything is written.
 func (b *Board) Create(typ model.ObjectType, props map[string]any, frame *model.Frame, parent, caller string, expiry ...Expiry) (model.Object, error) {
+	return b.CreateWithID("", typ, props, frame, parent, caller, expiry...)
+}
+
+// CreateWithID lets a batch resolve references to a create before applying its ops.
+func (b *Board) CreateWithID(id string, typ model.ObjectType, props map[string]any, frame *model.Frame, parent, caller string, expiry ...Expiry) (model.Object, error) {
+	if id == "" {
+		id = model.NewID("obj")
+	}
 	z := 0.0
 	first := true
 	for _, o := range b.objects {
@@ -878,7 +886,7 @@ func (b *Board) Create(typ model.ObjectType, props map[string]any, frame *model.
 		props = b.stampingWorktree(props)
 	}
 	now := b.now()
-	o := model.Object{ID: model.NewID("obj"), Type: typ, Z: z, Rev: 1, Parent: parent, CreatedBy: model.ActorFor(caller), CreatedAt: now, UpdatedAt: now, ContentUpdatedAt: now, ContentRev: 1, Props: props}
+	o := model.Object{ID: id, Type: typ, Z: z, Rev: 1, Parent: parent, CreatedBy: model.ActorFor(caller), CreatedAt: now, UpdatedAt: now, ContentUpdatedAt: now, ContentRev: 1, Props: props}
 	if len(expiry) > 0 && expiry[0].At != nil {
 		at := *expiry[0].At
 		o.Expires = &at

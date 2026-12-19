@@ -6,7 +6,7 @@ package api
 const SchemaVersion = 2
 
 // SchemaHash is the first 16 hex digits of the SHA-256 of the schema file this build was generated from (client.attach `schema`).
-const SchemaHash = "5ee46739ed742d73"
+const SchemaHash = "9aacf98f97d443c5"
 
 // Error codes of a failed response's `error.code`, with what each means.
 const (
@@ -373,6 +373,21 @@ type ChangesPreview struct {
 	Truncated bool `json:"truncated"`
 	// At least one returned line was shortened.
 	TruncatedLine *bool `json:"truncatedLine,omitempty"`
+	// Absolute host path of the worktree, when row targets are available.
+	Worktree *string `json:"worktree,omitempty"`
+	// Nonoverlapping file spans in returned row order; absent on older hosts.
+	Targets []ChangesFileTargets `json:"targets,omitempty"`
+}
+
+type ChangesFileTargets struct {
+	// Repository-relative path on the new side, or the old path for a deleted file.
+	Path string `json:"path"`
+	// Zero-based index into the returned lines, not into the full diff.
+	FirstRow int `json:"firstRow"`
+	// One-based new-side line numbers, zero for non-text rows. Removed rows use the nearest new-side line.
+	LineNumbers []int `json:"lineNumbers"`
+	// There is no current regular file to open.
+	Missing bool `json:"missing"`
 }
 
 // ViewerId: A remote window's in-memory identity, retained across reconnects and scoped to that window's edits and composer returns.

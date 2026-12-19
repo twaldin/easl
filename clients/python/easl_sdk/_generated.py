@@ -73,6 +73,14 @@ class ChangesPreview(TypedDict):
     lines: Required[list[str]]
     truncated: Required[bool]
     truncatedLine: NotRequired[bool]
+    worktree: NotRequired[str]
+    targets: NotRequired[list["ChangesFileTargets"]]
+
+class ChangesFileTargets(TypedDict):
+    path: Required[str]
+    firstRow: Required[int]
+    lineNumbers: Required[list[int]]
+    missing: Required[bool]
 
 ViewerId = str
 

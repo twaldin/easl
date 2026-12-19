@@ -1668,6 +1668,38 @@ fn discovery_follows_the_first_open_board_and_the_switcher_lists_on_the_same_con
 }
 
 #[test]
+fn closing_the_last_view_leaves_the_host_available_without_following_a_board() {
+    let (_dir, path, listener) = listen();
+    within_deadline(async {
+        let mut follower = Follower::new(Link::Socket(path));
+        let (mut peer, updates, host, _answers, worker) =
+            connect(&mut follower, &listener, BoardTarget::HostOnly).await;
+        peer.subscribe_host().await;
+        assert!(matches!(updates.recv().await.unwrap(), BoardUpdate::Selected(None)));
+        peer.event("board.opened", BOARD).await;
+        peer.event("object.updated", BOARD).await;
+        peer.expect_quiet().await;
+
+        let listed = smol::spawn({
+            let host = host.clone();
+            async move { host.list().await }
+        });
+        peer.list(listing()).await;
+        let board = listed.await.unwrap().remove(0);
+        let _answers = host.switch(board).unwrap();
+        assert!(matches!(
+            updates.recv().await.unwrap(),
+            BoardUpdate::Selected(Some(board)) if board.id == BOARD
+        ));
+        peer.expect_get().await;
+        peer.snapshot(BOARD, 4, false).await;
+        assert_eq!(next_scene(&updates).await.revision, 4);
+        drop(updates);
+        worker.await;
+    });
+}
+
+#[test]
 fn a_new_board_opens_on_the_existing_link_but_selection_is_explicit() {
     const ROOT: &str = "/scratch/New Board";
     let (_dir, path, listener) = listen();
@@ -3210,6 +3242,128 @@ with socket.socket(socket.AF_UNIX) as stream:
         assert!(status.success(), "git {args:?}");
     }
 
+    async fn create_ranged_code(
+        host: &Host,
+        updates: &Receiver<BoardUpdate>,
+        epoch: u64,
+        step: u64,
+        path: &str,
+        reference: Option<easl_desktop::CodeRef>,
+    ) -> Result<easl_desktop::EditOutcome, TransportError> {
+        use easl_desktop::{Edit, EditAction, Frame};
+        host.edit(Edit {
+            epoch,
+            viewer: "vw_ranged_code".into(),
+            step,
+            action: EditAction::CreateCode {
+                frame: Frame { x: 0., y: 0., w: 400., h: 250. },
+                path: path.into(),
+                line: 1,
+                reference,
+            },
+        }).unwrap();
+        loop {
+            match updates.recv().await.unwrap() {
+                BoardUpdate::Edited { epoch: actual, result } => {
+                    assert_eq!(actual, epoch);
+                    return result;
+                }
+                BoardUpdate::Sample(_) => continue,
+                other => panic!("expected a create verdict, got {other:?}"),
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn create_code_with_a_range_never_opens_refused_sources() {
+        use std::{ffi::CString, io::Read, os::fd::FromRawFd, os::unix::ffi::OsStrExt};
+        let daemon = Daemon::start();
+        let root = daemon.dir.0.join("board");
+        let outside = daemon.dir.0.join("outside.go");
+        fs::create_dir(&root).unwrap();
+        fs::write(&outside, "private\n").unwrap();
+        fs::write(root.join("inside.go"), "visible\n").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("escape.go")).unwrap();
+        std::os::unix::fs::symlink("inside.go", root.join("alias.go")).unwrap();
+        let fifo = CString::new(root.join("fifo.go").as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        File::create(root.join("large.go")).unwrap().set_len((1 << 20) + 1).unwrap();
+        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+        let mut opened = unsafe { File::from_raw_fd(fd) };
+        for path in [&outside, &root.join("inside.go"), &root.join("fifo.go"), &root.join("large.go")] {
+            let path = CString::new(path.as_os_str().as_bytes()).unwrap();
+            assert!(unsafe { libc::inotify_add_watch(fd, path.as_ptr(), libc::IN_OPEN) } >= 0,
+                "{}", std::io::Error::last_os_error());
+        }
+
+        within_deadline(async {
+            let board = daemon.rpc("board.open", json!({"root": root})).await;
+            let board = board["board"].as_str().unwrap();
+            let mut follower = Follower::new(Link::Socket(daemon.socket.clone()));
+            let (updates, host, _, worker) = follower.connect(BoardTarget::Explicit(board.into()));
+            let worker = smol::spawn(worker);
+            let scene = next_scene(&updates).await;
+            for (i, (path, expected)) in [
+                (outside.to_str().unwrap(), "refused"), ("../outside.go", "refused"),
+                ("escape.go", "refused"), ("alias.go", "refused"), ("fifo.go", "refused"),
+                ("large.go", "unreadable"),
+            ].into_iter().enumerate() {
+                let result = create_ranged_code(&host, &updates, scene.epoch, i as u64 + 1, path, None).await;
+                assert!(matches!(&result, Err(TransportError::Server { code, .. }) if code == expected),
+                    "{path}: {result:?}");
+                let events = opened.read(&mut [0u8; 256]);
+                assert!(matches!(&events, Err(err) if err.kind() == std::io::ErrorKind::WouldBlock),
+                    "{path}: unexpected source open: {events:?}");
+            }
+            let after = daemon.rpc("board.get", json!({"board": board})).await;
+            assert_eq!(after["objects"], json!([]));
+            drop(updates);
+            worker.await;
+        });
+    }
+
+    #[test]
+    fn create_code_opens_a_linked_worktree_or_ref_instead_of_the_board_copy() {
+        use easl_desktop::{CodeRef, EditOutcome};
+        let daemon = Daemon::start();
+        let root = daemon.dir.0.join("repo");
+        let worktree = daemon.dir.0.join("review");
+        fs::create_dir(&root).unwrap();
+        git(&root, &["init", "-q"]);
+        fs::write(root.join("a.go"), "object copy\n").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-qm", "object version"]);
+        git(&root, &["branch", "objects"]);
+        git(&root, &["worktree", "add", "-qb", "review", worktree.to_str().unwrap()]);
+        fs::write(root.join("a.go"), "board copy\n").unwrap();
+        fs::write(worktree.join("a.go"), "review copy\n").unwrap();
+        within_deadline(async {
+            let board = daemon.rpc("board.open", json!({"root": root})).await;
+            let board = board["board"].as_str().unwrap();
+            let mut follower = Follower::new(Link::Socket(daemon.socket.clone()));
+            let (updates, host, _, worker) = follower.connect(BoardTarget::Explicit(board.into()));
+            let worker = smol::spawn(worker);
+            let scene = next_scene(&updates).await;
+            let in_worktree = root.join("../review/a.go");
+            for (i, (path, reference, expected)) in [
+                (in_worktree.to_str().unwrap(), None, "review copy"),
+                ("a.go", Some(CodeRef { name: "review".into(), sha: None }), "review copy"),
+                ("a.go", Some(CodeRef { name: "objects".into(), sha: None }), "object copy"),
+            ].into_iter().enumerate() {
+                let result = create_ranged_code(&host, &updates, scene.epoch, i as u64 + 1, path, reference).await;
+                let EditOutcome::Created(id) = result.unwrap() else { panic!("expected a code tile") };
+                let view = daemon.rpc("code.preview", json!({
+                    "board": board, "opening": scene.opening, "id": id,
+                })).await;
+                assert_eq!(view["lines"], json!([expected]), "{path}");
+            }
+            drop(updates);
+            worker.await;
+        });
+    }
+
     fn changes(
         link: &Link,
         board: &str,
@@ -3296,6 +3450,11 @@ with socket.socket(socket.AF_UNIX) as stream:
                 let tail = changes(link, board, &opening, id, rev, Some(300)).await.unwrap();
                 assert_eq!((tail.start, tail.lines.len()), (300, 62));
                 assert_eq!(&*tail.lines[61], "+changed 400");
+                let nav = tail.changes.unwrap();
+                assert_eq!(nav.target(0), Some(("tracked.txt", Some(332))));
+                assert_eq!(nav.target(2), None, "hunk heading is not a source row");
+                assert_eq!(nav.target(6), Some(("tracked.txt", Some(340))), "removed row");
+                assert_eq!(nav.target(7), Some(("tracked.txt", Some(340))), "added row");
                 let past = changes(link, board, &opening, id, rev, Some(9_000)).await.unwrap();
                 assert_eq!((past.start, past.lines.len()), (361, 1));
             }
@@ -3402,8 +3561,8 @@ with socket.socket(socket.AF_UNIX) as stream:
                 peer.read().await;
                 let chunk = [b' '; 8192];
                 let stream = peer.0.get_mut();
-                // Past 200 rows of 512 scalars, each escaped as six bytes.
-                for _ in 0..(200 * 512 * 6 / 8192 + 4) {
+                // Exceed the escaped row and unshortened path budgets.
+                for _ in 0..((200 * 512 * 6 + 6 * (1 << 20)) / 8192 + 4) {
                     if stream.write_all(&chunk).await.is_err() {
                         break;
                     }

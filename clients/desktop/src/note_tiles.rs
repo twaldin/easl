@@ -54,7 +54,10 @@ struct Content {
 
 impl Content {
     fn new(markdown: &str, width: u16) -> Self {
-        let document = Document::new(markdown);
+        Self::from_document(Document::new(markdown), width)
+    }
+
+    fn from_document(document: Document, width: u16) -> Self {
         let rows = document.wrap(width);
         let diagrams = document.diagrams(width).map(|_| DiagramState::Source).collect();
         Self { document: Arc::new(document), width, rows, diagrams }
@@ -172,7 +175,13 @@ impl Entry {
     }
 
     fn prepare(&mut self, markdown: &str, layout: Layout) -> Option<Prepared<'_>> {
-        let content = self.content.get_or_insert_with(|| Content::new(markdown, layout.width));
+        let content = self.content.get_or_insert_with(|| {
+            if self.long {
+                Content::from_document(Document::excerpt(markdown), layout.width)
+            } else {
+                Content::new(markdown, layout.width)
+            }
+        });
         if content.width != layout.width {
             content.width = layout.width;
             content.diagrams.fill(DiagramState::Source);

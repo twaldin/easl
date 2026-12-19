@@ -93,6 +93,16 @@ pub struct BoardObject {
     pub image_path: Option<String>,
     #[cfg(feature = "viewer")]
     pub code_source: Option<u64>,
+    #[cfg(feature = "viewer")]
+    pub file_root: Option<String>,
+    #[cfg(feature = "viewer")]
+    pub note_ref: Option<crate::CodeRef>,
+    #[cfg(feature = "viewer")]
+    pub live_code_source: bool,
+    #[cfg(feature = "viewer")]
+    terminal_cwd: Option<String>,
+    #[cfg(feature = "viewer")]
+    terminal_lifecycle: Option<String>,
     /// What a tile shows under its header, cut to `BODY_LINES` lines of `BODY_COLUMNS` characters.
     /// `full_text` has all of it.
     body: Option<Box<Body>>,
@@ -139,6 +149,16 @@ struct Waiting {
 }
 
 impl BoardObject {
+    #[cfg(feature = "viewer")]
+    pub fn terminal_cwd(&self) -> Option<&str> {
+        self.terminal_cwd.as_deref()
+    }
+
+    #[cfg(feature = "viewer")]
+    pub fn terminal_lifecycle(&self) -> Option<&str> {
+        self.terminal_lifecycle.as_deref()
+    }
+
     pub fn title(&self) -> &str {
         self.title.as_deref().unwrap_or_else(|| self.kind.as_str())
     }
@@ -355,6 +375,28 @@ impl<'de> Deserialize<'de> for BoardObject {
         #[cfg(feature = "viewer")]
         let code_source = (kind == Kind::Code).then(|| props.code_source()).flatten();
         #[cfg(feature = "viewer")]
+        let file_root = matches!(kind, Kind::Code | Kind::Changes | Kind::Note)
+            .then(|| text(props.root)).flatten();
+        #[cfg(feature = "viewer")]
+        let note_ref = (kind == Kind::Note).then(|| {
+            text(props.git_ref).filter(|name| !name.is_empty()).map(|name| crate::CodeRef {
+                name,
+                sha: text(props.ref_sha),
+            })
+        }).flatten();
+        #[cfg(feature = "viewer")]
+        let live_code_source = code_source.is_some()
+            && text(props.git_ref).is_none_or(|value| value.is_empty())
+            && text(props.pinned_commit).is_none_or(|value| value.is_empty());
+        #[cfg(feature = "viewer")]
+        let (terminal_cwd, terminal_lifecycle) = if kind == Kind::Terminal {
+            #[derive(Deserialize)]
+            struct Lifecycle { state: String }
+            (text(props.cwd), parse::<Lifecycle>(props.lifecycle).map(|value| value.state))
+        } else {
+            (None, None)
+        };
+        #[cfg(feature = "viewer")]
         let image_path = (kind == Kind::Image).then(|| text(props.path)).flatten();
         #[cfg(feature = "viewer")]
         let drawing_machine = (kind == Kind::Browser)
@@ -403,6 +445,16 @@ impl<'de> Deserialize<'de> for BoardObject {
             whole,
             #[cfg(feature = "viewer")]
             code_source,
+            #[cfg(feature = "viewer")]
+            file_root,
+            #[cfg(feature = "viewer")]
+            note_ref,
+            #[cfg(feature = "viewer")]
+            live_code_source,
+            #[cfg(feature = "viewer")]
+            terminal_cwd,
+            #[cfg(feature = "viewer")]
+            terminal_lifecycle,
             arrow,
             shape,
             rows,
@@ -472,6 +524,9 @@ struct Props<'a> {
     expires_at: Option<&'a RawValue>,
     #[serde(borrow)]
     cwd: Option<&'a RawValue>,
+    #[cfg(feature = "viewer")]
+    #[serde(borrow)]
+    lifecycle: Option<&'a RawValue>,
     #[serde(default, borrow, deserialize_with = "terminal_host_present")]
     host: Option<&'a RawValue>,
     #[serde(borrow)]

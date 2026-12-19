@@ -163,7 +163,9 @@ func codePreviewFailure(err error) error {
 		case "noSuchFile", "unknownCommit", "notAtCommit":
 			return fail(api.CodeNotFound, "code source not found")
 		case "refused":
-			return fail(api.CodeRefused, "code source outside the allowed paths or not a regular git entry")
+			return fail(api.CodeRefused, "code source outside the allowed paths or not a regular file")
+		case "tooLarge":
+			return fail(api.CodeUnreadable, "code source exceeds the 1 MiB range limit")
 		case "invalidRevision":
 			return invalid("invalid code source revision")
 		}

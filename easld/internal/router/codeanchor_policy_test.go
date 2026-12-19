@@ -27,8 +27,11 @@ func TestCodeAnchorsStayWithinBoardPolicyOnWrites(t *testing.T) {
 			if authored != nil {
 				props["anchor"] = authored
 			}
-			created := f.result("object.create", codeAnchorCreate(props))
-			id := idOf(created)
+			if code, message := errorOf(f.call("object.create", codeAnchorCreate(props))); code != "refused" {
+				t.Fatalf("create ranged Code for %q: %s %s", path, code, message)
+			}
+			id := codeTile(f, map[string]any{"path": path})
+			f.result("object.update", map[string]any{"id": id, "props": props})
 			assertCodeAnchorReplies(t, f, id, path, 1, authored)
 			f.result("object.update", map[string]any{"id": id, "props": map[string]any{"range": model.LineRange{Start: 2, End: 2}.JSON(), "anchor": authored}})
 			assertCodeAnchorReplies(t, f, id, path, 2, authored)
@@ -61,20 +64,23 @@ func TestCodeAnchorsStayWithinBoardPolicyOnUpsertAndBatch(t *testing.T) {
 	}
 	params := codeAnchorCreate(map[string]any{"path": outside, "range": model.LineRange{Start: 1, End: 1}.JSON()})
 	params["key"] = "code-policy"
-	id := idOf(f.result("object.upsert", params))
-	assertCodeAnchorReplies(t, f, id, outside, 1, nil)
+	if code, message := errorOf(f.call("object.upsert", params)); code != "refused" {
+		t.Fatalf("upsert ranged Code: %s %s", code, message)
+	}
 	params["props"] = map[string]any{"path": "inside.rs", "range": model.LineRange{Start: 1, End: 1}.JSON(), "anchor": nil}
-	f.result("object.upsert", params)
+	id := idOf(f.result("object.upsert", params))
 	assertCodeAnchorReplies(t, f, id, "inside.rs", 1, "inside anchor")
-	batch := f.result("object.batch", map[string]any{"ops": []any{
-		map[string]any{"method": "object.create", "params": codeAnchorCreate(map[string]any{"path": outside, "range": model.LineRange{Start: 1, End: 1}.JSON()})},
-		map[string]any{"method": "object.update", "params": map[string]any{"id": id, "props": map[string]any{"path": outside, "anchor": "authored value"}}},
-		map[string]any{"method": "object.create", "params": codeAnchorCreate(map[string]any{"path": "inside.rs", "range": model.LineRange{Start: 1, End: 1}.JSON()})},
-	}})
+	update := map[string]any{"method": "object.update", "params": map[string]any{"id": id, "props": map[string]any{"path": outside, "anchor": "authored value"}}}
+	denied := map[string]any{"method": "object.create", "params": codeAnchorCreate(map[string]any{"path": outside, "range": model.LineRange{Start: 1, End: 1}.JSON()})}
+	if code, message := errorOf(f.call("object.batch", map[string]any{"ops": []any{update, denied}})); code != "refused" {
+		t.Fatalf("batch create ranged Code: %s %s", code, message)
+	}
+	assertCodeAnchorReplies(t, f, id, "inside.rs", 1, "inside anchor")
+	allowed := map[string]any{"method": "object.create", "params": codeAnchorCreate(map[string]any{"path": "inside.rs", "range": model.LineRange{Start: 1, End: 1}.JSON()})}
+	batch := f.result("object.batch", map[string]any{"ops": []any{update, allowed}})
 	results := batch["results"].([]any)
-	assertCodeAnchorReplies(t, f, idOf(results[0].(map[string]any)), outside, 1, nil)
 	assertCodeAnchorReplies(t, f, id, outside, 1, "authored value")
-	assertCodeAnchorReplies(t, f, idOf(results[2].(map[string]any)), "inside.rs", 1, "inside anchor")
+	assertCodeAnchorReplies(t, f, idOf(results[1].(map[string]any)), "inside.rs", 1, "inside anchor")
 }
 
 func codeAnchorCreate(props map[string]any) map[string]any {

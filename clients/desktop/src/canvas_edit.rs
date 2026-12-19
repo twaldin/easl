@@ -687,6 +687,7 @@ enum PendingAction {
     Note(&'static str),
     Terminal,
     Browser,
+    Code,
     Drawing,
     Delete,
     Group,
@@ -717,6 +718,7 @@ pub(super) enum Finished {
     Terminal(String),
     Drawn(String),
     Browser(String),
+    Code(String),
     Ungrouped(Selection),
     /// The editor's write landed: the ID of the note it created, if it created one.
     Saved(Option<String>),
@@ -830,6 +832,7 @@ impl Edits {
                 ..
             } => PendingAction::Drawing,
             EditAction::CreateBrowser { .. } => PendingAction::Browser,
+            EditAction::CreateCode { .. } => PendingAction::Code,
             _ => PendingAction::Note(saved(&action)),
         };
         self.request(epoch, self.next, action, pending)
@@ -901,6 +904,11 @@ impl Edits {
                 self.landed(pending.step);
                 self.notice = Some("Browser created.".into());
                 return Finished::Browser(id);
+            }
+            (PendingAction::Code, Ok(EditOutcome::Created(id))) => {
+                self.landed(pending.step);
+                self.notice = Some("Code opened.".into());
+                return Finished::Code(id);
             }
             (PendingAction::Drawing, Ok(EditOutcome::Created(id))) => {
                 self.landed(pending.step);

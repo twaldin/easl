@@ -994,7 +994,22 @@ impl Answering {
     /// The host's verdict on `ask`'s answer, or why it went unsent. A recorded answer hands the
     /// keys back to the drawer. Returns whether the draft is still there to show it.
     pub fn settle(&mut self, ask: &str, outcome: Result<(), String>) -> bool {
-        let Some(draft) = self.drafts.get_mut(ask) else {
+        let sent = outcome.is_ok();
+        if !Self::settle_draft(&mut self.drafts, ask, outcome) {
+            return false;
+        }
+        if sent && self.composing(ask) {
+            self.hand(Keys::Browse);
+        }
+        true
+    }
+
+    pub(crate) fn settle_draft(
+        drafts: &mut HashMap<String, Draft>,
+        ask: &str,
+        outcome: Result<(), String>,
+    ) -> bool {
+        let Some(draft) = drafts.get_mut(ask) else {
             return false;
         };
         draft.task = None;
@@ -1002,9 +1017,6 @@ impl Answering {
             Ok(()) => Phase::Sent,
             Err(problem) => Phase::Failed(problem),
         };
-        if matches!(draft.phase, Phase::Sent) && self.composing(ask) {
-            self.hand(Keys::Browse);
-        }
         true
     }
 
@@ -1025,9 +1037,17 @@ impl Answering {
     /// The viewer leaves the board, and its drafts: the stretches of typing whose reads of the
     /// clipboard are to stop.
     pub fn leave_board(&mut self) -> Vec<u64> {
-        self.release();
-        self.drafts.clear();
+        drop(self.take_drafts());
         self.abandoned()
+    }
+
+    pub(crate) fn take_drafts(&mut self) -> HashMap<String, Draft> {
+        self.release();
+        std::mem::take(&mut self.drafts)
+    }
+
+    pub(crate) fn restore_drafts(&mut self, drafts: HashMap<String, Draft>) {
+        self.drafts = drafts;
     }
 
     /// Whether `stroke` repeats the key held down, as the platform says if `held`, or else as the
@@ -1224,6 +1244,25 @@ impl Answering {
         self.latched = false;
     }
 
+    fn waiting_draft(
+        drafts: &mut HashMap<String, Draft>,
+        target: PasteTarget,
+    ) -> Option<(&String, &mut Draft)> {
+        drafts
+            .iter_mut()
+            .find(|(_, draft)| draft.note.waiting.holds(target.id))
+    }
+
+    pub(crate) fn settle_parked_cut(
+        drafts: &mut HashMap<String, Draft>,
+        target: PasteTarget,
+        refused: Option<Pasted>,
+    ) {
+        if let Some((_, draft)) = Self::waiting_draft(drafts, target) {
+            draft.settle(target.id, refused, &mut []);
+        }
+    }
+
     /// The clipboard answered the paste `target` asked for, with `pasted`, or with nothing; or it
     /// did not take a Cut's text, `pasted`, or did. A paste's text replaces what it was asked for
     /// over in its note if the keys still type into that note in the same stretch of typing, once
@@ -1241,10 +1280,7 @@ impl Answering {
             _ => (false, None),
         };
         let composition = &mut self.composition;
-        let changed = self
-            .drafts
-            .iter_mut()
-            .find(|(_, draft)| draft.note.waiting.holds(target.id))
+        let changed = Self::waiting_draft(&mut self.drafts, target)
             .is_some_and(|(ask, draft)| {
                 // What waits for a paste into a note on its way shows nowhere.
                 let shown = target.cut || (typing && !draft.busy());
@@ -1945,6 +1981,34 @@ mod tests {
             answering.answer(&ask[0]).unwrap().note.as_deref(),
             Some("right board")
         );
+    }
+
+    #[test]
+    fn a_parked_answer_keeps_its_text_and_receives_its_own_send_verdict() {
+        let mut answering = Answering::default();
+        let first = [note_only()];
+        answering.install(&first, (1, 0));
+        answering.begin(&first[0]);
+        type_into(&mut answering, &first, "first board");
+        let pending = paste_target(press(&mut answering, &first, &["ctrl-v"]));
+        let mut parked = answering.take_drafts();
+        assert_eq!(answering.abandoned(), [pending.session()]);
+
+        let mut other = [note_only()];
+        other[0].board = "brd_other".into();
+        answering.install(&other, (2, 0));
+        answering.begin(&other[0]);
+        type_into(&mut answering, &other, "second board");
+        assert!(Answering::settle_draft(&mut parked, &first[0].id, Err("not sent".into())));
+        assert!(!answering.paste(pending, pasted("late paste")));
+        assert_eq!(answering.answer(&other[0]).unwrap().note.as_deref(), Some("second board"));
+
+        drop(answering.take_drafts());
+        answering.restore_drafts(parked);
+        answering.install(&first, (3, 0));
+        let draft = answering.draft(&first[0].id).unwrap();
+        assert_eq!(draft.note.input().text(), "first board");
+        assert!(matches!(&draft.phase, Phase::Failed(problem) if problem == "not sent"));
     }
 
     #[test]

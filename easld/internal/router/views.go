@@ -469,7 +469,7 @@ func (r *Router) measure(p map[string]any) (any, error) {
 	if w, ok := num(p, "width"); ok {
 		width = &w
 	}
-	w, h, approximate, err := r.measuredSize(typ, props, width, b, r.callerOf(p), nil)
+	w, h, approximate, err := r.measuredSize(typ, props, width, b, r.callerOf(p), nil, nil)
 	if err != nil {
 		return nil, err
 	}

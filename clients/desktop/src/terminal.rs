@@ -4,7 +4,7 @@ use crate::terminal_pty::{
 };
 #[cfg(target_os = "linux")]
 use easl_desktop::LinuxProcessGroup;
-use gpui::{Keystroke, Modifiers};
+use gpui::{Keystroke, Modifiers, MouseButton};
 use portable_pty::{
     Child, CommandBuilder, MasterPty, PtyPair, PtySize, SlavePty, native_pty_system,
 };
@@ -15,6 +15,7 @@ use smol::{
 };
 use std::time::Duration;
 use std::{
+    collections::VecDeque,
     io::{Read, Write},
     sync::{
         Arc, LazyLock, Mutex,
@@ -24,12 +25,26 @@ use std::{
 };
 use vt100::{MouseProtocolEncoding, MouseProtocolMode, Parser, Screen};
 
-const SCROLLBACK: usize = 500;
+#[path = "terminal_screen.rs"]
+mod screen;
+pub(crate) use screen::{CellPoint, TextRange, Unit, VisibleScreen};
+
+const DEFAULT_SCROLLBACK: usize = 10_000;
+const MAX_SCROLLBACK: usize = 100_000;
 const MAX_ROWS: u16 = 160;
 const MAX_COLS: u16 = 256;
 const FRAME: Duration = Duration::from_millis(16);
 const DA1_REPLY: &[u8] = b"\x1b[?1;2c";
-static BLANK: LazyLock<Arc<Screen>> = LazyLock::new(|| Arc::new(Parser::new(1, 1, 0).screen().clone()));
+const MAX_QUEUED_REPLIES: usize = 64;
+static BLANK: LazyLock<Arc<VisibleScreen>> =
+    LazyLock::new(|| Arc::new(VisibleScreen::new(Parser::new(1, 1, 0).screen())));
+
+fn scrollback_limit(value: Option<&str>) -> usize {
+    value
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(DEFAULT_SCROLLBACK)
+        .min(MAX_SCROLLBACK)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Status {
@@ -41,7 +56,8 @@ pub(crate) enum Status {
 #[derive(Clone)]
 pub(crate) struct Snapshot {
     pub(crate) status: Status,
-    pub(crate) screen: Arc<Screen>,
+    pub(crate) screen: Arc<VisibleScreen>,
+    pub(crate) cwd: Option<Arc<str>>,
     pub(crate) scrollback: usize,
     max_scrollback: usize,
 }
@@ -56,7 +72,7 @@ pub(crate) enum ScrollMode {
 impl Snapshot {
     fn mouse_wheel(&self, typing: bool, modifiers: Modifiers) -> bool {
         typing && !modifiers.shift && self.scrollback == 0
-            && self.screen.mouse_protocol_mode() != MouseProtocolMode::None
+            && self.screen.mouse_mode != MouseProtocolMode::None
     }
 
     fn program_scroll(&self, typing: bool, modifiers: Modifiers) -> Option<ScrollMode> {
@@ -75,7 +91,7 @@ mod scroll_tests {
     #[test]
     fn short_shell_keeps_the_wheel_only_with_typing_focus() {
         let screen = Arc::clone(&BLANK);
-        let frame = Snapshot { status: Status::Ready, screen, scrollback: 0, max_scrollback: 0 };
+        let frame = Snapshot { status: Status::Ready, screen, cwd: None, scrollback: 0, max_scrollback: 0 };
         assert_eq!(frame.program_scroll(false, Modifiers::default()), None);
         assert_eq!(frame.program_scroll(true, Modifiers::default()), Some(ScrollMode::Shell));
         let frame = Snapshot { max_scrollback: 1, ..frame };
@@ -86,14 +102,15 @@ mod scroll_tests {
     fn mouse_reporting_requires_typing_at_admission_and_throughout_the_burst() {
         let mut parser = Parser::new(2, 12, 5);
         parser.process(b"\x1b[?1000h\x1b[?1006h");
-        let (input, reports) = channel::bounded(2);
+        let (input, reports) = input_channel();
         let (stop, _stopped) = channel::bounded(1);
         let dummy = channel::bounded(1).0;
         let session = TerminalSession {
             shared: Arc::new(Shared {
                 shown: Mutex::new(Snapshot {
                     status: Status::Ready,
-                    screen: Arc::new(parser.screen().clone()),
+                    screen: Arc::new(VisibleScreen::new(parser.screen())),
+                    cwd: None,
                     scrollback: 0,
                     max_scrollback: 0,
                 }),
@@ -109,12 +126,12 @@ mod scroll_tests {
         };
         let modifiers = Modifiers::default();
         assert_eq!(session.scroll(1, [2, 3], modifiers, false, None), None);
-        assert!(reports.try_recv().is_err());
+        assert!(reports.try_recv().is_none());
         let owner = session.scroll(1, [2, 3], modifiers, true, None);
         assert_eq!(owner, Some(ScrollMode::Mouse));
         assert_eq!(reports.try_recv().unwrap(), b"\x1b[<64;4;2M");
         assert_eq!(session.scroll(1, [2, 3], modifiers, false, owner), owner);
-        assert!(reports.try_recv().is_err());
+        assert!(reports.try_recv().is_none());
     }
 }
 
@@ -130,9 +147,18 @@ struct Pending {
     scroll: i32,
 }
 
-struct Replies(Sender<Vec<u8>>);
+struct Replies(InputSender, Option<Arc<str>>);
 
 impl vt100::Callbacks for Replies {
+    fn unhandled_osc(&mut self, _: &mut Screen, params: &[&[u8]]) {
+        if let [b"7", url] = params
+            && let Some(path) = cwd_from_url(url)
+            && self.1.as_deref() != Some(path.as_ref())
+        {
+            self.1 = Some(Arc::from(path.as_ref()));
+        }
+    }
+
     fn unhandled_csi(
         &mut self,
         screen: &mut Screen,
@@ -145,18 +171,39 @@ impl vt100::Callbacks for Replies {
             return;
         }
         let param = params.first().and_then(|p| p.first()).copied().unwrap_or(0);
-        let reply = match (param, command) {
-            (0, 'c') => DA1_REPLY.to_vec(),
-            (5, 'n') => b"\x1b[0n".to_vec(),
-            (6, 'n') => {
+        match (param, command) {
+            (0, 'c') => self.0.reply(|| DA1_REPLY.to_vec()),
+            (5, 'n') => self.0.reply(|| b"\x1b[0n".to_vec()),
+            (6, 'n') => self.0.reply(|| {
                 let (row, col) = screen.cursor_position();
                 let (_, cols) = screen.size();
                 format!("\x1b[{};{}R", row + 1, col.min(cols - 1) + 1).into_bytes()
-            }
-            _ => return,
-        };
-        let _ = self.0.try_send(reply);
+            }),
+            _ => {}
+        }
     }
+}
+
+fn cwd_from_url(url: &[u8]) -> Option<std::borrow::Cow<'_, str>> {
+    let rest = url.strip_prefix(b"file://")?;
+    let path = &rest[rest.iter().position(|&byte| byte == b'/')?..];
+    let path: std::borrow::Cow<'_, str> = if path.contains(&b'%') {
+        let mut decoded = Vec::with_capacity(path.len());
+        let mut chars = path.iter().copied();
+        while let Some(byte) = chars.next() {
+            decoded.push(if byte == b'%' {
+                let hi = (chars.next()? as char).to_digit(16)?;
+                let lo = (chars.next()? as char).to_digit(16)?;
+                (hi * 16 + lo) as u8
+            } else {
+                byte
+            });
+        }
+        String::from_utf8(decoded).ok()?.into()
+    } else {
+        std::str::from_utf8(path).ok()?.into()
+    };
+    (!path.chars().any(char::is_control)).then_some(path)
 }
 
 struct Shared {
@@ -227,22 +274,24 @@ impl Worker<'_> {
         while dirty.recv().await.is_ok() {
             Timer::after(FRAME).await;
             let _ = dirty.try_recv();
-            let mut screen = {
-                let state = self.state.lock().unwrap();
+            let snapshot = {
+                let mut state = self.state.lock().unwrap();
                 if !state.ready {
                     continue;
                 }
-                state.parser.screen().clone()
-            };
-            let scrollback = screen.scrollback();
-            screen.set_scrollback(usize::MAX);
-            let max_scrollback = screen.scrollback();
-            screen.set_scrollback(scrollback);
-            let snapshot = Snapshot {
-                status: Status::Ready,
-                screen: Arc::new(screen),
-                scrollback,
-                max_scrollback,
+                let cwd = state.parser.callbacks().1.clone();
+                let screen = state.parser.screen_mut();
+                let scrollback = screen.scrollback();
+                screen.set_scrollback(usize::MAX);
+                let max_scrollback = screen.scrollback();
+                screen.set_scrollback(scrollback);
+                Snapshot {
+                    status: Status::Ready,
+                    screen: Arc::new(VisibleScreen::new(screen)),
+                    cwd,
+                    scrollback,
+                    max_scrollback,
+                }
             };
             // Never clone or free a screen while the UI is trying to fetch the latest frame.
             let previous = std::mem::replace(&mut *self.shared.shown.lock().unwrap(), snapshot);
@@ -253,9 +302,129 @@ impl Worker<'_> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Motion {
+    Hover(MouseReport),
+    Drag(MouseReport),
+}
+
+struct QueuedInput {
+    bytes: Vec<u8>,
+    automatic: bool,
+}
+
+struct InputQueue {
+    fifo: VecDeque<QueuedInput>,
+    queued_replies: usize,
+    motion: Option<Motion>,
+    last_motion: Option<Motion>,
+}
+
+#[derive(Clone)]
+struct InputSender {
+    queue: Arc<Mutex<InputQueue>>,
+    ready: Sender<()>,
+}
+
+pub(crate) struct InputReceiver {
+    queue: Arc<Mutex<InputQueue>>,
+    ready: Receiver<()>,
+}
+
+fn input_channel() -> (InputSender, InputReceiver) {
+    let queue = Arc::new(Mutex::new(InputQueue {
+        fifo: VecDeque::new(),
+        queued_replies: 0,
+        motion: None,
+        last_motion: None,
+    }));
+    let (wake, ready) = channel::bounded(1);
+    (InputSender { queue: Arc::clone(&queue), ready: wake }, InputReceiver { queue, ready })
+}
+
+impl InputSender {
+    fn try_send(&self, bytes: Vec<u8>) -> bool {
+        self.enqueue(false, || bytes)
+    }
+
+    fn reply(&self, bytes: impl FnOnce() -> Vec<u8>) {
+        self.enqueue(true, bytes);
+    }
+
+    fn enqueue(&self, automatic: bool, bytes: impl FnOnce() -> Vec<u8>) -> bool {
+        let mut queue = self.queue.lock().unwrap();
+        if self.ready.is_closed() {
+            return false;
+        }
+        if automatic && queue.queued_replies == MAX_QUEUED_REPLIES {
+            return false;
+        }
+        // Preserve the last move of a drag before input that ends its coalescing run.
+        if let Some(Motion::Drag(report)) = queue.motion.take() {
+            queue.fifo.push_back(QueuedInput { bytes: report.into_bytes(), automatic: false });
+        }
+        queue.last_motion = None;
+        queue.fifo.push_back(QueuedInput { bytes: bytes(), automatic });
+        queue.queued_replies += usize::from(automatic);
+        drop(queue);
+        let _ = self.ready.try_send(());
+        true
+    }
+
+    fn motion(&self, report: Motion) -> bool {
+        let mut queue = self.queue.lock().unwrap();
+        if self.ready.is_closed() {
+            return false;
+        }
+        if queue.last_motion == Some(report) {
+            return true;
+        }
+        queue.last_motion = Some(report);
+        let wake = queue.motion.replace(report).is_none();
+        drop(queue);
+        if wake {
+            let _ = self.ready.try_send(());
+        }
+        true
+    }
+}
+
+impl InputReceiver {
+    pub(crate) fn try_recv(&self) -> Option<Vec<u8>> {
+        let mut queue = self.queue.lock().unwrap();
+        if let Some(item) = queue.fifo.pop_front() {
+            queue.queued_replies -= usize::from(item.automatic);
+            return Some(item.bytes);
+        }
+        let motion = queue.motion.take();
+        drop(queue);
+        motion.map(|motion| match motion {
+            Motion::Hover(report) | Motion::Drag(report) => report.into_bytes(),
+        })
+    }
+
+    async fn recv(&self) -> Option<Vec<u8>> {
+        loop {
+            if let Some(bytes) = self.try_recv() {
+                return Some(bytes);
+            }
+            if self.ready.recv().await.is_err() {
+                return self.try_recv();
+            }
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    fn close(&self) {
+        let mut queue = self.queue.lock().unwrap();
+        self.ready.close();
+        queue.motion = None;
+    }
+}
+
 pub(crate) struct TerminalSession {
     shared: Arc<Shared>,
-    input: Sender<Vec<u8>>,
+    input: InputSender,
     stop: Sender<()>,
     worker: Option<JoinHandle<()>>,
 }
@@ -263,7 +432,7 @@ pub(crate) struct TerminalSession {
 impl TerminalSession {
     pub(crate) fn start(attach: Attach, size: PtySize, wake: Sender<()>) -> Result<Self, String> {
         let size = bounded_size(size);
-        let (input, writes) = channel::bounded(64);
+        let (input, writes) = input_channel();
         let (controls, control_events) = channel::bounded(1);
         let (dirty, frames) = channel::bounded(1);
         let (stop, stopped) = channel::bounded(1);
@@ -271,6 +440,7 @@ impl TerminalSession {
             shown: Mutex::new(Snapshot {
                 status: Status::Connecting,
                 screen: Arc::clone(&BLANK),
+                cwd: None,
                 scrollback: 0,
                 max_scrollback: 0,
             }),
@@ -281,7 +451,7 @@ impl TerminalSession {
             finished: AtomicBool::new(false),
         });
         let worker_state = shared.clone();
-        let replies = Replies(input.clone());
+        let replies = Replies(input.clone(), None);
         let worker = thread::Builder::new().name("easl-terminal".into()).spawn(move || {
             let result = run(attach, size, &worker_state, writes, (control_events, frames), replies, &stopped);
             if !stopped.is_closed() {
@@ -306,12 +476,29 @@ impl TerminalSession {
         if self.stop.is_closed() || bytes.is_empty() {
             return;
         }
-        if self.shared.shown.lock().unwrap().status == Status::Ready && self.input.try_send(bytes).is_ok() {
+        if self.shared.shown.lock().unwrap().status == Status::Ready && self.input.try_send(bytes) {
             self.shared.control(|pending| {
                 pending.to_live = true;
                 pending.scroll = 0;
             });
         }
+    }
+
+    pub(crate) fn mouse(&self, action: MouseAction, at: CellPoint, modifiers: Modifiers) -> bool {
+        let report = {
+            let frame = self.shared.shown.lock().unwrap();
+            if self.stop.is_closed() || frame.status != Status::Ready
+                || (matches!(action, MouseAction::Press(_) | MouseAction::Hover) && frame.scrollback != 0)
+            {
+                return false;
+            }
+            mouse_report(action, at, modifiers, &frame.screen)
+        };
+        report.is_some_and(|report| match action {
+            MouseAction::Hover => self.input.motion(Motion::Hover(report)),
+            MouseAction::Drag(_) => self.input.motion(Motion::Drag(report)),
+            MouseAction::Press(_) | MouseAction::Release(_) => self.input.try_send(report.into_bytes()),
+        })
     }
 
     pub(crate) fn scroll(
@@ -389,7 +576,7 @@ fn run(
     attach: Attach,
     size: PtySize,
     shared: &Shared,
-    writes: Receiver<Vec<u8>>,
+    writes: InputReceiver,
     (controls, frames): (Receiver<()>, Receiver<()>),
     replies: Replies,
     stop: &Receiver<()>,
@@ -408,7 +595,11 @@ fn run(
         shared,
         state: Mutex::new(State {
             ready: false,
-            parser: Parser::new_with_callbacks(size.rows, size.cols, SCROLLBACK, replies),
+            parser: Parser::new_with_callbacks(
+                size.rows, size.cols,
+                scrollback_limit(std::env::var("EASL_TERMINAL_SCROLLBACK").ok().as_deref()),
+                replies,
+            ),
         }),
     };
     run_pty(pair, command, &worker, writes, controls, frames, stop)
@@ -680,7 +871,7 @@ impl<'a> Output<'a> {
                 };
                 if start + offset + len > previous_len {
                     let state = self.worker.state.lock().unwrap();
-                    let _ = state.parser.callbacks().0.try_send(reply.to_vec());
+                    state.parser.callbacks().0.reply(|| reply.to_vec());
                 }
             }
         }
@@ -763,7 +954,7 @@ fn run_pty(
     PtyPair { master, slave }: PtyPair,
     command: CommandBuilder,
     worker: &Worker<'_>,
-    writes: Receiver<Vec<u8>>,
+    writes: InputReceiver,
     events: Receiver<()>,
     frames: Receiver<()>,
     stop: &Receiver<()>,
@@ -793,7 +984,7 @@ fn run_pty(
         end.classify(exit)
     };
     let writer = async {
-        while let Ok(bytes) = writes.recv().await {
+        while let Some(bytes) = writes.recv().await {
             let mut remaining = bytes.as_slice();
             while !remaining.is_empty() {
                 match io.write_with(|mut file| file.write(remaining)).await {
@@ -818,7 +1009,7 @@ fn run_pty(
     PtyPair { master, slave }: PtyPair,
     command: CommandBuilder,
     worker: &Worker<'_>,
-    writes: Receiver<Vec<u8>>,
+    writes: InputReceiver,
     events: Receiver<()>,
     frames: Receiver<()>,
     stop: &Receiver<()>,
@@ -875,14 +1066,14 @@ fn with_conpty_io(
     mut reader: impl Read + Send,
     mut writer: impl Write + Send,
     worker: &Worker<'_>,
-    writes: Receiver<Vec<u8>>,
+    writes: InputReceiver,
     run: impl FnOnce(Receiver<()>, Receiver<Result<OutputEnd, AttachFailure>>) -> Result<(), AttachFailure>,
 ) -> Result<(), AttachFailure> {
     let (ready, connected) = channel::bounded(1);
     let (ended, end) = channel::bounded(1);
     thread::scope(|scope| {
         let reader_end = ended.clone();
-        let reader_writes = writes.clone();
+        let writes = &writes;
         scope.spawn(move || {
             let mut output = Output::new(worker, ready, true);
             let mut buf = [0; 8192];
@@ -895,18 +1086,17 @@ fn with_conpty_io(
                 }
             };
             // Keep accepting terminal replies until ConPTY closes the output pipe.
-            reader_writes.close();
+            writes.close();
             let _ = reader_end.try_send(Ok(result));
         });
-        let writer_input = writes;
-        scope.spawn(move || {
-            while let Ok(bytes) = writer_input.recv_blocking() {
+        scope.spawn(move || smol::block_on(async {
+            while let Some(bytes) = writes.recv().await {
                 if let Err(err) = writer.write_all(&bytes) {
                     let _ = ended.try_send(Err(format!("Write terminal PTY: {err}").into()));
                     break;
                 }
             }
-        });
+        }));
         run(connected, end)
     })
 }
@@ -917,7 +1107,7 @@ pub(crate) fn release_focus(key: &Keystroke) -> bool {
         && (m.control && !m.platform || cfg!(target_os = "macos") && m.platform && !m.control)
 }
 
-pub(crate) fn key(key: &Keystroke, screen: &Screen) -> Option<Vec<u8>> {
+pub(crate) fn key(key: &Keystroke, application_cursor: bool) -> Option<Vec<u8>> {
     let m = key.modifiers;
     if m.platform || release_focus(key) {
         return None;
@@ -931,7 +1121,7 @@ pub(crate) fn key(key: &Keystroke, screen: &Screen) -> Option<Vec<u8>> {
         return Some(if modifier != 1 {
             format!("\x1b[1;{modifier}{suffix}").into_bytes()
         } else {
-            vec![0x1b, if screen.application_cursor() { b'O' } else { b'[' }, suffix as u8]
+            vec![0x1b, if application_cursor { b'O' } else { b'[' }, suffix as u8]
         });
     }
     if let Some(suffix) = match name {
@@ -982,8 +1172,7 @@ pub(crate) fn key(key: &Keystroke, screen: &Screen) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-pub(crate) fn paste(text: &str, screen: &Screen) -> Vec<u8> {
-    let bracketed = screen.bracketed_paste();
+pub(crate) fn paste(text: &str, bracketed: bool) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(text.len() + if bracketed { 12 } else { 0 });
     if bracketed { bytes.extend(b"\x1b[200~"); }
     let mut text = text.as_bytes().iter().copied().peekable();
@@ -999,34 +1188,115 @@ pub(crate) fn paste(text: &str, screen: &Screen) -> Vec<u8> {
     bytes
 }
 
-fn wheel(lines: i32, row: u16, col: u16, m: Modifiers, screen: &Screen) -> Vec<u8> {
-    let (rows, cols) = screen.size();
-    let x = col.min(cols - 1) + 1;
-    let y = row.min(rows - 1) + 1;
-    let code = (if lines > 0 { 64u8 } else { 65 }) + 8 * u8::from(m.alt) + 16 * u8::from(m.control);
-    let event = match screen.mouse_protocol_encoding() {
-        MouseProtocolEncoding::Sgr => format!("\x1b[<{code};{x};{y}M").into_bytes(),
-        MouseProtocolEncoding::Default if x <= 223 && y <= 223 => {
-            vec![0x1b, b'[', b'M', code + 32, x as u8 + 32, y as u8 + 32]
-        }
-        MouseProtocolEncoding::Default => return Vec::new(),
-        MouseProtocolEncoding::Utf8 => format!("\x1b[M{}{}{}", (code + 32) as char,
-            char::from_u32(u32::from(x) + 32).unwrap(), char::from_u32(u32::from(y) + 32).unwrap()).into_bytes(),
-    };
-    event.repeat(lines.unsigned_abs().min(64) as usize)
+#[derive(Clone, Copy)]
+pub(crate) enum MouseAction {
+    Press(MouseButton),
+    Drag(MouseButton),
+    Release(MouseButton),
+    Hover,
 }
+
+fn mouse_report(
+    action: MouseAction,
+    at: CellPoint,
+    modifiers: Modifiers,
+    screen: &VisibleScreen,
+) -> Option<MouseReport> {
+    use MouseAction::*;
+    use MouseProtocolMode as Mode;
+    let (button, motion) = match (screen.mouse_mode, action) {
+        (Mode::None, _)
+        | (Mode::Press, Drag(_) | Release(_))
+        | (Mode::PressRelease, Drag(_)) => return None,
+        (_, Press(button) | Release(button)) => (button, 0),
+        (_, Drag(button)) => (button, 32),
+        (Mode::AnyMotion, Hover) => return MouseReport::new(35, at, modifiers, false, screen),
+        (_, Hover) => return None,
+    };
+    let button = match button {
+        MouseButton::Left => 0,
+        MouseButton::Middle => 1,
+        MouseButton::Right => 2,
+        MouseButton::Navigate(_) => return None,
+    };
+    let release = matches!(action, Release(_));
+    let code = if release && screen.mouse_encoding != MouseProtocolEncoding::Sgr { 3 } else { button + motion };
+    let modifiers = if screen.mouse_mode == Mode::Press { Modifiers::default() } else { modifiers };
+    MouseReport::new(code, at, modifiers, release, screen)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct MouseReport {
+    code: u8,
+    cell: CellPoint,
+    encoding: MouseProtocolEncoding,
+    release: bool,
+}
+
+impl MouseReport {
+    fn new(
+        code: u8,
+        (row, col): CellPoint,
+        m: Modifiers,
+        release: bool,
+        screen: &VisibleScreen,
+    ) -> Option<Self> {
+        const LEGACY_MAX: u16 = 223;
+        let (rows, cols) = screen.size();
+        let x = col.min(cols - 1) + 1;
+        let y = row.min(rows - 1) + 1;
+        let encoding = screen.mouse_encoding;
+        let cell = if encoding == MouseProtocolEncoding::Default {
+            if !release && (x > LEGACY_MAX || y > LEGACY_MAX) {
+                return None;
+            }
+            (y.min(LEGACY_MAX), x.min(LEGACY_MAX))
+        } else {
+            (y, x)
+        };
+        let code = code + 4 * u8::from(m.shift) + 8 * u8::from(m.alt) + 16 * u8::from(m.control);
+        Some(Self { code, cell, encoding, release })
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        let Self { code, cell: (y, x), encoding, release } = self;
+        match encoding {
+            MouseProtocolEncoding::Sgr => {
+                let suffix = if release { 'm' } else { 'M' };
+                format!("\x1b[<{code};{x};{y}{suffix}").into_bytes()
+            }
+            MouseProtocolEncoding::Default => vec![0x1b, b'[', b'M', code + 32, x as u8 + 32, y as u8 + 32],
+            MouseProtocolEncoding::Utf8 => format!("\x1b[M{}{}{}", (code + 32) as char,
+                char::from_u32(u32::from(x) + 32).unwrap(), char::from_u32(u32::from(y) + 32).unwrap()).into_bytes(),
+        }
+    }
+}
+
+fn wheel(lines: i32, row: u16, col: u16, m: Modifiers, screen: &VisibleScreen) -> Vec<u8> {
+    let code = if lines > 0 { 64 } else { 65 };
+    MouseReport::new(code, (row, col), m, false, screen)
+        .map_or_else(Vec::new, |report| {
+            let event = report.into_bytes();
+            let count = lines.unsigned_abs().min(64) as usize;
+            if count == 1 { event } else { event.repeat(count) }
+        })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use tests::record_input;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use vt100::Color;
 
-    fn output_fixture() -> (Shared, Sender<Vec<u8>>, Receiver<Vec<u8>>) {
-        let (input, writes) = channel::bounded(64);
+    fn output_fixture() -> (Shared, InputSender, InputReceiver) {
+        let (input, writes) = input_channel();
         let shared = Shared {
             shown: Mutex::new(Snapshot {
                 status: Status::Connecting,
                 screen: Arc::clone(&BLANK),
+                cwd: None,
                 scrollback: 0,
                 max_scrollback: 0,
             }),
@@ -1039,12 +1309,21 @@ mod tests {
         (shared, input, writes)
     }
 
-    fn output_worker(shared: &Shared, input: Sender<Vec<u8>>) -> Worker<'_> {
+    pub(crate) fn record_input(screen: Arc<VisibleScreen>) -> (TerminalSession, InputReceiver, Receiver<()>) {
+        let (mut shared, input, writes) = output_fixture();
+        let snapshot = shared.shown.get_mut().unwrap();
+        snapshot.status = Status::Ready;
+        snapshot.screen = screen;
+        let (stop, stopped) = channel::bounded(1);
+        (TerminalSession { shared: Arc::new(shared), input, stop, worker: None }, writes, stopped)
+    }
+
+    fn output_worker(shared: &Shared, input: InputSender) -> Worker<'_> {
         Worker {
             shared,
             state: Mutex::new(State {
                 ready: false,
-                parser: Parser::new_with_callbacks(3, 24, SCROLLBACK, Replies(input)),
+                parser: Parser::new_with_callbacks(3, 24, DEFAULT_SCROLLBACK, Replies(input, None)),
             }),
         }
     }
@@ -1072,7 +1351,7 @@ mod tests {
                 for reply in expected {
                     assert_eq!(writes.try_recv().unwrap(), reply);
                 }
-                assert!(writes.try_recv().is_err());
+                assert!(writes.try_recv().is_none());
                 assert_eq!(worker.state.lock().unwrap().parser.screen().contents(), "");
             }
             let (first, second) = parts[2].split_at(split.min(parts[2].len()));
@@ -1081,7 +1360,7 @@ mod tests {
             assert_eq!(connected.try_recv(), Ok(()));
             assert_eq!(writes.try_recv().unwrap(), b"\x1b[1;6R");
             assert_eq!(writes.try_recv().unwrap(), b"\x1b[?1;2c");
-            assert!(writes.try_recv().is_err());
+            assert!(writes.try_recv().is_none());
             let state = worker.state.lock().unwrap();
             let screen = state.parser.screen();
             assert!(state.ready);
@@ -1105,7 +1384,7 @@ mod tests {
                 assert_eq!(writes.try_recv().unwrap(), b"\x1b[1;1R");
             }
             assert_eq!(writes.try_recv().unwrap(), b"\x1b[1;2R");
-            assert!(writes.try_recv().is_err());
+            assert!(writes.try_recv().is_none());
         }
     }
 
@@ -1302,19 +1581,19 @@ mod tests {
         ];
         for (stroke, expected) in cases {
             let stroke = Keystroke::parse(stroke).unwrap();
-            assert_eq!(key(&stroke, parser.screen()).as_deref(), Some(*expected), "{stroke:?}");
+            assert_eq!(key(&stroke, parser.screen().application_cursor()).as_deref(), Some(*expected), "{stroke:?}");
         }
         let mut stroke = Keystroke::parse("ctrl-a").unwrap();
         for (index, letter) in ('a'..='z').enumerate() {
             stroke.key = letter.to_string();
-            assert_eq!(key(&stroke, parser.screen()), Some(vec![index as u8 + 1]));
+            assert_eq!(key(&stroke, parser.screen().application_cursor()), Some(vec![index as u8 + 1]));
         }
         parser.process(b"\x1b[?1h");
         let up = Keystroke::parse("up").unwrap();
-        assert_eq!(key(&up, parser.screen()).as_deref(), Some(b"\x1bOA".as_slice()));
+        assert_eq!(key(&up, parser.screen().application_cursor()).as_deref(), Some(b"\x1bOA".as_slice()));
         let release = Keystroke::parse("ctrl-shift-escape").unwrap();
         assert!(release_focus(&release));
-        assert_eq!(key(&release, parser.screen()), None);
+        assert_eq!(key(&release, parser.screen().application_cursor()), None);
         if cfg!(target_os = "macos") {
             assert!(release_focus(&Keystroke::parse("cmd-shift-escape").unwrap()));
         }
@@ -1331,11 +1610,216 @@ mod tests {
         assert_eq!(parser.screen().contents(), "old\nred");
         parser.screen_mut().set_scrollback(0);
         assert_eq!(parser.screen().contents(), "red\nX");
-        assert_eq!(paste("a\r\nb", parser.screen()), b"a\rb");
+        assert_eq!(paste("a\r\nb", parser.screen().bracketed_paste()), b"a\rb");
         parser.process(b"\x1b[?25l\x1b[?2004h\x1b[?1000h\x1b[?1006h");
         let screen = parser.screen();
         assert!(screen.hide_cursor());
-        assert_eq!(paste("a\n\x1b[201~b", screen), b"\x1b[200~a\r[201~b\x1b[201~");
-        assert_eq!(wheel(2, 1, 3, Modifiers::default(), screen), b"\x1b[<64;4;2M\x1b[<64;4;2M");
+        assert_eq!(paste("a\n\x1b[201~b", screen.bracketed_paste()), b"\x1b[200~a\r[201~b\x1b[201~");
+        assert_eq!(wheel(2, 1, 3, Modifiers::default(), &VisibleScreen::new(screen)), b"\x1b[<64;4;2M\x1b[<64;4;2M");
+    }
+
+    #[test]
+    fn sgr_drag_reports_cells_and_legacy_release_uses_button_three() {
+        use MouseAction::*;
+        let mut parser = Parser::new(4, 256, 0);
+        parser.process(b"\x1b[?1002h\x1b[?1006h");
+        let screen = VisibleScreen::new(parser.screen());
+        let alt = Modifiers { alt: true, ..Modifiers::default() };
+        let right = MouseButton::Right;
+        let report = |action, at| mouse_report(action, at, alt, &screen).unwrap().into_bytes();
+        assert_eq!(report(Press(right), (0, 240)), b"\x1b[<10;241;1M");
+        assert_eq!(report(Drag(right), (2, 242)), b"\x1b[<42;243;3M");
+        assert_eq!(report(Release(right), (2, 242)), b"\x1b[<10;243;3m");
+        parser.process(b"\x1b[?1002l\x1b[?1006l\x1b[?1000h");
+        let screen = VisibleScreen::new(parser.screen());
+        let left = MouseButton::Left;
+        let report = |action, at| mouse_report(action, at, Modifiers::default(), &screen).map(MouseReport::into_bytes);
+        assert_eq!(report(Release(left), (1, 1)).as_deref(), Some(b"\x1b[M#\"\"".as_slice()));
+        assert!(report(Drag(left), (1, 1)).is_none());
+    }
+
+    #[test]
+    fn legacy_mouse_can_release_after_moving_past_column_223() {
+        let mut parser = Parser::new(4, 240, 0);
+        parser.process(b"\x1b[?1000h");
+        let screen = VisibleScreen::new(parser.screen());
+        let left = MouseButton::Left;
+        let report = |action, col| mouse_report(action, (1, col), Modifiers::default(), &screen).map(MouseReport::into_bytes);
+        assert_eq!(report(MouseAction::Press(left), 222).unwrap(), b"\x1b[M \xff\"");
+        for col in 223..240 {
+            assert!(report(MouseAction::Press(left), col).is_none());
+            assert_eq!(report(MouseAction::Release(left), col).unwrap(), b"\x1b[M#\xff\"");
+        }
+    }
+
+    #[test]
+    fn stalled_terminal_input_keeps_latest_motion_and_delivers_key_and_release() {
+        let mut parser = Parser::new(4, 128, 0);
+        parser.process(b"\x1b[?1003h\x1b[?1006h");
+        let (session, writes, _stopped) = record_input(Arc::new(VisibleScreen::new(parser.screen())));
+        let modifiers = Modifiers::default();
+        let burst = |action, row| {
+            let count = if matches!(action, MouseAction::Hover) { 4096 } else { 128 };
+            for step in 0..count {
+                assert!(session.mouse(action, (row, step % 128), modifiers));
+            }
+        };
+        let next = || smol::block_on(future::poll_once(writes.recv())).flatten();
+
+        session.write(b"earlier".to_vec());
+        burst(MouseAction::Hover, 0);
+        assert_eq!(next().unwrap(), b"earlier");
+        assert_eq!(next().unwrap(), b"\x1b[<35;128;1M");
+        assert!(next().is_none());
+
+        let left = MouseButton::Left;
+        burst(MouseAction::Hover, 1);
+        assert!(session.mouse(MouseAction::Press(left), (1, 1), modifiers));
+        assert_eq!(next().unwrap(), b"\x1b[<0;2;2M");
+        assert!(next().is_none());
+
+        let drag = MouseAction::Drag(left);
+        burst(drag, 1);
+        let (resume, paused) = channel::bounded(1);
+        let mut writer = std::pin::pin!(async {
+            assert_eq!(writes.recv().await.unwrap(), b"\x1b[<32;128;2M");
+            paused.recv().await.unwrap();
+            assert_eq!(writes.recv().await.unwrap(), b"\x1b[<32;128;3M");
+            assert_eq!(writes.recv().await.unwrap(), b"k");
+            assert_eq!(writes.recv().await.unwrap(), b"\x1b[<32;128;4M");
+            assert_eq!(writes.recv().await.unwrap(), b"\x1b[<0;128;4m");
+        });
+        assert_eq!(smol::block_on(future::poll_once(writer.as_mut())), None);
+
+        burst(drag, 2);
+        session.write(b"k".to_vec());
+        burst(drag, 3);
+        assert!(session.mouse(MouseAction::Release(left), (3, 127), modifiers));
+        resume.try_send(()).unwrap();
+        assert_eq!(smol::block_on(future::poll_once(writer)), Some(()));
+        assert!(next().is_none());
+    }
+
+    #[test]
+    fn a_gesture_queued_while_the_writer_is_stalled_delivers_press_latest_drag_and_release() {
+        let mut parser = Parser::new(4, 128, 0);
+        parser.process(b"\x1b[?1002h\x1b[?1006h");
+        let (session, writes, _stopped) = record_input(Arc::new(VisibleScreen::new(parser.screen())));
+        let (resume, paused) = channel::bounded(1);
+        let mut writer = std::pin::pin!(async {
+            paused.recv().await.unwrap();
+            assert_eq!(writes.recv().await.unwrap(), b"\x1b[<0;2;1M");
+            assert_eq!(writes.recv().await.unwrap(), b"\x1b[<32;128;2M");
+            assert_eq!(writes.recv().await.unwrap(), b"\x1b[<0;128;2m");
+        });
+        assert_eq!(smol::block_on(future::poll_once(writer.as_mut())), None);
+
+        let left = MouseButton::Left;
+        let modifiers = Modifiers::default();
+        assert!(session.mouse(MouseAction::Press(left), (0, 1), modifiers));
+        for col in 0..128 {
+            assert!(session.mouse(MouseAction::Drag(left), (1, col), modifiers));
+        }
+        assert!(session.mouse(MouseAction::Release(left), (1, 127), modifiers));
+        resume.try_send(()).unwrap();
+        assert_eq!(smol::block_on(future::poll_once(writer)), Some(()));
+        assert!(writes.try_recv().is_none());
+    }
+
+    #[test]
+    fn a_stalled_writer_delivers_every_key_in_a_burst_before_the_release() {
+        let mut parser = Parser::new(2, 12, 0);
+        parser.process(b"\x1b[?1000h\x1b[?1006h");
+        let (session, writes, _stopped) = record_input(Arc::new(VisibleScreen::new(parser.screen())));
+        let (resume, paused) = channel::bounded(1);
+        let keys = 33..=126;
+        let mut writer = std::pin::pin!(async {
+            assert_eq!(writes.recv().await.unwrap(), b"\x1b[<0;2;2M");
+            paused.recv().await.unwrap();
+            for byte in keys.clone() {
+                assert_eq!(writes.recv().await.unwrap(), [byte]);
+            }
+            assert_eq!(writes.recv().await.unwrap(), b"\x1b[<0;2;2m");
+        });
+
+        let left = MouseButton::Left;
+        let modifiers = Modifiers::default();
+        assert!(session.mouse(MouseAction::Press(left), (1, 1), modifiers));
+        assert_eq!(smol::block_on(future::poll_once(writer.as_mut())), None);
+        for byte in keys.clone() {
+            session.write(vec![byte]);
+        }
+        assert!(session.mouse(MouseAction::Release(left), (1, 1), modifiers));
+        resume.try_send(()).unwrap();
+        assert_eq!(smol::block_on(future::poll_once(writer)), Some(()));
+        assert!(writes.try_recv().is_none());
+    }
+
+    #[test]
+    fn a_stalled_writer_caps_query_replies_without_dropping_user_input() {
+        let mut screen = Parser::new(4, 12, 0);
+        screen.process(b"\x1b[?1002h\x1b[?1006h");
+        let (session, writes, _stopped) = record_input(Arc::new(VisibleScreen::new(screen.screen())));
+        let mut parser = Parser::new_with_callbacks(4, 12, 0, Replies(session.input.clone(), None));
+        let (resume, paused) = channel::bounded(1);
+        let keys = 33..=126;
+        let mut writer = std::pin::pin!(async {
+            assert_eq!(writes.recv().await.unwrap(), DA1_REPLY);
+            paused.recv().await.unwrap();
+            for _ in 0..64 {
+                assert_eq!(writes.recv().await.unwrap(), b"\x1b[0n");
+            }
+            assert_eq!(writes.recv().await.unwrap(), b"\x1b[<0;2;2M");
+            assert_eq!(writes.recv().await.unwrap(), b"\x1b[<32;4;2M");
+            for byte in keys.clone() {
+                assert_eq!(writes.recv().await.unwrap(), [byte]);
+            }
+            assert_eq!(writes.recv().await.unwrap(), b"\x1b[<0;4;2m");
+        });
+
+        parser.process(b"\x1b[c");
+        assert_eq!(smol::block_on(future::poll_once(writer.as_mut())), None);
+        for _ in 0..600 {
+            parser.process(b"\x1b[5n");
+        }
+        let left = MouseButton::Left;
+        let modifiers = Modifiers::default();
+        assert!(session.mouse(MouseAction::Press(left), (1, 1), modifiers));
+        assert!(session.mouse(MouseAction::Drag(left), (1, 2), modifiers));
+        parser.process(b"\x1b[c");
+        assert!(session.mouse(MouseAction::Drag(left), (1, 3), modifiers));
+        for byte in keys.clone() {
+            session.write(vec![byte]);
+        }
+        assert!(session.mouse(MouseAction::Release(left), (1, 3), modifiers));
+        resume.try_send(()).unwrap();
+        assert_eq!(smol::block_on(future::poll_once(writer)), Some(()));
+        assert!(writes.try_recv().is_none());
+        parser.process(b"\x1b[c");
+        assert_eq!(writes.try_recv().unwrap(), DA1_REPLY);
+    }
+
+    #[test]
+    fn configured_scrollback_retains_the_requested_rows_and_zero_disables_it() {
+        for (value, expected) in [(None, 10_000), (Some("7"), 7), (Some("0"), 0), (Some("-1"), 10_000)] {
+            let mut parser = Parser::new(2, 8, scrollback_limit(value));
+            for _ in 0..10_001 {
+                parser.process(b"line\r\n");
+            }
+            parser.screen_mut().set_scrollback(usize::MAX);
+            assert_eq!(parser.screen().scrollback(), expected);
+        }
+    }
+
+    #[test]
+    fn the_last_valid_reported_directory_resolves_percent_encoded_paths() {
+        let (input, _) = input_channel();
+        let mut parser = Parser::new_with_callbacks(2, 12, 0, Replies(input, None));
+        parser.process(b"\x1b]7;file://host/worktree/a%20b/%E7%95%8C\x07");
+        assert_eq!(parser.callbacks().1.as_deref(), Some("/worktree/a b/界"));
+        parser.process(b"\x1b]7;file://host/forged%00tail\x07\x1b]7;https://host/not-a-directory\x07");
+        assert_eq!(parser.callbacks().1.as_deref(), Some("/worktree/a b/界"));
+        parser.process(b"\x1b]7;file:///other\x1b\\");
+        assert_eq!(parser.callbacks().1.as_deref(), Some("/other"));
     }
 }

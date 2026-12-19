@@ -42,10 +42,10 @@ func RefOf(props map[string]any) string {
 // ResolveRef is RefSource.resolve: ref in the repository of boardRoot, falling back to
 // lastKnownSha ("" for none) once the ref is gone. Errors are *RefFailure.
 func ResolveRef(ref, lastKnownSha, boardRoot string) (*RefSource, error) {
-	return resolveRef(context.Background(), ref, lastKnownSha, boardRoot)
+	return ResolveRefContext(context.Background(), ref, lastKnownSha, boardRoot)
 }
 
-func resolveRef(ctx context.Context, ref, lastKnownSha, boardRoot string) (*RefSource, error) {
+func ResolveRefContext(ctx context.Context, ref, lastKnownSha, boardRoot string) (*RefSource, error) {
 	if !IsRevision(ref) {
 		return nil, &RefFailure{Kind: "notRevision", Ref: ref}
 	}
@@ -248,7 +248,7 @@ func ReadingFor(ctx context.Context, props map[string]any, boardRoot string) Lin
 		return LinkReading{Root: LinkRoot(props, boardRoot), Board: boardRoot}
 	}
 	refSha, _ := props["refSha"].(string)
-	source, err := resolveRef(ctx, ref, refSha, boardRoot)
+	source, err := ResolveRefContext(ctx, ref, refSha, boardRoot)
 	if err != nil {
 		return LinkReading{Root: boardRoot, Board: boardRoot, FailedRef: ref}
 	}
@@ -295,31 +295,21 @@ func (r LinkReading) Fence(f Fence) Fence {
 	return f
 }
 
-// CodeExcerptSource is the code tile's range read as object.get's rangeStatus reads it: through
-// its ref when it has one (a ref that can't be read is a missing excerpt saying why).
-func CodeExcerptSource(fence Fence, props map[string]any, boardRoot string) Excerpt {
-	ref := RefOf(props)
-	if ref == "" {
-		return ExcerptFor(fence, boardRoot, nil, nil)
-	}
-	refSha, _ := props["refSha"].(string)
-	source, err := ResolveRef(ref, refSha, boardRoot)
-	if err != nil {
-		path := ""
-		if fence.Path != nil {
-			path = *fence.Path
-		}
-		return Excerpt{Path: path, Lines: []string{}, Status: stale(DescribeRefFailure(err, ref)), Missing: true}
-	}
-	return ExcerptFor(source.Fence(fence), source.Root, nil, nil)
-}
-
 // CodeRangeStatus is object.get's `rangeStatus` for a code tile whose range anchors (without
 // the app's live tile): ok false for one that doesn't (CodeAnchor.fence nil).
 func CodeRangeStatus(props map[string]any, boardRoot string) (map[string]any, bool) {
+	return (*CodeSnapshot)(nil).RangeStatus(props, boardRoot)
+}
+
+func (s *CodeSnapshot) RangeStatus(props map[string]any, boardRoot string) (map[string]any, bool) {
 	fence, ok := CodeAnchorFence(props)
 	if !ok {
 		return nil, false
 	}
-	return CodeExcerptSource(fence, props, boardRoot).StatusJSON(), true
+	text, err := s.RangeText(props, boardRoot)
+	if err != nil {
+		return excerptFailure(*fence.Path, fence.Commit, nil, err).StatusJSON(), true
+	}
+	resolved := ResolveAnchor(fence, NoteLines(text), nil, nil)
+	return (Excerpt{Range: resolved.Range, Status: resolved.Status}).StatusJSON(), true
 }

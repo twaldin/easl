@@ -1,6 +1,7 @@
 package measure
 
 import (
+	"context"
 	"errors"
 	"io/fs"
 	"os"
@@ -58,7 +59,7 @@ func (e Excerpt) StatusJSON() map[string]any {
 
 // SourceError is a NoteSourceError, or a file read failure.
 type SourceError struct {
-	// Kind: "invalidRevision", "unknownCommit", "notAtCommit", "noSuchFile", "unreadable", "refused".
+	// Kind: "invalidRevision", "unknownCommit", "notAtCommit", "noSuchFile", "unreadable", "refused", "tooLarge".
 	Kind   string
 	Commit string
 }
@@ -110,6 +111,8 @@ func excerptFailure(path string, commit *string, captured []string, err error) E
 			return failed(path+" does not exist at "+se.Commit, true)
 		case "noSuchFile":
 			return failed("no file "+path, true)
+		case "tooLarge":
+			return failed("code source exceeds the 1 MiB range limit", false)
 		}
 	}
 	place := path
@@ -117,6 +120,22 @@ func excerptFailure(path string, commit *string, captured []string, err error) E
 		place = path + " at " + *commit
 	}
 	return failed("cannot read "+place, false)
+}
+
+// CodeRangeText reads a complete, bounded source for range anchoring or measurement.
+func CodeRangeText(props map[string]any, boardRoot string) (string, error) {
+	data, _, err := readCodeSource(context.Background(), props, boardRoot, true)
+	return codeText(data, err)
+}
+
+func codeText(data []byte, err error) (string, error) {
+	if err == nil && !utf8.Valid(data) {
+		err = &SourceError{Kind: "unreadable"}
+	}
+	if err != nil {
+		return "", err
+	}
+	return string(data), nil
 }
 
 func interpretExcerpt(fence Fence, path, text string, captured, body []string) Excerpt {

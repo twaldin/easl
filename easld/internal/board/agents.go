@@ -1036,6 +1036,14 @@ func (b *Board) NewCodeSize(props map[string]any) (float64, float64) {
 	if _, follow := props["followOf"].(string); !ok || ref != "" || pinned != "" || follow {
 		return w, h
 	}
+	if props["range"] != nil {
+		text, err := measure.CodeRangeText(props, b.root)
+		if err != nil || strings.IndexByte(text[:min(len(text), 8192)], 0) >= 0 {
+			return w, h
+		}
+		lines := measure.SideLines(text)
+		return measure.AutoWidth(measure.LongestColumns(lines), len(lines), measure.ZoomOf(props), w), h
+	}
 	file := b.AbsolutePath(path)
 	info, err := os.Stat(file)
 	if err != nil || !info.Mode().IsRegular() || info.Size() > autoWidthMaxBytes {

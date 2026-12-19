@@ -13,7 +13,7 @@ import (
 
 const outsideMarker = "DO_NOT_SHOW_OUTSIDE_HOST_68c1"
 
-func TestNoteReadsRefuseOutsidePathsAndKeepCodeReads(t *testing.T) {
+func TestNoteAndCodeRangeReadsRefuseOutsidePaths(t *testing.T) {
 	parent := t.TempDir()
 	board := filepath.Join(parent, "board")
 	if err := os.MkdirAll(board, 0o755); err != nil {
@@ -40,12 +40,8 @@ func TestNoteReadsRefuseOutsidePathsAndKeepCodeReads(t *testing.T) {
 		t.Fatalf("a source root without board authorization read text: %+v", unbound)
 	}
 
-	code := ExcerptFor(ParseFenceInfo("rs file="+outside+"#L1"), board, nil, nil)
-	if !reflect.DeepEqual(code.Lines, []string{outsideMarker}) || code.Status.Kind != "exact" {
-		t.Fatalf("code tile read %+v", code)
-	}
 	status, ok := CodeRangeStatus(map[string]any{"path": outside, "range": model.LineRange{Start: 1, End: 1}.JSON()}, board)
-	if !ok || status["state"] != "live" || status["reason"] != nil {
+	if !ok || status["state"] != "stale" || status["reason"] != pathRefused || status["range"] != nil {
 		t.Fatalf("code range status %v %v", ok, status)
 	}
 

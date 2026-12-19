@@ -19,6 +19,8 @@ mod app_menu;
 mod browser_chrome;
 #[path = "shortcuts_config.rs"]
 mod shortcuts_config;
+#[path = "board_tabs.rs"]
+mod board_tabs;
 #[path = "board_view.rs"]
 mod board_view;
 #[path = "browser_dialog.rs"]
@@ -33,6 +35,10 @@ mod canvas_edit;
 mod changes_tiles;
 #[path = "code_tiles.rs"]
 mod code_tiles;
+#[path = "code_syntax.rs"]
+mod code_syntax;
+#[path = "content_links.rs"]
+mod content_links;
 #[path = "composer.rs"]
 mod composer;
 #[path = "connect.rs"]
@@ -70,7 +76,7 @@ use canvas_edit::{
     Replay, Selection, ShapeTool, Tool, movable, resizable,
 };
 use changes_tiles::ChangesTiles;
-use code_tiles::{CodeTiles, Layout as CodeLayout};
+use code_tiles::{CodeInput, CodeTiles, Layout as CodeLayout};
 use connect::Connection;
 use easl_desktop::{
     Answers, Ask, AskContext, BoardObject, BoardTarget, BoardUpdate, BodyFont, Camera, Edit, Fill,
@@ -89,7 +95,6 @@ use note_editor::{NoteEditor, input_handler};
 use shortcuts_config::{Action, Shortcuts};
 use note_tiles::{Layout as NoteLayout, NoteTiles};
 use std::cell::OnceCell;
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -145,6 +150,7 @@ pub(crate) struct Viewer {
     browsers: Browsers,
     browser_chrome: browser_chrome::Chrome,
     code: CodeTiles,
+    code_input: CodeInput,
     changes: ChangesTiles,
     notes: NoteTiles,
     graphs: GraphTiles,
@@ -166,7 +172,7 @@ pub(crate) struct Viewer {
     link: u64,
     updates: Option<Task<()>>,
     camera: Camera,
-    cameras: HashMap<String, Camera>,
+    board_tabs: board_tabs::BoardTabs,
     navigation: nav_history::History,
     link_notice: Option<(String, &'static str)>,
     selection: Selection,
@@ -300,6 +306,7 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
             browsers: Browsers::default(),
             browser_chrome: browser_chrome::Chrome::default(),
             code: CodeTiles::default(),
+            code_input: CodeInput::default(),
             changes: ChangesTiles::default(),
             notes: NoteTiles::default(),
             graphs: GraphTiles::default(),
@@ -320,7 +327,7 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
             link: 0,
             updates: None,
             camera: Camera::default(),
-            cameras: HashMap::new(),
+            board_tabs: board_tabs::BoardTabs::new(!launch.no_recent && !matches!(launch.source, Source::Reply(_))),
             navigation: nav_history::History::default(),
             link_notice: None,
             selection: Selection::default(),
@@ -1065,6 +1072,9 @@ fn card(
                         .and_then(terminal_view::Card::label)
                         .map(|label| terminal_label(label, typing)),
                 )
+                .when(object.kind == Kind::Terminal, |header| {
+                    header.child(terminal_view::header(object, terminal.as_ref()))
+                })
                 .when(image_tiles::rendered(&object.kind), |header| {
                     header.child(terminal_label(
                         if matches!(image, ImageArt::Preview(_)) { "Snapshot" } else { "Snapshot unavailable" }.into(),
@@ -2023,7 +2033,8 @@ impl Viewer {
     }
 
     fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.reset_edits("Connection changed");
+        self.board_tabs.cancel_retry();
+        self.reset_input("Connection changed", self.scene.is_some());
         if let Some(editor) = &mut self.editor {
             editor.forget_save();
         }
@@ -2074,18 +2085,25 @@ impl Viewer {
                                     viewer.connection.ready(Some(&scene.board), Some(&scene.root));
                                 }
                                 viewer.install(scene, viewer.viewport(window));
+                                viewer.load_board_viewport(window, cx);
+                                viewer.board_tabs.retry_succeeded();
                                 if closed {
                                     Availability::Closed
                                 } else {
                                     Availability::Live
                                 }
                             }
-                            BoardUpdate::Revalidated => Availability::Live,
+                            BoardUpdate::Revalidated => {
+                                viewer.board_tabs.retry_succeeded();
+                                Availability::Live
+                            }
                             BoardUpdate::Closed => {
+                                viewer.board_tabs.retry_succeeded();
                                 viewer.reset_edits("Board closed");
                                 Availability::Closed
                             }
                             BoardUpdate::Unavailable(err) => {
+                                viewer.board_tabs.retry_succeeded();
                                 viewer.reset_edits("Board unavailable");
                                 let error = err.to_string();
                                 viewer.host_failed(&error, cx);
@@ -2096,17 +2114,21 @@ impl Viewer {
                                     viewer.target = BoardTarget::Listed(board);
                                     Availability::Connecting
                                 } else {
-                                    viewer.connection.ready(None, None);
+                                    viewer.board_tabs.retry_succeeded();
+                                    if !matches!(viewer.target, BoardTarget::HostOnly) {
+                                        viewer.connection.ready(None, None);
+                                    }
                                     Availability::EmptyHost
                                 }
                             }
                             BoardUpdate::DiscoveryFailed(err) => {
+                                viewer.board_tabs.retry_succeeded();
                                 let error = err.to_string();
                                 viewer.host_failed(&error, cx);
                                 Availability::Unavailable(error)
                             }
                             BoardUpdate::Ended(err) => {
-                                viewer.reset_edits("Disconnected");
+                                viewer.reset_input("Disconnected", true);
                                 viewer.host = None;
                                 if let Some(switcher) = &mut viewer.switcher {
                                     switcher.fail_loading(err.to_string());
@@ -2115,7 +2137,11 @@ impl Viewer {
                                 viewer.find = None;
                                 eprintln!("board stream failed: {err}");
                                 let error = err.to_string();
+                                let manual = viewer.connection.connect_pending();
                                 viewer.host_failed(&error, cx);
+                                if !manual {
+                                    viewer.schedule_board_retry(window, cx);
+                                }
                                 Availability::Disconnected(error)
                             }
                             BoardUpdate::BrowserDrawers { board, drawers } => {
@@ -2178,6 +2204,9 @@ impl Viewer {
     /// Waits for the links, terminal attaches, and clipboard helpers to stop before quitting.
     pub(crate) fn stop(&mut self, cx: &mut Context<Self>) -> impl Future<Output = ()> + use<> {
         // The window has closed, so no key is its, and the application quits once this ends.
+        self.save_board_viewport();
+        let viewports = self.board_tabs.stop();
+        self.code_input = CodeInput::default();
         #[cfg(target_os = "linux")]
         {
             self.keys = None;
@@ -2206,6 +2235,7 @@ impl Viewer {
             changes.await;
             notes.await;
             clipboard.await;
+            viewports.await;
             #[cfg(unix)]
             smol::unblock(move || daemon.stop()).await;
         }
@@ -2228,9 +2258,14 @@ impl Viewer {
         if !matches!(self.availability, Availability::Live) || retained.is_some_and(|scene| scene.closed) {
             self.images.pause();
         }
-        self.code.sync(scope, self.generation, scene);
-        self.changes.sync(scope, self.generation, scene);
-        self.sync_note_previews();
+        if retained.is_some() && matches!(self.availability, Availability::Connecting | Availability::Disconnected(_)) {
+            self.code.pause();
+            self.changes.pause();
+        } else {
+            self.code.sync(scope, self.generation, scene);
+            self.changes.sync(scope, self.generation, scene);
+            self.sync_note_previews();
+        }
     }
 
     fn refresh_snapshots(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2285,12 +2320,15 @@ impl Viewer {
             .as_ref()
             .is_some_and(|old| old.epoch != scene.epoch)
         {
-            self.reset_edits("Board reopened");
+            self.reset_input("Board reopened", matches!(self.availability, Availability::Connecting));
         } else if matches!(&self.drag, Some(Drag::Object(gesture)) if gesture.changed(&scene)) {
             self.drag = None;
             self.edits.notice = Some("Object changed on the host. Drag canceled.".into());
         }
         self.edits.install(&scene);
+        if self.scene.is_none() {
+            self.arrive_board(&scene, viewport);
+        }
         self.selection.install(&scene);
         // An answer outlives its ask only until the snapshot that shows the ask gone.
         self.answering
@@ -2302,11 +2340,6 @@ impl Viewer {
             .as_ref()
             .zip(self.scene.as_ref())
             .and_then(|(find, old)| Some(find.current(old)?.id.clone()));
-        if self.scene.is_none() {
-            let enabled = self.camera.expanded_zoom();
-            self.camera = Self::arriving_camera(&mut self.cameras, &scene, viewport);
-            self.camera.set_expanded_zoom(enabled, center(viewport));
-        }
         let scene = self.scene.insert(scene);
         self.board_view.take();
         self.graphs.sync(self.link, Some(scene));
@@ -2669,6 +2702,7 @@ impl Viewer {
         else {
             return;
         };
+        let board = self.board_tabs.active_key().cloned();
         let task = cx.spawn_in(window, {
             let id = id.to_owned();
             async move |this, cx| {
@@ -2678,7 +2712,7 @@ impl Viewer {
                         eprintln!("answer to {id} failed: {error}");
                         viewer.failure(&error, view)
                     });
-                    if viewer.answering.settle(&id, outcome) {
+                    if viewer.settle_board_answer(board.as_ref(), &id, outcome) {
                         viewer.reveal(&id);
                         cx.notify();
                     }
@@ -2780,6 +2814,11 @@ impl Viewer {
             }
             return;
         }
+        if (!dialog_open || (self.editor.is_some() && !self.edits.busy() && dialogs.into_iter().filter(|open| *open).count() == 1))
+            && self.board_tab_key(key, held, window, cx)
+        {
+            return;
+        }
         if composing {
             if action == Some(Action::Address) {
                 cx.stop_propagation();
@@ -2799,6 +2838,7 @@ impl Viewer {
                 && !typed.modifiers.function
                 && typed.key == "r"
                 && (self.availability.retries()
+                    || self.board_tabs.reconnecting()
                     || self.live.as_ref().is_some_and(|live| self.composer.checking(live.link())))
             {
                 cx.stop_propagation();
@@ -2834,6 +2874,9 @@ impl Viewer {
             if (!tile_command || Replay::shortcut(key).is_some())
                 && (self.terminal_key(event, held, cx) || self.browser_key(event, held, window, cx))
             {
+                return;
+            }
+            if self.code_key(event, held, action == Some(Action::Find), window, cx) {
                 return;
             }
             if let Some(action) = action
@@ -3096,8 +3139,14 @@ impl Viewer {
             }
             Act::Cut(text, target) => {
                 cx.stop_propagation();
+                let board = self.board_tabs.active_key().cloned();
                 Self::cut(window, cx, text, move |viewer, lost, _, _| {
-                    viewer.answering.paste(target, lost.map(Pasted::exact))
+                    viewer.board_tabs.settle_cut(
+                        &mut viewer.answering,
+                        board.as_ref(),
+                        target,
+                        lost.map(Pasted::exact),
+                    )
                 });
                 cx.notify();
                 return;
@@ -3181,6 +3230,7 @@ impl Viewer {
         if key == RETRY_KEY
             && !repeats
             && (self.availability.retries()
+                || self.board_tabs.reconnecting()
                 || self
                     .live
                     .as_ref()
@@ -3253,6 +3303,7 @@ impl Viewer {
     }
 
     fn leave_tile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.code_input = CodeInput::default();
         self.release_composer();
         self.answering.release();
         self.terminals.blur();
@@ -3356,9 +3407,18 @@ impl Viewer {
     }
 
     fn reset_edits(&mut self, reason: &str) {
+        self.reset_input(reason, false);
+    }
+
+    fn reset_input(&mut self, reason: &str, reconnecting: bool) {
+        self.code_input = CodeInput::default();
         self.navigation = nav_history::History::default();
         self.link_notice = None;
-        self.terminals.reset(&self.browsers);
+        if reconnecting {
+            self.terminals.suspend(&self.browsers);
+        } else {
+            self.terminals.reset(&self.browsers);
+        }
         self.browsers.blur();
         self.browser_chrome.reset();
         self.open_menu = None;
@@ -3368,7 +3428,7 @@ impl Viewer {
         }
         let saving = self.edits.saving();
         self.edits.reset(reason);
-        if self.editor.as_ref().is_some_and(NoteEditor::drawing_draft) {
+        if !reconnecting && self.editor.as_ref().is_some_and(NoteEditor::drawing_draft) {
             self.close_editor();
         } else if saving {
             self.keep_draft();
@@ -3528,7 +3588,10 @@ impl Viewer {
         })
     }
 
-    fn press_board(&mut self, event: &MouseDownEvent, position: [f64; 2], cx: &mut Context<Self>) {
+    fn press_board(&mut self, event: &MouseDownEvent, position: [f64; 2], window: &mut Window, cx: &mut Context<Self>) {
+        if self.code_press(event, window, cx) {
+            return;
+        }
         // A Move press does not go through the content handlers, including their blur paths.
         if self.tool != Tool::Move {
             if self.browser_press(event) {
@@ -3536,7 +3599,7 @@ impl Viewer {
                 cx.notify();
                 return;
             }
-            if self.terminal_press(position, event.modifiers.shift) {
+            if self.terminal_press(event, window, cx) {
                 cx.notify();
                 return;
             }
@@ -3554,8 +3617,26 @@ impl Viewer {
         }
     }
 
+    fn press_terminal_button(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.open_menu.is_none() && !self.dialogs().into_iter().any(|open| open)
+            && self.viewport(window).contains(xy(event.position))
+            && self.terminal_press(event, window, cx)
+        {
+            self.code_input = CodeInput::default();
+            self.release_composer();
+            self.browsers.blur();
+            self.keyboard.focus(window, cx);
+        }
+    }
+
+    fn release_terminal_button(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.terminal_release(event, window, cx);
+    }
+
     fn release_drag(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.browser_release(event, cx) {
+        if self.terminal_release(event, window, cx) || self.code_drag(event.position, false, window, cx)
+            || self.browser_release(event, cx)
+        {
             return;
         }
         let at = xy(event.position);
@@ -3625,7 +3706,9 @@ impl Viewer {
     }
 
     fn move_drag(&mut self, event: &gpui::MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.browser_move(event, window, cx) {
+        if self.terminal_move(event, cx) || self.code_drag(event.position, event.dragging(), window, cx)
+            || self.browser_move(event, window, cx)
+        {
             return;
         }
         if !event.dragging() {
@@ -3688,9 +3771,7 @@ impl Viewer {
     fn set_expanded_zoom(&mut self, enabled: bool, anchor: [f64; 2], cx: &App) {
         self.camera.set_expanded_zoom(enabled, anchor);
         if !enabled {
-            for camera in self.cameras.values_mut() {
-                camera.set_expanded_zoom(false, anchor);
-            }
+            self.board_tabs.clamp_cameras(anchor);
         }
         app_menu::install(&self.shortcuts, enabled, cx);
     }
@@ -3705,18 +3786,6 @@ impl Viewer {
         if self.camera.zoom() != zoom {
             cx.notify();
         }
-    }
-
-    fn arriving_camera(
-        cameras: &mut HashMap<String, Camera>,
-        scene: &Scene,
-        viewport: Frame,
-    ) -> Camera {
-        cameras.remove(&scene.board).unwrap_or_else(|| {
-            let mut camera = Camera::default();
-            Self::fit_camera(&mut camera, scene, viewport);
-            camera
-        })
     }
 
     fn fit_camera(camera: &mut Camera, scene: &Scene, viewport: Frame) {
@@ -3753,6 +3822,10 @@ impl Viewer {
             self.board_view.take();
             let notice = match &self.availability {
                 Availability::Unlinked => message("Connecting…", "Looking for local easld", false),
+                _ if self.board_tabs.reconnecting() => message("Reconnecting…", "R: Retry now", false),
+                Availability::EmptyHost if matches!(self.target, BoardTarget::HostOnly) => {
+                    message("No board selected", "Choose + to open a board", false)
+                }
                 Availability::EmptyHost => {
                     let notice = message("No open boards", "B: Browse boards   ·   R: Retry", false);
                     if self.connection.local() {
@@ -3898,9 +3971,9 @@ impl Viewer {
                 && let Some(layout) = CodeLayout::new(object, frame, zoom)
                 && viewport.intersects(layout.rows)
             {
-                let (body, wanted) = self.code.observe(object, layout);
+                let (body, wanted) = self.code.observe_code(object, layout, &self.code_input);
                 content = body;
-                if let Some(wanted) = wanted {
+                if can_read_notes && let Some(wanted) = wanted {
                     sources.push((object, wanted));
                 }
             }
@@ -3908,9 +3981,9 @@ impl Viewer {
                 && let Some(layout) = CodeLayout::new(object, frame, zoom)
                 && viewport.intersects(layout.rows)
             {
-                let (body, wanted) = self.changes.observe(object, layout);
+                let (body, wanted) = self.changes.observe_interactive(object, layout, Some(cx));
                 content = body;
-                if let Some(wanted) = wanted {
+                if can_read_notes && let Some(wanted) = wanted {
                     diffs.push((object, wanted));
                 }
             }
@@ -4197,7 +4270,11 @@ impl Render for Viewer {
         // Whatever left the note editor wanting a long note whole asked for this frame too: a read
         // of it starts, in the link's turn.
         self.read_editor(cx);
-        let (label, status_color) = self.availability.badge(self.scene.as_ref());
+        let (label, status_color) = if self.board_tabs.reconnecting() {
+            ("Reconnecting… · R: Retry now", STALE)
+        } else {
+            self.availability.badge(self.scene.as_ref())
+        };
         let viewport = self.viewport(window);
         if let Some((started, from)) = self.zoom_clamp {
             let remaining = 1. - started.elapsed().as_secs_f64() / 0.14;
@@ -4209,6 +4286,7 @@ impl Render for Viewer {
                 window.request_animation_frame();
             }
         }
+        self.save_board_viewport();
         let scale = window.scale_factor();
         self.sync_terminals(viewport, window, cx);
         self.sync_previews(window);
@@ -4265,7 +4343,7 @@ impl Render for Viewer {
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(self.board_pill(cx))
+                .child(self.tab_strip(cx))
                 .child(status.flex_1().min_w_0())
                 .children(self.connection.enabled.then(|| self.host_pill(cx)));
         }
@@ -4337,10 +4415,16 @@ impl Render for Viewer {
                     }
                     return;
                 }
-                viewer.press_board(event, position, cx);
+                viewer.press_board(event, position, window, cx);
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::release_drag))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::release_drag))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::press_terminal_button))
+            .on_mouse_down(MouseButton::Middle, cx.listener(Self::press_terminal_button))
+            .on_mouse_up(MouseButton::Right, cx.listener(Self::release_terminal_button))
+            .on_mouse_up_out(MouseButton::Right, cx.listener(Self::release_terminal_button))
+            .on_mouse_up(MouseButton::Middle, cx.listener(Self::release_terminal_button))
+            .on_mouse_up_out(MouseButton::Middle, cx.listener(Self::release_terminal_button))
             .on_mouse_move(cx.listener(Self::move_drag))
             .on_pinch(cx.listener(|viewer, event: &gpui::PinchEvent, window, cx| {
                 let anchor = xy(event.position);
@@ -5005,7 +5089,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn zoom_limit_defaults_off_and_clamps_cached_and_current_cameras() {
+    fn zoom_limit_defaults_off_and_clamps_the_current_camera() {
         gpui_platform::headless().run(|cx| {
             let window = cx.open_window(gpui::WindowOptions::default(), |window, cx| {
                 open(
@@ -5021,17 +5105,14 @@ mod tests {
                 viewer.toggle_zoom_limit(window, cx);
                 viewer.camera.zoom_to(2., anchor);
                 let anchored = viewer.camera.world(anchor);
-                viewer.cameras.insert("brd_other".into(), viewer.camera);
                 viewer.toggle_zoom_limit(window, cx);
                 assert_eq!(viewer.camera.zoom(), 2.);
                 assert!(viewer.camera.expanded_zoom());
 
                 viewer.toggle_zoom_limit(window, cx);
-                for camera in [viewer.camera, viewer.cameras["brd_other"]] {
-                    assert_eq!(camera.zoom(), 1.);
-                    assert!(!camera.expanded_zoom());
-                    assert_eq!(camera.world(anchor), anchored);
-                }
+                assert_eq!(viewer.camera.zoom(), 1.);
+                assert!(!viewer.camera.expanded_zoom());
+                assert_eq!(viewer.camera.world(anchor), anchored);
             }).unwrap();
             cx.spawn(async |cx| cx.update(|cx| cx.quit())).detach();
         });
@@ -5208,7 +5289,7 @@ mod tests {
     }
 
     #[test]
-    fn first_visit_fits_each_board_and_returning_restores_its_camera() {
+    fn first_visit_fits_the_board() {
         let fixture = |id| {
             let snapshot = json!({
                 "board": id, "root": "/fixture", "revision": 1,
@@ -5220,24 +5301,11 @@ mod tests {
             });
             Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap())
         };
-        let (a, b) = (fixture("brd_a"), fixture("brd_b"));
+        let board = fixture("brd_a");
         let viewport = canvas(960., 660., false);
-        let mut cameras = HashMap::new();
-        let mut on_a = Viewer::arriving_camera(&mut cameras, &a, viewport);
-        assert_eq!(on_a.zoom(), 0.5);
-        on_a.zoom_to(0.25, [10., 20.]);
-        on_a.pan([64., -32.]);
-        cameras.insert(a.board.clone(), on_a);
-
-        let mut on_b = Viewer::arriving_camera(&mut cameras, &b, viewport);
-        assert_eq!(on_b.zoom(), 0.5);
-        on_b.pan([-100., 40.]);
-        cameras.insert(b.board.clone(), on_b);
-
-        let back = Viewer::arriving_camera(&mut cameras, &a, viewport);
-        assert_eq!((back.zoom(), back.offset), (on_a.zoom(), on_a.offset));
-        let back = Viewer::arriving_camera(&mut cameras, &b, viewport);
-        assert_eq!((back.zoom(), back.offset), (on_b.zoom(), on_b.offset));
+        let mut camera = Camera::default();
+        Viewer::fit_camera(&mut camera, &board, viewport);
+        assert_eq!(camera.zoom(), 0.5);
     }
 
     #[test]
@@ -5833,7 +5901,7 @@ mod tests {
                     button: MouseButton::Left, position: point(px(140.), px(100.)),
                     modifiers: Modifiers::default(), click_count: 1, first_mouse: false,
                 };
-                viewer.press_board(&press, xy(press.position), cx);
+                viewer.press_board(&press, xy(press.position), window, cx);
                 let Some(Drag::Object(gesture)) = &mut viewer.drag else { panic!("body drag did not start") };
                 gesture.motion([160., 115.]);
                 let object = &viewer.scene.as_ref().unwrap().objects[0];

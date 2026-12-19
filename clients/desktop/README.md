@@ -12,16 +12,16 @@ When the body is visible and large enough, the viewer requests a preview sized t
 
 HTML and video tiles show **Snapshots** when an attached app can render them. The desktop requests fresh stills only for visible tile bodies, one at a time, at most twice per second across the board, and at most 512 pixels per side. An unchanged still does not redraw the canvas. If a render fails, the last good still remains; without one, the tile says **Snapshot unavailable** and shows its static preview. Snapshots are not interactive pages and do not play video or audio.
 
-Live code tiles show line numbers and highlight the resolved range. They open at the range with a few lines of context, or at line 1. A vertical scroll that can move the code stays with that tile through momentum; a new gesture at the edge can pan the board. The viewer reads bounded windows ahead over a separate socket or relay. Binary files show a notice. Missing or refused files, old hosts without `opening` or `code.preview`, and captured or disconnected boards show the same static metadata as before.
+Live Code tiles highlight syntax and line ranges. Drag over text and press Ctrl+C (Cmd+C on macOS) to copy. With a Code tile selected, press Ctrl+F (Cmd+F on macOS) to search the previewed source, Enter or Shift+Enter for the next or previous match, and Esc to close. Use `/` to search the board instead. A vertical scroll stays with Code through momentum; a new gesture at the edge can pan the board. Binary and refused files show a notice or static metadata.
 
-Live changes tiles show the tile's unified git diff, read with `changes.preview`: file headers on a raised band, hunk headers under a hairline, added rows on a lighter gray with `+` and a bar, removed rows on a darker gray with `-`, and context rows plain. They scroll like code tiles, with a thin thumb when the diff is longer than the tile, and end with a muted footer where the host's 1 MiB scan stops. Repositories, refs or paths the host refuses, old hosts without `changes.preview`, and captured or disconnected boards show the static base and paths lines.
+Live Changes tiles show the unified Git diff: added rows are green with a `+`, removed rows are red with a `-`, and context rows are plain. Click a row to open a Code tile at that line in the working tree. A removed row opens at its former position, or tells you when the file no longer exists. Changes scroll like Code tiles and show a footer where the host's 1 MiB scan stops. If the host cannot read the diff, the tile still shows its base and paths.
 
 Choose **File ▸ New Browser Tile…** on a writable board, enter an address, and press Enter. Browsers run on their drawing Macs; up to four visible tiles stream live pages. Use the tile's Back, Forward, Reload, and address bar. Enter navigates; Esc discards the draft address. Trackpad scrolling never navigates history.
 
 Click a page to type in it. Undo and Redo go to the page, not the board. Use **View ▸ Leave Tile** to give the keyboard back to the board. Scroll over a page to give it the gesture first. If the drawing host rejects the gesture, the board takes over the pan and its momentum. Hold Space and drag to pan directly. An unavailable stream shows the last known URL; select the tile and press `r` to retry.
 Browser copy and paste use the viewer's clipboard; remote cut is unavailable. Page alerts, confirmations, and prompts open in a viewer sheet. Press Enter or click OK to accept. Press Esc to acknowledge an alert or cancel a confirmation or prompt. The sheet closes if its stream ends.
 
-Note tiles show Markdown headings, lists, quotes, rules, and fenced code. Inline `$…$` and display `$$…$$` math render outside code, with source shown for unsupported formulas. Exact `mermaid` fences render supported flowcharts, sequence diagrams, and state diagrams without a browser or Node.js. The note shows source while the diagram loads. If the renderer can't draw it, the note keeps the source and adds a diagnostic.
+Note tiles show Markdown headings, lists, quotes, rules, and fenced code, with inline bold, italics, code, and strikethrough. Tables align by column; task lists show their checked state. Click a web link to open it in your browser, or a `path:line` link to open that line in a Code tile. Inline `$…$` and display `$$…$$` math render outside code, with source shown for unsupported formulas. Exact `mermaid` fences render supported flowcharts, sequence diagrams, and state diagrams without a browser or Node.js. If a diagram is still loading or cannot render, the note shows its source.
 
 When a live note body comes into view, the viewer reads text beyond the board snapshot's 400-character preview over a separate socket or relay. Captured boards and notes that the host cannot safely read use the available snapshot text. Scroll over a note to read more. The same gesture stays with the note through momentum; a fresh gesture at an edge can pan the board. Large notes end at a marked preview limit. A note with no visible text has no placeholder.
 
@@ -29,11 +29,11 @@ Authored graph tiles show directed edges and labels, node status, and source bad
 
 Click a note's `[label](easl:object/…)` or `[label](easl:key/…)` link, or reach it with Tab and press Enter. It selects the target on the same open board. While a link has focus, Escape returns keyboard control to the canvas without clearing the selection. A target already visible with room around it leaves the view unchanged; otherwise the viewer centers it or zooms out to fit it. Use **Navigate Back** in the footer or Ctrl+`[` (Cmd+`[` on macOS) to restore the prior view. Refused links show a notice on the note.
 
-Over a socket or a relay such as `ssh`, the viewer subscribes to host events before reading a board's snapshot. It reuses that subscription when you switch boards and only refreshes the board you're viewing. After a read that takes more than about 13 ms, the viewer waits three times as long as the read took, up to a second, before refreshing again. A board that closes while you're viewing it keeps its last view with a stale label and updates when the host reopens it. If the connection stops, the last view stays visible. Press `r` to retry when offered; the viewer does not reconnect on its own.
+Over a socket or a relay such as `ssh`, the viewer subscribes to host events before reading a board's snapshot. It only refreshes the board you're viewing. A closed board keeps its last view with a stale label and updates when the host reopens it. If the connection drops, the last view stays visible while the viewer retries with increasing delays. Press `r` to retry immediately.
 
 A malformed response or one over 32 MiB stops updates rather than displaying a partial board.
 
-`board.list`, `events.subscribe`, `board.get`, and `object.get` do not modify the host's boards. The viewer writes board edits only when you release a move, resize, or drawing, create a terminal, save a note, a group's title, or a shape's text, delete objects, group or ungroup objects, ask to undo or redo, or confirm an ask answer. Text you write with the Text tool stays local until you save it. Switching and selecting send no board edits.
+`board.list`, `events.subscribe`, `board.get`, and `object.get` do not modify the host's boards. Moving, resizing, drawing, creating tiles, editing, deleting, grouping, undo or redo, and confirming an ask answer can write to the host. Following a file link creates a Code tile only when the board has no matching live tile. Switching and selecting send no board edits.
 
 ## Install and launch
 
@@ -126,7 +126,7 @@ To view a saved snapshot, capture a host's `board.get` response as one newline-t
 
 ### Manage local boards
 
-Click the board title in the footer or press `b` to open the switcher. On a local socket, use its buttons or these shortcuts with the canvas focused. Use Cmd instead of Ctrl on macOS.
+Use **+** in the board tab strip or press `b` to open the board picker. Click an open tab or press Ctrl+1–9 (Cmd+1–9 on macOS) to switch. The tab's **×** closes only the tab, not the board on the host. Cameras and unsent drafts stay with their boards when you switch. The desktop remembers each viewport after quitting unless you launch with `--no-recent`. To open a board on another host, use the **Host** button. On a local socket, the picker also has these commands:
 
 - **New Board** (Ctrl+N) creates a folder and opens its board. Enter a name to create it under your home directory, or a new folder path with an existing parent. Inside Git, folders share the repository board.
 - **Open Board** (Ctrl+O) shows recent folders. Select one with ↑/↓ and Enter, type an absolute path or `~/folder`, or choose **Browse**. Choose a directory, not an exported JSON file. `board.open` creates a board if none exists.
@@ -162,9 +162,11 @@ If an older host does not report its state directory, set `EASL_TERMINAL_HOME` t
 
 The separate SSH connections for terminal attachments and home lookups use strict host-key checking, including on loopback, without forwarding or credential delegation. They still use your SSH aliases and authentication settings. On macOS and Linux, a `ProxyJump` chain uses the same protections on each hop (with stdio forwarding for the jump itself). Jump entries can use `user@host:port`, `ssh://user@host:port` without URL escapes, or bracketed IPv6 with an optional interface scope (for example, `[fe80::1%lo]:2200`). For another address form, configure an SSH `Host` alias for that hop. The terminal refuses `ProxyCommand`, additional proxy directives on a jump host, and `ProxyJump` on Windows. Use a direct SSH alias or, on macOS and Linux, a plain `ProxyJump` chain, then select the terminal and press `r`.
 
-Click the terminal body to type. While typing, the terminal gets the keyboard instead of the canvas. Paste with Ctrl+Shift+V or, on macOS, Cmd+V. Click the header, click outside the terminal, or press Ctrl+Shift+Escape (Cmd+Shift+Escape on macOS) to return to the canvas. Drag the header to move a terminal. Resize it using the canvas handles. With the tile selected and the keyboard back on the canvas, press Delete or Backspace to delete it.
+Click the terminal body to type. Only the typing tile receives keys. Drag to select text, double-click a word, or triple-click a line. Copy with Ctrl+Shift+C (Cmd+C on macOS), and paste with Ctrl+Shift+V (Cmd+V). Use Ctrl-click or Cmd-click to open a URL in your browser or a `path:line` link in a Code tile. When a terminal app has enabled mouse reporting, it receives the mouse; hold Shift to select text instead. Click the header or press Ctrl+Shift+Escape (Cmd+Shift+Escape) to leave the tile. The header shows agent status and a **Restart** control. Drag the header to move the tile or use its handles to resize it.
 
 Scroll over the body to read scrollback. A wheel burst stays with its first owner until a 250 ms gap. Ctrl+scroll (Cmd+scroll on macOS) starts a canvas zoom when the canvas owns the scroll. The viewer detaches terminals outside the viewport or below 50% zoom and leaves the host session running. If attachment fails, the tile shows why. Select it and press `r` to retry. A failed connection also retries once after two seconds while the tile is visible, or once when it comes back into view. Configuration errors and ownership refusals require a manual retry.
+
+Scrollback defaults to 10,000 lines. Set `EASL_TERMINAL_SCROLLBACK` before launch to change it (0 disables it; the maximum is 100,000).
 
 ### Select and group
 
@@ -188,9 +190,9 @@ Press Cmd+Z on macOS or Ctrl+Z elsewhere to undo and add Shift to redo (Ctrl+Y a
 
 An intervening host edit or deletion can cancel the drag or cause the host to refuse the release. The footer reports the outcome and the viewer shows the host's geometry. If the connection ends before the reply arrives, the viewer does not retry the write. Reconnect to see what the host saved.
 
-Click the board title in the footer, press `b`, or choose **Board ▸ Open Board…** to list open local boards on the connected host. Type to filter by title or ID. Move with ↑/↓ or Ctrl+P/Ctrl+N (`k`/`j` with an empty filter), then press Enter or click a board. Press Esc or click outside to dismiss. The first visit fits the board; returning restores its pan and zoom.
+Use **+**, `b`, or **Board ▸ Open Board…** to list open boards on the connected host. Type to filter by title or ID. Move with ↑/↓ or Ctrl+P/Ctrl+N (`k`/`j` with an empty filter), then press Enter or click a board. Press Esc or click outside to dismiss. The first visit fits the board if no viewport was saved.
 
-Switcher shortcuts don't take keys away from the ask composer. Switching discards drafts, and answers on a discovered or switched board require a host that identifies the board's current opening (`easld` does).
+Board picker shortcuts don't take keys away from the ask composer. An answer draft stays with its board; review it if the board or ask changed before sending.
 
 ### Draw on the canvas
 
@@ -219,6 +221,8 @@ Undo restores a deletion, reverts a note's text, a group's title, or a shape's t
 Multi-object moves and deletes, grouping, and ungrouping each use one undoable `object.batch`. The host applies the entire batch only if the board is still at the opening and revision the viewer read. Single-object moves and resizes still use `object.update`. A single-object delete still uses `object.delete` and names the board's opening.
 
 ### Find and inspect
+
+With a visible Code tile selected, Ctrl+F or Cmd+F searches that tile; `/` still opens board Find.
 
 Press `/`, Ctrl+F, or Cmd+F to find an object on the board you're viewing. Type to match titles, kinds, IDs, the title of each group an object is in, a terminal's model, an ask's asker, and the text a tile shows. Every word must match; titles that start with what you typed come first, then titles with a word that does, then other titles, then the rest, each in reading order. Find lists the best 50 and counts the rest. Move with ↑/↓, Tab and Shift+Tab, or Ctrl+P/Ctrl+N, or a page of rows at a time with Page Up/Page Down, which stop at the first and last rows, then press Enter or click a row to select that object and center it, zooming to fit it if it's too small to show its title or too big for the view. Press Esc or click outside to close Find. Like the switcher, Find takes no keys from the ask composer. It closes if the link ends or you switch boards.
 

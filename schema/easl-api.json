@@ -83,7 +83,19 @@
         "offset": { "type": "integer", "minimum": 0, "description": "Zero-based first returned line, or 0 when empty." },
         "lines": { "type": "array", "maxItems": 400, "items": { "type": "string", "maxLength": 512 }, "description": "Diff lines without terminators, decoded as UTF-8 with replacement. Tabs are preserved and NULs are replaced." },
         "truncated": { "type": "boolean", "description": "The diff exceeds the scan limit of 1048576 bytes, 50000 lines, or 64 untracked files. Windowing alone does not set this flag." },
-        "truncatedLine": { "type": "boolean", "description": "At least one returned line was shortened." }
+        "truncatedLine": { "type": "boolean", "description": "At least one returned line was shortened." },
+        "worktree": { "type": "string", "minLength": 1, "description": "Absolute host path of the worktree, when row targets are available." },
+        "targets": { "type": "array", "maxItems": 400, "items": { "$ref": "#/definitions/ChangesFileTargets" }, "description": "Nonoverlapping file spans in returned row order; absent on older hosts." }
+      },
+      "additionalProperties": false
+    },
+    "ChangesFileTargets": {
+      "type": "object", "required": ["path", "firstRow", "lineNumbers", "missing"],
+      "properties": {
+        "path": { "type": "string", "minLength": 1, "description": "Repository-relative path on the new side, or the old path for a deleted file." },
+        "firstRow": { "type": "integer", "minimum": 0, "description": "Zero-based index into the returned lines, not into the full diff." },
+        "lineNumbers": { "type": "array", "maxItems": 400, "items": { "type": "integer", "minimum": 0 }, "description": "One-based new-side line numbers, zero for non-text rows. Removed rows use the nearest new-side line." },
+        "missing": { "type": "boolean", "description": "There is no current regular file to open." }
       },
       "additionalProperties": false
     },

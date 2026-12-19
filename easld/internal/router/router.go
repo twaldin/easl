@@ -314,10 +314,11 @@ func (r *Router) HandleConn(req any, c Conn) any {
 // locked handles req under the registry's lock, with the session jobs queued before and after.
 // blankFrom is blankSender's verdict, made before the lock.
 func (r *Router) locked(req any, c Conn, blankFrom bool) (reply any, before, after uint64) {
+	started := time.Now()
 	r.reg.Mu.Lock()
 	defer r.reg.Mu.Unlock()
 	before = r.queuedSessions()
-	reply = r.handle(req, c, blankFrom)
+	reply = r.handle(req, c, blankFrom, started)
 	return reply, before, r.queuedSessions()
 }
 
@@ -329,7 +330,7 @@ func measuredRead(req any) bool {
 	return m["method"] == "layout.check" || m["method"] == "text.measure"
 }
 
-func (r *Router) handle(req any, c Conn, blankFrom bool) any {
+func (r *Router) handle(req any, c Conn, blankFrom bool, started time.Time) any {
 	m, _ := req.(map[string]any)
 	id := m["id"]
 	method, ok := m["method"].(string)
@@ -340,7 +341,7 @@ func (r *Router) handle(req any, c Conn, blankFrom bool) any {
 	if !present || params == nil {
 		params = map[string]any{}
 	}
-	result, err := r.call(id, method, params, c, blankFrom)
+	result, err := r.call(id, method, params, c, blankFrom, started)
 	if err != nil {
 		return failureReply(id, err)
 	}
@@ -420,7 +421,7 @@ func nonFinite(v any) (swiftjson.NonFinite, bool) {
 	return swiftjson.NonFinite{}, false
 }
 
-func (r *Router) call(id any, method string, raw any, c Conn, blankFrom bool) (any, error) {
+func (r *Router) call(id any, method string, raw any, c Conn, blankFrom bool, started time.Time) (any, error) {
 	if method == "client.attach" {
 		// A newer client may send params this server doesn't know: they are ignored.
 		raw = known(method, raw)
@@ -483,11 +484,11 @@ func (r *Router) call(id any, method string, raw any, c Conn, blankFrom bool) (a
 	case "object.reload":
 		return r.reload(id, p)
 	case "object.batch":
-		return r.batch(id, p, c)
+		return r.batch(id, p, c, started)
 	case "layout.check":
 		return r.check(p)
 	case "object.create", "object.update", "object.upsert":
-		return r.write(id, method, p, c)
+		return r.write(id, method, p, c, started)
 	case "browser.call":
 		return r.browserCall(p)
 	case "browser.report":

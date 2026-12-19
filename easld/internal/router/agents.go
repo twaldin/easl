@@ -1173,16 +1173,18 @@ func (r *Router) restart(rid any, p map[string]any) (any, error) {
 	}
 	kind, _ := agent["kind"].(string)
 	known := slices.Contains(restartKinds, kind)
+	owned := r.Owns != nil && board.TerminalHost(terminal) == ""
+	args := strings_(p["args"])
 	if mode == "resume" {
 		if !known || session.ResumedSession(agent) == "" {
 			return nil, fail(api.CodeUnavailable, "%s has no recorded agent session to resume (its agent never reported one, or it exited); mode fresh starts it anew", terminal.ID)
 		}
-	} else if !known && len(strings_(terminal.Props["command"])) == 0 {
+	} else if !known && len(strings_(terminal.Props["command"])) == 0 && !(owned && len(args) == 0) {
 		return nil, fail(api.CodeUnavailable, "%s runs no known agent and has no command to relaunch", terminal.ID)
 	}
 	// A terminal easld owns runs in easld's own session: easld restarts it, no client needed.
-	if r.Owns != nil && board.TerminalHost(terminal) == "" {
-		return r.restartOwned(rid, b, terminal, mode, strings_(p["args"]), boolParam(p, "force"))
+	if owned {
+		return r.restartOwned(rid, b, terminal, mode, args, boolParam(p, "force"))
 	}
 	params := copyParams(p)
 	params["target"] = terminal.ID
@@ -1195,7 +1197,7 @@ func (r *Router) restart(rid any, p map[string]any) (any, error) {
 	// it is relaunched as. One easld couldn't send is refused with nothing ended or relaunched.
 	// Of the client's own answer, which easld can't measure before it acts, only the keyboard focus
 	// it saw on the tile is sent (observed).
-	launch, ok := relaunchOf(terminal, mode, strings_(p["args"]))
+	launch, ok := relaunchOf(terminal, mode, args)
 	if !ok {
 		return nil, fail(api.CodeUnavailable, "%s runs no known agent and has no command to relaunch", terminal.ID)
 	}

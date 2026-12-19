@@ -177,7 +177,7 @@ async fn follow_link(
         Follows::Board(board) => Some(*board),
         Follows::Host(BoardTarget::Explicit(board), ..) => Some(board.as_str()),
         Follows::Host(BoardTarget::Listed(board), ..) => Some(board.id.as_str()),
-        Follows::Host(BoardTarget::Discover, ..) => None,
+        Follows::Host(BoardTarget::Discover | BoardTarget::HostOnly, ..) => None,
     };
     if known == Some("") {
         return Err(TransportError::InvalidBoard);
@@ -646,8 +646,10 @@ async fn follow_stream(
         viewer: viewer.to_owned(),
     };
     // A board known from the start hears of its events from the first.
+    let host_only = matches!(target, BoardTarget::HostOnly);
     let discover = match target {
         BoardTarget::Discover => true,
+        BoardTarget::HostOnly => false,
         BoardTarget::Explicit(board) => {
             follow.named = true;
             follow.select(board)?;
@@ -674,6 +676,8 @@ async fn follow_stream(
     // Subscribed first, so that no event of the board it picks goes unheard.
     if discover {
         follow.discover(&mut wire).await?;
+    } else if host_only {
+        let _ = updates.send(BoardUpdate::Selected(None)).await;
     }
 
     let mut next_read = Instant::now();

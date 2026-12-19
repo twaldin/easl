@@ -1,6 +1,7 @@
 package measure
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -42,6 +43,27 @@ func changesRead(t *testing.T, root string, props map[string]any, offset, limit 
 		t.Fatal(err)
 	}
 	return got
+}
+
+func TestChangesPreviewDeletionOnlyHunkJumpsToNewBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		header string
+		body   string
+		want   []int
+	}{
+		{"@@ -4 +3,0 @@", "-removed\n", []int{3}},
+		{"@@ -7,2 +6,0 @@", "-removed\n-last line at EOF\n\\ No newline at end of file\n", []int{6, 6}},
+	} {
+		t.Run(tc.header, func(t *testing.T) {
+			window := changesWindow{offset: 5, limit: 3}
+			patch := "diff --git a/a.go b/a.go\nindex 1111111..2222222 100644\n--- a/a.go\n+++ b/a.go\n" + tc.header + "\n" + tc.body
+			window.add([]byte(patch))
+			got := window.view.Targets
+			if len(got) != 1 || got[0].Path != "a.go" || got[0].FirstRow != 0 || !slices.Equal(got[0].LineNumbers, tc.want) {
+				t.Fatalf("deletion targets = %+v, want a.go:%v", got, tc.want)
+			}
+		})
+	}
 }
 
 func TestChangesPreviewWorktreeAndPaths(t *testing.T) {
@@ -112,6 +134,9 @@ func TestChangesPreviewHeadRefAndLinkedWorktree(t *testing.T) {
 	got := changesRead(t, filepath.Join(root, "sub"), map[string]any{"ref": "feature"}, 5, 400)
 	if !slices.Equal(got.Lines, []string{"-old", "+working tree on feature"}) {
 		t.Fatalf("ref live in linked worktree, scoped to board's directory: %+v", got)
+	}
+	if got.Worktree == nil || *got.Worktree != RealPath(linked) || len(got.Targets) != 1 || got.Targets[0].Path != "sub/tracked" {
+		t.Fatalf("row targets must name the resolved worktree and repository-relative file: %+v", got)
 	}
 	got = changesRead(t, filepath.Join(root, "sub"), map[string]any{"ref": "feature", "base": "HEAD"}, 5, 400)
 	if !slices.Equal(got.Lines, []string{"-committed on feature", "+working tree on feature"}) {
@@ -221,6 +246,62 @@ func TestChangesPreviewBoundsAndDecodesDiff(t *testing.T) {
 	got = changesRead(t, root, map[string]any{"paths": []string{"sub/tracked"}}, ChangesPreviewLineLimit, 400)
 	if !got.Truncated || got.TotalLines != ChangesPreviewLineLimit || got.Offset != ChangesPreviewLineLimit-1 || !slices.Equal(got.Lines, []string{"+x"}) {
 		t.Fatalf("line cap: %+v", got)
+	}
+}
+
+func TestChangesPreviewTargetsPastFirstWindowInQuotedPath(t *testing.T) {
+	root := changesRepo(t)
+	name := "sub/café notes.txt"
+	var before, after strings.Builder
+	for i := 1; i <= 239; i++ {
+		fmt.Fprintf(&before, "old line %d\n", i)
+	}
+	before.WriteString("-- a/looks-like-a-header\n")
+	after.WriteString("++ /dev/null\n")
+	for i := 2; i <= 240; i++ {
+		fmt.Fprintf(&after, "new line %d\n", i)
+	}
+	changesFile(t, root, name, before.String())
+	git(t, root, "add", ".")
+	git(t, root, "commit", "-qm", "quoted name")
+	changesFile(t, root, name, after.String())
+
+	got := changesRead(t, filepath.Join(root, "sub"), nil, 244, 3)
+	if !slices.Equal(got.Lines, []string{"--- a/looks-like-a-header", "+++ /dev/null", "+new line 2"}) {
+		t.Fatalf("different rows in clipped hunk: %q", got.Lines)
+	}
+	if got.Worktree == nil || *got.Worktree != RealPath(root) || len(got.Targets) != 1 {
+		t.Fatalf("clipped hunk lost its worktree or file: %+v", got)
+	}
+	target := got.Targets[0]
+	if target.Path != name || target.FirstRow != 0 || target.Missing || !slices.Equal(target.LineNumbers, []int{1, 1, 2}) {
+		t.Fatalf("clipped hunk targets: %+v", target)
+	}
+}
+
+func TestChangesPreviewTargetsRenamedAndDeletedFiles(t *testing.T) {
+	root := changesRepo(t)
+	name, renamed := "sub/tracked", "sub/renamed with spaces"
+	current := strings.Repeat("unchanged line\n", 9)
+	changesFile(t, root, name, current+"removed\n")
+	git(t, root, "commit", "-qam", "content to trim")
+	git(t, root, "mv", name, renamed)
+	changesFile(t, root, renamed, current)
+
+	got := changesRead(t, root, nil, 50_000, 3)
+	if !slices.Equal(got.Lines, []string{"-removed"}) || len(got.Targets) != 1 {
+		t.Fatalf("clamped window should keep the last removed row's target: %+v", got)
+	}
+	if target := got.Targets[0]; target.Path != renamed || target.FirstRow != 0 || target.Missing || !slices.Equal(target.LineNumbers, []int{9}) {
+		t.Fatalf("removed EOF line should open the nearest line at the new path: %+v", target)
+	}
+
+	if err := os.Remove(filepath.Join(root, renamed)); err != nil {
+		t.Fatal(err)
+	}
+	got = changesRead(t, root, nil, 50_000, 3)
+	if !slices.Equal(got.Lines, []string{"-removed"}) || len(got.Targets) != 1 || !got.Targets[0].Missing {
+		t.Fatalf("removed file should have an unavailable target: %+v", got)
 	}
 }
 
