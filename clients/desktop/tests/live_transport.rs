@@ -341,7 +341,7 @@ const SECOND_RAISE: &str = "2026-10-17T00:00:00.000000002Z";
 
 async fn attention_snapshot(peer: &mut Peer, stamp: Option<&str>) {
     let mut result = json!({
-        "board": BOARD, "root": "/fixture", "revision": 5,
+        "board": BOARD, "root": "/fixture", "revision": 5, "opening": "attention",
         "objects": [{"id": "obj_marked", "type": "note", "rev": 7, "z": 1,
                      "frame": {"x": 0, "y": 0, "w": 460, "h": 244},
                      "props": {"markdown": "Read me"}}]
@@ -2271,7 +2271,22 @@ fn code_validation_uses_the_current_opening_and_discards_a_late_verdict() {
             json!({"board": BOARD, "opening": "first", "path": "/fixture/justfile", "line": 2}),
         ).await;
         peer.ack(id).await;
-        assert_eq!(checked.await.unwrap(), "/fixture/justfile");
+        let legacy = checked.await.unwrap();
+        assert_eq!(legacy.path, "/fixture/justfile");
+        assert!(legacy.matches.is_empty(), "a legacy reply does not authorize reuse");
+        let checked = {
+            let host = host.clone();
+            smol::spawn(async move { host.validate_code_location(epoch, "justfile".into(), 2).await })
+        };
+        let id = peer.expect_lifecycle("code.validate_location",
+            json!({"board": BOARD, "opening": "first", "path": "justfile", "line": 2}),
+        ).await;
+        peer.send(json!({"id": id, "ok": true, "result": {
+            "path": "/canonical/justfile", "matches": {"obj_source": 3},
+        }})).await;
+        let checked = checked.await.unwrap();
+        assert_eq!(checked.path, "/canonical/justfile");
+        assert_eq!(checked.matches.get("obj_source"), Some(&3));
         let held = smol::spawn(async move {
             host.validate_code_location(epoch, "justfile".into(), 2).await
         });
@@ -2283,7 +2298,9 @@ fn code_validation_uses_the_current_opening_and_discards_a_late_verdict() {
             .await;
         peer.event("board.closed", BOARD).await;
         assert!(matches!(updates.recv().await.unwrap(), BoardUpdate::Closed));
-        peer.send(json!({"id": id, "ok": true, "result": {"path": "/fixture/justfile"}})).await;
+        peer.send(json!({"id": id, "ok": true, "result": {
+            "path": "/canonical/justfile", "matches": {"obj_source": 3},
+        }})).await;
         assert!(matches!(held.await, Err(TransportError::Unsent)));
         drop(updates);
         worker.await;
@@ -2306,42 +2323,42 @@ fn seen_uses_the_exact_marker_and_keeps_the_hosts_answer_after_refusal() {
         attention_snapshot(&mut peer, Some(FIRST_RAISE)).await;
         let mut scene = next_scene(&updates).await;
 
-        for (stamp, result, current) in [
+        for (stamp, result, current, refused) in [
             (
                 FIRST_RAISE,
                 json!({"ok": true, "result": {"cleared": false, "seen": false}}),
                 Some(SECOND_RAISE),
+                true,
             ),
             (
                 SECOND_RAISE,
                 json!({"ok": false, "error": {"code": "too_large", "message": "refused"}}),
                 Some(SECOND_RAISE),
+                true,
             ),
             (
                 SECOND_RAISE,
                 json!({"ok": true, "result": {"cleared": true, "seen": false}}),
                 None,
+                false,
             ),
         ] {
-            let marker = scene.marker("obj_marked").unwrap().raised_at.clone();
+            let entry = Seen {
+                id: "obj_marked".into(),
+                rev: None,
+                marker: Some(scene.marker("obj_marked").unwrap().raised_at.clone()),
+            };
             let epoch = scene.epoch;
             let submitting = host.clone();
-            let outcome = smol::spawn(async move {
-                submitting
-                    .seen(epoch, vec![Seen { id: "obj_marked".into(), rev: None, marker: Some(marker) }])
-                    .await
-            });
+            let requested = entry.clone();
+            let outcome = smol::spawn(async move { submitting.seen(epoch, vec![requested]).await });
             let mut reply = result;
             reply["id"] = peer.expect_lifecycle("view.seen", json!({
-                "id": "obj_marked", "marker": {"id": "obj_marked", "raisedAt": stamp}
+                "id": "obj_marked", "board": BOARD, "opening": "attention",
+                "marker": {"id": "obj_marked", "raisedAt": stamp}
             })).await;
-            let refused = reply["ok"] == false;
             peer.send(reply).await;
-            if refused {
-                assert!(matches!(outcome.await, Err(TransportError::Server { code, .. }) if code == "too_large"));
-            } else {
-                outcome.await.unwrap();
-            }
+            assert_eq!(outcome.await, if refused { vec![entry] } else { vec![] });
             peer.expect_get().await;
             attention_snapshot(&mut peer, current).await;
             scene = next_scene(&updates).await;
@@ -2356,8 +2373,8 @@ fn seen_uses_the_exact_marker_and_keeps_the_hosts_answer_after_refusal() {
     });
 }
 
-async fn terminal_snapshot(peer: &mut Peer, board: &str, rev: u64, opening: &str) {
-    peer.send(json!({"id": GET_ID, "ok": true, "result": {
+async fn terminal_snapshot(peer: &mut Peer, board: &str, rev: u64, opening: &str, stamp: Option<&str>) {
+    let mut result = json!({
         "board": board, "root": "/fixture", "revision": rev, "opening": opening,
         "objects": [
             {"id": "obj_agent", "type": "terminal", "rev": rev, "z": 1,
@@ -2367,7 +2384,11 @@ async fn terminal_snapshot(peer: &mut Peer, board: &str, rev: u64, opening: &str
              "frame": {"x": 500, "y": 0, "w": 460, "h": 244},
              "props": {"lifecycle": {"state": "done", "seen": true}}}
         ]
-    }})).await;
+    });
+    if let Some(stamp) = stamp {
+        result["attention"] = json!([{"id": "obj_agent", "raisedAt": stamp}]);
+    }
+    peer.send(json!({"id": GET_ID, "ok": true, "result": result})).await;
 }
 
 #[test]
@@ -2379,7 +2400,7 @@ fn seen_does_not_send_the_rest_of_a_batch_to_a_reopened_or_switched_board() {
             connect(&mut follower, &listener, BoardTarget::Explicit(BOARD.into())).await;
         peer.subscribe_host().await;
         peer.expect_get().await;
-        terminal_snapshot(&mut peer, BOARD, 7, "first").await;
+        terminal_snapshot(&mut peer, BOARD, 7, "first", None).await;
         let scene = next_scene(&updates).await;
         let terminal = scene.terminal("obj_agent").unwrap();
         assert!(terminal.terminal_needs_seen());
@@ -2390,45 +2411,102 @@ fn seen_does_not_send_the_rest_of_a_batch_to_a_reopened_or_switched_board() {
         let submitting = host.clone();
         let epoch = scene.epoch;
         let outcome = smol::spawn(async move { submitting.seen(epoch, entries).await });
-        let id = peer.expect_lifecycle("view.seen", json!({"id": "obj_agent", "rev": 7})).await;
+        let id = peer.expect_lifecycle("view.seen", json!({
+            "id": "obj_agent", "board": BOARD, "opening": "first", "rev": 7
+        })).await;
 
         peer.event("board.closed", BOARD).await;
         assert!(matches!(updates.recv().await.unwrap(), BoardUpdate::Closed));
         peer.event("board.opened", BOARD).await;
         peer.send(json!({"id": id, "ok": true, "result": {"cleared": false, "seen": true}})).await;
         peer.expect_get().await;
-        terminal_snapshot(&mut peer, BOARD, 7, "second").await;
+        terminal_snapshot(&mut peer, BOARD, 7, "second", None).await;
         let reopened = next_scene(&updates).await;
-        assert!(matches!(outcome.await, Err(TransportError::Unsent)));
+        assert_eq!(outcome.await, vec![seen(), seen()]);
         assert!(reopened.terminal("obj_agent").unwrap().terminal_needs_seen());
-        assert!(matches!(host.seen(epoch, vec![seen()]).await, Err(TransportError::Unsent)));
+        assert_eq!(host.seen(epoch, vec![seen()]).await, vec![seen()]);
 
         let _answers = host.switch(open_board(OTHER, "Other", None)).unwrap();
         assert!(matches!(updates.recv().await.unwrap(), BoardUpdate::Selected(Some(board))
             if board.id == OTHER));
         peer.expect_get_of(OTHER).await;
-        terminal_snapshot(&mut peer, OTHER, 7, "other").await;
+        terminal_snapshot(&mut peer, OTHER, 7, "other", None).await;
         let switched = next_scene(&updates).await;
-        assert!(matches!(host.seen(reopened.epoch, vec![seen()]).await, Err(TransportError::Unsent)));
+        assert_eq!(host.seen(reopened.epoch, vec![seen()]).await, vec![seen()]);
         assert!(switched.terminal("obj_agent").unwrap().terminal_needs_seen());
 
         let epoch = switched.epoch;
         let entry = seen();
         let outcome = smol::spawn(async move { host.seen(epoch, vec![entry]).await });
-        let id = peer.expect_lifecycle("view.seen", json!({"id": "obj_agent", "rev": 7})).await;
+        let id = peer.expect_lifecycle("view.seen", json!({
+            "id": "obj_agent", "board": OTHER, "opening": "other", "rev": 7
+        })).await;
         peer.send(json!({"id": id, "ok": true, "result": {
             "cleared": false, "seen": true,
             "object": {"id": "obj_agent", "type": "terminal", "rev": 8, "z": 1,
                        "frame": {"x": 0, "y": 0, "w": 460, "h": 244},
                        "props": {"lifecycle": {"state": "idle", "seen": true}}}
         }})).await;
-        outcome.await.unwrap();
+        assert!(outcome.await.is_empty());
         peer.expect_get_of(OTHER).await;
-        terminal_snapshot(&mut peer, OTHER, 9, "other").await;
+        terminal_snapshot(&mut peer, OTHER, 9, "other", None).await;
         let authoritative = next_scene(&updates).await;
         let terminal = authoritative.terminal("obj_agent").unwrap();
         assert_eq!(terminal.rev, 9);
         assert!(terminal.terminal_needs_seen());
+
+        drop(updates);
+        worker.await;
+    });
+}
+
+#[test]
+fn seen_reports_reopened_board_and_partial_acknowledgments_as_refused() {
+    let (_dir, path, listener) = listen();
+    within_deadline(async {
+        let mut follower = Follower::new(Link::Socket(path));
+        let (mut peer, updates, host, _answers, worker) =
+            connect(&mut follower, &listener, BoardTarget::Explicit(BOARD.into())).await;
+        peer.subscribe_host().await;
+        peer.expect_get().await;
+        terminal_snapshot(&mut peer, BOARD, 7, "first", Some(FIRST_RAISE)).await;
+        let scene = next_scene(&updates).await;
+        let entry = Seen {
+            id: "obj_agent".into(),
+            rev: Some(scene.terminal("obj_agent").unwrap().rev),
+            marker: Some(scene.marker("obj_agent").unwrap().raised_at.clone()),
+        };
+
+        let submitting = host.clone();
+        let requested = entry.clone();
+        let epoch = scene.epoch;
+        let outcome = smol::spawn(async move { submitting.seen(epoch, vec![requested]).await });
+        let id = peer.expect_lifecycle("view.seen", json!({
+            "id": "obj_agent", "board": BOARD, "opening": "first", "rev": 7,
+            "marker": {"id": "obj_agent", "raisedAt": FIRST_RAISE}
+        })).await;
+        // The host reopened before dispatch. No lifecycle event has reached the follower.
+        peer.send(json!({"id": id, "ok": false, "error": {
+            "code": "conflict", "message": "board has reopened"
+        }})).await;
+        assert_eq!(outcome.await, vec![entry.clone()]);
+        peer.expect_get().await;
+        terminal_snapshot(&mut peer, BOARD, 7, "second", Some(FIRST_RAISE)).await;
+        let reopened = next_scene(&updates).await;
+        assert!(reopened.terminal("obj_agent").unwrap().terminal_needs_seen());
+
+        let requested = entry.clone();
+        let outcome = smol::spawn(async move { host.seen(reopened.epoch, vec![requested]).await });
+        let id = peer.expect_lifecycle("view.seen", json!({
+            "id": "obj_agent", "board": BOARD, "opening": "second", "rev": 7,
+            "marker": {"id": "obj_agent", "raisedAt": FIRST_RAISE}
+        })).await;
+        peer.send(json!({"id": id, "ok": true, "result": {"cleared": false, "seen": true}})).await;
+        assert_eq!(outcome.await, vec![entry]);
+        peer.expect_get().await;
+        terminal_snapshot(&mut peer, BOARD, 8, "second", Some(SECOND_RAISE)).await;
+        let authoritative = next_scene(&updates).await;
+        assert_eq!(authoritative.marker("obj_agent").unwrap().raised_at, SECOND_RAISE);
 
         drop(updates);
         worker.await;
@@ -3629,9 +3707,9 @@ with socket.socket(socket.AF_UNIX) as stream:
                     "{path}:{line}: {result:?}");
             }
 
-            let path = host.validate_code_location(epoch, "justfile".into(), 2).await.unwrap();
-            assert_eq!(path, source.canonicalize().unwrap().to_str().unwrap());
-            assert_eq!(host.validate_code_location(epoch, "./justfile".into(), 2).await.unwrap(), path);
+            let location = host.validate_code_location(epoch, "justfile".into(), 2).await.unwrap();
+            assert_eq!(location.path, source.canonicalize().unwrap().to_str().unwrap());
+            assert_eq!(host.validate_code_location(epoch, "./justfile".into(), 2).await.unwrap().path, location.path);
             let exact = create_ranged_code(
                 &host, &updates, epoch, 1, ("justfile", 2), None, true,
             ).await;

@@ -38,7 +38,9 @@ pub use preview::{
 mod relay;
 #[cfg(unix)]
 pub use live::probe_local_socket;
-pub use live::{Follower, Host, PromptLink, follow_board, spawn_prompt};
+pub use live::{CodeLocation, Follower, Host, PromptLink, follow_board, spawn_prompt};
+#[cfg(feature = "viewer")]
+pub use live::follow_board_attention;
 #[cfg(feature = "viewer")]
 pub use live::{BrowserCommand, browser_call};
 pub use relay::Relay;
@@ -100,7 +102,7 @@ pub struct Edit {
 }
 
 /// The revision of a done terminal or the exact attention raise the user saw, or both.
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Seen {
     pub id: String,
     pub rev: Option<u64>,
@@ -225,6 +227,9 @@ pub enum BoardUpdate {
     /// for [`Host::list`] and [`Host::switch`].
     DiscoveryFailed(TransportError),
     Sample(Scene),
+    /// A background subscription consumes the listing without building a drawable scene.
+    #[cfg(feature = "viewer")]
+    AttentionSample(BoardSnapshot),
     Revalidated,
     Closed,
     Unavailable(TransportError),
@@ -617,10 +622,12 @@ fn answer_request(answer: &Answer, scope: Option<(&str, &str)>) -> Result<Vec<u8
     Ok(line)
 }
 
-fn seen_request(seen: &Seen) -> Result<Vec<u8>, TransportError> {
+fn seen_request(seen: &Seen, board: &str, opening: &str) -> Result<Vec<u8>, TransportError> {
     #[derive(Serialize)]
     struct Params<'a> {
         id: &'a str,
+        board: &'a str,
+        opening: &'a str,
         #[serde(skip_serializing_if = "Option::is_none")]
         rev: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -637,6 +644,8 @@ fn seen_request(seen: &Seen) -> Result<Vec<u8>, TransportError> {
         "view.seen",
         &Params {
             id: &seen.id,
+            board,
+            opening,
             rev: seen.rev,
             marker: seen.marker.as_deref().map(|raised_at| MarkerGuard {
                 id: &seen.id,

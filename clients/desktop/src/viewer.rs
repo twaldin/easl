@@ -349,6 +349,7 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
         let activation = cx.observe_window_activation(window, |viewer, window, cx| {
             let active = window.is_window_active();
             if !active {
+                viewer.attention.focus_tile = None;
                 viewer.space_down = false;
                 viewer.shortcuts.cancel_recording();
                 if viewer.open_menu.take().is_some() || viewer.shortcuts.is_open() {
@@ -2093,18 +2094,22 @@ impl Viewer {
     }
 
     fn connect_link(&mut self, link: Link, window: &mut Window, cx: &mut Context<Self>) {
-        self.terminals.set_link(&link, cx);
-        self.images.link = Some(link.clone());
-        self.browsers.link = Some(link.clone());
-        self.code.link = Some(link.clone());
-        self.changes.link = Some(link.clone());
-        self.notes.link = Some(link.clone());
+        self.set_surface_link(&link, cx);
         if let Some(follower) = &mut self.live {
             follower.set_link(link);
         } else {
             self.live = Some(Follower::new(link));
         }
         self.connect(window, cx);
+    }
+
+    fn set_surface_link(&mut self, link: &Link, cx: &mut Context<Self>) {
+        self.terminals.set_link(link, cx);
+        self.images.link = Some(link.clone());
+        self.browsers.link = Some(link.clone());
+        self.code.link = Some(link.clone());
+        self.changes.link = Some(link.clone());
+        self.notes.link = Some(link.clone());
     }
 
     fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2128,6 +2133,12 @@ impl Viewer {
         self.sync_browser_streams(window, cx);
         // Detached, so that each worker reaches its end, where it reaps any relay it ran.
         cx.background_executor().spawn(worker).detach();
+        self.receive_board_updates(receive, window, cx);
+    }
+
+    fn receive_board_updates(
+        &mut self, receive: smol::channel::Receiver<BoardUpdate>, window: &mut Window, cx: &mut Context<Self>,
+    ) {
         self.updates = Some(cx.spawn_in(window, async move |this, cx| {
             while let Ok(update) = receive.recv().await {
                 if this
@@ -2150,34 +2161,18 @@ impl Viewer {
                                 }
                                 return;
                             }
-                            BoardUpdate::Sample(scene) => {
-                                let closed = scene.closed;
-                                if viewer
-                                    .scene
-                                    .as_ref()
-                                    .is_none_or(|old| old.board != scene.board)
-                                {
-                                    viewer.connection.ready(Some(&scene.board), Some(&scene.root));
-                                }
-                                viewer.install(scene, viewer.viewport(window));
-                                viewer.load_board_viewport(window, cx);
-                                viewer.board_tabs.retry_succeeded();
-                                if closed {
-                                    Availability::Closed
-                                } else {
-                                    Availability::Live
-                                }
-                            }
-                            BoardUpdate::Revalidated => {
-                                viewer.board_tabs.retry_succeeded();
-                                Availability::Live
-                            }
+                            BoardUpdate::Sample(scene) => viewer.install_board_sample(scene, window, cx),
+                            BoardUpdate::AttentionSample(_) => return,
+                            BoardUpdate::Revalidated => viewer.revalidate_board(),
                             BoardUpdate::Closed => {
                                 viewer.board_tabs.retry_succeeded();
                                 viewer.reset_edits("Board closed");
                                 Availability::Closed
                             }
                             BoardUpdate::Unavailable(err) => {
+                                viewer.board_tabs.lose_attention(
+                                    matches!(&err, TransportError::Server { code, .. } if code == "not_found"),
+                                );
                                 viewer.board_tabs.retry_succeeded();
                                 viewer.reset_edits("Board unavailable");
                                 let error = err.to_string();
@@ -2264,11 +2259,6 @@ impl Viewer {
                             }
                         };
                         viewer.sync_attention_tabs(window, cx);
-                        match viewer.availability {
-                            Availability::Live => viewer.finish_attention_landing(window, cx),
-                            Availability::Connecting | Availability::Switching => {}
-                            _ => { viewer.attention.pending = None; }
-                        }
                         viewer.resume_prompts(cx);
                         viewer.sync_previews(window);
                         viewer.sync_browser_streams(window, cx);
@@ -2280,6 +2270,23 @@ impl Viewer {
                 }
             }
         }));
+    }
+
+    fn install_board_sample(&mut self, scene: Scene, window: &mut Window, cx: &mut Context<Self>) -> Availability {
+        let closed = scene.closed;
+        if self.scene.as_ref().is_none_or(|old| old.board != scene.board) {
+            self.connection.ready(Some(&scene.board), Some(&scene.root));
+        }
+        self.install(scene, self.viewport(window));
+        self.load_board_viewport(window, cx);
+        self.board_tabs.retry_succeeded();
+        if closed { Availability::Closed } else { Availability::Live }
+    }
+
+    fn revalidate_board(&mut self) -> Availability {
+        self.board_tabs.retry_succeeded();
+        self.board_tabs.revalidate_attention();
+        Availability::Live
     }
 
     /// Waits for the links, terminal attaches, and clipboard helpers to stop before quitting.
@@ -2545,43 +2552,51 @@ impl Viewer {
         cx.notify();
     }
 
+    fn history_destination(&self, step: nav_history::Step) -> Option<nav_history::Destination> {
+        self.navigation.destination(step, |key| self.board_tabs.has_history_board(key))
+    }
+
     fn navigate(&mut self, step: nav_history::Step, window: &mut Window, cx: &mut Context<Self>) {
         if self.navigation_takes_text()
             || self.drag.is_some()
             || window.has_active_prompt()
             || !self.availability.records_navigation()
+            || self.board_tabs.landing.is_some()
         {
             return;
         }
-        if let Some(board) = self.navigation.destination_board(step).cloned()
+        let Some(dest) = self.history_destination(step) else { return };
+        if let Some(board) = self.navigation.destination_board(dest).cloned()
             && self.board_tabs.active_key() != Some(&board)
         {
             self.land_on_tab(board, attention::Landing::History(step), window, cx);
             return;
         }
-        self.finish_navigation(step, window, cx);
+        self.finish_navigation(dest, window, cx);
     }
 
-    fn finish_navigation(&mut self, step: nav_history::Step, window: &mut Window, cx: &mut Context<Self>) {
-        let attention = self.navigation.is_attention(step);
-        let typing = self.navigation.restores_typing(step);
+    fn finish_navigation(&mut self, dest: nav_history::Destination, window: &mut Window, cx: &mut Context<Self>) {
+        use nav_history::Focus;
+
+        let focus = self.navigation.focus(dest);
         let anchor = center(self.viewport(window));
         let Some(scene) = &self.scene else { return };
-        if !self
-            .navigation
-            .step(step, &mut self.camera, &mut self.selection, scene, anchor)
-        {
-            return;
-        }
+        self.navigation.apply(dest, &mut self.camera, &mut self.selection, scene, anchor);
         self.clear_walk();
         self.leave_tile(window, cx);
-        if attention {
-            self.set_drawer(false);
-            if typing {
-                self.focus_attention_selection();
+        match &focus {
+            Some(Focus::Typing) => {
+                self.set_drawer(false);
+                self.focus_attention_selection(window);
             }
+            Some(Focus::Drawer(cursor)) => {
+                self.set_drawer(true);
+                self.focus_drawer(drawer_index(self.open_asks(), cursor.as_deref(), 0));
+            }
+            Some(Focus::Canvas) => self.set_drawer(false),
+            None => {}
         }
-        self.acknowledge_selection(typing, cx);
+        self.acknowledge_selection(matches!(focus, Some(Focus::Typing)), cx);
         self.link_notice = None;
         cx.notify();
     }
@@ -2988,7 +3003,7 @@ impl Viewer {
             return;
         }
         if !held {
-            self.attention.focus_terminal = None;
+            self.attention.focus_tile = None;
         }
         let dialogs = self.dialogs();
         let key = &event.keystroke;
@@ -3032,10 +3047,14 @@ impl Viewer {
         }
         let attention_action = match action {
             Some(Action::GoToNextNeedsYou | Action::ClearAttention) => true,
-            Some(Action::NavigateBack) => self.navigation.is_attention(nav_history::Step::Back)
-                && self.browser_typing(window).is_none(),
-            Some(Action::NavigateForward) => self.navigation.is_attention(nav_history::Step::Forward)
-                && self.browser_typing(window).is_none(),
+            Some(Action::NavigateBack | Action::NavigateForward) => {
+                let step = if action == Some(Action::NavigateBack) {
+                    nav_history::Step::Back
+                } else {
+                    nav_history::Step::Forward
+                };
+                self.history_destination(step).is_some_and(|dest| self.navigation.is_attention(dest))
+            }
             _ => false,
         };
         if attention_action
@@ -3618,7 +3637,7 @@ impl Viewer {
     }
 
     fn leave_tile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.attention.focus_terminal = None;
+        self.attention.focus_tile = None;
         self.attention.focus_ask = None;
         self.code_input = CodeInput::default();
         self.release_composer();
@@ -3732,9 +3751,9 @@ impl Viewer {
             self.find = None;
         }
         self.code_input = CodeInput::default();
-        if self.attention.pending.is_none() {
-            self.navigation = nav_history::History::default();
-        }
+        self.board_tabs.landing = None;
+        self.navigation = nav_history::History::default();
+        self.navigation.board = self.board_tabs.active_key().cloned();
         self.attention.reset();
         self.clear_walk();
         self.link_notice = None;
@@ -3913,7 +3932,7 @@ impl Viewer {
     }
 
     fn press_board(&mut self, event: &MouseDownEvent, position: [f64; 2], window: &mut Window, cx: &mut Context<Self>) {
-        self.attention.focus_terminal = None;
+        self.attention.focus_tile = None;
         if !self.space_down && self.tool == Tool::Select {
             self.clear_walk();
         }
@@ -4770,7 +4789,7 @@ impl Render for Viewer {
                     && !viewer.dialogs().into_iter().any(|open| open)
                     && !viewer.drag.as_ref().is_some_and(Drag::canvas)
                 {
-                    viewer.attention.focus_terminal = None;
+                    viewer.attention.focus_tile = None;
                     viewer.zoom_by(1. + f64::from(event.delta), anchor, cx);
                 }
             }))
@@ -4782,7 +4801,7 @@ impl Render for Viewer {
                     {
                         return;
                     }
-                    viewer.attention.focus_terminal = None;
+                    viewer.attention.focus_tile = None;
                     let viewport = viewer.viewport(window);
                     let zooming = event.modifiers.secondary(cx);
                     if viewer.content_scroll(event, zooming, viewport, cx) {
@@ -4967,6 +4986,65 @@ mod tests {
             cx,
         );
         viewer.key_up(&gpui::KeyUpEvent { keystroke, native_key_code: None }, window, cx);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn back_restores_the_highlighted_ask_without_selecting_it_on_the_canvas() {
+        let object = |id, kind, x, props| json!({
+            "id": id, "type": kind, "rev": 1, "z": 0,
+            "frame": {"x": x, "y": 0, "w": 240, "h": 160}, "props": props
+        });
+        with_keyboard_board(json!([
+            object("obj_first", "question", 0, json!({"question":"First?"})),
+            object("obj_second", "question", 260, json!({"question":"Second?"})),
+            object("obj_blocked", "terminal", 520, json!({"lifecycle":{"state":"blocked"}})),
+        ]), |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                viewer.set_drawer(true);
+                let second = ask_index(viewer.open_asks(), Some("obj_second")).unwrap();
+                assert_ne!(viewer.drawer_cursor.as_deref(), Some("obj_second"));
+                viewer.focus_drawer(Some(second));
+                assert_eq!(viewer.selection.len(), 0);
+                let origin = viewer.attention_origin();
+                let scene = viewer.scene.as_ref().unwrap();
+                let (item, camera) = viewer.attention_destination(scene, "obj_blocked", viewer.camera, window).unwrap();
+                viewer.visit_needs_you(item, camera, origin, None, window, cx);
+                assert_eq!(viewer.selection.single(), Some("obj_blocked"));
+                assert!(!viewer.drawer);
+                press_viewer_key(viewer, window, cx, "ctrl-[");
+                assert_eq!(viewer.selection.len(), 0);
+                assert!(viewer.drawer);
+                assert_eq!(viewer.drawer_cursor.as_deref(), Some("obj_second"));
+                press_viewer_key(viewer, window, cx, "ctrl-]");
+                assert_eq!(viewer.selection.single(), Some("obj_blocked"));
+                assert!(!viewer.drawer);
+            }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn active_tab_revalidation_restores_its_needs_you_without_a_new_sample() {
+        with_keyboard_board(json!([
+            {"id":"obj_blocked","type":"terminal","rev":1,"z":0,
+             "frame":{"x":0,"y":0,"w":100,"h":100},"props":{"lifecycle":{"state":"blocked"}}}
+        ]), |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                let scene = viewer.scene.take().unwrap();
+                viewer.live = Some(Follower::new(Link::Socket("/fixture/attention.sock".into())));
+                viewer.availability = viewer.install_board_sample(scene, window, cx);
+                assert_eq!(viewer.board_tabs.active_attention()[0].id(), "obj_blocked");
+                viewer.availability = Availability::Unavailable("conflict".into());
+                viewer.sync_attention_tabs(window, cx);
+                assert!(viewer.board_tabs.active_attention().is_empty());
+                viewer.availability = viewer.revalidate_board();
+                viewer.sync_attention_tabs(window, cx);
+                assert_eq!(viewer.board_tabs.active_attention()[0].id(), "obj_blocked");
+                press_viewer_key(viewer, window, cx, "ctrl-j");
+                assert_eq!(viewer.selection.single(), Some("obj_blocked"));
+            }).unwrap();
+        });
     }
 
     #[cfg(target_os = "linux")]

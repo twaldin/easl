@@ -1397,7 +1397,7 @@ export type BoardGetResult = {
   merged?: Id[];
   /** True when the Mac host closed this board's tab by hand but keeps its agents running. Omitted while its tab is open and by easld. Remote viewers keep the last seen board read-only until board.opened or a later board.get without closed:true. */
   closed?: boolean;
-  /** easld only (the Mac app omits it): this opening of the board, a new value each time easld opens it. `object.create`, `object.update`, `object.delete`, and scoped `object.batch` reject writes for an earlier opening. */
+  /** easld only (the Mac app omits it): this opening of the board, a new value each time easld opens it. `object.create`, `object.update`, `object.delete`, `object.batch`, and `view.seen` reject scoped writes for an earlier opening. */
   opening?: string;
   /** Absolute POSIX state directory of the board's terminal owner. Its `zmx/` holds board-host sessions; the path also determines the `canvas.home` label for hosted sessions. Omitted when the board host cannot report it. */
   terminalHome?: string;
@@ -2256,6 +2256,10 @@ export type FollowReportResult = Record<string, unknown>;
 
 export type ViewSeenParams = {
   id: Id;
+  /** easld only: the open board that holds id. Without it, easld requires exactly one open board to hold id. Clients do not fill it from the terminal's board. */
+  board?: Id;
+  /** easld only, with board: the board.get opening the viewer saw. If the board has since reopened, easld returns conflict and changes nothing. */
+  opening?: string;
   rev?: number;
   marker?: AttentionMarker;
 };

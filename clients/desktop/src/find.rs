@@ -2,12 +2,12 @@
 //! text holds what is typed, best first, and jumps to the one chosen.
 
 use super::{LIST_ROW, SavedInput, Selection, Viewer, center, editable, field, focus, heading, list_row, modal, nav_history, no_rows, short_line};
-use super::content_links::{existing_code, explicit_file_line, resolved};
+use super::content_links::{explicit_file_line, resolved};
 use crate::answering::Pasted;
 use crate::clipboard;
 use crate::palette::MUTED;
 use crate::text_input::{Commit, Composition, Edit, Key, LINE, TextInput, Waiting};
-use easl_desktop::{Ask, Asked, BoardObject, Camera, EditAction, Frame, Kind, Scene};
+use easl_desktop::{Ask, Asked, BoardObject, Camera, CodeLocation, EditAction, Frame, Kind, Scene};
 use gpui::{
     AnyElement, Context, Div, Keystroke, MouseButton, MouseDownEvent, ScrollStrategy,
     UniformListScrollHandle, Window, div, prelude::*, px, rgb, uniform_list,
@@ -1151,17 +1151,17 @@ impl Viewer {
         let request = self.answering.stretch();
         mode.code = CodeOpening::Checking(request);
         cx.spawn_in(window, async move |this, cx| {
-            let path = host.validate_code_location(scope.1, path, line).await.ok();
+            let location = host.validate_code_location(scope.1, path, line).await.ok();
             let _ = this.update_in(cx, |viewer, window, cx| {
                 if viewer.link == scope.0 && viewer.scene.as_ref().is_some_and(|scene| scene.epoch == scope.1) {
-                    viewer.checked_go_to_code(request, path, line, window, cx);
+                    viewer.checked_go_to_code(request, location, line, window, cx);
                 }
             });
         }).detach();
     }
 
     fn checked_go_to_code(
-        &mut self, request: u64, path: Option<String>, line: usize, window: &mut Window, cx: &mut Context<Self>,
+        &mut self, request: u64, location: Option<CodeLocation>, line: usize, window: &mut Window, cx: &mut Context<Self>,
     ) {
         let Some(mode) = self.find.as_mut().and_then(|find| find.go_to.as_mut()) else { return };
         if !matches!(mode.code, CodeOpening::Checking(id) if id == request) {
@@ -1169,9 +1169,17 @@ impl Viewer {
         }
         mode.code = CodeOpening::Unavailable;
         cx.notify();
-        let Some(path) = path else { return };
+        let Some(CodeLocation { path, matches }) = location else { return };
         let Some(scene) = self.go_to_code_scene().filter(|_| !self.edits.busy()) else { return };
-        if let Some((id, frame)) = existing_code(scene, &path) {
+        let reuse = (!matches.is_empty()).then(|| scene.on_board().find_map(|object| {
+            if object.kind != Kind::Code || !object.live_code_source || object.archived()
+                || matches.get(&object.id) != Some(&object.rev)
+            {
+                return None;
+            }
+            Some((object.id.clone(), object.drawable_frame()?))
+        })).flatten();
+        if let Some((id, frame)) = reuse {
             self.find = None;
             self.terminals.cancel_scroll_for_go_to(&self.browsers);
             self.show_link_target(&id, frame, window);
@@ -1716,7 +1724,11 @@ mod tests {
                         (3, "justfile", 1, true),
                     ] {
                         viewer.find.as_mut().unwrap().go_to.as_mut().unwrap().code = CodeOpening::Checking(request);
-                        viewer.checked_go_to_code(request, valid.then(|| format!("/fixture/{path}")), line, window, cx);
+                        let location = valid.then(|| CodeLocation {
+                            path: format!("/fixture/{path}"),
+                            matches: [("obj_code".into(), 1)].into(),
+                        });
+                        viewer.checked_go_to_code(request, location, line, window, cx);
                         assert!(!viewer.edits.busy());
                         if !valid {
                             assert_eq!(viewer.selection.single(), Some("obj_origin"));
@@ -1730,24 +1742,42 @@ mod tests {
         }
 
         #[test]
-        fn go_to_reuses_an_ordinary_code_tile_without_writing_for_either_spelling() {
-            let code = object("obj_code", "code", [900., 200.], json!({"path":"./justfile"}));
-            with_keyboard_board(json!([note(), code]), |cx, handle| {
+        fn go_to_uses_the_first_visible_current_match_even_when_the_host_path_is_canonical() {
+            let mut refused = object("obj_refused", "code", [600., 200.], json!({
+                "path": "../fixture/justfile", "root": "/unrelated",
+            }));
+            refused["z"] = json!(2);
+            let mut stale = object("obj_stale", "code", [800., 200.], json!({"path":"./justfile"}));
+            stale["z"] = json!(3);
+            stale["rev"] = json!(2);
+            let mut hidden = object("obj_hidden", "code", [900., 200.], json!({"path":"justfile"}));
+            hidden["z"] = json!(4);
+            hidden["frame"]["w"] = json!(0);
+            let mut code = object("obj_code", "code", [1000., 200.], json!({"path":"./justfile"}));
+            code["z"] = json!(5);
+            let mut later = object("obj_later", "code", [1400., 200.], json!({"path":"justfile"}));
+            later["z"] = json!(6);
+            with_keyboard_board(json!([note(), refused, stale, hidden, code, later]), |cx, handle| {
                 handle.update(cx, |viewer, window, cx| {
+                    viewer.scene.as_mut().unwrap().root = "/fixture".into();
                     let mut follower = Follower::new(Link::Socket("/fixture/host.sock".into()));
                     let (_updates, host, _answers, _worker) = follower.connect(viewer.target.clone());
                     viewer.host = Some(host);
-                    for (query, authorized) in [
-                        ("justfile:1", "/fixture/justfile"),
-                        ("./justfile:1", "/fixture/./justfile"),
-                    ] {
+                    for (query, authorized) in [("justfile:1", "/fixture/justfile"), ("./justfile:1", "/real/justfile")] {
                         viewer.selection.select("obj_origin");
                         assert!(viewer.open_go_to(window, cx));
                         assert!(viewer.find_text(None, query));
                         viewer.choose_found(0, window, cx);
                         let CodeOpening::Checking(request) = viewer.find.as_ref().unwrap().go_to.as_ref().unwrap().code
                         else { panic!("no validation requested for {query}") };
-                        viewer.checked_go_to_code(request, Some(authorized.into()), 1, window, cx);
+                        let location = CodeLocation {
+                            path: authorized.into(),
+                            matches: [
+                                ("obj_later".into(), 1), ("obj_code".into(), 1),
+                                ("obj_hidden".into(), 1), ("obj_stale".into(), 1),
+                            ].into(),
+                        };
+                        viewer.checked_go_to_code(request, Some(location), 1, window, cx);
                         assert_eq!(viewer.selection.single(), Some("obj_code"), "{query}");
                         assert!(!viewer.edits.busy(), "{query} submitted a write");
                         assert!(viewer.find.is_none());
@@ -1772,7 +1802,8 @@ mod tests {
                         let camera = viewer.camera;
                         assert!(viewer.open_go_to(window, cx));
                         viewer.find.as_mut().unwrap().go_to.as_mut().unwrap().code = CodeOpening::Checking(1);
-                        viewer.checked_go_to_code(1, Some(format!("/fixture/path{n}.rs")), 1, window, cx);
+                        let location = CodeLocation { path: format!("/fixture/path{n}.rs"), matches: HashMap::new() };
+                        viewer.checked_go_to_code(1, Some(location), 1, window, cx);
                         assert!(viewer.edits.busy());
                         if late {
                             viewer.dismiss_find();

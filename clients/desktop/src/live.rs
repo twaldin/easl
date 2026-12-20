@@ -14,7 +14,7 @@ use smol::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
 };
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     future::Future,
     io,
     time::{Duration, Instant},
@@ -61,13 +61,23 @@ pub async fn follow_board(
     updates: Sender<BoardUpdate>,
     requests: AnswerRequests,
 ) -> Result<(), TransportError> {
-    follow_link(link, Follows::Board(board), updates, requests, "").await
+    follow_link(link, Follows::Board(board, false), updates, requests, "").await
+}
+
+#[cfg(feature = "viewer")]
+pub async fn follow_board_attention(
+    link: &Link,
+    board: &str,
+    updates: Sender<BoardUpdate>,
+) -> Result<(), TransportError> {
+    let (_answers, requests) = answer_channel();
+    follow_link(link, Follows::Board(board, true), updates, requests, "").await
 }
 
 /// What a link follows.
 enum Follows<'a> {
     /// One board, whose events alone it subscribes to.
-    Board(&'a str),
+    Board(&'a str, bool),
     /// The boards a [`Host`] picks, from `target` on, subscribing to every board's events once.
     Host(BoardTarget, Commands, &'a Receiver<Edit>),
 }
@@ -176,7 +186,7 @@ async fn follow_link(
     viewer: &str,
 ) -> Result<(), TransportError> {
     let known = match &follows {
-        Follows::Board(board) => Some(*board),
+        Follows::Board(board, _) => Some(*board),
         Follows::Host(BoardTarget::Explicit(board), ..) => Some(board.as_str()),
         Follows::Host(BoardTarget::Listed(board), ..) => Some(board.id.as_str()),
         Follows::Host(BoardTarget::Discover | BoardTarget::HostOnly, ..) => None,
@@ -305,6 +315,19 @@ impl Follower {
         )
     }
 
+    /// Reap the outgoing connection too, when a prepared connection takes over from it.
+    #[cfg(feature = "viewer")]
+    pub fn retire(&mut self, old: &Self) {
+        let finished = self.stopped();
+        let retired = old.stopped();
+        let (alive, ended) = smol::channel::bounded::<()>(1);
+        self.last = Some(ended);
+        smol::spawn(async move {
+            let _alive = alive;
+            future::zip(finished, retired).await;
+        }).detach();
+    }
+
     /// Resolves once the last link's worker has ended, after killing and reaping any relay it ran.
     /// Drop that link's updates first, or this waits for the link to fail.
     pub fn stopped(&self) -> impl Future<Output = ()> + Send + use<> {
@@ -325,6 +348,13 @@ pub struct Host {
     edits: Sender<Edit>,
 }
 
+#[derive(Debug)]
+pub struct CodeLocation {
+    pub path: String,
+    /// Saved objects the host authorized for this location, at their checked revisions.
+    pub matches: HashMap<String, u64>,
+}
+
 struct Commands(Receiver<Command>);
 
 impl Drop for Commands {
@@ -340,8 +370,8 @@ enum Command {
     Close(u64, String, WriteReply<()>),
     Switch(OpenBoard, AnswerRequests),
     Note(u64, String, Sender<Result<NoteText, TransportError>>),
-    CodeLocation(u64, String, usize, Sender<Result<String, TransportError>>),
-    Seen(u64, Seen, WriteReply<()>),
+    CodeLocation(u64, String, usize, Sender<Result<CodeLocation, TransportError>>),
+    Seen(u64, Seen, WriteReply<bool>),
 }
 
 impl Host {
@@ -372,25 +402,31 @@ impl Host {
         closed.recv().await.unwrap_or(Err(TransportError::Unsent))
     }
 
-    /// Acknowledges what the user saw in `epoch`. Only the next board snapshot changes the scene.
-    /// The host can refuse a write or find a newer guard without interrupting the follower.
-    pub async fn seen(&self, epoch: u64, entries: Vec<Seen>) -> Result<(), TransportError> {
-        let mut refused = None;
-        for entry in entries {
-            if entry.rev.is_none() && entry.marker.is_none() {
-                continue;
-            }
+    /// Returns the original entries whose requested guards were not all confirmed in `epoch`.
+    /// This includes partial acknowledgments and entries not sent. Only snapshots change the scene.
+    /// The follower will not acknowledge on a host that cannot name the board's opening.
+    pub async fn seen(&self, epoch: u64, entries: Vec<Seen>) -> Vec<Seen> {
+        let mut refused = Vec::new();
+        let mut entries = entries
+            .into_iter()
+            .filter(|entry| entry.rev.is_some() || entry.marker.is_some());
+        for entry in entries.by_ref() {
             let (reply, seen) = WriteReply::channel();
-            let _ = self.commands.send(Command::Seen(epoch, entry, reply)).await;
-            match seen.recv().await.unwrap_or(Err(TransportError::Unsent)) {
-                Ok(()) => {}
-                Err(error @ TransportError::Server { .. }) => {
-                    refused.get_or_insert(error);
+            let _ = self
+                .commands
+                .send(Command::Seen(epoch, entry.clone(), reply))
+                .await;
+            match seen.recv().await {
+                Ok(Ok(true)) => {}
+                Ok(Ok(false) | Err(TransportError::Server { .. })) => refused.push(entry),
+                _ => {
+                    refused.push(entry);
+                    break;
                 }
-                Err(error) => return Err(error),
             }
         }
-        refused.map_or(Ok(()), Err)
+        refused.extend(entries);
+        refused
     }
 
     /// Note `id` whole, as `object.get` reads it from the board the link follows, in the opening
@@ -409,14 +445,14 @@ impl Host {
             .unwrap_or_else(|_| Err(not_connected("read note")))
     }
 
-    /// Returns the host's authorized path for `path:line` in this board opening.
+    /// Returns the host's authorized path and reusable saved sources for `path:line` in this opening.
     /// A refusal leaves the link up; a strict create checks the location again on write.
     pub async fn validate_code_location(
         &self,
         epoch: u64,
         path: String,
         line: usize,
-    ) -> Result<String, TransportError> {
+    ) -> Result<CodeLocation, TransportError> {
         let (reply, validated) = smol::channel::bounded(1);
         let _ = self
             .commands
@@ -666,8 +702,9 @@ async fn follow_stream(
         line: Vec::new(),
         batch: 0,
     };
+    let _attention_only = matches!(follows, Follows::Board(_, true));
     let (scope, target, commands, edits) = match follows {
-        Follows::Board(board) => (
+        Follows::Board(board, _) => (
             Some(board),
             BoardTarget::Explicit(board.to_owned()),
             None,
@@ -686,6 +723,8 @@ async fn follow_stream(
         status: Status::WaitingForOpen,
         epoch: 0,
         attention_dirty: false,
+        #[cfg(feature = "viewer")]
+        attention_only: _attention_only,
         opening: None,
         others_opened: 0,
         viewer: viewer.to_owned(),
@@ -863,8 +902,7 @@ async fn follow_stream(
                 let _ = reply.try_send(read);
             }
             Next::Command(Command::CodeLocation(epoch, path, line, reply)) => {
-                let result = follow.validate_code_location(&mut wire, epoch, &path, line).await?
-                    .map(|normalized| normalized.unwrap_or(path));
+                let result = follow.validate_code_location(&mut wire, epoch, path, line).await?;
                 let _ = reply.try_send(result);
             }
             Next::Command(Command::Seen(epoch, seen, reply)) => {
@@ -1312,6 +1350,8 @@ struct Follow<'a> {
     kept: VecDeque<Submission>,
     status: Status,
     attention_dirty: bool,
+    #[cfg(feature = "viewer")]
+    attention_only: bool,
     /// The opening of the board that the link follows: each time the host closes or opens the
     /// board starts another, as does a snapshot that names another than the last, even before the
     /// host's lifecycle events reach the link, and a switch to another board. Each snapshot
@@ -1513,7 +1553,7 @@ impl Follow<'_> {
         wire: &mut Wire<impl AsyncRead + AsyncWrite + Unpin>,
         epoch: u64,
         seen: Seen,
-        mut pending: WriteReply<()>,
+        mut pending: WriteReply<bool>,
     ) -> Result<(), TransportError> {
         if epoch != self.epoch
             || !matches!(
@@ -1527,18 +1567,27 @@ impl Follow<'_> {
         {
             return Ok(());
         }
-        // view.seen has no board or opening parameter. Observe lifecycle events between writes
-        // and let the host compare each guard against the object it found by ID.
-        let request = seen_request(&seen)?;
+        let Some((board, opening)) = self.board.as_deref().zip(self.opening.as_deref()) else {
+            pending.resolve(Err(TransportError::Unscoped));
+            return Ok(());
+        };
+        let request = seen_request(&seen, board, opening)?;
         let outcome = self
             .exchange(wire, &request, "view.seen", RPC_TIMEOUT, &mut pending.written, |reply, _| {
-                parse_object::<IgnoredAny>(reply.rpc_result(SEEN_ID)?.get().as_bytes())
-                    .map(|_| ())
-                    .map_err(TransportError::Json)
+                #[derive(Deserialize)]
+                struct Acknowledged {
+                    cleared: bool,
+                    seen: bool,
+                }
+                let outcome: Acknowledged =
+                    parse_object(reply.rpc_result(SEEN_ID)?.get().as_bytes())
+                        .map_err(TransportError::Json)?;
+                Ok((seen.marker.is_none() || outcome.cleared)
+                    && (seen.rev.is_none() || outcome.seen))
             })
             .await;
         match outcome {
-            outcome @ (Ok(()) | Err(TransportError::Server { .. })) => {
+            outcome @ (Ok(_) | Err(TransportError::Server { .. })) => {
                 if epoch == self.epoch {
                     self.attention_dirty |= seen.marker.is_some();
                     self.refresh_soon();
@@ -1810,9 +1859,9 @@ impl Follow<'_> {
         &mut self,
         wire: &mut Wire<impl AsyncRead + AsyncWrite + Unpin>,
         epoch: u64,
-        path: &str,
+        path: String,
         line: usize,
-    ) -> Result<Result<Option<String>, TransportError>, TransportError> {
+    ) -> Result<Result<CodeLocation, TransportError>, TransportError> {
         if epoch != self.epoch
             || !matches!(
                 self.status,
@@ -1832,12 +1881,14 @@ impl Follow<'_> {
             line: usize,
         }
         let method = "code.validate_location";
-        let request = rpc_request(CODE_LOCATION_ID, method, Params { board, opening, path, line })?;
+        let request = rpc_request(CODE_LOCATION_ID, method, Params { board, opening, path: &path, line })?;
         match self
             .rpc(wire, &request, method, RPC_TIMEOUT, |reply, _| {
                 #[derive(Deserialize)]
                 struct Location {
                     path: Option<String>,
+                    #[serde(default)]
+                    matches: HashMap<String, u64>,
                 }
                 let location = parse_object::<Location>(reply.rpc_result(CODE_LOCATION_ID)?.get().as_bytes())
                     .map_err(TransportError::Json)?;
@@ -1845,7 +1896,7 @@ impl Follow<'_> {
                     return Err(TransportError::InvalidReply("empty validated code path"));
                 }
                 // Earlier v2 hosts validate the requested path but do not return its normalized spelling.
-                Ok(location.path)
+                Ok(CodeLocation { path: location.path.unwrap_or(path), matches: location.matches })
             })
             .await
         {
@@ -2070,9 +2121,19 @@ impl Follow<'_> {
                     snapshot.objects.len(),
                     started.elapsed().as_secs_f64() * 1000.,
                 );
-                let mut scene = Scene::from_snapshot(snapshot);
-                scene.epoch = self.epoch;
-                BoardUpdate::Sample(scene)
+                #[cfg(feature = "viewer")]
+                let attention_only = self.attention_only;
+                #[cfg(not(feature = "viewer"))]
+                let attention_only = false;
+                match attention_only {
+                    #[cfg(feature = "viewer")]
+                    true => BoardUpdate::AttentionSample(snapshot),
+                    _ => {
+                        let mut scene = Scene::from_snapshot(snapshot);
+                        scene.epoch = self.epoch;
+                        BoardUpdate::Sample(scene)
+                    }
+                }
             }
             Err((code, message)) => {
                 if code == "not_found" {
@@ -2325,7 +2386,7 @@ mod tests {
                 let worker = smol::spawn(async move {
                     follow_stream(
                         client,
-                        Follows::Board(BOARD),
+                        Follows::Board(BOARD, false),
                         &updates,
                         requests,
                         RPC_TIMEOUT,

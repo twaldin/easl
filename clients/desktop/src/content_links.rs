@@ -633,7 +633,7 @@ fn normalized(path: &str) -> (bool, Vec<&str>) {
     (absolute, parts)
 }
 
-pub(super) fn existing_code(scene: &easl_desktop::Scene, path: &str) -> Option<(String, Frame)> {
+fn existing_code(scene: &easl_desktop::Scene, path: &str) -> Option<(String, Frame)> {
     let mut wanted = None;
     scene.on_board().find_map(|object| {
         if object.kind != Kind::Code || !object.live_code_source || object.archived() {

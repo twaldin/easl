@@ -1643,7 +1643,7 @@ class LiveWire:
             with self.lock:
                 self.failure = error
 
-    def relay(self, client, upstream):
+    def relay(self, client, upstream, *, before_request=None):
         buffers = {client: bytearray(), upstream: bytearray()}
         pending = {}
         while not self.stop.is_set():
@@ -1657,6 +1657,8 @@ class LiveWire:
                     line = bytes(buf[:end + 1])
                     del buf[:end + 1]
                     payload = json.loads(line)
+                    if source is client and before_request is not None:
+                        before_request(payload)
                     with self.lock:
                         if source is client:
                             pending[payload["id"]] = payload["method"]

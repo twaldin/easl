@@ -188,12 +188,38 @@ func codePreviewSource(ctx context.Context, props map[string]any, boardRoot stri
 	return codePreviewSourceAtRef(ctx, props, boardRoot, nil)
 }
 
+// LiveCodeMatcher compares saved working-file sources with an already validated
+// location. Only the source identity is needed; don't read the same file again.
+func LiveCodeMatcher(ctx context.Context, boardRoot, authorized string) func(CodeSourceKey) bool {
+	areas := boardAreas(boardRoot)
+	matches := make(map[CodeSourceKey]bool)
+	return func(key CodeSourceKey) bool {
+		if match, checked := matches[key]; checked {
+			return match
+		}
+		source, err := liveCodeSource(ctx, key.path, linkRoot(key.root, boardRoot), areas)
+		match := err == nil && source.path == authorized
+		matches[key] = match
+		return match
+	}
+}
+
+func liveCodeSource(ctx context.Context, path, root string, areas []boardArea) (noteFileSource, error) {
+	if areaOf(areas, root) == nil {
+		return noteFileSource{}, &SourceError{Kind: "refused"}
+	}
+	return authorizeNoteFile(ctx, path, nil, root, areas, false)
+}
+
 func codePreviewSourceAtRef(ctx context.Context, props map[string]any, boardRoot string, ref *RefSource) (noteFileSource, error) {
 	path, _ := props["path"].(string)
 	if refusedInput(path) {
 		return noteFileSource{}, &SourceError{Kind: "refused"}
 	}
 	pin, _ := props["pinnedCommit"].(string)
+	if ref == nil && pin == "" && RefOf(props) == "" {
+		return liveCodeSource(ctx, path, LinkRoot(props, boardRoot), boardAreas(boardRoot))
+	}
 	if pin != "" && RefOf(props) != "" {
 		props = maps.Clone(props)
 		delete(props, "ref")

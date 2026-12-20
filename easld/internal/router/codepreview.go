@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/twaldin/easl/easld/internal/api"
+	"github.com/twaldin/easl/easld/internal/board"
 	"github.com/twaldin/easl/easld/internal/measure"
 	"github.com/twaldin/easl/easld/internal/model"
 )
@@ -51,12 +52,19 @@ func (r *Router) validateCodeLocation(p map[string]any, from Conn, work *request
 	props := map[string]any{"path": path}
 	ctx, cancel := r.codeSourceContext(from, work.started)
 	defer cancel()
-	var snapshot *measure.CodeSnapshot
+	var got codeLocationResult
 	r.unlockedCodeRead(work, func() {
-		snapshot, err = r.snapshotLiveCode(ctx, props, root, nil)
+		got = r.runCodeLocation(ctx, true, func(ctx context.Context) codeLocationResult {
+			path, err := r.readLiveCode(ctx, props, root, nil).Location(line)
+			verdict := codeLocationVerdict{path: path, err: err}
+			if err == nil {
+				verdict.matches = r.matchCodeLocation(ctx, b, root, path)
+			}
+			return codeLocationResult{location: verdict}
+		})
 	})
-	if err != nil {
-		return nil, err
+	if got.err != nil {
+		return nil, got.err
 	}
 	if ctx.Err() != nil {
 		return nil, codeSourceTimedOut()
@@ -68,11 +76,61 @@ func (r *Router) validateCodeLocation(p map[string]any, from Conn, work *request
 	if current != b || current.Root() != root {
 		return nil, fail(api.CodeConflict, "board %s changed while resolving code source: retry", board)
 	}
-	authorized, err := snapshot.Location(line)
-	if err != nil {
-		return nil, codePreviewFailure(err)
+	if got.location.err != nil {
+		return nil, codePreviewFailure(got.location.err)
 	}
-	return map[string]any{"path": authorized}, nil
+	result := map[string]any{"path": got.location.path}
+	for id, rev := range got.location.matches {
+		if o, ok := current.Objects()[id]; !ok || o.Rev != rev {
+			delete(got.location.matches, id)
+		}
+	}
+	if len(got.location.matches) != 0 {
+		result["matches"] = got.location.matches
+	}
+	return result, nil
+}
+
+func (r *Router) matchCodeLocation(ctx context.Context, b *board.Board, root, path string) map[string]int {
+	type candidate struct {
+		id     string
+		rev    int
+		source measure.CodeSourceKey
+	}
+	// Take only the source keys and stamps, inside the same worker slot as the read.
+	candidates := func() []candidate {
+		r.reg.Mu.Lock()
+		defer r.reg.Mu.Unlock()
+		var candidates []candidate
+		for id, o := range b.Objects() {
+			if ctx.Err() != nil {
+				return nil
+			}
+			if o.Type == model.Code && o.Props["range"] == nil && o.Frame.W > 0 && o.Frame.H > 0 {
+				if source := measure.CodeSourceOf(o.Props); !source.Git() {
+					candidates = append(candidates, candidate{id, o.Rev, source})
+				}
+			}
+		}
+		return candidates
+	}()
+	if len(candidates) == 0 || ctx.Err() != nil {
+		return nil
+	}
+	match := measure.LiveCodeMatcher(ctx, root, path)
+	var matches map[string]int
+	for _, o := range candidates {
+		if ctx.Err() != nil {
+			return nil
+		}
+		if match(o.source) {
+			if matches == nil {
+				matches = make(map[string]int)
+			}
+			matches[o.id] = o.rev
+		}
+	}
+	return matches
 }
 
 func codeSourceTimedOut() error {
@@ -82,7 +140,14 @@ func codeSourceTimedOut() error {
 type codeLocationResult struct {
 	snapshot *measure.CodeSnapshot
 	rebased  map[string]any
+	location codeLocationVerdict
 	err      error
+}
+
+type codeLocationVerdict struct {
+	path    string
+	matches map[string]int // saved object ID to the revision whose source was authorized
+	err     error
 }
 
 func (r *Router) snapshotLiveCode(ctx context.Context, props map[string]any, root string, ref *measure.RefSource) (*measure.CodeSnapshot, error) {

@@ -188,6 +188,11 @@ impl BoardObject {
         self.terminal_lifecycle.as_deref()
     }
 
+    #[cfg(feature = "viewer")]
+    pub fn open_ask(&self) -> bool {
+        self.ask.as_ref().is_some_and(|ask| ask.open)
+    }
+
     pub fn terminal_needs_seen(&self) -> bool {
         self.terminal_needs_seen
     }

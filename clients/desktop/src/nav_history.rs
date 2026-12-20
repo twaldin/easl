@@ -77,21 +77,29 @@ impl<'a> Target<'a> {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Step {
     Back,
     Forward,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Destination {
+    step: Step,
+    index: usize,
+}
+
+#[derive(Clone)]
+pub(super) enum Focus {
+    Canvas,
+    Typing,
+    Drawer(Option<String>),
+}
+
 pub(super) struct Origin {
     pub(super) camera: Camera,
     pub(super) selection: Selection,
-    pub(super) typing: bool,
-}
-
-struct AttentionJump {
-    boards: Option<(BoardKey, BoardKey)>,
-    before_typing: bool,
+    pub(super) focus: Focus,
 }
 
 struct Jump {
@@ -99,13 +107,15 @@ struct Jump {
     selected: Selection,
     after: Camera,
     target: String,
-    attention: Option<Box<AttentionJump>>,
+    boards: Option<(BoardKey, BoardKey)>,
+    attention: Option<Focus>,
 }
 
 #[derive(Default)]
 pub(super) struct History {
     jumps: VecDeque<Jump>,
     cursor: usize,
+    pub(super) board: Option<BoardKey>,
 }
 
 impl History {
@@ -127,6 +137,7 @@ impl History {
                 selected: std::mem::take(selection),
                 after,
                 target: target.to_owned(),
+                boards: self.board.clone().map(|key| (key.clone(), key)),
                 attention: None,
             });
         }
@@ -160,60 +171,62 @@ impl History {
             selected: origin.selection,
             after,
             target: target.to_owned(),
-            attention: Some(Box::new(AttentionJump { boards, before_typing: origin.typing })),
+            boards: boards.or_else(|| self.board.clone().map(|key| (key.clone(), key))),
+            attention: Some(origin.focus),
         });
     }
 
-    fn next(&self, step: Step) -> Option<&Jump> {
-        self.jumps.get(match step {
-            Step::Back => self.cursor.checked_sub(1)?,
-            Step::Forward => self.cursor,
-        })
+    pub(super) fn destination(
+        &self, step: Step, available: impl Fn(&BoardKey) -> bool,
+    ) -> Option<Destination> {
+        let mut indices = match step {
+            Step::Back => 0..self.cursor,
+            Step::Forward => self.cursor..self.jumps.len(),
+        };
+        let matches = |&index: &usize| self.destination_board(Destination { step, index }).is_none_or(&available);
+        let index = match step {
+            Step::Back => indices.rev().find(matches),
+            Step::Forward => indices.find(matches),
+        }?;
+        Some(Destination { step, index })
     }
 
-    pub(super) fn destination_board(&self, step: Step) -> Option<&BoardKey> {
-        let (before, after) = self.next(step)?.attention.as_ref()?.boards.as_ref()?;
-        Some(match step { Step::Back => before, Step::Forward => after })
+    pub(super) fn destination_board(&self, dest: Destination) -> Option<&BoardKey> {
+        let (before, after) = self.jumps[dest.index].boards.as_ref()?;
+        Some(match dest.step { Step::Back => before, Step::Forward => after })
     }
 
-    pub(super) fn restores_typing(&self, step: Step) -> bool {
-        self.next(step).and_then(|jump| jump.attention.as_ref()).is_some_and(|jump| {
-            matches!(step, Step::Forward) || jump.before_typing
-        })
+    pub(super) fn is_attention(&self, dest: Destination) -> bool {
+        self.jumps[dest.index].attention.is_some()
     }
 
-    pub(super) fn is_attention(&self, step: Step) -> bool {
-        self.next(step).is_some_and(|jump| jump.attention.is_some())
+    pub(super) fn focus(&self, dest: Destination) -> Option<Focus> {
+        let focus = self.jumps[dest.index].attention.as_ref()?;
+        Some(match dest.step { Step::Back => focus.clone(), Step::Forward => Focus::Typing })
     }
 
+    #[cfg(test)]
     pub(super) fn can_step(&self, step: Step) -> bool {
-        match step {
-            Step::Back => self.cursor > 0,
-            Step::Forward => self.cursor < self.jumps.len(),
-        }
+        self.destination(step, |_| true).is_some()
     }
 
-    pub(super) fn step(
+    pub(super) fn apply(
         &mut self,
-        step: Step,
+        dest: Destination,
         camera: &mut Camera,
         selection: &mut Selection,
         scene: &Scene,
         anchor: [f64; 2],
-    ) -> bool {
-        if !self.can_step(step) {
-            return false;
-        }
-        let mut next = match step {
+    ) {
+        let jump = &self.jumps[dest.index];
+        let mut next = match dest.step {
             Step::Back => {
-                self.cursor -= 1;
-                let jump = &self.jumps[self.cursor];
+                self.cursor = dest.index;
                 selection.restore(&jump.selected, scene);
                 jump.before
             }
             Step::Forward => {
-                let jump = &self.jumps[self.cursor];
-                self.cursor += 1;
+                self.cursor = dest.index + 1;
                 if scene.object(&jump.target).is_some_and(|object| !object.archived()) {
                     selection.select(&jump.target);
                 } else {
@@ -224,6 +237,14 @@ impl History {
         };
         next.set_expanded_zoom(camera.expanded_zoom(), anchor);
         *camera = next;
+    }
+
+    #[cfg(test)]
+    fn step(
+        &mut self, step: Step, camera: &mut Camera, selection: &mut Selection, scene: &Scene, anchor: [f64; 2],
+    ) -> bool {
+        let Some(dest) = self.destination(step, |_| true) else { return false };
+        self.apply(dest, camera, selection, scene, anchor);
         true
     }
 }

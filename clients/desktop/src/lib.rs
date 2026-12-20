@@ -13,7 +13,7 @@ pub use model::{MermaidLine, NoteKind, note_lines};
 #[cfg(unix)]
 pub use transport::probe_local_socket;
 #[cfg(feature = "viewer")]
-pub use transport::{BrowserCommand, browser_call, browser_surface};
+pub use transport::{BrowserCommand, browser_call, browser_surface, follow_board_attention};
 #[cfg(feature = "viewer")]
 pub use transport::{
     CODE_WINDOW, ChangesRequest, CodePreview, CodeRequest, DiffNavigation, PreviewError,
@@ -23,7 +23,7 @@ pub use transport::{
 pub use transport::{LinuxProcessGroup, LinuxSshProbe, spawn_group_leader};
 pub use transport::{
     Answer, AnswerRequests, Answered, Answers, ArrowEndpoint, BatchEdit, BoardTarget, BoardUpdate,
-    CodeRef, ComposerReceipt, Drawing, Edit, EditAction, EditOutcome, Follower, Host, Link, NoteText,
-    OpenBoard, PromptLink, Relay, Seen, TransportError, answer_channel, decode_reply, encode_rpc,
-    follow_board, read_reply, spawn_prompt,
+    CodeLocation, CodeRef, ComposerReceipt, Drawing, Edit, EditAction, EditOutcome, Follower, Host,
+    Link, NoteText, OpenBoard, PromptLink, Relay, Seen, TransportError, answer_channel, decode_reply,
+    encode_rpc, follow_board, read_reply, spawn_prompt,
 };

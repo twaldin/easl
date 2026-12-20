@@ -141,6 +141,57 @@ func TestCodeLocationValidationAndStrictCreate(t *testing.T) {
 	}
 }
 
+func TestCodeLocationMatchesOnlyAuthorizedSavedSources(t *testing.T) {
+	for _, throughSymlink := range []bool{false, true} {
+		t.Run(fmt.Sprintf("symlink=%v", throughSymlink), func(t *testing.T) {
+			f := newFixture(t)
+			root, id := f.board.Root(), f.board.ID()
+			codeFile(t, root, "justfile", "line\n")
+			if throughSymlink {
+				alias := filepath.Join(filepath.Dir(root), "linked")
+				if err := os.Symlink(root, alias); err != nil {
+					t.Fatal(err)
+				}
+				id = f.result("board.open", map[string]any{"root": alias})["board"].(string)
+				if got := f.result("board.get", map[string]any{"board": id})["root"]; got != alias {
+					t.Fatalf("expected the board's lexical alias, got %v", got)
+				}
+			}
+			create := func(props map[string]any) string {
+				return idOf(f.result("object.create", map[string]any{
+					"board": id, "type": "code", "props": props, "overlap": "allow",
+					"frame": map[string]any{"x": 0.0, "y": 0.0, "w": 300.0, "h": 200.0},
+				}))
+			}
+			unrelated := filepath.Join(filepath.Dir(root), "unrelated")
+			if err := os.Mkdir(unrelated, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			refused := create(map[string]any{"root": unrelated, "path": "../root/justfile"})
+			create(map[string]any{"path": "~/../justfile"})
+			create(map[string]any{"path": "./justfile", "range": map[string]any{"start": 1.0, "end": 1.0}})
+			saved := create(map[string]any{"path": "./justfile"})
+			second := create(map[string]any{"path": "justfile"})
+			manifest := f.result("board.get", map[string]any{"board": id})
+			if code, _ := errorOf(f.call("code.preview", map[string]any{"board": id, "id": refused})); code != "refused" {
+				t.Fatalf("code.preview allowed the invalid saved root: %q", code)
+			}
+			for _, query := range []string{"justfile", "./justfile"} {
+				result := f.result("code.validate_location", map[string]any{
+					"board": id, "opening": manifest["opening"], "path": query, "line": 1.0,
+				})
+				want := map[string]any{
+					"path":    filepath.Join(measure.RealPath(root), "justfile"),
+					"matches": map[string]int{saved: 1, second: 1},
+				}
+				if !reflect.DeepEqual(result, want) {
+					t.Errorf("validate %q = %v, want %v", query, result, want)
+				}
+			}
+		})
+	}
+}
+
 func TestCodeLocationReadLeavesRegistryUnlocked(t *testing.T) {
 	for _, tc := range []struct {
 		name, method          string

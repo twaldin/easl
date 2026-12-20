@@ -909,9 +909,9 @@ class ViewApi:
     def __init__(self, call: Callable[[str, dict[str, Any], list[str]], Any]) -> None:
         self._call = call
 
-    def seen(self, *, id: "Id", rev: int | None = None, marker: "AttentionMarker" | None = None) -> dict[str, Any]:
+    def seen(self, *, id: "Id", board: "Id" | None = None, opening: str | None = None, rev: int | None = None, marker: "AttentionMarker" | None = None) -> dict[str, Any]:
         """Acknowledge what a viewer saw without rewriting lifecycle props. A marker clears only when its raisedAt still matches marker; a terminal is marked seen only when its current revision equals rev. Working or blocked terminals are never marked seen. Stale acknowledgments leave newer markers and answers unchanged."""
-        params = {"id": id, "rev": rev, "marker": marker}
+        params = {"id": id, "board": board, "opening": opening, "rev": rev, "marker": marker}
         return self._call("view.seen", params, [])
 
     def attention(self, *, id: "Id", message: str | None = None, clear: bool | None = None, caller: "Id" | None = None) -> dict[str, Any]:

@@ -111,6 +111,43 @@ func TestConformance(t *testing.T) {
 	}
 }
 
+func TestViewSeenConformance(t *testing.T) {
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	suite, err := conformance.FindSuite(wd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scenarios, err := conformance.LoadScenarios(filepath.Join(suite.Dir, "easld"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	scenarios, err = conformance.Select(scenarios, []string{"view-seen-scope"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, err := os.MkdirTemp("/tmp", "easld-seen-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	srv := serve(t, filepath.Join(dir, "host"), false)
+	defer srv.Close()
+	records, err := conformance.RunScenario(scenarios[0], conformance.Options{
+		Socket: srv.Path(), WorkDir: dir, Settle: 40 * time.Millisecond, Schema: suite.Schema,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, record := range records {
+		if len(record.Unsubscribed) > 0 {
+			t.Errorf("%s emitted events to an unsubscribed connection: %v", record.Step, record.Unsubscribed)
+		}
+	}
+}
+
 // serve is easld on `home` (its socket there): by default, or owning its boards' terminals with
 // zmxtest's zmx (--own-terminals).
 func serve(t *testing.T, home string, own bool) *server.Server {

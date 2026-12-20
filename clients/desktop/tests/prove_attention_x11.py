@@ -12,9 +12,10 @@ from contextlib import ExitStack
 from pathlib import Path
 
 from prove_x11 import (
-    COLORS, LiveWire, SIGNALS, TERMINAL_PROMPT, TILE_HEADER, Window, active_tab, bright_pixels, drawer_state,
-    footer, frame, identical, interrupts, isolate, match, owned_terminal_board, record, require, rpc,
-    scrimmed, software_display, switcher_state, tab_chips, terminal_glyphs, until,
+    BROWSER_DRAWER, COLORS, LiveWire, SIGNALS, TERMINAL_PROMPT, TILE_HEADER, Window, active_tab,
+    bright_pixels, browser_drawer, browser_tile_pixels, browser_typing_shortcuts, canvas_outline,
+    drawer_state, footer, frame, identical, interrupts, isolate, match, owned_terminal_board, record,
+    require, rpc, scrimmed, software_display, switcher_state, tab_chips, terminal_glyphs, until,
     view_menu_rows, walkthrough_dock_top, walkthrough_stop_pixels,
 )
 
@@ -29,6 +30,29 @@ OPTIONS = [dict(id="later", label="Later"), dict(id="now", label="Do it now")]
 
 class AttentionWire(LiveWire):
     """Trace real host replies while each tab keeps its own live connection."""
+
+    def __init__(self, path, upstream):
+        super().__init__(path, upstream)
+        self.answer_on_read = None
+
+    def answer_before_next_landing(self, board, ask):
+        with self.lock:
+            require(self.answer_on_read is None, "a landing race is already armed")
+            self.answer_on_read = board, ask, max(link for link, _, _ in self.trace)
+
+    def before_request(self, connection, request):
+        with self.lock:
+            if self.answer_on_read is None or request["method"] != "board.get":
+                return
+            board, ask, last_connection = self.answer_on_read
+            if connection <= last_connection or request["params"].get("board") != board:
+                return
+            self.answer_on_read = None
+        # The candidate's first read is still queued here; the real host answers it after committing the answer.
+        rpc(self.upstream, "object.update", id=ask["id"], board=board, rev=ask["rev"],
+            props=dict(status="answered", answer=dict(option="now")))
+        with self.lock:
+            self.trace.append((connection, "answered-before-read", dict(id=request["id"], ask=ask["id"])))
 
     def serve(self):
         workers = []
@@ -54,7 +78,7 @@ class AttentionWire(LiveWire):
                 client.settimeout(1)
                 upstream.settimeout(1)
                 upstream.connect(str(self.upstream))
-                peer.relay(client, upstream)
+                peer.relay(client, upstream, before_request=lambda request: self.before_request(connection, request))
         except (BrokenPipeError, ConnectionResetError):
             pass
         except (OSError, ValueError, AssertionError, KeyError) as error:
@@ -135,9 +159,9 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
             require(active[0] == left, f"tab {index + 1} is not active: {tabs}")
             return dict(active_tab=index + 1, tab_bounds=[left, right])
 
-        def tab_badge(image, index, color, *, present=True):
+        def tab_badge(image, index, color, *, present=True, count=2):
             tabs = list(tab_chips(window, image))
-            require(len(tabs) == 2, f"expected two tab chips, got {tabs}")
+            require(len(tabs) == count, f"expected {count} tab chips, got {tabs}")
             _, left, right = tabs[index]
             top = window.canvas_height + 8
             found = dots(image, (left, top, min(left + 13, right), top + 16), BADGE_COLORS[color])
@@ -158,7 +182,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
             save()
             return image
 
-        def landed(label, target, *, typing=True, original=None):
+        def landed(label, target, *, typing=True, original=None, count=2):
             def check(image):
                 require(not scrimmed(window, image), "a dialog covers the board")
                 dock = walkthrough_dock_top(image, window.canvas_height)
@@ -175,7 +199,9 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
                     x, y, w, h = rect
                     crop = tuple(map(round, (x + 2, y + TILE_HEADER, x + w - 2, y + h - 2)))
                     observed["pty_prompt_pixels"] = terminal_glyphs(image, crop, TERMINAL_PROMPT).histogram()[255]
-                return dict(tile=target["id"], **tab(image, 0), **observed)
+                if target["type"] == "browser":
+                    observed.update(browser_tile_pixels(image, tuple(map(round, rect)), 1))
+                return dict(tile=target["id"], **tab(image, 0, count=count), **observed)
             shot(label, check)
             return receipt["frames"][label]["stop_rect"]
 
@@ -190,7 +216,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
             until(f"{target['props']['title']} received {line!r}", proc, check)
             detail["pty_input"] = typed_lines.copy()
 
-        def ask_landed(label, index, *, off_canvas=False):
+        def ask_landed(label, index, *, off_canvas=False, count=2):
             def check(image):
                 require(not scrimmed(window, image), "a dialog covers the Needs-You drawer")
                 state = drawer_state(window, image)
@@ -199,7 +225,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
                 require(state["selected"] == [0], f"the highlighted ask is not the tour stop: {state}")
                 if off_canvas:
                     require(len(state["options"]) == 2, f"the off-canvas ask has no answer controls: {state}")
-                return dict(**tab(image, index), drawer=state)
+                return dict(**tab(image, index, count=count), drawer=state)
             shot(label, check)
 
         def answer(target, board):
@@ -397,6 +423,149 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
             require(not scrimmed(window, image), "the empty tour opened a dialog")
             return dict(**tab(image, 0), notice_ink=bright_pixels(image, quiet_footer))
         shot("24-nothing-needs-you", nothing_needs_you)
+
+        history_root = box.scratch / "History"
+        history_root.mkdir()
+        history = host_call("board.open", root=str(history_root))["board"]
+        press("ctrl+shift+o")
+        type_text("History")
+        shot("25-open-third-tab", chooser)
+        press("Return")
+        shot("26-third-tab-open", lambda image: tab(image, 2, count=3))
+        press("ctrl+1")
+        shot("27-browser-board-active", lambda image: tab(image, 0, count=3))
+
+        browser = create("browser", (4200, 100, 480, 260), title="History browser",
+                         url="https://example.test/history", drawingMachine=BROWSER_DRAWER)
+        seen, _ = stack.enter_context(browser_drawer(endpoint, primary, (browser["id"],)))
+        back, forward = "ctrl+bracketleft", "ctrl+bracketright"
+        browser_proof = detail["browser_input"] = {}
+
+        def typing(stream):
+            return [event for params, _ in seen("surface.input", stream) for event in params["events"]
+                    if event["kind"] in ("text", "key", "compose", "unmark")]
+
+        def page_takes(label, key, *, previous=None):
+            streams = [link for _, link in seen("surface.stream")]
+            require(streams and streams[-1] != previous, f"{label}: did not get a fresh picture stream: {streams}")
+            stream = streams[-1]
+            before = len(typing(stream))
+            press(key)
+
+            def check():
+                events = typing(stream)[before:]
+                chars = [e.get("text") or e.get("chars") or e.get("plain") for e in events
+                         if e["kind"] == "text" or (e["kind"] == "key" and e["action"] == "down")]
+                require(chars == [key], f"{label}: browser did not type {key!r}: {events}")
+                return dict(stream=stream, chars=chars)
+
+            browser_proof[label] = until(label, proc, check)
+            save()
+            return stream
+
+        def new_ask(board, text):
+            return create("question", (20, 30, 380, 244), board=board, question=text, options=OPTIONS,
+                          asker=dict(name="History agent"), keep=True)
+
+        def active_ask_badge(image, index):
+            return dict(**tab(image, 0, count=3), question_dot=tab_badge(image, index, "question", count=3))
+
+        press("ctrl+p")
+        type_text("History browser")
+        shot("28-go-to-browser", chooser)
+        press("Return")
+        browser_rect = landed("29-browser-stream-ready", browser, typing=None, count=3)
+        click(40, 100)
+
+        def unselected_browser(image):
+            require(canvas_outline(image, window.width, window.canvas_height) is None, "the browser is still selected")
+            return dict(**tab(image, 0, count=3), **browser_tile_pixels(image, tuple(map(round, browser_rect)), 1))
+
+        shot("30-live-browser-before-marker", unselected_browser)
+        host_call("view.attention", id=browser["id"], message="Review the live browser")
+        shot("31-marked-ready-browser", lambda image: dict(
+             **unselected_browser(image), dot=tab_badge(image, 0, "marked", count=3)))
+        press("ctrl+j")
+        landed("32-tour-focuses-ready-browser", browser, count=3)
+        stream = page_takes("tour to streaming browser", "y")
+        browser_proof["editing_chords"] = browser_typing_shortcuts(window, lambda: typing(stream))
+        press(back)
+        shot("33-back-from-typing-browser-restores-no-selection", unselected_browser)
+        press(forward)
+        browser_rect = landed("34-forward-refocuses-browser", browser, count=3)
+
+        stale = new_ask(history, "Answered before the tour can land")
+        before = shot("34a-stale-target-appears-in-background-tab",
+                      lambda image: active_ask_badge(image, 2)).crop(quiet_footer)
+        wire.answer_before_next_landing(history, stale)
+        press("ctrl+j")
+
+        def stale_read():
+            records = wire.records()
+            for link, kind, action in records:
+                if kind != "answered-before-read":
+                    continue
+                for at, reply_kind, reply in records:
+                    if at == link and reply_kind == "reply" and reply["id"] == action["id"]:
+                        require(reply.get("ok"), f"the candidate did not receive a live snapshot: {reply}")
+                        scene = reply["result"]
+                        require(scene["board"] == history, "the landing read was for the wrong board")
+                        props = next(obj["props"] for obj in scene["objects"] if obj["id"] == stale["id"])
+                        require(props["status"] == "answered", f"foreground snapshot still had an open ask: {props}")
+                        return dict(board=history, ask=stale["id"], connection=link, status=props["status"])
+            raise AssertionError("no candidate snapshot after answering the background ask")
+
+        detail["stale_landing"] = until("foreground read after the racing answer", proc, stale_read)
+
+        def stale_declined(image):
+            require(not identical(image.crop(quiet_footer), before) and bright_pixels(image, quiet_footer) >= 10,
+                    "the stale tour did not show a notice")
+            return dict(**tab(image, 0, count=3), question_dot=tab_badge(image, 2, "question", present=False, count=3))
+
+        shot("34b-stale-visit-keeps-origin-tab", stale_declined)
+        landed("34c-stale-visit-keeps-origin-typing", browser, original=browser_rect, count=3)
+        require(page_takes("typing after declined stale visit", "g") == stream, "stale landing replaced origin stream")
+        press(back)
+        shot("34d-stale-visit-did-not-add-a-history-stop", unselected_browser)
+        press(forward)
+        browser_rect = landed("34e-forward-still-restores-browser", browser, count=3)
+
+        middle = new_ask(review, "This middle stop will close")
+        shot("35-middle-tab-needs-you", lambda image: active_ask_badge(image, 1))
+        press("ctrl+j")
+        ask_landed("36-tour-from-browser-to-middle-tab", 1, count=3)
+        press(back)
+        landed("37-cross-tab-back-restores-browser-typing", browser, original=browser_rect, count=3)
+        stream = page_takes("typing after cross-tab Back", "u", previous=stream)
+        press(forward)
+        ask_landed("38-forward-from-typing-browser-to-middle-tab", 1, count=3)
+        press(back)
+        landed("39-back-from-middle-tab-again", browser, original=browser_rect, count=3)
+        stream = page_takes("typing after second cross-tab Back", "i", previous=stream)
+
+        new_ask(history, "This last stop stays open")
+        shot("40-last-tab-needs-you", lambda image: active_ask_badge(image, 2))
+        press("ctrl+j")
+        ask_landed("41-visit-middle-of-three-tabs", 1, count=3)
+        press("ctrl+j")
+        ask_landed("42-visit-last-of-three-tabs", 2, count=3)
+        _, _, right = list(tab_chips(window, window.capture()))[1]
+        click(right - 9, window.canvas_height + 16)
+        window.xdo("mousemove", "--window", window.id, 40, 100)
+        ask_landed("43-close-middle-tab-without-leaving-last", 1)
+        require(tile(middle["id"], review)["props"]["status"] == "open", "closing the tab changed its host ask")
+        press(back)
+        landed("44-back-skips-closed-tab-and-restores-browser", browser, original=browser_rect)
+        page_takes("typing after skipping closed tab", "o", previous=stream)
+        press(forward)
+        ask_landed("45-forward-skips-closed-tab-to-last", 1)
+
+        leaked = [event for event in typing(None)
+                  if event["kind"] == "key" and event.get("plain") in ("[", "]", "bracketleft", "bracketright")]
+        require(not leaked, f"history shortcuts leaked to the typing browser: {leaked}")
+        browser_proof["history_keys_delivered_to_page"] = leaked
+        save()
+        press("Escape")
         window.quit()
 
 

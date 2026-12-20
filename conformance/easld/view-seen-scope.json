@@ -1,0 +1,30 @@
+{
+  "description": "easld refuses a seen acknowledgment from an earlier board opening even when the marker matches. Only the current opening clears it.",
+  "steps": [
+    {
+      "call": "object.create",
+      "params": { "board": "{{board}}", "type": "note", "props": { "markdown": "Read this" }, "frame": { "x": 0, "y": 0, "w": 400, "h": 200 } },
+      "save": "note", "expect": { "response.ok": true }
+    },
+    { "call": "view.attention", "params": { "id": "{{note.object.id}}" }, "expect": { "response.result.active": true } },
+    { "call": "board.close", "params": { "board": "{{board}}" }, "expect": { "response.ok": true } },
+    { "call": "board.open", "params": { "root": "{{root}}" }, "expect": { "response.result.board": "{{board}}" } },
+    { "call": "board.get", "params": { "board": "{{board}}" }, "save": "first", "expect": { "response.result.attention.0.id": "{{note.object.id}}" } },
+    { "call": "board.close", "params": { "board": "{{board}}" }, "expect": { "response.ok": true } },
+    { "call": "board.open", "params": { "root": "{{root}}" }, "expect": { "response.result.board": "{{board}}" } },
+    {
+      "call": "view.seen",
+      "params": { "id": "{{note.object.id}}", "board": "{{board}}", "opening": "{{first.opening}}", "marker": "{{first.attention.0}}" },
+      "expect": { "response.error.code": "conflict", "eventCount": 0 }
+    },
+    {
+      "call": "board.get", "params": { "board": "{{board}}" }, "save": "reopened",
+      "expect": { "response.result.attention.0.raisedAt": "{{first.attention.0.raisedAt}}" }
+    },
+    {
+      "call": "view.seen",
+      "params": { "id": "{{note.object.id}}", "board": "{{board}}", "opening": "{{reopened.opening}}", "marker": "{{reopened.attention.0}}" },
+      "expect": { "response.result": { "cleared": true, "seen": false } }
+    }
+  ]
+}
