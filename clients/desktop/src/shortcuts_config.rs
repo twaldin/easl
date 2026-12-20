@@ -47,6 +47,24 @@ struct Binding<K> {
     modifiers: Modifiers,
 }
 
+fn event_modifiers(key: &str, mut modifiers: Modifiers, macos: bool) -> Modifiers {
+    if macos && matches!(key, "left" | "right" | "up" | "down") {
+        modifiers.function = false;
+    }
+    modifiers
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl Shortcuts {
+    pub(super) fn rebind_for_test(&mut self, action: Action, stroke: &Keystroke) {
+        let chord = binding(stroke.key.as_str(), stroke.modifiers);
+        action.validate(Some(chord)).unwrap();
+        let mut overrides = self.overrides().clone();
+        set(&mut overrides, action, Some(chord.own()));
+        self.baseline = Baseline::Present(Arc::new(overrides));
+    }
+}
+
 fn binding<K>(key: K, modifiers: Modifiers) -> Binding<K> {
     Binding { key, modifiers }
 }
@@ -650,7 +668,7 @@ impl Shortcuts {
 
     pub(crate) fn lookup(&self, stroke: &Keystroke) -> Option<Action> {
         let key = key_name(&stroke.key);
-        let chord = binding(key.as_ref(), stroke.modifiers);
+        let chord = binding(key.as_ref(), event_modifiers(&key, stroke.modifiers, MAC));
         Action::ALL
             .iter()
             .copied()
@@ -812,7 +830,8 @@ impl Shortcuts {
         match self.page {
             Page::Record(action) => {
                 self.error = None;
-                self.change(action, Some(binding(key.as_ref(), stroke.modifiers)))
+                let modifiers = event_modifiers(&key, stroke.modifiers, MAC);
+                self.change(action, Some(binding(key.as_ref(), modifiers)))
             }
             Page::Conflict(_) if stroke.modifiers == PLAIN && key == "enter" => {
                 self.command(Command::Swap)

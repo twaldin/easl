@@ -1086,6 +1086,15 @@ fn clipboard_chord(stroke: &Keystroke, macos: bool) -> Option<ClipboardChord> {
     }
 }
 
+pub(super) fn editing_shortcut(stroke: &Keystroke) -> bool {
+    let macos = cfg!(target_os = "macos");
+    let m = stroke.modifiers;
+    crate::terminal::release_focus(stroke)
+        || clipboard_chord(stroke, macos).is_some()
+        || page_replay(stroke, macos).is_some()
+        || stroke.key == "a" && m.platform != m.control && !m.alt && !m.shift && !m.function
+}
+
 fn page_key_down(stroke: &Keystroke, held: bool, macos: bool) -> Result<Option<Value>, ClipboardChord> {
     match clipboard_chord(stroke, macos) {
         Some(chord) => Err(chord),
@@ -1347,6 +1356,39 @@ pub(crate) mod tests {
             }).unwrap();
             test(cx, window, events);
             cx.spawn(async |cx| cx.update(|cx| cx.quit())).detach();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn step_cancels_an_unanswered_browser_scroll_before_landing() {
+        use super::super::tests::press_viewer_key;
+        use gpui::point;
+
+        with_page(|cx, handle, events| {
+            handle.update(cx, |viewer, window, cx| {
+                let tile = |id, kind, x| json!({
+                    "id": id, "type": kind, "rev": 1, "z": 0,
+                    "frame": {"x": x, "y": 0, "w": 300, "h": 200}, "props": {}
+                });
+                viewer.scene = Some(Scene::from_snapshot(serde_json::from_str(&json!({
+                    "board": "brd_page", "root": "/board", "revision": 1,
+                    "objects": [tile("obj_page", "browser", 0), tile("obj_after", "note", 600)]
+                }).to_string()).unwrap()));
+                let position = point(px(100.), px(100.));
+                let scroll = ScrollEvent { position, touch_phase: TouchPhase::Started,
+                    delta: ScrollDelta::Pixels(point(px(0.), px(12.))), ..Default::default() };
+                assert!(viewer.content_scroll(&scroll, false, viewer.viewport(window), cx));
+                let gesture = next_event(&events)["gesture"].as_u64().unwrap();
+                press_viewer_key(viewer, window, cx, "ctrl-alt-right");
+                assert_eq!(viewer.selection.single(), Some("obj_after"));
+                assert_eq!(next_event(&events)["phase"], 16);
+                assert_eq!(next_event(&events), json!({"kind": "focus", "on": false}));
+                let landing = viewer.camera.offset;
+                viewer.browser_output(0, Output::ScrollUnhandled(gesture), window, cx);
+                assert_eq!(viewer.camera.offset, landing);
+                assert!(events.is_empty());
+            }).unwrap();
         });
     }
 

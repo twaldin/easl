@@ -1016,6 +1016,7 @@ impl PastePicker {
 }
 
 pub(super) struct Composer {
+    pub(super) dock_height: f64,
     input: TextInput,
     waiting: Waiting<Draft>,
     composition: Composition,
@@ -1090,6 +1091,7 @@ impl Composer {
 
     fn with_clock(clock: Option<i64>) -> Self {
         Self {
+            dock_height: 0.,
             input: TextInput::new(String::new(), LINES),
             waiting: Waiting::default(),
             composition: Composition::default(),
@@ -1836,6 +1838,9 @@ impl Composer {
         if self.focused && self.picker_open() {
             panel = panel.child(self.picker_rows(cx));
         }
+        let measure = cx.listener(|viewer: &mut super::Viewer, bounds: &gpui::Bounds<gpui::Pixels>, _, _| {
+            viewer.composer.dock_height = bounds.size.height.into();
+        });
         div()
             .absolute()
             .bottom(px(FOOTER as f32))
@@ -1844,6 +1849,9 @@ impl Composer {
             .px_3()
             .pb_2()
             .child(panel)
+            .child(gpui::canvas(move |bounds, window, cx| measure(&bounds, window, cx), |_, (), _, _| {})
+                .absolute()
+                .inset_0())
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|viewer, event: &gpui::MouseDownEvent, window, cx| {

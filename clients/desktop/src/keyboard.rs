@@ -139,6 +139,7 @@ struct KeyLog {
     /// The key down since its press opened or closed a dialog, by its keycode, which Shift does not
     /// change as it changes the key's name.
     latched: Option<u8>,
+    captured: Keycodes,
     watched_releases: Keycodes,
     releases: VecDeque<u8>,
 }
@@ -192,7 +193,7 @@ impl KeyLog {
                 if !repeat {
                     self.latched = None;
                 }
-                let latched = self.latched == Some(code);
+                let latched = self.latched == Some(code) || self.captured.contains(code);
                 return Some(Press {
                     code,
                     repeat,
@@ -201,6 +202,7 @@ impl KeyLog {
             }
             Report::Release(code) => {
                 self.down.remove(code);
+                self.captured.remove(code);
                 if self.watched_releases.contains(code) {
                     self.watched_releases.remove(code);
                     self.releases.push_back(code);
@@ -213,6 +215,7 @@ impl KeyLog {
             // down come right after the keyboard does.
             Report::Keymap(keys) => {
                 self.down.retain(keys);
+                self.captured.retain(keys);
                 self.latched = self.latched.filter(|code| self.down.contains(*code));
             }
             Report::Modifier | Report::Focus(_) | Report::Click => {}
@@ -776,6 +779,12 @@ impl X11Keys {
         self.log.latch();
     }
 
+    pub(crate) fn capture_press(&mut self) {
+        if let Some(code) = self.log.last {
+            self.log.captured.insert(code);
+        }
+    }
+
     /// Whether the key `code` is down, as of the reports taken.
     pub fn is_down(&self, code: u8) -> bool {
         self.log.down.contains(code)
@@ -1003,6 +1012,16 @@ mod tests {
         assert_eq!(log.press(), KeyDown::Missing);
         log.latch();
         assert_eq!(log.latched, None);
+    }
+
+    #[test]
+    fn a_captured_step_stays_consumed_across_another_press_until_release() {
+        let mut log = reported(&[Down(F), Down(A), Down(F), Up(F), Down(F)]);
+        assert_eq!(log.press(), press(F, false));
+        log.captured.insert(log.last.unwrap());
+        assert_eq!(log.press(), press(A, false));
+        assert_eq!(log.press(), latched(F));
+        assert_eq!(log.press(), press(F, false));
     }
 
     #[test]

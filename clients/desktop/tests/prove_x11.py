@@ -15550,6 +15550,40 @@ def prove_browser_tiles(box, viewer, easld, receipt, save):
             rpc(endpoint, "board.close", board=board)
 
 
+def walkthrough_dock_top(image, canvas_height):
+    x = PERF_DOCK_X + PERF_DOCK_RADIUS
+    bottom = canvas_height - PERF_DOCK_Y
+    pixels = image.load()
+    require(match(pixels[x, bottom - 1], "edge") and match(pixels[x, bottom - 2], "panel"),
+            "no Prompt dock at the canvas bottom")
+    top = next((y for y in range(bottom - 3, -1, -1) if not match(pixels[x, y], "panel")), None)
+    require(top is not None and match(pixels[x, top], "edge"), "no top edge of Prompt dock")
+    return top
+
+
+def walkthrough_stop_pixels(image, rect, dock_top, color="selected"):
+    x, y, w, h = rect
+    left, top, right, bottom = map(round, (x, y, x + w, y + h))
+    require(0 <= left < right <= image.width and 0 <= top < bottom <= dock_top,
+            f"stop {rect} does not fit above the Prompt dock at y={dock_top}")
+    pixels = image.load()
+    span = right - left
+    for row in (top, bottom - 1):
+        for px in (left + span // 4, right - span // 4):
+            require(any(match(pixels[px, py], color)
+                        for py in range(max(0, row - 2), min(row + 3, dock_top))),
+                    f"missing {color} stop edge at {(px, row)} above Prompt dock y={dock_top}")
+    mid = top + (bottom - top) * 2 // 5
+    for edge in (left, right - 1):
+        require(any(match(pixels[px, mid], color)
+                    for px in range(max(0, edge - 2), min(edge + 3, image.width))),
+                f"missing {color} stop edge at {(edge, mid)}")
+    require(match(pixels[right - 8, top + 10], "header")
+            and bright_pixels(image, (left + 8, top + 4, min(left + 88, right - 8), top + 20)) >= 3,
+            f"no stop title at {rect}")
+    return dict(dock_top=dock_top, stop_rect=rect)
+
+
 def prove_walkthrough(box, viewer, easld, receipt, save):
     entry, last, below, diagonal, across = "entry", "last", "below", "diagonal", "across"
     rects = {
@@ -15603,9 +15637,9 @@ def prove_walkthrough(box, viewer, easld, receipt, save):
         def press(*keys):
             act("key", "--delay", 20, *keys)
 
-        def centered(tile):
+        def centered(tile, dock_top):
             _, _, w, h = rects[tile]
-            return (window.width - w) / 2, (window.canvas_height - h) / 2, w, h
+            return (window.width - w) / 2, (dock_top - h) / 2, w, h
 
         def selection(image, rect):
             ring = canvas_outline(image, window.width, window.canvas_height)
@@ -15614,25 +15648,30 @@ def prove_walkthrough(box, viewer, easld, receipt, save):
                     f"selection ring {ring} does not match {rect}")
             return dict(ring=ring)
 
-        def look(label, rect, *, ready=False, notice_after=None, selected=True, typing=False):
+        def look(label, tile, *, rect=None, ready=False, notice_after=None, selected=True, typing=False):
             def check(image):
                 require(not scrimmed(window, image), "a dialog covers the board")
+                dock_top = walkthrough_dock_top(image, window.canvas_height) if selected else None
+                expected = rect if rect is not None else centered(tile, dock_top)
                 focused = False
                 if typing is not False:
-                    x, y, w, h = map(round, rect)
+                    x, y, w, h = map(round, expected)
                     points = ((x + 1, y + h // 2), (x + w - 2, y + h // 2), (x + w // 2, y + 1))
                     focused = all(match(image.getpixel(p), "ring") for p in points)
-                    require(typing is not True or focused, f"typing ring does not match {rect}")
+                    require(typing is not True or focused, f"typing ring does not match {expected}")
                 if focused:
-                    observations = dict(typing_ring=rect)
+                    observations = dict(typing_ring=expected)
                 elif selected:
-                    observations = selection(image, rect)
+                    observations = selection(image, expected)
                 else:
                     ring = canvas_outline(image, window.width, window.canvas_height)
                     require(ring is None, f"expected no selection, got {ring}")
                     observations = {}
+                if selected:
+                    observations.update(walkthrough_stop_pixels(image, expected, dock_top,
+                                                               "ring" if focused else "selected"))
                 if ready:
-                    observations.update(browser_tile_pixels(image, tuple(map(round, rect)), 1))
+                    observations.update(browser_tile_pixels(image, tuple(map(round, expected)), 1))
                 if notice_after:
                     require(not identical(image.crop(hint), notice_after.crop(hint)), "no sequence endpoint notice")
                 return observations
@@ -15647,11 +15686,11 @@ def prove_walkthrough(box, viewer, easld, receipt, save):
         def page_took(keys):
             until("browser typing", proc, lambda: require(page_keys() == keys, f"browser got {page_keys()}, want {keys}"))
 
-        def history_kept_canvas_keys(label, rect):
+        def history_kept_canvas_keys(label, *, rect=None):
             press("slash")
             until(label, proc, lambda: require(scrimmed(window, window.capture()), "the canvas did not open Find"))
             press("Escape")
-            look(label, rect, ready=True)
+            look(label, entry, rect=rect, ready=True)
             require(page_keys() == {"y", "u"}, f"history sent typing to the browser: {page_keys()}")
 
         def menu_items(image):
@@ -15671,56 +15710,61 @@ def prove_walkthrough(box, viewer, easld, receipt, save):
         press("4")
         _, dx, dy = layout.after(window, overview, "4")
         initial = translated(rects[entry], (dx, dy))
-        look("before-drag", initial, ready=True, selected=False)
+        look("before-drag", entry, rect=initial, ready=True, selected=False)
         act(*move, 900, 310, "keydown", "space", "mousedown", 1, "key", "ctrl+alt+Right",
             *move, 755, 310)
         initial = translated(initial, (-145, 0))
-        look("drag-blocks-step", initial, ready=True, selected=False)
+        look("drag-blocks-step", entry, rect=initial, ready=True, selected=False)
         act("mouseup", 1, "keyup", "space")
 
         press("ctrl+alt+Right", "y")
-        first = look("starts-at-entry", initial, ready=True, typing=True)
+        first = look("starts-at-entry", entry, rect=initial, ready=True, typing=True)
         page_took({"y"})
         press("ctrl+alt+Left", "u")
-        first = look("stays-at-first-step", initial, notice_after=first, typing=True)
+        first = look("stays-at-first-step", entry, rect=initial, notice_after=first, typing=True)
         page_took({"y", "u"})
 
         before_jump = first.crop(canvas)
 
-        with terminal_damage(window, crop=canvas) as (damage, capture):
+        with terminal_damage(window, crop=(0, 0, window.width, window.height)) as (damage, capture):
             damage()
             act("key", "--delay", 0, "ctrl+alt+Right")
 
             def changed():
                 require(damage(), "step did not paint")
                 image = capture()
-                require(not identical(image, before_jump), "the camera has not moved")
+                require(not identical(image.crop(canvas), before_jump), "the camera has not moved")
                 return image
 
             first_jump = until("first changed frame after the offscreen step", proc, changed, interval=.002)
-            receipt["walkthrough"]["first_offscreen_frame"] = selection(first_jump, centered(last))
-        end = look("authored-arrow-goes-left", centered(last))
+            dock_top = walkthrough_dock_top(first_jump, window.canvas_height)
+            stop = centered(last, dock_top)
+            receipt["walkthrough"]["first_offscreen_frame"] = {
+                **selection(first_jump, stop), **walkthrough_stop_pixels(first_jump, stop, dock_top),
+            }
+            first_jump.save(box.out / "walkthrough-first-offscreen-frame.png")
+        end = look("authored-arrow-goes-left", last)
         press("ctrl+alt+Right")
-        look("last-step-ignores-caption", centered(last), notice_after=end)
+        look("last-step-ignores-caption", last, notice_after=end)
         press("ctrl+alt+Left")
-        look("reverse-authored-arrow", centered(entry), typing=None)
+        look("reverse-authored-arrow", entry, typing=None)
 
         press("ctrl+bracketleft")
-        look("back-to-last-step", centered(last))
+        look("back-to-last-step", last)
         press("ctrl+bracketleft")
-        look("back-restores-entry-camera", initial, ready=True)
-        history_kept_canvas_keys("back-restores-selection-without-typing", initial)
+        look("back-restores-entry-camera", entry, rect=initial, ready=True)
+        history_kept_canvas_keys("back-restores-selection-without-typing", rect=initial)
         press("ctrl+bracketright")
-        look("forward-to-last-step", centered(last))
+        look("forward-to-last-step", last)
         press("ctrl+bracketright")
-        look("forward-restores-centered-entry", centered(entry), ready=True)
-        history_kept_canvas_keys("forward-restores-selection-without-typing", centered(entry))
+        look("forward-restores-centered-entry", entry, ready=True)
+        history_kept_canvas_keys("forward-restores-selection-without-typing")
         receipt["walkthrough"]["browser_keys"] = sorted(page_keys())
 
         moves = (("Down", below), ("Right", across), ("Left", below), ("Up", entry))
         for direction, tile in moves:
             press(f"ctrl+alt+{direction}")
-            look(f"key-{direction.lower()}-{tile}", centered(tile), typing=None if tile == entry else False)
+            look(f"key-{direction.lower()}-{tile}", tile, typing=None if tile == entry else False)
         for index, (direction, tile) in enumerate(moves):
             act(*move, 166, window.height - 10, "click", 1)
             if index == 0:
@@ -15730,7 +15774,19 @@ def prove_walkthrough(box, viewer, easld, receipt, save):
             else:
                 menu = until("View menu Step commands", proc, lambda: menu_items(window.capture()))
             act(*move, 185, menu["step_rows"][direction], "click", 1)
-            look(f"menu-{direction.lower()}-{tile}", centered(tile), typing=None if tile == entry else False)
+            look(f"menu-{direction.lower()}-{tile}", tile, typing=None if tile == entry else False)
+
+        # Before the browser gets the mouse-up, the arrow still belongs to the page.
+        entry_frame = look("ready-before-page-drag", entry, ready=True, typing=None)
+        dock_top = walkthrough_dock_top(entry_frame, window.canvas_height)
+        x, y, w, h = centered(entry, dock_top)
+        act(*move, round(x + w / 2), round(y + h / 2), "mousedown", 1,
+            "key", "--delay", 20, "ctrl+alt+Right")
+        until("the drag owner got the step chord", proc, lambda: require("\uf703" in page_keys(),
+              f"the browser did not get Right while dragging: {page_keys()}"))
+        look("page-drag-keeps-step-chord", entry, ready=True, typing=True)
+        act("mouseup", 1)
+        receipt["walkthrough"]["browser_drag_keys"] = sorted(page_keys())
 
         act(*move, 925, 220, "click", 1)
         window.quit()

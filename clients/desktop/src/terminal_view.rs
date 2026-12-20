@@ -296,7 +296,12 @@ impl Terminals {
     }
 
     pub(super) fn focus_ready(&mut self, id: &str, zoom: f64) {
-        if zoom >= MIN_ZOOM && self.attached.get(id).is_some_and(|entry| entry.picture.is_some()) {
+        if zoom >= MIN_ZOOM
+            && !self.restarting.contains_key(id)
+            && self.attached.get(id).is_some_and(|entry| {
+                entry.picture.is_some() && entry.session.snapshot().status == Status::Ready
+            })
+        {
             self.focus(id.to_owned());
         }
     }
@@ -861,22 +866,37 @@ impl Viewer {
                 Duration::from_secs(30),
             ).await;
             let _ = this.update(cx, |viewer, cx| {
-                let terms = &mut viewer.terminals;
-                if terms.restarting.get(&id) != Some(&ticket) { return; }
-                terms.restarting.remove(&id);
-                match result {
-                    Ok(_) => {
-                        terms.failed.remove(&id);
-                        if let Some(entry) = terms.attached.remove(&id) {
-                            entry.session.stop();
-                            terms.retiring.push((id, entry.session));
-                        }
-                    }
-                    Err(error) => viewer.edits.notice = Some(format!("Couldn't restart terminal: {error}").into()),
-                }
-                cx.notify();
+                viewer.finish_terminal_restart(id, ticket, result, cx);
             });
         }).detach();
+    }
+
+    fn finish_terminal_restart(
+        &mut self,
+        id: String,
+        ticket: u64,
+        result: Result<serde_json::Value, easl_desktop::TransportError>,
+        cx: &mut Context<Self>,
+    ) {
+        let terms = &mut self.terminals;
+        if terms.restarting.get(&id) != Some(&ticket) { return; }
+        terms.restarting.remove(&id);
+        match result {
+            Ok(_) => {
+                terms.failed.remove(&id);
+                if let Some(entry) = terms.attached.remove(&id) {
+                    if terms.typing() == Some(id.as_str())
+                        && let Some((_, stamp)) = terms.typing.take()
+                    {
+                        clipboard::abandon(stamp);
+                    }
+                    entry.session.stop();
+                    terms.retiring.push((id, entry.session));
+                }
+            }
+            Err(error) => self.edits.notice = Some(format!("Couldn't restart terminal: {error}").into()),
+        }
+        cx.notify();
     }
 
     pub(super) fn terminal_key(
@@ -1160,7 +1180,7 @@ fn terminal_link(screen: &VisibleScreen, hit: CellPoint) -> Option<String> {
     super::content_links::link_at(&line, byte).map(str::to_owned)
 }
 
-fn terminal_clipboard_key(key: &gpui::Keystroke, name: &str) -> bool {
+pub(super) fn terminal_clipboard_key(key: &gpui::Keystroke, name: &str) -> bool {
     let Modifiers {
         control,
         platform,
@@ -1542,6 +1562,93 @@ fn ansi(color: Color, default: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn walkthrough_selects_a_restarting_terminal_and_rebound_steps_cross_its_replacement() {
+        use super::super::{shortcuts_config::Action, tests::{press_viewer_key, with_keyboard_board}};
+        use gpui::Keystroke;
+        use serde_json::{Value, json};
+
+        with_keyboard_board(json!([
+            {"id": "obj_note", "type": "note", "rev": 1, "z": 0,
+             "frame": {"x": 0, "y": 0, "w": 160, "h": 120}, "props": {}},
+            {"id": "obj_term", "type": "terminal", "rev": 1, "z": 1,
+             "frame": {"x": 240, "y": 0, "w": 160, "h": 120}, "props": {}},
+            {"id": "obj_other", "type": "terminal", "rev": 1, "z": 2,
+             "frame": {"x": 480, "y": 0, "w": 160, "h": 120}, "props": {}}
+        ]), |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                viewer.terminals.cell = 8.;
+                let attach = |viewer: &mut Viewer, id: &str| {
+                    let frame = viewer.scene.as_ref().unwrap().object(id).unwrap().frame;
+                    let size = pty_size(frame, viewer.terminals.cell).unwrap();
+                    let parser = vt100::Parser::new(size.rows, size.cols, 0);
+                    let screen = Arc::new(VisibleScreen::new(parser.screen()));
+                    let picture = Arc::new(Picture::new(&screen, viewer.terminals.cell, 0));
+                    let (session, writes, stopped) = terminal::record_input(Arc::clone(&screen));
+                    viewer.terminals.attached.insert(id.into(), Attached {
+                        session, size, picture: Some((screen, picture)), selection: None,
+                    });
+                    (writes, stopped)
+                };
+                let (old_input, old_stopped) = attach(viewer, "obj_term");
+                let ticket = viewer.terminals.stamp();
+                viewer.terminals.restarting.insert("obj_term".into(), ticket);
+                viewer.selection.select("obj_note");
+                press_viewer_key(viewer, window, cx, "ctrl-alt-right");
+                assert_eq!(viewer.selection.single(), Some("obj_term"));
+                assert_eq!(viewer.terminals.typing(), None);
+                press_viewer_key(viewer, window, cx, "x");
+                assert!(old_input.try_recv().is_none());
+
+                // Inject a stale owner to test retirement independently of the focus guard.
+                viewer.terminals.focus("obj_term".into());
+                viewer.finish_terminal_restart("obj_term".into(), ticket, Ok(Value::Null), cx);
+                assert!(old_stopped.is_closed());
+                assert_eq!(viewer.terminals.typing(), None);
+                viewer.terminals.retiring.clear();
+                let (replacement_input, _replacement_stopped) = attach(viewer, "obj_term");
+                assert_eq!(viewer.selection.single(), Some("obj_term"));
+                assert_eq!(viewer.terminals.typing(), None);
+                press_viewer_key(viewer, window, cx, "x");
+                assert!(replacement_input.try_recv().is_none());
+
+                viewer.selection.select("obj_note");
+                let step = Keystroke::parse("ctrl-alt-j").unwrap();
+                viewer.shortcuts.rebind_for_test(Action::StepRight, &step);
+                viewer.key_down(&KeyDownEvent {
+                    keystroke: step.clone(), is_held: false, prefer_character_input: false,
+                }, window, cx);
+                assert_eq!(viewer.selection.single(), Some("obj_term"));
+                assert_eq!(viewer.terminals.typing(), Some("obj_term"));
+                let bare = Keystroke::parse("j").unwrap();
+                viewer.key_down(&KeyDownEvent {
+                    keystroke: bare.clone(), is_held: true, prefer_character_input: false,
+                }, window, cx);
+                viewer.key_up(&bare, window, cx);
+                assert!(replacement_input.try_recv().is_none());
+
+                let (_, other_stopped) = attach(viewer, "obj_other");
+                let other_ticket = viewer.terminals.stamp();
+                viewer.terminals.restarting.insert("obj_other".into(), other_ticket);
+                viewer.finish_terminal_restart("obj_other".into(), other_ticket, Ok(Value::Null), cx);
+                assert!(other_stopped.is_closed());
+                assert_eq!(viewer.terminals.typing(), Some("obj_term"));
+                press_viewer_key(viewer, window, cx, "x");
+                assert_eq!(replacement_input.try_recv().unwrap(), b"x");
+                viewer.shortcuts.rebind_for_test(Action::StepLeft, &Keystroke::parse("ctrl-c").unwrap());
+                press_viewer_key(viewer, window, cx, "ctrl-c");
+                assert_eq!(viewer.selection.single(), Some("obj_term"));
+                assert_eq!(replacement_input.try_recv().unwrap(), b"\x03");
+
+                press_viewer_key(viewer, window, cx, "ctrl-alt-j");
+                assert_eq!(viewer.selection.single(), Some("obj_other"));
+                assert_eq!(viewer.terminals.typing(), None);
+                assert!(replacement_input.try_recv().is_none());
+            }).unwrap();
+        });
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

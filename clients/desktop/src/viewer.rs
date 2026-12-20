@@ -186,6 +186,7 @@ pub(crate) struct Viewer {
     answering: Answering,
     keyboard: FocusHandle,
     shortcuts: Shortcuts,
+    step_keys: std::collections::HashSet<String>,
     open_menu: Option<usize>,
     space_down: bool,
     tool: Tool,
@@ -299,6 +300,7 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
                     cx.notify();
                 }
                 viewer.answering.blur();
+                viewer.step_keys.clear();
             }
             #[cfg(target_os = "linux")]
             viewer.follow_keys(|keys| keys.focus(active), cx);
@@ -345,6 +347,7 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
             answering: Answering::default(),
             keyboard,
             shortcuts: Shortcuts::load(cx),
+            step_keys: Default::default(),
             open_menu: None,
             space_down: false,
             tool: Tool::default(),
@@ -2469,11 +2472,9 @@ impl Viewer {
     }
 
     fn navigate(&mut self, step: nav_history::Step, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dialogs().into_iter().any(|open| open)
+        if self.navigation_takes_text()
             || self.drag.is_some()
-            || self.code_input.dragging()
             || !self.availability.records_navigation()
-            || !matches!(self.answering.keys(), Keys::Browse)
         {
             return;
         }
@@ -2491,6 +2492,14 @@ impl Viewer {
         cx.notify();
     }
 
+    fn navigation_takes_text(&self) -> bool {
+        self.dialogs().into_iter().any(|open| open)
+            || self.composer.focused()
+            || self.code_input.finding()
+            || self.code_input.dragging()
+            || !matches!(self.answering.keys(), Keys::Browse)
+    }
+
     fn clear_walk(&mut self) {
         self.walk.clear();
         if matches!(self.edits.notice.as_deref(), Some("First step" | "Last step")) {
@@ -2503,30 +2512,31 @@ impl Viewer {
         heading: walkthrough::Heading,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         use walkthrough::{Destination, Heading};
 
         if !self.availability.records_navigation()
-            || self.dialogs().into_iter().any(|open| open)
-            || self.composer.focused()
+            || self.navigation_takes_text()
             || self.drawer
-            || !matches!(self.answering.keys(), Keys::Browse)
             || self.space_down
             || self.drag.is_some()
-            || self.code_input.dragging()
-            || self.code_input.finding()
+            || self.edits.preview().is_some()
             || self.terminals.pointer_active()
             || self.browsers.dragging()
             || self.zoom_clamp.is_some()
         {
-            return;
+            return false;
         }
-        let viewport = self.viewport(window);
+        let mut viewport = self.viewport(window);
+        viewport.h = (viewport.h - self.composer.dock_height).max(0.);
+        if viewport.w <= 0. || viewport.h <= 0. {
+            return false;
+        }
         let Some(scene) = self.scene.as_ref().filter(|scene| !scene.closed) else {
-            return;
+            return false;
         };
         let Some(target) = self.walk.step(scene, &self.selection, heading, self.camera.world(center(viewport))) else {
-            return;
+            return true;
         };
         let (object, authored) = match target {
             Destination::Tile(object) => (object, false),
@@ -2537,12 +2547,13 @@ impl Viewer {
                     self.edits.notice = Some(notice.into());
                     cx.notify();
                 }
-                return;
+                return true;
             }
         };
         let Some(destination) = nav_history::present(self.camera, scene, object, viewport, authored) else {
-            return;
+            return true;
         };
+        self.terminals.cancel_scroll(&self.browsers);
         self.navigation.jump(&mut self.camera, &mut self.selection, destination, &object.id, true);
         self.leave_tile(window, cx);
         if matches!(self.availability, Availability::Live)
@@ -2560,6 +2571,7 @@ impl Viewer {
         }
         self.link_notice = None;
         cx.notify();
+        true
     }
 
     fn can_answer(&self) -> bool {
@@ -2862,6 +2874,7 @@ impl Viewer {
             if self.dialogs().into_iter().any(|open| open)
                 || self.composer.focused()
                 || self.answering.typing_note().is_some()
+                || self.code_input.finding()
                 || self.terminals.typing().is_some()
                 || self.browsers.typing(self.selection.single())
             {
@@ -2956,19 +2969,26 @@ impl Viewer {
         } else if dialog_open {
             self.take_key(event, held, window, cx);
         } else {
-            if let Some(action) = action
-                && action.walk_heading().is_some()
-                && self.shortcuts.is_default(action)
+            let heading = action.and_then(Action::walk_heading);
+            if let Some(heading) = heading
+                && !held
+                && !self.answering.repeats(key)
                 && self.keyboard.is_focused(window)
-                && !self.drawer
-                && !self.code_input.finding()
-                && matches!(self.answering.keys(), Keys::Browse)
+                && matches!(typed_key(event), std::borrow::Cow::Borrowed(_))
+                && !self.tile_editing_shortcut(key, window)
             {
-                cx.stop_propagation();
-                if !held && !self.answering.repeats(key) {
-                    self.app_action(action, window, cx);
+                if self.code_key(event, held, false, window, cx) {
+                    return;
                 }
-                return;
+                if self.step_walkthrough(heading, window, cx) {
+                    self.step_keys.insert(key.key.clone());
+                    #[cfg(target_os = "linux")]
+                    if let Some(keys) = &mut self.keys {
+                        keys.capture_press();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
             }
             let tile_command = action == Some(Action::LeaveTile)
                 || matches!(action, Some(Action::Address | Action::ReloadPage))
@@ -2982,7 +3002,7 @@ impl Viewer {
             if self.code_key(event, held, action == Some(Action::Find), window, cx) {
                 return;
             }
-            if let Some(action) = action
+            if let Some(action) = action.filter(|_| heading.is_none())
                 && self.keyboard.is_focused(window)
                 && matches!(self.answering.keys(), Keys::Browse)
             {
@@ -2997,6 +3017,34 @@ impl Viewer {
         if self.dialogs() != dialogs {
             self.latch_key();
         }
+    }
+
+    fn tile_editing_shortcut(&self, key: &gpui::Keystroke, window: &Window) -> bool {
+        let selected = self.selection.single();
+        if self.terminals.typing().is_some_and(|id| Some(id) == selected) {
+            let m = key.modifiers;
+            let primary = m.control != m.platform && !m.alt && !m.shift && !m.function;
+            crate::terminal::release_focus(key)
+                || terminal_view::terminal_clipboard_key(key, "c")
+                || terminal_view::terminal_clipboard_key(key, "v")
+                || Replay::shortcut(key).is_some()
+                || primary && matches!(key.key.as_str(), "a" | "c" | "v" | "x")
+        } else {
+            self.browser_typing(window).is_some() && browser_tiles::editing_shortcut(key)
+        }
+    }
+
+    fn key_up(&mut self, key: &gpui::Keystroke, window: &Window, cx: &mut Context<Self>) {
+        if self.step_keys.remove(&key.key) {
+            cx.stop_propagation();
+        } else {
+            self.browser_key_up(key, window, cx);
+        }
+        self.answering.key_up(key);
+        if key.key == "space" {
+            self.space_down = false;
+        }
+        self.settle_keys(cx);
     }
 
     /// A key opened or closed a dialog, or armed a deferred choice. Ignore it until key-up.
@@ -3044,6 +3092,7 @@ impl Viewer {
                         return None;
                     }
                     if !press.repeat {
+                        self.step_keys.remove(&event.keystroke.key);
                         self.answering.lift();
                     }
                     return Some(press.repeat);
@@ -3051,6 +3100,9 @@ impl Viewer {
                 _ if event.keystroke.key == "space" => self.space_key = None,
                 _ => {}
             }
+        }
+        if self.step_keys.contains(&event.keystroke.key) {
+            return None;
         }
         (!self.answering.latched(&event.keystroke)).then_some(event.is_held)
     }
@@ -4479,12 +4531,7 @@ impl Render for Viewer {
             .on_action(cx.listener(Self::menu_invoke))
             .on_key_down(cx.listener(Self::key_down))
             .on_key_up(cx.listener(|viewer, event: &gpui::KeyUpEvent, window, cx| {
-                viewer.browser_key_up(&event.keystroke, window, cx);
-                viewer.answering.key_up(&event.keystroke);
-                if event.keystroke.key == "space" {
-                    viewer.space_down = false;
-                }
-                viewer.settle_keys(cx);
+                viewer.key_up(&event.keystroke, window, cx);
             }))
             .on_modifiers_changed(cx.listener(|viewer, event: &gpui::ModifiersChangedEvent, _, cx| {
                 viewer.settle_keys(cx);
@@ -4724,7 +4771,7 @@ mod tests {
             window,
             cx,
         );
-        viewer.answering.key_up(&keystroke);
+        viewer.key_up(&keystroke, window, cx);
     }
 
     #[cfg(target_os = "linux")]
@@ -4747,6 +4794,7 @@ mod tests {
                 press_viewer_key(viewer, window, cx, "ctrl-alt-right");
                 assert_eq!(viewer.selection.single(), Some("obj_term"));
                 assert_eq!(viewer.terminals.typing(), Some("obj_term"));
+                assert!(matches!(viewer.drag, Some(Drag::Pan([16., 16.]))));
 
                 viewer.drag = None;
                 press_viewer_key(viewer, window, cx, "ctrl-alt-right");
@@ -4755,6 +4803,43 @@ mod tests {
                 press_viewer_key(viewer, window, cx, "ctrl-[");
                 assert_eq!(viewer.selection.single(), Some("obj_term"));
                 assert_eq!(viewer.terminals.typing(), None);
+            }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unavailable_step_geometry_preserves_the_geometric_return() {
+        let tile = |id, x, y| json!({
+            "id": id, "type": "note", "rev": 1, "z": 0,
+            "frame": {"x": x, "y": y, "w": 100, "h": 100}, "props": {}
+        });
+        with_keyboard_board(json!([
+            tile("obj_a", 0, 0), tile("obj_b", 100, 110), tile("obj_c", 50, 200)
+        ]), |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                let invoke = |viewer: &mut Viewer, window: &mut Window, cx: &mut Context<Viewer>, action| {
+                    viewer.menu_invoke(&app_menu::Invoke(action), window, cx);
+                };
+                viewer.selection.select("obj_a");
+                invoke(viewer, window, cx, Action::StepDown);
+                assert_eq!(viewer.selection.single(), Some("obj_c"));
+
+                viewer.composer.dock_height = viewer.viewport(window).h;
+                invoke(viewer, window, cx, Action::StepUp);
+                assert_eq!(viewer.selection.single(), Some("obj_c"));
+                viewer.composer.dock_height = 0.;
+                invoke(viewer, window, cx, Action::StepUp);
+                assert_eq!(viewer.selection.single(), Some("obj_a"));
+
+                let scene = viewer.scene.as_ref().unwrap();
+                let mut gesture = Gesture::new(scene, scene.object("obj_c").unwrap(), [50., 200.], 1., None);
+                gesture.motion([500., 200.]);
+                viewer.edits.frame(1, gesture).unwrap();
+                let before = viewer.camera.offset;
+                invoke(viewer, window, cx, Action::StepDown);
+                assert_eq!(viewer.selection.single(), Some("obj_a"));
+                assert_eq!(viewer.camera.offset, before);
             }).unwrap();
         });
     }
