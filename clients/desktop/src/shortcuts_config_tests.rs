@@ -1,4 +1,5 @@
 use super::*;
+use std::env;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 struct Config(PathBuf);
@@ -134,6 +135,24 @@ fn board_lifecycle_defaults_do_not_shadow_note_window_or_switcher_commands() {
     ] {
         assert_eq!(shortcuts.lookup(&stroke(key, modifiers)), Some(action));
     }
+}
+
+#[test]
+fn chrome_size_defaults_and_unbound_diagonal_action_round_trip() {
+    let config = Config::new();
+    let mut shortcuts = config.open();
+    for (key, action) in [
+        ("=", Action::IncreaseChromeTextSize),
+        ("-", Action::DecreaseChromeTextSize),
+        ("0", Action::ResetChromeTextSize),
+    ] {
+        assert_eq!(shortcuts.lookup(&stroke(key, PRIMARY_ALT)), Some(action));
+    }
+    let diagonal = Action::AllowDiagonalBoardScrolling;
+    assert_eq!(shortcuts.display(diagonal), None);
+    let key = stroke("f8", PRIMARY);
+    assert!(record(&mut shortcuts, diagonal, &key));
+    assert_eq!(config.open().lookup(&key), Some(diagonal));
 }
 
 #[test]

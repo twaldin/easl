@@ -39,6 +39,9 @@ const MAX_QUEUED_REPLIES: usize = 64;
 // The attach PTY has no forwarding acknowledgement. This is a best-effort
 // window for zmx (and SSH) to read and forward bytes, not a delivery guarantee.
 const PASTE_FORWARDING_GRACE: Duration = Duration::from_secs(2);
+const INPUT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const PASTE_FINISH_GRACE: Duration = Duration::from_secs(2);
+const INPUT_TIMED_OUT: &str = "Terminal input timed out";
 pub(crate) const MENTION_PASTE_TIMED_OUT: &str = "Terminal paste timed out. Mentions were kept.";
 pub(crate) const MENTION_PASTE_NOT_READY: &str = "Terminal is not ready. Mentions were kept.";
 const MENTION_PASTE_MODE_OFF: &str = "Terminal does not have bracketed paste enabled. Mentions were kept.";
@@ -240,6 +243,7 @@ impl Shared {
 struct Worker<'a> {
     shared: &'a Shared,
     state: Mutex<State>,
+    write_timeout: Duration,
 }
 
 impl Worker<'_> {
@@ -400,43 +404,35 @@ struct QueuedInput {
 }
 
 impl QueuedInput {
-    fn start_paste(&self, worker: &Worker<'_>, mut writer: impl Write) -> std::io::Result<Option<usize>> {
-        use std::io::ErrorKind;
-
-        let paste = self.paste.as_ref().unwrap();
-        loop {
-            let refusal = {
-                let state = worker.state.lock().unwrap();
-                if paste.written.is_closed() || Instant::now() >= paste.deadline {
-                    Some(MENTION_PASTE_TIMED_OUT)
-                } else if !state.ready || paste.stop.as_ref().is_some_and(Sender::is_closed) {
-                    Some(MENTION_PASTE_NOT_READY)
-                } else if !state.parser.screen().bracketed_paste() {
-                    Some(MENTION_PASTE_MODE_OFF)
-                } else {
-                    None
-                }
-            };
-            if let Some(reason) = refusal {
-                let _ = paste.written.try_send(Err(reason));
-                return Ok(None);
+    fn may_start(&self, worker: &Worker<'_>) -> bool {
+        let Some(paste) = &self.paste else { return true };
+        let refusal = {
+            let state = worker.state.lock().unwrap();
+            if paste.written.is_closed() || Instant::now() >= paste.deadline {
+                Some(MENTION_PASTE_TIMED_OUT)
+            } else if !state.ready || paste.stop.as_ref().is_some_and(Sender::is_closed) {
+                Some(MENTION_PASTE_NOT_READY)
+            } else if !state.parser.screen().bracketed_paste() {
+                Some(MENTION_PASTE_MODE_OFF)
+            } else {
+                None
             }
-            // Do not hold the parser lock while a Windows pipe write can block.
-            match writer.write(&self.bytes) {
-                Ok(0) => return Err(ErrorKind::WriteZero.into()),
-                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-                result => return result.map(Some),
-            }
+        };
+        if let Some(reason) = refusal {
+            let _ = paste.written.try_send(Err(reason));
+            false
+        } else {
+            true
         }
     }
 
-    fn confirm(self, now: impl FnOnce() -> Instant) {
+    fn confirm(self, finished: Instant) {
         if let Some(paste) = self.paste {
             if let Some(shared) = &paste.activity {
-                let until = (now() + PASTE_FORWARDING_GRACE).max(paste.deadline);
-                shared.paste_activity.lock().unwrap().keep_until = Some(until);
+                shared.paste_activity.lock().unwrap().keep_until = Some(finished + PASTE_FORWARDING_GRACE);
             }
-            let _ = paste.written.try_send(Ok(()));
+            let result = if finished < paste.deadline { Ok(()) } else { Err(MENTION_PASTE_TIMED_OUT) };
+            let _ = paste.written.try_send(result);
         }
     }
 }
@@ -567,6 +563,86 @@ impl Drop for InputReceiver {
     }
 }
 
+enum WriteState {
+    Idle,
+    Active { until: Instant, receipt: Option<Sender<Result<(), &'static str>>> },
+    Stopped,
+}
+
+struct WriteWatch<'a> {
+    writes: &'a InputReceiver,
+    state: Mutex<WriteState>,
+    changed: (Sender<()>, Receiver<()>),
+    timeout: Duration,
+}
+
+impl<'a> WriteWatch<'a> {
+    fn new(writes: &'a InputReceiver, timeout: Duration) -> Self {
+        Self { writes, state: Mutex::new(WriteState::Idle), changed: channel::bounded(1), timeout }
+    }
+
+    fn begin(&self, item: &QueuedInput) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if matches!(*state, WriteState::Stopped) {
+            return false;
+        }
+        let limit = Instant::now() + self.timeout;
+        // Honor the receipt deadline before starting, but allow time to finish a partial frame.
+        let (until, receipt) = item.paste.as_ref().map_or((limit, None), |paste| {
+            (limit.min(paste.deadline + PASTE_FINISH_GRACE), Some(paste.written.clone()))
+        });
+        *state = WriteState::Active { until, receipt };
+        let _ = self.changed.0.try_send(());
+        true
+    }
+
+    fn finish(&self) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if matches!(*state, WriteState::Stopped) {
+            return false;
+        }
+        *state = WriteState::Idle;
+        let _ = self.changed.0.try_send(());
+        true
+    }
+
+    #[cfg(any(windows, test))]
+    fn is_stopped(&self) -> bool {
+        matches!(*self.state.lock().unwrap(), WriteState::Stopped)
+    }
+
+    async fn expired<T>(&self) -> Result<T, AttachFailure> {
+        loop {
+            let until = {
+                let mut state = self.state.lock().unwrap();
+                match &*state {
+                    WriteState::Active { until, receipt } if Instant::now() >= *until => {
+                        if let Some(receipt) = receipt {
+                            let _ = receipt.try_send(Err(MENTION_PASTE_TIMED_OUT));
+                        }
+                        for item in &self.writes.queue.lock().unwrap().fifo {
+                            if let Some(paste) = &item.paste {
+                                let _ = paste.written.try_send(Err(MENTION_PASTE_TIMED_OUT));
+                            }
+                        }
+                        *state = WriteState::Stopped;
+                        return Err(INPUT_TIMED_OUT.into());
+                    }
+                    WriteState::Active { until, .. } => Some(*until),
+                    _ => None,
+                }
+            };
+            future::or(async { let _ = self.changed.1.recv().await; }, async {
+                if let Some(until) = until {
+                    Timer::at(until).await;
+                } else {
+                    future::pending().await
+                }
+            }).await;
+        }
+    }
+}
+
 pub(crate) struct TerminalSession {
     shared: Arc<Shared>,
     input: InputSender,
@@ -584,6 +660,13 @@ impl TerminalSession {
     }
 
     fn start_with_preview(attach: Attach, size: PtySize, wake: Sender<()>, preview: bool) -> Result<Self, String> {
+        Self::start_with_command(size, wake, preview, INPUT_WRITE_TIMEOUT, move |stop| smol::block_on(attach.command(stop)))
+    }
+
+    fn start_with_command(
+        size: PtySize, wake: Sender<()>, preview: bool, write_timeout: Duration,
+        command: impl FnOnce(&Receiver<()>) -> Result<CommandBuilder, AttachFailure> + Send + 'static,
+    ) -> Result<Self, String> {
         let size = bounded_size(size);
         let (input, writes) = input_channel();
         let (controls, control_events) = channel::bounded(1);
@@ -608,7 +691,7 @@ impl TerminalSession {
         let worker_state = shared.clone();
         let replies = Replies(input.clone(), None);
         let worker = thread::Builder::new().name("easl-terminal".into()).spawn(move || {
-            let result = run(attach, size, &worker_state, writes, (control_events, frames), replies, &stopped);
+            let result = run(command, (size, write_timeout), &worker_state, writes, (control_events, frames), replies, &stopped);
             if !stopped.is_closed() {
                 let failure = result.err().unwrap_or_else(|| "Terminal session disconnected".into());
                 worker_state.shown.lock().unwrap().status = Status::Unavailable(failure);
@@ -782,8 +865,8 @@ fn bounded_size(mut size: PtySize) -> PtySize {
 }
 
 fn run(
-    attach: Attach,
-    size: PtySize,
+    command: impl FnOnce(&Receiver<()>) -> Result<CommandBuilder, AttachFailure>,
+    (size, write_timeout): (PtySize, Duration),
     shared: &Shared,
     writes: InputReceiver,
     (controls, frames): (Receiver<()>, Receiver<()>),
@@ -793,7 +876,7 @@ fn run(
     if stop.is_closed() {
         return Ok(());
     }
-    let mut command = smol::block_on(attach.command(stop))?;
+    let mut command = command(stop)?;
     if stop.is_closed() {
         return Ok(());
     }
@@ -802,6 +885,7 @@ fn run(
     let pair = native_pty_system().openpty(size).map_err(|err| format!("Open terminal PTY: {err}"))?;
     let worker = Worker {
         shared,
+        write_timeout,
         state: Mutex::new(State {
             ready: false,
             parser: Parser::new_with_callbacks(
@@ -1200,27 +1284,28 @@ fn run_pty(
         let exit = if end.refusal.is_some() { child.refusal_status().await } else { None };
         end.classify(exit)
     };
+    let watch = WriteWatch::new(&writes, worker.write_timeout);
     let writer = async {
         while let Some(item) = writes.recv().await {
-            let mut remaining = item.bytes.as_slice();
-            if let Some(paste) = &item.paste {
-                let first = io.write_with(|file| item.start_paste(worker, file));
-                let Some(n) = future::or(first, async {
-                    paste.written.closed().await;
-                    Ok(None)
-                }).await.map_err(|err| format!("Write terminal PTY: {err}"))? else {
-                    continue;
-                };
-                remaining = &remaining[n..];
-                // Once started, finish the frame even if the receipt deadline passes.
-                if !remaining.is_empty() {
-                    future::yield_now().await;
-                }
+            if !item.may_start(worker) {
+                continue;
             }
+            if !watch.begin(&item) {
+                break;
+            }
+            let mut remaining = item.bytes.as_slice();
             while !remaining.is_empty() {
-                match io.write_with(|mut file| file.write(remaining)).await {
-                    Ok(0) => return Err("Terminal PTY stopped taking input".into()),
-                    Ok(n) => remaining = &remaining[n..],
+                let first_paste_bytes = remaining.len() == item.bytes.len() && item.paste.is_some();
+                let result = io.write_with(|mut file| {
+                    if first_paste_bytes && !item.may_start(worker) {
+                        return Ok(None);
+                    }
+                    file.write(remaining).map(Some)
+                }).await;
+                match result {
+                    Ok(None) => break,
+                    Ok(Some(0)) => return Err("Terminal PTY stopped taking input".into()),
+                    Ok(Some(n)) => remaining = &remaining[n..],
                     Err(err) if err.kind() == ErrorKind::Interrupted => continue,
                     Err(err) => return Err(format!("Write terminal PTY: {err}").into()),
                 }
@@ -1228,14 +1313,17 @@ fn run_pty(
                     future::yield_now().await;
                 }
             }
-            item.confirm(Instant::now);
+            let finished = Instant::now();
+            if watch.finish() && remaining.is_empty() {
+                item.confirm(finished);
+            }
             future::yield_now().await;
         }
         Ok(())
     };
     smol::block_on(future::or(stopped(stop), future::or(
         future::or(deadline(connected), worker.publish(frames)),
-        future::or(reader, future::or(controls(worker, &*master, events), writer)),
+        future::or(watch.expired(), future::or(reader, future::or(controls(worker, &*master, events), writer))),
     )))
 }
 
@@ -1251,7 +1339,7 @@ fn run_pty(
 ) -> Result<(), AttachFailure> {
     let reader = master.try_clone_reader().map_err(|err| format!("Read terminal PTY: {err}"))?;
     let writer = master.take_writer().map_err(|err| format!("Open terminal PTY input: {err}"))?;
-    with_conpty_io(reader, writer, worker, writes, move |connected, end| {
+    with_conpty_io(reader, writer, worker, writes, move |connected, end, watch, cancel_writer| {
         if stop.is_closed() {
             return Ok(());
         }
@@ -1268,7 +1356,7 @@ fn run_pty(
                     future::or(stopped(stop), future::or(deadline(connected), worker.publish(frames))).await.map(|()| None)
                 },
                 future::or(
-                    async { controls(worker, &*master, events).await.map(|()| None) },
+                    future::or(watch.expired(), async { controls(worker, &*master, events).await.map(|()| None) }),
                     future::or(async {
                         exit.recv().await.map_err(|err| format!("Wait for terminal child: {err}"))?
                             .map(|status| Some(status.exit_code()))
@@ -1282,8 +1370,10 @@ fn run_pty(
             if !matches!(result, Ok(Some(_))) {
                 let _ = killer.kill();
             }
-            // The child can exit before ConPTY closes its output. Close the master while
-            // both pipes are serviced, then classify the drained output with the exit status.
+            if worker.state.lock().unwrap().ready || watch.is_stopped() {
+                cancel_writer();
+            }
+            // Keep draining output, and keep startup cursor replies live unless input stalled.
             drop(master);
             match result? {
                 Some(code) => match drained {
@@ -1302,10 +1392,13 @@ fn with_conpty_io(
     mut writer: impl Write + Send,
     worker: &Worker<'_>,
     writes: InputReceiver,
-    run: impl FnOnce(Receiver<()>, Receiver<Result<OutputEnd, AttachFailure>>) -> Result<(), AttachFailure>,
+    run: impl FnOnce(Receiver<()>, Receiver<Result<OutputEnd, AttachFailure>>, &WriteWatch<'_>, &dyn Fn()) -> Result<(), AttachFailure>,
 ) -> Result<(), AttachFailure> {
     let (ready, connected) = channel::bounded(1);
     let (ended, end) = channel::bounded(1);
+    let watch = WriteWatch::new(&writes, worker.write_timeout);
+    #[cfg(windows)]
+    let (write_handle, handle) = channel::bounded(1);
     thread::scope(|scope| {
         let reader_end = ended.clone();
         let writes = &writes;
@@ -1324,27 +1417,86 @@ fn with_conpty_io(
             writes.close();
             let _ = reader_end.try_send(Ok(result));
         });
-        scope.spawn(move || smol::block_on(async {
-            while let Some(item) = writes.recv().await {
-                let result = if item.paste.is_some() {
-                    item.start_paste(worker, &mut writer).and_then(|n| {
-                        n.map(|n| writer.write_all(&item.bytes[n..])).transpose()
-                    })
-                } else {
-                    writer.write_all(&item.bytes).map(Some)
-                };
-                match result {
-                    Ok(Some(())) => item.confirm(Instant::now),
-                    Ok(None) => {}
-                    Err(err) => {
-                        let _ = ended.try_send(Err(format!("Write terminal PTY: {err}").into()));
-                        break;
-                    }
+        let watch = &watch;
+        let writer = scope.spawn(move || {
+            #[cfg(windows)]
+            {
+                use std::os::windows::io::BorrowedHandle;
+                use windows_sys::Win32::System::Threading::GetCurrentThread;
+                // SAFETY: The pseudo-handle refers to this thread. The clone is a real handle.
+                let result = unsafe { BorrowedHandle::borrow_raw(GetCurrentThread()) }.try_clone_to_owned();
+                let available = result.is_ok();
+                let _ = write_handle.try_send(result);
+                if !available {
+                    return;
                 }
             }
-        }));
-        run(connected, end)
+            smol::block_on(async {
+                while let Some(item) = writes.recv().await {
+                    if !item.may_start(worker) {
+                        continue;
+                    }
+                    if !watch.begin(&item) {
+                        break;
+                    }
+                    let result = (|| {
+                        let mut remaining = item.bytes.as_slice();
+                        while !remaining.is_empty() && !watch.is_stopped() {
+                            match writer.write(remaining) {
+                                Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+                                Ok(n) => remaining = &remaining[n..],
+                                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                                Err(err) => return Err(err),
+                            }
+                        }
+                        Ok(())
+                    })();
+                    let finished = Instant::now();
+                    if !watch.finish() {
+                        break;
+                    }
+                    match result {
+                        Ok(()) => item.confirm(finished),
+                        Err(err) => {
+                            let _ = ended.try_send(Err(format!("Write terminal PTY: {err}").into()));
+                            break;
+                        }
+                    }
+                }
+            });
+        });
+        #[cfg(windows)]
+        let handle = handle.recv_blocking().expect("ConPTY writer reports its handle")
+            .map_err(|err| format!("Open terminal writer thread: {err}"))?;
+        #[cfg(windows)]
+        let cancel_writer = || {
+            *watch.state.lock().unwrap() = WriteState::Stopped;
+            writes.close();
+            cancel_conpty_writer(&handle, || writer.is_finished());
+        };
+        #[cfg(not(windows))]
+        let cancel_writer = || {};
+        let result = run(connected, end, watch, &cancel_writer);
+        writer.join().expect("ConPTY writer panicked");
+        result
     })
+}
+
+#[cfg(windows)]
+fn cancel_conpty_writer(handle: &std::os::windows::io::OwnedHandle, finished: impl Fn() -> bool) {
+    use std::os::windows::io::AsRawHandle;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CancelSynchronousIo(thread: std::os::windows::io::RawHandle) -> i32;
+    }
+
+    // Cover a writer that was between the cancellation check and WriteFile.
+    while !finished() {
+        // SAFETY: The owned handle refers to the dedicated ConPTY writer thread.
+        unsafe { CancelSynchronousIo(handle.as_raw_handle()); }
+        thread::sleep(Duration::from_millis(1));
+    }
 }
 
 pub(crate) fn release_focus(key: &Keystroke) -> bool {
@@ -1569,6 +1721,7 @@ mod tests {
     fn output_worker(shared: &Shared, input: InputSender) -> Worker<'_> {
         Worker {
             shared,
+            write_timeout: INPUT_WRITE_TIMEOUT,
             state: Mutex::new(State {
                 ready: false,
                 parser: Parser::new_with_callbacks(3, 24, DEFAULT_SCROLLBACK, Replies(input, None)),
@@ -1592,7 +1745,7 @@ mod tests {
             }
             session.write(b"next key".to_vec());
             let mut bytes = Vec::new();
-            with_conpty_io(&b""[..], &mut bytes, &worker, writes, |_, _| Ok(())).unwrap();
+            with_conpty_io(&b""[..], &mut bytes, &worker, writes, |_, _, _, _| Ok(())).unwrap();
             if live {
                 assert_eq!(smol::block_on(receipt.received()), Ok(()));
                 assert_eq!(bytes, b"\x1b[200~safe\rtext\x1b[201~next key");
@@ -1612,21 +1765,125 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(30);
         let receipt = session.paste_confirmed(BracketedPaste::new("late"), deadline).unwrap();
         let item = writes.next().unwrap();
-        let mut prefix = [0];
-        let n = item.start_paste(&worker, &mut prefix[..]).unwrap().unwrap();
+        assert!(item.may_start(&worker));
         let finished = deadline + Duration::from_secs(1);
         assert!(matches!(session.paste_hold(finished), PasteHold::Writing));
-        let mut bytes = prefix.to_vec();
-        bytes.write_all(&item.bytes[n..]).unwrap();
-        item.confirm(|| finished);
+        item.confirm(finished);
 
-        assert_eq!(bytes, b"\x1b[200~late\x1b[201~");
-        assert_eq!(smol::block_on(receipt.received()), Ok(()));
+        assert_eq!(smol::block_on(receipt.received()), Err(MENTION_PASTE_TIMED_OUT));
         let PasteHold::SettlingUntil(until) = session.paste_hold(finished) else {
             panic!("a late PTY write must not immediately retire the attach");
         };
-        assert!(until > finished);
+        assert_eq!(until, finished + Duration::from_secs(2));
         assert!(matches!(session.paste_hold(until), PasteHold::None));
+    }
+
+    #[test]
+    fn a_successful_paste_releases_its_hold_two_seconds_after_the_write() {
+        let (session, writes, _stopped) = record_input(Arc::clone(&BLANK));
+        let worker = output_worker(&session.shared, session.input.clone());
+        worker.output(b"\x1b[?2004h", true);
+        session.set_preview(false);
+        let before = Instant::now();
+        let deadline = before + Duration::from_secs(30);
+        let receipt = session.paste_confirmed(BracketedPaste::new("prompt"), deadline).unwrap();
+        let mut bytes = Vec::new();
+        with_conpty_io(&b""[..], &mut bytes, &worker, writes, |_, _, _, _| Ok(())).unwrap();
+        let after = Instant::now();
+
+        assert_eq!(bytes, b"\x1b[200~prompt\x1b[201~");
+        assert_eq!(smol::block_on(receipt.received()), Ok(()));
+        let PasteHold::SettlingUntil(until) = session.paste_hold(before) else {
+            panic!("the attach did not wait for forwarding");
+        };
+        let grace = Duration::from_secs(2);
+        assert!((before + grace..=after + grace).contains(&until));
+        assert!(matches!(session.paste_hold(until), PasteHold::None));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stalled_paste_times_out_and_reaps_the_attach_before_releasing_its_slot() {
+        let temp = tempfile::tempdir().unwrap();
+        let pid_file = temp.path().join("attach.pid");
+        let mut command = CommandBuilder::new("/bin/sh");
+        command.env("PID_FILE", &pid_file);
+        command.args(["-c", r#"
+            stty raw -echo || exit 1
+            printf '%s\n' "$$" > "$PID_FILE"
+            printf '\r\nEASL-OWNED\r\n\033[2J\033[H\033[?2004h'
+            exec sleep 30
+        "#]);
+        let (wake, events) = channel::bounded(1);
+        let session = TerminalSession::start_with_command(
+            PtySize::default(), wake, false, Duration::from_millis(100), |_| Ok(command),
+        ).unwrap();
+        smol::block_on(future::or(async {
+            while !session.ready() && !session.is_finished() {
+                events.recv().await.unwrap();
+            }
+            assert!(session.ready(), "attach did not become ready");
+        }, async {
+            Timer::after(Duration::from_secs(3)).await;
+            panic!("attach did not become ready");
+        }));
+        let pid: libc::pid_t = std::fs::read_to_string(pid_file).unwrap().trim().parse().unwrap();
+        let receipt = session.paste_confirmed(
+            BracketedPaste::new(&"a".repeat(1024 * 1024)), Instant::now() + Duration::from_secs(5),
+        ).unwrap();
+        smol::block_on(future::or(async {
+            assert_eq!(receipt.received().await, Err(MENTION_PASTE_TIMED_OUT));
+            while !session.is_finished() {
+                events.recv().await.unwrap();
+            }
+        }, async {
+            Timer::after(Duration::from_secs(3)).await;
+            panic!("stalled attach was not reaped");
+        }));
+        assert!(matches!(session.paste_hold(Instant::now()), PasteHold::None));
+        assert_eq!(session.snapshot().status, Status::Unavailable(INPUT_TIMED_OUT.into()));
+        // SAFETY: Signal 0 checks process existence without sending a signal.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+        session.join();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stalled_conpty_pipe_write_is_cancelled_before_join() {
+        let (peer, pipe) = std::io::pipe().unwrap();
+        let (session, writes, _stopped) = record_input(Arc::clone(&BLANK));
+        let mut worker = output_worker(&session.shared, session.input.clone());
+        worker.write_timeout = Duration::from_millis(100);
+        worker.output(b"\x1b[?2004h", true);
+        let receipt = session.paste_confirmed(
+            BracketedPaste::new(&"a".repeat(1024 * 1024)), Instant::now() + Duration::from_secs(5),
+        ).unwrap();
+        let (joined, done) = channel::bounded::<()>(1);
+        let peer_guard = thread::spawn(move || {
+            let cancelled = smol::block_on(future::or(async {
+                let _ = done.recv().await;
+                true
+            }, async {
+                Timer::after(Duration::from_secs(3)).await;
+                false
+            }));
+            drop(peer);
+            cancelled
+        });
+        let result = with_conpty_io(&b""[..], pipe, &worker, writes, |_, _, watch, cancel| {
+            let result = smol::block_on(future::or(watch.expired(), async {
+                Timer::after(Duration::from_secs(3)).await;
+                Err("Input watchdog did not fire".into())
+            }));
+            cancel();
+            result
+        });
+        joined.close();
+        assert!(peer_guard.join().unwrap(), "closing the pipe was needed to unblock the write");
+        assert_eq!(result, Err(INPUT_TIMED_OUT.into()));
+        assert_eq!(smol::block_on(receipt.received()), Err(MENTION_PASTE_TIMED_OUT));
+        assert!(matches!(session.paste_hold(Instant::now()), PasteHold::None));
     }
 
     #[test]
@@ -1642,7 +1899,7 @@ mod tests {
         session.write(b"later key".to_vec());
 
         let mut bytes = Vec::new();
-        with_conpty_io(&b""[..], &mut bytes, &worker, writes, |_, _| Ok(())).unwrap();
+        with_conpty_io(&b""[..], &mut bytes, &worker, writes, |_, _, _, _| Ok(())).unwrap();
         assert_eq!(smol::block_on(expired.received()), Err(MENTION_PASTE_TIMED_OUT));
         assert_eq!(bytes, b"earlier keylater key");
     }
@@ -1659,7 +1916,7 @@ mod tests {
         session.stop();
 
         let mut bytes = Vec::new();
-        with_conpty_io(&b""[..], &mut bytes, &worker, writes, |_, _| Ok(())).unwrap();
+        with_conpty_io(&b""[..], &mut bytes, &worker, writes, |_, _, _, _| Ok(())).unwrap();
         assert!(bytes.is_empty());
         assert_eq!(smol::block_on(receipt.received()), Err(MENTION_PASTE_NOT_READY));
     }
@@ -1737,7 +1994,7 @@ mod tests {
         let (shared, send_input, writes) = output_fixture();
         let worker = output_worker(&shared, send_input);
         let (stop, stopped_rx) = channel::bounded(1);
-        let result = with_conpty_io(output, input, &worker, writes, move |connected, _| {
+        let result = with_conpty_io(output, input, &worker, writes, move |connected, _, _, _| {
             stop.close();
             smol::block_on(stopped(&stopped_rx))?;
             console_output.write_all(b"SSH banner\x1b[6n\x1b[c").map_err(|err| err.to_string())?;
@@ -1766,7 +2023,7 @@ mod tests {
                 &mut replies,
                 &worker,
                 writes,
-                |_, end| end.recv_blocking().unwrap()?.classify(None),
+                |_, end, _, _| end.recv_blocking().unwrap()?.classify(None),
             );
             assert_eq!(result, Err("Terminal session is unavailable".into()));
             assert_eq!(replies, expected);

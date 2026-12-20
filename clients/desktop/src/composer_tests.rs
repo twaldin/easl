@@ -160,6 +160,46 @@ fn targets_default_to_the_selected_then_the_last_agent_and_stay_empty_without_on
     assert!(composer.notice().unwrap().contains("may already be present"));
 }
 
+fn mention_terminals(ids: &[&str]) -> super::Scene {
+    let objects: Vec<_> = ids.iter().enumerate().map(|(z, id)| json!({
+        "id": id, "type": "terminal", "rev": 1, "z": z,
+        "frame": { "x": z * 120, "y": 0, "w": 100, "h": 100 }, "props": {}
+    })).collect();
+    let snapshot = json!({
+        "board": "brd_desk", "root": "/repo", "revision": 1, "objects": objects,
+    });
+    super::Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap())
+}
+
+#[test]
+fn paste_mentions_prefers_typing_then_first_dock_target_then_selection_then_fallback() {
+    let scene = mention_terminals(&["obj_typing", "obj_shell", "obj_omp", "obj_selected"]);
+    let mut composer = board();
+    composer.set_targets(&["obj_shell", "obj_omp"]);
+    let selected = Some("obj_selected");
+    assert_eq!(composer.mention_target(&scene, Some("obj_typing"), selected), Some("obj_typing"));
+    assert_eq!(composer.mention_target(&scene, Some("obj_gone"), selected), Some("obj_shell"));
+
+    let mut implicit = board();
+    assert_eq!(implicit.mention_target(&scene, None, selected), Some("obj_omp"));
+    let without_default = mention_terminals(&["obj_typing", "obj_selected"]);
+    assert_eq!(implicit.mention_target(&without_default, None, selected), selected);
+    implicit.last_terminal = Some("obj_typing".into());
+    assert_eq!(implicit.mention_target(&without_default, None, Some("obj_gone")), Some("obj_typing"));
+}
+
+#[test]
+fn paste_mentions_does_not_fall_back_from_an_empty_or_stale_explicit_dock_target() {
+    let scene = mention_terminals(&["obj_omp", "obj_selected"]);
+    let mut composer = board();
+    let selected = Some("obj_selected");
+    composer.set_targets(&["obj_shell", "obj_omp"]);
+    assert_eq!(composer.mention_target(&scene, None, selected), Some("obj_shell"));
+    composer.set_targets(&[]);
+    assert_eq!(composer.mention_target(&scene, None, selected), None);
+    assert_eq!(composer.mention_target(&scene, selected, selected), selected);
+}
+
 #[test]
 fn at_mentions_rank_like_find_stage_and_serialize() {
     let mut composer = board();

@@ -205,7 +205,7 @@ impl Attention {
 
 impl Viewer {
     pub(super) fn next_needs_you(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.can_land_attention(window) || self.board_tabs.landing.is_some() {
+        if !self.can_land_attention() || self.board_tabs.landing.is_some() {
             return;
         }
         let Some((board, item)) = self.board_tabs.next_attention(self.selection.single()) else {
@@ -223,13 +223,12 @@ impl Viewer {
         }
     }
 
-    pub(super) fn can_land_attention(&self, window: &Window) -> bool {
+    pub(super) fn can_land_attention(&self) -> bool {
         matches!(self.availability, Availability::Live)
             && !self.navigation_takes_text()
             && self.drag.is_none()
             && !self.terminals.pointer_active()
             && !self.browsers.dragging()
-            && !window.has_active_prompt()
             && self.zoom_clamp.is_none()
     }
 
@@ -371,7 +370,6 @@ impl Viewer {
             || self.drawer
             || self.navigation_takes_text()
             || self.drag.is_some()
-            || window.has_active_prompt()
             || !window.is_window_active()
             || !self.keyboard.is_focused(window)
             || !matches!(self.availability, Availability::Live)
@@ -452,7 +450,6 @@ impl Viewer {
         let active = matches!(self.availability, Availability::Live)
             && window.is_window_active()
             && self.camera.zoom() >= 0.5
-            && !window.has_active_prompt()
             && !self.dialogs().into_iter().any(|open| open);
         let items = if active {
             self.board_tabs.active_attention()

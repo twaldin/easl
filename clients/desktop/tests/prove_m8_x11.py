@@ -235,7 +235,7 @@ class Replay(m7.Replay):
 
             def menu_row(image):
                 rows = view_menu_rows(win, image)
-                require(len(rows) == 19, f"wrong View menu rows: {rows}")
+                require(len(rows) == m7.MENU["View"][1], f"wrong View menu rows: {rows}")
                 return dict(row=rows[7], expected_label=ZOOM_LABEL)
 
             image = self.shot(label, menu_row)

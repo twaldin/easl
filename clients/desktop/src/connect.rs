@@ -98,6 +98,29 @@ pub(super) fn config_dir() -> Option<PathBuf> {
     Some(dir)
 }
 
+// Keep the original default shortcut path; a custom config directory owns every preference.
+pub(super) fn shortcuts_path(dir: &Path) -> PathBuf {
+    if env::var_os("EASL_DESKTOP_CONFIG_DIR").is_some() {
+        dir.join("shortcuts.json")
+    } else {
+        dir.with_file_name("easl").join("shortcuts.json")
+    }
+}
+
+pub(super) fn read_preference(dir: &Path, name: &str) -> Option<u16> {
+    let mut value = [0; 4];
+    let n = fs::File::open(dir.join(name)).ok()?.read(&mut value).ok()?;
+    if n == value.len() || !value[..n].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(&value[..n]).ok()?.parse().ok()
+}
+
+pub(super) fn write_preference(dir: &Path, name: &str, value: u16) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    atomic_private_write(&dir.join(name), dir, value.to_string().as_bytes())
+}
+
 fn load_recents(path: &Path) -> io::Result<Vec<Recent>> {
     let file = match fs::File::open(path) {
         Ok(file) => file,
@@ -862,13 +885,10 @@ pub(super) struct Connection {
 }
 
 impl Connection {
-    pub(super) fn new(enabled: bool, no_recent: bool) -> Self {
+    pub(super) fn new(enabled: bool, recent_dir: Option<&Path>) -> Self {
         Self {
             enabled,
-            recents: (enabled && !no_recent)
-                .then(config_dir)
-                .flatten()
-                .map(|dir| Recents::new(dir.join("recent.json"))),
+            recents: recent_dir.map(|dir| Recents::new(dir.join("recent.json"))),
             sheet: None,
             requested_board: None,
             host: None,
@@ -1087,9 +1107,9 @@ impl Viewer {
         let label = self.connection.host.as_ref().map_or("Host", HostKey::label);
         div()
             .flex_none()
-            .max_w(px(132.))
+            .max_w(self.chrome_text().px(132.))
             .px_2()
-            .h(px(19.))
+            .h(self.chrome_text().px(19.))
             .rounded(px(9.))
             .flex()
             .gap_1()
@@ -1097,7 +1117,7 @@ impl Viewer {
             .bg(rgb(RAISED))
             .hover(|pill| pill.bg(rgb(HIGHLIGHT)))
             .cursor_pointer()
-            .text_size(px(11.))
+            .text_size(self.chrome_text().px(11.))
             .child(div().truncate().child(short_line(label)))
             .child(div().flex_none().text_color(rgb(MUTED)).child("⌄"))
             .on_mouse_down(
@@ -1332,7 +1352,7 @@ mod tests {
 
     #[test]
     fn cli_and_launcher_share_a_recent_host_except_for_distinct_sockets() {
-        let mut connection = Connection::new(true, true);
+        let mut connection = Connection::new(true, None);
         let target = "tim@host";
         let default = HostKey::ssh(target, "");
         connection.explicit(&Link::Relay(Relay::ssh("ssh", target, None).unwrap()));
@@ -1426,7 +1446,7 @@ mod tests {
             std::thread::spawn(move || {
                 let mut connection = Connection {
                     recents: Some(Recents::new(path)),
-                    ..Connection::new(true, true)
+                    ..Connection::new(true, None)
                 };
                 let replies = [1, 2].map(|index| {
                     let Recent { host, board, .. } = ssh(index);
@@ -1461,7 +1481,7 @@ mod tests {
 
     #[test]
     fn refresh_cannot_change_the_focused_recent_or_update_a_reopened_sheet() {
-        let mut connection = Connection::new(true, true);
+        let mut connection = Connection::new(true, None);
         connection.sheet = Some(Connect::new(Local::default(), 1, true));
         assert!(connection.install_recents(1, vec![ssh(1)]));
         let sheet = connection.sheet.as_mut().unwrap();

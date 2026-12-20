@@ -13,6 +13,7 @@ use std::{
     io::{self, Write},
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}},
+    time::Duration,
 };
 
 const FORMAT: &str = "easl-canvas:1\n";
@@ -21,6 +22,7 @@ const OFFSET: f64 = 28.;
 const UNAVAILABLE: &str = "Board editing is unavailable.";
 const NOT_OBJECTS: &str = "The clipboard does not contain easl objects.";
 const PASTE_SUPERSEDED: &str = "Paste cancelled by a newer copy. Paste again.";
+const PASTE_NOTICE_TIME: Duration = Duration::from_secs(3);
 const TOO_LARGE: &str = "These objects are too large to copy together.";
 static LATEST_COPY: AtomicU64 = AtomicU64::new(0);
 static COPY_RECEIPT: Mutex<Option<CopyReceipt>> = Mutex::new(None);
@@ -32,19 +34,34 @@ struct CopyReceipt {
     written: Arc<AtomicBool>,
 }
 
+impl CopyReceipt {
+    fn paste_status(&self, latest: &AtomicU64) -> Result<bool, u64> {
+        if let Some(current) = superseding_copy(self.sequence, latest) {
+            return Err(current);
+        }
+        Ok(self.written.load(Ordering::Acquire))
+    }
+}
+
+fn superseding_copy(sequence: u64, latest: &AtomicU64) -> Option<u64> {
+    let current = latest.load(Ordering::Relaxed);
+    (current != sequence).then_some(current)
+}
+
 struct CopyRequest {
     sequence: u64,
+    paste_request: u64,
     _open: Sender<()>,
     written: Arc<AtomicBool>,
 }
 
 impl CopyRequest {
-    fn new() -> Self {
+    fn new(paste_request: u64) -> Self {
         let sequence = LATEST_COPY.fetch_add(1, Ordering::Relaxed) + 1;
         let (open, opens) = channel::bounded(1);
         let written = Arc::new(AtomicBool::new(false));
         *COPY_RECEIPT.lock().unwrap() = Some(CopyReceipt { sequence, opens, written: written.clone() });
-        Self { sequence, _open: open, written }
+        Self { sequence, paste_request, _open: open, written }
     }
 
     fn current(&self) -> bool {
@@ -749,6 +766,113 @@ pub(super) struct CanvasPaste {
     request: u64,
     last: Option<Cascade>,
     copy: Option<CanvasCopy>,
+    copy_notice: Option<(u64, SharedString)>,
+    cancelled: Option<PasteCancellation>,
+}
+
+#[derive(Clone, PartialEq)]
+struct PasteCancellation {
+    request: u64,
+    shown: SharedString,
+    copy_notice: Option<(u64, SharedString)>,
+}
+
+#[derive(Debug)]
+enum PasteProblem {
+    Failed(String),
+    Superseded(u64),
+}
+
+type PreparedPaste = Result<(PastePlan, Option<Cascade>), PasteProblem>;
+
+enum PasteCompletion {
+    Edit(EditAction),
+    Notice(SharedString),
+    Superseded(u64),
+}
+
+impl CanvasPaste {
+    fn complete(
+        &mut self, context: PasteContext, prepared: PreparedPaste, revision: u64, latest: &AtomicU64,
+    ) -> Option<PasteCompletion> {
+        if self.request != context.request {
+            return None;
+        }
+        let duplicate = context.copy_sequence.is_none();
+        Some(match context.check_copy(latest).and(prepared) {
+            Ok((plan, cascade)) if !plan.objects.is_empty() => {
+                if !duplicate {
+                    self.last = cascade;
+                }
+                PasteCompletion::Edit(EditAction::Batch {
+                    rev: revision,
+                    edit: BatchEdit::Paste {
+                        objects: plan.objects,
+                        notice: plan.skipped.notice(if duplicate { "Duplicated objects." } else { "Pasted objects." }),
+                        group: context.group,
+                    },
+                })
+            }
+            Ok((plan, _)) => {
+                if !duplicate {
+                    self.last = None;
+                }
+                let message = if duplicate { "No objects to duplicate." } else { "No objects to paste." };
+                PasteCompletion::Notice(plan.skipped.notice(message).into())
+            }
+            Err(PasteProblem::Failed(problem)) if duplicate => {
+                PasteCompletion::Notice(format!("Duplicate failed: {problem}").into())
+            }
+            Err(PasteProblem::Failed(problem)) => {
+                self.last = None;
+                PasteCompletion::Notice(problem.into())
+            }
+            Err(PasteProblem::Superseded(sequence)) => PasteCompletion::Superseded(sequence),
+        })
+    }
+
+    fn cancel(&mut self, sequence: u64, footer: &mut Option<SharedString>) -> PasteCancellation {
+        let copy_notice = self.copy_notice.as_ref()
+            .filter(|(copy, notice)| *copy == sequence && footer.as_ref() == Some(notice))
+            .cloned();
+        let shown = match &copy_notice {
+            Some((_, notice)) => format!("Paste cancelled by newer copy. {notice}").into(),
+            None => PASTE_SUPERSEDED.into(),
+        };
+        let cancellation = PasteCancellation { request: self.request, shown, copy_notice };
+        *footer = Some(cancellation.shown.clone());
+        self.cancelled = Some(cancellation.clone());
+        cancellation
+    }
+
+    fn copy_finished(
+        &mut self, sequence: u64, paste_request: u64, notice: SharedString, written: bool,
+        footer: &mut Option<SharedString>,
+    ) -> Option<PasteCancellation> {
+        if written && self.request != paste_request {
+            return None;
+        }
+        let cancelled = self.cancelled.as_ref().is_some_and(|cancelled| {
+            cancelled.request == self.request && footer.as_ref() == Some(&cancelled.shown)
+        });
+        self.copy_notice = Some((sequence, notice.clone()));
+        *footer = Some(notice);
+        cancelled.then(|| self.cancel(sequence, footer))
+    }
+
+    fn expire_cancellation(
+        &mut self, cancellation: PasteCancellation, footer: &mut Option<SharedString>,
+    ) -> bool {
+        if self.cancelled.as_ref() != Some(&cancellation) {
+            return false;
+        }
+        self.cancelled = None;
+        if footer.as_ref() != Some(&cancellation.shown) {
+            return false;
+        }
+        *footer = cancellation.copy_notice.map(|(_, notice)| notice);
+        true
+    }
 }
 
 struct PasteContext {
@@ -761,9 +885,26 @@ struct PasteContext {
     viewport: Frame,
     last: Option<Cascade>,
     copy: Option<CanvasCopy>,
+    copy_sequence: Option<u64>,
 }
 
 impl PasteContext {
+    fn check_copy(&self, latest: &AtomicU64) -> Result<(), PasteProblem> {
+        match self.copy_sequence.and_then(|sequence| superseding_copy(sequence, latest)) {
+            Some(current) => Err(PasteProblem::Superseded(current)),
+            None => Ok(()),
+        }
+    }
+
+    fn prepare_read(
+        &self, read: Option<crate::answering::Pasted>, root: &str, local: bool, latest: &AtomicU64,
+    ) -> PreparedPaste {
+        self.check_copy(latest)?;
+        let text = read.ok_or_else(|| PasteProblem::Failed("Could not read the clipboard.".into()))?.into_text();
+        self.prepare_clipboard(&text, &ClipboardRoot::new(root, local), self.copy_sequence.unwrap())
+            .map_err(|problem| PasteProblem::Failed(problem.into()))
+    }
+
     fn prepare_clipboard(
         &self, text: &str, root: &ClipboardRoot<'_>, current_copy: u64,
     ) -> Result<(PastePlan, Option<Cascade>), &'static str> {
@@ -814,7 +955,7 @@ impl Viewer {
             format!("Copied {} object IDs.", ids.len()).into()
         };
         let text = ids.join("\n");
-        Self::publish_copy(CopyRequest::new(), text, None, notice, cx);
+        Self::publish_copy(CopyRequest::new(self.canvas_paste.request), text, None, notice, cx);
     }
 
     pub(super) fn copy_note_markdown(&mut self, cx: &mut Context<Self>) {
@@ -827,7 +968,7 @@ impl Viewer {
         };
         let (link, epoch) = (self.link, scene.epoch);
         let (host, id) = (host.clone(), note.id.clone());
-        let request = CopyRequest::new();
+        let request = CopyRequest::new(self.canvas_paste.request);
         cx.spawn(async move |this, cx| {
             let read = host.note(epoch, id).await.map(|note| (note.markdown, None)).map_err(|err| err.to_string());
             let _ = this.update(cx, |viewer, cx| {
@@ -854,7 +995,7 @@ impl Viewer {
         let (link, epoch) = (self.link, scene.epoch);
         let board_key = self.board_tabs.active_key().cloned();
         let host = host.clone();
-        let request = CopyRequest::new();
+        let request = CopyRequest::new(self.canvas_paste.request);
         let sequence = request.sequence;
         let notice = skipped.notice("Copied objects.").into();
         let read = cx.background_executor().spawn(async move {
@@ -887,10 +1028,7 @@ impl Viewer {
         }
         match read {
             Ok((text, canvas)) => Self::publish_copy(request, text, canvas, notice, cx),
-            Err(problem) => {
-                self.edits.notice = Some(format!("Copy failed: {problem}").into());
-                cx.notify();
-            }
+            Err(problem) => self.report_copy(&request, format!("Copy failed: {problem}").into(), false, cx),
         }
     }
 
@@ -904,14 +1042,25 @@ impl Viewer {
             let _ = this.update(cx, |viewer, cx| {
                 if request.current() {
                     viewer.canvas_paste.copy = canvas.filter(|_| written);
-                    viewer.edits.notice = Some(if written { notice } else { "Could not write to the clipboard.".into() });
-                    cx.notify();
+                    let notice = if written { notice } else { "Could not write to the clipboard.".into() };
+                    viewer.report_copy(&request, notice, written, cx);
                 }
             });
         }).detach();
     }
 
-    fn canvas_paste_context(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<PasteContext> {
+    fn report_copy(&mut self, request: &CopyRequest, notice: SharedString, written: bool, cx: &mut Context<Self>) {
+        if let Some(cancellation) = self.canvas_paste.copy_finished(
+            request.sequence, request.paste_request, notice, written, &mut self.edits.notice,
+        ) {
+            Self::expire_superseded_paste(cancellation, cx);
+        }
+        cx.notify();
+    }
+
+    fn canvas_paste_context(
+        &mut self, copy_sequence: Option<u64>, window: &Window, cx: &mut Context<Self>,
+    ) -> Option<PasteContext> {
         if self.edits.busy() {
             return None;
         }
@@ -932,23 +1081,26 @@ impl Viewer {
             viewport: self.navigation_viewport(window),
             last: self.canvas_paste.last,
             copy: self.canvas_paste.copy.clone(),
+            copy_sequence,
         })
     }
 
-    fn canvas_paste_current(&self, context: &PasteContext) -> bool {
-        self.canvas_paste.request == context.request && self.link == context.scope.0
+    fn canvas_paste_scope_current(&self, context: &PasteContext) -> bool {
+        self.link == context.scope.0
             && self.board_tabs.active_key() == context.board_key.as_ref()
             && self.entered_group == context.group && !self.edits.busy()
             && self.edit_scene().is_some_and(|scene| scene.epoch == context.scope.1 && scene.board == context.board)
     }
 
     pub(super) fn paste_canvas_objects(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let Some(mut context) = self.canvas_paste_context(window, cx) else { return };
+        let latest_copy = LATEST_COPY.load(Ordering::Relaxed);
+        let Some(mut context) = self.canvas_paste_context(Some(latest_copy), window, cx) else { return };
         let root = self.scene.as_ref().unwrap().root.clone();
         let local = self.connection.local();
         // A canvas copy reads from the host first. Don't paste the old clipboard while it waits.
-        let copy = COPY_RECEIPT.lock().unwrap().as_ref().filter(|receipt| !receipt.opens.is_closed()).cloned();
-        let latest_copy = LATEST_COPY.load(Ordering::Relaxed);
+        let copy = COPY_RECEIPT.lock().unwrap().as_ref()
+            .filter(|receipt| receipt.sequence == latest_copy && !receipt.opens.is_closed())
+            .cloned();
         let request = clipboard_request_id();
         let initial = copy.is_none().then(|| clipboard::canvas_text(cx, request));
         let background = cx.background_executor().clone();
@@ -956,15 +1108,16 @@ impl Viewer {
             let clipboard = if let Some(copy) = copy {
                 let _ = copy.opens.recv().await;
                 this.update(cx, |viewer, cx| {
-                    if !viewer.canvas_paste_current(&context) {
+                    if viewer.canvas_paste.request != context.request || !viewer.canvas_paste_scope_current(&context) {
                         return None;
                     }
-                    if LATEST_COPY.load(Ordering::Relaxed) != copy.sequence {
-                        viewer.report_superseded_paste(cx);
-                        return None;
-                    }
-                    if !copy.written.load(Ordering::Acquire) {
-                        return None;
+                    match copy.paste_status(&LATEST_COPY) {
+                        Ok(true) => {}
+                        Ok(false) => return None,
+                        Err(sequence) => {
+                            viewer.report_superseded_paste(sequence, cx);
+                            return None;
+                        }
                     }
                     context.copy.clone_from(&viewer.canvas_paste.copy);
                     Some(clipboard::canvas_text(cx, request))
@@ -974,31 +1127,41 @@ impl Viewer {
             };
             let Some(clipboard) = clipboard else { return };
             let (context, prepared, root) = background.spawn(async move {
-                let prepared = async {
-                    let text = clipboard.await.ok_or("Could not read the clipboard.")?.into_text();
-                    context.prepare_clipboard(&text, &ClipboardRoot::new(&root, local), latest_copy)
-                }.await.map_err(str::to_owned);
+                let prepared = context.prepare_read(clipboard.await, &root, local, &LATEST_COPY);
                 (context, prepared, root)
             }).await;
             let _ = this.update(cx, |viewer, cx| {
                 if viewer.scene.as_ref().is_none_or(|scene| scene.root != root) {
                     return;
                 }
-                viewer.submit_canvas_paste(context, prepared, false, cx);
+                viewer.submit_canvas_paste(context, prepared, &LATEST_COPY, cx);
             });
         }).detach();
     }
 
-    fn report_superseded_paste(&mut self, cx: &mut Context<Self>) {
-        self.edits.notice = Some(PASTE_SUPERSEDED.into());
+    fn report_superseded_paste(&mut self, sequence: u64, cx: &mut Context<Self>) {
+        let cancellation = self.canvas_paste.cancel(sequence, &mut self.edits.notice);
+        Self::expire_superseded_paste(cancellation, cx);
         cx.notify();
+    }
+
+    fn expire_superseded_paste(cancellation: PasteCancellation, cx: &mut Context<Self>) {
+        let timer = cx.background_executor().timer(PASTE_NOTICE_TIME);
+        cx.spawn(async move |this, cx| {
+            timer.await;
+            let _ = this.update(cx, |viewer, cx| {
+                if viewer.canvas_paste.expire_cancellation(cancellation, &mut viewer.edits.notice) {
+                    cx.notify();
+                }
+            });
+        }).detach();
     }
 
     pub(super) fn duplicate_canvas_objects(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.selection.len() == 0 {
             return;
         }
-        let Some(context) = self.canvas_paste_context(window, cx) else { return };
+        let Some(context) = self.canvas_paste_context(None, window, cx) else { return };
         let (sources, skipped) = sources(self.scene.as_ref().unwrap(), &self.selection);
         if sources.is_empty() {
             self.edits.notice = Some(skipped.notice("No objects to duplicate.").into());
@@ -1019,60 +1182,35 @@ impl Viewer {
                 plan.translate(delta).map_err(str::to_owned)?;
                 Ok((plan, None))
             }.await;
-            (context, prepared)
+            (context, prepared.map_err(PasteProblem::Failed))
         });
         cx.spawn(async move |this, cx| {
             let (context, prepared) = work.await;
             let _ = this.update(cx, |viewer, cx| {
-                viewer.submit_canvas_paste(context, prepared, true, cx);
+                viewer.submit_canvas_paste(context, prepared, &LATEST_COPY, cx);
             });
         }).detach();
     }
 
     fn submit_canvas_paste(
-        &mut self, context: PasteContext, prepared: Result<(PastePlan, Option<Cascade>), String>,
-        duplicate: bool, cx: &mut Context<Self>,
+        &mut self, context: PasteContext, prepared: PreparedPaste, latest: &AtomicU64, cx: &mut Context<Self>,
     ) {
-        if !self.canvas_paste_current(&context) {
+        if !self.canvas_paste_scope_current(&context) {
             return;
         }
-        match prepared {
-            Ok((plan, cascade)) if !plan.objects.is_empty() => {
-                if cascade.as_ref().and_then(|cascade| cascade.payload.source)
-                    .is_some_and(|sequence| LATEST_COPY.load(Ordering::Relaxed) != sequence)
-                {
-                    self.report_superseded_paste(cx);
-                    return;
-                }
-                if !duplicate {
-                    self.canvas_paste.last = cascade;
-                }
-                let action = EditAction::Batch {
-                    rev: self.scene.as_ref().unwrap().revision,
-                    edit: BatchEdit::Paste {
-                        objects: plan.objects,
-                        notice: plan.skipped.notice(if duplicate { "Duplicated objects." } else { "Pasted objects." }),
-                        group: context.group,
-                    },
-                };
-                let edit = self.edits.author(context.scope.1, action);
+        let epoch = context.scope.1;
+        let revision = self.scene.as_ref().unwrap().revision;
+        match self.canvas_paste.complete(context, prepared, revision, latest) {
+            Some(PasteCompletion::Edit(action)) => {
+                let edit = self.edits.author(epoch, action);
                 self.send_edit(edit);
             }
-            Ok((plan, _)) => {
-                if !duplicate {
-                    self.canvas_paste.last = None;
-                }
-                let message = if duplicate { "No objects to duplicate." } else { "No objects to paste." };
-                self.edits.notice = Some(plan.skipped.notice(message).into());
+            Some(PasteCompletion::Notice(notice)) => self.edits.notice = Some(notice),
+            Some(PasteCompletion::Superseded(sequence)) => {
+                self.report_superseded_paste(sequence, cx);
+                return;
             }
-            Err(problem) => {
-                if duplicate {
-                    self.edits.notice = Some(format!("Duplicate failed: {problem}").into());
-                } else {
-                    self.canvas_paste.last = None;
-                    self.edits.notice = Some(problem.into());
-                }
-            }
+            None => return,
         }
         cx.notify();
     }
@@ -1102,6 +1240,105 @@ mod tests {
         PastePlan::from_clipboard(decode(raw).unwrap(), group, &ClipboardRoot::new("", false), false).unwrap()
     }
 
+    fn paste_context(request: u64, sequence: u64) -> PasteContext {
+        PasteContext {
+            request, scope: (1, 1), board: "brd_same".into(), board_key: None,
+            group: None, camera: Camera::default(), viewport: Frame { x: 0., y: 0., w: 500., h: 250. },
+            last: None, copy: None, copy_sequence: Some(sequence),
+        }
+    }
+
+    fn note_clipboard() -> crate::answering::Pasted {
+        let text = format!("{FORMAT}{}", json!({"objects": [
+            object("obj_note", "note", json!({"markdown": "clipboard text"})),
+        ]}));
+        crate::answering::Pasted::for_canvas(text)
+    }
+
+    #[test]
+    fn newer_copy_after_copy_wait_cancels_even_when_the_waited_copy_wrote() {
+        let latest = AtomicU64::new(7);
+        let (open, opens) = channel::bounded(1);
+        let receipt = CopyReceipt { sequence: 7, opens, written: Arc::new(AtomicBool::new(true)) };
+        drop(open);
+        assert_eq!(receipt.paste_status(&latest), Ok(true));
+        latest.store(8, Ordering::Relaxed);
+        assert_eq!(receipt.paste_status(&latest), Err(8));
+    }
+
+    #[test]
+    fn newer_copy_after_clipboard_read_cancels_before_preparing_foreign_objects() {
+        let latest = AtomicU64::new(7);
+        let context = paste_context(1, 7);
+        let clipboard = note_clipboard();
+        latest.store(8, Ordering::Relaxed);
+        assert!(matches!(
+            context.prepare_read(Some(clipboard), "", false, &latest),
+            Err(PasteProblem::Superseded(8)),
+        ));
+    }
+
+    #[test]
+    fn newer_copy_at_submission_cancels_a_prepared_paste_without_overwriting_a_newer_paste() {
+        let latest = AtomicU64::new(7);
+        let context = paste_context(1, 7);
+        let prepared = context.prepare_read(Some(note_clipboard()), "", false, &latest);
+        assert!(prepared.is_ok());
+        let mut paste = CanvasPaste { request: 1, ..Default::default() };
+        latest.store(8, Ordering::Relaxed);
+        assert!(matches!(paste.complete(context, prepared, 1, &latest), Some(PasteCompletion::Superseded(8))));
+
+        let context = paste_context(1, 7);
+        let stale = context.prepare_read(Some(note_clipboard()), "", false, &latest);
+        paste.request = 2;
+        assert!(paste.complete(context, stale, 1, &latest).is_none());
+
+        let context = paste_context(2, 8);
+        let prepared = context.prepare_read(Some(note_clipboard()), "", false, &latest);
+        let Some(PasteCompletion::Edit(EditAction::Batch { edit: BatchEdit::Paste { objects, .. }, .. })) =
+            paste.complete(context, prepared, 1, &latest)
+        else { panic!("the newer paste should submit its board edit") };
+        assert_eq!(objects[0].props["markdown"], "clipboard text");
+    }
+
+    #[test]
+    fn finishing_copy_keeps_cancellation_visible_then_leaves_the_copy_result() {
+        for (written, status) in [(true, "Copied objects."), (false, "Copy failed: host disconnected.")] {
+            let mut paste = CanvasPaste { request: 1, ..Default::default() };
+            let mut footer = None;
+            let cancellation = paste.cancel(8, &mut footer);
+            assert_eq!(footer.as_deref(), Some(PASTE_SUPERSEDED));
+
+            let with_copy = paste.copy_finished(8, 1, status.into(), written, &mut footer).unwrap();
+            assert!(!paste.expire_cancellation(cancellation, &mut footer));
+            assert_eq!(footer.as_deref(), Some(format!("Paste cancelled by newer copy. {status}").as_str()));
+
+            assert!(paste.expire_cancellation(with_copy, &mut footer));
+            assert_eq!(footer.as_deref(), Some(status));
+        }
+
+        let mut paste = CanvasPaste { request: 1, ..Default::default() };
+        let mut footer = None;
+        paste.copy_finished(8, 1, "Could not write to the clipboard.".into(), false, &mut footer);
+        let cancellation = paste.cancel(8, &mut footer);
+        assert_eq!(footer.as_deref(), Some("Paste cancelled by newer copy. Could not write to the clipboard."));
+        assert!(paste.expire_cancellation(cancellation, &mut footer));
+        assert_eq!(footer.as_deref(), Some("Could not write to the clipboard."));
+    }
+
+    #[test]
+    fn cancellation_expiry_and_successful_copy_do_not_replace_a_newer_paste_notice() {
+        let mut paste = CanvasPaste { request: 1, ..Default::default() };
+        let mut footer = None;
+        let cancellation = paste.cancel(8, &mut footer);
+        paste.request = 2;
+        footer = Some("Pasted objects.".into());
+
+        assert!(paste.copy_finished(8, 1, "Copied objects.".into(), true, &mut footer).is_none());
+        assert!(!paste.expire_cancellation(cancellation, &mut footer));
+        assert_eq!(footer.as_deref(), Some("Pasted objects."));
+    }
+
     #[test]
     fn only_the_same_windows_latest_exact_copy_on_its_source_board_has_duplicate_fidelity() {
         use easl_desktop::{Link, Relay};
@@ -1128,7 +1365,7 @@ mod tests {
         let mut context = PasteContext {
             request: 1, scope: (1, 1), board: "brd_same".into(), board_key: Some(board.clone()),
             group: None, camera: Camera::default(), viewport: Frame { x: 0., y: 0., w: 500., h: 250. },
-            last: None, copy: None,
+            last: None, copy: None, copy_sequence: Some(7),
         };
         let assert_foreign = |plan: PastePlan, header| {
             let [html, browser, code] = plan.objects.as_slice() else { panic!("expected three foreign tiles") };
@@ -1349,7 +1586,7 @@ mod tests {
         let viewport = Frame { x: 4., y: 18., w: 500., h: 250. };
         let mut context = PasteContext {
             request: 1, scope: (1, 1), board: "brd_same".into(), board_key: None, group: None,
-            camera: Camera::default(), viewport, last: None, copy: None,
+            camera: Camera::default(), viewport, last: None, copy: None, copy_sequence: Some(1),
         };
         let (first, last) = context.placement(&plan, payload(&raw, Some(1)));
         assert_eq!(first, [28., 28.]);

@@ -148,6 +148,7 @@ const CAPTION_HEIGHT: f64 = 20.;
 const CAPTION_CLEARANCE: f32 = 6.;
 
 pub(crate) struct Viewer {
+    config_dir: Option<PathBuf>,
     scene: Option<Scene>,
     board_view: OnceCell<BoardView>,
     availability: Availability,
@@ -203,8 +204,11 @@ pub(crate) struct Viewer {
     edits: Edits,
     zoom_scroll: f64,
     zoom_clamp: Option<(Instant, f64)>,
+    chrome_text: Option<ChromeTextSize>,
+    diagonal_scroll: Option<bool>,
+    zoom_preference_changed: bool,
     zoom_preference_loading: bool,
-    zoom_preference_write: Option<smol::Task<()>>,
+    preference_write: Option<smol::Task<()>>,
     ink: InkTiles<Arc<RenderImage>>,
     /// How many scenes the viewer has shown: the ink's tiles are each scene's own.
     generation: u64,
@@ -217,6 +221,39 @@ pub(crate) struct Viewer {
     #[cfg(target_os = "linux")]
     space_key: Option<u8>,
     prior_input: Option<SavedInput>,
+    restart_confirmation: Option<smol::channel::Sender<()>>,
+}
+
+const ZOOM_PREFERENCE: &str = "allow-zoom-past-100";
+const CHROME_TEXT_PREFERENCE: &str = "chrome-text-size";
+const DIAGONAL_PREFERENCE: &str = "allow-diagonal-board-scrolling";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ChromeTextSize(usize);
+
+impl ChromeTextSize {
+    const LEVELS: [u16; 4] = [100, 115, 130, 150];
+
+    fn from_percent(percent: u16) -> Option<Self> {
+        Self::LEVELS.iter().position(|&level| level == percent).map(Self)
+    }
+
+    fn adjusted(self, action: Action) -> Self {
+        Self(match action {
+            Action::IncreaseChromeTextSize => (self.0 + 1).min(Self::LEVELS.len() - 1),
+            Action::DecreaseChromeTextSize => self.0.saturating_sub(1),
+            Action::ResetChromeTextSize => 0,
+            _ => unreachable!(),
+        })
+    }
+
+    fn percent(self) -> u16 {
+        Self::LEVELS[self.0]
+    }
+
+    fn px(self, base: f32) -> Pixels {
+        px(base * (f32::from(self.percent()) / 100.))
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -348,10 +385,16 @@ impl Availability {
 }
 
 pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<Viewer> {
+    let config_dir = if cfg!(test) { None } else { connect::config_dir() };
+    open_with_config(launch, config_dir, window, cx)
+}
+
+fn open_with_config(
+    launch: Launch, config_dir: Option<PathBuf>, window: &mut Window, cx: &mut App,
+) -> Entity<Viewer> {
     #[cfg(target_os = "linux")]
     let keys = X11Keys::open(window);
     cx.new(|cx: &mut Context<Viewer>| {
-        let zoom_preference_dir = connect::config_dir();
         let keyboard = cx.focus_handle();
         keyboard.focus(window, cx);
         let activation = cx.observe_window_activation(window, |viewer, window, cx| {
@@ -376,6 +419,8 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
             #[cfg(target_os = "linux")]
             viewer.follow_keys(|keys| keys.focus(active), cx);
         });
+        let recent_dir = (!launch.no_recent && !matches!(launch.source, Source::Reply(_)))
+            .then_some(config_dir.as_deref()).flatten();
         let mut viewer = Viewer {
             scene: None,
             board_view: OnceCell::new(),
@@ -393,7 +438,7 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
             target: BoardTarget::Discover,
             connection: Connection::new(
                 !matches!(launch.source, Source::Reply(_)),
-                launch.no_recent,
+                recent_dir,
             ),
             lifecycle: Default::default(),
             host: None,
@@ -407,7 +452,7 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
             link: 0,
             updates: None,
             camera: Camera::default(),
-            board_tabs: board_tabs::BoardTabs::new(!launch.no_recent && !matches!(launch.source, Source::Reply(_))),
+            board_tabs: board_tabs::BoardTabs::new(recent_dir),
             navigation: nav_history::History::default(),
             attention: attention::Attention::default(),
             walk: walkthrough::Walk::default(),
@@ -420,7 +465,7 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
             drawer_scroll: ScrollHandle::new(),
             answering: Answering::default(),
             keyboard,
-            shortcuts: Shortcuts::load(cx),
+            shortcuts: Shortcuts::load(config_dir.as_deref().map(connect::shortcuts_path), cx),
             step_keys: Default::default(),
             open_menu: None,
             hide_board_chrome: false,
@@ -430,8 +475,12 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
             edits: Edits::default(),
             zoom_scroll: 0.,
             zoom_clamp: None,
-            zoom_preference_loading: zoom_preference_dir.is_some(),
-            zoom_preference_write: None,
+            chrome_text: None,
+            diagonal_scroll: None,
+            zoom_preference_changed: false,
+            zoom_preference_loading: config_dir.is_some(),
+            preference_write: None,
+            config_dir,
             ink: InkTiles::default(),
             generation: 0,
             _activation: activation,
@@ -440,15 +489,27 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
             #[cfg(target_os = "linux")]
             space_key: None,
             prior_input: None,
+            restart_confirmation: None,
         };
         viewer.refresh_shortcut_menu(cx);
-        if let Some(dir) = zoom_preference_dir {
+        if let Some(dir) = viewer.config_dir.clone() {
             cx.spawn_in(window, async move |this, cx| {
-                let enabled = smol::unblock(move || board_tabs::read_zoom_preference(&dir)).await;
+                let (expanded, chrome, diagonal) = smol::unblock(move || {
+                    let read = |name| connect::read_preference(&dir, name);
+                    (read(ZOOM_PREFERENCE) == Some(1),
+                        read(CHROME_TEXT_PREFERENCE).and_then(ChromeTextSize::from_percent).unwrap_or_default(),
+                        read(DIAGONAL_PREFERENCE) == Some(1))
+                }).await;
                 let _ = this.update_in(cx, |viewer, window, cx| {
                     viewer.zoom_preference_loading = false;
-                    if enabled && viewer.zoom_preference_write.is_none() {
+                    viewer.chrome_text.get_or_insert(chrome);
+                    viewer.diagonal_scroll.get_or_insert(diagonal);
+                    if expanded && !viewer.zoom_preference_changed {
                         viewer.set_expanded_zoom(true, [0., 0.], cx);
+                    } else if diagonal {
+                        viewer.refresh_shortcut_menu(cx);
+                    }
+                    if expanded || chrome != ChromeTextSize::default() || diagonal {
                         cx.notify();
                     }
                     viewer.load_board_viewport(window, cx);
@@ -753,6 +814,34 @@ fn focus(camera: &mut Camera, frame: Frame, viewport: Frame) {
     }
 }
 
+fn restart_sheet(chrome: ChromeTextSize, cx: &Context<Viewer>) -> Div {
+    div().absolute().inset_0().occlude()
+        .flex().items_center().justify_center().px_3().bg(rgba(0x00000088))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(div().w_full().max_w(chrome.px(420.)).flex().flex_col().gap_2().p_3()
+            .rounded(px(10.)).border_1().border_color(rgb(HAIRLINE)).bg(rgb(PANEL))
+            .text_size(chrome.px(14.))
+            .child(div().font_weight(gpui::FontWeight::MEDIUM).child("Restart terminal?"))
+            .child(div().min_w_0().text_color(rgb(MUTED))
+                .child("This stops the running process and starts a fresh shell."))
+            .child(div().flex().justify_end().gap_2().children(
+                [("Cancel", false), ("Restart", true)].into_iter().map(|(label, confirm)| {
+                    connect::button(label, false, confirm).text_size(chrome.px(13.))
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            if event.click_count == 1 {
+                                let response = viewer.restart_confirmation.take();
+                                if confirm && let Some(response) = response {
+                                    let _ = response.try_send(());
+                                }
+                                viewer.overlay_click = true;
+                                cx.notify();
+                            }
+                        }))
+                }),
+            )))
+}
+
 /// A dialog over the dimmed window, as the board switcher is: `panel`, from `top` px down, on
 /// near-black. A press outside it calls `dismiss`.
 fn modal(panel: Div, top: f32, cx: &Context<Viewer>, dismiss: fn(&mut Viewer)) -> Div {
@@ -796,6 +885,10 @@ fn modal(panel: Div, top: f32, cx: &Context<Viewer>, dismiss: fn(&mut Viewer)) -
 
 /// A dialog's first line: its `title`, and how to dismiss it.
 fn heading(title: impl IntoElement, hint: &'static str) -> Div {
+    chrome_heading(title, hint, ChromeTextSize::default())
+}
+
+fn chrome_heading(title: impl IntoElement, hint: &'static str, chrome: ChromeTextSize) -> Div {
     div()
         .flex()
         .items_center()
@@ -804,8 +897,8 @@ fn heading(title: impl IntoElement, hint: &'static str) -> Div {
         .child(title)
         .child(
             div()
-                .flex_none()
-                .text_size(px(11.))
+                .min_w_0()
+                .text_size(chrome.px(11.))
                 .text_color(rgb(MUTED))
                 .child(hint),
         )
@@ -2342,7 +2435,7 @@ impl Viewer {
         // The window has closed, so no key is its, and the application quits once this ends.
         self.save_board_viewport();
         let viewports = self.board_tabs.stop();
-        let zoom_preference = self.zoom_preference_write.take();
+        let preferences = self.preference_write.take();
         self.code_input = CodeInput::default();
         #[cfg(target_os = "linux")]
         {
@@ -2373,7 +2466,7 @@ impl Viewer {
             notes.await;
             clipboard.await;
             viewports.await;
-            if let Some(write) = zoom_preference {
+            if let Some(write) = preferences {
                 write.await;
             }
             #[cfg(unix)]
@@ -2386,7 +2479,7 @@ impl Viewer {
     }
 
     fn footer_height(&self) -> f64 {
-        if self.hide_board_chrome { 0. } else { FOOTER }
+        if self.hide_board_chrome { 0. } else { FOOTER * f64::from(self.chrome_text().percent()) / 100. }
     }
 
     fn canvas_for(&self, window: &Window, drawer: bool) -> Frame {
@@ -2650,7 +2743,6 @@ impl Viewer {
     fn navigate(&mut self, step: nav_history::Step, window: &mut Window, cx: &mut Context<Self>) {
         if self.navigation_takes_text()
             || self.drag.is_some()
-            || window.has_active_prompt()
             || !self.availability.records_navigation()
             || self.board_tabs.landing.is_some()
         {
@@ -3093,6 +3185,15 @@ impl Viewer {
             }
             return;
         };
+        if self.restart_confirmation.is_some() {
+            cx.stop_propagation();
+            if !held && shortcut(&event.keystroke) == Some("escape") {
+                self.restart_confirmation = None;
+                self.latch_key();
+                cx.notify();
+            }
+            return;
+        }
         if self.browsers.dialog().is_some() {
             let held = self.answering.held(&event.keystroke, held);
             self.browser_dialog_key(&typed_key(event), held, window, cx);
@@ -3130,7 +3231,9 @@ impl Viewer {
             }
             return;
         }
-        if action == Some(Action::HideBoardChrome)
+        if let Some(action @ (Action::HideBoardChrome | Action::IncreaseChromeTextSize
+            | Action::DecreaseChromeTextSize | Action::ResetChromeTextSize
+            | Action::AllowDiagonalBoardScrolling)) = action
             && self.keyboard.is_focused(window)
             && matches!(typed_key(event), std::borrow::Cow::Borrowed(_))
             && !self.tile_editing_shortcut(key, window)
@@ -3139,7 +3242,7 @@ impl Viewer {
         {
             cx.stop_propagation();
             if !held {
-                self.app_action(Action::HideBoardChrome, window, cx);
+                self.app_action(action, window, cx);
                 self.capture_navigation_key(event);
             }
             return;
@@ -3169,7 +3272,6 @@ impl Viewer {
         };
         if attention_action
             && !self.navigation_takes_text()
-            && !window.has_active_prompt()
             && self.keyboard.is_focused(window)
             && matches!(typed_key(event), std::borrow::Cow::Borrowed(_))
             && !self.tile_editing_shortcut(key, window)
@@ -3467,7 +3569,7 @@ impl Viewer {
         .absolute()
     }
 
-    fn dialogs(&self) -> [bool; 10] {
+    fn dialogs(&self) -> [bool; 11] {
         [
             self.switcher.is_some(),
             self.find.is_some(),
@@ -3479,6 +3581,7 @@ impl Viewer {
             self.shortcuts.is_open(),
             self.browser_chrome.active(),
             self.open_menu.is_some(),
+            self.restart_confirmation.is_some(),
         ]
     }
 
@@ -4299,18 +4402,46 @@ impl Viewer {
             self.zoom_clamp = None;
             self.set_expanded_zoom(enabled, anchor, cx);
         }
-        if let Some(dir) = connect::config_dir() {
-            let previous = self.zoom_preference_write.take();
-            self.zoom_preference_write = Some(smol::spawn(async move {
-                if let Some(previous) = previous {
-                    previous.await;
-                }
-                if let Err(error) = smol::unblock(move || board_tabs::write_zoom_preference(&dir, enabled)).await {
-                    eprintln!("Couldn't save zoom preference: {error}");
-                }
-            }));
-        }
+        self.zoom_preference_changed = true;
+        self.save_preference(ZOOM_PREFERENCE, u16::from(enabled));
         cx.notify();
+    }
+
+    fn chrome_text(&self) -> ChromeTextSize {
+        self.chrome_text.unwrap_or_default()
+    }
+
+    fn adjust_chrome_text(&mut self, action: Action) {
+        let current = self.chrome_text();
+        let next = current.adjusted(action);
+        if next != current || self.chrome_text.is_none() && action == Action::ResetChromeTextSize {
+            self.chrome_text = Some(next);
+            self.save_preference(CHROME_TEXT_PREFERENCE, next.percent());
+        }
+    }
+
+    fn diagonal_scrolling(&self) -> bool {
+        self.diagonal_scroll.unwrap_or(false)
+    }
+
+    fn toggle_diagonal_scrolling(&mut self, cx: &App) {
+        let enabled = !self.diagonal_scrolling();
+        self.diagonal_scroll = Some(enabled);
+        self.save_preference(DIAGONAL_PREFERENCE, u16::from(enabled));
+        self.refresh_shortcut_menu(cx);
+    }
+
+    fn save_preference(&mut self, name: &'static str, value: u16) {
+        let Some(dir) = self.config_dir.clone() else { return };
+        let previous = self.preference_write.take();
+        self.preference_write = Some(smol::spawn(async move {
+            if let Some(previous) = previous {
+                previous.await;
+            }
+            if let Err(error) = smol::unblock(move || connect::write_preference(&dir, name, value)).await {
+                eprintln!("Couldn't save {name}: {error}");
+            }
+        }));
     }
 
     fn set_expanded_zoom(&mut self, enabled: bool, anchor: [f64; 2], cx: &App) {
@@ -4891,6 +5022,7 @@ impl Render for Viewer {
         } else {
             0.
         };
+        let chrome = self.chrome_text();
         let status = (!self.hide_board_chrome).then(|| {
             let status = if self.live.is_none() {
                 format!("{}   ·   {status}", short_line(self.board_title()))
@@ -4899,7 +5031,7 @@ impl Render for Viewer {
             };
             let mut status = div()
                 .truncate()
-                .text_size(px(13.))
+                .text_size(chrome.px(13.))
                 .text_color(rgb(status_color))
                 .child(status);
             if self.live.is_some() {
@@ -4916,7 +5048,7 @@ impl Render for Viewer {
                 status = div().flex().gap_3().child(status.flex_1().min_w_0()).child(
                     div()
                         .flex_none()
-                        .text_size(px(13.))
+                        .text_size(chrome.px(13.))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(rgb(ACCENT))
                         .cursor_pointer()
@@ -5028,10 +5160,7 @@ impl Render for Viewer {
                     let delta = xy(event.delta.pixel_delta(px(16.)));
                     if !zooming {
                         viewer.zoom_scroll = 0.;
-                        if delta != [0., 0.] {
-                            viewer.camera.pan(delta);
-                            cx.notify();
-                        }
+                        viewer.pan_board_scroll(delta, cx);
                         return;
                     }
                     if viewer.camera.expanded_zoom() {
@@ -5073,7 +5202,7 @@ impl Render for Viewer {
             .children(status.map(|(status, asks)| {
                 div()
                     .flex_none()
-                    .h(pixels(FOOTER))
+                    .h(pixels(self.footer_height()))
                     .bg(rgb(PANEL))
                     .border_t_1()
                     .border_color(rgb(HAIRLINE))
@@ -5083,7 +5212,7 @@ impl Render for Viewer {
                         div().flex().items_center().gap_3()
                             .child(status.flex_1().min_w_0())
                             .children(self.edit_scene().is_some().then(|| {
-                                div().flex_none().px_1().rounded(px(4.)).text_size(px(11.))
+                                div().flex_none().px_1().rounded(px(4.)).text_size(chrome.px(11.))
                                     .text_color(rgb(if self.tool == Tool::Move { ACCENT } else { MUTED }))
                                     .hover(|label| label.bg(rgb(HIGHLIGHT))).cursor_pointer().child("Move")
                                     .on_mouse_down(MouseButton::Left, cx.listener(|viewer, event: &MouseDownEvent, window, cx| {
@@ -5095,7 +5224,7 @@ impl Render for Viewer {
                                     }))
                             }))
                             .child(
-                                div().flex_none().px_1().rounded(px(4.)).text_size(px(11.))
+                                div().flex_none().px_1().rounded(px(4.)).text_size(chrome.px(11.))
                                     .text_color(rgb(if self.expanded_zoom() { ACCENT } else { MUTED }))
                                     .hover(|label| label.bg(rgb(HIGHLIGHT)))
                                     .cursor_pointer().child("Zoom >100%")
@@ -5108,7 +5237,7 @@ impl Render for Viewer {
                             ),
                     )
                     .child(
-                        div().flex().items_center().gap_2().text_size(px(11.))
+                        div().flex().items_center().gap_2().text_size(chrome.px(11.))
                             .children(self.menu_strip(cx))
                             .child(div().min_w_0().truncate().text_color(rgb(MUTED))
                                 .child(if let Some(hint) = self.edits.notice.as_ref().and_then(|notice| edit_hint(Some(notice), self.tool)) {
@@ -5124,9 +5253,9 @@ impl Render for Viewer {
             }))
             .children((self.hide_board_chrome && status_color == STALE).then(|| {
                 div().absolute().left(px(12.)).top(px(12.)).px_2().py_1().rounded(px(4.))
-                    .bg(rgb(PANEL)).text_size(px(12.)).text_color(rgb(STALE)).child(label)
+                    .bg(rgb(PANEL)).text_size(chrome.px(12.)).text_color(rgb(STALE)).child(label)
             }))
-            .children(self.composer_visible().then(|| self.composer.render(self.footer_height(), drawer_width, cx)))
+            .children(self.composer_visible().then(|| self.composer.render(self.footer_height(), drawer_width, chrome, cx)))
             .children(self.inspector.as_ref().map(|inspector| inspector.render(self.selection.len(), self.can_answer(), f32::from(window.viewport_size().width), cx)))
             .children(self.find.as_ref().zip(self.scene.as_ref()).map(|(find, scene)| find.render(scene, cx)))
             .children(self.switcher.as_ref().map(|switcher| switcher.render(self, cx)))
@@ -5135,8 +5264,9 @@ impl Render for Viewer {
             .children(self.connection.sheet.as_ref().map(|sheet| sheet.render(cx)))
             .children(self.menu_popup(window, cx))
             .children(self.browser_chrome_overlay(cx))
-            .children(self.shortcuts.is_open().then(|| self.shortcuts.render(cx)))
-            .children(self.browsers.dialog().map(|dialog| dialog.render(cx)));
+            .children(self.shortcuts.is_open().then(|| self.shortcuts.render(chrome, cx)))
+            .children(self.browsers.dialog().map(|dialog| dialog.render(cx)))
+            .children(self.restart_confirmation.is_some().then(|| restart_sheet(chrome, cx)));
         #[cfg(target_os = "linux")]
         let root = root.child(Self::follow_clicks(cx));
         root
@@ -6108,12 +6238,56 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn chrome_and_diagonal_settings_change_the_view_and_persist_independently() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_owned();
+        gpui_platform::headless().run(move |cx| {
+            let handle = cx.open_window(gpui::WindowOptions::default(), |window, cx| {
+                open_with_config(
+                    Launch { source: Source::Reply(Default::default()), board: Some("brd_view".into()), no_recent: true },
+                    Some(path.clone()), window, cx,
+                )
+            }).unwrap();
+            let write = handle.update(cx, |viewer, window, cx| {
+                let before = viewer.viewport(window);
+                assert_eq!(viewer.footer_height(), FOOTER);
+                assert!(!viewer.diagonal_scrolling());
+                let offset = viewer.camera.offset;
+                viewer.pan_board_scroll([5., 12.], cx);
+                assert_eq!(viewer.camera.offset, [offset[0], offset[1] + 12.]);
+                viewer.app_action(Action::AllowDiagonalBoardScrolling, window, cx);
+                viewer.pan_board_scroll([5., 12.], cx);
+                assert_eq!(viewer.camera.offset, [offset[0] + 5., offset[1] + 24.]);
+                for expected in [115, 130, 150, 150] {
+                    viewer.app_action(Action::IncreaseChromeTextSize, window, cx);
+                    assert_eq!(viewer.chrome_text().percent(), expected);
+                }
+                assert_eq!(before.h - viewer.viewport(window).h, 22.);
+                viewer.app_action(Action::DecreaseChromeTextSize, window, cx);
+                assert_eq!(viewer.chrome_text().percent(), 130);
+                viewer.app_action(Action::ResetChromeTextSize, window, cx);
+                viewer.app_action(Action::DecreaseChromeTextSize, window, cx);
+                assert_eq!(viewer.viewport(window), before);
+                viewer.app_action(Action::IncreaseChromeTextSize, window, cx);
+                viewer.preference_write.take().unwrap()
+            }).unwrap();
+            cx.spawn(async move |cx| {
+                write.await;
+                assert_eq!(connect::read_preference(&path, CHROME_TEXT_PREFERENCE), Some(115));
+                assert_eq!(connect::read_preference(&path, DIAGONAL_PREFERENCE), Some(1));
+                cx.update(|cx| cx.quit());
+            }).detach();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn zoom_limit_defaults_off_and_clamps_the_current_camera() {
         gpui_platform::headless().run(|cx| {
             let window = cx.open_window(gpui::WindowOptions::default(), |window, cx| {
-                open(
+                open_with_config(
                     Launch { source: Source::Reply(Default::default()), board: Some("brd_zoom".into()), no_recent: true },
-                    window, cx,
+                    None, window, cx,
                 )
             }).unwrap();
             window.update(cx, |viewer, window, cx| {

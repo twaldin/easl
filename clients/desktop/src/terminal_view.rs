@@ -154,12 +154,13 @@ enum Retry {
     Hidden,
     Due,
     Spent,
+    Requested,
     Manual,
 }
 
 impl Retry {
     fn observe(&mut self, visible: bool) {
-        if !visible && *self != Self::Manual {
+        if !visible && !matches!(*self, Self::Manual | Self::Requested) {
             *self = Self::Hidden;
         } else if *self == Self::Hidden {
             *self = Self::Due;
@@ -167,7 +168,7 @@ impl Retry {
     }
 
     fn ready(self, now: Instant) -> bool {
-        matches!(self, Self::Due) || matches!(self, Self::Backoff(at) if now >= at)
+        matches!(self, Self::Due | Self::Requested) || matches!(self, Self::Backoff(at) if now >= at)
     }
 }
 
@@ -202,6 +203,7 @@ struct ScrollGesture {
     wheel_tick: Option<Instant>,
     started: bool,
     route: Option<ScrollRoute>,
+    board_axis: Option<BoardAxis>,
 }
 
 impl ScrollGesture {
@@ -225,6 +227,7 @@ impl ScrollGesture {
                 wheel_tick: phase.is_none().then_some(now),
                 started: phase == Some(TouchPhase::Started),
                 route: None,
+                board_axis: None,
             });
         } else if phase.is_none() && let Some(gesture) = active {
             gesture.wheel_tick = Some(now);
@@ -251,6 +254,36 @@ impl ScrollGesture {
         self.route = Some(ScrollRoute::BrowserHandoff { shift });
         Some(pan)
     }
+}
+
+#[derive(Clone, Copy)]
+enum BoardAxis {
+    Horizontal,
+    Vertical,
+}
+
+impl BoardAxis {
+    fn constrain(axis: &mut Option<Self>, delta: [f64; 2]) -> [f64; 2] {
+        if delta == [0., 0.] {
+            return delta;
+        }
+        match axis.get_or_insert_with(|| {
+            if delta[0].abs() > delta[1].abs() { Self::Horizontal } else { Self::Vertical }
+        }) {
+            Self::Horizontal => [delta[0], 0.],
+            Self::Vertical => [0., delta[1]],
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn board_axis_uses_first_direction_through_momentum() {
+    let mut axis = None;
+    assert_eq!(BoardAxis::constrain(&mut axis, [0., 0.]), [0., 0.]);
+    assert_eq!(BoardAxis::constrain(&mut axis, [-13., 9.]), [-13., 0.]);
+    assert_eq!(BoardAxis::constrain(&mut axis, [-2., 5.]), [-2., 0.]);
+    assert_eq!(BoardAxis::constrain(&mut None, [1., -6.]), [0., -6.]);
 }
 
 enum ScrollRoute {
@@ -352,11 +385,21 @@ impl Terminals {
         }
     }
 
+    fn refuse_blocked_mention_retry(&mut self, now: Instant) {
+        if let Some(paste) = &self.mention_paste
+            && !self.attached.contains_key(&paste.id)
+            && self.failed.get(&paste.id).is_some_and(|failure| !failure.retry.ready(now))
+        {
+            self.refuse_mention_paste(MENTION_PASTE_NOT_READY);
+        }
+    }
+
     fn drive_mention_paste(&mut self, board: &Scene, size: Option<PtySize>) {
         let Some(paste) = &self.mention_paste else { return };
         if let Some(entry) = self.attached.get(&paste.id) {
             if entry.session.ready() {
                 let paste = self.mention_paste.take().unwrap();
+                self.failed.remove(&paste.id);
                 let _ = entry.session.queue_paste(paste.pending);
             }
             return;
@@ -367,23 +410,26 @@ impl Terminals {
             return;
         }
         let Some(object) = board.terminal(&paste.id) else { return };
-        let starting_visible = size.is_some();
+        let Some(link) = &self.link else { return };
+        let Some(host) = &link.host else { return };
+        if let Some(failure) = self.failed.get_mut(&paste.id) {
+            failure.retry = Retry::Spent;
+        }
         let cell = if self.cell > 0. { self.cell } else { 8. };
         let size = size.or_else(|| pty_size(object.frame, cell)).unwrap_or(PtySize {
             rows: 24, cols: 80, pixel_width: (80. * cell) as u16, pixel_height: (24. * ROW) as u16,
         });
-        let session = self.link.as_ref().and_then(|link| {
-            let host = link.host.as_ref()?;
-            let owned = owned_attach(host, board, object).ok()?;
-            TerminalSession::start_for_paste(owned, size, link.wake.clone()).ok()
+        let session = owned_attach(host, board, object).and_then(|owned| {
+            TerminalSession::start_for_paste(owned, size, link.wake.clone()).map_err(Into::into)
         });
-        if let Some(session) = session {
-            if starting_visible && let Some(failure) = self.failed.get_mut(&paste.id) {
-                failure.retry = Retry::Spent;
+        match session {
+            Ok(session) => {
+                self.attached.insert(paste.id.clone(), Attached { session, size, picture: None, selection: None });
             }
-            self.attached.insert(paste.id.clone(), Attached { session, size, picture: None, selection: None });
-        } else {
-            self.refuse_mention_paste(MENTION_PASTE_NOT_READY);
+            Err(reason) => {
+                Self::fail(&mut self.failed, paste.id.clone(), reason, Instant::now());
+                self.refuse_mention_paste(MENTION_PASTE_NOT_READY);
+            }
         }
     }
 
@@ -486,7 +532,7 @@ impl Terminals {
         if !self.attached.contains_key(id)
             && let Some(failure) = self.failed.get_mut(id)
         {
-            failure.retry = Retry::Due;
+            failure.retry = Retry::Requested;
             return true;
         }
         false
@@ -606,7 +652,7 @@ impl Viewer {
             {
                 clipboard::abandon(stamp);
             }
-            if entry.session.preview() && board.terminal(&id).is_some() {
+            if board.terminal(&id).is_some() {
                 Terminals::record_exit(&mut terms.failed, id, &entry.session, now);
             }
         }
@@ -640,13 +686,7 @@ impl Viewer {
                 retry_at = Some(retry_at.map_or(at, |earliest: Instant| earliest.min(at)));
             }
         }
-        if let Some(paste) = &terms.mention_paste
-            && !terms.attached.contains_key(&paste.id)
-            && terms.failed.get(&paste.id).is_some_and(|failure| !failure.retry.ready(now))
-            && board.terminal(&paste.id).and_then(&visible).is_some()
-        {
-            terms.refuse_mention_paste(MENTION_PASTE_NOT_READY);
-        }
+        terms.refuse_blocked_mention_retry(now);
         if zoom >= MIN_ZOOM {
             for object in board.drawn_terminals().rev() {
                 if terms.failed.get(&object.id).is_some_and(|f| !f.retry.ready(now))
@@ -1014,7 +1054,7 @@ impl Viewer {
     }
 
     fn restart_terminal(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        if self.terminals.restarting.contains_key(&id) || window.has_active_prompt() {
+        if self.terminals.restarting.contains_key(&id) || self.restart_confirmation.is_some() {
             return;
         }
         let Some(epoch) = self.edit_scene().map(|scene| scene.epoch) else { return };
@@ -1025,14 +1065,12 @@ impl Viewer {
         }
         let ticket = self.terminals.stamp();
         self.terminals.restarting.insert(id.clone(), ticket);
-        let answer = window.prompt(
-            gpui::PromptLevel::Warning, "Restart terminal?",
-            Some("This stops the running process and starts its original command in a new session. Unsaved input and current work in the terminal will be lost."),
-            &["Cancel", "Restart"], cx,
-        );
+        let (respond, answer) = smol::channel::bounded(1);
+        self.restart_confirmation = Some(respond);
+        self.keyboard.focus(window, cx);
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let confirmed = matches!(answer.await, Ok(1));
+            let confirmed = answer.recv().await.is_ok();
             let Ok(current) = this.update(cx, |viewer, cx| {
                 if viewer.terminals.restarting.get(&id) != Some(&ticket) {
                     return false;
@@ -1157,10 +1195,23 @@ impl Viewer {
     }
 
     pub(super) fn browser_scroll_unhandled(&mut self, ticket: u64, gesture: u64, cx: &mut Context<Self>) {
-        if let Some(pan) = self.terminals.scroll.as_mut().and_then(|g| g.handoff(ticket, gesture))
-            && pan != [0., 0.]
-        {
-            self.camera.pan(pan);
+        if let Some(pan) = self.terminals.scroll.as_mut().and_then(|g| g.handoff(ticket, gesture)) {
+            self.pan_board_scroll(pan, cx);
+        }
+    }
+
+    pub(super) fn pan_board_scroll(&mut self, delta: [f64; 2], cx: &mut Context<Self>) {
+        let delta = if self.diagonal_scrolling() {
+            delta
+        } else {
+            let mut axis = None;
+            let axis = self.terminals.scroll.as_mut()
+                .filter(|gesture| gesture.wheel_tick.is_none() || gesture.device.1)
+                .map_or(&mut axis, |gesture| &mut gesture.board_axis);
+            BoardAxis::constrain(axis, delta)
+        };
+        if delta != [0., 0.] {
+            self.camera.pan(delta);
             cx.notify();
         }
     }
@@ -1214,10 +1265,7 @@ impl Viewer {
                 }
                 ScrollRoute::BrowserHandoff { shift } => {
                     let pan = super::Browsers::pan_delta(event.delta, *shift);
-                    if pan != [0., 0.] {
-                        self.camera.pan(pan);
-                        cx.notify();
-                    }
+                    self.pan_board_scroll(pan, cx);
                     return true;
                 }
                 ScrollRoute::Code { id, rev, layout } => {
@@ -2343,6 +2391,33 @@ pub(super) mod tests {
         terms.reset(&Browsers::default());
         assert!(!terms.retry(id));
         assert!(terms.card(id).is_none());
+    }
+
+    #[test]
+    fn detached_mention_paste_cannot_bypass_manual_retry() {
+        let mut terms = Terminals::default();
+        let id = "obj_terminal";
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(10);
+        Terminals::fail(&mut terms.failed, id.into(), AttachFailure::Permanent("Refused".into()), now);
+        let request = || {
+            let (pending, receipt) = terminal::PendingPaste::new(terminal::BracketedPaste::new("prompt"), deadline);
+            (MentionPaste { id: id.into(), board: "brd_test".into(), epoch: 1, link: 1, deadline, pending }, receipt)
+        };
+
+        let (paste, receipt) = request();
+        terms.mention_paste = Some(paste);
+        terms.failed.get_mut(id).unwrap().retry.observe(false);
+        terms.refuse_blocked_mention_retry(now);
+        assert!(terms.mention_paste.is_none());
+        assert_eq!(smol::block_on(receipt.received()), Err(MENTION_PASTE_NOT_READY));
+
+        assert!(terms.retry(id));
+        terms.failed.get_mut(id).unwrap().retry.observe(false);
+        let (paste, _receipt) = request();
+        terms.mention_paste = Some(paste);
+        terms.refuse_blocked_mention_retry(now);
+        assert!(terms.mention_paste.is_some());
     }
 
     #[cfg(unix)]
