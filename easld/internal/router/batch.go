@@ -155,11 +155,21 @@ func (r *Router) batch(rid any, p map[string]any, from Conn, work *requestWork) 
 	if err != nil {
 		return nil, err
 	}
+	scoped := edit.viewer != nil
+	var objectRefs bool
+	if value, given := p["objectRefs"]; given {
+		var ok bool
+		if objectRefs, ok = value.(bool); !ok {
+			return nil, invalid("objectRefs must be a boolean")
+		}
+		if !scoped {
+			return nil, invalid("objectRefs requires a scoped batch")
+		}
+	}
 	b, err := r.boardOf(p)
 	if err != nil {
 		return nil, err
 	}
-	scoped := edit.viewer != nil
 	if scoped {
 		if err := edit.checkRevision(b); err != nil {
 			return nil, err
@@ -204,7 +214,7 @@ func (r *Router) batch(rid any, p map[string]any, from Conn, work *requestWork) 
 	plan := keyPlan{given: map[string]plannedHolder{}}
 	upserts := map[int]upsertPlan{}
 	updating := map[int]string{}
-	createOnly, objectRefs := scoped, false
+	createOnly, hasNonGroup := scoped, false
 	codeProps := func(props map[string]any) map[string]any {
 		if objectRefs {
 			return props
@@ -235,9 +245,12 @@ func (r *Router) batch(rid any, p map[string]any, from Conn, work *requestWork) 
 	var state *batchState
 	for i, op := range ops {
 		names[i], _ = asMap(op)["method"].(string)
+		if objectRefs && names[i] != "object.create" {
+			return nil, labelled(invalid("objectRefs requires only object.create ops"), i, names[i])
+		}
 		createOnly = createOnly && names[i] == "object.create"
 		params := asMap(asMap(op)["params"])
-		objectRefs = objectRefs || params["type"] != string(model.Group)
+		hasNonGroup = hasNonGroup || params["type"] != string(model.Group)
 		_, sized := params["size"]
 		_, hasH := asMap(params["frame"])["h"]
 		creates := names[i] == "object.create" || names[i] == "object.upsert"
@@ -247,8 +260,8 @@ func (r *Router) batch(rid any, p map[string]any, from Conn, work *requestWork) 
 			held = newFitGuard(b)
 		}
 	}
-	// Group-only batches already had general $n substitution; their behavior stays the same.
-	objectRefs = createOnly && objectRefs
+	// Without an opt-in, group-only batches keep their general $n substitution.
+	objectRefs = createOnly && (objectRefs || hasNonGroup)
 	resolvedOps := make([]map[string]any, len(ops))
 	hasPlacement := false
 	for index, op := range ops {
@@ -758,8 +771,8 @@ func labelled(err error, index int, method string) error {
 	return op
 }
 
-// Viewer paste resolves object references, not strings such as a note reading "$0".
-// Its arrows and parent links may refer forward; fitting a group still uses members already made.
+// Typed references leave strings such as a note reading "$0" alone.
+// Group membership needs objects already created to fit the group.
 func scopedCreateReferences(params map[string]any, index, count int, ids *map[int]string) error {
 	resolve := func(value any, limit int) (any, error) {
 		n, isRef := reference(stringOf(value))
@@ -791,6 +804,9 @@ func scopedCreateReferences(params map[string]any, index, count int, ids *map[in
 		}
 	}
 	props := asMap(params["props"])
+	if props == nil {
+		return nil
+	}
 	switch params["type"] {
 	case string(model.Group):
 		if members, ok := props["members"].([]any); ok {

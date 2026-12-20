@@ -178,6 +178,17 @@ fn a_milestone_default_does_not_take_an_existing_custom_chord() {
 }
 
 #[test]
+fn duplicate_uses_primary_d_unless_a_custom_chord_owns_it() {
+    let config = Config::new();
+    let chord = stroke("d", PRIMARY);
+    assert_eq!(config.open().lookup(&chord), Some(Action::Duplicate));
+    fs::write(config.path(), serde_json::to_vec(&serde_json::json!({
+        "overrides": { "findInPage": binding("d", PRIMARY) }
+    })).unwrap()).unwrap();
+    assert_eq!(config.open().lookup(&chord), Some(Action::Find));
+}
+
+#[test]
 fn hide_board_chrome_default_round_trips_under_the_swift_id() {
     let action = Action::HideBoardChrome;
     let default = action.default_binding().unwrap();

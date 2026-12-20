@@ -34,10 +34,10 @@ func TestChangesPreviewConformance(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer os.RemoveAll(dir)
-	srv := serve(t, filepath.Join(dir, "host"), false)
-	defer srv.Close()
+	socket, stop := serve(t, filepath.Join(dir, "host"), false)
+	defer stop()
 	records, err := conformance.RunScenario(scenarios[0], conformance.Options{
-		Socket: srv.Path(), WorkDir: dir, Settle: 40 * time.Millisecond, Schema: suite.Schema,
+		Socket: socket, WorkDir: dir, Settle: 40 * time.Millisecond, Schema: suite.Schema,
 	})
 	if err != nil {
 		t.Fatal(err)

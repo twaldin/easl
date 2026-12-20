@@ -314,10 +314,10 @@ impl Terminals {
         self.typing.as_ref().map(|(id, _)| id.as_str())
     }
 
-    pub(super) fn paste_mentions(&self, id: &str, text: &str) -> Result<smol::channel::Receiver<()>, &'static str> {
+    pub(super) fn paste_mentions(&self, id: &str, paste: terminal::BracketedPaste, deadline: Instant) -> Result<terminal::PasteReceipt, &'static str> {
         let entry = self.attached.get(id).filter(|_| !self.restarting.contains_key(id))
             .ok_or("Terminal is not ready. Mentions were kept.")?;
-        entry.session.paste_confirmed(text)
+        entry.session.paste_confirmed(paste, deadline)
     }
 
     pub(super) fn pointer_active(&self) -> bool {

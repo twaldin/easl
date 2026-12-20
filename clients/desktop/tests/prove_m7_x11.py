@@ -30,7 +30,7 @@ HIDE = "ctrl+alt+y"
 LEAVE = "ctrl+shift+Escape"
 TRAY_WRITES = {"tray.stage", "tray.unstage", "tray.drain", "tray.commit"}
 MENU = {
-    "Edit": (2, 13, {"Write Prompt": 0, "Copy": 3, "Copy Note as Markdown": 4, "Paste": 5,
+    "Edit": (2, 22, {"Write Prompt": 0, "Copy": 3, "Copy Note as Markdown": 4, "Paste": 5,
                      "Select All": 6, "Paste Mentions into Terminal": 9, "Mention": 10,
                      "Remove Last Mention": 11, "Clear Mentions": 12}),
     "View": (3, 19, {"Exit Group": 18}),

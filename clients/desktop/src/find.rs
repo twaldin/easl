@@ -1210,6 +1210,7 @@ impl Viewer {
         if go_to && object.kind == Kind::Terminal && matches!(self.availability, super::Availability::Live) {
             self.terminals.focus_ready(&object.id, destination.zoom());
         }
+        self.reconcile_group_selection();
         self.clear_walk();
         self.link_notice = None;
         self.find = None;
@@ -1352,6 +1353,7 @@ impl Viewer {
         self.link_notice = None;
         let after = nav_history::reveal(camera, frame, viewport);
         self.navigation.jump(&mut self.camera, &mut self.selection, after, &id, true);
+        self.reconcile_group_selection();
     }
 }
 

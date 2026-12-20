@@ -1635,6 +1635,15 @@ fn batch_gestures_name_one_step_and_refresh_before_their_verdicts(listener: &Tcp
                 EditOutcome::Updated,
             ),
             (
+                BatchEdit::Arrange { moves: vec![("obj_a".into(), [14., 0.]), ("obj_b".into(), [-8., 0.])] },
+                json!([
+                    {"method": "layout.translate", "params": {"ids": ["obj_a"], "dx": 14., "dy": 0.}},
+                    {"method": "layout.translate", "params": {"ids": ["obj_b"], "dx": -8., "dy": 0.}}
+                ]),
+                json!([{"frames": {"obj_a": frame}}, {"frames": {"obj_b": frame}}]),
+                EditOutcome::Updated,
+            ),
+            (
                 BatchEdit::Group { members: ids() },
                 json!([{"method": "object.create", "params": {
                     "type": "group", "props": {"title": "Group", "members": ids()}

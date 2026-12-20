@@ -77,9 +77,9 @@ func TestConformance(t *testing.T) {
 		own       bool
 		scenarios []conformance.Scenario
 	}{{filepath.Join(dir, "default"), false, plain}, {filepath.Join(dir, "owning"), true, owned}} {
-		srv := serve(t, run.home, run.own)
-		report, err := suite.ReplayAll(run.scenarios, conformance.Options{Socket: srv.Path(), WorkDir: dir, Settle: 40 * time.Millisecond})
-		srv.Close()
+		socket, stop := serve(t, run.home, run.own)
+		report, err := suite.ReplayAll(run.scenarios, conformance.Options{Socket: socket, WorkDir: dir, Settle: 40 * time.Millisecond})
+		stop()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -112,6 +112,15 @@ func TestConformance(t *testing.T) {
 }
 
 func TestViewSeenConformance(t *testing.T) {
+	runEasldScenario(t, "view-seen-scope")
+}
+
+func TestScopedBatchReferencesConformance(t *testing.T) {
+	runEasldScenario(t, "batch-object-refs")
+}
+
+func runEasldScenario(t *testing.T, name string) {
+	t.Helper()
 	wd, err := os.Getwd()
 	if err != nil {
 		t.Fatal(err)
@@ -124,19 +133,19 @@ func TestViewSeenConformance(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	scenarios, err = conformance.Select(scenarios, []string{"view-seen-scope"})
+	scenarios, err = conformance.Select(scenarios, []string{name})
 	if err != nil {
 		t.Fatal(err)
 	}
-	dir, err := os.MkdirTemp("/tmp", "easld-seen-")
+	dir, err := os.MkdirTemp("/tmp", "easld-scenario-")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer os.RemoveAll(dir)
-	srv := serve(t, filepath.Join(dir, "host"), false)
-	defer srv.Close()
+	socket, stop := serve(t, filepath.Join(dir, "host"), false)
+	defer stop()
 	records, err := conformance.RunScenario(scenarios[0], conformance.Options{
-		Socket: srv.Path(), WorkDir: dir, Settle: 40 * time.Millisecond, Schema: suite.Schema,
+		Socket: socket, WorkDir: dir, Settle: 40 * time.Millisecond, Schema: suite.Schema,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -149,13 +158,14 @@ func TestViewSeenConformance(t *testing.T) {
 }
 
 // serve is easld on `home` (its socket there): by default, or owning its boards' terminals with
-// zmxtest's zmx (--own-terminals).
-func serve(t *testing.T, home string, own bool) *server.Server {
+// zmxtest's zmx (--own-terminals). stop shuts it down in easld's own order and saves its boards;
+// defer it after the home's removal, so no debounced save lands in a removed home.
+func serve(t *testing.T, home string, own bool) (socket string, stop func()) {
 	t.Helper()
 	if err := os.MkdirAll(home, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	socket := filepath.Join(home, "easl.sock")
+	socket = filepath.Join(home, "easl.sock")
 	reg := board.NewRegistry(filepath.Join(home, "boards"), store.DefaultDebounce, filepath.Join(home, "agent-reports"))
 	r := router.New(reg)
 	if own {
@@ -170,5 +180,10 @@ func serve(t *testing.T, home string, own bool) *server.Server {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return srv
+	return srv.Path(), func() {
+		r.Shutdown()
+		srv.Close()
+		r.CloseOwnedSockets()
+		reg.Flush()
+	}
 }

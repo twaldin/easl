@@ -55,6 +55,7 @@ fn mention_scene(markdown: &str) -> super::Scene {
             object("obj_left", 0, 10, 120, 2, "Left", ""),
             object("obj_note", 120, 0, 120, 3, "Audit log", markdown),
             object("obj_undrawn", 0, 0, 0, 4, "Undrawn", ""),
+            object("obj_extra", 120, 20, 120, 5, "Extra", ""),
         ]
     });
     super::Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap())
@@ -182,10 +183,17 @@ fn at_mentions_rank_like_find_stage_and_serialize() {
     assert!(composer.text().contains('\u{FFFC}'));
     assert_eq!(composer.prompt_text(), "see [1]");
 
-    let block = composer.peek_mentions(&mention_scene("Audit log body (current)"), "obj_omp").unwrap();
+    let block = super::MentionBlock::snapshot(
+        "brd_desk", "/repo", "obj_omp", composer.tokens(), &mention_scene("stale listing preview"),
+    ).unwrap();
+    let block = smol::block_on(block.render(|ids| {
+        assert_eq!(ids, ["obj_note"]);
+        std::future::ready(Ok(vec!["Audit log body (current)".to_owned()]))
+    })).unwrap();
     assert!(block.starts_with("<canvas-mentions board=\"brd_desk\" root=\"/repo\">"));
     assert!(block.contains("[1] note obj_note \"Audit log\""));
     assert!(block.contains("    Audit log body (current)\n"));
+    assert!(!block.contains("stale listing preview"));
     assert!(block.contains("easl get <id> --as graph"));
     assert!(block.ends_with("</canvas-mentions>\n"));
 
@@ -224,6 +232,84 @@ fn selection_mentions_stage_in_reading_order_and_leave_the_draft_untouched_when_
 }
 
 #[test]
+fn all_staged_mentions_reach_the_block_even_when_only_some_chips_are_visible() {
+    let mut c = board();
+    let mut selection = super::Selection::default();
+    selection.replace(["obj_right", "obj_extra", "obj_left", "obj_note"].into_iter());
+    let scene = mention_scene("preview");
+    c.stage_selection(&scene, &selection).unwrap();
+    let block = super::MentionBlock::snapshot("brd_desk", "/repo", "obj_omp", c.tokens(), &scene).unwrap();
+    let mut reads = Vec::new();
+    let output = smol::block_on(block.render(|ids| {
+        reads.extend_from_slice(&ids);
+        std::future::ready(Ok(ids.iter().map(|id| format!("markdown for {id}")).collect()))
+    })).unwrap();
+    assert_eq!(reads, ["obj_note", "obj_left", "obj_right", "obj_extra"]);
+    assert!(output.contains("[4] note obj_extra \"Extra\"\n    markdown for obj_extra\n"));
+}
+
+#[test]
+fn mention_notes_are_read_a_window_at_a_time_in_order_and_a_failed_window_reads_no_further() {
+    let objects: Vec<_> = (0..10).map(|n| json!({
+        "id": format!("obj_{n}"), "type": "note", "rev": 1, "z": n,
+        "frame": {"x": 0, "y": n * 200, "w": 120, "h": 120},
+        "props": {"title": format!("Note {n}"), "markdown": ""}
+    })).collect();
+    let snapshot = json!({"board": "brd_desk", "root": "/repo", "revision": 1, "objects": objects});
+    let scene = super::Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap());
+    let mut c = board();
+    let mut selection = super::Selection::default();
+    selection.replace(scene.objects.iter().map(|object| object.id.as_str()));
+    c.stage_selection(&scene, &selection).unwrap();
+    let render = |fail: bool| {
+        let block = super::MentionBlock::snapshot("brd_desk", "/repo", "obj_omp", c.tokens(), &scene).unwrap();
+        let mut windows = Vec::new();
+        let output = smol::block_on(block.render(|ids| {
+            windows.push(ids.clone());
+            std::future::ready(if fail {
+                Err("unreadable")
+            } else {
+                Ok(ids.iter().map(|id| format!("markdown for {id}")).collect())
+            })
+        }));
+        (windows, output)
+    };
+
+    let ids: Vec<_> = (0..10).map(|n| format!("obj_{n}")).collect();
+    let (windows, output) = render(false);
+    assert_eq!(windows, [&ids[..8], &ids[8..]]);
+    let output = output.unwrap();
+    let at: Vec<_> = ids.iter().map(|id| output.find(&format!("{id} \"Note")).unwrap()).collect();
+    assert!(at.is_sorted());
+    for id in &ids {
+        assert!(output.contains(&format!("{id} \"Note {}\"\n    markdown for {id}\n", &id[4..])));
+    }
+
+    let (windows, output) = render(true);
+    assert_eq!(windows, [&ids[..8]]);
+    assert_eq!(output, Err("unreadable"));
+}
+
+#[test]
+fn mention_note_cap_matches_host_whole_lines_and_graphemes() {
+    let mut output = String::new();
+    let text: String = (1..=83).map(|n| format!("line {n}\n")).collect();
+    super::append_mention_note(&mut output, "obj_note", &text).unwrap();
+    assert!(output.ends_with("    line 80\n    … 3 more lines (easl get obj_note)\n"));
+    assert!(!output.contains("line 81"));
+
+    output.clear();
+    let line = "e\u{301}".repeat(3999);
+    let text = format!("{line}\nx\nz\n");
+    super::append_mention_note(&mut output, "obj_note", &text).unwrap();
+    assert_eq!(output, format!("    {line}\n    … 2 more lines (easl get obj_note)\n"));
+
+    output.clear();
+    super::append_mention_note(&mut output, "obj_note", "a\r\nb\nc\r").unwrap();
+    assert_eq!(output, "    a\r\nb\n    c\n");
+}
+
+#[test]
 fn remove_last_mention_uses_staging_order_rather_than_position_in_the_draft() {
     let mut c = ready();
     c.commit_text(None, "keep @au");
@@ -242,15 +328,18 @@ fn terminal_paste_consumes_only_the_delivered_chips_on_their_own_board() {
     c.commit_text(None, "draft @au");
     c.press(&key("enter"));
     c.track_mention_paste();
-    assert!(c.land_mention_paste(false).is_some());
+    assert!(c.ready_to_send().is_err());
+    assert_eq!(c.land_mention_paste(Err("paste expired")), Some("paste expired"));
     assert_eq!(c.prompt_text(), "draft [1]");
+    assert!(c.ready_to_send().is_ok());
+    assert!(c.banner().is_none());
 
     c.track_mention_paste();
     c.commit_text(None, " @src");
     c.press(&key("enter"));
     c.switch_scope("brd_other", "/repo", None);
     c.commit_text(None, "other board");
-    c.land_mention_paste(true);
+    c.land_mention_paste(Ok(()));
     assert_eq!(c.text(), "other board");
 
     c.switch_scope("brd_desk", "/repo", None);
@@ -266,7 +355,7 @@ fn confirmed_terminal_paste_does_not_keep_the_chip_after_clipboard_rollback() {
     c.track_mention_paste();
     c.press(&key("ctrl-a"));
     let Pressed::Paste(request) = c.press(&key("ctrl-v")) else { panic!("expected a paste") };
-    c.land_mention_paste(true);
+    c.land_mention_paste(Ok(()));
     c.paste_landed(request, None);
     assert_eq!(c.text(), "draft ");
     assert!(c.tokens().is_empty());

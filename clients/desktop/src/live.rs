@@ -1,6 +1,6 @@
 use super::{
-    AnswerRequests, Answers, BoardTarget, BoardUpdate, ClipboardObject, Edit, EditAction, EditOutcome, Link, NoteText,
-    OpenBoard, READ_LIMIT, REQUEST_ID, Reply, SEEN_ID, Seen, Submission, TransportError, WireString,
+    AnswerRequests, Answers, BoardTarget, BoardUpdate, ClipboardObject, Edit, EditAction, EditOutcome, Link, NOTE_ID,
+    NoteText, OpenBoard, READ_LIMIT, REQUEST_ID, Reply, SEEN_ID, Seen, Submission, TransportError, WireString,
     WriteReply, answer_channel, answer_request, check_line, decode_answered, decode_edit,
     decode_clipboard_object, decode_note, decode_snapshot, decode_stack, edit_request, io_error,
     note_request, seen_request, stack_request,
@@ -407,12 +407,17 @@ enum Command {
     Close(u64, String, WriteReply<()>),
     Switch(OpenBoard, AnswerRequests),
     Note(u64, String, Sender<Result<NoteText, TransportError>>),
+    Notes(u64, Vec<String>, Sender<Vec<Result<NoteText, TransportError>>>),
     ClipboardObject(u64, String, u64, Sender<Result<ClipboardObject, TransportError>>),
     CodeLocation { epoch: u64, request: u64, path: String, range: Option<RangeInclusive<usize>>, refresh: bool },
     Seen(u64, Seen, WriteReply<SeenReply>),
 }
 
 impl Host {
+    /// The most notes [`Host::notes`] reads at once: a few round trips read hundreds of mentions,
+    /// while the host queues, and the reader holds, no more than eight whole notes.
+    pub const NOTE_WINDOW: usize = 8;
+
     /// The boards open on the host, in its order. A refusal is a [`TransportError::Server`], and
     /// leaves the link as it was.
     pub async fn list(&self) -> Result<Vec<OpenBoard>, TransportError> {
@@ -481,6 +486,16 @@ impl Host {
         read.recv()
             .await
             .unwrap_or_else(|_| Err(not_connected("read note")))
+    }
+
+    /// Notes `ids`, at most [`Host::NOTE_WINDOW`] of them, whole and in their order, each read as
+    /// [`Host::note`] reads one. Every read is on the wire at once, each under its own request ID,
+    /// so the host may answer them in any order. The first failure, in their order, is returned.
+    pub async fn notes(&self, epoch: u64, ids: Vec<String>) -> Result<Vec<NoteText>, TransportError> {
+        debug_assert!(ids.len() <= Self::NOTE_WINDOW);
+        let (reply, read) = smol::channel::bounded(1);
+        let _ = self.commands.send(Command::Notes(epoch, ids, reply)).await;
+        read.recv().await.map_err(|_| not_connected("read note"))?.into_iter().collect()
     }
 
     pub async fn clipboard_object(&self, epoch: u64, id: String, rev: u64) -> Result<ClipboardObject, TransportError> {
@@ -946,6 +961,13 @@ async fn follow_stream(
                 let read = follow.note(&mut wire, epoch, &id).await?;
                 let _ = reply.try_send(read);
             }
+            Next::Command(Command::Notes(epoch, ids, reply)) => {
+                // A reader that gave up, as on its deadline, is sent nothing.
+                if !reply.is_closed() {
+                    let reads = follow.notes(&mut wire, epoch, &ids).await?;
+                    let _ = reply.try_send(reads);
+                }
+            }
             Next::Command(Command::ClipboardObject(epoch, id, rev, reply)) => {
                 let read = follow.clipboard_object(&mut wire, epoch, &id, rev).await?;
                 let _ = reply.try_send(read);
@@ -1075,10 +1097,10 @@ pub(super) async fn preview_note(
         line: Vec::new(),
         batch: 0,
     };
-    let scoped = note_request(id, Some(board))?;
+    let scoped = note_request(NOTE_ID, id, Some(board))?;
     match wire
         .preview_rpc(board, &scoped, "object.get", timeout, |reply| {
-            decode_note(reply, id)?
+            decode_note(reply, NOTE_ID, id)?
         })
         .await
     {
@@ -1103,10 +1125,10 @@ pub(super) async fn preview_note(
     };
     wire.preview_rpc(board, &list, "board.list", RPC_TIMEOUT, alone)
         .await?;
-    let unscoped = note_request(id, None)?;
+    let unscoped = note_request(NOTE_ID, id, None)?;
     let note = wire
         .preview_rpc(board, &unscoped, "object.get", RPC_TIMEOUT, |reply| {
-            decode_note(reply, id)?
+            decode_note(reply, NOTE_ID, id)?
         })
         .await?;
     wire.preview_rpc(board, &list, "board.list", RPC_TIMEOUT, alone)
@@ -1723,7 +1745,7 @@ impl Follow<'_> {
             Ok(
                 EditOutcome::Updated
                 | EditOutcome::Created(_)
-                | EditOutcome::Pasted(_)
+                | EditOutcome::Pasted { .. }
                 | EditOutcome::Deleted
                 | EditOutcome::Replayed {
                     step: Some(_),
@@ -2072,7 +2094,7 @@ impl Follow<'_> {
         if epoch != self.epoch {
             return Ok(Err(TransportError::Unsent));
         }
-        let request = note_request(id, Some(board))?;
+        let request = note_request(NOTE_ID, id, Some(board))?;
         let read = self.rpc(wire, &request, "object.get", RPC_TIMEOUT, |got, _| {
             decode_clipboard_object(got, id, rev)
         }).await?;
@@ -2093,10 +2115,10 @@ impl Follow<'_> {
         if epoch != self.epoch {
             return Ok(Err(TransportError::Unsent));
         }
-        let request = note_request(id, Some(board))?;
+        let request = note_request(NOTE_ID, id, Some(board))?;
         let read = match self
             .rpc(wire, &request, "object.get", RPC_TIMEOUT, |got, _| {
-                decode_note(got, id)
+                decode_note(got, NOTE_ID, id)
             })
             .await?
         {
@@ -2113,6 +2135,58 @@ impl Follow<'_> {
             return Ok(Err(TransportError::Unsent));
         }
         Ok(read)
+    }
+
+    /// Notes `ids` of the board the link follows, in their order, read in the opening `epoch`
+    /// counts: each read's own failure inside, the link's outside. Every read goes out before the
+    /// first reply is read, each under its own request ID, so the replies may come in any order.
+    async fn notes(
+        &mut self,
+        wire: &mut Wire<impl AsyncRead + AsyncWrite + Unpin>,
+        epoch: u64,
+        ids: &[String],
+    ) -> Result<Vec<Result<NoteText, TransportError>>, TransportError> {
+        let unsent = || ids.iter().map(|_| Err(TransportError::Unsent)).collect();
+        let (Some(board), Status::Tracking { .. }) = (&self.board, &self.status) else {
+            return Ok(unsent());
+        };
+        if epoch != self.epoch {
+            return Ok(unsent());
+        }
+        let rpcs: Vec<_> = (0..ids.len()).map(|slot| format!("{NOTE_ID}-{slot}")).collect();
+        let mut requests = Vec::new();
+        for (rpc, id) in rpcs.iter().zip(ids) {
+            requests.extend(note_request(rpc, id, Some(board))?);
+        }
+        let mut requests = requests.as_slice();
+        let mut reads: Vec<Option<Result<NoteText, TransportError>>> = ids.iter().map(|_| None).collect();
+        for _ in ids {
+            // The first exchange writes every read; each one after it takes the next reply.
+            let (slot, read) = self
+                .rpc(wire, std::mem::take(&mut requests), "object.get", RPC_TIMEOUT, |got, _| {
+                    let slot = rpcs.iter().position(|rpc| *rpc == got.id.0)
+                        .filter(|&slot| reads[slot].is_none())
+                        .ok_or(TransportError::InvalidReply("unexpected reply id"))?;
+                    Ok((slot, decode_note(got, &rpcs[slot], &ids[slot])?))
+                })
+                .await?;
+            reads[slot] = Some(read);
+        }
+        let mut reads: Vec<_> = reads.into_iter().flatten().collect();
+        for (id, read) in ids.iter().zip(&mut reads) {
+            // A host that takes no board with `object.get` refuses one; it is asked by ID alone, as
+            // `note` asks it, one read at a time.
+            if self.epoch == epoch
+                && matches!(read, Err(TransportError::Server { code, .. }) if code == "invalid_params")
+            {
+                *read = self.unscoped_note(wire, epoch, id).await?;
+            }
+        }
+        // What the host read then may not be the note of the opening the user sees now.
+        if epoch != self.epoch {
+            return Ok(unsent());
+        }
+        Ok(reads)
     }
 
     /// Note `id` read by ID alone, from whichever open board holds one: only while the host lists
@@ -2135,10 +2209,10 @@ impl Follow<'_> {
         if self.others_opened != opened {
             return Ok(Err(TransportError::AmbiguousNote));
         }
-        let request = note_request(id, None)?;
+        let request = note_request(NOTE_ID, id, None)?;
         let note = match self
             .rpc(wire, &request, "object.get", RPC_TIMEOUT, |got, _| {
-                decode_note(got, id)
+                decode_note(got, NOTE_ID, id)
             })
             .await?
         {
