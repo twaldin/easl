@@ -1406,7 +1406,7 @@ pub(crate) mod tests {
                         {"id":"obj_note", "type":"note", "rev":1, "z":1,
                         "frame":{"x":400, "y":0, "w":300, "h":200}, "props":{"title":"Needle"}}]
                 }).to_string()).unwrap()));
-                for action in [Action::Find, Action::FindOnBoard] {
+                for action in [Action::Find, Action::GoTo] {
                     viewer.selection.select("obj_page");
                     viewer.browsers.typing = Some(1);
                     viewer.menu_invoke(&Invoke(action), window, cx);
@@ -1418,6 +1418,14 @@ pub(crate) mod tests {
                     assert_eq!(viewer.selection.single(), Some("obj_note"));
                     assert!(events.is_empty());
                 }
+                viewer.selection.select("obj_page");
+                viewer.browsers.typing = Some(1);
+                viewer.menu_invoke(&Invoke(Action::GoTo), window, cx);
+                assert_eq!(next_event(&events), json!({"kind":"focus", "on":false}));
+                assert!(viewer.find_text(None, "Needle"));
+                viewer.find_key(&Keystroke::parse("escape").unwrap(), false, window, cx);
+                assert_eq!(next_event(&events), json!({"kind":"focus", "on":true}));
+                assert_eq!(viewer.selection.single(), Some("obj_page"));
             }).unwrap();
         });
     }

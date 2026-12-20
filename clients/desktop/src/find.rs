@@ -1,12 +1,12 @@
 //! Find: a palette over the board that lists the objects whose title, kind, ID, group, agent, or
 //! text holds what is typed, best first, and jumps to the one chosen.
 
-use super::{LIST_ROW, Viewer, field, focus, heading, list_row, modal, no_rows, short_line};
+use super::{LIST_ROW, SavedInput, Viewer, content_links::file_line, field, focus, heading, list_row, modal, nav_history, no_rows, short_line};
 use crate::answering::Pasted;
 use crate::clipboard;
 use crate::palette::MUTED;
 use crate::text_input::{Commit, Composition, Edit, Key, LINE, TextInput, Waiting};
-use easl_desktop::{Ask, Asked, BoardObject, Scene};
+use easl_desktop::{Ask, Asked, BoardObject, Kind, Scene};
 use gpui::{
     AnyElement, Context, Div, Keystroke, MouseButton, MouseDownEvent, ScrollStrategy,
     UniformListScrollHandle, Window, div, prelude::*, px, rgb, uniform_list,
@@ -92,7 +92,13 @@ enum FindKey {
     Paste(u64),
 }
 
+struct GoTo {
+    prior: Option<SavedInput>,
+    files: bool,
+}
+
 pub(super) struct Find {
+    go_to: Option<GoTo>,
     query: TextInput,
     /// The pastes that wait for the clipboard to land in the query, and the Cuts that wait to hear
     /// whether it took their text.
@@ -358,9 +364,14 @@ fn fold_into(folded: &mut String, text: &str) {
 }
 
 impl Find {
-    pub(super) fn new(scene: &Scene) -> Self {
+    fn new(scene: &Scene) -> Self {
+        Self::with_mode(scene, None)
+    }
+
+    fn with_mode(scene: &Scene, go_to: Option<GoTo>) -> Self {
         let (entries, groups, askers) = entries(scene);
         let mut find = Self {
+            go_to,
             query: TextInput::new(String::new(), LINE),
             waiting: Waiting::default(),
             composition: Composition::default(),
@@ -376,6 +387,21 @@ impl Find {
         };
         find.refilter(scene, None);
         find
+    }
+
+    pub(super) fn is_go_to(&self) -> bool {
+        self.go_to.is_some()
+    }
+
+    fn source(&self, scene: &Scene) -> Option<(&str, usize)> {
+        if scene.closed || !self.go_to.as_ref()?.files {
+            return None;
+        }
+        let query = self.query.text().trim();
+        if query.len() > 4096 {
+            return None;
+        }
+        file_line(query)
     }
 
     /// The object under the cursor, in the scene that Find last matched.
@@ -399,6 +425,13 @@ impl Find {
 
     /// Matches the query: with none, every object, in reading order.
     fn refilter(&mut self, scene: &Scene, keep: Option<&str>) {
+        if self.source(scene).is_some() {
+            self.matches.clear();
+            self.found = 1;
+            self.cursor = 0;
+            self.scroll.scroll_to_item(0, ScrollStrategy::Nearest);
+            return;
+        }
         let objects = &scene.objects;
         let query = fold(self.query.text().trim());
         // Which of the query's words each group's title holds, for all of its members, and each
@@ -415,6 +448,9 @@ impl Find {
             .iter()
             .enumerate()
             .filter_map(|(index, entry)| {
+                if self.is_go_to() && objects[index].drawable_frame().is_none() {
+                    return None;
+                }
                 let rank = if query.is_empty() {
                     0
                 } else {
@@ -680,11 +716,18 @@ impl Find {
     fn rows(&self, scene: &Scene, range: Range<usize>, cx: &Context<Viewer>) -> Vec<AnyElement> {
         range
             .map(|row| {
-                let Some(found) = self.matches.get(row) else {
+                let (title, detail) = if let Some(found) = self.matches.get(row) {
+                    (short_line(scene.objects[found.index].title()), self.detail(scene, found))
+                } else if row == 0 && let Some((path, line)) = self.source(scene) {
+                    (short_line(&format!("{path}:{line}")), "Code".into())
+                } else {
                     let more = self.found - self.matches.len();
-                    return no_rows(format!("{more} more: type to narrow")).into_any_element();
+                    return no_rows(if self.is_go_to() {
+                        format!("+{more}")
+                    } else {
+                        format!("{more} more: type to narrow")
+                    }).into_any_element();
                 };
-                let object = &scene.objects[found.index];
                 div()
                     .pb(px(ROW_GAP))
                     .child(
@@ -697,14 +740,14 @@ impl Find {
                                         div()
                                             .truncate()
                                             .text_size(px(13.))
-                                            .child(short_line(object.title())),
+                                            .child(title),
                                     )
                                     .child(
                                         div()
                                             .truncate()
                                             .text_size(px(11.))
                                             .text_color(rgb(MUTED))
-                                            .child(self.detail(scene, found)),
+                                            .child(detail),
                                     ),
                             )
                             .on_mouse_down(
@@ -712,7 +755,7 @@ impl Find {
                                 cx.listener(move |viewer, event: &MouseDownEvent, window, cx| {
                                     cx.stop_propagation();
                                     if event.click_count == 1 {
-                                        viewer.choose_found(row, window);
+                                        viewer.choose_found(row, window, cx);
                                         // The second press may now hit the canvas instead of the row.
                                         viewer.overlay_click = viewer.find.is_none();
                                         cx.notify();
@@ -727,7 +770,7 @@ impl Find {
 
     pub(super) fn render(&self, scene: &Scene, cx: &Context<Viewer>) -> Div {
         let objects = &scene.objects;
-        let rows = if self.matches.is_empty() {
+        let rows = if self.found == 0 {
             no_rows(if objects.is_empty() {
                 "Board is empty".into()
             } else {
@@ -735,7 +778,8 @@ impl Find {
             })
             .into_any_element()
         } else {
-            let count = self.matches.len() + usize::from(self.found > self.matches.len());
+            let count = self.matches.len()
+                + usize::from(self.found > self.matches.len());
             uniform_list(
                 "found",
                 count,
@@ -756,20 +800,26 @@ impl Find {
             .flex_none()
             .text_size(px(11.))
             .text_color(rgb(MUTED))
-            .child(format!("{} of {}", self.found, objects.len()));
+            .child(if self.is_go_to() { self.found.to_string() } else { format!("{} of {}", self.found, objects.len()) });
         let panel = div()
             .max_w(px(480.))
-            .child(heading(
-                div()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child("Find on board"),
-                "Esc to dismiss",
-            ))
+            .child(if self.is_go_to() {
+                div().font_weight(gpui::FontWeight::SEMIBOLD).child("Go to")
+            } else {
+                heading(
+                    div().font_weight(gpui::FontWeight::SEMIBOLD).child("Find on board"),
+                    "Esc to dismiss",
+                )
+            })
             .child(
                 field(
                     &self.query,
                     self.composition.composing(),
-                    "Title, kind, group, agent or text",
+                    match &self.go_to {
+                        Some(mode) if mode.files && !scene.closed => "Tile, group, or path:line",
+                        Some(_) => "Tile or group",
+                        None => "Title, kind, group, agent or text",
+                    },
                     cx,
                 )
                 .justify_between()
@@ -777,16 +827,57 @@ impl Find {
                 .child(count),
             )
             .child(rows);
-        modal(panel, 56., cx, |viewer| viewer.find = None)
+        modal(panel, 56., cx, Viewer::dismiss_find)
     }
 }
 
 impl Viewer {
+    pub(super) fn open_go_to(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Some(find) = self.find.as_mut().filter(|find| find.is_go_to()) {
+            find.composition.unmark();
+            find.choosing = false;
+            find.waiting.edit(&mut find.query, Edit::All);
+        } else {
+            if self.navigation_takes_text()
+                || self.drawer
+                || self.space_down
+                || self.drag.is_some()
+                || self.terminals.pointer_active()
+                || self.browsers.dragging()
+                || self.zoom_clamp.is_some()
+                || !self.availability.records_navigation()
+            {
+                return false;
+            }
+            let Some(scene) = self.scene.as_ref().filter(|scene| !scene.closed) else {
+                return false;
+            };
+            let mode = GoTo {
+                prior: self.capture_prior(),
+                files: self.edit_scene().is_some(),
+            };
+            self.install_find(Find::with_mode(scene, Some(mode)), window, cx);
+        }
+        cx.notify();
+        true
+    }
+
+    fn dismiss_find(&mut self) {
+        if let Some(saved) = self.find.take().and_then(|mut find| find.go_to.take()?.prior)
+            && matches!(self.availability, super::Availability::Live)
+        {
+            self.restore_input(saved);
+        }
+    }
+
     pub(super) fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(scene) = &self.scene else {
             return;
         };
-        let mut find = Find::new(scene);
+        self.install_find(Find::new(scene), window, cx);
+    }
+
+    fn install_find(&mut self, mut find: Find, window: &mut Window, cx: &mut Context<Self>) {
         self.leave_tile(window, cx);
         find.session = self.answering.stretch();
         self.find = Some(find);
@@ -802,20 +893,20 @@ impl Viewer {
         held: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let (Some(find), Some(scene)) = (&mut self.find, &self.scene) else {
-            return;
+            return false;
         };
         let Some(key) = find.key(scene, stroke).filter(|key| *key != FindKey::Input) else {
             // Not Find's, or text, which the platform commits to `find_text`.
-            return;
+            return false;
         };
         let session = find.session;
         // What Find takes types nothing besides.
         cx.stop_propagation();
         match key {
             FindKey::Changed | FindKey::Input => {}
-            FindKey::Close => self.find = None,
+            FindKey::Close => self.dismiss_find(),
             FindKey::Choose => {
                 if !held {
                     let row = find.choose(|| {
@@ -826,26 +917,27 @@ impl Viewer {
                         );
                     });
                     if let Some(row) = row {
-                        self.choose_found(row, window);
+                        self.choose_found(row, window, cx);
                     }
                 }
             }
             FindKey::Copy(text) => clipboard::write(cx, text).detach(),
             FindKey::Cut(text, id) => {
-                Self::cut(window, cx, text, move |viewer, back, window, _| {
+                Self::cut(window, cx, text, move |viewer, back, window, cx| {
                     let landed = match (&mut viewer.find, &viewer.scene) {
                         (Some(find), Some(scene)) if find.session == session => {
                             find.paste(scene, id, back)
                         }
                         _ => return false,
                     };
-                    let chose = viewer.found_settled(window);
+                    let chose = viewer.found_settled(window, cx);
                     landed || chose
                 })
             }
             FindKey::Paste(id) => self.paste_found(session, id, window, cx),
         }
         cx.notify();
+        true
     }
 
     /// Ctrl+V in Find: what the clipboard holds lands in the query once it is read, if Find is
@@ -861,7 +953,7 @@ impl Viewer {
                     }
                     _ => return,
                 };
-                let chose = viewer.found_settled(window);
+                let chose = viewer.found_settled(window, cx);
                 if landed || chose {
                     cx.notify();
                 }
@@ -872,11 +964,11 @@ impl Viewer {
 
     /// What waited to land in Find's query landed, or never will: an Enter that waited for it
     /// chooses the cursor's row now, of what matches. Returns whether it did.
-    fn found_settled(&mut self, window: &Window) -> bool {
+    fn found_settled(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(row) = self.find.as_mut().and_then(Find::chosen) else {
             return false;
         };
-        self.choose_found(row, window);
+        self.choose_found(row, window, cx);
         true
     }
 
@@ -914,23 +1006,42 @@ impl Viewer {
         }
     }
 
-    /// Brings the object on Find's row `row` into view, selects it, and closes Find.
-    fn choose_found(&mut self, row: usize, window: &Window) {
-        let viewport = self.viewport(window);
+    fn choose_found(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let mut viewport = self.viewport(window);
         let (Some(find), Some(scene)) = (&self.find, &self.scene) else {
             return;
         };
-        let Some(object) = find
-            .matches
-            .get(row)
-            .map(|found| &scene.objects[found.index])
-        else {
+        let go_to = find.is_go_to();
+        if go_to && (scene.closed || !self.availability.records_navigation()) {
+            return;
+        }
+        if row == 0 && let Some((path, line)) = find.source(scene) {
+            if !self.edits.busy() {
+                let path = path.to_owned();
+                self.find = None;
+                self.terminals.cancel_scroll(&self.browsers);
+                self.open_code_at(&path, line, None, window, cx);
+            }
+            return;
+        }
+        let Some(found) = find.matches.get(row) else {
             return;
         };
-        let mut destination = self.camera;
-        if let Some(frame) = object.drawable_frame() {
-            focus(&mut destination, frame, viewport);
-        }
+        let object = &scene.objects[found.index];
+        let destination = if go_to {
+            viewport.h = (viewport.h - self.composer.dock_height).max(0.);
+            let Some(camera) = nav_history::present(self.camera, scene, object, viewport, true) else {
+                return;
+            };
+            self.terminals.cancel_scroll(&self.browsers);
+            camera
+        } else {
+            let mut camera = self.camera;
+            if let Some(frame) = object.drawable_frame() {
+                focus(&mut camera, frame, viewport);
+            }
+            camera
+        };
         self.navigation.jump(
             &mut self.camera,
             &mut self.selection,
@@ -938,7 +1049,11 @@ impl Viewer {
             &object.id,
             self.availability.records_navigation(),
         );
+        if go_to && object.kind == Kind::Terminal && matches!(self.availability, super::Availability::Live) {
+            self.terminals.focus_ready(&object.id, destination.zoom());
+        }
         self.clear_walk();
+        self.link_notice = None;
         self.find = None;
     }
 }
@@ -1237,6 +1352,36 @@ mod tests {
     fn typed(find: &mut Find, scene: &Scene, query: &str) {
         find.query.set(query.into());
         find.refilter(scene, None);
+    }
+
+    #[test]
+    fn go_to_offers_one_source_destination_only_on_a_writable_open_board() {
+        let mut scene = fixture();
+        let mut find = Find::with_mode(&scene, Some(GoTo { prior: None, files: true }));
+        for (query, path, line) in [
+            ("src/lib.rs:27", "src/lib.rs", 27),
+            ("src/my file.rs:42:5", "src/my file.rs", 42),
+            (r"C:\repo\src\lib.rs:7", r"C:\repo\src\lib.rs", 7),
+        ] {
+            typed(&mut find, &scene, query);
+            assert_eq!(find.source(&scene), Some((path, line)));
+            assert_eq!(find.found, 1);
+            assert!(find.current(&scene).is_none());
+        }
+        for query in ["src/lib.rs:0", "https://example.test:443", "deploy"] {
+            typed(&mut find, &scene, query);
+            assert_eq!(find.source(&scene), None, "{query}");
+        }
+        assert_eq!(find.current(&scene).unwrap().id, "obj_check");
+        typed(&mut find, &scene, "src/lib.rs:27");
+        scene.closed = true;
+        find.reindex(&scene, None);
+        assert_eq!(find.found, 0);
+
+        scene.closed = false;
+        let mut read_only = Find::with_mode(&scene, Some(GoTo { prior: None, files: false }));
+        typed(&mut read_only, &scene, "src/lib.rs:27");
+        assert_eq!(read_only.found, 0);
     }
 
     #[test]

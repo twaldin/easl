@@ -15151,9 +15151,9 @@ def browser_response(window, detail, label, crop, dispatch, check):
 
 def browser_typing_shortcuts(window, typing):
     before = len(typing())
-    chords = ("ctrl+t", "ctrl+w", "ctrl+n", "ctrl+p", "ctrl+f", "ctrl+z", "ctrl+y")
+    chords = ("ctrl+t", "ctrl+w", "ctrl+n", "ctrl+f", "ctrl+z", "ctrl+y")
     # Page undo and redo are Command+Z and Command+Shift+Z even on Linux.
-    keys = [(key, 1 << 18) for key in "twnpf"] + [("z", 1 << 20), ("z", (1 << 20) | (1 << 17))]
+    keys = [(key, 1 << 18) for key in "twnf"] + [("z", 1 << 20), ("z", (1 << 20) | (1 << 17))]
     expected = [(key, mods, action) for key, mods in keys for action in ("down", "up")]
     window.xdo("key", *chords)
 
@@ -15793,6 +15793,149 @@ def prove_walkthrough(box, viewer, easld, receipt, save):
         save()
 
 
+def prove_go_to(box, viewer, easld, receipt, save, *, zmx):
+    detail = receipt["go_to"]
+    bin_dir = box.home / ".local" / "bin"
+    bin_dir.mkdir(parents=True)
+    (bin_dir / "zmx").symlink_to(zmx)
+    source = box.cwd / "numbered.py"
+    source.write_text("".join(f"row_{n} = {n}\n" for n in range(1, 31)), encoding="utf-8")
+    line = 19
+    location = f"{source.name}:{line}"
+    input_log = box.scratch / "pty-input"
+    input_log.touch()
+    typed_lines = []
+
+    with owned_terminal_board(box, easld, detail, save, zmx=zmx) as host, ExitStack() as stack:
+        _, endpoint, board, namespace, _ = host
+        # Record empty lines too, so a Return leaking from the picker is visible in the real PTY.
+        with (box.home / "terminal.rc").open("a", encoding="utf-8") as rc:
+            rc.write('printf "%s\\n" "$PS1"\n'
+                     f'while IFS= read -r line; do printf "%s\\n" "$line" >> {shlex.quote(str(input_log))}; done\n'
+                     'exit\n')
+        display, env = software_display(box, stack)
+        env = dict(env, PATH=f"{bin_dir}{os.pathsep}{env['PATH']}", ZMX_DIR=str(namespace))
+        proc, log = stack.enter_context(box.child("go-to-viewer", viewer, "--socket", endpoint,
+                                                  "--board", board, "--no-recent", env=env))
+        window = Window(box, display, proc)
+
+        def objects():
+            return rpc(endpoint, "board.get", board=board)["objects"]
+
+        def only_tile(kind):
+            tiles = [obj for obj in objects() if obj["type"] == kind]
+            require(len(tiles) == 1, f"expected one host {kind} tile, got {len(tiles)}")
+            return tiles[0]
+
+        def press(key):
+            window.xdo("key", key)
+
+        def type_text(text):
+            window.xdo("type", "--clearmodifiers", text)
+
+        def click(x, y):
+            window.xdo("mousemove", "--window", window.id, round(x), round(y), "click", 1)
+
+        def shot(label, check):
+            return frame(window, receipt, f"go-to-{label}", check, time.monotonic())
+
+        def picker(label, rows):
+            def check(image):
+                state = switcher_state(window, image)
+                require(state is not None and len(state["rows"]) == rows
+                        and state["focused"] == (0 if rows else None),
+                        f"expected {rows} choices with the first focused, got {state}")
+                return state
+            return shot(label, check)
+
+        def landed(label, w, h, *, original=None):
+            def check(image):
+                require(not scrimmed(window, image), "a dialog still covers the board")
+                dock_top = walkthrough_dock_top(image, window.canvas_height)
+                rect = original or ((window.width - w) / 2, (dock_top - h) / 2, w, h)
+                return walkthrough_stop_pixels(image, rect, dock_top)
+            return shot(label, check)
+
+        def pty_took(text):
+            type_text(text)
+            press("Return")
+            typed_lines.append(text)
+
+            def check():
+                actual = input_log.read_text().splitlines()
+                require(actual == typed_lines, f"PTY got {actual!r}, expected {typed_lines!r}")
+            until(f"PTY got only {text!r} after the previous markers", proc, check)
+            detail["pty_input"] = typed_lines.copy()
+
+        until("empty Go to board", proc, lambda: require("board.get loaded " in log.read_text(), "not loaded"))
+        shot("empty-board", lambda image: footer(window, image))
+        press("ctrl+t")
+        terminal = until("created terminal", proc, lambda: only_tile("terminal"))
+        x, y, w, h = terminal_rect = tuple(terminal["frame"][key] for key in "xywh")
+        crop = tuple(map(round, (x + 2, y + TILE_HEADER, x + w - 2, y + h - 2)))
+        shot("ready-terminal", lambda image: dict(prompt_pixels=terminal_glyphs(
+            image, crop, TERMINAL_PROMPT).histogram()[255]))
+        click(x + w / 2, y + h / 2)
+        # The note starts offscreen, but the terminal stays visible when the note is centered.
+        rpc(endpoint, "object.create", board=board, type="note", overlap="allow",
+            frame=dict(x=980, y=180, w=280, h=140), props=dict(title="Landing note"))
+
+        for marker, dismiss in (("escape-restored", lambda: press("Escape")),
+                                ("click-away-restored", lambda: click(925, 110))):
+            press("ctrl+p")
+            picker(f"{marker}-opened", 2)
+            type_text("landing")
+            picker(f"{marker}-filtered", 1)
+            dismiss()
+            pty_took(marker)
+
+        press("ctrl+p")
+        picker("open-from-terminal", 2)
+        type_text("unmatched")
+        picker("unmatched-query", 0)
+        press("ctrl+p")
+        type_text("landing")
+        picker("find-landing", 1)
+        press("Return")
+        landed("centered-note", 280, 140)
+        press("ctrl+bracketleft")
+        landed("back-to-terminal-without-typing", w, h, original=terminal_rect)
+        press("slash")
+        picker("slash-opens-find-after-back", 2)
+        type_text(location)
+        picker("slash-find-does-not-offer-a-file", 0)
+        press("Escape")
+        press("ctrl+bracketright")
+        landed("forward-to-note", 280, 140)
+
+        click(166, window.height - 10)
+        rows = until("View menu", proc, lambda: view_menu_rows(window, window.capture()))
+        require(rows, "View menu has no commands")
+        click(185, rows[0])  # View's first command is Go to.
+        picker("menu-opens-go-to", 2)
+        type_text("terminal")
+        picker("find-ready-terminal", 1)
+        window.xdo("keydown", "Return", "sleep", HOLD_S, "keyup", "Return")
+        pty_took("held-return-did-not-type")
+
+        press("ctrl+p")
+        picker("open-again-from-terminal", 2)
+        type_text(location)
+        picker("single-code-destination", 1)
+        press("Return")
+        code = until("created Code destination", proc, lambda: only_tile("code"))
+        props = code["props"]
+        require(box.cwd / props["path"] == source and props["range"] == dict(start=line, end=line),
+                f"wrong host Code location: {props}")
+        preview = rpc(endpoint, "code.preview", board=board, id=code["id"])
+        require((preview["highlightStart"], preview["highlightEnd"]) == (line, line)
+                and preview["lines"][line - preview["startLine"]] == f"row_{line} = {line}",
+                f"host Code preview did not land at {location}")
+        detail["code"] = dict(path=source.name, line=line)
+        window.quit()
+        save()
+
+
 def run_capture_set(args):
     box = None
     try:
@@ -15890,6 +16033,8 @@ def run():
                        help="find and jump to objects, and inspect them read-only, on a board and a 600-object one")
     modes.add_argument("--walkthrough", action="store_true",
                        help="prove authored board steps, geometric navigation, history and typing on private X11")
+    modes.add_argument("--go-to", action="store_true",
+                       help="prove Go to, jump history, terminal typing and host Code jumps on private X11")
     modes.add_argument("--edit", action="store_true",
                        help="move and resize canvas objects, and undo and redo, over a socket and over --ssh")
     modes.add_argument("--notes", action="store_true",
@@ -15926,7 +16071,7 @@ def run():
     for flag in ("viewer", "easld", "out"):
         if not getattr(args, flag).is_absolute():
             parser.error(f"--{flag} must be an absolute path")
-    if (args.terminal or args.terminal_regressions) and not args.zmx.is_absolute():
+    if (args.terminal or args.terminal_regressions or args.go_to) and not args.zmx.is_absolute():
         parser.error("--zmx must be an absolute path")
     if args.answer_case and not args.answer:
         parser.error("--answer-case goes only with --answer")
@@ -15951,6 +16096,13 @@ def run():
     if args.walkthrough:
         record(args, prove_walkthrough, "board walkthrough navigation and typing",
                {"ok": False, "frames": {}, "walkthrough": {}}, "receipt.json")
+        return
+    if args.go_to:
+        def go_to(*proof):
+            prove_go_to(*proof, zmx=args.zmx.resolve(strict=True))
+
+        record(args, go_to, "Go to, terminal typing and host Code jumps",
+               {"ok": False, "frames": {}, "go_to": {}}, "receipt.json")
         return
     if args.edit:
         record(args, prove_edit, "canvas move, resize, undo and redo journeys",

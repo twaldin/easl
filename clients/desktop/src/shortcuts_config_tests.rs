@@ -103,6 +103,23 @@ fn uses_the_documented_drawing_keys_and_os_primary_terminal_chord() {
 }
 
 #[test]
+fn go_to_keeps_the_platform_chord_and_existing_navigator_binding() {
+    let defaults = Shortcuts::default();
+    assert_eq!(defaults.lookup(&stroke("p", PRIMARY)), Some(Action::GoTo));
+    assert_eq!(
+        defaults.display(Action::GoTo).as_deref(),
+        Some(if MAC { "⌘P" } else { "Ctrl+P" })
+    );
+    let config = Config::new();
+    fs::write(config.path(), serde_json::to_vec(&serde_json::json!({
+        "overrides": { "showNavigator": binding("f8", PRIMARY) }
+    })).unwrap()).unwrap();
+    let loaded = config.open();
+    assert_eq!(loaded.lookup(&stroke("p", PRIMARY)), None);
+    assert_eq!(loaded.lookup(&stroke("f8", PRIMARY)), Some(Action::GoTo));
+}
+
+#[test]
 fn board_lifecycle_defaults_do_not_shadow_note_window_or_switcher_commands() {
     let shortcuts = Shortcuts::default();
     for (key, modifiers, action) in [

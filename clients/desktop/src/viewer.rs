@@ -2749,13 +2749,17 @@ impl Viewer {
 
     pub(super) fn restore_prior(&mut self) {
         self.latch_key();
-        let Some(saved) = self.prior_input.take().filter(|saved| {
-            self.scene.as_ref().is_some_and(|scene| {
-                !scene.closed && (self.link, scene.epoch) == saved.view && scene.board == saved.board
-            })
-        }) else {
+        if let Some(saved) = self.prior_input.take() {
+            self.restore_input(saved);
+        }
+    }
+
+    fn restore_input(&mut self, saved: SavedInput) {
+        if !self.scene.as_ref().is_some_and(|scene| {
+            !scene.closed && (self.link, scene.epoch) == saved.view && scene.board == saved.board
+        }) {
             return;
-        };
+        }
         match saved.owner {
             PriorInput::Terminal(id)
                 if self.selection.single() == Some(id.as_str())
@@ -2956,6 +2960,18 @@ impl Viewer {
             }
             return;
         }
+        if action == Some(Action::GoTo)
+            && self.keyboard.is_focused(window)
+            && matches!(typed_key(event), std::borrow::Cow::Borrowed(_))
+            && !self.tile_editing_shortcut(key, window)
+            && (held || self.open_go_to(window, cx))
+        {
+            if !held {
+                self.capture_navigation_key(event);
+            }
+            cx.stop_propagation();
+            return;
+        }
         if (!dialog_open || (self.editor.is_some() && !self.edits.busy() && dialogs.into_iter().filter(|open| *open).count() == 1))
             && self.board_tab_key(key, held, window, cx)
         {
@@ -3021,11 +3037,7 @@ impl Viewer {
                     return;
                 }
                 if self.step_walkthrough(heading, window, cx) {
-                    self.step_keys.capture(StepKeyId::new(event.native_key_code, &key.key));
-                    #[cfg(target_os = "linux")]
-                    if let Some(keys) = &mut self.keys {
-                        keys.capture_press();
-                    }
+                    self.capture_navigation_key(event);
                     cx.stop_propagation();
                     return;
                 }
@@ -3056,6 +3068,14 @@ impl Viewer {
         }
         if self.dialogs() != dialogs {
             self.latch_key();
+        }
+    }
+
+    fn capture_navigation_key(&mut self, event: &gpui::KeyDownEvent) {
+        self.step_keys.capture(StepKeyId::new(event.native_key_code, &event.keystroke.key));
+        #[cfg(target_os = "linux")]
+        if let Some(keys) = &mut self.keys {
+            keys.capture_press();
         }
     }
 
@@ -3294,8 +3314,26 @@ impl Viewer {
             return;
         }
         if self.find.is_some() {
-            let held = self.answering.held(&event.keystroke, held);
-            self.find_key(&typed, held, window, cx);
+            let go_to = self.find.as_ref().is_some_and(find::Find::is_go_to);
+            if go_to
+                && matches!(typed, std::borrow::Cow::Borrowed(_))
+                && self.app_shortcut(&event.keystroke) == Some(Action::GoTo)
+            {
+                cx.stop_propagation();
+                if !held {
+                    self.open_go_to(window, cx);
+                    self.capture_navigation_key(event);
+                }
+            } else {
+                let held = self.answering.held(&event.keystroke, held);
+                if self.find_key(&typed, held, window, cx)
+                    && go_to
+                    && !held
+                    && matches!(typed.key.as_str(), "enter" | "escape")
+                {
+                    self.capture_navigation_key(event);
+                }
+            }
             return;
         }
         if self.inspector.is_some() {

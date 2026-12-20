@@ -1795,7 +1795,7 @@ mod tests {
                 viewer.scene.as_mut().unwrap().opening = Some("opening".into());
                 viewer.selection.select("obj_term");
                 viewer.terminals.focus("obj_term".into());
-                for chord in ["ctrl-t", "ctrl-w", "ctrl-n", "ctrl-p", "ctrl-z", "ctrl-shift-z"] {
+                for chord in ["ctrl-t", "ctrl-w", "ctrl-n", "ctrl-z", "ctrl-shift-z"] {
                     let event = KeyDownEvent {
                         native_key_code: None,
                         keystroke: Keystroke::parse(chord).unwrap(),
