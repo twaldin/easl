@@ -29,7 +29,7 @@ Authored graph tiles show directed edges and labels, node status, and source bad
 
 Click a note's `[label](easl:object/…)` or `[label](easl:key/…)` link, or reach it with Tab and press Enter. It selects the target on the same open board. While a link has focus, Escape returns keyboard control to the canvas without clearing the selection. A target already visible with room around it leaves the view unchanged; otherwise the viewer centers it or zooms out to fit it. Refused links show a notice on the note.
 
-Over a socket or a relay such as `ssh`, the viewer subscribes to host events before reading a board's snapshot. It only refreshes the board you're viewing. A closed board keeps its last view with a stale label and updates when the host reopens it. If the connection drops, the last view stays visible while the viewer retries with increasing delays. Press `r` to retry immediately.
+Over a socket or a relay such as `ssh`, the viewer subscribes to host events before reading a board's snapshot. The active board shows the full scene. Other open tabs follow changes to their Needs-You counts. A closed board keeps its last view with a stale label and updates when the host reopens it. If the connection drops, the last view stays visible while the viewer retries with increasing delays. Press `r` to retry immediately.
 
 A malformed response or one over 32 MiB stops updates rather than displaying a partial board.
 
@@ -157,6 +157,10 @@ Open **Easl ▸ Settings…** to record, clear, or reset a binding. If two actio
 If another viewer saves first, restart this viewer before retrying your edit. If the shortcut file cannot be read, the viewer uses default bindings without replacing the file. Choose **Restore Defaults** to explicitly replace it.
 
 Live updates and retry keep your pan and zoom. Retry uses the host's current revision, even if the board file was restored from an older copy. When the host deletes or archives an object, the viewer removes it from the selection.
+
+**View ▸ Go to Next Needs-You** (Ctrl+J, or Cmd+J on macOS) visits blocked terminals, open asks, marked tiles, and unseen finished terminals, in that order. It continues through open tabs and wraps. The tab title counts items waiting for you. When the shortcut lands on an ask, press a number to pick an option and Enter to send it.
+
+Selecting a marked tile, typing in it, or keeping it in view at a readable zoom acknowledges the marker on the host. **View ▸ Clear Attention Markers** clears markers on the current board. It does not answer asks or change an agent's status. **Back** retraces a jump, including across tabs.
 
 ### Use a live terminal
 

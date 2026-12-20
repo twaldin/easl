@@ -306,6 +306,23 @@ fn navigate_back_cannot_be_recorded_or_loaded_as_another_action() {
     assert_eq!(fs::read(config.path()).unwrap(), bytes);
 }
 
+#[test]
+fn needs_you_and_clear_attention_keep_their_recorded_bindings() {
+    let config = Config::new();
+    let mut shortcuts = config.open();
+    let default = stroke("j", PRIMARY);
+    assert_eq!(shortcuts.lookup(&default), Some(Action::GoToNextNeedsYou));
+    assert!(shortcuts.display(Action::ClearAttention).is_none());
+    let next = stroke("k", PRIMARY);
+    let clear = stroke("u", PRIMARY);
+    assert!(record(&mut shortcuts, Action::GoToNextNeedsYou, &next));
+    assert!(record(&mut shortcuts, Action::ClearAttention, &clear));
+    let loaded = config.open();
+    assert_eq!(loaded.lookup(&default), None);
+    assert_eq!(loaded.lookup(&next), Some(Action::GoToNextNeedsYou));
+    assert_eq!(loaded.lookup(&clear), Some(Action::ClearAttention));
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn rebinding_write_prompt_persists_and_leaves_typing_tile_keys_alone() {

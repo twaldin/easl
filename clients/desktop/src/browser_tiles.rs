@@ -929,6 +929,7 @@ impl Viewer {
         };
         cx.stop_propagation();
         self.browser_page_key(ticket, event, held, cx);
+        self.acknowledge_selection(false, cx);
         true
     }
 

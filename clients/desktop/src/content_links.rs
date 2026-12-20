@@ -639,9 +639,14 @@ pub(super) fn existing_code(scene: &easl_desktop::Scene, path: &str) -> Option<(
         if object.kind != Kind::Code || !object.live_code_source || object.archived() {
             return None;
         }
+        // The host refuses these saved spellings before it cleans the path.
+        let saved_path = object.own_title()?;
+        if saved_path.starts_with('~') || saved_path.contains(['\0', '\r', '\n']) {
+            return None;
+        }
         let root = object.file_root.as_deref().filter(|root| !root.is_empty())
             .map_or(Cow::Borrowed(scene.root.as_str()), |root| resolved(root, &scene.root));
-        let file = resolved(object.title(), &root);
+        let file = resolved(saved_path, &root);
         if file != path && normalized(&file) != *wanted.get_or_insert_with(|| normalized(path)) {
             return None;
         }
@@ -766,6 +771,7 @@ impl Viewer {
         if let Some((id, frame)) = existing {
             self.release_composer();
             self.show_link_target(&id, frame, window);
+            self.acknowledge_selection(false, cx);
             self.code.jump(&id, line);
             self.keyboard.focus(window, cx);
         } else if !self.edits.busy() {
@@ -790,15 +796,18 @@ impl Viewer {
 }
 
 #[cfg(test)]
-pub(super) const CODE_LINK_CASES: &[(&str, &[(&str, &str, usize)])] = {
-    const A: (&str, &str, usize) = ("a.rs:1", "a.rs", 1);
-    const B: (&str, &str, usize) = ("b.rs:2", "b.rs", 2);
-    const PAIR: &[(&str, &str, usize)] = &[A, B];
-    const LIB: &[(&str, &str, usize)] = &[("src/lib.rs:7", "src/lib.rs", 7)];
-    const ONEIL: &[(&str, &str, usize)] = &[("src/O'Neil.rs:7", "src/O'Neil.rs", 7)];
-    const MAIN: (&str, &str, usize) = ("src/main.rs:7", "src/main.rs", 7);
-    const REPORT: (&str, &str, usize) = ("src/report,2024.rs:7", "src/report,2024.rs", 7);
-    const RANGE: (&str, &str, usize) = ("src/Lib.hs:8:3-5", "src/Lib.hs", 8);
+type CodeLink = (&'static str, &'static str, usize);
+
+#[cfg(test)]
+pub(super) const CODE_LINK_CASES: &[(&str, &[CodeLink])] = {
+    const A: CodeLink = ("a.rs:1", "a.rs", 1);
+    const B: CodeLink = ("b.rs:2", "b.rs", 2);
+    const PAIR: &[CodeLink] = &[A, B];
+    const LIB: &[CodeLink] = &[("src/lib.rs:7", "src/lib.rs", 7)];
+    const ONEIL: &[CodeLink] = &[("src/O'Neil.rs:7", "src/O'Neil.rs", 7)];
+    const MAIN: CodeLink = ("src/main.rs:7", "src/main.rs", 7);
+    const REPORT: CodeLink = ("src/report,2024.rs:7", "src/report,2024.rs", 7);
+    const RANGE: CodeLink = ("src/Lib.hs:8:3-5", "src/Lib.hs", 8);
     &[
         ("src/foo(bar).rs:7", &[("src/foo(bar).rs:7", "src/foo(bar).rs", 7)]),
         ("foo(src/bar.rs:7)", &[("src/bar.rs:7", "src/bar.rs", 7)]),
@@ -1056,5 +1065,26 @@ mod tests {
         assert_eq!(normalized("/../repo/src/main.rs"), normalized("/repo/src/main.rs"));
         assert_ne!(normalized(r"/repo/src\main.rs"), normalized("/repo/src/main.rs"));
         assert_eq!(resolved(r"D:\repo\lib.rs", "/other"), r"/other/D:\repo\lib.rs");
+    }
+
+    #[test]
+    fn code_reuse_checks_the_saved_spelling_before_normalizing() {
+        let scene = |path: &str| {
+            let snapshot = serde_json::json!({
+                "board": "brd_code", "root": "/repo", "revision": 1,
+                "objects": [{
+                    "id": "obj_code", "type": "code", "rev": 1, "z": 1,
+                    "frame": {"x": 0, "y": 0, "w": 440, "h": 280},
+                    "props": {"path": path},
+                }],
+            });
+            easl_desktop::Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap())
+        };
+        let wanted = "/repo/justfile";
+        for path in ["~/../justfile", "bad\0/../justfile", "bad\r/../justfile", "bad\n/../justfile"] {
+            assert_eq!(existing_code(&scene(path), wanted), None, "{path:?}");
+        }
+        let reused = existing_code(&scene("./~/../justfile"), wanted).map(|(id, _)| id);
+        assert_eq!(reused.as_deref(), Some("obj_code"));
     }
 }

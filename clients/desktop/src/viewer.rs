@@ -15,6 +15,8 @@ use crate::{Launch, Source};
 use x11rb::errors::ConnectionError;
 #[path = "app_menu.rs"]
 mod app_menu;
+#[path = "attention.rs"]
+mod attention;
 #[path = "browser_chrome.rs"]
 mod browser_chrome;
 #[path = "shortcuts_config.rs"]
@@ -177,6 +179,7 @@ pub(crate) struct Viewer {
     camera: Camera,
     board_tabs: board_tabs::BoardTabs,
     navigation: nav_history::History,
+    attention: attention::Attention,
     walk: walkthrough::Walk,
     link_notice: Option<(String, &'static str)>,
     selection: Selection,
@@ -397,6 +400,7 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
             camera: Camera::default(),
             board_tabs: board_tabs::BoardTabs::new(!launch.no_recent && !matches!(launch.source, Source::Reply(_))),
             navigation: nav_history::History::default(),
+            attention: attention::Attention::default(),
             walk: walkthrough::Walk::default(),
             link_notice: None,
             selection: Selection::default(),
@@ -1897,6 +1901,7 @@ impl Viewer {
                             .and_then(|id| Some((id, viewer.context_frame(id)?)))
                         {
                             viewer.show_link_target(id, frame, window);
+                            viewer.acknowledge_selection(false, cx);
                             cx.notify();
                         }
                     }),
@@ -2258,6 +2263,12 @@ impl Viewer {
                                 return;
                             }
                         };
+                        viewer.sync_attention_tabs(window, cx);
+                        match viewer.availability {
+                            Availability::Live => viewer.finish_attention_landing(window, cx),
+                            Availability::Connecting | Availability::Switching => {}
+                            _ => { viewer.attention.pending = None; }
+                        }
                         viewer.resume_prompts(cx);
                         viewer.sync_previews(window);
                         viewer.sync_browser_streams(window, cx);
@@ -2399,6 +2410,8 @@ impl Viewer {
         if self.scene.is_none() {
             self.arrive_board(&scene, viewport);
         }
+        self.board_tabs.install_attention(&scene);
+        self.attention.install(&scene, self.scene.as_ref());
         self.selection.install(&scene);
         // An answer outlives its ask only until the snapshot that shows the ask gone.
         self.answering
@@ -2453,6 +2466,7 @@ impl Viewer {
             self.tool = Tool::Select;
         }
         if !open {
+            self.attention.focus_ask = None;
             // A drawer that opens again must not find the keyboard typing into a note.
             self.answering.release();
         }
@@ -2523,6 +2537,7 @@ impl Viewer {
         match target {
             Ok((id, frame)) => {
                 self.show_link_target(&id, frame, window);
+                self.acknowledge_selection(false, cx);
                 self.keyboard.focus(window, cx);
             }
             Err(message) => self.link_notice = Some((source.to_owned(), message)),
@@ -2533,10 +2548,23 @@ impl Viewer {
     fn navigate(&mut self, step: nav_history::Step, window: &mut Window, cx: &mut Context<Self>) {
         if self.navigation_takes_text()
             || self.drag.is_some()
+            || window.has_active_prompt()
             || !self.availability.records_navigation()
         {
             return;
         }
+        if let Some(board) = self.navigation.destination_board(step).cloned()
+            && self.board_tabs.active_key() != Some(&board)
+        {
+            self.land_on_tab(board, attention::Landing::History(step), window, cx);
+            return;
+        }
+        self.finish_navigation(step, window, cx);
+    }
+
+    fn finish_navigation(&mut self, step: nav_history::Step, window: &mut Window, cx: &mut Context<Self>) {
+        let attention = self.navigation.is_attention(step);
+        let typing = self.navigation.restores_typing(step);
         let anchor = center(self.viewport(window));
         let Some(scene) = &self.scene else { return };
         if !self
@@ -2547,6 +2575,13 @@ impl Viewer {
         }
         self.clear_walk();
         self.leave_tile(window, cx);
+        if attention {
+            self.set_drawer(false);
+            if typing {
+                self.focus_attention_selection();
+            }
+        }
+        self.acknowledge_selection(typing, cx);
         self.link_notice = None;
         cx.notify();
     }
@@ -2630,6 +2665,7 @@ impl Viewer {
         }
         self.link_notice = None;
         cx.notify();
+        self.acknowledge_selection(self.terminals.typing().is_some(), cx);
         true
     }
 
@@ -2951,6 +2987,9 @@ impl Viewer {
             self.browser_dialog_key(&typed_key(event), held, window, cx);
             return;
         }
+        if !held {
+            self.attention.focus_terminal = None;
+        }
         let dialogs = self.dialogs();
         let key = &event.keystroke;
         let dialog_open = dialogs.into_iter().any(|open| open);
@@ -2988,6 +3027,28 @@ impl Viewer {
             && self.open_go_to(window, cx)
         {
             self.capture_navigation_key(event);
+            cx.stop_propagation();
+            return;
+        }
+        let attention_action = match action {
+            Some(Action::GoToNextNeedsYou | Action::ClearAttention) => true,
+            Some(Action::NavigateBack) => self.navigation.is_attention(nav_history::Step::Back)
+                && self.browser_typing(window).is_none(),
+            Some(Action::NavigateForward) => self.navigation.is_attention(nav_history::Step::Forward)
+                && self.browser_typing(window).is_none(),
+            _ => false,
+        };
+        if attention_action
+            && !self.navigation_takes_text()
+            && !window.has_active_prompt()
+            && self.keyboard.is_focused(window)
+            && matches!(typed_key(event), std::borrow::Cow::Borrowed(_))
+            && !self.tile_editing_shortcut(key, window)
+        {
+            if !held {
+                self.app_action(action.unwrap(), window, cx);
+                self.capture_navigation_key(event);
+            }
             cx.stop_propagation();
             return;
         }
@@ -3359,6 +3420,16 @@ impl Viewer {
         }
         // X11 reports a key held down as presses of its own, which the answers' latch tells apart.
         let repeats = held || self.answering.repeats(&event.keystroke);
+        if !repeats && matches!(self.answering.keys(), Keys::Browse)
+            && self.attention.focus_ask.as_deref().is_some_and(|id| {
+                self.drawer_cursor.as_deref() == Some(id) && self.selection.single() == Some(id)
+            })
+            && shortcut(&typed).is_some_and(|key| matches!(key.as_bytes(), [b'1'..=b'9']))
+            && self.drawer_cursor.as_deref().and_then(|id| Self::open_ask(&self.scene, id))
+                .is_some_and(|ask| !ask.options.is_empty())
+        {
+            self.begin_answer();
+        }
         let asks = self.scene.as_ref().map_or(&[][..], |scene| &scene.asks);
         match self.answering.key(asks, &typed, held) {
             Act::Pass => {}
@@ -3547,6 +3618,8 @@ impl Viewer {
     }
 
     fn leave_tile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.attention.focus_terminal = None;
+        self.attention.focus_ask = None;
         self.code_input = CodeInput::default();
         self.release_composer();
         self.answering.release();
@@ -3659,7 +3732,10 @@ impl Viewer {
             self.find = None;
         }
         self.code_input = CodeInput::default();
-        self.navigation = nav_history::History::default();
+        if self.attention.pending.is_none() {
+            self.navigation = nav_history::History::default();
+        }
+        self.attention.reset();
         self.clear_walk();
         self.link_notice = None;
         if reconnecting {
@@ -3837,16 +3913,19 @@ impl Viewer {
     }
 
     fn press_board(&mut self, event: &MouseDownEvent, position: [f64; 2], window: &mut Window, cx: &mut Context<Self>) {
+        self.attention.focus_terminal = None;
         if !self.space_down && self.tool == Tool::Select {
             self.clear_walk();
         }
         if self.code_press(event, window, cx) {
+            self.acknowledge_selection(false, cx);
             return;
         }
         // A Move press does not go through the content handlers, including their blur paths.
         if self.tool != Tool::Move {
             if self.browser_press(event) {
                 self.terminals.blur();
+                self.acknowledge_selection(false, cx);
                 cx.notify();
                 return;
             }
@@ -3865,6 +3944,9 @@ impl Viewer {
         }
         if !pan {
             cx.notify();
+            if self.tool == Tool::Select {
+                self.acknowledge_selection(false, cx);
+            }
         }
     }
 
@@ -3947,6 +4029,7 @@ impl Viewer {
                             marquee_hits(area, object, camera.screen_frame(frame), camera)
                                 .then_some(object.id.as_str())
                         }));
+                    self.acknowledge_selection(false, cx);
                 } else {
                     self.selection.clear();
                 }
@@ -4147,6 +4230,7 @@ impl Viewer {
                 .is_some_and(|layout| viewport.intersects(layout.rows))
         });
         let mut children: Vec<AnyElement> = Vec::with_capacity(candidates.len() + ink.len());
+        let has_attention = !self.board_tabs.active_attention().is_empty();
         for item in paint_order(candidates, ink) {
             let object = match item {
                 Paint::Ink(tiles) => {
@@ -4272,6 +4356,13 @@ impl Viewer {
                     .children(notice)
             };
             children.push(tile.into_any_element());
+            if has_attention
+                && let Some(reason) = attention::reason(board, object)
+                && (!matches!(reason, attention::Reason::Blocked | attention::Reason::Done) || !titled(frame, zoom))
+            {
+                children.push(attention::dot(reason).absolute()
+                    .left(pixels(frame.x + 3.)).top(pixels(frame.y - 4.)).into_any_element());
+            }
         }
         let browser_dialog = self.browsers.visible(&board.board, &browsers, window, cx);
         for (object, tier) in previews.into_iter().rev() {
@@ -4540,6 +4631,8 @@ impl Render for Viewer {
         self.save_board_viewport();
         let scale = window.scale_factor();
         self.sync_terminals(viewport, window, cx);
+        self.finish_attention_focus(window);
+        self.refresh_attention_dwell(viewport, window, cx);
         self.sync_previews(window);
         self.sync_browser_streams(window, cx);
         let ink = match &self.scene {
@@ -4677,6 +4770,7 @@ impl Render for Viewer {
                     && !viewer.dialogs().into_iter().any(|open| open)
                     && !viewer.drag.as_ref().is_some_and(Drag::canvas)
                 {
+                    viewer.attention.focus_terminal = None;
                     viewer.zoom_by(1. + f64::from(event.delta), anchor, cx);
                 }
             }))
@@ -4688,6 +4782,7 @@ impl Render for Viewer {
                     {
                         return;
                     }
+                    viewer.attention.focus_terminal = None;
                     let viewport = viewer.viewport(window);
                     let zooming = event.modifiers.secondary(cx);
                     if viewer.content_scroll(event, zooming, viewport, cx) {
@@ -6312,6 +6407,7 @@ mod tests {
             merged: vec![],
             terminal_home: None,
             composer_receipts: Vec::new(),
+            attention: Vec::new(),
             objects: vec![],
         }));
         let key = gpui::Keystroke::parse("r").unwrap();
@@ -6382,6 +6478,7 @@ mod tests {
             merged: vec![],
             terminal_home: None,
             composer_receipts: Vec::new(),
+            attention: Vec::new(),
             objects: vec![],
         });
         for (state, text) in [

@@ -1126,6 +1126,7 @@ impl Viewer {
         self.clear_walk();
         self.link_notice = None;
         self.find = None;
+        self.acknowledge_selection(go_to && self.terminals.typing().is_some(), cx);
     }
 
     fn go_to_code_scene(&self) -> Option<&Scene> {
@@ -1174,6 +1175,7 @@ impl Viewer {
             self.find = None;
             self.terminals.cancel_scroll_for_go_to(&self.browsers);
             self.show_link_target(&id, frame, window);
+            self.acknowledge_selection(false, cx);
             self.code.refresh_at(&id, line);
             return;
         }

@@ -2,7 +2,7 @@
 
 use easl_desktop::{
     Answer, Answered, Answers, BoardTarget, BoardUpdate, Follower, Host, Link, NoteText, OpenBoard,
-    Scene, TransportError, answer_channel, follow_board,
+    Scene, Seen, TransportError, answer_channel, follow_board,
 };
 use serde_json::{Value, json};
 use smol::{
@@ -88,6 +88,7 @@ impl Peer {
         assert_eq!(
             events,
             [
+                "attention.changed",
                 "board.closed",
                 "board.opened",
                 #[cfg(feature = "viewer")]
@@ -330,6 +331,53 @@ fn refreshes_once_for_changes_before_the_initial_snapshot_reply() {
         assert_eq!(scene.revision, 31);
         assert_eq!(scene.terminal_home.as_deref(), Some("/daemon/home"));
         peer.expect_quiet().await;
+        drop(updates);
+        worker.await.unwrap();
+    });
+}
+
+const FIRST_RAISE: &str = "2026-10-17T00:00:00.000000001Z";
+const SECOND_RAISE: &str = "2026-10-17T00:00:00.000000002Z";
+
+async fn attention_snapshot(peer: &mut Peer, stamp: Option<&str>) {
+    let mut result = json!({
+        "board": BOARD, "root": "/fixture", "revision": 5,
+        "objects": [{"id": "obj_marked", "type": "note", "rev": 7, "z": 1,
+                     "frame": {"x": 0, "y": 0, "w": 460, "h": 244},
+                     "props": {"markdown": "Read me"}}]
+    });
+    if let Some(stamp) = stamp {
+        result["attention"] = json!([
+            {"id": "obj_marked", "raisedAt": stamp, "message": "Read this", "raisedBy": "obj_agent"},
+            {"id": "obj_bad_marker", "raisedAt": 0}
+        ]);
+    }
+    peer.send(json!({"id": GET_ID, "ok": true, "result": result}))
+        .await;
+}
+
+#[test]
+fn attention_events_refresh_an_in_flight_snapshot_at_the_same_revision() {
+    with_peer(|mut peer, updates, worker| async move {
+        peer.subscribe().await;
+        peer.expect_get().await;
+        peer.event("attention.changed", BOARD).await;
+        attention_snapshot(&mut peer, None).await;
+        assert!(next_scene(&updates).await.attention().is_empty());
+
+        peer.expect_get().await;
+        attention_snapshot(&mut peer, Some(FIRST_RAISE)).await;
+        let scene = next_scene(&updates).await;
+        let marker = scene.marker("obj_marked").unwrap();
+        assert_eq!(marker.raised_at, FIRST_RAISE);
+        assert_eq!(marker.message.as_deref(), Some("Read this"));
+        assert_eq!(marker.raised_by.as_deref(), Some("obj_agent"));
+        assert!(scene.marker("obj_bad_marker").is_none());
+
+        peer.event("attention.changed", BOARD).await;
+        peer.expect_get().await;
+        attention_snapshot(&mut peer, None).await;
+        assert!(next_scene(&updates).await.attention().is_empty());
         drop(updates);
         worker.await.unwrap();
     });
@@ -2237,6 +2285,151 @@ fn code_validation_uses_the_current_opening_and_discards_a_late_verdict() {
         assert!(matches!(updates.recv().await.unwrap(), BoardUpdate::Closed));
         peer.send(json!({"id": id, "ok": true, "result": {"path": "/fixture/justfile"}})).await;
         assert!(matches!(held.await, Err(TransportError::Unsent)));
+        drop(updates);
+        worker.await;
+    });
+}
+
+#[test]
+fn seen_uses_the_exact_marker_and_keeps_the_hosts_answer_after_refusal() {
+    let (_dir, path, listener) = listen();
+    within_deadline(async {
+        let mut follower = Follower::new(Link::Socket(path));
+        let (mut peer, updates, host, _answers, worker) = connect(
+            &mut follower,
+            &listener,
+            BoardTarget::Listed(open_board(BOARD, "Live", None)),
+        )
+        .await;
+        peer.subscribe_host().await;
+        peer.expect_get().await;
+        attention_snapshot(&mut peer, Some(FIRST_RAISE)).await;
+        let mut scene = next_scene(&updates).await;
+
+        for (stamp, result, current) in [
+            (
+                FIRST_RAISE,
+                json!({"ok": true, "result": {"cleared": false, "seen": false}}),
+                Some(SECOND_RAISE),
+            ),
+            (
+                SECOND_RAISE,
+                json!({"ok": false, "error": {"code": "too_large", "message": "refused"}}),
+                Some(SECOND_RAISE),
+            ),
+            (
+                SECOND_RAISE,
+                json!({"ok": true, "result": {"cleared": true, "seen": false}}),
+                None,
+            ),
+        ] {
+            let marker = scene.marker("obj_marked").unwrap().raised_at.clone();
+            let epoch = scene.epoch;
+            let submitting = host.clone();
+            let outcome = smol::spawn(async move {
+                submitting
+                    .seen(epoch, vec![Seen { id: "obj_marked".into(), rev: None, marker: Some(marker) }])
+                    .await
+            });
+            let mut reply = result;
+            reply["id"] = peer.expect_lifecycle("view.seen", json!({
+                "id": "obj_marked", "marker": {"id": "obj_marked", "raisedAt": stamp}
+            })).await;
+            let refused = reply["ok"] == false;
+            peer.send(reply).await;
+            if refused {
+                assert!(matches!(outcome.await, Err(TransportError::Server { code, .. }) if code == "too_large"));
+            } else {
+                outcome.await.unwrap();
+            }
+            peer.expect_get().await;
+            attention_snapshot(&mut peer, current).await;
+            scene = next_scene(&updates).await;
+            assert_eq!(
+                scene.marker("obj_marked").map(|marker| marker.raised_at.as_str()),
+                current,
+            );
+        }
+
+        drop(updates);
+        worker.await;
+    });
+}
+
+async fn terminal_snapshot(peer: &mut Peer, board: &str, rev: u64, opening: &str) {
+    peer.send(json!({"id": GET_ID, "ok": true, "result": {
+        "board": board, "root": "/fixture", "revision": rev, "opening": opening,
+        "objects": [
+            {"id": "obj_agent", "type": "terminal", "rev": rev, "z": 1,
+             "frame": {"x": 0, "y": 0, "w": 460, "h": 244},
+             "props": {"lifecycle": {"state": "done"}}},
+            {"id": "obj_already_seen", "type": "terminal", "rev": rev, "z": 2,
+             "frame": {"x": 500, "y": 0, "w": 460, "h": 244},
+             "props": {"lifecycle": {"state": "done", "seen": true}}}
+        ]
+    }})).await;
+}
+
+#[test]
+fn seen_does_not_send_the_rest_of_a_batch_to_a_reopened_or_switched_board() {
+    let (_dir, path, listener) = listen();
+    within_deadline(async {
+        let mut follower = Follower::new(Link::Socket(path));
+        let (mut peer, updates, host, _answers, worker) =
+            connect(&mut follower, &listener, BoardTarget::Explicit(BOARD.into())).await;
+        peer.subscribe_host().await;
+        peer.expect_get().await;
+        terminal_snapshot(&mut peer, BOARD, 7, "first").await;
+        let scene = next_scene(&updates).await;
+        let terminal = scene.terminal("obj_agent").unwrap();
+        assert!(terminal.terminal_needs_seen());
+        assert!(!scene.terminal("obj_already_seen").unwrap().terminal_needs_seen());
+        let rev = terminal.rev;
+        let seen = || Seen { id: "obj_agent".into(), rev: Some(rev), marker: None };
+        let entries = vec![seen(), seen()];
+        let submitting = host.clone();
+        let epoch = scene.epoch;
+        let outcome = smol::spawn(async move { submitting.seen(epoch, entries).await });
+        let id = peer.expect_lifecycle("view.seen", json!({"id": "obj_agent", "rev": 7})).await;
+
+        peer.event("board.closed", BOARD).await;
+        assert!(matches!(updates.recv().await.unwrap(), BoardUpdate::Closed));
+        peer.event("board.opened", BOARD).await;
+        peer.send(json!({"id": id, "ok": true, "result": {"cleared": false, "seen": true}})).await;
+        peer.expect_get().await;
+        terminal_snapshot(&mut peer, BOARD, 7, "second").await;
+        let reopened = next_scene(&updates).await;
+        assert!(matches!(outcome.await, Err(TransportError::Unsent)));
+        assert!(reopened.terminal("obj_agent").unwrap().terminal_needs_seen());
+        assert!(matches!(host.seen(epoch, vec![seen()]).await, Err(TransportError::Unsent)));
+
+        let _answers = host.switch(open_board(OTHER, "Other", None)).unwrap();
+        assert!(matches!(updates.recv().await.unwrap(), BoardUpdate::Selected(Some(board))
+            if board.id == OTHER));
+        peer.expect_get_of(OTHER).await;
+        terminal_snapshot(&mut peer, OTHER, 7, "other").await;
+        let switched = next_scene(&updates).await;
+        assert!(matches!(host.seen(reopened.epoch, vec![seen()]).await, Err(TransportError::Unsent)));
+        assert!(switched.terminal("obj_agent").unwrap().terminal_needs_seen());
+
+        let epoch = switched.epoch;
+        let entry = seen();
+        let outcome = smol::spawn(async move { host.seen(epoch, vec![entry]).await });
+        let id = peer.expect_lifecycle("view.seen", json!({"id": "obj_agent", "rev": 7})).await;
+        peer.send(json!({"id": id, "ok": true, "result": {
+            "cleared": false, "seen": true,
+            "object": {"id": "obj_agent", "type": "terminal", "rev": 8, "z": 1,
+                       "frame": {"x": 0, "y": 0, "w": 460, "h": 244},
+                       "props": {"lifecycle": {"state": "idle", "seen": true}}}
+        }})).await;
+        outcome.await.unwrap();
+        peer.expect_get_of(OTHER).await;
+        terminal_snapshot(&mut peer, OTHER, 9, "other").await;
+        let authoritative = next_scene(&updates).await;
+        let terminal = authoritative.terminal("obj_agent").unwrap();
+        assert_eq!(terminal.rev, 9);
+        assert!(terminal.terminal_needs_seen());
+
         drop(updates);
         worker.await;
     });

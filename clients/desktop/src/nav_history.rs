@@ -1,4 +1,5 @@
 use super::Selection;
+use super::board_tabs::BoardKey;
 use easl_desktop::{BoardObject, Camera, Frame, Scene};
 use std::{borrow::Cow, collections::VecDeque};
 
@@ -82,11 +83,23 @@ pub(super) enum Step {
     Forward,
 }
 
+pub(super) struct Origin {
+    pub(super) camera: Camera,
+    pub(super) selection: Selection,
+    pub(super) typing: bool,
+}
+
+struct AttentionJump {
+    boards: Option<(BoardKey, BoardKey)>,
+    before_typing: bool,
+}
+
 struct Jump {
     before: Camera,
     selected: Selection,
     after: Camera,
     target: String,
+    attention: Option<Box<AttentionJump>>,
 }
 
 #[derive(Default)]
@@ -109,20 +122,68 @@ impl History {
                 || camera.zoom() != after.zoom()
                 || selection.single() != Some(target))
         {
-            self.jumps.truncate(self.cursor);
-            if self.jumps.len() == LIMIT {
-                self.jumps.pop_front();
-            }
-            self.jumps.push_back(Jump {
+            self.push(Jump {
                 before: *camera,
                 selected: std::mem::take(selection),
                 after,
                 target: target.to_owned(),
+                attention: None,
             });
-            self.cursor = self.jumps.len();
         }
         *camera = after;
         selection.select(target);
+    }
+
+    fn push(&mut self, jump: Jump) {
+        self.jumps.truncate(self.cursor);
+        if self.jumps.len() == LIMIT {
+            self.jumps.pop_front();
+        }
+        self.jumps.push_back(jump);
+        self.cursor = self.jumps.len();
+    }
+
+    pub(super) fn attention(
+        &mut self,
+        origin: Origin,
+        boards: Option<(BoardKey, BoardKey)>,
+        after: Camera,
+        target: &str,
+    ) {
+        if boards.is_none() && origin.camera.offset == after.offset
+            && origin.camera.zoom() == after.zoom() && origin.selection.single() == Some(target)
+        {
+            return;
+        }
+        self.push(Jump {
+            before: origin.camera,
+            selected: origin.selection,
+            after,
+            target: target.to_owned(),
+            attention: Some(Box::new(AttentionJump { boards, before_typing: origin.typing })),
+        });
+    }
+
+    fn next(&self, step: Step) -> Option<&Jump> {
+        self.jumps.get(match step {
+            Step::Back => self.cursor.checked_sub(1)?,
+            Step::Forward => self.cursor,
+        })
+    }
+
+    pub(super) fn destination_board(&self, step: Step) -> Option<&BoardKey> {
+        let (before, after) = self.next(step)?.attention.as_ref()?.boards.as_ref()?;
+        Some(match step { Step::Back => before, Step::Forward => after })
+    }
+
+    pub(super) fn restores_typing(&self, step: Step) -> bool {
+        self.next(step).and_then(|jump| jump.attention.as_ref()).is_some_and(|jump| {
+            matches!(step, Step::Forward) || jump.before_typing
+        })
+    }
+
+    pub(super) fn is_attention(&self, step: Step) -> bool {
+        self.next(step).is_some_and(|jump| jump.attention.is_some())
     }
 
     pub(super) fn can_step(&self, step: Step) -> bool {

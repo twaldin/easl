@@ -34,21 +34,49 @@ pub struct BoardSnapshot {
     #[serde(default)]
     pub merged: Vec<String>,
     pub objects: Vec<BoardObject>,
-    #[serde(
-        default,
-        rename = "composerReceipts",
-        deserialize_with = "composer_receipts"
-    )]
+    #[serde(default, deserialize_with = "attention_markers")]
+    pub attention: Vec<AttentionMarker>,
+    #[serde(default, rename = "composerReceipts", deserialize_with = "optional_vec")]
     pub composer_receipts: Vec<crate::transport::ComposerReceipt>,
 }
 
-fn composer_receipts<'de, D: Deserializer<'de>>(
+fn optional_vec<'de, D: Deserializer<'de>, T: DeserializeOwned>(
     deserializer: D,
-) -> Result<Vec<crate::transport::ComposerReceipt>, D::Error> {
+) -> Result<Vec<T>, D::Error> {
     let raw = Option::<&RawValue>::deserialize(deserializer)?;
     Ok(raw
         .and_then(|value| serde_json::from_str(value.get()).ok())
         .unwrap_or_default())
+}
+
+fn attention_markers<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<AttentionMarker>, D::Error> {
+    #[derive(Deserialize)]
+    struct Entry(#[serde(deserialize_with = "marker")] Option<AttentionMarker>);
+
+    fn marker<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<AttentionMarker>, D::Error> {
+        let raw = <&RawValue>::deserialize(deserializer)?;
+        Ok(parse::<AttentionMarker>(Some(raw))
+            .filter(|marker| !marker.id.is_empty() && !marker.raised_at.is_empty()))
+    }
+
+    Ok(optional_vec::<_, Entry>(deserializer)?
+        .into_iter()
+        .filter_map(|Entry(marker)| marker)
+        .collect())
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AttentionMarker {
+    pub id: String,
+    pub message: Option<String>,
+    pub raised_by: Option<String>,
+    /// The host's exact stamp, echoed when acknowledging this raise.
+    pub raised_at: String,
 }
 
 impl BoardSnapshot {
@@ -103,6 +131,7 @@ pub struct BoardObject {
     terminal_cwd: Option<String>,
     #[cfg(feature = "viewer")]
     terminal_lifecycle: Option<String>,
+    terminal_needs_seen: bool,
     /// What a tile shows under its header, cut to `BODY_LINES` lines of `BODY_COLUMNS` characters.
     /// `full_text` has all of it.
     body: Option<Box<Body>>,
@@ -157,6 +186,10 @@ impl BoardObject {
     #[cfg(feature = "viewer")]
     pub fn terminal_lifecycle(&self) -> Option<&str> {
         self.terminal_lifecycle.as_deref()
+    }
+
+    pub fn terminal_needs_seen(&self) -> bool {
+        self.terminal_needs_seen
     }
 
     pub fn title(&self) -> &str {
@@ -393,14 +426,22 @@ impl<'de> Deserialize<'de> for BoardObject {
         let live_code_source = code_source.is_some()
             && text(props.git_ref).is_none_or(|value| value.is_empty())
             && text(props.pinned_commit).is_none_or(|value| value.is_empty());
+        #[derive(Deserialize)]
+        struct Lifecycle<'a> {
+            #[serde(borrow)]
+            state: std::borrow::Cow<'a, str>,
+            #[serde(borrow)]
+            seen: Option<&'a RawValue>,
+        }
+        let lifecycle = props
+            .lifecycle
+            .filter(|_| kind == Kind::Terminal)
+            .and_then(|raw| serde_json::from_str::<Lifecycle<'_>>(raw.get()).ok());
+        let terminal_needs_seen = lifecycle.as_ref().is_some_and(|lifecycle| {
+            lifecycle.state == "done" && parse::<bool>(lifecycle.seen) != Some(true)
+        });
         #[cfg(feature = "viewer")]
-        let (terminal_cwd, terminal_lifecycle) = if kind == Kind::Terminal {
-            #[derive(Deserialize)]
-            struct Lifecycle { state: String }
-            (text(props.cwd), parse::<Lifecycle>(props.lifecycle).map(|value| value.state))
-        } else {
-            (None, None)
-        };
+        let terminal_cwd = (kind == Kind::Terminal).then(|| text(props.cwd)).flatten();
         #[cfg(feature = "viewer")]
         let image_path = (kind == Kind::Image).then(|| text(props.path)).flatten();
         #[cfg(feature = "viewer")]
@@ -459,7 +500,8 @@ impl<'de> Deserialize<'de> for BoardObject {
             #[cfg(feature = "viewer")]
             terminal_cwd,
             #[cfg(feature = "viewer")]
-            terminal_lifecycle,
+            terminal_lifecycle: lifecycle.map(|lifecycle| lifecycle.state.into_owned()),
+            terminal_needs_seen,
             arrow,
             shape,
             rows,
@@ -529,7 +571,6 @@ struct Props<'a> {
     expires_at: Option<&'a RawValue>,
     #[serde(borrow)]
     cwd: Option<&'a RawValue>,
-    #[cfg(feature = "viewer")]
     #[serde(borrow)]
     lifecycle: Option<&'a RawValue>,
     #[serde(default, borrow, deserialize_with = "terminal_host_present")]
@@ -2845,6 +2886,7 @@ struct SceneIndex {
     /// Positions in `objects`, in draw order.
     drawn_terminals: Box<[usize]>,
     context_targets: HashMap<String, ContextTarget>,
+    attention: Vec<AttentionMarker>,
 }
 
 #[derive(Debug)]
@@ -2983,6 +3025,16 @@ impl Scene {
         self.on_board().find(|object| object.id == id)
     }
 
+    pub fn attention(&self) -> &[AttentionMarker] {
+        self.index.as_deref().map_or(&[], |index| &index.attention)
+    }
+
+    pub fn marker(&self, id: &str) -> Option<&AttentionMarker> {
+        let markers = self.attention();
+        let index = markers.binary_search_by(|marker| marker.id.as_str().cmp(id)).ok()?;
+        Some(&markers[index])
+    }
+
     /// The first terminal named `id`, whether the scene draws it or not.
     pub fn terminal(&self, id: &str) -> Option<&BoardObject> {
         let &index = self.index.as_ref()?.terminal_indices.get(id)?;
@@ -3043,6 +3095,7 @@ impl Scene {
             terminal_home,
             merged,
             mut objects,
+            mut attention,
             composer_receipts: _,
         } = snapshot;
         // The asks take what Needs you shows from the open questions, which keep only what they
@@ -3142,6 +3195,8 @@ impl Scene {
             }
         }
         drawn_terminals.reverse();
+        attention.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        attention.dedup_by(|a, b| a.id == b.id);
         Self {
             board,
             root,
@@ -3154,11 +3209,12 @@ impl Scene {
             objects,
             undrawn,
             asks,
-            index: (!terminal_indices.is_empty() || !context_targets.is_empty()).then(|| {
+            index: (!terminal_indices.is_empty() || !context_targets.is_empty() || !attention.is_empty()).then(|| {
                 Box::new(SceneIndex {
                     terminal_indices,
                     drawn_terminals: drawn_terminals.into_boxed_slice(),
                     context_targets,
+                    attention,
                 })
             }),
         }

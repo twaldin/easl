@@ -17,6 +17,7 @@ const REQUEST_ID: &str = "easl-viewer-board";
 const ANSWER_ID: &str = "easl-viewer-answer";
 const EDIT_ID: &str = "easl-viewer-edit";
 const NOTE_ID: &str = "easl-viewer-note";
+const SEEN_ID: &str = "easl-viewer-seen";
 const MAX_REPLY_BYTES: usize = 32 * 1024 * 1024;
 const READ_LIMIT: u64 = MAX_REPLY_BYTES as u64 + 1;
 
@@ -96,6 +97,15 @@ pub struct Edit {
     pub viewer: String,
     pub step: u64,
     pub action: EditAction,
+}
+
+/// The revision of a done terminal or the exact attention raise the user saw, or both.
+#[derive(Debug)]
+pub struct Seen {
+    pub id: String,
+    pub rev: Option<u64>,
+    /// The marker's exact `raisedAt` stamp, if the user saw a raise.
+    pub marker: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -605,6 +615,35 @@ fn answer_request(answer: &Answer, scope: Option<(&str, &str)>) -> Result<Vec<u8
     .map_err(TransportError::Json)?;
     line.push(b'\n');
     Ok(line)
+}
+
+fn seen_request(seen: &Seen) -> Result<Vec<u8>, TransportError> {
+    #[derive(Serialize)]
+    struct Params<'a> {
+        id: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        rev: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        marker: Option<MarkerGuard<'a>>,
+    }
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct MarkerGuard<'a> {
+        id: &'a str,
+        raised_at: &'a str,
+    }
+    encode_rpc(
+        SEEN_ID,
+        "view.seen",
+        &Params {
+            id: &seen.id,
+            rev: seen.rev,
+            marker: seen.marker.as_deref().map(|raised_at| MarkerGuard {
+                id: &seen.id,
+                raised_at,
+            }),
+        },
+    )
 }
 
 fn decode_answered(reply: Reply<'_>, ask: &str) -> Result<Answered, TransportError> {

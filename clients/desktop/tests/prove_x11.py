@@ -7639,8 +7639,8 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
 
         def view_menu(image):
             rows = view_menu_rows(window, image)
-            require(len(rows) >= 5, "Forward is not visible above the four Step commands")
-            return dict(forward_row=rows[-5])
+            require(len(rows) >= 6, "Forward is not visible above the Step and Clear commands")
+            return dict(forward_row=rows[-6])
 
         shot("find-05f-scroll-short-menu-to-forward", view_menu)
         forward = receipt["frames"]["find-05f-scroll-short-menu-to-forward"]["forward_row"]
@@ -8059,13 +8059,15 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
         board_view("find-35-enter-jumps-on-600-objects", selected="centered")
         window.quit()
 
-        # The viewer only read, over the link it made and the one R made, and changed no board.
         sent = requests()
         methods = [request["method"] for request in sent]
+        subscriptions = [request["params"].get("board") for request in sent if request["method"] == "events.subscribe"]
         unexpected = {request["method"] for request in sent if request["method"] not in FIND_READS and not (
             request["method"] in {"changes.preview", "image.preview"} and request["params"]["board"] == perf_board)}
         require(not unexpected, f"the viewer sent more than reads: {sorted(unexpected)}")
-        require(methods.count("events.subscribe") == 2, f"the viewer subscribed {methods.count('events.subscribe')} times")
+        require(subscriptions.count(None) == 2, f"foreground subscriptions changed: {subscriptions}")
+        require({board for board in subscriptions if board is not None} == {find_board},
+                f"background attention did not follow the parked board alone: {subscriptions}")
         ship = object_on(endpoint, find_board, "obj_ship")["props"]
         require(ship["status"] == "open" and "answer" not in ship, f"the viewer changed the ask: {ship}")
         require(rpc(endpoint, "board.get", board=perf_board) == perf_snapshot, "the viewer changed the perf board")
@@ -15695,8 +15697,8 @@ def prove_walkthrough(box, viewer, easld, receipt, save):
 
         def menu_items(image):
             rows = view_menu_rows(window, image)
-            require(len(rows) >= 6, f"View is missing its history and Step rows: {rows}")
-            return dict(step_rows=dict(zip(("Left", "Right", "Up", "Down"), rows[-4:])))
+            require(len(rows) >= 7, f"View is missing its history and Step rows: {rows}")
+            return dict(step_rows=dict(zip(("Left", "Right", "Up", "Down"), rows[-5:-1])))
 
         until("walkthrough board load", proc,
               lambda: require("board.get loaded " in log.read_text(), "the board is still loading"))
@@ -16054,9 +16056,17 @@ def prove_go_to(box, viewer, easld, receipt, save, *, zmx):
         press("ctrl+Escape")
         detail["late_code"] = delayed_location
 
+        refused_path = "~/../justfile"
+        refused = rpc(endpoint, "object.create", board=board, type="code", overlap="allow",
+                      frame=dict(x=1400, y=800, w=600, h=380), props=dict(path=refused_path))["object"]
+        require(refused["props"]["path"] == refused_path and "range" not in refused["props"],
+                "ordinary Code create did not preserve the refused unranged path")
+        rpc(endpoint, "code.preview", board=board, id=refused["id"], error="refused")
         saved = rpc(endpoint, "object.create", board=board, type="code", overlap="allow",
                     frame=dict(x=2200, y=800, w=440, h=280), props=dict(path="./justfile"))["object"]
         require(saved["props"]["path"] == "./justfile", "ordinary Code create did not preserve its spelling")
+        require(refused["z"] < saved["z"] and refused["frame"]["w"] != saved["frame"]["w"],
+                "refused Code must come first and have a different selection outline")
         revision = rpc(endpoint, "board.get", board=board)["revision"]
         until("viewer loaded the ordinary Code tile", proc, lambda: require(
             f"board.get loaded board={board} revision={revision} " in log.read_text(), "not yet"))
@@ -16079,13 +16089,17 @@ def prove_go_to(box, viewer, easld, receipt, save, *, zmx):
                              lambda: exchange(start, "code.validate_location"))
             require(reply.get("ok") is True and reply["result"]["path"] == str(reuse_source),
                     f"reuse preflight did not normalize {query}: {reply}")
-            landed(f"reused-code-{label}-selected", reuse_w, reuse_h, original=reused)
+            landing = "host-refused-code-reuse-selected" if label == "plain" else f"reused-code-{label}-selected"
+            landed(landing, reuse_w, reuse_h, original=reused)
             require(code_ids() == existing and rpc(endpoint, "board.get", board=board)["revision"] == revision
                     and not any(kind == "request" and msg["method"] == "object.create"
                                 for _, kind, msg in wire.records()[start:]),
                     f"{query}: reusing {saved['id']} wrote to the board")
             detail["reused_code"][query] = saved["id"]
             if label == "plain":
+                detail["host_refused_code_reuse"] = dict(
+                    path=refused_path, refused_id=refused["id"], preview_error="refused",
+                    query=query, selected_id=saved["id"], frame=f"go-to-{landing}.png")
                 press("ctrl+bracketleft")
                 landed("back-from-ordinary-code-to-terminal", w, h, original=moved_terminal_rect)
         window.quit()

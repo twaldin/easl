@@ -119,7 +119,7 @@ impl VisibleScreen {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn contents(&self) -> String {
         let range = TextRange((0, 0)..(self.size().0 - 1, self.cols));
         range.copy(self).trim_end_matches('\n').to_owned()
