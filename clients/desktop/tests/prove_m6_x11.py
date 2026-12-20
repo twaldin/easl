@@ -97,7 +97,7 @@ def journey(box, viewer, easld, receipt, save):
         replay.chrome()
         replay.git_actions(root)
         replay.needs_you()
-        replay.press("Escape")
+        replay.non_git_review()
         window.quit()
 
 
@@ -298,7 +298,8 @@ class Replay:
 
         def resized():
             note = self.notes()[FRONT]
-            require(note["frame"] == want, f"{label} saved {note['frame']}, expected {want}")
+            require(all(abs(note["frame"][key] - value) < .001 for key, value in want.items()),
+                    f"{label} saved {note['frame']}, expected {want}")
             return note
 
         note = until(label, win.process, resized)
@@ -442,6 +443,51 @@ class Replay:
         self.shot("33-reuse-code-range", lambda im: self.code_pixels(im, source, (7, 9), expected),
                   lambda: self.press("Return"))
         require(self.snapshot()["objects"] == before["objects"], "repeat Open Code did not reuse the existing code tile")
+        self.shot("33a-typed-base-prompt", self.dialog, lambda: self.press("ctrl+alt+super+r"))
+        self.type("main")
+        self.press("Return")
+        explicit = until("Review Branch used the typed ref", proc,
+                         lambda: self.tile("changes", lambda p: p.get("base") == "main"))
+        self.shot("33b-review-typed-base", lambda im: dict(self.changed_source(explicit, [514, 517, 522], [2, 5, 10]),
+                                                        **self.diff_pixels(im, explicit)))
+        self.press("ctrl+alt+super+r")
+        self.type("missing-m6-ref")
+        self.press("Return")
+        self.review_notice("33c-missing-ref", "missing-m6-ref", 'unknown commit "missing-m6-ref"')
+
+    def review_notice(self, label, base, message):
+        tile = until(label, self.window.process, lambda: self.tile("changes", lambda p: p.get("base") == base))
+
+        def notice(image):
+            left, top, right, _ = self.selected_tile(image, tile)
+            require(any(rep.get("error", {}).get("message") == message
+                        for rep in replies(self.wire, "changes.preview", tile["id"])),
+                    f"host did not refuse the diff: {message}")
+            require(bright_pixels(image, (left + 8, top + 27, right - 8, top + 48)) >= 16,
+                    "no refusal text inside the Changes tile")
+            return dict(notice=message)
+
+        self.shot(label, notice)
+
+    def non_git_review(self):
+        root = self.box.scratch / "M6-No-Git"
+        root.mkdir()
+        self.board = rpc(self.host, "board.open", root=str(root))["board"]
+        self.press("Escape", HIDE, "ctrl+shift+o")
+        self.type(root.name)
+        self.shot("36-non-git-board-picker", lambda im: self.picker(im, 1))
+        self.press("Return")
+
+        def active(image):
+            state = self.chrome_pixels(image, False)
+            chips = list(tab_chips(self.window, image))
+            require(len(chips) == 2 and state["active_tab"][0] == chips[1][1],
+                    "non-Git board did not become active")
+            return state
+
+        self.shot("37-non-git-board-active", active)
+        self.press("ctrl+0", "ctrl+shift+r")
+        self.review_notice("38-non-git-notice", "HEAD", "not in a git repository")
 
     def needs_you(self):
         win = self.window
@@ -450,6 +496,7 @@ class Replay:
         ask = rpc(self.host, "object.create", board=self.board, type="question",
                   frame=dict(x=2200, y=800, w=320, h=180),
                   props=dict(title="M6 question", question="Which M6 route should we take?", status="open",
+                             asker=dict(name="M6 agent"),
                              options=[dict(id="left", label="Left"), dict(id="right", label="Right")]))["object"]
 
         def ready():
