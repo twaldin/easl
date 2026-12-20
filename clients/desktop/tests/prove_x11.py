@@ -6402,7 +6402,8 @@ def prove_perf(box, viewer, easld, manifest, save):
         require(fields(snapshot) == fields(dict(board=board, root=str(root), revision=REVISION, objects=cards)),
                 "easld did not load the perf fixture unchanged")
         layout = PerfBoard(snapshot["objects"])
-        command = (viewer, "--socket", endpoint, "--board", board)
+        # Each launch must fit, not restore the camera saved by the preceding run.
+        command = (viewer, "--socket", endpoint, "--board", board, "--no-recent")
         loaded = f"board.get loaded board={board} revision={REVISION} objects={len(cards)} elapsed_ms="
 
         def start(viewers, run):
