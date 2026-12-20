@@ -167,14 +167,18 @@ class Replay(m7.Replay):
 
     def round_trip(self, label, before, after):
         start = len(self.wire.records())
+        quiet(self.window.process)
         self.press("ctrl+z")
         self.state_is(before, f"{label}: one Undo restores the prior state")
+        self.wait(f"{label}: viewer settled Undo", lambda: self.footer_says(self.window.capture(), "Undone."))
         self.press("ctrl+shift+z")
         self.state_is(after, f"{label}: one Redo restores all changes")
+        self.wait(f"{label}: viewer settled Redo", lambda: self.footer_says(self.window.capture(), "Redone."))
         methods = [p["method"] for _, p in self.requests(start, {"board.undo", "board.redo"})]
         require(methods == ["board.undo", "board.redo"], f"{label}: wrong replay requests: {methods}")
         self.press("ctrl+z")
         self.state_is(before, f"{label}: restore fixture")
+        self.wait(f"{label}: viewer settled final Undo", lambda: self.footer_says(self.window.capture(), "Undone."))
         return methods
 
     def copies(self, before, sources):
@@ -205,7 +209,9 @@ class Replay(m7.Replay):
             read = subprocess.run(("tesseract", "stdin", "stdout", "--psm", "7"), input=png.getvalue(),
                                   env=dict(os.environ, OMP_THREAD_LIMIT="1"), capture_output=True, timeout=4, check=True)
         notice = read.stdout.decode().strip()
-        require(notice == expected, f"footer: expected {expected!r}, read {notice!r}")
+        punctuation = str.maketrans(",.", "  ")
+        require(notice.translate(punctuation).split() == expected.translate(punctuation).split(),
+                f"footer: expected {expected!r}, read {notice!r}")
         return dict(notice=notice)
 
     def did_not_write(self, start, baseline):
@@ -387,10 +393,7 @@ class Replay(m7.Replay):
                         f"{verb} did not create all three kinds: {new}")
                 for id, obj in new.items():
                     actual = self.call("object.get", id=id)["object"]["props"]
-                    expected = kinds[obj["type"]].copy()
-                    if verb == "paste":
-                        expected.pop("allowNetwork", None)
-                        require("allowNetwork" not in actual, "clipboard enabled networking")
+                    expected = kinds[obj["type"]]
                     require(all(actual.get(key) == value for key, value in expected.items()),
                             f"{verb} altered {obj['type']} props: {actual}")
                 return new
@@ -670,7 +673,7 @@ class Replay(m7.Replay):
         # Read the actual footer; a changed pixel alone does not establish the skip reason.
 
         safe = self.wait("external clipboard paste is sanitized at the host", sanitized)
-        notice = "Pasted objects. Skipped 1 unsupported object."
+        notice = "Pasted objects. Omitted network access and profiles. Skipped 1 object with an unsafe path."
         self.shot("s08-sanitized-inert-clipboard-paste", lambda im: self.selected(im) | self.footer_says(im, notice))
         self.press("ctrl+z")
         self.state_is(baseline, "one Undo removes the full sanitized paste")

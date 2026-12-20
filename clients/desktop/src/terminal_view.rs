@@ -4,9 +4,9 @@ use super::note_tiles::{Layout as NoteLayout, Scroll as NoteScroll};
 use crate::answering::{NOTE_BYTES, typed_key};
 use crate::clipboard;
 use crate::palette::{ACCENT, ERROR, INK, MUTED, SELECTED_TEXT, STALE, TILE};
-use crate::terminal::{self, CellPoint, MouseAction, Status, TerminalSession, TextRange, Unit, VisibleScreen};
-use crate::terminal_pty::{AttachFailure, TerminalHost};
-use easl_desktop::{BoardObject, EditAction, Frame, Kind, Link};
+use crate::terminal::{self, CellPoint, MENTION_PASTE_NOT_READY, MENTION_PASTE_TIMED_OUT, MouseAction, Status, TerminalSession, TextRange, Unit, VisibleScreen};
+use crate::terminal_pty::{Attach, AttachFailure, TerminalHost};
+use easl_desktop::{BoardObject, EditAction, Frame, Kind, Link, Scene};
 use gpui::prelude::*;
 use gpui::{
     Canvas, Context, Div, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
@@ -40,6 +40,7 @@ pub(super) struct Terminals {
     failed: HashMap<String, Failure>,
     retry_wake: Option<(Instant, Task<()>)>,
     retiring: Vec<(String, TerminalSession)>,
+    mention_attach: Option<MentionAttach>,
     typing: Option<(String, u64)>,
     // The high bit keeps terminal clipboard reads apart from the existing field sessions.
     serial: u64,
@@ -64,6 +65,28 @@ struct Attached {
     size: PtySize,
     picture: Option<(Arc<VisibleScreen>, Arc<Picture>)>,
     selection: Option<TextRange>,
+}
+
+struct MentionAttach {
+    id: String,
+    board: String,
+    epoch: u64,
+    link: u64,
+    deadline: Instant,
+    pending: Option<terminal::PendingPaste>,
+    session: Option<TerminalSession>,
+    in_flight: smol::channel::Receiver<()>,
+    _cleanup: Task<()>,
+}
+
+fn owned_attach(host: &TerminalHost, board: &Scene, object: &BoardObject) -> Result<Attach, AttachFailure> {
+    host.attach(
+        &board.board,
+        &object.id,
+        object.terminal_host.as_deref(),
+        &board.merged,
+        board.terminal_home.as_deref(),
+    ).map_err(AttachFailure::Permanent)
 }
 
 #[derive(Clone, Copy)]
@@ -314,10 +337,66 @@ impl Terminals {
         self.typing.as_ref().map(|(id, _)| id.as_str())
     }
 
-    pub(super) fn paste_mentions(&self, id: &str, paste: terminal::BracketedPaste, deadline: Instant) -> Result<terminal::PasteReceipt, &'static str> {
-        let entry = self.attached.get(id).filter(|_| !self.restarting.contains_key(id))
-            .ok_or("Terminal is not ready. Mentions were kept.")?;
-        entry.session.paste_confirmed(paste, deadline)
+    fn retire_mention_attach(&mut self, mut attach: MentionAttach, reason: &'static str) {
+        if let Some(pending) = attach.pending.take() {
+            pending.refuse(reason);
+        }
+        if let Some(session) = attach.session.take() {
+            session.stop();
+            self.retiring.push((attach.id, session));
+        }
+    }
+
+    fn cancel_mention_attach(&mut self) {
+        if let Some(attach) = self.mention_attach.take() {
+            self.retire_mention_attach(attach, MENTION_PASTE_NOT_READY);
+        }
+    }
+
+    fn drive_mention_attach(&mut self, board: &Scene, link: u64, now: Instant) {
+        let Some(mut attach) = self.mention_attach.take() else { return };
+        let Some(object) = board.terminal(&attach.id).filter(|_| {
+            !board.closed && board.board == attach.board && board.epoch == attach.epoch && link == attach.link
+                && !self.restarting.contains_key(&attach.id)
+        }) else {
+            self.retire_mention_attach(attach, MENTION_PASTE_NOT_READY);
+            return;
+        };
+        if now >= attach.deadline && (attach.pending.is_some() || attach.in_flight.is_closed()) {
+            self.retire_mention_attach(attach, MENTION_PASTE_TIMED_OUT);
+            return;
+        }
+        if attach.session.as_ref().is_some_and(TerminalSession::is_finished) {
+            self.retire_mention_attach(attach, MENTION_PASTE_NOT_READY);
+            return;
+        }
+        if attach.session.is_none()
+            && self.attached.len() + self.retiring.len() < MAX_ATTACHED
+            && !self.retiring.iter().any(|(id, _)| *id == attach.id)
+        {
+            let cell = if self.cell > 0. { self.cell } else { 8. };
+            let size = pty_size(object.frame, cell).unwrap_or(PtySize {
+                rows: 24, cols: 80, pixel_width: (80. * cell) as u16, pixel_height: (24. * ROW) as u16,
+            });
+            let session = self.link.as_ref().and_then(|link| {
+                let host = link.host.as_ref()?;
+                let owned = owned_attach(host, board, object).ok()?;
+                TerminalSession::start_for_paste(owned, size, link.wake.clone()).ok()
+            });
+            let Some(session) = session else {
+                self.retire_mention_attach(attach, MENTION_PASTE_NOT_READY);
+                return;
+            };
+            attach.session = Some(session);
+        }
+        if let Some(session) = &attach.session
+            && attach.pending.is_some()
+            && session.ready()
+            && let Some(pending) = attach.pending.take()
+        {
+            let _ = session.queue_paste(pending);
+        }
+        self.mention_attach = Some(attach);
     }
 
     pub(super) fn pointer_active(&self) -> bool {
@@ -365,6 +444,7 @@ impl Terminals {
 
     fn detach(&mut self, browsers: &Browsers, remember: bool) {
         self.blur();
+        self.cancel_mention_attach();
         self.failed.clear();
         self.retry_wake = None;
         self.reveal = None;
@@ -402,6 +482,11 @@ impl Terminals {
     pub(super) fn install(&mut self, board: &easl_desktop::Scene) {
         self.failed.retain(|id, _| board.terminal(id).is_some());
         self.suspended.retain(|id, _| board.terminal(id).is_some());
+        if self.mention_attach.as_ref().is_some_and(|attach| {
+            board.closed || board.epoch != attach.epoch || board.board != attach.board || board.terminal(&attach.id).is_none()
+        }) {
+            self.cancel_mention_attach();
+        }
     }
 
     pub(super) fn retry(&mut self, id: &str) -> bool {
@@ -459,6 +544,50 @@ impl Terminals {
 }
 
 impl Viewer {
+    pub(super) fn deliver_paste_mentions(
+        &mut self, id: String, paste: terminal::BracketedPaste, deadline: Instant, cx: &mut Context<Self>,
+    ) -> Result<terminal::PasteReceipt, &'static str> {
+        let terms = &mut self.terminals;
+        if terms.restarting.contains_key(&id) {
+            return Err(MENTION_PASTE_NOT_READY);
+        }
+        if self.camera.zoom() >= MIN_ZOOM {
+            return terms.attached.get(&id).ok_or(MENTION_PASTE_NOT_READY)?
+                .session.paste_confirmed(paste, deadline);
+        }
+        let board = self.scene.as_ref().ok_or(MENTION_PASTE_NOT_READY)?;
+        if terms.mention_attach.as_ref().is_some_and(|attach| !attach.in_flight.is_closed()) {
+            return Err(MENTION_PASTE_NOT_READY);
+        }
+        let mut session = None;
+        if let Some(mut old) = terms.mention_attach.take() {
+            if old.id == id && old.link == self.link && old.board == board.board && old.epoch == board.epoch {
+                session = old.session.take();
+            } else {
+                terms.retire_mention_attach(old, MENTION_PASTE_NOT_READY);
+            }
+        }
+        let (mut pending, receipt) = terminal::PendingPaste::new(paste, deadline);
+        let in_flight = pending.track_write();
+        let drained = in_flight.clone();
+        // A PTY receipt doesn't mean zmx has read the bytes yet. Leave the quiet attach
+        // open through the write window, and don't interrupt a frame already in flight.
+        let cleanup = cx.spawn(async move |viewer, cx| {
+            smol::Timer::at(deadline).await;
+            let _ = viewer.update(cx, |_, cx| cx.notify());
+            if !drained.is_closed() {
+                let _ = drained.recv().await;
+                let _ = viewer.update(cx, |_, cx| cx.notify());
+            }
+        });
+        terms.mention_attach = Some(MentionAttach {
+            id, board: board.board.clone(), epoch: board.epoch, link: self.link,
+            deadline, pending: Some(pending), session, in_flight, _cleanup: cleanup,
+        });
+        cx.notify();
+        Ok(receipt)
+    }
+
     pub(super) fn sync_terminals(&mut self, viewport: Frame, window: &Window, cx: &Context<Self>) {
         let terms = &mut self.terminals;
         terms.viewport = Some(viewport);
@@ -470,8 +599,7 @@ impl Viewer {
         else {
             return;
         };
-        let Some(link) = &terms.link else { return };
-        let Some(host) = &link.host else { return };
+        if terms.link.as_ref().and_then(|link| link.host.as_ref()).is_none() { return; }
         if let Some(object) = terms.reveal.as_deref().and_then(|id| board.terminal(id)) {
             terms.reveal = None;
             let on_screen = self.camera.screen_frame(object.frame);
@@ -585,6 +713,10 @@ impl Viewer {
             }
             terms.retiring.push((id, entry.session));
         }
+        terms.drive_mention_attach(board, self.link, now);
+        let Some(link) = &terms.link else { return };
+        let Some(host) = &link.host else { return };
+        let paste_attach = terms.mention_attach.as_ref();
         // A stopping worker still counts against the limit until it has reaped its child.
         for (object, size, _) in candidates.into_iter().flatten() {
             if let Some(entry) = terms.attached.get_mut(&object.id) {
@@ -614,24 +746,20 @@ impl Viewer {
                         entry.picture = Some((snapshot.screen, Arc::new(picture)));
                     }
                 }
-            } else if terms.attached.len() + terms.retiring.len() < MAX_ATTACHED
+            } else if terms.attached.len() + terms.retiring.len()
+                + usize::from(paste_attach.is_some_and(|attach| attach.session.is_some())) < MAX_ATTACHED
+                && !paste_attach.is_some_and(|attach| attach.id == object.id)
                 && !terms.retiring.iter().any(|(id, _)| *id == object.id)
                 && !terms.restarting.contains_key(&object.id)
             {
                 if let Some(failure) = terms.failed.get_mut(&object.id) {
                     failure.retry = Retry::Spent;
                 }
-                let attach = host.attach(
-                    &board.board,
-                    &object.id,
-                    object.terminal_host.as_deref(),
-                    &board.merged,
-                    board.terminal_home.as_deref(),
-                );
+                let attach = owned_attach(host, board, object);
                 let attach = match attach {
                     Ok(attach) => attach,
                     Err(reason) => {
-                        Terminals::fail(&mut terms.failed, object.id.clone(), AttachFailure::Permanent(reason), now);
+                        Terminals::fail(&mut terms.failed, object.id.clone(), reason, now);
                         continue;
                     }
                 };
@@ -876,6 +1004,9 @@ impl Viewer {
         let Some(epoch) = self.edit_scene().map(|scene| scene.epoch) else { return };
         let Some(link) = self.live.as_ref().map(|live| live.link().clone()) else { return };
         self.terminals.blur();
+        if self.terminals.mention_attach.as_ref().is_some_and(|attach| attach.id == id) {
+            self.terminals.cancel_mention_attach();
+        }
         let ticket = self.terminals.stamp();
         self.terminals.restarting.insert(id.clone(), ticket);
         let answer = window.prompt(
@@ -1620,6 +1751,51 @@ fn ansi(color: Color, default: u32) -> u32 {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn detached_mention_paste_only_queues_for_its_live_scope_and_does_not_take_typing_focus() {
+        let board = Scene::from_snapshot(serde_json::from_str(&serde_json::json!({
+            "board": "brd_fixture", "root": "/repo", "revision": 1, "opening": "o1",
+            "objects": [{
+                "id": "obj_target", "type": "terminal", "rev": 1, "z": 0,
+                "frame": {"x": 0, "y": 0, "w": 320, "h": 180}, "props": {}
+            }]
+        }).to_string()).unwrap());
+        let now = Instant::now();
+        let valid_until = now + Duration::from_secs(10);
+        let cases = [
+            (board.board.as_str(), board.epoch, 1, valid_until, None),
+            ("brd_other", board.epoch, 1, valid_until, Some(MENTION_PASTE_NOT_READY)),
+            (board.board.as_str(), board.epoch, 2, valid_until, Some(MENTION_PASTE_NOT_READY)),
+            (board.board.as_str(), board.epoch + 1, 1, valid_until, Some(MENTION_PASTE_NOT_READY)),
+            (board.board.as_str(), board.epoch, 1, now, Some(MENTION_PASTE_TIMED_OUT)),
+        ];
+
+        for (board_id, epoch, link, deadline, refused) in cases {
+            let mut terms = Terminals::default();
+            terms.focus("obj_other".into());
+            let mut parser = vt100::Parser::new(3, 24, 0);
+            parser.process(b"\x1b[?2004h");
+            let (session, input, stopped) = terminal::record_input(Arc::new(VisibleScreen::new(parser.screen())));
+            let (mut pending, receipt) = terminal::PendingPaste::new(terminal::BracketedPaste::new("context"), deadline);
+            let in_flight = pending.track_write();
+            terms.mention_attach = Some(MentionAttach {
+                id: "obj_target".into(), board: board_id.into(), epoch, link, deadline,
+                pending: Some(pending), session: Some(session), in_flight, _cleanup: Task::ready(()),
+            });
+            terms.drive_mention_attach(&board, 1, now);
+            assert_eq!(terms.typing(), Some("obj_other"));
+            if let Some(reason) = refused {
+                assert!(input.try_recv().is_none());
+                assert_eq!(smol::block_on(receipt.received()), Err(reason));
+                assert!(stopped.is_closed());
+            } else {
+                assert_eq!(input.try_recv().unwrap(), b"\x1b[200~context\x1b[201~");
+                assert!(!stopped.is_closed());
+            }
+        }
+    }
 
     #[cfg(target_os = "linux")]
     pub(in crate::viewer) fn record_terminal(viewer: &mut Viewer, id: &str) -> (terminal::InputReceiver, smol::channel::Receiver<()>) {

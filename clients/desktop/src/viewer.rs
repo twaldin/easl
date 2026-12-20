@@ -203,6 +203,8 @@ pub(crate) struct Viewer {
     edits: Edits,
     zoom_scroll: f64,
     zoom_clamp: Option<(Instant, f64)>,
+    zoom_preference_loading: bool,
+    zoom_preference_write: Option<smol::Task<()>>,
     ink: InkTiles<Arc<RenderImage>>,
     /// How many scenes the viewer has shown: the ink's tiles are each scene's own.
     generation: u64,
@@ -349,6 +351,7 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
     #[cfg(target_os = "linux")]
     let keys = X11Keys::open(window);
     cx.new(|cx: &mut Context<Viewer>| {
+        let zoom_preference_dir = connect::config_dir();
         let keyboard = cx.focus_handle();
         keyboard.focus(window, cx);
         let activation = cx.observe_window_activation(window, |viewer, window, cx| {
@@ -427,6 +430,8 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
             edits: Edits::default(),
             zoom_scroll: 0.,
             zoom_clamp: None,
+            zoom_preference_loading: zoom_preference_dir.is_some(),
+            zoom_preference_write: None,
             ink: InkTiles::default(),
             generation: 0,
             _activation: activation,
@@ -437,6 +442,19 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
             prior_input: None,
         };
         viewer.refresh_shortcut_menu(cx);
+        if let Some(dir) = zoom_preference_dir {
+            cx.spawn_in(window, async move |this, cx| {
+                let enabled = smol::unblock(move || board_tabs::read_zoom_preference(&dir)).await;
+                let _ = this.update_in(cx, |viewer, window, cx| {
+                    viewer.zoom_preference_loading = false;
+                    if enabled && viewer.zoom_preference_write.is_none() {
+                        viewer.set_expanded_zoom(true, [0., 0.], cx);
+                        cx.notify();
+                    }
+                    viewer.load_board_viewport(window, cx);
+                });
+            }).detach();
+        }
         #[cfg(unix)]
         {
             let daemon = viewer.connection.daemon.clone();
@@ -2276,6 +2294,11 @@ impl Viewer {
                                     } else {
                                         viewer.finish_edit(finished);
                                     }
+                                    while !viewer.edits.busy()
+                                        && let Some(replay) = viewer.edits.take_queued_replay()
+                                    {
+                                        viewer.replay_board_edit(replay);
+                                    }
                                     cx.notify();
                                 } else if viewer.late_save(epoch, &result) {
                                     cx.notify();
@@ -2319,6 +2342,7 @@ impl Viewer {
         // The window has closed, so no key is its, and the application quits once this ends.
         self.save_board_viewport();
         let viewports = self.board_tabs.stop();
+        let zoom_preference = self.zoom_preference_write.take();
         self.code_input = CodeInput::default();
         #[cfg(target_os = "linux")]
         {
@@ -2349,6 +2373,9 @@ impl Viewer {
             notes.await;
             clipboard.await;
             viewports.await;
+            if let Some(write) = zoom_preference {
+                write.await;
+            }
             #[cfg(unix)]
             smol::unblock(move || daemon.stop()).await;
         }
@@ -3917,6 +3944,16 @@ impl Viewer {
         }
     }
 
+    fn replay_board_edit(&mut self, replay: Replay) {
+        if let Some(epoch) = self.edit_scene().map(|scene| scene.epoch) {
+            if let Some(edit) = self.edits.replay(epoch, replay) {
+                self.send_edit(edit);
+            }
+        } else {
+            self.edits.notice = Some("Board editing is unavailable.".into());
+        }
+    }
+
     fn send_edit(&mut self, edit: Edit) {
         let result = self
             .host
@@ -4254,12 +4291,24 @@ impl Viewer {
             return;
         }
         let anchor = center(self.viewport(window));
-        if self.zoom_clamp.take().is_some() {
-            self.set_expanded_zoom(false, anchor, cx);
-        } else if self.camera.expanded_zoom() && self.camera.zoom() > 1. {
+        let enabled = self.zoom_clamp.is_none() && !self.camera.expanded_zoom();
+        if !enabled && self.zoom_clamp.is_none() && self.camera.zoom() > 1. {
             self.zoom_clamp = Some((Instant::now(), self.camera.zoom()));
+            self.refresh_shortcut_menu(cx);
         } else {
-            self.set_expanded_zoom(!self.camera.expanded_zoom(), anchor, cx);
+            self.zoom_clamp = None;
+            self.set_expanded_zoom(enabled, anchor, cx);
+        }
+        if let Some(dir) = connect::config_dir() {
+            let previous = self.zoom_preference_write.take();
+            self.zoom_preference_write = Some(smol::spawn(async move {
+                if let Some(previous) = previous {
+                    previous.await;
+                }
+                if let Err(error) = smol::unblock(move || board_tabs::write_zoom_preference(&dir, enabled)).await {
+                    eprintln!("Couldn't save zoom preference: {error}");
+                }
+            }));
         }
         cx.notify();
     }

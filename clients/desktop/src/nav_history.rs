@@ -106,9 +106,14 @@ struct Jump {
     before: Camera,
     selected: Selection,
     after: Camera,
-    target: String,
+    target: LandingSelection,
     boards: Option<(BoardKey, BoardKey)>,
     attention: Option<(Focus, Focus)>,
+}
+
+enum LandingSelection {
+    Target(String),
+    Pasted(Selection),
 }
 
 #[derive(Default)]
@@ -136,13 +141,29 @@ impl History {
                 before: *camera,
                 selected: std::mem::take(selection),
                 after,
-                target: target.to_owned(),
+                target: LandingSelection::Target(target.to_owned()),
                 boards: self.board.clone().map(|key| (key.clone(), key)),
                 attention: None,
             });
         }
         *camera = after;
         selection.select(target);
+    }
+
+    pub(super) fn paste_reveal(&mut self, before: Camera, selected: &Selection, after: Camera, ids: &[String]) {
+        if before.offset == after.offset && before.zoom() == after.zoom() {
+            return;
+        }
+        let mut pasted = Selection::default();
+        pasted.replace(ids.iter().map(String::as_str));
+        self.push(Jump {
+            before,
+            selected: selected.clone(),
+            after,
+            target: LandingSelection::Pasted(pasted),
+            boards: self.board.clone().map(|key| (key.clone(), key)),
+            attention: None,
+        });
     }
 
     fn push(&mut self, jump: Jump) {
@@ -172,7 +193,7 @@ impl History {
             before: origin.camera,
             selected: origin.selection,
             after,
-            target: target.to_owned(),
+            target: LandingSelection::Target(target.to_owned()),
             boards: boards.or_else(|| self.board.clone().map(|key| (key.clone(), key))),
             attention: Some((origin.focus, focus)),
         });
@@ -229,10 +250,12 @@ impl History {
             }
             Step::Forward => {
                 self.cursor = dest.index + 1;
-                if scene.object(&jump.target).is_some_and(|object| !object.archived()) {
-                    selection.select(&jump.target);
-                } else {
-                    selection.clear();
+                match &jump.target {
+                    LandingSelection::Target(target) if scene.object(target).is_some_and(|object| !object.archived()) => {
+                        selection.select(target);
+                    }
+                    LandingSelection::Target(_) => selection.clear(),
+                    LandingSelection::Pasted(pasted) => selection.restore(pasted, scene),
                 }
                 jump.after
             }
@@ -556,6 +579,35 @@ mod tests {
         assert!(history.step(Step::Back, &mut camera, &mut selection, &scene, [0.; 2]));
         assert_eq!(selection.len(), 2);
         assert!(!history.can_step(Step::Back));
+    }
+
+    #[test]
+    fn paste_reveal_navigates_between_both_views_and_leaves_visible_pastes_out_of_history() {
+        let scene = scene(&["obj_a", "obj_b", "obj_copy_a", "obj_copy_b"]);
+        let mut history = History::default();
+        let mut selection = Selection::default();
+        selection.replace(["obj_a", "obj_b"].into_iter());
+        let before = Camera::default();
+        let pasted = ["obj_copy_a".into(), "obj_copy_b".into()];
+        history.paste_reveal(before, &selection, before, &pasted);
+        assert!(!history.can_step(Step::Back));
+
+        let after = reveal(before, Frame { x: 900., y: 200., w: 800., h: 200. },
+            Frame { x: 0., y: 0., w: 500., h: 300. });
+        history.paste_reveal(before, &selection, after, &pasted);
+        assert!(selection.contains("obj_a") && selection.contains("obj_b"));
+        let mut camera = after;
+        selection.replace(pasted.iter().map(String::as_str));
+        assert!(history.step(Step::Back, &mut camera, &mut selection, &scene, [0.; 2]));
+        assert_eq!((camera.offset, camera.zoom()), (before.offset, before.zoom()));
+        assert_eq!(selection.len(), 2);
+        assert!(selection.contains("obj_a") && selection.contains("obj_b"));
+        assert!(!history.can_step(Step::Back));
+
+        assert!(history.step(Step::Forward, &mut camera, &mut selection, &scene, [0.; 2]));
+        assert_eq!((camera.offset, camera.zoom()), (after.offset, after.zoom()));
+        assert_eq!(selection.len(), 2);
+        assert!(selection.contains("obj_copy_a") && selection.contains("obj_copy_b"));
     }
 
     #[test]

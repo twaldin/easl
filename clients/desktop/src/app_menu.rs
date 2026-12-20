@@ -99,7 +99,7 @@ impl Viewer {
     }
 
     pub(super) fn expanded_zoom(&self) -> bool {
-        self.camera.expanded_zoom()
+        self.zoom_clamp.is_none() && self.camera.expanded_zoom()
     }
 
     pub(super) fn menu_invoke(
@@ -204,13 +204,7 @@ impl Viewer {
                 if !self.browser_replay(replay, false, window, cx)
                     && !self.drag.as_ref().is_some_and(Drag::canvas)
                 {
-                    if let Some(epoch) = self.edit_scene().map(|scene| scene.epoch) {
-                        if let Some(edit) = self.edits.replay(epoch, replay) {
-                            self.send_edit(edit);
-                        }
-                    } else {
-                        self.edits.notice = Some("Board editing is unavailable.".into());
-                    }
+                    self.replay_board_edit(replay);
                 }
             }
             Action::SelectAll if canvas => self.select_all(),
@@ -367,7 +361,7 @@ impl Viewer {
         let size = window.viewport_size();
         let available = size.width;
         let margin = px(12.).min(available / 2.);
-        let width = px(275.).min(available - margin * 2.);
+        let width = px(384.).min(available - margin * 2.);
         let left = px(12. + 44. * index as f32).min(available - width - margin);
         Some(
             div()

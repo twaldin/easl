@@ -249,6 +249,46 @@ fn all_staged_mentions_reach_the_block_even_when_only_some_chips_are_visible() {
 }
 
 #[test]
+fn overflow_exposes_individual_mentions_and_removes_the_clicked_identity() {
+    let mut c = board();
+    c.open();
+    c.commit_text(None, "Keep my draft");
+    let scene = mention_scene("preview");
+    let mut selection = super::Selection::default();
+    selection.replace(scene.objects.iter().map(|object| object.id.as_str()));
+    c.stage_selection(&scene, &selection).unwrap();
+    fn shown(c: &Composer) -> Vec<&str> {
+        c.shown_chips().iter().map(|chip| chip.object.as_str()).collect()
+    }
+    assert_eq!(shown(&c), ["obj_note", "obj_left", "obj_right"]);
+    c.toggle_chip_overflow();
+    assert_eq!(shown(&c), ["obj_extra"]);
+
+    let clicked = c.shown_chips()[0].order;
+    c.remove_mention(0);
+    assert_eq!(shown(&c), ["obj_left", "obj_right", "obj_extra"]);
+    c.remove_shown_chip(clicked);
+    assert_eq!(shown(&c), ["obj_left", "obj_right"]);
+    assert!(c.text().starts_with("Keep my draft"));
+}
+
+#[test]
+fn switching_boards_closes_the_open_chip_overflow_without_losing_mentions() {
+    let mut c = board();
+    let mut selection = super::Selection::default();
+    selection.replace(["obj_right", "obj_extra", "obj_left", "obj_note"].into_iter());
+    c.stage_selection(&mention_scene("preview"), &selection).unwrap();
+    c.toggle_chip_overflow();
+    assert_eq!(c.shown_chips()[0].object, "obj_extra");
+
+    c.switch_scope("brd_other", "/repo", None);
+    c.switch_scope("brd_desk", "/repo", None);
+    assert_eq!(c.shown_chips()[0].object, "obj_note");
+    c.toggle_chip_overflow();
+    assert_eq!(c.shown_chips()[0].object, "obj_extra");
+}
+
+#[test]
 fn mention_notes_are_read_a_window_at_a_time_in_order_and_a_failed_window_reads_no_further() {
     let objects: Vec<_> = (0..10).map(|n| json!({
         "id": format!("obj_{n}"), "type": "note", "rev": 1, "z": n,
