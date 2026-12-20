@@ -40,7 +40,7 @@ mod relay;
 pub use live::probe_local_socket;
 pub use live::{CodeLocation, Follower, Host, PromptLink, SeenReport, follow_board, spawn_prompt};
 #[cfg(feature = "viewer")]
-pub use live::follow_board_attention;
+pub use live::{AttentionLifecycle, follow_board_attention};
 #[cfg(feature = "viewer")]
 pub use live::{BrowserCommand, browser_call};
 pub use relay::Relay;

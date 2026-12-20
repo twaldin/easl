@@ -4943,6 +4943,73 @@ mod tests {
     use serde_json::json;
 
     #[cfg(target_os = "linux")]
+    #[test]
+    fn clear_attention_shows_the_upgrade_notice_and_keeps_the_refused_marker() {
+        use std::time::Duration;
+
+        let (finished, result) = smol::channel::bounded(1);
+        gpui_platform::headless().run(move |cx| {
+            let board = "brd_seen";
+            let snapshot = json!({"id": "easl-viewer-board", "ok": true, "result": {
+                "board": board, "root": "/fixture", "revision": 1, "opening": "open_seen",
+                "objects": [{"id": "obj_marked", "type": "note", "rev": 1, "z": 0,
+                    "frame": {"x": 0, "y": 0, "w": 300, "h": 200}, "props": {}}],
+                "attention": [{"id": "obj_marked", "raisedAt": "first"}]
+            }}).to_string();
+            let script = r#"for reply do IFS= read -r request || exit; printf "%s\n" "$reply"; done
+                IFS= read -r request"#;
+            let command = easl_desktop::Relay::remote_command(script, &[
+                r#"{"id":"easl-viewer-events","ok":true,"result":{}}"#,
+                &snapshot,
+                r#"{"id":"easl-viewer-seen","ok":false,"error":{"code":"invalid_params","message":"unknown params board, opening; view.seen takes id (required), rev, marker"}}"#,
+            ]);
+            let relay = easl_desktop::Relay::command(&command).unwrap();
+            let mut live = Follower::new(Link::Relay(relay));
+            let (updates, host, _, worker) = live.connect(BoardTarget::Explicit(board.into()));
+            let worker = smol::spawn(worker);
+            let handle = cx.open_window(gpui::WindowOptions::default(), |window, cx| {
+                open(Launch { source: Source::Reply(Default::default()), board: Some(board.into()), no_recent: true }, window, cx)
+            }).unwrap();
+            cx.spawn(async move |cx| {
+                let observed = smol::future::or(async {
+                    let Ok(BoardUpdate::Sample(scene)) = updates.recv().await else { return None };
+                    handle.update(cx, |viewer, window, cx| {
+                        viewer.updates = None;
+                        viewer.install(scene, viewer.viewport(window));
+                        viewer.availability = Availability::Live;
+                        viewer.host = Some(host);
+                        viewer.menu_invoke(&app_menu::Invoke(Action::ClearAttention), window, cx);
+                    }).unwrap();
+
+                    loop {
+                        let shown = handle.update(cx, |viewer, _, _| {
+                            let notice = viewer.edits.notice.as_ref()?;
+                            let hint = edit_hint(Some(notice), viewer.tool)?;
+                            let retained = viewer.scene.as_ref().and_then(|scene| scene.marker("obj_marked"))
+                                .is_some_and(|marker| marker.raised_at == "first");
+                            Some((hint, retained))
+                        }).unwrap();
+                        if shown.is_some() {
+                            return shown;
+                        }
+                        smol::Timer::after(Duration::from_millis(5)).await;
+                    }
+                }, async {
+                    smol::Timer::after(Duration::from_secs(3)).await;
+                    None
+                }).await;
+                drop(updates);
+                worker.await;
+                finished.try_send(observed).unwrap();
+                cx.update(|cx| cx.quit());
+            }).detach();
+        });
+        let (hint, retained) = result.try_recv().unwrap().expect("no Clear Attention Markers notice");
+        assert!(hint.contains("Update easld"), "{hint}");
+        assert!(retained, "a refused marker disappeared");
+    }
+
+    #[cfg(target_os = "linux")]
     fn with_composer_keyboard(
         test: impl FnOnce(&mut Viewer, &mut Window, &mut Context<Viewer>) + 'static,
     ) {

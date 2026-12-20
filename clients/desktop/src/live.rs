@@ -61,23 +61,46 @@ pub async fn follow_board(
     updates: Sender<BoardUpdate>,
     requests: AnswerRequests,
 ) -> Result<(), TransportError> {
-    follow_link(link, Follows::Board(board, false), updates, requests, "").await
+    let follows = Follows::Board {
+        board,
+        #[cfg(feature = "viewer")]
+        observe_opening: None,
+    };
+    follow_link(link, follows, updates, requests, "").await
 }
+
+/// Lifecycle facts observed by an attention follower, before it queues any resulting update.
+#[cfg(feature = "viewer")]
+pub enum AttentionLifecycle<'a> {
+    Closed,
+    /// A `board.opened` event does not carry an opening token.
+    Opened,
+    SnapshotOpening(Option<&'a str>),
+}
+
+#[cfg(feature = "viewer")]
+type AttentionObserver<'a> = &'a (dyn Fn(AttentionLifecycle<'_>) + Sync);
 
 #[cfg(feature = "viewer")]
 pub async fn follow_board_attention(
     link: &Link,
     board: &str,
     updates: Sender<BoardUpdate>,
+    observe_opening: &(dyn Fn(AttentionLifecycle<'_>) + Sync),
 ) -> Result<(), TransportError> {
     let (_answers, requests) = answer_channel();
-    follow_link(link, Follows::Board(board, true), updates, requests, "").await
+    let follows = Follows::Board { board, observe_opening: Some(observe_opening) };
+    follow_link(link, follows, updates, requests, "").await
 }
 
 /// What a link follows.
 enum Follows<'a> {
     /// One board, whose events alone it subscribes to.
-    Board(&'a str, bool),
+    Board {
+        board: &'a str,
+        #[cfg(feature = "viewer")]
+        observe_opening: Option<AttentionObserver<'a>>,
+    },
     /// The boards a [`Host`] picks, from `target` on, subscribing to every board's events once.
     Host(BoardTarget, Commands, &'a Receiver<Edit>),
 }
@@ -186,7 +209,7 @@ async fn follow_link(
     viewer: &str,
 ) -> Result<(), TransportError> {
     let known = match &follows {
-        Follows::Board(board, _) => Some(*board),
+        Follows::Board { board, .. } => Some(*board),
         Follows::Host(BoardTarget::Explicit(board), ..) => Some(board.as_str()),
         Follows::Host(BoardTarget::Listed(board), ..) => Some(board.id.as_str()),
         Follows::Host(BoardTarget::Discover | BoardTarget::HostOnly, ..) => None,
@@ -710,9 +733,13 @@ async fn follow_stream(
         line: Vec::new(),
         batch: 0,
     };
-    let _attention_only = matches!(follows, Follows::Board(_, true));
+    #[cfg(feature = "viewer")]
+    let observe_opening = match &follows {
+        Follows::Board { observe_opening, .. } => *observe_opening,
+        Follows::Host(..) => None,
+    };
     let (scope, target, commands, edits) = match follows {
-        Follows::Board(board, _) => (
+        Follows::Board { board, .. } => (
             Some(board),
             BoardTarget::Explicit(board.to_owned()),
             None,
@@ -733,7 +760,7 @@ async fn follow_stream(
         attention_dirty: false,
         scoped_seen_unsupported: false,
         #[cfg(feature = "viewer")]
-        attention_only: _attention_only,
+        observe_opening,
         opening: None,
         others_opened: 0,
         viewer: viewer.to_owned(),
@@ -1367,7 +1394,7 @@ struct Follow<'a> {
     attention_dirty: bool,
     scoped_seen_unsupported: bool,
     #[cfg(feature = "viewer")]
-    attention_only: bool,
+    observe_opening: Option<AttentionObserver<'a>>,
     /// The opening of the board that the link follows: each time the host closes or opens the
     /// board starts another, as does a snapshot that names another than the last, even before the
     /// host's lifecycle events reach the link, and a switch to another board. Each snapshot
@@ -1796,6 +1823,10 @@ impl Follow<'_> {
 
     /// The host closed the board, or has none: its opening ends.
     fn end_opening(&mut self) {
+        #[cfg(feature = "viewer")]
+        if let Some(observe) = self.observe_opening {
+            observe(AttentionLifecycle::Closed);
+        }
         self.status = Status::WaitingForOpen;
         self.attention_dirty = false;
         self.epoch += 1;
@@ -2054,6 +2085,10 @@ impl Follow<'_> {
                 self.unsend_queued();
             }
             Event::Opened => {
+                #[cfg(feature = "viewer")]
+                if let Some(observe) = self.observe_opening {
+                    observe(AttentionLifecycle::Opened);
+                }
                 self.epoch += 1;
                 self.opening = None;
                 self.attention_dirty = false;
@@ -2109,17 +2144,26 @@ impl Follow<'_> {
             Refresh::Needed(_) | Refresh::Now | Refresh::Clean => return Ok(()),
         };
         let recovering = *conflicted;
+        #[cfg(feature = "viewer")]
+        let watching = self.observe_opening.is_some();
+        #[cfg(not(feature = "viewer"))]
+        let watching = false;
         // A snapshot of another opening of the board than the last is a new opening, though the
         // events that say so have yet to come: its revisions count anew, and what was composed in
         // the last goes nowhere, not even naming this one.
         let reopened = matches!(&result, Ok(snapshot) if !snapshot.closed
-            && self.opening.is_some() && snapshot.opening != self.opening);
+            && (self.opening.is_some() || (watching && revision.is_some()))
+            && snapshot.opening != self.opening);
         if reopened {
             self.epoch += 1;
             *revision = None;
         }
+        // A watcher's closed snapshot ends the opening even if its last live revision was higher.
         let update = match result {
-            Ok(snapshot) if revision.is_some_and(|last| snapshot.revision < last) => {
+            Ok(snapshot)
+                if !(watching && snapshot.closed)
+                    && revision.is_some_and(|last| snapshot.revision < last) =>
+            {
                 self.attention_dirty |= attention_dirty;
                 return Ok(());
             }
@@ -2142,6 +2186,10 @@ impl Follow<'_> {
                 if snapshot.closed {
                     self.end_opening();
                 } else {
+                    #[cfg(feature = "viewer")]
+                    if let Some(observe) = self.observe_opening {
+                        observe(AttentionLifecycle::SnapshotOpening(snapshot.opening.as_deref()));
+                    }
                     *conflicted = false;
                     *revision = Some(snapshot.revision);
                     self.opening = snapshot.opening.clone();
@@ -2153,11 +2201,7 @@ impl Follow<'_> {
                     snapshot.objects.len(),
                     started.elapsed().as_secs_f64() * 1000.,
                 );
-                #[cfg(feature = "viewer")]
-                let attention_only = self.attention_only;
-                #[cfg(not(feature = "viewer"))]
-                let attention_only = false;
-                match attention_only {
+                match watching {
                     #[cfg(feature = "viewer")]
                     true => BoardUpdate::AttentionSample(snapshot),
                     _ => {
@@ -2418,7 +2462,11 @@ mod tests {
                 let worker = smol::spawn(async move {
                     follow_stream(
                         client,
-                        Follows::Board(BOARD, false),
+                        Follows::Board {
+                            board: BOARD,
+                            #[cfg(feature = "viewer")]
+                            observe_opening: None,
+                        },
                         &updates,
                         requests,
                         RPC_TIMEOUT,

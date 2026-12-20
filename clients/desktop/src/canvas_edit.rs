@@ -728,12 +728,19 @@ pub(super) enum Finished {
     Drawn(String),
     Browser(String),
     Code(String),
-    GoToCode(Option<String>),
+    GoToCode(CodeCreation),
     Ungrouped(Selection),
     /// The editor's write landed: the ID of the note it created, if it created one.
     Saved(Option<String>),
     /// The editor's write did not land, as the notice says.
     Unsaved,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum CodeCreation {
+    Created(String),
+    Conflict,
+    Refused,
 }
 
 impl Edits {
@@ -889,9 +896,12 @@ impl Edits {
             return match result {
                 Ok(EditOutcome::Created(id)) => {
                     self.landed(pending.step);
-                    Finished::GoToCode(Some(id))
+                    Finished::GoToCode(CodeCreation::Created(id))
                 }
-                Err(_) => Finished::GoToCode(None),
+                Err(TransportError::Server { code, .. }) if code == "conflict" => {
+                    Finished::GoToCode(CodeCreation::Conflict)
+                }
+                Err(_) => Finished::GoToCode(CodeCreation::Refused),
                 Ok(_) => unreachable!("edit response type follows its request"),
             };
         }

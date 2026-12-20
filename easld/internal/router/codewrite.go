@@ -61,21 +61,33 @@ func (r *Router) codeCheckoutCaller(b *board.Board, p map[string]any) codeChecko
 	return codeCheckoutCaller{}
 }
 
-func (r *Router) readCodeInCallerCheckout(ctx context.Context, sources measure.CodeSources, props map[string]any, root, cwd, path string) codeLocationResult {
+func (r *Router) readWorkingCodeWrite(ctx context.Context, b *board.Board, sources measure.CodeSources, props map[string]any, root, path string, caller codeCheckoutCaller, line int) codeLocationResult {
 	return r.runCodeLocation(ctx, true, func(ctx context.Context) codeLocationResult {
-		checkout, ok := r.codeCounterpart(root, cwd)
-		if ctx.Err() != nil {
-			return codeLocationResult{}
-		}
 		var got codeLocationResult
-		if ok {
-			props = copyParams(props)
-			props["path"] = store.Standardized(filepath.Join(checkout, path))
-			got.rebased = props
+		if caller.id != "" {
+			checkout, ok := r.codeCounterpart(root, caller.cwd)
+			if ctx.Err() != nil {
+				return codeLocationResult{}
+			}
+			if ok {
+				props = copyParams(props)
+				props["path"] = store.Standardized(filepath.Join(checkout, path))
+				got.rebased = props
+			}
+		}
+		var candidates codeLocationCandidates
+		if line != 0 {
+			candidates = r.codeLocationCandidates(ctx, b, line)
 		}
 		got.snapshot = sources[measure.CodeSourceOf(props)]
 		if got.snapshot == nil {
 			got.snapshot = r.readLiveCode(ctx, props, root, nil)
+		}
+		if line != 0 {
+			// Leave source errors to create's existing strict validation.
+			if path, err := got.snapshot.Location(line); err == nil {
+				got.location = codeLocationVerdict{path: path, matches: candidates.match(ctx, root, path), revision: candidates.revision}
+			}
 		}
 		return got
 	})
@@ -152,6 +164,7 @@ func (r *Router) prepareCodeWrite(w *codeWrite, b *board.Board, method string, p
 		return p, nil, false, nil
 	}
 	strict := strictCodeCreate(method, p)
+	var line int
 	if strict {
 		if props == nil {
 			return nil, nil, false, invalid("props must be an object")
@@ -161,6 +174,9 @@ func (r *Router) prepareCodeWrite(w *codeWrite, b *board.Board, method string, p
 		}
 		if err := inOpening(b, p); err != nil {
 			return nil, nil, false, err
+		}
+		if span, ok := model.LineRangeFromJSON(props["range"]); ok && span.Start > 0 && span.Start == span.End && !measure.CodeSourceOf(props).Git() {
+			line = span.Start
 		}
 	}
 	handled := effective["range"] != nil && measure.CodeSourceOf(effective).Git()
@@ -189,6 +205,7 @@ func (r *Router) prepareCodeWrite(w *codeWrite, b *board.Board, method string, p
 	ctx, cancel := r.codeSourceContext(w.from, w.work.started)
 	defer cancel()
 	var snapshot *measure.CodeSnapshot
+	var location codeLocationVerdict
 	var prepErr error
 	r.unlockedCodeRead(w.work, func() {
 		if resolve {
@@ -217,9 +234,9 @@ func (r *Router) prepareCodeWrite(w *codeWrite, b *board.Board, method string, p
 					effective = model.MergeProps(model.Code, prior.Props, patch)
 				}
 			}
-			if caller.id != "" {
+			if caller.id != "" || line != 0 {
 				// A batch may substitute a $n path, but only if checkout rebasing leaves it relative.
-				got := r.readCodeInCallerCheckout(ctx, w.sources, effective, root, caller.cwd, path)
+				got := r.readWorkingCodeWrite(ctx, b, w.sources, effective, root, path, caller, line)
 				if got.err != nil {
 					prepErr = got.err
 					return
@@ -236,6 +253,7 @@ func (r *Router) prepareCodeWrite(w *codeWrite, b *board.Board, method string, p
 					p["props"] = props
 				}
 				snapshot = got.snapshot
+				location = got.location
 				w.rememberSource(measure.CodeSourceOf(effective), snapshot)
 			} else {
 				snapshot, prepErr = r.readCodeWrite(ctx, w, effective, root, strict)
@@ -262,6 +280,14 @@ func (r *Router) prepareCodeWrite(w *codeWrite, b *board.Board, method string, p
 	}
 	if err := recheck(); err != nil {
 		return nil, nil, false, err
+	}
+	if location.path != "" {
+		if location.revision != b.Revision() {
+			return nil, nil, false, board.Conflict("board %s changed while checking code tiles: retry", b.ID())
+		}
+		if len(location.matches) != 0 {
+			return nil, nil, false, board.Conflict("a reusable code tile already exists at this location: retry")
+		}
 	}
 	return p, snapshot, resolve, prepErr
 }

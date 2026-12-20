@@ -58,7 +58,9 @@ func (r *Router) validateCodeLocation(p map[string]any, from Conn, work *request
 			path, err := r.readLiveCode(ctx, props, root, nil).Location(line)
 			verdict := codeLocationVerdict{path: path, err: err}
 			if err == nil {
-				verdict.matches, verdict.revision = r.matchCodeLocation(ctx, b, root, path)
+				candidates := r.codeLocationCandidates(ctx, b, line)
+				verdict.matches = candidates.match(ctx, root, path)
+				verdict.revision = candidates.revision
 			}
 			return codeLocationResult{location: verdict}
 		})
@@ -82,46 +84,64 @@ func (r *Router) validateCodeLocation(p map[string]any, from Conn, work *request
 	if got.location.revision != current.Revision() {
 		return nil, fail(api.CodeConflict, "board %s changed while checking code tiles: retry", board)
 	}
+	if got.location.matches == nil {
+		got.location.matches = map[string]int{}
+	}
 	return map[string]any{"path": got.location.path, "matches": got.location.matches}, nil
 }
 
-func (r *Router) matchCodeLocation(ctx context.Context, b *board.Board, root, path string) (map[string]int, int) {
-	type candidate struct {
-		id     string
-		rev    int
-		source measure.CodeSourceKey
-	}
-	// Take only the source keys and stamps, inside the same worker slot as the read.
-	candidates, revision := func() ([]candidate, int) {
-		r.reg.Mu.Lock()
-		defer r.reg.Mu.Unlock()
-		var candidates []candidate
-		for id, o := range b.Objects() {
-			if ctx.Err() != nil {
-				return nil, b.Revision()
-			}
-			if o.Type == model.Code && o.Props["range"] == nil && o.Frame.W > 0 && o.Frame.H > 0 {
-				if source := measure.CodeSourceOf(o.Props); !source.Git() {
-					candidates = append(candidates, candidate{id, o.Rev, source})
-				}
+type codeLocationCandidate struct {
+	id     string
+	rev    int
+	source measure.CodeSourceKey
+}
+
+type codeLocationCandidates struct {
+	tiles    []codeLocationCandidate
+	revision int
+}
+
+func (r *Router) codeLocationCandidates(ctx context.Context, b *board.Board, line int) codeLocationCandidates {
+	r.reg.Mu.Lock()
+	defer r.reg.Mu.Unlock()
+	candidates := codeLocationCandidates{revision: b.Revision()}
+	for id, o := range b.Objects() {
+		if ctx.Err() != nil {
+			break
+		}
+		if o.Type != model.Code || !(o.Frame.W > 0 && o.Frame.H > 0) {
+			continue
+		}
+		if span := o.Props["range"]; span != nil {
+			if rng, ok := model.LineRangeFromJSON(span); !ok || rng.Start != line || rng.End != line {
+				continue
 			}
 		}
-		return candidates, b.Revision()
-	}()
-	matches := make(map[string]int)
-	if len(candidates) == 0 {
-		return matches, revision
+		if source := measure.CodeSourceOf(o.Props); !source.Git() {
+			candidates.tiles = append(candidates.tiles, codeLocationCandidate{id, o.Rev, source})
+		}
+	}
+	return candidates
+}
+
+func (c codeLocationCandidates) match(ctx context.Context, root, path string) map[string]int {
+	if len(c.tiles) == 0 {
+		return nil
 	}
 	match := measure.LiveCodeMatcher(ctx, root, path)
-	for _, o := range candidates {
+	var matches map[string]int
+	for _, o := range c.tiles {
 		if ctx.Err() != nil {
-			return nil, revision
+			return nil
 		}
 		if match(o.source) {
+			if matches == nil {
+				matches = make(map[string]int)
+			}
 			matches[o.id] = o.rev
 		}
 	}
-	return matches, revision
+	return matches
 }
 
 func codeSourceTimedOut() error {

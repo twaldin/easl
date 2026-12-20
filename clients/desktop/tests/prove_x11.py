@@ -16015,6 +16015,16 @@ def prove_go_to(box, viewer, easld, receipt, save, *, zmx):
         landed("back-from-new-code-to-terminal", w, h)
         press("ctrl+bracketright")
         landed("forward-to-new-code", code_w, code_h)
+        code_choice("repeat-created-code-destination", location)
+        start = len(wire.records())
+        press("Return")
+        _, repeat = until("repeat validation", proc, lambda: exchange(start, "code.validate_location"))
+        require(repeat["result"]["matches"] == {code["id"]: code["rev"]}, "repeat did not match the strict create")
+        landed("repeat-created-code-selected", code_w, code_h)
+        require(code_ids() == {code["id"]} and not any(
+            kind == "request" and msg["method"] == "object.create" for _, kind, msg in wire.records()[start:]
+        ), "repeat Go to created another Code tile")
+        detail["repeat_code_id"] = code["id"]
 
         press("ctrl+p")
         type_text("landing")
@@ -16104,6 +16114,32 @@ def prove_go_to(box, viewer, easld, receipt, save, *, zmx):
                     query=query, selected_id=saved["id"], frame=f"go-to-{landing}.png")
                 press("ctrl+bracketleft")
                 landed("back-from-ordinary-code-to-terminal", w, h, original=moved_terminal_rect)
+
+        code_choice("concurrent-code-destination", f"{source.name}:1")
+        start = len(wire.records())
+        wire.gate_next_reply("code.validate_location")
+        press("Return")
+        _, empty = until("held empty Code verdict", proc,
+                         lambda: exchange(start, "code.validate_location", "held"))
+        require(empty["result"]["matches"] == {}, "another line must not match the first tile")
+        winner = rpc(endpoint, "object.create", board=board, type="code", overlap="allow",
+                     frame=dict(x=3300, y=800, w=360, h=220),
+                     props=dict(path=source.name, range=dict(start=1, end=1)))["object"]
+        wire.release()
+        _, conflict = until("strict Code create conflict", proc, lambda: exchange(start, "object.create"))
+        require(conflict.get("error", {}).get("code") == "conflict", f"strict create reply: {conflict}")
+
+        def recovered():
+            verdicts = [msg["result"]["matches"] for _, kind, msg in wire.records()[start:]
+                        if kind == "reply" and msg["id"] == empty["id"]]
+            require(verdicts == [{}, {winner["id"]: winner["rev"]}], f"wrong recovery verdicts: {verdicts}")
+
+        until("winning Code tile revalidation", proc, recovered)
+        require(code_ids() == existing | {winner["id"]}, "conflict left a duplicate tile")
+        detail["concurrent_code"] = dict(error="conflict", winner=winner["id"])
+        win_w, win_h = (winner["frame"][key] for key in "wh")
+        win_rect = ((window.width - win_w) / 2, (window.canvas_height - win_h) / 2, win_w, win_h)
+        landed("concurrent-code-winner-selected", win_w, win_h, original=win_rect)
         window.quit()
         save()
 

@@ -3,7 +3,7 @@ use super::attention::{self, Item, Landing};
 use crate::answering::{Answering, Draft, PasteTarget, Pasted};
 use crate::clipboard;
 use crate::palette::{ACCENT, HIGHLIGHT, INK, MUTED, RAISED};
-use easl_desktop::{Answers, BoardTarget, BoardUpdate, Camera, Follower, Frame, Host, Link, OpenBoard, Scene, TransportError, follow_board_attention};
+use easl_desktop::{Answers, AttentionLifecycle, BoardTarget, BoardUpdate, Camera, Follower, Frame, Host, Link, OpenBoard, Scene, TransportError, follow_board_attention};
 use gpui::{
     Context, Div, Keystroke, MouseButton, MouseDownEvent, ScrollHandle, Task, Window, div,
     prelude::*, px, rgb,
@@ -101,6 +101,17 @@ impl TabScope {
         }
     }
 
+    fn observe(&mut self, lifecycle: AttentionLifecycle<'_>) {
+        match lifecycle {
+            AttentionLifecycle::Closed => self.close(),
+            AttentionLifecycle::Opened => {
+                self.generation += 1;
+                self.opening = Opening::Live(None);
+            }
+            AttentionLifecycle::SnapshotOpening(token) => self.open(token),
+        }
+    }
+
     fn accepts(&self, generation: u64, opening: Option<&str>) -> bool {
         // After a lifecycle change, only a host token can identify a candidate's opening.
         self.opening != Opening::Closed
@@ -153,11 +164,9 @@ impl TabAttention {
         }
     }
 
-    fn update(&mut self, update: BoardUpdate, scope: &Mutex<TabScope>) -> bool {
+    fn update(&mut self, update: BoardUpdate) -> bool {
         match update {
             BoardUpdate::AttentionSample(snapshot) if !snapshot.closed => {
-                // Publish the opening before projection or the UI summary channel can delay it.
-                scope.lock().unwrap().open(snapshot.opening.as_deref());
                 let items = attention::snapshot_items(snapshot);
                 if &*self.items != items.as_slice() {
                     self.items = items.into();
@@ -165,17 +174,8 @@ impl TabAttention {
                 self.status = AttentionStatus::Live;
             }
             BoardUpdate::Revalidated => self.status = AttentionStatus::Live,
-            BoardUpdate::AttentionSample(_) | BoardUpdate::Closed => {
-                scope.lock().unwrap().close();
-                self.unavailable(true);
-            }
-            BoardUpdate::Unavailable(err) => {
-                let closed = board_missing(&err);
-                if closed {
-                    scope.lock().unwrap().close();
-                }
-                self.unavailable(closed);
-            }
+            BoardUpdate::AttentionSample(_) | BoardUpdate::Closed => self.unavailable(true),
+            BoardUpdate::Unavailable(err) => self.unavailable(board_missing(&err)),
             _ => return false,
         }
         true
@@ -184,6 +184,26 @@ impl TabAttention {
 
 fn board_missing(error: &TransportError) -> bool {
     matches!(error, TransportError::Server { code, .. } if code == "not_found")
+}
+
+async fn watch_board_attention(key: &BoardKey, scope: &Mutex<TabScope>, send: smol::channel::Sender<TabAttention>) {
+    let (snapshot, updates) = smol::channel::bounded(1);
+    let publish = async {
+        let mut summary = TabAttention::default();
+        let mut published = None;
+        while let Ok(update) = updates.recv().await {
+            if summary.update(update) && published.as_ref() != Some(&summary) {
+                if send.send(summary.clone()).await.is_err() { break }
+                published = Some(summary.clone());
+            }
+        }
+    };
+    let observe = |lifecycle: AttentionLifecycle<'_>| scope.lock().unwrap().observe(lifecycle);
+    smol::future::or(send.closed(), async {
+        let _ = smol::future::zip(
+            follow_board_attention(&key.link, &key.board, snapshot, &observe), publish,
+        ).await;
+    }).await;
 }
 
 struct Parked {
@@ -696,22 +716,7 @@ impl Viewer {
                         let endpoint = key.clone();
                         let scope = scope.clone();
                         cx.background_executor().spawn(async move {
-                            let (snapshot, updates) = smol::channel::bounded(1);
-                            let publish = async {
-                                let mut summary = TabAttention::default();
-                                let mut published = None;
-                                while let Ok(update) = updates.recv().await {
-                                    if summary.update(update, &scope) && published.as_ref() != Some(&summary) {
-                                        if send.send(summary.clone()).await.is_err() { break }
-                                        published = Some(summary.clone());
-                                    }
-                                }
-                            };
-                            smol::future::or(send.closed(), async {
-                                let _ = smol::future::zip(
-                                    follow_board_attention(&endpoint.link, &endpoint.board, snapshot), publish,
-                                ).await;
-                            }).await;
+                            watch_board_attention(&endpoint, &scope, send).await;
                         }).detach();
                         while let Ok(needs) = receive.recv().await {
                             failures = 0;
@@ -1062,10 +1067,7 @@ mod tests {
             ]
         }).to_string();
         let scene = Scene::from_snapshot(serde_json::from_str(&listing).unwrap());
-        let update = |tabs: &mut BoardTabs, update| {
-            let tab = &mut tabs.tabs[0];
-            assert!(tab.attention.update(update, &tab.scope));
-        };
+        let update = |tabs: &mut BoardTabs, update| assert!(tabs.tabs[0].attention.update(update));
         update(&mut tabs, BoardUpdate::AttentionSample(serde_json::from_str(&listing).unwrap()));
         assert_eq!(tabs.tabs[0].attention.needs().unwrap(), attention::items(&scene));
         assert_eq!(tabs.next_attention(None).unwrap().1.id(), "obj_ask");
@@ -1106,8 +1108,7 @@ mod tests {
         }).to_string()).unwrap());
         for closed_on_host in [true, false] {
             if closed_on_host {
-                let tab = &mut tabs.tabs[1];
-                tab.attention.update(BoardUpdate::Closed, &tab.scope);
+                tabs.tabs[1].unavailable(true);
             } else {
                 tabs.remove(1);
             }
@@ -1143,17 +1144,22 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    fn landing_snapshot(board: &BoardKey, opening: Option<&str>, ids: &[&str]) -> easl_desktop::BoardSnapshot {
+    fn landing_listing(board: &BoardKey, opening: Option<&str>, ids: &[&str]) -> serde_json::Value {
         use serde_json::json;
 
-        serde_json::from_str(&json!({
+        json!({
             "board": board.board, "opening": opening, "root": "/board", "revision": 1,
             "objects": ids.iter().map(|id| json!({
                 "id": id, "type": "note", "rev": 1, "z": 0,
                 "frame": {"x": 0, "y": 0, "w": 160, "h": 100}, "props": {}
             })).collect::<Vec<_>>(),
             "attention": ids.iter().map(|id| json!({"id": id, "raisedAt": "2026-12-20T00:00:00Z"})).collect::<Vec<_>>(),
-        }).to_string()).unwrap()
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn landing_snapshot(board: &BoardKey, opening: Option<&str>, ids: &[&str]) -> easl_desktop::BoardSnapshot {
+        serde_json::from_str(&landing_listing(board, opening, ids).to_string()).unwrap()
     }
 
     #[cfg(target_os = "linux")]
@@ -1182,15 +1188,57 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn tour_keeps_origin_when_watcher_closes_or_reopens_the_candidate() {
+    fn tour_keeps_origin_when_watcher_observes_lifecycle_before_summaries_drain() {
         use super::super::nav_history::Step;
+        use serde_json::{Value, json};
+        use smol::{
+            Timer, future,
+            io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+            net::unix::{UnixListener, UnixStream},
+        };
+        use std::os::unix::fs::PermissionsExt;
+
+        struct Socket(PathBuf);
+        impl Drop for Socket {
+            fn drop(&mut self) { let _ = fs::remove_file(&self.0); }
+        }
+
+        async fn request(peer: &mut BufReader<UnixStream>, method: &str) -> Value {
+            let mut line = String::new();
+            assert_ne!(peer.read_line(&mut line).await.unwrap(), 0, "expected {method}");
+            let request: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(request["method"], method);
+            request["id"].clone()
+        }
+
+        async fn send(peer: &mut BufReader<UnixStream>, message: Value) {
+            let mut line = serde_json::to_vec(&message).unwrap();
+            line.push(b'\n');
+            peer.get_mut().write_all(&line).await.unwrap();
+        }
 
         with_landing_viewer(|viewer, window, cx| {
-            let [a, b] = ["brd_a", "brd_b"].map(|board| key("/fixture/no-relay", board));
-            for (opening, close, reopen) in [
-                (Some("old"), true, None),
-                (Some("old"), false, Some(Some("new"))),
-                (None, true, Some(None)),
+            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+            let socket = Socket(std::env::temp_dir().join(format!("easl-watch-{}-{stamp}.sock", std::process::id())));
+            let listener = UnixListener::bind(&socket.0).unwrap();
+            fs::set_permissions(&socket.0, fs::Permissions::from_mode(0o600)).unwrap();
+            let a = key("/fixture/no-relay", "brd_a");
+            let b = BoardKey { link: Link::Socket(socket.0.clone()), board: "brd_b".into() };
+            let event = |name| json!({"event":name,"board":b.board,"data":{}});
+            let listing = |opening, tile, revision, closed| {
+                let mut sample = landing_listing(&b, opening, &[tile]);
+                sample["revision"] = json!(revision);
+                sample["closed"] = json!(closed);
+                sample
+            };
+            for (opening, lifecycle, closed) in [
+                (Some("old"), "board.closed", true),
+                (None, "board.opened", false),
+                (Some("old"), "board.opened", false),
+                (Some("old"), "new opening snapshot", false),
+                (None, "new opening snapshot", false),
+                (None, "closed snapshot", true),
+                (Some("old"), "not_found", true),
             ] {
                 landing_fixture(viewer, window, &a, &b, opening);
                 let mut camera = viewer.camera;
@@ -1198,24 +1246,87 @@ mod tests {
                 viewer.navigation.jump(&mut viewer.camera, &mut viewer.selection, camera, "obj_end", true);
 
                 let pending = pending_landing(viewer, &b, Landing::Visit("obj_b".into()));
+                let generation = pending.generation;
                 let candidate = Scene::from_snapshot(landing_snapshot(&b, opening, &["obj_b"]));
                 assert!(viewer.attention_destination(&candidate, "obj_b", camera, window).is_some());
-                let mut projection = TabAttention::default();
-                let scope = &viewer.board_tabs.tabs[0].scope;
-                if close {
-                    projection.update(BoardUpdate::Closed, scope);
-                }
-                if let Some(new_opening) = reopen {
-                    let snapshot = landing_snapshot(&b, new_opening, &["obj_b"]);
-                    projection.update(BoardUpdate::AttentionSample(snapshot), scope);
-                }
+
+                let scope = viewer.board_tabs.tabs[0].scope.clone();
+                let (summaries, receive) = smol::channel::bounded(1);
+                let watch_key = b.clone();
+                let watch_scope = scope.clone();
+                let _watcher = smol::spawn(async move {
+                    watch_board_attention(&watch_key, &watch_scope, summaries).await;
+                });
+                smol::block_on(future::or(async {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let mut peer = BufReader::new(stream);
+                    let id = request(&mut peer, "events.subscribe").await;
+                    send(&mut peer, json!({"id":id,"ok":true,"result":{}})).await;
+                    for (tile, revision) in [("obj_first", 1), ("obj_second", 2)] {
+                        let id = request(&mut peer, "board.get").await;
+                        send(&mut peer, json!({"id":id,"ok":true,"result":listing(opening, tile, revision, false)})).await;
+                        send(&mut peer, event("object.updated")).await;
+                    }
+                    let id = request(&mut peer, "board.get").await;
+                    assert!(scope.lock().unwrap().accepts(generation, opening), "same opening at a new revision");
+                    match lifecycle {
+                        "board.closed" | "board.opened" => {
+                            send(&mut peer, event(lifecycle)).await;
+                            send(&mut peer, json!({"id":id,"ok":true,"result":listing(opening, "obj_stale", 3, false)})).await;
+                            if !closed {
+                                request(&mut peer, "board.get").await;
+                            }
+                        }
+                        "new opening snapshot" => {
+                            send(&mut peer, json!({"id":id,"ok":true,"result":listing(Some("new"), "obj_new", 1, false)})).await;
+                        }
+                        "closed snapshot" => {
+                            send(&mut peer, json!({"id":id,"ok":true,"result":listing(opening, "obj_second", 1, true)})).await;
+                        }
+                        "not_found" => {
+                            send(&mut peer, json!({"id":id,"ok":false,"error":{"code":"not_found","message":"Closed"}})).await;
+                        }
+                        _ => unreachable!(),
+                    }
+                    // EOF proves the follower read past the lifecycle change without draining summaries.
+                    peer.get_mut().write_all(b"{}\n").await.unwrap();
+                    assert_eq!(peer.read_line(&mut String::new()).await.unwrap(), 0);
+                }, async {
+                    Timer::after(Duration::from_secs(5)).await;
+                    panic!("watcher stopped reading before observing {lifecycle}");
+                }));
+                assert!(receive.is_full());
                 viewer.finish_tab_landing(pending, Ok(candidate), window, cx);
 
+                assert_eq!(viewer.board_tabs.active_key(), Some(&a), "{lifecycle}");
                 assert_eq!(viewer.scene.as_ref().unwrap().board, a.board);
+                assert!(!viewer.board_tabs.parked.contains_key(&a));
                 assert_eq!(viewer.selection.single(), Some("obj_end"));
                 assert_eq!(viewer.camera.offset, camera.offset);
                 viewer.navigate(Step::Back, window, cx);
                 assert_eq!(viewer.selection.single(), Some("obj_start"));
+                viewer.navigate(Step::Forward, window, cx);
+                assert_eq!(viewer.selection.single(), Some("obj_end"));
+
+                smol::block_on(future::or(async {
+                    for tile in ["obj_first", "obj_second"] {
+                        let summary = receive.recv().await.unwrap();
+                        assert_eq!(summary.needs().unwrap()[0].id(), tile);
+                    }
+                    if lifecycle == "new opening snapshot" {
+                        let summary = receive.recv().await.unwrap();
+                        assert_eq!(summary.needs().unwrap()[0].id(), "obj_new");
+                    } else if closed {
+                        let summary = receive.recv().await.unwrap();
+                        assert!(summary.needs().is_none());
+                    }
+                    assert!(receive.recv().await.is_err());
+                }, async {
+                    Timer::after(Duration::from_secs(5)).await;
+                    panic!("watcher did not deliver queued summaries after {lifecycle}");
+                }));
+                assert!(!scope.lock().unwrap().accepts(generation, opening), "{lifecycle}");
+                assert_eq!(viewer.board_tabs.has_history_board(&b), !closed, "{lifecycle}");
             }
         });
     }
@@ -1252,7 +1363,7 @@ mod tests {
                 assert_eq!(viewer.navigation.destination_board(dest), Some(&b));
                 let pending = pending_landing(viewer, &b, Landing::History(step));
                 let candidate = Scene::from_snapshot(landing_snapshot(&b, Some("open"), &["obj_b"]));
-                TabAttention::default().update(BoardUpdate::Closed, &viewer.board_tabs.tabs[0].scope);
+                viewer.board_tabs.tabs[0].scope.lock().unwrap().close();
                 viewer.finish_tab_landing(pending, Ok(candidate), window, cx);
 
                 assert_eq!(viewer.scene.as_ref().unwrap().board, a.board);

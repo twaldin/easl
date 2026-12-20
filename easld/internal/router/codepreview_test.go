@@ -130,7 +130,26 @@ func TestCodeLocationValidationAndStrictCreate(t *testing.T) {
 	if objects := f.result("board.get", nil)["objects"].([]any); len(objects) != 0 {
 		t.Fatalf("refused create left broken objects: %v", objects)
 	}
-	f.result("object.create", create("justfile", 2))
+	validate := func() map[string]any {
+		return f.result("code.validate_location", map[string]any{
+			"board": f.board.ID(), "opening": f.board.Opening(), "path": "./justfile", "line": 2.0,
+		})
+	}
+	first := validate()
+	if !reflect.DeepEqual(first["matches"], map[string]int{}) {
+		t.Fatalf("first validation: %v", first)
+	}
+	strict := create(first["path"].(string), 2)
+	winner := idOf(f.result("object.create", strict))
+	if second := validate(); !reflect.DeepEqual(second["matches"], map[string]int{winner: f.board.Objects()[winner].Rev}) {
+		t.Fatalf("second validation did not find the strict create: %v", second)
+	}
+	if code, _ := errorOf(f.call("object.create", strict)); code != api.CodeConflict {
+		t.Fatalf("strict create with an existing match: %s", code)
+	}
+	if objects := f.result("board.get", nil)["objects"].([]any); len(objects) != 1 || asMap(objects[0])["id"] != winner {
+		t.Fatalf("repeat left objects other than the winner: %v", objects)
+	}
 	f.result("object.create", create("makefile", 1))
 	for _, params := range []map[string]any{create("missing", 1), create("justfile", 3)} {
 		params["requireLocation"] = "true"
@@ -149,7 +168,7 @@ func TestCodeLocationMatchesOnlyAuthorizedSavedSources(t *testing.T) {
 		t.Run(fmt.Sprintf("symlink=%v", throughSymlink), func(t *testing.T) {
 			f := newFixture(t)
 			root, id := f.board.Root(), f.board.ID()
-			codeFile(t, root, "justfile", "line\n")
+			codeFile(t, root, "justfile", "first\nsecond\n")
 			if throughSymlink {
 				alias := filepath.Join(filepath.Dir(root), "linked")
 				if err := os.Symlink(root, alias); err != nil {
@@ -172,24 +191,93 @@ func TestCodeLocationMatchesOnlyAuthorizedSavedSources(t *testing.T) {
 			}
 			refused := create(map[string]any{"root": unrelated, "path": "../root/justfile"})
 			create(map[string]any{"path": "~/../justfile"})
-			create(map[string]any{"path": "./justfile", "range": map[string]any{"start": 1.0, "end": 1.0}})
+			singleton := create(map[string]any{"path": "./justfile", "range": map[string]any{"start": 1.0, "end": 1.0}})
+			create(map[string]any{"path": "./justfile", "range": map[string]any{"start": 1.0, "end": 2.0}})
+			create(map[string]any{"path": "./justfile", "range": map[string]any{"start": 2.0, "end": 2.0}})
+			create(map[string]any{"path": "./justfile", "pinnedCommit": strings.Repeat("a", 40)})
+			f.result("object.create", map[string]any{
+				"board": id, "type": "code", "props": map[string]any{"path": "./justfile"}, "overlap": "allow",
+				"frame": map[string]any{"x": 0.0, "y": 0.0, "w": 0.0, "h": 200.0},
+			})
 			saved := create(map[string]any{"path": "./justfile"})
 			second := create(map[string]any{"path": "justfile"})
 			manifest := f.result("board.get", map[string]any{"board": id})
 			if code, _ := errorOf(f.call("code.preview", map[string]any{"board": id, "id": refused})); code != "refused" {
 				t.Fatalf("code.preview allowed the invalid saved root: %q", code)
 			}
+			one := asMap(f.result("object.get", map[string]any{"board": id, "id": singleton})["object"])
 			for _, query := range []string{"justfile", "./justfile"} {
 				result := f.result("code.validate_location", map[string]any{
 					"board": id, "opening": manifest["opening"], "path": query, "line": 1.0,
 				})
 				want := map[string]any{
 					"path":    filepath.Join(measure.RealPath(root), "justfile"),
-					"matches": map[string]int{saved: 1, second: 1},
+					"matches": map[string]int{saved: 1, second: 1, singleton: int(one["rev"].(float64))},
 				}
 				if !reflect.DeepEqual(result, want) {
 					t.Errorf("validate %q = %v, want %v", query, result, want)
 				}
+			}
+		})
+	}
+}
+
+func TestStrictCodeCreateConflictsWithConcurrentMatch(t *testing.T) {
+	for _, method := range []string{"object.create", "object.batch"} {
+		t.Run(method, func(t *testing.T) {
+			f := newFixture(t)
+			codeFile(t, f.board.Root(), "source", "line\n")
+			query := map[string]any{"board": f.board.ID(), "opening": f.board.Opening(), "path": "./source", "line": 1.0}
+			first := f.result("code.validate_location", query)
+			if !reflect.DeepEqual(first["matches"], map[string]int{}) {
+				t.Fatalf("initial validation: %v", first)
+			}
+			strict := map[string]any{
+				"board": query["board"], "opening": query["opening"], "type": "code", "requireLocation": true,
+				"props": map[string]any{"path": first["path"], "range": map[string]any{"start": 1.0, "end": 1.0}},
+			}
+			params := strict
+			if method == "object.batch" {
+				params = map[string]any{"board": query["board"], "ops": []any{
+					fitOp("object.create", note(0, map[string]any{"markdown": "also rolled back"})),
+					fitOp("object.create", strict),
+				}}
+			}
+
+			entered, release := make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			c := &conn{}
+			defer c.close()
+			defer unblock()
+			read := f.router.readLiveCode
+			f.router.readLiveCode = func(ctx context.Context, props map[string]any, root string, ref *measure.RefSource) *measure.CodeSnapshot {
+				got := read(ctx, props, root, ref)
+				if props["path"] == first["path"] {
+					close(entered)
+					<-release
+				}
+				return got
+			}
+			reply := make(chan map[string]any, 1)
+			go func() {
+				reply <- asMap(f.router.HandleConn(map[string]any{"id": "strict", "method": method, "params": params}, c))
+			}()
+			waitFor(t, entered, "the strict create's source read")
+			winner := codeTile(f, map[string]any{"path": "./source"})
+			unblock()
+			select {
+			case got := <-reply:
+				if code, _ := errorOf(got); code != api.CodeConflict {
+					t.Fatalf("stale strict create: %v", got)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("strict create did not return after the source read")
+			}
+			if objects := f.result("board.get", nil)["objects"].([]any); len(objects) != 1 || asMap(objects[0])["id"] != winner {
+				t.Fatalf("concurrent writes left objects other than the winner: %v", objects)
+			}
+			if second := f.result("code.validate_location", query); !reflect.DeepEqual(second["matches"], map[string]int{winner: 1}) {
+				t.Fatalf("fresh validation did not find the winner: %v", second)
 			}
 		})
 	}

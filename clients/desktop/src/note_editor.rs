@@ -1651,7 +1651,7 @@ impl Viewer {
     pub(super) fn finish_edit(&mut self, finished: Finished) {
         match finished {
             Finished::Grouped(id) | Finished::Drawn(id) | Finished::Browser(id) | Finished::Code(id) => self.selection.select(&id),
-            Finished::GoToCode(id) => self.finish_go_to_code(id.as_deref()),
+            Finished::GoToCode(outcome) => self.finish_go_to_code(outcome),
             Finished::Terminal(id) => {
                 self.selection.select(&id);
                 self.terminals.reveal(id);

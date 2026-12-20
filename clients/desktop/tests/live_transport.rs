@@ -3690,6 +3690,52 @@ with socket.socket(socket.AF_UNIX) as stream:
         }
     }
 
+    #[test]
+    fn go_to_validation_finds_the_tile_created_after_an_empty_verdict() {
+        let daemon = Daemon::start();
+        within_deadline(async {
+            for concurrent in [false, true] {
+                let root = daemon.dir.0.join(if concurrent { "concurrent" } else { "repeat" });
+                fs::create_dir(&root).unwrap();
+                fs::write(root.join("justfile"), "first\nsecond\n").unwrap();
+                let board = daemon.rpc("board.open", json!({"root": root})).await;
+                let board = board["board"].as_str().unwrap();
+                let mut follower = Follower::new(Link::Socket(daemon.socket.clone()));
+                let (updates, host, _, worker) = follower.connect(BoardTarget::Explicit(board.into()));
+                let worker = smol::spawn(worker);
+                let epoch = next_scene(&updates).await.epoch;
+                host.validate_code_location(epoch, 1, "./justfile".into(), 2, false).unwrap();
+                let empty = code_verdict(&updates, epoch, 1).await.unwrap();
+                assert!(empty.matches.is_some_and(|matches| matches.is_empty()));
+
+                let winner = if concurrent {
+                    let reply = daemon.rpc("object.create", json!({
+                        "board": board, "type": "code", "props": {"path": "./justfile"},
+                    })).await;
+                    Some(reply["object"]["id"].as_str().unwrap().to_owned())
+                } else {
+                    None
+                };
+                let created = create_ranged_code(&host, &updates, epoch, 1, (&empty.path, 2), None, true).await;
+                let id = match (winner, created) {
+                    (None, Ok(easl_desktop::EditOutcome::Created(id))) => id,
+                    (Some(id), Err(TransportError::Server { code, .. })) if code == "conflict" => id,
+                    (winner, result) => panic!("winner {winner:?}, create verdict {result:?}"),
+                };
+
+                host.validate_code_location(epoch, 2, empty.path, 2, false).unwrap();
+                let matches = code_verdict(&updates, epoch, 2).await.unwrap().matches.unwrap();
+                assert_eq!(matches, [(id.clone(), 1)].into());
+                let after = daemon.rpc("board.get", json!({"board": board})).await;
+                let objects = after["objects"].as_array().unwrap();
+                assert_eq!(objects.len(), 1, "{objects:?}");
+                assert_eq!(objects[0]["id"], id);
+                drop(updates);
+                worker.await;
+            }
+        });
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn create_code_with_a_range_never_opens_refused_sources() {

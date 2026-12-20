@@ -2,6 +2,7 @@
 //! text holds what is typed, best first, and jumps to the one chosen.
 
 use super::{LIST_ROW, SavedInput, Selection, Viewer, center, editable, field, focus, heading, list_row, modal, nav_history, no_rows, short_line};
+use super::canvas_edit::CodeCreation;
 use super::content_links::{explicit_file_line, resolved};
 use crate::answering::Pasted;
 use crate::clipboard;
@@ -105,10 +106,17 @@ struct GoTo {
 enum CodeOpening {
     #[default]
     Idle,
-    Checking { request: u64, retried: bool },
+    Checking { request: u64, check: CodeCheck },
     Creating { camera: Camera, selection: Selection, viewport: Frame },
     Unavailable,
     UpgradeHost,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CodeCheck {
+    Initial,
+    Refresh,
+    FindWinner,
 }
 
 impl CodeOpening {
@@ -1101,7 +1109,8 @@ impl Viewer {
             if let Destination::Code(path, line) = destination
                 && find.source(scene) == Some((path, *line))
             {
-                self.check_go_to_code(false, cx);
+                self.check_go_to_code(CodeCheck::Initial);
+                cx.notify();
             }
             return;
         };
@@ -1146,7 +1155,7 @@ impl Viewer {
         editable(&self.availability, &self.scene).filter(|scene| !scene.closed)
     }
 
-    fn check_go_to_code(&mut self, retried: bool, cx: &mut Context<Self>) {
+    fn check_go_to_code(&mut self, check: CodeCheck) {
         let Some(scene) = self.go_to_code_scene() else { return };
         let Some(find) = &self.find else { return };
         let Some(mode) = &find.go_to else { return };
@@ -1158,12 +1167,13 @@ impl Viewer {
         let path = resolved(path, &scene.root).into_owned();
         let request = self.answering.stretch();
         self.find.as_mut().unwrap().go_to.as_mut().unwrap().code =
-            if self.host.as_ref().is_some_and(|host| host.validate_code_location(epoch, request, path, line, retried).is_ok()) {
-                CodeOpening::Checking { request, retried }
+            if self.host.as_ref().is_some_and(|host| host.validate_code_location(
+                epoch, request, path, line, check == CodeCheck::Refresh,
+            ).is_ok()) {
+                CodeOpening::Checking { request, check }
             } else {
                 CodeOpening::Unavailable
             };
-        cx.notify();
     }
 
     pub(super) fn checked_go_to_code(
@@ -1174,7 +1184,7 @@ impl Viewer {
             return;
         }
         let Some(mode) = self.find.as_mut().and_then(|find| find.go_to.as_mut()) else { return };
-        let CodeOpening::Checking { request: pending, retried } = mode.code else { return };
+        let CodeOpening::Checking { request: pending, check } = mode.code else { return };
         if pending != request {
             return;
         }
@@ -1182,8 +1192,8 @@ impl Viewer {
         cx.notify();
         let CodeLocation { path, matches } = match location {
             Ok(location) => location,
-            Err(TransportError::Server { code, .. }) if code == "conflict" && !retried => {
-                self.check_go_to_code(true, cx);
+            Err(TransportError::Server { code, .. }) if code == "conflict" && check == CodeCheck::Initial => {
+                self.check_go_to_code(CodeCheck::Refresh);
                 return;
             }
             Err(_) => return,
@@ -1211,9 +1221,12 @@ impl Viewer {
             return;
         }
         if !matches.is_empty() {
-            if !retried {
-                self.check_go_to_code(true, cx);
+            if check == CodeCheck::Initial {
+                self.check_go_to_code(CodeCheck::Refresh);
             }
+            return;
+        }
+        if check == CodeCheck::FindWinner {
             return;
         }
         let mut viewport = self.viewport(window);
@@ -1231,7 +1244,7 @@ impl Viewer {
         self.send_edit(edit);
     }
 
-    pub(super) fn finish_go_to_code(&mut self, id: Option<&str>) {
+    pub(super) fn finish_go_to_code(&mut self, outcome: CodeCreation) {
         let Some(mode) = self.find.as_mut().and_then(|find| find.go_to.as_mut()) else { return };
         if !matches!(mode.code, CodeOpening::Creating { .. }) {
             return;
@@ -1242,9 +1255,17 @@ impl Viewer {
         if self.camera.offset != camera.offset || self.camera.zoom() != camera.zoom() || self.selection != selection {
             return;
         }
-        let Some(id) = id else { return };
+        let id = match outcome {
+            CodeCreation::Created(id) => id,
+            CodeCreation::Conflict => {
+                // The edit stream refreshes the board before reporting the conflict.
+                self.check_go_to_code(CodeCheck::FindWinner);
+                return;
+            }
+            CodeCreation::Refused => return,
+        };
         let Some(frame) = self.go_to_code_scene()
-            .and_then(|scene| scene.object(id))
+            .and_then(|scene| scene.object(&id))
             .and_then(BoardObject::drawable_frame)
         else { return };
         self.find = None;
@@ -1252,7 +1273,7 @@ impl Viewer {
         self.terminals.cancel_scroll_for_go_to(&self.browsers);
         self.link_notice = None;
         let after = nav_history::reveal(camera, frame, viewport);
-        self.navigation.jump(&mut self.camera, &mut self.selection, after, id, true);
+        self.navigation.jump(&mut self.camera, &mut self.selection, after, &id, true);
     }
 }
 
@@ -1888,6 +1909,50 @@ mod tests {
                         assert!(!viewer.edits.busy());
                         assert!(viewer.find.as_ref().unwrap().go_to.as_ref().unwrap().code.detail().contains("Upgrade the host"));
                     }
+                }).unwrap();
+            });
+        }
+
+        #[test]
+        fn go_to_conflict_reuses_the_winning_tile_without_submitting_another_create() {
+            with_keyboard_board(json!([note()]), |cx, handle| {
+                handle.update(cx, |viewer, window, cx| {
+                    let _worker = code_host(viewer);
+                    let epoch = viewer.scene.as_ref().unwrap().epoch;
+                    viewer.selection.select("obj_origin");
+                    for winner in [None, Some(("obj_winner", 1))] {
+                        assert!(viewer.open_go_to(window, cx));
+                        assert!(viewer.find_text(None, "justfile:2"));
+                        viewer.choose_found(0, window, cx);
+                        let request = pending_code(viewer);
+                        let verdict = |matches| Ok(CodeLocation { path: "/fixture/justfile".into(), matches: Some(matches) });
+                        viewer.checked_go_to_code(epoch, request, verdict(HashMap::new()), window, cx);
+                        assert!(viewer.edits.busy());
+
+                        if let Some((id, _)) = winner {
+                            replace_scene(viewer, window, vec![note(), object(id, "code", [900., 200.], json!({
+                                "path": "justfile", "range": {"start": 2, "end": 2}
+                            }))]);
+                        }
+                        let finished = viewer.edits.finish(Err(TransportError::Server {
+                            code: "conflict".into(), message: "board changed".into(),
+                        }));
+                        viewer.finish_edit(finished);
+                        assert_eq!(viewer.selection.single(), Some("obj_origin"));
+                        let retry = pending_code(viewer);
+                        let matches = winner.into_iter().map(|(id, rev)| (id.to_owned(), rev)).collect();
+                        viewer.checked_go_to_code(epoch, retry, verdict(matches), window, cx);
+                        assert!(!viewer.edits.busy());
+                        if let Some((id, _)) = winner {
+                            assert!(viewer.find.is_none());
+                            assert_eq!(viewer.selection.single(), Some(id));
+                        } else {
+                            assert_eq!(viewer.selection.single(), Some("obj_origin"));
+                            viewer.dismiss_find();
+                        }
+                    }
+                    press_viewer_key(viewer, window, cx, "ctrl-[");
+                    assert_eq!(viewer.selection.single(), Some("obj_origin"));
                 }).unwrap();
             });
         }

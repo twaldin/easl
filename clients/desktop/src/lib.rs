@@ -13,7 +13,7 @@ pub use model::{MermaidLine, NoteKind, note_lines};
 #[cfg(unix)]
 pub use transport::probe_local_socket;
 #[cfg(feature = "viewer")]
-pub use transport::{BrowserCommand, browser_call, browser_surface, follow_board_attention};
+pub use transport::{AttentionLifecycle, BrowserCommand, browser_call, browser_surface, follow_board_attention};
 #[cfg(feature = "viewer")]
 pub use transport::{
     CODE_WINDOW, ChangesRequest, CodePreview, CodeRequest, DiffNavigation, PreviewError,
