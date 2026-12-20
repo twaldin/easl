@@ -938,6 +938,7 @@ impl Viewer {
             &object.id,
             self.availability.records_navigation(),
         );
+        self.clear_walk();
         self.find = None;
     }
 }
@@ -1248,6 +1249,7 @@ mod tests {
             key_char: Some(text.into()),
         };
         let altgr = |key: &str, text: &str| gpui::KeyDownEvent {
+            native_key_code: None,
             keystroke: Keystroke {
                 modifiers: gpui::Modifiers {
                     control: true,

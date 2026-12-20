@@ -28,6 +28,7 @@ const PRIMARY: Modifiers = Modifiers {
     platform: MAC,
     ..PLAIN
 };
+const PRIMARY_ALT: Modifiers = Modifiers { alt: true, ..PRIMARY };
 const PRIMARY_SHIFT: Modifiers = Modifiers {
     shift: true,
     ..PRIMARY
@@ -44,6 +45,24 @@ const THREE: Modifiers = Modifiers {
 struct Binding<K> {
     key: K,
     modifiers: Modifiers,
+}
+
+fn event_modifiers(key: &str, mut modifiers: Modifiers, macos: bool) -> Modifiers {
+    if macos && matches!(key, "left" | "right" | "up" | "down") {
+        modifiers.function = false;
+    }
+    modifiers
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl Shortcuts {
+    pub(super) fn rebind_for_test(&mut self, action: Action, stroke: &Keystroke) {
+        let chord = binding(stroke.key.as_str(), stroke.modifiers);
+        action.validate(Some(chord)).unwrap();
+        let mut overrides = self.overrides().clone();
+        set(&mut overrides, action, Some(chord.own()));
+        self.baseline = Baseline::Present(Arc::new(overrides));
+    }
 }
 
 fn binding<K>(key: K, modifiers: Modifiers) -> Binding<K> {
@@ -154,6 +173,10 @@ actions! {
     ReloadPage => ("reloadPage", "Reload Page", "View", Some(binding("r", PRIMARY)));
     NavigateBack => ("navigateBack", "Back", "View", Some(binding("[", PRIMARY)));
     NavigateForward => ("navigateForward", "Forward", "View", Some(binding("]", PRIMARY)));
+    StepLeft => ("stepLeft", "Step Left", "View", Some(binding("left", PRIMARY_ALT)));
+    StepRight => ("stepRight", "Step Right", "View", Some(binding("right", PRIMARY_ALT)));
+    StepUp => ("stepUp", "Step Up", "View", Some(binding("up", PRIMARY_ALT)));
+    StepDown => ("stepDown", "Step Down", "View", Some(binding("down", PRIMARY_ALT)));
     OpenBoard => ("openBoard", "Open Board…", "Board", Some(binding("o", PRIMARY_SHIFT)));
     OpenRemote => ("openRemote", "Open Remote…", "Board", Some(binding("o", THREE)));
     Group => ("groupSelection", "Group", "Board", Some(binding("g", PRIMARY)));
@@ -168,6 +191,17 @@ actions! {
 }
 
 impl Action {
+    pub(super) fn walk_heading(self) -> Option<super::walkthrough::Heading> {
+        use super::walkthrough::Heading;
+        match self {
+            Self::StepLeft => Some(Heading::Left),
+            Self::StepRight => Some(Heading::Right),
+            Self::StepUp => Some(Heading::Up),
+            Self::StepDown => Some(Heading::Down),
+            _ => None,
+        }
+    }
+
     pub(crate) fn is_drawing(self) -> bool {
         matches!(
             self,
@@ -234,7 +268,9 @@ impl Action {
         {
             return Err("This shortcut is reserved for leaving a terminal.");
         }
-        if system_reserved(key, m) {
+        if system_reserved(key, m)
+            && !(self.walk_heading().is_some() && self.default_binding() == chord)
+        {
             return Err("This keyboard shortcut is reserved by the system.");
         }
         if !m.control && !m.alt && !m.platform {
@@ -401,6 +437,10 @@ fn read_config(path: &Path) -> io::Result<Option<Overrides>> {
         Action::CloseBoard,
         Action::NewNote,
         Action::Close,
+        Action::StepLeft,
+        Action::StepRight,
+        Action::StepUp,
+        Action::StepDown,
         Action::NavigateForward,
     ] {
         if !overrides.contains_key(&action)
@@ -628,7 +668,7 @@ impl Shortcuts {
 
     pub(crate) fn lookup(&self, stroke: &Keystroke) -> Option<Action> {
         let key = key_name(&stroke.key);
-        let chord = binding(key.as_ref(), stroke.modifiers);
+        let chord = binding(key.as_ref(), event_modifiers(&key, stroke.modifiers, MAC));
         Action::ALL
             .iter()
             .copied()
@@ -790,7 +830,8 @@ impl Shortcuts {
         match self.page {
             Page::Record(action) => {
                 self.error = None;
-                self.change(action, Some(binding(key.as_ref(), stroke.modifiers)))
+                let modifiers = event_modifiers(&key, stroke.modifiers, MAC);
+                self.change(action, Some(binding(key.as_ref(), modifiers)))
             }
             Page::Conflict(_) if stroke.modifiers == PLAIN && key == "enter" => {
                 self.command(Command::Swap)

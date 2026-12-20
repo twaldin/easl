@@ -291,6 +291,21 @@ impl Terminals {
         self.typing.as_ref().map(|(id, _)| id.as_str())
     }
 
+    pub(super) fn pointer_active(&self) -> bool {
+        self.pointer.is_some()
+    }
+
+    pub(super) fn focus_ready(&mut self, id: &str, zoom: f64) {
+        if zoom >= MIN_ZOOM
+            && !self.restarting.contains_key(id)
+            && self.attached.get(id).is_some_and(|entry| {
+                entry.picture.is_some() && entry.session.snapshot().status == Status::Ready
+            })
+        {
+            self.focus(id.to_owned());
+        }
+    }
+
     pub(super) fn focus(&mut self, id: String) {
         if self.typing() != Some(&id) {
             self.blur();
@@ -851,22 +866,37 @@ impl Viewer {
                 Duration::from_secs(30),
             ).await;
             let _ = this.update(cx, |viewer, cx| {
-                let terms = &mut viewer.terminals;
-                if terms.restarting.get(&id) != Some(&ticket) { return; }
-                terms.restarting.remove(&id);
-                match result {
-                    Ok(_) => {
-                        terms.failed.remove(&id);
-                        if let Some(entry) = terms.attached.remove(&id) {
-                            entry.session.stop();
-                            terms.retiring.push((id, entry.session));
-                        }
-                    }
-                    Err(error) => viewer.edits.notice = Some(format!("Couldn't restart terminal: {error}").into()),
-                }
-                cx.notify();
+                viewer.finish_terminal_restart(id, ticket, result, cx);
             });
         }).detach();
+    }
+
+    fn finish_terminal_restart(
+        &mut self,
+        id: String,
+        ticket: u64,
+        result: Result<serde_json::Value, easl_desktop::TransportError>,
+        cx: &mut Context<Self>,
+    ) {
+        let terms = &mut self.terminals;
+        if terms.restarting.get(&id) != Some(&ticket) { return; }
+        terms.restarting.remove(&id);
+        match result {
+            Ok(_) => {
+                terms.failed.remove(&id);
+                if let Some(entry) = terms.attached.remove(&id) {
+                    if terms.typing() == Some(id.as_str())
+                        && let Some((_, stamp)) = terms.typing.take()
+                    {
+                        clipboard::abandon(stamp);
+                    }
+                    entry.session.stop();
+                    terms.retiring.push((id, entry.session));
+                }
+            }
+            Err(error) => self.edits.notice = Some(format!("Couldn't restart terminal: {error}").into()),
+        }
+        cx.notify();
     }
 
     pub(super) fn terminal_key(
@@ -1150,7 +1180,7 @@ fn terminal_link(screen: &VisibleScreen, hit: CellPoint) -> Option<String> {
     super::content_links::link_at(&line, byte).map(str::to_owned)
 }
 
-fn terminal_clipboard_key(key: &gpui::Keystroke, name: &str) -> bool {
+pub(super) fn terminal_clipboard_key(key: &gpui::Keystroke, name: &str) -> bool {
     let Modifiers {
         control,
         platform,
@@ -1534,6 +1564,226 @@ mod tests {
     use super::*;
 
     #[cfg(target_os = "linux")]
+    fn record_terminal(viewer: &mut Viewer, id: &str) -> (terminal::InputReceiver, smol::channel::Receiver<()>) {
+        viewer.terminals.cell = 8.;
+        let frame = viewer.scene.as_ref().unwrap().object(id).unwrap().frame;
+        let size = pty_size(frame, viewer.terminals.cell).unwrap();
+        let parser = vt100::Parser::new(size.rows, size.cols, 0);
+        let screen = Arc::new(VisibleScreen::new(parser.screen()));
+        let picture = Arc::new(Picture::new(&screen, viewer.terminals.cell, 0));
+        let (session, writes, stopped) = terminal::record_input(Arc::clone(&screen));
+        viewer.terminals.attached.insert(id.into(), Attached {
+            session, size, picture: Some((screen, picture)), selection: None,
+        });
+        (writes, stopped)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn walkthrough_selects_a_restarting_terminal_and_rebound_steps_cross_its_replacement() {
+        use super::super::{shortcuts_config::Action, tests::{press_viewer_key, with_keyboard_board}};
+        use gpui::Keystroke;
+        use serde_json::{Value, json};
+
+        with_keyboard_board(json!([
+            {"id": "obj_note", "type": "note", "rev": 1, "z": 0,
+             "frame": {"x": 0, "y": 0, "w": 160, "h": 120}, "props": {}},
+            {"id": "obj_term", "type": "terminal", "rev": 1, "z": 1,
+             "frame": {"x": 240, "y": 0, "w": 160, "h": 120}, "props": {}},
+            {"id": "obj_other", "type": "terminal", "rev": 1, "z": 2,
+             "frame": {"x": 480, "y": 0, "w": 160, "h": 120}, "props": {}}
+        ]), |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                let (old_input, old_stopped) = record_terminal(viewer, "obj_term");
+                let ticket = viewer.terminals.stamp();
+                viewer.terminals.restarting.insert("obj_term".into(), ticket);
+                viewer.selection.select("obj_note");
+                press_viewer_key(viewer, window, cx, "ctrl-alt-right");
+                assert_eq!(viewer.selection.single(), Some("obj_term"));
+                assert_eq!(viewer.terminals.typing(), None);
+                press_viewer_key(viewer, window, cx, "x");
+                assert!(old_input.try_recv().is_none());
+
+                // Inject a stale owner to test retirement independently of the focus guard.
+                viewer.terminals.focus("obj_term".into());
+                viewer.finish_terminal_restart("obj_term".into(), ticket, Ok(Value::Null), cx);
+                assert!(old_stopped.is_closed());
+                assert_eq!(viewer.terminals.typing(), None);
+                viewer.terminals.retiring.clear();
+                let (replacement_input, _replacement_stopped) = record_terminal(viewer, "obj_term");
+                assert_eq!(viewer.selection.single(), Some("obj_term"));
+                assert_eq!(viewer.terminals.typing(), None);
+                press_viewer_key(viewer, window, cx, "x");
+                assert!(replacement_input.try_recv().is_none());
+
+                viewer.selection.select("obj_note");
+                let step = Keystroke::parse("ctrl-alt-j").unwrap();
+                viewer.shortcuts.rebind_for_test(Action::StepRight, &step);
+                viewer.key_down(&KeyDownEvent {
+                    native_key_code: None,
+                    keystroke: step.clone(), is_held: false, prefer_character_input: false,
+                }, window, cx);
+                assert_eq!(viewer.selection.single(), Some("obj_term"));
+                assert_eq!(viewer.terminals.typing(), Some("obj_term"));
+                let bare = Keystroke::parse("j").unwrap();
+                viewer.key_down(&KeyDownEvent {
+                    native_key_code: None,
+                    keystroke: bare.clone(), is_held: true, prefer_character_input: false,
+                }, window, cx);
+                viewer.key_up(&gpui::KeyUpEvent { keystroke: bare, native_key_code: None }, window, cx);
+                assert!(replacement_input.try_recv().is_none());
+
+                let (_, other_stopped) = record_terminal(viewer, "obj_other");
+                let other_ticket = viewer.terminals.stamp();
+                viewer.terminals.restarting.insert("obj_other".into(), other_ticket);
+                viewer.finish_terminal_restart("obj_other".into(), other_ticket, Ok(Value::Null), cx);
+                assert!(other_stopped.is_closed());
+                assert_eq!(viewer.terminals.typing(), Some("obj_term"));
+                press_viewer_key(viewer, window, cx, "x");
+                assert_eq!(replacement_input.try_recv().unwrap(), b"x");
+                viewer.shortcuts.rebind_for_test(Action::StepLeft, &Keystroke::parse("ctrl-c").unwrap());
+                press_viewer_key(viewer, window, cx, "ctrl-c");
+                assert_eq!(viewer.selection.single(), Some("obj_term"));
+                assert_eq!(replacement_input.try_recv().unwrap(), b"\x03");
+
+                press_viewer_key(viewer, window, cx, "ctrl-alt-j");
+                assert_eq!(viewer.selection.single(), Some("obj_other"));
+                assert_eq!(viewer.terminals.typing(), None);
+                assert!(replacement_input.try_recv().is_none());
+            }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ready_terminal_step_capture_follows_only_the_press_that_stepped() {
+        use super::super::{shortcuts_config::Action, tests::with_keyboard_board};
+        use gpui::{AnyWindowHandle, KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent, PlatformInput};
+        use serde_json::json;
+
+        with_keyboard_board(json!([
+            {"id": "obj_start", "type": "note", "rev": 1, "z": 0,
+             "frame": {"x": 0, "y": 0, "w": 160, "h": 120}, "props": {}},
+            {"id": "obj_term", "type": "terminal", "rev": 1, "z": 1,
+             "frame": {"x": 240, "y": 0, "w": 160, "h": 120}, "props": {}},
+            {"id": "obj_end", "type": "note", "rev": 1, "z": 2,
+             "frame": {"x": 480, "y": 0, "w": 160, "h": 120}, "props": {}}
+        ]), |cx, handle| {
+            let right = Keystroke::parse("ctrl-alt-right").unwrap();
+            let other = Keystroke::parse("x").unwrap();
+            let (right_code, other_code, hyphen_code) = (Some(106), Some(45), Some(12));
+            // GPUI folds Shift into the symbol, so Ctrl+Shift+hyphen is reported as Ctrl+_.
+            let step = Keystroke::parse("ctrl-_").unwrap();
+            let hyphen = Keystroke { key: "-".into(), key_char: Some("-".into()), ..Default::default() };
+            let (input, _stopped) = handle.update(cx, |viewer, _, _| {
+                assert!(viewer.keys.is_none());
+                record_terminal(viewer, "obj_term")
+            }).unwrap();
+            let window: AnyWindowHandle = handle.into();
+            let send = |cx: &mut gpui::App, event| {
+                window.update(cx, |_, window, cx| window.dispatch_event(event, cx)).unwrap()
+            };
+            let modifiers = |cx: &mut gpui::App, shift, control| {
+                send(cx, PlatformInput::ModifiersChanged(ModifiersChangedEvent {
+                    modifiers: Modifiers { shift, control, ..Default::default() },
+                    ..Default::default()
+                }));
+            };
+            let down = |cx: &mut gpui::App, keystroke: &Keystroke, native_key_code, is_held| {
+                send(cx, PlatformInput::KeyDown(KeyDownEvent {
+                    keystroke: keystroke.clone(), native_key_code, is_held, prefer_character_input: false,
+                }));
+            };
+            let up = |cx: &mut gpui::App, keystroke: &Keystroke, native_key_code| {
+                send(cx, PlatformInput::KeyUp(KeyUpEvent {
+                    keystroke: keystroke.clone(), native_key_code,
+                })).propagate
+            };
+
+            let enter_terminal = |cx: &mut gpui::App, key: &Keystroke, code| {
+                handle.update(cx, |viewer, _, _| viewer.selection.select("obj_start")).unwrap();
+                down(cx, key, code, false);
+                handle.update(cx, |viewer, _, _| {
+                    assert_eq!(viewer.selection.single(), Some("obj_term"));
+                    assert_eq!(viewer.terminals.typing(), Some("obj_term"));
+                }).unwrap();
+            };
+
+            // Wayland does not dispatch the press of a key already down when focus entered.
+            for (right_code, other_code) in [(right_code, other_code), (None, None)] {
+                enter_terminal(cx, &right, right_code);
+                assert!(up(cx, &other, other_code));
+                down(cx, &right, right_code, true);
+                assert!(input.try_recv().is_none());
+                assert!(!up(cx, &right, right_code));
+            }
+
+            handle.update(cx, |viewer, _, _| {
+                viewer.shortcuts.rebind_for_test(Action::StepRight, &step);
+            }).unwrap();
+            let enter_with_shift = |cx: &mut gpui::App| {
+                modifiers(cx, true, true);
+                enter_terminal(cx, &step, hyphen_code);
+                modifiers(cx, false, true);
+                modifiers(cx, false, false);
+                down(cx, &hyphen, hyphen_code, true);
+                assert!(input.try_recv().is_none());
+            };
+            let step_out = |cx: &mut gpui::App| {
+                down(cx, &step, hyphen_code, false);
+                assert!(!up(cx, &step, hyphen_code));
+                handle.update(cx, |viewer, _, _| {
+                    assert_eq!(viewer.selection.single(), Some("obj_end"));
+                    assert_eq!(viewer.terminals.typing(), None);
+                }).unwrap();
+                assert!(input.try_recv().is_none());
+            };
+            let type_x = |cx: &mut gpui::App| {
+                down(cx, &other, other_code, false);
+                down(cx, &other, other_code, true);
+                assert_eq!(input.try_recv().unwrap(), b"x");
+                assert_eq!(input.try_recv().unwrap(), b"x");
+            };
+
+            for step_up_first in [false, true] {
+                enter_with_shift(cx);
+                type_x(cx);
+                if step_up_first {
+                    assert!(!up(cx, &hyphen, hyphen_code));
+                    down(cx, &other, other_code, true);
+                    assert_eq!(input.try_recv().unwrap(), b"x");
+                    assert!(up(cx, &other, other_code));
+                } else {
+                    assert!(up(cx, &other, other_code));
+                    down(cx, &hyphen, hyphen_code, true);
+                    assert!(input.try_recv().is_none());
+                    assert!(!up(cx, &hyphen, hyphen_code));
+                }
+                down(cx, &hyphen, hyphen_code, false);
+                down(cx, &hyphen, hyphen_code, true);
+                assert!(up(cx, &hyphen, hyphen_code));
+                assert_eq!(input.try_recv().unwrap(), b"-");
+                assert_eq!(input.try_recv().unwrap(), b"-");
+                step_out(cx);
+            }
+
+            enter_with_shift(cx);
+            type_x(cx);
+            assert!(up(cx, &other, other_code));
+            down(cx, &hyphen, hyphen_code, false);
+            down(cx, &hyphen, hyphen_code, true);
+            assert!(up(cx, &hyphen, hyphen_code));
+            assert_eq!(input.try_recv().unwrap(), b"-");
+            assert_eq!(input.try_recv().unwrap(), b"-");
+            step_out(cx);
+
+            // A fresh Step reuses its own code even when the last Step release went missing.
+            enter_with_shift(cx);
+            step_out(cx);
+        });
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn terminal_gets_keys_but_explicit_edit_menu_replays_the_board() {
         use super::super::{app_menu::Invoke, browser_tiles::tests::with_page, shortcuts_config::Action};
@@ -1547,6 +1797,7 @@ mod tests {
                 viewer.terminals.focus("obj_term".into());
                 for chord in ["ctrl-t", "ctrl-w", "ctrl-n", "ctrl-p", "ctrl-z", "ctrl-shift-z"] {
                     let event = KeyDownEvent {
+                        native_key_code: None,
                         keystroke: Keystroke::parse(chord).unwrap(),
                         is_held: false,
                         prefer_character_input: false,

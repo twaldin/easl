@@ -89,6 +89,10 @@ impl CodeInput {
         self.selection.as_ref().is_some_and(|s| s.dragging)
     }
 
+    pub(in crate::viewer) fn finding(&self) -> bool {
+        self.find.is_some()
+    }
+
     pub(super) fn style(
         &self,
         id: &str,
@@ -601,6 +605,60 @@ mod tests {
         assert_eq!(line_match(text, "π", false, |at| at > 1), Some(5..7));
         assert_eq!(line_match(text, "π", true, |at| at < 9), Some(5..7));
         assert_eq!(line_match(text, "π", false, |at| at > 9), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn view_history_leaves_code_find_open_and_typing() {
+        use crate::viewer::{app_menu::Invoke, shortcuts_config::Action, tests::{press_viewer_key, with_keyboard_board}};
+        use gpui::{EntityInputHandler as _, Keystroke};
+        use serde_json::json;
+
+        let tile = |id, kind, x| json!({
+            "id": id, "type": kind, "rev": 1, "z": 0,
+            "frame": {"x": x, "y": 0, "w": 300, "h": 200}, "props": {}
+        });
+        with_keyboard_board(
+            json!([tile("obj_before", "note", 0), tile("obj_code", "code", 2000),
+                   tile("obj_after", "note", 4000)]),
+            |cx, handle| {
+                handle.update(cx, |viewer, window, cx| {
+                    viewer.selection.select("obj_before");
+                    for id in ["obj_code", "obj_after"] {
+                        let frame = viewer.scene.as_ref().unwrap().object(id).unwrap().frame;
+                        viewer.show_link_target(id, frame, window);
+                    }
+                    viewer.menu_invoke(&Invoke(Action::NavigateBack), window, cx);
+                    viewer.code_input.find = Some(Find {
+                        id: "obj_code".into(), rev: 1, query: "need".into(),
+                        result: Search::Missing, task: None, replace: false,
+                    });
+                    let before = viewer.camera.offset;
+                    for action in [Action::NavigateBack, Action::NavigateForward] {
+                        viewer.menu_invoke(&Invoke(action), window, cx);
+                        assert_eq!(viewer.selection.single(), Some("obj_code"));
+                        assert_eq!(viewer.camera.offset, before);
+                        assert_eq!(viewer.code_input.find.as_ref().unwrap().query, "need");
+                    }
+                    viewer.key_down(&KeyDownEvent {
+                        native_key_code: None,
+                        keystroke: Keystroke { key: "l".into(), key_char: Some("l".into()), modifiers: Default::default() },
+                        is_held: false, prefer_character_input: false,
+                    }, window, cx);
+                    assert_eq!(viewer.code_input.find.as_ref().unwrap().query, "needl");
+
+                    press_viewer_key(viewer, window, cx, "escape");
+                    assert!(!viewer.code_input.finding());
+                    viewer.focus_composer(window, cx);
+                    viewer.replace_text_in_range(None, "draft", window, cx);
+                    for action in [Action::NavigateBack, Action::NavigateForward] {
+                        viewer.menu_invoke(&Invoke(action), window, cx);
+                        assert_eq!(viewer.camera.offset, before);
+                        assert!(viewer.composer.focused());
+                    }
+                }).unwrap();
+            },
+        );
     }
 
     #[cfg(target_os = "linux")]

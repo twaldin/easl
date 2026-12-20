@@ -777,6 +777,7 @@ mod tests {
     fn keys_type_into_the_filter_altgr_included_and_k_moves_only_when_typed_alone() {
         let mut switcher = listing(vec![board("brd_a", "Plans"), board("brd_b", "Ĳssel ĸ")]);
         let altgr = |key: &str, text: &str| gpui::KeyDownEvent {
+            native_key_code: None,
             keystroke: Keystroke {
                 modifiers: gpui::Modifiers {
                     control: true,

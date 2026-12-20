@@ -138,6 +138,42 @@ fn lifecycle_defaults_do_not_invalidate_existing_custom_chords() {
     assert_eq!(fs::read(config.path()).unwrap(), original);
 }
 
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn existing_alt_arrow_binding_stays_with_its_command() {
+    let config = Config::new();
+    let original = serde_json::to_vec(&serde_json::json!({
+        "overrides": { "moveTool": binding("right", PRIMARY_ALT) }
+    }))
+    .unwrap();
+    fs::write(config.path(), &original).unwrap();
+    let shortcuts = config.open();
+    assert_eq!(shortcuts.lookup(&stroke("right", PRIMARY_ALT)), Some(Action::Move));
+    assert_eq!(shortcuts.display(Action::StepRight), None);
+    assert_eq!(shortcuts.lookup(&stroke("left", PRIMARY_ALT)), Some(Action::StepLeft));
+    assert_eq!(fs::read(config.path()).unwrap(), original);
+}
+
+#[test]
+fn macos_arrow_events_ignore_function_without_loosening_other_chords() {
+    let shortcuts = Shortcuts::default();
+    let mac_chord = Modifiers { platform: true, alt: true, ..PLAIN };
+    let mac_event = Modifiers { function: true, ..mac_chord };
+    let native_event = Modifiers { function: true, ..PRIMARY_ALT };
+    for (key, action) in [
+        ("left", Action::StepLeft),
+        ("right", Action::StepRight),
+        ("up", Action::StepUp),
+        ("down", Action::StepDown),
+    ] {
+        assert_eq!(event_modifiers(key, mac_event, true), mac_chord);
+        assert_eq!(event_modifiers(key, native_event, false), native_event);
+        assert_eq!(shortcuts.lookup(&stroke(key, PRIMARY_ALT)), Some(action));
+        assert_eq!(shortcuts.lookup(&stroke(key, native_event)), MAC.then_some(action));
+    }
+    assert_eq!(event_modifiers("b", mac_event, true), mac_event);
+}
+
 #[test]
 fn saves_layout_symbols_named_keys_and_explicit_clears_then_restores_defaults() {
     let config = Config::new();
@@ -403,6 +439,7 @@ fn a_saved_move_override_runs_on_canvas_and_find_and_inspect_still_open() {
 
             let press = |viewer: &mut Viewer, key, window: &mut Window, cx: &mut Context<Viewer>| {
                 let event = KeyDownEvent {
+                    native_key_code: None,
                     keystroke: stroke(key, PLAIN),
                     is_held: false,
                     prefer_character_input: false,

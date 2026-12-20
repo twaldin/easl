@@ -167,8 +167,11 @@ impl History {
     }
 }
 
+fn room(extent: f64) -> f64 {
+    extent - (2. * MARGIN).min(extent / 2.)
+}
+
 pub(super) fn reveal(mut camera: Camera, frame: Frame, viewport: Frame) -> Camera {
-    let room = |extent: f64| extent - (2. * MARGIN).min(extent / 2.);
     if viewport.w <= 0. || viewport.h <= 0. {
         return camera;
     }
@@ -184,6 +187,59 @@ pub(super) fn reveal(mut camera: Camera, frame: Frame, viewport: Frame) -> Camer
     }
     camera.center_on(frame, viewport);
     camera
+}
+
+pub(super) fn present(
+    camera: Camera,
+    scene: &Scene,
+    stop: &BoardObject,
+    viewport: Frame,
+    authored: bool,
+) -> Option<Camera> {
+    let frame = stop.drawable_frame()?;
+    if viewport.w <= 0. || viewport.h <= 0. {
+        return None;
+    }
+    let mut landing = present_frame(camera, frame, viewport, authored);
+    if stop.kind == easl_desktop::Kind::Terminal {
+        let zoom = landing.zoom();
+        let union = |other: Frame| {
+            let x = frame.x.min(other.x);
+            let y = frame.y.min(other.y);
+            let w = (frame.x + frame.w).max(other.x + other.w) - x;
+            let h = (frame.y + frame.h).max(other.y + other.h) - y;
+            Frame { x, y, w, h }
+        };
+        if let Some(pair) = scene.objects.iter()
+            .filter(|other| other.followed_terminal() == Some(&stop.id))
+            .filter_map(BoardObject::drawable_frame)
+            .map(union)
+            .filter(|both| both.w * zoom <= room(viewport.w) && both.h * zoom <= room(viewport.h))
+            .min_by(|a, b| (a.w * a.h).total_cmp(&(b.w * b.h)))
+        {
+            landing = reveal(landing, pair, viewport);
+        }
+    }
+    Some(landing)
+}
+
+fn present_frame(mut camera: Camera, frame: Frame, viewport: Frame, authored: bool) -> Camera {
+    let from_overview = authored && camera.zoom() < 0.5;
+    let max_zoom = if from_overview { 1. } else { camera.zoom().min(1.) };
+    let width_zoom = (room(viewport.w) / frame.w).min(max_zoom);
+    let height_zoom = room(viewport.h) / frame.h;
+    if height_zoom < 0.5 && height_zoom < width_zoom {
+        camera.zoom_to(width_zoom, [viewport.x, viewport.y]);
+        camera.center_on(frame, viewport);
+        let top = viewport.y + (viewport.h - room(viewport.h)) / 2.;
+        camera.pan([0., top - camera.screen_frame(frame).y]);
+        camera
+    } else if from_overview {
+        camera.fit(frame, viewport);
+        camera
+    } else {
+        reveal(camera, frame, viewport)
+    }
 }
 
 #[cfg(test)]
@@ -264,6 +320,7 @@ mod tests {
                 let landing = viewer.camera;
 
                 viewer.key_down(&KeyDownEvent {
+                    native_key_code: None,
                     keystroke: Keystroke::parse("ctrl-[").unwrap(),
                     is_held: false,
                     prefer_character_input: false,
@@ -275,6 +332,7 @@ mod tests {
                 viewer.camera.pan([120., 50.]);
                 viewer.key_down(
                     &KeyDownEvent {
+                        native_key_code: None,
                         keystroke: Keystroke::parse("ctrl-]").unwrap(),
                         is_held: false,
                         prefer_character_input: false,
@@ -317,6 +375,71 @@ mod tests {
         };
         let shown = reveal(camera, oversized, viewport).screen_frame(oversized);
         assert!(shown.w <= 360. && shown.h <= 260.);
+    }
+
+    #[test]
+    fn authored_stop_fits_from_overview_without_enabling_expanded_zoom() {
+        let scene = scene(&["obj_stop"]);
+        let stop = scene.object("obj_stop").unwrap();
+        let viewport = Frame { x: 0., y: 0., w: 400., h: 400. };
+        let mut camera = Camera::default();
+        camera.set_expanded_zoom(true, [0.; 2]);
+        camera.zoom_to(0.25, [0.; 2]);
+        let walked = present(camera, &scene, stop, viewport, false).unwrap();
+        let slide = present(camera, &scene, stop, viewport, true).unwrap();
+        assert_eq!(walked.zoom(), 0.25);
+        assert_eq!(slide.zoom(), 1.);
+        assert!(slide.expanded_zoom());
+        assert_eq!(slide.world([200., 200.]), [50., 50.]);
+    }
+
+    #[test]
+    fn tall_slide_keeps_its_top_readable() {
+        let mut scene = scene(&["obj_tall"]);
+        scene.objects[0].frame = Frame { x: 1200., y: 960., w: 300., h: 1500. };
+        let viewport = Frame { x: 20., y: 10., w: 400., h: 300. };
+        let stop = &scene.objects[0];
+        let camera = present(Camera::default(), &scene, stop, viewport, true).unwrap();
+        let shown = camera.screen_frame(stop.frame);
+        assert_eq!(camera.zoom(), 1.);
+        assert_eq!(shown.y, viewport.y + MARGIN);
+        assert_eq!(shown.x + shown.w / 2., viewport.x + viewport.w / 2.);
+    }
+
+    #[test]
+    fn terminal_step_frames_its_follow_tile_only_when_both_fit() {
+        let snapshot = json!({
+            "board": "brd_steps", "root": "/steps", "revision": 1,
+            "objects": [
+                {"id": "obj_term", "type": "terminal", "rev": 1, "z": 0,
+                 "frame": {"x": 2000, "y": 0, "w": 200, "h": 100}, "props": {}},
+                {"id": "obj_follow", "type": "code", "rev": 1, "z": 1,
+                 "frame": {"x": 2300, "y": 0, "w": 200, "h": 100},
+                 "props": {"path": "src/lib.rs", "followOf": "obj_term"}}
+            ]
+        });
+        let mut scene = Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap());
+        let stop = scene.object("obj_term").unwrap();
+        let viewport = Frame { x: 0., y: 0., w: 600., h: 400. };
+        let camera = present(Camera::default(), &scene, stop, viewport, false).unwrap();
+        assert_eq!(camera.zoom(), 1.);
+        assert_eq!(camera.world([300., 200.]), [2250., 50.]);
+        let narrow = Frame { w: 400., ..viewport };
+        let camera = present(Camera::default(), &scene, stop, narrow, false).unwrap();
+        assert_eq!(camera.zoom(), 1.);
+        assert_eq!(camera.world([200., 200.]), [2100., 50.]);
+
+        let mut overview = Camera::default();
+        overview.zoom_to(0.25, [0.; 2]);
+        let camera = present(overview, &scene, stop, viewport, true).unwrap();
+        assert_eq!(camera.zoom(), 1.);
+        assert_eq!(camera.world([300., 200.]), [2250., 50.]);
+
+        scene.objects[1].frame.x = 3000.;
+        let stop = scene.object("obj_term").unwrap();
+        let camera = present(overview, &scene, stop, viewport, true).unwrap();
+        assert_eq!(camera.zoom(), 1.);
+        assert_eq!(camera.world([300., 200.]), [2100., 50.]);
     }
 
     #[test]

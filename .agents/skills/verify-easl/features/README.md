@@ -16,6 +16,7 @@ Read [verify-easl](../SKILL.md) for guest claims, launch, Doctor, capture, expor
 - [Remote boards](remote-boards.md) covers scratch easld over guest-loopback SSH, synchronization, and closure.
 - [Remote image previews](image-previews.md) covers display-sized reads, zoom detail, original selection, and old hosts.
 - [Keyboard shortcuts](keyboard-shortcuts.md) covers native key routing and editable bindings.
+- [Desktop walkthrough steps](walkthrough.md) covers all four Step shortcuts and View items, typing handoff, and framing above the Prompt dock.
 - [HTML and video tiles](html-video.md) covers live HTML, native playback, seeking, and remote controls.
 - [Questions and expiry](questions-expiry.md) covers CLI creation, native answers, cancellation, expiry, and archive retention.
 - [Note math](note-math.md) covers native inline and display formulas, source fallback, and literal code.

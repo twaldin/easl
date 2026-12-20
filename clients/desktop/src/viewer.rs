@@ -55,6 +55,8 @@ mod inspector;
 mod lifecycle;
 #[path = "nav_history.rs"]
 mod nav_history;
+#[path = "walkthrough.rs"]
+mod walkthrough;
 #[path = "note_editor.rs"]
 mod note_editor;
 #[path = "note_markdown.rs"]
@@ -94,6 +96,7 @@ use inspector::Inspection;
 use note_editor::{NoteEditor, input_handler};
 use shortcuts_config::{Action, Shortcuts};
 use note_tiles::{Layout as NoteLayout, NoteTiles};
+use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -174,6 +177,7 @@ pub(crate) struct Viewer {
     camera: Camera,
     board_tabs: board_tabs::BoardTabs,
     navigation: nav_history::History,
+    walk: walkthrough::Walk,
     link_notice: Option<(String, &'static str)>,
     selection: Selection,
     drawer: bool,
@@ -183,6 +187,7 @@ pub(crate) struct Viewer {
     answering: Answering,
     keyboard: FocusHandle,
     shortcuts: Shortcuts,
+    step_keys: StepKeys,
     open_menu: Option<usize>,
     space_down: bool,
     tool: Tool,
@@ -202,6 +207,44 @@ pub(crate) struct Viewer {
     #[cfg(target_os = "linux")]
     space_key: Option<u8>,
     prior_input: Option<SavedInput>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum StepKeyId<'a> {
+    Physical(u32),
+    Named(Cow<'a, str>),
+}
+
+impl<'a> StepKeyId<'a> {
+    fn new(code: Option<u32>, name: &'a str) -> Self {
+        code.map_or(Self::Named(Cow::Borrowed(name)), Self::Physical)
+    }
+}
+
+#[derive(Default)]
+struct StepKeys {
+    captured: Vec<StepKeyId<'static>>,
+}
+
+impl StepKeys {
+    fn contains(&self, id: &StepKeyId<'_>) -> bool {
+        self.captured.contains(id)
+    }
+
+    fn capture(&mut self, id: StepKeyId<'_>) {
+        self.captured.push(match id {
+            StepKeyId::Physical(code) => StepKeyId::Physical(code),
+            StepKeyId::Named(name) => StepKeyId::Named(Cow::Owned(name.into_owned())),
+        });
+    }
+
+    fn release(&mut self, id: &StepKeyId<'_>) -> bool {
+        let Some(i) = self.captured.iter().position(|key| key == id) else {
+            return false;
+        };
+        self.captured.swap_remove(i);
+        true
+    }
 }
 
 struct SavedInput {
@@ -296,6 +339,7 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
                     cx.notify();
                 }
                 viewer.answering.blur();
+                viewer.step_keys.captured.clear();
             }
             #[cfg(target_os = "linux")]
             viewer.follow_keys(|keys| keys.focus(active), cx);
@@ -333,6 +377,7 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
             camera: Camera::default(),
             board_tabs: board_tabs::BoardTabs::new(!launch.no_recent && !matches!(launch.source, Source::Reply(_))),
             navigation: nav_history::History::default(),
+            walk: walkthrough::Walk::default(),
             link_notice: None,
             selection: Selection::default(),
             drawer: false,
@@ -341,6 +386,7 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
             answering: Answering::default(),
             keyboard,
             shortcuts: Shortcuts::load(cx),
+            step_keys: Default::default(),
             open_menu: None,
             space_down: false,
             tool: Tool::default(),
@@ -2423,6 +2469,7 @@ impl Viewer {
     }
 
     fn show_link_target(&mut self, id: &str, frame: Frame, window: &Window) {
+        self.clear_walk();
         let viewport = self.viewport(window);
         let destination = nav_history::reveal(self.camera, frame, viewport);
         self.navigation.jump(
@@ -2464,11 +2511,9 @@ impl Viewer {
     }
 
     fn navigate(&mut self, step: nav_history::Step, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dialogs().into_iter().any(|open| open)
+        if self.navigation_takes_text()
             || self.drag.is_some()
-            || self.code_input.dragging()
             || !self.availability.records_navigation()
-            || !matches!(self.answering.keys(), Keys::Browse)
         {
             return;
         }
@@ -2480,9 +2525,92 @@ impl Viewer {
         {
             return;
         }
+        self.clear_walk();
         self.leave_tile(window, cx);
         self.link_notice = None;
         cx.notify();
+    }
+
+    fn navigation_takes_text(&self) -> bool {
+        self.dialogs().into_iter().any(|open| open)
+            || self.composer.focused()
+            || self.code_input.finding()
+            || self.code_input.dragging()
+            || !matches!(self.answering.keys(), Keys::Browse)
+    }
+
+    fn clear_walk(&mut self) {
+        self.walk.clear();
+        if matches!(self.edits.notice.as_deref(), Some("First step" | "Last step")) {
+            self.edits.notice = None;
+        }
+    }
+
+    fn step_walkthrough(
+        &mut self,
+        heading: walkthrough::Heading,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use walkthrough::{Destination, Heading};
+
+        if !self.availability.records_navigation()
+            || self.navigation_takes_text()
+            || self.drawer
+            || self.space_down
+            || self.drag.is_some()
+            || self.edits.preview().is_some()
+            || self.terminals.pointer_active()
+            || self.browsers.dragging()
+            || self.zoom_clamp.is_some()
+        {
+            return false;
+        }
+        let mut viewport = self.viewport(window);
+        viewport.h = (viewport.h - self.composer.dock_height).max(0.);
+        if viewport.w <= 0. || viewport.h <= 0. {
+            return false;
+        }
+        let Some(scene) = self.scene.as_ref().filter(|scene| !scene.closed) else {
+            return false;
+        };
+        let Some(target) = self.walk.step(scene, &self.selection, heading, self.camera.world(center(viewport))) else {
+            return true;
+        };
+        let (object, authored) = match target {
+            Destination::Tile(object) => (object, false),
+            Destination::Stop(object) => (object, true),
+            Destination::End => {
+                let notice = if heading == Heading::Left { "First step" } else { "Last step" };
+                if self.edits.notice.as_deref() != Some(notice) {
+                    self.edits.notice = Some(notice.into());
+                    cx.notify();
+                }
+                return true;
+            }
+        };
+        let Some(destination) = nav_history::present(self.camera, scene, object, viewport, authored) else {
+            return true;
+        };
+        self.terminals.cancel_scroll(&self.browsers);
+        self.navigation.jump(&mut self.camera, &mut self.selection, destination, &object.id, true);
+        self.leave_tile(window, cx);
+        if matches!(self.availability, Availability::Live)
+            && let Some(object) = self.selection.single().and_then(|id| self.scene.as_ref()?.object(id))
+        {
+            let zoom = self.camera.zoom();
+            match object.kind {
+                Kind::Terminal => self.terminals.focus_ready(&object.id, zoom),
+                Kind::Browser => self.browsers.focus_ready(object, self.camera.screen_frame(object.frame), zoom),
+                _ => {}
+            }
+        }
+        if matches!(self.edits.notice.as_deref(), Some("First step" | "Last step")) {
+            self.edits.notice = None;
+        }
+        self.link_notice = None;
+        cx.notify();
+        true
     }
 
     fn can_answer(&self) -> bool {
@@ -2782,9 +2910,11 @@ impl Viewer {
         cx: &mut Context<Self>,
     ) {
         let Some(held) = self.held(event) else {
-            if self.dialogs().into_iter().any(|open| open)
+            if self.step_keys.contains(&StepKeyId::new(event.native_key_code, &event.keystroke.key))
+                || self.dialogs().into_iter().any(|open| open)
                 || self.composer.focused()
                 || self.answering.typing_note().is_some()
+                || self.code_input.finding()
                 || self.terminals.typing().is_some()
                 || self.browsers.typing(self.selection.single())
             {
@@ -2879,6 +3009,27 @@ impl Viewer {
         } else if dialog_open {
             self.take_key(event, held, window, cx);
         } else {
+            let heading = action.and_then(Action::walk_heading);
+            if let Some(heading) = heading
+                && !held
+                && !self.answering.repeats(key)
+                && self.keyboard.is_focused(window)
+                && matches!(typed_key(event), std::borrow::Cow::Borrowed(_))
+                && !self.tile_editing_shortcut(key, window)
+            {
+                if self.code_key(event, held, false, window, cx) {
+                    return;
+                }
+                if self.step_walkthrough(heading, window, cx) {
+                    self.step_keys.capture(StepKeyId::new(event.native_key_code, &key.key));
+                    #[cfg(target_os = "linux")]
+                    if let Some(keys) = &mut self.keys {
+                        keys.capture_press();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+            }
             let tile_command = action == Some(Action::LeaveTile)
                 || matches!(action, Some(Action::Address | Action::ReloadPage))
                     && self.browser_typing(window).is_some();
@@ -2891,7 +3042,7 @@ impl Viewer {
             if self.code_key(event, held, action == Some(Action::Find), window, cx) {
                 return;
             }
-            if let Some(action) = action
+            if let Some(action) = action.filter(|_| heading.is_none())
                 && self.keyboard.is_focused(window)
                 && matches!(self.answering.keys(), Keys::Browse)
             {
@@ -2906,6 +3057,35 @@ impl Viewer {
         if self.dialogs() != dialogs {
             self.latch_key();
         }
+    }
+
+    fn tile_editing_shortcut(&self, key: &gpui::Keystroke, window: &Window) -> bool {
+        let selected = self.selection.single();
+        if self.terminals.typing().is_some_and(|id| Some(id) == selected) {
+            let m = key.modifiers;
+            let primary = m.control != m.platform && !m.alt && !m.shift && !m.function;
+            crate::terminal::release_focus(key)
+                || terminal_view::terminal_clipboard_key(key, "c")
+                || terminal_view::terminal_clipboard_key(key, "v")
+                || Replay::shortcut(key).is_some()
+                || primary && matches!(key.key.as_str(), "a" | "c" | "v" | "x")
+        } else {
+            self.browser_typing(window).is_some() && browser_tiles::editing_shortcut(key)
+        }
+    }
+
+    fn key_up(&mut self, event: &gpui::KeyUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = &event.keystroke;
+        if self.step_keys.release(&StepKeyId::new(event.native_key_code, &key.key)) {
+            cx.stop_propagation();
+        } else {
+            self.browser_key_up(key, window, cx);
+        }
+        self.answering.key_up(key);
+        if key.key == "space" {
+            self.space_down = false;
+        }
+        self.settle_keys(cx);
     }
 
     /// A key opened or closed a dialog, or armed a deferred choice. Ignore it until key-up.
@@ -2928,13 +3108,14 @@ impl Viewer {
         }
     }
 
-    /// Whether `event` repeats a key held down, or None if it repeats one whose press opened or
-    /// closed a dialog. X11 reports a repeat as a press, and GPUI drops some releases, so there
+    /// Whether `event` repeats a key held down, or None if its press was captured by a Step or a
+    /// dialog. X11 reports a repeat as a press, and GPUI drops some releases, so there
     /// the window's own record of its keys says, by keycode ([`X11Keys`]), and a press that
     /// repeats nothing lifts the answers' latch from the key that it held: that key came up, or
-    /// another went down. Elsewhere, and for a press that the record lacks, the platform and the
-    /// answers' latch, by the key's name, say.
+    /// another went down. Elsewhere the platform reports repeats, and Step captures match
+    /// only the native key code (or the exact name for events without a code).
     fn held(&mut self, event: &gpui::KeyDownEvent) -> Option<bool> {
+        let step_key = StepKeyId::new(event.native_key_code, &event.keystroke.key);
         #[cfg(target_os = "linux")]
         if self.keys.is_some() {
             use crate::keyboard::KeyDown;
@@ -2953,6 +3134,7 @@ impl Viewer {
                         return None;
                     }
                     if !press.repeat {
+                        self.step_keys.release(&step_key);
                         self.answering.lift();
                     }
                     return Some(press.repeat);
@@ -2960,6 +3142,11 @@ impl Viewer {
                 _ if event.keystroke.key == "space" => self.space_key = None,
                 _ => {}
             }
+        }
+        if !event.is_held {
+            self.step_keys.release(&step_key);
+        } else if self.step_keys.contains(&step_key) {
+            return None;
         }
         (!self.answering.latched(&event.keystroke)).then_some(event.is_held)
     }
@@ -3416,6 +3603,7 @@ impl Viewer {
     fn reset_input(&mut self, reason: &str, reconnecting: bool) {
         self.code_input = CodeInput::default();
         self.navigation = nav_history::History::default();
+        self.clear_walk();
         self.link_notice = None;
         if reconnecting {
             self.terminals.suspend(&self.browsers);
@@ -3592,6 +3780,9 @@ impl Viewer {
     }
 
     fn press_board(&mut self, event: &MouseDownEvent, position: [f64; 2], window: &mut Window, cx: &mut Context<Self>) {
+        if !self.space_down && self.tool == Tool::Select {
+            self.clear_walk();
+        }
         if self.code_press(event, window, cx) {
             return;
         }
@@ -4383,14 +4574,7 @@ impl Render for Viewer {
             .track_focus(&self.keyboard)
             .on_action(cx.listener(Self::menu_invoke))
             .on_key_down(cx.listener(Self::key_down))
-            .on_key_up(cx.listener(|viewer, event: &gpui::KeyUpEvent, window, cx| {
-                viewer.browser_key_up(&event.keystroke, window, cx);
-                viewer.answering.key_up(&event.keystroke);
-                if event.keystroke.key == "space" {
-                    viewer.space_down = false;
-                }
-                viewer.settle_keys(cx);
-            }))
+            .on_key_up(cx.listener(Self::key_up))
             .on_modifiers_changed(cx.listener(|viewer, event: &gpui::ModifiersChangedEvent, _, cx| {
                 viewer.settle_keys(cx);
                 if !event.modifiers.secondary(cx) {
@@ -4622,6 +4806,7 @@ mod tests {
         let keystroke = gpui::Keystroke::parse(key).unwrap();
         viewer.key_down(
             &gpui::KeyDownEvent {
+                native_key_code: None,
                 keystroke: keystroke.clone(),
                 is_held: false,
                 prefer_character_input: false,
@@ -4629,7 +4814,77 @@ mod tests {
             window,
             cx,
         );
-        viewer.answering.key_up(&keystroke);
+        viewer.key_up(&gpui::KeyUpEvent { keystroke, native_key_code: None }, window, cx);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn walkthrough_keeps_a_pan_and_then_steps_out_of_a_typing_terminal() {
+        with_keyboard_board(json!([
+            {"id": "obj_term", "type": "terminal", "rev": 1, "z": 0,
+             "frame": {"x": 300, "y": 100, "w": 320, "h": 180}, "props": {}},
+            {"id": "obj_note", "type": "note", "rev": 1, "z": 1,
+             "frame": {"x": -900, "y": 100, "w": 320, "h": 180}, "props": {}},
+            {"id": "obj_step", "type": "arrow", "rev": 1, "z": 2,
+             "frame": {"x": -600, "y": 100, "w": 900, "h": 100},
+             "props": {"from": {"object": "obj_term"}, "to": {"object": "obj_note"},
+                       "relation": "next_step"}}
+        ]), |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                viewer.selection.select("obj_term");
+                viewer.terminals.focus("obj_term".into());
+                viewer.drag = Some(Drag::Pan([16., 16.]));
+                press_viewer_key(viewer, window, cx, "ctrl-alt-right");
+                assert_eq!(viewer.selection.single(), Some("obj_term"));
+                assert_eq!(viewer.terminals.typing(), Some("obj_term"));
+                assert!(matches!(viewer.drag, Some(Drag::Pan([16., 16.]))));
+
+                viewer.drag = None;
+                press_viewer_key(viewer, window, cx, "ctrl-alt-right");
+                assert_eq!(viewer.selection.single(), Some("obj_note"));
+                assert_eq!(viewer.terminals.typing(), None);
+                press_viewer_key(viewer, window, cx, "ctrl-[");
+                assert_eq!(viewer.selection.single(), Some("obj_term"));
+                assert_eq!(viewer.terminals.typing(), None);
+            }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unavailable_step_geometry_preserves_the_geometric_return() {
+        let tile = |id, x, y| json!({
+            "id": id, "type": "note", "rev": 1, "z": 0,
+            "frame": {"x": x, "y": y, "w": 100, "h": 100}, "props": {}
+        });
+        with_keyboard_board(json!([
+            tile("obj_a", 0, 0), tile("obj_b", 100, 110), tile("obj_c", 50, 200)
+        ]), |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                let invoke = |viewer: &mut Viewer, window: &mut Window, cx: &mut Context<Viewer>, action| {
+                    viewer.menu_invoke(&app_menu::Invoke(action), window, cx);
+                };
+                viewer.selection.select("obj_a");
+                invoke(viewer, window, cx, Action::StepDown);
+                assert_eq!(viewer.selection.single(), Some("obj_c"));
+
+                viewer.composer.dock_height = viewer.viewport(window).h;
+                invoke(viewer, window, cx, Action::StepUp);
+                assert_eq!(viewer.selection.single(), Some("obj_c"));
+                viewer.composer.dock_height = 0.;
+                invoke(viewer, window, cx, Action::StepUp);
+                assert_eq!(viewer.selection.single(), Some("obj_a"));
+
+                let scene = viewer.scene.as_ref().unwrap();
+                let mut gesture = Gesture::new(scene, scene.object("obj_c").unwrap(), [50., 200.], 1., None);
+                gesture.motion([500., 200.]);
+                viewer.edits.frame(1, gesture).unwrap();
+                let before = viewer.camera.offset;
+                invoke(viewer, window, cx, Action::StepDown);
+                assert_eq!(viewer.selection.single(), Some("obj_a"));
+                assert_eq!(viewer.camera.offset, before);
+            }).unwrap();
+        });
     }
 
     #[cfg(target_os = "linux")]
@@ -4707,6 +4962,7 @@ mod tests {
             viewer.set_drawer(false);
             assert!(matches!(viewer.answering.keys(), Keys::Browse));
             viewer.key_down(&gpui::KeyDownEvent {
+                native_key_code: None,
                 keystroke: gpui::Keystroke::parse("ctrl-[").unwrap(),
                 is_held: true,
                 prefer_character_input: false,
@@ -5203,6 +5459,7 @@ mod tests {
                     let offset = viewer.camera.offset;
                     viewer.drag = Some(Drag::Object(Gesture::new(&scene, &scene.objects[0], at, 0.5, None)));
                     let event = gpui::KeyDownEvent {
+                        native_key_code: None,
                         keystroke: gpui::Keystroke { key: key.into(), key_char: key_char.map(String::from),
                             modifiers: gpui::Modifiers { shift: key_char.is_some(), ..Default::default() } },
                         is_held: false, prefer_character_input: false,
@@ -5968,6 +6225,7 @@ mod tests {
                 assert_eq!(gesture.shown(object, original).y, original.y + 15.);
 
                 viewer.key_down(&KeyDownEvent {
+                    native_key_code: None,
                     keystroke: Keystroke::parse("escape").unwrap(),
                     is_held: false, prefer_character_input: false,
                 }, window, cx);
