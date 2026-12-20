@@ -14,7 +14,7 @@ use crate::text_input::{
     self, Commit, Composition, Did, Doc, Edit, EditIntent, Heard, Kept, Key, LINES, Paste, TextInput,
     To, Waiting,
 };
-use easl_desktop::{BoardObject, Kind, Link, Scene, TransportError};
+use easl_desktop::{BoardObject, Host, Kind, Link, Scene, TransportError};
 use gpui::{Context, Div, Keystroke, MouseButton, Window, div, prelude::*, px, rgb};
 use serde_json::{Value, json};
 use std::cell::RefCell;
@@ -29,6 +29,8 @@ const MARK: char = '\u{FFFC}';
 const HISTORY_LIMIT: usize = 100;
 const PICKER_ROWS: usize = 8;
 const VISIBLE_CHIPS: usize = 3;
+const MENTION_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const MENTION_READ_TIMED_OUT: &str = "Reading the mentioned notes timed out. Mentions were kept.";
 const MENTION_PASTE_TIMEOUT: Duration = Duration::from_secs(10);
 const MENTION_PASTE_PENDING: &str = "Mentions are being pasted into the terminal.";
 const EPOCH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -3144,18 +3146,25 @@ impl MentionBlock {
         Ok(Self { notes, tail: text })
     }
 
-    async fn render<F>(self, mut read_note: impl FnMut(&str) -> F) -> Result<String, &'static str>
+    /// The block whole, with the notes `read_window` gives for each window of up to
+    /// [`Host::NOTE_WINDOW`] note IDs, in their order. It holds one window of notes at a time, and
+    /// reads no further once the block is too large.
+    async fn render<F>(self, mut read_window: impl FnMut(Vec<String>) -> F) -> Result<String, &'static str>
     where
-        F: Future<Output = Result<String, &'static str>>,
+        F: Future<Output = Result<Vec<String>, &'static str>>,
     {
+        let mut out = String::new();
         let mut notes = self.notes.into_iter();
-        let Some(MentionNote { before: mut out, id }) = notes.next() else {
-            return Ok(self.tail);
-        };
-        append_mention_note(&mut out, &id, &read_note(&id).await?)?;
-        for MentionNote { before, id } in notes {
-            append_mention_text(&mut out, &before)?;
-            append_mention_note(&mut out, &id, &read_note(&id).await?)?;
+        loop {
+            let window: Vec<_> = notes.by_ref().take(Host::NOTE_WINDOW).collect();
+            if window.is_empty() {
+                break;
+            }
+            let markdowns = read_window(window.iter().map(|note| note.id.clone()).collect()).await?;
+            for (MentionNote { before, id }, markdown) in window.into_iter().zip(markdowns) {
+                append_mention_text(&mut out, &before)?;
+                append_mention_note(&mut out, &id, &markdown)?;
+            }
         }
         append_mention_text(&mut out, &self.tail)?;
         Ok(out)
@@ -3489,38 +3498,42 @@ impl super::Viewer {
             &self.composer.board.1, &self.composer.root, &target, &self.composer.tokens, scene,
         )?;
         let (link, epoch) = (self.link, scene.epoch);
-        let deadline = Instant::now() + MENTION_PASTE_TIMEOUT;
         let host = self.host.clone();
         self.composer.track_mention_paste();
         let prepared = cx.background_executor().spawn(async move {
+            const NOTE_UNAVAILABLE: &str = "Couldn't read a mentioned note. Mentions were kept.";
             let host = host.as_ref();
-            block.render(|id| {
-                let id = id.to_owned();
-                async move {
-                    const NOTE_UNAVAILABLE: &str = "Couldn't read a mentioned note. Mentions were kept.";
-                    host.ok_or(NOTE_UNAVAILABLE)?.note(epoch, id).await
-                        .map(|note| note.markdown).map_err(|_| NOTE_UNAVAILABLE)
-                }
+            block.render(|ids| async move {
+                let notes = host.ok_or(NOTE_UNAVAILABLE)?.notes(epoch, ids).await.map_err(|_| NOTE_UNAVAILABLE)?;
+                Ok(notes.into_iter().map(|note| note.markdown).collect())
             }).await.map(|text| BracketedPaste::new(&text))
         });
         cx.spawn(async move |this, cx| {
-            let result = smol::future::or(async {
-                let paste = prepared.await?;
-                let receipt = this.update(cx, |viewer, _| {
-                    if viewer.link != link
-                        || !matches!(viewer.availability, super::Availability::Live)
-                        || viewer.scene.as_ref().is_none_or(|scene| scene.closed || scene.epoch != epoch || scene.terminal(&target).is_none())
-                        || !viewer.composer.mention_paste.as_ref().is_some_and(|paste| paste.board == viewer.composer.board)
-                    {
-                        return Err(NO_LIVE_TERMINAL);
-                    }
-                    viewer.terminals.paste_mentions(&target, paste, deadline)
-                }).map_err(|_| NO_LIVE_TERMINAL)??;
-                receipt.received().await
-            }, async {
-                smol::Timer::at(deadline).await;
-                Err(MENTION_PASTE_TIMED_OUT)
-            }).await;
+            let result = async {
+                // Dropping the reads on their deadline sends no window of notes not yet asked for.
+                let paste = smol::future::or(prepared, async {
+                    smol::Timer::after(MENTION_READ_TIMEOUT).await;
+                    Err(MENTION_READ_TIMED_OUT)
+                }).await?;
+                // The write and its receipt get their own deadline once the text is ready.
+                let deadline = Instant::now() + MENTION_PASTE_TIMEOUT;
+                smol::future::or(async {
+                    let receipt = this.update(cx, |viewer, _| {
+                        if viewer.link != link
+                            || !matches!(viewer.availability, super::Availability::Live)
+                            || viewer.scene.as_ref().is_none_or(|scene| scene.closed || scene.epoch != epoch || scene.terminal(&target).is_none())
+                            || !viewer.composer.mention_paste.as_ref().is_some_and(|paste| paste.board == viewer.composer.board)
+                        {
+                            return Err(NO_LIVE_TERMINAL);
+                        }
+                        viewer.terminals.paste_mentions(&target, paste, deadline)
+                    }).map_err(|_| NO_LIVE_TERMINAL)??;
+                    receipt.received().await
+                }, async {
+                    smol::Timer::at(deadline).await;
+                    Err(MENTION_PASTE_TIMED_OUT)
+                }).await
+            }.await;
             let _ = this.update(cx, |viewer, cx| {
                 if let Some(notice) = viewer.composer.land_mention_paste(result) {
                     viewer.edits.notice = Some(notice.into());

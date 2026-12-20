@@ -756,11 +756,11 @@ fn decode_answered(reply: Reply<'_>, ask: &str) -> Result<Answered, TransportErr
     })
 }
 
-/// The `object.get` line that reads object `id` whole: of `board` alone, if given.
-fn note_request(id: &str, board: Option<&str>) -> Result<Vec<u8>, TransportError> {
+/// The `object.get` line, request `rpc`, that reads object `id` whole: of `board` alone, if given.
+fn note_request(rpc: &str, id: &str, board: Option<&str>) -> Result<Vec<u8>, TransportError> {
     #[derive(Serialize)]
     struct Request<'a> {
-        id: &'static str,
+        id: &'a str,
         method: &'static str,
         params: Params<'a>,
     }
@@ -773,7 +773,7 @@ fn note_request(id: &str, board: Option<&str>) -> Result<Vec<u8>, TransportError
     }
 
     let mut line = serde_json::to_vec(&Request {
-        id: NOTE_ID,
+        id: rpc,
         method: "object.get",
         params: Params { id, board },
     })
@@ -800,10 +800,12 @@ pub fn encode_rpc(
     Ok(line)
 }
 
-/// Note `id` whole from `object.get`'s reply. The host's refusal, or an object that is not that
-/// note, is the read's own failure, inside, and the link goes on; a reply it cannot read ends it.
+/// Note `id` whole from the reply to `object.get` request `rpc`. The host's refusal, or an object
+/// that is not that note, is the read's own failure, inside, and the link goes on; a reply it
+/// cannot read ends it.
 fn decode_note(
     reply: Reply<'_>,
+    rpc: &str,
     id: &str,
 ) -> Result<Result<NoteText, TransportError>, TransportError> {
     #[derive(Deserialize)]
@@ -831,7 +833,7 @@ fn decode_note(
         markdown: Option<&'a RawValue>,
     }
 
-    let result = match reply.rpc_result(NOTE_ID) {
+    let result = match reply.rpc_result(rpc) {
         Ok(result) => result,
         Err(refused @ TransportError::Server { .. }) => return Ok(Err(refused)),
         Err(error) => return Err(error),

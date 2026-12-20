@@ -1,15 +1,17 @@
 use super::{Viewer, canvas_edit::Selection};
 use crate::{clipboard, text_input::clipboard_request_id};
-use easl_desktop::{BatchEdit, Camera, ClipboardObject, EditAction, Frame, Host, Kind, PasteObject, Scene};
+use easl_desktop::{BatchEdit, Camera, ClipboardObject, EditAction, Frame, Host, Kind, PasteObject, Scene, TransportError};
 use gpui::{Context, SharedString, Window};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use smol::channel::{self, Receiver, Sender};
 use std::{
+    cell::OnceCell,
     cmp::Reverse,
     collections::{BinaryHeap, HashMap, HashSet},
     hash::{DefaultHasher, Hash, Hasher},
     io::{self, Write},
+    path::{Component, Path, PathBuf},
     sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}},
 };
 
@@ -55,7 +57,7 @@ struct Skipped {
     #[serde(default)]
     questions: usize,
     #[serde(skip)]
-    unsafe_objects: usize,
+    unsupported: usize,
 }
 
 impl Skipped {
@@ -70,7 +72,7 @@ impl Skipped {
     }
 
     fn notice(&self, message: &str) -> String {
-        let mut parts = [(self.terminals, "terminal"), (self.questions, "question"), (self.unsafe_objects, "unsafe object")]
+        let mut parts = [(self.terminals, "terminal"), (self.questions, "question"), (self.unsupported, "unsupported object")]
             .into_iter().filter(|(n, _)| *n != 0).peekable();
         let mut text = message.to_owned();
         if parts.peek().is_some() {
@@ -184,8 +186,15 @@ struct LiveObjects {
     ends: HashMap<String, [[f64; 2]; 2]>,
 }
 
+fn source_error(id: &str, error: TransportError, duplicate: bool) -> String {
+    if duplicate && matches!(&error, TransportError::Server { code, .. } if code == "conflict") {
+        return "An object changed. Duplicate again.".into();
+    }
+    format!("{id}: {error}")
+}
+
 async fn read_sources(
-    host: Host, epoch: u64, mut sources: Vec<SourceObject>, current: impl Fn() -> bool,
+    host: Host, epoch: u64, mut sources: Vec<SourceObject>, duplicate: bool, current: impl Fn() -> bool,
 ) -> Result<LiveObjects, String> {
     sources.sort_unstable_by(|a, b| a.z.total_cmp(&b.z).then_with(|| a.id.cmp(&b.id)));
     let mut objects = Vec::with_capacity(sources.len());
@@ -196,7 +205,7 @@ async fn read_sources(
             return Err(String::new());
         }
         let object = host.clipboard_object(epoch, source.id.clone(), source.rev).await
-            .map_err(|error| format!("{}: {error}", source.id))?;
+            .map_err(|error| source_error(&source.id, error, duplicate))?;
         bytes += object.wire_bytes;
         if bytes > clipboard::CANVAS_BYTES {
             return Err(TOO_LARGE.to_owned());
@@ -304,6 +313,57 @@ fn path_value(value: &Value) -> bool {
     value.as_str().is_some_and(relative_path)
 }
 
+struct ClipboardRoot<'a> {
+    path: &'a Path,
+    local: bool,
+    canonical: OnceCell<Option<PathBuf>>,
+}
+
+impl<'a> ClipboardRoot<'a> {
+    fn new(root: &'a str, local: bool) -> Self {
+        Self { path: Path::new(root), local, canonical: OnceCell::new() }
+    }
+
+    fn allows(&self, value: &Value) -> bool {
+        let Some(raw) = value.as_str() else { return false };
+        if relative_path(raw) {
+            return true;
+        }
+        let path = Path::new(raw);
+        if !raw.starts_with('/') || !self.path.has_root() || raw.trim() != raw || raw.contains('\\')
+            || path.components().any(|part| part == Component::ParentDir)
+        {
+            return false;
+        }
+        let Ok(suffix) = path.strip_prefix(self.path) else { return false };
+        if suffix.as_os_str().is_empty() || !suffix.components().all(|part| {
+            matches!(part, Component::Normal(name) if name.to_str().is_some_and(relative_path))
+        }) {
+            return false;
+        }
+        // A remote absolute path must be equivalent to a relative path already allowed on that host.
+        if !self.local {
+            return true;
+        }
+        let Some(root) = self.canonical.get_or_init(|| self.path.canonicalize().ok()) else { return false };
+        let mut existing = path;
+        loop {
+            match existing.canonicalize() {
+                Ok(resolved) => return resolved.starts_with(root) && (existing != path || resolved != *root),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    // A missing leaf is OK; a dangling link is not a missing leaf.
+                    if !existing.symlink_metadata().is_err_and(|err| err.kind() == io::ErrorKind::NotFound) {
+                        return false;
+                    }
+                    let Some(parent) = existing.parent() else { return false };
+                    existing = parent;
+                }
+                Err(_) => return false,
+            }
+        }
+    }
+}
+
 fn public_url(value: &Value) -> bool {
     value.as_str().is_some_and(|url| {
         (url == "about:blank" || url.split_once("://").is_some_and(|(scheme, tail)| {
@@ -313,7 +373,7 @@ fn public_url(value: &Value) -> bool {
     })
 }
 
-fn sanitize(object: &mut ClipboardObject) -> bool {
+fn sanitize(object: &mut ClipboardObject, root: &ClipboardRoot<'_>) -> bool {
     let props = &mut object.props;
     // Clipboard text can come from any app. Keep only fields meant to travel to another board.
     let allowed = match object.kind.as_str() {
@@ -337,9 +397,13 @@ fn sanitize(object: &mut ClipboardObject) -> bool {
         }
     };
     match object.kind.as_str() {
-        "note" | "html" => strip_unsafe(props, "root"),
+        "note" | "html" => {
+            if props.get("root").is_some_and(|value| !root.allows(value)) {
+                props.remove("root");
+            }
+        }
         "code" | "image" | "video" => {
-            if !props.get("path").is_some_and(path_value) {
+            if !props.get("path").is_some_and(|value| root.allows(value)) {
                 return false;
             }
             for field in ["poster", "diffBase", "pinnedCommit"] {
@@ -370,7 +434,7 @@ fn sanitize(object: &mut ClipboardObject) -> bool {
             }
         }
         "diagram" => {
-            if props.get("path").is_some_and(|path| !path_value(path)) {
+            if props.get("path").is_some_and(|path| !root.allows(path)) {
                 if props.get("kind").and_then(Value::as_str) != Some("graph")
                     && props.get("symbol").and_then(Value::as_str).is_none_or(str::is_empty)
                 {
@@ -392,18 +456,32 @@ struct PastePlan {
 }
 
 impl PastePlan {
-    fn prepare(
-        mut objects: Vec<ClipboardObject>, mut skipped: Skipped, group: Option<&str>,
-        ends: &HashMap<String, [[f64; 2]; 2]>,
+    fn from_clipboard(
+        mut clipboard: CanvasClipboard, group: Option<&str>, root: &ClipboardRoot<'_>,
     ) -> Result<Self, &'static str> {
-        objects.retain_mut(|object| {
-            if skipped.tile(&object.kind) {
+        clipboard.objects.retain_mut(|object| {
+            if clipboard.skipped.tile(&object.kind) {
                 return false;
             }
-            let safe = sanitize(object);
-            skipped.unsafe_objects = skipped.unsafe_objects.saturating_add(usize::from(!safe));
-            safe
+            let supported = sanitize(object, root);
+            clipboard.skipped.unsupported += usize::from(!supported);
+            supported
         });
+        Self::prepare(clipboard.objects, clipboard.skipped, group, &HashMap::new())
+    }
+
+    fn duplicate(mut live: LiveObjects, skipped: Skipped, group: Option<&str>) -> Result<Self, &'static str> {
+        for object in &mut live.objects {
+            object.props.retain(|key, _| !matches!(key.as_str(),
+                "key" | "followOf" | "lastAction" | "lastChanges" | "history" | "drawingMachine"));
+        }
+        Self::prepare(live.objects, skipped, group, &live.ends)
+    }
+
+    fn prepare(
+        mut objects: Vec<ClipboardObject>, skipped: Skipped, group: Option<&str>,
+        ends: &HashMap<String, [[f64; 2]; 2]>,
+    ) -> Result<Self, &'static str> {
         let order = group_order(&objects)?;
         let remapped: HashMap<_, _> = order.iter().enumerate()
             .map(|(n, &i)| (objects[i].id.clone(), n)).collect();
@@ -621,7 +699,7 @@ impl Viewer {
         let sequence = request.sequence;
         let notice = skipped.notice("Copied objects.").into();
         let read = cx.background_executor().spawn(async move {
-            read_sources(host, epoch, sources, || LATEST_COPY.load(Ordering::Relaxed) == sequence).await?
+            read_sources(host, epoch, sources, false, || LATEST_COPY.load(Ordering::Relaxed) == sequence).await?
                 .clipboard(&board, skipped)
         });
         cx.spawn(async move |this, cx| {
@@ -699,6 +777,8 @@ impl Viewer {
 
     pub(super) fn paste_canvas_objects(&mut self, window: &Window, cx: &mut Context<Self>) {
         let Some(context) = self.canvas_paste_context(window, cx) else { return };
+        let root = self.scene.as_ref().unwrap().root.clone();
+        let local = self.connection.local();
         // A canvas copy reads from the host first. Don't paste the old clipboard while it waits.
         let copy = COPY_RECEIPT.lock().unwrap().as_ref().filter(|receipt| !receipt.opens.is_closed()).cloned();
         let request = clipboard_request_id();
@@ -717,19 +797,23 @@ impl Viewer {
                 initial
             };
             let Some(clipboard) = clipboard else { return };
-            let (context, prepared) = background.spawn(async move {
+            let (context, prepared, root) = background.spawn(async move {
                 let prepared = async {
                     let text = clipboard.await.ok_or("Could not read the clipboard.")?.into_text();
-                    let (CanvasClipboard { objects, skipped, source_board }, fingerprint) = decode(&text)?;
+                    let (mut clipboard, fingerprint) = decode(&text)?;
+                    let source_board = clipboard.source_board.take();
                     drop(text);
-                    let mut plan = PastePlan::prepare(objects, skipped, context.group.as_deref(), &HashMap::new())?;
+                    let mut plan = PastePlan::from_clipboard(clipboard, context.group.as_deref(), &ClipboardRoot::new(&root, local))?;
                     let (delta, cascade) = context.placement(&plan, Some((fingerprint, source_board.as_deref())));
                     plan.translate(delta)?;
                     Ok((plan, cascade))
                 }.await.map_err(str::to_owned);
-                (context, prepared)
+                (context, prepared, root)
             }).await;
             let _ = this.update(cx, |viewer, cx| {
+                if viewer.scene.as_ref().is_none_or(|scene| scene.root != root) {
+                    return;
+                }
                 viewer.submit_canvas_paste(context, prepared, false, cx);
             });
         }).detach();
@@ -753,8 +837,8 @@ impl Viewer {
         };
         let work = cx.background_executor().spawn(async move {
             let prepared = async {
-                let LiveObjects { objects, ends } = read_sources(host, context.scope.1, sources, || true).await?;
-                let mut plan = PastePlan::prepare(objects, skipped, context.group.as_deref(), &ends)
+                let live = read_sources(host, context.scope.1, sources, true, || true).await?;
+                let mut plan = PastePlan::duplicate(live, skipped, context.group.as_deref())
                     .map_err(str::to_owned)?;
                 let (delta, _) = context.placement(&plan, None);
                 plan.translate(delta).map_err(str::to_owned)?;
@@ -831,7 +915,7 @@ mod tests {
 
     fn external(raw: &str, group: Option<&str>) -> PastePlan {
         let (clipboard, _) = decode(raw).unwrap();
-        PastePlan::prepare(clipboard.objects, clipboard.skipped, group, &HashMap::new()).unwrap()
+        PastePlan::from_clipboard(clipboard, group, &ClipboardRoot::new("", false)).unwrap()
     }
 
     #[test]
@@ -910,18 +994,73 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_detaches_external_arrows_at_the_drawn_end_and_sanitizes_props() {
+    fn duplicate_keeps_host_props_except_identity_and_detaches_external_arrow_at_drawn_end() {
+        let html = json!({"allowNetwork": true, "html": "<p>Test</p>", "root": "/fixtures/html"});
+        let code = json!({"path": "/fixtures/test.rs", "ref": "feature", "refSha": "abc"});
+        let browser = json!({"url": "about:blank", "profile": "work"});
         let objects = serde_json::from_value(json!([
             object("obj_arrow", "arrow", json!({"from": {"object": "obj_not_selected"}, "to": {"point": [80, 40]}})),
-            object("obj_html", "html", json!({"allowNetwork": ["example.test"], "html": "<p>Test</p>"})),
+            object("obj_html", "html", json!({"allowNetwork": true, "html": "<p>Test</p>", "root": "/fixtures/html",
+                "key": "host", "followOf": "obj_old", "lastAction": {}, "lastChanges": [], "history": [], "drawingMachine": "old"})),
+            object("obj_code", "code", code.clone()),
+            object("obj_browser", "browser", browser.clone()),
         ])).unwrap();
         let ends = HashMap::from([("obj_arrow".into(), [[55., 30.], [80., 40.]])]);
-        let mut plan = PastePlan::prepare(objects, Skipped::default(), None, &ends).unwrap();
+        let mut plan = PastePlan::duplicate(LiveObjects { objects, ends }, Skipped::default(), None).unwrap();
         plan.translate([28., 28.]).unwrap();
-        let [arrow, html] = plan.objects.as_slice() else { panic!("unexpected objects: {:?}", plan.objects) };
+        let [arrow, html_copy, code_copy, browser_copy] = plan.objects.as_slice() else { panic!("expected four duplicates") };
         assert_eq!(arrow.props["from"], json!({"point": [83.0, 58.0]}));
         assert_eq!(arrow.props["to"], json!({"point": [108.0, 68.0]}));
-        assert_eq!(Value::Object(html.props.clone()), json!({"html": "<p>Test</p>"}));
+        for (copy, props) in [(html_copy, html), (code_copy, code), (browser_copy, browser)] {
+            assert_eq!(&copy.props, props.as_object().unwrap());
+        }
+    }
+
+    #[test]
+    fn duplicate_read_conflict_uses_duplicate_wording() {
+        let conflict = TransportError::Server {
+            code: "conflict".into(), message: "An object changed while it was being copied. Copy again.".into(),
+        };
+        let problem = source_error("obj_note", conflict, true);
+        assert_eq!(format!("Duplicate failed: {problem}"), "Duplicate failed: An object changed. Duplicate again.");
+    }
+
+    #[test]
+    fn clipboard_keeps_absolute_paths_strictly_below_destination_root() {
+        let raw = format!("{FORMAT}{}", json!({"sourceBoard": "untrusted", "objects": [
+            object("obj_inside", "code", json!({"path": "/root/src/./main.rs"})),
+            object("obj_outside", "code", json!({"path": "/etc/passwd"})),
+            object("obj_sibling", "image", json!({"path": "/root-evil/image.png"})),
+            object("obj_escape", "video", json!({"path": "/root/src/../../etc/clip.mp4"})),
+            object("obj_return", "video", json!({"path": "/root/../root/clip.mp4"})),
+            object("obj_note", "note", json!({"root": "/root/sub"})),
+            object("obj_html", "html", json!({"root": "/root", "allowNetwork": true})),
+        ]}));
+        let (clipboard, _) = decode(&raw).unwrap();
+        let plan = PastePlan::from_clipboard(clipboard, None, &ClipboardRoot::new("/root", false)).unwrap();
+        let [code, note, html] = plan.objects.as_slice() else { panic!("expected code, note, and HTML") };
+        assert_eq!(code.props["path"], "/root/src/./main.rs");
+        assert_eq!(note.props["root"], "/root/sub");
+        assert!(html.props.is_empty());
+        assert_eq!(plan.skipped.notice("Pasted objects."), "Pasted objects. Skipped 4 unsupported objects.");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_clipboard_checks_existing_ancestors_of_missing_paths_and_refuses_symlink_escapes() {
+        use std::{fs, os::unix::fs::symlink};
+        let dir = std::env::temp_dir().join(format!("easl-clipboard-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let root = dir.join("root");
+        fs::create_dir(&root).unwrap();
+        symlink(&dir, root.join("outside")).unwrap();
+        symlink(dir.join("missing"), root.join("dangling")).unwrap();
+        symlink(&root, root.join("same")).unwrap();
+        let policy = ClipboardRoot::new(root.to_str().unwrap(), true);
+        let allowed = |leaf| policy.allows(&json!(root.join(leaf)));
+        let result = [allowed("missing/deeper/file"), allowed("outside/file"), allowed("dangling/file"), allowed("same")];
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(result, [true, false, false, false]);
     }
 
     #[test]
@@ -975,7 +1114,7 @@ mod tests {
             object("obj_diagram", "diagram", json!({"path": "../../side.rs", "line": 3})),
         ]}));
         let plan = external(&raw, None);
-        assert_eq!(plan.skipped.unsafe_objects, 5);
+        assert_eq!(plan.skipped.unsupported, 5);
         let [html, browser, code, video, changes] = plan.objects.as_slice() else { panic!("unexpected objects: {:?}", plan.objects) };
         assert_eq!(Value::Object(html.props.clone()), json!({"html": "<p>Test</p>", "state": {"draft": "$0"}}));
         assert_eq!(Value::Object(browser.props.clone()), json!({"url": "about:blank", "title": "Tab"}));

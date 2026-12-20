@@ -278,6 +278,35 @@ pub(super) enum Edge {
     End,
 }
 
+fn group_members(scene: &Scene) -> HashMap<&str, &[String]> {
+    scene.on_board().filter(|o| o.kind == Kind::Group)
+        .map(|o| (o.id.as_str(), o.members())).collect()
+}
+
+fn contained_members<'a>(mut pending: Vec<&'a str>, groups: &HashMap<&str, &'a [String]>) -> HashSet<&'a str> {
+    let mut contained = HashSet::new();
+    while let Some(id) = pending.pop() {
+        if contained.insert(id) && let Some(members) = groups.get(id) {
+            pending.extend(members.iter().map(String::as_str));
+        }
+    }
+    contained
+}
+
+fn arrange_count(selection: &Selection, scene: &Scene) -> usize {
+    let mut count = 0;
+    let mut pending = Vec::new();
+    for object in selection.objects(scene).take(selection.len()).filter(|o| movable(o)) {
+        count += 1;
+        pending.extend(object.members().iter().map(String::as_str));
+    }
+    if !pending.is_empty() {
+        let contained = contained_members(pending, &group_members(scene));
+        count = selection.objects(scene).filter(|o| movable(o) && !contained.contains(o.id.as_str())).take(3).count();
+    }
+    count.min(3)
+}
+
 impl Arrange {
     pub fn minimum(self) -> usize {
         if matches!(self, Self::Distribute { .. }) { 3 } else { 2 }
@@ -289,20 +318,15 @@ impl Arrange {
             return Ok(None);
         }
         if objects.iter().any(|o| o.kind == Kind::Group) {
-            let groups: HashMap<_, _> = scene.on_board().filter(|o| o.kind == Kind::Group)
-                .map(|o| (o.id.as_str(), o.members())).collect();
-            let mut contained = HashSet::new();
-            let mut pending: Vec<_> = objects.iter().flat_map(|o| o.members()).map(String::as_str).collect();
-            while let Some(id) = pending.pop() {
-                if contained.insert(id) && let Some(members) = groups.get(id) {
-                    pending.extend(members.iter().map(String::as_str));
-                }
-            }
+            let groups = group_members(scene);
+            let pending = objects.iter().flat_map(|o| o.members()).map(String::as_str).collect();
+            let contained = contained_members(pending, &groups);
             objects.retain(|o| !contained.contains(o.id.as_str()));
             if objects.len() < self.minimum() {
                 return Err("Select objects that can move independently.");
             }
             let mut owners = HashMap::new();
+            let mut pending = Vec::new();
             for group in objects.iter().filter(|o| o.kind == Kind::Group) {
                 pending.extend(group.members().iter().map(String::as_str));
                 while let Some(id) = pending.pop() {
@@ -373,12 +397,11 @@ impl Arrange {
 
 impl Viewer {
     pub(super) fn arrange_count(&self) -> usize {
-        let max = self.selection.len().min(3);
-        if max < 2 || self.edits.busy() || self.drawer {
+        if self.selection.len() < 2 || self.edits.busy() || self.drawer {
             return 0;
         }
         super::editable(&self.availability, &self.scene).map_or(0, |scene| {
-            self.selection.objects(scene).filter(|o| movable(o)).take(max).count()
+            arrange_count(&self.selection, scene)
         })
     }
 
@@ -1401,6 +1424,27 @@ mod tests {
         }
         selection.toggle("obj_middle");
         assert!((Arrange::Distribute { vertical: false }).action(&selection, &scene).unwrap().is_none());
+    }
+
+    #[test]
+    fn arrange_count_excludes_nested_members_of_selected_groups() {
+        let frame = json!({"x": 10, "y": 10, "w": 80, "h": 50});
+        let objects = json!([
+            {"id": "obj_outer", "type": "group", "z": 1, "rev": 1, "frame": frame, "props": {"members": ["obj_inner"]}},
+            {"id": "obj_inner", "type": "group", "z": 2, "rev": 1, "frame": frame, "props": {"members": ["obj_child"]}},
+            {"id": "obj_child", "type": "note", "z": 3, "rev": 1, "frame": frame, "props": {}},
+            {"id": "obj_outside", "type": "note", "z": 4, "rev": 1, "frame": frame, "props": {}},
+        ]);
+        let scene = Scene::from_snapshot(serde_json::from_str(&json!({
+            "board": "brd_edit", "root": "/edit", "revision": 1, "objects": objects,
+        }).to_string()).unwrap());
+        let mut selection = Selection::default();
+        selection.replace(["obj_outer", "obj_child"].into_iter());
+        assert_eq!(arrange_count(&selection, &scene), 1);
+        selection.toggle("obj_inner");
+        assert_eq!(arrange_count(&selection, &scene), 1);
+        selection.toggle("obj_outside");
+        assert_eq!(arrange_count(&selection, &scene), 2);
     }
 
     #[test]

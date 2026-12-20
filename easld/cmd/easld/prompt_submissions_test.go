@@ -31,9 +31,9 @@ func TestPromptSubmissionConformance(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer os.RemoveAll(dir)
-	srv := serve(t, filepath.Join(dir, "host"), false)
-	defer srv.Close()
-	report, err := suite.ReplayAll(scenarios, conformance.Options{Socket: srv.Path(), WorkDir: dir, Settle: 40 * time.Millisecond})
+	socket, stop := serve(t, filepath.Join(dir, "host"), false)
+	defer stop()
+	report, err := suite.ReplayAll(scenarios, conformance.Options{Socket: socket, WorkDir: dir, Settle: 40 * time.Millisecond})
 	if err != nil {
 		t.Fatal(err)
 	}

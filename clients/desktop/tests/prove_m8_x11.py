@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Replay M8 on private Xvfb, easld and zmx. Requires xclip and the M7 replay dependencies."""
+"""Replay M8 on private Xvfb, easld and zmx. Requires xclip, English tesseract and the M7 replay dependencies."""
 
 import argparse
 from contextlib import ExitStack
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,8 @@ import signal
 import subprocess
 import sys
 import time
+
+from PIL import Image, ImageOps
 
 sys.dont_write_bytecode = True
 
@@ -194,6 +197,17 @@ class Replay(m7.Replay):
             return now, new, offsets.pop()
         return self.wait("whole selection arrived at the host", check)
 
+    def footer_says(self, image, expected):
+        strip = ImageOps.invert(self.footer(image).convert("L"))
+        strip = ImageOps.expand(strip.resize((strip.width * 4, strip.height * 4)), border=16, fill=245)
+        with BytesIO() as png:
+            strip.save(png, format="PNG")
+            read = subprocess.run(("tesseract", "stdin", "stdout", "--psm", "7"), input=png.getvalue(),
+                                  env=dict(os.environ, OMP_THREAD_LIMIT="1"), capture_output=True, timeout=4, check=True)
+        notice = read.stdout.decode().strip()
+        require(notice == expected, f"footer: expected {expected!r}, read {notice!r}")
+        return dict(notice=notice)
+
     def did_not_write(self, start, baseline):
         quiet(self.window.process)
         require(self.call("board.get") == baseline, "the supposedly read-only action changed the host board")
@@ -336,6 +350,63 @@ class Replay(m7.Replay):
         methods = self.round_trip("Duplicate Selection", before, after)
         self.expect_text(sentinel)
         self.evidence("duplicate", copied=sorted(new), offset=offset, clipboard=self.clip(), history=methods)
+
+    def absolute_paths(self):
+        directory = self.box.cwd / "absolute-fixtures"
+        directory.mkdir()
+        picture, code = directory / "sky.png", directory / "sample.txt"
+        Image.new("RGB", (80, 48), (60, 120, 200)).save(picture)
+        code.write_text("A board-owned sample.\n", encoding="utf-8")
+        kinds = {
+            "image": dict(path=str(picture)),
+            "code": dict(path=str(code)),
+            "html": dict(html="<p>Board-owned HTML</p>", root=str(directory), allowNetwork=True),
+        }
+        sources = [self.create(kind, (80 + i * 235, 16, 190, 112), **props)
+                   for i, (kind, props) in enumerate(kinds.items())]
+        self.home()
+        before = visible_state(self.objects())
+        self.pick(*sources, header=True)
+        self.ids(set(sources))
+        self.shot("m1-absolute-path-sources", self.selected)
+        cases = {}
+        for verb, keys, notice in (
+            ("duplicate", ("ctrl+d",), "Duplicated objects."),
+            ("paste", ("ctrl+c", "ctrl+v"), "Pasted objects."),
+        ):
+            start = len(self.wire.records())
+            self.press(*keys)
+            params, reply = self.wait(f"{verb} batch", lambda: self.exchange(start, "object.batch"))
+            require(reply["ok"] and len(params["ops"]) == len(kinds), f"{verb} skipped a host-owned tile: {reply}")
+
+            def copies():
+                now = visible_state(self.objects())
+                require(before.items() <= now.items(), f"{verb} altered originals")
+                new = {id: object for id, object in now.items() if id not in before}
+                require(len(new) == len(kinds) and {o["type"] for o in new.values()} == kinds.keys(),
+                        f"{verb} did not create all three kinds: {new}")
+                for id, obj in new.items():
+                    actual = self.call("object.get", id=id)["object"]["props"]
+                    expected = kinds[obj["type"]].copy()
+                    if verb == "paste":
+                        expected.pop("allowNetwork", None)
+                        require("allowNetwork" not in actual, "clipboard enabled networking")
+                    require(all(actual.get(key) == value for key, value in expected.items()),
+                            f"{verb} altered {obj['type']} props: {actual}")
+                return new
+
+            self.wait(f"{verb} preserved the host-owned paths", copies)
+            self.shot(f"m1-absolute-path-{verb}", lambda im: self.selected(im) | self.footer_says(im, notice))
+            cases[verb] = dict(created=len(params["ops"]), path_skips=0, notice=notice)
+            self.press("ctrl+z")
+            self.state_is(before, f"undo {verb}")
+            if verb == "duplicate":
+                self.home()
+                self.pick(*sources, header=True)
+                self.ids(set(sources))
+        for id in sources:
+            self.call("object.delete", id=id)
+        self.evidence("M1", sources=len(sources), **cases)
 
     def clipboard(self, notes):
         opens = []
@@ -555,11 +626,13 @@ class Replay(m7.Replay):
         self.evidence("S5/S11/N2", terminal=terminal, disabled_pty_bytes=0, framed_paste_bytes=len(pasted),
                       prompt_host_reply=reply, raw_capture="s05-s11-paste-pty.bin",
                       limits="The live mode-off and mode-restored paths are covered. Writer timeout and the parser publication race require focused Rust tests.")
+        return terminal
 
     def clipboard_sanitizes(self, anchor):
         self.home()
         self.pick(anchor, header=True)
         self.ids({anchor})
+        self.press("Escape")
         source = self.box.cwd / "fixture.txt"
         source.write_text("A private file fixture.\n", encoding="utf-8")
         isolated = self.box.scratch / "outside-board.txt"
@@ -583,32 +656,37 @@ class Replay(m7.Replay):
             now = visible_state(self.objects())
             require(baseline.items() <= now.items(), "an external paste rewrote an original tile")
             added = {id: o for id, o in now.items() if id not in baseline}
-            require(len(added) == 3 and {o["type"] for o in added.values()} == {"code", "browser", "html"},
-                    f"external paste did not preserve precisely the three safe tiles: {added}")
-            safe = {o["type"]: self.call("object.get", id=id)["object"]["props"] for id, o in added.items()}
-            require(safe["code"]["path"] == source.name, "paste retained an absolute code path")
+            code = [o["props"]["path"] for o in added.values() if o["type"] == "code"]
+            require(len(added) == 4 and sorted(code) == sorted([str(source), source.name])
+                    and {o["type"] for o in added.values()} == {"code", "browser", "html"},
+                    f"paste must keep in-root paths and refuse the out-of-root path: {added}")
+            safe = {o["type"]: self.call("object.get", id=id)["object"]["props"]
+                    for id, o in added.items() if o["type"] != "code"}
             require(safe["browser"]["url"] == "about:blank" and not safe["browser"].get("profile"),
                     "paste granted the browser an external profile")
             require(safe["html"]["html"] == "<p>Static replay fixture</p>" and not safe["html"].get("allowNetwork"),
                     f"paste changed the HTML or let it opt into networking: {safe['html']}")
             return safe
+        # Read the actual footer; a changed pixel alone does not establish the skip reason.
 
         safe = self.wait("external clipboard paste is sanitized at the host", sanitized)
-        self.shot("s08-sanitized-inert-clipboard-paste", self.selected)
+        notice = "Pasted objects. Skipped 1 unsupported object."
+        self.shot("s08-sanitized-inert-clipboard-paste", lambda im: self.selected(im) | self.footer_says(im, notice))
         self.press("ctrl+z")
         self.state_is(baseline, "one Undo removes the full sanitized paste")
-        self.evidence("S8", persisted_props=safe, discarded_absolute_code_tiles=2)
+        self.evidence("S8", persisted_props=safe, accepted_in_root_absolute=True, discarded_out_of_root=1, notice=notice)
 
-    def large_mentions(self):
-        ops = [object_op("note", (column * 175, 545 + row * 115, 153, 97), title=f"Ledger {row:02d}/{column:02d}",
-                         markdown="Private replay fixture") for row in range(15) for column in range(20)]
+    def large_mentions(self, terminal, received):
+        bodies = [f"Private ledger body {i:03d}" for i in range(304)]
+        ops = [object_op("note", (64 + (i % 20) * 18, 465 + (i // 20) * 12, 153, 97),
+                         title=f"Ledger {i:03d}", markdown=body) for i, body in enumerate(bodies)]
         for start in range(0, len(ops), 50):
             self.call("object.batch", ops=ops[start:start + 50])
         self.home()
         self.press("ctrl+a")
         ids = {id for id, o in self.initial.items() if o["type"] != "group"}
         self.ids(ids)
-        require(len(ids) == 304, f"expected a 304-object staging fixture, got {len(ids)}")
+        require(len(ids) == 308, f"expected a 308-object staging fixture, got {len(ids)}")
         baseline = self.view(self.window.capture())
         start = len(self.wire.records())
         self.press("ctrl+shift+m")
@@ -632,6 +710,43 @@ class Replay(m7.Replay):
                 "large private selection leaked into the shared host tray")
         self.evidence("S2", staged_selection_size=len(ids), before=baseline,
                       after=self.receipt["frames"]["s02-large-selection-keeps-canvas-visible"]["dock_top"])
+
+        self.press("ctrl+shift+m")
+        self.shot("s2-308-mentions-staged", bounded)
+        self.pick(terminal)
+        held = len(received.read_bytes())
+        start = len(self.wire.records())
+        self.menu("Edit", PASTE)
+
+        def framed():
+            data = received.read_bytes()[held:]
+            require(data.startswith(OPEN) and data.endswith(CLOSE), "large paste is not one complete PTY frame")
+            require(data.count(OPEN) == data.count(CLOSE) == 1, "large paste has extra framing")
+            text = data[len(OPEN):-len(CLOSE)]
+            require(b"\x1b" not in text and text.endswith(b"</canvas-mentions>\r"), "large paste is not inert and complete")
+            require(all(body.encode() + b"\r" in text for body in bodies), "large paste lost a ledger body")
+            return data
+
+        data = self.wait("large selection arrived in the terminal", framed)
+        self.shot("s2-308-mentions-consumed", lambda im: self.chips(im, 0))
+        quiet(self.window.process)
+        require(received.read_bytes()[held:] == data, "extra PTY bytes after the large paste")
+        require(not self.requests(start, m7.TRAY_WRITES | {"agent.prompt"}), "large paste changed the host tray or sent a prompt")
+        pending, order, peak = set(), [], 0
+        for connection, kind, message in self.wire.records()[start:]:
+            key = connection, message.get("id")
+            if kind == "request" and message["method"] == "object.get":
+                order.append(message["params"]["id"])
+                pending.add(key)
+                peak = max(peak, len(pending))
+            elif kind == "reply":
+                pending.discard(key)
+        require(not pending and 1 < peak <= 8, f"note reads were not bounded and overlapping: peak={peak}")
+        headings = [line.split()[2].decode() for line in data[len(OPEN):-len(CLOSE)].splitlines() if b"] note obj_" in line]
+        require(headings == order and len(order) == len(ids) - 1, "large paste changed the fetched note order")
+        self.evidence("S2-note-fetch", staged=len(ids), note_bodies=len(order), peak_in_flight=peak,
+                      pty_frames=1, pty_bytes=len(data))
+        self.press(m7.LEAVE)
 
     def scoped_protocol(self):
         viewer = "vw_m8_protocol"
@@ -710,9 +825,10 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         replay.duplicate(notes)
         replay.clipboard(notes)
         replay.scope(notes)
-        replay.terminal_and_groups(notes, sessions, received, mode)
+        replay.absolute_paths()
         replay.clipboard_sanitizes(notes[0])
-        replay.large_mentions()
+        terminal = replay.terminal_and_groups(notes, sessions, received, mode)
+        replay.large_mentions(terminal, received)
         replay.scoped_protocol()
         replay.window.quit()
 

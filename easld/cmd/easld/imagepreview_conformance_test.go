@@ -32,9 +32,9 @@ func TestImagePreviewConformance(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := serve(t, filepath.Join(dir, "host"), false)
-	defer srv.Close()
-	report, err := suite.ReplayAll(scenarios, conformance.Options{Socket: srv.Path(), WorkDir: dir, Settle: 40 * time.Millisecond})
+	socket, stop := serve(t, filepath.Join(dir, "host"), false)
+	defer stop()
+	report, err := suite.ReplayAll(scenarios, conformance.Options{Socket: socket, WorkDir: dir, Settle: 40 * time.Millisecond})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,7 +90,7 @@ func TestImagePreviewConformance(t *testing.T) {
 			})
 		}
 		records, err := conformance.RunScenario(guarded, conformance.Options{
-			Socket: srv.Path(), WorkDir: dir, Settle: 40 * time.Millisecond, Schema: suite.Schema,
+			Socket: socket, WorkDir: dir, Settle: 40 * time.Millisecond, Schema: suite.Schema,
 		})
 		if err != nil {
 			t.Fatal(err)

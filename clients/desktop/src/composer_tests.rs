@@ -186,9 +186,9 @@ fn at_mentions_rank_like_find_stage_and_serialize() {
     let block = super::MentionBlock::snapshot(
         "brd_desk", "/repo", "obj_omp", composer.tokens(), &mention_scene("stale listing preview"),
     ).unwrap();
-    let block = smol::block_on(block.render(|id| {
-        assert_eq!(id, "obj_note");
-        std::future::ready(Ok("Audit log body (current)".to_owned()))
+    let block = smol::block_on(block.render(|ids| {
+        assert_eq!(ids, ["obj_note"]);
+        std::future::ready(Ok(vec!["Audit log body (current)".to_owned()]))
     })).unwrap();
     assert!(block.starts_with("<canvas-mentions board=\"brd_desk\" root=\"/repo\">"));
     assert!(block.contains("[1] note obj_note \"Audit log\""));
@@ -240,12 +240,54 @@ fn all_staged_mentions_reach_the_block_even_when_only_some_chips_are_visible() {
     c.stage_selection(&scene, &selection).unwrap();
     let block = super::MentionBlock::snapshot("brd_desk", "/repo", "obj_omp", c.tokens(), &scene).unwrap();
     let mut reads = Vec::new();
-    let output = smol::block_on(block.render(|id| {
-        reads.push(id.to_owned());
-        std::future::ready(Ok(format!("markdown for {id}")))
+    let output = smol::block_on(block.render(|ids| {
+        reads.extend_from_slice(&ids);
+        std::future::ready(Ok(ids.iter().map(|id| format!("markdown for {id}")).collect()))
     })).unwrap();
     assert_eq!(reads, ["obj_note", "obj_left", "obj_right", "obj_extra"]);
     assert!(output.contains("[4] note obj_extra \"Extra\"\n    markdown for obj_extra\n"));
+}
+
+#[test]
+fn mention_notes_are_read_a_window_at_a_time_in_order_and_a_failed_window_reads_no_further() {
+    let objects: Vec<_> = (0..10).map(|n| json!({
+        "id": format!("obj_{n}"), "type": "note", "rev": 1, "z": n,
+        "frame": {"x": 0, "y": n * 200, "w": 120, "h": 120},
+        "props": {"title": format!("Note {n}"), "markdown": ""}
+    })).collect();
+    let snapshot = json!({"board": "brd_desk", "root": "/repo", "revision": 1, "objects": objects});
+    let scene = super::Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap());
+    let mut c = board();
+    let mut selection = super::Selection::default();
+    selection.replace(scene.objects.iter().map(|object| object.id.as_str()));
+    c.stage_selection(&scene, &selection).unwrap();
+    let render = |fail: bool| {
+        let block = super::MentionBlock::snapshot("brd_desk", "/repo", "obj_omp", c.tokens(), &scene).unwrap();
+        let mut windows = Vec::new();
+        let output = smol::block_on(block.render(|ids| {
+            windows.push(ids.clone());
+            std::future::ready(if fail {
+                Err("unreadable")
+            } else {
+                Ok(ids.iter().map(|id| format!("markdown for {id}")).collect())
+            })
+        }));
+        (windows, output)
+    };
+
+    let ids: Vec<_> = (0..10).map(|n| format!("obj_{n}")).collect();
+    let (windows, output) = render(false);
+    assert_eq!(windows, [&ids[..8], &ids[8..]]);
+    let output = output.unwrap();
+    let at: Vec<_> = ids.iter().map(|id| output.find(&format!("{id} \"Note")).unwrap()).collect();
+    assert!(at.is_sorted());
+    for id in &ids {
+        assert!(output.contains(&format!("{id} \"Note {}\"\n    markdown for {id}\n", &id[4..])));
+    }
+
+    let (windows, output) = render(true);
+    assert_eq!(windows, [&ids[..8]]);
+    assert_eq!(output, Err("unreadable"));
 }
 
 #[test]
