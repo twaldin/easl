@@ -2,7 +2,7 @@ use super::{CodeTiles, Entry, FONT, Layout, ROW, Viewer, gutter};
 use crate::answering::{Keys, typed_key};
 use crate::palette::{HAIRLINE, INK, MUTED, RAISED};
 use crate::viewer::{CanvasHit, MONO, TILE_HEADER, pixels, xy};
-use easl_desktop::{CODE_WINDOW, CodeRequest, Kind, Link, PreviewError, code_preview};
+use easl_desktop::{BoardObject, CODE_WINDOW, CodeRequest, Kind, Link, PreviewError, code_preview};
 use gpui::{
     Context, Div, KeyDownEvent, MouseDownEvent, Pixels, Point, Task, TextRun, Window, div,
     prelude::*, px, rgb,
@@ -203,12 +203,14 @@ impl Viewer {
                 return None;
             }
             let at = xy(event.position);
+            let scene = self.scene.as_ref()?;
             let object = Self::object_at(
-                self.scene.as_ref()?,
+                scene,
                 self.camera,
                 CanvasHit::Select { shapes: false },
                 self.edits.preview(),
                 at,
+                self.active_group(scene).map(BoardObject::members),
             )?;
             if object.kind != Kind::Code || !self.content_hit(&object.id, event.position, window) {
                 return None;

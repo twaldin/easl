@@ -42,6 +42,24 @@ fn board() -> Composer {
     composer
 }
 
+fn mention_scene(markdown: &str) -> super::Scene {
+    let object = |id: &str, x, y, w, z, title: &str, markdown: &str| json!({
+        "id": id, "type": "note", "rev": 1, "z": z,
+        "frame": { "x": x, "y": y, "w": w, "h": 120 },
+        "props": { "title": title, "markdown": markdown }
+    });
+    let snapshot = json!({
+        "board": "brd_desk", "root": "/repo", "revision": 1,
+        "objects": [
+            object("obj_right", 120, 10, 120, 1, "Right", ""),
+            object("obj_left", 0, 10, 120, 2, "Left", ""),
+            object("obj_note", 120, 0, 120, 3, "Audit log", markdown),
+            object("obj_undrawn", 0, 0, 0, 4, "Undrawn", ""),
+        ]
+    });
+    super::Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap())
+}
+
 fn key(text: &'static str) -> Keystroke {
     Keystroke::parse(text).unwrap()
 }
@@ -164,12 +182,12 @@ fn at_mentions_rank_like_find_stage_and_serialize() {
     assert!(composer.text().contains('\u{FFFC}'));
     assert_eq!(composer.prompt_text(), "see [1]");
 
-    let block = composer.mention_block();
+    let block = composer.peek_mentions(&mention_scene("Audit log body (current)"), "obj_omp").unwrap();
     assert!(block.starts_with("<canvas-mentions board=\"brd_desk\" root=\"/repo\">"));
     assert!(block.contains("[1] note obj_note \"Audit log\""));
-    assert!(block.contains("    Audit log body"));
+    assert!(block.contains("    Audit log body (current)\n"));
     assert!(block.contains("easl get <id> --as graph"));
-    assert!(block.ends_with("</canvas-mentions>"));
+    assert!(block.ends_with("</canvas-mentions>\n"));
 
     composer.commit_text(None, " @src");
     composer.press(&key("enter"));
@@ -186,6 +204,72 @@ fn at_mentions_rank_like_find_stage_and_serialize() {
     composer.remove_mention(0);
     assert!(composer.tokens().is_empty());
     assert!(!composer.text().contains('\u{FFFC}'));
+}
+
+#[test]
+fn selection_mentions_stage_in_reading_order_and_leave_the_draft_untouched_when_cleared() {
+    let mut c = board();
+    c.open();
+    c.commit_text(None, "Keep this text  ");
+    c.press(&key("ctrl-a"));
+    let scene = mention_scene("Updated note");
+    let mut selection = super::Selection::default();
+    selection.replace(["obj_right", "obj_undrawn", "obj_left", "obj_note"].into_iter());
+    c.stage_selection(&scene, &selection).unwrap();
+    c.stage_selection(&scene, &selection).unwrap();
+    let objects: Vec<_> = c.tokens().iter().map(|chip| chip.object.as_str()).collect();
+    assert_eq!(objects, ["obj_note", "obj_left", "obj_right"]);
+    assert!(c.clear_mentions());
+    assert_eq!(c.text(), "Keep this text  ");
+}
+
+#[test]
+fn remove_last_mention_uses_staging_order_rather_than_position_in_the_draft() {
+    let mut c = ready();
+    c.commit_text(None, "keep @au");
+    c.press(&key("enter"));
+    c.commit_text(Some(0..0), "@src");
+    c.press(&key("enter"));
+    assert_eq!(c.tokens()[0].object, "obj_code");
+    assert!(c.remove_last_mention());
+    assert_eq!(c.prompt_text(), "keep [1]");
+    assert_eq!(c.tokens()[0].object, "obj_note");
+}
+
+#[test]
+fn terminal_paste_consumes_only_the_delivered_chips_on_their_own_board() {
+    let mut c = ready();
+    c.commit_text(None, "draft @au");
+    c.press(&key("enter"));
+    c.track_mention_paste();
+    assert!(c.land_mention_paste(false).is_some());
+    assert_eq!(c.prompt_text(), "draft [1]");
+
+    c.track_mention_paste();
+    c.commit_text(None, " @src");
+    c.press(&key("enter"));
+    c.switch_scope("brd_other", "/repo", None);
+    c.commit_text(None, "other board");
+    c.land_mention_paste(true);
+    assert_eq!(c.text(), "other board");
+
+    c.switch_scope("brd_desk", "/repo", None);
+    assert_eq!(c.prompt_text(), "draft  [1]");
+    assert_eq!(c.tokens()[0].object, "obj_code");
+}
+
+#[test]
+fn confirmed_terminal_paste_does_not_keep_the_chip_after_clipboard_rollback() {
+    let mut c = ready();
+    c.commit_text(None, "draft @au");
+    c.press(&key("enter"));
+    c.track_mention_paste();
+    c.press(&key("ctrl-a"));
+    let Pressed::Paste(request) = c.press(&key("ctrl-v")) else { panic!("expected a paste") };
+    c.land_mention_paste(true);
+    c.paste_landed(request, None);
+    assert_eq!(c.text(), "draft ");
+    assert!(c.tokens().is_empty());
 }
 
 #[test]

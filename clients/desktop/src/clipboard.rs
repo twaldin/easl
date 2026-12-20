@@ -39,6 +39,8 @@ const READS: usize = 4;
 /// the quit comes on top of it, and no bound on the whole quit follows from it.
 const CLOSE: Duration = Duration::from_millis(20);
 
+pub(crate) const CANVAS_BYTES: usize = 32 * 1024 * 1024;
+
 /// The writer of every Copy's and Cut's text.
 static WRITER: Writer = Writer::new(WRITE);
 /// The reader of every paste's text.
@@ -50,6 +52,14 @@ static READER: Reader = Reader::new(WAIT, &WRITER);
 /// nothing where that cannot be told, as on X11 before the viewer's watch on who owns the
 /// clipboard has told anything ([`watch`]).
 pub(crate) fn text(cx: &App, session: u64, paste: u64) -> Task<Option<Pasted>> {
+    text_for(cx, session, paste, false)
+}
+
+pub(crate) fn canvas_text(cx: &App, request: u64) -> Task<Option<Pasted>> {
+    text_for(cx, request, request, true)
+}
+
+fn text_for(cx: &App, session: u64, paste: u64, canvas: bool) -> Task<Option<Pasted>> {
     #[cfg(target_os = "linux")]
     let source = match cx.compositor_name() {
         "X11" => Source::X11,
@@ -61,7 +71,7 @@ pub(crate) fn text(cx: &App, session: u64, paste: u64) -> Task<Option<Pasted>> {
     let source = Source::Helper(&["/usr/bin/pbpaste", "-Prefer", "txt"]);
     #[cfg(windows)]
     let source = Source::Windows;
-    let (text, deadline) = READER.read(session, paste, source);
+    let (text, deadline) = READER.read_for(session, paste, source, canvas);
     let executor = cx.background_executor();
     // A paste waits no longer than its read's time, though nothing ends Windows' own wait on the
     // clipboard's owner, and the read may still wait for a thread to serve it.
@@ -500,14 +510,22 @@ enum Source {
 impl Source {
     /// The clipboard's text for the read `id`, made ready to paste. None if it has none, or the
     /// read stops or `deadline` passes first.
-    fn text(self, reader: &Reader, id: u64, deadline: Instant) -> Option<Pasted> {
+    fn text(self, reader: &Reader, id: u64, deadline: Instant, canvas: bool) -> Option<Pasted> {
+        #[cfg(any(unix, windows))]
+        let prepare = |text: String| {
+            if canvas {
+                (text.len() <= CANVAS_BYTES).then(|| Pasted::for_canvas(text))
+            } else {
+                Some(Pasted::new(text))
+            }
+        };
         match self {
             #[cfg(target_os = "linux")]
-            Self::X11 => x11::text(reader, id, deadline),
+            Self::X11 => x11::text(reader, id, deadline, canvas),
             #[cfg(unix)]
-            Self::Helper(command) => helper::text(reader, id, command, deadline).map(Pasted::new),
+            Self::Helper(command) => helper::text(reader, id, command, deadline, canvas).and_then(prepare),
             #[cfg(windows)]
-            Self::Windows => win32::text(reader, id, deadline).map(Pasted::new),
+            Self::Windows => win32::text(reader, id, deadline, canvas).and_then(prepare),
             #[cfg(all(test, unix))]
             Self::Stall(gate) => {
                 gate.hold("");
@@ -664,6 +682,7 @@ struct Read {
     session: u64,
     /// Where it reads the clipboard's text.
     source: Source,
+    canvas: bool,
     /// A worker serves it, or the watch looks who owns the clipboard for it, or brings the copy on
     /// its way for it; until then it waits for one.
     taken: bool,
@@ -840,11 +859,22 @@ impl Reader {
     /// holds, which its look must find ([`Self::looked`]), and nothing, at once, where the watch
     /// has told nothing ([`Source::told`]). Once the viewer is closing, it hears at once that
     /// there is none.
+    #[cfg(all(test, unix))]
     fn read(
         &'static self,
         session: u64,
         paste: u64,
         source: Source,
+    ) -> (Receiver<Option<Arc<Pasted>>>, Instant) {
+        self.read_for(session, paste, source, false)
+    }
+
+    fn read_for(
+        &'static self,
+        session: u64,
+        paste: u64,
+        source: Source,
+        canvas: bool,
     ) -> (Receiver<Option<Arc<Pasted>>>, Instant) {
         let (waits, text) = smol::channel::bounded(1);
         let (copied, copy) = self.writer.copies();
@@ -871,7 +901,7 @@ impl Reader {
             .list
             .iter_mut()
             .rev()
-            .find(|read| read.joins(copied, pending, asked))
+            .find(|read| read.canvas == canvas && read.joins(copied, pending, asked))
         {
             read.waiting.push((paste, waits));
             read.deadline
@@ -885,6 +915,7 @@ impl Reader {
                 source,
                 taken: false,
                 copied,
+                canvas,
                 copy,
                 asked,
                 seen: if looks { Seen::Yet } else { Seen::Unknown },
@@ -981,9 +1012,9 @@ impl Reader {
             };
             read.taken = true;
             let (id, source, deadline, copied) = (read.id, read.source, read.deadline, read.copied);
-            let copy = read.copy.clone();
+            let (copy, canvas) = (read.copy.clone(), read.canvas);
             drop(reads);
-            self.serve(id, source, deadline, copied, copy);
+            self.serve(id, source, deadline, copied, copy, canvas);
         }
     }
 
@@ -1000,6 +1031,7 @@ impl Reader {
         deadline: Instant,
         copied: u64,
         copy: Option<Arc<Copied>>,
+        canvas: bool,
     ) {
         if let Some(copy) = copy
             && self.bring(id, &copy, copied, deadline)
@@ -1007,7 +1039,7 @@ impl Reader {
             return;
         }
         let pasted = source
-            .text(self, id, deadline)
+            .text(self, id, deadline, canvas)
             .filter(|_| Instant::now() < deadline)
             .filter(|_| source.sees_owner() || self.writer.generation() == copied)
             .map(Arc::new);
@@ -1023,7 +1055,16 @@ impl Reader {
         if !took && live && self.writer.generation() == copied {
             return false;
         }
-        let pasted = (took && live).then(|| Arc::new(Pasted::new(copy.text.clone())));
+        let pasted = (took && live)
+            .then(|| self.with(id, |read| read.canvas))
+            .flatten()
+            .and_then(|canvas| {
+                if canvas {
+                    (copy.text.len() <= CANVAS_BYTES).then(|| Arc::new(Pasted::for_canvas(copy.text.clone())))
+                } else {
+                    Some(Arc::new(Pasted::new(copy.text.clone())))
+                }
+            });
         self.hand(id, pasted);
         true
     }
@@ -1125,10 +1166,11 @@ impl Reader {
             reads.list.remove(at);
             return;
         };
-        let (session, copied) = (reads.list[at].session, reads.list[at].copied);
+        let (session, copied, canvas) = (reads.list[at].session, reads.list[at].copied, reads.list[at].canvas);
         if let Some(shared) = reads.list.iter_mut().rposition(|read| {
             read.id != id
                 && read.session == session
+                && read.canvas == canvas
                 && read.copied == copied
                 && read.seen == Seen::Owner(found)
                 && read.wanted()
@@ -1228,7 +1270,7 @@ impl Drop for Helping<'_> {
 
 #[cfg(target_os = "linux")]
 mod x11 {
-    use super::{Owner, Pasted, READS, Reader, Stop, WAIT, WRITE, Writer, helper::O_NONBLOCK};
+    use super::{CANVAS_BYTES, Owner, Pasted, READS, Reader, Stop, WAIT, WRITE, Writer, helper::O_NONBLOCK};
     use crate::answering::NOTE_BYTES;
     use crate::text_input::{LINE_BYTES, line_head};
     use rustix::{
@@ -1313,7 +1355,7 @@ mod x11 {
     /// owner does not hand it all over by `deadline`, or the read stops. Text longer than a note
     /// holds brings only how long it was, at least, and the start that a field of one line takes
     /// of it.
-    pub(super) fn text(reader: &Reader, id: u64, deadline: Instant) -> Option<Pasted> {
+    pub(super) fn text(reader: &Reader, id: u64, deadline: Instant, canvas: bool) -> Option<Pasted> {
         let bell = bell()?;
         // Open to a stop before anything waits, and dropped before the bell can close.
         let _open = reader.open(id, Some(Stop::Bell(bell.as_raw_fd())))?;
@@ -1323,11 +1365,20 @@ mod x11 {
             deadline,
             Arc::clone(&bell),
             Some(&still),
-            |page| match keep(&mut bytes, &mut breaks, page) {
-                Ok(()) => true,
-                Err(pasted) => {
-                    cut = Some(pasted);
-                    false
+            |page| {
+                if canvas {
+                    if bytes.len() + page.len() > CANVAS_BYTES {
+                        return false;
+                    }
+                    bytes.extend(page);
+                    return true;
+                }
+                match keep(&mut bytes, &mut breaks, page) {
+                    Ok(()) => true,
+                    Err(pasted) => {
+                        cut = Some(pasted);
+                        false
+                    }
                 }
             },
         );
@@ -1337,7 +1388,8 @@ mod x11 {
         whole?;
         // Text whole only past the deadline is too late: it is not made ready to paste.
         deadline.checked_duration_since(Instant::now())?;
-        String::from_utf8(bytes).ok().map(Pasted::new)
+        let text = String::from_utf8(bytes).ok()?;
+        Some(if canvas { Pasted::for_canvas(text) } else { Pasted::new(text) })
     }
 
     /// Puts `text` on the clipboard for `writer`, by `deadline`. The viewer's own hold on the
@@ -3665,6 +3717,7 @@ mod helper {
         id: u64,
         command: &[&str],
         deadline: Instant,
+        canvas: bool,
     ) -> Option<String> {
         let (program, args) = command.split_first()?;
         // Counted before it starts, until it is reaped: the viewer's close waits for it.
@@ -3690,7 +3743,7 @@ mod helper {
         drop(starting);
         let bytes = open
             .as_ref()
-            .and_then(|_| drain(child.child.stdout.take()?, deadline));
+            .and_then(|_| drain(child.child.stdout.take()?, deadline, canvas));
         // A helper that has closed its output is about to end on its own; until it does, the read
         // may still stop, which ends the group.
         let ended = finish(group, bytes.is_some(), deadline);
@@ -3871,13 +3924,14 @@ mod helper {
 
     /// All that `stdout` holds once every writer has closed it, read as it comes so that a full
     /// pipe never holds the helper up. None if a read fails or `deadline` passes first.
-    fn drain(mut stdout: ChildStdout, deadline: Instant) -> Option<Vec<u8>> {
+    fn drain(mut stdout: ChildStdout, deadline: Instant, canvas: bool) -> Option<Vec<u8>> {
         let mut bytes = Vec::new();
         let mut part = [0; 64 << 10];
         loop {
             ready(stdout.as_raw_fd(), POLLIN, deadline)?;
             match stdout.read(&mut part) {
                 Ok(0) => return Some(bytes),
+                Ok(read) if canvas && read > super::CANVAS_BYTES - bytes.len() => return None,
                 Ok(read) => bytes.extend_from_slice(&part[..read]),
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(_) => return None,
@@ -4152,7 +4206,7 @@ mod win32 {
     /// another read, or another program, holds the clipboard open: the read tries again until
     /// then, as the write does, so that a paste asked for while a read before it waits for the
     /// owner to render its text reads once that one is done.
-    pub(super) fn text(reader: &Reader, id: u64, deadline: Instant) -> Option<String> {
+    pub(super) fn text(reader: &Reader, id: u64, deadline: Instant, canvas: bool) -> Option<String> {
         deadline.checked_duration_since(Instant::now())?;
         // There is nothing to stop, but no reason to wait if the pastes have gone.
         reader.open(id, None)?;
@@ -4177,11 +4231,16 @@ mod win32 {
                 return None;
             }
             let words = slice::from_raw_parts(words, GlobalSize(data) / 2);
+            let words = if canvas { &words[..words.len().min(super::CANVAS_BYTES + 1)] } else { words };
             // It ends at its first NUL, or with its memory.
             let end = words
                 .iter()
                 .position(|&word| word == 0)
                 .unwrap_or(words.len());
+            if canvas && end > super::CANVAS_BYTES {
+                GlobalUnlock(data);
+                return None;
+            }
             let text = String::from_utf16_lossy(&words[..end]);
             GlobalUnlock(data);
             Some(text)

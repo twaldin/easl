@@ -314,6 +314,12 @@ impl Terminals {
         self.typing.as_ref().map(|(id, _)| id.as_str())
     }
 
+    pub(super) fn paste_mentions(&self, id: &str, text: &str) -> Result<smol::channel::Receiver<()>, &'static str> {
+        let entry = self.attached.get(id).filter(|_| !self.restarting.contains_key(id))
+            .ok_or("Terminal is not ready. Mentions were kept.")?;
+        entry.session.paste_confirmed(text)
+    }
+
     pub(super) fn pointer_active(&self) -> bool {
         self.pointer.is_some()
     }
@@ -686,21 +692,23 @@ impl Viewer {
         self.send_edit(edit);
     }
 
-    fn terminal_object_at(&self, position: [f64; 2]) -> Option<(&BoardObject, Frame)> {
+    fn terminal_object_at(&self, position: [f64; 2], scoped: bool) -> Option<(&BoardObject, Frame)> {
         let preview = self.edits.preview();
+        let scene = self.scene.as_ref()?;
         let object = Self::object_at(
-            self.scene.as_ref()?,
+            scene,
             self.camera,
             CanvasHit::Select { shapes: false },
             preview,
             position,
+            if scoped { self.active_group(scene).map(BoardObject::members) } else { None },
         )?;
         let shown = preview.map_or(object.frame, |moved| moved.shown(object, object.frame));
         (object.kind == Kind::Terminal).then(|| (object, self.camera.screen_frame(shown)))
     }
 
-    fn terminal_at(&self, position: [f64; 2]) -> Option<(&str, Frame)> {
-        let (object, frame) = self.terminal_object_at(position)?;
+    fn terminal_at(&self, position: [f64; 2], scoped: bool) -> Option<(&str, Frame)> {
+        let (object, frame) = self.terminal_object_at(position, scoped)?;
         let entry = self.terminals.attached.get(&object.id)?;
         (entry.picture.is_some()
             && position[1] >= frame.y + 1. + TILE_HEADER
@@ -713,7 +721,7 @@ impl Viewer {
         let position = xy(event.position);
         let selectable = self.tool == super::Tool::Select && !self.space_down && !self.drawer;
         if selectable && left && !event.modifiers.modified()
-            && let Some((object, frame)) = self.terminal_object_at(position)
+            && let Some((object, frame)) = self.terminal_object_at(position, true)
             && titled(frame, self.camera.zoom())
             && position[0] >= frame.x + frame.w - 1. - HEADER_INSET - RESTART_WIDTH
             && position[0] <= frame.x + frame.w - 1. - HEADER_INSET
@@ -724,7 +732,7 @@ impl Viewer {
             return true;
         }
 
-        let target = selectable.then(|| self.terminal_at(position)).flatten()
+        let target = selectable.then(|| self.terminal_at(position, true)).flatten()
             .and_then(|(id, frame)| {
                 if self.terminals.restarting.contains_key(id) { return None; }
                 let (screen, picture) = self.terminals.attached[id].picture.as_ref()?;
@@ -821,7 +829,7 @@ impl Viewer {
         }
         let position = xy(event.position);
         if self.terminals.viewport.is_some_and(|viewport| viewport.contains(position))
-            && let Some((object, frame)) = self.terminal_object_at(position)
+            && let Some((object, frame)) = self.terminal_object_at(position, true)
             && object.id == typing
             && let Some(at) = TerminalGrid::new(frame, self.terminals.cell, screen.size()).hit(position)
         {
@@ -1130,7 +1138,7 @@ impl Viewer {
         let mut route = ScrollRoute::Canvas;
         let content_first = !zooming && self.tool != super::Tool::Move
             && !self.space_down && vertical.abs() > dx.abs();
-        if content_first && let Some((id, frame)) = self.terminal_at(position)
+        if content_first && let Some((id, frame)) = self.terminal_at(position, false)
         {
             let terms = &self.terminals;
             let row = ((position[1] - (frame.y + 1. + TILE_HEADER + TOP)) / f64::from(ROW)) as u16;
@@ -1151,7 +1159,7 @@ impl Viewer {
         } else if content_first
             && let Some(object) = self.scene.as_ref().and_then(|board| {
                 let hit = CanvasHit::Select { shapes: false };
-                Self::object_at(board, self.camera, hit, self.edits.preview(), position)
+                Self::object_at(board, self.camera, hit, self.edits.preview(), position, None)
             })
         {
             // Where the viewer draws it, which a pending move commit has moved.
@@ -1987,7 +1995,7 @@ pub(super) mod tests {
                 viewer.selection.select("obj_origin");
                 viewer.terminals.focus("obj_origin".into());
                 let at = center(viewport);
-                assert_eq!(viewer.terminal_at(at).map(|(id, _)| id), Some("obj_origin"));
+                assert_eq!(viewer.terminal_at(at, false).map(|(id, _)| id), Some("obj_origin"));
                 (at, origin, destination)
             }).unwrap();
             let window: AnyWindowHandle = handle.into();
@@ -2019,7 +2027,7 @@ pub(super) mod tests {
                 assert!(viewer.find_text(None, "Destination"));
                 press_viewer_key(viewer, window, cx, "enter");
                 assert_eq!(viewer.selection.single(), Some("obj_destination"));
-                assert_eq!(viewer.terminal_at(at).map(|(id, _)| id), Some("obj_destination"));
+                assert_eq!(viewer.terminal_at(at, false).map(|(id, _)| id), Some("obj_destination"));
                 viewer.camera.offset
             }).unwrap();
 

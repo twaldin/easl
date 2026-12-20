@@ -1,9 +1,9 @@
 use super::{
-    AnswerRequests, Answers, BoardTarget, BoardUpdate, Edit, EditAction, EditOutcome, Link, NoteText,
+    AnswerRequests, Answers, BoardTarget, BoardUpdate, ClipboardObject, Edit, EditAction, EditOutcome, Link, NoteText,
     OpenBoard, READ_LIMIT, REQUEST_ID, Reply, SEEN_ID, Seen, Submission, TransportError, WireString,
     WriteReply, answer_channel, answer_request, check_line, decode_answered, decode_edit,
-    decode_note, decode_snapshot, decode_stack, edit_request, io_error, note_request, seen_request,
-    stack_request,
+    decode_clipboard_object, decode_note, decode_snapshot, decode_stack, edit_request, io_error,
+    note_request, seen_request, stack_request,
 };
 use crate::model::{BoardSnapshot, Scene, parse_object};
 use serde::{Deserialize, Serialize, de::IgnoredAny};
@@ -407,6 +407,7 @@ enum Command {
     Close(u64, String, WriteReply<()>),
     Switch(OpenBoard, AnswerRequests),
     Note(u64, String, Sender<Result<NoteText, TransportError>>),
+    ClipboardObject(u64, String, u64, Sender<Result<ClipboardObject, TransportError>>),
     CodeLocation { epoch: u64, request: u64, path: String, range: Option<RangeInclusive<usize>>, refresh: bool },
     Seen(u64, Seen, WriteReply<SeenReply>),
 }
@@ -480,6 +481,12 @@ impl Host {
         read.recv()
             .await
             .unwrap_or_else(|_| Err(not_connected("read note")))
+    }
+
+    pub async fn clipboard_object(&self, epoch: u64, id: String, rev: u64) -> Result<ClipboardObject, TransportError> {
+        let (reply, read) = smol::channel::bounded(1);
+        let _ = self.commands.send(Command::ClipboardObject(epoch, id, rev, reply)).await;
+        read.recv().await.unwrap_or(Err(TransportError::Unsent))
     }
 
     /// Queues validation of a whole file or inclusive line range in this opening.
@@ -937,6 +944,10 @@ async fn follow_stream(
             }
             Next::Command(Command::Note(epoch, id, reply)) => {
                 let read = follow.note(&mut wire, epoch, &id).await?;
+                let _ = reply.try_send(read);
+            }
+            Next::Command(Command::ClipboardObject(epoch, id, rev, reply)) => {
+                let read = follow.clipboard_object(&mut wire, epoch, &id, rev).await?;
                 let _ = reply.try_send(read);
             }
             Next::Command(Command::CodeLocation { epoch, request, path, range, refresh }) => {
@@ -1712,6 +1723,7 @@ impl Follow<'_> {
             Ok(
                 EditOutcome::Updated
                 | EditOutcome::Created(_)
+                | EditOutcome::Pasted(_)
                 | EditOutcome::Deleted
                 | EditOutcome::Replayed {
                     step: Some(_),
@@ -2045,6 +2057,26 @@ impl Follow<'_> {
             }
             Err(error) => Err(error),
         }
+    }
+
+    async fn clipboard_object(
+        &mut self,
+        wire: &mut Wire<impl AsyncRead + AsyncWrite + Unpin>,
+        epoch: u64,
+        id: &str,
+        rev: u64,
+    ) -> Result<Result<ClipboardObject, TransportError>, TransportError> {
+        let (Some(board), Status::Tracking { .. }) = (&self.board, &self.status) else {
+            return Ok(Err(TransportError::Unsent));
+        };
+        if epoch != self.epoch {
+            return Ok(Err(TransportError::Unsent));
+        }
+        let request = note_request(id, Some(board))?;
+        let read = self.rpc(wire, &request, "object.get", RPC_TIMEOUT, |got, _| {
+            decode_clipboard_object(got, id, rev)
+        }).await?;
+        Ok(if epoch == self.epoch { read } else { Err(TransportError::Unsent) })
     }
 
     /// Note `id` of the board the link follows, read in the opening `epoch` counts: the read's

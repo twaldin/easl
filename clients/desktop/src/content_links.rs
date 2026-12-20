@@ -694,6 +694,7 @@ impl Viewer {
                         },
                         self.edits.preview(),
                         at,
+                        self.active_group(scene).map(BoardObject::members),
                     )
                 })
                 .is_some_and(|object| object.id == id)

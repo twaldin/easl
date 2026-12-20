@@ -115,7 +115,7 @@ enum CodeOpening {
     Idle,
     Checking { request: u64, check: CodeCheck },
     Creating { epoch: u64, camera: Camera, selection: Selection, viewport: Frame },
-    Unavailable,
+    Unavailable(Option<String>),
     UpgradeHost,
 }
 
@@ -127,11 +127,11 @@ enum CodeCheck {
 }
 
 impl CodeOpening {
-    fn detail(&self) -> &'static str {
+    fn detail(&self) -> &str {
         match self {
             Self::Idle => "Code",
             Self::Checking { .. } | Self::Creating { .. } => "Opening…",
-            Self::Unavailable => "Unavailable",
+            Self::Unavailable(reason) => reason.as_deref().unwrap_or("Unavailable"),
             Self::UpgradeHost => "Unavailable. Upgrade the host.",
         }
     }
@@ -1240,7 +1240,7 @@ impl Viewer {
             ).is_ok()) {
                 CodeOpening::Checking { request, check }
             } else {
-                CodeOpening::Unavailable
+                CodeOpening::Unavailable(None)
             };
     }
 
@@ -1256,7 +1256,7 @@ impl Viewer {
         if pending != request {
             return;
         }
-        mode.code = CodeOpening::Unavailable;
+        mode.code = CodeOpening::Unavailable(None);
         cx.notify();
         let CodeLocation { path, matches } = match location {
             Ok(location) => location,
@@ -1269,6 +1269,10 @@ impl Viewer {
                     || message.starts_with("unknown param endLine; code.validate_location takes ")) =>
             {
                 mode.code = CodeOpening::UpgradeHost;
+                return;
+            }
+            Err(TransportError::Server { message, .. }) => {
+                mode.code = CodeOpening::Unavailable(Some(short_line(&message)));
                 return;
             }
             Err(_) => return,
@@ -1325,7 +1329,7 @@ impl Viewer {
             return;
         }
         let CodeOpening::Creating { epoch, camera, selection, viewport } =
-            std::mem::replace(&mut mode.code, CodeOpening::Unavailable)
+            std::mem::replace(&mut mode.code, CodeOpening::Unavailable(None))
         else { return };
         if self.camera.offset != camera.offset || self.camera.zoom() != camera.zoom() || self.selection != selection {
             return;
@@ -1897,7 +1901,7 @@ mod tests {
                         assert!(!viewer.edits.busy());
                         if !valid {
                             assert_eq!(viewer.selection.single(), Some("obj_origin"));
-                            assert!(matches!(viewer.find.as_ref().unwrap().go_to.as_ref().unwrap().code, CodeOpening::Unavailable));
+                            assert!(matches!(viewer.find.as_ref().unwrap().go_to.as_ref().unwrap().code, CodeOpening::Unavailable(None)));
                             viewer.dismiss_find();
                         }
                     }
@@ -2009,7 +2013,7 @@ mod tests {
                             assert!(viewer.find.is_none());
                         } else {
                             assert_eq!(viewer.selection.single(), Some("obj_origin"));
-                            assert!(matches!(viewer.find.as_ref().unwrap().go_to.as_ref().unwrap().code, CodeOpening::Unavailable));
+                            assert!(matches!(viewer.find.as_ref().unwrap().go_to.as_ref().unwrap().code, CodeOpening::Unavailable(None)));
                             viewer.dismiss_find();
                         }
                     }
@@ -2046,16 +2050,21 @@ mod tests {
                 handle.update(cx, |viewer, window, cx| {
                     let _worker = code_host(viewer);
                     let epoch = viewer.scene.as_ref().unwrap().epoch;
-                    for (path, message) in [("justfile", "missing line"), ("justfile:2-3", "unknown param endLine")] {
+                    for (path, code, message, expected) in [
+                        ("justfile", "invalid_params", "missing line; code.validate_location takes board", "Unavailable. Upgrade the host."),
+                        ("justfile:2-3", "invalid_params", "unknown param endLine; code.validate_location takes board", "Unavailable. Upgrade the host."),
+                        ("missing.rs", "not_found", "File does not exist\nHost diagnostic", "File does not exist"),
+                        ("binary.rs", "unreadable", "Source file is not text", "Source file is not text"),
+                    ] {
                         assert!(viewer.open_code_picker(window, cx));
                         assert!(viewer.find_text(None, path));
                         viewer.choose_found(0, window, cx);
                         let request = pending_code(viewer);
                         viewer.checked_go_to_code(epoch, request, Err(TransportError::Server {
-                            code: "invalid_params".into(),
-                            message: format!("{message}; code.validate_location takes board (required), opening (required), path (required), line (required)"),
+                            code: code.into(),
+                            message: message.into(),
                         }), window, cx);
-                        assert!(matches!(viewer.find.as_ref().unwrap().go_to.as_ref().unwrap().code, CodeOpening::UpgradeHost));
+                        assert_eq!(viewer.find.as_ref().unwrap().go_to.as_ref().unwrap().code.detail(), expected);
                         assert!(!viewer.edits.busy());
                         viewer.dismiss_find();
                     }

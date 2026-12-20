@@ -27,7 +27,7 @@ CARDS = (
 )
 READS = {"events.subscribe", "board.get", "board.list", "object.get", "code.preview",
          "changes.preview", "code.validate_location"}
-HIDE = "ctrl+alt+t"
+HIDE = "ctrl+alt+y"
 
 
 def make_repo(box, root):

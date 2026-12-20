@@ -684,6 +684,7 @@ impl Viewer {
                     CanvasHit::Select { shapes: false },
                     self.edits.preview(),
                     xy(event.position),
+                    self.active_group(scene).map(BoardObject::members),
                 )
             })
             .is_some_and(|object| object.id == id)

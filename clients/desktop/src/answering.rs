@@ -499,6 +499,10 @@ impl Pasted {
         Self::prepare(text, text_input::one_line)
     }
 
+    pub(crate) fn for_canvas(text: String) -> Self {
+        Self { len: text.len(), text, words: None, gaps: Vec::new(), cut: false }
+    }
+
     fn prepare(text: String, first_line: fn(&str) -> &str) -> Self {
         let len = text.len();
         if len > NOTE_BYTES {

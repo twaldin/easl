@@ -311,6 +311,15 @@ enum Motion {
 struct QueuedInput {
     bytes: Vec<u8>,
     automatic: bool,
+    written: Option<Sender<()>>,
+}
+
+impl QueuedInput {
+    fn confirm(self) {
+        if let Some(reply) = self.written {
+            let _ = reply.try_send(());
+        }
+    }
 }
 
 struct InputQueue {
@@ -344,14 +353,14 @@ fn input_channel() -> (InputSender, InputReceiver) {
 
 impl InputSender {
     fn try_send(&self, bytes: Vec<u8>) -> bool {
-        self.enqueue(false, || bytes)
+        self.enqueue(false, None, || bytes)
     }
 
     fn reply(&self, bytes: impl FnOnce() -> Vec<u8>) {
-        self.enqueue(true, bytes);
+        self.enqueue(true, None, bytes);
     }
 
-    fn enqueue(&self, automatic: bool, bytes: impl FnOnce() -> Vec<u8>) -> bool {
+    fn enqueue(&self, automatic: bool, written: Option<Sender<()>>, bytes: impl FnOnce() -> Vec<u8>) -> bool {
         let mut queue = self.queue.lock().unwrap();
         if self.ready.is_closed() {
             return false;
@@ -361,10 +370,10 @@ impl InputSender {
         }
         // Preserve the last move of a drag before input that ends its coalescing run.
         if let Some(Motion::Drag(report)) = queue.motion.take() {
-            queue.fifo.push_back(QueuedInput { bytes: report.into_bytes(), automatic: false });
+            queue.fifo.push_back(QueuedInput { bytes: report.into_bytes(), automatic: false, written: None });
         }
         queue.last_motion = None;
-        queue.fifo.push_back(QueuedInput { bytes: bytes(), automatic });
+        queue.fifo.push_back(QueuedInput { bytes: bytes(), automatic, written });
         queue.queued_replies += usize::from(automatic);
         drop(queue);
         let _ = self.ready.try_send(());
@@ -390,26 +399,35 @@ impl InputSender {
 }
 
 impl InputReceiver {
+    #[cfg(test)]
     pub(crate) fn try_recv(&self) -> Option<Vec<u8>> {
+        self.next().map(|item| item.bytes)
+    }
+
+    fn next(&self) -> Option<QueuedInput> {
         let mut queue = self.queue.lock().unwrap();
         if let Some(item) = queue.fifo.pop_front() {
             queue.queued_replies -= usize::from(item.automatic);
-            return Some(item.bytes);
+            return Some(item);
         }
         let motion = queue.motion.take();
         drop(queue);
-        motion.map(|motion| match motion {
-            Motion::Hover(report) | Motion::Drag(report) => report.into_bytes(),
+        motion.map(|motion| QueuedInput {
+            bytes: match motion {
+                Motion::Hover(report) | Motion::Drag(report) => report.into_bytes(),
+            },
+            automatic: false,
+            written: None,
         })
     }
 
-    async fn recv(&self) -> Option<Vec<u8>> {
+    async fn recv(&self) -> Option<QueuedInput> {
         loop {
-            if let Some(bytes) = self.try_recv() {
-                return Some(bytes);
+            if let Some(item) = self.next() {
+                return Some(item);
             }
             if self.ready.recv().await.is_err() {
-                return self.try_recv();
+                return self.next();
             }
         }
     }
@@ -419,6 +437,14 @@ impl InputReceiver {
         let mut queue = self.queue.lock().unwrap();
         self.ready.close();
         queue.motion = None;
+    }
+}
+
+impl Drop for InputReceiver {
+    fn drop(&mut self) {
+        let mut queue = self.queue.lock().unwrap();
+        self.ready.close();
+        queue.fifo.clear();
     }
 }
 
@@ -482,6 +508,28 @@ impl TerminalSession {
                 pending.scroll = 0;
             });
         }
+    }
+
+    pub(crate) fn paste_confirmed(&self, text: &str) -> Result<Receiver<()>, &'static str> {
+        {
+            let shown = self.shared.shown.lock().unwrap();
+            if self.stop.is_closed() || shown.status != Status::Ready {
+                return Err("Terminal is not ready. Mentions were kept.");
+            }
+            if !shown.screen.bracketed_paste {
+                return Err("Terminal does not have bracketed paste enabled. Mentions were kept.");
+            }
+        }
+        let (written, receipt) = channel::bounded(1);
+        let bytes = paste(text, true);
+        if !self.input.enqueue(false, Some(written), || bytes) {
+            return Err("Terminal is not ready. Mentions were kept.");
+        }
+        self.shared.control(|pending| {
+            pending.to_live = true;
+            pending.scroll = 0;
+        });
+        Ok(receipt)
     }
 
     pub(crate) fn mouse(&self, action: MouseAction, at: CellPoint, modifiers: Modifiers) -> bool {
@@ -992,8 +1040,8 @@ fn run_pty(
         end.classify(exit)
     };
     let writer = async {
-        while let Some(bytes) = writes.recv().await {
-            let mut remaining = bytes.as_slice();
+        while let Some(item) = writes.recv().await {
+            let mut remaining = item.bytes.as_slice();
             while !remaining.is_empty() {
                 match io.write_with(|mut file| file.write(remaining)).await {
                     Ok(0) => return Err("Terminal PTY stopped taking input".into()),
@@ -1001,8 +1049,12 @@ fn run_pty(
                     Err(err) if err.kind() == ErrorKind::Interrupted => continue,
                     Err(err) => return Err(format!("Write terminal PTY: {err}").into()),
                 }
-                future::yield_now().await;
+                if !remaining.is_empty() {
+                    future::yield_now().await;
+                }
             }
+            item.confirm();
+            future::yield_now().await;
         }
         Ok(())
     };
@@ -1098,11 +1150,12 @@ fn with_conpty_io(
             let _ = reader_end.try_send(Ok(result));
         });
         scope.spawn(move || smol::block_on(async {
-            while let Some(bytes) = writes.recv().await {
-                if let Err(err) = writer.write_all(&bytes) {
+            while let Some(item) = writes.recv().await {
+                if let Err(err) = writer.write_all(&item.bytes) {
                     let _ = ended.try_send(Err(format!("Write terminal PTY: {err}").into()));
                     break;
                 }
+                item.confirm();
             }
         }));
         run(connected, end)
@@ -1687,7 +1740,7 @@ mod tests {
                 assert!(session.mouse(action, (row, step % 128), modifiers));
             }
         };
-        let next = || smol::block_on(future::poll_once(writes.recv())).flatten();
+        let next = || smol::block_on(future::poll_once(writes.recv())).flatten().map(|input| input.bytes);
 
         session.write(b"earlier".to_vec());
         burst(MouseAction::Hover, 0);
@@ -1705,12 +1758,12 @@ mod tests {
         burst(drag, 1);
         let (resume, paused) = channel::bounded(1);
         let mut writer = std::pin::pin!(async {
-            assert_eq!(writes.recv().await.unwrap(), b"\x1b[<32;128;2M");
+            assert_eq!(writes.recv().await.unwrap().bytes, b"\x1b[<32;128;2M");
             paused.recv().await.unwrap();
-            assert_eq!(writes.recv().await.unwrap(), b"\x1b[<32;128;3M");
-            assert_eq!(writes.recv().await.unwrap(), b"k");
-            assert_eq!(writes.recv().await.unwrap(), b"\x1b[<32;128;4M");
-            assert_eq!(writes.recv().await.unwrap(), b"\x1b[<0;128;4m");
+            assert_eq!(writes.recv().await.unwrap().bytes, b"\x1b[<32;128;3M");
+            assert_eq!(writes.recv().await.unwrap().bytes, b"k");
+            assert_eq!(writes.recv().await.unwrap().bytes, b"\x1b[<32;128;4M");
+            assert_eq!(writes.recv().await.unwrap().bytes, b"\x1b[<0;128;4m");
         });
         assert_eq!(smol::block_on(future::poll_once(writer.as_mut())), None);
 
@@ -1731,9 +1784,9 @@ mod tests {
         let (resume, paused) = channel::bounded(1);
         let mut writer = std::pin::pin!(async {
             paused.recv().await.unwrap();
-            assert_eq!(writes.recv().await.unwrap(), b"\x1b[<0;2;1M");
-            assert_eq!(writes.recv().await.unwrap(), b"\x1b[<32;128;2M");
-            assert_eq!(writes.recv().await.unwrap(), b"\x1b[<0;128;2m");
+            assert_eq!(writes.recv().await.unwrap().bytes, b"\x1b[<0;2;1M");
+            assert_eq!(writes.recv().await.unwrap().bytes, b"\x1b[<32;128;2M");
+            assert_eq!(writes.recv().await.unwrap().bytes, b"\x1b[<0;128;2m");
         });
         assert_eq!(smol::block_on(future::poll_once(writer.as_mut())), None);
 
@@ -1757,12 +1810,12 @@ mod tests {
         let (resume, paused) = channel::bounded(1);
         let keys = 33..=126;
         let mut writer = std::pin::pin!(async {
-            assert_eq!(writes.recv().await.unwrap(), b"\x1b[<0;2;2M");
+            assert_eq!(writes.recv().await.unwrap().bytes, b"\x1b[<0;2;2M");
             paused.recv().await.unwrap();
             for byte in keys.clone() {
-                assert_eq!(writes.recv().await.unwrap(), [byte]);
+                assert_eq!(writes.recv().await.unwrap().bytes, [byte]);
             }
-            assert_eq!(writes.recv().await.unwrap(), b"\x1b[<0;2;2m");
+            assert_eq!(writes.recv().await.unwrap().bytes, b"\x1b[<0;2;2m");
         });
 
         let left = MouseButton::Left;
@@ -1787,17 +1840,17 @@ mod tests {
         let (resume, paused) = channel::bounded(1);
         let keys = 33..=126;
         let mut writer = std::pin::pin!(async {
-            assert_eq!(writes.recv().await.unwrap(), DA1_REPLY);
+            assert_eq!(writes.recv().await.unwrap().bytes, DA1_REPLY);
             paused.recv().await.unwrap();
             for _ in 0..64 {
-                assert_eq!(writes.recv().await.unwrap(), b"\x1b[0n");
+                assert_eq!(writes.recv().await.unwrap().bytes, b"\x1b[0n");
             }
-            assert_eq!(writes.recv().await.unwrap(), b"\x1b[<0;2;2M");
-            assert_eq!(writes.recv().await.unwrap(), b"\x1b[<32;4;2M");
+            assert_eq!(writes.recv().await.unwrap().bytes, b"\x1b[<0;2;2M");
+            assert_eq!(writes.recv().await.unwrap().bytes, b"\x1b[<32;4;2M");
             for byte in keys.clone() {
-                assert_eq!(writes.recv().await.unwrap(), [byte]);
+                assert_eq!(writes.recv().await.unwrap().bytes, [byte]);
             }
-            assert_eq!(writes.recv().await.unwrap(), b"\x1b[<0;4;2m");
+            assert_eq!(writes.recv().await.unwrap().bytes, b"\x1b[<0;4;2m");
         });
 
         parser.process(b"\x1b[c");

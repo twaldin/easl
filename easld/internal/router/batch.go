@@ -204,7 +204,11 @@ func (r *Router) batch(rid any, p map[string]any, from Conn, work *requestWork) 
 	plan := keyPlan{given: map[string]plannedHolder{}}
 	upserts := map[int]upsertPlan{}
 	updating := map[int]string{}
+	createOnly, objectRefs := scoped, false
 	codeProps := func(props map[string]any) map[string]any {
+		if objectRefs {
+			return props
+		}
 		var out map[string]any
 		for _, key := range []string{"path", "root", "ref", "refSha", "pinnedCommit"} {
 			n, isRef := reference(stringOf(props[key]))
@@ -231,7 +235,9 @@ func (r *Router) batch(rid any, p map[string]any, from Conn, work *requestWork) 
 	var state *batchState
 	for i, op := range ops {
 		names[i], _ = asMap(op)["method"].(string)
+		createOnly = createOnly && names[i] == "object.create"
 		params := asMap(asMap(op)["params"])
+		objectRefs = objectRefs || params["type"] != string(model.Group)
 		_, sized := params["size"]
 		_, hasH := asMap(params["frame"])["h"]
 		creates := names[i] == "object.create" || names[i] == "object.upsert"
@@ -241,6 +247,8 @@ func (r *Router) batch(rid any, p map[string]any, from Conn, work *requestWork) 
 			held = newFitGuard(b)
 		}
 	}
+	// Group-only batches already had general $n substitution; their behavior stays the same.
+	objectRefs = createOnly && objectRefs
 	resolvedOps := make([]map[string]any, len(ops))
 	hasPlacement := false
 	for index, op := range ops {
@@ -249,7 +257,11 @@ func (r *Router) batch(rid any, p map[string]any, from Conn, work *requestWork) 
 			return nil, invalid("op %d: method must be one of %s", index, strings.Join(batchMethods, ", "))
 		}
 		var params map[string]any
-		if scoped {
+		if createOnly {
+			if asMap(asMap(op)["params"])["type"] == string(model.Terminal) {
+				return nil, labelled(invalid("a scoped batch cannot create terminals"), index, method)
+			}
+		} else if scoped {
 			switch method {
 			case "layout.translate", "object.delete":
 			case "object.create":
@@ -273,13 +285,21 @@ func (r *Router) batch(rid any, p map[string]any, from Conn, work *requestWork) 
 					return invalid("viewer and step mark a remote window's own edit; they aren't allowed inside object.batch")
 				}
 			}
-			replaced, _ := replacingReferences(opParams, func(n int, _ string) (any, bool, error) {
-				if id, ok := updating[n]; ok {
-					return id, true, nil
-				}
-				return nil, false, nil
-			})
+			replaced := opParams
+			if !objectRefs {
+				replaced, _ = replacingReferences(opParams, func(n int, _ string) (any, bool, error) {
+					if id, ok := updating[n]; ok {
+						return id, true, nil
+					}
+					return nil, false, nil
+				})
+			}
 			raw := prepared(replaced)
+			if objectRefs {
+				if err := scopedCreateReferences(raw, index, len(ops), &reservedIDs); err != nil {
+					return err
+				}
+			}
 			raw, err := normalizedExpiry(raw, now)
 			if err != nil {
 				return err
@@ -470,7 +490,7 @@ func (r *Router) batch(rid any, p map[string]any, from Conn, work *requestWork) 
 		}
 		if err := b.AsViewerEdit(edit.viewer, func() error {
 			var err error
-			results, err = r.batchOps(b, resolvedOps, upserts, names, sizes, pre, prepared, from, scoped, reservedIDs)
+			results, err = r.batchOps(b, resolvedOps, upserts, names, sizes, pre, prepared, from, scoped, objectRefs, reservedIDs)
 			return err
 		}); err != nil {
 			return err
@@ -496,7 +516,7 @@ func (r *Router) batch(rid any, p map[string]any, from Conn, work *requestWork) 
 }
 
 // batchOps applies a batch's resolved ops to b as one step (Board.Atomically): each op's result.
-func (r *Router) batchOps(b *board.Board, resolvedOps []map[string]any, upserts map[int]upsertPlan, names []string, sizes []*fit, pre overlapsBefore, prepared func(any) map[string]any, from Conn, scoped bool, reservedIDs map[int]string) ([]map[string]any, error) {
+func (r *Router) batchOps(b *board.Board, resolvedOps []map[string]any, upserts map[int]upsertPlan, names []string, sizes []*fit, pre overlapsBefore, prepared func(any) map[string]any, from Conn, scoped, objectRefs bool, reservedIDs map[int]string) ([]map[string]any, error) {
 	var results []map[string]any
 	err := b.Atomically(func() error {
 		var last map[string]geomOp
@@ -506,11 +526,14 @@ func (r *Router) batchOps(b *board.Board, resolvedOps []map[string]any, upserts 
 		for index, op := range resolvedOps {
 			method := op["method"].(string)
 			err := func() error {
-				resolved, err := r.resolve(op["params"], results, index)
-				if err != nil {
-					return err
+				params := asMap(op["params"])
+				if !objectRefs {
+					resolved, err := r.resolve(params, results, index)
+					if err != nil {
+						return err
+					}
+					params = prepared(resolved)
 				}
-				params := prepared(resolved)
 				if u, ok := upserts[index]; ok {
 					planned := ""
 					if u.holder != "$"+itoa(index) {
@@ -733,6 +756,90 @@ func labelled(err error, index int, method string) error {
 		return &bounded{op, relayed.line}
 	}
 	return op
+}
+
+// Viewer paste resolves object references, not strings such as a note reading "$0".
+// Its arrows and parent links may refer forward; fitting a group still uses members already made.
+func scopedCreateReferences(params map[string]any, index, count int, ids *map[int]string) error {
+	resolve := func(value any, limit int) (any, error) {
+		n, isRef := reference(stringOf(value))
+		if !isRef {
+			return value, nil
+		}
+		if n < 0 || n >= limit {
+			return nil, invalid("%s does not name an eligible create in this batch", value)
+		}
+		if *ids == nil {
+			*ids = map[int]string{}
+		}
+		if (*ids)[n] == "" {
+			(*ids)[n] = model.NewID("obj")
+		}
+		return (*ids)[n], nil
+	}
+	var err error
+	for _, key := range []string{"parent", "group"} {
+		if value, given := params[key]; given {
+			limit := count
+			if key == "group" {
+				limit = index
+			}
+			params[key], err = resolve(value, limit)
+			if err != nil {
+				return err
+			}
+		}
+	}
+	props := asMap(params["props"])
+	switch params["type"] {
+	case string(model.Group):
+		if members, ok := props["members"].([]any); ok {
+			members = append([]any(nil), members...)
+			for i, member := range members {
+				members[i], err = resolve(member, index)
+				if err != nil {
+					return err
+				}
+			}
+			props = copyParams(props)
+			props["members"] = members
+			params["props"] = props
+		}
+	case string(model.Arrow):
+		props = copyParams(props)
+		for _, key := range []string{"from", "to"} {
+			if endpoint := asMap(props[key]); endpoint != nil {
+				if value, given := endpoint["object"]; given {
+					endpoint = copyParams(endpoint)
+					endpoint["object"], err = resolve(value, count)
+					if err != nil {
+						return err
+					}
+					props[key] = endpoint
+				}
+			}
+		}
+		params["props"] = props
+	case string(model.Question):
+		if links, ok := props["context"].([]any); ok {
+			links = append([]any(nil), links...)
+			for i, link := range links {
+				fields := asMap(link)
+				if value, given := fields["object"]; given {
+					fields = copyParams(fields)
+					fields["object"], err = resolve(value, count)
+					if err != nil {
+					return err
+					}
+					links[i] = fields
+				}
+			}
+			props = copyParams(props)
+			props["context"] = links
+			params["props"] = props
+		}
+	}
+	return nil
 }
 
 // resolve replaces every "$n" in value with the id op n created (or an upsert updated).

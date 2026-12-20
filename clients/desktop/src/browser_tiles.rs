@@ -786,6 +786,7 @@ impl Viewer {
             CanvasHit::Select { shapes: false },
             moved,
             position,
+            if in_image { self.active_group(scene).map(BoardObject::members) } else { None },
         )?;
         let (job, picture) = self.browsers.picture(object)?;
         let frame = moved.map_or(object.frame, |moved| moved.shown(object, object.frame));

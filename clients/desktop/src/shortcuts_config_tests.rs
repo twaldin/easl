@@ -145,7 +145,7 @@ fn milestone_shortcuts_keep_open_folder_and_round_trip_a_stacking_swap() {
         ("o", PRIMARY_ALT, Action::OpenFileAsCode),
         ("r", PRIMARY_SHIFT, Action::ReviewChanges),
         ("r", THREE, Action::ReviewBranch),
-        ("t", PRIMARY_ALT, Action::HideBoardChrome),
+        (if cfg!(target_os = "linux") { "y" } else { "t" }, PRIMARY_ALT, Action::HideBoardChrome),
         ("[", PRIMARY_SHIFT, Action::SendToBack),
         ("]", PRIMARY_SHIFT, Action::BringToFront),
         ("{", PRIMARY, Action::SendToBack),
@@ -175,6 +175,21 @@ fn a_milestone_default_does_not_take_an_existing_custom_chord() {
     assert_eq!(loaded.lookup(&stroke("r", PRIMARY_SHIFT)), Some(Action::Find));
     assert_eq!(loaded.display(Action::ReviewChanges), None);
     assert_eq!(fs::read(config.path()).unwrap(), original);
+}
+
+#[test]
+fn hide_board_chrome_default_round_trips_under_the_swift_id() {
+    let action = Action::HideBoardChrome;
+    let default = action.default_binding().unwrap();
+    assert!(action.validate(Some(default)).is_ok());
+    if cfg!(target_os = "linux") {
+        assert_ne!(default, binding("t", PRIMARY_ALT));
+    }
+    let config = Config::new();
+    let mut shortcuts = config.open();
+    assert!(record(&mut shortcuts, action, &stroke("u", PRIMARY_ALT)));
+    assert_eq!(config.open().lookup(&stroke("u", PRIMARY_ALT)), Some(action));
+    assert!(fs::read_to_string(config.path()).unwrap().contains("\"toggleCanvasChrome\""));
 }
 
 #[test]
@@ -375,7 +390,7 @@ fn rebinding_write_prompt_persists_and_leaves_typing_tile_keys_alone() {
     assert!(matches!(shortcuts.page,
         Page::Conflict(Conflict { action: Action::WritePrompt, other: Action::NewNote, .. })));
     assert!(!config.path().exists());
-    assert!(record(&mut shortcuts, Action::WritePrompt, &stroke("a", PRIMARY)));
+    assert!(record(&mut shortcuts, Action::WritePrompt, &stroke("u", PRIMARY)));
     let mut loaded = config.open();
     assert_eq!(loaded.lookup(&stroke("i", PRIMARY)), None);
     loaded.command(Command::Done);
@@ -390,12 +405,12 @@ fn rebinding_write_prompt_persists_and_leaves_typing_tile_keys_alone() {
 
             viewer.selection.select("obj_term");
             viewer.terminals.focus("obj_term".into());
-            press_viewer_key(viewer, window, cx, "ctrl-a");
+            press_viewer_key(viewer, window, cx, "ctrl-u");
             assert_eq!(viewer.terminals.typing(), Some("obj_term"));
             assert!(!viewer.composer.focused());
 
             viewer.terminals.blur();
-            press_viewer_key(viewer, window, cx, "ctrl-a");
+            press_viewer_key(viewer, window, cx, "ctrl-u");
             assert!(viewer.composer_owns_input());
         }).unwrap();
     });

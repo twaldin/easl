@@ -81,12 +81,22 @@ impl Viewer {
         if self.open_menu.take().is_some() {
             self.overlay_click = true;
         }
-        self.app_action(command.0, window, cx);
+        self.dispatch_action(command.0, true, window, cx);
     }
 
     pub(super) fn app_action(
         &mut self,
         action: Action,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dispatch_action(action, false, window, cx);
+    }
+
+    fn dispatch_action(
+        &mut self,
+        action: Action,
+        from_menu: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -105,6 +115,11 @@ impl Viewer {
         let typing =
             self.terminals.typing().is_some() || self.browsers.typing(self.selection.single());
         let browse = matches!(self.answering.keys(), Keys::Browse);
+        let canvas = !typing
+            && !self.navigation_takes_text()
+            && !window.has_active_prompt()
+            && self.drag.is_none()
+            && !self.drawer;
         match action {
             Action::Settings => {
                 self.release_composer();
@@ -137,6 +152,10 @@ impl Viewer {
             }
             Action::ReviewBranch if browse && self.drag.is_none() => self.review_branch(window, cx),
             Action::WritePrompt if self.drag.is_none() && !self.composer.focused() => {
+                if self.hide_board_chrome && self.scene.is_some() {
+                    self.hide_board_chrome = false;
+                    self.refresh_shortcut_menu(cx);
+                }
                 self.focus_composer(window, cx);
                 self.latch_key();
             }
@@ -164,6 +183,17 @@ impl Viewer {
                     }
                 }
             }
+            Action::SelectAll if canvas => self.select_all(),
+            Action::Copy if canvas => self.copy_canvas_objects(cx),
+            Action::Paste if canvas => self.paste_canvas_objects(cx),
+            Action::CopyNoteMarkdown => self.copy_note_markdown(cx),
+            Action::CopyObjectIDs => self.copy_object_ids(cx),
+            Action::MentionCurrent => self.stage_selection_mentions(cx),
+            Action::RemoveLastMention => self.remove_last_staged_mention(cx),
+            Action::ClearMentions => self.clear_staged_mentions(cx),
+            Action::PasteMentions => self.paste_staged_mentions(cx),
+            Action::EnterGroup if canvas => self.enter_selected_group(window),
+            Action::ExitGroup => self.entered_group = None,
             Action::Delete if browse && !typing && self.drag.is_none() && !self.drawer => {
                 self.delete_selection()
             }
@@ -178,7 +208,7 @@ impl Viewer {
             }
             Action::BringToFront | Action::SendToBack
                 if !self.navigation_takes_text()
-                    && !typing
+                    && (from_menu || !typing)
                     && !window.has_active_prompt()
                     && self.drag.is_none()
                     && !self.drawer =>
