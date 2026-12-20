@@ -92,8 +92,8 @@ func TestCodeLocationValidationAndStrictCreate(t *testing.T) {
 	create := func(path string, line float64) map[string]any {
 		return map[string]any{
 			"board": f.board.ID(), "opening": f.board.Opening(), "type": "code",
-			"frame": map[string]any{"x": 0.0, "y": 0.0, "w": 300.0, "h": 200.0},
-			"props": map[string]any{"path": path, "range": map[string]any{"start": line, "end": line}},
+			"frame":           map[string]any{"x": 0.0, "y": 0.0, "w": 300.0, "h": 200.0},
+			"props":           map[string]any{"path": path, "range": map[string]any{"start": line, "end": line}},
 			"requireLocation": true,
 		}
 	}
