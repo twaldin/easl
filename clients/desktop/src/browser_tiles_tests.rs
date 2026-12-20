@@ -25,6 +25,7 @@ fn browser_horizontal_wheel_and_native_swipe_are_not_history_navigation() {
                 for (touch_phase, dx) in [(TouchPhase::Started, 8.), (TouchPhase::Moved, 6.), (TouchPhase::Ended, 0.)] {
                     window.dispatch_event(PlatformInput::Scroll(ScrollEvent {
                         position: at, delta: ScrollDelta::Pixels(point(px(dx), px(0.))), touch_phase,
+                        source: ScrollSource::Touch,
                         ..Default::default()
                     }), cx);
                 }
