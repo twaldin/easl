@@ -103,10 +103,14 @@ pub struct ClipboardObject {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
     pub props: Map<String, Value>,
+    #[serde(skip)]
+    pub wire_bytes: usize,
 }
 
 #[derive(Debug, PartialEq, Serialize)]
 pub struct PasteObject {
+    #[serde(skip)]
+    pub source: String,
     #[serde(rename = "type")]
     pub kind: String,
     pub frame: Frame,
@@ -230,17 +234,18 @@ pub enum ArrowEndpoint {
 #[derive(Debug, PartialEq)]
 pub enum BatchEdit {
     Move { ids: Vec<String>, dx: f64, dy: f64 },
+    Arrange { moves: Vec<(String, [f64; 2])> },
     Delete { ids: Vec<String> },
     Group { members: Vec<String> },
-    Paste { objects: Vec<PasteObject>, skipped: usize, group: Option<String> },
+    Paste { objects: Vec<PasteObject>, notice: String, group: Option<String> },
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub enum EditOutcome {
     Updated,
     /// The ID of the object the host created.
     Created(String),
-    Pasted(Vec<String>),
+    Pasted { ids: Vec<String>, bounds: Frame },
     Deleted,
     Restacked { disconnected: bool },
     Replayed {
@@ -857,8 +862,9 @@ fn decode_clipboard_object(
     rev: u64,
 ) -> Result<Result<ClipboardObject, TransportError>, TransportError> {
     #[derive(Deserialize)]
-    struct Read {
-        object: ClipboardObject,
+    struct Read<'a> {
+        #[serde(borrow)]
+        object: &'a RawValue,
     }
 
     let result = match reply.rpc_result(NOTE_ID) {
@@ -867,6 +873,8 @@ fn decode_clipboard_object(
         Err(error) => return Err(error),
     };
     let Read { object } = parse_object(result.get().as_bytes()).map_err(TransportError::Json)?;
+    let mut object: ClipboardObject = parse_object(object.get().as_bytes()).map_err(TransportError::Json)?;
+    object.wire_bytes = result.get().len();
     if object.id != id {
         return Ok(Err(TransportError::InvalidReply("object.get read the wrong object")));
     }
@@ -1233,6 +1241,14 @@ fn edit_request(
                     dx: *dx,
                     dy: *dy,
                 }]),
+                BatchEdit::Arrange { moves } => {
+                    let ops: Vec<_> = moves.iter().map(|(id, [dx, dy])| BatchOp::Move {
+                        ids: std::slice::from_ref(id),
+                        dx: *dx,
+                        dy: *dy,
+                    }).collect();
+                    send(&ops)
+                }
                 BatchEdit::Delete { ids } => {
                     let ops: Vec<_> = ids.iter().map(|id| BatchOp::Delete { id }).collect();
                     send(&ops)
@@ -1245,6 +1261,7 @@ fn edit_request(
                     },
                 }]),
                 BatchEdit::Paste { objects, .. } => {
+                    // Old hosts infer object-reference mode and reject the explicit option.
                     let ops: Vec<_> = objects.iter().map(BatchOp::Paste).collect();
                     send(&ops)
                 }
@@ -1257,7 +1274,7 @@ fn edit_request(
     if line.len() >= MAX_REPLY_BYTES && matches!(&edit.action, EditAction::Batch { edit: BatchEdit::Paste { .. }, .. }) {
         return Err(TransportError::Server {
             code: "too_large".into(),
-            message: "The clipboard holds more objects than the host can paste at once.".into(),
+            message: "The objects are too large to create together.".into(),
         });
     }
     line.push(b'\n');
@@ -1318,8 +1335,32 @@ struct EditObject<'a> {
     #[serde(borrow)]
     id: WireString<'a>,
     rev: NonZeroU64,
-    #[serde(rename = "frame")]
-    _frame: Frame,
+    frame: Frame,
+}
+
+fn paste_error(error: TransportError, edit: &Edit) -> TransportError {
+    let EditAction::Batch { edit: BatchEdit::Paste { objects, .. }, .. } = &edit.action else {
+        return error;
+    };
+    let TransportError::Server { code, mut message } = error else { return error };
+    let labelled = message.strip_prefix("op ").and_then(|text| text.split_once(" (object.create): "));
+    let reason = labelled.map_or(message.as_str(), |(_, reason)| reason);
+    if code == "invalid_params" && matches!(reason, "a scoped batch can only create groups"
+        | "object.batch on the Mac host does not accept opening, viewer, step, or rev")
+    {
+        message = "Canvas paste and duplicate need a newer board host.".into();
+    } else if let Some((slot, reason)) = labelled
+        && let Ok(slot) = slot.parse::<usize>()
+        && let Some(object) = objects.get(slot)
+    {
+        let short = |text: &str| text.lines().next().unwrap_or("").chars()
+            .filter(|ch| !ch.is_control()).take(72).collect::<String>();
+        let title = object.props.get("title").and_then(Value::as_str).map(short).filter(|title| !title.is_empty());
+        let label = title.map_or_else(|| format!("{} {}", object.kind, short(&object.source)),
+            |title| format!("{} \"{title}\"", object.kind));
+        message = format!("Could not create {label}: {reason}");
+    }
+    TransportError::Server { code, message }
 }
 
 fn decode_edit(reply: Reply<'_>, edit: &Edit) -> Result<EditOutcome, TransportError> {
@@ -1334,7 +1375,7 @@ fn decode_edit(reply: Reply<'_>, edit: &Edit) -> Result<EditOutcome, TransportEr
         parse_object(reply.object.get().as_bytes()).map_err(TransportError::Json)
     }
 
-    let result = reply.rpc_result(EDIT_ID)?.get().as_bytes();
+    let result = reply.rpc_result(EDIT_ID).map_err(|error| paste_error(error, edit))?.get().as_bytes();
     match &edit.action {
         EditAction::Frame { id, rev, .. }
         | EditAction::Note { id, rev, .. }
@@ -1379,6 +1420,7 @@ fn decode_edit(reply: Reply<'_>, edit: &Edit) -> Result<EditOutcome, TransportEr
             let applied: Applied<'_> = parse_object(result).map_err(TransportError::Json)?;
             let expected = match edit {
                 BatchEdit::Delete { ids } => ids.len(),
+                BatchEdit::Arrange { moves } => moves.len(),
                 BatchEdit::Paste { objects, .. } => objects.len(),
                 _ => 1,
             };
@@ -1395,6 +1437,18 @@ fn decode_edit(reply: Reply<'_>, edit: &Edit) -> Result<EditOutcome, TransportEr
                         return Err(TransportError::InvalidReply(
                             "layout.translate acknowledged the wrong objects",
                         ));
+                    }
+                    Ok(EditOutcome::Updated)
+                }
+                BatchEdit::Arrange { moves } => {
+                    for ((id, _), result) in moves.iter().zip(applied.results) {
+                        let translated: Translated = parse_object(result.get().as_bytes())
+                            .map_err(TransportError::Json)?;
+                        if translated.frames.len() != 1 || !translated.frames.contains_key(id) {
+                            return Err(TransportError::InvalidReply(
+                                "layout.translate acknowledged the wrong objects",
+                            ));
+                        }
                     }
                     Ok(EditOutcome::Updated)
                 }
@@ -1416,17 +1470,27 @@ fn decode_edit(reply: Reply<'_>, edit: &Edit) -> Result<EditOutcome, TransportEr
                 }
                 BatchEdit::Paste { objects, .. } => {
                     let mut all = HashSet::with_capacity(objects.len());
-                    let mut selected = Vec::new();
+                    let mut ids = Vec::new();
+                    let mut bounds: Option<Frame> = None;
                     for (entry, raw) in objects.iter().zip(applied.results) {
                         let object = written(raw.get().as_bytes())?;
                         if object.id.0.is_empty() || !all.insert(object.id.0.clone()) {
                             return Err(TransportError::InvalidReply("object.batch returned invalid pasted IDs"));
                         }
+                        let frame = object.frame;
+                        bounds = Some(bounds.map_or(frame, |a| {
+                            let (x, y) = (a.x.min(frame.x), a.y.min(frame.y));
+                            Frame { x, y, w: (a.x + a.w).max(frame.x + frame.w) - x,
+                                h: (a.y + a.h).max(frame.y + frame.h) - y }
+                        }));
                         if entry.selected {
-                            selected.push(object.id.0.into_owned());
+                            ids.push(object.id.0.into_owned());
                         }
                     }
-                    Ok(EditOutcome::Pasted(selected))
+                    let Some(bounds) = bounds else {
+                        return Err(TransportError::InvalidReply("object.batch returned no pasted objects"));
+                    };
+                    Ok(EditOutcome::Pasted { ids, bounds })
                 }
             };
         }
@@ -1522,4 +1586,80 @@ pub fn read_reply(path: &Path, board: &str) -> Result<BoardSnapshot, TransportEr
         ));
     }
     Ok(snapshot)
+}
+
+#[cfg(test)]
+mod paste_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn paste() -> Edit {
+        let frame = Frame { x: 0., y: 0., w: 70., h: 50. };
+        Edit {
+            epoch: 2,
+            viewer: "v_paste".into(),
+            step: 3,
+            action: EditAction::Batch {
+                rev: 4,
+                edit: BatchEdit::Paste {
+                    objects: vec![
+                        PasteObject { source: "obj_note".into(), kind: "note".into(), frame,
+                            props: json!({"markdown": "$0", "title": "Project notes"}).as_object().unwrap().clone(),
+                            parent: None, group: None, selected: false },
+                        PasteObject { source: "obj_group".into(), kind: "group".into(), frame,
+                            props: json!({"members": ["$0"]}).as_object().unwrap().clone(),
+                            parent: None, group: None, selected: true },
+                    ],
+                    notice: "Pasted objects.".into(),
+                    group: None,
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn canvas_paste_sends_one_older_host_compatible_scoped_batch() {
+        let (method, line) = edit_request(&paste(), "brd_target", "open_current").unwrap();
+        assert_eq!(method, "object.batch");
+        let request: Value = serde_json::from_slice(&line).unwrap();
+        let params = &request["params"];
+        assert_eq!(params["board"], "brd_target");
+        assert_eq!(params["opening"], "open_current");
+        assert_eq!(params["viewer"], "v_paste");
+        assert_eq!(params["step"], 3);
+        assert_eq!(params["rev"], 4);
+        assert!(params.get("objectRefs").is_none());
+        let [note, group] = params["ops"].as_array().unwrap().as_slice() else { panic!("{params}") };
+        assert_eq!(note["method"], "object.create");
+        assert_eq!(note["params"]["props"]["markdown"], "$0");
+        assert_eq!(group["method"], "object.create");
+        assert_eq!(group["params"]["props"]["members"], json!(["$0"]));
+        assert!(note["params"].get("source").is_none());
+    }
+
+    #[test]
+    fn canvas_paste_refusal_names_the_source_object_or_explains_an_old_host() {
+        for (message, expected) in [
+            ("op 0 (object.create): invalid note", "Project notes"),
+            ("op 1 (object.create): invalid group", "obj_group"),
+            ("op 0 (object.create): a scoped batch can only create groups", "newer board host"),
+        ] {
+            let raw = json!({"id": EDIT_ID, "ok": false, "error": {"code": "invalid_params", "message": message}}).to_string();
+            let Err(TransportError::Server { message, .. }) = decode_edit(parse_object(raw.as_bytes()).unwrap(), &paste())
+                else { panic!("expected a server refusal") };
+            assert!(message.contains(expected) && !message.starts_with("op "), "{message}");
+        }
+    }
+
+    #[test]
+    fn canvas_paste_acknowledges_the_root_selection_and_the_hosts_actual_bounds() {
+        let raw = json!({"id": EDIT_ID, "ok": true, "result": {"revision": 5, "results": [
+            {"object": {"id": "obj_note_new", "rev": 1, "frame": {"x": 10, "y": 30, "w": 60, "h": 50}}},
+            {"object": {"id": "obj_group_new", "rev": 1, "frame": {"x": 4, "y": 8, "w": 95, "h": 80}}},
+        ]}}).to_string();
+        assert_eq!(
+            decode_edit(parse_object(raw.as_bytes()).unwrap(), &paste()).unwrap(),
+            EditOutcome::Pasted { ids: vec!["obj_group_new".into()], bounds: Frame { x: 4., y: 8., w: 95., h: 80. } },
+        );
+    }
 }

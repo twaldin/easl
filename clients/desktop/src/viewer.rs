@@ -186,6 +186,7 @@ pub(crate) struct Viewer {
     link_notice: Option<(String, &'static str)>,
     selection: Selection,
     entered_group: Option<String>,
+    canvas_paste: canvas_clipboard::CanvasPaste,
     drawer: bool,
     drawer_cursor: Option<String>,
     drawer_scroll: ScrollHandle,
@@ -410,6 +411,7 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
             link_notice: None,
             selection: Selection::default(),
             entered_group: None,
+            canvas_paste: Default::default(),
             drawer: false,
             drawer_cursor: None,
             drawer_scroll: ScrollHandle::new(),
@@ -2264,6 +2266,7 @@ impl Viewer {
                                     .is_some_and(|scene| scene.epoch == epoch);
                                 if current && viewer.edits.busy() {
                                     let finished = viewer.edits.finish(result);
+                                    viewer.reveal_canvas_paste(&finished, window);
                                     if let Finished::Changes(id) = &finished
                                         && let Some(frame) = viewer.scene.as_ref()
                                             .and_then(|scene| scene.object(id))
@@ -2464,8 +2467,16 @@ impl Viewer {
         self.board_tabs.install_attention(&scene);
         self.attention.install(&scene, self.scene.as_ref());
         self.selection.install(&scene);
-        if self.entered_group.is_some() && self.active_group(&scene).is_none() {
-            self.entered_group = None;
+        if self.entered_group.is_some() {
+            if let Some(group) = self.active_group(&scene) {
+                if self.selection.retain_members(group.members())
+                    && matches!(self.drag, Some(Drag::Object(_)))
+                {
+                    self.drag = None;
+                }
+            } else {
+                self.entered_group = None;
+            }
         }
         // An answer outlives its ask only until the snapshot that shows the ask gone.
         self.answering
@@ -2548,6 +2559,7 @@ impl Viewer {
     fn activate_ask(&mut self, index: usize, viewport: Frame) {
         let ask = &self.scene.as_ref().unwrap().asks[index];
         select_ask(ask, &mut self.selection, &mut self.camera, viewport);
+        self.reconcile_group_selection();
         if self.drawer {
             self.focus_drawer(Some(index));
         }
@@ -2571,6 +2583,7 @@ impl Viewer {
             id,
             self.availability.records_navigation(),
         );
+        self.reconcile_group_selection();
         self.terminals.blur();
         self.browsers.blur();
         self.link_notice = None;
@@ -2633,6 +2646,7 @@ impl Viewer {
         let anchor = center(self.viewport(window));
         let Some(scene) = &self.scene else { return };
         self.navigation.apply(dest, &mut self.camera, &mut self.selection, scene, anchor);
+        self.reconcile_group_selection();
         self.clear_walk();
         self.leave_tile(window, cx);
         match &focus {
@@ -2718,6 +2732,7 @@ impl Viewer {
         };
         self.terminals.cancel_scroll(&self.browsers);
         self.navigation.jump(&mut self.camera, &mut self.selection, destination, &object.id, true);
+        self.reconcile_group_selection();
         self.leave_tile(window, cx);
         if matches!(self.availability, Availability::Live)
             && let Some(object) = self.selection.single().and_then(|id| self.scene.as_ref()?.object(id))
@@ -3751,6 +3766,16 @@ impl Viewer {
         let group = scene.object(self.entered_group.as_deref()?)?;
         (group.kind == Kind::Group && !group.archived() && group.drawable_frame().is_some())
             .then_some(group)
+    }
+
+    fn reconcile_group_selection(&mut self) {
+        if self.entered_group.is_some()
+            && self.scene.as_ref().and_then(|scene| self.active_group(scene)).is_none_or(|group| {
+                self.selection.ids().any(|id| !in_group_scope(Some(group.members()), id))
+            })
+        {
+            self.entered_group = None;
+        }
     }
 
     fn enter_selected_group(&mut self, window: &Window) {
@@ -4860,6 +4885,7 @@ impl Render for Viewer {
             }
             (status, asks)
         });
+        let native_arrange = if cfg!(target_os = "macos") { self.arrange_count() } else { 0 };
         let root = div()
             .size_full()
             .relative()
@@ -4869,6 +4895,16 @@ impl Render for Viewer {
             .text_color(rgb(INK))
             .track_focus(&self.keyboard)
             .on_action(cx.listener(Self::menu_invoke))
+            .when(native_arrange >= 2, |root| root.on_action(cx.listener(
+                |viewer, command: &app_menu::InvokeAlign, window, cx| {
+                    viewer.menu_invoke(&app_menu::Invoke(command.0), window, cx);
+                },
+            )))
+            .when(native_arrange >= 3, |root| root.on_action(cx.listener(
+                |viewer, command: &app_menu::InvokeDistribute, window, cx| {
+                    viewer.menu_invoke(&app_menu::Invoke(command.0), window, cx);
+                },
+            )))
             .on_key_down(cx.listener(Self::key_down))
             .on_key_up(cx.listener(Self::key_up))
             .on_modifiers_changed(cx.listener(|viewer, event: &gpui::ModifiersChangedEvent, _, cx| {
@@ -6049,6 +6085,39 @@ mod tests {
                 assert_eq!(viewer.camera.world(anchor), anchored);
             }).unwrap();
             cx.spawn(async |cx| cx.update(|cx| cx.quit())).detach();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn host_membership_edits_prune_selection_and_jumps_keep_or_exit_the_group() {
+        let object = |id, kind, x, props| json!({
+            "id": id, "type": kind, "rev": 1, "z": 0,
+            "frame": {"x": x, "y": 40, "w": 200, "h": 160}, "props": props,
+        });
+        let mut objects = json!([
+            object("obj_group", "group", 0, json!({"members": ["obj_a", "obj_b"]})),
+            object("obj_a", "note", 20, json!({})),
+            object("obj_b", "note", 240, json!({})),
+        ]);
+        with_keyboard_board(objects.clone(), move |cx, handle| {
+            handle.update(cx, |viewer, window, _| {
+                viewer.selection.select("obj_group");
+                viewer.enter_selected_group(window);
+                viewer.select_all();
+                assert_eq!(viewer.selection.len(), 2);
+
+                objects[0]["props"]["members"] = json!(["obj_b"]);
+                viewer.install(keyboard_scene("brd_keyboard", Some("open_keyboard"), objects), viewer.viewport(window));
+                assert_eq!(viewer.selection.single(), Some("obj_b"));
+                assert_eq!(viewer.entered_group.as_deref(), Some("obj_group"));
+                let frame = |viewer: &Viewer, id| viewer.scene.as_ref().unwrap().object(id).unwrap().frame;
+                viewer.show_link_target("obj_b", frame(viewer, "obj_b"), window);
+                assert_eq!(viewer.entered_group.as_deref(), Some("obj_group"));
+                viewer.show_link_target("obj_a", frame(viewer, "obj_a"), window);
+                assert_eq!(viewer.selection.single(), Some("obj_a"));
+                assert!(viewer.entered_group.is_none());
+            }).unwrap();
         });
     }
 

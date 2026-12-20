@@ -1653,7 +1653,7 @@ impl Viewer {
             Finished::Grouped(id) | Finished::Drawn(id) | Finished::Browser(id)
             | Finished::Code(id) | Finished::Changes(id) => self.selection.select(&id),
             Finished::GoToCode(outcome) => self.finish_go_to_code(outcome),
-            Finished::Pasted { ids, group } => {
+            Finished::Pasted { ids, group, .. } => {
                 if self.entered_group == group {
                     self.selection.replace(ids.iter().map(String::as_str));
                 }
@@ -1690,6 +1690,7 @@ impl Viewer {
                 self.keep_draft();
             }
         }
+        self.reconcile_group_selection();
     }
 
     /// The editor's Save did not land, or the viewer stopped waiting for it: the text stays, and

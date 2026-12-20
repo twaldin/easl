@@ -460,6 +460,7 @@ impl Viewer {
                     self.browsers.blur();
                     self.terminals.focus(target.id.clone());
                     self.keyboard.focus(window, cx);
+                    self.reconcile_group_selection();
                 } else {
                     state.notice = node.sources.first().map(|source| source_problem(source, scene));
                 }

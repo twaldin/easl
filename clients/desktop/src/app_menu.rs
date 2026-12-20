@@ -1,4 +1,5 @@
 use super::shortcuts_config::{Action, Shortcuts};
+use super::canvas_edit::{Arrange, Edge};
 use super::{
     ACCENT, Drag, GroupCommand, HIGHLIGHT, Keys, MUTED, PANEL, Replay, ShapeTool, Tool, Viewer,
     center, lifecycle, pixels, shortcut,
@@ -11,6 +12,31 @@ use gpui::{
 #[derive(Clone, PartialEq, gpui::Action)]
 #[action(namespace = desktop, no_json)]
 pub(super) struct Invoke(pub Action);
+
+#[derive(Clone, PartialEq, gpui::Action)]
+#[action(namespace = desktop, no_json)]
+pub(super) struct InvokeAlign(pub Action);
+
+#[derive(Clone, PartialEq, gpui::Action)]
+#[action(namespace = desktop, no_json)]
+pub(super) struct InvokeDistribute(pub Action);
+
+fn arrangement(action: Action) -> Option<Arrange> {
+    use Action::*;
+    let (vertical, edge) = match action {
+        AlignLeft => (false, Edge::Start),
+        AlignCenter => (false, Edge::Middle),
+        AlignRight => (false, Edge::End),
+        AlignTop => (true, Edge::Start),
+        AlignMiddle => (true, Edge::Middle),
+        AlignBottom => (true, Edge::End),
+        DistributeHorizontally | DistributeVertically => {
+            return Some(Arrange::Distribute { vertical: action == DistributeVertically });
+        }
+        _ => return None,
+    };
+    Some(Arrange::Align { vertical, edge })
+}
 
 const MENUS: &[&str] = &["Easl", "File", "Edit", "View", "Board", "Window"];
 
@@ -37,7 +63,11 @@ pub(super) fn install(shortcuts: &Shortcuts, expanded: bool, hidden: bool, cx: &
                 || action.label().to_owned(),
                 |key| format!("{}    {key}", action.label()),
             );
-            MenuItem::action(label, Invoke(action)).checked(checked(action, expanded, hidden))
+            match arrangement(action) {
+                Some(Arrange::Align { .. }) => MenuItem::action(label, InvokeAlign(action)),
+                Some(Arrange::Distribute { .. }) => MenuItem::action(label, InvokeDistribute(action)),
+                None => MenuItem::action(label, Invoke(action)).checked(checked(action, expanded, hidden)),
+            }
         });
         Menu::new(name).items(
             items.chain(
@@ -185,7 +215,8 @@ impl Viewer {
             }
             Action::SelectAll if canvas => self.select_all(),
             Action::Copy if canvas => self.copy_canvas_objects(cx),
-            Action::Paste if canvas => self.paste_canvas_objects(cx),
+            Action::Paste if canvas => self.paste_canvas_objects(window, cx),
+            Action::Duplicate if canvas => self.duplicate_canvas_objects(window, cx),
             Action::CopyNoteMarkdown => self.copy_note_markdown(cx),
             Action::CopyObjectIDs => self.copy_object_ids(cx),
             Action::MentionCurrent => self.stage_selection_mentions(cx),
@@ -246,6 +277,10 @@ impl Viewer {
                 {
                     self.set_tool(tool);
                 }
+            }
+            _ if canvas => {
+                let Some(command) = arrangement(action) else { return };
+                self.arrange_selection(command);
             }
             _ => return,
         }
@@ -328,6 +363,7 @@ impl Viewer {
 
     pub(super) fn menu_popup(&self, window: &Window, cx: &Context<Self>) -> Option<impl IntoElement> {
         let index = self.open_menu?;
+        let movable = if MENUS[index] == "Edit" { self.arrange_count() } else { 0 };
         let size = window.viewport_size();
         let available = size.width;
         let margin = px(12.).min(available / 2.);
@@ -349,15 +385,16 @@ impl Viewer {
                 .bg(rgb(PANEL))
                 .text_size(px(12.))
                 .children(actions(MENUS[index]).map(|action| {
+                    let enabled = arrangement(action).is_none_or(|command| movable >= command.minimum());
                     div()
                         .px_2()
                         .py_1()
                         .flex()
                         .justify_between()
                         .gap_2()
-                        .cursor_pointer()
+                        .when(enabled, |row| row.cursor_pointer().hover(|row| row.bg(rgb(HIGHLIGHT))))
+                        .when(!enabled, |row| row.text_color(rgb(MUTED)))
                         .rounded(px(3.))
-                        .hover(|row| row.bg(rgb(HIGHLIGHT)))
                         .child(format!(
                             "{}{}",
                             if checked(action, self.expanded_zoom(), self.hide_board_chrome) {
@@ -376,7 +413,7 @@ impl Viewer {
                             MouseButton::Left,
                             cx.listener(move |viewer, event: &MouseDownEvent, window, cx| {
                                 cx.stop_propagation();
-                                if event.click_count == 1 {
+                                if enabled && event.click_count == 1 {
                                     viewer.menu_invoke(&Invoke(action), window, cx);
                                     cx.notify();
                                 }
@@ -399,6 +436,7 @@ mod tests {
         let world = camera.world(anchor);
         assert!(!checked(Action::AllowExpandedZoom, camera.expanded_zoom(), false));
         camera.zoom_to(4., anchor);
+        assert_eq!(Action::AllowExpandedZoom.label(), "Allow Board Zoom Past 100%");
         assert_eq!(camera.zoom(), 1.);
         camera.set_expanded_zoom(true, anchor);
         assert!(checked(Action::AllowExpandedZoom, camera.expanded_zoom(), false));

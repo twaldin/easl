@@ -187,6 +187,15 @@ actions! {
     MentionCurrent => ("mentionCurrent", "Mention", "Edit", Some(binding("m", PRIMARY_SHIFT)));
     RemoveLastMention => ("removeLastMention", "Remove Last Mention", "Edit", Some(binding("m", Modifiers { alt: true, ..PRIMARY_SHIFT })));
     ClearMentions => ("clearMentions", "Clear Mentions", "Edit", None);
+    Duplicate => ("duplicateSelection", "Duplicate Selection", "Edit", Some(binding("d", PRIMARY)));
+    AlignLeft => ("alignLeft", "Align Left", "Edit", None);
+    AlignCenter => ("alignCenter", "Align Center", "Edit", None);
+    AlignRight => ("alignRight", "Align Right", "Edit", None);
+    AlignTop => ("alignTop", "Align Top", "Edit", None);
+    AlignMiddle => ("alignMiddle", "Align Middle", "Edit", None);
+    AlignBottom => ("alignBottom", "Align Bottom", "Edit", None);
+    DistributeHorizontally => ("distributeHorizontally", "Distribute Horizontally", "Edit", None);
+    DistributeVertically => ("distributeVertically", "Distribute Vertically", "Edit", None);
     GoTo => ("showNavigator", "Go to…", "View", Some(binding("p", PRIMARY)));
     GoToNextNeedsYou => ("goToNextNeedsYou", "Go to Next Needs-You", "View", Some(binding("j", PRIMARY)));
     LeaveTile => ("leaveTile", "Leave Tile", "View", Some(binding("escape", PRIMARY)));
@@ -194,7 +203,7 @@ actions! {
     ZoomIn => ("zoomIn", "Zoom In", "View", Some(binding("=", PRIMARY)));
     ZoomOut => ("zoomOut", "Zoom Out", "View", Some(binding("-", PRIMARY)));
     ZoomFit => ("zoomToFit", "Zoom to Fit", "View", Some(binding("9", PRIMARY)));
-    AllowExpandedZoom => ("toggleBoardZoomPast100", "Allow Zoom Above 100%", "View", None);
+    AllowExpandedZoom => ("toggleBoardZoomPast100", "Allow Board Zoom Past 100%", "View", None);
     Address => ("focusBrowserAddress", "Focus Browser Address", "View", Some(binding("l", PRIMARY)));
     ReloadPage => ("reloadPage", "Reload Page", "View", Some(binding("r", PRIMARY)));
     NavigateBack => ("navigateBack", "Back", "View", Some(binding("[", PRIMARY)));
@@ -484,6 +493,7 @@ fn read_config(path: &Path) -> io::Result<Option<Overrides>> {
         Action::SendToBack,
         Action::Copy,
         Action::Paste,
+        Action::Duplicate,
         Action::SelectAll,
         Action::PasteMentions,
         Action::MentionCurrent,

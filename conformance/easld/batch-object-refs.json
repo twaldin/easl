@@ -1,0 +1,62 @@
+{
+  "description": "Scoped group-only batches keep general $n substitution unless objectRefs is true. Invalid arrow props leave the board unchanged.",
+  "steps": [
+    {
+      "call": "object.create",
+      "params": { "board": "{{board}}", "type": "shape", "props": { "kind": "rect" }, "frame": { "x": 0, "y": 0, "w": 160, "h": 100 } },
+      "save": "shape"
+    },
+    { "call": "board.get", "params": { "board": "{{board}}" }, "save": "before" },
+    {
+      "call": "object.batch",
+      "params": {
+        "board": "{{board}}", "opening": "{{before.opening}}", "viewer": "vw_objectrefs1", "step": 1, "rev": "{{before.revision}}", "objectRefs": true,
+        "ops": [
+          { "method": "object.create", "params": { "type": "group", "props": { "members": ["{{shape.object.id}}"] } } },
+          { "method": "object.create", "params": { "type": "arrow", "frame": { "x": 0, "y": 0, "w": 40, "h": 40 }, "props": "not an object" } }
+        ]
+      },
+      "expect": { "response.error.code": "invalid_params", "eventCount": 0 }
+    },
+    {
+      "call": "board.get", "params": { "board": "{{board}}" },
+      "expect": { "response.result.revision": "{{before.revision}}", "response.result.objects": "{{before.objects}}" }
+    },
+    {
+      "call": "object.batch",
+      "params": {
+        "board": "{{board}}", "opening": "{{before.opening}}", "viewer": "vw_objectrefs1", "step": 1, "rev": "{{before.revision}}",
+        "ops": [
+          { "method": "object.create", "params": { "type": "group", "props": { "members": ["{{shape.object.id}}"] } } },
+          { "method": "object.create", "params": { "type": "group", "props": { "title": "$0", "members": ["$0"] } } }
+        ]
+      },
+      "save": "legacy",
+      "expect": { "response.ok": true }
+    },
+    {
+      "call": "object.get", "params": { "id": "{{legacy.results.1.object.id}}" },
+      "expect": { "response.result.object.props.title": "{{legacy.results.0.object.id}}" }
+    },
+    {
+      "call": "object.batch",
+      "params": {
+        "board": "{{board}}", "opening": "{{before.opening}}", "viewer": "vw_objectrefs1", "step": 2, "rev": "{{legacy.revision}}", "objectRefs": true,
+        "ops": [
+          { "method": "object.create", "params": { "type": "group", "parent": "$1", "props": { "members": ["{{shape.object.id}}"] } } },
+          { "method": "object.create", "params": { "type": "group", "props": { "title": "$0", "members": ["$0"] } } }
+        ]
+      },
+      "save": "typed",
+      "expect": { "response.result.results.1.object.props.title": "$0" }
+    },
+    {
+      "call": "object.get", "params": { "id": "{{typed.results.0.object.id}}" },
+      "expect": { "response.result.object.parent": "{{typed.results.1.object.id}}" }
+    },
+    {
+      "call": "object.get", "params": { "id": "{{typed.results.1.object.id}}" },
+      "expect": { "response.result.object.props.members": ["{{typed.results.0.object.id}}"] }
+    }
+  ]
+}

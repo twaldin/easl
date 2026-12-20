@@ -373,17 +373,114 @@ func TestScopedBatchPastesObjectsAndReplaysMembershipTogether(t *testing.T) {
 	checkCopies()
 }
 
-func TestScopedGroupOnlyBatchRetainsGeneralReferences(t *testing.T) {
+func TestScopedGroupOnlyBatchReferenceModes(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		flag any
+	}{
+		{"omitted", nil},
+		{"false", false},
+		{"true", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			noteID := idOf(f.result("object.create", note(0, map[string]any{"markdown": "note"})))
+			params := scopedBatch(f.result("board.get", nil), 1,
+				batchOp("object.create", map[string]any{"type": "group", "props": map[string]any{"members": []any{noteID}}}),
+				batchOp("object.create", map[string]any{"type": "group", "props": map[string]any{"members": []any{"$0"}, "title": "$0"}}),
+			)
+			if tc.flag != nil {
+				params["objectRefs"] = tc.flag
+			}
+			groups := f.result("object.batch", params)["results"].([]any)
+			first := idOf(asMap(groups[0]))
+			second := asMap(asMap(groups[1])["object"])
+			title := first
+			if tc.flag == true {
+				title = "$0"
+			}
+			if props := asMap(second["props"]); props["title"] != title || !reflect.DeepEqual(props["members"], []any{first}) {
+				t.Fatalf("expected title %q and the first group as member: %v", title, second)
+			}
+		})
+	}
+}
+
+func TestScopedBatchValidatesObjectRefs(t *testing.T) {
 	f := newFixture(t)
 	noteID := idOf(f.result("object.create", note(0, map[string]any{"markdown": "note"})))
-	result := f.result("object.batch", scopedBatch(f.result("board.get", nil), 1,
-		batchOp("object.create", map[string]any{"type": "group", "props": map[string]any{"members": []any{noteID}}}),
-		batchOp("object.create", map[string]any{"type": "group", "props": map[string]any{"members": []any{"$0"}, "title": "$0"}}),
-	))
-	groups := result["results"].([]any)
-	first := idOf(asMap(groups[0]))
-	second := asMap(asMap(groups[1])["object"])
-	if props := asMap(second["props"]); props["title"] != first || !reflect.DeepEqual(props["members"], []any{first}) {
-		t.Fatalf("group-only batch changed how $n is resolved: %v", second)
+	before := f.result("board.get", nil)
+	group := batchOp("object.create", map[string]any{"type": "group", "props": map[string]any{"members": []any{noteID}}})
+	for _, tc := range []struct {
+		name, message string
+		value         any
+		scoped        bool
+		ops           []any
+	}{
+		{"string", "objectRefs must be a boolean", "true", true, []any{group}},
+		{"null", "objectRefs must be a boolean", nil, true, []any{group}},
+		{"unscoped true", "objectRefs requires a scoped batch", true, false, []any{group}},
+		{"unscoped false", "objectRefs requires a scoped batch", false, false, []any{group}},
+		{"mixed edits", "objectRefs requires only object.create ops", true, true, []any{group, translateOp(10, noteID)}},
+		{"terminal", "a scoped batch cannot create terminals", true, true, []any{group, batchOp("object.create", terminal(map[string]any{}))}},
+		{"forward members", "$1 does not name an eligible create", true, true, []any{
+			batchOp("object.create", map[string]any{"type": "group", "props": map[string]any{"members": []any{"$1"}}}), group,
+		}},
+		{"forward group", "$1 does not name an eligible create", true, true, []any{
+			batchOp("object.create", map[string]any{"type": "group", "group": "$1", "props": map[string]any{"members": []any{noteID}}}), group,
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			params := map[string]any{"board": before["board"], "ops": tc.ops}
+			if tc.scoped {
+				params = scopedBatch(before, 1, tc.ops...)
+			}
+			params["objectRefs"] = tc.value
+			if code, message := errorOf(f.call("object.batch", params)); code != "invalid_params" || !strings.Contains(message, tc.message) {
+				t.Fatalf("expected %q: %s: %s", tc.message, code, message)
+			}
+		})
+	}
+	if after := f.result("board.get", nil); !reflect.DeepEqual(after, before) {
+		t.Fatalf("invalid requests changed the board: %v", after)
+	}
+}
+
+func TestScopedBatchRejectsNonObjectArrowPropsAtomically(t *testing.T) {
+	f := newFixture(t)
+	before := f.result("board.get", nil)
+	events := &conn{}
+	f.on(events, "events.subscribe", map[string]any{"board": before["board"]})
+	if sent := events.messages(); len(sent) != 1 || sent[0]["ok"] != true {
+		t.Fatalf("subscribe: %v", sent)
+	}
+	heard := len(events.messages())
+	first := batchOp("object.create", note(0, map[string]any{"markdown": "first"}))
+	for _, props := range []any{"not an object", []any{}, nil} {
+		arrow := map[string]any{
+			"type": "arrow", "frame": model.Frame{W: 40, H: 40}.JSON(), "props": props,
+		}
+		code, message := errorOf(f.call("object.create", arrow))
+		if code != "invalid_params" {
+			t.Fatalf("object.create with props %v: %s: %s", props, code, message)
+		}
+		for _, explicit := range []bool{false, true} {
+			params := scopedBatch(before, 1, first, batchOp("object.create", arrow))
+			if explicit {
+				params["objectRefs"] = true
+			}
+			if gotCode, gotMessage := errorOf(f.call("object.batch", params)); gotCode != code || gotMessage != "op 1 (object.create): "+message {
+				t.Fatalf("batch with props %v (explicit %t): %s: %s", props, explicit, gotCode, gotMessage)
+			}
+		}
+	}
+	if after := f.result("board.get", nil); !reflect.DeepEqual(after, before) {
+		t.Fatalf("failed batches changed board.get: %v", after)
+	}
+	if got := events.messages()[heard:]; len(got) != 0 {
+		t.Fatalf("failed batches published events: %v", got)
+	}
+	if got := f.result("board.undo", map[string]any{"board": before["board"], "viewer": testViewer, "step": 1.0}); got["step"] != nil {
+		t.Fatalf("failed batches recorded a viewer step: %v", got)
 	}
 }

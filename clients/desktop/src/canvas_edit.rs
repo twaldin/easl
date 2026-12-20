@@ -163,6 +163,19 @@ impl Selection {
         }
     }
 
+    pub fn retain_members(&mut self, members: &[String]) -> bool {
+        let before = self.len();
+        if let Some(id) = self.single() {
+            if !members.iter().any(|member| member == id) {
+                self.clear();
+            }
+        } else if before != 0 {
+            let members: HashSet<&str> = members.iter().map(String::as_str).collect();
+            self.0.retain(|id| members.contains(id.as_str()));
+        }
+        self.len() != before
+    }
+
     pub fn delete(&self, scene: &Scene) -> Result<Option<EditAction>, &'static str> {
         if let Some(id) = self.single() {
             return match scene.object(id) {
@@ -252,7 +265,138 @@ impl Selection {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Arrange {
+    Align { vertical: bool, edge: Edge },
+    Distribute { vertical: bool },
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Edge {
+    Start,
+    Middle,
+    End,
+}
+
+impl Arrange {
+    pub fn minimum(self) -> usize {
+        if matches!(self, Self::Distribute { .. }) { 3 } else { 2 }
+    }
+
+    fn action(self, selection: &Selection, scene: &Scene) -> Result<Option<EditAction>, &'static str> {
+        let mut objects: Vec<_> = selection.objects(scene).filter(|o| movable(o)).collect();
+        if objects.len() < self.minimum() {
+            return Ok(None);
+        }
+        if objects.iter().any(|o| o.kind == Kind::Group) {
+            let groups: HashMap<_, _> = scene.on_board().filter(|o| o.kind == Kind::Group)
+                .map(|o| (o.id.as_str(), o.members())).collect();
+            let mut contained = HashSet::new();
+            let mut pending: Vec<_> = objects.iter().flat_map(|o| o.members()).map(String::as_str).collect();
+            while let Some(id) = pending.pop() {
+                if contained.insert(id) && let Some(members) = groups.get(id) {
+                    pending.extend(members.iter().map(String::as_str));
+                }
+            }
+            objects.retain(|o| !contained.contains(o.id.as_str()));
+            if objects.len() < self.minimum() {
+                return Err("Select objects that can move independently.");
+            }
+            let mut owners = HashMap::new();
+            for group in objects.iter().filter(|o| o.kind == Kind::Group) {
+                pending.extend(group.members().iter().map(String::as_str));
+                while let Some(id) = pending.pop() {
+                    match owners.entry(id) {
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            entry.insert(group.id.as_str());
+                            if let Some(members) = groups.get(id) {
+                                pending.extend(members.iter().map(String::as_str));
+                            }
+                        }
+                        std::collections::hash_map::Entry::Occupied(entry)
+                            if *entry.get() != group.id =>
+                        {
+                            return Err("Selected groups share members.");
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let vertical = match self {
+            Self::Align { vertical, .. } | Self::Distribute { vertical } => vertical,
+        };
+        let axis = |o: &BoardObject| {
+            let frame = o.frame;
+            if vertical { (frame.y, frame.h) } else { (frame.x, frame.w) }
+        };
+        let mut moves = Vec::new();
+        let mut push = |object: &BoardObject, delta| {
+            if delta != 0. {
+                let offset = if vertical { [0., delta] } else { [delta, 0.] };
+                moves.push((object.id.clone(), offset));
+            }
+        };
+        match self {
+            Self::Align { edge, .. } => {
+                let (min, max) = objects.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(min, max), o| {
+                    let (start, span) = axis(o);
+                    (min.min(start), max.max(start + span))
+                });
+                for object in objects {
+                    let (start, span) = axis(object);
+                    let target = match edge {
+                        Edge::Start => min,
+                        Edge::Middle => min + (max - min - span) / 2.,
+                        Edge::End => max - span,
+                    };
+                    push(object, target - start);
+                }
+            }
+            Self::Distribute { .. } => {
+                objects.sort_unstable_by(|a, b| axis(a).0.total_cmp(&axis(b).0).then_with(|| a.id.cmp(&b.id)));
+                let start = axis(objects[0]).0;
+                let (end, last_span) = axis(objects[objects.len() - 1]);
+                let total_span: f64 = objects.iter().map(|o| axis(o).1).sum();
+                let gap = (end + last_span - start - total_span) / (objects.len() - 1) as f64;
+                let mut target = start + axis(objects[0]).1 + gap;
+                for object in &objects[1..objects.len() - 1] {
+                    let (start, span) = axis(object);
+                    push(object, target - start);
+                    target += span + gap;
+                }
+            }
+        }
+        Ok((!moves.is_empty()).then_some(EditAction::Batch { rev: scene.revision, edit: BatchEdit::Arrange { moves } }))
+    }
+}
+
 impl Viewer {
+    pub(super) fn arrange_count(&self) -> usize {
+        let max = self.selection.len().min(3);
+        if max < 2 || self.edits.busy() || self.drawer {
+            return 0;
+        }
+        super::editable(&self.availability, &self.scene).map_or(0, |scene| {
+            self.selection.objects(scene).filter(|o| movable(o)).take(max).count()
+        })
+    }
+
+    pub(super) fn arrange_selection(&mut self, command: Arrange) {
+        if self.edits.busy() || self.selection.len() < command.minimum() {
+            return;
+        }
+        let Some(scene) = self.edit_scene() else { return };
+        match command.action(&self.selection, scene) {
+            Ok(Some(action)) => {
+                let edit = self.edits.author(scene.epoch, action);
+                self.send_edit(edit);
+            }
+            Ok(None) => {}
+            Err(notice) => self.edits.notice = Some(notice.into()),
+        }
+    }
+
     pub(super) fn restack_selection(&mut self, front: bool) {
         if self.selection.len() == 0
             || self.edits.busy()
@@ -787,10 +931,11 @@ enum PendingAction {
     Browser,
     Changes,
     Code { go_to: bool },
+    Arrange,
     Drawing,
     Delete,
     Group,
-    Paste { skipped: usize, group: Option<String> },
+    Paste { notice: String, group: Option<String> },
     Ungroup(Selection),
     Restack { board: String, opening: String, front: bool },
     Replay(Replay),
@@ -811,12 +956,12 @@ pub(super) fn saved(action: &EditAction) -> &'static str {
 }
 
 /// Selection and editor effects of an edit's verdict.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub(super) enum Finished {
     /// Not the editor's: a frame, a deletion, or a replay, which only the notice reports.
     Edit,
     Grouped(String),
-    Pasted { ids: Vec<String>, group: Option<String> },
+    Pasted { ids: Vec<String>, group: Option<String>, bounds: Frame },
     Terminal(String),
     Drawn(String),
     Browser(String),
@@ -954,9 +1099,10 @@ impl Edits {
             EditAction::CreateChanges { .. } => PendingAction::Changes,
             EditAction::CreateCode { require_location, .. } => PendingAction::Code { go_to: require_location },
             EditAction::Batch {
-                edit: BatchEdit::Paste { skipped, ref group, .. },
+                edit: BatchEdit::Paste { ref notice, ref group, .. },
                 ..
-            } => PendingAction::Paste { skipped, group: group.clone() },
+            } => PendingAction::Paste { notice: notice.clone(), group: group.clone() },
+            EditAction::Batch { edit: BatchEdit::Arrange { .. }, .. } => PendingAction::Arrange,
             _ => PendingAction::Note(saved(&action)),
         };
         self.request(epoch, self.next, action, pending)
@@ -1081,6 +1227,10 @@ impl Edits {
                 self.landed(pending.step);
                 "Deleted."
             }
+            (PendingAction::Arrange, Ok(EditOutcome::Updated)) => {
+                self.landed(pending.step);
+                "Arranged."
+            }
             (PendingAction::Ungroup(members), Ok(EditOutcome::Deleted)) => {
                 self.landed(pending.step);
                 self.notice = Some("Ungrouped.".into());
@@ -1091,10 +1241,14 @@ impl Edits {
                 self.notice = Some("Grouped.".into());
                 return Finished::Grouped(id);
             }
-            (PendingAction::Paste { skipped, group }, Ok(EditOutcome::Pasted(ids))) => {
+            (PendingAction::Paste { notice, group }, Ok(EditOutcome::Pasted { ids, bounds })) => {
                 self.landed(pending.step);
-                self.notice = Some(super::canvas_clipboard::clipboard_notice("Pasted objects.", skipped));
-                return Finished::Pasted { ids, group };
+                self.notice = Some(notice.into());
+                return Finished::Pasted { ids, group, bounds };
+            }
+            (PendingAction::Paste { .. }, Err(TransportError::Server { message, .. })) => {
+                self.notice = Some(super::short_line(&message).into());
+                return Finished::Edit;
             }
             (
                 PendingAction::Restack { board, opening, front },
@@ -1201,6 +1355,52 @@ mod tests {
             "board": "brd_edit", "root": "/edit", "revision": rev, "objects": objects,
         });
         Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap())
+    }
+
+    #[test]
+    fn arrange_aligns_all_edges_and_distributes_unequal_sizes_by_gap() {
+        let frames = [
+            Frame { x: 0., y: 50., w: 100., h: 80. },
+            Frame { x: 110., y: 140., w: 80., h: 100. },
+            Frame { x: 400., y: 310., w: 150., h: 120. },
+        ];
+        let ids = ["obj_first", "obj_middle", "obj_last"];
+        let objects: Vec<_> = ids.into_iter().zip(frames).map(|(id, frame)| json!({
+            "id": id, "type": "note", "z": 1, "rev": 1, "frame": frame, "props": {},
+        })).collect();
+        let snapshot = json!({
+            "board": "brd_arrange", "root": "/arrange", "revision": 1, "objects": objects,
+        });
+        let scene = Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap());
+        let mut selection = Selection::default();
+        selection.replace(ids.into_iter());
+        for (vertical, targets) in [(false, [0., 275., 550.]), (true, [50., 240., 430.])] {
+            for (edge, target) in [Edge::Start, Edge::Middle, Edge::End].into_iter().zip(targets) {
+                let Some(EditAction::Batch { edit: BatchEdit::Arrange { moves }, .. }) =
+                    (Arrange::Align { vertical, edge }).action(&selection, &scene).unwrap()
+                else { panic!("expected translations") };
+                for (id, frame) in ids.into_iter().zip(frames) {
+                    let delta = moves.iter().find(|(candidate, _)| candidate == id).map_or([0., 0.], |(_, delta)| *delta);
+                    let (start, span) = if vertical {
+                        assert_eq!(delta[0], 0.);
+                        (frame.y + delta[1], frame.h)
+                    } else {
+                        assert_eq!(delta[1], 0.);
+                        (frame.x + delta[0], frame.w)
+                    };
+                    let edge = match edge { Edge::Start => start, Edge::Middle => start + span / 2., Edge::End => start + span };
+                    assert_eq!(edge, target);
+                }
+            }
+        }
+        for (vertical, delta) in [(false, [100., 0.]), (true, [0., 30.])] {
+            let command = Arrange::Distribute { vertical };
+            let Some(EditAction::Batch { edit: BatchEdit::Arrange { moves }, .. }) = command.action(&selection, &scene).unwrap()
+            else { panic!("expected translations") };
+            assert_eq!(moves, vec![("obj_middle".to_owned(), delta)]);
+        }
+        selection.toggle("obj_middle");
+        assert!((Arrange::Distribute { vertical: false }).action(&selection, &scene).unwrap().is_none());
     }
 
     #[test]

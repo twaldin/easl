@@ -9,6 +9,7 @@ use super::find::rank_query;
 use super::{field_frame, heading, input_handler, list_row, no_rows};
 use crate::answering::{NOTE_BYTES, Pasted};
 use crate::palette::{ACCENT, ERROR, HAIRLINE, INK, MUTED, PANEL, TILE};
+use crate::terminal::{BracketedPaste, MENTION_PASTE_TIMED_OUT};
 use crate::text_input::{
     self, Commit, Composition, Did, Doc, Edit, EditIntent, Heard, Kept, Key, LINES, Paste, TextInput,
     To, Waiting,
@@ -21,11 +22,15 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::ops::Range;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use unicode_segmentation::UnicodeSegmentation;
 
 const MARK: char = '\u{FFFC}';
 const HISTORY_LIMIT: usize = 100;
 const PICKER_ROWS: usize = 8;
+const VISIBLE_CHIPS: usize = 3;
+const MENTION_PASTE_TIMEOUT: Duration = Duration::from_secs(10);
+const MENTION_PASTE_PENDING: &str = "Mentions are being pasted into the terminal.";
 const EPOCH_TIMEOUT: Duration = Duration::from_secs(10);
 const PROMPT_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -1561,10 +1566,6 @@ impl Composer {
         numbered(self.input.text())
     }
 
-    fn peek_mentions(&self, scene: &Scene, caller: &str) -> Result<String, &'static str> {
-        mention_block(&self.board.1, &self.root, caller, &self.tokens, scene)
-    }
-
     fn track_mention_paste(&mut self) {
         self.mention_paste = Some(MentionPaste {
             board: self.board.clone(),
@@ -1574,11 +1575,13 @@ impl Composer {
         });
     }
 
-    fn land_mention_paste(&mut self, confirmed: bool) -> Option<&'static str> {
+    fn land_mention_paste(&mut self, result: Result<(), &'static str>) -> Option<&'static str> {
         let mut paste = self.mention_paste.take()?;
-        if !confirmed {
-            return (paste.board == self.board)
-                .then_some("Couldn't confirm the terminal paste. Mentions were kept.");
+        if paste.board == self.board && self.notice.as_deref() == Some(MENTION_PASTE_PENDING) {
+            self.notice = None;
+        }
+        if let Err(notice) = result {
+            return (paste.board == self.board).then_some(notice);
         }
         if paste.board == self.board {
             paste.confirmed = true;
@@ -1756,7 +1759,7 @@ impl Composer {
 
     fn ready_to_send(&mut self) -> Result<(), ()> {
         if self.mention_paste.as_ref().is_some_and(|paste| paste.board == self.board) {
-            self.notice = Some("Mentions are being pasted into the terminal.".into());
+            self.notice = Some(MENTION_PASTE_PENDING.into());
             return Err(());
         }
         if self.approved.is_some() || !self.inflight.is_empty() {
@@ -2019,7 +2022,7 @@ impl Composer {
 
     fn chips(&self, cx: &Context<super::Viewer>) -> Div {
         let mut row = div().flex().flex_wrap().gap_1();
-        for (index, token) in self.tokens.iter().enumerate() {
+        for (index, token) in self.tokens.iter().take(VISIBLE_CHIPS).enumerate() {
             let detail = if token.excerpt.is_empty() {
                 token.location.clone()
             } else {
@@ -2058,6 +2061,16 @@ impl Composer {
                                 }),
                             ),
                     ),
+            );
+        }
+        if self.tokens.len() > VISIBLE_CHIPS {
+            row = row.child(
+                div()
+                    .px_2()
+                    .py(px(2.))
+                    .text_size(px(11.))
+                    .text_color(rgb(MUTED))
+                    .child(format!("+{} more", self.tokens.len() - VISIBLE_CHIPS)),
             );
         }
         row
@@ -3069,49 +3082,126 @@ fn numbered(text: &str) -> String {
     out.trim().to_owned()
 }
 
-fn mention_block(board: &str, root: &str, caller: &str, tokens: &[Staged], scene: &Scene) -> Result<String, &'static str> {
-    const TOO_LARGE: &str = "Mention context is too large to paste. Mentions were kept.";
-    let mut out = format!("<canvas-mentions board=\"{}\" root=\"{}\">\n", attr(board), attr(root));
-    let mut any_terminal = false;
-    let mut any_other = false;
-    for (index, token) in tokens.iter().enumerate() {
-        let id = &token.object;
-        if out.len() > NOTE_BYTES {
-            return Err(TOO_LARGE);
+const MENTION_CONTEXT_TOO_LARGE: &str = "Mention context is too large to paste. Mentions were kept.";
+
+struct MentionNote {
+    before: String,
+    id: String,
+}
+
+struct MentionBlock {
+    notes: Vec<MentionNote>,
+    tail: String,
+}
+
+impl MentionBlock {
+    fn snapshot(board: &str, root: &str, caller: &str, tokens: &[Staged], scene: &Scene) -> Result<Self, &'static str> {
+        let mut text = format!("<canvas-mentions board=\"{}\" root=\"{}\">\n", attr(board), attr(root));
+        let mut notes = Vec::new();
+        let mut prefix_bytes = 0;
+        let mut any_terminal = false;
+        let mut any_other = false;
+        for (index, token) in tokens.iter().enumerate() {
+            let id = &token.object;
+            if prefix_bytes + text.len() > NOTE_BYTES {
+                return Err(MENTION_CONTEXT_TOO_LARGE);
+            }
+            let Some(object) = scene.object(id) else {
+                let _ = writeln!(text, "[{}] object {id} (deleted)", index + 1);
+                continue;
+            };
+            let _ = write!(text, "[{}] {} {id}", index + 1, object.kind.as_str());
+            if let Some(title) = object.own_title().filter(|title| !title.is_empty()) {
+                let _ = write!(text, " \"{}\"", attr(title));
+            }
+            let terminal = object.kind == Kind::Terminal;
+            if terminal && id == caller {
+                text.push_str(" (your terminal)");
+            }
+            text.push('\n');
+            if object.kind == Kind::Note {
+                prefix_bytes += text.len();
+                notes.push(MentionNote { before: std::mem::take(&mut text), id: id.clone() });
+            } else if let Some(body) = object.full_text().or_else(|| object.preview()) {
+                let end = body.char_indices().nth(4000).map_or(body.len(), |(at, _)| at);
+                for line in body[..end].lines().take(80) {
+                    let _ = writeln!(text, "    {line}");
+                }
+            }
+            any_terminal |= terminal;
+            any_other |= !terminal;
         }
-        let Some(object) = scene.object(id) else {
-            let _ = writeln!(out, "[{}] object {id} (deleted)", index + 1);
-            continue;
+        if any_other {
+            text.push_str("Read more with the easl SDK or CLI: easl get <id> --as graph; look with easl render <id>\n");
+        }
+        if any_terminal {
+            text.push_str("Read more of a terminal: easl agent.read --target <id> (--block -1: its last command's output, -2 the one before)\n");
+        }
+        text.push_str("</canvas-mentions>\n");
+        if prefix_bytes + text.len() > NOTE_BYTES {
+            return Err(MENTION_CONTEXT_TOO_LARGE);
+        }
+        Ok(Self { notes, tail: text })
+    }
+
+    async fn render<F>(self, mut read_note: impl FnMut(&str) -> F) -> Result<String, &'static str>
+    where
+        F: Future<Output = Result<String, &'static str>>,
+    {
+        let mut notes = self.notes.into_iter();
+        let Some(MentionNote { before: mut out, id }) = notes.next() else {
+            return Ok(self.tail);
         };
-        let _ = write!(out, "[{}] {} {id}", index + 1, object.kind.as_str());
-        if let Some(title) = object.own_title().filter(|title| !title.is_empty()) {
-            let _ = write!(out, " \"{}\"", attr(title));
+        append_mention_note(&mut out, &id, &read_note(&id).await?)?;
+        for MentionNote { before, id } in notes {
+            append_mention_text(&mut out, &before)?;
+            append_mention_note(&mut out, &id, &read_note(&id).await?)?;
         }
-        let terminal = object.kind == Kind::Terminal;
-        if terminal && id == caller {
-            out.push_str(" (your terminal)");
+        append_mention_text(&mut out, &self.tail)?;
+        Ok(out)
+    }
+}
+
+fn append_mention_text(out: &mut String, text: &str) -> Result<(), &'static str> {
+    if out.len() + text.len() > NOTE_BYTES {
+        return Err(MENTION_CONTEXT_TOO_LARGE);
+    }
+    out.push_str(text);
+    Ok(())
+}
+
+fn append_mention_note(out: &mut String, id: &str, markdown: &str) -> Result<(), &'static str> {
+    const LINES: usize = 80;
+    const CHARACTERS: usize = 4000;
+    // Match the host's Swift-style line split: CRLF is one character, not a bare LF.
+    let ends = markdown.match_indices('\n')
+        .filter_map(|(at, _)| (at == 0 || markdown.as_bytes()[at - 1] != b'\r').then_some(at))
+        .chain(std::iter::once(markdown.len()));
+    let (mut start, mut total, mut shown, mut characters) = (0, 0, 0, 0);
+    for end in ends {
+        let line = &markdown[start..end];
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if end == markdown.len() && start != 0 && line.is_empty() {
+            break;
         }
-        out.push('\n');
-        if let Some(text) = object.full_text().or_else(|| object.preview()) {
-            let end = text.char_indices().nth(4000).map_or(text.len(), |(at, _)| at);
-            for line in text[..end].lines().take(80) {
+        if shown == total && shown < LINES {
+            let n = line.graphemes(true).take(CHARACTERS + 1 - characters).count();
+            if characters + n <= CHARACTERS {
+                if out.len() + 5 + line.len() > NOTE_BYTES {
+                    return Err(MENTION_CONTEXT_TOO_LARGE);
+                }
                 let _ = writeln!(out, "    {line}");
+                shown += 1;
+                characters += n + 1;
             }
         }
-        any_terminal |= terminal;
-        any_other |= !terminal;
+        total += 1;
+        start = end + 1;
     }
-    if any_other {
-        out.push_str("Read more with the easl SDK or CLI: easl get <id> --as graph; look with easl render <id>\n");
+    if total > shown {
+        let _ = writeln!(out, "    … {} more lines (easl get {id})", total - shown);
     }
-    if any_terminal {
-        out.push_str("Read more of a terminal: easl agent.read --target <id> (--block -1: its last command's output, -2 the one before)\n");
-    }
-    out.push_str("</canvas-mentions>\n");
-    if out.len() > NOTE_BYTES {
-        return Err(TOO_LARGE);
-    }
-    Ok(out)
+    Ok(())
 }
 
 fn prompt_params(
@@ -3369,6 +3459,7 @@ impl super::Viewer {
     }
 
     fn paste_mentions_into_terminal(&mut self, cx: &mut Context<Self>) -> Result<(), &'static str> {
+        const NO_LIVE_TERMINAL: &str = "No live terminal to paste into. Mentions were kept.";
         if self.composer.mention_paste.is_some() {
             return Err("Mentions are already being pasted.");
         }
@@ -3380,7 +3471,7 @@ impl super::Viewer {
         }
         let scene = self.scene.as_ref()
             .filter(|scene| !scene.closed && matches!(self.availability, super::Availability::Live))
-            .ok_or("No live terminal to paste into. Mentions were kept.")?;
+            .ok_or(NO_LIVE_TERMINAL)?;
         let target = self.terminals.typing().filter(|id| scene.terminal(id).is_some())
             .or(self.composer.targets.first().map(String::as_str))
             .or_else(|| {
@@ -3392,14 +3483,46 @@ impl super::Viewer {
                     self.composer.last_terminal.as_deref(),
                 )
             })
-            .ok_or("No terminal to paste into. Focus a terminal or choose a prompt target.")?;
-        let text = self.composer.peek_mentions(scene, target)?;
-        let receipt = self.terminals.paste_mentions(target, &text)?;
+            .ok_or("No terminal to paste into. Focus a terminal or choose a prompt target.")?
+            .to_owned();
+        let block = MentionBlock::snapshot(
+            &self.composer.board.1, &self.composer.root, &target, &self.composer.tokens, scene,
+        )?;
+        let (link, epoch) = (self.link, scene.epoch);
+        let deadline = Instant::now() + MENTION_PASTE_TIMEOUT;
+        let host = self.host.clone();
         self.composer.track_mention_paste();
+        let prepared = cx.background_executor().spawn(async move {
+            let host = host.as_ref();
+            block.render(|id| {
+                let id = id.to_owned();
+                async move {
+                    const NOTE_UNAVAILABLE: &str = "Couldn't read a mentioned note. Mentions were kept.";
+                    host.ok_or(NOTE_UNAVAILABLE)?.note(epoch, id).await
+                        .map(|note| note.markdown).map_err(|_| NOTE_UNAVAILABLE)
+                }
+            }).await.map(|text| BracketedPaste::new(&text))
+        });
         cx.spawn(async move |this, cx| {
-            let confirmed = receipt.recv().await.is_ok();
+            let result = smol::future::or(async {
+                let paste = prepared.await?;
+                let receipt = this.update(cx, |viewer, _| {
+                    if viewer.link != link
+                        || !matches!(viewer.availability, super::Availability::Live)
+                        || viewer.scene.as_ref().is_none_or(|scene| scene.closed || scene.epoch != epoch || scene.terminal(&target).is_none())
+                        || !viewer.composer.mention_paste.as_ref().is_some_and(|paste| paste.board == viewer.composer.board)
+                    {
+                        return Err(NO_LIVE_TERMINAL);
+                    }
+                    viewer.terminals.paste_mentions(&target, paste, deadline)
+                }).map_err(|_| NO_LIVE_TERMINAL)??;
+                receipt.received().await
+            }, async {
+                smol::Timer::at(deadline).await;
+                Err(MENTION_PASTE_TIMED_OUT)
+            }).await;
             let _ = this.update(cx, |viewer, cx| {
-                if let Some(notice) = viewer.composer.land_mention_paste(confirmed) {
+                if let Some(notice) = viewer.composer.land_mention_paste(result) {
                     viewer.edits.notice = Some(notice.into());
                 }
                 cx.notify();

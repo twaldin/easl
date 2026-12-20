@@ -13,7 +13,7 @@ use smol::{
     channel::{self, Receiver, Sender},
     future,
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{
     collections::VecDeque,
     io::{Read, Write},
@@ -36,6 +36,10 @@ const MAX_COLS: u16 = 256;
 const FRAME: Duration = Duration::from_millis(16);
 const DA1_REPLY: &[u8] = b"\x1b[?1;2c";
 const MAX_QUEUED_REPLIES: usize = 64;
+pub(crate) const MENTION_PASTE_TIMED_OUT: &str = "Terminal paste timed out. Mentions were kept.";
+const MENTION_PASTE_NOT_READY: &str = "Terminal is not ready. Mentions were kept.";
+const MENTION_PASTE_MODE_OFF: &str = "Terminal does not have bracketed paste enabled. Mentions were kept.";
+const MENTION_PASTE_UNCONFIRMED: &str = "Couldn't confirm the terminal paste. Mentions were kept.";
 static BLANK: LazyLock<Arc<VisibleScreen>> =
     LazyLock::new(|| Arc::new(VisibleScreen::new(Parser::new(1, 1, 0).screen())));
 
@@ -308,16 +312,67 @@ enum Motion {
     Drag(MouseReport),
 }
 
+pub(crate) struct BracketedPaste(Vec<u8>);
+
+impl BracketedPaste {
+    pub(crate) fn new(text: &str) -> Self {
+        Self(paste(text, true))
+    }
+}
+
+pub(crate) struct PasteReceipt(Receiver<Result<(), &'static str>>);
+
+impl PasteReceipt {
+    pub(crate) async fn received(self) -> Result<(), &'static str> {
+        self.0.recv().await.unwrap_or(Err(MENTION_PASTE_UNCONFIRMED))
+    }
+}
+
+struct PasteWrite {
+    written: Sender<Result<(), &'static str>>,
+    deadline: Instant,
+}
+
 struct QueuedInput {
     bytes: Vec<u8>,
     automatic: bool,
-    written: Option<Sender<()>>,
+    paste: Option<PasteWrite>,
 }
 
 impl QueuedInput {
+    fn start_paste(&self, worker: &Worker<'_>, mut writer: impl Write) -> std::io::Result<Option<usize>> {
+        use std::io::ErrorKind;
+
+        let paste = self.paste.as_ref().unwrap();
+        loop {
+            let refusal = {
+                let state = worker.state.lock().unwrap();
+                if paste.written.is_closed() || Instant::now() >= paste.deadline {
+                    Some(MENTION_PASTE_TIMED_OUT)
+                } else if !state.ready {
+                    Some(MENTION_PASTE_NOT_READY)
+                } else if !state.parser.screen().bracketed_paste() {
+                    Some(MENTION_PASTE_MODE_OFF)
+                } else {
+                    None
+                }
+            };
+            if let Some(reason) = refusal {
+                let _ = paste.written.try_send(Err(reason));
+                return Ok(None);
+            }
+            // Do not hold the parser lock while a Windows pipe write can block.
+            match writer.write(&self.bytes) {
+                Ok(0) => return Err(ErrorKind::WriteZero.into()),
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                result => return result.map(Some),
+            }
+        }
+    }
+
     fn confirm(self) {
-        if let Some(reply) = self.written {
-            let _ = reply.try_send(());
+        if let Some(paste) = self.paste {
+            let _ = paste.written.try_send(Ok(()));
         }
     }
 }
@@ -360,7 +415,7 @@ impl InputSender {
         self.enqueue(true, None, bytes);
     }
 
-    fn enqueue(&self, automatic: bool, written: Option<Sender<()>>, bytes: impl FnOnce() -> Vec<u8>) -> bool {
+    fn enqueue(&self, automatic: bool, paste: Option<PasteWrite>, bytes: impl FnOnce() -> Vec<u8>) -> bool {
         let mut queue = self.queue.lock().unwrap();
         if self.ready.is_closed() {
             return false;
@@ -370,10 +425,10 @@ impl InputSender {
         }
         // Preserve the last move of a drag before input that ends its coalescing run.
         if let Some(Motion::Drag(report)) = queue.motion.take() {
-            queue.fifo.push_back(QueuedInput { bytes: report.into_bytes(), automatic: false, written: None });
+            queue.fifo.push_back(QueuedInput { bytes: report.into_bytes(), automatic: false, paste: None });
         }
         queue.last_motion = None;
-        queue.fifo.push_back(QueuedInput { bytes: bytes(), automatic, written });
+        queue.fifo.push_back(QueuedInput { bytes: bytes(), automatic, paste });
         queue.queued_replies += usize::from(automatic);
         drop(queue);
         let _ = self.ready.try_send(());
@@ -417,7 +472,7 @@ impl InputReceiver {
                 Motion::Hover(report) | Motion::Drag(report) => report.into_bytes(),
             },
             automatic: false,
-            written: None,
+            paste: None,
         })
     }
 
@@ -510,26 +565,19 @@ impl TerminalSession {
         }
     }
 
-    pub(crate) fn paste_confirmed(&self, text: &str) -> Result<Receiver<()>, &'static str> {
-        {
-            let shown = self.shared.shown.lock().unwrap();
-            if self.stop.is_closed() || shown.status != Status::Ready {
-                return Err("Terminal is not ready. Mentions were kept.");
-            }
-            if !shown.screen.bracketed_paste {
-                return Err("Terminal does not have bracketed paste enabled. Mentions were kept.");
-            }
+    pub(crate) fn paste_confirmed(&self, paste: BracketedPaste, deadline: Instant) -> Result<PasteReceipt, &'static str> {
+        if self.stop.is_closed() || self.shared.shown.lock().unwrap().status != Status::Ready {
+            return Err(MENTION_PASTE_NOT_READY);
         }
         let (written, receipt) = channel::bounded(1);
-        let bytes = paste(text, true);
-        if !self.input.enqueue(false, Some(written), || bytes) {
-            return Err("Terminal is not ready. Mentions were kept.");
+        if !self.input.enqueue(false, Some(PasteWrite { written, deadline }), || paste.0) {
+            return Err(MENTION_PASTE_NOT_READY);
         }
         self.shared.control(|pending| {
             pending.to_live = true;
             pending.scroll = 0;
         });
-        Ok(receipt)
+        Ok(PasteReceipt(receipt))
     }
 
     pub(crate) fn mouse(&self, action: MouseAction, at: CellPoint, modifiers: Modifiers) -> bool {
@@ -1042,6 +1090,20 @@ fn run_pty(
     let writer = async {
         while let Some(item) = writes.recv().await {
             let mut remaining = item.bytes.as_slice();
+            if let Some(paste) = &item.paste {
+                let first = io.write_with(|file| item.start_paste(worker, file));
+                let Some(n) = future::or(first, async {
+                    paste.written.closed().await;
+                    Ok(None)
+                }).await.map_err(|err| format!("Write terminal PTY: {err}"))? else {
+                    continue;
+                };
+                remaining = &remaining[n..];
+                // Once started, finish the frame even if the receipt deadline passes.
+                if !remaining.is_empty() {
+                    future::yield_now().await;
+                }
+            }
             while !remaining.is_empty() {
                 match io.write_with(|mut file| file.write(remaining)).await {
                     Ok(0) => return Err("Terminal PTY stopped taking input".into()),
@@ -1151,11 +1213,21 @@ fn with_conpty_io(
         });
         scope.spawn(move || smol::block_on(async {
             while let Some(item) = writes.recv().await {
-                if let Err(err) = writer.write_all(&item.bytes) {
-                    let _ = ended.try_send(Err(format!("Write terminal PTY: {err}").into()));
-                    break;
+                let result = if item.paste.is_some() {
+                    item.start_paste(worker, &mut writer).and_then(|n| {
+                        n.map(|n| writer.write_all(&item.bytes[n..])).transpose()
+                    })
+                } else {
+                    writer.write_all(&item.bytes).map(Some)
+                };
+                match result {
+                    Ok(Some(())) => item.confirm(),
+                    Ok(None) => {}
+                    Err(err) => {
+                        let _ = ended.try_send(Err(format!("Write terminal PTY: {err}").into()));
+                        break;
+                    }
                 }
-                item.confirm();
             }
         }));
         run(connected, end)
@@ -1387,6 +1459,51 @@ mod tests {
                 parser: Parser::new_with_callbacks(3, 24, DEFAULT_SCROLLBACK, Replies(input, None)),
             }),
         }
+    }
+
+    #[test]
+    fn confirmed_paste_uses_live_mode_at_the_writer_not_the_published_frame() {
+        for live in [false, true] {
+            let mut frame = Parser::new(3, 24, 0);
+            if !live {
+                frame.process(b"\x1b[?2004h");
+            }
+            let (session, writes, _stopped) = record_input(Arc::new(VisibleScreen::new(frame.screen())));
+            let worker = output_worker(&session.shared, session.input.clone());
+            worker.output(b"\x1b[?2004h", true);
+            let receipt = session.paste_confirmed(BracketedPaste::new("safe\ntext"), Instant::now() + Duration::from_secs(30)).unwrap();
+            if !live {
+                worker.output(b"\x1b[?2004l", false);
+            }
+            session.write(b"next key".to_vec());
+            let mut bytes = Vec::new();
+            with_conpty_io(&b""[..], &mut bytes, &worker, writes, |_, _| Ok(())).unwrap();
+            if live {
+                assert_eq!(smol::block_on(receipt.received()), Ok(()));
+                assert_eq!(bytes, b"\x1b[200~safe\rtext\x1b[201~next key");
+            } else {
+                assert_eq!(smol::block_on(receipt.received()), Err(MENTION_PASTE_MODE_OFF));
+                assert_eq!(bytes, b"next key");
+            }
+        }
+    }
+
+    #[test]
+    fn expired_or_abandoned_queued_pastes_never_write_bytes() {
+        let frame = Parser::new(3, 24, 0);
+        let (session, writes, _stopped) = record_input(Arc::new(VisibleScreen::new(frame.screen())));
+        let worker = output_worker(&session.shared, session.input.clone());
+        worker.output(b"\x1b[?2004h", true);
+        session.write(b"earlier key".to_vec());
+        let expired = session.paste_confirmed(BracketedPaste::new("expired"), Instant::now()).unwrap();
+        let abandoned = session.paste_confirmed(BracketedPaste::new("abandoned"), Instant::now() + Duration::from_secs(30)).unwrap();
+        drop(abandoned);
+        session.write(b"later key".to_vec());
+
+        let mut bytes = Vec::new();
+        with_conpty_io(&b""[..], &mut bytes, &worker, writes, |_, _| Ok(())).unwrap();
+        assert_eq!(smol::block_on(expired.received()), Err(MENTION_PASTE_TIMED_OUT));
+        assert_eq!(bytes, b"earlier keylater key");
     }
 
     #[test]

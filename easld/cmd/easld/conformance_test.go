@@ -112,6 +112,15 @@ func TestConformance(t *testing.T) {
 }
 
 func TestViewSeenConformance(t *testing.T) {
+	runEasldScenario(t, "view-seen-scope")
+}
+
+func TestScopedBatchReferencesConformance(t *testing.T) {
+	runEasldScenario(t, "batch-object-refs")
+}
+
+func runEasldScenario(t *testing.T, name string) {
+	t.Helper()
 	wd, err := os.Getwd()
 	if err != nil {
 		t.Fatal(err)
@@ -124,11 +133,11 @@ func TestViewSeenConformance(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	scenarios, err = conformance.Select(scenarios, []string{"view-seen-scope"})
+	scenarios, err = conformance.Select(scenarios, []string{name})
 	if err != nil {
 		t.Fatal(err)
 	}
-	dir, err := os.MkdirTemp("/tmp", "easld-seen-")
+	dir, err := os.MkdirTemp("/tmp", "easld-scenario-")
 	if err != nil {
 		t.Fatal(err)
 	}

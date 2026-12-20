@@ -1723,7 +1723,7 @@ impl Follow<'_> {
             Ok(
                 EditOutcome::Updated
                 | EditOutcome::Created(_)
-                | EditOutcome::Pasted(_)
+                | EditOutcome::Pasted { .. }
                 | EditOutcome::Deleted
                 | EditOutcome::Replayed {
                     step: Some(_),
