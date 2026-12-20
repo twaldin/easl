@@ -162,7 +162,7 @@ actions! {
     Redo => ("redoCanvas", "Redo", "Edit", Some(binding("z", PRIMARY_SHIFT)));
     Find => ("findInPage", "Find Tiles…", "Edit", Some(binding("f", PRIMARY)));
     Delete => ("deleteSelection", "Delete Selection", "Edit", Some(binding("backspace", PRIMARY)));
-    FindOnBoard => ("showNavigator", "Find on Board…", "View", Some(binding("p", PRIMARY)));
+    GoTo => ("showNavigator", "Go to…", "View", Some(binding("p", PRIMARY)));
     LeaveTile => ("leaveTile", "Leave Tile", "View", Some(binding("escape", PRIMARY)));
     ActualSize => ("zoomToActual", "Actual Size", "View", Some(binding("0", PRIMARY)));
     ZoomIn => ("zoomIn", "Zoom In", "View", Some(binding("=", PRIMARY)));

@@ -1406,7 +1406,7 @@ pub(crate) mod tests {
                         {"id":"obj_note", "type":"note", "rev":1, "z":1,
                         "frame":{"x":400, "y":0, "w":300, "h":200}, "props":{"title":"Needle"}}]
                 }).to_string()).unwrap()));
-                for action in [Action::Find, Action::FindOnBoard] {
+                for action in [Action::Find, Action::GoTo] {
                     viewer.selection.select("obj_page");
                     viewer.browsers.typing = Some(1);
                     viewer.menu_invoke(&Invoke(action), window, cx);
@@ -1418,6 +1418,14 @@ pub(crate) mod tests {
                     assert_eq!(viewer.selection.single(), Some("obj_note"));
                     assert!(events.is_empty());
                 }
+                viewer.selection.select("obj_page");
+                viewer.browsers.typing = Some(1);
+                viewer.menu_invoke(&Invoke(Action::GoTo), window, cx);
+                assert_eq!(next_event(&events), json!({"kind":"focus", "on":false}));
+                assert!(viewer.find_text(None, "Needle"));
+                viewer.find_key(&Keystroke::parse("escape").unwrap(), false, window, cx);
+                assert_eq!(next_event(&events), json!({"kind":"focus", "on":true}));
+                assert_eq!(viewer.selection.single(), Some("obj_page"));
             }).unwrap();
         });
     }
@@ -1498,7 +1506,7 @@ pub(crate) mod tests {
 
                 let viewport = viewer.viewport(window);
                 let mut scroll = ScrollEvent { position, touch_phase: TouchPhase::Started,
-                    delta: ScrollDelta::Pixels(point(px(0.), px(0.))), ..Default::default() };
+                    delta: ScrollDelta::Pixels(point(px(0.), px(0.))), source: gpui::ScrollSource::Touch, ..Default::default() };
                 assert!(viewer.content_scroll(&scroll, false, viewport, cx));
                 assert_eq!(notice(viewer).as_deref(), Some(line));
                 assert!(events.is_empty());
@@ -1757,6 +1765,7 @@ pub(crate) mod tests {
                     position: gpui::point(px(100.), px(100.)),
                     delta: ScrollDelta::Pixels(gpui::point(px(0.), px(12.))),
                     touch_phase: TouchPhase::Started,
+                    source: gpui::ScrollSource::Touch,
                     ..Default::default()
                 };
                 let viewport = viewer.viewport(window);
@@ -1819,7 +1828,7 @@ pub(crate) mod tests {
                 let over_canvas = gpui::point(px(350.), px(100.));
                 let zero = ScrollDelta::Pixels(gpui::point(px(0.), px(0.)));
                 let mut scroll = ScrollEvent { position: over_page, delta: zero,
-                    touch_phase: TouchPhase::Started, ..Default::default() };
+                    touch_phase: TouchPhase::Started, source: gpui::ScrollSource::Touch, ..Default::default() };
                 for phase in [TouchPhase::Started, TouchPhase::Moved, TouchPhase::Ended, TouchPhase::Started] {
                     scroll.touch_phase = phase;
                     assert!(viewer.content_scroll(&scroll, false, viewport, cx));

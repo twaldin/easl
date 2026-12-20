@@ -1739,7 +1739,7 @@ func TestAWokenPollThatHangsUpPassesItsMessagesOn(t *testing.T) {
 	// Under the lock, taken before first hangs up: nothing has seen it go before the late poll.
 	f.router.reg.Mu.Lock()
 	first.close()
-	reply := f.router.handle(map[string]any{"id": "late", "method": "agent.inbox", "params": map[string]any{"tile": host}}, late, false, time.Now()).(map[string]any)
+	reply := f.router.handle(map[string]any{"id": "late", "method": "agent.inbox", "params": map[string]any{"tile": host}}, late, false, &requestWork{started: time.Now()}).(map[string]any)
 	f.router.reg.Mu.Unlock()
 	if got := messagesOf(t, reply); len(got) != 0 {
 		t.Fatalf("a poll made while the woken poll's worker was held took %d messages", len(got))

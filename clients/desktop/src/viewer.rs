@@ -224,6 +224,7 @@ impl<'a> StepKeyId<'a> {
 #[derive(Default)]
 struct StepKeys {
     captured: Vec<StepKeyId<'static>>,
+    picker: Vec<(StepKeyId<'static>, u64)>,
 }
 
 impl StepKeys {
@@ -232,15 +233,34 @@ impl StepKeys {
     }
 
     fn capture(&mut self, id: StepKeyId<'_>) {
-        self.captured.push(match id {
+        self.captured.push(Self::owned(id));
+    }
+
+    fn owned(id: StepKeyId<'_>) -> StepKeyId<'static> {
+        match id {
             StepKeyId::Physical(code) => StepKeyId::Physical(code),
             StepKeyId::Named(name) => StepKeyId::Named(Cow::Owned(name.into_owned())),
-        });
+        }
+    }
+
+    // Repeats belong to the picker that took the press, even after a mouse handoff.
+    fn picker_press(&mut self, id: StepKeyId<'_>, session: Option<u64>, repeat: bool) -> bool {
+        if !repeat {
+            self.picker.retain(|(key, _)| *key != id);
+        } else if let Some((_, owner)) = self.picker.iter().find(|(key, _)| *key == id) {
+            return Some(*owner) == session;
+        }
+        if let Some(session) = session {
+            self.picker.push((Self::owned(id), session));
+        }
+        true
     }
 
     fn release(&mut self, id: &StepKeyId<'_>) -> bool {
+        let count = self.picker.len();
+        self.picker.retain(|(key, _)| key != id);
         let Some(i) = self.captured.iter().position(|key| key == id) else {
-            return false;
+            return self.picker.len() != count;
         };
         self.captured.swap_remove(i);
         true
@@ -2749,13 +2769,17 @@ impl Viewer {
 
     pub(super) fn restore_prior(&mut self) {
         self.latch_key();
-        let Some(saved) = self.prior_input.take().filter(|saved| {
-            self.scene.as_ref().is_some_and(|scene| {
-                !scene.closed && (self.link, scene.epoch) == saved.view && scene.board == saved.board
-            })
-        }) else {
+        if let Some(saved) = self.prior_input.take() {
+            self.restore_input(saved);
+        }
+    }
+
+    fn restore_input(&mut self, saved: SavedInput) {
+        if !self.scene.as_ref().is_some_and(|scene| {
+            !scene.closed && (self.link, scene.epoch) == saved.view && scene.board == saved.board
+        }) {
             return;
-        };
+        }
         match saved.owner {
             PriorInput::Terminal(id)
                 if self.selection.single() == Some(id.as_str())
@@ -2956,6 +2980,17 @@ impl Viewer {
             }
             return;
         }
+        if action == Some(Action::GoTo)
+            && !held
+            && self.keyboard.is_focused(window)
+            && matches!(typed_key(event), std::borrow::Cow::Borrowed(_))
+            && !self.tile_editing_shortcut(key, window)
+            && self.open_go_to(window, cx)
+        {
+            self.capture_navigation_key(event);
+            cx.stop_propagation();
+            return;
+        }
         if (!dialog_open || (self.editor.is_some() && !self.edits.busy() && dialogs.into_iter().filter(|open| *open).count() == 1))
             && self.board_tab_key(key, held, window, cx)
         {
@@ -3021,11 +3056,7 @@ impl Viewer {
                     return;
                 }
                 if self.step_walkthrough(heading, window, cx) {
-                    self.step_keys.capture(StepKeyId::new(event.native_key_code, &key.key));
-                    #[cfg(target_os = "linux")]
-                    if let Some(keys) = &mut self.keys {
-                        keys.capture_press();
-                    }
+                    self.capture_navigation_key(event);
                     cx.stop_propagation();
                     return;
                 }
@@ -3056,6 +3087,14 @@ impl Viewer {
         }
         if self.dialogs() != dialogs {
             self.latch_key();
+        }
+    }
+
+    fn capture_navigation_key(&mut self, event: &gpui::KeyDownEvent) {
+        self.step_keys.capture(StepKeyId::new(event.native_key_code, &event.keystroke.key));
+        #[cfg(target_os = "linux")]
+        if let Some(keys) = &mut self.keys {
+            keys.capture_press();
         }
     }
 
@@ -3116,6 +3155,7 @@ impl Viewer {
     /// only the native key code (or the exact name for events without a code).
     fn held(&mut self, event: &gpui::KeyDownEvent) -> Option<bool> {
         let step_key = StepKeyId::new(event.native_key_code, &event.keystroke.key);
+        let picker = self.find.as_ref().and_then(Find::go_to_session);
         #[cfg(target_os = "linux")]
         if self.keys.is_some() {
             use crate::keyboard::KeyDown;
@@ -3137,7 +3177,8 @@ impl Viewer {
                         self.step_keys.release(&step_key);
                         self.answering.lift();
                     }
-                    return Some(press.repeat);
+                    let id = StepKeyId::Physical(event.native_key_code.unwrap_or(u32::from(press.code)));
+                    return self.step_keys.picker_press(id, picker, press.repeat).then_some(press.repeat);
                 }
                 _ if event.keystroke.key == "space" => self.space_key = None,
                 _ => {}
@@ -3148,7 +3189,8 @@ impl Viewer {
         } else if self.step_keys.contains(&step_key) {
             return None;
         }
-        (!self.answering.latched(&event.keystroke)).then_some(event.is_held)
+        (self.step_keys.picker_press(step_key, picker, event.is_held)
+            && !self.answering.latched(&event.keystroke)).then_some(event.is_held)
     }
 
     /// Takes the releases that the window's own record of its keys has before its next press or
@@ -3294,8 +3336,20 @@ impl Viewer {
             return;
         }
         if self.find.is_some() {
-            let held = self.answering.held(&event.keystroke, held);
-            self.find_key(&typed, held, window, cx);
+            let go_to = self.find.as_ref().is_some_and(find::Find::is_go_to);
+            if go_to
+                && matches!(typed, std::borrow::Cow::Borrowed(_))
+                && self.app_shortcut(&event.keystroke) == Some(Action::GoTo)
+            {
+                cx.stop_propagation();
+                if !held {
+                    self.open_go_to(window, cx);
+                    self.capture_navigation_key(event);
+                }
+            } else {
+                let held = self.answering.held(&event.keystroke, held);
+                self.find_key(&typed, held, window, cx);
+            }
             return;
         }
         if self.inspector.is_some() {
@@ -3601,6 +3655,9 @@ impl Viewer {
     }
 
     fn reset_input(&mut self, reason: &str, reconnecting: bool) {
+        if self.find.as_ref().is_some_and(Find::is_go_to) {
+            self.find = None;
+        }
         self.code_input = CodeInput::default();
         self.navigation = nav_history::History::default();
         self.clear_walk();

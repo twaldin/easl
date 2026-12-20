@@ -123,6 +123,7 @@ pub enum EditAction {
         path: String,
         line: usize,
         reference: Option<CodeRef>,
+        require_location: bool,
     },
     /// A new note at `frame`, without a title if `title` is empty.
     CreateNote {
@@ -781,6 +782,8 @@ fn edit_request(
         kind: &'static str,
         props: P,
         frame: &'a Frame,
+        #[serde(rename = "requireLocation", skip_serializing_if = "Option::is_none")]
+        require_location: Option<bool>,
     }
 
     #[derive(Serialize)]
@@ -911,6 +914,7 @@ fn edit_request(
                 kind: "terminal",
                 props: std::collections::BTreeMap::<&str, &str>::new(),
                 frame,
+                require_location: None,
             },
         ),
         EditAction::CreateBrowser { frame, url } => encode(
@@ -921,9 +925,16 @@ fn edit_request(
                 kind: "browser",
                 props: serde_json::json!({"url": url}),
                 frame,
+                require_location: None,
             },
         ),
-        EditAction::CreateCode { frame, path, line, reference } => {
+        EditAction::CreateCode {
+            frame,
+            path,
+            line,
+            reference,
+            require_location,
+        } => {
             let mut props = serde_json::json!({"path": path, "range": {"start": line, "end": line}});
             if let Some(reference) = reference {
                 props["ref"] = serde_json::json!(reference.name);
@@ -931,7 +942,17 @@ fn edit_request(
                     props["refSha"] = serde_json::json!(sha);
                 }
             }
-            encode(method, Create { replay: params, opening, kind: "code", props, frame })
+            encode(
+                method,
+                Create {
+                    replay: params,
+                    opening,
+                    kind: "code",
+                    props,
+                    frame,
+                    require_location: require_location.then_some(true),
+                },
+            )
         }
         EditAction::CreateNote {
             frame,
@@ -948,6 +969,7 @@ fn edit_request(
                     markdown: Some(markdown),
                 },
                 frame,
+                require_location: None,
             },
         ),
         EditAction::CreateDrawing { frame, drawing } => {
@@ -991,6 +1013,7 @@ fn edit_request(
                     kind,
                     props,
                     frame,
+                    require_location: None,
                 },
             )
         }

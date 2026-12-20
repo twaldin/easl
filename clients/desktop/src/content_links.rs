@@ -13,12 +13,17 @@ fn web(target: &str) -> bool {
 }
 
 pub(super) fn file_line(target: &str) -> Option<(&str, usize)> {
+    let (path, line) = explicit_file_line(target)?;
+    (path.contains(['/', '\\', '.']) || path.starts_with(|c: char| c.is_ascii_uppercase()))
+        .then_some((path, line))
+}
+
+pub(super) fn explicit_file_line(target: &str) -> Option<(&str, usize)> {
     let (path, line) = code_location(target)?;
     (line > 0
         && !web(path)
         && !path.is_empty()
-        && !path.contains(['\0', '\n', '\r']) && !path.contains("::")
-        && (path.contains(['/', '\\', '.']) || path.starts_with(|c: char| c.is_ascii_uppercase())))
+        && !path.contains(['\0', '\n', '\r']) && !path.contains("::"))
     .then_some((path, line))
 }
 
@@ -602,33 +607,46 @@ pub(super) fn link_at(text: &str, byte: usize) -> Option<&str> {
     })
 }
 
-// These are paths on the board host, not necessarily on the client's OS.
-fn absolute(path: &str) -> bool {
-    path.starts_with(['/', '\\'])
-        || matches!(path.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
-}
+// Board hosts use Unix paths, even when the viewer runs on Windows.
 
-fn resolved<'a>(path: &'a str, root: &str) -> Cow<'a, str> {
-    if absolute(path) || root.is_empty() {
+pub(super) fn resolved<'a>(path: &'a str, root: &str) -> Cow<'a, str> {
+    if path.starts_with('/') || root.is_empty() {
         path.into()
     } else {
-        format!("{}/{path}", root.trim_end_matches(['/', '\\'])).into()
+        format!("{}/{path}", root.trim_end_matches('/')).into()
     }
 }
 
-fn normalized(path: &str) -> Vec<&str> {
+fn normalized(path: &str) -> (bool, Vec<&str>) {
+    let absolute = path.starts_with('/');
     let mut parts = Vec::new();
-    for part in path
-        .split(['/', '\\'])
-        .filter(|part| !matches!(*part, "" | "."))
-    {
-        if part != ".." || parts.last().is_none_or(|last| *last == "..") {
-            parts.push(part);
-        } else {
-            parts.pop();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." if parts.last().is_some_and(|last| *last != "..") => {
+                parts.pop();
+            }
+            ".." if absolute => {}
+            part => parts.push(part),
         }
     }
-    parts
+    (absolute, parts)
+}
+
+pub(super) fn existing_code(scene: &easl_desktop::Scene, path: &str) -> Option<(String, Frame)> {
+    let mut wanted = None;
+    scene.on_board().find_map(|object| {
+        if object.kind != Kind::Code || !object.live_code_source || object.archived() {
+            return None;
+        }
+        let root = object.file_root.as_deref().filter(|root| !root.is_empty())
+            .map_or(Cow::Borrowed(scene.root.as_str()), |root| resolved(root, &scene.root));
+        let file = resolved(object.title(), &root);
+        if file != path && normalized(&file) != *wanted.get_or_insert_with(|| normalized(path)) {
+            return None;
+        }
+        Some((object.id.clone(), object.drawable_frame()?))
+    })
 }
 
 enum Origin<'a> {
@@ -739,21 +757,11 @@ impl Viewer {
             }
             Origin::Note(id) => note_destination(scene.object(id), path, &scene.root),
         };
-        let wanted = reference.is_none().then(|| normalized(&destination));
-        let existing = scene.on_board().find_map(|object| {
-            let wanted = wanted.as_ref()?;
-            if object.kind != Kind::Code || !object.live_code_source || object.archived() {
-                return None;
-            }
-            let file = resolved(
-                object.title(),
-                object.file_root.as_deref().unwrap_or(&scene.root),
-            );
-            if &normalized(&file) != wanted {
-                return None;
-            }
-            Some((object.id.clone(), object.drawable_frame()?))
-        });
+        let existing = if reference.is_none() {
+            existing_code(scene, &destination)
+        } else {
+            None
+        };
         let epoch = scene.epoch;
         if let Some((id, frame)) = existing {
             self.release_composer();
@@ -774,7 +782,7 @@ impl Viewer {
             self.leave_tile(window, cx);
             let edit = self
                 .edits
-                .author(epoch, EditAction::CreateCode { frame, path, line, reference });
+                .author(epoch, EditAction::CreateCode { frame, path, line, reference, require_location: false });
             self.send_edit(edit);
         }
         cx.notify();
@@ -1045,6 +1053,8 @@ mod tests {
             normalized(&resolved(".././main.rs", "/repo/src/test")),
             normalized("/repo/src/main.rs")
         );
-        assert_eq!(resolved("D:\\repo\\lib.rs", "/other"), "D:\\repo\\lib.rs");
+        assert_eq!(normalized("/../repo/src/main.rs"), normalized("/repo/src/main.rs"));
+        assert_ne!(normalized(r"/repo/src\main.rs"), normalized("/repo/src/main.rs"));
+        assert_eq!(resolved(r"D:\repo\lib.rs", "/other"), r"/other/D:\repo\lib.rs");
     }
 }

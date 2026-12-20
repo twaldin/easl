@@ -146,7 +146,7 @@ func (e batchEdit) checkRevision(b *board.Board) error {
 // write (Board.Sending) replying to request rid: refused, with nothing changed, should it leave
 // an object or the board too long for object.get or board.get to send, or its reply too long to
 // send. Fits measure sequential planned state; `$n` names the object returned by op n.
-func (r *Router) batch(rid any, p map[string]any, from Conn, started time.Time) (any, error) {
+func (r *Router) batch(rid any, p map[string]any, from Conn, work *requestWork) (any, error) {
 	ops, ok := p["ops"].([]any)
 	if !ok || len(ops) == 0 {
 		return nil, invalid("ops must be a non-empty array")
@@ -180,7 +180,7 @@ func (r *Router) batch(rid any, p map[string]any, from Conn, started time.Time) 
 		}
 		return params
 	}
-	code := codeWrite{started: started, from: from}
+	code := codeWrite{work: work, from: from}
 	root, opening, revision := b.Root(), b.Opening(), b.Revision()
 	var codeInputs map[string]model.Object
 	var readObjects map[string]model.Object

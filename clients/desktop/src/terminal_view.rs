@@ -45,6 +45,7 @@ pub(super) struct Terminals {
     serial: u64,
     reveal: Option<String>,
     scroll: Option<ScrollGesture>,
+    discarded_scroll: Option<ScrollDevice>,
     pointer: Option<TerminalPointer>,
     restarting: HashMap<String, u64>,
     viewport: Option<Frame>,
@@ -150,8 +151,34 @@ impl Retry {
     }
 }
 
+type ScrollDevice = (ScrollSource, bool);
+
+// None means the device did not report a gesture phase.
+fn scroll_phase(event: &ScrollEvent) -> Option<TouchPhase> {
+    if event.source == ScrollSource::Touch || event.touch_phase != TouchPhase::Moved {
+        return Some(event.touch_phase);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use objc2::MainThreadMarker;
+        use objc2_app_kit::{NSApplication, NSEventType};
+
+        // GPUI dispatches scrollWheel synchronously but maps both momentum and
+        // phase-less mouse input to Moved. AppKit still has the two native phases.
+        let native = NSApplication::sharedApplication(MainThreadMarker::new()?).currentEvent()?;
+        if native.r#type() == NSEventType::ScrollWheel
+            && !(native.phase().is_empty() && native.momentumPhase().is_empty())
+        {
+            return Some(TouchPhase::Moved);
+        }
+    }
+    // The pinned Windows adapter uses pixels only for phased Direct Manipulation
+    // (including inertia). X11 wheels and Wayland pointer axes are unphased.
+    (cfg!(target_os = "windows") && matches!(event.delta, ScrollDelta::Pixels(_))).then_some(TouchPhase::Moved)
+}
+
 struct ScrollGesture {
-    device: (ScrollSource, bool),
+    device: ScrollDevice,
     wheel_tick: Option<Instant>,
     started: bool,
     route: Option<ScrollRoute>,
@@ -160,31 +187,27 @@ struct ScrollGesture {
 impl ScrollGesture {
     fn observe(
         active: &mut Option<Self>,
-        device: (ScrollSource, bool),
-        phase: TouchPhase,
+        device: ScrollDevice,
+        phase: Option<TouchPhase>,
         now: Instant,
         browsers: &Browsers,
     ) -> bool {
-        let fresh = phase == TouchPhase::Started
+        let fresh = phase == Some(TouchPhase::Started)
             || active.as_ref().is_none_or(|gesture| {
                 device != gesture.device
+                    || gesture.wheel_tick.is_some() != phase.is_none()
                     || gesture.wheel_tick.is_some_and(|last| now.duration_since(last) >= SCROLL_GAP)
             });
         if fresh {
             Self::cancel(active, browsers);
             *active = Some(Self {
                 device,
-                wheel_tick: (phase == TouchPhase::Moved).then_some(now),
-                started: phase == TouchPhase::Started,
+                wheel_tick: phase.is_none().then_some(now),
+                started: phase == Some(TouchPhase::Started),
                 route: None,
             });
-        } else if let Some(gesture) = active {
-            // GPUI reports post-lift momentum as Moved. Only a new start, cancellation
-            // or a switch of input device/units can end phased ownership.
-            gesture.wheel_tick = match phase {
-                TouchPhase::Moved => gesture.wheel_tick.map(|_| now),
-                _ => None,
-            };
+        } else if phase.is_none() && let Some(gesture) = active {
+            gesture.wheel_tick = Some(now);
         }
         fresh
     }
@@ -314,7 +337,15 @@ impl Terminals {
     }
 
     pub(super) fn cancel_scroll(&mut self, browsers: &Browsers) -> bool {
+        self.discarded_scroll = None;
         ScrollGesture::cancel(&mut self.scroll, browsers)
+    }
+
+    pub(super) fn cancel_scroll_for_go_to(&mut self, browsers: &Browsers) {
+        if let Some(gesture) = &self.scroll && gesture.wheel_tick.is_none() {
+            self.discarded_scroll = Some(gesture.device);
+        }
+        ScrollGesture::cancel(&mut self.scroll, browsers);
     }
 
     pub(super) fn reset(&mut self, browsers: &Browsers) {
@@ -984,15 +1015,32 @@ impl Viewer {
         viewport: Frame,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.route_scroll(event, scroll_phase(event), zooming, viewport, cx)
+    }
+
+    fn route_scroll(
+        &mut self,
+        event: &ScrollEvent,
+        phase: Option<TouchPhase>,
+        zooming: bool,
+        viewport: Frame,
+        cx: &mut Context<Self>,
+    ) -> bool {
         use TouchPhase::*;
         let terms = &mut self.terminals;
-        if event.touch_phase == Cancelled {
+        if phase == Some(Cancelled) {
             return terms.cancel_scroll(&self.browsers);
+        }
+        let device = (event.source, matches!(event.delta, ScrollDelta::Pixels(_)));
+        if terms.discarded_scroll == Some(device) && phase.is_some() {
+            if phase != Some(Started) {
+                return true;
+            }
+            terms.discarded_scroll = None;
         }
         let delta = event.delta.pixel_delta(px(1.));
         let position = xy(event.position);
-        let device = (event.source, matches!(event.delta, ScrollDelta::Pixels(_)));
-        let fresh = ScrollGesture::observe(&mut terms.scroll, device, event.touch_phase, Instant::now(), &self.browsers);
+        let fresh = ScrollGesture::observe(&mut terms.scroll, device, phase, Instant::now(), &self.browsers);
         if fresh {
             self.zoom_scroll = 0.;
         }
@@ -1560,15 +1608,23 @@ fn ansi(color: Color, default: u32) -> u32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[cfg(target_os = "linux")]
-    fn record_terminal(viewer: &mut Viewer, id: &str) -> (terminal::InputReceiver, smol::channel::Receiver<()>) {
+    pub(in crate::viewer) fn record_terminal(viewer: &mut Viewer, id: &str) -> (terminal::InputReceiver, smol::channel::Receiver<()>) {
+        record_terminal_with_modes(viewer, id, b"")
+    }
+
+    #[cfg(target_os = "linux")]
+    fn record_terminal_with_modes(
+        viewer: &mut Viewer, id: &str, modes: &[u8],
+    ) -> (terminal::InputReceiver, smol::channel::Receiver<()>) {
         viewer.terminals.cell = 8.;
         let frame = viewer.scene.as_ref().unwrap().object(id).unwrap().frame;
         let size = pty_size(frame, viewer.terminals.cell).unwrap();
-        let parser = vt100::Parser::new(size.rows, size.cols, 0);
+        let mut parser = vt100::Parser::new(size.rows, size.cols, 0);
+        parser.process(modes);
         let screen = Arc::new(VisibleScreen::new(parser.screen()));
         let picture = Arc::new(Picture::new(&screen, viewer.terminals.cell, 0));
         let (session, writes, stopped) = terminal::record_input(Arc::clone(&screen));
@@ -1795,7 +1851,7 @@ mod tests {
                 viewer.scene.as_mut().unwrap().opening = Some("opening".into());
                 viewer.selection.select("obj_term");
                 viewer.terminals.focus("obj_term".into());
-                for chord in ["ctrl-t", "ctrl-w", "ctrl-n", "ctrl-p", "ctrl-z", "ctrl-shift-z"] {
+                for chord in ["ctrl-t", "ctrl-w", "ctrl-n", "ctrl-z", "ctrl-shift-z"] {
                     let event = KeyDownEvent {
                         native_key_code: None,
                         keystroke: Keystroke::parse(chord).unwrap(),
@@ -1868,22 +1924,8 @@ mod tests {
                             "frame": {"x": 180, "y": 0, "w": 160, "h": 120}, "props": {}}
                     ]
                 }).to_string()).unwrap()));
-                viewer.terminals.cell = 8.;
-                let attach = |viewer: &mut Viewer, id: &str, modes: &[u8]| {
-                    let frame = viewer.scene.as_ref().unwrap().object(id).unwrap().frame;
-                    let size = pty_size(frame, viewer.terminals.cell).unwrap();
-                    let mut parser = vt100::Parser::new(size.rows, size.cols, 0);
-                    parser.process(modes);
-                    let screen = Arc::new(VisibleScreen::new(parser.screen()));
-                    let picture = Arc::new(Picture::new(&screen, viewer.terminals.cell, 0));
-                    let (session, writes, stopped) = terminal::record_input(Arc::clone(&screen));
-                    viewer.terminals.attached.insert(id.into(), Attached {
-                        session, size, picture: Some((screen, picture)), selection: None,
-                    });
-                    (writes, stopped)
-                };
-                let (active, _active_stop) = attach(viewer, "obj_term", b"\x1b[?1003h\x1b[?1006h");
-                let (other, _other_stop) = attach(viewer, "obj_other", b"\x1b[?1003h\x1b[?1006h");
+                let (active, _active_stop) = record_terminal_with_modes(viewer, "obj_term", b"\x1b[?1003h\x1b[?1006h");
+                let (other, _other_stop) = record_terminal_with_modes(viewer, "obj_other", b"\x1b[?1003h\x1b[?1006h");
                 let motion = |x, y| MouseMoveEvent {
                     position: point(px(x), px(y)),
                     modifiers: Modifiers::default(),
@@ -1912,10 +1954,90 @@ mod tests {
                 assert!(active.try_recv().is_none());
                 viewer.space_down = false;
 
-                let (button_motion, _stop) = attach(viewer, "obj_term", b"\x1b[?1002h\x1b[?1006h");
+                let (button_motion, _stop) = record_terminal_with_modes(viewer, "obj_term", b"\x1b[?1002h\x1b[?1006h");
                 viewer.move_drag(&inside, window, cx);
                 assert!(button_motion.try_recv().is_none());
             }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn go_to_discards_scroll_momentum_without_blocking_new_scroll() {
+        use super::super::tests::{press_viewer_key, with_keyboard_board};
+        use gpui::{AnyWindowHandle, PlatformInput};
+        use serde_json::json;
+        use TouchPhase::*;
+
+        with_keyboard_board(json!([
+            {"id": "obj_origin", "type": "terminal", "rev": 1, "z": 0,
+             "frame": {"x": 0, "y": 0, "w": 320, "h": 180}, "props": {"title": "Origin"}},
+            {"id": "obj_destination", "type": "terminal", "rev": 1, "z": 1,
+             "frame": {"x": 4000, "y": 0, "w": 320, "h": 180}, "props": {"title": "Destination"}},
+        ]), |cx, handle| {
+            let (at, (origin, _origin_stop), (destination, _destination_stop)) = handle.update(cx, |viewer, window, _| {
+                let modes = b"\x1b[?1000h\x1b[?1006h";
+                let origin = record_terminal_with_modes(viewer, "obj_origin", modes);
+                let destination = record_terminal_with_modes(viewer, "obj_destination", modes);
+                let frame = viewer.scene.as_ref().unwrap().object("obj_origin").unwrap().frame;
+                let viewport = viewer.viewport(window);
+                viewer.camera.center_on(frame, viewport);
+                viewer.selection.select("obj_origin");
+                viewer.terminals.focus("obj_origin".into());
+                let at = center(viewport);
+                assert_eq!(viewer.terminal_at(at).map(|(id, _)| id), Some("obj_origin"));
+                (at, origin, destination)
+            }).unwrap();
+            let window: AnyWindowHandle = handle.into();
+            let scroll = |cx: &mut gpui::App, touch_phase, delta| {
+                window.update(cx, |_, window, cx| {
+                    window.draw(cx).clear(cx);
+                    window.dispatch_event(PlatformInput::Scroll(ScrollEvent {
+                        position: point(pixels(at[0]), pixels(at[1])),
+                        source: ScrollSource::Pointer, touch_phase, delta, ..Default::default()
+                    }), cx);
+                }).unwrap();
+            };
+            let momentum = |cx: &mut gpui::App, delta| {
+                handle.update(cx, |viewer, window, cx| {
+                    let event = ScrollEvent {
+                        position: point(pixels(at[0]), pixels(at[1])),
+                        source: ScrollSource::Pointer, touch_phase: Moved, delta, ..Default::default()
+                    };
+                    assert!(viewer.route_scroll(&event, Some(Moved), false, viewer.viewport(window), cx),
+                        "old momentum was allowed to pan the canvas");
+                }).unwrap();
+            };
+            let vertical = ScrollDelta::Pixels(point(px(0.), px(ROW)));
+            scroll(cx, Started, vertical);
+            scroll(cx, Ended, ScrollDelta::Pixels(point(px(0.), px(0.))));
+            assert!(origin.try_recv().unwrap().starts_with(b"\x1b[<64;"));
+            let landing = handle.update(cx, |viewer, window, cx| {
+                assert!(viewer.open_go_to(window, cx));
+                assert!(viewer.find_text(None, "Destination"));
+                press_viewer_key(viewer, window, cx, "enter");
+                assert_eq!(viewer.selection.single(), Some("obj_destination"));
+                assert_eq!(viewer.terminal_at(at).map(|(id, _)| id), Some("obj_destination"));
+                viewer.camera.offset
+            }).unwrap();
+
+            momentum(cx, vertical);
+            assert!(destination.try_recv().is_none(), "old momentum scrolled the destination");
+            scroll(cx, Moved, ScrollDelta::Lines(point(0., 1.)));
+            let wheel = destination.try_recv().expect("the mouse wheel did not scroll the destination");
+            scroll(cx, Moved, vertical);
+            let pixel = destination.try_recv().expect("unphased pixel input did not scroll the destination");
+            momentum(cx, vertical);
+            momentum(cx, ScrollDelta::Pixels(point(px(ROW), px(0.))));
+            assert!(destination.try_recv().is_none(), "old momentum survived fresh unphased input");
+            assert!(origin.try_recv().is_none(), "old momentum reached the origin");
+            handle.update(cx, |viewer, _, _| assert_eq!(viewer.camera.offset, landing)).unwrap();
+
+            scroll(cx, Started, vertical);
+            let fresh = destination.try_recv().expect("the new gesture did not scroll the destination");
+            assert!(fresh.starts_with(b"\x1b[<64;"));
+            assert_eq!(pixel, fresh);
+            assert_eq!(wheel, fresh.repeat(3));
         });
     }
 
@@ -1925,15 +2047,15 @@ mod tests {
         let device = (ScrollSource::Pointer, false);
         let start = Instant::now();
         let mut gesture = None;
-        assert!(ScrollGesture::observe(&mut gesture, device, TouchPhase::Moved, start, &browsers));
+        assert!(ScrollGesture::observe(&mut gesture, device, None, start, &browsers));
         gesture.as_mut().unwrap().route = Some(ScrollRoute::Terminal {
             id: "obj_original".into(), row: 2, col: 3, mode: terminal::ScrollMode::History,
             modifiers: Modifiers::default(), remainder: 0.,
         });
         let outside = start + Duration::from_millis(249);
-        assert!(!ScrollGesture::observe(&mut gesture, device, TouchPhase::Moved, outside, &browsers));
+        assert!(!ScrollGesture::observe(&mut gesture, device, None, outside, &browsers));
         assert!(matches!(gesture.as_ref().unwrap().route, Some(ScrollRoute::Terminal { ref id, .. }) if id == "obj_original"));
-        assert!(ScrollGesture::observe(&mut gesture, device, TouchPhase::Moved, outside + SCROLL_GAP, &browsers));
+        assert!(ScrollGesture::observe(&mut gesture, device, None, outside + SCROLL_GAP, &browsers));
         assert!(gesture.unwrap().route.is_none());
     }
 
@@ -1943,20 +2065,20 @@ mod tests {
         let device = (ScrollSource::Pointer, true);
         let start = Instant::now();
         let mut gesture = None;
-        assert!(ScrollGesture::observe(&mut gesture, device, TouchPhase::Started, start, &browsers));
+        assert!(ScrollGesture::observe(&mut gesture, device, Some(TouchPhase::Started), start, &browsers));
         assert!(gesture.as_ref().unwrap().route.is_none());
         let input = start + SCROLL_GAP * 2;
-        assert!(!ScrollGesture::observe(&mut gesture, device, TouchPhase::Moved, input, &browsers));
+        assert!(!ScrollGesture::observe(&mut gesture, device, Some(TouchPhase::Moved), input, &browsers));
         gesture.as_mut().unwrap().route = Some(ScrollRoute::Note { id: "obj_note".into(), rev: 1 });
         for (i, phase) in [TouchPhase::Moved, TouchPhase::Ended, TouchPhase::Moved, TouchPhase::Moved]
             .into_iter().enumerate()
         {
-            assert!(!ScrollGesture::observe(&mut gesture, device, phase, input + SCROLL_GAP * (i as u32 + 2), &browsers));
+            assert!(!ScrollGesture::observe(&mut gesture, device, Some(phase), input + SCROLL_GAP * (i as u32 + 2), &browsers));
             assert!(matches!(gesture.as_ref().unwrap().route,
                 Some(ScrollRoute::Note { ref id, .. }) if id == "obj_note"));
         }
         let restart = input + SCROLL_GAP * 8;
-        assert!(ScrollGesture::observe(&mut gesture, device, TouchPhase::Started, restart, &browsers));
+        assert!(ScrollGesture::observe(&mut gesture, device, Some(TouchPhase::Started), restart, &browsers));
         assert!(gesture.as_ref().unwrap().route.is_none());
     }
 
@@ -1968,7 +2090,7 @@ mod tests {
         let device = (ScrollSource::Pointer, true);
         let now = Instant::now();
         let mut active = None;
-        ScrollGesture::observe(&mut active, device, TouchPhase::Started, now, &browsers);
+        ScrollGesture::observe(&mut active, device, Some(TouchPhase::Started), now, &browsers);
         let original = active.as_mut().unwrap();
         original.route = Some(ScrollRoute::Browser(Wheel::new(5, [0.; 2], Some(13), false, true, true)));
         assert!(original.handoff(4, 13).is_none());
@@ -1976,12 +2098,12 @@ mod tests {
         assert!(original.handoff(5, 13).is_some());
         for (i, phase) in [TouchPhase::Ended, TouchPhase::Moved, TouchPhase::Moved].into_iter().enumerate() {
             let now = now + SCROLL_GAP * (i as u32 + 1);
-            assert!(!ScrollGesture::observe(&mut active, device, phase, now, &browsers));
+            assert!(!ScrollGesture::observe(&mut active, device, Some(phase), now, &browsers));
             let original = active.as_mut().unwrap();
             assert!(matches!(original.route, Some(ScrollRoute::BrowserHandoff { .. })));
             assert!(original.handoff(5, 13).is_none(), "duplicate reply reapplies the pan");
         }
-        ScrollGesture::observe(&mut active, device, TouchPhase::Started, now + SCROLL_GAP * 4, &browsers);
+        ScrollGesture::observe(&mut active, device, Some(TouchPhase::Started), now + SCROLL_GAP * 4, &browsers);
         let next = active.as_mut().unwrap();
         next.route = Some(ScrollRoute::Browser(Wheel::new(5, [0.; 2], Some(14), false, true, true)));
         assert!(next.handoff(5, 13).is_none());

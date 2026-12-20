@@ -87,7 +87,7 @@ pub(super) fn resizable(object: &BoardObject) -> bool {
     !matches!(object.kind, Kind::Group | Kind::Arrow) && movable(object)
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Selection(HashSet<String>);
 
 impl Selection {
@@ -696,7 +696,7 @@ enum PendingAction {
     Note(&'static str),
     Terminal,
     Browser,
-    Code,
+    Code { go_to: bool },
     Drawing,
     Delete,
     Group,
@@ -728,6 +728,7 @@ pub(super) enum Finished {
     Drawn(String),
     Browser(String),
     Code(String),
+    GoToCode(Option<String>),
     Ungrouped(Selection),
     /// The editor's write landed: the ID of the note it created, if it created one.
     Saved(Option<String>),
@@ -841,7 +842,7 @@ impl Edits {
                 ..
             } => PendingAction::Drawing,
             EditAction::CreateBrowser { .. } => PendingAction::Browser,
-            EditAction::CreateCode { .. } => PendingAction::Code,
+            EditAction::CreateCode { require_location, .. } => PendingAction::Code { go_to: require_location },
             _ => PendingAction::Note(saved(&action)),
         };
         self.request(epoch, self.next, action, pending)
@@ -884,6 +885,16 @@ impl Edits {
             return Finished::Edit;
         };
         let note = matches!(pending.action, PendingAction::Note(_));
+        if matches!(pending.action, PendingAction::Code { go_to: true }) {
+            return match result {
+                Ok(EditOutcome::Created(id)) => {
+                    self.landed(pending.step);
+                    Finished::GoToCode(Some(id))
+                }
+                Err(_) => Finished::GoToCode(None),
+                Ok(_) => unreachable!("edit response type follows its request"),
+            };
+        }
         let mut saved = None;
         let text = match (pending.action, result) {
             (PendingAction::Frame(gesture), Ok(EditOutcome::Updated)) => {
@@ -914,7 +925,7 @@ impl Edits {
                 self.notice = Some("Browser created.".into());
                 return Finished::Browser(id);
             }
-            (PendingAction::Code, Ok(EditOutcome::Created(id))) => {
+            (PendingAction::Code { go_to: false }, Ok(EditOutcome::Created(id))) => {
                 self.landed(pending.step);
                 self.notice = Some("Code opened.".into());
                 return Finished::Code(id);

@@ -414,14 +414,21 @@ impl<K: Source> PreviewTiles<K> {
         if self.scope.is_none() || self.unsupported || K::key(object).is_none() {
             return (None, None);
         }
+        let jump = self.pending_jump.as_ref()
+            .filter(|(id, _)| id == &object.id).map(|(_, line)| *line);
+        let near = |line: usize| line.saturating_sub(layout.count - 1).max(1);
         let Some(entry) = self.entries.get_mut(&object.id) else {
-            return (None, Some(Request(None)));
+            return (None, Some(Request(jump.map(near))));
         };
+        if let Some(line) = jump {
+            entry.reveal(line);
+            self.pending_jump = None;
+        }
         entry.seen = self.frame;
         // A completion can drain queued work, but cannot kick off another retry.
         let retry_at = (self.frame != self.completion_frame).then(Instant::now);
         let Some((index, start)) = entry.display(layout.count, retry_at) else {
-            return (None, entry.can_request(retry_at).then_some(Request(None)));
+            return (None, entry.can_request(retry_at).then(|| Request(entry.revealed.map(near))));
         };
         let window = entry.windows[index].as_ref().unwrap();
         (Some((entry, window)), start.map(|start| Request(Some(start))))
@@ -591,6 +598,13 @@ impl<K: Source> PreviewTiles<K> {
 }
 
 impl CodeTiles {
+    pub(super) fn refresh_at(&mut self, id: &str, line: usize) {
+        if let Some(slot) = self.entries.remove(id).and_then(|entry| entry.slot) {
+            self.jobs[slot].as_mut().unwrap().cancel = None;
+        }
+        self.jump(id, line);
+    }
+
     pub(super) fn jump(&mut self, id: &str, line: usize) {
         if let Some(entry) = self.entries.get_mut(id) {
             entry.reveal(line);
@@ -602,11 +616,6 @@ impl CodeTiles {
     pub(super) fn observe_code(
         &mut self, object: &BoardObject, layout: Layout, input: &CodeInput,
     ) -> (Option<Div>, Option<Request>) {
-        if self.pending_jump.as_ref().is_some_and(|(id, _)| id == &object.id)
-            && let Some(entry) = self.entries.get_mut(&object.id)
-        {
-            entry.reveal(self.pending_jump.take().unwrap().1);
-        }
         let (shown, request) = self.visible_window(object, layout);
         (shown.map(|(entry, window)| {
             paint(object, layout, window, entry.shown, entry.revealed.map(|line| line.min(window.total)), Some(input))
@@ -815,6 +824,58 @@ mod tests {
             message: String::new(),
         }
         .into())
+    }
+
+    fn check_fresh_location(stale: ResultCode) {
+        let object = |id| serde_json::from_str::<BoardObject>(&serde_json::json!({
+            "id": id, "type": "code", "rev": 1, "z": 0,
+            "frame": {"x": 0, "y": 0, "w": 300, "h": 200},
+            "props": {"path": "source.rs"},
+        }).to_string()).unwrap();
+        let tile = object("obj_source");
+        let other = object("obj_other");
+        let layout = Layout { rows: Frame { x: 0., y: 0., w: 200., h: ROW * 2. }, header: false, count: 2 };
+        let input = CodeInput::default();
+        let now = Instant::now();
+        let preview = |start, total, lines| CodePreview {
+            start, total, lines, highlight: None, binary: false, truncated: false, changes: None,
+        };
+
+        let mut code = CodeTiles { scope: Some((1, 1, "opening".into())), ..Default::default() };
+        let slot = code.pending(&other);
+        code.complete(slot, &other.id, Ok(Ok(preview(1, 1, vec!["other".into()]))), now);
+        let slot = code.pending(&tile);
+        code.complete(slot, &tile.id, Ok(stale), now);
+        assert!(code.observe_code(&tile, layout, &input).1.is_none());
+        let late = code.pending(&tile);
+
+        code.refresh_at(&tile.id, 3);
+        let (shown, request) = code.observe_code(&tile, layout, &input);
+        assert!(shown.is_none());
+        let start = request.unwrap().0.unwrap();
+        assert_eq!(start, 2);
+        assert!(code.observe_code(&other, layout, &input).0.is_some());
+        let slot = code.pending(&tile);
+        code.complete(late, &tile.id, Ok(server_failure("not_found")), now);
+        code.complete(slot, &tile.id, Ok(Ok(preview(start, 3, vec!["second".into(), "now readable".into()]))), now);
+        assert!(code.observe_code(&tile, layout, &input).0.is_some());
+        let (entry, window) = code.visible_window(&tile, layout).0.unwrap();
+        assert_eq!(entry.revealed, Some(3));
+        assert_eq!(entry.shown, 1.);
+        assert_eq!(window.lines[3 - window.start], "now readable");
+    }
+
+    #[test]
+    fn validated_reuse_reads_past_cached_eof_without_a_revision_change() {
+        check_fresh_location(Ok(CodePreview {
+            start: 1, total: 1, lines: vec!["original".into()],
+            highlight: None, binary: false, truncated: false, changes: None,
+        }));
+    }
+
+    #[test]
+    fn validated_reuse_reopens_a_cached_missing_source_without_a_revision_change() {
+        check_fresh_location(server_failure("not_found"));
     }
 
     #[test]

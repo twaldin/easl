@@ -2200,6 +2200,48 @@ fn a_note_read_of_an_opening_that_ended_never_reaches_the_editor() {
     });
 }
 
+#[test]
+fn code_validation_uses_the_current_opening_and_discards_a_late_verdict() {
+    let (_dir, path, listener) = listen();
+    within_deadline(async {
+        let mut follower = Follower::new(Link::Socket(path));
+        let (mut peer, updates, host, _answers, worker) =
+            connect(&mut follower, &listener, BoardTarget::Explicit(BOARD.into())).await;
+        peer.subscribe_host().await;
+        peer.expect_get().await;
+        peer.send(json!({"id": GET_ID, "ok": true, "result": {
+            "board": BOARD, "root": "/fixture", "revision": 1, "opening": "first", "objects": []
+        }}))
+        .await;
+        let epoch = next_scene(&updates).await.epoch;
+        let host = host.clone();
+        let legacy = host.clone();
+        let checked = smol::spawn(async move {
+            legacy.validate_code_location(epoch, "/fixture/justfile".into(), 2).await
+        });
+        let id = peer.expect_lifecycle("code.validate_location",
+            json!({"board": BOARD, "opening": "first", "path": "/fixture/justfile", "line": 2}),
+        ).await;
+        peer.ack(id).await;
+        assert_eq!(checked.await.unwrap(), "/fixture/justfile");
+        let held = smol::spawn(async move {
+            host.validate_code_location(epoch, "justfile".into(), 2).await
+        });
+        let id = peer
+            .expect_lifecycle(
+                "code.validate_location",
+                json!({"board": BOARD, "opening": "first", "path": "justfile", "line": 2}),
+            )
+            .await;
+        peer.event("board.closed", BOARD).await;
+        assert!(matches!(updates.recv().await.unwrap(), BoardUpdate::Closed));
+        peer.send(json!({"id": id, "ok": true, "result": {"path": "/fixture/justfile"}})).await;
+        assert!(matches!(held.await, Err(TransportError::Unsent)));
+        drop(updates);
+        worker.await;
+    });
+}
+
 /// A host with no open board: the link follows none, and reads nothing for any board's events,
 /// until the switcher picks one. A refused listing, the switcher's or the one as the link starts,
 /// says so and leaves the link up.
@@ -3247,8 +3289,9 @@ with socket.socket(socket.AF_UNIX) as stream:
         updates: &Receiver<BoardUpdate>,
         epoch: u64,
         step: u64,
-        path: &str,
+        (path, line): (&str, usize),
         reference: Option<easl_desktop::CodeRef>,
+        require_location: bool,
     ) -> Result<easl_desktop::EditOutcome, TransportError> {
         use easl_desktop::{Edit, EditAction, Frame};
         host.edit(Edit {
@@ -3258,8 +3301,9 @@ with socket.socket(socket.AF_UNIX) as stream:
             action: EditAction::CreateCode {
                 frame: Frame { x: 0., y: 0., w: 400., h: 250. },
                 path: path.into(),
-                line: 1,
+                line,
                 reference,
+                require_location,
             },
         }).unwrap();
         loop {
@@ -3310,7 +3354,9 @@ with socket.socket(socket.AF_UNIX) as stream:
                 ("escape.go", "refused"), ("alias.go", "refused"), ("fifo.go", "refused"),
                 ("large.go", "unreadable"),
             ].into_iter().enumerate() {
-                let result = create_ranged_code(&host, &updates, scene.epoch, i as u64 + 1, path, None).await;
+                let result = create_ranged_code(
+                    &host, &updates, scene.epoch, i as u64 + 1, (path, 1), None, false,
+                ).await;
                 assert!(matches!(&result, Err(TransportError::Server { code, .. }) if code == expected),
                     "{path}: {result:?}");
                 let events = opened.read(&mut [0u8; 256]);
@@ -3352,13 +3398,67 @@ with socket.socket(socket.AF_UNIX) as stream:
                 ("a.go", Some(CodeRef { name: "review".into(), sha: None }), "review copy"),
                 ("a.go", Some(CodeRef { name: "objects".into(), sha: None }), "object copy"),
             ].into_iter().enumerate() {
-                let result = create_ranged_code(&host, &updates, scene.epoch, i as u64 + 1, path, reference).await;
+                let result = create_ranged_code(
+                    &host, &updates, scene.epoch, i as u64 + 1, (path, 1), reference, false,
+                ).await;
                 let EditOutcome::Created(id) = result.unwrap() else { panic!("expected a code tile") };
                 let view = daemon.rpc("code.preview", json!({
                     "board": board, "opening": scene.opening, "id": id,
                 })).await;
                 assert_eq!(view["lines"], json!([expected]), "{path}");
             }
+            drop(updates);
+            worker.await;
+        });
+    }
+
+    #[test]
+    fn strict_create_rechecks_a_location_after_validation() {
+        use easl_desktop::EditOutcome;
+        let daemon = Daemon::start();
+        let root = daemon.dir.0.join("board");
+        let source = root.join("justfile");
+        fs::create_dir(&root).unwrap();
+        fs::write(&source, "first\nsecond\n").unwrap();
+        within_deadline(async {
+            let board = daemon.rpc("board.open", json!({"root": root})).await;
+            let board = board["board"].as_str().unwrap();
+            let mut follower = Follower::new(Link::Socket(daemon.socket.clone()));
+            let (updates, host, _, worker) = follower.connect(BoardTarget::Explicit(board.into()));
+            let worker = smol::spawn(worker);
+            let epoch = next_scene(&updates).await.epoch;
+            for (path, line, expected) in [
+                ("missing", 1, "not_found"),
+                ("justfile", 3, "invalid_params"),
+            ] {
+                let result = host.validate_code_location(epoch, path.into(), line).await;
+                assert!(matches!(&result, Err(TransportError::Server { code, .. }) if code == expected),
+                    "{path}:{line}: {result:?}");
+            }
+
+            let path = host.validate_code_location(epoch, "justfile".into(), 2).await.unwrap();
+            assert_eq!(path, source.canonicalize().unwrap().to_str().unwrap());
+            assert_eq!(host.validate_code_location(epoch, "./justfile".into(), 2).await.unwrap(), path);
+            let exact = create_ranged_code(
+                &host, &updates, epoch, 1, ("justfile", 2), None, true,
+            ).await;
+            let EditOutcome::Created(id) = exact.unwrap() else { panic!("expected a code tile") };
+            let view = daemon.rpc("code.preview", json!({"board": board, "id": id})).await;
+            assert_eq!(view["highlightStart"], 2);
+
+            fs::remove_file(&source).unwrap();
+            let refused = create_ranged_code(
+                &host, &updates, epoch, 2, ("justfile", 2), None, true,
+            ).await;
+            assert!(matches!(&refused, Err(TransportError::Server { code, .. }) if code == "not_found"),
+                "{refused:?}");
+            let after = daemon.rpc("board.get", json!({"board": board})).await;
+            assert_eq!(after["objects"].as_array().unwrap().len(), 1, "{after}");
+
+            let ordinary = create_ranged_code(
+                &host, &updates, epoch, 3, ("justfile", 2), None, false,
+            ).await;
+            assert!(matches!(&ordinary, Ok(EditOutcome::Created(_))), "{ordinary:?}");
             drop(updates);
             worker.await;
         });

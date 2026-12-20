@@ -15151,9 +15151,9 @@ def browser_response(window, detail, label, crop, dispatch, check):
 
 def browser_typing_shortcuts(window, typing):
     before = len(typing())
-    chords = ("ctrl+t", "ctrl+w", "ctrl+n", "ctrl+p", "ctrl+f", "ctrl+z", "ctrl+y")
+    chords = ("ctrl+t", "ctrl+w", "ctrl+n", "ctrl+f", "ctrl+z", "ctrl+y")
     # Page undo and redo are Command+Z and Command+Shift+Z even on Linux.
-    keys = [(key, 1 << 18) for key in "twnpf"] + [("z", 1 << 20), ("z", (1 << 20) | (1 << 17))]
+    keys = [(key, 1 << 18) for key in "twnf"] + [("z", 1 << 20), ("z", (1 << 20) | (1 << 17))]
     expected = [(key, mods, action) for key, mods in keys for action in ("down", "up")]
     window.xdo("key", *chords)
 
@@ -15793,6 +15793,305 @@ def prove_walkthrough(box, viewer, easld, receipt, save):
         save()
 
 
+def prove_go_to(box, viewer, easld, receipt, save, *, zmx):
+    detail = receipt["go_to"]
+    bin_dir = box.home / ".local" / "bin"
+    bin_dir.mkdir(parents=True)
+    (bin_dir / "zmx").symlink_to(zmx)
+    source = box.cwd / "numbered.py"
+    source.write_text("".join(f"row_{n} = {n}\n" for n in range(1, 31)), encoding="utf-8")
+    line = 19
+    location = f"{source.name}:{line}"
+    delayed_source = box.cwd / "delayed.txt"
+    delayed_source.write_text("delayed:\n", encoding="utf-8")
+    reuse_source = box.cwd / "justfile"
+    reuse_source.write_text("default:\n", encoding="utf-8")
+    input_log = box.scratch / "pty-input"
+    input_log.touch()
+    typed_lines = []
+
+    with owned_terminal_board(box, easld, detail, save, zmx=zmx) as host, ExitStack() as stack:
+        _, endpoint, board, namespace, _ = host
+        # Record empty lines too, so a Return leaking from the picker is visible in the real PTY.
+        with (box.home / "terminal.rc").open("a", encoding="utf-8") as rc:
+            rc.write('printf "%s\\n" "$PS1"\n'
+                     f'while IFS= read -r line; do printf "%s\\n" "$line" >> {shlex.quote(str(input_log))}; done\n'
+                     'exit\n')
+        display, env = software_display(box, stack, options=("r", "-ardelay", "300", "-arinterval", "50"))
+        env = dict(env, PATH=f"{bin_dir}{os.pathsep}{env['PATH']}", ZMX_DIR=str(namespace))
+        wire = LiveWire(box.home / "viewer.sock", endpoint).start(box, stack)
+        proc, log = stack.enter_context(box.child("go-to-viewer", viewer, "--socket", wire.path,
+                                                  "--board", board, "--no-recent", env=env))
+        window = Window(box, display, proc)
+
+        def objects():
+            return rpc(endpoint, "board.get", board=board)["objects"]
+
+        def code_ids():
+            return {obj["id"] for obj in objects() if obj["type"] == "code"}
+
+        def exchange(start, method, reply_kind="reply"):
+            records = wire.records()[start:]
+            requests = [msg for _, kind, msg in records if kind == "request" and msg["method"] == method]
+            require(len(requests) == 1, f"expected one {method} request, got {len(requests)}")
+            request, = requests
+            replies = [msg for _, kind, msg in records if kind == reply_kind and msg["id"] == request["id"]]
+            require(len(replies) == 1, f"expected one {reply_kind} for {method}, got {len(replies)}")
+            return request["params"], replies[0]
+
+        def only_tile(kind):
+            tiles = [obj for obj in objects() if obj["type"] == kind]
+            require(len(tiles) == 1, f"expected one host {kind} tile, got {len(tiles)}")
+            return tiles[0]
+
+        def press(key):
+            window.xdo("key", key)
+
+        def type_text(text):
+            window.xdo("type", "--clearmodifiers", text)
+
+        def click(x, y):
+            window.xdo("mousemove", "--window", window.id, round(x), round(y), "click", 1)
+
+        def shot(label, check):
+            return frame(window, receipt, f"go-to-{label}", check, time.monotonic())
+
+        def picker(label, rows, *, typed=None, changed_from=()):
+            def check(image):
+                state = switcher_state(window, image)
+                require(state is not None and len(state["rows"]) == rows
+                        and state["focused"] == (0 if rows else None),
+                        f"expected {rows} choices with the first focused, got {state}")
+                if typed is not None:
+                    state["typed_ink"] = typed_ink(image, state)
+                    require((state["typed_ink"] > 0) == typed, "unexpected query text")
+                if changed_from:
+                    left, _, right, _ = state["panel"]
+                    top, bottom = state["rows"][0]
+                    subtitle = (left + 14, (top + bottom) // 2, right - 14, bottom - 3)
+                    require(all(not identical(image.crop(subtitle), prior.crop(subtitle)) for prior in changed_from),
+                            "the source row's status did not change")
+                return state
+            return shot(label, check)
+
+        def landed(label, w, h, *, original=None, typing=False):
+            def check(image):
+                require(not scrimmed(window, image), "a dialog still covers the board")
+                dock_top = walkthrough_dock_top(image, window.canvas_height)
+                rect = original or ((window.width - w) / 2, (dock_top - h) / 2, w, h)
+                return walkthrough_stop_pixels(image, rect, dock_top, "ring" if typing else "selected")
+            return shot(label, check)
+
+        def pty_took(text):
+            type_text(text)
+            press("Return")
+            typed_lines.append(text)
+
+            def check():
+                actual = input_log.read_text().splitlines()
+                require(actual == typed_lines, f"PTY got {actual!r}, expected {typed_lines!r}")
+            until(f"PTY got only {text!r} after the previous markers", proc, check)
+            detail["pty_input"] = typed_lines.copy()
+
+        def held_letter_handoff(marker, *, commit):
+            press("ctrl+p")
+            picker(f"{marker}-opened", 2, typed=False)
+            press("g")
+            picker(f"{marker}-single-letter", 2, typed=True)
+            press("BackSpace")
+            window.xdo("keydown", "g")
+            try:
+                label = f"{marker}-repeating"
+                picker(label, 1, typed=True)
+                if commit:
+                    top, bottom = receipt["frames"][f"go-to-{label}"]["rows"][0]
+                    click(window.width / 2, (top + bottom) / 2)
+                else:
+                    click(925, 110)
+                landed(f"{marker}-while-held", w, h, original=None if commit else terminal_rect, typing=True)
+                time.sleep(SETTLE_S)
+            finally:
+                window.xdo("keyup", "g")
+            pty_took(f"g-{marker}")
+
+        def code_choice(label, query):
+            press("ctrl+p")
+            type_text(query)
+            return picker(label, 1)
+
+        def refused_code(label, query, error, origin):
+            before_ids = code_ids()
+            candidate = code_choice(f"{label}-candidate", query)
+            start = len(wire.records())
+            wire.gate_next_reply("code.validate_location")
+            press("Return")
+            _, reply = until(query, proc, lambda: exchange(start, "code.validate_location", "held"))
+            require(reply.get("ok") is False and reply["error"]["code"] == error,
+                    f"{query}: unexpected preflight reply: {reply}")
+            pending = picker(f"{label}-pending", 1, changed_from=(candidate,))
+            wire.release()
+            picker(f"{label}-unavailable", 1, changed_from=(candidate, pending))
+            press("Escape")
+            landed(f"{label}-kept-origin", w, h, original=origin)
+            require(code_ids() == before_ids and not any(
+                kind == "request" and msg["method"] == "object.create" for _, kind, msg in wire.records()[start:]
+            ), f"{query}: rejected preflight still created a tile")
+            return error
+
+        until("empty Go to board", proc, lambda: require("board.get loaded " in log.read_text(), "not loaded"))
+        shot("empty-board", lambda image: footer(window, image))
+        press("ctrl+t")
+        terminal = until("created terminal", proc, lambda: only_tile("terminal"))
+        x, y, w, h = terminal_rect = tuple(terminal["frame"][key] for key in "xywh")
+        # "g" matches both titles, but only the terminal can match the repeating query.
+        rpc(endpoint, "object.update", board=board, id=terminal["id"], props=dict(title="Terminal " + "g" * 96))
+        crop = tuple(map(round, (x + 2, y + TILE_HEADER, x + w - 2, y + h - 2)))
+        shot("ready-terminal", lambda image: dict(prompt_pixels=terminal_glyphs(
+            image, crop, TERMINAL_PROMPT).histogram()[255]))
+        click(x + w / 2, y + h / 2)
+        # The note starts offscreen, but the terminal stays visible when the note is centered.
+        rpc(endpoint, "object.create", board=board, type="note", overlap="allow",
+            frame=dict(x=980, y=180, w=280, h=140), props=dict(title="Landing note"))
+
+        press("ctrl+p")
+        picker("escape-restored-opened", 2)
+        type_text("landing")
+        picker("escape-restored-filtered", 1)
+        press("Escape")
+        pty_took("escape-restored")
+        held_letter_handoff("held-letter-click-away", commit=False)
+
+        press("ctrl+p")
+        picker("open-from-terminal", 2)
+        type_text("unmatched")
+        picker("unmatched-query", 0)
+        press("ctrl+p")
+        type_text("landing")
+        picker("find-landing", 1)
+        press("Return")
+        landed("centered-note", 280, 140)
+        press("ctrl+bracketleft")
+        landed("back-to-terminal-without-typing", w, h, original=terminal_rect)
+        press("slash")
+        picker("slash-opens-find-after-back", 2)
+        type_text(location)
+        picker("slash-find-does-not-offer-a-file", 0)
+        press("Escape")
+        press("ctrl+bracketright")
+        landed("forward-to-note", 280, 140)
+        held_letter_handoff("held-letter-click-commit", commit=True)
+        press("ctrl+Escape")
+        press("ctrl+bracketleft")
+        landed("back-from-click-commit-to-note", 280, 140)
+
+        click(166, window.height - 10)
+        rows = until("View menu", proc, lambda: view_menu_rows(window, window.capture()))
+        require(rows, "View menu has no commands")
+        click(185, rows[0])  # View's first command is Go to.
+        picker("menu-opens-go-to", 2)
+        type_text("terminal")
+        picker("find-ready-terminal", 1)
+        window.xdo("keydown", "Return", "sleep", HOLD_S, "keyup", "Return")
+        pty_took("held-return-did-not-type")
+
+        code_choice("single-code-destination", location)
+        press("Return")
+        code = until("created Code destination", proc, lambda: only_tile("code"))
+        props = code["props"]
+        require(box.cwd / props["path"] == source and props["range"] == dict(start=line, end=line),
+                f"wrong host Code location: {props}")
+        preview = rpc(endpoint, "code.preview", board=board, id=code["id"])
+        require((preview["highlightStart"], preview["highlightEnd"]) == (line, line)
+                and preview["lines"][line - preview["startLine"]] == f"row_{line} = {line}",
+                f"host Code preview did not land at {location}")
+        detail["code"] = dict(path=source.name, line=line)
+        code_w, code_h = (code["frame"][key] for key in "wh")
+        landed("new-code-selected", code_w, code_h)
+        press("ctrl+bracketleft")
+        landed("back-from-new-code-to-terminal", w, h)
+        press("ctrl+bracketright")
+        landed("forward-to-new-code", code_w, code_h)
+
+        press("ctrl+p")
+        type_text("landing")
+        picker("find-note-before-delayed-code", 1)
+        press("Return")
+        landed("note-before-delayed-code", 280, 140)
+        delayed_location = f"{delayed_source.name}:1"
+        candidate = code_choice("delayed-code-destination", delayed_location)
+        start = len(wire.records())
+        wire.gate_next_reply("object.create")
+        press("Return")
+        request, reply = until("strict Code create reply", proc, lambda: exchange(start, "object.create", "held"))
+        require(request.get("requireLocation") is True and request["type"] == "code" and request["board"] == board
+                and reply.get("ok") is True, f"gate did not catch a successful strict Code create: {reply}")
+        picker("delayed-code-opening", 1, changed_from=(candidate,))
+        delayed_code = reply["result"]["object"]
+        require(box.cwd / delayed_code["props"]["path"] == delayed_source
+                and delayed_code["props"]["range"] == dict(start=1, end=1), "created the wrong delayed Code destination")
+        press("Escape")
+        press("ctrl+p")
+        type_text("terminal")
+        picker("find-terminal-while-code-reply-held", 1)
+        press("Return")
+        terminal_landing = "newer-terminal-before-late-reply"
+        landed(terminal_landing, w, h, typing=True)
+        pty_took("typing-before-late-reply")
+
+        refresh_start = len(wire.records())
+        wire.release()
+        _, refresh = until("board refresh after delayed Code creation", proc,
+                           lambda: exchange(refresh_start, "board.get"))
+        require(any(obj["id"] == delayed_code["id"] for obj in refresh["result"]["objects"]),
+                "viewer did not receive the created tile")
+        # The later host move must paint after the edit verdict, not on a frame from before the reply.
+        shift = (-16, 0)
+        rpc(endpoint, "object.update", board=board, id=terminal["id"],
+            frame=dict(zip("xywh", translated(terminal_rect, shift))))
+        moved_terminal_rect = translated(receipt["frames"][f"go-to-{terminal_landing}"]["stop_rect"], shift)
+        landed("newer-terminal-after-late-reply", w, h, original=moved_terminal_rect, typing=True)
+        pty_took("typing-after-late-reply")
+        press("ctrl+Escape")
+        detail["late_code"] = delayed_location
+
+        saved = rpc(endpoint, "object.create", board=board, type="code", overlap="allow",
+                    frame=dict(x=2200, y=800, w=440, h=280), props=dict(path="./justfile"))["object"]
+        require(saved["props"]["path"] == "./justfile", "ordinary Code create did not preserve its spelling")
+        revision = rpc(endpoint, "board.get", board=board)["revision"]
+        until("viewer loaded the ordinary Code tile", proc, lambda: require(
+            f"board.get loaded board={board} revision={revision} " in log.read_text(), "not yet"))
+        (box.cwd / "alias").symlink_to(reuse_source)
+        detail["refused_code"] = {
+            query: refused_code(label, query, error, moved_terminal_rect)
+            for label, query, error in (("missing-code", "makefile:1", "not_found"),
+                                        ("out-of-range-code", "justfile:2", "invalid_params"),
+                                        ("refused-code-alias", "alias:1", "refused"))
+        }
+        existing = code_ids()
+        reuse_w, reuse_h = (saved["frame"][key] for key in "wh")
+        reused = ((window.width - reuse_w) / 2, (window.canvas_height - reuse_h) / 2, reuse_w, reuse_h)
+        detail["reused_code"] = {}
+        for label, query in (("plain", "justfile:1"), ("dotted", "./justfile:1")):
+            code_choice(f"reuse-code-{label}-destination", query)
+            start = len(wire.records())
+            press("Return")
+            _, reply = until(f"valid Code reuse preflight for {query}", proc,
+                             lambda: exchange(start, "code.validate_location"))
+            require(reply.get("ok") is True and reply["result"]["path"] == str(reuse_source),
+                    f"reuse preflight did not normalize {query}: {reply}")
+            landed(f"reused-code-{label}-selected", reuse_w, reuse_h, original=reused)
+            require(code_ids() == existing and rpc(endpoint, "board.get", board=board)["revision"] == revision
+                    and not any(kind == "request" and msg["method"] == "object.create"
+                                for _, kind, msg in wire.records()[start:]),
+                    f"{query}: reusing {saved['id']} wrote to the board")
+            detail["reused_code"][query] = saved["id"]
+            if label == "plain":
+                press("ctrl+bracketleft")
+                landed("back-from-ordinary-code-to-terminal", w, h, original=moved_terminal_rect)
+        window.quit()
+        save()
+
+
 def run_capture_set(args):
     box = None
     try:
@@ -15890,6 +16189,8 @@ def run():
                        help="find and jump to objects, and inspect them read-only, on a board and a 600-object one")
     modes.add_argument("--walkthrough", action="store_true",
                        help="prove authored board steps, geometric navigation, history and typing on private X11")
+    modes.add_argument("--go-to", action="store_true",
+                       help="prove Go to, jump history, terminal typing and host Code jumps on private X11")
     modes.add_argument("--edit", action="store_true",
                        help="move and resize canvas objects, and undo and redo, over a socket and over --ssh")
     modes.add_argument("--notes", action="store_true",
@@ -15926,7 +16227,7 @@ def run():
     for flag in ("viewer", "easld", "out"):
         if not getattr(args, flag).is_absolute():
             parser.error(f"--{flag} must be an absolute path")
-    if (args.terminal or args.terminal_regressions) and not args.zmx.is_absolute():
+    if (args.terminal or args.terminal_regressions or args.go_to) and not args.zmx.is_absolute():
         parser.error("--zmx must be an absolute path")
     if args.answer_case and not args.answer:
         parser.error("--answer-case goes only with --answer")
@@ -15951,6 +16252,13 @@ def run():
     if args.walkthrough:
         record(args, prove_walkthrough, "board walkthrough navigation and typing",
                {"ok": False, "frames": {}, "walkthrough": {}}, "receipt.json")
+        return
+    if args.go_to:
+        def go_to(*proof):
+            prove_go_to(*proof, zmx=args.zmx.resolve(strict=True))
+
+        record(args, go_to, "Go to, terminal typing and host Code jumps",
+               {"ok": False, "frames": {}, "go_to": {}}, "receipt.json")
         return
     if args.edit:
         record(args, prove_edit, "canvas move, resize, undo and redo journeys",

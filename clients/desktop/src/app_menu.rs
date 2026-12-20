@@ -86,6 +86,10 @@ impl Viewer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if action == Action::GoTo {
+            self.open_go_to(window, cx);
+            return;
+        }
         if self.dialogs().into_iter().any(|open| open) {
             return;
         }
@@ -116,7 +120,7 @@ impl Viewer {
             Action::OpenBoard if browse => self.open_switcher(window, cx),
             Action::OpenRemote if browse => self.open_connect(window, cx),
             Action::Find if browse && !typing && self.in_code_find(window, cx, true) => {}
-            Action::Find | Action::FindOnBoard if browse => self.open_find(window, cx),
+            Action::Find if browse => self.open_find(window, cx),
             Action::NavigateBack => self.navigate(super::nav_history::Step::Back, window, cx),
             Action::NavigateForward => self.navigate(super::nav_history::Step::Forward, window, cx),
             Action::WritePrompt if self.drag.is_none() && !self.composer.focused() => {

@@ -28,7 +28,7 @@ import (
 // create or update, paths taken into the caller's checkout, refs resolved, note ranges
 // anchored, a duplicate changes tile reused, `size: "fit"` measured, overlaps reported, and a
 // code tile's range re-anchored; from the write on, one API write (sent) replying to request rid.
-func (r *Router) write(rid any, method string, p map[string]any, from Conn, started time.Time) (any, error) {
+func (r *Router) write(rid any, method string, p map[string]any, from Conn, work *requestWork) (any, error) {
 	var err error
 	p, err = normalizedExpiry(p, time.Now())
 	if err != nil {
@@ -54,7 +54,7 @@ func (r *Router) write(rid any, method string, p map[string]any, from Conn, star
 		b, lookup := r.writeBoard(method, params)
 		if lookup == nil {
 			was := b.Objects()[stringOf(params["id"])]
-			code = codeWrite{started: started, from: from}
+			code = codeWrite{work: work, from: from}
 			checkout := params
 			params, snapshot, handled, err = r.prepareCodeWrite(&code, b, method, params, was, was, nil, func() error {
 				current, err := r.writeBoard(method, authored)
@@ -70,9 +70,11 @@ func (r *Router) write(rid any, method string, p map[string]any, from Conn, star
 						return board.Conflict("upsert key changed while resolving code source: retry")
 					}
 				}
-				now, err := r.inCallersCheckout(method, authored, nil)
-				if err != nil || !model.Equal(now["props"], checkout["props"]) {
-					return board.Conflict("caller checkout changed while resolving code source: retry")
+				if !strictCodeCreate(method, authored) {
+					now, err := r.inCallersCheckout(method, authored, nil)
+					if err != nil || !model.Equal(now["props"], checkout["props"]) {
+						return board.Conflict("caller checkout changed while resolving code source: retry")
+					}
 				}
 				return nil
 			})
@@ -464,8 +466,22 @@ func (r *Router) create(p map[string]any, from Conn, reservedID string) (any, er
 	if err := checkProps(p); err != nil {
 		return nil, err
 	}
+	requireLocation := boolParam(p, "requireLocation")
+	if requireLocation && typ != model.Code {
+		return nil, invalid("requireLocation requires a code object")
+	}
 	if typ == model.Code {
-		if err := b.CodeSource(props).CheckRange(props, b.Root()); err != nil {
+		source := b.CodeSource(props)
+		if requireLocation {
+			span, ok := model.LineRangeFromJSON(props["range"])
+			if !ok || span.Start < 1 || span.End < span.Start {
+				return nil, invalid("requireLocation requires a valid code range")
+			}
+			_, err = source.Location(span.End)
+		} else {
+			err = source.CheckRange(props, b.Root())
+		}
+		if err != nil {
 			return nil, codePreviewFailure(err)
 		}
 	}
@@ -1264,6 +1280,10 @@ func reference(text string) (int, bool) {
 }
 
 func (r *Router) inCallersCheckout(method string, p map[string]any, pending map[int]map[string]any) (map[string]any, error) {
+	if strictCodeCreate(method, p) {
+		// The strict source worker resolves the caller's checkout along with the file.
+		return p, nil
+	}
 	props, ok := p["props"].(map[string]any)
 	caller := r.callerOf(p)
 	if !ok || caller == "" {
