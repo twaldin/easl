@@ -89,6 +89,10 @@ impl Viewer {
         if self.dialogs().into_iter().any(|open| open) {
             return;
         }
+        if let Some(heading) = action.walk_heading() {
+            self.step_walkthrough(heading, window, cx);
+            return;
+        }
         let viewport = self.viewport(window);
         let typing =
             self.terminals.typing().is_some() || self.browsers.typing(self.selection.single());

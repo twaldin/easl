@@ -527,6 +527,19 @@ impl Browsers {
         self.typing_ticket(single).is_some()
     }
 
+    pub(super) fn dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
+    pub(super) fn focus_ready(&mut self, object: &BoardObject, frame: Frame, zoom: f64) {
+        if body(frame, zoom).is_some()
+            && let Some((job, _)) = self.picture(object)
+            && self.send(job.ticket, json!({"kind":"focus", "on":true}))
+        {
+            self.typing = Some(job.ticket);
+        }
+    }
+
     pub(super) fn resume_typing(&mut self, ticket: u64, single: Option<&str>) {
         if single.is_some() && self.active(ticket).map(|job| job.id.as_str()) == single {
             self.typing = Some(ticket);

@@ -138,6 +138,22 @@ fn lifecycle_defaults_do_not_invalidate_existing_custom_chords() {
     assert_eq!(fs::read(config.path()).unwrap(), original);
 }
 
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn existing_alt_arrow_binding_stays_with_its_command() {
+    let config = Config::new();
+    let original = serde_json::to_vec(&serde_json::json!({
+        "overrides": { "moveTool": binding("right", PRIMARY_ALT) }
+    }))
+    .unwrap();
+    fs::write(config.path(), &original).unwrap();
+    let shortcuts = config.open();
+    assert_eq!(shortcuts.lookup(&stroke("right", PRIMARY_ALT)), Some(Action::Move));
+    assert_eq!(shortcuts.display(Action::StepRight), None);
+    assert_eq!(shortcuts.lookup(&stroke("left", PRIMARY_ALT)), Some(Action::StepLeft));
+    assert_eq!(fs::read(config.path()).unwrap(), original);
+}
+
 #[test]
 fn saves_layout_symbols_named_keys_and_explicit_clears_then_restores_defaults() {
     let config = Config::new();

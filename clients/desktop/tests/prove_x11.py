@@ -2470,6 +2470,23 @@ def canvas_outline(image, width, height):
     return ImageChops.difference(region, accent).convert("L").point(lambda v: 255 if v <= 4 else 0).getbbox()
 
 
+def view_menu_rows(window, image):
+    left = min(144, max(12, window.width - 287))
+    bottom = window.canvas_height - 5
+    top = bottom - 4
+    require(match(image.getpixel((left + 3, top)), "panel"), "the View menu is closed")
+    while top > 0 and match(image.getpixel((left + 3, top - 1)), "panel"):
+        top -= 1
+    bands = []
+    for y in range(top, bottom):
+        if bright_pixels(image, (left + 12, y, left + 128, y + 1)) >= 3:
+            if not bands or y - bands[-1][1] > 4:
+                bands.append([y, y])
+            else:
+                bands[-1][1] = y
+    return [round((start + end) / 2) for start, end in bands]
+
+
 # The display scales of the device-pixel replay: whole ones, and fractional ones, at which GPUI rounds each edge of a
 # rectangle and each stroke width to whole device pixels separately.
 DEVICE_SCALES = (1, 1.25, 1.5, 2)
@@ -7621,13 +7638,13 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
         act("mousemove", "--window", window.id, 50, 100, "click", "--repeat", 7, "5")
 
         def view_menu(image):
-            y = window.canvas_height - 15
-            require(match(image.getpixel((20, y)), "panel"), "the View menu did not open in the window")
-            require(bright_pixels(image, (20, y - 8, 100, y + 8)) >= 15, "Forward is not visible")
-            return {}
+            rows = view_menu_rows(window, image)
+            require(len(rows) >= 5, "Forward is not visible above the four Step commands")
+            return dict(forward_row=rows[-5])
 
         shot("find-05f-scroll-short-menu-to-forward", view_menu)
-        act("mousemove", "--window", window.id, 50, window.canvas_height - 15, "click", 1)
+        forward = receipt["frames"]["find-05f-scroll-short-menu-to-forward"]["forward_row"]
+        act("mousemove", "--window", window.id, 50, forward, "click", 1)
         act("windowsize", "--sync", window.id, width, height)
         window.width, window.height, window.canvas_height = width, height, canvas_height
         board_view("find-05g-view-menu-forward-selects-the-far-note", selected=(300, 200))
@@ -15533,6 +15550,193 @@ def prove_browser_tiles(box, viewer, easld, receipt, save):
             rpc(endpoint, "board.close", board=board)
 
 
+def prove_walkthrough(box, viewer, easld, receipt, save):
+    entry, last, below, diagonal, across = "entry", "last", "below", "diagonal", "across"
+    rects = {
+        entry: (0, 0, 480, 260),
+        last: (-790, 20, 164, 128),
+        below: (140, 440, 160, 100),
+        diagonal: (484, 278, 72, 144),
+        across: (720, 385, 360, 145),
+        "other_entry": (920, -60, 90, 76),
+        "other_last": (1012, 90, 68, 76),
+    }
+
+    def tile_id(tile):
+        return "obj_Walk" + tile.replace("_", "")
+
+    cards = [card(tile_id(entry), "browser", rects[entry], 1, 1, title="Walkthrough entry",
+                  url="https://example.test/walkthrough", drawingMachine=BROWSER_DRAWER)]
+    cards += [card(tile_id(tile), "note", rect, 2, 1, title=tile.replace("_", " ").title())
+              for tile, rect in rects.items() if tile != entry]
+    cards += [
+        card("obj_walk_authored", "arrow", (-626, 84, 626, 46), 3, 1,
+             **{"from": dict(object=tile_id(entry)), "to": dict(object=tile_id(last))},
+             relation="next_step", label="Continue across the board"),
+        card("obj_walk_caption", "arrow", (-708, 148, 928, 292), 4, 1,
+             **{"from": dict(object=tile_id(last)), "to": dict(object=tile_id(below))}, label="next_step"),
+        card("obj_walk_other", "arrow", (1010, -22, 2, 150), 5, 1,
+             **{"from": dict(object=tile_id("other_entry")), "to": dict(object=tile_id("other_last"))},
+             relation="next_step"),
+    ]
+    board = seed(box.home, box.cwd, cards)
+    box.identities[board] = "<walkthrough-board>"
+    endpoint = box.scratch / "walkthrough.sock"
+    with ExitStack() as stack:
+        stack.enter_context(box.daemon("walkthrough-easld", easld, endpoint))
+        require(rpc(endpoint, "board.open", root=str(box.cwd))["board"] == board, "wrong walkthrough board")
+        seen, _ = stack.enter_context(browser_drawer(endpoint, board, (tile_id(entry),)))
+        display, env = software_display(box, stack)
+        proc, log = stack.enter_context(box.child("walkthrough-viewer", viewer, "--socket", endpoint,
+                                                  "--board", board, "--no-recent", env=env))
+        window = Window(box, display, proc)
+        move = ("mousemove", "--window", window.id)
+        canvas = (0, 0, window.width, window.canvas_height)
+        hint = (286, window.height - 20, 660, window.height)
+        started = time.monotonic()
+
+        def act(*args):
+            nonlocal started
+            started = time.monotonic()
+            window.xdo(*args)
+
+        def press(*keys):
+            act("key", "--delay", 20, *keys)
+
+        def centered(tile):
+            _, _, w, h = rects[tile]
+            return (window.width - w) / 2, (window.canvas_height - h) / 2, w, h
+
+        def selection(image, rect):
+            ring = canvas_outline(image, window.width, window.canvas_height)
+            x, y, w, h = rect
+            require(ring and all(abs(a - b) <= 3 for a, b in zip(ring, (x, y, x + w, y + h))),
+                    f"selection ring {ring} does not match {rect}")
+            return dict(ring=ring)
+
+        def look(label, rect, *, ready=False, notice_after=None, selected=True, typing=False):
+            def check(image):
+                require(not scrimmed(window, image), "a dialog covers the board")
+                focused = False
+                if typing is not False:
+                    x, y, w, h = map(round, rect)
+                    points = ((x + 1, y + h // 2), (x + w - 2, y + h // 2), (x + w // 2, y + 1))
+                    focused = all(match(image.getpixel(p), "ring") for p in points)
+                    require(typing is not True or focused, f"typing ring does not match {rect}")
+                if focused:
+                    observations = dict(typing_ring=rect)
+                elif selected:
+                    observations = selection(image, rect)
+                else:
+                    ring = canvas_outline(image, window.width, window.canvas_height)
+                    require(ring is None, f"expected no selection, got {ring}")
+                    observations = {}
+                if ready:
+                    observations.update(browser_tile_pixels(image, tuple(map(round, rect)), 1))
+                if notice_after:
+                    require(not identical(image.crop(hint), notice_after.crop(hint)), "no sequence endpoint notice")
+                return observations
+
+            return frame(window, receipt, f"walkthrough-{label}", check, started)
+
+        def page_keys():
+            return {event.get("text") or event.get("chars") or event.get("plain")
+                    for params, _ in seen("surface.input") for event in params["events"]
+                    if event["kind"] == "text" or event["kind"] == "key" and event["action"] == "down"}
+
+        def page_took(keys):
+            until("browser typing", proc, lambda: require(page_keys() == keys, f"browser got {page_keys()}, want {keys}"))
+
+        def history_kept_canvas_keys(label, rect):
+            press("slash")
+            until(label, proc, lambda: require(scrimmed(window, window.capture()), "the canvas did not open Find"))
+            press("Escape")
+            look(label, rect, ready=True)
+            require(page_keys() == {"y", "u"}, f"history sent typing to the browser: {page_keys()}")
+
+        def menu_items(image):
+            rows = view_menu_rows(window, image)
+            require(len(rows) >= 6, f"View is missing its history and Step rows: {rows}")
+            return dict(step_rows=dict(zip(("Left", "Right", "Up", "Down"), rows[-4:])))
+
+        until("walkthrough board load", proc,
+              lambda: require("board.get loaded " in log.read_text(), "the board is still loading"))
+        layout = PerfBoard(rpc(endpoint, "board.get", board=board)["objects"])
+        overview = layout.fit(window)
+        zoom, x, y = overview
+        tile_x, tile_y, tile_w, tile_h = rects[entry]
+        probe = (round(x + (tile_x + tile_w / 2) * zoom), round(y + (tile_y + tile_h / 2) * zoom))
+        until("painted walkthrough board", proc, lambda: require(
+            match(window.capture().getpixel(probe), "body"), "the entry card has not painted"))
+        press("4")
+        _, dx, dy = layout.after(window, overview, "4")
+        initial = translated(rects[entry], (dx, dy))
+        look("before-drag", initial, ready=True, selected=False)
+        act(*move, 900, 310, "keydown", "space", "mousedown", 1, "key", "ctrl+alt+Right",
+            *move, 755, 310)
+        initial = translated(initial, (-145, 0))
+        look("drag-blocks-step", initial, ready=True, selected=False)
+        act("mouseup", 1, "keyup", "space")
+
+        press("ctrl+alt+Right", "y")
+        first = look("starts-at-entry", initial, ready=True, typing=True)
+        page_took({"y"})
+        press("ctrl+alt+Left", "u")
+        first = look("stays-at-first-step", initial, notice_after=first, typing=True)
+        page_took({"y", "u"})
+
+        before_jump = first.crop(canvas)
+
+        with terminal_damage(window, crop=canvas) as (damage, capture):
+            damage()
+            act("key", "--delay", 0, "ctrl+alt+Right")
+
+            def changed():
+                require(damage(), "step did not paint")
+                image = capture()
+                require(not identical(image, before_jump), "the camera has not moved")
+                return image
+
+            first_jump = until("first changed frame after the offscreen step", proc, changed, interval=.002)
+            receipt["walkthrough"]["first_offscreen_frame"] = selection(first_jump, centered(last))
+        end = look("authored-arrow-goes-left", centered(last))
+        press("ctrl+alt+Right")
+        look("last-step-ignores-caption", centered(last), notice_after=end)
+        press("ctrl+alt+Left")
+        look("reverse-authored-arrow", centered(entry), typing=None)
+
+        press("ctrl+bracketleft")
+        look("back-to-last-step", centered(last))
+        press("ctrl+bracketleft")
+        look("back-restores-entry-camera", initial, ready=True)
+        history_kept_canvas_keys("back-restores-selection-without-typing", initial)
+        press("ctrl+bracketright")
+        look("forward-to-last-step", centered(last))
+        press("ctrl+bracketright")
+        look("forward-restores-centered-entry", centered(entry), ready=True)
+        history_kept_canvas_keys("forward-restores-selection-without-typing", centered(entry))
+        receipt["walkthrough"]["browser_keys"] = sorted(page_keys())
+
+        moves = (("Down", below), ("Right", across), ("Left", below), ("Up", entry))
+        for direction, tile in moves:
+            press(f"ctrl+alt+{direction}")
+            look(f"key-{direction.lower()}-{tile}", centered(tile), typing=None if tile == entry else False)
+        for index, (direction, tile) in enumerate(moves):
+            act(*move, 166, window.height - 10, "click", 1)
+            if index == 0:
+                name = "walkthrough-view-menu"
+                frame(window, receipt, name, menu_items, started)
+                menu = receipt["frames"][name]
+            else:
+                menu = until("View menu Step commands", proc, lambda: menu_items(window.capture()))
+            act(*move, 185, menu["step_rows"][direction], "click", 1)
+            look(f"menu-{direction.lower()}-{tile}", centered(tile), typing=None if tile == entry else False)
+
+        act(*move, 925, 220, "click", 1)
+        window.quit()
+        save()
+
+
 def run_capture_set(args):
     box = None
     try:
@@ -15628,6 +15832,8 @@ def run():
                        help="start without --board on an empty host, then switch its open boards from the switcher")
     modes.add_argument("--find-inspect", action="store_true",
                        help="find and jump to objects, and inspect them read-only, on a board and a 600-object one")
+    modes.add_argument("--walkthrough", action="store_true",
+                       help="prove authored board steps, geometric navigation, history and typing on private X11")
     modes.add_argument("--edit", action="store_true",
                        help="move and resize canvas objects, and undo and redo, over a socket and over --ssh")
     modes.add_argument("--notes", action="store_true",
@@ -15685,6 +15891,10 @@ def run():
     if args.connect:
         record(args, prove_connect, "host launcher, switching and recents journey",
                {"ok": False, "frames": {}}, "receipt.json")
+        return
+    if args.walkthrough:
+        record(args, prove_walkthrough, "board walkthrough navigation and typing",
+               {"ok": False, "frames": {}, "walkthrough": {}}, "receipt.json")
         return
     if args.edit:
         record(args, prove_edit, "canvas move, resize, undo and redo journeys",

@@ -274,6 +274,11 @@ impl BoardObject {
         self.arrow.as_deref()
     }
 
+    #[cfg(feature = "viewer")]
+    pub fn followed_terminal(&self) -> Option<&str> {
+        self.rows.as_ref()?.follow_of.as_deref()
+    }
+
     /// A shape's kind, fill, and text.
     pub fn shape(&self) -> Option<&Shape> {
         self.shape.as_deref()
@@ -1494,7 +1499,14 @@ impl Props<'_> {
         };
         // As on the host, the label is the caption, and an empty one shows none. Without a label,
         // the relation is. The arrow shows the caption's first line that says something.
-        let caption = text(self.label).or_else(|| text(self.relation));
+        let relation = self.relation.and_then(|raw| {
+            serde_json::from_str::<&str>(raw.get())
+                .map(std::borrow::Cow::Borrowed)
+                .ok()
+                .or_else(|| text(self.relation).map(std::borrow::Cow::Owned))
+        });
+        let next_step = relation.as_deref() == Some("next_step");
+        let caption = text(self.label).or_else(|| relation.map(std::borrow::Cow::into_owned));
         let shown = caption.as_deref().and_then(|caption| {
             text_lines(caption, false, 1, BODY_COLUMNS)
                 .into_iter()
@@ -1505,6 +1517,7 @@ impl Props<'_> {
             from: end(self.from),
             to: end(self.to),
             route: style,
+            next_step,
             caption: shown,
             path: Box::default(),
         };
@@ -1583,7 +1596,8 @@ impl Props<'_> {
         let caption = text(self.caption).is_some_and(|caption| !caption.is_empty());
         // A tile that follows another shows its history in a bar when it has any. `board.get` has
         // the host's count of it, such as `(3 locations, use object.get)`, in place of the list.
-        let history = text(self.follow_of).is_some()
+        let follow_of = text(self.follow_of);
+        let history = follow_of.is_some()
             && (parse::<Vec<IgnoredAny>>(self.history).is_some_and(|items| !items.is_empty())
                 || text(self.history).is_some_and(|count| !count.starts_with("(0 ")));
         let range = parse::<Span>(self.range).and_then(|span| {
@@ -1599,6 +1613,8 @@ impl Props<'_> {
                 + if caption { CodeRows::CAPTION } else { 0. }
                 + if history { CodeRows::HISTORY } else { 0. },
             range,
+            #[cfg(feature = "viewer")]
+            follow_of,
         }
     }
 }
@@ -1626,6 +1642,8 @@ struct CodeRows {
     top: f64,
     /// The row the tile's range starts at, and how many rows the range takes.
     range: Option<[f64; 2]>,
+    #[cfg(feature = "viewer")]
+    follow_of: Option<String>,
 }
 
 impl CodeRows {
@@ -1720,10 +1738,23 @@ pub struct Arrow {
     to: Option<End>,
     route: RouteStyle,
     caption: Option<Box<str>>,
+    next_step: bool,
     path: Box<[[f64; 2]]>,
 }
 
 impl Arrow {
+    #[cfg(feature = "viewer")]
+    pub fn step_ends(&self) -> Option<(&str, &str)> {
+        match (&self.from, &self.to) {
+            (Some(End::Object { id: from, .. }), Some(End::Object { id: to, .. }))
+                if self.next_step && from != to =>
+            {
+                Some((from, to))
+            }
+            _ => None,
+        }
+    }
+
     /// A straight draft's endpoints, with the same outline attachment as a new host arrow.
     pub fn draft_path(points: [[f64; 2]; 2], objects: [Option<&BoardObject>; 2]) -> [[f64; 2]; 2] {
         let [from, to] = std::array::from_fn(|i| {

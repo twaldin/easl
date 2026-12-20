@@ -291,6 +291,16 @@ impl Terminals {
         self.typing.as_ref().map(|(id, _)| id.as_str())
     }
 
+    pub(super) fn pointer_active(&self) -> bool {
+        self.pointer.is_some()
+    }
+
+    pub(super) fn focus_ready(&mut self, id: &str, zoom: f64) {
+        if zoom >= MIN_ZOOM && self.attached.get(id).is_some_and(|entry| entry.picture.is_some()) {
+            self.focus(id.to_owned());
+        }
+    }
+
     pub(super) fn focus(&mut self, id: String) {
         if self.typing() != Some(&id) {
             self.blur();

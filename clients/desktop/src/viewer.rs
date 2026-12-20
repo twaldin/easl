@@ -55,6 +55,8 @@ mod inspector;
 mod lifecycle;
 #[path = "nav_history.rs"]
 mod nav_history;
+#[path = "walkthrough.rs"]
+mod walkthrough;
 #[path = "note_editor.rs"]
 mod note_editor;
 #[path = "note_markdown.rs"]
@@ -174,6 +176,7 @@ pub(crate) struct Viewer {
     camera: Camera,
     board_tabs: board_tabs::BoardTabs,
     navigation: nav_history::History,
+    walk: walkthrough::Walk,
     link_notice: Option<(String, &'static str)>,
     selection: Selection,
     drawer: bool,
@@ -333,6 +336,7 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
             camera: Camera::default(),
             board_tabs: board_tabs::BoardTabs::new(!launch.no_recent && !matches!(launch.source, Source::Reply(_))),
             navigation: nav_history::History::default(),
+            walk: walkthrough::Walk::default(),
             link_notice: None,
             selection: Selection::default(),
             drawer: false,
@@ -2423,6 +2427,7 @@ impl Viewer {
     }
 
     fn show_link_target(&mut self, id: &str, frame: Frame, window: &Window) {
+        self.clear_walk();
         let viewport = self.viewport(window);
         let destination = nav_history::reveal(self.camera, frame, viewport);
         self.navigation.jump(
@@ -2480,7 +2485,79 @@ impl Viewer {
         {
             return;
         }
+        self.clear_walk();
         self.leave_tile(window, cx);
+        self.link_notice = None;
+        cx.notify();
+    }
+
+    fn clear_walk(&mut self) {
+        self.walk.clear();
+        if matches!(self.edits.notice.as_deref(), Some("First step" | "Last step")) {
+            self.edits.notice = None;
+        }
+    }
+
+    fn step_walkthrough(
+        &mut self,
+        heading: walkthrough::Heading,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use walkthrough::{Destination, Heading};
+
+        if !self.availability.records_navigation()
+            || self.dialogs().into_iter().any(|open| open)
+            || self.composer.focused()
+            || self.drawer
+            || !matches!(self.answering.keys(), Keys::Browse)
+            || self.space_down
+            || self.drag.is_some()
+            || self.code_input.dragging()
+            || self.code_input.finding()
+            || self.terminals.pointer_active()
+            || self.browsers.dragging()
+            || self.zoom_clamp.is_some()
+        {
+            return;
+        }
+        let viewport = self.viewport(window);
+        let Some(scene) = self.scene.as_ref().filter(|scene| !scene.closed) else {
+            return;
+        };
+        let Some(target) = self.walk.step(scene, &self.selection, heading, self.camera.world(center(viewport))) else {
+            return;
+        };
+        let (object, authored) = match target {
+            Destination::Tile(object) => (object, false),
+            Destination::Stop(object) => (object, true),
+            Destination::End => {
+                let notice = if heading == Heading::Left { "First step" } else { "Last step" };
+                if self.edits.notice.as_deref() != Some(notice) {
+                    self.edits.notice = Some(notice.into());
+                    cx.notify();
+                }
+                return;
+            }
+        };
+        let Some(destination) = nav_history::present(self.camera, scene, object, viewport, authored) else {
+            return;
+        };
+        self.navigation.jump(&mut self.camera, &mut self.selection, destination, &object.id, true);
+        self.leave_tile(window, cx);
+        if matches!(self.availability, Availability::Live)
+            && let Some(object) = self.selection.single().and_then(|id| self.scene.as_ref()?.object(id))
+        {
+            let zoom = self.camera.zoom();
+            match object.kind {
+                Kind::Terminal => self.terminals.focus_ready(&object.id, zoom),
+                Kind::Browser => self.browsers.focus_ready(object, self.camera.screen_frame(object.frame), zoom),
+                _ => {}
+            }
+        }
+        if matches!(self.edits.notice.as_deref(), Some("First step" | "Last step")) {
+            self.edits.notice = None;
+        }
         self.link_notice = None;
         cx.notify();
     }
@@ -2879,6 +2956,20 @@ impl Viewer {
         } else if dialog_open {
             self.take_key(event, held, window, cx);
         } else {
+            if let Some(action) = action
+                && action.walk_heading().is_some()
+                && self.shortcuts.is_default(action)
+                && self.keyboard.is_focused(window)
+                && !self.drawer
+                && !self.code_input.finding()
+                && matches!(self.answering.keys(), Keys::Browse)
+            {
+                cx.stop_propagation();
+                if !held && !self.answering.repeats(key) {
+                    self.app_action(action, window, cx);
+                }
+                return;
+            }
             let tile_command = action == Some(Action::LeaveTile)
                 || matches!(action, Some(Action::Address | Action::ReloadPage))
                     && self.browser_typing(window).is_some();
@@ -3416,6 +3507,7 @@ impl Viewer {
     fn reset_input(&mut self, reason: &str, reconnecting: bool) {
         self.code_input = CodeInput::default();
         self.navigation = nav_history::History::default();
+        self.clear_walk();
         self.link_notice = None;
         if reconnecting {
             self.terminals.suspend(&self.browsers);
@@ -3592,6 +3684,9 @@ impl Viewer {
     }
 
     fn press_board(&mut self, event: &MouseDownEvent, position: [f64; 2], window: &mut Window, cx: &mut Context<Self>) {
+        if !self.space_down && self.tool == Tool::Select {
+            self.clear_walk();
+        }
         if self.code_press(event, window, cx) {
             return;
         }
@@ -4630,6 +4725,38 @@ mod tests {
             cx,
         );
         viewer.answering.key_up(&keystroke);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn walkthrough_keeps_a_pan_and_then_steps_out_of_a_typing_terminal() {
+        with_keyboard_board(json!([
+            {"id": "obj_term", "type": "terminal", "rev": 1, "z": 0,
+             "frame": {"x": 300, "y": 100, "w": 320, "h": 180}, "props": {}},
+            {"id": "obj_note", "type": "note", "rev": 1, "z": 1,
+             "frame": {"x": -900, "y": 100, "w": 320, "h": 180}, "props": {}},
+            {"id": "obj_step", "type": "arrow", "rev": 1, "z": 2,
+             "frame": {"x": -600, "y": 100, "w": 900, "h": 100},
+             "props": {"from": {"object": "obj_term"}, "to": {"object": "obj_note"},
+                       "relation": "next_step"}}
+        ]), |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                viewer.selection.select("obj_term");
+                viewer.terminals.focus("obj_term".into());
+                viewer.drag = Some(Drag::Pan([16., 16.]));
+                press_viewer_key(viewer, window, cx, "ctrl-alt-right");
+                assert_eq!(viewer.selection.single(), Some("obj_term"));
+                assert_eq!(viewer.terminals.typing(), Some("obj_term"));
+
+                viewer.drag = None;
+                press_viewer_key(viewer, window, cx, "ctrl-alt-right");
+                assert_eq!(viewer.selection.single(), Some("obj_note"));
+                assert_eq!(viewer.terminals.typing(), None);
+                press_viewer_key(viewer, window, cx, "ctrl-[");
+                assert_eq!(viewer.selection.single(), Some("obj_term"));
+                assert_eq!(viewer.terminals.typing(), None);
+            }).unwrap();
+        });
     }
 
     #[cfg(target_os = "linux")]

@@ -89,6 +89,10 @@ impl CodeInput {
         self.selection.as_ref().is_some_and(|s| s.dragging)
     }
 
+    pub(in crate::viewer) fn finding(&self) -> bool {
+        self.find.is_some()
+    }
+
     pub(super) fn style(
         &self,
         id: &str,

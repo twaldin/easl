@@ -938,6 +938,7 @@ impl Viewer {
             &object.id,
             self.availability.records_navigation(),
         );
+        self.clear_walk();
         self.find = None;
     }
 }
