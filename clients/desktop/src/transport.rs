@@ -9,6 +9,7 @@ use std::{
     fmt, fs,
     io::{self, BufRead, BufReader},
     num::NonZeroU64,
+    ops::RangeInclusive,
     path::Path,
     process::ExitStatus,
 };
@@ -132,10 +133,14 @@ pub enum EditAction {
         frame: Frame,
         url: String,
     },
+    CreateChanges {
+        frame: Frame,
+        base: String,
+    },
     CreateCode {
         frame: Frame,
         path: String,
-        line: usize,
+        range: Option<RangeInclusive<usize>>,
         reference: Option<CodeRef>,
         require_location: bool,
     },
@@ -171,6 +176,8 @@ pub enum EditAction {
         rev: u64,
         edit: BatchEdit,
     },
+    /// Each tuple is an object ID, the revision it was seen at, and its new z.
+    Restack(Vec<(String, u64, i64)>),
     Undo,
     Redo,
 }
@@ -207,6 +214,7 @@ pub enum EditOutcome {
     /// The ID of the object the host created.
     Created(String),
     Deleted,
+    Restacked { disconnected: bool },
     Replayed {
         step: Option<u64>,
         pushed: bool,
@@ -240,7 +248,7 @@ pub enum BoardUpdate {
         board: String,
         drawers: Vec<(String, String)>,
     },
-    /// A Go-to verdict, after the board sample from any requested refresh.
+    /// A code location verdict, after the board sample from any requested refresh.
     CodeLocation {
         epoch: u64,
         request: u64,
@@ -292,6 +300,11 @@ pub enum TransportError {
     /// The link failed after a write went to the wire but before confirmation:
     /// the host may or may not have applied it.
     Unconfirmed,
+    /// The host confirmed at least one write in the stacking step before it stopped.
+    PartialRestack {
+        source: Box<TransportError>,
+        disconnected: bool,
+    },
     /// An answer names neither an option nor a note.
     EmptyAnswer,
     /// The host does not name the opening needed to scope this answer or edit.
@@ -344,6 +357,13 @@ impl fmt::Display for TransportError {
             Self::Unconfirmed => f.write_str(
                 "the link ended before the host confirmed the answer, which it may have applied",
             ),
+            Self::PartialRestack { source, .. } => match source.as_ref() {
+                Self::Unconfirmed => f.write_str(
+                    "Connection lost during stacking. Some objects moved; the last write is unconfirmed.",
+                ),
+                Self::Unsent => f.write_str("Stacking stopped after moving some objects."),
+                error => write!(f, "Stacking stopped after moving some objects: {error}"),
+            },
             Self::EmptyAnswer => f.write_str("an answer needs an option or a note"),
             Self::AmbiguousNote => f.write_str(
                 "this host can safely read the whole note only while its board is the only one open",
@@ -367,7 +387,9 @@ impl Error for TransportError {
         match self {
             Self::Io { source, .. } => Some(source),
             Self::Json(source) => Some(source),
-            Self::RelayEnded { source, .. } => Some(source.as_ref()),
+            Self::RelayEnded { source, .. } | Self::PartialRestack { source, .. } => {
+                Some(source.as_ref())
+            }
             _ => None,
         }
     }
@@ -945,10 +967,12 @@ fn edit_request(
         EditAction::CreateNote { .. }
         | EditAction::CreateDrawing { .. }
         | EditAction::CreateBrowser { .. }
+        | EditAction::CreateChanges { .. }
         | EditAction::CreateCode { .. }
         | EditAction::CreateTerminal { .. } => "object.create",
         EditAction::Delete { .. } => "object.delete",
         EditAction::Batch { .. } => "object.batch",
+        EditAction::Restack(_) => unreachable!("restacking writes each layer separately"),
         EditAction::Undo => "board.undo",
         EditAction::Redo => "board.redo",
     };
@@ -986,14 +1010,31 @@ fn edit_request(
                 require_location: None,
             },
         ),
+        EditAction::CreateChanges { frame, base } => encode(
+            method,
+            Create {
+                replay: params,
+                opening,
+                kind: "changes",
+                props: serde_json::json!({
+                    "base": base,
+                    "title": if base == "HEAD" { "Changes" } else { "Branch Changes" },
+                }),
+                frame,
+                require_location: None,
+            },
+        ),
         EditAction::CreateCode {
             frame,
             path,
-            line,
+            range,
             reference,
             require_location,
         } => {
-            let mut props = serde_json::json!({"path": path, "range": {"start": line, "end": line}});
+            let mut props = serde_json::json!({"path": path});
+            if let Some(range) = range {
+                props["range"] = serde_json::json!({"start": range.start(), "end": range.end()});
+            }
             if let Some(reference) = reference {
                 props["ref"] = serde_json::json!(reference.name);
                 if let Some(sha) = &reference.sha {
@@ -1147,11 +1188,60 @@ fn edit_request(
                 }]),
             }
         }
+        EditAction::Restack(_) => unreachable!("restacking writes each layer separately"),
         EditAction::Undo | EditAction::Redo => encode(method, params),
     }
     .map_err(TransportError::Json)?;
     line.push(b'\n');
     Ok((method, line))
+}
+
+fn stack_request(
+    edit: &Edit,
+    board: &str,
+    opening: &str,
+    (id, rev, z): &(String, u64, i64),
+) -> Result<Vec<u8>, TransportError> {
+    #[derive(Serialize)]
+    struct Stack<'a> {
+        board: &'a str,
+        opening: &'a str,
+        viewer: &'a str,
+        step: u64,
+        id: &'a str,
+        rev: u64,
+        z: i64,
+    }
+    encode_rpc(EDIT_ID, "object.update", &Stack {
+        board,
+        opening,
+        viewer: &edit.viewer,
+        step: edit.step,
+        id,
+        rev: *rev,
+        z: *z,
+    })
+}
+
+fn decode_stack(reply: Reply<'_>, (id, rev, z): &(String, u64, i64)) -> Result<(), TransportError> {
+    #[derive(Deserialize)]
+    struct Stacked<'a> {
+        #[serde(borrow)]
+        object: Layer<'a>,
+    }
+    #[derive(Deserialize)]
+    struct Layer<'a> {
+        #[serde(borrow)]
+        id: WireString<'a>,
+        rev: u64,
+        z: f64,
+    }
+    let Stacked { object } = parse_object(reply.rpc_result(EDIT_ID)?.get().as_bytes())
+        .map_err(TransportError::Json)?;
+    if object.id.0 != id.as_str() || object.rev <= *rev || object.z != *z as f64 {
+        return Err(TransportError::InvalidReply("object.update did not acknowledge the new layer"));
+    }
+    Ok(())
 }
 
 // These objects only acknowledge a write; they are never installed in the scene.
@@ -1192,6 +1282,7 @@ fn decode_edit(reply: Reply<'_>, edit: &Edit) -> Result<EditOutcome, TransportEr
         EditAction::CreateNote { .. }
         | EditAction::CreateDrawing { .. }
         | EditAction::CreateBrowser { .. }
+        | EditAction::CreateChanges { .. }
         | EditAction::CreateCode { .. }
         | EditAction::CreateTerminal { .. } => {
             let object = written(result)?;
@@ -1256,6 +1347,7 @@ fn decode_edit(reply: Reply<'_>, edit: &Edit) -> Result<EditOutcome, TransportEr
                 }
             };
         }
+        EditAction::Restack(_) => unreachable!("restacking checks each layer separately"),
         EditAction::Undo | EditAction::Redo => {}
     }
 

@@ -137,6 +137,47 @@ fn board_lifecycle_defaults_do_not_shadow_note_window_or_switcher_commands() {
 }
 
 #[test]
+fn milestone_shortcuts_keep_open_folder_and_round_trip_a_stacking_swap() {
+    let config = Config::new();
+    let mut shortcuts = config.open();
+    for (key, modifiers, action) in [
+        ("o", PRIMARY, Action::OpenBoardFolder),
+        ("o", PRIMARY_ALT, Action::OpenFileAsCode),
+        ("r", PRIMARY_SHIFT, Action::ReviewChanges),
+        ("r", THREE, Action::ReviewBranch),
+        ("t", PRIMARY_ALT, Action::HideBoardChrome),
+        ("[", PRIMARY_SHIFT, Action::SendToBack),
+        ("]", PRIMARY_SHIFT, Action::BringToFront),
+        ("{", PRIMARY, Action::SendToBack),
+        ("}", PRIMARY, Action::BringToFront),
+    ] {
+        assert_eq!(shortcuts.lookup(&stroke(key, modifiers)), Some(action));
+    }
+    assert!(!record(&mut shortcuts, Action::BringToFront, &stroke("[", PRIMARY_SHIFT)));
+    assert!(matches!(shortcuts.page, Page::Conflict(Conflict { other: Action::SendToBack, .. })));
+    assert!(command(&mut shortcuts, Command::Swap));
+    let mut loaded = config.open();
+    assert_eq!(loaded.lookup(&stroke("{", PRIMARY)), Some(Action::BringToFront));
+    assert_eq!(loaded.lookup(&stroke("}", PRIMARY)), Some(Action::SendToBack));
+    assert!(!command(&mut loaded, Command::Reset(Action::BringToFront)));
+    assert!(command(&mut loaded, Command::Swap));
+    assert_eq!(config.open().lookup(&stroke("}", PRIMARY)), Some(Action::BringToFront));
+}
+
+#[test]
+fn a_milestone_default_does_not_take_an_existing_custom_chord() {
+    let config = Config::new();
+    let original = serde_json::to_vec(&serde_json::json!({
+        "overrides": { "findInPage": binding("r", PRIMARY_SHIFT) }
+    })).unwrap();
+    fs::write(config.path(), &original).unwrap();
+    let loaded = config.open();
+    assert_eq!(loaded.lookup(&stroke("r", PRIMARY_SHIFT)), Some(Action::Find));
+    assert_eq!(loaded.display(Action::ReviewChanges), None);
+    assert_eq!(fs::read(config.path()).unwrap(), original);
+}
+
+#[test]
 fn lifecycle_defaults_do_not_invalidate_existing_custom_chords() {
     let config = Config::new();
     let original = serde_json::to_vec(&serde_json::json!({

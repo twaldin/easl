@@ -1,9 +1,12 @@
 use super::code_tiles::{Layout, PreviewTiles, ROW, Read, ResultCode, Source, preview_rows};
-use super::{MONO, Viewer, pixels};
+use super::{MONO, Viewer, center, pixels};
 use crate::palette::{HAIRLINE, INK, MUTED, OUTLINE, RAISED};
-use easl_desktop::{BoardObject, ChangesRequest, CodePreview, Kind, Link, changes_preview};
+use easl_desktop::{
+    BoardObject, ChangesRequest, CodePreview, EditAction, Frame, Kind, Link, PreviewError, Scene,
+    TransportError, changes_preview,
+};
 use gpui::{
-    ClickEvent, Context, Div, MouseButton, MouseDownEvent, SharedString, div, prelude::*, px, rgb,
+    ClickEvent, Context, Div, MouseButton, MouseDownEvent, SharedString, Window, div, prelude::*, px, rgb,
 };
 use smol::channel::Sender;
 
@@ -25,6 +28,15 @@ impl Source for ChangesSource {
     // A tile whose props name no reviewable diff (no repository, head and ref both, a path
     // outside the repository) reads the same until its revision changes.
     const PERMANENT: &'static [&'static str] = &["not_found", "refused", "invalid_params"];
+
+    fn notice(error: &PreviewError) -> Option<&str> {
+        let PreviewError::Transport(TransportError::Server { code, message }) = error else {
+            return None;
+        };
+        (code == "not_found"
+            || (code == "invalid_params" && message == "invalid base revision"))
+            .then_some(message.as_str())
+    }
 
     fn key(object: &BoardObject) -> Option<u64> {
         // Every prop a diff depends on is in the revision.
@@ -54,6 +66,48 @@ impl Source for ChangesSource {
         cx: Option<&Context<Viewer>>,
     ) -> Div {
         paint(object, layout, window, offset, cx)
+    }
+}
+
+fn matching_review<'a>(scene: &'a Scene, base: &str) -> Option<(&'a str, Frame)> {
+    scene.on_board().find_map(|object| {
+        if object.review_base.as_deref() != Some(base)
+            || object.file_root.as_deref().is_some_and(|root| !matches!(root, "" | ".") && root != scene.root)
+            || object.archived()
+        {
+            return None;
+        }
+        Some((object.id.as_str(), object.drawable_frame()?))
+    })
+}
+
+impl Viewer {
+    pub(super) fn review_epoch(&mut self) -> Option<u64> {
+        if self.edits.busy() {
+            return None;
+        }
+        let epoch = self.edit_scene().filter(|scene| !scene.closed).map(|scene| scene.epoch);
+        if epoch.is_none() {
+            self.edits.notice = Some("Board editing is unavailable.".into());
+        }
+        epoch
+    }
+
+    pub(super) fn review_changes(&mut self, base: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(epoch) = self.review_epoch() else { return };
+        let base = if base == "head" { "HEAD" } else { base };
+        self.leave_tile(window, cx);
+        if let Some((id, frame)) = matching_review(self.scene.as_ref().unwrap(), base) {
+            let id = id.to_owned();
+            self.edits.notice = None;
+            self.show_link_target(&id, frame, window);
+            self.changes.refresh(&id);
+            return;
+        }
+        let [x, y] = self.camera.world(center(self.navigation_viewport(window)));
+        let frame = Frame { x: x - 300., y: y - 190., w: 600., h: 380. };
+        let edit = self.edits.author(epoch, EditAction::CreateChanges { frame, base: base.to_owned() });
+        self.send_edit(edit);
     }
 }
 
@@ -260,7 +314,6 @@ fn thumb(total: usize, shown: usize, offset: f64, height: f64) -> Option<(f64, f
 mod tests {
     use super::*;
     use crate::palette::{TILE, contrast};
-    use easl_desktop::{PreviewError, Scene, TransportError};
     use serde_json::json;
     use std::time::Instant;
 
@@ -280,6 +333,23 @@ mod tests {
 
     fn refused(code: &str, message: &str) -> Result<ResultCode, smol::channel::RecvError> {
         Ok(Err(PreviewError::Transport(TransportError::Server { code: code.into(), message: message.into() })))
+    }
+
+    #[test]
+    fn a_bad_review_base_shows_a_notice_until_the_review_is_refreshed() {
+        let board = scene(1, "one");
+        let changes = &board.objects[0];
+        let layout = Layout::new(changes, changes.frame, 1.).unwrap();
+        let mut tiles = ChangesTiles::default();
+        tiles.sync(Some((1, 1)), 1, Some(&board));
+        tiles.begin();
+        assert!(matches!(tiles.observe(changes, layout), (None, Some(_))));
+        let slot = tiles.pending(changes);
+        assert!(tiles.complete(slot, &changes.id, refused("not_found", "unknown commit \"missing\""), Instant::now()));
+        tiles.begin();
+        assert!(matches!(tiles.observe(changes, layout), (Some(_), None)));
+        tiles.refresh(&changes.id);
+        assert!(matches!(tiles.observe(changes, layout), (None, Some(_))));
     }
 
     fn window(total: usize) -> CodePreview {

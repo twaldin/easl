@@ -2277,7 +2277,7 @@ fn code_validation_uses_the_current_opening_and_discards_a_late_verdict() {
         }});
         peer.send(snapshot(1)).await;
         let epoch = next_scene(&updates).await.epoch;
-        host.validate_code_location(epoch, 1, "/fixture/justfile".into(), 2, false).unwrap();
+        host.validate_code_location(epoch, 1, "/fixture/justfile".into(), Some(2..=2), false).unwrap();
         let id = peer.expect_lifecycle("code.validate_location",
             json!({"board": BOARD, "opening": "first", "path": "/fixture/justfile", "line": 2}),
         ).await;
@@ -2286,7 +2286,7 @@ fn code_validation_uses_the_current_opening_and_discards_a_late_verdict() {
         assert_eq!(legacy.path, "/canonical/justfile");
         assert!(legacy.matches.is_none(), "a path-only reply cannot authorize creating a tile");
 
-        host.validate_code_location(epoch, 2, "justfile".into(), 2, false).unwrap();
+        host.validate_code_location(epoch, 2, "justfile".into(), Some(2..=2), false).unwrap();
         let id = peer.expect_lifecycle("code.validate_location",
             json!({"board": BOARD, "opening": "first", "path": "justfile", "line": 2}),
         ).await;
@@ -2297,7 +2297,7 @@ fn code_validation_uses_the_current_opening_and_discards_a_late_verdict() {
         assert_eq!(checked.path, "/canonical/justfile");
         assert_eq!(checked.matches.unwrap().get("obj_source"), Some(&2));
 
-        host.validate_code_location(epoch, 3, "justfile".into(), 2, true).unwrap();
+        host.validate_code_location(epoch, 3, "justfile".into(), Some(2..=2), true).unwrap();
         peer.expect_get().await;
         peer.send(snapshot(2)).await;
         let refreshed = next_scene(&updates).await;
@@ -2310,7 +2310,7 @@ fn code_validation_uses_the_current_opening_and_discards_a_late_verdict() {
         let checked = code_verdict(&updates, epoch, 3).await.unwrap();
         assert_eq!(checked.matches.unwrap().get("obj_source"), Some(&2));
 
-        host.validate_code_location(epoch, 4, "other.rs".into(), 2, false).unwrap();
+        host.validate_code_location(epoch, 4, "other.rs".into(), Some(2..=2), false).unwrap();
         let id = peer.expect_lifecycle(
             "code.validate_location",
             json!({"board": BOARD, "opening": "first", "path": "other.rs", "line": 2}),
@@ -2321,7 +2321,17 @@ fn code_validation_uses_the_current_opening_and_discards_a_late_verdict() {
         let checked = code_verdict(&updates, epoch, 4).await.unwrap();
         assert!(checked.matches.is_some_and(|matches| matches.is_empty()));
 
-        host.validate_code_location(epoch, 5, "justfile".into(), 2, false).unwrap();
+        for (request, range, params) in [
+            (7, None, json!({"board": BOARD, "opening": "first", "path": "justfile"})),
+            (8, Some(2..=4), json!({"board": BOARD, "opening": "first", "path": "justfile", "line": 2, "endLine": 4})),
+        ] {
+            host.validate_code_location(epoch, request, "justfile".into(), range, false).unwrap();
+            let id = peer.expect_lifecycle("code.validate_location", params).await;
+            peer.send(json!({"id": id, "ok": true, "result": {"path": "/canonical/justfile", "matches": {}}})).await;
+            assert_eq!(code_verdict(&updates, epoch, request).await.unwrap().path, "/canonical/justfile");
+        }
+
+        host.validate_code_location(epoch, 5, "justfile".into(), Some(2..=2), false).unwrap();
         let id = peer.expect_lifecycle("code.validate_location", params).await;
         peer.event("board.closed", BOARD).await;
         assert!(matches!(updates.recv().await.unwrap(), BoardUpdate::Closed));
@@ -2329,7 +2339,7 @@ fn code_validation_uses_the_current_opening_and_discards_a_late_verdict() {
             "path": "/canonical/justfile", "matches": {"obj_source": 3},
         }})).await;
         assert!(matches!(code_verdict(&updates, epoch, 5).await, Err(TransportError::Unsent)));
-        host.validate_code_location(epoch, 6, "justfile".into(), 2, true).unwrap();
+        host.validate_code_location(epoch, 6, "justfile".into(), Some(2..=2), true).unwrap();
         assert!(matches!(code_verdict(&updates, epoch, 6).await, Err(TransportError::Unsent)));
         drop(updates);
         worker.await;
@@ -3034,6 +3044,173 @@ mod previews {
         }
     }
 
+    mod stacking {
+        use super::*;
+        use easl_desktop::{Edit, EditAction, EditOutcome};
+
+        const VIEWER: &str = "vw_stacking";
+
+        fn send(host: &Host, epoch: u64, step: u64, action: EditAction) {
+            host.edit(Edit { epoch, viewer: VIEWER.into(), step, action }).unwrap();
+        }
+
+        async fn verdict(updates: &Receiver<BoardUpdate>, expected_epoch: u64) -> Result<EditOutcome, TransportError> {
+            loop {
+                match updates.recv().await.unwrap() {
+                    BoardUpdate::Edited { epoch, result } => {
+                        assert_eq!(epoch, expected_epoch);
+                        return result;
+                    }
+                    BoardUpdate::Sample(_) | BoardUpdate::ComposerReceipts(_) => {}
+                    other => panic!("expected an edit verdict, got {other:?}"),
+                }
+            }
+        }
+
+        async fn stack(peer: &mut Peer, id: &str, rev: u64, z: i64) -> Value {
+            let request = peer.read().await;
+            assert_eq!(request["method"], "object.update");
+            assert_eq!(request["params"], json!({
+                "board": BOARD, "opening": "opening", "viewer": VIEWER, "step": 1,
+                "id": id, "rev": rev, "z": z,
+            }));
+            request["id"].clone()
+        }
+
+        #[test]
+        fn disconnect_reports_confirmed_layers_before_the_link_ends() {
+            let (_dir, socket, listener) = listen();
+            within_deadline(async {
+                let mut follower = Follower::new(Link::Socket(socket));
+                let (updates, host, _, worker) = follower.connect(BoardTarget::Explicit(BOARD.into()));
+                let worker = smol::spawn(worker);
+                let mut peer = Peer(BufReader::new(listener.accept().await.unwrap().0));
+                peer.subscribe_host().await;
+                peer.expect_get().await;
+                peer.send(json!({"id": GET_ID, "ok": true, "result": {
+                    "board": BOARD, "root": "/fixture", "opening": "opening", "revision": 7, "objects": [],
+                }})).await;
+                let epoch = next_scene(&updates).await.epoch;
+                send(&host, epoch, 1, EditAction::Restack(vec![("obj_a".into(), 3, 20), ("obj_b".into(), 4, 21)]));
+                let id = stack(&mut peer, "obj_a", 3, 20).await;
+                peer.send(json!({"id": id, "ok": true, "result": {
+                    "object": {"id": "obj_a", "rev": 4, "z": 20},
+                }})).await;
+                stack(&mut peer, "obj_b", 4, 21).await;
+                drop(peer);
+                assert!(matches!(verdict(&updates, epoch).await,
+                    Err(TransportError::PartialRestack { source, disconnected: true })
+                        if matches!(source.as_ref(), TransportError::Unconfirmed)));
+                assert!(matches!(updates.recv().await.unwrap(), BoardUpdate::Ended(_)));
+                worker.await;
+            });
+        }
+
+        #[test]
+        fn stacking_never_falls_back_to_an_unscoped_write() {
+            for opening in [None, Some("opening")] {
+                let (_dir, socket, listener) = listen();
+                within_deadline(async {
+                    let mut follower = Follower::new(Link::Socket(socket));
+                    let (updates, host, _, worker) = follower.connect(BoardTarget::Explicit(BOARD.into()));
+                    let worker = smol::spawn(worker);
+                    let mut peer = Peer(BufReader::new(listener.accept().await.unwrap().0));
+                    peer.subscribe_host().await;
+                    peer.expect_get().await;
+                    peer.send(json!({"id": GET_ID, "ok": true, "result": {
+                        "board": BOARD, "root": "/fixture", "opening": opening, "revision": 7, "objects": [],
+                    }})).await;
+                    let epoch = next_scene(&updates).await.epoch;
+                    send(&host, epoch, 1, EditAction::Restack(vec![("obj_a".into(), 3, 20)]));
+                    if opening.is_some() {
+                        let id = stack(&mut peer, "obj_a", 3, 20).await;
+                        peer.send(json!({"id": id, "ok": false, "error": {
+                            "code": "invalid_params", "message": "unknown params board, opening",
+                        }})).await;
+                        assert!(matches!(verdict(&updates, epoch).await,
+                            Err(TransportError::Server { code, .. }) if code == "invalid_params"));
+                    } else {
+                        assert!(matches!(verdict(&updates, epoch).await, Err(TransportError::Unscoped)));
+                    }
+                    peer.expect_quiet().await;
+                    drop(updates);
+                    worker.await;
+                });
+            }
+        }
+
+        async fn layers(daemon: &Daemon, board: &str, ids: &[String; 3]) -> [(u64, i64); 3] {
+            let snapshot = daemon.rpc("board.get", json!({"board": board})).await;
+            let objects = snapshot["objects"].as_array().unwrap();
+            std::array::from_fn(|i| {
+                let object = objects.iter().find(|object| object["id"] == ids[i]).unwrap();
+                (object["rev"].as_u64().unwrap(), object["z"].as_i64().unwrap())
+            })
+        }
+
+        #[test]
+        fn real_daemon_stacking_groups_writes_and_keeps_the_safe_subset_on_undo_redo() {
+            let daemon = Daemon::start();
+            let root = daemon.dir.0.join("stacking");
+            fs::create_dir(&root).unwrap();
+            within_deadline(async {
+                let board = daemon.rpc("board.open", json!({"root": root})).await;
+                let board = board["board"].as_str().unwrap();
+                let mut ids = [String::new(), String::new(), String::new()];
+                for (i, id) in ids.iter_mut().enumerate() {
+                    let created = daemon.rpc("object.create", json!({
+                        "board": board, "type": "note", "props": {"markdown": "Stack"},
+                        "frame": {"x": i * 200, "y": 0, "w": 160, "h": 80},
+                    })).await;
+                    *id = created["object"]["id"].as_str().unwrap().to_owned();
+                    daemon.rpc("object.update", json!({"board": board, "id": id, "z": i + 1})).await;
+                }
+                let mut follower = Follower::new(Link::Socket(daemon.socket.clone()));
+                let (updates, host, _, worker) = follower.connect(BoardTarget::Explicit(board.into()));
+                let worker = smol::spawn(worker);
+                let epoch = next_scene(&updates).await.epoch;
+                let observed = layers(&daemon, board, &ids).await;
+                send(&host, epoch, 1, EditAction::Restack(vec![
+                    (ids[0].clone(), observed[0].0, 4),
+                    (ids[1].clone(), observed[1].0, 5),
+                ]));
+                assert_eq!(verdict(&updates, epoch).await.unwrap(), EditOutcome::Restacked { disconnected: false });
+                assert_eq!(layers(&daemon, board, &ids).await.map(|(_, z)| z), [4, 5, 3]);
+
+                for (action, zs) in [(EditAction::Undo, [1, 2, 3]), (EditAction::Redo, [4, 5, 3])] {
+                    send(&host, epoch, 1, action);
+                    assert!(matches!(verdict(&updates, epoch).await.unwrap(),
+                        EditOutcome::Replayed { step: Some(1), pushed: true, kept: false, .. }));
+                    assert_eq!(layers(&daemon, board, &ids).await.map(|(_, z)| z), zs);
+                }
+
+                daemon.rpc("object.update", json!({"board": board, "id": ids[0], "z": 8})).await;
+                send(&host, epoch, 1, EditAction::Undo);
+                assert!(matches!(verdict(&updates, epoch).await.unwrap(),
+                    EditOutcome::Replayed { step: Some(1), pushed: true, kept: true, .. }));
+                assert_eq!(layers(&daemon, board, &ids).await.map(|(_, z)| z), [8, 2, 3]);
+
+                let observed = layers(&daemon, board, &ids).await;
+                daemon.rpc("object.update", json!({"board": board, "id": ids[1], "props": {"title": "Newer"}})).await;
+                send(&host, epoch, 2, EditAction::Restack((0..3)
+                    .map(|i| (ids[i].clone(), observed[i].0, 10 + i as i64))
+                    .collect()));
+                assert!(matches!(verdict(&updates, epoch).await,
+                    Err(TransportError::PartialRestack { source, disconnected: false })
+                        if matches!(source.as_ref(), TransportError::Server { code, .. } if code == "conflict")));
+                assert_eq!(layers(&daemon, board, &ids).await.map(|(_, z)| z), [10, 2, 3]);
+                for (action, zs) in [(EditAction::Undo, [8, 2, 3]), (EditAction::Redo, [10, 2, 3])] {
+                    send(&host, epoch, 2, action);
+                    assert!(matches!(verdict(&updates, epoch).await.unwrap(),
+                        EditOutcome::Replayed { step: Some(2), pushed: true, kept: false, .. }));
+                    assert_eq!(layers(&daemon, board, &ids).await.map(|(_, z)| z), zs);
+                }
+                drop(updates);
+                worker.await;
+            });
+        }
+    }
+
     fn png(path: &Path, left: [u8; 4], right: [u8; 4]) {
         let raster = RgbaImage::from_fn(512, 256, |x, _| Rgba(if x < 256 { left } else { right }));
         PngEncoder::new_with_quality(
@@ -3656,6 +3833,66 @@ with socket.socket(socket.AF_UNIX) as stream:
         assert!(status.success(), "git {args:?}");
     }
 
+    #[test]
+    fn review_creates_a_live_diff_on_the_board_host() {
+        use easl_desktop::{Edit, EditAction, EditOutcome, Frame};
+        let daemon = Daemon::start();
+        let root = daemon.dir.0.join("review");
+        fs::create_dir(&root).unwrap();
+        git(&root, &["init", "-q"]);
+        let source = root.join("sample");
+        fs::write(&source, "main\n").unwrap();
+        git(&root, &["add", "sample"]);
+        git(&root, &["commit", "-qm", "main"]);
+        git(&root, &["checkout", "-qb", "feature"]);
+        fs::write(&source, "branch\n").unwrap();
+        git(&root, &["commit", "-qam", "branch"]);
+        fs::write(&source, "branch\nworking\n").unwrap();
+        within_deadline(async {
+            let board = daemon.rpc("board.open", json!({"root": root})).await;
+            let board = board["board"].as_str().unwrap();
+            let link = Link::Socket(daemon.socket.clone());
+            let mut follower = Follower::new(link.clone());
+            let (updates, host, _, worker) = follower.connect(BoardTarget::Explicit(board.into()));
+            let worker = smol::spawn(worker);
+            let scene = next_scene(&updates).await;
+            let opening = scene.opening.as_deref().unwrap();
+            for (step, base) in [(1, "HEAD"), (2, "merge-base"), (3, "missing-ref")] {
+                host.edit(Edit {
+                    epoch: scene.epoch,
+                    viewer: "vw_review_changes".into(),
+                    step,
+                    action: EditAction::CreateChanges {
+                        frame: Frame { x: 0., y: 0., w: 400., h: 250. },
+                        base: base.into(),
+                    },
+                }).unwrap();
+                let id = loop {
+                    match updates.recv().await.unwrap() {
+                        BoardUpdate::Edited { result: Ok(EditOutcome::Created(id)), .. } => break id,
+                        BoardUpdate::Sample(_) => continue,
+                        other => panic!("expected a diff tile, got {other:?}"),
+                    }
+                };
+                let preview = changes_preview(
+                    &link, ChangesRequest { board, opening, id: &id, rev: 1, start: None },
+                    std::future::pending(),
+                ).await;
+                if base == "missing-ref" {
+                    assert!(matches!(preview, Err(PreviewError::Transport(TransportError::Server { code, message }))
+                        if code == "not_found" && message.contains("missing-ref")));
+                } else {
+                    let preview = preview.unwrap();
+                    assert!(preview.lines.iter().any(|line| line.as_ref() == "+working"));
+                    assert_eq!(preview.lines.iter().any(|line| line.as_ref() == "-main"), base == "merge-base");
+                    assert!(preview.changes.is_some());
+                }
+            }
+            drop(updates);
+            worker.await;
+        });
+    }
+
     async fn create_ranged_code(
         host: &Host,
         updates: &Receiver<BoardUpdate>,
@@ -3673,7 +3910,7 @@ with socket.socket(socket.AF_UNIX) as stream:
             action: EditAction::CreateCode {
                 frame: Frame { x: 0., y: 0., w: 400., h: 250. },
                 path: path.into(),
-                line,
+                range: Some(line..=line),
                 reference,
                 require_location,
             },
@@ -3704,7 +3941,7 @@ with socket.socket(socket.AF_UNIX) as stream:
                 let (updates, host, _, worker) = follower.connect(BoardTarget::Explicit(board.into()));
                 let worker = smol::spawn(worker);
                 let epoch = next_scene(&updates).await.epoch;
-                host.validate_code_location(epoch, 1, "./justfile".into(), 2, false).unwrap();
+                host.validate_code_location(epoch, 1, "./justfile".into(), Some(2..=2), false).unwrap();
                 let empty = code_verdict(&updates, epoch, 1).await.unwrap();
                 assert!(empty.matches.is_some_and(|matches| matches.is_empty()));
 
@@ -3723,7 +3960,7 @@ with socket.socket(socket.AF_UNIX) as stream:
                     (winner, result) => panic!("winner {winner:?}, create verdict {result:?}"),
                 };
 
-                host.validate_code_location(epoch, 2, empty.path, 2, false).unwrap();
+                host.validate_code_location(epoch, 2, empty.path, Some(2..=2), false).unwrap();
                 let matches = code_verdict(&updates, epoch, 2).await.unwrap().matches.unwrap();
                 assert_eq!(matches, [(id.clone(), 1)].into());
                 let after = daemon.rpc("board.get", json!({"board": board})).await;
@@ -3849,17 +4086,17 @@ with socket.socket(socket.AF_UNIX) as stream:
                 ("missing", 1, "not_found"),
                 ("justfile", 3, "invalid_params"),
             ] {
-                host.validate_code_location(epoch, 1, path.into(), line, false).unwrap();
+                host.validate_code_location(epoch, 1, path.into(), Some(line..=line), false).unwrap();
                 let result = code_verdict(&updates, epoch, 1).await;
                 assert!(matches!(&result, Err(TransportError::Server { code, .. }) if code == expected),
                     "{path}:{line}: {result:?}");
             }
 
-            host.validate_code_location(epoch, 2, "justfile".into(), 2, false).unwrap();
+            host.validate_code_location(epoch, 2, "justfile".into(), Some(2..=2), false).unwrap();
             let location = code_verdict(&updates, epoch, 2).await.unwrap();
             assert_eq!(location.path, source.canonicalize().unwrap().to_str().unwrap());
             assert!(location.matches.is_some_and(|matches| matches.is_empty()));
-            host.validate_code_location(epoch, 3, "./justfile".into(), 2, false).unwrap();
+            host.validate_code_location(epoch, 3, "./justfile".into(), Some(2..=2), false).unwrap();
             assert_eq!(code_verdict(&updates, epoch, 3).await.unwrap().path, location.path);
             let exact = create_ranged_code(
                 &host, &updates, epoch, 1, ("justfile", 2), None, true,

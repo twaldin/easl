@@ -110,20 +110,23 @@ func (s *CodeSnapshot) CheckRange(props map[string]any, root string) error {
 	return codeRangeRefusal(s.check)
 }
 
-// Location checks that the snapshot contains the requested line. A live source
-// returns the path its host policy authorized and read.
-func (s *CodeSnapshot) Location(line int) (string, error) {
+// Location returns the live path authorized and read by the host. With a
+// positive last line, it also checks that an ordered range fits the snapshot.
+func (s *CodeSnapshot) Location(lastLine int) (string, error) {
 	if s.err != nil {
 		return "", s.err
 	}
 	if strings.IndexByte(s.text, 0) >= 0 {
 		return "", &SourceError{Kind: "unreadable"}
 	}
+	if lastLine == 0 {
+		return s.livePath, nil
+	}
 	total := strings.Count(s.text, "\n")
 	if s.text != "" && s.text[len(s.text)-1] != '\n' {
 		total++
 	}
-	if line > min(total, CodePreviewLineLimit) {
+	if lastLine > min(total, CodePreviewLineLimit) {
 		return "", &Failure{api.CodeInvalidParams, "code line is outside the available source"}
 	}
 	return s.livePath, nil

@@ -124,6 +124,8 @@ pub struct BoardObject {
     #[cfg(feature = "viewer")]
     pub file_root: Option<String>,
     #[cfg(feature = "viewer")]
+    pub review_base: Option<Box<str>>,
+    #[cfg(feature = "viewer")]
     pub note_ref: Option<crate::CodeRef>,
     #[cfg(feature = "viewer")]
     pub live_code_source: bool,
@@ -421,6 +423,8 @@ impl<'de> Deserialize<'de> for BoardObject {
         let file_root = matches!(kind, Kind::Code | Kind::Changes | Kind::Note)
             .then(|| text(props.root)).flatten();
         #[cfg(feature = "viewer")]
+        let review_base = (kind == Kind::Changes).then(|| props.review_base()).flatten();
+        #[cfg(feature = "viewer")]
         let note_ref = (kind == Kind::Note).then(|| {
             text(props.git_ref).filter(|name| !name.is_empty()).map(|name| crate::CodeRef {
                 name,
@@ -498,6 +502,8 @@ impl<'de> Deserialize<'de> for BoardObject {
             code_source,
             #[cfg(feature = "viewer")]
             file_root,
+            #[cfg(feature = "viewer")]
+            review_base,
             #[cfg(feature = "viewer")]
             note_ref,
             #[cfg(feature = "viewer")]
@@ -633,6 +639,22 @@ fn terminal_host_present<'de, D: Deserializer<'de>>(
 }
 
 impl Props<'_> {
+    #[cfg(feature = "viewer")]
+    fn review_base(&self) -> Option<Box<str>> {
+        let specified = |raw| text(raw).is_some_and(|value| !value.is_empty());
+        if specified(self.head)
+            || specified(self.git_ref)
+            || parse::<Vec<String>>(self.paths).is_some_and(|paths| paths.iter().any(|path| !path.is_empty()))
+        {
+            return None;
+        }
+        let base = text(self.base);
+        Some(match base.as_deref() {
+            None | Some("" | "head") => "HEAD".into(),
+            _ => base.unwrap().into_boxed_str(),
+        })
+    }
+
     #[cfg(feature = "viewer")]
     fn code_source(&self) -> Option<u64> {
         use std::hash::{DefaultHasher, Hash, Hasher};

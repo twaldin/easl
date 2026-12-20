@@ -21,11 +21,15 @@ fn actions(menu: &str) -> impl Iterator<Item = Action> + '_ {
         .filter(move |action| action.group() == menu)
 }
 
-fn checked(action: Action, expanded: bool) -> bool {
-    action == Action::AllowExpandedZoom && expanded
+fn checked(action: Action, expanded: bool, hidden: bool) -> bool {
+    match action {
+        Action::AllowExpandedZoom => expanded,
+        Action::HideBoardChrome => hidden,
+        _ => false,
+    }
 }
 
-pub(super) fn install(shortcuts: &Shortcuts, expanded: bool, cx: &App) {
+pub(super) fn install(shortcuts: &Shortcuts, expanded: bool, hidden: bool, cx: &App) {
     cx.set_menus(MENUS.iter().map(|&name| {
         let items = actions(name).map(|action| {
             // Display the chord without AppKit taking it away from a typing tile or recorder.
@@ -33,7 +37,7 @@ pub(super) fn install(shortcuts: &Shortcuts, expanded: bool, cx: &App) {
                 || action.label().to_owned(),
                 |key| format!("{}    {key}", action.label()),
             );
-            MenuItem::action(label, Invoke(action)).checked(checked(action, expanded))
+            MenuItem::action(label, Invoke(action)).checked(checked(action, expanded, hidden))
         });
         Menu::new(name).items(
             items.chain(
@@ -60,8 +64,8 @@ pub(super) fn tool(action: Action, writable: bool) -> Option<Tool> {
 }
 
 impl Viewer {
-    pub(super) fn refresh_shortcut_menu(&self, cx: &mut Context<Self>) {
-        install(&self.shortcuts, self.expanded_zoom(), cx);
+    pub(super) fn refresh_shortcut_menu(&self, cx: &App) {
+        install(&self.shortcuts, self.expanded_zoom(), self.hide_board_chrome, cx);
     }
 
     pub(super) fn expanded_zoom(&self) -> bool {
@@ -125,6 +129,13 @@ impl Viewer {
             Action::ClearAttention if browse && !window.has_active_prompt() => self.clear_attention(cx),
             Action::NavigateBack => self.navigate(super::nav_history::Step::Back, window, cx),
             Action::NavigateForward => self.navigate(super::nav_history::Step::Forward, window, cx),
+            Action::OpenFileAsCode if browse && self.drag.is_none() => {
+                self.open_code_picker(window, cx);
+            }
+            Action::ReviewChanges if browse && self.drag.is_none() => {
+                self.review_changes("HEAD", window, cx);
+            }
+            Action::ReviewBranch if browse && self.drag.is_none() => self.review_branch(window, cx),
             Action::WritePrompt if self.drag.is_none() && !self.composer.focused() => {
                 self.focus_composer(window, cx);
                 self.latch_key();
@@ -164,6 +175,22 @@ impl Viewer {
                 } else {
                     GroupCommand::Ungroup
                 });
+            }
+            Action::BringToFront | Action::SendToBack
+                if !self.navigation_takes_text()
+                    && !typing
+                    && !window.has_active_prompt()
+                    && self.drag.is_none()
+                    && !self.drawer =>
+            {
+                self.restack_selection(action == Action::BringToFront);
+            }
+            Action::HideBoardChrome if self.drag.is_none() => {
+                self.hide_board_chrome = !self.hide_board_chrome;
+                if self.hide_board_chrome {
+                    self.release_composer();
+                }
+                self.refresh_shortcut_menu(cx);
             }
             Action::AllowExpandedZoom => self.toggle_zoom_limit(window, cx),
             Action::ActualSize
@@ -303,7 +330,7 @@ impl Viewer {
                         .hover(|row| row.bg(rgb(HIGHLIGHT)))
                         .child(format!(
                             "{}{}",
-                            if checked(action, self.expanded_zoom()) {
+                            if checked(action, self.expanded_zoom(), self.hide_board_chrome) {
                                 "✓ "
                             } else {
                                 ""
@@ -340,16 +367,16 @@ mod tests {
         let mut camera = Camera::default();
         let anchor = [320., 240.];
         let world = camera.world(anchor);
-        assert!(!checked(Action::AllowExpandedZoom, camera.expanded_zoom()));
+        assert!(!checked(Action::AllowExpandedZoom, camera.expanded_zoom(), false));
         camera.zoom_to(4., anchor);
         assert_eq!(camera.zoom(), 1.);
         camera.set_expanded_zoom(true, anchor);
-        assert!(checked(Action::AllowExpandedZoom, camera.expanded_zoom()));
-        camera.zoom_to(6., anchor);
+        assert!(checked(Action::AllowExpandedZoom, camera.expanded_zoom(), false));
+        camera.zoom_to(4., anchor);
         assert_eq!(camera.zoom(), 4.);
         camera.set_expanded_zoom(false, anchor);
         assert_eq!(camera.zoom(), 1.);
         assert_eq!(camera.world(anchor), world);
-        assert!(!checked(Action::AllowExpandedZoom, camera.expanded_zoom()));
+        assert!(!checked(Action::AllowExpandedZoom, camera.expanded_zoom(), false));
     }
 }

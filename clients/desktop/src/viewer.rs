@@ -76,7 +76,7 @@ mod terminal_view;
 use board_view::{BoardView, Bounds as PaintBounds, Paint, paint_order};
 use browser_tiles::Browsers;
 use canvas_edit::{
-    Draft as DrawingDraft, Drag, DrawGesture, Edits, Gesture, GroupCommand, Handle, Pointer,
+    Draft as DrawingDraft, Drag, DrawGesture, Edits, Finished, Gesture, GroupCommand, Handle, Pointer,
     Replay, Selection, ShapeTool, Tool, movable, resizable,
 };
 use changes_tiles::ChangesTiles;
@@ -192,6 +192,7 @@ pub(crate) struct Viewer {
     shortcuts: Shortcuts,
     step_keys: StepKeys,
     open_menu: Option<usize>,
+    hide_board_chrome: bool,
     space_down: bool,
     tool: Tool,
     drag: Option<Drag>,
@@ -413,6 +414,7 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
             shortcuts: Shortcuts::load(cx),
             step_keys: Default::default(),
             open_menu: None,
+            hide_board_chrome: false,
             space_down: false,
             tool: Tool::default(),
             drag: None,
@@ -473,12 +475,12 @@ fn drawer_width(window_w: f64) -> f64 {
 }
 
 /// The board's part of the window: above the footer and left of an open drawer.
-fn canvas(width: f64, height: f64, drawer: bool) -> Frame {
+fn canvas(width: f64, height: f64, drawer: bool, footer: f64) -> Frame {
     Frame {
         x: 0.,
         y: 0.,
         w: width - if drawer { drawer_width(width) } else { 0. },
-        h: (height - FOOTER).max(0.),
+        h: (height - footer).max(0.),
     }
 }
 
@@ -2254,7 +2256,15 @@ impl Viewer {
                                     .is_some_and(|scene| scene.epoch == epoch);
                                 if current && viewer.edits.busy() {
                                     let finished = viewer.edits.finish(result);
-                                    viewer.finish_edit(finished);
+                                    if let Finished::Changes(id) = &finished
+                                        && let Some(frame) = viewer.scene.as_ref()
+                                            .and_then(|scene| scene.object(id))
+                                            .and_then(BoardObject::drawable_frame)
+                                    {
+                                        viewer.show_link_target(id, frame, window);
+                                    } else {
+                                        viewer.finish_edit(finished);
+                                    }
                                     cx.notify();
                                 } else if viewer.late_save(epoch, &result) {
                                     cx.notify();
@@ -2334,8 +2344,30 @@ impl Viewer {
     }
 
     fn viewport(&self, window: &Window) -> Frame {
+        self.canvas_for(window, self.drawer)
+    }
+
+    fn footer_height(&self) -> f64 {
+        if self.hide_board_chrome { 0. } else { FOOTER }
+    }
+
+    fn canvas_for(&self, window: &Window, drawer: bool) -> Frame {
         let size = window.viewport_size();
-        canvas(size.width.into(), size.height.into(), self.drawer)
+        canvas(size.width.into(), size.height.into(), drawer, self.footer_height())
+    }
+
+    fn composer_dock_height(&self) -> f64 {
+        if self.composer_visible() { self.composer.dock_height } else { 0. }
+    }
+
+    fn composer_visible(&self) -> bool {
+        self.scene.is_some() && (!self.hide_board_chrome || self.composer.focused())
+    }
+
+    fn navigation_viewport(&self, window: &Window) -> Frame {
+        let mut viewport = self.viewport(window);
+        viewport.h = (viewport.h - self.composer_dock_height()).max(0.);
+        viewport
     }
 
     fn sync_previews(&mut self, window: &mut Window) {
@@ -2645,8 +2677,7 @@ impl Viewer {
         {
             return false;
         }
-        let mut viewport = self.viewport(window);
-        viewport.h = (viewport.h - self.composer.dock_height).max(0.);
+        let viewport = self.navigation_viewport(window);
         if viewport.w <= 0. || viewport.h <= 0. {
             return false;
         }
@@ -3040,6 +3071,20 @@ impl Viewer {
             cx.stop_propagation();
             if !held {
                 self.app_action(Action::WritePrompt, window, cx);
+            }
+            return;
+        }
+        if action == Some(Action::HideBoardChrome)
+            && self.keyboard.is_focused(window)
+            && matches!(typed_key(event), std::borrow::Cow::Borrowed(_))
+            && !self.tile_editing_shortcut(key, window)
+            && !self.code_input.finding()
+            && self.answering.typing_note().is_none()
+        {
+            cx.stop_propagation();
+            if !held {
+                self.app_action(Action::HideBoardChrome, window, cx);
+                self.capture_navigation_key(event);
             }
             return;
         }
@@ -4135,7 +4180,7 @@ impl Viewer {
         if !enabled {
             self.board_tabs.clamp_cameras(anchor);
         }
-        app_menu::install(&self.shortcuts, enabled, cx);
+        self.refresh_shortcut_menu(cx);
     }
 
     fn zoom_by(&mut self, factor: f64, anchor: [f64; 2], cx: &mut Context<Self>) {
@@ -4692,17 +4737,8 @@ impl Render for Viewer {
             }
             None => Vec::new(),
         };
-        let (mut board, mut status) = self.draw_board(viewport, label, ink, window, cx);
+        let (mut board, status) = self.draw_board(viewport, label, ink, window, cx);
         self.refresh_snapshots(window, cx);
-        if self.live.is_none() {
-            status = format!("{}   ·   {status}", short_line(self.board_title()));
-        }
-        let mut status = div()
-            .truncate()
-            .text_size(px(13.))
-            .text_color(rgb(status_color))
-            .child(status);
-        let asks = self.open_asks().len();
         let drawer_width = if self.drawer {
             let width = drawer_width(window.viewport_size().width.into());
             board = board.child(self.needs_you(width, cx));
@@ -4710,37 +4746,49 @@ impl Render for Viewer {
         } else {
             0.
         };
-        if self.live.is_some() {
-            status = div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(self.tab_strip(cx))
-                .child(status.flex_1().min_w_0())
-                .children(self.connection.enabled.then(|| self.host_pill(cx)));
-        }
-        // With no open asks and the drawer closed, the footer stays as it was.
-        if asks > 0 || self.drawer {
-            status = div().flex().gap_3().child(status.flex_1().min_w_0()).child(
-                div()
-                    .flex_none()
-                    .text_size(px(13.))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(rgb(ACCENT))
-                    .cursor_pointer()
-                    .child(format!("Needs you ({asks})   ·   H"))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|viewer, event: &gpui::MouseDownEvent, _, cx| {
-                            // A double click is one press: its second does not undo the first.
-                            if event.click_count == 1 {
-                                viewer.set_drawer(!viewer.drawer);
-                                cx.notify();
-                            }
-                        }),
-                    ),
-            );
-        }
+        let status = (!self.hide_board_chrome).then(|| {
+            let status = if self.live.is_none() {
+                format!("{}   ·   {status}", short_line(self.board_title()))
+            } else {
+                status
+            };
+            let mut status = div()
+                .truncate()
+                .text_size(px(13.))
+                .text_color(rgb(status_color))
+                .child(status);
+            if self.live.is_some() {
+                status = div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(self.tab_strip(cx))
+                    .child(status.flex_1().min_w_0())
+                    .children(self.connection.enabled.then(|| self.host_pill(cx)));
+            }
+            let asks = self.open_asks().len();
+            if asks > 0 || self.drawer {
+                status = div().flex().gap_3().child(status.flex_1().min_w_0()).child(
+                    div()
+                        .flex_none()
+                        .text_size(px(13.))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(rgb(ACCENT))
+                        .cursor_pointer()
+                        .child(format!("Needs you ({asks})   ·   H"))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|viewer, event: &MouseDownEvent, _, cx| {
+                                if event.click_count == 1 {
+                                    viewer.set_drawer(!viewer.drawer);
+                                    cx.notify();
+                                }
+                            }),
+                        ),
+                );
+            }
+            (status, asks)
+        });
         let root = div()
             .size_full()
             .relative()
@@ -4866,7 +4914,7 @@ impl Render for Viewer {
                 }),
             )
             .child(board)
-            .child(
+            .children(status.map(|(status, asks)| {
                 div()
                     .flex_none()
                     .h(pixels(FOOTER))
@@ -4916,9 +4964,9 @@ impl Render for Viewer {
                                 } else {
                                     canvas_hint()
                                 })),
-                    ),
-            )
-            .children(self.scene.is_some().then(|| self.composer.render(drawer_width, cx)))
+                    )
+            }))
+            .children(self.composer_visible().then(|| self.composer.render(self.footer_height(), drawer_width, cx)))
             .children(self.inspector.as_ref().map(|inspector| inspector.render(self.selection.len(), self.can_answer(), f32::from(window.viewport_size().width), cx)))
             .children(self.find.as_ref().zip(self.scene.as_ref()).map(|(find, scene)| find.render(scene, cx)))
             .children(self.switcher.as_ref().map(|switcher| switcher.render(self, cx)))
@@ -5477,6 +5525,84 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn hiding_chrome_extends_geometry_without_changing_the_camera_or_selection() {
+        with_keyboard_board(json!([]), |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                let visible = viewer.viewport(window);
+                let y = visible.h + 8.;
+                let point = [90., y];
+                viewer.install(keyboard_scene("brd_keyboard", Some("open_keyboard"), json!([{
+                    "id": "obj_edge", "type": "note", "rev": 1, "z": 0,
+                    "frame": {"x": 70, "y": y - 80., "w": 100, "h": 100}, "props": {},
+                }])), visible);
+                viewer.camera = Camera::default();
+                viewer.selection.select("obj_edge");
+                assert!(viewer.composer_visible());
+                assert!(!visible.contains(point));
+
+                press_viewer_key(viewer, window, cx, "ctrl-alt-t");
+                let full = viewer.viewport(window);
+                assert_eq!(full.h - visible.h, FOOTER);
+                assert!(full.contains(point));
+                assert!(!viewer.composer_visible());
+                assert_eq!(viewer.selection.single(), Some("obj_edge"));
+                assert_eq!(viewer.camera.world(point), point);
+                let Drag::Marquee(mut pointer) = viewer.pick_drag([30., y - 30.], 1, false).unwrap() else {
+                    panic!("blank canvas must start a marquee")
+                };
+                assert!(pointer.motion([150., y + 10.]));
+                assert_eq!(pointer.bounds(full).unwrap().h, 40.);
+                assert_eq!(pointer.bounds(visible).unwrap().h, 22.);
+                assert!(matches!(viewer.pick_drag(point, 1, false), Some(Drag::Object(_))));
+                let grip = [170., y + 20.];
+                assert!(full.contains(grip));
+                assert!(Handle::at(viewer.scene.as_ref().unwrap().object("obj_edge").unwrap().frame, grip).is_some());
+
+                press_viewer_key(viewer, window, cx, "ctrl-p");
+                assert!(viewer.find.as_ref().is_some_and(Find::is_go_to));
+                press_viewer_key(viewer, window, cx, "escape");
+                viewer.camera.zoom_to(0.5, point);
+                press_viewer_key(viewer, window, cx, "ctrl-alt-t");
+                assert_eq!(viewer.viewport(window), visible);
+                assert!(viewer.composer_visible());
+                assert_eq!(viewer.camera.world(point), point);
+            }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn review_actions_reuse_the_working_tree_and_refuse_read_only_boards() {
+        with_keyboard_board(json!([
+            {"id": "obj_partial", "type": "changes", "rev": 1, "z": 1,
+             "frame": {"x": 40, "y": 40, "w": 200, "h": 190}, "props": {"paths": ["src"]}},
+            {"id": "obj_review", "type": "changes", "rev": 1, "z": 2,
+             "frame": {"x": 400, "y": 40, "w": 300, "h": 190}, "props": {}},
+            {"id": "obj_branch", "type": "changes", "rev": 1, "z": 3,
+             "frame": {"x": 400, "y": 280, "w": 300, "h": 190}, "props": {"base": "merge-base"}},
+        ]), |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                press_viewer_key(viewer, window, cx, "ctrl-shift-r");
+                assert_eq!(viewer.selection.single(), Some("obj_review"));
+                press_viewer_key(viewer, window, cx, "ctrl-alt-cmd-r");
+                assert!(viewer.browser_chrome.active());
+                press_viewer_key(viewer, window, cx, "enter");
+                assert_eq!(viewer.selection.single(), Some("obj_branch"));
+                for unavailable in [Availability::Captured, Availability::Closed] {
+                    viewer.availability = unavailable;
+                    viewer.selection.clear();
+                    press_viewer_key(viewer, window, cx, "ctrl-alt-cmd-r");
+                    assert!(!viewer.browser_chrome.active());
+                    press_viewer_key(viewer, window, cx, "ctrl-shift-r");
+                    assert_eq!(viewer.selection.single(), None);
+                    assert!(!viewer.edits.busy());
+                }
+            }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn find_on_stale_scenes_does_not_record_history() {
         let objects = json!([{
             "id": "obj_note", "type": "note", "rev": 1, "z": 0,
@@ -5884,7 +6010,7 @@ mod tests {
 
     #[test]
     fn marquee_starts_at_four_pixels_and_selects_intersections_only_inside_the_canvas() {
-        let viewport = canvas(180., 144., false);
+        let viewport = canvas(180., 144., false, FOOTER);
         let camera = Camera::default();
         let mut marquee = Pointer::new([80., 10.]);
         assert!(!marquee.motion([83., 12.]));
@@ -5988,7 +6114,7 @@ mod tests {
             Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap())
         };
         let board = fixture("brd_a");
-        let viewport = canvas(960., 660., false);
+        let viewport = canvas(960., 660., false, FOOTER);
         let mut camera = Camera::default();
         Viewer::fit_camera(&mut camera, &board, viewport);
         assert_eq!(camera.zoom(), 0.5);
@@ -6119,7 +6245,7 @@ mod tests {
         let mut camera = Camera::default();
         camera.zoom_to(0.25, [0., 0.]);
         camera.pan([-40., 30.]);
-        let view = PaintBounds::viewport(camera, canvas(960., 660., true));
+        let view = PaintBounds::viewport(camera, canvas(960., 660., true, FOOTER));
         let paints = paints_in(view);
         for (x, y, paints_tile) in [
             (160., -120., true),
@@ -6135,7 +6261,7 @@ mod tests {
             let frame = Frame { x, y, w: 8., h: 8. };
             assert_eq!(paints(frame), paints_tile, "{frame:?}");
         }
-        let no_canvas = paints_in(PaintBounds::viewport(camera, canvas(220., 660., true)));
+        let no_canvas = paints_in(PaintBounds::viewport(camera, canvas(220., 660., true, FOOTER)));
         let frame = Frame {
             x: 160.,
             y: 0.,
@@ -6666,7 +6792,7 @@ mod tests {
         // Next selects the first ask, then the off-canvas one; previous jumps back.
         for drawer in [false, true] {
             selection.clear();
-            let viewport = canvas(960., 660., drawer);
+            let viewport = canvas(960., 660., drawer, FOOTER);
             for (previous, expected) in [
                 (false, "drawable"),
                 (false, "off-canvas"),
@@ -6722,8 +6848,8 @@ mod tests {
             w: 460.,
             h: 300.,
         };
-        assert_eq!(canvas(960., 660., false).w, 960.);
-        let visible = canvas(960., 660., true);
+        assert_eq!(canvas(960., 660., false, FOOTER).w, 960.);
+        let visible = canvas(960., 660., true, FOOTER);
         assert_eq!(
             visible,
             Frame {
@@ -6744,9 +6870,9 @@ mod tests {
     fn narrow_drawer_uses_only_the_window_width_and_keeps_camera_finite() {
         let width = 240.;
         assert_eq!(drawer_width(width), width);
-        let visible = canvas(width, 660., true);
+        let visible = canvas(width, 660., true, FOOTER);
         assert_eq!(visible.w, 0.);
-        assert_eq!(canvas(width, 660., false).w, width);
+        assert_eq!(canvas(width, 660., false, FOOTER).w, width);
         let frame = Frame {
             x: -800.,
             y: 500.,
@@ -6909,7 +7035,7 @@ mod tests {
         let scene = Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap());
         let arrow = &scene.objects[0];
         let frame = arrow.drawable_frame().unwrap();
-        let view = PaintBounds::viewport(Camera::default(), canvas(960., 704., false)).unwrap();
+        let view = PaintBounds::viewport(Camera::default(), canvas(960., 704., false, FOOTER)).unwrap();
         let paints = paints_in(Some(view));
         assert_eq!(BoardView::new(&scene.objects).candidates(&scene.objects, view, None), [0]);
         // Just past the right edge of a 960 px view, with room for a head, the line is out of
@@ -7042,7 +7168,7 @@ mod tests {
 
     #[test]
     fn a_jump_centers_what_shows_its_title_and_fits_what_does_not() {
-        let viewport = canvas(960., 660., true);
+        let viewport = canvas(960., 660., true, FOOTER);
         let centered = |camera: Camera, frame| {
             let [x, y] = center(camera.screen_frame(frame));
             let [cx, cy] = center(viewport);

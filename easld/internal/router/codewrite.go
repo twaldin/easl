@@ -53,6 +53,17 @@ func strictCodeCreate(method string, p map[string]any) bool {
 	return method == "object.create" && p["type"] == string(model.Code) && boolParam(p, "requireLocation")
 }
 
+func strictCodeSpan(props map[string]any) (model.LineRange, error) {
+	if props["range"] == nil && !measure.CodeSourceOf(props).Git() {
+		return model.LineRange{}, nil
+	}
+	span, ok := model.LineRangeFromJSON(props["range"])
+	if !ok || span.Start < 1 || span.End < span.Start {
+		return model.LineRange{}, invalid("requireLocation requires a valid code range")
+	}
+	return span, nil
+}
+
 func (r *Router) codeCheckoutCaller(b *board.Board, p map[string]any) codeCheckoutCaller {
 	id := r.callerOf(p)
 	if o := b.Objects()[id]; id != "" && o.Type == model.Terminal {
@@ -61,7 +72,7 @@ func (r *Router) codeCheckoutCaller(b *board.Board, p map[string]any) codeChecko
 	return codeCheckoutCaller{}
 }
 
-func (r *Router) readWorkingCodeWrite(ctx context.Context, b *board.Board, sources measure.CodeSources, props map[string]any, root, path string, caller codeCheckoutCaller, line int) codeLocationResult {
+func (r *Router) readWorkingCodeWrite(ctx context.Context, b *board.Board, sources measure.CodeSources, props map[string]any, root, path string, caller codeCheckoutCaller, span *model.LineRange) codeLocationResult {
 	return r.runCodeLocation(ctx, true, func(ctx context.Context) codeLocationResult {
 		var got codeLocationResult
 		if caller.id != "" {
@@ -76,16 +87,16 @@ func (r *Router) readWorkingCodeWrite(ctx context.Context, b *board.Board, sourc
 			}
 		}
 		var candidates codeLocationCandidates
-		if line != 0 {
-			candidates = r.codeLocationCandidates(ctx, b, line)
+		if span != nil {
+			candidates = r.codeLocationCandidates(ctx, b, *span)
 		}
 		got.snapshot = sources[measure.CodeSourceOf(props)]
 		if got.snapshot == nil {
 			got.snapshot = r.readLiveCode(ctx, props, root, nil)
 		}
-		if line != 0 {
-			// Leave source errors to create's existing strict validation.
-			if path, err := got.snapshot.Location(line); err == nil {
+		if span != nil {
+			// The create itself reports source failures. An ordered span fits if its last line does.
+			if path, err := got.snapshot.Location(span.End); err == nil {
 				got.location = codeLocationVerdict{path: path, matches: candidates.match(ctx, root, path), revision: candidates.revision}
 			}
 		}
@@ -164,19 +175,20 @@ func (r *Router) prepareCodeWrite(w *codeWrite, b *board.Board, method string, p
 		return p, nil, false, nil
 	}
 	strict := strictCodeCreate(method, p)
-	var line int
+	var locationSpan *model.LineRange
 	if strict {
 		if props == nil {
 			return nil, nil, false, invalid("props must be an object")
 		}
-		if props["range"] == nil {
-			return nil, nil, false, invalid("requireLocation requires a valid code range")
+		span, err := strictCodeSpan(props)
+		if err != nil {
+			return nil, nil, false, err
 		}
 		if err := inOpening(b, p); err != nil {
 			return nil, nil, false, err
 		}
-		if span, ok := model.LineRangeFromJSON(props["range"]); ok && span.Start > 0 && span.Start == span.End && !measure.CodeSourceOf(props).Git() {
-			line = span.Start
+		if !measure.CodeSourceOf(props).Git() {
+			locationSpan = &span
 		}
 	}
 	handled := effective["range"] != nil && measure.CodeSourceOf(effective).Git()
@@ -234,9 +246,9 @@ func (r *Router) prepareCodeWrite(w *codeWrite, b *board.Board, method string, p
 					effective = model.MergeProps(model.Code, prior.Props, patch)
 				}
 			}
-			if caller.id != "" || line != 0 {
+			if caller.id != "" || locationSpan != nil {
 				// A batch may substitute a $n path, but only if checkout rebasing leaves it relative.
-				got := r.readWorkingCodeWrite(ctx, b, w.sources, effective, root, path, caller, line)
+				got := r.readWorkingCodeWrite(ctx, b, w.sources, effective, root, path, caller, locationSpan)
 				if got.err != nil {
 					prepErr = got.err
 					return

@@ -38,6 +38,7 @@ struct Field {
 
 enum Destination {
     New(Frame, u64),
+    ReviewBranch(u64),
     Tile { id: String, popup: bool },
 }
 
@@ -269,7 +270,11 @@ fn render_address(field: &Field, keyboard: &gpui::FocusHandle, cx: &Context<View
             &input.text,
             input.composing.composing(),
             true,
-            "https://example.com",
+            if matches!(field.target, Destination::ReviewBranch(_)) {
+                "Default branch"
+            } else {
+                "https://example.com"
+            },
         ))
         .child(
             canvas(
@@ -304,7 +309,7 @@ impl Viewer {
             .field
             .as_ref()
             .is_some_and(|field| match &field.target {
-                Destination::New(_, opening) => *opening != scene.epoch,
+                Destination::New(_, epoch) | Destination::ReviewBranch(epoch) => *epoch != scene.epoch,
                 Destination::Tile { id, .. } => !has_browser(id),
             })
         {
@@ -337,6 +342,14 @@ impl Viewer {
             window,
             cx,
         );
+    }
+
+    pub(super) fn review_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(epoch) = self.review_epoch() {
+            self.open_browser_field(Destination::ReviewBranch(epoch), String::new(), window, cx);
+        } else {
+            cx.notify();
+        }
     }
 
     pub(super) fn focus_browser_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -449,20 +462,21 @@ impl Viewer {
             return;
         }
         let value = field.input.update(cx, |input, _| {
-            input
-                .accept_composition()
-                .then(|| {
-                    address(
-                        input.text.text(),
-                        matches!(field.target, Destination::New(..)),
-                    )
-                    .map(str::to_owned)
-                })
-                .flatten()
+            if !input.accept_composition() {
+                return None;
+            }
+            let text = input.text.text();
+            if matches!(field.target, Destination::ReviewBranch(_)) {
+                Some(text.trim().to_owned())
+            } else {
+                address(text, matches!(field.target, Destination::New(..))).map(str::to_owned)
+            }
         });
-        let Some(url) = value else {
-            field.error = Some(INVALID_URL);
-            cx.notify();
+        let Some(value) = value else {
+            if !matches!(field.target, Destination::ReviewBranch(_)) {
+                field.error = Some(INVALID_URL);
+                cx.notify();
+            }
             return;
         };
         let field = self.browser_chrome.field.take().unwrap();
@@ -475,11 +489,17 @@ impl Viewer {
                 self.tool = Tool::Select;
                 let edit = self
                     .edits
-                    .author(epoch, EditAction::CreateBrowser { frame, url });
+                    .author(epoch, EditAction::CreateBrowser { frame, url: value });
                 self.send_edit(edit);
             }
             Destination::Tile { id, .. } => {
-                self.run_browser_command(id, BrowserCommand::Navigate(url), cx)
+                self.run_browser_command(id, BrowserCommand::Navigate(value), cx)
+            }
+            Destination::ReviewBranch(epoch) => {
+                if self.edit_scene().is_some_and(|scene| scene.epoch == epoch && !scene.closed) {
+                    let base = if value.is_empty() { "merge-base" } else { &value };
+                    self.review_changes(base, window, cx);
+                }
             }
         }
         cx.notify();
@@ -584,7 +604,11 @@ impl Viewer {
                 .came(&mut input.text, id, text, keep.as_mut_slice());
             input.composing.moved(&input.text, keep);
             if heard.is_some_and(|heard| heard.full) {
-                field.error = Some("The URL is too long.");
+                field.error = Some(if matches!(field.target, Destination::ReviewBranch(_)) {
+                    "The ref is too long."
+                } else {
+                    "The URL is too long."
+                });
             }
             input.waiting.is_empty()
         });
@@ -804,6 +828,7 @@ impl Viewer {
             Destination::Tile { popup: true, .. } => {
                 ("Browser Address", "Go", "Enter the page URL.")
             }
+            Destination::ReviewBranch(_) => ("Review Branch", "Review", ""),
             _ => return None,
         };
         Some(modal(
@@ -811,12 +836,12 @@ impl Viewer {
                 .max_w(px(460.))
                 .child(heading(title, "Esc to cancel"))
                 .child(super::field_frame(true).child(render_address(field, &self.keyboard, cx)))
-                .child(
+                .children(field.error.or((!placeholder.is_empty()).then_some(placeholder)).map(|message| {
                     div()
                         .text_size(px(12.))
                         .text_color(rgb(if field.error.is_some() { ERROR } else { MUTED }))
-                        .child(field.error.unwrap_or(placeholder)),
-                )
+                        .child(message)
+                }))
                 .child(super::connect::button(submit, false, true).on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|viewer, _: &MouseDownEvent, window, cx| {

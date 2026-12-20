@@ -16,6 +16,10 @@ Live Code tiles highlight syntax and line ranges. Drag over text and press Ctrl+
 
 Live Changes tiles show the unified Git diff: added rows are green with a `+`, removed rows are red with a `-`, and context rows are plain. Click a row to open a Code tile at that line in the working tree. A removed row opens at its former position, or tells you when the file no longer exists. Changes scroll like Code tiles and show a footer where the host's 1 MiB scan stops. If the host cannot read the diff, the tile still shows its base and paths.
 
+On a writable board, choose **File ▸ Review Changes** to open or refresh the board folder's working-tree diff against `HEAD`. **File ▸ Review Branch** asks for a base ref. Leave it blank to use the host's default branch and compare from the merge base. A missing ref or repository appears on the tile.
+
+Choose **File ▸ Open File as Code Tile…** and enter a host path. Add `:line` or `:start-end` to highlight lines. Relative paths start at the board root, even over SSH. The host checks the file before the viewer opens or reuses a tile.
+
 Choose **File ▸ New Browser Tile…** on a writable board, enter an address, and press Enter. Browsers run on their drawing Macs; up to four visible tiles stream live pages. Use the tile's Back, Forward, Reload, and address bar. Enter navigates; Esc discards the draft address. Trackpad scrolling never navigates history.
 
 Click a page to type in it. Undo and Redo go to the page, not the board. Use **View ▸ Leave Tile** to give the keyboard back to the board. Scroll over a page to give it the gesture first. If the drawing host rejects the gesture, the board takes over the pan and its momentum. Hold Space and drag to pan directly. An unavailable stream shows the last known URL; select the tile and press `r` to retry.
@@ -153,6 +157,19 @@ The window fits the snapshot on open. Press Home to fit it again. Fit can zoom b
 Zoom is capped at 100% at startup. Click **Zoom >100%** in the footer or choose **View ▸ Allow Zoom Above 100%** to raise the limit to 400%. Pinch, modifier-scroll, or use `+` and `-` to zoom. Turning the option off returns the board to at most 100% without moving the point at the center of the viewport.
 
 Open **Easl ▸ Settings…** to record, clear, or reset a binding. If two actions want the same chord, swap the bindings or cancel. The menus show your current shortcuts. On Linux and Windows the menu strip is in the footer.
+
+| Menu | Action | Default |
+| --- | --- | --- |
+| Board | Bring to Front | Shift+Primary+] |
+| Board | Send to Back | Shift+Primary+[ |
+| File | Open File as Code Tile… | Alt+Primary+O |
+| File | Review Changes | Shift+Primary+R |
+| File | Review Branch | Ctrl+Alt+Cmd+R on macOS, Ctrl+Alt+Super+R on Linux, Ctrl+Alt+Win+R on Windows |
+| View | Hide Board Chrome | Alt+Primary+T |
+
+Primary is Cmd on macOS and Ctrl on Linux and Windows. **Open Board Folder…** keeps Primary+O.
+
+Use **Bring to Front** or **Send to Back** to move the selection as one undo step without changing its internal order. With **Hide Board Chrome**, the canvas extends into the tab bar, footer, and Prompt dock without moving the camera. Press the same shortcut to restore them.
 
 If another viewer saves first, restart this viewer before retrying your edit. If the shortcut file cannot be read, the viewer uses default bindings without replacing the file. Choose **Restore Defaults** to explicitly replace it.
 

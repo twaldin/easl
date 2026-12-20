@@ -40,9 +40,9 @@ func (r *Router) validateCodeLocation(p map[string]any, from Conn, work *request
 	if err != nil {
 		return nil, err
 	}
-	line, ok := model.Int(p["line"])
-	if !ok || line < 1 {
-		return nil, invalid("line must be a positive integer")
+	span, err := requestedCodeSpan(p)
+	if err != nil {
+		return nil, err
 	}
 	b, err := r.boardOf(p)
 	if err != nil {
@@ -55,10 +55,10 @@ func (r *Router) validateCodeLocation(p map[string]any, from Conn, work *request
 	var got codeLocationResult
 	r.unlockedCodeRead(work, func() {
 		got = r.runCodeLocation(ctx, true, func(ctx context.Context) codeLocationResult {
-			path, err := r.readLiveCode(ctx, props, root, nil).Location(line)
+			path, err := r.readLiveCode(ctx, props, root, nil).Location(span.End)
 			verdict := codeLocationVerdict{path: path, err: err}
 			if err == nil {
-				candidates := r.codeLocationCandidates(ctx, b, line)
+				candidates := r.codeLocationCandidates(ctx, b, span)
 				verdict.matches = candidates.match(ctx, root, path)
 				verdict.revision = candidates.revision
 			}
@@ -90,6 +90,28 @@ func (r *Router) validateCodeLocation(p map[string]any, from Conn, work *request
 	return map[string]any{"path": got.location.path, "matches": got.location.matches}, nil
 }
 
+// A missing line means the entire file. Otherwise the bounds are inclusive.
+func requestedCodeSpan(p map[string]any) (model.LineRange, error) {
+	var span model.LineRange
+	start, hasStart := p["line"]
+	end, hasEnd := p["endLine"]
+	if !hasStart && !hasEnd {
+		return span, nil
+	}
+	first, ok := model.Int(start)
+	if !ok || first < 1 {
+		return span, invalid("line must be a positive integer")
+	}
+	last := first
+	if hasEnd {
+		last, ok = model.Int(end)
+		if !ok || last < first {
+			return span, invalid("endLine must be an integer at or after line")
+		}
+	}
+	return model.LineRange{Start: first, End: last}, nil
+}
+
 type codeLocationCandidate struct {
 	id     string
 	rev    int
@@ -101,7 +123,7 @@ type codeLocationCandidates struct {
 	revision int
 }
 
-func (r *Router) codeLocationCandidates(ctx context.Context, b *board.Board, line int) codeLocationCandidates {
+func (r *Router) codeLocationCandidates(ctx context.Context, b *board.Board, span model.LineRange) codeLocationCandidates {
 	r.reg.Mu.Lock()
 	defer r.reg.Mu.Unlock()
 	candidates := codeLocationCandidates{revision: b.Revision()}
@@ -112,10 +134,13 @@ func (r *Router) codeLocationCandidates(ctx context.Context, b *board.Board, lin
 		if o.Type != model.Code || !(o.Frame.W > 0 && o.Frame.H > 0) {
 			continue
 		}
-		if span := o.Props["range"]; span != nil {
-			if rng, ok := model.LineRangeFromJSON(span); !ok || rng.Start != line || rng.End != line {
+		if saved := o.Props["range"]; saved != nil {
+			if rng, ok := model.LineRangeFromJSON(saved); !ok || span.Start == 0 || rng != span {
 				continue
 			}
+		} else if span.Start != span.End {
+			// Whole-file tiles also serve legacy single-line jumps, not explicit excerpts.
+			continue
 		}
 		if source := measure.CodeSourceOf(o.Props); !source.Git() {
 			candidates.tiles = append(candidates.tiles, codeLocationCandidate{id, o.Rev, source})
