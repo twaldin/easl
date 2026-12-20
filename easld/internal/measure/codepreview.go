@@ -61,9 +61,10 @@ func (k CodeSourceKey) Git() bool { return k.ref != "" || k.pin != "" }
 // CodeSnapshot is the result of checking and reading a ranged code source.
 // A file that isn't UTF-8 may be created but does not supply anchor text.
 type CodeSnapshot struct {
-	text  string
-	err   error
-	check error
+	livePath string
+	text     string
+	err      error
+	check    error
 }
 
 func SnapshotCodeRange(ctx context.Context, props map[string]any, root string, ref *RefSource, refErr error) *CodeSnapshot {
@@ -85,7 +86,11 @@ func SnapshotCodeRange(ctx context.Context, props map[string]any, root string, r
 		check = nil // The live file passed the precheck; a read may still lack permission.
 	}
 	text, err := codeText(data, err)
-	return &CodeSnapshot{text: text, err: err, check: check}
+	snapshot := &CodeSnapshot{text: text, err: err, check: check}
+	if source.blob == "" {
+		snapshot.livePath = source.path
+	}
+	return snapshot
 }
 
 func (s *CodeSnapshot) RangeText(props map[string]any, root string) (string, error) {
@@ -105,23 +110,23 @@ func (s *CodeSnapshot) CheckRange(props map[string]any, root string) error {
 	return codeRangeRefusal(s.check)
 }
 
-// CheckLocation requires a readable source and a line the Code preview can display.
-func (s *CodeSnapshot) CheckLocation(props map[string]any, root string, line int) error {
-	text, err := s.RangeText(props, root)
-	if err != nil {
-		return err
+// Location checks that the snapshot contains the requested line. A live source
+// returns the path its host policy authorized and read.
+func (s *CodeSnapshot) Location(line int) (string, error) {
+	if s.err != nil {
+		return "", s.err
 	}
-	if strings.IndexByte(text, 0) >= 0 {
-		return &SourceError{Kind: "unreadable"}
+	if strings.IndexByte(s.text, 0) >= 0 {
+		return "", &SourceError{Kind: "unreadable"}
 	}
-	total := strings.Count(text, "\n")
-	if text != "" && text[len(text)-1] != '\n' {
+	total := strings.Count(s.text, "\n")
+	if s.text != "" && s.text[len(s.text)-1] != '\n' {
 		total++
 	}
 	if line > min(total, CodePreviewLineLimit) {
-		return &Failure{api.CodeInvalidParams, "code line is outside the available source"}
+		return "", &Failure{api.CodeInvalidParams, "code line is outside the available source"}
 	}
-	return nil
+	return s.livePath, nil
 }
 
 // ReadCodePreview reads only the authorized prefix, then resolves and displays a window of it.

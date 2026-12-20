@@ -28,7 +28,7 @@ import (
 // create or update, paths taken into the caller's checkout, refs resolved, note ranges
 // anchored, a duplicate changes tile reused, `size: "fit"` measured, overlaps reported, and a
 // code tile's range re-anchored; from the write on, one API write (sent) replying to request rid.
-func (r *Router) write(rid any, method string, p map[string]any, from Conn, started time.Time) (any, error) {
+func (r *Router) write(rid any, method string, p map[string]any, from Conn, work *requestWork) (any, error) {
 	var err error
 	p, err = normalizedExpiry(p, time.Now())
 	if err != nil {
@@ -54,7 +54,7 @@ func (r *Router) write(rid any, method string, p map[string]any, from Conn, star
 		b, lookup := r.writeBoard(method, params)
 		if lookup == nil {
 			was := b.Objects()[stringOf(params["id"])]
-			code = codeWrite{started: started, from: from}
+			code = codeWrite{work: work, from: from}
 			checkout := params
 			params, snapshot, handled, err = r.prepareCodeWrite(&code, b, method, params, was, was, nil, func() error {
 				current, err := r.writeBoard(method, authored)
@@ -475,7 +475,7 @@ func (r *Router) create(p map[string]any, from Conn, reservedID string) (any, er
 			if !ok || span.Start < 1 || span.End < span.Start {
 				return nil, invalid("requireLocation requires a valid code range")
 			}
-			err = source.CheckLocation(props, b.Root(), span.End)
+			_, err = source.Location(span.End)
 		} else {
 			err = source.CheckRange(props, b.Root())
 		}

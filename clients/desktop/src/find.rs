@@ -1104,7 +1104,7 @@ impl Viewer {
             let Some(camera) = nav_history::present(self.camera, scene, object, viewport, true) else {
                 return;
             };
-            self.terminals.cancel_scroll(&self.browsers);
+            self.terminals.cancel_scroll_for_go_to(&self.browsers);
             camera
         } else {
             let mut camera = self.camera;
@@ -1149,19 +1149,18 @@ impl Viewer {
         };
         let request = self.answering.stretch();
         mode.code = CodeOpening::Checking(request);
-        let checked = path.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let valid = host.validate_code_location(scope.1, checked, line).await.is_ok();
+            let path = host.validate_code_location(scope.1, path, line).await.ok();
             let _ = this.update_in(cx, |viewer, window, cx| {
                 if viewer.link == scope.0 && viewer.scene.as_ref().is_some_and(|scene| scene.epoch == scope.1) {
-                    viewer.checked_go_to_code(request, path, line, valid, window, cx);
+                    viewer.checked_go_to_code(request, path, line, window, cx);
                 }
             });
         }).detach();
     }
 
     fn checked_go_to_code(
-        &mut self, request: u64, path: String, line: usize, valid: bool, window: &mut Window, cx: &mut Context<Self>,
+        &mut self, request: u64, path: Option<String>, line: usize, window: &mut Window, cx: &mut Context<Self>,
     ) {
         let Some(mode) = self.find.as_mut().and_then(|find| find.go_to.as_mut()) else { return };
         if !matches!(mode.code, CodeOpening::Checking(id) if id == request) {
@@ -1169,13 +1168,13 @@ impl Viewer {
         }
         mode.code = CodeOpening::Unavailable;
         cx.notify();
-        let Some(scene) = self.go_to_code_scene().filter(|_| valid && !self.edits.busy()) else { return };
-        // Match the same host path that was validated, not a lexically equivalent alias.
+        let Some(path) = path else { return };
+        let Some(scene) = self.go_to_code_scene().filter(|_| !self.edits.busy()) else { return };
         if let Some((id, frame)) = existing_code(scene, |file| file == path) {
             self.find = None;
-            self.terminals.cancel_scroll(&self.browsers);
+            self.terminals.cancel_scroll_for_go_to(&self.browsers);
             self.show_link_target(&id, frame, window);
-            self.code.jump(&id, line);
+            self.code.refresh_at(&id, line);
             return;
         }
         let epoch = scene.epoch;
@@ -1212,7 +1211,7 @@ impl Viewer {
         else { return };
         self.find = None;
         self.clear_walk();
-        self.terminals.cancel_scroll(&self.browsers);
+        self.terminals.cancel_scroll_for_go_to(&self.browsers);
         self.link_notice = None;
         let after = nav_history::reveal(camera, frame, viewport);
         self.navigation.jump(&mut self.camera, &mut self.selection, after, id, true);
@@ -1715,7 +1714,7 @@ mod tests {
                         (3, "justfile", 1, true),
                     ] {
                         viewer.find.as_mut().unwrap().go_to.as_mut().unwrap().code = CodeOpening::Checking(request);
-                        viewer.checked_go_to_code(request, format!("/fixture/{path}"), line, valid, window, cx);
+                        viewer.checked_go_to_code(request, valid.then(|| format!("/fixture/{path}")), line, window, cx);
                         assert!(!viewer.edits.busy());
                         if !valid {
                             assert_eq!(viewer.selection.single(), Some("obj_origin"));
@@ -1744,7 +1743,7 @@ mod tests {
                         let camera = viewer.camera;
                         assert!(viewer.open_go_to(window, cx));
                         viewer.find.as_mut().unwrap().go_to.as_mut().unwrap().code = CodeOpening::Checking(1);
-                        viewer.checked_go_to_code(1, format!("/fixture/path{n}.rs"), 1, true, window, cx);
+                        viewer.checked_go_to_code(1, Some(format!("/fixture/path{n}.rs")), 1, window, cx);
                         assert!(viewer.edits.busy());
                         if late {
                             viewer.dismiss_find();

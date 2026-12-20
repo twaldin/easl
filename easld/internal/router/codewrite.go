@@ -4,7 +4,6 @@ import (
 	"context"
 	"time"
 
-	"github.com/twaldin/easl/easld/internal/api"
 	"github.com/twaldin/easl/easld/internal/board"
 	"github.com/twaldin/easl/easld/internal/measure"
 	"github.com/twaldin/easl/easld/internal/model"
@@ -17,7 +16,7 @@ type codeRefResult struct {
 
 // codeWrite is local to one object write or batch on one board.
 type codeWrite struct {
-	started  time.Time
+	work     *requestWork
 	from     Conn
 	sources  measure.CodeSources
 	refs     map[[2]string]codeRefResult
@@ -41,22 +40,54 @@ func (w *codeWrite) resolve(ctx context.Context, ref, sha, root string) (*measur
 	return source, err
 }
 
-func (w *codeWrite) read(ctx context.Context, props map[string]any, root string) *measure.CodeSnapshot {
+func (r *Router) readCodeWrite(ctx context.Context, w *codeWrite, props map[string]any, root string, strict bool) (*measure.CodeSnapshot, error) {
 	key := measure.CodeSourceOf(props)
 	if got := w.sources[key]; got != nil {
-		return got
+		return got, nil
 	}
 	var ref *measure.RefSource
-	var err error
+	var refErr error
 	if name := measure.RefOf(props); name != "" && stringOf(props["pinnedCommit"]) == "" {
-		ref, err = w.resolve(ctx, name, stringOf(props["refSha"]), root)
+		ref, refErr = w.resolve(ctx, name, stringOf(props["refSha"]), root)
 	}
-	got := measure.SnapshotCodeRange(ctx, props, root, ref, err)
+	var got *measure.CodeSnapshot
+	if strict && (!key.Git() || ref != nil && ref.Commit == nil) {
+		var err error
+		got, err = r.snapshotLiveCode(ctx, props, root, ref)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		got = measure.SnapshotCodeRange(ctx, props, root, ref, refErr)
+	}
 	if w.sources == nil {
 		w.sources = make(measure.CodeSources)
 	}
 	w.sources[key] = got
-	return got
+	return got, nil
+}
+
+func (r *Router) codeSourceContext(from Conn, started time.Time) (context.Context, func()) {
+	parent := r.stopping
+	if from != nil {
+		parent = from.Context()
+	}
+	ctx, cancel := measure.CodeWriteContext(parent, started)
+	stop := context.AfterFunc(r.stopping, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+	}
+}
+
+func (r *Router) unlockedCodeRead(work *requestWork, read func()) {
+	r.reg.Mu.Unlock()
+	defer func() {
+		r.reg.Mu.Lock()
+		// Preparation has not queued any jobs. Those queued while unlocked belong to other requests.
+		work.sessions = r.queuedSessions()
+	}()
+	read()
 }
 
 // prepareCodeWrite runs before any transaction starts. original is the pre-transaction
@@ -75,31 +106,39 @@ func (r *Router) prepareCodeWrite(w *codeWrite, b *board.Board, method string, p
 	} else if p["type"] != string(model.Code) {
 		return p, nil, false, nil
 	}
+	strict := method == "object.create" && boolParam(p, "requireLocation")
+	if strict {
+		if props == nil {
+			return nil, nil, false, invalid("props must be an object")
+		}
+		if props["range"] == nil {
+			return nil, nil, false, invalid("requireLocation requires a valid code range")
+		}
+		if err := inOpening(b, p); err != nil {
+			return nil, nil, false, err
+		}
+	}
 	handled := effective["range"] != nil && measure.CodeSourceOf(effective).Git()
 	_, tracks := measure.CodeAnchorFence(effective)
-	read := handled && (method == "object.create" || p["size"] == "fit" || tracks)
+	read := strict || handled && (method == "object.create" || p["size"] == "fit" || tracks)
 	_, oldTracks := measure.CodeAnchorFence(original.Props)
 	readOriginal := b.MaxLine > 0 && oldTracks && measure.CodeSourceOf(original.Props).Git()
 	_, writesRef := props["ref"]
 	resolve := handled && writesRef && (read || stringOf(effective["pinnedCommit"]) == "")
 	if !read && !readOriginal && !resolve {
+		// A later fit in the same batch can use the earlier strict create's source.
+		if p["size"] == "fit" && len(w.sources) != 0 {
+			return p, w.sources[measure.CodeSourceOf(effective)], false, nil
+		}
 		return p, nil, false, nil
 	}
 	w.prepared = true
 	root, opening := b.Root(), b.Opening()
-	parent := r.stopping
-	if w.from != nil {
-		parent = w.from.Context()
-	}
-	ctx, cancel := measure.CodeWriteContext(parent, w.started)
+	ctx, cancel := r.codeSourceContext(w.from, w.work.started)
 	defer cancel()
-	stop := context.AfterFunc(r.stopping, cancel)
-	defer stop()
 	var snapshot *measure.CodeSnapshot
 	var prepErr error
-	r.reg.Mu.Unlock()
-	func() {
-		defer r.reg.Mu.Lock()
+	r.unlockedCodeRead(w.work, func() {
 		if resolve {
 			fields, err := writtenRefProps(props, prior.Props, model.Code, root, func(ref, sha string) (*measure.RefSource, error) {
 				return w.resolve(ctx, ref, sha, root)
@@ -126,14 +165,17 @@ func (r *Router) prepareCodeWrite(w *codeWrite, b *board.Board, method string, p
 					effective = model.MergeProps(model.Code, prior.Props, patch)
 				}
 			}
-			snapshot = w.read(ctx, effective, root)
+			snapshot, prepErr = r.readCodeWrite(ctx, w, effective, root, strict)
+			if prepErr != nil {
+				return
+			}
 		}
 		if readOriginal {
-			w.read(ctx, original.Props, root)
+			_, prepErr = r.readCodeWrite(ctx, w, original.Props, root, false)
 		}
-	}()
+	})
 	if err := ctx.Err(); err != nil {
-		return nil, nil, false, fail(api.CodeTimeout, "code source lookup timed out or was cancelled")
+		return nil, nil, false, codeSourceTimedOut()
 	}
 	if current, ok := r.reg.Board(b.ID()); !ok || current != b || b.Opening() != opening || b.Root() != root {
 		return nil, nil, false, board.Conflict("board %s changed while resolving code source: retry", b.ID())

@@ -45,6 +45,7 @@ pub(super) struct Terminals {
     serial: u64,
     reveal: Option<String>,
     scroll: Option<ScrollGesture>,
+    discarded_scroll: Option<ScrollDevice>,
     pointer: Option<TerminalPointer>,
     restarting: HashMap<String, u64>,
     viewport: Option<Frame>,
@@ -150,8 +151,10 @@ impl Retry {
     }
 }
 
+type ScrollDevice = (ScrollSource, bool);
+
 struct ScrollGesture {
-    device: (ScrollSource, bool),
+    device: ScrollDevice,
     wheel_tick: Option<Instant>,
     started: bool,
     route: Option<ScrollRoute>,
@@ -160,7 +163,7 @@ struct ScrollGesture {
 impl ScrollGesture {
     fn observe(
         active: &mut Option<Self>,
-        device: (ScrollSource, bool),
+        device: ScrollDevice,
         phase: TouchPhase,
         now: Instant,
         browsers: &Browsers,
@@ -314,7 +317,15 @@ impl Terminals {
     }
 
     pub(super) fn cancel_scroll(&mut self, browsers: &Browsers) -> bool {
+        self.discarded_scroll = None;
         ScrollGesture::cancel(&mut self.scroll, browsers)
+    }
+
+    pub(super) fn cancel_scroll_for_go_to(&mut self, browsers: &Browsers) {
+        if let Some(gesture) = &self.scroll && gesture.wheel_tick.is_none() {
+            self.discarded_scroll = Some(gesture.device);
+        }
+        ScrollGesture::cancel(&mut self.scroll, browsers);
     }
 
     pub(super) fn reset(&mut self, browsers: &Browsers) {
@@ -989,9 +1000,16 @@ impl Viewer {
         if event.touch_phase == Cancelled {
             return terms.cancel_scroll(&self.browsers);
         }
+        let device = (event.source, matches!(event.delta, ScrollDelta::Pixels(_)));
+        // GPUI reports momentum as Moved after lift, even if a mouse wheel scrolls in between.
+        if terms.discarded_scroll == Some(device) {
+            if event.touch_phase != Started {
+                return true;
+            }
+            terms.discarded_scroll = None;
+        }
         let delta = event.delta.pixel_delta(px(1.));
         let position = xy(event.position);
-        let device = (event.source, matches!(event.delta, ScrollDelta::Pixels(_)));
         let fresh = ScrollGesture::observe(&mut terms.scroll, device, event.touch_phase, Instant::now(), &self.browsers);
         if fresh {
             self.zoom_scroll = 0.;
@@ -1565,10 +1583,18 @@ pub(super) mod tests {
 
     #[cfg(target_os = "linux")]
     pub(in crate::viewer) fn record_terminal(viewer: &mut Viewer, id: &str) -> (terminal::InputReceiver, smol::channel::Receiver<()>) {
+        record_terminal_with_modes(viewer, id, b"")
+    }
+
+    #[cfg(target_os = "linux")]
+    fn record_terminal_with_modes(
+        viewer: &mut Viewer, id: &str, modes: &[u8],
+    ) -> (terminal::InputReceiver, smol::channel::Receiver<()>) {
         viewer.terminals.cell = 8.;
         let frame = viewer.scene.as_ref().unwrap().object(id).unwrap().frame;
         let size = pty_size(frame, viewer.terminals.cell).unwrap();
-        let parser = vt100::Parser::new(size.rows, size.cols, 0);
+        let mut parser = vt100::Parser::new(size.rows, size.cols, 0);
+        parser.process(modes);
         let screen = Arc::new(VisibleScreen::new(parser.screen()));
         let picture = Arc::new(Picture::new(&screen, viewer.terminals.cell, 0));
         let (session, writes, stopped) = terminal::record_input(Arc::clone(&screen));
@@ -1868,22 +1894,8 @@ pub(super) mod tests {
                             "frame": {"x": 180, "y": 0, "w": 160, "h": 120}, "props": {}}
                     ]
                 }).to_string()).unwrap()));
-                viewer.terminals.cell = 8.;
-                let attach = |viewer: &mut Viewer, id: &str, modes: &[u8]| {
-                    let frame = viewer.scene.as_ref().unwrap().object(id).unwrap().frame;
-                    let size = pty_size(frame, viewer.terminals.cell).unwrap();
-                    let mut parser = vt100::Parser::new(size.rows, size.cols, 0);
-                    parser.process(modes);
-                    let screen = Arc::new(VisibleScreen::new(parser.screen()));
-                    let picture = Arc::new(Picture::new(&screen, viewer.terminals.cell, 0));
-                    let (session, writes, stopped) = terminal::record_input(Arc::clone(&screen));
-                    viewer.terminals.attached.insert(id.into(), Attached {
-                        session, size, picture: Some((screen, picture)), selection: None,
-                    });
-                    (writes, stopped)
-                };
-                let (active, _active_stop) = attach(viewer, "obj_term", b"\x1b[?1003h\x1b[?1006h");
-                let (other, _other_stop) = attach(viewer, "obj_other", b"\x1b[?1003h\x1b[?1006h");
+                let (active, _active_stop) = record_terminal_with_modes(viewer, "obj_term", b"\x1b[?1003h\x1b[?1006h");
+                let (other, _other_stop) = record_terminal_with_modes(viewer, "obj_other", b"\x1b[?1003h\x1b[?1006h");
                 let motion = |x, y| MouseMoveEvent {
                     position: point(px(x), px(y)),
                     modifiers: Modifiers::default(),
@@ -1912,10 +1924,76 @@ pub(super) mod tests {
                 assert!(active.try_recv().is_none());
                 viewer.space_down = false;
 
-                let (button_motion, _stop) = attach(viewer, "obj_term", b"\x1b[?1002h\x1b[?1006h");
+                let (button_motion, _stop) = record_terminal_with_modes(viewer, "obj_term", b"\x1b[?1002h\x1b[?1006h");
                 viewer.move_drag(&inside, window, cx);
                 assert!(button_motion.try_recv().is_none());
             }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn go_to_discards_scroll_momentum_without_blocking_new_scroll() {
+        use super::super::tests::{press_viewer_key, with_keyboard_board};
+        use gpui::{AnyWindowHandle, PlatformInput};
+        use serde_json::json;
+        use TouchPhase::*;
+
+        with_keyboard_board(json!([
+            {"id": "obj_origin", "type": "terminal", "rev": 1, "z": 0,
+             "frame": {"x": 0, "y": 0, "w": 320, "h": 180}, "props": {"title": "Origin"}},
+            {"id": "obj_destination", "type": "terminal", "rev": 1, "z": 1,
+             "frame": {"x": 4000, "y": 0, "w": 320, "h": 180}, "props": {"title": "Destination"}},
+        ]), |cx, handle| {
+            let (at, (origin, _origin_stop), (destination, _destination_stop)) = handle.update(cx, |viewer, window, _| {
+                let modes = b"\x1b[?1000h\x1b[?1006h";
+                let origin = record_terminal_with_modes(viewer, "obj_origin", modes);
+                let destination = record_terminal_with_modes(viewer, "obj_destination", modes);
+                let frame = viewer.scene.as_ref().unwrap().object("obj_origin").unwrap().frame;
+                let viewport = viewer.viewport(window);
+                viewer.camera.center_on(frame, viewport);
+                viewer.selection.select("obj_origin");
+                viewer.terminals.focus("obj_origin".into());
+                let at = center(viewport);
+                assert_eq!(viewer.terminal_at(at).map(|(id, _)| id), Some("obj_origin"));
+                (at, origin, destination)
+            }).unwrap();
+            let window: AnyWindowHandle = handle.into();
+            let scroll = |cx: &mut gpui::App, touch_phase, delta| {
+                window.update(cx, |_, window, cx| {
+                    window.draw(cx).clear(cx);
+                    window.dispatch_event(PlatformInput::Scroll(ScrollEvent {
+                        position: point(pixels(at[0]), pixels(at[1])),
+                        source: ScrollSource::Pointer, touch_phase, delta, ..Default::default()
+                    }), cx);
+                }).unwrap();
+            };
+            let vertical = ScrollDelta::Pixels(point(px(0.), px(ROW)));
+            scroll(cx, Started, vertical);
+            scroll(cx, Ended, ScrollDelta::Pixels(point(px(0.), px(0.))));
+            assert!(origin.try_recv().unwrap().starts_with(b"\x1b[<64;"));
+            let landing = handle.update(cx, |viewer, window, cx| {
+                assert!(viewer.open_go_to(window, cx));
+                assert!(viewer.find_text(None, "Destination"));
+                press_viewer_key(viewer, window, cx, "enter");
+                assert_eq!(viewer.selection.single(), Some("obj_destination"));
+                assert_eq!(viewer.terminal_at(at).map(|(id, _)| id), Some("obj_destination"));
+                viewer.camera.offset
+            }).unwrap();
+
+            scroll(cx, Moved, vertical);
+            assert!(destination.try_recv().is_none(), "old momentum scrolled the destination");
+            scroll(cx, Moved, ScrollDelta::Lines(point(0., 1.)));
+            let wheel = destination.try_recv().expect("the mouse wheel did not scroll the destination");
+            scroll(cx, Moved, ScrollDelta::Pixels(point(px(ROW), px(0.))));
+            assert!(destination.try_recv().is_none(), "old momentum survived the mouse wheel");
+            assert!(origin.try_recv().is_none(), "old momentum reached the origin");
+            handle.update(cx, |viewer, _, _| assert_eq!(viewer.camera.offset, landing)).unwrap();
+
+            scroll(cx, Started, vertical);
+            let fresh = destination.try_recv().expect("the new gesture did not scroll the destination");
+            assert!(fresh.starts_with(b"\x1b[<64;"));
+            assert_eq!(wheel, fresh.repeat(3));
         });
     }
 

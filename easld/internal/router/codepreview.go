@@ -26,7 +26,7 @@ type codePreviewRead struct {
 	count     int
 }
 
-func (r *Router) validateCodeLocation(p map[string]any) (any, error) {
+func (r *Router) validateCodeLocation(p map[string]any, from Conn, work *requestWork) (any, error) {
 	board, err := str(p, "board")
 	if err != nil || board == "" {
 		return nil, invalid("board must be a nonempty board id")
@@ -47,11 +47,78 @@ func (r *Router) validateCodeLocation(p map[string]any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	root := b.Root()
 	props := map[string]any{"path": path}
-	if err := b.CodeSource(props).CheckLocation(props, b.Root(), line); err != nil {
+	ctx, cancel := r.codeSourceContext(from, work.started)
+	defer cancel()
+	var snapshot *measure.CodeSnapshot
+	r.unlockedCodeRead(work, func() {
+		snapshot, err = r.snapshotLiveCode(ctx, props, root, nil)
+	})
+	if err != nil {
+		return nil, err
+	}
+	if ctx.Err() != nil {
+		return nil, codeSourceTimedOut()
+	}
+	current, err := r.boardOf(p)
+	if err != nil {
+		return nil, err
+	}
+	if current != b || current.Root() != root {
+		return nil, fail(api.CodeConflict, "board %s changed while resolving code source: retry", board)
+	}
+	authorized, err := snapshot.Location(line)
+	if err != nil {
 		return nil, codePreviewFailure(err)
 	}
-	return map[string]any{}, nil
+	return map[string]any{"path": authorized}, nil
+}
+
+func codeSourceTimedOut() error {
+	return fail(api.CodeTimeout, "code source lookup timed out or was cancelled")
+}
+
+func (r *Router) snapshotLiveCode(ctx context.Context, props map[string]any, root string, ref *measure.RefSource) (*measure.CodeSnapshot, error) {
+	if ref == nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, codePreviewTimeout)
+		defer cancel()
+	}
+	select {
+	case r.codeLocationSlots <- struct{}{}:
+	case <-ctx.Done():
+		return nil, codeSourceTimedOut()
+	}
+	if ctx.Err() != nil {
+		<-r.codeLocationSlots
+		return nil, codeSourceTimedOut()
+	}
+	type outcome struct {
+		snapshot *measure.CodeSnapshot
+		err      error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		var got outcome
+		defer func() {
+			if recover() != nil {
+				got.err = fail(api.CodeInternal, "code source worker panicked")
+			}
+			// A cancelled request can't reclaim a slot from a blocked syscall.
+			<-r.codeLocationSlots
+			done <- got
+		}()
+		got.snapshot = r.readLiveCode(ctx, props, root, ref)
+	}()
+	select {
+	case got := <-done:
+		if ctx.Err() == nil {
+			return got.snapshot, got.err
+		}
+	case <-ctx.Done():
+	}
+	return nil, codeSourceTimedOut()
 }
 
 func (r *Router) codePreview(p map[string]any) (any, error) {

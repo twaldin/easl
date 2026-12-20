@@ -1037,7 +1037,7 @@ func (b *Board) NewCodeSize(props map[string]any) (float64, float64) {
 		return w, h
 	}
 	if props["range"] != nil {
-		text, err := measure.CodeRangeText(props, b.root)
+		text, err := b.CodeSource(props).RangeText(props, b.root)
 		if err != nil || strings.IndexByte(text[:min(len(text), 8192)], 0) >= 0 {
 			return w, h
 		}

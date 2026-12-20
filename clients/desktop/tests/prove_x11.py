@@ -16052,24 +16052,28 @@ def prove_go_to(box, viewer, easld, receipt, save, *, zmx):
         press("ctrl+Escape")
         detail["late_code"] = delayed_location
 
+        (box.cwd / "alias").symlink_to(delayed_source)
         detail["refused_code"] = {
             query: refused_code(label, query, error, moved_terminal_rect)
             for label, query, error in (("missing-code", "makefile:1", "not_found"),
-                                        ("out-of-range-code", "justfile:2", "invalid_params"))
+                                        ("out-of-range-code", "justfile:2", "invalid_params"),
+                                        ("refused-code-alias", "alias:1", "refused"))
         }
         existing = code_ids()
-        code_choice("reuse-code-destination", delayed_location)
+        alias_location = f"./{delayed_location}"
+        code_choice("reuse-code-destination", alias_location)
         start = len(wire.records())
         press("Return")
         _, reply = until("valid Code reuse preflight", proc, lambda: exchange(start, "code.validate_location"))
-        require(reply.get("ok") is True, f"reuse preflight failed: {reply}")
+        require(reply.get("ok") is True and reply["result"]["path"] == str(delayed_source),
+                f"reuse preflight did not normalize the path: {reply}")
         reuse_w, reuse_h = (delayed_code["frame"][key] for key in "wh")
         reused = ((window.width - reuse_w) / 2, (window.canvas_height - reuse_h) / 2, reuse_w, reuse_h)
         landed("reused-code-selected", reuse_w, reuse_h, original=reused)
         require(code_ids() == existing and not any(
             kind == "request" and msg["method"] == "object.create" for _, kind, msg in wire.records()[start:]
         ), "valid Code reuse created another tile")
-        detail["reused_code"] = delayed_location
+        detail["reused_code"] = alias_location
         window.quit()
         save()
 

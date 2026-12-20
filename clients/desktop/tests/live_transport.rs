@@ -2215,6 +2215,15 @@ fn code_validation_uses_the_current_opening_and_discards_a_late_verdict() {
         .await;
         let epoch = next_scene(&updates).await.epoch;
         let host = host.clone();
+        let legacy = host.clone();
+        let checked = smol::spawn(async move {
+            legacy.validate_code_location(epoch, "/fixture/justfile".into(), 2).await
+        });
+        let id = peer.expect_lifecycle("code.validate_location",
+            json!({"board": BOARD, "opening": "first", "path": "/fixture/justfile", "line": 2}),
+        ).await;
+        peer.ack(id).await;
+        assert_eq!(checked.await.unwrap(), "/fixture/justfile");
         let held = smol::spawn(async move {
             host.validate_code_location(epoch, "justfile".into(), 2).await
         });
@@ -2226,7 +2235,7 @@ fn code_validation_uses_the_current_opening_and_discards_a_late_verdict() {
             .await;
         peer.event("board.closed", BOARD).await;
         assert!(matches!(updates.recv().await.unwrap(), BoardUpdate::Closed));
-        peer.ack(id).await;
+        peer.send(json!({"id": id, "ok": true, "result": {"path": "/fixture/justfile"}})).await;
         assert!(matches!(held.await, Err(TransportError::Unsent)));
         drop(updates);
         worker.await;
@@ -3427,7 +3436,9 @@ with socket.socket(socket.AF_UNIX) as stream:
                     "{path}:{line}: {result:?}");
             }
 
-            host.validate_code_location(epoch, "justfile".into(), 2).await.unwrap();
+            let path = host.validate_code_location(epoch, "justfile".into(), 2).await.unwrap();
+            assert_eq!(path, source.canonicalize().unwrap().to_str().unwrap());
+            assert_eq!(host.validate_code_location(epoch, "./justfile".into(), 2).await.unwrap(), path);
             let exact = create_ranged_code(
                 &host, &updates, epoch, 1, ("justfile", 2), None, true,
             ).await;

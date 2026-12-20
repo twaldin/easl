@@ -113,7 +113,7 @@ func TestRangedCodeWriteDeadlineIncludesTimeBeforeGit(t *testing.T) {
 	log, _, _ := observeCodeGit(t, false)
 	req := map[string]any{"id": "old", "method": "object.create", "params": rangedRefCreate()}
 	f.router.reg.Mu.Lock()
-	reply := asMap(f.router.handle(req, &conn{}, false, time.Now().Add(-time.Minute)))
+	reply := asMap(f.router.handle(req, &conn{}, false, &requestWork{started: time.Now().Add(-time.Minute)}))
 	f.router.reg.Mu.Unlock()
 	if code, _ := errorOf(reply); code != api.CodeTimeout || len(f.board.Objects()) != 0 {
 		t.Fatalf("expired ranged write was not refused before commit: %v", reply)

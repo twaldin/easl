@@ -339,7 +339,7 @@ enum Command {
     Close(u64, String, WriteReply<()>),
     Switch(OpenBoard, AnswerRequests),
     Note(u64, String, Sender<Result<NoteText, TransportError>>),
-    CodeLocation(u64, String, usize, Sender<Result<(), TransportError>>),
+    CodeLocation(u64, String, usize, Sender<Result<String, TransportError>>),
 }
 
 impl Host {
@@ -386,14 +386,14 @@ impl Host {
             .unwrap_or_else(|_| Err(not_connected("read note")))
     }
 
-    /// Asks whether `path:line` exists in this board opening. A refusal leaves the link up.
-    /// This check does not reserve the location; use a strict create to check it again on write.
+    /// Returns the host's authorized path for `path:line` in this board opening.
+    /// A refusal leaves the link up; a strict create checks the location again on write.
     pub async fn validate_code_location(
         &self,
         epoch: u64,
         path: String,
         line: usize,
-    ) -> Result<(), TransportError> {
+    ) -> Result<String, TransportError> {
         let (reply, validated) = smol::channel::bounded(1);
         let _ = self
             .commands
@@ -839,7 +839,8 @@ async fn follow_stream(
                 let _ = reply.try_send(read);
             }
             Next::Command(Command::CodeLocation(epoch, path, line, reply)) => {
-                let result = follow.validate_code_location(&mut wire, epoch, &path, line).await?;
+                let result = follow.validate_code_location(&mut wire, epoch, &path, line).await?
+                    .map(|normalized| normalized.unwrap_or(path));
                 let _ = reply.try_send(result);
             }
         }
@@ -1734,7 +1735,7 @@ impl Follow<'_> {
         epoch: u64,
         path: &str,
         line: usize,
-    ) -> Result<Result<(), TransportError>, TransportError> {
+    ) -> Result<Result<Option<String>, TransportError>, TransportError> {
         if epoch != self.epoch
             || !matches!(
                 self.status,
@@ -1757,13 +1758,21 @@ impl Follow<'_> {
         let request = rpc_request(CODE_LOCATION_ID, method, Params { board, opening, path, line })?;
         match self
             .rpc(wire, &request, method, RPC_TIMEOUT, |reply, _| {
-                parse_object::<IgnoredAny>(reply.rpc_result(CODE_LOCATION_ID)?.get().as_bytes())
-                    .map(|_| ())
-                    .map_err(TransportError::Json)
+                #[derive(Deserialize)]
+                struct Location {
+                    path: Option<String>,
+                }
+                let location = parse_object::<Location>(reply.rpc_result(CODE_LOCATION_ID)?.get().as_bytes())
+                    .map_err(TransportError::Json)?;
+                if location.path.as_deref() == Some("") {
+                    return Err(TransportError::InvalidReply("empty validated code path"));
+                }
+                // Earlier v2 hosts validate the requested path but do not return its normalized spelling.
+                Ok(location.path)
             })
             .await
         {
-            outcome @ (Ok(()) | Err(TransportError::Server { .. })) => {
+            outcome @ (Ok(_) | Err(TransportError::Server { .. })) => {
                 if epoch == self.epoch {
                     Ok(outcome)
                 } else {
