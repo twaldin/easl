@@ -1,14 +1,15 @@
 use super::{Availability, Viewer, center, connect::{self, HostKey}, note_editor::NoteEditor, short_line};
+use super::attention::{self, Item, Landing};
 use crate::answering::{Answering, Draft, PasteTarget, Pasted};
 use crate::clipboard;
 use crate::palette::{ACCENT, HIGHLIGHT, INK, MUTED, RAISED};
-use easl_desktop::{BoardTarget, Camera, Frame, Link, OpenBoard, Scene};
+use easl_desktop::{Answers, AttentionLifecycle, BoardTarget, BoardUpdate, Camera, Follower, Frame, Host, Link, OpenBoard, Scene, TransportError, follow_board_attention};
 use gpui::{
     Context, Div, Keystroke, MouseButton, MouseDownEvent, ScrollHandle, Task, Window, div,
     prelude::*, px, rgb,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, fs, io::Read, path::{Path, PathBuf}, time::Duration};
+use std::{collections::HashMap, fs, io::Read, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::Duration};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct BoardKey {
@@ -56,6 +57,153 @@ struct Tab {
     host: Option<HostKey>,
     title: String,
     explicit: bool,
+    attention: TabAttention,
+    scope: Arc<Mutex<TabScope>>,
+    watch: Option<Task<()>>,
+    last: Option<Item>,
+}
+
+impl Tab {
+    fn unavailable(&mut self, closed: bool) {
+        if closed {
+            self.scope.lock().unwrap().close();
+        }
+        self.attention.unavailable(closed);
+    }
+}
+
+#[derive(Default)]
+struct TabScope {
+    generation: u64,
+    opening: Opening,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum Opening {
+    #[default]
+    Unknown,
+    Live(Option<String>),
+    Closed,
+}
+
+impl TabScope {
+    fn open(&mut self, token: Option<&str>) {
+        if !matches!(&self.opening, Opening::Live(known) if known.as_deref() == token) {
+            self.generation += 1;
+            self.opening = Opening::Live(token.map(str::to_owned));
+        }
+    }
+
+    fn close(&mut self) {
+        if self.opening != Opening::Closed {
+            self.generation += 1;
+            self.opening = Opening::Closed;
+        }
+    }
+
+    fn observe(&mut self, lifecycle: AttentionLifecycle<'_>) {
+        match lifecycle {
+            AttentionLifecycle::Closed => self.close(),
+            AttentionLifecycle::Opened => {
+                self.generation += 1;
+                self.opening = Opening::Live(None);
+            }
+            AttentionLifecycle::SnapshotOpening(token) => self.open(token),
+        }
+    }
+
+    fn accepts(&self, generation: u64, opening: Option<&str>) -> bool {
+        // After a lifecycle change, only a host token can identify a candidate's opening.
+        self.opening != Opening::Closed
+            && (self.generation == generation
+                || matches!(&self.opening, Opening::Live(Some(known)) if Some(known.as_str()) == opening))
+    }
+}
+
+struct PendingLanding {
+    from: BoardKey,
+    key: BoardKey,
+    generation: u64,
+    intent: Landing,
+    target: BoardTarget,
+    live: Follower,
+    receive: smol::channel::Receiver<BoardUpdate>,
+    host: Host,
+    answers: Answers,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum AttentionStatus {
+    #[default]
+    Unavailable,
+    Live,
+    Closed,
+}
+
+#[derive(Clone, Default, PartialEq)]
+struct TabAttention {
+    items: Arc<[Item]>,
+    status: AttentionStatus,
+}
+
+impl TabAttention {
+    fn live(items: Vec<Item>) -> Self {
+        Self { items: items.into(), status: AttentionStatus::Live }
+    }
+
+    fn needs(&self) -> Option<&[Item]> {
+        (self.status == AttentionStatus::Live).then_some(&self.items)
+    }
+
+    fn unavailable(&mut self, closed: bool) {
+        if closed {
+            self.status = AttentionStatus::Closed;
+            self.items = Arc::default();
+        } else if self.status != AttentionStatus::Closed {
+            self.status = AttentionStatus::Unavailable;
+        }
+    }
+
+    fn update(&mut self, update: BoardUpdate) -> bool {
+        match update {
+            BoardUpdate::AttentionSample(snapshot) if !snapshot.closed => {
+                let items = attention::snapshot_items(snapshot);
+                if &*self.items != items.as_slice() {
+                    self.items = items.into();
+                }
+                self.status = AttentionStatus::Live;
+            }
+            BoardUpdate::Revalidated => self.status = AttentionStatus::Live,
+            BoardUpdate::AttentionSample(_) | BoardUpdate::Closed => self.unavailable(true),
+            BoardUpdate::Unavailable(err) => self.unavailable(board_missing(&err)),
+            _ => return false,
+        }
+        true
+    }
+}
+
+fn board_missing(error: &TransportError) -> bool {
+    matches!(error, TransportError::Server { code, .. } if code == "not_found")
+}
+
+async fn watch_board_attention(key: &BoardKey, scope: &Mutex<TabScope>, send: smol::channel::Sender<TabAttention>) {
+    let (snapshot, updates) = smol::channel::bounded(1);
+    let publish = async {
+        let mut summary = TabAttention::default();
+        let mut published = None;
+        while let Ok(update) = updates.recv().await {
+            if summary.update(update) && published.as_ref() != Some(&summary) {
+                if send.send(summary.clone()).await.is_err() { break }
+                published = Some(summary.clone());
+            }
+        }
+    };
+    let observe = |lifecycle: AttentionLifecycle<'_>| scope.lock().unwrap().observe(lifecycle);
+    smol::future::or(send.closed(), async {
+        let _ = smol::future::zip(
+            follow_board_attention(&key.link, &key.board, snapshot, &observe), publish,
+        ).await;
+    }).await;
 }
 
 struct Parked {
@@ -172,6 +320,7 @@ pub(super) struct BoardTabs {
     store: Option<ViewportStore>,
     failures: u32,
     retry: Option<Task<()>>,
+    pub(super) landing: Option<Task<()>>,
 }
 
 impl BoardTabs {
@@ -187,6 +336,7 @@ impl BoardTabs {
                 .map(|dir| ViewportStore::new(dir.join("viewports"))),
             failures: 0,
             retry: None,
+            landing: None,
         }
     }
 
@@ -194,12 +344,16 @@ impl BoardTabs {
         let parked = self.parked.remove(&key);
         let index = if let Some(index) = self.tabs.iter().position(|tab| tab.key == key) {
             let tab = &mut self.tabs[index];
+            // A background task may still have a sample in flight from before activation.
+            if tab.watch.take().is_some() {
+                tab.scope = Arc::default();
+            }
             tab.host = host;
             tab.title = title;
             tab.explicit = explicit;
             index
         } else {
-            self.tabs.push(Tab { key, host, title, explicit });
+            self.tabs.push(Tab { key, host, title, explicit, attention: TabAttention::default(), scope: Arc::default(), watch: None, last: None });
             self.tabs.len() - 1
         };
         self.active = Some(index);
@@ -226,6 +380,55 @@ impl BoardTabs {
 
     pub(super) fn active_key(&self) -> Option<&BoardKey> {
         self.active.map(|index| &self.tabs[index].key)
+    }
+
+    pub(super) fn active_attention(&self) -> &[Item] {
+        self.active.and_then(|index| self.tabs[index].attention.needs()).unwrap_or_default()
+    }
+
+    pub(super) fn install_attention(&mut self, scene: &Scene) {
+        if let Some(index) = self.active {
+            let tab = &mut self.tabs[index];
+            if scene.closed {
+                tab.unavailable(true);
+            } else {
+                tab.scope.lock().unwrap().open(scene.opening.as_deref());
+                tab.attention = TabAttention::live(attention::items(scene));
+            }
+        }
+    }
+
+    pub(super) fn lose_attention(&mut self, closed: bool) {
+        if let Some(index) = self.active {
+            self.tabs[index].unavailable(closed);
+        }
+    }
+
+    pub(super) fn revalidate_attention(&mut self) {
+        if let Some(index) = self.active {
+            self.tabs[index].attention.status = AttentionStatus::Live;
+        }
+    }
+
+    pub(super) fn has_history_board(&self, key: &BoardKey) -> bool {
+        self.tabs.iter().any(|tab| &tab.key == key && tab.scope.lock().unwrap().opening != Opening::Closed)
+    }
+
+    pub(super) fn visited(&mut self, item: Item) {
+        if let Some(index) = self.active {
+            self.tabs[index].last = Some(item);
+        }
+    }
+
+    pub(super) fn next_attention(&self, selected: Option<&str>) -> Option<(BoardKey, Item)> {
+        let first = |tab: &Tab| Some((tab.key.clone(), tab.attention.needs()?.first()?.clone()));
+        let Some(index) = self.active else { return self.tabs.iter().find_map(first) };
+        let here = &self.tabs[index];
+        let last = here.last.as_ref().filter(|item| Some(item.id()) == selected);
+        let next = self.active_attention().iter().find(|item| last.is_none_or(|last| item.follows(last)));
+        next.map(|item| (here.key.clone(), item.clone()))
+            .or_else(|| self.tabs[index + 1..].iter().chain(&self.tabs[..index]).find_map(first))
+            .or_else(|| first(here))
     }
 
     pub(super) fn settle_cut(
@@ -270,6 +473,10 @@ impl BoardTabs {
 
     pub(super) fn stop(&mut self) -> impl Future<Output = ()> + use<> {
         self.cancel_retry();
+        self.landing = None;
+        for tab in &mut self.tabs {
+            tab.watch = None;
+        }
         self.read = None;
         let store = self.store.take();
         async move {
@@ -306,7 +513,11 @@ impl Viewer {
                         .flex().items_center().bg(rgb(if active { HIGHLIGHT } else { RAISED }))
                         .hover(|tab| tab.bg(rgb(HIGHLIGHT))).cursor_pointer().text_size(px(11.))
                         .text_color(rgb(if active { ACCENT } else { INK }))
-                        .child(div().min_w_0().truncate().child(short_line(&tab.title)))
+                        .children(tab.attention.needs().and_then(|items| items.first()).map(|item| attention::dot(item.reason)))
+                        .child(div().min_w_0().truncate().child(match tab.attention.needs().map(<[Item]>::len) {
+                            Some(count) if count > 0 => format!("{} ({count})", short_line(&tab.title)),
+                            _ => short_line(&tab.title),
+                        }))
                         .child(div().flex_none().px_1().text_color(rgb(MUTED)).child("×")
                             .hover(|x| x.text_color(rgb(INK)))
                             .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event: &MouseDownEvent, window, cx| {
@@ -347,6 +558,191 @@ impl Viewer {
     fn can_change_tab(&self) -> bool {
         !matches!(self.availability, Availability::Switching)
             && (!matches!(self.availability, Availability::Connecting) || self.board_tabs.reconnecting())
+    }
+
+    pub(super) fn land_on_tab(&mut self, key: BoardKey, landing: Landing, window: &mut Window, cx: &mut Context<Self>) {
+        if self.board_tabs.landing.is_some() || !self.can_land_attention(window) {
+            return;
+        }
+        let Some(tab) = self.board_tabs.tabs.iter().find(|tab| tab.key == key) else { return };
+        let Some(from) = self.board_tabs.active_key().cloned() else { return };
+        let generation = tab.scope.lock().unwrap().generation;
+        let target = if tab.explicit {
+            BoardTarget::Explicit(key.board.clone())
+        } else {
+            BoardTarget::Listed(OpenBoard { id: key.board.clone(), title: tab.title.clone(), objects: None })
+        };
+        // Keep the origin live while the candidate's first authoritative scene arrives. Adopt
+        // that connection, not a second read that could invalidate the decision after we leave.
+        let mut live = Follower::new(key.link.clone());
+        live.set_viewer(self.composer.viewer());
+        let (receive, host, answers, worker) = live.connect(target.clone());
+        let pending = PendingLanding { from, key, generation, intent: landing, target, live, receive, host, answers };
+        cx.background_executor().spawn(worker).detach();
+        self.board_tabs.landing = Some(cx.spawn_in(window, async move |this, cx| {
+            let sample = loop {
+                match pending.receive.recv().await {
+                    Ok(BoardUpdate::Sample(scene)) if !scene.closed => break Ok(scene),
+                    Ok(BoardUpdate::Closed | BoardUpdate::Sample(_)) => break Err(true),
+                    Ok(BoardUpdate::Unavailable(err)) => break Err(board_missing(&err)),
+                    Ok(BoardUpdate::Ended(_)) | Err(_) => break Err(false),
+                    _ => {}
+                }
+            };
+            let _ = this.update_in(cx, |viewer, window, cx| {
+                viewer.finish_tab_landing(pending, sample, window, cx);
+            });
+        }));
+    }
+
+    fn finish_tab_landing(
+        &mut self, pending: PendingLanding, sample: Result<Scene, bool>, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        let PendingLanding { from, key, generation, intent, target, mut live, receive, host, answers } = pending;
+        self.board_tabs.landing = None;
+        if self.board_tabs.active_key() != Some(&from) || !self.can_land_attention(window) {
+            return;
+        }
+        let history = if let Landing::History(step) = intent {
+            let Some(dest) = self.history_destination(step) else { return };
+            if self.navigation.destination_board(dest) != Some(&key) {
+                self.navigate(step, window, cx);
+                return;
+            }
+            Some(dest)
+        } else {
+            None
+        };
+        let Some(index) = self.board_tabs.tabs.iter().position(|tab| tab.key == key) else { return };
+        let scene = match sample {
+            Ok(scene) => scene,
+            Err(closed) => {
+                let tab = &mut self.board_tabs.tabs[index];
+                let mut scope = tab.scope.lock().unwrap();
+                let changed = scope.generation != generation;
+                if !changed {
+                    if closed {
+                        scope.close();
+                    }
+                    tab.attention.unavailable(closed);
+                }
+                drop(scope);
+                self.decline_tab_landing(intent, changed || closed, window, cx);
+                return;
+            }
+        };
+        let visit = if let Landing::Visit(id) = &intent {
+            let mut camera = self.board_tabs.parked.get(&key).and_then(|p| p.camera)
+                .unwrap_or_else(|| {
+                    let mut camera = Camera::default();
+                    Self::fit_camera(&mut camera, &scene, self.viewport(window));
+                    camera
+                });
+            camera.set_expanded_zoom(self.camera.expanded_zoom(), center(self.viewport(window)));
+            self.attention_destination(&scene, id, camera, window)
+        } else {
+            None
+        };
+        let scope = self.board_tabs.tabs[index].scope.clone();
+        let scope = scope.lock().unwrap();
+        if !scope.accepts(generation, scene.opening.as_deref()) {
+            drop(scope);
+            self.decline_tab_landing(intent, true, window, cx);
+            return;
+        }
+        if matches!(intent, Landing::Visit(_)) && visit.is_none() {
+            drop(scope);
+            self.board_tabs.tabs[index].attention = TabAttention::live(attention::items(&scene));
+            self.edits.notice = Some("That tile no longer needs you".into());
+            cx.notify();
+            return;
+        }
+        let visit = visit.map(|(item, camera)| (item, camera, self.attention_origin()));
+        let navigation = std::mem::take(&mut self.navigation);
+        self.leave_tile(window, cx);
+        self.park_board();
+        self.clear_active_tab();
+        drop(scope);
+        self.navigation = navigation;
+        self.connection.host = self.board_tabs.tabs[index].host.clone();
+        self.target = target;
+        self.set_surface_link(&key.link, cx);
+        if let Some(old) = &self.live {
+            live.retire(old);
+        }
+        self.live = Some(live);
+        self.link += 1;
+        self.host = Some(host);
+        self.answers = Some(answers);
+        self.receive_board_updates(receive, window, cx);
+        self.availability = self.install_board_sample(scene, window, cx);
+        self.sync_attention_tabs(window, cx);
+        self.sync_previews(window);
+        self.sync_browser_streams(window, cx);
+        self.resume_prompts(cx);
+        if let Some((item, camera, origin)) = visit {
+            self.visit_needs_you(item, camera, origin, Some((from, key)), window, cx);
+        } else if let Some(dest) = history {
+            self.finish_navigation(dest, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn decline_tab_landing(
+        &mut self, intent: Landing, retry_history: bool, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if retry_history && let Landing::History(step) = intent {
+            self.navigate(step, window, cx);
+        } else {
+            self.edits.notice = Some("Board unavailable".into());
+        }
+        cx.notify();
+    }
+
+    pub(super) fn sync_attention_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for (index, tab) in self.board_tabs.tabs.iter_mut().enumerate() {
+            if self.board_tabs.active == Some(index) {
+                tab.watch = None;
+                if !matches!(self.availability, Availability::Live) {
+                    tab.unavailable(matches!(self.availability, Availability::Closed));
+                }
+            } else if tab.watch.is_none() {
+                let key = tab.key.clone();
+                let scope = tab.scope.clone();
+                tab.watch = Some(cx.spawn_in(window, async move |this, cx| {
+                    let mut failures = 0;
+                    loop {
+                        let (send, receive) = smol::channel::bounded(1);
+                        let endpoint = key.clone();
+                        let scope = scope.clone();
+                        cx.background_executor().spawn(async move {
+                            watch_board_attention(&endpoint, &scope, send).await;
+                        }).detach();
+                        while let Ok(needs) = receive.recv().await {
+                            failures = 0;
+                            if this.update_in(cx, |viewer, _, cx| {
+                                if let Some(tab) = viewer.board_tabs.tabs.iter_mut().find(|tab| tab.key == key)
+                                    && tab.attention != needs
+                                {
+                                    tab.attention = needs;
+                                    cx.notify();
+                                }
+                            }).is_err() { return }
+                        }
+                        if this.update_in(cx, |viewer, _, cx| {
+                            if let Some(tab) = viewer.board_tabs.tabs.iter_mut().find(|tab| tab.key == key)
+                                && tab.attention.needs().is_some()
+                            {
+                                tab.attention.unavailable(false);
+                                cx.notify();
+                            }
+                        }).is_err() { return }
+                        cx.background_executor().timer(retry_delay(failures)).await;
+                        failures = (failures + 1).min(6);
+                    }
+                }));
+            }
+        }
     }
 
     fn activate_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -414,6 +810,9 @@ impl Viewer {
             editor
         });
         self.reset_edits("Board switched");
+        self.board_tabs.landing = None;
+        self.attention.reset();
+        self.navigation = super::nav_history::History::default();
         self.edits.notice = None;
         let scene = self.scene.take();
         if let Some(key) = self.board_tabs.active_key().cloned() {
@@ -456,6 +855,7 @@ impl Viewer {
             } else {
                 Path::new(&scene.root).file_name().and_then(|name| name.to_str()).unwrap_or(&scene.board).to_owned()
             };
+            self.navigation.board = Some(key.clone());
             viewport_id = self.board_tabs.store.as_ref().map(|_| key.viewport_id());
             if let Some(parked) = self.board_tabs.activate(
                 key, self.connection.host.clone(), title, matches!(self.target, BoardTarget::Explicit(_)),
@@ -587,10 +987,392 @@ mod tests {
         for board in [&a, &b, &c, &b] {
             assert!(tabs.activate(board.clone(), None, board.board.clone(), false).is_none());
         }
+        let mut saved = Camera::default();
+        saved.pan([120., 140.]);
+        tabs.parked.insert(a.clone(), Parked { camera: Some(saved), drafts: HashMap::new(), editor: None });
         assert_eq!(tabs.remove(0), None);
         assert_eq!(tabs.active_key(), Some(&b));
         assert_eq!(tabs.remove(0), Some(0));
         assert_eq!(tabs.tabs[0].key, c);
+        let reopened = tabs.activate(a, None, "Reopened".into(), false).unwrap();
+        assert_eq!(reopened.camera.unwrap().offset, saved.offset);
+    }
+
+    #[test]
+    fn attention_tours_in_reading_and_tab_order_after_a_marker_disappears() {
+        use serde_json::json;
+        let fixture = |board: &BoardKey, marked: bool| {
+            let tile = |id, kind, x, y, props| {
+                json!({"id": id, "type": kind, "z": 0, "rev": 1,
+                    "frame": {"x": x, "y": y, "w": 100, "h": 60}, "props": props})
+            };
+            let snapshot = json!({
+                "board": board.board, "root": "/board", "revision": 1,
+                "objects": [
+                    tile("obj_done", "terminal", 20, 10, json!({"lifecycle":{"state":"done"}})),
+                    tile("obj_seen", "terminal", 10, 10, json!({"lifecycle":{"state":"done","seen":true}})),
+                    tile("obj_blocked_r", "terminal", 400, 250, json!({"lifecycle":{"state":"blocked"}})),
+                    tile("obj_blocked_l", "terminal", 200, 250, json!({"lifecycle":{"state":"blocked"}})),
+                    tile("obj_ask", "question", 50, 100, json!({"question":"Which?"})),
+                    tile("obj_note", "note", 20, 20, json!({})),
+                ],
+                "attention": if marked { json!([{"id":"obj_note","raisedAt":"2026-12-20T00:00:00Z"}]) } else { json!([]) },
+            });
+            Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap())
+        };
+        let mut tabs = BoardTabs::new(false);
+        let a = key("relay a", "brd_same");
+        let b = key("relay b", "brd_same");
+        for board in [&b, &a] {
+            tabs.activate(board.clone(), None, board.board.clone(), false);
+            tabs.install_attention(&fixture(board, true));
+        }
+        for (selected, next) in [
+            (None, "obj_blocked_l"),
+            (Some("obj_blocked_l"), "obj_blocked_r"),
+            (Some("obj_blocked_r"), "obj_ask"),
+            (Some("obj_ask"), "obj_note"),
+        ] {
+            let (board, item) = tabs.next_attention(selected).unwrap();
+            assert_eq!(board, a);
+            assert_eq!(item.id(), next);
+            tabs.visited(item);
+        }
+        tabs.install_attention(&fixture(&a, false));
+        let (board, item) = tabs.next_attention(Some("obj_note")).unwrap();
+        assert_eq!((board, item.id()), (a.clone(), "obj_done"));
+        tabs.visited(item);
+        let (board, item) = tabs.next_attention(Some("obj_done")).unwrap();
+        assert_eq!((board, item.id()), (b, "obj_blocked_l"));
+        tabs.tabs[0].attention.unavailable(false);
+        let (board, item) = tabs.next_attention(Some("obj_done")).unwrap();
+        assert_eq!((board, item.id()), (a, "obj_blocked_l"));
+    }
+
+    #[test]
+    fn background_revalidation_restores_the_tour_stop_and_projection_matches_the_scene() {
+        let mut tabs = BoardTabs::new(false);
+        let a = key("relay a", "brd_a");
+        let b = key("relay a", "brd_b");
+        for board in [&b, &a] {
+            tabs.activate(board.clone(), None, board.board.clone(), false);
+        }
+        let listing = serde_json::json!({
+            "board": "brd_b", "root": "/board", "revision": 1,
+            "objects": [
+                {"id":"obj_ask","type":"question","rev":1,"z":0,
+                 "frame":{"x":0,"y":0,"w":0,"h":0},"props":{"question":"Which?"}},
+                {"id":"obj_unrelated","type":"note","rev":1,"z":0,
+                 "frame":{"x":0,"y":0,"w":100,"h":100},"props":{"markdown":"An ordinary edit"}}
+            ]
+        }).to_string();
+        let scene = Scene::from_snapshot(serde_json::from_str(&listing).unwrap());
+        let update = |tabs: &mut BoardTabs, update| assert!(tabs.tabs[0].attention.update(update));
+        update(&mut tabs, BoardUpdate::AttentionSample(serde_json::from_str(&listing).unwrap()));
+        assert_eq!(tabs.tabs[0].attention.needs().unwrap(), attention::items(&scene));
+        assert_eq!(tabs.next_attention(None).unwrap().1.id(), "obj_ask");
+        update(&mut tabs, BoardUpdate::Unavailable(TransportError::Server {
+            code: "conflict".into(), message: "Saving".into(),
+        }));
+        assert!(tabs.next_attention(None).is_none());
+        update(&mut tabs, BoardUpdate::Revalidated);
+        let (board, item) = tabs.next_attention(None).unwrap();
+        assert_eq!(board, b);
+        assert_eq!(item.id(), "obj_ask");
+    }
+
+    #[test]
+    fn history_skips_closed_tabs_in_both_directions_including_local_jumps() {
+        use super::super::nav_history::{Focus, History, Origin, Step};
+        use super::super::Selection;
+
+        let [a, b, c] = ["brd_a", "brd_b", "brd_c"].map(|board| key("relay", board));
+        let mut tabs = BoardTabs::new(false);
+        for board in [&a, &b, &c] {
+            tabs.activate(board.clone(), None, board.board.clone(), false);
+        }
+        let mut history = History::default();
+        let mut camera = Camera::default();
+        let mut selection = Selection::default();
+        selection.select("obj_a");
+        let origin = |selection: &Selection| Origin { camera: Camera::default(), selection: selection.clone(), focus: Focus::Canvas };
+        history.attention(origin(&selection), Some((a.clone(), b.clone())), camera, "obj_b", Focus::Canvas);
+        history.board = Some(b.clone());
+        selection.select("obj_b");
+        let dest = camera;
+        history.jump(&mut camera, &mut selection, dest, "obj_b2", true);
+        history.attention(origin(&selection), Some((b.clone(), c.clone())), camera, "obj_c", Focus::Canvas);
+        let scene = |board: &BoardKey, id| Scene::from_snapshot(serde_json::from_str(&serde_json::json!({
+            "board": board.board, "root": "/board", "revision": 1,
+            "objects":[{"id":id,"type":"note","rev":1,"z":0,"frame":{"x":0,"y":0,"w":100,"h":100},"props":{}}]
+        }).to_string()).unwrap());
+        for closed_on_host in [true, false] {
+            if closed_on_host {
+                tabs.tabs[1].unavailable(true);
+            } else {
+                tabs.remove(1);
+            }
+            let back = history.destination(Step::Back, |key| tabs.has_history_board(key)).unwrap();
+            assert_eq!(history.destination_board(back), Some(&a));
+            history.apply(back, &mut camera, &mut selection, &scene(&a, "obj_a"), [0.; 2]);
+            assert_eq!(selection.single(), Some("obj_a"));
+            let forward = history.destination(Step::Forward, |key| tabs.has_history_board(key)).unwrap();
+            assert_eq!(history.destination_board(forward), Some(&c));
+            history.apply(forward, &mut camera, &mut selection, &scene(&c, "obj_c"), [0.; 2]);
+            assert_eq!(selection.single(), Some("obj_c"));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn with_landing_viewer(test: impl FnOnce(&mut Viewer, &mut Window, &mut Context<Viewer>) + 'static) {
+        use super::super::{Launch, Source, open};
+
+        gpui_platform::headless().run(move |cx| {
+            let window = cx.open_window(gpui::WindowOptions::default(), |window, cx| {
+                open(
+                    Launch { source: Source::Reply(Default::default()), board: Some("brd_a".into()), no_recent: true },
+                    window, cx,
+                )
+            }).unwrap();
+            window.update(cx, move |viewer, window, cx| {
+                viewer.updates = None;
+                viewer.availability = Availability::Live;
+                test(viewer, window, cx);
+            }).unwrap();
+            cx.spawn(async |cx| cx.update(|cx| cx.quit())).detach();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    fn landing_listing(board: &BoardKey, opening: Option<&str>, ids: &[&str]) -> serde_json::Value {
+        use serde_json::json;
+
+        json!({
+            "board": board.board, "opening": opening, "root": "/board", "revision": 1,
+            "objects": ids.iter().map(|id| json!({
+                "id": id, "type": "note", "rev": 1, "z": 0,
+                "frame": {"x": 0, "y": 0, "w": 160, "h": 100}, "props": {}
+            })).collect::<Vec<_>>(),
+            "attention": ids.iter().map(|id| json!({"id": id, "raisedAt": "2026-12-20T00:00:00Z"})).collect::<Vec<_>>(),
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn landing_snapshot(board: &BoardKey, opening: Option<&str>, ids: &[&str]) -> easl_desktop::BoardSnapshot {
+        serde_json::from_str(&landing_listing(board, opening, ids).to_string()).unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn landing_fixture(viewer: &mut Viewer, window: &Window, a: &BoardKey, b: &BoardKey, opening: Option<&str>) {
+        viewer.scene = None;
+        viewer.navigation = Default::default();
+        viewer.board_tabs = BoardTabs::new(false);
+        viewer.live = Some(Follower::new(a.link.clone()));
+        viewer.board_tabs.activate(b.clone(), None, "B".into(), true);
+        viewer.board_tabs.install_attention(&Scene::from_snapshot(landing_snapshot(b, opening, &["obj_b"])));
+        let scene = Scene::from_snapshot(landing_snapshot(a, opening, &["obj_start", "obj_end"]));
+        viewer.install(scene, viewer.viewport(window));
+        viewer.selection.select("obj_start");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn pending_landing(viewer: &Viewer, key: &BoardKey, intent: Landing) -> PendingLanding {
+        let from = viewer.board_tabs.active_key().unwrap().clone();
+        let tab = viewer.board_tabs.tabs.iter().find(|tab| tab.key == *key).unwrap();
+        let generation = tab.scope.lock().unwrap().generation;
+        let target = BoardTarget::Explicit(key.board.clone());
+        let mut live = Follower::new(key.link.clone());
+        let (receive, host, answers, _) = live.connect(target.clone());
+        PendingLanding { from, key: key.clone(), generation, intent, target, live, receive, host, answers }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tour_keeps_origin_when_watcher_observes_lifecycle_before_summaries_drain() {
+        use super::super::nav_history::Step;
+        use serde_json::{Value, json};
+        use smol::{
+            Timer, future,
+            io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+            net::unix::{UnixListener, UnixStream},
+        };
+        use std::os::unix::fs::PermissionsExt;
+
+        struct Socket(PathBuf);
+        impl Drop for Socket {
+            fn drop(&mut self) { let _ = fs::remove_file(&self.0); }
+        }
+
+        async fn request(peer: &mut BufReader<UnixStream>, method: &str) -> Value {
+            let mut line = String::new();
+            assert_ne!(peer.read_line(&mut line).await.unwrap(), 0, "expected {method}");
+            let request: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(request["method"], method);
+            request["id"].clone()
+        }
+
+        async fn send(peer: &mut BufReader<UnixStream>, message: Value) {
+            let mut line = serde_json::to_vec(&message).unwrap();
+            line.push(b'\n');
+            peer.get_mut().write_all(&line).await.unwrap();
+        }
+
+        with_landing_viewer(|viewer, window, cx| {
+            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+            let socket = Socket(std::env::temp_dir().join(format!("easl-watch-{}-{stamp}.sock", std::process::id())));
+            let listener = UnixListener::bind(&socket.0).unwrap();
+            fs::set_permissions(&socket.0, fs::Permissions::from_mode(0o600)).unwrap();
+            let a = key("/fixture/no-relay", "brd_a");
+            let b = BoardKey { link: Link::Socket(socket.0.clone()), board: "brd_b".into() };
+            let event = |name| json!({"event":name,"board":b.board,"data":{}});
+            let listing = |opening, tile, revision, closed| {
+                let mut sample = landing_listing(&b, opening, &[tile]);
+                sample["revision"] = json!(revision);
+                sample["closed"] = json!(closed);
+                sample
+            };
+            for (opening, lifecycle, closed) in [
+                (Some("old"), "board.closed", true),
+                (None, "board.opened", false),
+                (Some("old"), "board.opened", false),
+                (Some("old"), "new opening snapshot", false),
+                (None, "new opening snapshot", false),
+                (None, "closed snapshot", true),
+                (Some("old"), "not_found", true),
+            ] {
+                landing_fixture(viewer, window, &a, &b, opening);
+                let mut camera = viewer.camera;
+                camera.pan([300., 30.]);
+                viewer.navigation.jump(&mut viewer.camera, &mut viewer.selection, camera, "obj_end", true);
+
+                let pending = pending_landing(viewer, &b, Landing::Visit("obj_b".into()));
+                let generation = pending.generation;
+                let candidate = Scene::from_snapshot(landing_snapshot(&b, opening, &["obj_b"]));
+                assert!(viewer.attention_destination(&candidate, "obj_b", camera, window).is_some());
+
+                let scope = viewer.board_tabs.tabs[0].scope.clone();
+                let (summaries, receive) = smol::channel::bounded(1);
+                let watch_key = b.clone();
+                let watch_scope = scope.clone();
+                let _watcher = smol::spawn(async move {
+                    watch_board_attention(&watch_key, &watch_scope, summaries).await;
+                });
+                smol::block_on(future::or(async {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let mut peer = BufReader::new(stream);
+                    let id = request(&mut peer, "events.subscribe").await;
+                    send(&mut peer, json!({"id":id,"ok":true,"result":{}})).await;
+                    for (tile, revision) in [("obj_first", 1), ("obj_second", 2)] {
+                        let id = request(&mut peer, "board.get").await;
+                        send(&mut peer, json!({"id":id,"ok":true,"result":listing(opening, tile, revision, false)})).await;
+                        send(&mut peer, event("object.updated")).await;
+                    }
+                    let id = request(&mut peer, "board.get").await;
+                    assert!(scope.lock().unwrap().accepts(generation, opening), "same opening at a new revision");
+                    match lifecycle {
+                        "board.closed" | "board.opened" => {
+                            send(&mut peer, event(lifecycle)).await;
+                            send(&mut peer, json!({"id":id,"ok":true,"result":listing(opening, "obj_stale", 3, false)})).await;
+                            if !closed {
+                                request(&mut peer, "board.get").await;
+                            }
+                        }
+                        "new opening snapshot" => {
+                            send(&mut peer, json!({"id":id,"ok":true,"result":listing(Some("new"), "obj_new", 1, false)})).await;
+                        }
+                        "closed snapshot" => {
+                            send(&mut peer, json!({"id":id,"ok":true,"result":listing(opening, "obj_second", 1, true)})).await;
+                        }
+                        "not_found" => {
+                            send(&mut peer, json!({"id":id,"ok":false,"error":{"code":"not_found","message":"Closed"}})).await;
+                        }
+                        _ => unreachable!(),
+                    }
+                    // EOF proves the follower read past the lifecycle change without draining summaries.
+                    peer.get_mut().write_all(b"{}\n").await.unwrap();
+                    assert_eq!(peer.read_line(&mut String::new()).await.unwrap(), 0);
+                }, async {
+                    Timer::after(Duration::from_secs(5)).await;
+                    panic!("watcher stopped reading before observing {lifecycle}");
+                }));
+                assert!(receive.is_full());
+                viewer.finish_tab_landing(pending, Ok(candidate), window, cx);
+
+                assert_eq!(viewer.board_tabs.active_key(), Some(&a), "{lifecycle}");
+                assert_eq!(viewer.scene.as_ref().unwrap().board, a.board);
+                assert!(!viewer.board_tabs.parked.contains_key(&a));
+                assert_eq!(viewer.selection.single(), Some("obj_end"));
+                assert_eq!(viewer.camera.offset, camera.offset);
+                viewer.navigate(Step::Back, window, cx);
+                assert_eq!(viewer.selection.single(), Some("obj_start"));
+                viewer.navigate(Step::Forward, window, cx);
+                assert_eq!(viewer.selection.single(), Some("obj_end"));
+
+                smol::block_on(future::or(async {
+                    for tile in ["obj_first", "obj_second"] {
+                        let summary = receive.recv().await.unwrap();
+                        assert_eq!(summary.needs().unwrap()[0].id(), tile);
+                    }
+                    if lifecycle == "new opening snapshot" {
+                        let summary = receive.recv().await.unwrap();
+                        assert_eq!(summary.needs().unwrap()[0].id(), "obj_new");
+                    } else if closed {
+                        let summary = receive.recv().await.unwrap();
+                        assert!(summary.needs().is_none());
+                    }
+                    assert!(receive.recv().await.is_err());
+                }, async {
+                    Timer::after(Duration::from_secs(5)).await;
+                    panic!("watcher did not deliver queued summaries after {lifecycle}");
+                }));
+                assert!(!scope.lock().unwrap().accepts(generation, opening), "{lifecycle}");
+                assert_eq!(viewer.board_tabs.has_history_board(&b), !closed, "{lifecycle}");
+            }
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pending_history_step_skips_a_tab_closed_after_its_snapshot() {
+        use super::super::{Selection, nav_history::{Focus, Origin, Step}};
+
+        with_landing_viewer(|viewer, window, cx| {
+            let [a, b] = ["brd_a", "brd_b"].map(|board| key("relay", board));
+            for (step, reverse, expected, original) in [
+                (Step::Back, Step::Forward, "obj_start", "obj_end"),
+                (Step::Forward, Step::Back, "obj_end", "obj_start"),
+            ] {
+                landing_fixture(viewer, window, &a, &b, Some("open"));
+                let origin = viewer.attention_origin();
+                let start = origin.camera;
+                let mut end = start;
+                end.pan([300., 30.]);
+                viewer.navigation.attention(origin, Some((a.clone(), b.clone())), start, "obj_b", Focus::Canvas);
+                let mut selection = Selection::default();
+                selection.select("obj_b");
+                let origin = Origin { camera: start, selection, focus: Focus::Canvas };
+                viewer.navigation.attention(origin, Some((b.clone(), a.clone())), end, "obj_end", Focus::Canvas);
+                viewer.selection.select("obj_end");
+                viewer.camera = end;
+                if step == Step::Forward {
+                    let first = viewer.navigation.destination(Step::Back, |key| key == &a).unwrap();
+                    viewer.finish_navigation(first, window, cx);
+                }
+
+                let dest = viewer.history_destination(step).unwrap();
+                assert_eq!(viewer.navigation.destination_board(dest), Some(&b));
+                let pending = pending_landing(viewer, &b, Landing::History(step));
+                let candidate = Scene::from_snapshot(landing_snapshot(&b, Some("open"), &["obj_b"]));
+                viewer.board_tabs.tabs[0].scope.lock().unwrap().close();
+                viewer.finish_tab_landing(pending, Ok(candidate), window, cx);
+
+                assert_eq!(viewer.scene.as_ref().unwrap().board, a.board);
+                assert_eq!(viewer.selection.single(), Some(expected));
+                assert_eq!(viewer.camera.offset, if step == Step::Back { start.offset } else { end.offset });
+                viewer.navigate(reverse, window, cx);
+                assert_eq!(viewer.selection.single(), Some(original));
+            }
+        });
     }
 
     #[test]

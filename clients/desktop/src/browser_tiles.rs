@@ -929,6 +929,7 @@ impl Viewer {
         };
         cx.stop_propagation();
         self.browser_page_key(ticket, event, held, cx);
+        self.acknowledge_selection(false, cx);
         true
     }
 
@@ -1356,6 +1357,93 @@ pub(crate) mod tests {
             }).unwrap();
             test(cx, window, events);
             cx.spawn(async |cx| cx.update(|cx| cx.quit())).detach();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    fn tour_selected_page(viewer: &mut Viewer, window: &mut Window, cx: &mut Context<Viewer>) {
+        viewer.scene = Some(Scene::from_snapshot(serde_json::from_str(&json!({
+            "board": "brd_page", "root": "/board", "revision": 1,
+            "objects": [
+                {"id":"obj_page", "type":"browser", "rev":1, "z":0,
+                    "frame":{"x":80, "y":80, "w":300, "h":200}, "props":{}},
+                {"id":"obj_ask", "type":"question", "rev":1, "z":1,
+                    "frame":{"x":400, "y":80, "w":180, "h":100}, "props":{"question":"What next?"}}
+            ],
+            "attention": [{"id":"obj_page", "raisedAt":"first"}]
+        }).to_string()).unwrap()));
+        viewer.browsers.typing = None;
+        let scene = viewer.scene.as_ref().unwrap();
+        let (item, camera) = viewer.attention_destination(scene, "obj_page", viewer.camera, window).unwrap();
+        viewer.camera = camera;
+        viewer.visit_needs_you(item, camera, viewer.attention_origin(), None, window, cx);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn back_restores_non_typing_after_a_focus_only_browser_tour() {
+        use super::super::tests::press_viewer_key;
+        with_page(|cx, handle, events| {
+            handle.update(cx, |viewer, window, cx| {
+                tour_selected_page(viewer, window, cx);
+                // Headless windows are inactive. Deliver the ready picture's focus to the page
+                // before exercising Back, which must restore canvas ownership.
+                let page = viewer.scene.as_ref().unwrap().object("obj_page").unwrap();
+                viewer.browsers.focus_ready(page, viewer.camera.screen_frame(page.frame), viewer.camera.zoom());
+                assert_eq!(next_event(&events), json!({"kind":"focus", "on":true}));
+                let camera = viewer.camera;
+                press_viewer_key(viewer, window, cx, "ctrl-[");
+                assert_eq!(next_event(&events), json!({"kind":"focus", "on":false}));
+                assert_eq!(viewer.selection.single(), Some("obj_page"));
+                assert!(!viewer.browsers.typing(Some("obj_page")));
+                assert_eq!(viewer.camera.offset, camera.offset);
+                assert_eq!(viewer.camera.zoom(), camera.zoom());
+            }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn clicking_needs_you_cancels_browser_focus_before_the_first_picture() {
+        use super::super::{pixels, tests::viewer_pointer};
+        use gpui::{PlatformInput, point};
+        with_page(|cx, handle, events| {
+            let window_handle: gpui::AnyWindowHandle = handle.into();
+            let mut picture = handle.update(cx, |viewer, window, cx| {
+                let picture = viewer.browsers.jobs[0].as_mut().unwrap().picture.take().unwrap();
+                tour_selected_page(viewer, window, cx);
+                picture
+            }).unwrap();
+            window_handle.update(cx, |_, window, cx| window.draw(cx).clear(cx)).unwrap();
+            handle.update(cx, |viewer, _, _| {
+                // Model a pending focus in an active window, after the headless render.
+                viewer.attention.focus_tile = Some("obj_page".into());
+                assert!(events.is_empty());
+            }).unwrap();
+            let footer = window_handle.update(cx, |_, window, cx| {
+                let size = window.viewport_size();
+                let footer = [f64::from(size.width) - 180., f64::from(size.height) - 32.];
+                window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Left, position: point(pixels(footer[0]), pixels(footer[1])),
+                    click_count: 1, modifiers: Modifiers::default(), first_mouse: false,
+                }), cx);
+                footer
+            }).unwrap();
+            let (painted, _receipt) = channel::bounded(1);
+            picture.painted = painted;
+            handle.update(cx, |viewer, window, cx| {
+                assert!(viewer.drawer, "the footer click must open the drawer");
+                assert!(viewer.attention.focus_tile.is_none());
+                viewer.browser_output(0, Output::Picture(picture), window, cx);
+                viewer.finish_attention_focus(window);
+                assert!(events.is_empty(), "the first picture sent focus behind the drawer");
+            }).unwrap();
+            viewer_pointer(handle, cx, footer, true);
+            handle.update(cx, |viewer, _, _| {
+                assert!(!viewer.drawer);
+                assert!(!viewer.browsers.typing(Some("obj_page")));
+                assert!(events.is_empty(), "closing the drawer revived browser focus");
+            }).unwrap();
         });
     }
 

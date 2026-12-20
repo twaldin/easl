@@ -299,6 +299,7 @@ impl Peer {
             "object.created",
             "object.updated",
             "object.deleted",
+            "attention.changed",
             "board.closed",
             "board.opened",
         ];

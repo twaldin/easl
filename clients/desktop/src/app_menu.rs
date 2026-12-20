@@ -121,6 +121,8 @@ impl Viewer {
             Action::OpenRemote if browse => self.open_connect(window, cx),
             Action::Find if browse && !typing && self.in_code_find(window, cx, true) => {}
             Action::Find if browse => self.open_find(window, cx),
+            Action::GoToNextNeedsYou => self.next_needs_you(window, cx),
+            Action::ClearAttention if browse && !window.has_active_prompt() => self.clear_attention(cx),
             Action::NavigateBack => self.navigate(super::nav_history::Step::Back, window, cx),
             Action::NavigateForward => self.navigate(super::nav_history::Step::Forward, window, cx),
             Action::WritePrompt if self.drag.is_none() && !self.composer.focused() => {

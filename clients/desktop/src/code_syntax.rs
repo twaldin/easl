@@ -107,11 +107,7 @@ impl Language {
 
 fn is_rust_char(text: &str) -> bool {
     let mut chars = text[1..].chars();
-    match (chars.next(), chars.next()) {
-        (Some('\\'), Some(_)) => true,
-        (Some(_), Some('\'')) => true,
-        _ => false,
-    }
+    matches!((chars.next(), chars.next()), (Some('\\'), Some(_)) | (Some(_), Some('\'')))
 }
 
 pub(super) fn styled(

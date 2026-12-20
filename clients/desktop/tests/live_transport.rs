@@ -1,8 +1,8 @@
 #![cfg(unix)]
 
 use easl_desktop::{
-    Answer, Answered, Answers, BoardTarget, BoardUpdate, Follower, Host, Link, NoteText, OpenBoard,
-    Scene, TransportError, answer_channel, follow_board,
+    Answer, Answered, Answers, BoardTarget, BoardUpdate, CodeLocation, Follower, Host, Link,
+    NoteText, OpenBoard, Scene, Seen, TransportError, answer_channel, follow_board,
 };
 use serde_json::{Value, json};
 use smol::{
@@ -88,6 +88,7 @@ impl Peer {
         assert_eq!(
             events,
             [
+                "attention.changed",
                 "board.closed",
                 "board.opened",
                 #[cfg(feature = "viewer")]
@@ -330,6 +331,53 @@ fn refreshes_once_for_changes_before_the_initial_snapshot_reply() {
         assert_eq!(scene.revision, 31);
         assert_eq!(scene.terminal_home.as_deref(), Some("/daemon/home"));
         peer.expect_quiet().await;
+        drop(updates);
+        worker.await.unwrap();
+    });
+}
+
+const FIRST_RAISE: &str = "2026-10-17T00:00:00.000000001Z";
+const SECOND_RAISE: &str = "2026-10-17T00:00:00.000000002Z";
+
+async fn attention_snapshot(peer: &mut Peer, stamp: Option<&str>) {
+    let mut result = json!({
+        "board": BOARD, "root": "/fixture", "revision": 5, "opening": "attention",
+        "objects": [{"id": "obj_marked", "type": "note", "rev": 7, "z": 1,
+                     "frame": {"x": 0, "y": 0, "w": 460, "h": 244},
+                     "props": {"markdown": "Read me"}}]
+    });
+    if let Some(stamp) = stamp {
+        result["attention"] = json!([
+            {"id": "obj_marked", "raisedAt": stamp, "message": "Read this", "raisedBy": "obj_agent"},
+            {"id": "obj_bad_marker", "raisedAt": 0}
+        ]);
+    }
+    peer.send(json!({"id": GET_ID, "ok": true, "result": result}))
+        .await;
+}
+
+#[test]
+fn attention_events_refresh_an_in_flight_snapshot_at_the_same_revision() {
+    with_peer(|mut peer, updates, worker| async move {
+        peer.subscribe().await;
+        peer.expect_get().await;
+        peer.event("attention.changed", BOARD).await;
+        attention_snapshot(&mut peer, None).await;
+        assert!(next_scene(&updates).await.attention().is_empty());
+
+        peer.expect_get().await;
+        attention_snapshot(&mut peer, Some(FIRST_RAISE)).await;
+        let scene = next_scene(&updates).await;
+        let marker = scene.marker("obj_marked").unwrap();
+        assert_eq!(marker.raised_at, FIRST_RAISE);
+        assert_eq!(marker.message.as_deref(), Some("Read this"));
+        assert_eq!(marker.raised_by.as_deref(), Some("obj_agent"));
+        assert!(scene.marker("obj_bad_marker").is_none());
+
+        peer.event("attention.changed", BOARD).await;
+        peer.expect_get().await;
+        attention_snapshot(&mut peer, None).await;
+        assert!(next_scene(&updates).await.attention().is_empty());
         drop(updates);
         worker.await.unwrap();
     });
@@ -2200,6 +2248,18 @@ fn a_note_read_of_an_opening_that_ended_never_reaches_the_editor() {
     });
 }
 
+async fn code_verdict(
+    updates: &Receiver<BoardUpdate>, epoch: u64, request: u64,
+) -> Result<CodeLocation, TransportError> {
+    match updates.recv().await.unwrap() {
+        BoardUpdate::CodeLocation { epoch: got_epoch, request: got_request, result } => {
+            assert_eq!((got_epoch, got_request), (epoch, request));
+            result
+        }
+        other => panic!("expected a code verdict, got {other:?}"),
+    }
+}
+
 #[test]
 fn code_validation_uses_the_current_opening_and_discards_a_late_verdict() {
     let (_dir, path, listener) = listen();
@@ -2209,37 +2269,349 @@ fn code_validation_uses_the_current_opening_and_discards_a_late_verdict() {
             connect(&mut follower, &listener, BoardTarget::Explicit(BOARD.into())).await;
         peer.subscribe_host().await;
         peer.expect_get().await;
-        peer.send(json!({"id": GET_ID, "ok": true, "result": {
-            "board": BOARD, "root": "/fixture", "revision": 1, "opening": "first", "objects": []
-        }}))
-        .await;
+        let snapshot = |revision| json!({"id": GET_ID, "ok": true, "result": {
+            "board": BOARD, "root": "/fixture", "revision": revision, "opening": "first",
+            "objects": [{"id": "obj_source", "type": "code", "rev": revision, "z": 0,
+                "frame": {"x": revision * 100, "y": 0, "w": 300, "h": 200},
+                "props": {"path": "justfile"}}]
+        }});
+        peer.send(snapshot(1)).await;
         let epoch = next_scene(&updates).await.epoch;
-        let host = host.clone();
-        let legacy = host.clone();
-        let checked = smol::spawn(async move {
-            legacy.validate_code_location(epoch, "/fixture/justfile".into(), 2).await
-        });
+        host.validate_code_location(epoch, 1, "/fixture/justfile".into(), 2, false).unwrap();
         let id = peer.expect_lifecycle("code.validate_location",
             json!({"board": BOARD, "opening": "first", "path": "/fixture/justfile", "line": 2}),
         ).await;
-        peer.ack(id).await;
-        assert_eq!(checked.await.unwrap(), "/fixture/justfile");
-        let held = smol::spawn(async move {
-            host.validate_code_location(epoch, "justfile".into(), 2).await
-        });
-        let id = peer
-            .expect_lifecycle(
-                "code.validate_location",
-                json!({"board": BOARD, "opening": "first", "path": "justfile", "line": 2}),
-            )
-            .await;
+        peer.send(json!({"id": id, "ok": true, "result": {"path": "/canonical/justfile"}})).await;
+        let legacy = code_verdict(&updates, epoch, 1).await.unwrap();
+        assert_eq!(legacy.path, "/canonical/justfile");
+        assert!(legacy.matches.is_none(), "a path-only reply cannot authorize creating a tile");
+
+        host.validate_code_location(epoch, 2, "justfile".into(), 2, false).unwrap();
+        let id = peer.expect_lifecycle("code.validate_location",
+            json!({"board": BOARD, "opening": "first", "path": "justfile", "line": 2}),
+        ).await;
+        peer.send(json!({"id": id, "ok": true, "result": {
+            "path": "/canonical/justfile", "matches": {"obj_source": 2},
+        }})).await;
+        let checked = code_verdict(&updates, epoch, 2).await.unwrap();
+        assert_eq!(checked.path, "/canonical/justfile");
+        assert_eq!(checked.matches.unwrap().get("obj_source"), Some(&2));
+
+        host.validate_code_location(epoch, 3, "justfile".into(), 2, true).unwrap();
+        peer.expect_get().await;
+        peer.send(snapshot(2)).await;
+        let refreshed = next_scene(&updates).await;
+        assert_eq!(refreshed.object("obj_source").unwrap().rev, 2);
+        let params = json!({"board": BOARD, "opening": "first", "path": "justfile", "line": 2});
+        let id = peer.expect_lifecycle("code.validate_location", params.clone()).await;
+        peer.send(json!({"id": id, "ok": true, "result": {
+            "path": "/canonical/justfile", "matches": {"obj_source": 2},
+        }})).await;
+        let checked = code_verdict(&updates, epoch, 3).await.unwrap();
+        assert_eq!(checked.matches.unwrap().get("obj_source"), Some(&2));
+
+        host.validate_code_location(epoch, 4, "other.rs".into(), 2, false).unwrap();
+        let id = peer.expect_lifecycle(
+            "code.validate_location",
+            json!({"board": BOARD, "opening": "first", "path": "other.rs", "line": 2}),
+        ).await;
+        peer.send(json!({"id": id, "ok": true, "result": {
+            "path": "/canonical/other.rs", "matches": {},
+        }})).await;
+        let checked = code_verdict(&updates, epoch, 4).await.unwrap();
+        assert!(checked.matches.is_some_and(|matches| matches.is_empty()));
+
+        host.validate_code_location(epoch, 5, "justfile".into(), 2, false).unwrap();
+        let id = peer.expect_lifecycle("code.validate_location", params).await;
         peer.event("board.closed", BOARD).await;
         assert!(matches!(updates.recv().await.unwrap(), BoardUpdate::Closed));
-        peer.send(json!({"id": id, "ok": true, "result": {"path": "/fixture/justfile"}})).await;
-        assert!(matches!(held.await, Err(TransportError::Unsent)));
+        peer.send(json!({"id": id, "ok": true, "result": {
+            "path": "/canonical/justfile", "matches": {"obj_source": 3},
+        }})).await;
+        assert!(matches!(code_verdict(&updates, epoch, 5).await, Err(TransportError::Unsent)));
+        host.validate_code_location(epoch, 6, "justfile".into(), 2, true).unwrap();
+        assert!(matches!(code_verdict(&updates, epoch, 6).await, Err(TransportError::Unsent)));
         drop(updates);
         worker.await;
     });
+}
+
+#[test]
+fn seen_uses_the_exact_marker_and_keeps_the_hosts_answer_after_refusal() {
+    let (_dir, path, listener) = listen();
+    within_deadline(async {
+        let mut follower = Follower::new(Link::Socket(path));
+        let (mut peer, updates, host, _answers, worker) = connect(
+            &mut follower,
+            &listener,
+            BoardTarget::Listed(open_board(BOARD, "Live", None)),
+        )
+        .await;
+        peer.subscribe_host().await;
+        peer.expect_get().await;
+        attention_snapshot(&mut peer, Some(FIRST_RAISE)).await;
+        let mut scene = next_scene(&updates).await;
+
+        for (stamp, result, current, refused) in [
+            (
+                FIRST_RAISE,
+                json!({"ok": true, "result": {"cleared": false, "seen": false}}),
+                Some(SECOND_RAISE),
+                true,
+            ),
+            (
+                SECOND_RAISE,
+                json!({"ok": false, "error": {"code": "too_large", "message": "refused"}}),
+                Some(SECOND_RAISE),
+                true,
+            ),
+            (
+                SECOND_RAISE,
+                json!({"ok": true, "result": {"cleared": true, "seen": false}}),
+                None,
+                false,
+            ),
+        ] {
+            let entry = Seen {
+                attempt: 1,
+                id: "obj_marked".into(),
+                rev: None,
+                marker: Some(scene.marker("obj_marked").unwrap().raised_at.clone()),
+            };
+            let epoch = scene.epoch;
+            let submitting = host.clone();
+            let requested = entry.clone();
+            let outcome = smol::spawn(async move { submitting.seen(epoch, vec![requested]).await });
+            let mut reply = result;
+            reply["id"] = peer.expect_lifecycle("view.seen", json!({
+                "id": "obj_marked", "board": BOARD, "opening": "attention",
+                "marker": {"id": "obj_marked", "raisedAt": stamp}
+            })).await;
+            peer.send(reply).await;
+            let report = outcome.await;
+            assert!(!report.unsupported);
+            assert_eq!(report.refused, if refused { vec![entry] } else { vec![] });
+            peer.expect_get().await;
+            attention_snapshot(&mut peer, current).await;
+            scene = next_scene(&updates).await;
+            assert_eq!(
+                scene.marker("obj_marked").map(|marker| marker.raised_at.as_str()),
+                current,
+            );
+        }
+
+        drop(updates);
+        worker.await;
+    });
+}
+
+async fn terminal_snapshot(peer: &mut Peer, board: &str, rev: u64, opening: &str, stamp: Option<&str>) {
+    let mut result = json!({
+        "board": board, "root": "/fixture", "revision": rev, "opening": opening,
+        "objects": [
+            {"id": "obj_agent", "type": "terminal", "rev": rev, "z": 1,
+             "frame": {"x": 0, "y": 0, "w": 460, "h": 244},
+             "props": {"lifecycle": {"state": "done"}}},
+            {"id": "obj_already_seen", "type": "terminal", "rev": rev, "z": 2,
+             "frame": {"x": 500, "y": 0, "w": 460, "h": 244},
+             "props": {"lifecycle": {"state": "done", "seen": true}}}
+        ]
+    });
+    if let Some(stamp) = stamp {
+        result["attention"] = json!([{"id": "obj_agent", "raisedAt": stamp}]);
+    }
+    peer.send(json!({"id": GET_ID, "ok": true, "result": result})).await;
+}
+
+#[test]
+fn seen_does_not_send_the_rest_of_a_batch_to_a_reopened_or_switched_board() {
+    let (_dir, path, listener) = listen();
+    within_deadline(async {
+        let mut follower = Follower::new(Link::Socket(path));
+        let (mut peer, updates, host, _answers, worker) =
+            connect(&mut follower, &listener, BoardTarget::Explicit(BOARD.into())).await;
+        peer.subscribe_host().await;
+        peer.expect_get().await;
+        terminal_snapshot(&mut peer, BOARD, 7, "first", None).await;
+        let scene = next_scene(&updates).await;
+        let terminal = scene.terminal("obj_agent").unwrap();
+        assert!(terminal.terminal_needs_seen());
+        assert!(!scene.terminal("obj_already_seen").unwrap().terminal_needs_seen());
+        let rev = terminal.rev;
+        let seen = || Seen { attempt: 1, id: "obj_agent".into(), rev: Some(rev), marker: None };
+        let entries = vec![seen(), seen()];
+        let submitting = host.clone();
+        let epoch = scene.epoch;
+        let outcome = smol::spawn(async move { submitting.seen(epoch, entries).await });
+        let id = peer.expect_lifecycle("view.seen", json!({
+            "id": "obj_agent", "board": BOARD, "opening": "first", "rev": 7
+        })).await;
+
+        peer.event("board.closed", BOARD).await;
+        assert!(matches!(updates.recv().await.unwrap(), BoardUpdate::Closed));
+        peer.event("board.opened", BOARD).await;
+        peer.send(json!({"id": id, "ok": true, "result": {"cleared": false, "seen": true}})).await;
+        peer.expect_get().await;
+        terminal_snapshot(&mut peer, BOARD, 7, "second", None).await;
+        let reopened = next_scene(&updates).await;
+        assert_eq!(outcome.await.refused, vec![seen(), seen()]);
+        assert!(reopened.terminal("obj_agent").unwrap().terminal_needs_seen());
+        assert_eq!(host.seen(epoch, vec![seen()]).await.refused, vec![seen()]);
+
+        let _answers = host.switch(open_board(OTHER, "Other", None)).unwrap();
+        assert!(matches!(updates.recv().await.unwrap(), BoardUpdate::Selected(Some(board))
+            if board.id == OTHER));
+        peer.expect_get_of(OTHER).await;
+        terminal_snapshot(&mut peer, OTHER, 7, "other", None).await;
+        let switched = next_scene(&updates).await;
+        assert_eq!(host.seen(reopened.epoch, vec![seen()]).await.refused, vec![seen()]);
+        assert!(switched.terminal("obj_agent").unwrap().terminal_needs_seen());
+
+        let epoch = switched.epoch;
+        let entry = seen();
+        let outcome = smol::spawn(async move { host.seen(epoch, vec![entry]).await });
+        let id = peer.expect_lifecycle("view.seen", json!({
+            "id": "obj_agent", "board": OTHER, "opening": "other", "rev": 7
+        })).await;
+        peer.send(json!({"id": id, "ok": true, "result": {
+            "cleared": false, "seen": true,
+            "object": {"id": "obj_agent", "type": "terminal", "rev": 8, "z": 1,
+                       "frame": {"x": 0, "y": 0, "w": 460, "h": 244},
+                       "props": {"lifecycle": {"state": "idle", "seen": true}}}
+        }})).await;
+        assert!(outcome.await.refused.is_empty());
+        peer.expect_get_of(OTHER).await;
+        terminal_snapshot(&mut peer, OTHER, 9, "other", None).await;
+        let authoritative = next_scene(&updates).await;
+        let terminal = authoritative.terminal("obj_agent").unwrap();
+        assert_eq!(terminal.rev, 9);
+        assert!(terminal.terminal_needs_seen());
+
+        drop(updates);
+        worker.await;
+    });
+}
+
+#[test]
+fn seen_reports_reopened_board_and_partial_acknowledgments_as_refused() {
+    let (_dir, path, listener) = listen();
+    within_deadline(async {
+        let mut follower = Follower::new(Link::Socket(path));
+        let (mut peer, updates, host, _answers, worker) =
+            connect(&mut follower, &listener, BoardTarget::Explicit(BOARD.into())).await;
+        peer.subscribe_host().await;
+        peer.expect_get().await;
+        terminal_snapshot(&mut peer, BOARD, 7, "first", Some(FIRST_RAISE)).await;
+        let scene = next_scene(&updates).await;
+        let entry = Seen {
+            attempt: 1,
+            id: "obj_agent".into(),
+            rev: Some(scene.terminal("obj_agent").unwrap().rev),
+            marker: Some(scene.marker("obj_agent").unwrap().raised_at.clone()),
+        };
+
+        let submitting = host.clone();
+        let requested = entry.clone();
+        let epoch = scene.epoch;
+        let outcome = smol::spawn(async move { submitting.seen(epoch, vec![requested]).await });
+        let id = peer.expect_lifecycle("view.seen", json!({
+            "id": "obj_agent", "board": BOARD, "opening": "first", "rev": 7,
+            "marker": {"id": "obj_agent", "raisedAt": FIRST_RAISE}
+        })).await;
+        // The host reopened before dispatch. No lifecycle event has reached the follower.
+        peer.send(json!({"id": id, "ok": false, "error": {
+            "code": "conflict", "message": "board has reopened"
+        }})).await;
+        let report = outcome.await;
+        assert_eq!(report.refused, vec![entry.clone()]);
+        assert!(!report.unsupported, "a stale scoped attempt is not a legacy-host response");
+        peer.expect_get().await;
+        terminal_snapshot(&mut peer, BOARD, 7, "second", Some(FIRST_RAISE)).await;
+        let reopened = next_scene(&updates).await;
+        assert!(reopened.terminal("obj_agent").unwrap().terminal_needs_seen());
+
+        let requested = entry.clone();
+        let outcome = smol::spawn(async move { host.seen(reopened.epoch, vec![requested]).await });
+        let id = peer.expect_lifecycle("view.seen", json!({
+            "id": "obj_agent", "board": BOARD, "opening": "second", "rev": 7,
+            "marker": {"id": "obj_agent", "raisedAt": FIRST_RAISE}
+        })).await;
+        peer.send(json!({"id": id, "ok": true, "result": {"cleared": false, "seen": true}})).await;
+        assert_eq!(outcome.await.refused, vec![entry]);
+        peer.expect_get().await;
+        terminal_snapshot(&mut peer, BOARD, 8, "second", Some(SECOND_RAISE)).await;
+        let authoritative = next_scene(&updates).await;
+        assert_eq!(authoritative.marker("obj_agent").unwrap().raised_at, SECOND_RAISE);
+
+        drop(updates);
+        worker.await;
+    });
+}
+
+#[test]
+fn seen_uses_guarded_legacy_params_on_mac_but_not_on_a_base_daemon() {
+    for opening in [None, Some("base")] {
+        let (_dir, path, listener) = listen();
+        within_deadline(async {
+            let mut follower = Follower::new(Link::Socket(path));
+            let (mut peer, updates, host, _answers, worker) =
+                connect(&mut follower, &listener, BoardTarget::Explicit(BOARD.into())).await;
+            peer.subscribe_host().await;
+            peer.expect_get().await;
+            let mut result = json!({
+                "board": BOARD, "root": "/fixture", "revision": 7,
+                "objects": [{"id": "obj_agent", "type": "terminal", "rev": 7, "z": 0,
+                    "frame": {"x": 0, "y": 0, "w": 460, "h": 244},
+                    "props": {"lifecycle": {"state": "done"}}}],
+                "attention": [{"id": "obj_agent", "raisedAt": FIRST_RAISE}]
+            });
+            if let Some(opening) = opening {
+                result["opening"] = json!(opening);
+            }
+            peer.send(json!({"id": GET_ID, "ok": true, "result": result})).await;
+            let scene = next_scene(&updates).await;
+            let entry = Seen { attempt: 1, id: "obj_agent".into(), rev: Some(7), marker: Some(FIRST_RAISE.into()) };
+            let epoch = scene.epoch;
+            let submitting = host.clone();
+            let requested = entry.clone();
+            let outcome = smol::spawn(async move { submitting.seen(epoch, vec![requested]).await });
+            let mut params = json!({
+                "id": "obj_agent", "rev": 7,
+                "marker": {"id": "obj_agent", "raisedAt": FIRST_RAISE}
+            });
+            if let Some(opening) = opening {
+                params["board"] = json!(BOARD);
+                params["opening"] = json!(opening);
+            }
+            let id = peer.expect_lifecycle("view.seen", params).await;
+            if opening.is_some() {
+                peer.send(json!({"id": id, "ok": false, "error": {
+                    "code": "invalid_params", "message": "unknown params board, opening; view.seen takes id (required), rev, marker"
+                }})).await;
+                let refused = outcome.await;
+                assert!(refused.unsupported);
+                assert_eq!(refused.refused, vec![entry.clone()]);
+                let retry = host.seen(epoch, vec![entry.clone()]).await;
+                assert!(retry.unsupported);
+                assert_eq!(retry.refused, vec![entry]);
+                // A pending bare acknowledgment would arrive before this read.
+                let list = smol::spawn(async move { host.list().await.unwrap() });
+                peer.list(json!([])).await;
+                assert!(list.await.is_empty());
+            } else {
+                peer.send(json!({"id": id, "ok": true, "result": {"cleared": true, "seen": true}})).await;
+                let report = outcome.await;
+                assert!(!report.unsupported);
+                assert!(report.refused.is_empty());
+                peer.expect_get().await;
+                result["attention"] = json!([]);
+                peer.send(json!({"id": GET_ID, "ok": true, "result": result})).await;
+                assert!(next_scene(&updates).await.attention().is_empty());
+            }
+            drop(updates);
+            worker.await;
+        });
+    }
 }
 
 /// A host with no open board: the link follows none, and reads nothing for any board's events,
@@ -3318,6 +3690,52 @@ with socket.socket(socket.AF_UNIX) as stream:
         }
     }
 
+    #[test]
+    fn go_to_validation_finds_the_tile_created_after_an_empty_verdict() {
+        let daemon = Daemon::start();
+        within_deadline(async {
+            for concurrent in [false, true] {
+                let root = daemon.dir.0.join(if concurrent { "concurrent" } else { "repeat" });
+                fs::create_dir(&root).unwrap();
+                fs::write(root.join("justfile"), "first\nsecond\n").unwrap();
+                let board = daemon.rpc("board.open", json!({"root": root})).await;
+                let board = board["board"].as_str().unwrap();
+                let mut follower = Follower::new(Link::Socket(daemon.socket.clone()));
+                let (updates, host, _, worker) = follower.connect(BoardTarget::Explicit(board.into()));
+                let worker = smol::spawn(worker);
+                let epoch = next_scene(&updates).await.epoch;
+                host.validate_code_location(epoch, 1, "./justfile".into(), 2, false).unwrap();
+                let empty = code_verdict(&updates, epoch, 1).await.unwrap();
+                assert!(empty.matches.is_some_and(|matches| matches.is_empty()));
+
+                let winner = if concurrent {
+                    let reply = daemon.rpc("object.create", json!({
+                        "board": board, "type": "code", "props": {"path": "./justfile"},
+                    })).await;
+                    Some(reply["object"]["id"].as_str().unwrap().to_owned())
+                } else {
+                    None
+                };
+                let created = create_ranged_code(&host, &updates, epoch, 1, (&empty.path, 2), None, true).await;
+                let id = match (winner, created) {
+                    (None, Ok(easl_desktop::EditOutcome::Created(id))) => id,
+                    (Some(id), Err(TransportError::Server { code, .. })) if code == "conflict" => id,
+                    (winner, result) => panic!("winner {winner:?}, create verdict {result:?}"),
+                };
+
+                host.validate_code_location(epoch, 2, empty.path, 2, false).unwrap();
+                let matches = code_verdict(&updates, epoch, 2).await.unwrap().matches.unwrap();
+                assert_eq!(matches, [(id.clone(), 1)].into());
+                let after = daemon.rpc("board.get", json!({"board": board})).await;
+                let objects = after["objects"].as_array().unwrap();
+                assert_eq!(objects.len(), 1, "{objects:?}");
+                assert_eq!(objects[0]["id"], id);
+                drop(updates);
+                worker.await;
+            }
+        });
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn create_code_with_a_range_never_opens_refused_sources() {
@@ -3431,14 +3849,18 @@ with socket.socket(socket.AF_UNIX) as stream:
                 ("missing", 1, "not_found"),
                 ("justfile", 3, "invalid_params"),
             ] {
-                let result = host.validate_code_location(epoch, path.into(), line).await;
+                host.validate_code_location(epoch, 1, path.into(), line, false).unwrap();
+                let result = code_verdict(&updates, epoch, 1).await;
                 assert!(matches!(&result, Err(TransportError::Server { code, .. }) if code == expected),
                     "{path}:{line}: {result:?}");
             }
 
-            let path = host.validate_code_location(epoch, "justfile".into(), 2).await.unwrap();
-            assert_eq!(path, source.canonicalize().unwrap().to_str().unwrap());
-            assert_eq!(host.validate_code_location(epoch, "./justfile".into(), 2).await.unwrap(), path);
+            host.validate_code_location(epoch, 2, "justfile".into(), 2, false).unwrap();
+            let location = code_verdict(&updates, epoch, 2).await.unwrap();
+            assert_eq!(location.path, source.canonicalize().unwrap().to_str().unwrap());
+            assert!(location.matches.is_some_and(|matches| matches.is_empty()));
+            host.validate_code_location(epoch, 3, "./justfile".into(), 2, false).unwrap();
+            assert_eq!(code_verdict(&updates, epoch, 3).await.unwrap().path, location.path);
             let exact = create_ranged_code(
                 &host, &updates, epoch, 1, ("justfile", 2), None, true,
             ).await;

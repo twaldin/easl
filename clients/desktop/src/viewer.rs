@@ -15,6 +15,8 @@ use crate::{Launch, Source};
 use x11rb::errors::ConnectionError;
 #[path = "app_menu.rs"]
 mod app_menu;
+#[path = "attention.rs"]
+mod attention;
 #[path = "browser_chrome.rs"]
 mod browser_chrome;
 #[path = "shortcuts_config.rs"]
@@ -177,6 +179,7 @@ pub(crate) struct Viewer {
     camera: Camera,
     board_tabs: board_tabs::BoardTabs,
     navigation: nav_history::History,
+    attention: attention::Attention,
     walk: walkthrough::Walk,
     link_notice: Option<(String, &'static str)>,
     selection: Selection,
@@ -346,6 +349,7 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
         let activation = cx.observe_window_activation(window, |viewer, window, cx| {
             let active = window.is_window_active();
             if !active {
+                viewer.attention.focus_tile = None;
                 viewer.space_down = false;
                 viewer.shortcuts.cancel_recording();
                 if viewer.open_menu.take().is_some() || viewer.shortcuts.is_open() {
@@ -397,6 +401,7 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
             camera: Camera::default(),
             board_tabs: board_tabs::BoardTabs::new(!launch.no_recent && !matches!(launch.source, Source::Reply(_))),
             navigation: nav_history::History::default(),
+            attention: attention::Attention::default(),
             walk: walkthrough::Walk::default(),
             link_notice: None,
             selection: Selection::default(),
@@ -1897,6 +1902,7 @@ impl Viewer {
                             .and_then(|id| Some((id, viewer.context_frame(id)?)))
                         {
                             viewer.show_link_target(id, frame, window);
+                            viewer.acknowledge_selection(false, cx);
                             cx.notify();
                         }
                     }),
@@ -2088,18 +2094,22 @@ impl Viewer {
     }
 
     fn connect_link(&mut self, link: Link, window: &mut Window, cx: &mut Context<Self>) {
-        self.terminals.set_link(&link, cx);
-        self.images.link = Some(link.clone());
-        self.browsers.link = Some(link.clone());
-        self.code.link = Some(link.clone());
-        self.changes.link = Some(link.clone());
-        self.notes.link = Some(link.clone());
+        self.set_surface_link(&link, cx);
         if let Some(follower) = &mut self.live {
             follower.set_link(link);
         } else {
             self.live = Some(Follower::new(link));
         }
         self.connect(window, cx);
+    }
+
+    fn set_surface_link(&mut self, link: &Link, cx: &mut Context<Self>) {
+        self.terminals.set_link(link, cx);
+        self.images.link = Some(link.clone());
+        self.browsers.link = Some(link.clone());
+        self.code.link = Some(link.clone());
+        self.changes.link = Some(link.clone());
+        self.notes.link = Some(link.clone());
     }
 
     fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2123,6 +2133,12 @@ impl Viewer {
         self.sync_browser_streams(window, cx);
         // Detached, so that each worker reaches its end, where it reaps any relay it ran.
         cx.background_executor().spawn(worker).detach();
+        self.receive_board_updates(receive, window, cx);
+    }
+
+    fn receive_board_updates(
+        &mut self, receive: smol::channel::Receiver<BoardUpdate>, window: &mut Window, cx: &mut Context<Self>,
+    ) {
         self.updates = Some(cx.spawn_in(window, async move |this, cx| {
             while let Ok(update) = receive.recv().await {
                 if this
@@ -2145,34 +2161,18 @@ impl Viewer {
                                 }
                                 return;
                             }
-                            BoardUpdate::Sample(scene) => {
-                                let closed = scene.closed;
-                                if viewer
-                                    .scene
-                                    .as_ref()
-                                    .is_none_or(|old| old.board != scene.board)
-                                {
-                                    viewer.connection.ready(Some(&scene.board), Some(&scene.root));
-                                }
-                                viewer.install(scene, viewer.viewport(window));
-                                viewer.load_board_viewport(window, cx);
-                                viewer.board_tabs.retry_succeeded();
-                                if closed {
-                                    Availability::Closed
-                                } else {
-                                    Availability::Live
-                                }
-                            }
-                            BoardUpdate::Revalidated => {
-                                viewer.board_tabs.retry_succeeded();
-                                Availability::Live
-                            }
+                            BoardUpdate::Sample(scene) => viewer.install_board_sample(scene, window, cx),
+                            BoardUpdate::AttentionSample(_) => return,
+                            BoardUpdate::Revalidated => viewer.revalidate_board(),
                             BoardUpdate::Closed => {
                                 viewer.board_tabs.retry_succeeded();
                                 viewer.reset_edits("Board closed");
                                 Availability::Closed
                             }
                             BoardUpdate::Unavailable(err) => {
+                                viewer.board_tabs.lose_attention(
+                                    matches!(&err, TransportError::Server { code, .. } if code == "not_found"),
+                                );
                                 viewer.board_tabs.retry_succeeded();
                                 viewer.reset_edits("Board unavailable");
                                 let error = err.to_string();
@@ -2243,6 +2243,10 @@ impl Viewer {
                                 }
                                 return;
                             }
+                            BoardUpdate::CodeLocation { epoch, request, result } => {
+                                viewer.checked_go_to_code(epoch, request, result, window, cx);
+                                return;
+                            }
                             BoardUpdate::Edited { epoch, result } => {
                                 let current = viewer
                                     .scene
@@ -2258,6 +2262,7 @@ impl Viewer {
                                 return;
                             }
                         };
+                        viewer.sync_attention_tabs(window, cx);
                         viewer.resume_prompts(cx);
                         viewer.sync_previews(window);
                         viewer.sync_browser_streams(window, cx);
@@ -2269,6 +2274,23 @@ impl Viewer {
                 }
             }
         }));
+    }
+
+    fn install_board_sample(&mut self, scene: Scene, window: &mut Window, cx: &mut Context<Self>) -> Availability {
+        let closed = scene.closed;
+        if self.scene.as_ref().is_none_or(|old| old.board != scene.board) {
+            self.connection.ready(Some(&scene.board), Some(&scene.root));
+        }
+        self.install(scene, self.viewport(window));
+        self.load_board_viewport(window, cx);
+        self.board_tabs.retry_succeeded();
+        if closed { Availability::Closed } else { Availability::Live }
+    }
+
+    fn revalidate_board(&mut self) -> Availability {
+        self.board_tabs.retry_succeeded();
+        self.board_tabs.revalidate_attention();
+        Availability::Live
     }
 
     /// Waits for the links, terminal attaches, and clipboard helpers to stop before quitting.
@@ -2399,6 +2421,8 @@ impl Viewer {
         if self.scene.is_none() {
             self.arrive_board(&scene, viewport);
         }
+        self.board_tabs.install_attention(&scene);
+        self.attention.install(&scene, self.scene.as_ref());
         self.selection.install(&scene);
         // An answer outlives its ask only until the snapshot that shows the ask gone.
         self.answering
@@ -2447,12 +2471,14 @@ impl Viewer {
     fn set_drawer(&mut self, open: bool) {
         self.drawer = open;
         if open {
+            self.attention.focus_tile = None;
             self.terminals.blur();
             self.browsers.blur();
             self.drag = None;
             self.tool = Tool::Select;
         }
         if !open {
+            self.attention.focus_ask = None;
             // A drawer that opens again must not find the keyboard typing into a note.
             self.answering.release();
         }
@@ -2523,6 +2549,7 @@ impl Viewer {
         match target {
             Ok((id, frame)) => {
                 self.show_link_target(&id, frame, window);
+                self.acknowledge_selection(false, cx);
                 self.keyboard.focus(window, cx);
             }
             Err(message) => self.link_notice = Some((source.to_owned(), message)),
@@ -2530,23 +2557,55 @@ impl Viewer {
         cx.notify();
     }
 
+    fn history_destination(&self, step: nav_history::Step) -> Option<nav_history::Destination> {
+        self.navigation.destination(step, |key| self.board_tabs.has_history_board(key))
+    }
+
     fn navigate(&mut self, step: nav_history::Step, window: &mut Window, cx: &mut Context<Self>) {
         if self.navigation_takes_text()
             || self.drag.is_some()
+            || window.has_active_prompt()
             || !self.availability.records_navigation()
+            || self.board_tabs.landing.is_some()
         {
             return;
         }
+        let Some(dest) = self.history_destination(step) else { return };
+        if let Some(board) = self.navigation.destination_board(dest).cloned()
+            && self.board_tabs.active_key() != Some(&board)
+        {
+            self.land_on_tab(board, attention::Landing::History(step), window, cx);
+            return;
+        }
+        self.finish_navigation(dest, window, cx);
+    }
+
+    fn finish_navigation(&mut self, dest: nav_history::Destination, window: &mut Window, cx: &mut Context<Self>) {
+        use nav_history::Focus;
+
+        let focus = self.navigation.focus(dest);
         let anchor = center(self.viewport(window));
         let Some(scene) = &self.scene else { return };
-        if !self
-            .navigation
-            .step(step, &mut self.camera, &mut self.selection, scene, anchor)
-        {
-            return;
-        }
+        self.navigation.apply(dest, &mut self.camera, &mut self.selection, scene, anchor);
         self.clear_walk();
         self.leave_tile(window, cx);
+        match &focus {
+            Some(Focus::Typing) => {
+                self.set_drawer(false);
+                self.focus_attention_selection();
+                self.finish_attention_focus(window);
+            }
+            Some(Focus::Drawer { cursor, toured_ask }) => {
+                self.set_drawer(true);
+                self.focus_drawer(drawer_index(self.open_asks(), cursor.as_deref(), 0));
+                self.attention.focus_ask = toured_ask.as_ref().filter(|id| {
+                    self.selection.single() == Some(id.as_str()) && Self::open_ask(&self.scene, id).is_some()
+                }).cloned();
+            }
+            Some(Focus::Canvas) => self.set_drawer(false),
+            None => {}
+        }
+        self.acknowledge_selection(matches!(focus, Some(Focus::Typing)), cx);
         self.link_notice = None;
         cx.notify();
     }
@@ -2630,6 +2689,7 @@ impl Viewer {
         }
         self.link_notice = None;
         cx.notify();
+        self.acknowledge_selection(self.terminals.typing().is_some(), cx);
         true
     }
 
@@ -2951,6 +3011,9 @@ impl Viewer {
             self.browser_dialog_key(&typed_key(event), held, window, cx);
             return;
         }
+        if !held {
+            self.attention.focus_tile = None;
+        }
         let dialogs = self.dialogs();
         let key = &event.keystroke;
         let dialog_open = dialogs.into_iter().any(|open| open);
@@ -2988,6 +3051,32 @@ impl Viewer {
             && self.open_go_to(window, cx)
         {
             self.capture_navigation_key(event);
+            cx.stop_propagation();
+            return;
+        }
+        let attention_action = match action {
+            Some(Action::GoToNextNeedsYou | Action::ClearAttention) => true,
+            Some(Action::NavigateBack | Action::NavigateForward) => {
+                let step = if action == Some(Action::NavigateBack) {
+                    nav_history::Step::Back
+                } else {
+                    nav_history::Step::Forward
+                };
+                self.history_destination(step).is_some_and(|dest| self.navigation.is_attention(dest))
+            }
+            _ => false,
+        };
+        if attention_action
+            && !self.navigation_takes_text()
+            && !window.has_active_prompt()
+            && self.keyboard.is_focused(window)
+            && matches!(typed_key(event), std::borrow::Cow::Borrowed(_))
+            && !self.tile_editing_shortcut(key, window)
+        {
+            if !held {
+                self.app_action(action.unwrap(), window, cx);
+                self.capture_navigation_key(event);
+            }
             cx.stop_propagation();
             return;
         }
@@ -3359,6 +3448,16 @@ impl Viewer {
         }
         // X11 reports a key held down as presses of its own, which the answers' latch tells apart.
         let repeats = held || self.answering.repeats(&event.keystroke);
+        if !repeats && matches!(self.answering.keys(), Keys::Browse)
+            && self.attention.focus_ask.as_deref().is_some_and(|id| {
+                self.drawer_cursor.as_deref() == Some(id) && self.selection.single() == Some(id)
+            })
+            && shortcut(&typed).is_some_and(|key| matches!(key.as_bytes(), [b'1'..=b'9']))
+            && self.drawer_cursor.as_deref().and_then(|id| Self::open_ask(&self.scene, id))
+                .is_some_and(|ask| !ask.options.is_empty())
+        {
+            self.begin_answer();
+        }
         let asks = self.scene.as_ref().map_or(&[][..], |scene| &scene.asks);
         match self.answering.key(asks, &typed, held) {
             Act::Pass => {}
@@ -3547,6 +3646,8 @@ impl Viewer {
     }
 
     fn leave_tile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.attention.focus_tile = None;
+        self.attention.focus_ask = None;
         self.code_input = CodeInput::default();
         self.release_composer();
         self.answering.release();
@@ -3659,7 +3760,10 @@ impl Viewer {
             self.find = None;
         }
         self.code_input = CodeInput::default();
+        self.board_tabs.landing = None;
         self.navigation = nav_history::History::default();
+        self.navigation.board = self.board_tabs.active_key().cloned();
+        self.attention.reset();
         self.clear_walk();
         self.link_notice = None;
         if reconnecting {
@@ -3837,16 +3941,19 @@ impl Viewer {
     }
 
     fn press_board(&mut self, event: &MouseDownEvent, position: [f64; 2], window: &mut Window, cx: &mut Context<Self>) {
+        self.attention.focus_tile = None;
         if !self.space_down && self.tool == Tool::Select {
             self.clear_walk();
         }
         if self.code_press(event, window, cx) {
+            self.acknowledge_selection(false, cx);
             return;
         }
         // A Move press does not go through the content handlers, including their blur paths.
         if self.tool != Tool::Move {
             if self.browser_press(event) {
                 self.terminals.blur();
+                self.acknowledge_selection(false, cx);
                 cx.notify();
                 return;
             }
@@ -3865,6 +3972,9 @@ impl Viewer {
         }
         if !pan {
             cx.notify();
+            if self.tool == Tool::Select {
+                self.acknowledge_selection(false, cx);
+            }
         }
     }
 
@@ -3947,6 +4057,7 @@ impl Viewer {
                             marquee_hits(area, object, camera.screen_frame(frame), camera)
                                 .then_some(object.id.as_str())
                         }));
+                    self.acknowledge_selection(false, cx);
                 } else {
                     self.selection.clear();
                 }
@@ -4147,6 +4258,7 @@ impl Viewer {
                 .is_some_and(|layout| viewport.intersects(layout.rows))
         });
         let mut children: Vec<AnyElement> = Vec::with_capacity(candidates.len() + ink.len());
+        let has_attention = !self.board_tabs.active_attention().is_empty();
         for item in paint_order(candidates, ink) {
             let object = match item {
                 Paint::Ink(tiles) => {
@@ -4272,6 +4384,13 @@ impl Viewer {
                     .children(notice)
             };
             children.push(tile.into_any_element());
+            if has_attention
+                && let Some(reason) = attention::reason(board, object)
+                && (!matches!(reason, attention::Reason::Blocked | attention::Reason::Done) || !titled(frame, zoom))
+            {
+                children.push(attention::dot(reason).absolute()
+                    .left(pixels(frame.x + 3.)).top(pixels(frame.y - 4.)).into_any_element());
+            }
         }
         let browser_dialog = self.browsers.visible(&board.board, &browsers, window, cx);
         for (object, tier) in previews.into_iter().rev() {
@@ -4540,6 +4659,8 @@ impl Render for Viewer {
         self.save_board_viewport();
         let scale = window.scale_factor();
         self.sync_terminals(viewport, window, cx);
+        self.finish_attention_focus(window);
+        self.refresh_attention_dwell(viewport, window, cx);
         self.sync_previews(window);
         self.sync_browser_streams(window, cx);
         let ink = match &self.scene {
@@ -4612,11 +4733,10 @@ impl Render for Viewer {
                         MouseButton::Left,
                         cx.listener(|viewer, event: &gpui::MouseDownEvent, _, cx| {
                             // A double click is one press: its second does not undo the first.
-                            if event.click_count > 1 {
-                                return;
+                            if event.click_count == 1 {
+                                viewer.set_drawer(!viewer.drawer);
+                                cx.notify();
                             }
-                            viewer.set_drawer(!viewer.drawer);
-                            cx.notify();
                         }),
                     ),
             );
@@ -4677,6 +4797,7 @@ impl Render for Viewer {
                     && !viewer.dialogs().into_iter().any(|open| open)
                     && !viewer.drag.as_ref().is_some_and(Drag::canvas)
                 {
+                    viewer.attention.focus_tile = None;
                     viewer.zoom_by(1. + f64::from(event.delta), anchor, cx);
                 }
             }))
@@ -4688,6 +4809,7 @@ impl Render for Viewer {
                     {
                         return;
                     }
+                    viewer.attention.focus_tile = None;
                     let viewport = viewer.viewport(window);
                     let zooming = event.modifiers.secondary(cx);
                     if viewer.content_scroll(event, zooming, viewport, cx) {
@@ -4785,9 +4907,11 @@ impl Render for Viewer {
                         div().flex().items_center().gap_2().text_size(px(11.))
                             .children(self.menu_strip(cx))
                             .child(div().min_w_0().truncate().text_color(rgb(MUTED))
-                                .child(if let Some(hint) = drawer_hint(self.drawer, asks > 0, self.answer_mode()) {
+                                .child(if let Some(hint) = self.edits.notice.as_ref().and_then(|notice| edit_hint(Some(notice), self.tool)) {
+                                    hint
+                                } else if let Some(hint) = drawer_hint(self.drawer, asks > 0, self.answer_mode()) {
                                     SharedString::from(hint)
-                                } else if let Some(hint) = edit_hint(self.edits.notice.as_ref(), self.tool) {
+                                } else if let Some(hint) = edit_hint(None, self.tool) {
                                     hint
                                 } else {
                                     canvas_hint()
@@ -4817,6 +4941,73 @@ mod tests {
 
     use easl_desktop::BoardSnapshot;
     use serde_json::json;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn clear_attention_shows_the_upgrade_notice_and_keeps_the_refused_marker() {
+        use std::time::Duration;
+
+        let (finished, result) = smol::channel::bounded(1);
+        gpui_platform::headless().run(move |cx| {
+            let board = "brd_seen";
+            let snapshot = json!({"id": "easl-viewer-board", "ok": true, "result": {
+                "board": board, "root": "/fixture", "revision": 1, "opening": "open_seen",
+                "objects": [{"id": "obj_marked", "type": "note", "rev": 1, "z": 0,
+                    "frame": {"x": 0, "y": 0, "w": 300, "h": 200}, "props": {}}],
+                "attention": [{"id": "obj_marked", "raisedAt": "first"}]
+            }}).to_string();
+            let script = r#"for reply do IFS= read -r request || exit; printf "%s\n" "$reply"; done
+                IFS= read -r request"#;
+            let command = easl_desktop::Relay::remote_command(script, &[
+                r#"{"id":"easl-viewer-events","ok":true,"result":{}}"#,
+                &snapshot,
+                r#"{"id":"easl-viewer-seen","ok":false,"error":{"code":"invalid_params","message":"unknown params board, opening; view.seen takes id (required), rev, marker"}}"#,
+            ]);
+            let relay = easl_desktop::Relay::command(&command).unwrap();
+            let mut live = Follower::new(Link::Relay(relay));
+            let (updates, host, _, worker) = live.connect(BoardTarget::Explicit(board.into()));
+            let worker = smol::spawn(worker);
+            let handle = cx.open_window(gpui::WindowOptions::default(), |window, cx| {
+                open(Launch { source: Source::Reply(Default::default()), board: Some(board.into()), no_recent: true }, window, cx)
+            }).unwrap();
+            cx.spawn(async move |cx| {
+                let observed = smol::future::or(async {
+                    let Ok(BoardUpdate::Sample(scene)) = updates.recv().await else { return None };
+                    handle.update(cx, |viewer, window, cx| {
+                        viewer.updates = None;
+                        viewer.install(scene, viewer.viewport(window));
+                        viewer.availability = Availability::Live;
+                        viewer.host = Some(host);
+                        viewer.menu_invoke(&app_menu::Invoke(Action::ClearAttention), window, cx);
+                    }).unwrap();
+
+                    loop {
+                        let shown = handle.update(cx, |viewer, _, _| {
+                            let notice = viewer.edits.notice.as_ref()?;
+                            let hint = edit_hint(Some(notice), viewer.tool)?;
+                            let retained = viewer.scene.as_ref().and_then(|scene| scene.marker("obj_marked"))
+                                .is_some_and(|marker| marker.raised_at == "first");
+                            Some((hint, retained))
+                        }).unwrap();
+                        if shown.is_some() {
+                            return shown;
+                        }
+                        smol::Timer::after(Duration::from_millis(5)).await;
+                    }
+                }, async {
+                    smol::Timer::after(Duration::from_secs(3)).await;
+                    None
+                }).await;
+                drop(updates);
+                worker.await;
+                finished.try_send(observed).unwrap();
+                cx.update(|cx| cx.quit());
+            }).detach();
+        });
+        let (hint, retained) = result.try_recv().unwrap().expect("no Clear Attention Markers notice");
+        assert!(hint.contains("Update easld"), "{hint}");
+        assert!(retained, "a refused marker disappeared");
+    }
 
     #[cfg(target_os = "linux")]
     fn with_composer_keyboard(
@@ -4872,6 +5063,128 @@ mod tests {
             cx,
         );
         viewer.key_up(&gpui::KeyUpEvent { keystroke, native_key_code: None }, window, cx);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn visit_ask(viewer: &mut Viewer, id: &str, window: &mut Window, cx: &mut Context<Viewer>) {
+        let scene = viewer.scene.as_ref().unwrap();
+        let (item, camera) = viewer.attention_destination(scene, id, viewer.camera, window).unwrap();
+        viewer.visit_needs_you(item, camera, viewer.attention_origin(), None, window, cx);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn tour_asks() -> serde_json::Value {
+        let ask = |id, x| json!({
+            "id": id, "type": "question", "rev": 1, "z": 0,
+            "frame": {"x": x, "y": 80, "w": 180, "h": 100},
+            "props": {"question": "What next?", "options": [
+                {"id": "first", "label": "First"}, {"id": "second", "label": "Second"}
+            ]}
+        });
+        json!([ask("obj_first", 100), ask("obj_second", 300)])
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn touring_an_already_visible_ask_records_the_drawer_cursor_change() {
+        with_keyboard_board(tour_asks(), |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                viewer.selection.select("obj_first");
+                viewer.set_drawer(true);
+                viewer.focus_drawer(ask_index(viewer.open_asks(), Some("obj_second")));
+                let scene = viewer.scene.as_ref().unwrap();
+                viewer.camera = viewer.attention_destination(scene, "obj_first", viewer.camera, window).unwrap().1;
+                let before = viewer.camera;
+                visit_ask(viewer, "obj_first", window, cx);
+                assert_eq!(viewer.camera.offset, before.offset);
+                assert_eq!(viewer.camera.zoom(), before.zoom());
+                assert_eq!(viewer.drawer_cursor.as_deref(), Some("obj_first"));
+                press_viewer_key(viewer, window, cx, "ctrl-[");
+                assert_eq!(viewer.selection.single(), Some("obj_first"));
+                assert_eq!(viewer.drawer_cursor.as_deref(), Some("obj_second"));
+                assert!(viewer.attention.focus_ask.is_none(), "a manual highlight does not own number keys");
+            }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn back_to_a_toured_ask_picks_its_second_option_instead_of_zooming() {
+        with_keyboard_board(tour_asks(), |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                let (answers, _requests) = easl_desktop::answer_channel();
+                viewer.answers = Some(answers);
+                visit_ask(viewer, "obj_first", window, cx);
+                visit_ask(viewer, "obj_second", window, cx);
+                press_viewer_key(viewer, window, cx, "ctrl-[");
+                assert_eq!(viewer.selection.single(), Some("obj_first"));
+                assert_eq!(viewer.drawer_cursor.as_deref(), Some("obj_first"));
+                let zoom = viewer.camera.zoom();
+                press_viewer_key(viewer, window, cx, "2");
+                let ask = Viewer::open_ask(&viewer.scene, "obj_first").unwrap();
+                assert_eq!(viewer.answering.draft(&ask.id).and_then(|draft| draft.picked(ask)), Some(1));
+                assert_eq!(viewer.camera.zoom(), zoom);
+            }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn back_restores_the_highlighted_ask_without_selecting_it_on_the_canvas() {
+        let object = |id, kind, x, props| json!({
+            "id": id, "type": kind, "rev": 1, "z": 0,
+            "frame": {"x": x, "y": 0, "w": 240, "h": 160}, "props": props
+        });
+        with_keyboard_board(json!([
+            object("obj_first", "question", 0, json!({"question":"First?"})),
+            object("obj_second", "question", 260, json!({"question":"Second?"})),
+            object("obj_blocked", "terminal", 520, json!({"lifecycle":{"state":"blocked"}})),
+        ]), |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                viewer.set_drawer(true);
+                let second = ask_index(viewer.open_asks(), Some("obj_second")).unwrap();
+                assert_ne!(viewer.drawer_cursor.as_deref(), Some("obj_second"));
+                viewer.focus_drawer(Some(second));
+                assert_eq!(viewer.selection.len(), 0);
+                let origin = viewer.attention_origin();
+                let scene = viewer.scene.as_ref().unwrap();
+                let (item, camera) = viewer.attention_destination(scene, "obj_blocked", viewer.camera, window).unwrap();
+                viewer.visit_needs_you(item, camera, origin, None, window, cx);
+                assert_eq!(viewer.selection.single(), Some("obj_blocked"));
+                assert!(!viewer.drawer);
+                press_viewer_key(viewer, window, cx, "ctrl-[");
+                assert_eq!(viewer.selection.len(), 0);
+                assert!(viewer.drawer);
+                assert_eq!(viewer.drawer_cursor.as_deref(), Some("obj_second"));
+                press_viewer_key(viewer, window, cx, "ctrl-]");
+                assert_eq!(viewer.selection.single(), Some("obj_blocked"));
+                assert!(!viewer.drawer);
+            }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn active_tab_revalidation_restores_its_needs_you_without_a_new_sample() {
+        with_keyboard_board(json!([
+            {"id":"obj_blocked","type":"terminal","rev":1,"z":0,
+             "frame":{"x":0,"y":0,"w":100,"h":100},"props":{"lifecycle":{"state":"blocked"}}}
+        ]), |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                let scene = viewer.scene.take().unwrap();
+                viewer.live = Some(Follower::new(Link::Socket("/fixture/attention.sock".into())));
+                viewer.availability = viewer.install_board_sample(scene, window, cx);
+                assert_eq!(viewer.board_tabs.active_attention()[0].id(), "obj_blocked");
+                viewer.availability = Availability::Unavailable("conflict".into());
+                viewer.sync_attention_tabs(window, cx);
+                assert!(viewer.board_tabs.active_attention().is_empty());
+                viewer.availability = viewer.revalidate_board();
+                viewer.sync_attention_tabs(window, cx);
+                assert_eq!(viewer.board_tabs.active_attention()[0].id(), "obj_blocked");
+                press_viewer_key(viewer, window, cx, "ctrl-j");
+                assert_eq!(viewer.selection.single(), Some("obj_blocked"));
+            }).unwrap();
+        });
     }
 
     #[cfg(target_os = "linux")]
@@ -5196,7 +5509,7 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    fn viewer_pointer(handle: gpui::WindowHandle<Viewer>, cx: &mut App, at: [f64; 2], click: bool) {
+    pub(super) fn viewer_pointer(handle: gpui::WindowHandle<Viewer>, cx: &mut App, at: [f64; 2], click: bool) {
         use gpui::{Modifiers, PlatformInput, point};
 
         let window: gpui::AnyWindowHandle = handle.into();
@@ -6312,6 +6625,7 @@ mod tests {
             merged: vec![],
             terminal_home: None,
             composer_receipts: Vec::new(),
+            attention: Vec::new(),
             objects: vec![],
         }));
         let key = gpui::Keystroke::parse("r").unwrap();
@@ -6382,6 +6696,7 @@ mod tests {
             merged: vec![],
             terminal_home: None,
             composer_receipts: Vec::new(),
+            attention: Vec::new(),
             objects: vec![],
         });
         for (state, text) in [

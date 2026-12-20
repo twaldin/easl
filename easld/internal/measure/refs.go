@@ -264,6 +264,10 @@ func LinkRoot(props map[string]any, boardRoot string) string {
 		return boardRoot
 	}
 	value, _ := props["root"].(string)
+	return linkRoot(value, boardRoot)
+}
+
+func linkRoot(value, boardRoot string) string {
 	if value == "" {
 		return boardRoot
 	}

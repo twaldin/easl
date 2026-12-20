@@ -772,6 +772,7 @@ impl Viewer {
             })
         };
         self.terminals.pointer = action.map(|action| TerminalPointer { id, button: event.button, grid, action });
+        self.acknowledge_selection(true, cx);
         cx.notify();
         true
     }
@@ -994,6 +995,7 @@ impl Viewer {
             {
                 entry.session.write(bytes);
                 if entry.selection.take().is_some() { cx.notify(); }
+                self.acknowledge_selection(true, cx);
             }
         }
         true

@@ -661,7 +661,7 @@ public final class ApiRouter {
     /// that guessed (`delta` for `dx`/`dy`) can correct itself from the error alone.
     static func checkParams(_ method: String, _ params: JSONValue) throws {
         guard let spec = ApiParams.methods[method], let given = params.object else { return }
-        if method == "object.update" || method == "object.delete", given["board"] != nil || given["opening"] != nil {
+        if method == "object.update" || method == "object.delete" || method == "view.seen", given["board"] != nil || given["opening"] != nil {
             throw Failure("invalid_params", "\(method) on the Mac host does not accept board or opening")
         }
         if method == "agent.prompt", given["board"] != nil {

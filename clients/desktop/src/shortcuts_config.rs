@@ -163,6 +163,7 @@ actions! {
     Find => ("findInPage", "Find Tiles…", "Edit", Some(binding("f", PRIMARY)));
     Delete => ("deleteSelection", "Delete Selection", "Edit", Some(binding("backspace", PRIMARY)));
     GoTo => ("showNavigator", "Go to…", "View", Some(binding("p", PRIMARY)));
+    GoToNextNeedsYou => ("goToNextNeedsYou", "Go to Next Needs-You", "View", Some(binding("j", PRIMARY)));
     LeaveTile => ("leaveTile", "Leave Tile", "View", Some(binding("escape", PRIMARY)));
     ActualSize => ("zoomToActual", "Actual Size", "View", Some(binding("0", PRIMARY)));
     ZoomIn => ("zoomIn", "Zoom In", "View", Some(binding("=", PRIMARY)));
@@ -177,6 +178,7 @@ actions! {
     StepRight => ("stepRight", "Step Right", "View", Some(binding("right", PRIMARY_ALT)));
     StepUp => ("stepUp", "Step Up", "View", Some(binding("up", PRIMARY_ALT)));
     StepDown => ("stepDown", "Step Down", "View", Some(binding("down", PRIMARY_ALT)));
+    ClearAttention => ("clearAttentionMarkers", "Clear Attention Markers", "View", None);
     OpenBoard => ("openBoard", "Open Board…", "Board", Some(binding("o", PRIMARY_SHIFT)));
     OpenRemote => ("openRemote", "Open Remote…", "Board", Some(binding("o", THREE)));
     Group => ("groupSelection", "Group", "Board", Some(binding("g", PRIMARY)));

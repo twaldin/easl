@@ -363,7 +363,7 @@ impl Document {
                     marker = Marker::default();
                 }
                 let source = fence.source.strip_suffix('\n').unwrap_or(&fence.source);
-                if !wrap_text(&mut rows, block.kind, inset, &mut marker, source, &[], &[], &[]) {
+                if !wrap_text(&mut rows, block.kind, inset, &mut marker, source, (&[], &[], &[])) {
                     truncated = true;
                     break;
                 }
@@ -380,7 +380,7 @@ impl Document {
             {
                 rows.push(block.kind, inset, marker, "".into(), Art::Display(formula.clone()))
             } else {
-                wrap_text(&mut rows, block.kind, inset, &mut marker, &block.text, &block.math, &block.links, &block.styles)
+                wrap_text(&mut rows, block.kind, inset, &mut marker, &block.text, (&block.math, &block.links, &block.styles))
             };
             if !complete {
                 truncated = true;
@@ -453,10 +453,10 @@ fn inline_links(line: &mut Block, raw: SourceLine<'_>, following: &[SourceLine<'
     let mut math = note_math::spans(text).into_iter().peekable();
     while let Some(next) = text[at..].find(['[', ']', '\\', '`', '!']) {
         at += next + 1;
-        while math.peek().is_some_and(|span| span.range.end <= at - 1) {
+        while math.peek().is_some_and(|span| span.range.end < at) {
             math.next();
         }
-        if let Some(span) = math.peek().filter(|span| span.range.start <= at - 1) {
+        if let Some(span) = math.peek().filter(|span| span.range.start < at) {
             at = span.range.end;
             continue;
         }
@@ -673,7 +673,7 @@ fn parse_math(block: &mut Block) {
 
 fn wrap_text(
     rows: &mut Rows, kind: NoteKind, inset: Inset, marker: &mut Marker,
-    text: &str, runs: &[MathRun], links: &[InlineLink], styles: &[StyleRun],
+    text: &str, (runs, links, styles): (&[MathRun], &[InlineLink], &[StyleRun]),
 ) -> bool {
     let prose = kind != NoteKind::Code;
     let mut links = links.iter().peekable();
@@ -773,7 +773,7 @@ fn wrap_text(
                         at: style.at.start.saturating_sub(start_at)..style.at.end.min(finish) - start_at,
                         style: style.style,
                     }).collect();
-                if !rows.push_full(kind, inset, *marker, text[..end].into(), art, row_links(&mut links, start_at, end), styles) {
+                if !rows.push_full(kind, inset, *marker, text[..end].into(), art, (row_links(&mut links, start_at, end), styles)) {
                     return false;
                 }
             }
@@ -805,7 +805,7 @@ fn wrap_table(rows: &mut Rows, inset: Inset, table: &TableRow) -> bool {
         let inset = Inset { room: width - padding * 2, align, ..Inset::default() };
         let mut wrapped = Rows { items: Vec::new(), budget: rows.budget };
         if let Some(cell) = table.cells.get(column)
-            && !wrap_text(&mut wrapped, cell.kind, inset, &mut Marker::default(), &cell.text, &cell.math, &cell.links, &cell.styles)
+            && !wrap_text(&mut wrapped, cell.kind, inset, &mut Marker::default(), &cell.text, (&cell.math, &cell.links, &cell.styles))
         {
             return false;
         }
@@ -1022,12 +1022,12 @@ struct Rows {
 
 impl Rows {
     fn push(&mut self, kind: NoteKind, inset: Inset, marker: Marker, text: SharedString, art: Art) -> bool {
-        self.push_full(kind, inset, marker, text, art, Box::default(), Box::default())
+        self.push_full(kind, inset, marker, text, art, (Box::default(), Box::default()))
     }
 
     fn push_full(
         &mut self, kind: NoteKind, inset: Inset, marker: Marker, text: SharedString, art: Art,
-        links: Box<[RowLink]>, styles: Box<[StyleRun]>,
+        (links, styles): (Box<[RowLink]>, Box<[StyleRun]>),
     ) -> bool {
         if self.budget == 0 {
             return false;

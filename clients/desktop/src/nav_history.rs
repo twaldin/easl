@@ -1,4 +1,5 @@
 use super::Selection;
+use super::board_tabs::BoardKey;
 use easl_desktop::{BoardObject, Camera, Frame, Scene};
 use std::{borrow::Cow, collections::VecDeque};
 
@@ -76,10 +77,29 @@ impl<'a> Target<'a> {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Step {
     Back,
     Forward,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Destination {
+    step: Step,
+    index: usize,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum Focus {
+    Canvas,
+    Typing,
+    Drawer { cursor: Option<String>, toured_ask: Option<String> },
+}
+
+pub(super) struct Origin {
+    pub(super) camera: Camera,
+    pub(super) selection: Selection,
+    pub(super) focus: Focus,
 }
 
 struct Jump {
@@ -87,12 +107,15 @@ struct Jump {
     selected: Selection,
     after: Camera,
     target: String,
+    boards: Option<(BoardKey, BoardKey)>,
+    attention: Option<(Focus, Focus)>,
 }
 
 #[derive(Default)]
 pub(super) struct History {
     jumps: VecDeque<Jump>,
     cursor: usize,
+    pub(super) board: Option<BoardKey>,
 }
 
 impl History {
@@ -109,50 +132,103 @@ impl History {
                 || camera.zoom() != after.zoom()
                 || selection.single() != Some(target))
         {
-            self.jumps.truncate(self.cursor);
-            if self.jumps.len() == LIMIT {
-                self.jumps.pop_front();
-            }
-            self.jumps.push_back(Jump {
+            self.push(Jump {
                 before: *camera,
                 selected: std::mem::take(selection),
                 after,
                 target: target.to_owned(),
+                boards: self.board.clone().map(|key| (key.clone(), key)),
+                attention: None,
             });
-            self.cursor = self.jumps.len();
         }
         *camera = after;
         selection.select(target);
     }
 
-    pub(super) fn can_step(&self, step: Step) -> bool {
-        match step {
-            Step::Back => self.cursor > 0,
-            Step::Forward => self.cursor < self.jumps.len(),
+    fn push(&mut self, jump: Jump) {
+        self.jumps.truncate(self.cursor);
+        if self.jumps.len() == LIMIT {
+            self.jumps.pop_front();
         }
+        self.jumps.push_back(jump);
+        self.cursor = self.jumps.len();
     }
 
-    pub(super) fn step(
+    pub(super) fn attention(
         &mut self,
-        step: Step,
+        origin: Origin,
+        boards: Option<(BoardKey, BoardKey)>,
+        after: Camera,
+        target: &str,
+        focus: Focus,
+    ) {
+        if boards.is_none() && origin.camera.offset == after.offset
+            && origin.camera.zoom() == after.zoom() && origin.selection.single() == Some(target)
+            && origin.focus == focus
+        {
+            return;
+        }
+        self.push(Jump {
+            before: origin.camera,
+            selected: origin.selection,
+            after,
+            target: target.to_owned(),
+            boards: boards.or_else(|| self.board.clone().map(|key| (key.clone(), key))),
+            attention: Some((origin.focus, focus)),
+        });
+    }
+
+    pub(super) fn destination(
+        &self, step: Step, available: impl Fn(&BoardKey) -> bool,
+    ) -> Option<Destination> {
+        let mut indices = match step {
+            Step::Back => 0..self.cursor,
+            Step::Forward => self.cursor..self.jumps.len(),
+        };
+        let matches = |&index: &usize| self.destination_board(Destination { step, index }).is_none_or(&available);
+        let index = match step {
+            Step::Back => indices.rev().find(matches),
+            Step::Forward => indices.find(matches),
+        }?;
+        Some(Destination { step, index })
+    }
+
+    pub(super) fn destination_board(&self, dest: Destination) -> Option<&BoardKey> {
+        let (before, after) = self.jumps[dest.index].boards.as_ref()?;
+        Some(match dest.step { Step::Back => before, Step::Forward => after })
+    }
+
+    pub(super) fn is_attention(&self, dest: Destination) -> bool {
+        self.jumps[dest.index].attention.is_some()
+    }
+
+    pub(super) fn focus(&self, dest: Destination) -> Option<Focus> {
+        let (before, after) = self.jumps[dest.index].attention.as_ref()?;
+        Some(match dest.step { Step::Back => before, Step::Forward => after }.clone())
+    }
+
+    #[cfg(test)]
+    pub(super) fn can_step(&self, step: Step) -> bool {
+        self.destination(step, |_| true).is_some()
+    }
+
+    pub(super) fn apply(
+        &mut self,
+        dest: Destination,
         camera: &mut Camera,
         selection: &mut Selection,
         scene: &Scene,
         anchor: [f64; 2],
-    ) -> bool {
-        if !self.can_step(step) {
-            return false;
-        }
-        let mut next = match step {
+    ) {
+        let jump = &self.jumps[dest.index];
+        let mut next = match dest.step {
             Step::Back => {
-                self.cursor -= 1;
-                let jump = &self.jumps[self.cursor];
+                self.cursor = dest.index;
                 selection.restore(&jump.selected, scene);
                 jump.before
             }
             Step::Forward => {
-                let jump = &self.jumps[self.cursor];
-                self.cursor += 1;
+                self.cursor = dest.index + 1;
                 if scene.object(&jump.target).is_some_and(|object| !object.archived()) {
                     selection.select(&jump.target);
                 } else {
@@ -163,6 +239,14 @@ impl History {
         };
         next.set_expanded_zoom(camera.expanded_zoom(), anchor);
         *camera = next;
+    }
+
+    #[cfg(test)]
+    fn step(
+        &mut self, step: Step, camera: &mut Camera, selection: &mut Selection, scene: &Scene, anchor: [f64; 2],
+    ) -> bool {
+        let Some(dest) = self.destination(step, |_| true) else { return false };
+        self.apply(dest, camera, selection, scene, anchor);
         true
     }
 }

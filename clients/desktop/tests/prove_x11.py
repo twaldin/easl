@@ -1643,7 +1643,7 @@ class LiveWire:
             with self.lock:
                 self.failure = error
 
-    def relay(self, client, upstream):
+    def relay(self, client, upstream, *, before_request=None):
         buffers = {client: bytearray(), upstream: bytearray()}
         pending = {}
         while not self.stop.is_set():
@@ -1657,6 +1657,8 @@ class LiveWire:
                     line = bytes(buf[:end + 1])
                     del buf[:end + 1]
                     payload = json.loads(line)
+                    if source is client and before_request is not None:
+                        before_request(payload)
                     with self.lock:
                         if source is client:
                             pending[payload["id"]] = payload["method"]
@@ -7639,8 +7641,8 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
 
         def view_menu(image):
             rows = view_menu_rows(window, image)
-            require(len(rows) >= 5, "Forward is not visible above the four Step commands")
-            return dict(forward_row=rows[-5])
+            require(len(rows) >= 6, "Forward is not visible above the Step and Clear commands")
+            return dict(forward_row=rows[-6])
 
         shot("find-05f-scroll-short-menu-to-forward", view_menu)
         forward = receipt["frames"]["find-05f-scroll-short-menu-to-forward"]["forward_row"]
@@ -8059,13 +8061,15 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
         board_view("find-35-enter-jumps-on-600-objects", selected="centered")
         window.quit()
 
-        # The viewer only read, over the link it made and the one R made, and changed no board.
         sent = requests()
         methods = [request["method"] for request in sent]
+        subscriptions = [request["params"].get("board") for request in sent if request["method"] == "events.subscribe"]
         unexpected = {request["method"] for request in sent if request["method"] not in FIND_READS and not (
             request["method"] in {"changes.preview", "image.preview"} and request["params"]["board"] == perf_board)}
         require(not unexpected, f"the viewer sent more than reads: {sorted(unexpected)}")
-        require(methods.count("events.subscribe") == 2, f"the viewer subscribed {methods.count('events.subscribe')} times")
+        require(subscriptions.count(None) == 2, f"foreground subscriptions changed: {subscriptions}")
+        require({board for board in subscriptions if board is not None} == {find_board},
+                f"background attention did not follow the parked board alone: {subscriptions}")
         ship = object_on(endpoint, find_board, "obj_ship")["props"]
         require(ship["status"] == "open" and "answer" not in ship, f"the viewer changed the ask: {ship}")
         require(rpc(endpoint, "board.get", board=perf_board) == perf_snapshot, "the viewer changed the perf board")
@@ -15695,8 +15699,8 @@ def prove_walkthrough(box, viewer, easld, receipt, save):
 
         def menu_items(image):
             rows = view_menu_rows(window, image)
-            require(len(rows) >= 6, f"View is missing its history and Step rows: {rows}")
-            return dict(step_rows=dict(zip(("Left", "Right", "Up", "Down"), rows[-4:])))
+            require(len(rows) >= 7, f"View is missing its history and Step rows: {rows}")
+            return dict(step_rows=dict(zip(("Left", "Right", "Up", "Down"), rows[-5:-1])))
 
         until("walkthrough board load", proc,
               lambda: require("board.get loaded " in log.read_text(), "the board is still loading"))
@@ -16011,6 +16015,16 @@ def prove_go_to(box, viewer, easld, receipt, save, *, zmx):
         landed("back-from-new-code-to-terminal", w, h)
         press("ctrl+bracketright")
         landed("forward-to-new-code", code_w, code_h)
+        code_choice("repeat-created-code-destination", location)
+        start = len(wire.records())
+        press("Return")
+        _, repeat = until("repeat validation", proc, lambda: exchange(start, "code.validate_location"))
+        require(repeat["result"]["matches"] == {code["id"]: code["rev"]}, "repeat did not match the strict create")
+        landed("repeat-created-code-selected", code_w, code_h)
+        require(code_ids() == {code["id"]} and not any(
+            kind == "request" and msg["method"] == "object.create" for _, kind, msg in wire.records()[start:]
+        ), "repeat Go to created another Code tile")
+        detail["repeat_code_id"] = code["id"]
 
         press("ctrl+p")
         type_text("landing")
@@ -16054,9 +16068,17 @@ def prove_go_to(box, viewer, easld, receipt, save, *, zmx):
         press("ctrl+Escape")
         detail["late_code"] = delayed_location
 
+        refused_path = "~/../justfile"
+        refused = rpc(endpoint, "object.create", board=board, type="code", overlap="allow",
+                      frame=dict(x=1400, y=800, w=600, h=380), props=dict(path=refused_path))["object"]
+        require(refused["props"]["path"] == refused_path and "range" not in refused["props"],
+                "ordinary Code create did not preserve the refused unranged path")
+        rpc(endpoint, "code.preview", board=board, id=refused["id"], error="refused")
         saved = rpc(endpoint, "object.create", board=board, type="code", overlap="allow",
                     frame=dict(x=2200, y=800, w=440, h=280), props=dict(path="./justfile"))["object"]
         require(saved["props"]["path"] == "./justfile", "ordinary Code create did not preserve its spelling")
+        require(refused["z"] < saved["z"] and refused["frame"]["w"] != saved["frame"]["w"],
+                "refused Code must come first and have a different selection outline")
         revision = rpc(endpoint, "board.get", board=board)["revision"]
         until("viewer loaded the ordinary Code tile", proc, lambda: require(
             f"board.get loaded board={board} revision={revision} " in log.read_text(), "not yet"))
@@ -16079,15 +16101,45 @@ def prove_go_to(box, viewer, easld, receipt, save, *, zmx):
                              lambda: exchange(start, "code.validate_location"))
             require(reply.get("ok") is True and reply["result"]["path"] == str(reuse_source),
                     f"reuse preflight did not normalize {query}: {reply}")
-            landed(f"reused-code-{label}-selected", reuse_w, reuse_h, original=reused)
+            landing = "host-refused-code-reuse-selected" if label == "plain" else f"reused-code-{label}-selected"
+            landed(landing, reuse_w, reuse_h, original=reused)
             require(code_ids() == existing and rpc(endpoint, "board.get", board=board)["revision"] == revision
                     and not any(kind == "request" and msg["method"] == "object.create"
                                 for _, kind, msg in wire.records()[start:]),
                     f"{query}: reusing {saved['id']} wrote to the board")
             detail["reused_code"][query] = saved["id"]
             if label == "plain":
+                detail["host_refused_code_reuse"] = dict(
+                    path=refused_path, refused_id=refused["id"], preview_error="refused",
+                    query=query, selected_id=saved["id"], frame=f"go-to-{landing}.png")
                 press("ctrl+bracketleft")
                 landed("back-from-ordinary-code-to-terminal", w, h, original=moved_terminal_rect)
+
+        code_choice("concurrent-code-destination", f"{source.name}:1")
+        start = len(wire.records())
+        wire.gate_next_reply("code.validate_location")
+        press("Return")
+        _, empty = until("held empty Code verdict", proc,
+                         lambda: exchange(start, "code.validate_location", "held"))
+        require(empty["result"]["matches"] == {}, "another line must not match the first tile")
+        winner = rpc(endpoint, "object.create", board=board, type="code", overlap="allow",
+                     frame=dict(x=3300, y=800, w=360, h=220),
+                     props=dict(path=source.name, range=dict(start=1, end=1)))["object"]
+        wire.release()
+        _, conflict = until("strict Code create conflict", proc, lambda: exchange(start, "object.create"))
+        require(conflict.get("error", {}).get("code") == "conflict", f"strict create reply: {conflict}")
+
+        def recovered():
+            verdicts = [msg["result"]["matches"] for _, kind, msg in wire.records()[start:]
+                        if kind == "reply" and msg["id"] == empty["id"]]
+            require(verdicts == [{}, {winner["id"]: winner["rev"]}], f"wrong recovery verdicts: {verdicts}")
+
+        until("winning Code tile revalidation", proc, recovered)
+        require(code_ids() == existing | {winner["id"]}, "conflict left a duplicate tile")
+        detail["concurrent_code"] = dict(error="conflict", winner=winner["id"])
+        win_w, win_h = (winner["frame"][key] for key in "wh")
+        win_rect = ((window.width - win_w) / 2, (window.canvas_height - win_h) / 2, win_w, win_h)
+        landed("concurrent-code-winner-selected", win_w, win_h, original=win_rect)
         window.quit()
         save()
 

@@ -432,7 +432,7 @@ func (r *Router) viewSeen(rid any, p map[string]any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	b, err := r.boardForObject(id)
+	b, err := r.objectBoard(p, id)
 	if err != nil {
 		return nil, err
 	}

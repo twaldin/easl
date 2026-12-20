@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/twaldin/easl/easld/internal/api"
+	"github.com/twaldin/easl/easld/internal/board"
 	"github.com/twaldin/easl/easld/internal/measure"
 	"github.com/twaldin/easl/easld/internal/model"
 )
@@ -51,12 +52,21 @@ func (r *Router) validateCodeLocation(p map[string]any, from Conn, work *request
 	props := map[string]any{"path": path}
 	ctx, cancel := r.codeSourceContext(from, work.started)
 	defer cancel()
-	var snapshot *measure.CodeSnapshot
+	var got codeLocationResult
 	r.unlockedCodeRead(work, func() {
-		snapshot, err = r.snapshotLiveCode(ctx, props, root, nil)
+		got = r.runCodeLocation(ctx, true, func(ctx context.Context) codeLocationResult {
+			path, err := r.readLiveCode(ctx, props, root, nil).Location(line)
+			verdict := codeLocationVerdict{path: path, err: err}
+			if err == nil {
+				candidates := r.codeLocationCandidates(ctx, b, line)
+				verdict.matches = candidates.match(ctx, root, path)
+				verdict.revision = candidates.revision
+			}
+			return codeLocationResult{location: verdict}
+		})
 	})
-	if err != nil {
-		return nil, err
+	if got.err != nil {
+		return nil, got.err
 	}
 	if ctx.Err() != nil {
 		return nil, codeSourceTimedOut()
@@ -68,11 +78,70 @@ func (r *Router) validateCodeLocation(p map[string]any, from Conn, work *request
 	if current != b || current.Root() != root {
 		return nil, fail(api.CodeConflict, "board %s changed while resolving code source: retry", board)
 	}
-	authorized, err := snapshot.Location(line)
-	if err != nil {
-		return nil, codePreviewFailure(err)
+	if got.location.err != nil {
+		return nil, codePreviewFailure(got.location.err)
 	}
-	return map[string]any{"path": authorized}, nil
+	if got.location.revision != current.Revision() {
+		return nil, fail(api.CodeConflict, "board %s changed while checking code tiles: retry", board)
+	}
+	if got.location.matches == nil {
+		got.location.matches = map[string]int{}
+	}
+	return map[string]any{"path": got.location.path, "matches": got.location.matches}, nil
+}
+
+type codeLocationCandidate struct {
+	id     string
+	rev    int
+	source measure.CodeSourceKey
+}
+
+type codeLocationCandidates struct {
+	tiles    []codeLocationCandidate
+	revision int
+}
+
+func (r *Router) codeLocationCandidates(ctx context.Context, b *board.Board, line int) codeLocationCandidates {
+	r.reg.Mu.Lock()
+	defer r.reg.Mu.Unlock()
+	candidates := codeLocationCandidates{revision: b.Revision()}
+	for id, o := range b.Objects() {
+		if ctx.Err() != nil {
+			break
+		}
+		if o.Type != model.Code || !(o.Frame.W > 0 && o.Frame.H > 0) {
+			continue
+		}
+		if span := o.Props["range"]; span != nil {
+			if rng, ok := model.LineRangeFromJSON(span); !ok || rng.Start != line || rng.End != line {
+				continue
+			}
+		}
+		if source := measure.CodeSourceOf(o.Props); !source.Git() {
+			candidates.tiles = append(candidates.tiles, codeLocationCandidate{id, o.Rev, source})
+		}
+	}
+	return candidates
+}
+
+func (c codeLocationCandidates) match(ctx context.Context, root, path string) map[string]int {
+	if len(c.tiles) == 0 {
+		return nil
+	}
+	match := measure.LiveCodeMatcher(ctx, root, path)
+	var matches map[string]int
+	for _, o := range c.tiles {
+		if ctx.Err() != nil {
+			return nil
+		}
+		if match(o.source) {
+			if matches == nil {
+				matches = make(map[string]int)
+			}
+			matches[o.id] = o.rev
+		}
+	}
+	return matches
 }
 
 func codeSourceTimedOut() error {
@@ -82,6 +151,14 @@ func codeSourceTimedOut() error {
 type codeLocationResult struct {
 	snapshot *measure.CodeSnapshot
 	rebased  map[string]any
+	location codeLocationVerdict
+	err      error
+}
+
+type codeLocationVerdict struct {
+	path     string
+	matches  map[string]int // saved object ID to the revision whose source was authorized
+	revision int
 	err      error
 }
 
