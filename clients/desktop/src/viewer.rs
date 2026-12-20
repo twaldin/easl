@@ -186,7 +186,7 @@ pub(crate) struct Viewer {
     answering: Answering,
     keyboard: FocusHandle,
     shortcuts: Shortcuts,
-    step_keys: std::collections::HashSet<String>,
+    step_keys: StepKeys,
     open_menu: Option<usize>,
     space_down: bool,
     tool: Tool,
@@ -206,6 +206,42 @@ pub(crate) struct Viewer {
     #[cfg(target_os = "linux")]
     space_key: Option<u8>,
     prior_input: Option<SavedInput>,
+}
+
+#[derive(Default)]
+struct StepKeys {
+    down: Vec<StepKey>,
+}
+
+struct StepKey {
+    name: String,
+    captured: bool,
+}
+
+impl StepKeys {
+    fn index(&self, name: &str) -> Option<usize> {
+        self.down.iter().position(|key| key.name == name)
+    }
+
+    fn press(&mut self, name: &str, captured: bool) {
+        if let Some(i) = self.index(name) {
+            self.down[i].captured = captured;
+        } else {
+            self.down.push(StepKey { name: name.into(), captured });
+        }
+    }
+
+    fn release(&mut self, name: &str, fallback: bool) -> bool {
+        let index = self.index(name).or_else(|| {
+            if !fallback || self.down.is_empty() {
+                return None;
+            }
+            // An unmatched release may be another key renamed by modifiers. Keep suppressing
+            // repeats if a captured press could still be down.
+            Some(self.down.iter().position(|key| !key.captured).unwrap_or(0))
+        });
+        index.is_some_and(|i| self.down.swap_remove(i).captured)
+    }
 }
 
 struct SavedInput {
@@ -300,7 +336,7 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
                     cx.notify();
                 }
                 viewer.answering.blur();
-                viewer.step_keys.clear();
+                viewer.step_keys.down.clear();
             }
             #[cfg(target_os = "linux")]
             viewer.follow_keys(|keys| keys.focus(active), cx);
@@ -2871,7 +2907,8 @@ impl Viewer {
         cx: &mut Context<Self>,
     ) {
         let Some(held) = self.held(event) else {
-            if self.dialogs().into_iter().any(|open| open)
+            if self.fallback_step_repeat(event)
+                || self.dialogs().into_iter().any(|open| open)
                 || self.composer.focused()
                 || self.answering.typing_note().is_some()
                 || self.code_input.finding()
@@ -2981,7 +3018,7 @@ impl Viewer {
                     return;
                 }
                 if self.step_walkthrough(heading, window, cx) {
-                    self.step_keys.insert(key.key.clone());
+                    self.step_keys.press(&key.key, true);
                     #[cfg(target_os = "linux")]
                     if let Some(keys) = &mut self.keys {
                         keys.capture_press();
@@ -3034,8 +3071,24 @@ impl Viewer {
         }
     }
 
+    fn step_keys_fallback(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.keys.is_none()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            true
+        }
+    }
+
+    fn fallback_step_repeat(&self, event: &gpui::KeyDownEvent) -> bool {
+        // Without a keycode a repeat can be the Step key under a different layout level.
+        event.is_held && self.step_keys_fallback() && self.step_keys.down.iter().any(|key| key.captured)
+    }
+
     fn key_up(&mut self, key: &gpui::Keystroke, window: &Window, cx: &mut Context<Self>) {
-        if self.step_keys.remove(&key.key) {
+        if self.step_keys.release(&key.key, self.step_keys_fallback()) {
             cx.stop_propagation();
         } else {
             self.browser_key_up(key, window, cx);
@@ -3067,8 +3120,8 @@ impl Viewer {
         }
     }
 
-    /// Whether `event` repeats a key held down, or None if it repeats one whose press opened or
-    /// closed a dialog. X11 reports a repeat as a press, and GPUI drops some releases, so there
+    /// Whether `event` repeats a key held down, or None if its press was captured by a Step or a
+    /// dialog. X11 reports a repeat as a press, and GPUI drops some releases, so there
     /// the window's own record of its keys says, by keycode ([`X11Keys`]), and a press that
     /// repeats nothing lifts the answers' latch from the key that it held: that key came up, or
     /// another went down. Elsewhere, and for a press that the record lacks, the platform and the
@@ -3092,7 +3145,7 @@ impl Viewer {
                         return None;
                     }
                     if !press.repeat {
-                        self.step_keys.remove(&event.keystroke.key);
+                        self.step_keys.release(&event.keystroke.key, false);
                         self.answering.lift();
                     }
                     return Some(press.repeat);
@@ -3101,7 +3154,15 @@ impl Viewer {
                 _ => {}
             }
         }
-        if self.step_keys.contains(&event.keystroke.key) {
+        let name = &event.keystroke.key;
+        if self.fallback_step_repeat(event) {
+            return None;
+        }
+        if self.step_keys_fallback() {
+            if !event.is_held {
+                self.step_keys.press(name, false);
+            }
+        } else if self.step_keys.index(name).is_some() {
             return None;
         }
         (!self.answering.latched(&event.keystroke)).then_some(event.is_held)

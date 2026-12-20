@@ -1564,6 +1564,21 @@ mod tests {
     use super::*;
 
     #[cfg(target_os = "linux")]
+    fn record_terminal(viewer: &mut Viewer, id: &str) -> (terminal::InputReceiver, smol::channel::Receiver<()>) {
+        viewer.terminals.cell = 8.;
+        let frame = viewer.scene.as_ref().unwrap().object(id).unwrap().frame;
+        let size = pty_size(frame, viewer.terminals.cell).unwrap();
+        let parser = vt100::Parser::new(size.rows, size.cols, 0);
+        let screen = Arc::new(VisibleScreen::new(parser.screen()));
+        let picture = Arc::new(Picture::new(&screen, viewer.terminals.cell, 0));
+        let (session, writes, stopped) = terminal::record_input(Arc::clone(&screen));
+        viewer.terminals.attached.insert(id.into(), Attached {
+            session, size, picture: Some((screen, picture)), selection: None,
+        });
+        (writes, stopped)
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn walkthrough_selects_a_restarting_terminal_and_rebound_steps_cross_its_replacement() {
         use super::super::{shortcuts_config::Action, tests::{press_viewer_key, with_keyboard_board}};
@@ -1579,20 +1594,7 @@ mod tests {
              "frame": {"x": 480, "y": 0, "w": 160, "h": 120}, "props": {}}
         ]), |cx, handle| {
             handle.update(cx, |viewer, window, cx| {
-                viewer.terminals.cell = 8.;
-                let attach = |viewer: &mut Viewer, id: &str| {
-                    let frame = viewer.scene.as_ref().unwrap().object(id).unwrap().frame;
-                    let size = pty_size(frame, viewer.terminals.cell).unwrap();
-                    let parser = vt100::Parser::new(size.rows, size.cols, 0);
-                    let screen = Arc::new(VisibleScreen::new(parser.screen()));
-                    let picture = Arc::new(Picture::new(&screen, viewer.terminals.cell, 0));
-                    let (session, writes, stopped) = terminal::record_input(Arc::clone(&screen));
-                    viewer.terminals.attached.insert(id.into(), Attached {
-                        session, size, picture: Some((screen, picture)), selection: None,
-                    });
-                    (writes, stopped)
-                };
-                let (old_input, old_stopped) = attach(viewer, "obj_term");
+                let (old_input, old_stopped) = record_terminal(viewer, "obj_term");
                 let ticket = viewer.terminals.stamp();
                 viewer.terminals.restarting.insert("obj_term".into(), ticket);
                 viewer.selection.select("obj_note");
@@ -1608,7 +1610,7 @@ mod tests {
                 assert!(old_stopped.is_closed());
                 assert_eq!(viewer.terminals.typing(), None);
                 viewer.terminals.retiring.clear();
-                let (replacement_input, _replacement_stopped) = attach(viewer, "obj_term");
+                let (replacement_input, _replacement_stopped) = record_terminal(viewer, "obj_term");
                 assert_eq!(viewer.selection.single(), Some("obj_term"));
                 assert_eq!(viewer.terminals.typing(), None);
                 press_viewer_key(viewer, window, cx, "x");
@@ -1629,7 +1631,7 @@ mod tests {
                 viewer.key_up(&bare, window, cx);
                 assert!(replacement_input.try_recv().is_none());
 
-                let (_, other_stopped) = attach(viewer, "obj_other");
+                let (_, other_stopped) = record_terminal(viewer, "obj_other");
                 let other_ticket = viewer.terminals.stamp();
                 viewer.terminals.restarting.insert("obj_other".into(), other_ticket);
                 viewer.finish_terminal_restart("obj_other".into(), other_ticket, Ok(Value::Null), cx);
@@ -1647,6 +1649,90 @@ mod tests {
                 assert_eq!(viewer.terminals.typing(), None);
                 assert!(replacement_input.try_recv().is_none());
             }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shifted_step_releases_on_the_unshifted_key_without_typing_its_repeat() {
+        use super::super::{shortcuts_config::Action, tests::with_keyboard_board};
+        use gpui::{AnyWindowHandle, KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent, PlatformInput};
+        use serde_json::json;
+
+        with_keyboard_board(json!([
+            {"id": "obj_start", "type": "note", "rev": 1, "z": 0,
+             "frame": {"x": 0, "y": 0, "w": 160, "h": 120}, "props": {}},
+            {"id": "obj_term", "type": "terminal", "rev": 1, "z": 1,
+             "frame": {"x": 240, "y": 0, "w": 160, "h": 120}, "props": {}},
+            {"id": "obj_end", "type": "note", "rev": 1, "z": 2,
+             "frame": {"x": 480, "y": 0, "w": 160, "h": 120}, "props": {}}
+        ]), |cx, handle| {
+            // GPUI folds Shift into the symbol, so Ctrl+Shift+hyphen is reported as Ctrl+_.
+            let step = Keystroke::parse("ctrl-_").unwrap();
+            let hyphen = Keystroke { key: "-".into(), key_char: Some("-".into()), ..Default::default() };
+            let other = Keystroke::parse("x").unwrap();
+            let (input, _stopped) = handle.update(cx, |viewer, _, _| {
+                assert!(viewer.keys.is_none());
+                viewer.shortcuts.rebind_for_test(Action::StepRight, &step);
+                record_terminal(viewer, "obj_term")
+            }).unwrap();
+            let window: AnyWindowHandle = handle.into();
+            let send = |cx: &mut gpui::App, event| {
+                window.update(cx, |_, window, cx| window.dispatch_event(event, cx)).unwrap();
+            };
+            let modifiers = |cx: &mut gpui::App, shift, control| {
+                send(cx, PlatformInput::ModifiersChanged(ModifiersChangedEvent {
+                    modifiers: Modifiers { shift, control, ..Default::default() },
+                    ..Default::default()
+                }));
+            };
+            let down = |cx: &mut gpui::App, keystroke: &Keystroke, is_held| {
+                send(cx, PlatformInput::KeyDown(KeyDownEvent {
+                    keystroke: keystroke.clone(), is_held, prefer_character_input: false,
+                }));
+            };
+            let up = |cx: &mut gpui::App, keystroke: &Keystroke| {
+                send(cx, PlatformInput::KeyUp(KeyUpEvent { keystroke: keystroke.clone() }));
+            };
+
+            for (interleave, deliver_release) in [(false, true), (true, true), (false, false)] {
+                handle.update(cx, |viewer, _, _| viewer.selection.select("obj_start")).unwrap();
+                modifiers(cx, true, true);
+                down(cx, &step, false);
+                handle.update(cx, |viewer, _, _| {
+                    assert_eq!(viewer.selection.single(), Some("obj_term"));
+                    assert_eq!(viewer.terminals.typing(), Some("obj_term"));
+                }).unwrap();
+                modifiers(cx, false, true);
+                modifiers(cx, false, false);
+
+                if interleave {
+                    down(cx, &other, false);
+                    up(cx, &other);
+                    assert_eq!(input.try_recv().unwrap(), b"x");
+                }
+                down(cx, &hyphen, true);
+                assert!(input.try_recv().is_none());
+
+                if deliver_release {
+                    up(cx, &hyphen);
+                    down(cx, &hyphen, false);
+                    down(cx, &hyphen, true);
+                    up(cx, &hyphen);
+                    assert_eq!(input.try_recv().unwrap(), b"-");
+                    assert_eq!(input.try_recv().unwrap(), b"-");
+                }
+                // The fresh shortcut also works if the previous release wasn't delivered.
+                modifiers(cx, true, true);
+                down(cx, &step, false);
+                up(cx, &step);
+                modifiers(cx, false, false);
+                handle.update(cx, |viewer, _, _| {
+                    assert_eq!(viewer.selection.single(), Some("obj_end"));
+                    assert_eq!(viewer.terminals.typing(), None);
+                }).unwrap();
+                assert!(input.try_recv().is_none());
+            }
         });
     }
 
