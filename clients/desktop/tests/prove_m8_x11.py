@@ -209,8 +209,7 @@ class Replay(m7.Replay):
             read = subprocess.run(("tesseract", "stdin", "stdout", "--psm", "7"), input=png.getvalue(),
                                   env=dict(os.environ, OMP_THREAD_LIMIT="1"), capture_output=True, timeout=4, check=True)
         notice = read.stdout.decode().strip()
-        punctuation = str.maketrans(",.", "  ")
-        require(notice.translate(punctuation).split() == expected.translate(punctuation).split(),
+        require(notice.split() == expected.split(),
                 f"footer: expected {expected!r}, read {notice!r}")
         return dict(notice=notice)
 

@@ -4291,8 +4291,8 @@ impl Viewer {
             return;
         }
         let anchor = center(self.viewport(window));
-        let enabled = self.zoom_clamp.is_none() && !self.camera.expanded_zoom();
-        if !enabled && self.zoom_clamp.is_none() && self.camera.zoom() > 1. {
+        let enabled = !self.expanded_zoom();
+        if !enabled && self.camera.zoom() > 1. {
             self.zoom_clamp = Some((Instant::now(), self.camera.zoom()));
             self.refresh_shortcut_menu(cx);
         } else {
@@ -6126,11 +6126,17 @@ mod tests {
                 let anchored = viewer.camera.world(anchor);
                 viewer.toggle_zoom_limit(window, cx);
                 assert_eq!(viewer.camera.zoom(), 2.);
-                assert!(viewer.camera.expanded_zoom());
+                assert!(!viewer.expanded_zoom());
 
                 viewer.toggle_zoom_limit(window, cx);
+                assert!(viewer.expanded_zoom());
+                assert_eq!(viewer.camera.zoom(), 2.);
+
+                viewer.toggle_zoom_limit(window, cx);
+                viewer.zoom_clamp.as_mut().unwrap().0 -= std::time::Duration::from_secs(1);
+                let _ = viewer.render(window, cx);
                 assert_eq!(viewer.camera.zoom(), 1.);
-                assert!(!viewer.camera.expanded_zoom());
+                assert!(!viewer.expanded_zoom());
                 assert_eq!(viewer.camera.world(anchor), anchored);
             }).unwrap();
             cx.spawn(async |cx| cx.update(|cx| cx.quit())).detach();

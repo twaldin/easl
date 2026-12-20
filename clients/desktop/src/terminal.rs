@@ -36,6 +36,9 @@ const MAX_COLS: u16 = 256;
 const FRAME: Duration = Duration::from_millis(16);
 const DA1_REPLY: &[u8] = b"\x1b[?1;2c";
 const MAX_QUEUED_REPLIES: usize = 64;
+// The attach PTY has no forwarding acknowledgement. This is a best-effort
+// window for zmx (and SSH) to read and forward bytes, not a delivery guarantee.
+const PASTE_FORWARDING_GRACE: Duration = Duration::from_secs(2);
 pub(crate) const MENTION_PASTE_TIMED_OUT: &str = "Terminal paste timed out. Mentions were kept.";
 pub(crate) const MENTION_PASTE_NOT_READY: &str = "Terminal is not ready. Mentions were kept.";
 const MENTION_PASTE_MODE_OFF: &str = "Terminal does not have bracketed paste enabled. Mentions were kept.";
@@ -123,7 +126,8 @@ mod scroll_tests {
                 dirty: dummy.clone(),
                 wake: dummy,
                 finished: AtomicBool::new(false),
-                preview: true,
+                preview: AtomicBool::new(true),
+                paste_activity: Mutex::new(PasteActivity::default()),
             }),
             input,
             stop,
@@ -218,7 +222,8 @@ struct Shared {
     dirty: Sender<()>,
     wake: Sender<()>,
     finished: AtomicBool,
-    preview: bool,
+    preview: AtomicBool,
+    paste_activity: Mutex<PasteActivity>,
 }
 
 impl Shared {
@@ -246,7 +251,7 @@ impl Worker<'_> {
             state.parser.process(bytes);
         }
         drop(state);
-        if became_ready || self.shared.preview {
+        if became_ready || self.shared.preview.load(Ordering::Relaxed) {
             let _ = self.shared.dirty.try_send(());
         }
     }
@@ -287,7 +292,7 @@ impl Worker<'_> {
                 if !state.ready {
                     continue;
                 }
-                if !self.shared.preview {
+                if !self.shared.preview.load(Ordering::Relaxed) {
                     let mut shown = self.shared.shown.lock().unwrap();
                     if shown.status == Status::Connecting {
                         shown.status = Status::Ready;
@@ -340,11 +345,36 @@ impl PasteReceipt {
     }
 }
 
+#[derive(Default)]
+struct PasteActivity {
+    queued: usize,
+    keep_until: Option<Instant>,
+}
+
+pub(crate) enum PasteHold {
+    None,
+    Writing,
+    SettlingUntil(Instant),
+}
+
 struct PasteWrite {
     written: Sender<Result<(), &'static str>>,
     deadline: Instant,
     stop: Option<Sender<()>>,
-    _in_flight: Option<Sender<()>>,
+    activity: Option<Arc<Shared>>,
+}
+
+impl Drop for PasteWrite {
+    fn drop(&mut self) {
+        if let Some(shared) = &self.activity {
+            let mut activity = shared.paste_activity.lock().unwrap();
+            activity.queued -= 1;
+            if activity.queued == 0 {
+                drop(activity);
+                shared.wake();
+            }
+        }
+    }
 }
 
 pub(crate) struct PendingPaste {
@@ -355,13 +385,7 @@ pub(crate) struct PendingPaste {
 impl PendingPaste {
     pub(crate) fn new(bytes: BracketedPaste, deadline: Instant) -> (Self, PasteReceipt) {
         let (written, receipt) = channel::bounded(1);
-        (Self { bytes, write: PasteWrite { written, deadline, stop: None, _in_flight: None } }, PasteReceipt(receipt))
-    }
-
-    pub(crate) fn track_write(&mut self) -> Receiver<()> {
-        let (track, in_flight) = channel::bounded(1);
-        self.write._in_flight = Some(track);
-        in_flight
+        (Self { bytes, write: PasteWrite { written, deadline, stop: None, activity: None } }, PasteReceipt(receipt))
     }
 
     pub(crate) fn refuse(self, reason: &'static str) {
@@ -406,8 +430,12 @@ impl QueuedInput {
         }
     }
 
-    fn confirm(self) {
+    fn confirm(self, now: impl FnOnce() -> Instant) {
         if let Some(paste) = self.paste {
+            if let Some(shared) = &paste.activity {
+                let until = (now() + PASTE_FORWARDING_GRACE).max(paste.deadline);
+                shared.paste_activity.lock().unwrap().keep_until = Some(until);
+            }
             let _ = paste.written.try_send(Ok(()));
         }
     }
@@ -574,7 +602,8 @@ impl TerminalSession {
             dirty,
             wake,
             finished: AtomicBool::new(false),
-            preview,
+            preview: AtomicBool::new(preview),
+            paste_activity: Mutex::new(PasteActivity::default()),
         });
         let worker_state = shared.clone();
         let replies = Replies(input.clone(), None);
@@ -596,6 +625,30 @@ impl TerminalSession {
 
     pub(crate) fn resize(&self, size: PtySize) {
         self.shared.control(|pending| pending.size = Some(bounded_size(size)));
+    }
+
+    pub(crate) fn preview(&self) -> bool {
+        self.shared.preview.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_preview(&self, preview: bool) {
+        if self.preview() != preview {
+            self.shared.preview.store(preview, Ordering::Relaxed);
+            if preview {
+                let _ = self.shared.dirty.try_send(());
+            }
+        }
+    }
+
+    pub(crate) fn paste_hold(&self, now: Instant) -> PasteHold {
+        let activity = self.shared.paste_activity.lock().unwrap();
+        if activity.queued != 0 {
+            PasteHold::Writing
+        } else if let Some(until) = activity.keep_until.filter(|until| now < *until) {
+            PasteHold::SettlingUntil(until)
+        } else {
+            PasteHold::None
+        }
     }
 
     pub(crate) fn write(&self, bytes: Vec<u8>) {
@@ -622,10 +675,12 @@ impl TerminalSession {
             return Err(MENTION_PASTE_NOT_READY);
         }
         paste.write.stop = Some(self.stop.clone());
+        self.shared.paste_activity.lock().unwrap().queued += 1;
+        paste.write.activity = Some(Arc::clone(&self.shared));
         if !self.input.enqueue(false, Some(paste.write), || paste.bytes.0) {
             return Err(MENTION_PASTE_NOT_READY);
         }
-        if self.shared.preview {
+        if self.preview() {
             self.shared.control(|pending| {
                 pending.to_live = true;
                 pending.scroll = 0;
@@ -751,11 +806,7 @@ fn run(
             ready: false,
             parser: Parser::new_with_callbacks(
                 size.rows, size.cols,
-                if shared.preview {
-                    scrollback_limit(std::env::var("EASL_TERMINAL_SCROLLBACK").ok().as_deref())
-                } else {
-                    0
-                },
+                scrollback_limit(std::env::var("EASL_TERMINAL_SCROLLBACK").ok().as_deref()),
                 replies,
             ),
         }),
@@ -1177,7 +1228,7 @@ fn run_pty(
                     future::yield_now().await;
                 }
             }
-            item.confirm();
+            item.confirm(Instant::now);
             future::yield_now().await;
         }
         Ok(())
@@ -1283,7 +1334,7 @@ fn with_conpty_io(
                     writer.write_all(&item.bytes).map(Some)
                 };
                 match result {
-                    Ok(Some(())) => item.confirm(),
+                    Ok(Some(())) => item.confirm(Instant::now),
                     Ok(None) => {}
                     Err(err) => {
                         let _ = ended.try_send(Err(format!("Write terminal PTY: {err}").into()));
@@ -1500,7 +1551,8 @@ mod tests {
             dirty: channel::bounded(1).0,
             wake: channel::bounded(1).0,
             finished: AtomicBool::new(false),
-            preview: true,
+            preview: AtomicBool::new(true),
+            paste_activity: Mutex::new(PasteActivity::default()),
         };
         (shared, input, writes)
     }
@@ -1549,6 +1601,32 @@ mod tests {
                 assert_eq!(bytes, b"next key");
             }
         }
+    }
+
+    #[test]
+    fn a_paste_started_before_its_deadline_keeps_the_attach_after_a_late_write() {
+        let parser = Parser::new(3, 24, 0);
+        let (session, writes, _stopped) = record_input(Arc::new(VisibleScreen::new(parser.screen())));
+        let worker = output_worker(&session.shared, session.input.clone());
+        worker.output(b"\x1b[?2004h", true);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let receipt = session.paste_confirmed(BracketedPaste::new("late"), deadline).unwrap();
+        let item = writes.next().unwrap();
+        let mut prefix = [0];
+        let n = item.start_paste(&worker, &mut prefix[..]).unwrap().unwrap();
+        let finished = deadline + Duration::from_secs(1);
+        assert!(matches!(session.paste_hold(finished), PasteHold::Writing));
+        let mut bytes = prefix.to_vec();
+        bytes.write_all(&item.bytes[n..]).unwrap();
+        item.confirm(|| finished);
+
+        assert_eq!(bytes, b"\x1b[200~late\x1b[201~");
+        assert_eq!(smol::block_on(receipt.received()), Ok(()));
+        let PasteHold::SettlingUntil(until) = session.paste_hold(finished) else {
+            panic!("a late PTY write must not immediately retire the attach");
+        };
+        assert!(until > finished);
+        assert!(matches!(session.paste_hold(until), PasteHold::None));
     }
 
     #[test]

@@ -177,11 +177,11 @@ The **Bring to Front** and **Send to Back** menu items move the selection as one
 
 **Board ▸ Enter Group** limits clicks, marquee selection, and **Select All** to the group's members. Use **View ▸ Exit Group** or Esc to return to the board. **Paste** and **Duplicate Selection** each take one undo step and skip terminals and questions. Duplicate does not change the clipboard. Use **Board ▸ Copy Object ID** for IDs, or **Edit ▸ Copy Note as Markdown** for a note's source.
 
-When you copy and paste in the same window on the same board, **Paste** keeps the same tile settings as **Duplicate Selection**. For other clipboard content, **Paste** limits paths and leaves out settings such as HTML network access, browser profiles, and Git refs. The footer lists what Paste left out or skipped. If Paste or Duplicate moves the camera, use **View ▸ Back** to return to the previous view.
+When you copy and paste in the same window on the same board, **Paste** keeps the same tile settings as **Duplicate Selection**. The viewer remembers the source board without writing it to the clipboard. For other clipboard content, **Paste** limits paths and leaves out settings such as HTML network access, browser profiles, and Git refs. The footer reports what Paste left out or skipped, using counts when the list is long. If Paste or Duplicate moves the camera, use **View ▸ Back** to return to the previous view.
 
 Use **Edit ▸ Align** commands with two or more movable objects. **Distribute Horizontally** and **Distribute Vertically** make gaps equal between three or more movable objects. Each command takes one undo step.
 
-**Edit ▸ Mention** adds the selection to the Prompt dock. Click the overflow count to see and remove chips beyond the first three. **Remove Last Mention** removes the newest chip. **Clear Mentions** removes all chips. **Paste Mentions into Terminal** pastes the staged context at any board zoom without submitting the terminal input.
+**Edit ▸ Mention** adds the selection to the Prompt dock. Click the overflow count to see, scroll, and remove chips beyond the first three. **Remove Last Mention** removes the newest chip. **Clear Mentions** removes all chips. **Paste Mentions into Terminal** pastes into the terminal you're typing in or the first Prompt target, at any board zoom and without submitting the input. If you haven't chosen a target and the dock has none, Paste Mentions falls back to a selected or available terminal.
 
 If another viewer saves first, restart this viewer before retrying your edit. If the shortcut file cannot be read, the viewer uses default bindings without replacing the file. Choose **Restore Defaults** to explicitly replace it.
 

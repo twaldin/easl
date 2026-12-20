@@ -12,6 +12,7 @@ import re
 import signal
 import subprocess
 import sys
+import time
 
 from PIL import ImageOps
 
@@ -22,14 +23,14 @@ from prove_attention_x11 import AttentionWire
 from prove_x11 import (
     LiveWire, SIGNALS, TERMINAL_PROMPT, TILE_HEADER, Window, active_tab, identical, interrupts, isolate,
     match, owned_terminal_board, owned_terminal_pid, quiet, record, require, rpc, sha256,
-    software_display, switcher_state, tab_chips, terminal_glyphs,
+    software_display, switcher_state, tab_chips, terminal_glyphs, until,
 )
 
 ZOOM_KEY = "ctrl+shift+F8"
 PASTE_CHORD = "Ctrl+Alt+Shift+Super+V"
 ZOOM_CHORD = "Ctrl+Shift+F8"
-SAFE_NOTICE = ("Pasted objects. Omitted paths, network access, profiles and Git refs. "
-               "Skipped 1 object with an unsafe path.")
+SAFE_NOTICE = "Pasted objects. Omitted 4 kinds of settings. Skipped 1 object."
+PASTE_KEY = "ctrl+alt+shift+super+v"
 NOTES = (
     ("Alpha", "Ledger entry 101", (52, 75, 164, 105)),
     ("Bravo", "Ledger entry 102", (260, 75, 164, 105)),
@@ -181,10 +182,10 @@ class Replay(m8.Replay):
                 return dict(hidden=count, click=[round(x + w / 2), round(y + h / 2)])
         raise AssertionError(f"did not see +{count} more on the dock: {words}")
 
-    def hidden_rows(self, image, names):
+    def hidden_rows(self, image, names, known=("Delta", "Echo")):
         words = self.dock_words(image)
         first = {name: min(((x, y, h) for word, x, y, _, h in words if word == name), default=None)
-                 for name in ("Delta", "Echo")}
+                 for name in known}
         require({name for name, location in first.items() if location} == set(names), f"wrong hidden chips: {words}")
         ys = [first[name][1] + first[name][2] / 2 for name in names]
         require(ys == sorted(ys), f"overflow chips are out of order: {first}")
@@ -195,6 +196,41 @@ class Replay(m8.Replay):
             require(right is not None, f"no right edge on the hidden chip at {y}")
             clicks.append([right - 15, y])
         return dict(titles=list(names), remove=clicks)
+
+    def scroll_mentions(self, notes):
+        titles = ("Foxtrot", "Golf", "Hotel", "India")
+        extra = [self.create("note", (52 + (i % 3) * 208, 345 + (i // 3) * 80, 164, 70),
+                             title=title, markdown="Overflow fixture") for i, title in enumerate(titles)]
+        self.home()
+        self.pick(*notes, *extra, header=True)
+        self.ids(set(notes) | set(extra))
+        self.press("ctrl+shift+m")
+        self.shot("m1-nine-chips-collapsed", lambda im: self.more(im, 6))
+        self.click(*self.receipt["frames"]["m1-nine-chips-collapsed"]["click"])
+        hidden = ("Delta", "Echo", *titles)
+        top, bottom = hidden[:3], hidden[-3:]
+        before = self.shot("m1-overflow-top", lambda im: self.hidden_rows(im, top, hidden))
+        area = (0, 32, before.width, self.view(before))
+        y = self.receipt["frames"]["m1-overflow-top"]["remove"][1][1]
+        self.window.xdo("mousemove", "--window", self.window.id, 190, y)
+
+        def check(names):
+            def read(image):
+                require(identical(before.crop(area), image.crop(area)), "wheel moved the canvas under the overflow list")
+                return self.hidden_rows(image, names, hidden) | dict(identical_canvas_region=area)
+            return read
+
+        self.window.xdo("click", 4)
+        self.shot("m1-wheel-at-top-edge", check(top))
+        self.window.xdo("click", "--repeat", 2, 5)
+        self.shot("m1-wheel-to-bottom", check(bottom))
+        self.window.xdo("click", 5)
+        self.shot("m1-wheel-at-bottom-edge", check(bottom))
+        self.window.xdo("click", "--repeat", 2, 4)
+        self.shot("m1-wheel-back-to-top", check(top))
+        self.menu("Edit", "Clear Mentions")
+        self.shot("m1-overflow-cleared", lambda im: self.chips(im, 0))
+        self.evidence("M1/N3", chips=9, first_page=top, last_page=bottom, identical_canvas_region=area)
 
     def mentions(self, notes, terminal, sessions, received):
         self.home()
@@ -225,8 +261,8 @@ class Replay(m8.Replay):
 
         expected = [(id, title, body) for id, (title, body, _) in zip(notes, NOTES) if title != "Delta"]
 
-        def pasted():
-            data = received.read_bytes()
+        def pasted(entries, offset=0):
+            data = received.read_bytes()[offset:]
             require(data.startswith(m8.OPEN) and data.endswith(m8.CLOSE), f"not one complete paste: {data!r}")
             require(data.count(m8.OPEN) == data.count(m8.CLOSE) == 1, "there must be just one bracketed paste")
             block = data[len(m8.OPEN):-len(m8.CLOSE)]
@@ -234,13 +270,12 @@ class Replay(m8.Replay):
             require(block.startswith(header) and block.endswith(b"</canvas-mentions>\r") and b"\x1b" not in block,
                     f"not one inert mention block: {block!r}")
             rows = [line for line in block.decode().split("\r") if re.match(r"^\[\d+\] ", line)]
-            entries = [f'[{i}] note {id} "{title}"\r    {body}\r' for i, (id, title, body) in enumerate(expected, 1)]
-            require(rows == [entry.split("\r", 1)[0] for entry in entries]
-                    and all(entry.encode() in block for entry in entries) and notes[3].encode() not in block,
+            lines = [f'[{i}] note {id} "{title}"\r    {body}\r' for i, (id, title, body) in enumerate(entries, 1)]
+            require(rows == [line.split("\r", 1)[0] for line in lines] and all(line.encode() in block for line in lines),
                     f"wrong remaining mentions or bodies: {block!r}")
             return data
 
-        data = self.wait("one PTY paste containing exactly Alpha, Bravo, Charlie and Echo", pasted)
+        data = self.wait("one PTY paste containing exactly Alpha, Bravo, Charlie and Echo", lambda: pasted(expected))
         self.shot("n5-single-paste-consumes-chips-at-10-percent",
                   lambda im: self.zoom_is(im, terminal, 10) | self.chips(im, 0))
         quiet(self.window.process)
@@ -251,6 +286,44 @@ class Replay(m8.Replay):
         (self.box.out / capture).write_bytes(data)
         self.evidence("R1-N5/R1-N6", terminal=terminal, zoom_percent=10, removed=notes[3],
                       delivered=[id for id, _, _ in expected], framed_pastes=1, extra_bytes=0, raw_capture=capture)
+
+        started = time.monotonic()
+        self.press("Home")
+
+        def live(image):
+            return self.zoom_is(image, terminal, 100) | dict(
+                terminal_ink=terminal_glyphs(image, crop, TERMINAL_PROMPT).histogram()[255])
+
+        until("live terminal at 100% within 1.5 s", self.window.process, lambda: live(self.window.capture()), timeout=1.5)
+        preview_ms = round((time.monotonic() - started) * 1000, 1)
+        self.shot("s2-live-preview-back-at-100-percent", live)
+        self.pick(notes[0], header=True)
+        self.press("ctrl+shift+m")
+        started = time.monotonic()
+        self.press(PASTE_KEY)
+        second = until("second framed paste at 100% within 1.5 s", self.window.process,
+                       lambda: pasted(expected[:1], len(data)), timeout=1.5)
+        second_ms = round((time.monotonic() - started) * 1000, 1)
+        self.shot("s2-second-paste-at-100-percent", lambda im: self.chips(im, 0))
+        self.evidence("S2-attach", preview_ms=preview_ms, second_paste_ms=second_ms)
+
+        self.pick(notes[0], header=True)
+        self.press("ctrl+shift+m")
+        self.pick(terminal, header=True)
+        self.press(*("Right",) * 16)
+        self.shot("n1-terminal-offscreen-at-100-percent", lambda im: self.deselected(im) | self.zoom_status(im, 100))
+        self.press(PASTE_KEY)
+        third = self.wait("offscreen terminal received the framed paste",
+                          lambda: pasted(expected[:1], len(data) + len(second)))
+        self.shot("n1-offscreen-terminal-paste-consumed", lambda im: self.chips(im, 0))
+        require(received.read_bytes() == data + second + third, "extra PTY bytes after second or offscreen paste")
+        self.evidence("N1", offscreen_zoom_percent=100, framed_pastes=3)
+
+    def zoom_status(self, image, percent):
+        y = self.window.canvas_height
+        status = read_ink(image.crop((12, y + 4, 560, y + 23)))
+        require(re.search(rf"\b{percent}\s*%", status), f"expected zoom {percent}%: {status!r}")
+        return dict(zoom_percent=percent, status=status)
 
     def paste_back(self):
         self.home()
@@ -333,7 +406,7 @@ class Replay(m8.Replay):
             text = self.clip()
             require(text.startswith("easl-canvas:1\n"), "Ctrl+C did not publish canvas clipboard data")
             payload = json.loads(text.split("\n", 1)[1])
-            require(payload.get("sourceBoard") == source_board and {o["id"] for o in payload["objects"]} == set(sources),
+            require("sourceBoard" not in payload and {o["id"] for o in payload["objects"]} == set(sources),
                     f"copy did not publish all four source tiles: {payload}")
             return text, payload
 
@@ -374,6 +447,45 @@ class Replay(m8.Replay):
         foreign = paste("s2-forged-same-board-text-filters-and-explains", False)
         self.evidence("S2", same_board=same, cross_board=cross, forged_same_board=foreign)
 
+        def fixture(id, kind, **props):
+            return dict(id=id, type=kind, rev=1,
+                        frame=dict(x=40, y=60, w=165, h=120), props=props)
+
+        for obj in payload["objects"]:
+            if obj["type"] == "html":
+                obj["props"]["foreignSetting"] = True
+        payload["objects"] += [fixture("foreign-unknown", "unknown"),
+                               fixture("foreign-file", "browser", url="file:///not-a-public-url")]
+        payload.update(terminals=2, questions=3)
+        self.set_clip(canvas_clipboard(**payload))
+        before = set(self.objects())
+        self.press("ctrl+v")
+        all_categories = "Pasted objects. Omitted 5 kinds of settings. Skipped 8 objects."
+
+        def unclipped(image, notice):
+            require(self.window.width == 960, "footer fixture must run at 960 px")
+            footer = self.footer(image)
+            low, high = footer.crop((footer.width - 64, 0, footer.width, footer.height)).convert("L").getextrema()
+            require(high - low <= 2, "footer ink reaches the clipping edge")
+            return self.footer_says(image, notice)
+
+        self.shot("s1-all-foreign-categories-fit", lambda im: unclipped(im, all_categories))
+        require(len(set(self.objects()) - before) == 3, "all-category clipboard pasted more than its three safe tiles")
+
+        before = set(self.objects())
+        self.set_clip(canvas_clipboard([fixture("foreign-keyed-note", "note", key="private-foreign-identity")]))
+        self.press("ctrl+v")
+
+        def only_key():
+            added = [o for id, o in self.objects().items() if id not in before]
+            require(len(added) == 1 and added[0]["type"] == "note" and "key" not in added[0]["props"],
+                    "key-only foreign tile did not paste with its identity removed")
+            return added[0]["id"]
+
+        id = self.wait("paste adds the key-only note without its key", only_key)
+        self.shot("s1-foreign-key-is-not-an-omission", lambda im: unclipped(im, "Pasted objects."))
+        self.evidence("S1-footer", width=self.window.width, all_categories=all_categories, key_only=id)
+
 
 def journey(box, viewer, easld, receipt, save, *, zmx):
     receipt["executables"] = {name: sha256(path) for name, path in
@@ -397,11 +509,13 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         notes = [replay.create("note", rect, title=title, markdown=body) for title, body, rect in NOTES]
         anchor = notes[2]
 
-        def launch(name):
+        def launch(name, *, recent=False, restore=False):
+            options = () if recent else ("--no-recent",)
             proc, replay.log = stack.enter_context(box.child(name, viewer, "--socket", replay.wire.path,
-                                                            "--board", board, "--no-recent", env=env))
+                                                            "--board", board, *options, env=env))
             replay.window = Window(box, display, proc)
-            replay.home()
+            if not restore:
+                replay.home()
             return proc
 
         fresh = launch("m9-viewer-fresh")
@@ -417,6 +531,8 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         replay.pick(anchor, header=True)
         replay.press("ctrl+0", "ctrl+equal")
         replay.shot("n1-reopened-still-allows-125", lambda im: replay.zoom_is(im, anchor, 125))
+        replay.press(ZOOM_KEY, ZOOM_KEY, "ctrl+0", "ctrl+equal")
+        replay.shot("cr-zoom-reenabled-during-clamp", lambda im: replay.zoom_is(im, anchor, 125))
         replay.press(ZOOM_KEY)
         replay.shot("n1-disabling-clamps-to-100", lambda im: replay.zoom_is(im, anchor, 100))
         quiet(reopened)
@@ -424,11 +540,31 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         replay.shot("n1-disabled-zoom-stays-at-100", lambda im: replay.zoom_is(im, anchor, 100))
         replay.evidence("R1-N1", fresh_pid=fresh.pid, reopened_pid=reopened.pid,
                         zoom_percent=[100, 125, 125, 100, 100])
+        replay.window.quit()
+
+        launch("m9-viewer-saves-viewport", recent=True)
+        replay.press(ZOOM_KEY, "ctrl+equal")
+        replay.shot("n8-save-view-at-125-percent", lambda im: replay.zoom_status(im, 125))
+        replay.window.quit()
+        saved, = (config / "viewports").glob("*.json")
+        data = saved.read_bytes()
+        require(json.loads(data)["zoom"] == 1.25, f"expected saved zoom 1.25: {data}")
+        launch("m9-viewer-restores-viewport", recent=True, restore=True)
+        replay.shot("n8-relaunch-restores-125-percent", lambda im: replay.zoom_status(im, 125))
+        replay.window.quit()
+        require(saved.read_bytes() == data, "saved view changed without navigation")
+        (config / "allow-zoom-past-100").write_text("0", encoding="ascii")
+        launch("m9-viewer-clamps-saved-viewport", recent=True, restore=True)
+        replay.viewer_at(replay.call("board.get"))
+        quiet(replay.window.process)
+        replay.shot("n8-disabled-relaunch-clamps-to-100-percent", lambda im: replay.zoom_status(im, 100))
+        replay.evidence("N8", saved_zoom=1.25, restored_zoom=1.25, clamped_zoom=1.0)
         replay.rapid_history(anchor)
         terminal = replay.create("terminal", (510, 222, 320, 220), title="M9 private PTY")
         replay.mentions(notes, terminal, sessions, received)
         replay.evidence("R1-N3", edit=dict(label=m8.PASTE, chord=PASTE_CHORD),
                         view=dict(label=m8.ZOOM_LABEL, chord=ZOOM_CHORD))
+        replay.scroll_mentions(notes)
         replay.paste_back()
         replay.window.quit()
 

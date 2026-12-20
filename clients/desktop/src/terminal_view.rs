@@ -4,7 +4,7 @@ use super::note_tiles::{Layout as NoteLayout, Scroll as NoteScroll};
 use crate::answering::{NOTE_BYTES, typed_key};
 use crate::clipboard;
 use crate::palette::{ACCENT, ERROR, INK, MUTED, SELECTED_TEXT, STALE, TILE};
-use crate::terminal::{self, CellPoint, MENTION_PASTE_NOT_READY, MENTION_PASTE_TIMED_OUT, MouseAction, Status, TerminalSession, TextRange, Unit, VisibleScreen};
+use crate::terminal::{self, CellPoint, MENTION_PASTE_NOT_READY, MENTION_PASTE_TIMED_OUT, MouseAction, PasteHold, Status, TerminalSession, TextRange, Unit, VisibleScreen};
 use crate::terminal_pty::{Attach, AttachFailure, TerminalHost};
 use easl_desktop::{BoardObject, EditAction, Frame, Kind, Link, Scene};
 use gpui::prelude::*;
@@ -38,9 +38,9 @@ pub(super) struct Terminals {
     link: Option<LiveLink>,
     attached: HashMap<String, Attached>,
     failed: HashMap<String, Failure>,
-    retry_wake: Option<(Instant, Task<()>)>,
+    attach_wake: Option<(Instant, Task<()>)>,
     retiring: Vec<(String, TerminalSession)>,
-    mention_attach: Option<MentionAttach>,
+    mention_paste: Option<MentionPaste>,
     typing: Option<(String, u64)>,
     // The high bit keeps terminal clipboard reads apart from the existing field sessions.
     serial: u64,
@@ -67,16 +67,13 @@ struct Attached {
     selection: Option<TextRange>,
 }
 
-struct MentionAttach {
+struct MentionPaste {
     id: String,
     board: String,
     epoch: u64,
     link: u64,
     deadline: Instant,
-    pending: Option<terminal::PendingPaste>,
-    session: Option<TerminalSession>,
-    in_flight: smol::channel::Receiver<()>,
-    _cleanup: Task<()>,
+    pending: terminal::PendingPaste,
 }
 
 fn owned_attach(host: &TerminalHost, board: &Scene, object: &BoardObject) -> Result<Attach, AttachFailure> {
@@ -337,66 +334,57 @@ impl Terminals {
         self.typing.as_ref().map(|(id, _)| id.as_str())
     }
 
-    fn retire_mention_attach(&mut self, mut attach: MentionAttach, reason: &'static str) {
-        if let Some(pending) = attach.pending.take() {
-            pending.refuse(reason);
-        }
-        if let Some(session) = attach.session.take() {
-            session.stop();
-            self.retiring.push((attach.id, session));
+    fn refuse_mention_paste(&mut self, reason: &'static str) {
+        if let Some(paste) = self.mention_paste.take() {
+            paste.pending.refuse(reason);
         }
     }
 
-    fn cancel_mention_attach(&mut self) {
-        if let Some(attach) = self.mention_attach.take() {
-            self.retire_mention_attach(attach, MENTION_PASTE_NOT_READY);
+    fn validate_mention_paste(&mut self, board: &Scene, link: u64, now: Instant) {
+        if let Some(paste) = &self.mention_paste {
+            if board.closed || board.board != paste.board || board.epoch != paste.epoch || link != paste.link
+                || board.terminal(&paste.id).is_none() || self.restarting.contains_key(&paste.id)
+            {
+                self.refuse_mention_paste(MENTION_PASTE_NOT_READY);
+            } else if now >= paste.deadline {
+                self.refuse_mention_paste(MENTION_PASTE_TIMED_OUT);
+            }
         }
     }
 
-    fn drive_mention_attach(&mut self, board: &Scene, link: u64, now: Instant) {
-        let Some(mut attach) = self.mention_attach.take() else { return };
-        let Some(object) = board.terminal(&attach.id).filter(|_| {
-            !board.closed && board.board == attach.board && board.epoch == attach.epoch && link == attach.link
-                && !self.restarting.contains_key(&attach.id)
-        }) else {
-            self.retire_mention_attach(attach, MENTION_PASTE_NOT_READY);
-            return;
-        };
-        if now >= attach.deadline && (attach.pending.is_some() || attach.in_flight.is_closed()) {
-            self.retire_mention_attach(attach, MENTION_PASTE_TIMED_OUT);
+    fn drive_mention_paste(&mut self, board: &Scene, size: Option<PtySize>) {
+        let Some(paste) = &self.mention_paste else { return };
+        if let Some(entry) = self.attached.get(&paste.id) {
+            if entry.session.ready() {
+                let paste = self.mention_paste.take().unwrap();
+                let _ = entry.session.queue_paste(paste.pending);
+            }
             return;
         }
-        if attach.session.as_ref().is_some_and(TerminalSession::is_finished) {
-            self.retire_mention_attach(attach, MENTION_PASTE_NOT_READY);
-            return;
-        }
-        if attach.session.is_none()
-            && self.attached.len() + self.retiring.len() < MAX_ATTACHED
-            && !self.retiring.iter().any(|(id, _)| *id == attach.id)
+        if self.attached.len() + self.retiring.len() >= MAX_ATTACHED
+            || self.retiring.iter().any(|(id, _)| *id == paste.id)
         {
-            let cell = if self.cell > 0. { self.cell } else { 8. };
-            let size = pty_size(object.frame, cell).unwrap_or(PtySize {
-                rows: 24, cols: 80, pixel_width: (80. * cell) as u16, pixel_height: (24. * ROW) as u16,
-            });
-            let session = self.link.as_ref().and_then(|link| {
-                let host = link.host.as_ref()?;
-                let owned = owned_attach(host, board, object).ok()?;
-                TerminalSession::start_for_paste(owned, size, link.wake.clone()).ok()
-            });
-            let Some(session) = session else {
-                self.retire_mention_attach(attach, MENTION_PASTE_NOT_READY);
-                return;
-            };
-            attach.session = Some(session);
+            return;
         }
-        if let Some(session) = &attach.session
-            && attach.pending.is_some()
-            && session.ready()
-            && let Some(pending) = attach.pending.take()
-        {
-            let _ = session.queue_paste(pending);
+        let Some(object) = board.terminal(&paste.id) else { return };
+        let starting_visible = size.is_some();
+        let cell = if self.cell > 0. { self.cell } else { 8. };
+        let size = size.or_else(|| pty_size(object.frame, cell)).unwrap_or(PtySize {
+            rows: 24, cols: 80, pixel_width: (80. * cell) as u16, pixel_height: (24. * ROW) as u16,
+        });
+        let session = self.link.as_ref().and_then(|link| {
+            let host = link.host.as_ref()?;
+            let owned = owned_attach(host, board, object).ok()?;
+            TerminalSession::start_for_paste(owned, size, link.wake.clone()).ok()
+        });
+        if let Some(session) = session {
+            if starting_visible && let Some(failure) = self.failed.get_mut(&paste.id) {
+                failure.retry = Retry::Spent;
+            }
+            self.attached.insert(paste.id.clone(), Attached { session, size, picture: None, selection: None });
+        } else {
+            self.refuse_mention_paste(MENTION_PASTE_NOT_READY);
         }
-        self.mention_attach = Some(attach);
     }
 
     pub(super) fn pointer_active(&self) -> bool {
@@ -444,9 +432,9 @@ impl Terminals {
 
     fn detach(&mut self, browsers: &Browsers, remember: bool) {
         self.blur();
-        self.cancel_mention_attach();
+        self.refuse_mention_paste(MENTION_PASTE_NOT_READY);
         self.failed.clear();
-        self.retry_wake = None;
+        self.attach_wake = None;
         self.reveal = None;
         self.restarting.clear();
         self.cancel_scroll(browsers);
@@ -482,10 +470,15 @@ impl Terminals {
     pub(super) fn install(&mut self, board: &easl_desktop::Scene) {
         self.failed.retain(|id, _| board.terminal(id).is_some());
         self.suspended.retain(|id, _| board.terminal(id).is_some());
-        if self.mention_attach.as_ref().is_some_and(|attach| {
-            board.closed || board.epoch != attach.epoch || board.board != attach.board || board.terminal(&attach.id).is_none()
+        if self.mention_paste.as_ref().is_some_and(|paste| {
+            board.closed || board.epoch != paste.epoch || board.board != paste.board || board.terminal(&paste.id).is_none()
         }) {
-            self.cancel_mention_attach();
+            self.refuse_mention_paste(MENTION_PASTE_NOT_READY);
+        }
+        for (id, entry) in &self.attached {
+            if board.terminal(id).is_none() {
+                entry.session.stop();
+            }
         }
     }
 
@@ -525,7 +518,7 @@ impl Terminals {
     pub(super) fn card(&self, id: &str) -> Option<Card<'_>> {
         let restarting = self.restarting.contains_key(id);
         let cached = || self.suspended.get(id).map_or(CardPhase::Connecting, CardPhase::Cached);
-        let phase = if let Some(attached) = self.attached.get(id) {
+        let phase = if let Some(attached) = self.attached.get(id).filter(|entry| entry.session.preview()) {
             match attached.picture.as_ref() {
                 Some((_, picture)) => CardPhase::Live {
                     picture, typing: self.typing() == Some(id), selection: attached.selection.as_ref(),
@@ -548,41 +541,22 @@ impl Viewer {
         &mut self, id: String, paste: terminal::BracketedPaste, deadline: Instant, cx: &mut Context<Self>,
     ) -> Result<terminal::PasteReceipt, &'static str> {
         let terms = &mut self.terminals;
-        if terms.restarting.contains_key(&id) {
-            return Err(MENTION_PASTE_NOT_READY);
-        }
-        if self.camera.zoom() >= MIN_ZOOM {
-            return terms.attached.get(&id).ok_or(MENTION_PASTE_NOT_READY)?
-                .session.paste_confirmed(paste, deadline);
-        }
         let board = self.scene.as_ref().ok_or(MENTION_PASTE_NOT_READY)?;
-        if terms.mention_attach.as_ref().is_some_and(|attach| !attach.in_flight.is_closed()) {
+        terms.validate_mention_paste(board, self.link, Instant::now());
+        if board.closed || board.terminal(&id).is_none() || terms.restarting.contains_key(&id)
+            || terms.mention_paste.is_some()
+        {
             return Err(MENTION_PASTE_NOT_READY);
         }
-        let mut session = None;
-        if let Some(mut old) = terms.mention_attach.take() {
-            if old.id == id && old.link == self.link && old.board == board.board && old.epoch == board.epoch {
-                session = old.session.take();
-            } else {
-                terms.retire_mention_attach(old, MENTION_PASTE_NOT_READY);
-            }
+        if let Some(entry) = terms.attached.get(&id).filter(|entry| entry.session.ready()) {
+            return entry.session.paste_confirmed(paste, deadline);
         }
-        let (mut pending, receipt) = terminal::PendingPaste::new(paste, deadline);
-        let in_flight = pending.track_write();
-        let drained = in_flight.clone();
-        // A PTY receipt doesn't mean zmx has read the bytes yet. Leave the quiet attach
-        // open through the write window, and don't interrupt a frame already in flight.
-        let cleanup = cx.spawn(async move |viewer, cx| {
-            smol::Timer::at(deadline).await;
-            let _ = viewer.update(cx, |_, cx| cx.notify());
-            if !drained.is_closed() {
-                let _ = drained.recv().await;
-                let _ = viewer.update(cx, |_, cx| cx.notify());
-            }
-        });
-        terms.mention_attach = Some(MentionAttach {
-            id, board: board.board.clone(), epoch: board.epoch, link: self.link,
-            deadline, pending: Some(pending), session, in_flight, _cleanup: cleanup,
+        if terms.link.as_ref().and_then(|link| link.host.as_ref()).is_none() {
+            return Err(MENTION_PASTE_NOT_READY);
+        }
+        let (pending, receipt) = terminal::PendingPaste::new(paste, deadline);
+        terms.mention_paste = Some(MentionPaste {
+            id, board: board.board.clone(), epoch: board.epoch, link: self.link, deadline, pending,
         });
         cx.notify();
         Ok(receipt)
@@ -619,7 +593,11 @@ impl Viewer {
             })
             .or_else(|| self.edits.preview());
         let now = Instant::now();
+        terms.validate_mention_paste(board, self.link, now);
         for (id, entry) in terms.attached.extract_if(|_, entry| entry.session.is_finished()) {
+            if terms.mention_paste.as_ref().is_some_and(|paste| paste.id == id) {
+                terms.mention_paste.take().unwrap().pending.refuse(MENTION_PASTE_NOT_READY);
+            }
             if terms.pointer.as_ref().is_some_and(|pointer| pointer.id == id) {
                 terms.pointer = None;
             }
@@ -628,7 +606,7 @@ impl Viewer {
             {
                 clipboard::abandon(stamp);
             }
-            if board.terminal(&id).is_some() {
+            if entry.session.preview() && board.terminal(&id).is_some() {
                 Terminals::record_exit(&mut terms.failed, id, &entry.session, now);
             }
         }
@@ -662,6 +640,13 @@ impl Viewer {
                 retry_at = Some(retry_at.map_or(at, |earliest: Instant| earliest.min(at)));
             }
         }
+        if let Some(paste) = &terms.mention_paste
+            && !terms.attached.contains_key(&paste.id)
+            && terms.failed.get(&paste.id).is_some_and(|failure| !failure.retry.ready(now))
+            && board.terminal(&paste.id).and_then(&visible).is_some()
+        {
+            terms.refuse_mention_paste(MENTION_PASTE_NOT_READY);
+        }
         if zoom >= MIN_ZOOM {
             for object in board.drawn_terminals().rev() {
                 if terms.failed.get(&object.id).is_some_and(|f| !f.retry.ready(now))
@@ -676,10 +661,12 @@ impl Viewer {
                     0
                 } else if self.selection.contains(&object.id) {
                     1
-                } else if terms.attached.contains_key(&object.id) {
+                } else if terms.mention_paste.as_ref().is_some_and(|paste| paste.id == object.id) {
                     2
-                } else {
+                } else if terms.attached.contains_key(&object.id) {
                     3
+                } else {
+                    4
                 };
                 let pos = candidates[..count].partition_point(
                     |item: &Option<(&easl_desktop::BoardObject, PtySize, u8)>| {
@@ -693,37 +680,68 @@ impl Viewer {
                 }
             }
         }
-        for (id, entry) in terms.attached.extract_if(|id, _| {
-            !candidates[..count]
-                .iter()
-                .flatten()
-                .any(|(object, _, _)| object.id == *id)
-        }) {
-            if terms.pointer.as_ref().is_some_and(|pointer| pointer.id == id) {
-                terms.pointer = None;
+        let paste_id = terms.mention_paste.as_ref().map(|paste| paste.id.as_str());
+        let paste_size = paste_id.and_then(|id| candidates[..count].iter().flatten()
+            .find_map(|(object, size, _)| (object.id == id).then_some(*size)));
+        // An offscreen request uses a slot, not an extra worker outside the budget.
+        if count == MAX_ATTACHED && paste_size.is_none()
+            && paste_id.is_some_and(|id| !terms.attached.contains_key(id))
+            && candidates.iter().flatten().all(|(object, _, _)| terms.attached.contains_key(&object.id))
+        {
+            count -= 1;
+        }
+        let (pointer, typing) = (&mut terms.pointer, &mut terms.typing);
+        for (id, entry) in terms.attached.extract_if(|id, entry| {
+            if candidates[..count].iter().flatten().any(|(object, _, _)| object.id == *id) {
+                return false;
             }
-            entry.session.stop();
-            if terms
-                .typing
-                .as_ref()
-                .is_some_and(|(active, _)| *active == id)
-                && let Some((_, stamp)) = terms.typing.take()
+            if pointer.as_ref().is_some_and(|active| active.id == *id) {
+                *pointer = None;
+            }
+            if typing.as_ref().is_some_and(|(active, _)| *active == *id)
+                && let Some((_, stamp)) = typing.take()
             {
                 clipboard::abandon(stamp);
             }
+            if board.terminal(id).is_some() {
+                let keep = if paste_id == Some(id.as_str()) {
+                    true
+                } else {
+                    match entry.session.paste_hold(now) {
+                        PasteHold::None => false,
+                        PasteHold::Writing => true,
+                        PasteHold::SettlingUntil(until) => {
+                            retry_at = Some(retry_at.map_or(until, |earliest| earliest.min(until)));
+                            true
+                        }
+                    }
+                };
+                if keep {
+                    entry.session.set_preview(false);
+                    entry.picture = None;
+                    entry.selection = None;
+                    return false;
+                }
+            }
+            true
+        }) {
+            entry.session.stop();
             terms.retiring.push((id, entry.session));
         }
-        terms.drive_mention_attach(board, self.link, now);
+        terms.drive_mention_paste(board, paste_size);
+        if let Some(paste) = &terms.mention_paste {
+            retry_at = Some(retry_at.map_or(paste.deadline, |earliest: Instant| earliest.min(paste.deadline)));
+        }
         let Some(link) = &terms.link else { return };
         let Some(host) = &link.host else { return };
-        let paste_attach = terms.mention_attach.as_ref();
         // A stopping worker still counts against the limit until it has reaped its child.
-        for (object, size, _) in candidates.into_iter().flatten() {
+        for (object, size, _) in candidates[..count].iter().flatten().copied() {
             if let Some(entry) = terms.attached.get_mut(&object.id) {
                 if entry.size != size {
                     entry.session.resize(size);
                     entry.size = size;
                 }
+                entry.session.set_preview(true);
                 let snapshot = entry.session.snapshot();
                 if snapshot.status == Status::Ready {
                     terms.failed.remove(&object.id);
@@ -746,9 +764,7 @@ impl Viewer {
                         entry.picture = Some((snapshot.screen, Arc::new(picture)));
                     }
                 }
-            } else if terms.attached.len() + terms.retiring.len()
-                + usize::from(paste_attach.is_some_and(|attach| attach.session.is_some())) < MAX_ATTACHED
-                && !paste_attach.is_some_and(|attach| attach.id == object.id)
+            } else if terms.attached.len() + terms.retiring.len() < MAX_ATTACHED
                 && !terms.retiring.iter().any(|(id, _)| *id == object.id)
                 && !terms.restarting.contains_key(&object.id)
             {
@@ -785,8 +801,8 @@ impl Viewer {
                 }
             }
         }
-        if retry_at != terms.retry_wake.as_ref().map(|(at, _)| *at) {
-            terms.retry_wake = retry_at.map(|at| {
+        if retry_at != terms.attach_wake.as_ref().map(|(at, _)| *at) {
+            terms.attach_wake = retry_at.map(|at| {
                 let timer = cx.background_executor().timer(at.saturating_duration_since(now));
                 let task = cx.spawn(async move |viewer, cx| {
                     timer.await;
@@ -1004,8 +1020,8 @@ impl Viewer {
         let Some(epoch) = self.edit_scene().map(|scene| scene.epoch) else { return };
         let Some(link) = self.live.as_ref().map(|live| live.link().clone()) else { return };
         self.terminals.blur();
-        if self.terminals.mention_attach.as_ref().is_some_and(|attach| attach.id == id) {
-            self.terminals.cancel_mention_attach();
+        if self.terminals.mention_paste.as_ref().is_some_and(|paste| paste.id == id) {
+            self.terminals.refuse_mention_paste(MENTION_PASTE_NOT_READY);
         }
         let ticket = self.terminals.stamp();
         self.terminals.restarting.insert(id.clone(), ticket);
@@ -1778,18 +1794,21 @@ pub(super) mod tests {
             let mut parser = vt100::Parser::new(3, 24, 0);
             parser.process(b"\x1b[?2004h");
             let (session, input, stopped) = terminal::record_input(Arc::new(VisibleScreen::new(parser.screen())));
-            let (mut pending, receipt) = terminal::PendingPaste::new(terminal::BracketedPaste::new("context"), deadline);
-            let in_flight = pending.track_write();
-            terms.mention_attach = Some(MentionAttach {
-                id: "obj_target".into(), board: board_id.into(), epoch, link, deadline,
-                pending: Some(pending), session: Some(session), in_flight, _cleanup: Task::ready(()),
+            session.set_preview(false);
+            let (pending, receipt) = terminal::PendingPaste::new(terminal::BracketedPaste::new("context"), deadline);
+            terms.attached.insert("obj_target".into(), Attached {
+                session, size: pty_size(board.terminal("obj_target").unwrap().frame, 8.).unwrap(),
+                picture: None, selection: None,
             });
-            terms.drive_mention_attach(&board, 1, now);
+            terms.mention_paste = Some(MentionPaste {
+                id: "obj_target".into(), board: board_id.into(), epoch, link, deadline, pending,
+            });
+            terms.validate_mention_paste(&board, 1, now);
+            terms.drive_mention_paste(&board, None);
             assert_eq!(terms.typing(), Some("obj_other"));
             if let Some(reason) = refused {
                 assert!(input.try_recv().is_none());
                 assert_eq!(smol::block_on(receipt.received()), Err(reason));
-                assert!(stopped.is_closed());
             } else {
                 assert_eq!(input.try_recv().unwrap(), b"\x1b[200~context\x1b[201~");
                 assert!(!stopped.is_closed());

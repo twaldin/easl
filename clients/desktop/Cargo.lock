@@ -1161,6 +1161,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "smol",
+ "tempfile",
  "unicode-segmentation",
  "vt100",
  "windows-sys 0.61.2",

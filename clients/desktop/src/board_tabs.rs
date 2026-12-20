@@ -1000,23 +1000,22 @@ mod tests {
 
     #[test]
     fn zoom_preference_defaults_off_and_restores_the_chosen_limit() {
-        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let dir = std::env::temp_dir().join(format!("easl-desktop-zoom-{}-{stamp}", std::process::id()));
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
         let read_camera = || {
             let mut camera = Camera::default();
-            camera.set_expanded_zoom(read_zoom_preference(&dir), [0., 0.]);
+            camera.set_expanded_zoom(read_zoom_preference(dir), [0., 0.]);
             camera.zoom_to(2., [0., 0.]);
             camera
         };
         assert_eq!(read_camera().zoom(), 1.);
-        write_zoom_preference(&dir, true).unwrap();
+        write_zoom_preference(dir, true).unwrap();
         let mut camera = read_camera();
         assert_eq!(camera.zoom(), 2.);
-        write_zoom_preference(&dir, false).unwrap();
-        camera.set_expanded_zoom(read_zoom_preference(&dir), [0., 0.]);
+        write_zoom_preference(dir, false).unwrap();
+        camera.set_expanded_zoom(read_zoom_preference(dir), [0., 0.]);
         assert_eq!(camera.zoom(), 1.);
         assert_eq!(read_camera().zoom(), 1.);
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

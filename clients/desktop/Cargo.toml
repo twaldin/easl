@@ -38,6 +38,9 @@ unicode-segmentation = { version = "1.13", optional = true }
 portable-pty = { version = "0.9", optional = true }
 vt100 = { version = "0.16.2", optional = true }
 
+[dev-dependencies]
+tempfile = "3"
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

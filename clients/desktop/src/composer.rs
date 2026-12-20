@@ -15,7 +15,7 @@ use crate::text_input::{
     To, Waiting,
 };
 use easl_desktop::{BoardObject, Host, Kind, Link, Scene, TransportError};
-use gpui::{Context, Div, Keystroke, MouseButton, Window, div, prelude::*, px, rgb, uniform_list};
+use gpui::{Context, Div, Keystroke, MouseButton, UniformListScrollHandle, Window, div, prelude::*, px, rgb, uniform_list};
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -1058,6 +1058,7 @@ pub(super) struct Composer {
     composition: Composition,
     tokens: Vec<Staged>,
     chip_overflow: bool,
+    chip_scroll: UniformListScrollHandle,
     returned: HashSet<String>,
     restored: Vec<Restored>,
     anchors: Vec<Anchor>,
@@ -1131,6 +1132,7 @@ impl Composer {
         Self {
             dock_height: 0.,
             chip_overflow: false,
+            chip_scroll: UniformListScrollHandle::new(),
             input: TextInput::new(String::new(), LINES),
             waiting: Waiting::default(),
             composition: Composition::default(),
@@ -2036,6 +2038,9 @@ impl Composer {
 
     fn toggle_chip_overflow(&mut self) {
         self.chip_overflow = !self.overflowing_chips() && self.tokens.len() > VISIBLE_CHIPS;
+        if self.chip_overflow {
+            self.chip_scroll = UniformListScrollHandle::new();
+        }
     }
 
     fn remove_shown_chip(&mut self, order: u64) {
@@ -2108,8 +2113,26 @@ impl Composer {
                         div().h(px(22.)).pb(px(2.)).child(Self::chip(token, range.start + offset, true, cx))
                     }).collect()
                 }),
-            ).w_full().h(px(shown.len().min(VISIBLE_CHIPS) as f32 * 22.));
-            row.child(strip.child(list))
+            ).w_full().h(px(shown.len().min(VISIBLE_CHIPS) as f32 * 22.))
+                .track_scroll(&self.chip_scroll)
+                .when(shown.len() > VISIBLE_CHIPS, |list| list.pr(px(7.)));
+            row.child(strip.relative()
+                .on_scroll(|_, _, cx| cx.stop_propagation())
+                .child(list)
+                .children((shown.len() > VISIBLE_CHIPS).then(|| {
+                    let scroll = self.chip_scroll.0.borrow().base_handle.clone();
+                    gpui::canvas(|_, _, _| (), move |track, (), window, _| {
+                        let max = scroll.max_offset().y;
+                        if max > px(0.) {
+                            let h = track.size.height;
+                            let thumb = (h * (h / (h + max))).max(px(8.));
+                            let top = track.top() + (h - thumb) * (-scroll.offset().y / max).clamp(0., 1.);
+                            let bounds = gpui::Bounds::new(gpui::point(track.left(), top), gpui::size(track.size.width, thumb));
+                            window.paint_quad(gpui::fill(track, rgb(HAIRLINE)));
+                            window.paint_quad(gpui::fill(bounds, rgb(MUTED)));
+                        }
+                    }).absolute().right_0().top_0().bottom_0().w(px(3.))
+                })))
         } else {
             row.child(strip.flex().flex_wrap().gap_1().children(shown.iter().enumerate().map(
                 |(index, token)| Self::chip(token, index, false, cx),
@@ -2117,7 +2140,7 @@ impl Composer {
         };
         row.when(self.tokens.len() > VISIBLE_CHIPS, |row| {
             let label: gpui::SharedString = if expanded {
-                "‹".into()
+                "Collapse".into()
             } else {
                 format!("+{} more", self.tokens.len() - VISIBLE_CHIPS).into()
             };
@@ -3539,8 +3562,8 @@ impl super::Viewer {
                 if self.composer.targets_chosen {
                     return self.composer.targets.first().map(String::as_str);
                 }
-                self.selection.single().filter(|id| scene.terminal(id).is_some())
-                    .or_else(|| self.composer.targets.first().map(String::as_str).filter(|id| scene.terminal(id).is_some()))
+                self.composer.targets.first().map(String::as_str).filter(|id| scene.terminal(id).is_some())
+                    .or_else(|| self.selection.single().filter(|id| scene.terminal(id).is_some()))
                     .or_else(|| choose_target(
                         || scene.drawn_terminals().map(|tile| (tile.id.as_str(), tile.model().is_some())),
                         None,
