@@ -1,12 +1,13 @@
 //! Find: a palette over the board that lists the objects whose title, kind, ID, group, agent, or
 //! text holds what is typed, best first, and jumps to the one chosen.
 
-use super::{LIST_ROW, SavedInput, Viewer, content_links::file_line, field, focus, heading, list_row, modal, nav_history, no_rows, short_line};
+use super::{LIST_ROW, SavedInput, Selection, Viewer, center, editable, field, focus, heading, list_row, modal, nav_history, no_rows, short_line};
+use super::content_links::{existing_code, explicit_file_line, resolved};
 use crate::answering::Pasted;
 use crate::clipboard;
 use crate::palette::MUTED;
 use crate::text_input::{Commit, Composition, Edit, Key, LINE, TextInput, Waiting};
-use easl_desktop::{Ask, Asked, BoardObject, Kind, Scene};
+use easl_desktop::{Ask, Asked, BoardObject, Camera, EditAction, Frame, Kind, Scene};
 use gpui::{
     AnyElement, Context, Div, Keystroke, MouseButton, MouseDownEvent, ScrollStrategy,
     UniformListScrollHandle, Window, div, prelude::*, px, rgb, uniform_list,
@@ -95,6 +96,21 @@ enum FindKey {
 struct GoTo {
     prior: Option<SavedInput>,
     files: bool,
+    code: CodeOpening,
+}
+
+#[derive(Default)]
+enum CodeOpening {
+    #[default]
+    Idle,
+    Checking(u64),
+    Creating { camera: Camera, selection: Selection, viewport: Frame },
+    Unavailable,
+}
+
+enum Destination {
+    Tile(String),
+    Code(String, usize),
 }
 
 pub(super) struct Find {
@@ -393,6 +409,10 @@ impl Find {
         self.go_to.is_some()
     }
 
+    pub(super) fn go_to_session(&self) -> Option<u64> {
+        self.go_to.as_ref().map(|_| self.session)
+    }
+
     fn source(&self, scene: &Scene) -> Option<(&str, usize)> {
         if scene.closed || !self.go_to.as_ref()?.files {
             return None;
@@ -401,7 +421,19 @@ impl Find {
         if query.len() > 4096 {
             return None;
         }
-        file_line(query)
+        explicit_file_line(query)
+    }
+
+    fn destination(&self, scene: &Scene, row: usize) -> Option<Destination> {
+        if let Some(found) = self.matches.get(row) {
+            return Some(Destination::Tile(scene.objects[found.index].id.clone()));
+        }
+        let (path, line) = self.source(scene).filter(|_| row == 0)?;
+        Some(Destination::Code(path.into(), line))
+    }
+
+    fn resolve_tile<'a>(&self, scene: &'a Scene, id: &str) -> Option<&'a BoardObject> {
+        self.matches.iter().map(|found| &scene.objects[found.index]).find(|object| object.id == id)
     }
 
     /// The object under the cursor, in the scene that Find last matched.
@@ -501,6 +533,13 @@ impl Find {
         }
     }
 
+    fn query_changed(&mut self, scene: &Scene) {
+        if let Some(go_to) = &mut self.go_to {
+            go_to.code = CodeOpening::Idle;
+        }
+        self.refilter(scene, None);
+    }
+
     /// What is typed.
     pub(super) fn query(&self) -> &TextInput {
         &self.query
@@ -527,7 +566,7 @@ impl Find {
         };
         self.choosing = false;
         self.waiting.type_text(&mut self.query, at, &text);
-        self.refilter(scene, None);
+        self.query_changed(scene);
         true
     }
 
@@ -546,6 +585,9 @@ impl Find {
             .mark(&self.query, range, text, selected, relative);
         if changed && !self.composition.is_empty() {
             self.choosing = false;
+            if let Some(go_to) = &mut self.go_to {
+                go_to.code = CodeOpening::Idle;
+            }
         }
         changed
     }
@@ -572,7 +614,7 @@ impl Find {
             .is_some_and(|heard| heard.changed);
         let moved = self.composition.moved(&self.query, keep);
         if changed {
-            self.refilter(scene, None);
+            self.query_changed(scene);
         }
         changed || moved
     }
@@ -660,7 +702,7 @@ impl Find {
                     }
                     None => return None,
                 };
-                self.refilter(scene, None);
+                self.query_changed(scene);
                 return Some(edit);
             }
         }
@@ -716,10 +758,16 @@ impl Find {
     fn rows(&self, scene: &Scene, range: Range<usize>, cx: &Context<Viewer>) -> Vec<AnyElement> {
         range
             .map(|row| {
+                let destination = self.destination(scene, row);
                 let (title, detail) = if let Some(found) = self.matches.get(row) {
                     (short_line(scene.objects[found.index].title()), self.detail(scene, found))
-                } else if row == 0 && let Some((path, line)) = self.source(scene) {
-                    (short_line(&format!("{path}:{line}")), "Code".into())
+                } else if let Some(Destination::Code(path, line)) = &destination {
+                    let state = match self.go_to.as_ref().map(|mode| &mode.code) {
+                        Some(CodeOpening::Checking(_) | CodeOpening::Creating { .. }) => "Opening…",
+                        Some(CodeOpening::Unavailable) => "Unavailable",
+                        _ => "Code",
+                    };
+                    (short_line(&format!("{path}:{line}")), state.into())
                 } else {
                     let more = self.found - self.matches.len();
                     return no_rows(if self.is_go_to() {
@@ -728,6 +776,8 @@ impl Find {
                         format!("{more} more: type to narrow")
                     }).into_any_element();
                 };
+                let destination = destination.expect("a result row has a destination");
+                let session = self.session;
                 div()
                     .pb(px(ROW_GAP))
                     .child(
@@ -755,7 +805,7 @@ impl Find {
                                 cx.listener(move |viewer, event: &MouseDownEvent, window, cx| {
                                     cx.stop_propagation();
                                     if event.click_count == 1 {
-                                        viewer.choose_found(row, window, cx);
+                                        viewer.choose_destination(session, &destination, window, cx);
                                         // The second press may now hit the canvas instead of the row.
                                         viewer.overlay_click = viewer.find.is_none();
                                         cx.notify();
@@ -849,12 +899,15 @@ impl Viewer {
             {
                 return false;
             }
-            let Some(scene) = self.scene.as_ref().filter(|scene| !scene.closed) else {
+            let Some(scene) = self.scene.as_ref().filter(|scene| {
+                !scene.closed || matches!(self.availability, super::Availability::Captured)
+            }) else {
                 return false;
             };
             let mode = GoTo {
                 prior: self.capture_prior(),
                 files: self.edit_scene().is_some(),
+                code: CodeOpening::Idle,
             };
             self.install_find(Find::with_mode(scene, Some(mode)), window, cx);
         }
@@ -1007,27 +1060,45 @@ impl Viewer {
     }
 
     fn choose_found(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let mut viewport = self.viewport(window);
         let (Some(find), Some(scene)) = (&self.find, &self.scene) else {
             return;
         };
-        let go_to = find.is_go_to();
-        if go_to && (scene.closed || !self.availability.records_navigation()) {
-            return;
+        if let Some(destination) = find.destination(scene, row) {
+            self.choose_destination(find.session, &destination, window, cx);
         }
-        if row == 0 && let Some((path, line)) = find.source(scene) {
-            if !self.edits.busy() {
-                let path = path.to_owned();
-                self.find = None;
-                self.terminals.cancel_scroll(&self.browsers);
-                self.open_code_at(&path, line, None, window, cx);
-            }
-            return;
-        }
-        let Some(found) = find.matches.get(row) else {
+    }
+
+    fn choose_destination(
+        &mut self,
+        session: u64,
+        destination: &Destination,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(find), Some(scene)) = (&self.find, &self.scene) else {
             return;
         };
-        let object = &scene.objects[found.index];
+        if find.session != session {
+            return;
+        }
+        let go_to = find.is_go_to();
+        if go_to && (!self.availability.records_navigation()
+            || scene.closed && !matches!(self.availability, super::Availability::Captured))
+        {
+            return;
+        }
+        let Destination::Tile(id) = destination else {
+            if let Destination::Code(path, line) = destination
+                && find.source(scene) == Some((path, *line))
+            {
+                self.check_go_to_code(path, *line, window, cx);
+            }
+            return;
+        };
+        let Some(object) = find.resolve_tile(scene, id) else {
+            return;
+        };
+        let mut viewport = self.viewport(window);
         let destination = if go_to {
             viewport.h = (viewport.h - self.composer.dock_height).max(0.);
             let Some(camera) = nav_history::present(self.camera, scene, object, viewport, true) else {
@@ -1055,6 +1126,96 @@ impl Viewer {
         self.clear_walk();
         self.link_notice = None;
         self.find = None;
+    }
+
+    fn go_to_code_scene(&self) -> Option<&Scene> {
+        if self.drawer || self.composer.focused() || self.dialogs().into_iter().filter(|open| *open).count() != 1 {
+            return None;
+        }
+        editable(&self.availability, &self.scene).filter(|scene| !scene.closed)
+    }
+
+    fn check_go_to_code(&mut self, path: &str, line: usize, window: &Window, cx: &mut Context<Self>) {
+        let Some(scene) = self.go_to_code_scene() else { return };
+        let scope = (self.link, scene.epoch);
+        let path = resolved(path, &scene.root).into_owned();
+        let mode = self.find.as_mut().and_then(|find| find.go_to.as_mut()).unwrap();
+        if self.edits.busy() || matches!(mode.code, CodeOpening::Checking(_) | CodeOpening::Creating { .. }) {
+            return;
+        }
+        let Some(host) = self.host.clone() else {
+            mode.code = CodeOpening::Unavailable;
+            return;
+        };
+        let request = self.answering.stretch();
+        mode.code = CodeOpening::Checking(request);
+        let checked = path.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let valid = host.validate_code_location(scope.1, checked, line).await.is_ok();
+            let _ = this.update_in(cx, |viewer, window, cx| {
+                if viewer.link == scope.0 && viewer.scene.as_ref().is_some_and(|scene| scene.epoch == scope.1) {
+                    viewer.checked_go_to_code(request, path, line, valid, window, cx);
+                }
+            });
+        }).detach();
+    }
+
+    fn checked_go_to_code(
+        &mut self, request: u64, path: String, line: usize, valid: bool, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        let Some(mode) = self.find.as_mut().and_then(|find| find.go_to.as_mut()) else { return };
+        if !matches!(mode.code, CodeOpening::Checking(id) if id == request) {
+            return;
+        }
+        mode.code = CodeOpening::Unavailable;
+        cx.notify();
+        let Some(scene) = self.go_to_code_scene().filter(|_| valid && !self.edits.busy()) else { return };
+        // Match the same host path that was validated, not a lexically equivalent alias.
+        if let Some((id, frame)) = existing_code(scene, |file| file == path) {
+            self.find = None;
+            self.terminals.cancel_scroll(&self.browsers);
+            self.show_link_target(&id, frame, window);
+            self.code.jump(&id, line);
+            return;
+        }
+        let epoch = scene.epoch;
+        let mut viewport = self.viewport(window);
+        viewport.h = (viewport.h - self.composer.dock_height).max(0.);
+        let [x, y] = self.camera.world(center(viewport));
+        let frame = Frame { x: x - 300., y: y - 190., w: 600., h: 380. };
+        self.find.as_mut().unwrap().go_to.as_mut().unwrap().code = CodeOpening::Creating {
+            camera: self.camera,
+            selection: self.selection.clone(),
+            viewport,
+        };
+        let edit = self.edits.author(epoch, EditAction::CreateCode {
+            frame, path, line, reference: None, require_location: true,
+        });
+        self.send_edit(edit);
+    }
+
+    pub(super) fn finish_go_to_code(&mut self, id: Option<&str>) {
+        let Some(mode) = self.find.as_mut().and_then(|find| find.go_to.as_mut()) else { return };
+        if !matches!(mode.code, CodeOpening::Creating { .. }) {
+            return;
+        }
+        let CodeOpening::Creating { camera, selection, viewport } =
+            std::mem::replace(&mut mode.code, CodeOpening::Unavailable)
+        else { return };
+        if self.camera.offset != camera.offset || self.camera.zoom() != camera.zoom() || self.selection != selection {
+            return;
+        }
+        let Some(id) = id else { return };
+        let Some(frame) = self.go_to_code_scene()
+            .and_then(|scene| scene.object(id))
+            .and_then(BoardObject::drawable_frame)
+        else { return };
+        self.find = None;
+        self.clear_walk();
+        self.terminals.cancel_scroll(&self.browsers);
+        self.link_notice = None;
+        let after = nav_history::reveal(camera, frame, viewport);
+        self.navigation.jump(&mut self.camera, &mut self.selection, after, id, true);
     }
 }
 
@@ -1357,11 +1518,13 @@ mod tests {
     #[test]
     fn go_to_offers_one_source_destination_only_on_a_writable_open_board() {
         let mut scene = fixture();
-        let mut find = Find::with_mode(&scene, Some(GoTo { prior: None, files: true }));
+        let mut find = Find::with_mode(&scene, Some(GoTo { prior: None, files: true, code: CodeOpening::Idle }));
         for (query, path, line) in [
             ("src/lib.rs:27", "src/lib.rs", 27),
             ("src/my file.rs:42:5", "src/my file.rs", 42),
             (r"C:\repo\src\lib.rs:7", r"C:\repo\src\lib.rs", 7),
+            ("justfile:1", "justfile", 1),
+            ("makefile:1", "makefile", 1),
         ] {
             typed(&mut find, &scene, query);
             assert_eq!(find.source(&scene), Some((path, line)));
@@ -1379,9 +1542,240 @@ mod tests {
         assert_eq!(find.found, 0);
 
         scene.closed = false;
-        let mut read_only = Find::with_mode(&scene, Some(GoTo { prior: None, files: false }));
+        let mut read_only = Find::with_mode(&scene, Some(GoTo { prior: None, files: false, code: CodeOpening::Idle }));
         typed(&mut read_only, &scene, "src/lib.rs:27");
         assert_eq!(read_only.found, 0);
+    }
+
+    #[test]
+    fn explicit_extensionless_locations_do_not_become_prose_links() {
+        use super::super::content_links::{file_line, links};
+        for name in ["justfile:1", "makefile:1"] {
+            assert!(explicit_file_line(name).is_some());
+            assert!(file_line(name).is_none());
+            for code in [false, true] {
+                let text = format!("see {name} or src/main.rs:1");
+                assert_eq!(links(&text, code).collect::<Vec<_>>(), ["src/main.rs:1"]);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    mod viewer_tests {
+        use super::*;
+        use super::super::super::{
+            Availability, shortcuts_config::Action, terminal_view::tests::record_terminal,
+            tests::{press_viewer_key, with_keyboard_board},
+        };
+        use easl_desktop::{EditOutcome, Follower, Link};
+        use gpui::{EntityInputHandler, KeyDownEvent, KeyUpEvent};
+
+        fn note() -> Value {
+            object("obj_origin", "note", [0., 0.], json!({"title":"Origin"}))
+        }
+
+        fn terminal() -> Value {
+            object("obj_terminal", "terminal", [900., 200.], json!({"title":"Terminal"}))
+        }
+
+        fn replace_scene(viewer: &mut Viewer, window: &Window, objects: Vec<Value>) {
+            let mut next = board("brd_keyboard", objects);
+            let old = viewer.scene.as_ref().unwrap();
+            next.opening = old.opening.clone();
+            next.epoch = old.epoch;
+            viewer.install(next, viewer.viewport(window));
+        }
+
+        #[test]
+        fn go_to_keeps_repeating_letters_out_of_a_terminal_after_a_mouse_handoff() {
+            with_keyboard_board(json!([terminal()]), |cx, handle| {
+                handle.update(cx, |viewer, window, cx| {
+                    let letter = Keystroke { key: "t".into(), key_char: Some("t".into()), ..Default::default() };
+                    let down = |viewer: &mut Viewer, window: &mut Window, cx: &mut Context<Viewer>, is_held| {
+                        viewer.key_down(&KeyDownEvent {
+                            keystroke: letter.clone(), native_key_code: Some(28), is_held,
+                            prefer_character_input: false,
+                        }, window, cx);
+                    };
+                    let (input, _stopped) = record_terminal(viewer, "obj_terminal");
+                    for commit in [false, true] {
+                        viewer.selection.select("obj_terminal");
+                        viewer.terminals.focus("obj_terminal".into());
+                        assert!(viewer.open_go_to(window, cx));
+                        down(viewer, window, cx, false);
+                        assert!(viewer.find_text(None, "t"));
+                        down(viewer, window, cx, true);
+                        assert!(viewer.find_text(None, "t"));
+                        assert_eq!(viewer.find.as_ref().unwrap().query().text(), "tt");
+                        if commit {
+                            viewer.find_text(Some(0..2), "terminal");
+                            let find = viewer.find.as_ref().unwrap();
+                            let destination = find.destination(viewer.scene.as_ref().unwrap(), 0).unwrap();
+                            viewer.choose_destination(find.session, &destination, window, cx);
+                        } else {
+                            viewer.dismiss_find();
+                        }
+                        assert!(viewer.find.is_none());
+                        assert_eq!(viewer.terminals.typing(), Some("obj_terminal"));
+                        down(viewer, window, cx, true);
+                        assert!(input.try_recv().is_none());
+                        viewer.key_up(&KeyUpEvent { keystroke: letter.clone(), native_key_code: Some(28) }, window, cx);
+                        down(viewer, window, cx, false);
+                        down(viewer, window, cx, true);
+                        assert_eq!(input.try_recv().as_deref(), Some(b"t".as_slice()));
+                        assert_eq!(input.try_recv().as_deref(), Some(b"t".as_slice()));
+                    }
+                }).unwrap();
+            });
+        }
+
+        #[test]
+        fn go_to_rebinding_does_not_intercept_prompt_word_motion_repeats() {
+            with_keyboard_board(json!([note()]), |cx, handle| {
+                handle.update(cx, |viewer, window, cx| {
+                    let keystroke = Keystroke::parse("ctrl-left").unwrap();
+                    viewer.shortcuts.rebind_for_test(Action::GoTo, &keystroke);
+                    viewer.focus_composer(window, cx);
+                    viewer.replace_text_in_range(None, "one two three four", window, cx);
+                    for (index, expected) in [
+                        ("one two three |four", 14),
+                        ("one two |three four", 8),
+                        ("one |two three four", 4),
+                    ].into_iter().enumerate() {
+                        viewer.key_down(&KeyDownEvent {
+                            keystroke: keystroke.clone(), native_key_code: Some(113), is_held: index != 0,
+                            prefer_character_input: false,
+                        }, window, cx);
+                        assert!(viewer.find.is_none());
+                        let range = viewer.selected_text_range(false, window, cx).unwrap().range;
+                        assert_eq!(range, expected.1..expected.1, "{}", expected.0);
+                    }
+                }).unwrap();
+            });
+        }
+
+        #[test]
+        fn go_to_row_click_does_not_select_or_type_in_the_replacement_terminal() {
+            with_keyboard_board(json!([note(), terminal()]), |cx, handle| {
+                handle.update(cx, |viewer, window, cx| {
+                    let (_input, _stopped) = record_terminal(viewer, "obj_terminal");
+                    assert!(viewer.open_go_to(window, cx));
+                    let find = viewer.find.as_ref().unwrap();
+                    let session = find.session;
+                    let stale = find.destination(viewer.scene.as_ref().unwrap(), 0).unwrap();
+                    assert!(matches!(&stale, Destination::Tile(id) if id == "obj_origin"));
+                    replace_scene(viewer, window, vec![terminal()]);
+                    let find = viewer.find.as_ref().unwrap();
+                    assert_eq!(find.current(viewer.scene.as_ref().unwrap()).unwrap().id, "obj_terminal");
+                    let terminal = find.destination(viewer.scene.as_ref().unwrap(), 0).unwrap();
+                    viewer.choose_destination(session, &stale, window, cx);
+                    assert_eq!(viewer.selection.single(), None);
+                    assert_eq!(viewer.terminals.typing(), None);
+                    viewer.dismiss_find();
+                    assert!(viewer.open_go_to(window, cx));
+                    viewer.choose_destination(session, &terminal, window, cx);
+                    assert_eq!(viewer.selection.single(), None);
+                    assert_eq!(viewer.terminals.typing(), None);
+                    viewer.choose_found(0, window, cx);
+                    assert_eq!(viewer.terminals.typing(), Some("obj_terminal"));
+                }).unwrap();
+            });
+        }
+
+        #[test]
+        fn go_to_jumps_on_a_closed_capture_without_offering_code() {
+            with_keyboard_board(json!([note()]), |cx, handle| {
+                handle.update(cx, |viewer, window, cx| {
+                    viewer.availability = Availability::Captured;
+                    viewer.scene.as_mut().unwrap().closed = true;
+                    assert!(viewer.open_go_to(window, cx));
+                    viewer.find_text(None, "justfile:1");
+                    assert_eq!(viewer.find.as_ref().unwrap().found, 0);
+                    viewer.choose_found(0, window, cx);
+                    assert!(!viewer.edits.busy());
+                    viewer.dismiss_find();
+                    assert!(viewer.open_go_to(window, cx));
+                    viewer.choose_found(0, window, cx);
+                    assert_eq!(viewer.selection.single(), Some("obj_origin"));
+                    assert!(viewer.find.is_none());
+                }).unwrap();
+            });
+        }
+
+        #[test]
+        fn go_to_needs_a_validated_file_and_line_even_to_reuse_a_code_tile() {
+            let code = object("obj_code", "code", [900., 200.], json!({"path":"justfile"}));
+            with_keyboard_board(json!([note(), code]), |cx, handle| {
+                handle.update(cx, |viewer, window, cx| {
+                    viewer.selection.select("obj_origin");
+                    assert!(viewer.open_go_to(window, cx));
+                    for (request, path, line, valid) in [
+                        (1, "makefile", 1, false),
+                        (2, "justfile", 2, false),
+                        (3, "justfile", 1, true),
+                    ] {
+                        viewer.find.as_mut().unwrap().go_to.as_mut().unwrap().code = CodeOpening::Checking(request);
+                        viewer.checked_go_to_code(request, format!("/fixture/{path}"), line, valid, window, cx);
+                        assert!(!viewer.edits.busy());
+                        if !valid {
+                            assert_eq!(viewer.selection.single(), Some("obj_origin"));
+                            assert!(matches!(viewer.find.as_ref().unwrap().go_to.as_ref().unwrap().code, CodeOpening::Unavailable));
+                        }
+                    }
+                    assert!(viewer.find.is_none());
+                    assert_eq!(viewer.selection.single(), Some("obj_code"));
+                }).unwrap();
+            });
+        }
+
+        #[test]
+        fn go_to_new_code_restores_its_origin_and_late_replies_leave_new_owners_alone() {
+            with_keyboard_board(json!([note(), terminal()]), |cx, handle| {
+                handle.update(cx, |viewer, window, cx| {
+                    let mut follower = Follower::new(Link::Socket("/fixture/host.sock".into()));
+                    let (_updates, host, _answers, _worker) = follower.connect(viewer.target.clone());
+                    viewer.host = Some(host);
+                    viewer.selection.select("obj_origin");
+                    for (n, (has_history, late)) in [(false, false), (true, false), (true, true)].into_iter().enumerate() {
+                        if has_history {
+                            viewer.show_link_target("obj_terminal", Frame { x: 900., y: 200., w: 300., h: 200. }, window);
+                        }
+                        let origin = viewer.selection.single().unwrap().to_owned();
+                        let camera = viewer.camera;
+                        assert!(viewer.open_go_to(window, cx));
+                        viewer.find.as_mut().unwrap().go_to.as_mut().unwrap().code = CodeOpening::Checking(1);
+                        viewer.checked_go_to_code(1, format!("/fixture/path{n}.rs"), 1, true, window, cx);
+                        assert!(viewer.edits.busy());
+                        if late {
+                            viewer.dismiss_find();
+                            viewer.show_link_target("obj_origin", Frame { x: 0., y: 0., w: 300., h: 200. }, window);
+                            viewer.focus_composer(window, cx);
+                            viewer.replace_text_in_range(None, "draft", window, cx);
+                        }
+                        replace_scene(viewer, window, vec![note(), terminal(), object(
+                            "obj_created", "code", [1800., 200.], json!({"path":format!("path{n}.rs")}),
+                        )]);
+                        let finished = viewer.edits.finish(Ok(EditOutcome::Created("obj_created".into())));
+                        viewer.finish_edit(finished);
+                        if late {
+                            assert_eq!(viewer.selection.single(), Some("obj_origin"));
+                            assert!(viewer.composer.focused());
+                            assert_eq!(viewer.composer.text(), "draft");
+                        } else {
+                            assert_eq!(viewer.selection.single(), Some("obj_created"));
+                            let landing = viewer.camera;
+                            press_viewer_key(viewer, window, cx, "ctrl-[");
+                            assert_eq!(viewer.selection.single(), Some(origin.as_str()));
+                            assert_eq!((viewer.camera.offset, viewer.camera.zoom()), (camera.offset, camera.zoom()));
+                            press_viewer_key(viewer, window, cx, "ctrl-]");
+                            assert_eq!(viewer.selection.single(), Some("obj_created"));
+                            assert_eq!((viewer.camera.offset, viewer.camera.zoom()), (landing.offset, landing.zoom()));
+                            assert_eq!(viewer.terminals.typing(), None);
+                        }
+                    }
+                }).unwrap();
+            });
+        }
     }
 
     #[test]

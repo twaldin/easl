@@ -464,8 +464,22 @@ func (r *Router) create(p map[string]any, from Conn, reservedID string) (any, er
 	if err := checkProps(p); err != nil {
 		return nil, err
 	}
+	requireLocation := boolParam(p, "requireLocation")
+	if requireLocation && typ != model.Code {
+		return nil, invalid("requireLocation requires a code object")
+	}
 	if typ == model.Code {
-		if err := b.CodeSource(props).CheckRange(props, b.Root()); err != nil {
+		source := b.CodeSource(props)
+		if requireLocation {
+			span, ok := model.LineRangeFromJSON(props["range"])
+			if !ok || span.Start < 1 || span.End < span.Start {
+				return nil, invalid("requireLocation requires a valid code range")
+			}
+			err = source.CheckLocation(props, b.Root(), span.End)
+		} else {
+			err = source.CheckRange(props, b.Root())
+		}
+		if err != nil {
 			return nil, codePreviewFailure(err)
 		}
 	}

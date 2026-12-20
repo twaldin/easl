@@ -1560,11 +1560,11 @@ fn ansi(color: Color, default: u32) -> u32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[cfg(target_os = "linux")]
-    fn record_terminal(viewer: &mut Viewer, id: &str) -> (terminal::InputReceiver, smol::channel::Receiver<()>) {
+    pub(in crate::viewer) fn record_terminal(viewer: &mut Viewer, id: &str) -> (terminal::InputReceiver, smol::channel::Receiver<()>) {
         viewer.terminals.cell = 8.;
         let frame = viewer.scene.as_ref().unwrap().object(id).unwrap().frame;
         let size = pty_size(frame, viewer.terminals.cell).unwrap();

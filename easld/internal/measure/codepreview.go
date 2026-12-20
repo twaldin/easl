@@ -105,6 +105,25 @@ func (s *CodeSnapshot) CheckRange(props map[string]any, root string) error {
 	return codeRangeRefusal(s.check)
 }
 
+// CheckLocation requires a readable source and a line the Code preview can display.
+func (s *CodeSnapshot) CheckLocation(props map[string]any, root string, line int) error {
+	text, err := s.RangeText(props, root)
+	if err != nil {
+		return err
+	}
+	if strings.IndexByte(text, 0) >= 0 {
+		return &SourceError{Kind: "unreadable"}
+	}
+	total := strings.Count(text, "\n")
+	if text != "" && text[len(text)-1] != '\n' {
+		total++
+	}
+	if line > min(total, CodePreviewLineLimit) {
+		return &Failure{api.CodeInvalidParams, "code line is outside the available source"}
+	}
+	return nil
+}
+
 // ReadCodePreview reads only the authorized prefix, then resolves and displays a window of it.
 // An omitted start is represented by zero.
 func ReadCodePreview(ctx context.Context, props map[string]any, boardRoot string, start, count int) (api.CodePreview, error) {

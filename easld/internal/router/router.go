@@ -553,6 +553,11 @@ func asFailure(err error) *Failure {
 // naming what the method takes.
 func checkParams(method string, raw any) error {
 	spec, ok := api.Methods[method]
+	// The desktop-only location check does not change the shared v2 schema.
+	if method == "code.validate_location" {
+		keys := []string{"board", "opening", "path", "line"}
+		spec, ok = api.ParamSpec{Accepted: keys, Required: keys}, true
+	}
 	given, isObject := raw.(map[string]any)
 	if !ok || !isObject {
 		return nil
@@ -560,6 +565,12 @@ func checkParams(method string, raw any) error {
 	accepted := map[string]bool{}
 	for _, a := range spec.Accepted {
 		accepted[a] = true
+	}
+	if value, present := given["requireLocation"]; method == "object.create" && present {
+		if _, ok := value.(bool); !ok {
+			return invalid("requireLocation must be a boolean")
+		}
+		accepted["requireLocation"] = true
 	}
 	if value, present := given["allowTerminalExpiry"]; present && accepted["allowTerminalExpiry"] {
 		if _, ok := value.(bool); !ok {

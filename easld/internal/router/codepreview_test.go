@@ -45,6 +45,83 @@ func codeView(t *testing.T, f *fixture, params map[string]any) api.CodePreview {
 	return replies[0]["result"].(api.CodePreview)
 }
 
+func TestCodeLocationValidationAndStrictCreate(t *testing.T) {
+	f := newFixture(t)
+	root := f.board.Root()
+	codeFile(t, root, "justfile", "first\r\nsecond\r\n")
+	codeFile(t, root, "empty", "")
+	if err := os.Mkdir(filepath.Join(root, "directory"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	outside := t.TempDir()
+	codeFile(t, outside, "private", "outside\n")
+	if err := os.Symlink(filepath.Join(outside, "private"), filepath.Join(root, "escape")); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		path string
+		line float64
+		code string
+	}{
+		{"justfile", 2, ""},
+		{"justfile", 3, "invalid_params"},
+		{"justfile", 1.5, "invalid_params"},
+		{"empty", 1, "invalid_params"},
+		{"makefile", 1, "not_found"},
+		{"directory", 1, "refused"},
+		{"escape", 1, "refused"},
+		{filepath.Join(outside, "private"), 1, "refused"},
+	} {
+		reply := f.call("code.validate_location", map[string]any{
+			"board": f.board.ID(), "opening": f.board.Opening(), "path": tc.path, "line": tc.line,
+		})
+		if code, _ := errorOf(reply); code != tc.code || (reply["ok"] == true) != (tc.code == "") {
+			t.Errorf("validate %s:%g: %v, want %q", tc.path, tc.line, reply, tc.code)
+		}
+	}
+	codeFile(t, root, "makefile", ".PHONY: all")
+	f.result("code.validate_location", map[string]any{
+		"board": f.board.ID(), "opening": f.board.Opening(), "path": "makefile", "line": 1.0,
+	})
+	if code, _ := errorOf(f.call("code.validate_location", map[string]any{
+		"board": f.board.ID(), "opening": "old opening", "path": "justfile", "line": 1.0,
+	})); code != "conflict" {
+		t.Errorf("old opening: %s", code)
+	}
+
+	create := func(path string, line float64) map[string]any {
+		return map[string]any{
+			"board": f.board.ID(), "opening": f.board.Opening(), "type": "code",
+			"frame": map[string]any{"x": 0.0, "y": 0.0, "w": 300.0, "h": 200.0},
+			"props": map[string]any{"path": path, "range": map[string]any{"start": line, "end": line}},
+			"requireLocation": true,
+		}
+	}
+	for _, tc := range []struct {
+		path string
+		line float64
+		code string
+	}{
+		{"justfile", 3, "invalid_params"},
+		{"missing", 1, "not_found"},
+		{"directory", 1, "refused"},
+		{"escape", 1, "refused"},
+	} {
+		if code, _ := errorOf(f.call("object.create", create(tc.path, tc.line))); code != tc.code {
+			t.Errorf("strict create %s:%g: %s, want %q", tc.path, tc.line, code, tc.code)
+		}
+	}
+	if objects := f.result("board.get", nil)["objects"].([]any); len(objects) != 0 {
+		t.Fatalf("refused create left broken objects: %v", objects)
+	}
+	f.result("object.create", create("justfile", 2))
+	f.result("object.create", create("makefile", 1))
+	for _, params := range []map[string]any{create("missing", 1), create("justfile", 3)} {
+		delete(params, "requireLocation")
+		f.result("object.create", params)
+	}
+}
+
 func TestCodePreviewWindowAndRevisionGuards(t *testing.T) {
 	f := newFixture(t)
 	var lines []string

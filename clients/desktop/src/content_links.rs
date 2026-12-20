@@ -13,12 +13,17 @@ fn web(target: &str) -> bool {
 }
 
 pub(super) fn file_line(target: &str) -> Option<(&str, usize)> {
+    let (path, line) = explicit_file_line(target)?;
+    (path.contains(['/', '\\', '.']) || path.starts_with(|c: char| c.is_ascii_uppercase()))
+        .then_some((path, line))
+}
+
+pub(super) fn explicit_file_line(target: &str) -> Option<(&str, usize)> {
     let (path, line) = code_location(target)?;
     (line > 0
         && !web(path)
         && !path.is_empty()
-        && !path.contains(['\0', '\n', '\r']) && !path.contains("::")
-        && (path.contains(['/', '\\', '.']) || path.starts_with(|c: char| c.is_ascii_uppercase())))
+        && !path.contains(['\0', '\n', '\r']) && !path.contains("::"))
     .then_some((path, line))
 }
 
@@ -608,7 +613,7 @@ fn absolute(path: &str) -> bool {
         || matches!(path.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
 }
 
-fn resolved<'a>(path: &'a str, root: &str) -> Cow<'a, str> {
+pub(super) fn resolved<'a>(path: &'a str, root: &str) -> Cow<'a, str> {
     if absolute(path) || root.is_empty() {
         path.into()
     } else {
@@ -629,6 +634,19 @@ fn normalized(path: &str) -> Vec<&str> {
         }
     }
     parts
+}
+
+pub(super) fn existing_code(scene: &easl_desktop::Scene, matches: impl Fn(&str) -> bool) -> Option<(String, Frame)> {
+    scene.on_board().find_map(|object| {
+        if object.kind != Kind::Code || !object.live_code_source || object.archived() {
+            return None;
+        }
+        let file = resolved(object.title(), object.file_root.as_deref().unwrap_or(&scene.root));
+        if !matches(&file) {
+            return None;
+        }
+        Some((object.id.clone(), object.drawable_frame()?))
+    })
 }
 
 enum Origin<'a> {
@@ -739,21 +757,12 @@ impl Viewer {
             }
             Origin::Note(id) => note_destination(scene.object(id), path, &scene.root),
         };
-        let wanted = reference.is_none().then(|| normalized(&destination));
-        let existing = scene.on_board().find_map(|object| {
-            let wanted = wanted.as_ref()?;
-            if object.kind != Kind::Code || !object.live_code_source || object.archived() {
-                return None;
-            }
-            let file = resolved(
-                object.title(),
-                object.file_root.as_deref().unwrap_or(&scene.root),
-            );
-            if &normalized(&file) != wanted {
-                return None;
-            }
-            Some((object.id.clone(), object.drawable_frame()?))
-        });
+        let existing = if reference.is_none() {
+            let wanted = normalized(&destination);
+            existing_code(scene, |file| normalized(file) == wanted)
+        } else {
+            None
+        };
         let epoch = scene.epoch;
         if let Some((id, frame)) = existing {
             self.release_composer();
@@ -774,7 +783,7 @@ impl Viewer {
             self.leave_tile(window, cx);
             let edit = self
                 .edits
-                .author(epoch, EditAction::CreateCode { frame, path, line, reference });
+                .author(epoch, EditAction::CreateCode { frame, path, line, reference, require_location: false });
             self.send_edit(edit);
         }
         cx.notify();

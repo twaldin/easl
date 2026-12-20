@@ -26,6 +26,34 @@ type codePreviewRead struct {
 	count     int
 }
 
+func (r *Router) validateCodeLocation(p map[string]any) (any, error) {
+	board, err := str(p, "board")
+	if err != nil || board == "" {
+		return nil, invalid("board must be a nonempty board id")
+	}
+	opening, err := str(p, "opening")
+	if err != nil || opening == "" {
+		return nil, invalid("opening must be a nonempty string")
+	}
+	path, err := str(p, "path")
+	if err != nil {
+		return nil, err
+	}
+	line, ok := model.Int(p["line"])
+	if !ok || line < 1 {
+		return nil, invalid("line must be a positive integer")
+	}
+	b, err := r.boardOf(p)
+	if err != nil {
+		return nil, err
+	}
+	props := map[string]any{"path": path}
+	if err := b.CodeSource(props).CheckLocation(props, b.Root(), line); err != nil {
+		return nil, codePreviewFailure(err)
+	}
+	return map[string]any{}, nil
+}
+
 func (r *Router) codePreview(p map[string]any) (any, error) {
 	id, err := str(p, "id")
 	if err != nil {
@@ -157,6 +185,10 @@ func (r *Router) replyCodePreview(c Conn, read codePreviewRead) any {
 }
 
 func codePreviewFailure(err error) error {
+	var failure *measure.Failure
+	if errors.As(err, &failure) {
+		return failure
+	}
 	var source *measure.SourceError
 	if errors.As(err, &source) {
 		switch source.Kind {

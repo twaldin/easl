@@ -24,6 +24,7 @@ const SUBSCRIBE_ID: &str = "easl-viewer-events";
 const LIST_ID: &str = "easl-viewer-boards";
 const OPEN_ID: &str = "easl-viewer-open-board";
 const CLOSE_ID: &str = "easl-viewer-close-board";
+const CODE_LOCATION_ID: &str = "easl-viewer-code-location";
 pub(super) const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 // ssh gives up on an unreachable host after 10 s; the rest is for its login and the host's first
 // reply.
@@ -338,6 +339,7 @@ enum Command {
     Close(u64, String, WriteReply<()>),
     Switch(OpenBoard, AnswerRequests),
     Note(u64, String, Sender<Result<NoteText, TransportError>>),
+    CodeLocation(u64, String, usize, Sender<Result<(), TransportError>>),
 }
 
 impl Host {
@@ -382,6 +384,25 @@ impl Host {
         read.recv()
             .await
             .unwrap_or_else(|_| Err(not_connected("read note")))
+    }
+
+    /// Asks whether `path:line` exists in this board opening. A refusal leaves the link up.
+    /// This check does not reserve the location; use a strict create to check it again on write.
+    pub async fn validate_code_location(
+        &self,
+        epoch: u64,
+        path: String,
+        line: usize,
+    ) -> Result<(), TransportError> {
+        let (reply, validated) = smol::channel::bounded(1);
+        let _ = self
+            .commands
+            .send(Command::CodeLocation(epoch, path, line, reply))
+            .await;
+        validated
+            .recv()
+            .await
+            .unwrap_or_else(|_| Err(not_connected("validate code location")))
     }
 
     /// Has the link follow `board` from its next turn, which [`BoardUpdate::Selected`] announces,
@@ -816,6 +837,10 @@ async fn follow_stream(
             Next::Command(Command::Note(epoch, id, reply)) => {
                 let read = follow.note(&mut wire, epoch, &id).await?;
                 let _ = reply.try_send(read);
+            }
+            Next::Command(Command::CodeLocation(epoch, path, line, reply)) => {
+                let result = follow.validate_code_location(&mut wire, epoch, &path, line).await?;
+                let _ = reply.try_send(result);
             }
         }
     }
@@ -1701,6 +1726,52 @@ impl Follow<'_> {
             decode_boards(reply, discover)
         })
         .await
+    }
+
+    async fn validate_code_location(
+        &mut self,
+        wire: &mut Wire<impl AsyncRead + AsyncWrite + Unpin>,
+        epoch: u64,
+        path: &str,
+        line: usize,
+    ) -> Result<Result<(), TransportError>, TransportError> {
+        if epoch != self.epoch
+            || !matches!(
+                self.status,
+                Status::Tracking { revision: Some(_), conflicted: false, .. }
+            )
+        {
+            return Ok(Err(TransportError::Unsent));
+        }
+        let Some((board, opening)) = self.board.as_deref().zip(self.opening.as_deref()) else {
+            return Ok(Err(TransportError::Unscoped));
+        };
+        #[derive(Serialize)]
+        struct Params<'a> {
+            board: &'a str,
+            opening: &'a str,
+            path: &'a str,
+            line: usize,
+        }
+        let method = "code.validate_location";
+        let request = rpc_request(CODE_LOCATION_ID, method, Params { board, opening, path, line })?;
+        match self
+            .rpc(wire, &request, method, RPC_TIMEOUT, |reply, _| {
+                parse_object::<IgnoredAny>(reply.rpc_result(CODE_LOCATION_ID)?.get().as_bytes())
+                    .map(|_| ())
+                    .map_err(TransportError::Json)
+            })
+            .await
+        {
+            outcome @ (Ok(()) | Err(TransportError::Server { .. })) => {
+                if epoch == self.epoch {
+                    Ok(outcome)
+                } else {
+                    Ok(Err(TransportError::Unsent))
+                }
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Note `id` of the board the link follows, read in the opening `epoch` counts: the read's
