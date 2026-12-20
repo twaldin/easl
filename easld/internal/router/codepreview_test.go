@@ -163,6 +163,77 @@ func TestCodeLocationValidationAndStrictCreate(t *testing.T) {
 	}
 }
 
+func TestCodeLocationWholeFileAndExactRanges(t *testing.T) {
+	f := newFixture(t)
+	root := f.board.Root()
+	codeFile(t, root, "source", "one\ntwo\nthree\nfour\n")
+	codeFile(t, root, "empty", "")
+	query := func(path string, lines ...float64) map[string]any {
+		p := map[string]any{"board": f.board.ID(), "opening": f.board.Opening(), "path": path}
+		if len(lines) != 0 {
+			p["line"] = lines[0]
+		}
+		if len(lines) == 2 {
+			p["endLine"] = lines[1]
+		}
+		return p
+	}
+	create := func(path string, lines ...float64) map[string]any {
+		props := map[string]any{"path": path}
+		if len(lines) == 2 {
+			props["range"] = map[string]any{"start": lines[0], "end": lines[1]}
+		}
+		return map[string]any{
+			"board": f.board.ID(), "opening": f.board.Opening(), "type": "code",
+			"props": props, "requireLocation": true,
+		}
+	}
+	assertError := func(method string, params map[string]any, expected string) {
+		t.Helper()
+		if reply := f.call(method, params); reply["ok"] == true {
+			t.Fatalf("%s accepted %v, wanted %s", method, params, expected)
+		} else if code, _ := errorOf(reply); code != expected {
+			t.Fatalf("%s %v: %v, wanted %s", method, params, reply, expected)
+		}
+	}
+	assertMatches := func(params map[string]any, ids ...string) {
+		t.Helper()
+		want := map[string]int{}
+		for _, id := range ids {
+			want[id] = f.board.Objects()[id].Rev
+		}
+		if got := f.result("code.validate_location", params)["matches"]; !reflect.DeepEqual(got, want) {
+			t.Fatalf("%v matched %v, wanted %v", params, got, want)
+		}
+	}
+	for _, bounds := range [][2]float64{{0, 2}, {3, 2}, {2, 2.5}, {2, 5}} {
+		assertError("code.validate_location", query("source", bounds[:]...), api.CodeInvalidParams)
+		assertError("object.create", create("source", bounds[:]...), api.CodeInvalidParams)
+	}
+	endOnly := query("source")
+	endOnly["endLine"] = 2.0
+	assertError("code.validate_location", endOnly, api.CodeInvalidParams)
+	assertError("code.validate_location", query("missing"), api.CodeNotFound)
+	assertError("object.create", create("missing"), api.CodeNotFound)
+
+	empty := idOf(f.result("object.create", create("empty")))
+	assertMatches(query("empty"), empty)
+	assertError("object.create", create("./empty"), api.CodeConflict)
+	assertMatches(query("source"))
+	whole := idOf(f.result("object.create", create("source")))
+	assertMatches(query("source"), whole)
+	assertMatches(query("source", 2), whole)
+	assertError("object.create", create("source", 2, 2), api.CodeConflict)
+	assertMatches(query("source", 2, 3))
+	winner := idOf(f.result("object.create", create("./source", 2, 3)))
+	assertMatches(query("source", 2, 3), winner)
+	assertError("object.create", create("source", 2, 3), api.CodeConflict)
+	overlap := idOf(f.result("object.create", create("source", 2, 4)))
+	assertMatches(query("source", 2, 4), overlap)
+	assertMatches(query("source", 2, 3), winner)
+	assertMatches(query("source"), whole)
+}
+
 func TestCodeLocationMatchesOnlyAuthorizedSavedSources(t *testing.T) {
 	for _, throughSymlink := range []bool{false, true} {
 		t.Run(fmt.Sprintf("symlink=%v", throughSymlink), func(t *testing.T) {
@@ -223,21 +294,41 @@ func TestCodeLocationMatchesOnlyAuthorizedSavedSources(t *testing.T) {
 }
 
 func TestStrictCodeCreateConflictsWithConcurrentMatch(t *testing.T) {
-	for _, method := range []string{"object.create", "object.batch"} {
-		t.Run(method, func(t *testing.T) {
+	for _, tc := range []struct {
+		name, method string
+		first, last  float64
+	}{
+		{"single-line", "object.create", 1, 1},
+		{"batch", "object.batch", 1, 1},
+		{"whole-file", "object.create", 0, 0},
+		{"range", "object.create", 1, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			f := newFixture(t)
-			codeFile(t, f.board.Root(), "source", "line\n")
-			query := map[string]any{"board": f.board.ID(), "opening": f.board.Opening(), "path": "./source", "line": 1.0}
+			codeFile(t, f.board.Root(), "source", "one\ntwo\n")
+			query := map[string]any{"board": f.board.ID(), "opening": f.board.Opening(), "path": "./source"}
+			var span map[string]any
+			if tc.first != 0 {
+				query["line"] = tc.first
+				span = map[string]any{"start": tc.first, "end": tc.last}
+				if tc.first != tc.last {
+					query["endLine"] = tc.last
+				}
+			}
 			first := f.result("code.validate_location", query)
 			if !reflect.DeepEqual(first["matches"], map[string]int{}) {
 				t.Fatalf("initial validation: %v", first)
 			}
+			props := map[string]any{"path": first["path"]}
+			if span != nil {
+				props["range"] = span
+			}
 			strict := map[string]any{
 				"board": query["board"], "opening": query["opening"], "type": "code", "requireLocation": true,
-				"props": map[string]any{"path": first["path"], "range": map[string]any{"start": 1.0, "end": 1.0}},
+				"props": props,
 			}
 			params := strict
-			if method == "object.batch" {
+			if tc.method == "object.batch" {
 				params = map[string]any{"board": query["board"], "ops": []any{
 					fitOp("object.create", note(0, map[string]any{"markdown": "also rolled back"})),
 					fitOp("object.create", strict),
@@ -260,10 +351,14 @@ func TestStrictCodeCreateConflictsWithConcurrentMatch(t *testing.T) {
 			}
 			reply := make(chan map[string]any, 1)
 			go func() {
-				reply <- asMap(f.router.HandleConn(map[string]any{"id": "strict", "method": method, "params": params}, c))
+				reply <- asMap(f.router.HandleConn(map[string]any{"id": "strict", "method": tc.method, "params": params}, c))
 			}()
 			waitFor(t, entered, "the strict create's source read")
-			winner := codeTile(f, map[string]any{"path": "./source"})
+			winnerProps := map[string]any{"path": "./source"}
+			if tc.first != tc.last {
+				winnerProps["range"] = span
+			}
+			winner := codeTile(f, winnerProps)
 			unblock()
 			select {
 			case got := <-reply:

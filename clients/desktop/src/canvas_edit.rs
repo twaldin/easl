@@ -1,3 +1,4 @@
+use super::Viewer;
 use easl_desktop::{
     Arrow, ArrowEndpoint, BatchEdit, BoardObject, Camera, Drawing, Edit, EditAction, EditOutcome,
     Frame, Kind, Scene, ShapeKind, TransportError,
@@ -181,6 +182,88 @@ impl Selection {
                 rev: scene.revision,
                 edit: BatchEdit::Delete { ids },
             }))
+        }
+    }
+
+    fn restack(&self, scene: &Scene, front: bool) -> Result<Option<EditAction>, &'static str> {
+        if self.len() == 0 {
+            return Ok(None);
+        }
+        let mut groups: Vec<_> = self
+            .objects(scene)
+            .take(self.len())
+            .filter(|object| !object.members().is_empty())
+            .collect();
+        let mut members = HashSet::new();
+        if !groups.is_empty() {
+            let by_id: HashMap<_, _> = scene
+                .on_board()
+                .filter(|object| !object.members().is_empty())
+                .map(|group| (group.id.as_str(), group))
+                .collect();
+            while let Some(group) = groups.pop() {
+                for member in group.members() {
+                    if members.insert(member.as_str())
+                        && !self.contains(member)
+                        && let Some(&group) = by_id.get(member.as_str())
+                    {
+                        groups.push(group);
+                    }
+                }
+            }
+        }
+
+        let mut edge = if front { f64::NEG_INFINITY } else { f64::INFINITY };
+        let mut objects = Vec::new();
+        for object in scene.on_board() {
+            edge = if front { edge.max(object.z) } else { edge.min(object.z) };
+            if object.kind != Kind::Group
+                && !object.archived()
+                && (self.contains(&object.id) || members.contains(object.id.as_str()))
+            {
+                objects.push(object);
+            }
+        }
+        if objects.is_empty() {
+            return Ok(None);
+        }
+        objects.sort_unstable_by(|a, b| {
+            let order = a.z.partial_cmp(&b.z).unwrap().then_with(|| a.id.cmp(&b.id));
+            if front { order } else { order.reverse() }
+        });
+        let increment = if front { 1. } else { -1. };
+        let mut z = if front { edge.floor() } else { edge.ceil() };
+        let mut layers = Vec::with_capacity(objects.len());
+        for object in objects {
+            let next = z + increment;
+            if next == z || next.abs() > (1u64 << 53) as f64 {
+                return Err("The board's stacking order has no room in that direction.");
+            }
+            z = next;
+            layers.push((object.id.clone(), object.rev, z as i64));
+        }
+        // Move the object nearest the edge first so a refused suffix cannot invert the selection.
+        layers.reverse();
+        Ok(Some(EditAction::Restack(layers)))
+    }
+}
+
+impl Viewer {
+    pub(super) fn restack_selection(&mut self, front: bool) {
+        if self.selection.len() == 0
+            || self.edits.busy()
+            || self.drag.as_ref().is_some_and(Drag::canvas)
+        {
+            return;
+        }
+        let Some(scene) = self.scene.as_ref().filter(|_| self.edit_scene().is_some()) else {
+            self.edits.notice = Some("Board editing is unavailable.".into());
+            return;
+        };
+        match self.edits.restack(scene, &self.selection, front) {
+            Ok(Some(edit)) => self.send_edit(edit),
+            Ok(None) => {}
+            Err(notice) => self.edits.notice = Some(notice.into()),
         }
     }
 }
@@ -680,6 +763,8 @@ pub(super) struct Edits {
     next: u64,
     undo: VecDeque<u64>,
     redo: Vec<u64>,
+    /// Keep the confirmed part of an interrupted restack until the next snapshot names its opening.
+    resume_restack: Option<(String, String)>,
     pending: Option<Pending>,
     pub notice: Option<SharedString>,
 }
@@ -696,11 +781,13 @@ enum PendingAction {
     Note(&'static str),
     Terminal,
     Browser,
+    Changes,
     Code { go_to: bool },
     Drawing,
     Delete,
     Group,
     Ungroup(Selection),
+    Restack { board: String, opening: String, front: bool },
     Replay(Replay),
 }
 
@@ -727,6 +814,7 @@ pub(super) enum Finished {
     Terminal(String),
     Drawn(String),
     Browser(String),
+    Changes(String),
     Code(String),
     GoToCode(CodeCreation),
     Ungrouped(Selection),
@@ -763,6 +851,9 @@ impl Edits {
         if self.pending.take().is_some() {
             self.notice = Some(format!("{reason}. Pending edit outcome unknown.").into());
         }
+        if self.resume_restack.is_some() {
+            return;
+        }
         self.viewer.clear();
         self.undo.clear();
         self.redo.clear();
@@ -777,6 +868,11 @@ impl Edits {
     }
 
     pub fn install(&mut self, scene: &Scene) {
+        if let Some((board, opening)) = self.resume_restack.take()
+            && (scene.closed || scene.board != board || scene.opening.as_deref() != Some(opening.as_str()))
+        {
+            self.reset("Board opening changed");
+        }
         if let Some(Pending {
             action: PendingAction::Frame(gesture),
             ..
@@ -849,6 +945,7 @@ impl Edits {
                 ..
             } => PendingAction::Drawing,
             EditAction::CreateBrowser { .. } => PendingAction::Browser,
+            EditAction::CreateChanges { .. } => PendingAction::Changes,
             EditAction::CreateCode { require_location, .. } => PendingAction::Code { go_to: require_location },
             _ => PendingAction::Note(saved(&action)),
         };
@@ -858,6 +955,27 @@ impl Edits {
     pub fn group(&mut self, epoch: u64, edit: GroupEdit) -> Edit {
         self.next += 1;
         self.request(epoch, self.next, edit.action, edit.pending)
+    }
+
+    fn restack(
+        &mut self,
+        scene: &Scene,
+        selection: &Selection,
+        front: bool,
+    ) -> Result<Option<Edit>, &'static str> {
+        let Some(opening) = scene.opening.as_ref().filter(|_| !scene.closed) else {
+            return Err("Board editing is unavailable.");
+        };
+        let Some(action) = selection.restack(scene, front)? else {
+            return Ok(None);
+        };
+        self.next += 1;
+        let pending = PendingAction::Restack {
+            board: scene.board.clone(),
+            opening: opening.clone(),
+            front,
+        };
+        Ok(Some(self.request(scene.epoch, self.next, action, pending)))
     }
 
     pub fn replay(&mut self, epoch: u64, direction: Replay) -> Option<Edit> {
@@ -935,6 +1053,10 @@ impl Edits {
                 self.notice = Some("Browser created.".into());
                 return Finished::Browser(id);
             }
+            (PendingAction::Changes, Ok(EditOutcome::Created(id))) => {
+                self.landed(pending.step);
+                return Finished::Changes(id);
+            }
             (PendingAction::Code { go_to: false }, Ok(EditOutcome::Created(id))) => {
                 self.landed(pending.step);
                 self.notice = Some("Code opened.".into());
@@ -958,6 +1080,27 @@ impl Edits {
                 self.landed(pending.step);
                 self.notice = Some("Grouped.".into());
                 return Finished::Grouped(id);
+            }
+            (
+                PendingAction::Restack { board, opening, front },
+                Ok(EditOutcome::Restacked { disconnected }),
+            ) => {
+                self.landed(pending.step);
+                if disconnected {
+                    self.resume_restack = Some((board, opening));
+                }
+                if front { "Brought to front." } else { "Sent to back." }
+            }
+            (
+                PendingAction::Restack { board, opening, .. },
+                Err(error @ TransportError::PartialRestack { disconnected, .. }),
+            ) => {
+                self.landed(pending.step);
+                if disconnected {
+                    self.resume_restack = Some((board, opening));
+                }
+                self.notice = Some(error.to_string().into());
+                return Finished::Edit;
             }
             (
                 PendingAction::Replay(direction),
@@ -1176,6 +1319,85 @@ mod tests {
             ],
         });
         Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap())
+    }
+
+    #[test]
+    fn stacking_keeps_tied_members_in_id_order_and_moves_each_member_once() {
+        let mut scene = many(17);
+        scene.opening = Some("opening".into());
+        scene.objects.iter_mut().find(|o| o.id == "obj_term").unwrap().z = 3.;
+        scene.objects.reverse();
+        let mut selected = Selection::default();
+        selected.replace(["obj_note", "grp_inner", "grp_outer"].into_iter());
+
+        for (front, expected) in [
+            (true, [("obj_term", 8), ("obj_note", 7)]),
+            (false, [("obj_note", -1), ("obj_term", 0)]),
+        ] {
+            let edit = Edits::default().restack(&scene, &selected, front).unwrap().unwrap();
+            let EditAction::Restack(layers) = edit.action else { panic!("expected stacking") };
+            assert_eq!(
+                layers.iter().map(|(id, _, z)| (id.as_str(), *z)).collect::<Vec<_>>(),
+                expected,
+            );
+        }
+    }
+
+    #[test]
+    fn stacking_sends_nothing_for_an_empty_or_read_only_selection() {
+        let mut edits = Edits::default();
+        let mut board = many(17);
+        let mut selected = Selection::default();
+        selected.select("obj_note");
+        assert!(edits.restack(&board, &selected, true).is_err());
+        board.opening = Some("opening".into());
+        board.closed = true;
+        assert!(edits.restack(&board, &selected, true).is_err());
+        board.closed = false;
+        selected.clear();
+        assert!(edits.restack(&board, &selected, true).unwrap().is_none());
+        selected.select("missing");
+        assert!(edits.restack(&board, &selected, true).unwrap().is_none());
+        assert!(edits.replay(board.epoch, Replay::Undo).is_none());
+    }
+
+    #[test]
+    fn partial_stacking_keeps_undo_only_in_its_opening() {
+        for (disconnected, same_opening) in [(false, true), (true, true), (true, false)] {
+            let mut scene = many(17);
+            scene.opening = Some("opening".into());
+            let mut edits = Edits::default();
+            let mut selected = Selection::default();
+            selected.replace(["obj_note", "obj_term"].into_iter());
+            let edit = edits.restack(&scene, &selected, true).unwrap().unwrap();
+            let cause = if disconnected {
+                TransportError::Unconfirmed
+            } else {
+                TransportError::Server { code: "conflict".into(), message: "Object changed".into() }
+            };
+            edits.finish(Err(TransportError::PartialRestack {
+                source: Box::new(cause),
+                disconnected,
+            }));
+            if disconnected {
+                edits.reset("Disconnected");
+                edits.reset("Connection changed");
+                scene.epoch += 1;
+            }
+            if !same_opening {
+                scene.opening = Some("reopened".into());
+            }
+            edits.install(&scene);
+            if same_opening {
+                let undo = edits.replay(scene.epoch, Replay::Undo).unwrap();
+                assert_eq!(
+                    (undo.epoch, undo.viewer, undo.step),
+                    (scene.epoch, edit.viewer, edit.step),
+                );
+            } else {
+                assert!(edits.replay(scene.epoch, Replay::Undo).is_none());
+            }
+        }
     }
 
     #[test]

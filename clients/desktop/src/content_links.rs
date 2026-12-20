@@ -788,7 +788,7 @@ impl Viewer {
             self.leave_tile(window, cx);
             let edit = self
                 .edits
-                .author(epoch, EditAction::CreateCode { frame, path, line, reference, require_location: false });
+                .author(epoch, EditAction::CreateCode { frame, path, range: Some(line..=line), reference, require_location: false });
             self.send_edit(edit);
         }
         cx.notify();

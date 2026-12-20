@@ -1,8 +1,9 @@
 use super::{
-    AnswerRequests, Answers, BoardTarget, BoardUpdate, Edit, EditOutcome, Link, NoteText, OpenBoard,
-    READ_LIMIT, REQUEST_ID, Reply, SEEN_ID, Seen, Submission, TransportError, WireString, WriteReply,
-    answer_channel, answer_request, check_line, decode_answered, decode_edit, decode_note,
-    decode_snapshot, edit_request, io_error, note_request, seen_request,
+    AnswerRequests, Answers, BoardTarget, BoardUpdate, Edit, EditAction, EditOutcome, Link, NoteText,
+    OpenBoard, READ_LIMIT, REQUEST_ID, Reply, SEEN_ID, Seen, Submission, TransportError, WireString,
+    WriteReply, answer_channel, answer_request, check_line, decode_answered, decode_edit,
+    decode_note, decode_snapshot, decode_stack, edit_request, io_error, note_request, seen_request,
+    stack_request,
 };
 use crate::model::{BoardSnapshot, Scene, parse_object};
 use serde::{Deserialize, Serialize, de::IgnoredAny};
@@ -17,6 +18,7 @@ use std::{
     collections::{HashMap, VecDeque},
     future::Future,
     io,
+    ops::RangeInclusive,
     time::{Duration, Instant},
 };
 
@@ -405,7 +407,7 @@ enum Command {
     Close(u64, String, WriteReply<()>),
     Switch(OpenBoard, AnswerRequests),
     Note(u64, String, Sender<Result<NoteText, TransportError>>),
-    CodeLocation { epoch: u64, request: u64, path: String, line: usize, refresh: bool },
+    CodeLocation { epoch: u64, request: u64, path: String, range: Option<RangeInclusive<usize>>, refresh: bool },
     Seen(u64, Seen, WriteReply<SeenReply>),
 }
 
@@ -480,18 +482,18 @@ impl Host {
             .unwrap_or_else(|_| Err(not_connected("read note")))
     }
 
-    /// Queues a Go-to validation in this opening. A retry refreshes the scene first.
-    /// The verdict follows that sample on the same update stream.
+    /// Queues validation of a whole file or inclusive line range in this opening.
+    /// A retry refreshes the scene first; the verdict follows that sample.
     pub fn validate_code_location(
         &self,
         epoch: u64,
         request: u64,
         path: String,
-        line: usize,
+        range: Option<RangeInclusive<usize>>,
         refresh: bool,
     ) -> Result<(), TransportError> {
         self.commands
-            .try_send(Command::CodeLocation { epoch, request, path, line, refresh })
+            .try_send(Command::CodeLocation { epoch, request, path, range, refresh })
             .map_err(|_| TransportError::Unsent)
     }
 
@@ -937,14 +939,14 @@ async fn follow_stream(
                 let read = follow.note(&mut wire, epoch, &id).await?;
                 let _ = reply.try_send(read);
             }
-            Next::Command(Command::CodeLocation { epoch, request, path, line, refresh }) => {
+            Next::Command(Command::CodeLocation { epoch, request, path, range, refresh }) => {
                 if refresh && epoch == follow.epoch {
                     follow.refresh_now();
                     if matches!(follow.status, Status::Tracking { refresh: Refresh::Now, .. }) {
                         follow.read(&mut wire, &mut next_read).await?;
                     }
                 }
-                let result = follow.validate_code_location(&mut wire, epoch, path, line).await?;
+                let result = follow.validate_code_location(&mut wire, epoch, path, range).await?;
                 let _ = updates.send(BoardUpdate::CodeLocation { epoch, request, result }).await;
             }
             Next::Command(Command::Seen(epoch, seen, reply)) => {
@@ -1685,6 +1687,9 @@ impl Follow<'_> {
             report_edit(self.updates, epoch, Err(TransportError::Unscoped)).await;
             return Ok(());
         };
+        if let EditAction::Restack(layers) = &edit.action {
+            return self.restack(wire, &edit, layers, next_read).await;
+        }
         let (method, request) = match edit_request(&edit, board, opening) {
             Ok(request) => request,
             Err(error) => {
@@ -1715,6 +1720,7 @@ impl Follow<'_> {
                 },
             ) => true,
             Ok(EditOutcome::Replayed { .. }) => false,
+            Ok(EditOutcome::Restacked { .. }) => unreachable!("restacking has its own exchange"),
             Err(TransportError::Server { code, .. }) => {
                 matches!(code.as_str(), "conflict" | "not_found")
             }
@@ -1728,10 +1734,76 @@ impl Follow<'_> {
                 return outcome.map(|_| ());
             }
         };
+        let read = self.refresh_edit(wire, epoch, refresh, next_read).await;
+        report_edit(self.updates, epoch, outcome).await;
+        read
+    }
+
+    async fn restack(
+        &mut self,
+        wire: &mut Wire<impl AsyncRead + AsyncWrite + Unpin>,
+        edit: &Edit,
+        layers: &[(String, u64, i64)],
+        next_read: &mut Instant,
+    ) -> Result<(), TransportError> {
+        let epoch = edit.epoch;
+        let mut applied = false;
+        let mut written = false;
+        let writes = async {
+            if layers.is_empty() {
+                return Err(TransportError::Unsent);
+            }
+            for layer in layers {
+                let Some((board, opening)) = self.board.as_deref().zip(self.opening.as_deref())
+                    .filter(|_| epoch == self.epoch)
+                else {
+                    return Err(TransportError::Unsent);
+                };
+                written = false;
+                let request = stack_request(edit, board, opening, layer)?;
+                self.exchange(
+                    wire, &request, "object.update", RPC_TIMEOUT, &mut written,
+                    |reply, _| decode_stack(reply, layer),
+                ).await?;
+                applied = true;
+            }
+            Ok(())
+        }.await;
+        let (writes, read) = match writes {
+            Err(error) if !matches!(&error, TransportError::Server { .. } | TransportError::Unsent) => (
+                Err(if written { TransportError::Unconfirmed } else { TransportError::Unsent }),
+                Err(error),
+            ),
+            writes => {
+                let refresh = applied || matches!(&writes, Err(TransportError::Server { code, .. })
+                    if matches!(code.as_str(), "conflict" | "not_found"));
+                (writes, self.refresh_edit(wire, epoch, refresh, next_read).await)
+            }
+        };
+        let disconnected = read.is_err();
+        let outcome = match writes {
+            Ok(()) => Ok(EditOutcome::Restacked { disconnected }),
+            Err(source) if applied => Err(TransportError::PartialRestack {
+                source: Box::new(source),
+                disconnected,
+            }),
+            Err(source) => Err(source),
+        };
+        report_edit(self.updates, epoch, outcome).await;
+        read
+    }
+
+    async fn refresh_edit(
+        &mut self,
+        wire: &mut Wire<impl AsyncRead + AsyncWrite + Unpin>,
+        epoch: u64,
+        refresh: bool,
+        next_read: &mut Instant,
+    ) -> Result<(), TransportError> {
         if refresh && epoch == self.epoch {
             self.refresh_now();
         }
-        let read = loop {
+        loop {
             // If lifecycle events interrupted the edit or its refresh, publish the new opening
             // before handing back a verdict for the old one.
             if epoch != self.epoch
@@ -1753,14 +1825,10 @@ impl Follow<'_> {
                     ..
                 }
             ) {
-                break Ok(());
+                return Ok(());
             }
-            if let Err(error) = self.read(wire, next_read).await {
-                break Err(error);
-            }
-        };
-        report_edit(self.updates, epoch, outcome).await;
-        read
+            self.read(wire, next_read).await?;
+        }
     }
 
     async fn read(
@@ -1924,7 +1992,7 @@ impl Follow<'_> {
         wire: &mut Wire<impl AsyncRead + AsyncWrite + Unpin>,
         epoch: u64,
         path: String,
-        line: usize,
+        range: Option<RangeInclusive<usize>>,
     ) -> Result<Result<CodeLocation, TransportError>, TransportError> {
         if epoch != self.epoch
             || !matches!(
@@ -1942,10 +2010,15 @@ impl Follow<'_> {
             board: &'a str,
             opening: &'a str,
             path: &'a str,
-            line: usize,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            line: Option<usize>,
+            #[serde(rename = "endLine", skip_serializing_if = "Option::is_none")]
+            end_line: Option<usize>,
         }
         let method = "code.validate_location";
-        let request = rpc_request(CODE_LOCATION_ID, method, Params { board, opening, path: &path, line })?;
+        let line = range.as_ref().map(|range| *range.start());
+        let end_line = range.filter(|range| range.start() != range.end()).map(|range| *range.end());
+        let request = rpc_request(CODE_LOCATION_ID, method, Params { board, opening, path: &path, line, end_line })?;
         match self
             .rpc(wire, &request, method, RPC_TIMEOUT, |reply, _| {
                 #[derive(Deserialize)]

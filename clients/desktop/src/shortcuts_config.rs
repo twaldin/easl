@@ -54,6 +54,20 @@ fn event_modifiers(key: &str, mut modifiers: Modifiers, macos: bool) -> Modifier
     modifiers
 }
 
+fn bracket_key<'a>(key: &'a str, modifiers: &mut Modifiers) -> &'a str {
+    if !modifiers.shift {
+        return key;
+    }
+    let symbol = match key {
+        "[" | "{" => "{",
+        "]" | "}" => "}",
+        _ => return key,
+    };
+    // GPUI on X11 and macOS reports the shifted symbol without Shift.
+    modifiers.shift = false;
+    symbol
+}
+
 #[cfg(all(test, target_os = "linux"))]
 impl Shortcuts {
     pub(super) fn rebind_for_test(&mut self, action: Action, stroke: &Keystroke) {
@@ -156,6 +170,9 @@ actions! {
     NewTerminal => ("newTerminal", "New Terminal", "File", Some(binding("t", PRIMARY)));
     NewNote => ("newNote", "New Note", "File", Some(binding("n", PRIMARY_SHIFT)));
     NewBrowser => ("newBrowserTile", "New Browser Tile…", "File", Some(binding("b", PRIMARY_SHIFT)));
+    OpenFileAsCode => ("openCodeTile", "Open File as Code Tile…", "File", Some(binding("o", PRIMARY_ALT)));
+    ReviewChanges => ("reviewChanges", "Review Changes", "File", Some(binding("r", PRIMARY_SHIFT)));
+    ReviewBranch => ("reviewBranch", "Review Branch", "File", Some(binding("r", THREE)));
     Close => ("performClose", "Close Window", "File", Some(binding("w", PRIMARY_SHIFT)));
     WritePrompt => ("writePrompt", "Write Prompt", "Edit", Some(binding("i", PRIMARY)));
     Undo => ("undoCanvas", "Undo", "Edit", Some(binding("z", PRIMARY)));
@@ -179,10 +196,13 @@ actions! {
     StepUp => ("stepUp", "Step Up", "View", Some(binding("up", PRIMARY_ALT)));
     StepDown => ("stepDown", "Step Down", "View", Some(binding("down", PRIMARY_ALT)));
     ClearAttention => ("clearAttentionMarkers", "Clear Attention Markers", "View", None);
+    HideBoardChrome => ("toggleHideBoardChrome", "Hide Board Chrome", "View", Some(binding("t", PRIMARY_ALT)));
     OpenBoard => ("openBoard", "Open Board…", "Board", Some(binding("o", PRIMARY_SHIFT)));
     OpenRemote => ("openRemote", "Open Remote…", "Board", Some(binding("o", THREE)));
     Group => ("groupSelection", "Group", "Board", Some(binding("g", PRIMARY)));
     Ungroup => ("ungroupSelection", "Ungroup", "Board", Some(binding("g", PRIMARY_SHIFT)));
+    BringToFront => ("bringToFront", "Bring to Front", "Board", Some(binding("}", PRIMARY)));
+    SendToBack => ("sendToBack", "Send to Back", "Board", Some(binding("{", PRIMARY)));
     Select => ("selectTool", "Select", "Board", Some(binding("v", PLAIN)));
     Move => ("moveTool", "Move", "Board", Some(binding("m", PLAIN)));
     Rectangle => ("rectangleTool", "Rectangle", "Board", Some(binding(RETRY_KEY, PLAIN)));
@@ -271,7 +291,8 @@ impl Action {
             return Err("This shortcut is reserved for leaving a terminal.");
         }
         if system_reserved(key, m)
-            && !(self.walk_heading().is_some() && self.default_binding() == chord)
+            && !((self.walk_heading().is_some() || self == Self::HideBoardChrome)
+                && self.default_binding() == chord)
         {
             return Err("This keyboard shortcut is reserved by the system.");
         }
@@ -423,8 +444,9 @@ fn read_config(path: &Path) -> io::Result<Option<Overrides>> {
         };
         if let Some(chord) = &mut chord {
             let key = key_name(&chord.key);
-            if key.as_ref() != chord.key.as_str() {
-                chord.key = key.into_owned();
+            let key = bracket_key(&key, &mut chord.modifiers);
+            if key != chord.key.as_str() {
+                chord.key = key.to_owned();
             }
         }
         action
@@ -444,6 +466,12 @@ fn read_config(path: &Path) -> io::Result<Option<Overrides>> {
         Action::StepUp,
         Action::StepDown,
         Action::NavigateForward,
+        Action::OpenFileAsCode,
+        Action::ReviewChanges,
+        Action::ReviewBranch,
+        Action::HideBoardChrome,
+        Action::BringToFront,
+        Action::SendToBack,
     ] {
         if !overrides.contains_key(&action)
             && overrides.values().any(|custom| {
@@ -670,7 +698,9 @@ impl Shortcuts {
 
     pub(crate) fn lookup(&self, stroke: &Keystroke) -> Option<Action> {
         let key = key_name(&stroke.key);
-        let chord = binding(key.as_ref(), event_modifiers(&key, stroke.modifiers, MAC));
+        let mut modifiers = event_modifiers(&key, stroke.modifiers, MAC);
+        let key = bracket_key(&key, &mut modifiers);
+        let chord = binding(key, modifiers);
         Action::ALL
             .iter()
             .copied()
@@ -832,8 +862,9 @@ impl Shortcuts {
         match self.page {
             Page::Record(action) => {
                 self.error = None;
-                let modifiers = event_modifiers(&key, stroke.modifiers, MAC);
-                self.change(action, Some(binding(key.as_ref(), modifiers)))
+                let mut modifiers = event_modifiers(&key, stroke.modifiers, MAC);
+                let key = bracket_key(&key, &mut modifiers);
+                self.change(action, Some(binding(key, modifiers)))
             }
             Page::Conflict(_) if stroke.modifiers == PLAIN && key == "enter" => {
                 self.command(Command::Swap)

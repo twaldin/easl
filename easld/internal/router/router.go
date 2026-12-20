@@ -572,8 +572,10 @@ func checkParams(method string, raw any) error {
 	spec, ok := api.Methods[method]
 	// The desktop-only location check does not change the shared v2 schema.
 	if method == "code.validate_location" {
-		keys := []string{"board", "opening", "path", "line"}
-		spec, ok = api.ParamSpec{Accepted: keys, Required: keys}, true
+		spec, ok = api.ParamSpec{
+			Accepted: []string{"board", "opening", "path", "line", "endLine"},
+			Required: []string{"board", "opening", "path"},
+		}, true
 	}
 	given, isObject := raw.(map[string]any)
 	if !ok || !isObject {

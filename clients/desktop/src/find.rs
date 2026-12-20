@@ -16,7 +16,7 @@ use gpui::{
     UniformListScrollHandle, Window, div, prelude::*, px, rgb, uniform_list,
 };
 use std::collections::HashMap;
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 
 /// The most matches Find lists: plenty to choose from. It lays out only the rows in view.
 const ROWS: usize = 50;
@@ -98,8 +98,15 @@ enum FindKey {
 
 struct GoTo {
     prior: Option<SavedInput>,
-    files: bool,
+    files: Files,
     code: CodeOpening,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Files {
+    Disabled,
+    LineOnly,
+    Picker,
 }
 
 #[derive(Default)]
@@ -107,7 +114,7 @@ enum CodeOpening {
     #[default]
     Idle,
     Checking { request: u64, check: CodeCheck },
-    Creating { camera: Camera, selection: Selection, viewport: Frame },
+    Creating { epoch: u64, camera: Camera, selection: Selection, viewport: Frame },
     Unavailable,
     UpgradeHost,
 }
@@ -132,7 +139,24 @@ impl CodeOpening {
 
 enum Destination {
     Tile(String),
-    Code(String, usize),
+    Code(String, Option<RangeInclusive<usize>>),
+}
+
+fn code_picker_source(query: &str) -> Option<(&str, Option<RangeInclusive<usize>>)> {
+    let (path, suffix) = query.split_once(':').map_or((query, None), |(path, suffix)| (path, Some(suffix)));
+    if path.trim().is_empty() || path.contains(char::is_control) {
+        return None;
+    }
+    let Some(suffix) = suffix else { return Some((path, None)) };
+    let (first, last) = suffix.split_once('-').unwrap_or((suffix, suffix));
+    fn line(text: &str) -> Option<usize> {
+        if !text.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        text.parse().ok()
+    }
+    let (first, last) = (line(first)?, line(last)?);
+    (first > 0 && last >= first).then_some((path, Some(first..=last)))
 }
 
 pub(super) struct Find {
@@ -407,7 +431,7 @@ impl Find {
     }
 
     fn with_mode(scene: &Scene, go_to: Option<GoTo>) -> Self {
-        let (entries, groups, askers) = entries(scene);
+        let (entries, groups, askers) = Default::default();
         let mut find = Self {
             go_to,
             query: TextInput::new(String::new(), LINE),
@@ -423,7 +447,7 @@ impl Find {
             choosing: false,
             scroll: UniformListScrollHandle::new(),
         };
-        find.refilter(scene, None);
+        find.reindex(scene, None);
         find
     }
 
@@ -435,23 +459,31 @@ impl Find {
         self.go_to.as_ref().map(|_| self.session)
     }
 
-    fn source(&self, scene: &Scene) -> Option<(&str, usize)> {
-        if scene.closed || !self.go_to.as_ref()?.files {
+    fn code_picker(&self) -> bool {
+        self.go_to.as_ref().is_some_and(|mode| mode.files == Files::Picker)
+    }
+
+    fn source(&self, scene: &Scene) -> Option<(&str, Option<RangeInclusive<usize>>)> {
+        if scene.closed {
             return None;
         }
         let query = self.query.text().trim();
         if query.len() > 4096 {
             return None;
         }
-        explicit_file_line(query)
+        match self.go_to.as_ref()?.files {
+            Files::Disabled => None,
+            Files::LineOnly => explicit_file_line(query).map(|(path, line)| (path, Some(line..=line))),
+            Files::Picker => code_picker_source(query),
+        }
     }
 
     fn destination(&self, scene: &Scene, row: usize) -> Option<Destination> {
         if let Some(found) = self.matches.get(row) {
             return Some(Destination::Tile(scene.objects[found.index].id.clone()));
         }
-        let (path, line) = self.source(scene).filter(|_| row == 0)?;
-        Some(Destination::Code(path.into(), line))
+        let (path, range) = self.source(scene).filter(|_| row == 0)?;
+        Some(Destination::Code(path.into(), range))
     }
 
     fn resolve_tile<'a>(&self, scene: &'a Scene, id: &str) -> Option<&'a BoardObject> {
@@ -467,7 +499,9 @@ impl Find {
     /// `scene` replaces the one that Find matched: it matches anew, with the cursor on the object
     /// `keep`, if it still matches.
     pub(super) fn reindex(&mut self, scene: &Scene, keep: Option<&str>) {
-        (self.entries, self.groups, self.askers) = entries(scene);
+        if !self.code_picker() {
+            (self.entries, self.groups, self.askers) = entries(scene);
+        }
         self.refilter(scene, keep);
     }
 
@@ -479,11 +513,14 @@ impl Find {
 
     /// Matches the query: with none, every object, in reading order.
     fn refilter(&mut self, scene: &Scene, keep: Option<&str>) {
-        if self.source(scene).is_some() {
+        let source = self.source(scene).is_some();
+        if source || self.code_picker() {
             self.matches.clear();
-            self.found = 1;
+            self.found = usize::from(source);
             self.cursor = 0;
-            self.scroll.scroll_to_item(0, ScrollStrategy::Nearest);
+            if source {
+                self.scroll.scroll_to_item(0, ScrollStrategy::Nearest);
+            }
             return;
         }
         let objects = &scene.objects;
@@ -705,6 +742,9 @@ impl Find {
                         let replaces = !self.query.selection().is_empty();
                         let id = self.waiting.paste(&mut self.query);
                         if !replaces {
+                            if let Some(mode) = &mut self.go_to {
+                                mode.code = CodeOpening::Idle;
+                            }
                             return Some(FindKey::Paste(id));
                         }
                         FindKey::Paste(id)
@@ -783,9 +823,14 @@ impl Find {
                 let destination = self.destination(scene, row);
                 let (title, detail) = if let Some(found) = self.matches.get(row) {
                     (short_line(scene.objects[found.index].title()), self.detail(scene, found))
-                } else if let Some(Destination::Code(path, line)) = &destination {
+                } else if let Some(Destination::Code(path, range)) = &destination {
+                    let title = match range {
+                        Some(range) if range.start() == range.end() => short_line(&format!("{path}:{}", range.start())),
+                        Some(range) => short_line(&format!("{path}:{}-{}", range.start(), range.end())),
+                        None => short_line(path),
+                    };
                     let state = self.go_to.as_ref().map_or("Code", |mode| mode.code.detail());
-                    (short_line(&format!("{path}:{line}")), state.into())
+                    (title, state.into())
                 } else {
                     let more = self.found - self.matches.len();
                     return no_rows(if self.is_go_to() {
@@ -838,8 +883,11 @@ impl Find {
 
     pub(super) fn render(&self, scene: &Scene, cx: &Context<Viewer>) -> Div {
         let objects = &scene.objects;
+        let picker = self.code_picker();
         let rows = if self.found == 0 {
-            no_rows(if objects.is_empty() {
+            no_rows(if picker {
+                "Enter a file path on the board host.".into()
+            } else if objects.is_empty() {
                 "Board is empty".into()
             } else {
                 "No matching objects".into()
@@ -871,7 +919,9 @@ impl Find {
             .child(if self.is_go_to() { self.found.to_string() } else { format!("{} of {}", self.found, objects.len()) });
         let panel = div()
             .max_w(px(480.))
-            .child(if self.is_go_to() {
+            .child(if picker {
+                div().font_weight(gpui::FontWeight::SEMIBOLD).child("Open File as Code Tile")
+            } else if self.is_go_to() {
                 div().font_weight(gpui::FontWeight::SEMIBOLD).child("Go to")
             } else {
                 heading(
@@ -884,7 +934,8 @@ impl Find {
                     &self.query,
                     self.composition.composing(),
                     match &self.go_to {
-                        Some(mode) if mode.files && !scene.closed => "Tile, group, or path:line",
+                        Some(mode) if mode.files == Files::Picker => "path, path:line, or path:first-last",
+                        Some(mode) if mode.files == Files::LineOnly && !scene.closed => "Tile, group, or path:line",
                         Some(_) => "Tile or group",
                         None => "Title, kind, group, agent or text",
                     },
@@ -892,7 +943,7 @@ impl Find {
                 )
                 .justify_between()
                 .gap_2()
-                .child(count),
+                .when(!picker, |field| field.child(count)),
             )
             .child(rows);
         modal(panel, 56., cx, Viewer::dismiss_find)
@@ -901,7 +952,19 @@ impl Find {
 
 impl Viewer {
     pub(super) fn open_go_to(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if let Some(find) = self.find.as_mut().filter(|find| find.is_go_to()) {
+        self.open_navigation_picker(false, window, cx)
+    }
+
+    pub(super) fn open_code_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if editable(&self.availability, &self.scene).is_none_or(|scene| scene.closed) {
+            self.edits.notice = Some("Board editing is unavailable.".into());
+            return false;
+        }
+        self.open_navigation_picker(true, window, cx)
+    }
+
+    fn open_navigation_picker(&mut self, code_picker: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Some(find) = self.find.as_mut().filter(|find| find.is_go_to() && find.code_picker() == code_picker) {
             find.composition.unmark();
             find.choosing = false;
             find.waiting.edit(&mut find.query, Edit::All);
@@ -924,7 +987,13 @@ impl Viewer {
             };
             let mode = GoTo {
                 prior: self.capture_prior(),
-                files: self.edit_scene().is_some(),
+                files: if code_picker {
+                    Files::Picker
+                } else if self.edit_scene().is_some() {
+                    Files::LineOnly
+                } else {
+                    Files::Disabled
+                },
                 code: CodeOpening::Idle,
             };
             self.install_find(Find::with_mode(scene, Some(mode)), window, cx);
@@ -1106,8 +1175,8 @@ impl Viewer {
             return;
         }
         let Destination::Tile(id) = destination else {
-            if let Destination::Code(path, line) = destination
-                && find.source(scene) == Some((path, *line))
+            if let Destination::Code(path, range) = destination
+                && find.source(scene).is_some_and(|(wanted_path, wanted_range)| wanted_path == path && &wanted_range == range)
             {
                 self.check_go_to_code(CodeCheck::Initial);
                 cx.notify();
@@ -1117,9 +1186,8 @@ impl Viewer {
         let Some(object) = find.resolve_tile(scene, id) else {
             return;
         };
-        let mut viewport = self.viewport(window);
         let destination = if go_to {
-            viewport.h = (viewport.h - self.composer.dock_height).max(0.);
+            let viewport = self.navigation_viewport(window);
             let Some(camera) = nav_history::present(self.camera, scene, object, viewport, true) else {
                 return;
             };
@@ -1128,7 +1196,7 @@ impl Viewer {
         } else {
             let mut camera = self.camera;
             if let Some(frame) = object.drawable_frame() {
-                focus(&mut camera, frame, viewport);
+                focus(&mut camera, frame, self.viewport(window));
             }
             camera
         };
@@ -1162,13 +1230,13 @@ impl Viewer {
         if self.edits.busy() || matches!(mode.code, CodeOpening::Checking { .. } | CodeOpening::Creating { .. }) {
             return;
         }
-        let Some((path, line)) = find.source(scene) else { return };
+        let Some((path, range)) = find.source(scene) else { return };
         let epoch = scene.epoch;
         let path = resolved(path, &scene.root).into_owned();
         let request = self.answering.stretch();
         self.find.as_mut().unwrap().go_to.as_mut().unwrap().code =
             if self.host.as_ref().is_some_and(|host| host.validate_code_location(
-                epoch, request, path, line, check == CodeCheck::Refresh,
+                epoch, request, path, range, check == CodeCheck::Refresh,
             ).is_ok()) {
                 CodeOpening::Checking { request, check }
             } else {
@@ -1196,6 +1264,13 @@ impl Viewer {
                 self.check_go_to_code(CodeCheck::Refresh);
                 return;
             }
+            Err(TransportError::Server { code, message }) if code == "invalid_params"
+                && (message.starts_with("missing line; code.validate_location takes ")
+                    || message.starts_with("unknown param endLine; code.validate_location takes ")) =>
+            {
+                mode.code = CodeOpening::UpgradeHost;
+                return;
+            }
             Err(_) => return,
         };
         let Some(matches) = matches else {
@@ -1203,7 +1278,7 @@ impl Viewer {
             return;
         };
         let Some(scene) = self.go_to_code_scene().filter(|_| !self.edits.busy()) else { return };
-        let Some((_, line)) = self.find.as_ref().and_then(|find| find.source(scene)) else { return };
+        let Some((_, range)) = self.find.as_ref().and_then(|find| find.source(scene)) else { return };
         let reuse = (!matches.is_empty()).then(|| scene.on_board().find_map(|object| {
             if object.kind != Kind::Code || !object.live_code_source || object.archived()
                 || matches.get(&object.id) != Some(&object.rev)
@@ -1217,7 +1292,7 @@ impl Viewer {
             self.terminals.cancel_scroll_for_go_to(&self.browsers);
             self.show_link_target(&id, frame, window);
             self.acknowledge_selection(false, cx);
-            self.code.refresh_at(&id, line);
+            self.code.refresh_at(&id, range.map_or(1, |range| *range.start()));
             return;
         }
         if !matches.is_empty() {
@@ -1229,17 +1304,17 @@ impl Viewer {
         if check == CodeCheck::FindWinner {
             return;
         }
-        let mut viewport = self.viewport(window);
-        viewport.h = (viewport.h - self.composer.dock_height).max(0.);
+        let viewport = self.navigation_viewport(window);
         let [x, y] = self.camera.world(center(viewport));
         let frame = Frame { x: x - 300., y: y - 190., w: 600., h: 380. };
         self.find.as_mut().unwrap().go_to.as_mut().unwrap().code = CodeOpening::Creating {
+            epoch,
             camera: self.camera,
             selection: self.selection.clone(),
             viewport,
         };
         let edit = self.edits.author(epoch, EditAction::CreateCode {
-            frame, path, line, reference: None, require_location: true,
+            frame, path, range, reference: None, require_location: true,
         });
         self.send_edit(edit);
     }
@@ -1249,12 +1324,13 @@ impl Viewer {
         if !matches!(mode.code, CodeOpening::Creating { .. }) {
             return;
         }
-        let CodeOpening::Creating { camera, selection, viewport } =
+        let CodeOpening::Creating { epoch, camera, selection, viewport } =
             std::mem::replace(&mut mode.code, CodeOpening::Unavailable)
         else { return };
         if self.camera.offset != camera.offset || self.camera.zoom() != camera.zoom() || self.selection != selection {
             return;
         }
+        let Some(scene) = self.go_to_code_scene().filter(|scene| scene.epoch == epoch) else { return };
         let id = match outcome {
             CodeCreation::Created(id) => id,
             CodeCreation::Conflict => {
@@ -1264,9 +1340,7 @@ impl Viewer {
             }
             CodeCreation::Refused => return,
         };
-        let Some(frame) = self.go_to_code_scene()
-            .and_then(|scene| scene.object(&id))
-            .and_then(BoardObject::drawable_frame)
+        let Some(frame) = scene.object(&id).and_then(BoardObject::drawable_frame)
         else { return };
         self.find = None;
         self.clear_walk();
@@ -1576,7 +1650,7 @@ mod tests {
     #[test]
     fn go_to_offers_one_source_destination_only_on_a_writable_open_board() {
         let mut scene = fixture();
-        let mut find = Find::with_mode(&scene, Some(GoTo { prior: None, files: true, code: CodeOpening::Idle }));
+        let mut find = Find::with_mode(&scene, Some(GoTo { prior: None, files: Files::LineOnly, code: CodeOpening::Idle }));
         for (query, path, line) in [
             ("src/lib.rs:27", "src/lib.rs", 27),
             ("src/my file.rs:42:5", "src/my file.rs", 42),
@@ -1585,7 +1659,7 @@ mod tests {
             ("makefile:1", "makefile", 1),
         ] {
             typed(&mut find, &scene, query);
-            assert_eq!(find.source(&scene), Some((path, line)));
+            assert_eq!(find.source(&scene), Some((path, Some(line..=line))));
             assert_eq!(find.found, 1);
             assert!(find.current(&scene).is_none());
         }
@@ -1600,9 +1674,34 @@ mod tests {
         assert_eq!(find.found, 0);
 
         scene.closed = false;
-        let mut read_only = Find::with_mode(&scene, Some(GoTo { prior: None, files: false, code: CodeOpening::Idle }));
+        let mut read_only = Find::with_mode(&scene, Some(GoTo { prior: None, files: Files::Disabled, code: CodeOpening::Idle }));
         typed(&mut read_only, &scene, "src/lib.rs:27");
         assert_eq!(read_only.found, 0);
+    }
+
+    #[test]
+    fn code_picker_only_offers_host_paths_with_optional_line_bounds() {
+        let mut scene = fixture();
+        let mut find = Find::with_mode(&scene, Some(GoTo { prior: None, files: Files::Picker, code: CodeOpening::Idle }));
+        for (query, path, range) in [
+            ("  justfile  ", "justfile", None),
+            ("/repo/src/my file.rs", "/repo/src/my file.rs", None),
+            ("src/lib.rs:7", "src/lib.rs", Some(7..=7)),
+            ("./src/lib.rs:7-12", "./src/lib.rs", Some(7..=12)),
+        ] {
+            typed(&mut find, &scene, query);
+            assert!(matches!(find.destination(&scene, 0), Some(Destination::Code(actual, bounds))
+                if actual == path && bounds == range), "{query}");
+        }
+        for query in ["", "https://example.test", "host:/file", r"C:\repo\file.rs", "file:", "file:0",
+            "file:2-1", "file:1-0", "file:1-", "file:1:2", "file:1-2-3", "file:+1", "file\0.rs"]
+        {
+            typed(&mut find, &scene, query);
+            assert!(find.destination(&scene, 0).is_none(), "{query:?}");
+        }
+        scene.closed = true;
+        typed(&mut find, &scene, "justfile:2-5");
+        assert!(find.destination(&scene, 0).is_none());
     }
 
     #[test]
@@ -1852,6 +1951,34 @@ mod tests {
         }
 
         #[test]
+        fn code_picker_ignores_verdicts_for_replaced_queries_and_openings() {
+            with_keyboard_board(json!([note()]), |cx, handle| {
+                handle.update(cx, |viewer, window, cx| {
+                    let _worker = code_host(viewer);
+                    viewer.availability = Availability::Captured;
+                    assert!(!viewer.open_code_picker(window, cx));
+                    viewer.availability = Availability::Live;
+                    let epoch = viewer.scene.as_ref().unwrap().epoch;
+                    viewer.selection.select("obj_origin");
+                    assert!(viewer.open_code_picker(window, cx));
+                    assert!(viewer.find_text(None, "justfile"));
+                    viewer.choose_found(0, window, cx);
+                    let first = pending_code(viewer);
+                    assert!(viewer.find_text(Some(0..8), "lib.rs:1-2"));
+                    viewer.choose_found(0, window, cx);
+                    let second = pending_code(viewer);
+                    let verdict = || Ok(CodeLocation { path: "/fixture/source".into(), matches: Some(HashMap::new()) });
+                    viewer.checked_go_to_code(epoch, first, verdict(), window, cx);
+                    assert!(!viewer.edits.busy());
+                    viewer.scene.as_mut().unwrap().epoch += 1;
+                    viewer.checked_go_to_code(epoch, second, verdict(), window, cx);
+                    assert!(!viewer.edits.busy());
+                    assert_eq!(viewer.selection.single(), Some("obj_origin"));
+                }).unwrap();
+            });
+        }
+
+        #[test]
         fn go_to_revalidates_after_a_stale_code_match_and_never_creates_on_repeated_mismatch() {
             let code = object("obj_code", "code", [900., 200.], json!({"path":"justfile"}));
             with_keyboard_board(json!([note(), code]), |cx, handle| {
@@ -1908,6 +2035,29 @@ mod tests {
                         assert_eq!(viewer.selection.single(), Some("obj_origin"));
                         assert!(!viewer.edits.busy());
                         assert!(viewer.find.as_ref().unwrap().go_to.as_ref().unwrap().code.detail().contains("Upgrade the host"));
+                    }
+                }).unwrap();
+            });
+        }
+
+        #[test]
+        fn code_picker_explains_legacy_location_refusals_without_creating_a_tile() {
+            with_keyboard_board(json!([note()]), |cx, handle| {
+                handle.update(cx, |viewer, window, cx| {
+                    let _worker = code_host(viewer);
+                    let epoch = viewer.scene.as_ref().unwrap().epoch;
+                    for (path, message) in [("justfile", "missing line"), ("justfile:2-3", "unknown param endLine")] {
+                        assert!(viewer.open_code_picker(window, cx));
+                        assert!(viewer.find_text(None, path));
+                        viewer.choose_found(0, window, cx);
+                        let request = pending_code(viewer);
+                        viewer.checked_go_to_code(epoch, request, Err(TransportError::Server {
+                            code: "invalid_params".into(),
+                            message: format!("{message}; code.validate_location takes board (required), opening (required), path (required), line (required)"),
+                        }), window, cx);
+                        assert!(matches!(viewer.find.as_ref().unwrap().go_to.as_ref().unwrap().code, CodeOpening::UpgradeHost));
+                        assert!(!viewer.edits.busy());
+                        viewer.dismiss_find();
                     }
                 }).unwrap();
             });

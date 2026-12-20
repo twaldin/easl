@@ -473,9 +473,9 @@ func (r *Router) create(p map[string]any, from Conn, reservedID string) (any, er
 	if typ == model.Code {
 		source := b.CodeSource(props)
 		if requireLocation {
-			span, ok := model.LineRangeFromJSON(props["range"])
-			if !ok || span.Start < 1 || span.End < span.Start {
-				return nil, invalid("requireLocation requires a valid code range")
+			span, spanErr := strictCodeSpan(props)
+			if spanErr != nil {
+				return nil, spanErr
 			}
 			_, err = source.Location(span.End)
 		} else {

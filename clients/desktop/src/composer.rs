@@ -5,7 +5,7 @@
 //! the dock and keeps the draft. Up and Down in an empty dock walk that target's sent prompts.
 
 use super::find::rank_query;
-use super::{FOOTER, field_frame, heading, input_handler, list_row, no_rows};
+use super::{field_frame, heading, input_handler, list_row, no_rows};
 use crate::answering::{NOTE_BYTES, Pasted};
 use crate::palette::{ACCENT, ERROR, HAIRLINE, INK, MUTED, PANEL, TILE};
 use crate::text_input::{
@@ -1756,7 +1756,7 @@ impl Composer {
         self.notice = None;
     }
 
-    pub(super) fn render(&self, drawer_width: f32, cx: &Context<super::Viewer>) -> Div {
+    pub(super) fn render(&self, footer: f64, drawer_width: f32, cx: &Context<super::Viewer>) -> Div {
         let title = self.target_label();
         let mut panel = div()
             .w_full()
@@ -1843,7 +1843,7 @@ impl Composer {
         });
         div()
             .absolute()
-            .bottom(px(FOOTER as f32))
+            .bottom(px(footer as f32))
             .left_0()
             .right(px(drawer_width))
             .px_3()

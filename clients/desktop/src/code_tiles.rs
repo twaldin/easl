@@ -64,6 +64,9 @@ pub(super) trait Source: Sized + 'static {
     const METHOD: &'static str;
     /// Server error codes that no later read of the same revision can fix.
     const PERMANENT: &'static [&'static str];
+    fn notice(_: &PreviewError) -> Option<&str> {
+        None
+    }
     /// What else than its revision a cached window depends on; none for objects without one.
     fn key(object: &BoardObject) -> Option<u64>;
     fn tiles(viewer: &mut Viewer) -> &mut PreviewTiles<Self>;
@@ -145,6 +148,7 @@ struct Entry {
     shown: f64,
     revealed: Option<usize>,
     direction: f64,
+    notice: Option<gpui::SharedString>,
 }
 
 impl Entry {
@@ -160,6 +164,7 @@ impl Entry {
             shown: 0.,
             revealed: None,
             direction: 1.,
+            notice: None,
         }
     }
 
@@ -407,7 +412,12 @@ impl<K: Source> PreviewTiles<K> {
         &mut self, object: &BoardObject, layout: Layout, cx: Option<&Context<Viewer>>,
     ) -> (Option<Div>, Option<Request>) {
         let (shown, request) = self.visible_window(object, layout);
-        (shown.map(|(entry, window)| K::paint(object, layout, window, entry.shown, cx)), request)
+        let body = shown.map(|(entry, window)| K::paint(object, layout, window, entry.shown, cx));
+        let body = body.or_else(|| {
+            let notice = self.entries.get(&object.id)?.notice.clone()?;
+            Some(div().px_2().pt_1().text_size(px(12.)).text_color(rgb(MUTED)).truncate().child(notice))
+        });
+        (body, request)
     }
 
     fn visible_window(&mut self, object: &BoardObject, layout: Layout) -> (Option<(&Entry, &CodePreview)>, Option<Request>) {
@@ -526,6 +536,9 @@ impl<K: Source> PreviewTiles<K> {
             } else {
                 let entry = self.entries.get_mut(id).unwrap();
                 entry.slot = None;
+                let notice = result.as_ref().err().and_then(K::notice);
+                repaint |= notice.is_some() && entry.windows[0].is_none();
+                entry.notice = notice.map(|notice| super::short_line(notice).into());
                 repaint |= result.is_ok();
                 entry.receive(result, now, K::PERMANENT);
             }
@@ -582,6 +595,12 @@ impl<K: Source> PreviewTiles<K> {
         }
     }
 
+    pub(super) fn refresh(&mut self, id: &str) {
+        if let Some(slot) = self.entries.remove(id).and_then(|entry| entry.slot) {
+            self.jobs[slot].as_mut().unwrap().cancel = None;
+        }
+    }
+
     pub(super) fn stop(&mut self) -> impl Future<Output = ()> + use<K> {
         let outcomes = self.jobs.each_mut().map(|job| {
             job.as_mut().map(|job| {
@@ -599,9 +618,7 @@ impl<K: Source> PreviewTiles<K> {
 
 impl CodeTiles {
     pub(super) fn refresh_at(&mut self, id: &str, line: usize) {
-        if let Some(slot) = self.entries.remove(id).and_then(|entry| entry.slot) {
-            self.jobs[slot].as_mut().unwrap().cancel = None;
-        }
+        self.refresh(id);
         self.jump(id, line);
     }
 

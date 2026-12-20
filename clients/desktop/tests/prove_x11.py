@@ -7641,8 +7641,8 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
 
         def view_menu(image):
             rows = view_menu_rows(window, image)
-            require(len(rows) >= 6, "Forward is not visible above the Step and Clear commands")
-            return dict(forward_row=rows[-6])
+            require(len(rows) >= 7, "Forward is not visible above the Step, Clear, and Hide Chrome commands")
+            return dict(forward_row=rows[-7])
 
         shot("find-05f-scroll-short-menu-to-forward", view_menu)
         forward = receipt["frames"]["find-05f-scroll-short-menu-to-forward"]["forward_row"]
@@ -15699,8 +15699,8 @@ def prove_walkthrough(box, viewer, easld, receipt, save):
 
         def menu_items(image):
             rows = view_menu_rows(window, image)
-            require(len(rows) >= 7, f"View is missing its history and Step rows: {rows}")
-            return dict(step_rows=dict(zip(("Left", "Right", "Up", "Down"), rows[-5:-1])))
+            require(len(rows) >= 8, f"View is missing its history and Step rows: {rows}")
+            return dict(step_rows=dict(zip(("Left", "Right", "Up", "Down"), rows[-6:-2])))
 
         until("walkthrough board load", proc,
               lambda: require("board.get loaded " in log.read_text(), "the board is still loading"))
