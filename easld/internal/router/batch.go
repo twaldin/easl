@@ -829,7 +829,7 @@ func scopedCreateReferences(params map[string]any, index, count int, ids *map[in
 					fields = copyParams(fields)
 					fields["object"], err = resolve(value, count)
 					if err != nil {
-					return err
+						return err
 					}
 					links[i] = fields
 				}
