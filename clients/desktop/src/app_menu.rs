@@ -372,7 +372,7 @@ mod tests {
         assert_eq!(camera.zoom(), 1.);
         camera.set_expanded_zoom(true, anchor);
         assert!(checked(Action::AllowExpandedZoom, camera.expanded_zoom(), false));
-        camera.zoom_to(4., anchor);
+        camera.zoom_to(6., anchor);
         assert_eq!(camera.zoom(), 4.);
         camera.set_expanded_zoom(false, anchor);
         assert_eq!(camera.zoom(), 1.);

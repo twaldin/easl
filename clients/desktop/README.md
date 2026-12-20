@@ -16,9 +16,9 @@ Live Code tiles highlight syntax and line ranges. Drag over text and press Ctrl+
 
 Live Changes tiles show the unified Git diff: added rows are green with a `+`, removed rows are red with a `-`, and context rows are plain. Click a row to open a Code tile at that line in the working tree. A removed row opens at its former position, or tells you when the file no longer exists. Changes scroll like Code tiles and show a footer where the host's 1 MiB scan stops. If the host cannot read the diff, the tile still shows its base and paths.
 
-On a writable board, choose **File ▸ Review Changes** to open or refresh the board folder's working-tree diff against `HEAD`. **File ▸ Review Branch** asks for a base ref. Leave it blank to use the host's default branch and compare from the merge base. A missing ref or repository appears on the tile.
+On a writable board, choose **File ▸ Review Changes** to open or refresh the board folder's working-tree diff against `HEAD`. **File ▸ Review Branch** asks for a base ref. Leave it blank to compare from the merge base with the host's default branch. Enter a ref to compare directly against that ref. A missing ref or repository appears on the tile.
 
-Choose **File ▸ Open File as Code Tile…** and enter a host path. Add `:line` or `:start-end` to highlight lines. Relative paths start at the board root, even over SSH. The host checks the file before the viewer opens or reuses a tile.
+Choose **File ▸ Open File as Code Tile…** and enter a host path. Add `:line` or `:start-end` to highlight lines. Relative paths start at the board root, even over SSH. The host authorizes the file before the viewer opens or reuses a tile. The picker refuses files over the host's 1 MiB validation limit.
 
 Choose **File ▸ New Browser Tile…** on a writable board, enter an address, and press Enter. Browsers run on their drawing Macs; up to four visible tiles stream live pages. Use the tile's Back, Forward, Reload, and address bar. Enter navigates; Esc discards the draft address. Trackpad scrolling never navigates history.
 
@@ -169,7 +169,7 @@ Open **Easl ▸ Settings…** to record, clear, or reset a binding. If two actio
 
 Primary is Cmd on macOS and Ctrl on Linux and Windows. **Open Board Folder…** keeps Primary+O.
 
-Use **Bring to Front** or **Send to Back** to move the selection as one undo step without changing its internal order. With **Hide Board Chrome**, the canvas extends into the tab bar, footer, and Prompt dock without moving the camera. Press the same shortcut to restore them.
+Use **Bring to Front** or **Send to Back** to move the selection as one undo step without changing its internal order. With **Hide Board Chrome**, the canvas extends into the tab bar, footer, and Prompt dock without moving the camera. Press the same shortcut or Esc on the canvas to restore them.
 
 If another viewer saves first, restart this viewer before retrying your edit. If the shortcut file cannot be read, the viewer uses default bindings without replacing the file. Choose **Restore Defaults** to explicitly replace it.
 

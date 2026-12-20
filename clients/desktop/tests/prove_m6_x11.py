@@ -240,7 +240,7 @@ class Replay:
         a, b = (screen_rect(tile, self.camera) for tile in CARDS)
         self.shot("12-hidden-marquee", lambda im: coach(im, True, selected=(BACK, FRONT)),
                   lambda: self.drag((a[0] - 12, a[1] - 12), (b[0] + b[2] + 12, b[1] + b[3] + 12)))
-        self.press("Escape")
+        self.click((36, 36))
         drop = win.height - 24 - (b[1] + b[3])
         zoom, x, y = original
         self.camera = (zoom, x, y + drop)
@@ -277,16 +277,16 @@ class Replay:
         self.shot("21-hidden-go-to", lambda im: self.picker(im, 2), lambda: self.press("ctrl+p"))
         self.shot("22-hidden-go-to-narrowed", lambda im: self.picker(im, 1), lambda: self.type("Cobalt ledger"))
 
-        def goto_landed(im):
-            self.chrome_pixels(im, True)
-            outline = canvas_outline(im, win.width, win.height)
+        def goto_landed(im, hidden=True):
+            chrome = self.chrome_pixels(im, hidden)
+            outline = canvas_outline(im, win.width, win.height if hidden else win.canvas_height)
             require(outline is not None and abs(outline[2] - outline[0] - a[2]) <= 4,
                     f"Go to did not select the note at actual size: {outline}")
-            return dict(selection=outline)
+            return dict(chrome, selection=outline)
 
         self.shot("23-hidden-go-to-landing", goto_landed, lambda: self.press("Return"))
         self.receipt["hidden_go_to_requests"] = self.no_writes(start, before)
-        self.shot("24-chrome-restored", lambda im: self.chrome_pixels(im, False), lambda: self.press("Escape", HIDE))
+        self.shot("24-chrome-restored-with-escape", lambda im: goto_landed(im, False), lambda: self.press("Escape"))
 
     def resize_note(self, label, *, hidden):
         win = self.window
@@ -312,7 +312,11 @@ class Replay:
                         **self.note_pixels(image, selected=(FRONT,), tiles=(CARDS[0], note)))
 
         self.shot(label, see_resize)
-        self.press("ctrl+z", "Escape")
+        self.press("ctrl+z")
+        if hidden:
+            self.click((36, 36))
+        else:
+            self.press("Escape")
 
         def undone():
             require(self.notes()[FRONT]["frame"] == CARDS[1]["frame"], "resize was not undone")

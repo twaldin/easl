@@ -957,6 +957,7 @@ impl Viewer {
 
     pub(super) fn open_code_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if editable(&self.availability, &self.scene).is_none_or(|scene| scene.closed) {
+            self.edits.notice = Some("Board editing is unavailable.".into());
             return false;
         }
         self.open_navigation_picker(true, window, cx)
@@ -1261,6 +1262,13 @@ impl Viewer {
             Ok(location) => location,
             Err(TransportError::Server { code, .. }) if code == "conflict" && check == CodeCheck::Initial => {
                 self.check_go_to_code(CodeCheck::Refresh);
+                return;
+            }
+            Err(TransportError::Server { code, message }) if code == "invalid_params"
+                && (message.starts_with("missing line; code.validate_location takes ")
+                    || message.starts_with("unknown param endLine; code.validate_location takes ")) =>
+            {
+                mode.code = CodeOpening::UpgradeHost;
                 return;
             }
             Err(_) => return,
@@ -2027,6 +2035,29 @@ mod tests {
                         assert_eq!(viewer.selection.single(), Some("obj_origin"));
                         assert!(!viewer.edits.busy());
                         assert!(viewer.find.as_ref().unwrap().go_to.as_ref().unwrap().code.detail().contains("Upgrade the host"));
+                    }
+                }).unwrap();
+            });
+        }
+
+        #[test]
+        fn code_picker_explains_legacy_location_refusals_without_creating_a_tile() {
+            with_keyboard_board(json!([note()]), |cx, handle| {
+                handle.update(cx, |viewer, window, cx| {
+                    let _worker = code_host(viewer);
+                    let epoch = viewer.scene.as_ref().unwrap().epoch;
+                    for (path, message) in [("justfile", "missing line"), ("justfile:2-3", "unknown param endLine")] {
+                        assert!(viewer.open_code_picker(window, cx));
+                        assert!(viewer.find_text(None, path));
+                        viewer.choose_found(0, window, cx);
+                        let request = pending_code(viewer);
+                        viewer.checked_go_to_code(epoch, request, Err(TransportError::Server {
+                            code: "invalid_params".into(),
+                            message: format!("{message}; code.validate_location takes board (required), opening (required), path (required), line (required)"),
+                        }), window, cx);
+                        assert!(matches!(viewer.find.as_ref().unwrap().go_to.as_ref().unwrap().code, CodeOpening::UpgradeHost));
+                        assert!(!viewer.edits.busy());
+                        viewer.dismiss_find();
                     }
                 }).unwrap();
             });

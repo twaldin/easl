@@ -242,6 +242,8 @@ impl Selection {
             z = next;
             layers.push((object.id.clone(), object.rev, z as i64));
         }
+        // Move the object nearest the edge first so a refused suffix cannot invert the selection.
+        layers.reverse();
         Ok(Some(EditAction::Restack(layers)))
     }
 }
@@ -1329,8 +1331,8 @@ mod tests {
         selected.replace(["obj_note", "grp_inner", "grp_outer"].into_iter());
 
         for (front, expected) in [
-            (true, [("obj_note", 7), ("obj_term", 8)]),
-            (false, [("obj_term", 0), ("obj_note", -1)]),
+            (true, [("obj_term", 8), ("obj_note", 7)]),
+            (false, [("obj_note", -1), ("obj_term", 0)]),
         ] {
             let edit = Edits::default().restack(&scene, &selected, front).unwrap().unwrap();
             let EditAction::Restack(layers) = edit.action else { panic!("expected stacking") };

@@ -3678,6 +3678,9 @@ impl Viewer {
             }
             "b" if !repeats => return self.app_action(Action::OpenBoard, window, cx),
             "escape" if self.drawer => self.set_drawer(false),
+            "escape" if self.hide_board_chrome && !repeats => {
+                return self.app_action(Action::HideBoardChrome, window, cx);
+            }
             "e" if !self.drawer && !repeats => self.edit_selected(window, cx),
             "delete" | "backspace" if !blocked && self.drag.is_none() => {
                 self.delete_selection();
@@ -4966,6 +4969,10 @@ impl Render for Viewer {
                                 })),
                     )
             }))
+            .children((self.hide_board_chrome && status_color == STALE).then(|| {
+                div().absolute().left(px(12.)).top(px(12.)).px_2().py_1().rounded(px(4.))
+                    .bg(rgb(PANEL)).text_size(px(12.)).text_color(rgb(STALE)).child(label)
+            }))
             .children(self.composer_visible().then(|| self.composer.render(self.footer_height(), drawer_width, cx)))
             .children(self.inspector.as_ref().map(|inspector| inspector.render(self.selection.len(), self.can_answer(), f32::from(window.viewport_size().width), cx)))
             .children(self.find.as_ref().zip(self.scene.as_ref()).map(|(find, scene)| find.render(scene, cx)))
@@ -5562,9 +5569,10 @@ mod tests {
                 assert!(viewer.find.as_ref().is_some_and(Find::is_go_to));
                 press_viewer_key(viewer, window, cx, "escape");
                 viewer.camera.zoom_to(0.5, point);
-                press_viewer_key(viewer, window, cx, "ctrl-alt-t");
+                press_viewer_key(viewer, window, cx, "escape");
                 assert_eq!(viewer.viewport(window), visible);
                 assert!(viewer.composer_visible());
+                assert_eq!(viewer.selection.single(), Some("obj_edge"));
                 assert_eq!(viewer.camera.world(point), point);
             }).unwrap();
         });
