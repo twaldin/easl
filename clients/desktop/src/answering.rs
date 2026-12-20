@@ -1343,6 +1343,7 @@ pub(crate) fn typed_key(event: &KeyDownEvent) -> Cow<'_, Keystroke> {
 #[cfg(test)]
 pub(crate) fn altgr_and_dead_keys() -> [[(KeyDownEvent, Option<&'static str>); 4]; 2] {
     let key = |altgr: bool, key: &str, text: Option<&str>, prefer: bool| KeyDownEvent {
+        native_key_code: None,
         keystroke: Keystroke {
             modifiers: gpui::Modifiers {
                 control: altgr,
@@ -2193,6 +2194,7 @@ mod tests {
     /// `prefer`, the mark that prefers the key as text.
     fn altgr(key: &str, text: &str, prefer: bool) -> KeyDownEvent {
         KeyDownEvent {
+            native_key_code: None,
             keystroke: Keystroke {
                 modifiers: gpui::Modifiers {
                     control: true,
@@ -2225,6 +2227,7 @@ mod tests {
         let mut cmd = altgr("e", "€", true);
         cmd.keystroke.modifiers.platform = true;
         let plain = KeyDownEvent {
+            native_key_code: None,
             keystroke: types("a", "a", false),
             is_held: false,
             prefer_character_input: false,

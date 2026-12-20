@@ -96,6 +96,7 @@ use inspector::Inspection;
 use note_editor::{NoteEditor, input_handler};
 use shortcuts_config::{Action, Shortcuts};
 use note_tiles::{Layout as NoteLayout, NoteTiles};
+use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -208,39 +209,41 @@ pub(crate) struct Viewer {
     prior_input: Option<SavedInput>,
 }
 
-#[derive(Default)]
-struct StepKeys {
-    down: Vec<StepKey>,
+#[derive(Clone, PartialEq, Eq)]
+enum StepKeyId<'a> {
+    Physical(u32),
+    Named(Cow<'a, str>),
 }
 
-struct StepKey {
-    name: String,
-    captured: bool,
+impl<'a> StepKeyId<'a> {
+    fn new(code: Option<u32>, name: &'a str) -> Self {
+        code.map_or(Self::Named(Cow::Borrowed(name)), Self::Physical)
+    }
+}
+
+#[derive(Default)]
+struct StepKeys {
+    captured: Vec<StepKeyId<'static>>,
 }
 
 impl StepKeys {
-    fn index(&self, name: &str) -> Option<usize> {
-        self.down.iter().position(|key| key.name == name)
+    fn contains(&self, id: &StepKeyId<'_>) -> bool {
+        self.captured.contains(id)
     }
 
-    fn press(&mut self, name: &str, captured: bool) {
-        if let Some(i) = self.index(name) {
-            self.down[i].captured = captured;
-        } else {
-            self.down.push(StepKey { name: name.into(), captured });
-        }
-    }
-
-    fn release(&mut self, name: &str, fallback: bool) -> bool {
-        let index = self.index(name).or_else(|| {
-            if !fallback || self.down.is_empty() {
-                return None;
-            }
-            // An unmatched release may be another key renamed by modifiers. Keep suppressing
-            // repeats if a captured press could still be down.
-            Some(self.down.iter().position(|key| !key.captured).unwrap_or(0))
+    fn capture(&mut self, id: StepKeyId<'_>) {
+        self.captured.push(match id {
+            StepKeyId::Physical(code) => StepKeyId::Physical(code),
+            StepKeyId::Named(name) => StepKeyId::Named(Cow::Owned(name.into_owned())),
         });
-        index.is_some_and(|i| self.down.swap_remove(i).captured)
+    }
+
+    fn release(&mut self, id: &StepKeyId<'_>) -> bool {
+        let Some(i) = self.captured.iter().position(|key| key == id) else {
+            return false;
+        };
+        self.captured.swap_remove(i);
+        true
     }
 }
 
@@ -336,7 +339,7 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
                     cx.notify();
                 }
                 viewer.answering.blur();
-                viewer.step_keys.down.clear();
+                viewer.step_keys.captured.clear();
             }
             #[cfg(target_os = "linux")]
             viewer.follow_keys(|keys| keys.focus(active), cx);
@@ -2907,7 +2910,7 @@ impl Viewer {
         cx: &mut Context<Self>,
     ) {
         let Some(held) = self.held(event) else {
-            if self.fallback_step_repeat(event)
+            if self.step_keys.contains(&StepKeyId::new(event.native_key_code, &event.keystroke.key))
                 || self.dialogs().into_iter().any(|open| open)
                 || self.composer.focused()
                 || self.answering.typing_note().is_some()
@@ -3018,7 +3021,7 @@ impl Viewer {
                     return;
                 }
                 if self.step_walkthrough(heading, window, cx) {
-                    self.step_keys.press(&key.key, true);
+                    self.step_keys.capture(StepKeyId::new(event.native_key_code, &key.key));
                     #[cfg(target_os = "linux")]
                     if let Some(keys) = &mut self.keys {
                         keys.capture_press();
@@ -3071,24 +3074,9 @@ impl Viewer {
         }
     }
 
-    fn step_keys_fallback(&self) -> bool {
-        #[cfg(target_os = "linux")]
-        {
-            self.keys.is_none()
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            true
-        }
-    }
-
-    fn fallback_step_repeat(&self, event: &gpui::KeyDownEvent) -> bool {
-        // Without a keycode a repeat can be the Step key under a different layout level.
-        event.is_held && self.step_keys_fallback() && self.step_keys.down.iter().any(|key| key.captured)
-    }
-
-    fn key_up(&mut self, key: &gpui::Keystroke, window: &Window, cx: &mut Context<Self>) {
-        if self.step_keys.release(&key.key, self.step_keys_fallback()) {
+    fn key_up(&mut self, event: &gpui::KeyUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = &event.keystroke;
+        if self.step_keys.release(&StepKeyId::new(event.native_key_code, &key.key)) {
             cx.stop_propagation();
         } else {
             self.browser_key_up(key, window, cx);
@@ -3124,9 +3112,10 @@ impl Viewer {
     /// dialog. X11 reports a repeat as a press, and GPUI drops some releases, so there
     /// the window's own record of its keys says, by keycode ([`X11Keys`]), and a press that
     /// repeats nothing lifts the answers' latch from the key that it held: that key came up, or
-    /// another went down. Elsewhere, and for a press that the record lacks, the platform and the
-    /// answers' latch, by the key's name, say.
+    /// another went down. Elsewhere the platform reports repeats, and Step captures match
+    /// only the native key code (or the exact name for events without a code).
     fn held(&mut self, event: &gpui::KeyDownEvent) -> Option<bool> {
+        let step_key = StepKeyId::new(event.native_key_code, &event.keystroke.key);
         #[cfg(target_os = "linux")]
         if self.keys.is_some() {
             use crate::keyboard::KeyDown;
@@ -3145,7 +3134,7 @@ impl Viewer {
                         return None;
                     }
                     if !press.repeat {
-                        self.step_keys.release(&event.keystroke.key, false);
+                        self.step_keys.release(&step_key);
                         self.answering.lift();
                     }
                     return Some(press.repeat);
@@ -3154,15 +3143,9 @@ impl Viewer {
                 _ => {}
             }
         }
-        let name = &event.keystroke.key;
-        if self.fallback_step_repeat(event) {
-            return None;
-        }
-        if self.step_keys_fallback() {
-            if !event.is_held {
-                self.step_keys.press(name, false);
-            }
-        } else if self.step_keys.index(name).is_some() {
+        if !event.is_held {
+            self.step_keys.release(&step_key);
+        } else if self.step_keys.contains(&step_key) {
             return None;
         }
         (!self.answering.latched(&event.keystroke)).then_some(event.is_held)
@@ -4591,9 +4574,7 @@ impl Render for Viewer {
             .track_focus(&self.keyboard)
             .on_action(cx.listener(Self::menu_invoke))
             .on_key_down(cx.listener(Self::key_down))
-            .on_key_up(cx.listener(|viewer, event: &gpui::KeyUpEvent, window, cx| {
-                viewer.key_up(&event.keystroke, window, cx);
-            }))
+            .on_key_up(cx.listener(Self::key_up))
             .on_modifiers_changed(cx.listener(|viewer, event: &gpui::ModifiersChangedEvent, _, cx| {
                 viewer.settle_keys(cx);
                 if !event.modifiers.secondary(cx) {
@@ -4825,6 +4806,7 @@ mod tests {
         let keystroke = gpui::Keystroke::parse(key).unwrap();
         viewer.key_down(
             &gpui::KeyDownEvent {
+                native_key_code: None,
                 keystroke: keystroke.clone(),
                 is_held: false,
                 prefer_character_input: false,
@@ -4832,7 +4814,7 @@ mod tests {
             window,
             cx,
         );
-        viewer.key_up(&keystroke, window, cx);
+        viewer.key_up(&gpui::KeyUpEvent { keystroke, native_key_code: None }, window, cx);
     }
 
     #[cfg(target_os = "linux")]
@@ -4980,6 +4962,7 @@ mod tests {
             viewer.set_drawer(false);
             assert!(matches!(viewer.answering.keys(), Keys::Browse));
             viewer.key_down(&gpui::KeyDownEvent {
+                native_key_code: None,
                 keystroke: gpui::Keystroke::parse("ctrl-[").unwrap(),
                 is_held: true,
                 prefer_character_input: false,
@@ -5476,6 +5459,7 @@ mod tests {
                     let offset = viewer.camera.offset;
                     viewer.drag = Some(Drag::Object(Gesture::new(&scene, &scene.objects[0], at, 0.5, None)));
                     let event = gpui::KeyDownEvent {
+                        native_key_code: None,
                         keystroke: gpui::Keystroke { key: key.into(), key_char: key_char.map(String::from),
                             modifiers: gpui::Modifiers { shift: key_char.is_some(), ..Default::default() } },
                         is_held: false, prefer_character_input: false,
@@ -6241,6 +6225,7 @@ mod tests {
                 assert_eq!(gesture.shown(object, original).y, original.y + 15.);
 
                 viewer.key_down(&KeyDownEvent {
+                    native_key_code: None,
                     keystroke: Keystroke::parse("escape").unwrap(),
                     is_held: false, prefer_character_input: false,
                 }, window, cx);

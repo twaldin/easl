@@ -1740,7 +1740,7 @@ pub(crate) mod tests {
                     assert_eq!(answer.dialog, "dlg_alert");
                     assert!(answer.accept());
                     for keystroke in [enter, tab, Keystroke::parse("escape").unwrap()] {
-                        window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+                        window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { native_key_code: None, keystroke }), cx);
                     }
                     assert!(events.is_empty(), "a physical release sent a second key-up");
                 }).unwrap();

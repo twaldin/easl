@@ -1620,15 +1620,17 @@ mod tests {
                 let step = Keystroke::parse("ctrl-alt-j").unwrap();
                 viewer.shortcuts.rebind_for_test(Action::StepRight, &step);
                 viewer.key_down(&KeyDownEvent {
+                    native_key_code: None,
                     keystroke: step.clone(), is_held: false, prefer_character_input: false,
                 }, window, cx);
                 assert_eq!(viewer.selection.single(), Some("obj_term"));
                 assert_eq!(viewer.terminals.typing(), Some("obj_term"));
                 let bare = Keystroke::parse("j").unwrap();
                 viewer.key_down(&KeyDownEvent {
+                    native_key_code: None,
                     keystroke: bare.clone(), is_held: true, prefer_character_input: false,
                 }, window, cx);
-                viewer.key_up(&bare, window, cx);
+                viewer.key_up(&gpui::KeyUpEvent { keystroke: bare, native_key_code: None }, window, cx);
                 assert!(replacement_input.try_recv().is_none());
 
                 let (_, other_stopped) = record_terminal(viewer, "obj_other");
@@ -1654,7 +1656,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn shifted_step_releases_on_the_unshifted_key_without_typing_its_repeat() {
+    fn ready_terminal_step_capture_follows_only_the_press_that_stepped() {
         use super::super::{shortcuts_config::Action, tests::with_keyboard_board};
         use gpui::{AnyWindowHandle, KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent, PlatformInput};
         use serde_json::json;
@@ -1667,18 +1669,19 @@ mod tests {
             {"id": "obj_end", "type": "note", "rev": 1, "z": 2,
              "frame": {"x": 480, "y": 0, "w": 160, "h": 120}, "props": {}}
         ]), |cx, handle| {
+            let right = Keystroke::parse("ctrl-alt-right").unwrap();
+            let other = Keystroke::parse("x").unwrap();
+            let (right_code, other_code, hyphen_code) = (Some(106), Some(45), Some(12));
             // GPUI folds Shift into the symbol, so Ctrl+Shift+hyphen is reported as Ctrl+_.
             let step = Keystroke::parse("ctrl-_").unwrap();
             let hyphen = Keystroke { key: "-".into(), key_char: Some("-".into()), ..Default::default() };
-            let other = Keystroke::parse("x").unwrap();
             let (input, _stopped) = handle.update(cx, |viewer, _, _| {
                 assert!(viewer.keys.is_none());
-                viewer.shortcuts.rebind_for_test(Action::StepRight, &step);
                 record_terminal(viewer, "obj_term")
             }).unwrap();
             let window: AnyWindowHandle = handle.into();
             let send = |cx: &mut gpui::App, event| {
-                window.update(cx, |_, window, cx| window.dispatch_event(event, cx)).unwrap();
+                window.update(cx, |_, window, cx| window.dispatch_event(event, cx)).unwrap()
             };
             let modifiers = |cx: &mut gpui::App, shift, control| {
                 send(cx, PlatformInput::ModifiersChanged(ModifiersChangedEvent {
@@ -1686,53 +1689,97 @@ mod tests {
                     ..Default::default()
                 }));
             };
-            let down = |cx: &mut gpui::App, keystroke: &Keystroke, is_held| {
+            let down = |cx: &mut gpui::App, keystroke: &Keystroke, native_key_code, is_held| {
                 send(cx, PlatformInput::KeyDown(KeyDownEvent {
-                    keystroke: keystroke.clone(), is_held, prefer_character_input: false,
+                    keystroke: keystroke.clone(), native_key_code, is_held, prefer_character_input: false,
                 }));
             };
-            let up = |cx: &mut gpui::App, keystroke: &Keystroke| {
-                send(cx, PlatformInput::KeyUp(KeyUpEvent { keystroke: keystroke.clone() }));
+            let up = |cx: &mut gpui::App, keystroke: &Keystroke, native_key_code| {
+                send(cx, PlatformInput::KeyUp(KeyUpEvent {
+                    keystroke: keystroke.clone(), native_key_code,
+                })).propagate
             };
 
-            for (interleave, deliver_release) in [(false, true), (true, true), (false, false)] {
+            let enter_terminal = |cx: &mut gpui::App, key: &Keystroke, code| {
                 handle.update(cx, |viewer, _, _| viewer.selection.select("obj_start")).unwrap();
-                modifiers(cx, true, true);
-                down(cx, &step, false);
+                down(cx, key, code, false);
                 handle.update(cx, |viewer, _, _| {
                     assert_eq!(viewer.selection.single(), Some("obj_term"));
                     assert_eq!(viewer.terminals.typing(), Some("obj_term"));
                 }).unwrap();
+            };
+
+            // Wayland does not dispatch the press of a key already down when focus entered.
+            for (right_code, other_code) in [(right_code, other_code), (None, None)] {
+                enter_terminal(cx, &right, right_code);
+                assert!(up(cx, &other, other_code));
+                down(cx, &right, right_code, true);
+                assert!(input.try_recv().is_none());
+                assert!(!up(cx, &right, right_code));
+            }
+
+            handle.update(cx, |viewer, _, _| {
+                viewer.shortcuts.rebind_for_test(Action::StepRight, &step);
+            }).unwrap();
+            let enter_with_shift = |cx: &mut gpui::App| {
+                modifiers(cx, true, true);
+                enter_terminal(cx, &step, hyphen_code);
                 modifiers(cx, false, true);
                 modifiers(cx, false, false);
-
-                if interleave {
-                    down(cx, &other, false);
-                    up(cx, &other);
-                    assert_eq!(input.try_recv().unwrap(), b"x");
-                }
-                down(cx, &hyphen, true);
+                down(cx, &hyphen, hyphen_code, true);
                 assert!(input.try_recv().is_none());
-
-                if deliver_release {
-                    up(cx, &hyphen);
-                    down(cx, &hyphen, false);
-                    down(cx, &hyphen, true);
-                    up(cx, &hyphen);
-                    assert_eq!(input.try_recv().unwrap(), b"-");
-                    assert_eq!(input.try_recv().unwrap(), b"-");
-                }
-                // The fresh shortcut also works if the previous release wasn't delivered.
-                modifiers(cx, true, true);
-                down(cx, &step, false);
-                up(cx, &step);
-                modifiers(cx, false, false);
+            };
+            let step_out = |cx: &mut gpui::App| {
+                down(cx, &step, hyphen_code, false);
+                assert!(!up(cx, &step, hyphen_code));
                 handle.update(cx, |viewer, _, _| {
                     assert_eq!(viewer.selection.single(), Some("obj_end"));
                     assert_eq!(viewer.terminals.typing(), None);
                 }).unwrap();
                 assert!(input.try_recv().is_none());
+            };
+            let type_x = |cx: &mut gpui::App| {
+                down(cx, &other, other_code, false);
+                down(cx, &other, other_code, true);
+                assert_eq!(input.try_recv().unwrap(), b"x");
+                assert_eq!(input.try_recv().unwrap(), b"x");
+            };
+
+            for step_up_first in [false, true] {
+                enter_with_shift(cx);
+                type_x(cx);
+                if step_up_first {
+                    assert!(!up(cx, &hyphen, hyphen_code));
+                    down(cx, &other, other_code, true);
+                    assert_eq!(input.try_recv().unwrap(), b"x");
+                    assert!(up(cx, &other, other_code));
+                } else {
+                    assert!(up(cx, &other, other_code));
+                    down(cx, &hyphen, hyphen_code, true);
+                    assert!(input.try_recv().is_none());
+                    assert!(!up(cx, &hyphen, hyphen_code));
+                }
+                down(cx, &hyphen, hyphen_code, false);
+                down(cx, &hyphen, hyphen_code, true);
+                assert!(up(cx, &hyphen, hyphen_code));
+                assert_eq!(input.try_recv().unwrap(), b"-");
+                assert_eq!(input.try_recv().unwrap(), b"-");
+                step_out(cx);
             }
+
+            enter_with_shift(cx);
+            type_x(cx);
+            assert!(up(cx, &other, other_code));
+            down(cx, &hyphen, hyphen_code, false);
+            down(cx, &hyphen, hyphen_code, true);
+            assert!(up(cx, &hyphen, hyphen_code));
+            assert_eq!(input.try_recv().unwrap(), b"-");
+            assert_eq!(input.try_recv().unwrap(), b"-");
+            step_out(cx);
+
+            // A fresh Step reuses its own code even when the last Step release went missing.
+            enter_with_shift(cx);
+            step_out(cx);
         });
     }
 
@@ -1750,6 +1797,7 @@ mod tests {
                 viewer.terminals.focus("obj_term".into());
                 for chord in ["ctrl-t", "ctrl-w", "ctrl-n", "ctrl-p", "ctrl-z", "ctrl-shift-z"] {
                     let event = KeyDownEvent {
+                        native_key_code: None,
                         keystroke: Keystroke::parse(chord).unwrap(),
                         is_held: false,
                         prefer_character_input: false,

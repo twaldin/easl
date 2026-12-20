@@ -439,6 +439,7 @@ fn a_saved_move_override_runs_on_canvas_and_find_and_inspect_still_open() {
 
             let press = |viewer: &mut Viewer, key, window: &mut Window, cx: &mut Context<Viewer>| {
                 let event = KeyDownEvent {
+                    native_key_code: None,
                     keystroke: stroke(key, PLAIN),
                     is_held: false,
                     prefer_character_input: false,

@@ -196,7 +196,7 @@ fn browser_space_drag_and_typing_keep_their_key_down_owner() {
         let start = point(px(120.), px(100.));
         let finish = point(px(130.), px(105.));
         let modifiers = Modifiers::default();
-        let space = KeyDownEvent { keystroke: Keystroke::parse("space").unwrap(), is_held: false, prefer_character_input: false };
+        let space = KeyDownEvent { native_key_code: None, keystroke: Keystroke::parse("space").unwrap(), is_held: false, prefer_character_input: false };
         let second = handle.update(cx, |viewer, _, _| {
             viewer.browsers.typing = None;
             let objects = [("obj_page", 0), ("obj_other", 330)].map(|(id, x)| json!({
@@ -220,7 +220,7 @@ fn browser_space_drag_and_typing_keep_their_key_down_owner() {
                 PlatformInput::MouseDown(press(MouseButton::Left, start)),
                 PlatformInput::MouseMove(MouseMoveEvent { position: finish, pressed_button: Some(MouseButton::Left), modifiers }),
                 PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position: finish, modifiers, click_count: 1 }),
-                PlatformInput::KeyUp(KeyUpEvent { keystroke: space.keystroke.clone() }),
+                PlatformInput::KeyUp(KeyUpEvent { native_key_code: None, keystroke: space.keystroke.clone() }),
             ] {
                 window.dispatch_event(event, cx);
             }
@@ -248,6 +248,7 @@ fn browser_space_drag_and_typing_keep_their_key_down_owner() {
                 }
                 // The headless platform never marks its window active. Route from the selected page ticket.
                 for (stroke, code) in [(space.clone(), 49), (KeyDownEvent {
+                    native_key_code: None,
                     keystroke: Keystroke::parse("alt-left").unwrap(), ..space.clone()
                 }, 123)] {
                     viewer.browser_page_key(ticket, &stroke, false, cx);

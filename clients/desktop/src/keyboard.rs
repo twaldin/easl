@@ -738,6 +738,9 @@ impl X11Keys {
     /// GPUI reported that the window got the keyboard, or lost it, as the server reported it here
     /// too.
     pub fn focus(&mut self, focused: bool) -> Result<(), ConnectionError> {
+        if !focused {
+            self.log.captured = Keycodes::default();
+        }
         self.read()?;
         if !self.log.focus(focused) {
             self.sync()?;

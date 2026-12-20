@@ -12,7 +12,7 @@ fn open(viewer: &mut Viewer, kind: DialogKind, window: &mut Window, cx: &mut Con
 fn stroke(window: &mut Window, cx: &mut gpui::App, key: &'static str) {
     let keystroke = Keystroke::parse(key).unwrap();
     assert!(window.dispatch_keystroke(keystroke.clone(), cx), "dialog did not handle {key}");
-    window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+    window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { native_key_code: None, keystroke }), cx);
 }
 
 fn click(window: &mut Window, cx: &mut gpui::App, x: f32, y: f32, count: usize) {

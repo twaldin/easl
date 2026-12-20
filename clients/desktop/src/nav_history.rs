@@ -320,6 +320,7 @@ mod tests {
                 let landing = viewer.camera;
 
                 viewer.key_down(&KeyDownEvent {
+                    native_key_code: None,
                     keystroke: Keystroke::parse("ctrl-[").unwrap(),
                     is_held: false,
                     prefer_character_input: false,
@@ -331,6 +332,7 @@ mod tests {
                 viewer.camera.pan([120., 50.]);
                 viewer.key_down(
                     &KeyDownEvent {
+                        native_key_code: None,
                         keystroke: Keystroke::parse("ctrl-]").unwrap(),
                         is_held: false,
                         prefer_character_input: false,

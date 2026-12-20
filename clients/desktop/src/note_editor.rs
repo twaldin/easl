@@ -1950,6 +1950,7 @@ mod tests {
             window
                 .update(cx, |viewer, window, cx| {
                     let mut event = gpui::KeyDownEvent {
+                        native_key_code: None,
                         keystroke: stroke("t"),
                         is_held: true,
                         prefer_character_input: false,
@@ -2620,6 +2621,7 @@ mod tests {
     #[test]
     fn altgr_types_its_character_and_a_ctrl_alt_chord_stays_kept() {
         let altgr = |key: &str, text: &str| gpui::KeyDownEvent {
+            native_key_code: None,
             keystroke: Keystroke {
                 modifiers: gpui::Modifiers {
                     control: true,

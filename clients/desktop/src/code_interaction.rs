@@ -641,6 +641,7 @@ mod tests {
                         assert_eq!(viewer.code_input.find.as_ref().unwrap().query, "need");
                     }
                     viewer.key_down(&KeyDownEvent {
+                        native_key_code: None,
                         keystroke: Keystroke { key: "l".into(), key_char: Some("l".into()), modifiers: Default::default() },
                         is_held: false, prefer_character_input: false,
                     }, window, cx);
