@@ -143,8 +143,9 @@ func TestCodeLocationValidationAndStrictCreate(t *testing.T) {
 
 func TestCodeLocationReadLeavesRegistryUnlocked(t *testing.T) {
 	for _, tc := range []struct {
-		name, method string
-		fit, reopen  bool
+		name, method          string
+		fit, reopen, checkout bool
+		moveCaller            bool
 	}{
 		{name: "preflight", method: "code.validate_location"},
 		{name: "preflight-reopened", method: "code.validate_location", reopen: true},
@@ -153,27 +154,59 @@ func TestCodeLocationReadLeavesRegistryUnlocked(t *testing.T) {
 		{name: "create-reopened", method: "object.create", reopen: true},
 		{name: "batch", method: "object.batch", fit: true},
 		{name: "batch-reopened", method: "object.batch", reopen: true},
+		{name: "checkout-create", method: "object.create", fit: true, checkout: true},
+		{name: "checkout-create-reopened", method: "object.create", fit: true, checkout: true, reopen: true},
+		{name: "checkout-batch", method: "object.batch", fit: true, checkout: true},
+		{name: "checkout-caller-moved", method: "object.create", checkout: true, moveCaller: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFixture(t)
 			id, opening, root := f.board.ID(), f.board.Opening(), f.board.Root()
 			other := f.result("board.open", map[string]any{"root": t.TempDir()})["board"]
 			line := strings.Repeat("x", 160)
-			codeFile(t, root, "source", line+"\n")
 			entered, release := make(chan struct{}), make(chan struct{})
+			var caller, checkout string
+			var lookups int
 			unblock := sync.OnceFunc(func() { close(release) })
-			read := f.router.readLiveCode
-			f.router.readLiveCode = func(ctx context.Context, props map[string]any, root string, ref *measure.RefSource) *measure.CodeSnapshot {
-				snapshot := read(ctx, props, root, ref)
-				close(entered)
-				<-release
-				return snapshot
+			if tc.checkout {
+				root = t.TempDir()
+				git(t, root, "init", "-q", "-b", "main")
+				git(t, root, "commit", "-q", "--allow-empty", "-m", "seed")
+				checkout = filepath.Join(t.TempDir(), "feature")
+				git(t, root, "worktree", "add", "-q", "-b", "feature", checkout)
+				codeFile(t, checkout, "source", line+"\n")
+				id = stringOf(f.result("board.open", map[string]any{"root": root})["board"])
+				opening = stringOf(f.result("board.get", map[string]any{"board": id})["opening"])
+				caller = idOf(f.result("object.create", map[string]any{
+					"board": id, "type": "terminal", "props": map[string]any{"cwd": checkout},
+				}))
+				lookup := f.router.codeCounterpart
+				f.router.codeCounterpart = func(root, cwd string) (string, bool) {
+					lookups++
+					if lookups == 1 {
+						close(entered)
+						<-release
+					}
+					return lookup(root, cwd)
+				}
+			} else {
+				codeFile(t, root, "source", line+"\n")
+				read := f.router.readLiveCode
+				f.router.readLiveCode = func(ctx context.Context, props map[string]any, root string, ref *measure.RefSource) *measure.CodeSnapshot {
+					snapshot := read(ctx, props, root, ref)
+					close(entered)
+					<-release
+					return snapshot
+				}
 			}
 			params := map[string]any{"board": id, "opening": opening, "path": "./source", "line": 1.0}
 			if tc.method != "code.validate_location" {
 				params = map[string]any{
 					"board": id, "opening": opening, "type": "code", "requireLocation": true,
 					"props": map[string]any{"path": "source", "range": map[string]any{"start": 1.0, "end": 1.0}},
+				}
+				if tc.checkout {
+					params["caller"] = caller
 				}
 				if tc.fit {
 					params["size"] = "fit"
@@ -210,15 +243,19 @@ func TestCodeLocationReadLeavesRegistryUnlocked(t *testing.T) {
 				unblock()
 				await(reply, "source request cleanup")
 			}()
-			waitFor(t, entered, "the gated source read")
+			waitFor(t, entered, "the gated source or checkout lookup")
 			if got := await(request(&conn{}, "board.get", map[string]any{"board": other}), "unrelated board.get"); got["ok"] != true || asMap(got["result"])["board"] != other {
 				t.Fatalf("unrelated board.get: %v", got)
 			}
 			if tc.reopen {
 				f.result("board.close", map[string]any{"board": id})
 				f.result("board.open", map[string]any{"root": root})
-			} else if err := os.Remove(filepath.Join(root, "source")); err != nil {
-				t.Fatal(err)
+			} else if tc.moveCaller {
+				f.result("object.update", map[string]any{"board": id, "id": caller, "props": map[string]any{"cwd": root}})
+			} else if !tc.checkout {
+				if err := os.Remove(filepath.Join(root, "source")); err != nil {
+					t.Fatal(err)
+				}
 			}
 
 			job := make(chan struct{})
@@ -228,13 +265,18 @@ func TestCodeLocationReadLeavesRegistryUnlocked(t *testing.T) {
 			f.router.reg.Mu.Unlock()
 			unblock()
 			got := await(reply, tc.method)
-			if tc.reopen {
+			if tc.checkout && lookups != 1 {
+				t.Fatalf("checkout looked up %d times, want 1", lookups)
+			}
+			if tc.reopen || tc.moveCaller {
 				if code, _ := errorOf(got); code != api.CodeConflict {
-					t.Fatalf("a request for the old opening did not conflict: %v", got)
+					t.Fatalf("request for the old board or caller did not conflict: %v", got)
 				}
 				board := f.result("board.get", map[string]any{"board": id})
-				if board["opening"] == opening || len(board["objects"].([]any)) != 0 {
-					t.Fatalf("request affected the reopened board: %v", board)
+				objects := board["objects"].([]any)
+				if (tc.reopen && board["opening"] == opening) || (!tc.checkout && len(objects) != 0) ||
+					(tc.checkout && (len(objects) != 1 || asMap(objects[0])["id"] != caller)) {
+					t.Fatalf("request affected the board after its opening or caller changed: %v", board)
 				}
 				return
 			}
@@ -246,6 +288,13 @@ func TestCodeLocationReadLeavesRegistryUnlocked(t *testing.T) {
 				if tc.method == "object.batch" {
 					result = asMap(result["results"].([]any)[0])
 				}
+				if tc.checkout {
+					o := asMap(f.result("object.get", map[string]any{"board": id, "id": idOf(result)})["object"])
+					if props := propsOf(o); props["path"] != filepath.Join(checkout, "source") || props["anchor"] != line {
+						t.Fatalf("did not use the caller's checkout source: %v", o)
+					}
+					return
+				}
 				o := f.board.Objects()[idOf(result)]
 				if o.Props["anchor"] != line || o.Frame.W <= 640 {
 					t.Fatalf("did not size and anchor from the prepared source: %+v", o)
@@ -256,28 +305,56 @@ func TestCodeLocationReadLeavesRegistryUnlocked(t *testing.T) {
 }
 
 func TestCancelledCodeLocationReadKeepsItsSlot(t *testing.T) {
+	t.Run("source", func(t *testing.T) { testCancelledCodeLocationReadKeepsItsSlot(t, false) })
+	t.Run("checkout", func(t *testing.T) { testCancelledCodeLocationReadKeepsItsSlot(t, true) })
+}
+
+func testCancelledCodeLocationReadKeepsItsSlot(t *testing.T, checkout bool) {
 	f := newFixture(t)
 	root, id, opening := f.board.Root(), f.board.ID(), f.board.Opening()
 	codeFile(t, root, "source", "line\n")
+	var caller string
+	if checkout {
+		caller = idOf(f.result("object.create", map[string]any{
+			"type": "terminal", "props": map[string]any{"cwd": root},
+		}))
+	}
 	synctest.Test(t, func(t *testing.T) {
 		f.router.codeLocationSlots = make(chan struct{}, 1)
 		entered, release := make(chan struct{}), make(chan struct{})
 		unblock := sync.OnceFunc(func() { close(release) })
 		defer unblock()
-		read := f.router.readLiveCode
-		f.router.readLiveCode = func(ctx context.Context, props map[string]any, root string, ref *measure.RefSource) *measure.CodeSnapshot {
-			if props["path"] == "./source" {
+		if checkout {
+			lookup := f.router.codeCounterpart
+			f.router.codeCounterpart = func(root, cwd string) (string, bool) {
 				close(entered)
 				<-release
+				return lookup(root, cwd)
 			}
-			return read(ctx, props, root, ref)
+		} else {
+			read := f.router.readLiveCode
+			f.router.readLiveCode = func(ctx context.Context, props map[string]any, root string, ref *measure.RefSource) *measure.CodeSnapshot {
+				if props["path"] == "./source" {
+					close(entered)
+					<-release
+				}
+				return read(ctx, props, root, ref)
+			}
 		}
 		call := func(c *conn, path string) <-chan map[string]any {
 			reply := make(chan map[string]any, 1)
+			method := "code.validate_location"
+			params := map[string]any{"board": id, "opening": opening, "path": path, "line": 1.0}
+			if checkout && path == "./source" {
+				method = "object.create"
+				params = map[string]any{
+					"board": id, "opening": opening, "type": "code", "requireLocation": true, "caller": caller,
+					"props": map[string]any{"path": path, "range": map[string]any{"start": 1.0, "end": 1.0}},
+				}
+			}
 			go func() {
 				reply <- asMap(f.router.HandleConn(map[string]any{
-					"id": path, "method": "code.validate_location",
-					"params": map[string]any{"board": id, "opening": opening, "path": path, "line": 1.0},
+					"id": path, "method": method, "params": params,
 				}, c))
 			}()
 			return reply

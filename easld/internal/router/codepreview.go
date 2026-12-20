@@ -79,8 +79,21 @@ func codeSourceTimedOut() error {
 	return fail(api.CodeTimeout, "code source lookup timed out or was cancelled")
 }
 
+type codeLocationResult struct {
+	snapshot *measure.CodeSnapshot
+	rebased  map[string]any
+	err      error
+}
+
 func (r *Router) snapshotLiveCode(ctx context.Context, props map[string]any, root string, ref *measure.RefSource) (*measure.CodeSnapshot, error) {
-	if ref == nil {
+	got := r.runCodeLocation(ctx, ref == nil, func(ctx context.Context) codeLocationResult {
+		return codeLocationResult{snapshot: r.readLiveCode(ctx, props, root, ref)}
+	})
+	return got.snapshot, got.err
+}
+
+func (r *Router) runCodeLocation(ctx context.Context, shortDeadline bool, read func(context.Context) codeLocationResult) codeLocationResult {
+	if shortDeadline {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, codePreviewTimeout)
 		defer cancel()
@@ -88,19 +101,15 @@ func (r *Router) snapshotLiveCode(ctx context.Context, props map[string]any, roo
 	select {
 	case r.codeLocationSlots <- struct{}{}:
 	case <-ctx.Done():
-		return nil, codeSourceTimedOut()
+		return codeLocationResult{err: codeSourceTimedOut()}
 	}
 	if ctx.Err() != nil {
 		<-r.codeLocationSlots
-		return nil, codeSourceTimedOut()
+		return codeLocationResult{err: codeSourceTimedOut()}
 	}
-	type outcome struct {
-		snapshot *measure.CodeSnapshot
-		err      error
-	}
-	done := make(chan outcome, 1)
+	done := make(chan codeLocationResult, 1)
 	go func() {
-		var got outcome
+		var got codeLocationResult
 		defer func() {
 			if recover() != nil {
 				got.err = fail(api.CodeInternal, "code source worker panicked")
@@ -109,16 +118,16 @@ func (r *Router) snapshotLiveCode(ctx context.Context, props map[string]any, roo
 			<-r.codeLocationSlots
 			done <- got
 		}()
-		got.snapshot = r.readLiveCode(ctx, props, root, ref)
+		got = read(ctx)
 	}()
 	select {
 	case got := <-done:
 		if ctx.Err() == nil {
-			return got.snapshot, got.err
+			return got
 		}
 	case <-ctx.Done():
 	}
-	return nil, codeSourceTimedOut()
+	return codeLocationResult{err: codeSourceTimedOut()}
 }
 
 func (r *Router) codePreview(p map[string]any) (any, error) {

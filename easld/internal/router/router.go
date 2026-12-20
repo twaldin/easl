@@ -29,6 +29,7 @@ import (
 	"github.com/twaldin/easl/easld/internal/relay"
 	"github.com/twaldin/easl/easld/internal/server"
 	"github.com/twaldin/easl/easld/internal/session"
+	"github.com/twaldin/easl/easld/internal/store"
 	"github.com/twaldin/easl/easld/internal/surfaces"
 	"github.com/twaldin/easl/easld/internal/swiftjson"
 )
@@ -143,6 +144,7 @@ type Router struct {
 
 	codeLocationSlots chan struct{}
 	readLiveCode      func(context.Context, map[string]any, string, *measure.RefSource) *measure.CodeSnapshot
+	codeCounterpart   func(string, string) (string, bool)
 
 	changesPreviewSlots chan struct{}
 	readChangesPreview  func(context.Context, map[string]any, string, int, int) (api.ChangesPreview, error)
@@ -227,6 +229,7 @@ func New(reg *board.Registry) *Router {
 	r.readLiveCode = func(ctx context.Context, props map[string]any, root string, ref *measure.RefSource) *measure.CodeSnapshot {
 		return measure.SnapshotCodeRange(ctx, props, root, ref, nil)
 	}
+	r.codeCounterpart = store.Counterpart
 	r.changesPreviewSlots = make(chan struct{}, 2)
 	r.readChangesPreview = measure.ReadChangesPreview
 	r.promptEpoch = newPromptEpoch()

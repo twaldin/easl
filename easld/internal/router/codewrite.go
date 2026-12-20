@@ -2,11 +2,14 @@ package router
 
 import (
 	"context"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/twaldin/easl/easld/internal/board"
 	"github.com/twaldin/easl/easld/internal/measure"
 	"github.com/twaldin/easl/easld/internal/model"
+	"github.com/twaldin/easl/easld/internal/store"
 )
 
 type codeRefResult struct {
@@ -40,6 +43,44 @@ func (w *codeWrite) resolve(ctx context.Context, ref, sha, root string) (*measur
 	return source, err
 }
 
+type codeCheckoutCaller struct {
+	id        string
+	createdAt time.Time
+	cwd       string
+}
+
+func strictCodeCreate(method string, p map[string]any) bool {
+	return method == "object.create" && p["type"] == string(model.Code) && boolParam(p, "requireLocation")
+}
+
+func (r *Router) codeCheckoutCaller(b *board.Board, p map[string]any) codeCheckoutCaller {
+	id := r.callerOf(p)
+	if o := b.Objects()[id]; id != "" && o.Type == model.Terminal {
+		return codeCheckoutCaller{id: id, createdAt: o.CreatedAt, cwd: b.WorkingDirectory(id)}
+	}
+	return codeCheckoutCaller{}
+}
+
+func (r *Router) readCodeInCallerCheckout(ctx context.Context, sources measure.CodeSources, props map[string]any, root, cwd, path string) codeLocationResult {
+	return r.runCodeLocation(ctx, true, func(ctx context.Context) codeLocationResult {
+		checkout, ok := r.codeCounterpart(root, cwd)
+		if ctx.Err() != nil {
+			return codeLocationResult{}
+		}
+		var got codeLocationResult
+		if ok {
+			props = copyParams(props)
+			props["path"] = store.Standardized(filepath.Join(checkout, path))
+			got.rebased = props
+		}
+		got.snapshot = sources[measure.CodeSourceOf(props)]
+		if got.snapshot == nil {
+			got.snapshot = r.readLiveCode(ctx, props, root, nil)
+		}
+		return got
+	})
+}
+
 func (r *Router) readCodeWrite(ctx context.Context, w *codeWrite, props map[string]any, root string, strict bool) (*measure.CodeSnapshot, error) {
 	key := measure.CodeSourceOf(props)
 	if got := w.sources[key]; got != nil {
@@ -60,11 +101,15 @@ func (r *Router) readCodeWrite(ctx context.Context, w *codeWrite, props map[stri
 	} else {
 		got = measure.SnapshotCodeRange(ctx, props, root, ref, refErr)
 	}
+	w.rememberSource(key, got)
+	return got, nil
+}
+
+func (w *codeWrite) rememberSource(key measure.CodeSourceKey, got *measure.CodeSnapshot) {
 	if w.sources == nil {
 		w.sources = make(measure.CodeSources)
 	}
 	w.sources[key] = got
-	return got, nil
 }
 
 func (r *Router) codeSourceContext(from Conn, started time.Time) (context.Context, func()) {
@@ -106,7 +151,7 @@ func (r *Router) prepareCodeWrite(w *codeWrite, b *board.Board, method string, p
 	} else if p["type"] != string(model.Code) {
 		return p, nil, false, nil
 	}
-	strict := method == "object.create" && boolParam(p, "requireLocation")
+	strict := strictCodeCreate(method, p)
 	if strict {
 		if props == nil {
 			return nil, nil, false, invalid("props must be an object")
@@ -134,6 +179,13 @@ func (r *Router) prepareCodeWrite(w *codeWrite, b *board.Board, method string, p
 	}
 	w.prepared = true
 	root, opening := b.Root(), b.Opening()
+	path := stringOf(props["path"])
+	// Match the ordinary Code checkout rewrite: leave absolute, tilde and Git paths alone.
+	inCheckout := strict && path != "" && !strings.HasPrefix(path, "/") && !strings.HasPrefix(path, "~") && !measure.CodeSourceOf(props).Git()
+	var caller codeCheckoutCaller
+	if inCheckout {
+		caller = r.codeCheckoutCaller(b, p)
+	}
 	ctx, cancel := r.codeSourceContext(w.from, w.work.started)
 	defer cancel()
 	var snapshot *measure.CodeSnapshot
@@ -165,7 +217,29 @@ func (r *Router) prepareCodeWrite(w *codeWrite, b *board.Board, method string, p
 					effective = model.MergeProps(model.Code, prior.Props, patch)
 				}
 			}
-			snapshot, prepErr = r.readCodeWrite(ctx, w, effective, root, strict)
+			if caller.id != "" {
+				// A batch may substitute a $n path, but only if checkout rebasing leaves it relative.
+				got := r.readCodeInCallerCheckout(ctx, w.sources, effective, root, caller.cwd, path)
+				if got.err != nil {
+					prepErr = got.err
+					return
+				}
+				if got.rebased != nil {
+					effective = got.rebased
+					if substitute != nil {
+						props = copyParams(props)
+						props["path"] = effective["path"]
+					} else {
+						props = effective
+					}
+					p = copyParams(p)
+					p["props"] = props
+				}
+				snapshot = got.snapshot
+				w.rememberSource(measure.CodeSourceOf(effective), snapshot)
+			} else {
+				snapshot, prepErr = r.readCodeWrite(ctx, w, effective, root, strict)
+			}
 			if prepErr != nil {
 				return
 			}
@@ -182,6 +256,9 @@ func (r *Router) prepareCodeWrite(w *codeWrite, b *board.Board, method string, p
 	}
 	if _, err := r.availableBoard(b); err != nil {
 		return nil, nil, false, err
+	}
+	if inCheckout && r.codeCheckoutCaller(b, p) != caller {
+		return nil, nil, false, board.Conflict("caller checkout changed while resolving code source: retry")
 	}
 	if err := recheck(); err != nil {
 		return nil, nil, false, err

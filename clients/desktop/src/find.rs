@@ -1170,7 +1170,7 @@ impl Viewer {
         cx.notify();
         let Some(path) = path else { return };
         let Some(scene) = self.go_to_code_scene().filter(|_| !self.edits.busy()) else { return };
-        if let Some((id, frame)) = existing_code(scene, |file| file == path) {
+        if let Some((id, frame)) = existing_code(scene, &path) {
             self.find = None;
             self.terminals.cancel_scroll_for_go_to(&self.browsers);
             self.show_link_target(&id, frame, window);
@@ -1723,6 +1723,33 @@ mod tests {
                     }
                     assert!(viewer.find.is_none());
                     assert_eq!(viewer.selection.single(), Some("obj_code"));
+                }).unwrap();
+            });
+        }
+
+        #[test]
+        fn go_to_reuses_an_ordinary_code_tile_without_writing_for_either_spelling() {
+            let code = object("obj_code", "code", [900., 200.], json!({"path":"./justfile"}));
+            with_keyboard_board(json!([note(), code]), |cx, handle| {
+                handle.update(cx, |viewer, window, cx| {
+                    let mut follower = Follower::new(Link::Socket("/fixture/host.sock".into()));
+                    let (_updates, host, _answers, _worker) = follower.connect(viewer.target.clone());
+                    viewer.host = Some(host);
+                    for (query, authorized) in [
+                        ("justfile:1", "/fixture/justfile"),
+                        ("./justfile:1", "/fixture/./justfile"),
+                    ] {
+                        viewer.selection.select("obj_origin");
+                        assert!(viewer.open_go_to(window, cx));
+                        assert!(viewer.find_text(None, query));
+                        viewer.choose_found(0, window, cx);
+                        let CodeOpening::Checking(request) = viewer.find.as_ref().unwrap().go_to.as_ref().unwrap().code
+                        else { panic!("no validation requested for {query}") };
+                        viewer.checked_go_to_code(request, Some(authorized.into()), 1, window, cx);
+                        assert_eq!(viewer.selection.single(), Some("obj_code"), "{query}");
+                        assert!(!viewer.edits.busy(), "{query} submitted a write");
+                        assert!(viewer.find.is_none());
+                    }
                 }).unwrap();
             });
         }

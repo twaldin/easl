@@ -15802,8 +15802,10 @@ def prove_go_to(box, viewer, easld, receipt, save, *, zmx):
     source.write_text("".join(f"row_{n} = {n}\n" for n in range(1, 31)), encoding="utf-8")
     line = 19
     location = f"{source.name}:{line}"
-    delayed_source = box.cwd / "justfile"
-    delayed_source.write_text("default:\n", encoding="utf-8")
+    delayed_source = box.cwd / "delayed.txt"
+    delayed_source.write_text("delayed:\n", encoding="utf-8")
+    reuse_source = box.cwd / "justfile"
+    reuse_source.write_text("default:\n", encoding="utf-8")
     input_log = box.scratch / "pty-input"
     input_log.touch()
     typed_lines = []
@@ -16052,7 +16054,13 @@ def prove_go_to(box, viewer, easld, receipt, save, *, zmx):
         press("ctrl+Escape")
         detail["late_code"] = delayed_location
 
-        (box.cwd / "alias").symlink_to(delayed_source)
+        saved = rpc(endpoint, "object.create", board=board, type="code", overlap="allow",
+                    frame=dict(x=2200, y=800, w=440, h=280), props=dict(path="./justfile"))["object"]
+        require(saved["props"]["path"] == "./justfile", "ordinary Code create did not preserve its spelling")
+        revision = rpc(endpoint, "board.get", board=board)["revision"]
+        until("viewer loaded the ordinary Code tile", proc, lambda: require(
+            f"board.get loaded board={board} revision={revision} " in log.read_text(), "not yet"))
+        (box.cwd / "alias").symlink_to(reuse_source)
         detail["refused_code"] = {
             query: refused_code(label, query, error, moved_terminal_rect)
             for label, query, error in (("missing-code", "makefile:1", "not_found"),
@@ -16060,20 +16068,26 @@ def prove_go_to(box, viewer, easld, receipt, save, *, zmx):
                                         ("refused-code-alias", "alias:1", "refused"))
         }
         existing = code_ids()
-        alias_location = f"./{delayed_location}"
-        code_choice("reuse-code-destination", alias_location)
-        start = len(wire.records())
-        press("Return")
-        _, reply = until("valid Code reuse preflight", proc, lambda: exchange(start, "code.validate_location"))
-        require(reply.get("ok") is True and reply["result"]["path"] == str(delayed_source),
-                f"reuse preflight did not normalize the path: {reply}")
-        reuse_w, reuse_h = (delayed_code["frame"][key] for key in "wh")
+        reuse_w, reuse_h = (saved["frame"][key] for key in "wh")
         reused = ((window.width - reuse_w) / 2, (window.canvas_height - reuse_h) / 2, reuse_w, reuse_h)
-        landed("reused-code-selected", reuse_w, reuse_h, original=reused)
-        require(code_ids() == existing and not any(
-            kind == "request" and msg["method"] == "object.create" for _, kind, msg in wire.records()[start:]
-        ), "valid Code reuse created another tile")
-        detail["reused_code"] = alias_location
+        detail["reused_code"] = {}
+        for label, query in (("plain", "justfile:1"), ("dotted", "./justfile:1")):
+            code_choice(f"reuse-code-{label}-destination", query)
+            start = len(wire.records())
+            press("Return")
+            _, reply = until(f"valid Code reuse preflight for {query}", proc,
+                             lambda: exchange(start, "code.validate_location"))
+            require(reply.get("ok") is True and reply["result"]["path"] == str(reuse_source),
+                    f"reuse preflight did not normalize {query}: {reply}")
+            landed(f"reused-code-{label}-selected", reuse_w, reuse_h, original=reused)
+            require(code_ids() == existing and rpc(endpoint, "board.get", board=board)["revision"] == revision
+                    and not any(kind == "request" and msg["method"] == "object.create"
+                                for _, kind, msg in wire.records()[start:]),
+                    f"{query}: reusing {saved['id']} wrote to the board")
+            detail["reused_code"][query] = saved["id"]
+            if label == "plain":
+                press("ctrl+bracketleft")
+                landed("back-from-ordinary-code-to-terminal", w, h, original=moved_terminal_rect)
         window.quit()
         save()
 

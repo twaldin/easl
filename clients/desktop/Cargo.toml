@@ -63,5 +63,5 @@ gpui_platform = { git = "https://github.com/twaldin/zed", rev = "83270e68e730cae
 # Copy's and Cut's text on the pasteboard as plain text alone, which `pbcopy` would publish as RTF
 # or EPS when it starts as either does; gpui's.
 objc2 = { version = "0.6", default-features = false, features = ["std"], optional = true }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSPasteboard"], optional = true }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSEvent", "NSPasteboard", "NSResponder"], optional = true }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString"], optional = true }

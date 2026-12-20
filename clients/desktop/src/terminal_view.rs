@@ -153,6 +153,30 @@ impl Retry {
 
 type ScrollDevice = (ScrollSource, bool);
 
+// None means the device did not report a gesture phase.
+fn scroll_phase(event: &ScrollEvent) -> Option<TouchPhase> {
+    if event.source == ScrollSource::Touch || event.touch_phase != TouchPhase::Moved {
+        return Some(event.touch_phase);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use objc2::MainThreadMarker;
+        use objc2_app_kit::{NSApplication, NSEventType};
+
+        // GPUI dispatches scrollWheel synchronously but maps both momentum and
+        // phase-less mouse input to Moved. AppKit still has the two native phases.
+        let native = NSApplication::sharedApplication(MainThreadMarker::new()?).currentEvent()?;
+        if native.r#type() == NSEventType::ScrollWheel
+            && !(native.phase().is_empty() && native.momentumPhase().is_empty())
+        {
+            return Some(TouchPhase::Moved);
+        }
+    }
+    // The pinned Windows adapter uses pixels only for phased Direct Manipulation
+    // (including inertia). X11 wheels and Wayland pointer axes are unphased.
+    (cfg!(target_os = "windows") && matches!(event.delta, ScrollDelta::Pixels(_))).then_some(TouchPhase::Moved)
+}
+
 struct ScrollGesture {
     device: ScrollDevice,
     wheel_tick: Option<Instant>,
@@ -164,30 +188,26 @@ impl ScrollGesture {
     fn observe(
         active: &mut Option<Self>,
         device: ScrollDevice,
-        phase: TouchPhase,
+        phase: Option<TouchPhase>,
         now: Instant,
         browsers: &Browsers,
     ) -> bool {
-        let fresh = phase == TouchPhase::Started
+        let fresh = phase == Some(TouchPhase::Started)
             || active.as_ref().is_none_or(|gesture| {
                 device != gesture.device
+                    || gesture.wheel_tick.is_some() != phase.is_none()
                     || gesture.wheel_tick.is_some_and(|last| now.duration_since(last) >= SCROLL_GAP)
             });
         if fresh {
             Self::cancel(active, browsers);
             *active = Some(Self {
                 device,
-                wheel_tick: (phase == TouchPhase::Moved).then_some(now),
-                started: phase == TouchPhase::Started,
+                wheel_tick: phase.is_none().then_some(now),
+                started: phase == Some(TouchPhase::Started),
                 route: None,
             });
-        } else if let Some(gesture) = active {
-            // GPUI reports post-lift momentum as Moved. Only a new start, cancellation
-            // or a switch of input device/units can end phased ownership.
-            gesture.wheel_tick = match phase {
-                TouchPhase::Moved => gesture.wheel_tick.map(|_| now),
-                _ => None,
-            };
+        } else if phase.is_none() && let Some(gesture) = active {
+            gesture.wheel_tick = Some(now);
         }
         fresh
     }
@@ -995,22 +1015,32 @@ impl Viewer {
         viewport: Frame,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.route_scroll(event, scroll_phase(event), zooming, viewport, cx)
+    }
+
+    fn route_scroll(
+        &mut self,
+        event: &ScrollEvent,
+        phase: Option<TouchPhase>,
+        zooming: bool,
+        viewport: Frame,
+        cx: &mut Context<Self>,
+    ) -> bool {
         use TouchPhase::*;
         let terms = &mut self.terminals;
-        if event.touch_phase == Cancelled {
+        if phase == Some(Cancelled) {
             return terms.cancel_scroll(&self.browsers);
         }
         let device = (event.source, matches!(event.delta, ScrollDelta::Pixels(_)));
-        // GPUI reports momentum as Moved after lift, even if a mouse wheel scrolls in between.
-        if terms.discarded_scroll == Some(device) {
-            if event.touch_phase != Started {
+        if terms.discarded_scroll == Some(device) && phase.is_some() {
+            if phase != Some(Started) {
                 return true;
             }
             terms.discarded_scroll = None;
         }
         let delta = event.delta.pixel_delta(px(1.));
         let position = xy(event.position);
-        let fresh = ScrollGesture::observe(&mut terms.scroll, device, event.touch_phase, Instant::now(), &self.browsers);
+        let fresh = ScrollGesture::observe(&mut terms.scroll, device, phase, Instant::now(), &self.browsers);
         if fresh {
             self.zoom_scroll = 0.;
         }
@@ -1968,6 +1998,16 @@ pub(super) mod tests {
                     }), cx);
                 }).unwrap();
             };
+            let momentum = |cx: &mut gpui::App, delta| {
+                handle.update(cx, |viewer, window, cx| {
+                    let event = ScrollEvent {
+                        position: point(pixels(at[0]), pixels(at[1])),
+                        source: ScrollSource::Pointer, touch_phase: Moved, delta, ..Default::default()
+                    };
+                    assert!(viewer.route_scroll(&event, Some(Moved), false, viewer.viewport(window), cx),
+                        "old momentum was allowed to pan the canvas");
+                }).unwrap();
+            };
             let vertical = ScrollDelta::Pixels(point(px(0.), px(ROW)));
             scroll(cx, Started, vertical);
             scroll(cx, Ended, ScrollDelta::Pixels(point(px(0.), px(0.))));
@@ -1981,18 +2021,22 @@ pub(super) mod tests {
                 viewer.camera.offset
             }).unwrap();
 
-            scroll(cx, Moved, vertical);
+            momentum(cx, vertical);
             assert!(destination.try_recv().is_none(), "old momentum scrolled the destination");
             scroll(cx, Moved, ScrollDelta::Lines(point(0., 1.)));
             let wheel = destination.try_recv().expect("the mouse wheel did not scroll the destination");
-            scroll(cx, Moved, ScrollDelta::Pixels(point(px(ROW), px(0.))));
-            assert!(destination.try_recv().is_none(), "old momentum survived the mouse wheel");
+            scroll(cx, Moved, vertical);
+            let pixel = destination.try_recv().expect("unphased pixel input did not scroll the destination");
+            momentum(cx, vertical);
+            momentum(cx, ScrollDelta::Pixels(point(px(ROW), px(0.))));
+            assert!(destination.try_recv().is_none(), "old momentum survived fresh unphased input");
             assert!(origin.try_recv().is_none(), "old momentum reached the origin");
             handle.update(cx, |viewer, _, _| assert_eq!(viewer.camera.offset, landing)).unwrap();
 
             scroll(cx, Started, vertical);
             let fresh = destination.try_recv().expect("the new gesture did not scroll the destination");
             assert!(fresh.starts_with(b"\x1b[<64;"));
+            assert_eq!(pixel, fresh);
             assert_eq!(wheel, fresh.repeat(3));
         });
     }
@@ -2003,15 +2047,15 @@ pub(super) mod tests {
         let device = (ScrollSource::Pointer, false);
         let start = Instant::now();
         let mut gesture = None;
-        assert!(ScrollGesture::observe(&mut gesture, device, TouchPhase::Moved, start, &browsers));
+        assert!(ScrollGesture::observe(&mut gesture, device, None, start, &browsers));
         gesture.as_mut().unwrap().route = Some(ScrollRoute::Terminal {
             id: "obj_original".into(), row: 2, col: 3, mode: terminal::ScrollMode::History,
             modifiers: Modifiers::default(), remainder: 0.,
         });
         let outside = start + Duration::from_millis(249);
-        assert!(!ScrollGesture::observe(&mut gesture, device, TouchPhase::Moved, outside, &browsers));
+        assert!(!ScrollGesture::observe(&mut gesture, device, None, outside, &browsers));
         assert!(matches!(gesture.as_ref().unwrap().route, Some(ScrollRoute::Terminal { ref id, .. }) if id == "obj_original"));
-        assert!(ScrollGesture::observe(&mut gesture, device, TouchPhase::Moved, outside + SCROLL_GAP, &browsers));
+        assert!(ScrollGesture::observe(&mut gesture, device, None, outside + SCROLL_GAP, &browsers));
         assert!(gesture.unwrap().route.is_none());
     }
 
@@ -2021,20 +2065,20 @@ pub(super) mod tests {
         let device = (ScrollSource::Pointer, true);
         let start = Instant::now();
         let mut gesture = None;
-        assert!(ScrollGesture::observe(&mut gesture, device, TouchPhase::Started, start, &browsers));
+        assert!(ScrollGesture::observe(&mut gesture, device, Some(TouchPhase::Started), start, &browsers));
         assert!(gesture.as_ref().unwrap().route.is_none());
         let input = start + SCROLL_GAP * 2;
-        assert!(!ScrollGesture::observe(&mut gesture, device, TouchPhase::Moved, input, &browsers));
+        assert!(!ScrollGesture::observe(&mut gesture, device, Some(TouchPhase::Moved), input, &browsers));
         gesture.as_mut().unwrap().route = Some(ScrollRoute::Note { id: "obj_note".into(), rev: 1 });
         for (i, phase) in [TouchPhase::Moved, TouchPhase::Ended, TouchPhase::Moved, TouchPhase::Moved]
             .into_iter().enumerate()
         {
-            assert!(!ScrollGesture::observe(&mut gesture, device, phase, input + SCROLL_GAP * (i as u32 + 2), &browsers));
+            assert!(!ScrollGesture::observe(&mut gesture, device, Some(phase), input + SCROLL_GAP * (i as u32 + 2), &browsers));
             assert!(matches!(gesture.as_ref().unwrap().route,
                 Some(ScrollRoute::Note { ref id, .. }) if id == "obj_note"));
         }
         let restart = input + SCROLL_GAP * 8;
-        assert!(ScrollGesture::observe(&mut gesture, device, TouchPhase::Started, restart, &browsers));
+        assert!(ScrollGesture::observe(&mut gesture, device, Some(TouchPhase::Started), restart, &browsers));
         assert!(gesture.as_ref().unwrap().route.is_none());
     }
 
@@ -2046,7 +2090,7 @@ pub(super) mod tests {
         let device = (ScrollSource::Pointer, true);
         let now = Instant::now();
         let mut active = None;
-        ScrollGesture::observe(&mut active, device, TouchPhase::Started, now, &browsers);
+        ScrollGesture::observe(&mut active, device, Some(TouchPhase::Started), now, &browsers);
         let original = active.as_mut().unwrap();
         original.route = Some(ScrollRoute::Browser(Wheel::new(5, [0.; 2], Some(13), false, true, true)));
         assert!(original.handoff(4, 13).is_none());
@@ -2054,12 +2098,12 @@ pub(super) mod tests {
         assert!(original.handoff(5, 13).is_some());
         for (i, phase) in [TouchPhase::Ended, TouchPhase::Moved, TouchPhase::Moved].into_iter().enumerate() {
             let now = now + SCROLL_GAP * (i as u32 + 1);
-            assert!(!ScrollGesture::observe(&mut active, device, phase, now, &browsers));
+            assert!(!ScrollGesture::observe(&mut active, device, Some(phase), now, &browsers));
             let original = active.as_mut().unwrap();
             assert!(matches!(original.route, Some(ScrollRoute::BrowserHandoff { .. })));
             assert!(original.handoff(5, 13).is_none(), "duplicate reply reapplies the pan");
         }
-        ScrollGesture::observe(&mut active, device, TouchPhase::Started, now + SCROLL_GAP * 4, &browsers);
+        ScrollGesture::observe(&mut active, device, Some(TouchPhase::Started), now + SCROLL_GAP * 4, &browsers);
         let next = active.as_mut().unwrap();
         next.route = Some(ScrollRoute::Browser(Wheel::new(5, [0.; 2], Some(14), false, true, true)));
         assert!(next.handoff(5, 13).is_none());

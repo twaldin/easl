@@ -70,9 +70,11 @@ func (r *Router) write(rid any, method string, p map[string]any, from Conn, work
 						return board.Conflict("upsert key changed while resolving code source: retry")
 					}
 				}
-				now, err := r.inCallersCheckout(method, authored, nil)
-				if err != nil || !model.Equal(now["props"], checkout["props"]) {
-					return board.Conflict("caller checkout changed while resolving code source: retry")
+				if !strictCodeCreate(method, authored) {
+					now, err := r.inCallersCheckout(method, authored, nil)
+					if err != nil || !model.Equal(now["props"], checkout["props"]) {
+						return board.Conflict("caller checkout changed while resolving code source: retry")
+					}
 				}
 				return nil
 			})
@@ -1278,6 +1280,10 @@ func reference(text string) (int, bool) {
 }
 
 func (r *Router) inCallersCheckout(method string, p map[string]any, pending map[int]map[string]any) (map[string]any, error) {
+	if strictCodeCreate(method, p) {
+		// The strict source worker resolves the caller's checkout along with the file.
+		return p, nil
+	}
 	props, ok := p["props"].(map[string]any)
 	caller := r.callerOf(p)
 	if !ok || caller == "" {
