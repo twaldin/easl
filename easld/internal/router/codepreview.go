@@ -58,7 +58,7 @@ func (r *Router) validateCodeLocation(p map[string]any, from Conn, work *request
 			path, err := r.readLiveCode(ctx, props, root, nil).Location(line)
 			verdict := codeLocationVerdict{path: path, err: err}
 			if err == nil {
-				verdict.matches = r.matchCodeLocation(ctx, b, root, path)
+				verdict.matches, verdict.revision = r.matchCodeLocation(ctx, b, root, path)
 			}
 			return codeLocationResult{location: verdict}
 		})
@@ -79,32 +79,26 @@ func (r *Router) validateCodeLocation(p map[string]any, from Conn, work *request
 	if got.location.err != nil {
 		return nil, codePreviewFailure(got.location.err)
 	}
-	result := map[string]any{"path": got.location.path}
-	for id, rev := range got.location.matches {
-		if o, ok := current.Objects()[id]; !ok || o.Rev != rev {
-			delete(got.location.matches, id)
-		}
+	if got.location.revision != current.Revision() {
+		return nil, fail(api.CodeConflict, "board %s changed while checking code tiles: retry", board)
 	}
-	if len(got.location.matches) != 0 {
-		result["matches"] = got.location.matches
-	}
-	return result, nil
+	return map[string]any{"path": got.location.path, "matches": got.location.matches}, nil
 }
 
-func (r *Router) matchCodeLocation(ctx context.Context, b *board.Board, root, path string) map[string]int {
+func (r *Router) matchCodeLocation(ctx context.Context, b *board.Board, root, path string) (map[string]int, int) {
 	type candidate struct {
 		id     string
 		rev    int
 		source measure.CodeSourceKey
 	}
 	// Take only the source keys and stamps, inside the same worker slot as the read.
-	candidates := func() []candidate {
+	candidates, revision := func() ([]candidate, int) {
 		r.reg.Mu.Lock()
 		defer r.reg.Mu.Unlock()
 		var candidates []candidate
 		for id, o := range b.Objects() {
 			if ctx.Err() != nil {
-				return nil
+				return nil, b.Revision()
 			}
 			if o.Type == model.Code && o.Props["range"] == nil && o.Frame.W > 0 && o.Frame.H > 0 {
 				if source := measure.CodeSourceOf(o.Props); !source.Git() {
@@ -112,25 +106,22 @@ func (r *Router) matchCodeLocation(ctx context.Context, b *board.Board, root, pa
 				}
 			}
 		}
-		return candidates
+		return candidates, b.Revision()
 	}()
-	if len(candidates) == 0 || ctx.Err() != nil {
-		return nil
+	matches := make(map[string]int)
+	if len(candidates) == 0 {
+		return matches, revision
 	}
 	match := measure.LiveCodeMatcher(ctx, root, path)
-	var matches map[string]int
 	for _, o := range candidates {
 		if ctx.Err() != nil {
-			return nil
+			return nil, revision
 		}
 		if match(o.source) {
-			if matches == nil {
-				matches = make(map[string]int)
-			}
 			matches[o.id] = o.rev
 		}
 	}
-	return matches
+	return matches, revision
 }
 
 func codeSourceTimedOut() error {
@@ -145,9 +136,10 @@ type codeLocationResult struct {
 }
 
 type codeLocationVerdict struct {
-	path    string
-	matches map[string]int // saved object ID to the revision whose source was authorized
-	err     error
+	path     string
+	matches  map[string]int // saved object ID to the revision whose source was authorized
+	revision int
+	err      error
 }
 
 func (r *Router) snapshotLiveCode(ctx context.Context, props map[string]any, root string, ref *measure.RefSource) (*measure.CodeSnapshot, error) {

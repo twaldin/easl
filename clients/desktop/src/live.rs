@@ -351,8 +351,8 @@ pub struct Host {
 #[derive(Debug)]
 pub struct CodeLocation {
     pub path: String,
-    /// Saved objects the host authorized for this location, at their checked revisions.
-    pub matches: HashMap<String, u64>,
+    /// `None` means the host validated the path but cannot authorize tile reuse.
+    pub matches: Option<HashMap<String, u64>>,
 }
 
 struct Commands(Receiver<Command>);
@@ -364,14 +364,26 @@ impl Drop for Commands {
     }
 }
 
+#[derive(Default)]
+pub struct SeenReport {
+    pub refused: Vec<Seen>,
+    pub unsupported: bool,
+}
+
+enum SeenReply {
+    Confirmed,
+    Refused,
+    Unsupported,
+}
+
 enum Command {
     List(Sender<Result<Vec<OpenBoard>, TransportError>>),
     Open(String, WriteReply<OpenBoard>),
     Close(u64, String, WriteReply<()>),
     Switch(OpenBoard, AnswerRequests),
     Note(u64, String, Sender<Result<NoteText, TransportError>>),
-    CodeLocation(u64, String, usize, Sender<Result<CodeLocation, TransportError>>),
-    Seen(u64, Seen, WriteReply<bool>),
+    CodeLocation { epoch: u64, request: u64, path: String, line: usize, refresh: bool },
+    Seen(u64, Seen, WriteReply<SeenReply>),
 }
 
 impl Host {
@@ -402,11 +414,10 @@ impl Host {
         closed.recv().await.unwrap_or(Err(TransportError::Unsent))
     }
 
-    /// Returns the original entries whose requested guards were not all confirmed in `epoch`.
+    /// Reports the original entries whose requested guards were not all confirmed in `epoch`.
     /// This includes partial acknowledgments and entries not sent. Only snapshots change the scene.
-    /// The follower will not acknowledge on a host that cannot name the board's opening.
-    pub async fn seen(&self, epoch: u64, entries: Vec<Seen>) -> Vec<Seen> {
-        let mut refused = Vec::new();
+    pub async fn seen(&self, epoch: u64, entries: Vec<Seen>) -> SeenReport {
+        let mut report = SeenReport::default();
         let mut entries = entries
             .into_iter()
             .filter(|entry| entry.rev.is_some() || entry.marker.is_some());
@@ -417,16 +428,17 @@ impl Host {
                 .send(Command::Seen(epoch, entry.clone(), reply))
                 .await;
             match seen.recv().await {
-                Ok(Ok(true)) => {}
-                Ok(Ok(false) | Err(TransportError::Server { .. })) => refused.push(entry),
-                _ => {
-                    refused.push(entry);
+                Ok(Ok(SeenReply::Confirmed)) => {}
+                Ok(Ok(SeenReply::Refused) | Err(TransportError::Server { .. })) => report.refused.push(entry),
+                result => {
+                    report.unsupported = matches!(result, Ok(Ok(SeenReply::Unsupported)));
+                    report.refused.push(entry);
                     break;
                 }
             }
         }
-        refused.extend(entries);
-        refused
+        report.refused.extend(entries);
+        report
     }
 
     /// Note `id` whole, as `object.get` reads it from the board the link follows, in the opening
@@ -445,23 +457,19 @@ impl Host {
             .unwrap_or_else(|_| Err(not_connected("read note")))
     }
 
-    /// Returns the host's authorized path and reusable saved sources for `path:line` in this opening.
-    /// A refusal leaves the link up; a strict create checks the location again on write.
-    pub async fn validate_code_location(
+    /// Queues a Go-to validation in this opening. A retry refreshes the scene first.
+    /// The verdict follows that sample on the same update stream.
+    pub fn validate_code_location(
         &self,
         epoch: u64,
+        request: u64,
         path: String,
         line: usize,
-    ) -> Result<CodeLocation, TransportError> {
-        let (reply, validated) = smol::channel::bounded(1);
-        let _ = self
-            .commands
-            .send(Command::CodeLocation(epoch, path, line, reply))
-            .await;
-        validated
-            .recv()
-            .await
-            .unwrap_or_else(|_| Err(not_connected("validate code location")))
+        refresh: bool,
+    ) -> Result<(), TransportError> {
+        self.commands
+            .try_send(Command::CodeLocation { epoch, request, path, line, refresh })
+            .map_err(|_| TransportError::Unsent)
     }
 
     /// Has the link follow `board` from its next turn, which [`BoardUpdate::Selected`] announces,
@@ -723,6 +731,7 @@ async fn follow_stream(
         status: Status::WaitingForOpen,
         epoch: 0,
         attention_dirty: false,
+        scoped_seen_unsupported: false,
         #[cfg(feature = "viewer")]
         attention_only: _attention_only,
         opening: None,
@@ -901,9 +910,15 @@ async fn follow_stream(
                 let read = follow.note(&mut wire, epoch, &id).await?;
                 let _ = reply.try_send(read);
             }
-            Next::Command(Command::CodeLocation(epoch, path, line, reply)) => {
+            Next::Command(Command::CodeLocation { epoch, request, path, line, refresh }) => {
+                if refresh && epoch == follow.epoch {
+                    follow.refresh_now();
+                    if matches!(follow.status, Status::Tracking { refresh: Refresh::Now, .. }) {
+                        follow.read(&mut wire, &mut next_read).await?;
+                    }
+                }
                 let result = follow.validate_code_location(&mut wire, epoch, path, line).await?;
-                let _ = reply.try_send(result);
+                let _ = updates.send(BoardUpdate::CodeLocation { epoch, request, result }).await;
             }
             Next::Command(Command::Seen(epoch, seen, reply)) => {
                 follow.seen(&mut wire, epoch, seen, reply).await?;
@@ -1350,6 +1365,7 @@ struct Follow<'a> {
     kept: VecDeque<Submission>,
     status: Status,
     attention_dirty: bool,
+    scoped_seen_unsupported: bool,
     #[cfg(feature = "viewer")]
     attention_only: bool,
     /// The opening of the board that the link follows: each time the host closes or opens the
@@ -1553,7 +1569,7 @@ impl Follow<'_> {
         wire: &mut Wire<impl AsyncRead + AsyncWrite + Unpin>,
         epoch: u64,
         seen: Seen,
-        mut pending: WriteReply<bool>,
+        mut pending: WriteReply<SeenReply>,
     ) -> Result<(), TransportError> {
         if epoch != self.epoch
             || !matches!(
@@ -1567,11 +1583,16 @@ impl Follow<'_> {
         {
             return Ok(());
         }
-        let Some((board, opening)) = self.board.as_deref().zip(self.opening.as_deref()) else {
-            pending.resolve(Err(TransportError::Unscoped));
+        if self.scoped_seen_unsupported {
+            pending.resolve(Ok(SeenReply::Unsupported));
             return Ok(());
-        };
-        let request = seen_request(&seen, board, opening)?;
+        }
+        let Some(board) = self.board.as_deref() else { return Ok(()) };
+        // The Mac host has no opening. Once a host names one, a bare write could reach a
+        // different opening or restored copy, even if it refuses the scoped parameters.
+        let scope = self.opening.as_deref().map(|opening| (board, opening));
+        let request = seen_request(&seen, scope)?;
+        let scoped = scope.is_some();
         let outcome = self
             .exchange(wire, &request, "view.seen", RPC_TIMEOUT, &mut pending.written, |reply, _| {
                 #[derive(Deserialize)]
@@ -1582,11 +1603,23 @@ impl Follow<'_> {
                 let outcome: Acknowledged =
                     parse_object(reply.rpc_result(SEEN_ID)?.get().as_bytes())
                         .map_err(TransportError::Json)?;
-                Ok((seen.marker.is_none() || outcome.cleared)
-                    && (seen.rev.is_none() || outcome.seen))
+                Ok(if (seen.marker.is_none() || outcome.cleared)
+                    && (seen.rev.is_none() || outcome.seen) {
+                    SeenReply::Confirmed
+                } else {
+                    SeenReply::Refused
+                })
             })
             .await;
         match outcome {
+            Err(TransportError::Server { code, message })
+                if scoped && code == "invalid_params"
+                    && message.starts_with("unknown params board, opening; view.seen takes ") =>
+            {
+                self.scoped_seen_unsupported = true;
+                pending.resolve(Ok(SeenReply::Unsupported));
+                Ok(())
+            }
             outcome @ (Ok(_) | Err(TransportError::Server { .. })) => {
                 if epoch == self.epoch {
                     self.attention_dirty |= seen.marker.is_some();
@@ -1887,8 +1920,7 @@ impl Follow<'_> {
                 #[derive(Deserialize)]
                 struct Location {
                     path: Option<String>,
-                    #[serde(default)]
-                    matches: HashMap<String, u64>,
+                    matches: Option<HashMap<String, u64>>,
                 }
                 let location = parse_object::<Location>(reply.rpc_result(CODE_LOCATION_ID)?.get().as_bytes())
                     .map_err(TransportError::Json)?;

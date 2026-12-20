@@ -2243,6 +2243,10 @@ impl Viewer {
                                 }
                                 return;
                             }
+                            BoardUpdate::CodeLocation { epoch, request, result } => {
+                                viewer.checked_go_to_code(epoch, request, result, window, cx);
+                                return;
+                            }
                             BoardUpdate::Edited { epoch, result } => {
                                 let current = viewer
                                     .scene
@@ -2467,6 +2471,7 @@ impl Viewer {
     fn set_drawer(&mut self, open: bool) {
         self.drawer = open;
         if open {
+            self.attention.focus_tile = None;
             self.terminals.blur();
             self.browsers.blur();
             self.drag = None;
@@ -2587,11 +2592,15 @@ impl Viewer {
         match &focus {
             Some(Focus::Typing) => {
                 self.set_drawer(false);
-                self.focus_attention_selection(window);
+                self.focus_attention_selection();
+                self.finish_attention_focus(window);
             }
-            Some(Focus::Drawer(cursor)) => {
+            Some(Focus::Drawer { cursor, toured_ask }) => {
                 self.set_drawer(true);
                 self.focus_drawer(drawer_index(self.open_asks(), cursor.as_deref(), 0));
+                self.attention.focus_ask = toured_ask.as_ref().filter(|id| {
+                    self.selection.single() == Some(id.as_str()) && Self::open_ask(&self.scene, id).is_some()
+                }).cloned();
             }
             Some(Focus::Canvas) => self.set_drawer(false),
             None => {}
@@ -4724,11 +4733,10 @@ impl Render for Viewer {
                         MouseButton::Left,
                         cx.listener(|viewer, event: &gpui::MouseDownEvent, _, cx| {
                             // A double click is one press: its second does not undo the first.
-                            if event.click_count > 1 {
-                                return;
+                            if event.click_count == 1 {
+                                viewer.set_drawer(!viewer.drawer);
+                                cx.notify();
                             }
-                            viewer.set_drawer(!viewer.drawer);
-                            cx.notify();
                         }),
                     ),
             );
@@ -4899,9 +4907,11 @@ impl Render for Viewer {
                         div().flex().items_center().gap_2().text_size(px(11.))
                             .children(self.menu_strip(cx))
                             .child(div().min_w_0().truncate().text_color(rgb(MUTED))
-                                .child(if let Some(hint) = drawer_hint(self.drawer, asks > 0, self.answer_mode()) {
+                                .child(if let Some(hint) = self.edits.notice.as_ref().and_then(|notice| edit_hint(Some(notice), self.tool)) {
+                                    hint
+                                } else if let Some(hint) = drawer_hint(self.drawer, asks > 0, self.answer_mode()) {
                                     SharedString::from(hint)
-                                } else if let Some(hint) = edit_hint(self.edits.notice.as_ref(), self.tool) {
+                                } else if let Some(hint) = edit_hint(None, self.tool) {
                                     hint
                                 } else {
                                     canvas_hint()
@@ -4986,6 +4996,69 @@ mod tests {
             cx,
         );
         viewer.key_up(&gpui::KeyUpEvent { keystroke, native_key_code: None }, window, cx);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn visit_ask(viewer: &mut Viewer, id: &str, window: &mut Window, cx: &mut Context<Viewer>) {
+        let scene = viewer.scene.as_ref().unwrap();
+        let (item, camera) = viewer.attention_destination(scene, id, viewer.camera, window).unwrap();
+        viewer.visit_needs_you(item, camera, viewer.attention_origin(), None, window, cx);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn tour_asks() -> serde_json::Value {
+        let ask = |id, x| json!({
+            "id": id, "type": "question", "rev": 1, "z": 0,
+            "frame": {"x": x, "y": 80, "w": 180, "h": 100},
+            "props": {"question": "What next?", "options": [
+                {"id": "first", "label": "First"}, {"id": "second", "label": "Second"}
+            ]}
+        });
+        json!([ask("obj_first", 100), ask("obj_second", 300)])
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn touring_an_already_visible_ask_records_the_drawer_cursor_change() {
+        with_keyboard_board(tour_asks(), |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                viewer.selection.select("obj_first");
+                viewer.set_drawer(true);
+                viewer.focus_drawer(ask_index(viewer.open_asks(), Some("obj_second")));
+                let scene = viewer.scene.as_ref().unwrap();
+                viewer.camera = viewer.attention_destination(scene, "obj_first", viewer.camera, window).unwrap().1;
+                let before = viewer.camera;
+                visit_ask(viewer, "obj_first", window, cx);
+                assert_eq!(viewer.camera.offset, before.offset);
+                assert_eq!(viewer.camera.zoom(), before.zoom());
+                assert_eq!(viewer.drawer_cursor.as_deref(), Some("obj_first"));
+                press_viewer_key(viewer, window, cx, "ctrl-[");
+                assert_eq!(viewer.selection.single(), Some("obj_first"));
+                assert_eq!(viewer.drawer_cursor.as_deref(), Some("obj_second"));
+                assert!(viewer.attention.focus_ask.is_none(), "a manual highlight does not own number keys");
+            }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn back_to_a_toured_ask_picks_its_second_option_instead_of_zooming() {
+        with_keyboard_board(tour_asks(), |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                let (answers, _requests) = easl_desktop::answer_channel();
+                viewer.answers = Some(answers);
+                visit_ask(viewer, "obj_first", window, cx);
+                visit_ask(viewer, "obj_second", window, cx);
+                press_viewer_key(viewer, window, cx, "ctrl-[");
+                assert_eq!(viewer.selection.single(), Some("obj_first"));
+                assert_eq!(viewer.drawer_cursor.as_deref(), Some("obj_first"));
+                let zoom = viewer.camera.zoom();
+                press_viewer_key(viewer, window, cx, "2");
+                let ask = Viewer::open_ask(&viewer.scene, "obj_first").unwrap();
+                assert_eq!(viewer.answering.draft(&ask.id).and_then(|draft| draft.picked(ask)), Some(1));
+                assert_eq!(viewer.camera.zoom(), zoom);
+            }).unwrap();
+        });
     }
 
     #[cfg(target_os = "linux")]
@@ -5369,7 +5442,7 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    fn viewer_pointer(handle: gpui::WindowHandle<Viewer>, cx: &mut App, at: [f64; 2], click: bool) {
+    pub(super) fn viewer_pointer(handle: gpui::WindowHandle<Viewer>, cx: &mut App, at: [f64; 2], click: bool) {
         use gpui::{Modifiers, PlatformInput, point};
 
         let window: gpui::AnyWindowHandle = handle.into();

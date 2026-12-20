@@ -38,7 +38,7 @@ pub use preview::{
 mod relay;
 #[cfg(unix)]
 pub use live::probe_local_socket;
-pub use live::{CodeLocation, Follower, Host, PromptLink, follow_board, spawn_prompt};
+pub use live::{CodeLocation, Follower, Host, PromptLink, SeenReport, follow_board, spawn_prompt};
 #[cfg(feature = "viewer")]
 pub use live::follow_board_attention;
 #[cfg(feature = "viewer")]
@@ -104,6 +104,8 @@ pub struct Edit {
 /// The revision of a done terminal or the exact attention raise the user saw, or both.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Seen {
+    /// Local attempt identity, never sent on the wire.
+    pub attempt: u64,
     pub id: String,
     pub rev: Option<u64>,
     /// The marker's exact `raisedAt` stamp, if the user saw a raise.
@@ -237,6 +239,12 @@ pub enum BoardUpdate {
     BrowserDrawers {
         board: String,
         drawers: Vec<(String, String)>,
+    },
+    /// A Go-to verdict, after the board sample from any requested refresh.
+    CodeLocation {
+        epoch: u64,
+        request: u64,
+        result: Result<CodeLocation, TransportError>,
     },
     /// An edit's verdict, after any authoritative board update needed to use it.
     Edited {
@@ -622,12 +630,14 @@ fn answer_request(answer: &Answer, scope: Option<(&str, &str)>) -> Result<Vec<u8
     Ok(line)
 }
 
-fn seen_request(seen: &Seen, board: &str, opening: &str) -> Result<Vec<u8>, TransportError> {
+fn seen_request(seen: &Seen, scope: Option<(&str, &str)>) -> Result<Vec<u8>, TransportError> {
     #[derive(Serialize)]
     struct Params<'a> {
         id: &'a str,
-        board: &'a str,
-        opening: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        board: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        opening: Option<&'a str>,
         #[serde(skip_serializing_if = "Option::is_none")]
         rev: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -644,8 +654,8 @@ fn seen_request(seen: &Seen, board: &str, opening: &str) -> Result<Vec<u8>, Tran
         "view.seen",
         &Params {
             id: &seen.id,
-            board,
-            opening,
+            board: scope.map(|(board, _)| board),
+            opening: scope.map(|(_, opening)| opening),
             rev: seen.rev,
             marker: seen.marker.as_deref().map(|raised_at| MarkerGuard {
                 id: &seen.id,

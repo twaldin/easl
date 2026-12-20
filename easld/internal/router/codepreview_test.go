@@ -88,8 +88,11 @@ func TestCodeLocationValidationAndStrictCreate(t *testing.T) {
 		if code, _ := errorOf(reply); code != tc.code || (reply["ok"] == true) != (tc.code == "") {
 			t.Errorf("validate %s:%g: %v, want %q", tc.path, tc.line, reply, tc.code)
 		}
-		if tc.code == "" && !reflect.DeepEqual(reply["result"], map[string]any{"path": filepath.Join(realRoot, "justfile")}) {
-			t.Errorf("validate %q returned the wrong authorized path: %v", tc.path, reply)
+		if tc.code == "" {
+			want := map[string]any{"path": filepath.Join(realRoot, "justfile"), "matches": map[string]int{}}
+			if !reflect.DeepEqual(reply["result"], want) {
+				t.Errorf("validate %q = %v, want %v", tc.path, reply, want)
+			}
 		}
 	}
 	codeFile(t, root, "makefile", ".PHONY: all")

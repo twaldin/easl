@@ -12,12 +12,17 @@ public enum RemoteWrite: Equatable, Sendable {
     /// app's own that a remote board sends to its host.
     case page(ObjectID, BrowserReport)
     /// A look the user took. Follows that object's writes and records no history step.
-    case seen(ObjectID, rev: Int?, marker: SeenMarker?)
+    case seen(ObjectID, rev: Int?, marker: SeenMarker?, scope: SeenScope? = nil)
+
+    public struct SeenScope: Equatable, Sendable {
+        fileprivate let board: BoardID
+        fileprivate let opening: String?
+    }
     /// The object written, by its id on this board.
     var object: ObjectID {
         switch self {
         case .create(let object, _): object.id
-        case .update(let id, _, _, _, _, _, _), .delete(let id, _), .page(let id, _), .seen(let id, _, _): id
+        case .update(let id, _, _, _, _, _, _), .delete(let id, _), .page(let id, _), .seen(let id, _, _, _): id
         }
     }
 }
@@ -225,6 +230,7 @@ public final class BoardMirror: BoardHost {
     /// A provisional object's id here → the host's id for it, once its create is answered.
     private var hostIDs: [ObjectID: ObjectID] = [:]
     private var pendingAttention: [ObjectID: SeenMarker] = [:]
+    private var seenScope: RemoteWrite.SeenScope?
 
     /// A read of the whole board in progress (`load`, `reread`), which may predate the host's
     /// events that arrive meanwhile (they wait: `held`). `created` and `deleted` are what this
@@ -274,11 +280,12 @@ public final class BoardMirror: BoardHost {
         connection.subscribe(board: boardID)
         listen()
         let manifest: JSONValue
+        let scope: RemoteWrite.SeenScope?
         let objects: [CanvasObject]
         do {
             manifest = try await self.manifest()
             try requireCurrent(generation)
-            identify(manifest)
+            scope = identify(manifest)
             guard manifest["closed"]?.bool != true else {
                 throw ApiRouter.Failure("not_found", "board \(boardID) is closed on \(hostName)")
             }
@@ -290,6 +297,7 @@ public final class BoardMirror: BoardHost {
         lastHostAvailability = .open
         let board = Board(remote: boardID, root: URL(fileURLWithPath: manifest["root"]?.string ?? "/"), host: self)
         self.board = board
+        seenScope = scope
         mergedBoards = manifest["merged"]?.array?.compactMap(\.string).filter(ApiRouter.isBoardID) ?? []
         install(objects, on: board)
         installAttention(manifest["attention"], on: board)
@@ -308,12 +316,15 @@ public final class BoardMirror: BoardHost {
     }
 
 
-    private func identify(_ manifest: JSONValue) {
-        guard let current = manifest["board"]?.string, ApiRouter.isBoardID(current) else { return }
+    private func identify(_ manifest: JSONValue) -> RemoteWrite.SeenScope? {
+        guard let current = manifest["board"]?.string, ApiRouter.isBoardID(current) else { return nil }
         sessionBoardID = current
         if current != boardID, lifecycleBoards.insert(current).inserted {
             connection.subscribe(board: current, events: ["board.closed", "board.opened"])
         }
+        let opening = manifest["opening"]?.string
+        guard manifest["opening"] == nil || opening?.isEmpty == false else { return nil }
+        return RemoteWrite.SeenScope(board: current, opening: opening)
     }
 
     /// Ends both links and this viewer's attachment; the board stays as last seen.
@@ -702,6 +713,7 @@ public final class BoardMirror: BoardHost {
         for task in pumps.values { task.cancel() }
         pumps = [:]
         queues = [:]
+        seenScope = nil
         pendingAttention.removeAll()
         board?.seenForwarded.removeAll()
         hostIDs = [:]
@@ -782,10 +794,15 @@ public final class BoardMirror: BoardHost {
             do {
                 let manifest = try await self.manifest()
                 try requireCurrent(generation)
-                identify(manifest)
+                let scope = identify(manifest)
                 if manifest["closed"]?.bool == true {
                     markClosed()
                     return
+                }
+                let scopeChanged = scope != seenScope
+                if scopeChanged {
+                    seenScope = nil
+                    pendingAttention.removeAll()
                 }
                 receivedManifest = true
                 lastHostAvailability = .open
@@ -793,7 +810,8 @@ public final class BoardMirror: BoardHost {
                 try requireCurrent(generation)
                 mergedBoards = manifest["merged"]?.array?.compactMap(\.string).filter(ApiRouter.isBoardID) ?? []
                 install(objects, on: board)
-                installAttention(manifest["attention"], on: board)
+                installAttention(manifest["attention"], on: board, replacingPreview: scopeChanged)
+                seenScope = scope
                 installComposerReceipts(manifest["composerReceipts"])
                 setRefreshFailure(nil)
                 if availability != .open {
@@ -901,7 +919,15 @@ public final class BoardMirror: BoardHost {
     // MARK: The user's writes
 
     func send(_ write: RemoteWrite) {
-        if case .seen(let id, _, let marker?) = write { pendingAttention[id] = marker }
+        var write = write
+        if case .seen(let id, let rev, let marker, _) = write {
+            if let marker { pendingAttention[id] = marker }
+            guard let seenScope else {
+                discardSeen(write, restoringMarker: !ended && availability == .open)
+                return
+            }
+            write = .seen(id, rev: rev, marker: marker, scope: seenScope)
+        }
         if !ended, availability == .open, replays.hold(write) { return }
         enqueue(write)
     }
@@ -1047,26 +1073,36 @@ public final class BoardMirror: BoardHost {
                 NSLog("easl: %@ took no page report for browser tile %@ (%@)", hostName, target, (error as? EaslConnection.Failure)?.code ?? "unavailable")
                 return (target, nil)
             }
-        case .seen(let id, let rev, let marker):
+        case .seen(let id, let rev, let marker, let scope):
+            guard let scope, scope == seenScope else { return (nil, nil) }
             guard hostSpeaksQueue, let target = target(id) else {
                 discardSeen(write)
                 return (nil, nil)
             }
             var params: [String: JSONValue] = ["id": .string(target)]
+            if let opening = scope.opening {
+                params["board"] = .string(scope.board)
+                params["opening"] = .string(opening)
+            }
             if let rev { params["rev"] = .number(Double(rev)) }
             if let marker { params["marker"] = marker.json }
             do {
                 let result = try await connection.request("view.seen", .object(params))
                 try requireCurrent(generation)
+                guard scope == seenScope else { return (target, nil) }
                 if pendingAttention[id] == marker { pendingAttention.removeValue(forKey: id) }
                 if let object = try result["object"]?.decode(CanvasObject.self) {
                     learn(object)
                     return (target, object.rev)
                 }
             } catch {
-                guard !ended, generation == self.generation else { return (target, nil) }
-                discardSeen(write, restoringMarker: (error as? EaslConnection.Failure)?.code != "not_found")
-                if (error as? EaslConnection.Failure)?.code != "not_found" {
+                guard !ended, generation == self.generation, scope == seenScope else { return (target, nil) }
+                let failure = error as? EaslConnection.Failure
+                discardSeen(write, restoringMarker: failure?.code != "not_found")
+                if scope.opening != nil, failure?.code == "invalid_params",
+                   failure?.message.hasPrefix("unknown params board, opening; view.seen takes ") == true {
+                    notice("Update easl on \(hostName) to acknowledge attention safely.")
+                } else if failure?.code != "not_found" {
                     notice("Not acknowledged on \(hostName): \(Self.reason(error))")
                 }
             }
@@ -1074,7 +1110,7 @@ public final class BoardMirror: BoardHost {
         }
     }
     private func discardSeen(_ write: RemoteWrite, restoringMarker: Bool = false) {
-        guard case .seen(let id, let rev, let marker) = write else { return }
+        guard case .seen(let id, let rev, let marker, _) = write else { return }
         if let rev, board?.seenForwarded[id] == rev { board?.seenForwarded.removeValue(forKey: id) }
         guard let marker, pendingAttention[id] == marker else { return }
         pendingAttention.removeValue(forKey: id)
@@ -1360,13 +1396,13 @@ public final class BoardMirror: BoardHost {
         board?.returnComposerMentions(returned.mentions, from: returned.terminal)
     }
 
-    private func installAttention(_ raw: JSONValue?, on board: Board) {
+    private func installAttention(_ raw: JSONValue?, on board: Board, replacingPreview: Bool = false) {
         guard hostSpeaksQueue else { return }
         let markers = raw?.array?.compactMap(SeenMarker.init) ?? []
         for (id, marker) in pendingAttention where !markers.contains(where: { $0.id == (hostIDs[id] ?? id) && $0.raisedAt == marker.raisedAt }) {
             pendingAttention.removeValue(forKey: id)
         }
-        board.replaceHostAttention(markers, skipping: busy)
+        board.replaceHostAttention(markers, skipping: { !replacingPreview && busy($0) })
     }
 
     static let diagramReloadDeadline: Duration = .seconds(15)

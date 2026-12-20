@@ -90,6 +90,120 @@ final class BoardMirrorTests {
         mirror.close()
     }
 
+    enum SeenPeer: Sendable {
+        case mac, easld, olderEasld
+    }
+
+    private nonisolated static func seenPeerReply(_ request: JSONValue, on connection: SocketServer.Connection,
+                                                  router: ApiRouter, boardID: BoardID, opening: String?,
+                                                  peer: SeenPeer = .easld) async -> JSONValue? {
+        guard let opening else { return await router.handle(request, connection: connection) }
+        if request["method"]?.string == "view.seen", var params = request["params"]?.object {
+            if peer == .olderEasld {
+                if params["board"] != nil || params["opening"] != nil {
+                    return .object(["id": request["id"] ?? .null, "ok": .bool(false),
+                                    "error": .object(["code": "invalid_params", "message": "unknown params board, opening; view.seen takes id (required), rev, marker"])])
+                }
+            } else {
+                guard params.removeValue(forKey: "board") == .string(boardID),
+                      params.removeValue(forKey: "opening") == .string(opening) else {
+                    return .object(["id": request["id"] ?? .null, "ok": .bool(false),
+                                    "error": .object(["code": "conflict", "message": "acknowledgment does not name this opening"])])
+                }
+            }
+            return await router.handle(request.merging(.object(["params": .object(params)])), connection: connection)
+        }
+        guard let reply = await router.handle(request, connection: connection) else { return nil }
+        guard request["method"]?.string == "board.get", var result = reply["result"]?.object else { return reply }
+        result["opening"] = .string(opening)
+        return reply.merging(.object(["result": .object(result)]))
+    }
+
+    @Test(arguments: [SeenPeer.mac, .easld, .olderEasld])
+    func seenAcknowledgmentsMatchTheHostContract(peer: SeenPeer) async throws {
+        host.repo = RepoRecord(commonDir: dir.appendingPathComponent("root/.git").path, merged: ["brd_old"])
+        let note = self.note("look")
+        let marker = try host.raiseAttention(note.id, message: "here", caller: nil).marker
+        let terminal = host.create(type: .terminal, props: .object([:])).id
+        try host.reportLifecycle(tile: terminal, kind: "omp", state: .working, message: nil, seq: nil, source: nil)
+        try host.reportLifecycle(tile: terminal, kind: "omp", state: .idle, message: nil, seq: nil, source: nil)
+        let router = router, boardID = host.id, opening = peer == .mac ? nil : "opening-1"
+        server.stop()
+        server = SocketServer(path: socket) { request, connection in
+            await Self.seenPeerReply(request, on: connection, router: router, boardID: boardID, opening: opening, peer: peer)
+        }
+        try server.start()
+        let (mirror, view) = try await mirror(board: "brd_old")
+        defer { mirror.close() }
+        var notices: [String] = []
+        mirror.onNotice = { notices.append($0) }
+        #expect(view.clearAttention(note.id))
+        view.markSeen(terminal)
+        if peer == .olderEasld {
+            try await eventually { notices.count == 2 && view.attention[note.id]?.stamp == marker.stamp }
+            #expect(notices.allSatisfy { $0.contains("Update easl") })
+            #expect(host.attention[note.id]?.stamp == marker.stamp)
+            #expect(host.objects[terminal]?.props["lifecycle"]?["state"] == "done")
+        } else {
+            try await eventually { host.attention[note.id] == nil && view.objects[terminal]?.props["lifecycle"]?["seen"] == .bool(true) }
+            #expect(notices.isEmpty)
+        }
+    }
+
+    @Test func aQueuedSeenCannotClearAMarkerAfterAnUnobservedReopen() async throws {
+        let edited = note("look")
+        let marker = try host.raiseAttention(edited.id, message: "same marker", caller: nil).marker
+        let opening = Locked("opening-1")
+        let read = Locked<(@Sendable () -> Void)?>(nil)
+        let update = Locked<(@Sendable () -> Void)?>(nil)
+        let acknowledgments = Locked<[JSONValue]>([])
+        let router = router, boardID = host.id
+        let handler: SocketServer.Handler = { request, connection in
+            let current = opening.withLock { $0 }
+            if request["method"]?.string == "view.seen" {
+                acknowledgments.withLock { $0.append(request["params"]?["opening"] ?? .null) }
+            }
+            guard let reply = await Self.seenPeerReply(request, on: connection, router: router,
+                                                       boardID: boardID, opening: current) else { return nil }
+            if current == "opening-2", request["method"]?.string == "board.get" {
+                read.withLock { $0 = { connection.send(reply) } }
+                return nil
+            }
+            if request["method"]?.string == "object.update", update.withLock({ pending in
+                guard pending == nil else { return false }
+                pending = { connection.send(reply) }
+                return true
+            }) {
+                return nil
+            }
+            return reply
+        }
+        server.stop()
+        server = SocketServer(path: socket, handler: handler)
+        try server.start()
+        let (mirror, view) = try await mirror()
+        defer { mirror.close() }
+        server.stop()
+        try await eventually { mirror.state == .offline }
+        opening.withLock { $0 = "opening-2" }
+        server = SocketServer(path: socket, handler: handler)
+        try server.start()
+        try await eventually { read.withLock { $0 != nil } }
+        _ = try view.update(edited.id, frame: Frame(x: 300, y: 0, w: 280, h: 200))
+        try await eventually { update.withLock { $0 != nil } }
+        #expect(view.clearAttention(edited.id))
+        read.withLock { $0 }?()
+        try await eventually { view.attention[edited.id]?.stamp == marker.stamp }
+        update.withLock { $0 }?()
+        _ = try view.update(edited.id, frame: Frame(x: 400, y: 0, w: 280, h: 200))
+        try await eventually { host.objects[edited.id]?.frame.x == 400 }
+        #expect(acknowledgments.withLock { $0.isEmpty })
+        #expect(host.attention[edited.id]?.stamp == marker.stamp)
+        #expect(view.clearAttention(edited.id))
+        try await eventually { host.attention[edited.id] == nil }
+        #expect(acknowledgments.withLock { $0 } == ["opening-2"])
+    }
+
     @Test func aRefusedSeenAckRestoresTheMarkerWithoutDisablingEditsOrUndo() async throws {
         let note = self.note("look")
         let marker = try host.raiseAttention(note.id, message: nil, caller: nil).marker

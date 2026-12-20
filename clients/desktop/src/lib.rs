@@ -24,6 +24,6 @@ pub use transport::{LinuxProcessGroup, LinuxSshProbe, spawn_group_leader};
 pub use transport::{
     Answer, AnswerRequests, Answered, Answers, ArrowEndpoint, BatchEdit, BoardTarget, BoardUpdate,
     CodeLocation, CodeRef, ComposerReceipt, Drawing, Edit, EditAction, EditOutcome, Follower, Host,
-    Link, NoteText, OpenBoard, PromptLink, Relay, Seen, TransportError, answer_channel, decode_reply,
+    Link, NoteText, OpenBoard, PromptLink, Relay, Seen, SeenReport, TransportError, answer_channel, decode_reply,
     encode_rpc, follow_board, read_reply, spawn_prompt,
 };

@@ -89,11 +89,11 @@ pub(super) struct Destination {
     index: usize,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) enum Focus {
     Canvas,
     Typing,
-    Drawer(Option<String>),
+    Drawer { cursor: Option<String>, toured_ask: Option<String> },
 }
 
 pub(super) struct Origin {
@@ -108,7 +108,7 @@ struct Jump {
     after: Camera,
     target: String,
     boards: Option<(BoardKey, BoardKey)>,
-    attention: Option<Focus>,
+    attention: Option<(Focus, Focus)>,
 }
 
 #[derive(Default)]
@@ -160,9 +160,11 @@ impl History {
         boards: Option<(BoardKey, BoardKey)>,
         after: Camera,
         target: &str,
+        focus: Focus,
     ) {
         if boards.is_none() && origin.camera.offset == after.offset
             && origin.camera.zoom() == after.zoom() && origin.selection.single() == Some(target)
+            && origin.focus == focus
         {
             return;
         }
@@ -172,7 +174,7 @@ impl History {
             after,
             target: target.to_owned(),
             boards: boards.or_else(|| self.board.clone().map(|key| (key.clone(), key))),
-            attention: Some(origin.focus),
+            attention: Some((origin.focus, focus)),
         });
     }
 
@@ -201,8 +203,8 @@ impl History {
     }
 
     pub(super) fn focus(&self, dest: Destination) -> Option<Focus> {
-        let focus = self.jumps[dest.index].attention.as_ref()?;
-        Some(match dest.step { Step::Back => focus.clone(), Step::Forward => Focus::Typing })
+        let (before, after) = self.jumps[dest.index].attention.as_ref()?;
+        Some(match dest.step { Step::Back => before, Step::Forward => after }.clone())
     }
 
     #[cfg(test)]
