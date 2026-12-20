@@ -1,10 +1,10 @@
 use crate::model::{BoardSnapshot, Frame, Scene, parse_object};
 use serde::{Deserialize, Serialize, de::IgnoredAny};
-use serde_json::value::RawValue;
+use serde_json::{Map, Value, value::RawValue};
 use smol::channel::{Receiver, Sender};
 use std::{
     borrow::Cow,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     error::Error,
     fmt, fs,
     io::{self, BufRead, BufReader},
@@ -91,6 +91,32 @@ pub struct NoteText {
     /// Empty without a title.
     pub title: String,
     pub markdown: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ClipboardObject {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub rev: u64,
+    pub frame: Frame,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    pub props: Map<String, Value>,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+pub struct PasteObject {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub frame: Frame,
+    pub props: Map<String, Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(skip)]
+    pub selected: bool,
 }
 
 /// A canvas edit or replay, composed in the opening named by [`Scene::epoch`].
@@ -206,6 +232,7 @@ pub enum BatchEdit {
     Move { ids: Vec<String>, dx: f64, dy: f64 },
     Delete { ids: Vec<String> },
     Group { members: Vec<String> },
+    Paste { objects: Vec<PasteObject>, skipped: usize, group: Option<String> },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -213,6 +240,7 @@ pub enum EditOutcome {
     Updated,
     /// The ID of the object the host created.
     Created(String),
+    Pasted(Vec<String>),
     Deleted,
     Restacked { disconnected: bool },
     Replayed {
@@ -823,6 +851,34 @@ fn decode_note(
     }))
 }
 
+fn decode_clipboard_object(
+    reply: Reply<'_>,
+    id: &str,
+    rev: u64,
+) -> Result<Result<ClipboardObject, TransportError>, TransportError> {
+    #[derive(Deserialize)]
+    struct Read {
+        object: ClipboardObject,
+    }
+
+    let result = match reply.rpc_result(NOTE_ID) {
+        Ok(result) => result,
+        Err(refused @ TransportError::Server { .. }) => return Ok(Err(refused)),
+        Err(error) => return Err(error),
+    };
+    let Read { object } = parse_object(result.get().as_bytes()).map_err(TransportError::Json)?;
+    if object.id != id {
+        return Ok(Err(TransportError::InvalidReply("object.get read the wrong object")));
+    }
+    if object.rev != rev {
+        return Ok(Err(TransportError::Server {
+            code: "conflict".into(),
+            message: "An object changed while it was being copied. Copy again.".into(),
+        }));
+    }
+    Ok(Ok(object))
+}
+
 fn edit_request(
     edit: &Edit,
     board: &str,
@@ -936,6 +992,8 @@ fn edit_request(
             kind: &'static str,
             props: GroupProps<'a>,
         },
+        #[serde(rename = "object.create")]
+        Paste(&'a PasteObject),
     }
 
     #[derive(Serialize)]
@@ -1186,12 +1244,22 @@ fn edit_request(
                         members,
                     },
                 }]),
+                BatchEdit::Paste { objects, .. } => {
+                    let ops: Vec<_> = objects.iter().map(BatchOp::Paste).collect();
+                    send(&ops)
+                }
             }
         }
         EditAction::Restack(_) => unreachable!("restacking writes each layer separately"),
         EditAction::Undo | EditAction::Redo => encode(method, params),
     }
     .map_err(TransportError::Json)?;
+    if line.len() >= MAX_REPLY_BYTES && matches!(&edit.action, EditAction::Batch { edit: BatchEdit::Paste { .. }, .. }) {
+        return Err(TransportError::Server {
+            code: "too_large".into(),
+            message: "The clipboard holds more objects than the host can paste at once.".into(),
+        });
+    }
     line.push(b'\n');
     Ok((method, line))
 }
@@ -1311,6 +1379,7 @@ fn decode_edit(reply: Reply<'_>, edit: &Edit) -> Result<EditOutcome, TransportEr
             let applied: Applied<'_> = parse_object(result).map_err(TransportError::Json)?;
             let expected = match edit {
                 BatchEdit::Delete { ids } => ids.len(),
+                BatchEdit::Paste { objects, .. } => objects.len(),
                 _ => 1,
             };
             if applied.revision < *rev || applied.results.len() != expected {
@@ -1344,6 +1413,20 @@ fn decode_edit(reply: Reply<'_>, edit: &Edit) -> Result<EditOutcome, TransportEr
                         ));
                     }
                     Ok(EditOutcome::Created(object.id.0.into_owned()))
+                }
+                BatchEdit::Paste { objects, .. } => {
+                    let mut all = HashSet::with_capacity(objects.len());
+                    let mut selected = Vec::new();
+                    for (entry, raw) in objects.iter().zip(applied.results) {
+                        let object = written(raw.get().as_bytes())?;
+                        if object.id.0.is_empty() || !all.insert(object.id.0.clone()) {
+                            return Err(TransportError::InvalidReply("object.batch returned invalid pasted IDs"));
+                        }
+                        if entry.selected {
+                            selected.push(object.id.0.into_owned());
+                        }
+                    }
+                    Ok(EditOutcome::Pasted(selected))
                 }
             };
         }

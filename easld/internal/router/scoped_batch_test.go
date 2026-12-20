@@ -289,3 +289,101 @@ func TestScopedBatchGroupsAndUngroupsWithoutTouchingMembers(t *testing.T) {
 	f.result("board.redo", replay)
 	checkBoard(false)
 }
+
+func TestScopedBatchPastesObjectsAndReplaysMembershipTogether(t *testing.T) {
+	f := newFixture(t)
+	original := idOf(f.result("object.create", note(0, map[string]any{"markdown": "original"})))
+	destination := idOf(f.result("object.create", map[string]any{
+		"type": "group", "props": map[string]any{"members": []any{original}},
+	}))
+	before := f.result("board.get", nil)
+	copyNote := note(300, map[string]any{"markdown": "$0", "title": "$1"})
+	copyNote["parent"] = "$2"
+	arrow := map[string]any{
+		"type": "arrow", "frame": model.Frame{X: 300, Y: 0, W: 40, H: 40}.JSON(),
+		"props": map[string]any{"from": map[string]any{"object": "$2"},
+			"to": map[string]any{"point": []any{340.0, 40.0}}, "label": "$0"},
+	}
+	group := map[string]any{
+		"type": "group", "group": destination,
+		"props": map[string]any{"members": []any{"$0", "$1"}, "title": "$1"},
+	}
+	ops := []any{batchOp("object.create", copyNote), batchOp("object.create", arrow), batchOp("object.create", group)}
+	replay := map[string]any{"board": before["board"], "viewer": testViewer, "step": 1.0}
+	for _, last := range []any{
+		batchOp("object.create", terminal(map[string]any{})),
+		batchOp("object.create", map[string]any{
+			"type": "note", "group": "obj_missing", "frame": model.Frame{W: 200, H: 100}.JSON(),
+			"props": map[string]any{"markdown": "refused"},
+		}),
+	} {
+		if code, _ := errorOf(f.call("object.batch", scopedBatch(before, 1, append(ops, last)...))); code != "invalid_params" {
+			t.Fatalf("invalid paste: %s", code)
+		}
+		if got := f.result("board.get", nil); !reflect.DeepEqual(got, before) {
+			t.Fatalf("failed paste changed the board: %v", got)
+		}
+		if got := f.result("board.undo", replay); got["step"] != nil {
+			t.Fatalf("failed paste recorded an undo step: %v", got)
+		}
+	}
+
+	created := f.result("object.batch", scopedBatch(before, 1, ops...))
+	ids := created["results"].([]any)
+	noteID, arrowID, groupID := idOf(asMap(ids[0])), idOf(asMap(ids[1])), idOf(asMap(ids[2]))
+	if created["revision"] != before["revision"].(float64)+1 {
+		t.Fatalf("paste was not one revision: %v", created)
+	}
+	object := func(id string) map[string]any {
+		return asMap(f.result("object.get", map[string]any{"id": id})["object"])
+	}
+	checkCopies := func() {
+		t.Helper()
+		copiedNote := object(noteID)
+		noteProps := asMap(copiedNote["props"])
+		if noteProps["markdown"] != "$0" || noteProps["title"] != "$1" || copiedNote["parent"] != groupID ||
+			asMap(copiedNote["frame"])["x"] != 300.0 {
+			t.Fatalf("paste did not preserve note content, frame and parent: %v", copiedNote)
+		}
+		arrowProps := asMap(object(arrowID)["props"])
+		if arrowProps["label"] != "$0" || asMap(arrowProps["from"])["object"] != groupID {
+			t.Fatalf("paste did not remap the arrow without changing its label: %v", arrowProps)
+		}
+		groupProps := asMap(object(groupID)["props"])
+		if groupProps["title"] != "$1" || !reflect.DeepEqual(groupProps["members"], []any{noteID, arrowID}) {
+			t.Fatalf("paste did not remap group members: %v", groupProps)
+		}
+		if members := asMap(object(destination)["props"])["members"]; !reflect.DeepEqual(members, []any{original, groupID}) {
+			t.Fatalf("pasted group is not inside the destination: %v", members)
+		}
+	}
+	checkCopies()
+	if got := f.result("board.undo", replay); got["pushed"] != true || len(got["deleted"].([]any)) != 3 {
+		t.Fatalf("one Undo should remove all copies: %v", got)
+	}
+	for _, id := range []string{noteID, arrowID, groupID} {
+		if code, _ := errorOf(f.call("object.get", map[string]any{"id": id})); code != "not_found" {
+			t.Fatalf("pasted object %s survived undo: %s", id, code)
+		}
+	}
+	if members := asMap(object(destination)["props"])["members"]; !reflect.DeepEqual(members, []any{original}) {
+		t.Fatalf("paste membership survived undo: %v", members)
+	}
+	f.result("board.redo", replay)
+	checkCopies()
+}
+
+func TestScopedGroupOnlyBatchRetainsGeneralReferences(t *testing.T) {
+	f := newFixture(t)
+	noteID := idOf(f.result("object.create", note(0, map[string]any{"markdown": "note"})))
+	result := f.result("object.batch", scopedBatch(f.result("board.get", nil), 1,
+		batchOp("object.create", map[string]any{"type": "group", "props": map[string]any{"members": []any{noteID}}}),
+		batchOp("object.create", map[string]any{"type": "group", "props": map[string]any{"members": []any{"$0"}, "title": "$0"}}),
+	))
+	groups := result["results"].([]any)
+	first := idOf(asMap(groups[0]))
+	second := asMap(asMap(groups[1])["object"])
+	if props := asMap(second["props"]); props["title"] != first || !reflect.DeepEqual(props["members"], []any{first}) {
+		t.Fatalf("group-only batch changed how $n is resolved: %v", second)
+	}
+}

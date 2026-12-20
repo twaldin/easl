@@ -424,7 +424,7 @@ impl Viewer {
             return;
         }
         let Some(scene) = self.scene.as_ref() else { return };
-        let Some(object) = Self::object_at(scene, self.camera, CanvasHit::Select { shapes: false }, self.edits.preview(), position)
+        let Some(object) = Self::object_at(scene, self.camera, CanvasHit::Select { shapes: false }, self.edits.preview(), position, self.active_group(scene).map(BoardObject::members))
             .filter(|object| object.id == id && object.rev == rev) else { return };
         let Some(Ok(graph)) = object.knowledge() else { return };
         if let Some(panel) = drawer.filter(|panel| panel.contains(position)) {

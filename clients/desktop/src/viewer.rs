@@ -31,6 +31,8 @@ mod browser_dialog;
 mod browser_tiles;
 #[path = "browser_upload.rs"]
 mod browser_upload;
+#[path = "canvas_clipboard.rs"]
+mod canvas_clipboard;
 #[path = "canvas_edit.rs"]
 mod canvas_edit;
 #[path = "changes_tiles.rs"]
@@ -183,6 +185,7 @@ pub(crate) struct Viewer {
     walk: walkthrough::Walk,
     link_notice: Option<(String, &'static str)>,
     selection: Selection,
+    entered_group: Option<String>,
     drawer: bool,
     drawer_cursor: Option<String>,
     drawer_scroll: ScrollHandle,
@@ -406,6 +409,7 @@ pub(crate) fn open(launch: Launch, window: &mut Window, cx: &mut App) -> Entity<
             walk: walkthrough::Walk::default(),
             link_notice: None,
             selection: Selection::default(),
+            entered_group: None,
             drawer: false,
             drawer_cursor: None,
             drawer_scroll: ScrollHandle::new(),
@@ -546,6 +550,10 @@ fn marquee_hits(area: Frame, object: &BoardObject, frame: Frame, camera: Camera)
     area.intersects(frame)
         || chip_bounds(object, camera.zoom())
             .is_some_and(|chip| area.intersects(camera.screen_frame(chip)))
+}
+
+fn in_group_scope(members: Option<&[String]>, id: &str) -> bool {
+    members.is_none_or(|members| members.iter().any(|member| member == id))
 }
 
 fn center(frame: Frame) -> [f64; 2] {
@@ -2261,7 +2269,7 @@ impl Viewer {
                                             .and_then(|scene| scene.object(id))
                                             .and_then(BoardObject::drawable_frame)
                                     {
-                                        viewer.show_link_target(id, frame, window);
+                                        viewer.show_link_target_in(id, frame, viewer.navigation_viewport(window));
                                     } else {
                                         viewer.finish_edit(finished);
                                     }
@@ -2456,6 +2464,9 @@ impl Viewer {
         self.board_tabs.install_attention(&scene);
         self.attention.install(&scene, self.scene.as_ref());
         self.selection.install(&scene);
+        if self.entered_group.is_some() && self.active_group(&scene).is_none() {
+            self.entered_group = None;
+        }
         // An answer outlives its ask only until the snapshot that shows the ask gone.
         self.answering
             .install(&scene.asks, (self.link, scene.epoch));
@@ -2547,8 +2558,11 @@ impl Viewer {
     }
 
     fn show_link_target(&mut self, id: &str, frame: Frame, window: &Window) {
+        self.show_link_target_in(id, frame, self.viewport(window));
+    }
+
+    fn show_link_target_in(&mut self, id: &str, frame: Frame, viewport: Frame) {
         self.clear_walk();
-        let viewport = self.viewport(window);
         let destination = nav_history::reveal(self.camera, frame, viewport);
         self.navigation.jump(
             &mut self.camera,
@@ -3131,6 +3145,15 @@ impl Viewer {
             return;
         }
         if composing {
+            if let Some(action @ (Action::MentionCurrent | Action::RemoveLastMention | Action::PasteMentions)) = action
+                && self.shortcuts.is_default(action)
+            {
+                cx.stop_propagation();
+                if !held {
+                    self.app_action(action, window, cx);
+                }
+                return;
+            }
             if action == Some(Action::Address) {
                 cx.stop_propagation();
                 if !held {
@@ -3685,6 +3708,7 @@ impl Viewer {
             "delete" | "backspace" if !blocked && self.drag.is_none() => {
                 self.delete_selection();
             }
+            "escape" if self.entered_group.is_some() && !repeats => self.entered_group = None,
             "escape" if !repeats => self.selection.clear(),
             "h" if !repeats => self.set_drawer(!self.drawer),
             "q" => window.remove_window(),
@@ -3723,6 +3747,33 @@ impl Viewer {
         cx.notify();
     }
 
+    fn active_group<'a>(&self, scene: &'a Scene) -> Option<&'a BoardObject> {
+        let group = scene.object(self.entered_group.as_deref()?)?;
+        (group.kind == Kind::Group && !group.archived() && group.drawable_frame().is_some())
+            .then_some(group)
+    }
+
+    fn enter_selected_group(&mut self, window: &Window) {
+        let Some(group) = self.scene.as_ref()
+            .filter(|scene| !scene.closed)
+            .and_then(|scene| scene.object(self.selection.single()?))
+            .filter(|group| group.kind == Kind::Group && !group.archived())
+        else { return };
+        let Some(frame) = group.drawable_frame() else { return };
+        self.entered_group = Some(group.id.clone());
+        self.selection.clear();
+        self.camera.fit(frame, self.navigation_viewport(window));
+    }
+
+    fn select_all(&mut self) {
+        let Some(scene) = self.scene.as_ref().filter(|scene| !scene.closed) else { return };
+        let members = self.active_group(scene).map(BoardObject::members);
+        self.selection.replace(scene.objects.iter().filter(|object| {
+            object.kind != Kind::Group && object.drawable_frame().is_some()
+                && in_group_scope(members, &object.id)
+        }).map(|object| object.id.as_str()));
+    }
+
     /// The object at `point` where the viewer draws it: moved by `preview`, a move commit's
     /// gesture until the host's snapshot has it.
     fn object_at<'a>(
@@ -3731,6 +3782,7 @@ impl Viewer {
         hit: CanvasHit,
         preview: Option<&Gesture>,
         point: [f64; 2],
+        members: Option<&[String]>,
     ) -> Option<&'a BoardObject> {
         let shown = |object: &BoardObject, frame| preview.map_or(frame, |moved| moved.shown(object, frame));
         scene
@@ -3752,6 +3804,7 @@ impl Viewer {
                 let zoom = camera.zoom();
                 in_card(frame, group, zoom, point)
                     && (!group || point[1] < frame.y + GROUP_HEADER * zoom)
+                    && in_group_scope(members, &object.id)
             })
             .or_else(|| {
                 if matches!(hit, CanvasHit::Select { shapes: false }) {
@@ -3762,7 +3815,7 @@ impl Viewer {
                         return false;
                     }
                     let frame = camera.screen_frame(shown(object, object.frame));
-                    if !frame.contains(point) {
+                    if !frame.contains(point) || !in_group_scope(members, &object.id) {
                         return false;
                     }
                     if !matches!(hit, CanvasHit::Select { .. })
@@ -3788,6 +3841,7 @@ impl Viewer {
                             camera.zoom(),
                             point,
                         )
+                        && in_group_scope(members, &object.id)
                 })
             })
     }
@@ -3814,6 +3868,9 @@ impl Viewer {
         self.attention.reset();
         self.clear_walk();
         self.link_notice = None;
+        if !reconnecting {
+            self.entered_group = None;
+        }
         if reconnecting {
             self.terminals.suspend(&self.browsers);
         } else {
@@ -3888,6 +3945,7 @@ impl Viewer {
         let board = self.scene.as_ref()?;
         let browse = matches!(self.answering.keys(), Keys::Browse);
         let shift = shift && browse;
+        let members = self.active_group(board).map(BoardObject::members);
         let editable = self.edit_scene();
         let scene = editable.filter(|_| !self.edits.busy());
         let zoom = self.camera.zoom();
@@ -3895,7 +3953,7 @@ impl Viewer {
             Tool::Select => {}
             Tool::Move => {
                 let scene = scene?;
-                let object = Self::object_at(scene, self.camera, CanvasHit::Move, None, position)?;
+                let object = Self::object_at(scene, self.camera, CanvasHit::Move, None, position, members)?;
                 if !movable(object) {
                     return None;
                 }
@@ -3910,7 +3968,7 @@ impl Viewer {
                 return Some(Drag::Draw(DrawGesture::shape(kind, position)));
             }
             Tool::Arrow => {
-                let object = Self::object_at(scene?, self.camera, CanvasHit::Bind, None, position);
+                let object = Self::object_at(scene?, self.camera, CanvasHit::Bind, None, position, members);
                 return Some(Drag::Draw(DrawGesture::arrow(position, object)));
             }
         }
@@ -3919,6 +3977,7 @@ impl Viewer {
             && let Some(object) = self.selection.single().and_then(|id| scene.object(id))
             && resizable(object)
             && !object.archived()
+            && in_group_scope(members, &object.id)
             && let Some(handle) = Handle::at(self.camera.screen_frame(object.frame), position)
         {
             return Some(Drag::Object(Gesture::new(
@@ -3937,6 +3996,7 @@ impl Viewer {
             },
             self.edits.preview(),
             position,
+            members,
         );
         if shift {
             if let Some(object) = hit {
@@ -3983,7 +4043,7 @@ impl Viewer {
         gesture.draft(self.camera, scene, |point| {
             viewport
                 .contains(point)
-                .then(|| Self::object_at(scene, self.camera, CanvasHit::Bind, None, point))
+                .then(|| Self::object_at(scene, self.camera, CanvasHit::Bind, None, point, self.active_group(scene).map(BoardObject::members)))
                 .flatten()
         })
     }
@@ -4097,13 +4157,14 @@ impl Viewer {
                 {
                     let camera = self.camera;
                     let preview = self.edits.preview();
+                    let members = self.active_group(scene).map(BoardObject::members);
                     self.selection
                         .replace(scene.objects.iter().filter_map(|object| {
                             let frame = object.drawable_frame()?;
                             let frame =
                                 preview.map_or(frame, |gesture| gesture.shown(object, frame));
-                            marquee_hits(area, object, camera.screen_frame(frame), camera)
-                                .then_some(object.id.as_str())
+                            (marquee_hits(area, object, camera.screen_frame(frame), camera)
+                                && in_group_scope(members, &object.id)).then_some(object.id.as_str())
                         }));
                     self.acknowledge_selection(false, cx);
                 } else {
@@ -4282,6 +4343,8 @@ impl Viewer {
             Some(Drag::Marquee(pointer)) => pointer.bounds(viewport),
             _ => None,
         };
+        let group = self.active_group(board);
+        let members = group.map(BoardObject::members);
         let mut selected = marquee.is_none().then(|| {
             index.object(&board.objects, self.selection.single()?)
         }).flatten();
@@ -4333,7 +4396,8 @@ impl Viewer {
             }
             let frame = self.camera.screen_frame(frame);
             let is_selected = if let Some(area) = marquee {
-                let hit = marquee_hits(area, object, frame, self.camera);
+                let hit = marquee_hits(area, object, frame, self.camera)
+                    && in_group_scope(members, &object.id);
                 if hit {
                     selected = Some(object);
                     selected_count += 1;
@@ -4518,6 +4582,10 @@ impl Viewer {
             in_view,
             board.objects.len()
         );
+        if let Some(group) = group {
+            status.push_str("   ·   ");
+            status.push_str(group.title());
+        }
         use std::fmt::Write;
         if selected_count > 1 {
             let _ = write!(status, "   ·   {selected_count} selected");
@@ -5532,6 +5600,53 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn select_all_respects_direct_members_and_escape_priority() {
+        let object = |id, kind, x, props| json!({
+            "id": id, "type": kind, "rev": 1, "z": 0,
+            "frame": {"x": x, "y": 40, "w": 200, "h": 160}, "props": props,
+        });
+        let objects = json!([
+            object("obj_outer", "group", 0, json!({"members": ["obj_inner", "obj_note"]})),
+            object("obj_inner", "group", 240, json!({"members": ["obj_terminal"]})),
+            object("obj_note", "note", 40, json!({})),
+            object("obj_terminal", "terminal", 300, json!({})),
+            object("obj_outside", "note", 700, json!({})),
+        ]);
+        with_keyboard_board(objects, |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                viewer.selection.select("obj_terminal");
+                viewer.terminals.focus("obj_terminal".into());
+                press_viewer_key(viewer, window, cx, "ctrl-a");
+                assert_eq!(viewer.selection.single(), Some("obj_terminal"));
+                assert_eq!(viewer.terminals.typing(), Some("obj_terminal"));
+                viewer.leave_tile(window, cx);
+                press_viewer_key(viewer, window, cx, "ctrl-a");
+                assert_eq!(viewer.selection.len(), 3);
+                assert!(viewer.selection.contains("obj_outside"));
+
+                viewer.selection.select("obj_outer");
+                viewer.menu_invoke(&app_menu::Invoke(Action::EnterGroup), window, cx);
+                press_viewer_key(viewer, window, cx, "ctrl-a");
+                assert_eq!(viewer.selection.single(), Some("obj_note"));
+                press_viewer_key(viewer, window, cx, "ctrl-alt-y");
+                press_viewer_key(viewer, window, cx, "ctrl-p");
+                assert!(viewer.find.is_some());
+                press_viewer_key(viewer, window, cx, "escape");
+                assert!(viewer.hide_board_chrome);
+                press_viewer_key(viewer, window, cx, "escape");
+                assert!(!viewer.hide_board_chrome);
+                assert_eq!(viewer.entered_group.as_deref(), Some("obj_outer"));
+                press_viewer_key(viewer, window, cx, "escape");
+                assert!(viewer.entered_group.is_none());
+                assert_eq!(viewer.selection.single(), Some("obj_note"));
+                press_viewer_key(viewer, window, cx, "escape");
+                assert_eq!(viewer.selection.len(), 0);
+            }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn hiding_chrome_extends_geometry_without_changing_the_camera_or_selection() {
         with_keyboard_board(json!([]), |cx, handle| {
             handle.update(cx, |viewer, window, cx| {
@@ -5547,7 +5662,7 @@ mod tests {
                 assert!(viewer.composer_visible());
                 assert!(!visible.contains(point));
 
-                press_viewer_key(viewer, window, cx, "ctrl-alt-t");
+                press_viewer_key(viewer, window, cx, "ctrl-alt-y");
                 let full = viewer.viewport(window);
                 assert_eq!(full.h - visible.h, FOOTER);
                 assert!(full.contains(point));
@@ -5999,7 +6114,7 @@ mod tests {
         edits.frame(1, gesture).unwrap();
         let moved = edits.preview();
         assert!(moved.is_some(), "the commit keeps its preview until the host's snapshot");
-        let at = |preview, point| Viewer::object_at(&scene, camera, hit, preview, point).map(|o| o.id.as_str());
+        let at = |preview, point| Viewer::object_at(&scene, camera, hit, preview, point, None).map(|o| o.id.as_str());
         // Drawn at x 400..600 while the move commits: hit there, not at the old place.
         assert_eq!(at(moved, [500., 60.]), Some("obj_note"));
         assert_eq!(at(moved, [100., 60.]), None);

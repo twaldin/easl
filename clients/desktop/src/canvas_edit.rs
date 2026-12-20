@@ -104,6 +104,10 @@ impl Selection {
         self.0.contains(id)
     }
 
+    pub(super) fn ids(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(String::as_str)
+    }
+
     pub fn select(&mut self, id: &str) {
         if self.single() != Some(id) {
             self.0.clear();
@@ -786,6 +790,7 @@ enum PendingAction {
     Drawing,
     Delete,
     Group,
+    Paste { skipped: usize, group: Option<String> },
     Ungroup(Selection),
     Restack { board: String, opening: String, front: bool },
     Replay(Replay),
@@ -811,6 +816,7 @@ pub(super) enum Finished {
     /// Not the editor's: a frame, a deletion, or a replay, which only the notice reports.
     Edit,
     Grouped(String),
+    Pasted { ids: Vec<String>, group: Option<String> },
     Terminal(String),
     Drawn(String),
     Browser(String),
@@ -947,6 +953,10 @@ impl Edits {
             EditAction::CreateBrowser { .. } => PendingAction::Browser,
             EditAction::CreateChanges { .. } => PendingAction::Changes,
             EditAction::CreateCode { require_location, .. } => PendingAction::Code { go_to: require_location },
+            EditAction::Batch {
+                edit: BatchEdit::Paste { skipped, ref group, .. },
+                ..
+            } => PendingAction::Paste { skipped, group: group.clone() },
             _ => PendingAction::Note(saved(&action)),
         };
         self.request(epoch, self.next, action, pending)
@@ -1080,6 +1090,11 @@ impl Edits {
                 self.landed(pending.step);
                 self.notice = Some("Grouped.".into());
                 return Finished::Grouped(id);
+            }
+            (PendingAction::Paste { skipped, group }, Ok(EditOutcome::Pasted(ids))) => {
+                self.landed(pending.step);
+                self.notice = Some(super::canvas_clipboard::clipboard_notice("Pasted objects.", skipped));
+                return Finished::Pasted { ids, group };
             }
             (
                 PendingAction::Restack { board, opening, front },
@@ -1359,6 +1374,34 @@ mod tests {
         selected.select("missing");
         assert!(edits.restack(&board, &selected, true).unwrap().is_none());
         assert!(edits.replay(board.epoch, Replay::Undo).is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stacking_menu_works_without_taking_the_terminal_keys() {
+        use super::super::{Action, app_menu::Invoke, tests::with_keyboard_board};
+        use easl_desktop::{Follower, Link};
+
+        with_keyboard_board(json!([{
+            "id": "obj_term", "type": "terminal", "z": 0, "rev": 1,
+            "frame": {"x": 0, "y": 0, "w": 300, "h": 170}, "props": {},
+        }]), |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                let mut follower = Follower::new(Link::Socket("/fixture/host.sock".into()));
+                let (_updates, host, _answers, _worker) = follower.connect(viewer.target.clone());
+                viewer.host = Some(host);
+                viewer.selection.select("obj_term");
+                viewer.terminals.focus("obj_term".into());
+                for action in [Action::BringToFront, Action::SendToBack] {
+                    viewer.app_action(action, window, cx);
+                    assert!(!viewer.edits.busy());
+                    viewer.menu_invoke(&Invoke(action), window, cx);
+                    assert!(viewer.edits.busy());
+                    assert_eq!(viewer.terminals.typing(), Some("obj_term"));
+                    viewer.edits.finish(Ok(EditOutcome::Restacked { disconnected: false }));
+                }
+            }).unwrap();
+        });
     }
 
     #[test]

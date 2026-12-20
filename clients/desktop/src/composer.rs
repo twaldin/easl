@@ -4,19 +4,21 @@
 //! Return and Shift+Return insert a newline. Command+Return or Ctrl+Return sends. Escape leaves
 //! the dock and keeps the draft. Up and Down in an empty dock walk that target's sent prompts.
 
+use super::canvas_edit::Selection;
 use super::find::rank_query;
 use super::{field_frame, heading, input_handler, list_row, no_rows};
 use crate::answering::{NOTE_BYTES, Pasted};
 use crate::palette::{ACCENT, ERROR, HAIRLINE, INK, MUTED, PANEL, TILE};
 use crate::text_input::{
     self, Commit, Composition, Did, Doc, Edit, EditIntent, Heard, Kept, Key, LINES, Paste, TextInput,
-    Waiting,
+    To, Waiting,
 };
 use easl_desktop::{BoardObject, Kind, Link, Scene, TransportError};
 use gpui::{Context, Div, Keystroke, MouseButton, Window, div, prelude::*, px, rgb};
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::ops::Range;
 use std::rc::Rc;
 use std::time::Duration;
@@ -108,6 +110,7 @@ pub(super) fn items(scene: &Scene) -> Vec<Item> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Staged {
     pub id: String,
+    order: u64,
     pub object: String,
     pub kind: String,
     pub title: String,
@@ -256,6 +259,25 @@ impl Default for Draft {
 }
 
 impl Draft {
+    fn remove_chip(&mut self, waiting: &mut Waiting<Self>, index: usize, include_space: bool) -> bool {
+        let text = self.input.text();
+        let Some(at) = mark_offset(text, index) else { return false };
+        let intent = EditIntent::ChipRemoval;
+        let mut bytes = if include_space { chip_range(text, at) } else { at..at + MARK.len_utf8() };
+        self.constrain_removal(intent, &mut bytes, &mut []);
+        waiting.type_with_intent(self, Some(Kept::new(bytes)), "", intent).is_some_and(Did::redraw)
+    }
+
+    fn remove_chips(&mut self, waiting: &mut Waiting<Self>, mut matching: impl FnMut(&Staged) -> bool) -> bool {
+        let mut changed = false;
+        for index in (0..self.tokens.len()).rev() {
+            if matching(&self.tokens[index]) {
+                changed |= self.remove_chip(waiting, index, false);
+            }
+        }
+        changed
+    }
+
     fn prepend(&mut self, Restoring { mut saved, batch }: Restoring) -> bool {
         let before = self.restored.last().map_or(0, |r| r.order);
         let mut prefix = Vec::new();
@@ -1015,6 +1037,13 @@ impl PastePicker {
     }
 }
 
+struct MentionPaste {
+    board: BoardScope,
+    chips: HashSet<u64>,
+    recalled: Option<u64>,
+    confirmed: bool,
+}
+
 pub(super) struct Composer {
     pub(super) dock_height: f64,
     input: TextInput,
@@ -1043,6 +1072,7 @@ pub(super) struct Composer {
     picker: Picker,
     picker_at: usize,
     paste_picker: Option<PastePicker>,
+    mention_paste: Option<MentionPaste>,
     matches: Vec<usize>,
     cursor: usize,
     target_menu: bool,
@@ -1116,6 +1146,7 @@ impl Composer {
             picker: Picker::Closed,
             picker_at: 0,
             paste_picker: None,
+            mention_paste: None,
             matches: Vec::new(),
             cursor: 0,
             target_menu: false,
@@ -1291,12 +1322,13 @@ impl Composer {
                 .as_deref()
                 .is_some_and(|notice| notice.contains("may already be present"))
         {
-            self.targets = choose_targets(
-                &self.items,
+            let target = choose_target(
+                || self.items.iter().filter(|item| item.terminal).map(|item| (item.id.as_str(), item.agent)),
                 selected,
                 self.last_agent.as_deref(),
                 self.last_terminal.as_deref(),
             );
+            self.targets.extend(target.map(str::to_owned));
             self.remember_targets();
             if self
                 .notice
@@ -1349,6 +1381,56 @@ impl Composer {
         }
         let field_changed = self.remove_token(index);
         self.finish_edit(field_changed);
+    }
+
+    fn stage_selection(&mut self, scene: &Scene, selection: &Selection) -> Result<(), &'static str> {
+        if !self.composition.is_empty() || !self.waiting.is_empty() {
+            return Err("Finish the composition or clipboard edit before staging mentions.");
+        }
+        let mut selected: Vec<_> = scene.objects.iter()
+            .filter(|object| selection.contains(&object.id))
+            .collect();
+        if selected.is_empty() {
+            return Err("Nothing to mention. Select a tile.");
+        }
+        let existing: HashSet<_> = self.tokens.iter().map(|token| token.object.as_str()).collect();
+        selected.retain(|object| !existing.contains(object.id.as_str()));
+        if selected.is_empty() {
+            return Ok(());
+        }
+        selected.sort_unstable_by(|a, b| {
+            a.frame.y.total_cmp(&b.frame.y)
+                .then(a.frame.x.total_cmp(&b.frame.x))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        self.edit_draft(|waiting, draft| waiting.edit(draft, Edit::Move(To::End, false)));
+        let mut changed = false;
+        for object in selected {
+            let insert = self.item_chip(Item::from(object));
+            changed |= self.edit_draft(|waiting, draft| {
+                waiting.insert_paste(draft, insert, EditIntent::PickerReplace)
+            });
+        }
+        self.finish_edit(changed);
+        Ok(())
+    }
+
+    fn remove_last_mention(&mut self) -> bool {
+        if !self.composition.is_empty() {
+            return false;
+        }
+        let Some((index, _)) = self.tokens.iter().enumerate().max_by_key(|(_, token)| token.order)
+        else { return false };
+        let changed = self.edit_draft(|waiting, draft| draft.remove_chip(waiting, index, false));
+        self.finish_edit(changed)
+    }
+
+    fn clear_mentions(&mut self) -> bool {
+        if !self.composition.is_empty() || self.tokens.is_empty() {
+            return false;
+        }
+        let changed = self.edit_draft(|waiting, draft| draft.remove_chips(waiting, |_| true));
+        self.finish_edit(changed)
     }
 
     pub(super) fn commit_text(&mut self, range: Option<std::ops::Range<usize>>, text: &str) -> bool {
@@ -1479,15 +1561,33 @@ impl Composer {
         numbered(self.input.text())
     }
 
-    /// The `<canvas-mentions>` block the drain builds from these staged mentions.
-    #[cfg(test)]
-    pub(super) fn mention_block(&self) -> String {
-        mention_block(
-            &self.board.1,
-            &self.root,
-            self.targets.first(),
-            &self.tokens,
-        )
+    fn peek_mentions(&self, scene: &Scene, caller: &str) -> Result<String, &'static str> {
+        mention_block(&self.board.1, &self.root, caller, &self.tokens, scene)
+    }
+
+    fn track_mention_paste(&mut self) {
+        self.mention_paste = Some(MentionPaste {
+            board: self.board.clone(),
+            chips: self.tokens.iter().map(|token| token.order).collect(),
+            recalled: self.recall.as_ref().map(|entry| entry.id),
+            confirmed: false,
+        });
+    }
+
+    fn land_mention_paste(&mut self, confirmed: bool) -> Option<&'static str> {
+        let mut paste = self.mention_paste.take()?;
+        if !confirmed {
+            return (paste.board == self.board)
+                .then_some("Couldn't confirm the terminal paste. Mentions were kept.");
+        }
+        if paste.board == self.board {
+            paste.confirmed = true;
+            self.mention_paste = Some(paste);
+            self.finish_edit(false);
+        } else if paste.recalled.is_none() && let Some(memory) = self.boards.get_mut(&paste.board) {
+            memory.draft.remove_chips(&mut Waiting::default(), |token| paste.chips.contains(&token.order));
+        }
+        None
     }
 
     pub(super) fn press(&mut self, stroke: &Keystroke) -> Pressed {
@@ -1655,6 +1755,10 @@ impl Composer {
     }
 
     fn ready_to_send(&mut self) -> Result<(), ()> {
+        if self.mention_paste.as_ref().is_some_and(|paste| paste.board == self.board) {
+            self.notice = Some("Mentions are being pasted into the terminal.".into());
+            return Err(());
+        }
         if self.approved.is_some() || !self.inflight.is_empty() {
             self.notice = Some("A prompt is still in flight.".into());
             return Err(());
@@ -2200,26 +2304,30 @@ impl Composer {
             self.dismiss_picker();
             return;
         }
-        let staged = Staged {
-            id: format!("men_{:08x}", self.fresh()),
-            object: item.id.clone(),
-            kind: item.kind.clone(),
-            title: item.title.clone(),
-            label: item.label(),
-            location: item.location(),
-            excerpt: item.excerpt.clone(),
-            staged_at: rfc3339(self.now()),
-            edited: false,
-            terminal: item.terminal,
-        };
+        let insert = self.item_chip(item);
         let caret = self.input.caret();
         let at = self.picker_at.min(caret);
         self.input.select(at..caret);
-        self.edit_draft(|waiting, draft| {
-            waiting.insert_paste(draft, Insert::Chip(Box::new(staged)), EditIntent::PickerReplace)
-        });
+        self.edit_draft(|waiting, draft| waiting.insert_paste(draft, insert, EditIntent::PickerReplace));
         self.settle_edit();
         self.dismiss_picker();
+    }
+
+    fn item_chip(&mut self, item: Item) -> Insert {
+        let order = self.fresh();
+        Insert::Chip(Box::new(Staged {
+            id: format!("men_{order:08x}"),
+            order,
+            label: item.label(),
+            location: item.location(),
+            object: item.id,
+            kind: item.kind,
+            title: item.title,
+            excerpt: item.excerpt,
+            staged_at: rfc3339(self.now()),
+            edited: false,
+            terminal: item.terminal,
+        }))
     }
 
     fn delete_query(&mut self) {
@@ -2234,15 +2342,7 @@ impl Composer {
     }
 
     fn remove_token(&mut self, index: usize) -> bool {
-        mark_offset(self.input.text(), index).is_some_and(|at| {
-            self.edit_draft(|waiting, draft| {
-                let intent = EditIntent::ChipRemoval;
-                let mut bytes = chip_range(draft.input.text(), at);
-                // Capture only owned bytes; replay checks again if a rollback changes ownership.
-                draft.constrain_removal(intent, &mut bytes, &mut []);
-                waiting.type_with_intent(draft, Some(Kept::new(bytes)), "", intent).is_some_and(Did::redraw)
-            })
-        })
+        self.edit_draft(|waiting, draft| draft.remove_chip(waiting, index, true))
     }
 
     fn history_nav(&self) -> bool {
@@ -2291,6 +2391,16 @@ impl Composer {
         if !self.waiting.is_empty() || !self.composition.is_empty() {
             return DraftChange::default();
         }
+        let mut pasted = false;
+        if self.mention_paste.as_ref().is_some_and(|paste| paste.confirmed) {
+            let paste = self.mention_paste.take().unwrap();
+            let matching = |token: &Staged| paste.chips.contains(&token.order);
+            if paste.recalled == self.recall.as_ref().map(|entry| entry.id) || self.recall.is_none() {
+                pasted = self.edit_draft(|waiting, draft| draft.remove_chips(waiting, matching));
+            } else if paste.recalled.is_none() && let Some(live) = &mut self.live {
+                live.remove_chips(&mut Waiting::default(), matching);
+            }
+        }
         if self.recall.as_ref().is_some_and(|entry| {
             entry.saved.text != self.input.text() || entry.saved.tokens != self.tokens
         }) {
@@ -2299,7 +2409,9 @@ impl Composer {
         } else if self.recall.is_some() {
             return DraftChange::default();
         }
-        self.flush_restorations()
+        let mut change = self.flush_restorations();
+        change.field_changed |= pasted;
+        change
     }
 
     fn flush_restorations(&mut self) -> DraftChange {
@@ -2894,39 +3006,28 @@ impl Composer {
 
 
 
-fn choose_targets(
-    items: &[Item],
+fn choose_target<'a, I: Iterator<Item = (&'a str, bool)>>(
+    terminals: impl Fn() -> I,
     selected: Option<&str>,
     last_agent: Option<&str>,
     last_terminal: Option<&str>,
-) -> Vec<String> {
-    let terminals: Vec<&Item> = items.iter().filter(|item| item.terminal).collect();
-    if terminals.is_empty() {
-        return Vec::new();
-    }
-    if let Some(id) = selected
-        && terminals.iter().any(|item| item.id == id)
-    {
-        return vec![id.to_owned()];
-    }
-    if let Some(id) = last_agent
-        && terminals.iter().any(|item| item.id == id && item.agent)
-    {
-        return vec![id.to_owned()];
-    }
-    let agents: Vec<_> = terminals.iter().filter(|item| item.agent).collect();
-    if agents.len() == 1 {
-        return vec![agents[0].id.clone()];
-    }
-    if let Some(id) = last_terminal
-        && terminals.iter().any(|item| item.id == id)
-    {
-        return vec![id.to_owned()];
-    }
-    if terminals.len() == 1 {
-        return vec![terminals[0].id.clone()];
-    }
-    Vec::new()
+) -> Option<&'a str> {
+    let known = |id: Option<&str>, agent_only: bool| {
+        let id = id?;
+        terminals().find_map(|(candidate, agent)| {
+            (candidate == id && (!agent_only || agent)).then_some(candidate)
+        })
+    };
+    let only = |agent_only: bool| {
+        let mut candidates = terminals().filter_map(|(id, agent)| (!agent_only || agent).then_some(id));
+        let first = candidates.next()?;
+        candidates.next().is_none().then_some(first)
+    };
+    known(selected, false)
+        .or_else(|| known(last_agent, true))
+        .or_else(|| only(true))
+        .or_else(|| known(last_terminal, false))
+        .or_else(|| only(false))
 }
 
 fn mention_query(text: &str, caret: usize) -> Option<(usize, &str)> {
@@ -2968,55 +3069,49 @@ fn numbered(text: &str) -> String {
     out.trim().to_owned()
 }
 
-#[cfg(test)]
-fn mention_block(board: &str, root: &str, caller: Option<&String>, tokens: &[Staged]) -> String {
-    if tokens.is_empty() {
-        return String::new();
-    }
-    let mut out = vec![format!(
-        "<canvas-mentions board=\"{}\" root=\"{}\">",
-        attr(board),
-        attr(root)
-    )];
+fn mention_block(board: &str, root: &str, caller: &str, tokens: &[Staged], scene: &Scene) -> Result<String, &'static str> {
+    const TOO_LARGE: &str = "Mention context is too large to paste. Mentions were kept.";
+    let mut out = format!("<canvas-mentions board=\"{}\" root=\"{}\">\n", attr(board), attr(root));
     let mut any_terminal = false;
     let mut any_other = false;
     for (index, token) in tokens.iter().enumerate() {
-        let yours = if token.terminal && caller.is_some_and(|id| id == &token.object) {
-            " (your terminal)"
-        } else {
-            ""
-        };
-        let title = if token.title.is_empty() {
-            String::new()
-        } else {
-            format!(" \"{}\"", attr(&token.title))
-        };
-        out.push(format!(
-            "[{}] {} {}{title}{yours}",
-            index + 1,
-            token.kind,
-            token.object
-        ));
-        if !token.excerpt.is_empty() {
-            out.push(format!("    {}", token.excerpt));
+        let id = &token.object;
+        if out.len() > NOTE_BYTES {
+            return Err(TOO_LARGE);
         }
-        any_terminal |= token.terminal;
-        any_other |= !token.terminal;
+        let Some(object) = scene.object(id) else {
+            let _ = writeln!(out, "[{}] object {id} (deleted)", index + 1);
+            continue;
+        };
+        let _ = write!(out, "[{}] {} {id}", index + 1, object.kind.as_str());
+        if let Some(title) = object.own_title().filter(|title| !title.is_empty()) {
+            let _ = write!(out, " \"{}\"", attr(title));
+        }
+        let terminal = object.kind == Kind::Terminal;
+        if terminal && id == caller {
+            out.push_str(" (your terminal)");
+        }
+        out.push('\n');
+        if let Some(text) = object.full_text().or_else(|| object.preview()) {
+            let end = text.char_indices().nth(4000).map_or(text.len(), |(at, _)| at);
+            for line in text[..end].lines().take(80) {
+                let _ = writeln!(out, "    {line}");
+            }
+        }
+        any_terminal |= terminal;
+        any_other |= !terminal;
     }
     if any_other {
-        out.push(
-            "Read more with the easl SDK or CLI: easl get <id> --as graph; look with easl render <id>"
-                .into(),
-        );
+        out.push_str("Read more with the easl SDK or CLI: easl get <id> --as graph; look with easl render <id>\n");
     }
     if any_terminal {
-        out.push(
-            "Read more of a terminal: easl agent.read --target <id> (--block -1: its last command's output, -2 the one before)"
-                .into(),
-        );
+        out.push_str("Read more of a terminal: easl agent.read --target <id> (--block -1: its last command's output, -2 the one before)\n");
     }
-    out.push("</canvas-mentions>".into());
-    out.join("\n")
+    out.push_str("</canvas-mentions>\n");
+    if out.len() > NOTE_BYTES {
+        return Err(TOO_LARGE);
+    }
+    Ok(out)
 }
 
 fn prompt_params(
@@ -3072,7 +3167,6 @@ fn chip_range(text: &str, mut at: usize) -> Range<usize> {
     at..end
 }
 
-#[cfg(test)]
 fn attr(value: &str) -> String {
     value
         .chars()
@@ -3247,6 +3341,71 @@ impl super::Viewer {
         self.answering.release();
         self.space_down = false;
         cx.notify();
+    }
+
+    pub(super) fn stage_selection_mentions(&mut self, cx: &mut Context<Self>) {
+        self.edits.notice = match &self.scene {
+            Some(scene) => self.composer.stage_selection(scene, &self.selection).err().map(Into::into),
+            None => Some("Nothing to mention. Select a tile.".into()),
+        };
+        cx.notify();
+    }
+
+    pub(super) fn remove_last_staged_mention(&mut self, cx: &mut Context<Self>) {
+        if self.composer.remove_last_mention() {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn clear_staged_mentions(&mut self, cx: &mut Context<Self>) {
+        if self.composer.clear_mentions() {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn paste_staged_mentions(&mut self, cx: &mut Context<Self>) {
+        self.edits.notice = self.paste_mentions_into_terminal(cx).err().map(Into::into);
+        cx.notify();
+    }
+
+    fn paste_mentions_into_terminal(&mut self, cx: &mut Context<Self>) -> Result<(), &'static str> {
+        if self.composer.mention_paste.is_some() {
+            return Err("Mentions are already being pasted.");
+        }
+        if self.composer.tokens.is_empty() {
+            return Err("No staged mentions to paste.");
+        }
+        if !self.composer.waiting.is_empty() || !self.composer.composition.is_empty() {
+            return Err("Finish the composition or clipboard edit before pasting mentions.");
+        }
+        let scene = self.scene.as_ref()
+            .filter(|scene| !scene.closed && matches!(self.availability, super::Availability::Live))
+            .ok_or("No live terminal to paste into. Mentions were kept.")?;
+        let target = self.terminals.typing().filter(|id| scene.terminal(id).is_some())
+            .or(self.composer.targets.first().map(String::as_str))
+            .or_else(|| {
+                if self.composer.targets_chosen { return None; }
+                choose_target(
+                    || scene.drawn_terminals().map(|tile| (tile.id.as_str(), tile.model().is_some())),
+                    self.selection.single(),
+                    self.composer.last_agent.as_deref(),
+                    self.composer.last_terminal.as_deref(),
+                )
+            })
+            .ok_or("No terminal to paste into. Focus a terminal or choose a prompt target.")?;
+        let text = self.composer.peek_mentions(scene, target)?;
+        let receipt = self.terminals.paste_mentions(target, &text)?;
+        self.composer.track_mention_paste();
+        cx.spawn(async move |this, cx| {
+            let confirmed = receipt.recv().await.is_ok();
+            let _ = this.update(cx, |viewer, cx| {
+                if let Some(notice) = viewer.composer.land_mention_paste(confirmed) {
+                    viewer.edits.notice = Some(notice.into());
+                }
+                cx.notify();
+            });
+        }).detach();
+        Ok(())
     }
 
     pub(super) fn composer_key(

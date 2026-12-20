@@ -100,7 +100,7 @@ impl Viewer {
         if let Some((id, frame)) = matching_review(self.scene.as_ref().unwrap(), base) {
             let id = id.to_owned();
             self.edits.notice = None;
-            self.show_link_target(&id, frame, window);
+            self.show_link_target_in(&id, frame, self.navigation_viewport(window));
             self.changes.refresh(&id);
             return;
         }
@@ -329,6 +329,21 @@ mod tests {
             }],
         });
         Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap())
+    }
+
+    #[test]
+    fn review_changes_does_not_reuse_a_tile_with_mixed_path_restrictions() {
+        for (paths, unrestricted) in [(json!(["src", 5]), false), (json!(["", 5, null]), true)] {
+            let snapshot = json!({
+                "board": "brd_test", "root": "/test", "revision": 1,
+                "objects": [{
+                    "id": "obj_changes", "type": "changes", "rev": 1, "z": 0,
+                    "frame": {"x": 0, "y": 0, "w": 400, "h": 300}, "props": {"paths": paths},
+                }],
+            });
+            let board = Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap());
+            assert_eq!(matching_review(&board, "HEAD").is_some(), unrestricted);
+        }
     }
 
     fn refused(code: &str, message: &str) -> Result<ResultCode, smol::channel::RecvError> {

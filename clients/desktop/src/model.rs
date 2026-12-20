@@ -644,7 +644,8 @@ impl Props<'_> {
         let specified = |raw| text(raw).is_some_and(|value| !value.is_empty());
         if specified(self.head)
             || specified(self.git_ref)
-            || parse::<Vec<String>>(self.paths).is_some_and(|paths| paths.iter().any(|path| !path.is_empty()))
+            || parse::<Vec<serde_json::Value>>(self.paths)
+                .is_some_and(|paths| paths.iter().any(|path| path.as_str().is_some_and(|path| !path.is_empty())))
         {
             return None;
         }

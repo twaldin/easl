@@ -1653,6 +1653,11 @@ impl Viewer {
             Finished::Grouped(id) | Finished::Drawn(id) | Finished::Browser(id)
             | Finished::Code(id) | Finished::Changes(id) => self.selection.select(&id),
             Finished::GoToCode(outcome) => self.finish_go_to_code(outcome),
+            Finished::Pasted { ids, group } => {
+                if self.entered_group == group {
+                    self.selection.replace(ids.iter().map(String::as_str));
+                }
+            }
             Finished::Terminal(id) => {
                 self.selection.select(&id);
                 self.terminals.reveal(id);

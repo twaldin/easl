@@ -174,11 +174,19 @@ actions! {
     ReviewChanges => ("reviewChanges", "Review Changes", "File", Some(binding("r", PRIMARY_SHIFT)));
     ReviewBranch => ("reviewBranch", "Review Branch", "File", Some(binding("r", THREE)));
     Close => ("performClose", "Close Window", "File", Some(binding("w", PRIMARY_SHIFT)));
-    WritePrompt => ("writePrompt", "Write Prompt", "Edit", Some(binding("i", PRIMARY)));
+    WritePrompt => ("focusComposer", "Write Prompt", "Edit", Some(binding("i", PRIMARY)));
     Undo => ("undoCanvas", "Undo", "Edit", Some(binding("z", PRIMARY)));
     Redo => ("redoCanvas", "Redo", "Edit", Some(binding("z", PRIMARY_SHIFT)));
+    Copy => ("copy", "Copy", "Edit", Some(binding("c", PRIMARY)));
+    CopyNoteMarkdown => ("copyNoteAsMarkdown", "Copy Note as Markdown", "Edit", None);
+    Paste => ("paste", "Paste", "Edit", Some(binding("v", PRIMARY)));
+    SelectAll => ("selectAll", "Select All", "Edit", Some(binding("a", PRIMARY)));
     Find => ("findInPage", "Find Tiles…", "Edit", Some(binding("f", PRIMARY)));
     Delete => ("deleteSelection", "Delete Selection", "Edit", Some(binding("backspace", PRIMARY)));
+    PasteMentions => ("pasteMentions", "Paste Mentions into Terminal", "Edit", Some(binding("v", Modifiers { shift: true, ..THREE })));
+    MentionCurrent => ("mentionCurrent", "Mention", "Edit", Some(binding("m", PRIMARY_SHIFT)));
+    RemoveLastMention => ("removeLastMention", "Remove Last Mention", "Edit", Some(binding("m", Modifiers { alt: true, ..PRIMARY_SHIFT })));
+    ClearMentions => ("clearMentions", "Clear Mentions", "Edit", None);
     GoTo => ("showNavigator", "Go to…", "View", Some(binding("p", PRIMARY)));
     GoToNextNeedsYou => ("goToNextNeedsYou", "Go to Next Needs-You", "View", Some(binding("j", PRIMARY)));
     LeaveTile => ("leaveTile", "Leave Tile", "View", Some(binding("escape", PRIMARY)));
@@ -196,13 +204,16 @@ actions! {
     StepUp => ("stepUp", "Step Up", "View", Some(binding("up", PRIMARY_ALT)));
     StepDown => ("stepDown", "Step Down", "View", Some(binding("down", PRIMARY_ALT)));
     ClearAttention => ("clearAttentionMarkers", "Clear Attention Markers", "View", None);
-    HideBoardChrome => ("toggleHideBoardChrome", "Hide Board Chrome", "View", Some(binding("t", PRIMARY_ALT)));
+    HideBoardChrome => ("toggleCanvasChrome", "Hide Board Chrome", "View", Some(binding(if cfg!(target_os = "linux") { "y" } else { "t" }, PRIMARY_ALT)));
+    ExitGroup => ("exitGroup", "Exit Group", "View", None);
     OpenBoard => ("openBoard", "Open Board…", "Board", Some(binding("o", PRIMARY_SHIFT)));
     OpenRemote => ("openRemote", "Open Remote…", "Board", Some(binding("o", THREE)));
     Group => ("groupSelection", "Group", "Board", Some(binding("g", PRIMARY)));
     Ungroup => ("ungroupSelection", "Ungroup", "Board", Some(binding("g", PRIMARY_SHIFT)));
     BringToFront => ("bringToFront", "Bring to Front", "Board", Some(binding("}", PRIMARY)));
     SendToBack => ("sendToBack", "Send to Back", "Board", Some(binding("{", PRIMARY)));
+    EnterGroup => ("enterGroup", "Enter Group", "Board", None);
+    CopyObjectIDs => ("copyObjectIDs", "Copy Object ID", "Board", None);
     Select => ("selectTool", "Select", "Board", Some(binding("v", PLAIN)));
     Move => ("moveTool", "Move", "Board", Some(binding("m", PLAIN)));
     Rectangle => ("rectangleTool", "Rectangle", "Board", Some(binding(RETRY_KEY, PLAIN)));
@@ -291,8 +302,7 @@ impl Action {
             return Err("This shortcut is reserved for leaving a terminal.");
         }
         if system_reserved(key, m)
-            && !((self.walk_heading().is_some() || self == Self::HideBoardChrome)
-                && self.default_binding() == chord)
+            && !(self.walk_heading().is_some() && self.default_binding() == chord)
         {
             return Err("This keyboard shortcut is reserved by the system.");
         }
@@ -472,6 +482,12 @@ fn read_config(path: &Path) -> io::Result<Option<Overrides>> {
         Action::HideBoardChrome,
         Action::BringToFront,
         Action::SendToBack,
+        Action::Copy,
+        Action::Paste,
+        Action::SelectAll,
+        Action::PasteMentions,
+        Action::MentionCurrent,
+        Action::RemoveLastMention,
     ] {
         if !overrides.contains_key(&action)
             && overrides.values().any(|custom| {

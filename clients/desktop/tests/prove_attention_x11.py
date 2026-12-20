@@ -266,7 +266,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
 
             def check(image):
                 rows = view_menu_rows(window, image)
-                require(len(rows) == 18, f"expected the View menu's 18 commands, got rows {rows}")
+                require(len(rows) == 19, f"expected the View menu's 19 commands, got rows {rows}")
                 return dict(rows=rows)
             shot(label, check)
             return receipt["frames"][label]["rows"]
@@ -347,14 +347,14 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         click(x + w / 2, y + h / 2)
         landed("08-typing-origin", origin, original=original)
         pty_took(origin, "before-needs-you")
-        press("ctrl+alt+t")
+        press("ctrl+alt+y")
         def hidden(image):
             require(not list(tab_chips(window, image)) and match(image.getpixel((4, window.height - 4)), "background"),
                     "terminal chrome shortcut did not hide the footer")
             return dict(chrome_hidden=True)
         shot("08b-chrome-hidden-while-typing", hidden)
         pty_took(origin, "typed-with-chrome-hidden")
-        press("ctrl+alt+t")
+        press("ctrl+alt+y")
         landed("08c-chrome-restored-while-typing", origin, original=original)
         press("ctrl+j")
         landed("09-j-from-typing-to-left-blocked", left)
@@ -386,7 +386,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         require(set(markers()) == {note["id"] for note in clear_notes}, "visiting one marker cleared other markers")
         rows = view_menu("15-view-menu-clear-attention-markers")
         start = len(wire.records())
-        click(185, rows[-2])
+        click(185, rows[16])
         for note in clear_notes:
             ack(note["id"], "cleared", dict(marker=marker_identity(raised[note["id"]])), start)
         require(not markers(), "View menu did not clear every marker on the primary board")

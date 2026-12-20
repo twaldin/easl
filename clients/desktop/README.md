@@ -165,11 +165,18 @@ Open **Easl ▸ Settings…** to record, clear, or reset a binding. If two actio
 | File | Open File as Code Tile… | Alt+Primary+O |
 | File | Review Changes | Shift+Primary+R |
 | File | Review Branch | Ctrl+Alt+Cmd+R on macOS, Ctrl+Alt+Super+R on Linux, Ctrl+Alt+Win+R on Windows |
-| View | Hide Board Chrome | Alt+Primary+T |
+| View | Hide Board Chrome | Ctrl+Alt+Y on Linux, Alt+Primary+T on macOS and Windows |
+| Edit | Select All, Copy, Paste | Primary+A, Primary+C, Primary+V |
+| Edit | Write Prompt | Primary+I |
+| Edit | Mention, Remove Last Mention | Shift+Primary+M, Alt+Shift+Primary+M |
 
 Primary is Cmd on macOS and Ctrl on Linux and Windows. **Open Board Folder…** keeps Primary+O.
 
-Use **Bring to Front** or **Send to Back** to move the selection as one undo step without changing its internal order. With **Hide Board Chrome**, the canvas extends into the tab bar, footer, and Prompt dock without moving the camera. Press the same shortcut or Esc on the canvas to restore them.
+The **Bring to Front** and **Send to Back** menu items move the selection as one undo step, even while you type in a tile. Their keyboard shortcuts do not intercept tile input. With **Hide Board Chrome**, the canvas extends into the tab bar, footer, and Prompt dock without moving the camera. Press the same shortcut or Esc on the canvas to restore them.
+
+**Board ▸ Enter Group** limits clicks, marquee selection, and **Select All** to the group's members. Use **View ▸ Exit Group** or Esc to return to the board. **Copy** and **Paste** duplicate canvas objects as one undo step. They skip terminals. Use **Board ▸ Copy Object ID** for IDs, or **Edit ▸ Copy Note as Markdown** for a note's source.
+
+**Edit ▸ Mention** adds the selection to the Prompt dock. **Remove Last Mention** removes the newest chip. **Clear Mentions** removes all chips. **Paste Mentions into Terminal** pastes the staged context without submitting the terminal input.
 
 If another viewer saves first, restart this viewer before retrying your edit. If the shortcut file cannot be read, the viewer uses default bindings without replacing the file. Choose **Restore Defaults** to explicitly replace it.
 
