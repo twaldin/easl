@@ -1,24 +1,26 @@
-use super::{Viewer, canvas_edit::Selection};
+use super::{Viewer, board_tabs::BoardKey, canvas_edit::Selection};
 use crate::{clipboard, text_input::clipboard_request_id};
 use easl_desktop::{BatchEdit, Camera, ClipboardObject, EditAction, Frame, Host, Kind, PasteObject, Scene, TransportError};
 use gpui::{Context, SharedString, Window};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use smol::channel::{self, Receiver, Sender};
 use std::{
     cell::OnceCell,
     cmp::Reverse,
     collections::{BinaryHeap, HashMap, HashSet},
-    hash::{DefaultHasher, Hash, Hasher},
     io::{self, Write},
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}},
 };
 
 const FORMAT: &str = "easl-canvas:1\n";
+const NATIVE_FORMAT: &str = if cfg!(windows) { "easl-canvas:1\r\n" } else { FORMAT };
 const OFFSET: f64 = 28.;
 const UNAVAILABLE: &str = "Board editing is unavailable.";
 const NOT_OBJECTS: &str = "The clipboard does not contain easl objects.";
+const PASTE_SUPERSEDED: &str = "Paste cancelled by a newer copy. Paste again.";
 const TOO_LARGE: &str = "These objects are too large to copy together.";
 static LATEST_COPY: AtomicU64 = AtomicU64::new(0);
 static COPY_RECEIPT: Mutex<Option<CopyReceipt>> = Mutex::new(None);
@@ -58,6 +60,12 @@ struct Skipped {
     questions: usize,
     #[serde(skip)]
     unsupported: usize,
+    #[serde(skip)]
+    unsafe_paths: usize,
+    #[serde(skip)]
+    unsupported_urls: usize,
+    #[serde(skip)]
+    omitted: Losses,
 }
 
 impl Skipped {
@@ -72,29 +80,86 @@ impl Skipped {
     }
 
     fn notice(&self, message: &str) -> String {
-        let mut parts = [(self.terminals, "terminal"), (self.questions, "question"), (self.unsupported, "unsupported object")]
-            .into_iter().filter(|(n, _)| *n != 0).peekable();
+        use std::fmt::Write as _;
+
+        let counts = [
+            (self.terminals, "terminal", "terminals"),
+            (self.questions, "question", "questions"),
+            (self.unsupported, "unsupported object", "unsupported objects"),
+            (self.unsafe_paths, "object with an unsafe path", "objects with unsafe paths"),
+            (self.unsupported_urls, "browser with an unsupported URL", "browsers with unsupported URLs"),
+        ];
+        let mut parts = counts.into_iter().filter(|(n, _, _)| *n != 0).peekable();
         let mut text = message.to_owned();
+        let mut omitted = self.omitted.labels().peekable();
+        if omitted.peek().is_some() {
+            text.push_str(" Omitted ");
+            while let Some(label) = omitted.next() {
+                text.push_str(label);
+                if omitted.peek().is_some() {
+                    text.push_str(if omitted.clone().count() == 1 { " and " } else { ", " });
+                }
+            }
+            text.push('.');
+        }
         if parts.peek().is_some() {
             text.push_str(" Skipped ");
-            while let Some((n, kind)) = parts.next() {
-                use std::fmt::Write as _;
-                let _ = write!(text, "{n} {kind}{}", if n == 1 { "" } else { "s" });
+            while let Some((n, singular, plural)) = parts.next() {
+                let _ = write!(text, "{n} {}", if n == 1 { singular } else { plural });
                 if parts.peek().is_some() {
                     text.push_str(if parts.clone().count() == 1 { " and " } else { ", " });
                 }
             }
             text.push('.');
         }
+        // Leave room for the menu strip and tool hint at the default 960 px width.
+        if text.len() > 96 {
+            text.truncate(message.len());
+            match self.omitted.labels().count() {
+                0 => {}
+                1 => text.push_str(" Omitted 1 kind of setting."),
+                n => { let _ = write!(text, " Omitted {n} kinds of settings."); }
+            }
+            let total = counts.into_iter().fold(0usize, |sum, (n, _, _)| sum.saturating_add(n));
+            match total {
+                0 => {}
+                1 => text.push_str(" Skipped 1 object."),
+                2..=9999 => { let _ = write!(text, " Skipped {total} objects."); }
+                _ => text.push_str(" Skipped over 9999 objects."),
+            }
+        }
         text
     }
+}
+
+#[derive(Default)]
+struct Losses(u8);
+
+impl Losses {
+    const PATHS: u8 = 1 << 0;
+    const NETWORK: u8 = 1 << 1;
+    const PROFILES: u8 = 1 << 2;
+    const REFS: u8 = 1 << 3;
+    const OTHER: u8 = 1 << 4;
+
+    fn labels(&self) -> impl Iterator<Item = &'static str> + Clone {
+        [
+            (Self::PATHS, "paths"), (Self::NETWORK, "network access"),
+            (Self::PROFILES, "profiles"), (Self::REFS, "Git refs"),
+            (Self::OTHER, "other settings"),
+        ].into_iter().filter_map(|(flag, label)| (self.0 & flag != 0).then_some(label))
+    }
+}
+
+enum ForeignSkip {
+    Unsupported,
+    Path,
+    Url,
 }
 
 #[derive(Deserialize)]
 struct CanvasClipboard {
     objects: Vec<ClipboardObject>,
-    #[serde(rename = "sourceBoard")]
-    source_board: Option<String>,
     #[serde(flatten)]
     skipped: Skipped,
 }
@@ -103,7 +168,7 @@ struct ClipboardLine(Vec<u8>);
 
 impl ClipboardLine {
     fn new() -> Self {
-        Self([FORMAT.as_bytes(), b"{\"objects\":["].concat())
+        Self([NATIVE_FORMAT.as_bytes(), b"{\"objects\":["].concat())
     }
 
     fn push(&mut self, object: &ClipboardObject) -> Result<(), String> {
@@ -113,11 +178,9 @@ impl ClipboardLine {
         serde_json::to_writer(self, object).map_err(|_| TOO_LARGE.to_owned())
     }
 
-    fn finish(mut self, board: &str, skipped: Skipped) -> Result<String, String> {
-        write!(self, "],\"terminals\":{},\"questions\":{},\"sourceBoard\":", skipped.terminals, skipped.questions)
+    fn finish(mut self, skipped: Skipped) -> Result<String, String> {
+        write!(self, "],\"terminals\":{},\"questions\":{}}}", skipped.terminals, skipped.questions)
             .map_err(|_| TOO_LARGE.to_owned())?;
-        serde_json::to_writer(&mut self, board).map_err(|_| TOO_LARGE.to_owned())?;
-        self.write_all(b"}").map_err(|_| TOO_LARGE.to_owned())?;
         Ok(String::from_utf8(self.0).expect("JSON is UTF-8"))
     }
 }
@@ -223,7 +286,7 @@ fn frame_ends(frame: Frame) -> [[f64; 2]; 2] {
 }
 
 impl LiveObjects {
-    fn clipboard(mut self, board: &str, skipped: Skipped) -> Result<String, String> {
+    fn clipboard(mut self, skipped: Skipped) -> Result<String, String> {
         let order = group_order(&self.objects).map_err(str::to_owned)?;
         let mut kept = vec![false; self.objects.len()];
         for i in order {
@@ -250,7 +313,7 @@ impl LiveObjects {
             }
             line.push(&object)?;
         }
-        line.finish(board, skipped)
+        line.finish(skipped)
     }
 }
 
@@ -303,13 +366,16 @@ fn group_order(objects: &[ClipboardObject]) -> Result<Vec<usize>, &'static str> 
     if order.len() == nonempty.len() { Ok(order) } else { Err("The objects contain a group cycle.") }
 }
 
-fn relative_path(path: &str) -> bool {
-    !path.is_empty() && path.trim() == path && !path.starts_with(['/', '~'])
-        && !path.contains(['\\', ':']) && !path.contains(char::is_control)
+fn path_parts(path: &str) -> bool {
+    !path.contains(['\\', ':']) && !path.contains(char::is_control)
         && path.split('/').all(|part| part == "." || !part.ends_with(['.', ' ']))
 }
 
-fn path_value(value: &Value) -> bool {
+fn relative_path(path: &str) -> bool {
+    !path.is_empty() && path.trim() == path && !path.starts_with(['/', '~']) && path_parts(path)
+}
+
+fn relative_value(value: &Value) -> bool {
     value.as_str().is_some_and(relative_path)
 }
 
@@ -326,30 +392,35 @@ impl<'a> ClipboardRoot<'a> {
 
     fn allows(&self, value: &Value) -> bool {
         let Some(raw) = value.as_str() else { return false };
-        if relative_path(raw) {
-            return true;
+        if !raw.starts_with('/') {
+            return self.allows_relative(self.path, raw);
         }
         let path = Path::new(raw);
-        if !raw.starts_with('/') || !self.path.has_root() || raw.trim() != raw || raw.contains('\\')
+        if !self.path.has_root() || raw.trim() != raw || raw.contains('\\')
             || path.components().any(|part| part == Component::ParentDir)
         {
             return false;
         }
         let Ok(suffix) = path.strip_prefix(self.path) else { return false };
-        if suffix.as_os_str().is_empty() || !suffix.components().all(|part| {
-            matches!(part, Component::Normal(name) if name.to_str().is_some_and(relative_path))
-        }) {
+        if !suffix.to_str().is_some_and(|suffix| !suffix.is_empty() && path_parts(suffix)) {
             return false;
         }
-        // A remote absolute path must be equivalent to a relative path already allowed on that host.
-        if !self.local {
-            return true;
-        }
+        !self.local || self.resolves_within(path)
+    }
+
+    fn allows_relative(&self, base: &Path, raw: &str) -> bool {
+        relative_path(raw) && (!self.local || self.resolves_within(&base.join(raw)))
+    }
+
+    fn resolves_within(&self, path: &Path) -> bool {
         let Some(root) = self.canonical.get_or_init(|| self.path.canonicalize().ok()) else { return false };
         let mut existing = path;
         loop {
             match existing.canonicalize() {
-                Ok(resolved) => return resolved.starts_with(root) && (existing != path || resolved != *root),
+                Ok(resolved) => {
+                    // Relative "." can name the root directly; a symlink to it cannot.
+                    return resolved.starts_with(root) && (existing != path || resolved != *root || path == self.path);
+                }
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {
                     // A missing leaf is OK; a dangling link is not a missing leaf.
                     if !existing.symlink_metadata().is_err_and(|err| err.kind() == io::ErrorKind::NotFound) {
@@ -373,9 +444,9 @@ fn public_url(value: &Value) -> bool {
     })
 }
 
-fn sanitize(object: &mut ClipboardObject, root: &ClipboardRoot<'_>) -> bool {
+fn sanitize(object: &mut ClipboardObject, root: &ClipboardRoot<'_>) -> Result<Losses, ForeignSkip> {
+    let mut omitted = Losses::default();
     let props = &mut object.props;
-    // Clipboard text can come from any app. Keep only fields meant to travel to another board.
     let allowed = match object.kind.as_str() {
         "note" => &["markdown", "title", "root", "zoom"][..],
         "html" => &["html", "title", "root", "state", "zoom"],
@@ -388,49 +459,83 @@ fn sanitize(object: &mut ClipboardObject, root: &ClipboardRoot<'_>) -> bool {
         "shape" => &["kind", "text", "points", "color", "fill", "textSize"],
         "arrow" => &["from", "to", "relation", "label", "color", "route"],
         "group" => &["members", "title", "color", "padding", "flow"],
-        _ => return false,
+        _ => return Err(ForeignSkip::Unsupported),
     };
-    props.retain(|field, _| allowed.contains(&field.as_str()));
-    let strip_unsafe = |props: &mut serde_json::Map<String, Value>, field| {
-        if props.get(field).is_some_and(|value| !path_value(value)) {
+    props.retain(|field, _| {
+        let field = field.as_str();
+        if identity_field(field) {
+            return false;
+        }
+        if allowed.contains(&field) {
+            return true;
+        }
+        omitted.0 |= match field {
+            "root" => Losses::PATHS,
+            "allowNetwork" => Losses::NETWORK,
+            "profile" => Losses::PROFILES,
+            "ref" | "refSha" => Losses::REFS,
+            _ => Losses::OTHER,
+        };
+        false
+    });
+    let mut drop_invalid = |props: &mut serde_json::Map<String, Value>, field, allowed: &dyn Fn(&Value) -> bool, loss| {
+        if props.get(field).is_some_and(|value| !allowed(value)) {
             props.remove(field);
+            omitted.0 |= loss;
         }
     };
     match object.kind.as_str() {
         "note" | "html" => {
-            if props.get("root").is_some_and(|value| !root.allows(value)) {
-                props.remove("root");
-            }
+            drop_invalid(props, "root", &|value| root.allows(value), Losses::PATHS);
         }
         "code" | "image" | "video" => {
             if !props.get("path").is_some_and(|value| root.allows(value)) {
-                return false;
+                return Err(ForeignSkip::Path);
             }
-            for field in ["poster", "diffBase", "pinnedCommit"] {
-                strip_unsafe(props, field);
+            drop_invalid(props, "poster", &|value| {
+                value.as_str().is_some_and(|raw| root.allows_relative(root.path, raw))
+            }, Losses::PATHS);
+            for field in ["diffBase", "pinnedCommit"] {
+                drop_invalid(props, field, &relative_value, Losses::REFS);
             }
         }
         "changes" => {
-            if props.get("root").is_some_and(|root| root.as_str() != Some("") && !path_value(root)) {
-                return false;
+            let base = match props.get("root") {
+                None => "",
+                Some(value) => value.as_str().ok_or(ForeignSkip::Path)?,
+            };
+            if !base.is_empty() && !root.allows_relative(root.path, base) {
+                return Err(ForeignSkip::Path);
+            }
+            let base = (root.local && !base.is_empty()).then(|| root.path.join(base));
+            let base = base.as_deref().unwrap_or(root.path);
+            for field in ["base", "head"] {
+                drop_invalid(props, field, &relative_value, Losses::REFS);
             }
             if let Some(paths) = props.get_mut("paths") {
-                let Some(paths) = paths.as_array_mut() else { return false };
-                if !paths.is_empty() {
-                    paths.retain(path_value);
+                let Some(paths) = paths.as_array_mut() else { return Err(ForeignSkip::Path) };
+                let count = paths.len();
+                paths.retain(|path| path.as_str().is_some_and(|raw| root.allows_relative(base, raw)));
+                if paths.len() != count {
                     if paths.is_empty() {
-                        return false;
+                        return Err(ForeignSkip::Path);
                     }
+                    omitted.0 |= Losses::PATHS;
                 }
             }
-            for field in ["base", "head"] {
-                strip_unsafe(props, field);
-            }
             if let Some(viewed) = props.get_mut("viewed").and_then(Value::as_object_mut) {
+                let count = viewed.len();
                 viewed.retain(|path, _| relative_path(path));
+                if viewed.len() != count {
+                    omitted.0 |= Losses::PATHS;
+                }
             }
             if let Some(reviewed) = props.get_mut("reviewed").and_then(Value::as_array_mut) {
-                reviewed.retain(|entry| entry.get("path").is_none_or(path_value));
+                let count = reviewed.len();
+                reviewed.retain(|entry| entry.get("path").is_none_or(relative_value));
+                if reviewed.len() != count {
+                    omitted.0 |= Losses::PATHS;
+                }
             }
         }
         "diagram" => {
@@ -438,15 +543,16 @@ fn sanitize(object: &mut ClipboardObject, root: &ClipboardRoot<'_>) -> bool {
                 if props.get("kind").and_then(Value::as_str) != Some("graph")
                     && props.get("symbol").and_then(Value::as_str).is_none_or(str::is_empty)
                 {
-                    return false;
+                    return Err(ForeignSkip::Path);
                 }
                 props.remove("path");
+                omitted.0 |= Losses::PATHS;
             }
         }
-        "browser" if props.get("url").is_some_and(|url| !public_url(url)) => return false,
+        "browser" if props.get("url").is_some_and(|url| !public_url(url)) => return Err(ForeignSkip::Url),
         _ => {}
     }
-    true
+    Ok(omitted)
 }
 
 struct PastePlan {
@@ -457,23 +563,37 @@ struct PastePlan {
 
 impl PastePlan {
     fn from_clipboard(
-        mut clipboard: CanvasClipboard, group: Option<&str>, root: &ClipboardRoot<'_>,
+        mut clipboard: CanvasClipboard, group: Option<&str>, root: &ClipboardRoot<'_>, trusted: bool,
     ) -> Result<Self, &'static str> {
         clipboard.objects.retain_mut(|object| {
             if clipboard.skipped.tile(&object.kind) {
                 return false;
             }
-            let supported = sanitize(object, root);
-            clipboard.skipped.unsupported += usize::from(!supported);
-            supported
+            if trusted {
+                drop_identity(object);
+                return true;
+            }
+            match sanitize(object, root) {
+                Ok(omitted) => {
+                    clipboard.skipped.omitted.0 |= omitted.0;
+                    true
+                }
+                Err(reason) => {
+                    match reason {
+                        ForeignSkip::Unsupported => clipboard.skipped.unsupported += 1,
+                        ForeignSkip::Path => clipboard.skipped.unsafe_paths += 1,
+                        ForeignSkip::Url => clipboard.skipped.unsupported_urls += 1,
+                    }
+                    false
+                }
+            }
         });
         Self::prepare(clipboard.objects, clipboard.skipped, group, &HashMap::new())
     }
 
     fn duplicate(mut live: LiveObjects, skipped: Skipped, group: Option<&str>) -> Result<Self, &'static str> {
         for object in &mut live.objects {
-            object.props.retain(|key, _| !matches!(key.as_str(),
-                "key" | "followOf" | "lastAction" | "lastChanges" | "history" | "drawingMachine"));
+            drop_identity(object);
         }
         Self::prepare(live.objects, skipped, group, &live.ends)
     }
@@ -564,6 +684,14 @@ impl PastePlan {
     }
 }
 
+fn identity_field(field: &str) -> bool {
+    matches!(field, "key" | "followOf" | "lastAction" | "lastChanges" | "history" | "drawingMachine")
+}
+
+fn drop_identity(object: &mut ClipboardObject) {
+    object.props.retain(|field, _| !identity_field(field));
+}
+
 fn point(binding: &Value) -> Option<[f64; 2]> {
     let [x, y] = binding.get("point")?.as_array()?.as_slice() else { return None };
     let [x, y] = [x.as_f64()?, y.as_f64()?];
@@ -585,21 +713,34 @@ fn translated(frame: Frame, [dx, dy]: [f64; 2]) -> Frame {
     Frame { x: frame.x + dx, y: frame.y + dy, ..frame }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Fingerprint(u64, usize);
-
-fn decode(text: &str) -> Result<(CanvasClipboard, Fingerprint), &'static str> {
+fn decode(text: &str) -> Result<CanvasClipboard, &'static str> {
     let text = text.strip_prefix(FORMAT).or_else(|| text.strip_prefix("easl-canvas:1\r\n")).ok_or(NOT_OBJECTS)?;
-    let clipboard = serde_json::from_str(text).map_err(|_| NOT_OBJECTS)?;
-    let mut hasher = DefaultHasher::new();
-    text.hash(&mut hasher);
-    Ok((clipboard, Fingerprint(hasher.finish(), text.len())))
+    serde_json::from_str(text).map_err(|_| NOT_OBJECTS)
+}
+
+type ClipboardDigest = [u8; 32];
+
+fn clipboard_digest(text: &str) -> ClipboardDigest {
+    Sha256::digest(text.as_bytes()).into()
+}
+
+#[derive(Clone)]
+struct CanvasCopy {
+    sequence: u64,
+    board: BoardKey,
+    digest: ClipboardDigest,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PastePayload {
+    digest: ClipboardDigest,
+    source: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
 struct Cascade {
     scope: (u64, u64),
-    fingerprint: Fingerprint,
+    payload: PastePayload,
     delta: [f64; 2],
 }
 
@@ -607,29 +748,47 @@ struct Cascade {
 pub(super) struct CanvasPaste {
     request: u64,
     last: Option<Cascade>,
+    copy: Option<CanvasCopy>,
 }
 
 struct PasteContext {
     request: u64,
     scope: (u64, u64),
     board: String,
+    board_key: Option<BoardKey>,
     group: Option<String>,
     camera: Camera,
     viewport: Frame,
     last: Option<Cascade>,
+    copy: Option<CanvasCopy>,
 }
 
 impl PasteContext {
-    fn placement(&self, plan: &PastePlan, external: Option<(Fingerprint, Option<&str>)>) -> ([f64; 2], Option<Cascade>) {
+    fn prepare_clipboard(
+        &self, text: &str, root: &ClipboardRoot<'_>, current_copy: u64,
+    ) -> Result<(PastePlan, Option<Cascade>), &'static str> {
+        let clipboard = decode(text)?;
+        let digest = clipboard_digest(text);
+        let source = self.copy.as_ref().filter(|copy| {
+            Some(&copy.board) == self.board_key.as_ref() && copy.sequence == current_copy && copy.digest == digest
+        }).map(|copy| copy.sequence);
+        let mut plan = PastePlan::from_clipboard(clipboard, self.group.as_deref(), root, source.is_some())?;
+        let payload = PastePayload { digest, source };
+        let (delta, cascade) = self.placement(&plan, Some(payload));
+        plan.translate(delta)?;
+        Ok((plan, cascade))
+    }
+
+    fn placement(&self, plan: &PastePlan, payload: Option<PastePayload>) -> ([f64; 2], Option<Cascade>) {
         let Some(bounds) = plan.bounds else { return ([0.; 2], None) };
-        let same_board = external.is_none_or(|(_, board)| board.is_none_or(|board| board == self.board));
+        let same_board = payload.as_ref().is_none_or(|payload| payload.source.is_some());
         let visible = |delta| plan.objects.iter().any(|object| {
             object.kind != "group"
                 && self.camera.screen_frame(translated(object.frame, delta)).intersects(self.viewport)
         });
-        let prior = external.and_then(|(fingerprint, _)| self.last.filter(|last| {
-            last.scope == self.scope && last.fingerprint == fingerprint
-        }));
+        let prior = payload.and_then(|payload| {
+            self.last.as_ref().filter(|last| last.scope == self.scope && last.payload == payload)
+        });
         let delta = if let Some(prior) = prior.filter(|prior| visible(prior.delta)) {
             prior.delta.map(|d| d + OFFSET)
         } else if prior.is_none() && same_board && visible([0.; 2]) {
@@ -640,7 +799,7 @@ impl PasteContext {
             ]);
             [center[0] - (bounds.x + bounds.w / 2.), center[1] - (bounds.y + bounds.h / 2.)]
         };
-        (delta, external.map(|(fingerprint, _)| Cascade { scope: self.scope, fingerprint, delta }))
+        (delta, payload.map(|payload| Cascade { scope: self.scope, payload, delta }))
     }
 }
 
@@ -655,7 +814,7 @@ impl Viewer {
             format!("Copied {} object IDs.", ids.len()).into()
         };
         let text = ids.join("\n");
-        Self::publish_copy(CopyRequest::new(), text, notice, cx);
+        Self::publish_copy(CopyRequest::new(), text, None, notice, cx);
     }
 
     pub(super) fn copy_note_markdown(&mut self, cx: &mut Context<Self>) {
@@ -670,7 +829,7 @@ impl Viewer {
         let (host, id) = (host.clone(), note.id.clone());
         let request = CopyRequest::new();
         cx.spawn(async move |this, cx| {
-            let read = host.note(epoch, id).await.map(|note| note.markdown).map_err(|err| err.to_string());
+            let read = host.note(epoch, id).await.map(|note| (note.markdown, None)).map_err(|err| err.to_string());
             let _ = this.update(cx, |viewer, cx| {
                 viewer.copied_from_host(link, epoch, request, read, "Copied note as Markdown.".into(), cx);
             });
@@ -693,14 +852,16 @@ impl Viewer {
             return;
         };
         let (link, epoch) = (self.link, scene.epoch);
-        let board = scene.board.clone();
+        let board_key = self.board_tabs.active_key().cloned();
         let host = host.clone();
         let request = CopyRequest::new();
         let sequence = request.sequence;
         let notice = skipped.notice("Copied objects.").into();
         let read = cx.background_executor().spawn(async move {
-            read_sources(host, epoch, sources, false, || LATEST_COPY.load(Ordering::Relaxed) == sequence).await?
-                .clipboard(&board, skipped)
+            let text = read_sources(host, epoch, sources, false, || LATEST_COPY.load(Ordering::Relaxed) == sequence).await?
+                .clipboard(skipped)?;
+            let canvas = board_key.map(|board| CanvasCopy { sequence, board, digest: clipboard_digest(&text) });
+            Ok((text, canvas))
         });
         cx.spawn(async move |this, cx| {
             let read = read.await;
@@ -716,7 +877,7 @@ impl Viewer {
     }
 
     fn copied_from_host(
-        &mut self, link: u64, epoch: u64, request: CopyRequest, read: Result<String, String>,
+        &mut self, link: u64, epoch: u64, request: CopyRequest, read: Result<(String, Option<CanvasCopy>), String>,
         notice: SharedString, cx: &mut Context<Self>,
     ) {
         if self.link != link || self.scene.as_ref().is_none_or(|scene| scene.epoch != epoch)
@@ -725,7 +886,7 @@ impl Viewer {
             return;
         }
         match read {
-            Ok(text) => Self::publish_copy(request, text, notice, cx),
+            Ok((text, canvas)) => Self::publish_copy(request, text, canvas, notice, cx),
             Err(problem) => {
                 self.edits.notice = Some(format!("Copy failed: {problem}").into());
                 cx.notify();
@@ -733,13 +894,16 @@ impl Viewer {
         }
     }
 
-    fn publish_copy(request: CopyRequest, text: String, notice: SharedString, cx: &mut Context<Self>) {
+    fn publish_copy(
+        request: CopyRequest, text: String, canvas: Option<CanvasCopy>, notice: SharedString, cx: &mut Context<Self>,
+    ) {
         let written = clipboard::write(cx, text);
         cx.spawn(async move |this, cx| {
             let written = written.await;
             request.written.store(written, Ordering::Release);
             let _ = this.update(cx, |viewer, cx| {
                 if request.current() {
+                    viewer.canvas_paste.copy = canvas.filter(|_| written);
                     viewer.edits.notice = Some(if written { notice } else { "Could not write to the clipboard.".into() });
                     cx.notify();
                 }
@@ -762,36 +926,48 @@ impl Viewer {
             request: self.canvas_paste.request,
             scope: (self.link, epoch),
             board,
+            board_key: self.board_tabs.active_key().cloned(),
             group: self.entered_group.clone(),
             camera: self.camera,
             viewport: self.navigation_viewport(window),
             last: self.canvas_paste.last,
+            copy: self.canvas_paste.copy.clone(),
         })
     }
 
     fn canvas_paste_current(&self, context: &PasteContext) -> bool {
         self.canvas_paste.request == context.request && self.link == context.scope.0
+            && self.board_tabs.active_key() == context.board_key.as_ref()
             && self.entered_group == context.group && !self.edits.busy()
             && self.edit_scene().is_some_and(|scene| scene.epoch == context.scope.1 && scene.board == context.board)
     }
 
     pub(super) fn paste_canvas_objects(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let Some(context) = self.canvas_paste_context(window, cx) else { return };
+        let Some(mut context) = self.canvas_paste_context(window, cx) else { return };
         let root = self.scene.as_ref().unwrap().root.clone();
         let local = self.connection.local();
         // A canvas copy reads from the host first. Don't paste the old clipboard while it waits.
         let copy = COPY_RECEIPT.lock().unwrap().as_ref().filter(|receipt| !receipt.opens.is_closed()).cloned();
+        let latest_copy = LATEST_COPY.load(Ordering::Relaxed);
         let request = clipboard_request_id();
         let initial = copy.is_none().then(|| clipboard::canvas_text(cx, request));
         let background = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
             let clipboard = if let Some(copy) = copy {
                 let _ = copy.opens.recv().await;
-                if !copy.written.load(Ordering::Acquire) || LATEST_COPY.load(Ordering::Relaxed) != copy.sequence {
-                    return;
-                }
                 this.update(cx, |viewer, cx| {
-                    viewer.canvas_paste_current(&context).then(|| clipboard::canvas_text(cx, request))
+                    if !viewer.canvas_paste_current(&context) {
+                        return None;
+                    }
+                    if LATEST_COPY.load(Ordering::Relaxed) != copy.sequence {
+                        viewer.report_superseded_paste(cx);
+                        return None;
+                    }
+                    if !copy.written.load(Ordering::Acquire) {
+                        return None;
+                    }
+                    context.copy.clone_from(&viewer.canvas_paste.copy);
+                    Some(clipboard::canvas_text(cx, request))
                 }).ok().flatten()
             } else {
                 initial
@@ -800,13 +976,7 @@ impl Viewer {
             let (context, prepared, root) = background.spawn(async move {
                 let prepared = async {
                     let text = clipboard.await.ok_or("Could not read the clipboard.")?.into_text();
-                    let (mut clipboard, fingerprint) = decode(&text)?;
-                    let source_board = clipboard.source_board.take();
-                    drop(text);
-                    let mut plan = PastePlan::from_clipboard(clipboard, context.group.as_deref(), &ClipboardRoot::new(&root, local))?;
-                    let (delta, cascade) = context.placement(&plan, Some((fingerprint, source_board.as_deref())));
-                    plan.translate(delta)?;
-                    Ok((plan, cascade))
+                    context.prepare_clipboard(&text, &ClipboardRoot::new(&root, local), latest_copy)
                 }.await.map_err(str::to_owned);
                 (context, prepared, root)
             }).await;
@@ -817,6 +987,11 @@ impl Viewer {
                 viewer.submit_canvas_paste(context, prepared, false, cx);
             });
         }).detach();
+    }
+
+    fn report_superseded_paste(&mut self, cx: &mut Context<Self>) {
+        self.edits.notice = Some(PASTE_SUPERSEDED.into());
+        cx.notify();
     }
 
     pub(super) fn duplicate_canvas_objects(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -863,6 +1038,12 @@ impl Viewer {
         }
         match prepared {
             Ok((plan, cascade)) if !plan.objects.is_empty() => {
+                if cascade.as_ref().and_then(|cascade| cascade.payload.source)
+                    .is_some_and(|sequence| LATEST_COPY.load(Ordering::Relaxed) != sequence)
+                {
+                    self.report_superseded_paste(cx);
+                    return;
+                }
                 if !duplicate {
                     self.canvas_paste.last = cascade;
                 }
@@ -897,10 +1078,14 @@ impl Viewer {
     }
 
     pub(super) fn reveal_canvas_paste(&mut self, finished: &super::canvas_edit::Finished, window: &Window) {
-        if let super::canvas_edit::Finished::Pasted { group, bounds, .. } = finished
+        if let super::canvas_edit::Finished::Pasted { group, bounds, ids } = finished
             && self.entered_group == *group
         {
-            self.camera = super::nav_history::reveal(self.camera, *bounds, self.navigation_viewport(window));
+            let after = super::nav_history::reveal(self.camera, *bounds, self.navigation_viewport(window));
+            if self.availability.records_navigation() {
+                self.navigation.paste_reveal(self.camera, &self.selection, after, ids);
+            }
+            self.camera = after;
         }
     }
 }
@@ -914,8 +1099,67 @@ mod tests {
     }
 
     fn external(raw: &str, group: Option<&str>) -> PastePlan {
-        let (clipboard, _) = decode(raw).unwrap();
-        PastePlan::from_clipboard(clipboard, group, &ClipboardRoot::new("", false)).unwrap()
+        PastePlan::from_clipboard(decode(raw).unwrap(), group, &ClipboardRoot::new("", false), false).unwrap()
+    }
+
+    #[test]
+    fn only_the_same_windows_latest_exact_copy_on_its_source_board_has_duplicate_fidelity() {
+        use easl_desktop::{Link, Relay};
+
+        let board_key = |host, name: &str| {
+            BoardKey::new(Link::Relay(Relay::command(host).unwrap()), name.into())
+        };
+        let board = board_key("host-a", "brd_same");
+        let html = json!({"html": "<p>Draft</p>", "root": "../private", "allowNetwork": true,
+            "key": "original", "followOf": "obj_old", "history": [], "drawingMachine": "old"});
+        let browser = json!({"url": "about:blank", "profile": "work"});
+        let code = json!({"path": "src/main.rs", "ref": "feature", "refSha": "abc"});
+        let image = json!({"path": "/private/outside.png"});
+        let objects = serde_json::from_value(json!([
+            object("obj_html", "html", html),
+            object("obj_browser", "browser", browser.clone()),
+            object("obj_code", "code", code.clone()),
+            object("obj_image", "image", image.clone()),
+        ])).unwrap();
+        let text = LiveObjects { objects, ends: HashMap::new() }.clipboard(Skipped::default()).unwrap();
+        let payload: Value = serde_json::from_str(text.split_once('\n').unwrap().1).unwrap();
+        assert!(payload.get("sourceBoard").is_none());
+        let root = ClipboardRoot::new("/board", false);
+        let mut context = PasteContext {
+            request: 1, scope: (1, 1), board: "brd_same".into(), board_key: Some(board.clone()),
+            group: None, camera: Camera::default(), viewport: Frame { x: 0., y: 0., w: 500., h: 250. },
+            last: None, copy: None,
+        };
+        let assert_foreign = |plan: PastePlan, header| {
+            let [html, browser, code] = plan.objects.as_slice() else { panic!("expected three foreign tiles") };
+            assert_eq!(Value::Object(html.props.clone()), json!({"html": header}));
+            assert_eq!(Value::Object(browser.props.clone()), json!({"url": "about:blank"}));
+            assert_eq!(Value::Object(code.props.clone()), json!({"path": "src/main.rs"}));
+            assert_eq!(plan.skipped.notice("Pasted objects."),
+                "Pasted objects. Omitted 4 kinds of settings. Skipped 1 object.");
+            assert_eq!(html.frame.x, 210.);
+        };
+
+        assert_foreign(context.prepare_clipboard(&text, &root, 7).unwrap().0, "<p>Draft</p>");
+        context.copy = Some(CanvasCopy { sequence: 7, board, digest: clipboard_digest(&text) });
+        let (plan, _) = context.prepare_clipboard(&text, &root, 7).unwrap();
+        let [html, pasted_browser, pasted_code, pasted_image] = plan.objects.as_slice() else {
+            panic!("expected four same-board tiles");
+        };
+        assert_eq!(Value::Object(html.props.clone()),
+            json!({"html": "<p>Draft</p>", "root": "../private", "allowNetwork": true}));
+        assert_eq!(Value::Object(pasted_browser.props.clone()), browser);
+        assert_eq!(Value::Object(pasted_code.props.clone()), code);
+        assert_eq!(Value::Object(pasted_image.props.clone()), image);
+        assert_eq!(html.frame.x, 40.);
+        assert_eq!(plan.skipped.notice("Pasted objects."), "Pasted objects.");
+
+        assert_foreign(context.prepare_clipboard(&text.replace("Draft", "Changed"), &root, 7).unwrap().0, "<p>Changed</p>");
+        assert_foreign(context.prepare_clipboard(&text, &root, 8).unwrap().0, "<p>Draft</p>");
+        context.board_key = Some(board_key("host-a", "brd_other"));
+        assert_foreign(context.prepare_clipboard(&text, &root, 7).unwrap().0, "<p>Draft</p>");
+        context.board_key = Some(board_key("host-b", "brd_same"));
+        assert_foreign(context.prepare_clipboard(&text, &root, 7).unwrap().0, "<p>Draft</p>");
     }
 
     #[test]
@@ -925,14 +1169,16 @@ mod tests {
             "objects": [
                 {"id": "obj_outer", "type": "group", "rev": 1, "frame": {"x": 0, "y": 0, "w": 100, "h": 100}, "props": {"title": "Outer", "members": ["obj_inner", "obj_arrow", "obj_term"]}},
                 {"id": "obj_inner", "type": "group", "rev": 1, "frame": {"x": 0, "y": 0, "w": 100, "h": 100}, "props": {"members": ["obj_note"]}},
-                {"id": "obj_note", "type": "note", "rev": 2, "frame": {"x": 12, "y": 14, "w": 80, "h": 50}, "parent": "obj_outer", "props": {"markdown": "$0", "key": "original-key"}},
+                {"id": "obj_note", "type": "note", "rev": 2, "frame": {"x": 12, "y": 14, "w": 80, "h": 50}, "parent": "obj_outer",
+                 "props": {"markdown": "$0", "key": "original-key", "followOf": "obj_old", "lastAction": {},
+                           "lastChanges": [], "history": [], "drawingMachine": "old"}},
                 {"id": "obj_arrow", "type": "arrow", "rev": 3, "frame": {"x": 12, "y": 14, "w": 80, "h": 50}, "props": {"from": {"object": "obj_outer"}, "to": {"point": [40, 20]}, "label": "points back"}},
                 {"id": "obj_term", "type": "terminal", "rev": 1, "frame": {"x": 1, "y": 2, "w": 12, "h": 20}, "props": {"cwd": "/tmp"}}
             ]
         }));
         let mut plan = external(&raw, Some("obj_destination"));
         plan.translate([28., 28.]).unwrap();
-        assert_eq!(plan.skipped.terminals, 2);
+        assert_eq!(plan.skipped.notice("Pasted objects."), "Pasted objects. Skipped 2 terminals.");
         let [note, inner, arrow, outer] = plan.objects.as_slice() else { panic!("unexpected objects: {:?}", plan.objects) };
         assert_eq!((note.frame.x, note.frame.y, note.frame.w, note.frame.h), (40., 42., 80., 50.));
         assert_eq!(note.props, json!({"markdown": "$0"}).as_object().unwrap().clone());
@@ -1028,7 +1274,7 @@ mod tests {
     #[test]
     fn clipboard_keeps_absolute_paths_strictly_below_destination_root() {
         let raw = format!("{FORMAT}{}", json!({"sourceBoard": "untrusted", "objects": [
-            object("obj_inside", "code", json!({"path": "/root/src/./main.rs"})),
+            object("obj_inside", "code", json!({"path": "/root/src/./~old/main.rs"})),
             object("obj_outside", "code", json!({"path": "/etc/passwd"})),
             object("obj_sibling", "image", json!({"path": "/root-evil/image.png"})),
             object("obj_escape", "video", json!({"path": "/root/src/../../etc/clip.mp4"})),
@@ -1036,91 +1282,134 @@ mod tests {
             object("obj_note", "note", json!({"root": "/root/sub"})),
             object("obj_html", "html", json!({"root": "/root", "allowNetwork": true})),
         ]}));
-        let (clipboard, _) = decode(&raw).unwrap();
-        let plan = PastePlan::from_clipboard(clipboard, None, &ClipboardRoot::new("/root", false)).unwrap();
+        let plan = PastePlan::from_clipboard(decode(&raw).unwrap(), None, &ClipboardRoot::new("/root", false), false).unwrap();
         let [code, note, html] = plan.objects.as_slice() else { panic!("expected code, note, and HTML") };
-        assert_eq!(code.props["path"], "/root/src/./main.rs");
+        assert_eq!(code.props["path"], "/root/src/./~old/main.rs");
         assert_eq!(note.props["root"], "/root/sub");
         assert!(html.props.is_empty());
-        assert_eq!(plan.skipped.notice("Pasted objects."), "Pasted objects. Skipped 4 unsupported objects.");
+        assert_eq!(plan.skipped.notice("Pasted objects."),
+            "Pasted objects. Omitted paths and network access. Skipped 4 objects with unsafe paths.");
     }
 
     #[cfg(unix)]
     #[test]
     fn local_clipboard_checks_existing_ancestors_of_missing_paths_and_refuses_symlink_escapes() {
         use std::{fs, os::unix::fs::symlink};
-        let dir = std::env::temp_dir().join(format!("easl-clipboard-{}", std::process::id()));
-        fs::create_dir(&dir).unwrap();
-        let root = dir.join("root");
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let sub = root.join("sub");
         fs::create_dir(&root).unwrap();
-        symlink(&dir, root.join("outside")).unwrap();
-        symlink(dir.join("missing"), root.join("dangling")).unwrap();
+        fs::create_dir(&sub).unwrap();
+        symlink(dir.path(), root.join("outside")).unwrap();
+        symlink(dir.path().join("missing"), root.join("dangling")).unwrap();
         symlink(&root, root.join("same")).unwrap();
+        symlink(&sub, root.join("inside")).unwrap();
+        symlink(dir.path(), sub.join("outside")).unwrap();
         let policy = ClipboardRoot::new(root.to_str().unwrap(), true);
-        let allowed = |leaf| policy.allows(&json!(root.join(leaf)));
-        let result = [allowed("missing/deeper/file"), allowed("outside/file"), allowed("dangling/file"), allowed("same")];
-        fs::remove_dir_all(dir).unwrap();
-        assert_eq!(result, [true, false, false, false]);
+        let remote = ClipboardRoot::new(root.to_str().unwrap(), false);
+        for root_policy in [&policy, &remote] {
+            for path in [".", "./."] {
+                assert!(root_policy.allows(&json!(path)), "relative root {path}");
+                assert!(!root_policy.allows(&json!(root.join(path))), "absolute root {path}");
+            }
+        }
+        for (path, allowed) in [
+            ("missing/deeper/file", true), ("inside/~old/file", true), ("outside/file", false),
+            ("dangling/file", false), ("same", false),
+        ] {
+            assert_eq!(policy.allows(&json!(path)), allowed, "relative {path}");
+            assert_eq!(policy.allows(&json!(root.join(path))), allowed, "absolute {path}");
+            assert!(remote.allows(&json!(path)), "remote relative {path}");
+            assert!(remote.allows(&json!(root.join(path))), "remote absolute {path}");
+        }
+        let raw = format!("{FORMAT}{}", json!({"objects": [
+            object("obj_html", "html", json!({"root": "outside", "html": "<p>Keep me</p>"})),
+            object("obj_note", "note", json!({"root": "."})),
+            object("obj_root_changes", "changes", json!({"root": ".", "paths": ["sub/missing/file"]})),
+            object("obj_video", "video", json!({"path": "inside/clip.mp4", "poster": "outside/poster.png"})),
+            object("obj_changes", "changes", json!({"root": "sub", "paths": ["outside/file", "missing/file"]})),
+            object("obj_bad_changes", "changes", json!({"root": "outside"})),
+        ]}));
+        let plan = PastePlan::from_clipboard(decode(&raw).unwrap(), None, &policy, false).unwrap();
+        let [html, note, root_changes, video, changes] = plan.objects.as_slice() else { panic!("expected five local tiles") };
+        assert_eq!(Value::Object(html.props.clone()), json!({"html": "<p>Keep me</p>"}));
+        assert_eq!(note.props["root"], ".");
+        assert_eq!(Value::Object(root_changes.props.clone()), json!({"root": ".", "paths": ["sub/missing/file"]}));
+        assert_eq!(Value::Object(video.props.clone()), json!({"path": "inside/clip.mp4"}));
+        assert_eq!(Value::Object(changes.props.clone()), json!({"root": "sub", "paths": ["missing/file"]}));
+        assert_eq!(plan.skipped.notice("Pasted objects."),
+            "Pasted objects. Omitted paths. Skipped 1 object with an unsafe path.");
     }
 
     #[test]
     fn placement_cascades_and_resets_for_fresh_clipboard_text_and_board_openings() {
         let raw = format!("{FORMAT}{}", json!({"objects": [object("obj_note", "note", json!({"markdown": "Example"}))]}));
-        let (_, fingerprint) = decode(&raw).unwrap();
-        let payload = Some((fingerprint, Some("brd_same")));
+        let payload = |text: &str, source| Some(PastePayload { digest: clipboard_digest(text), source });
         let plan = external(&raw, None);
         let viewport = Frame { x: 4., y: 18., w: 500., h: 250. };
         let mut context = PasteContext {
-            request: 1, scope: (1, 1), board: "brd_same".into(), group: None,
-            camera: Camera::default(), viewport, last: None,
+            request: 1, scope: (1, 1), board: "brd_same".into(), board_key: None, group: None,
+            camera: Camera::default(), viewport, last: None, copy: None,
         };
-        let (first, last) = context.placement(&plan, payload);
+        let (first, last) = context.placement(&plan, payload(&raw, Some(1)));
         assert_eq!(first, [28., 28.]);
         context.last = last;
-        assert_eq!(context.placement(&plan, payload).0, [56., 56.]);
+        assert_eq!(context.placement(&plan, payload(&raw, Some(1))).0, [56., 56.]);
         assert_eq!(context.placement(&plan, None).0, [28., 28.]);
 
         let changed = raw.replace("Example", "Another");
-        let (_, fresh) = decode(&changed).unwrap();
-        assert_eq!(context.placement(&external(&changed, None), Some((fresh, Some("brd_same")))).0, first);
+        assert_eq!(context.placement(&external(&changed, None), payload(&changed, Some(1))).0, first);
         context.scope = (1, 2);
-        assert_eq!(context.placement(&plan, payload).0, first);
+        assert_eq!(context.placement(&plan, payload(&raw, Some(1))).0, first);
 
-        context.board = "brd_other".into();
-        let (cross_board, last) = context.placement(&plan, payload);
+        let (cross_board, last) = context.placement(&plan, payload(&raw, None));
         assert_eq!(cross_board, [202., 104.]);
         context.last = last;
-        assert_eq!(context.placement(&plan, payload).0, [230., 132.]);
+        assert_eq!(context.placement(&plan, payload(&raw, None)).0, [230., 132.]);
 
-        context.board = "brd_same".into();
         context.last = None;
         context.camera.pan([-850., -400.]);
-        let (offscreen, _) = context.placement(&plan, payload);
+        let (offscreen, _) = context.placement(&plan, payload(&raw, Some(1)));
         assert_eq!(offscreen, [1052., 504.]);
     }
 
     #[test]
     fn clipboard_drops_unsafe_paths_and_capabilities_without_discarding_safe_props() {
-        let raw = format!("{FORMAT}{}", json!({"objects": [
+        let raw = format!("{FORMAT}{}", json!({"terminals": 2, "questions": 3, "objects": [
+            object("obj_unknown", "future-type", json!({})),
             object("obj_path", "code", json!({"path": "/r/main.rs"})),
             object("obj_image", "image", json!({"path": "../test.png"})),
             object("obj_windows", "video", json!({"path": "C:\\Test\\clip.mp4"})),
             object("obj_file_url", "browser", json!({"url": "file:///r/page.html"})),
             object("obj_html", "html", json!({"html": "<p>Test</p>", "state": {"draft": "$0"}, "root": "/r", "allowNetwork": ["example.test"]})),
-            object("obj_browser", "browser", json!({"url": "about:blank", "title": "Tab", "profile": "work", "drawingMachine": {"id": "mch_old"}})),
+            object("obj_browser", "browser", json!({"url": "about:blank", "title": "Tab", "profile": "work",
+                "drawingMachine": {"id": "mch_old"}, "futureSetting": true})),
             object("obj_code", "code", json!({"path": "src/main.rs", "range": {"start": 2, "end": 3}, "ref": "other-checkout"})),
             object("obj_video", "video", json!({"path": "assets/clip.mp4", "poster": "assets/../../test.png", "muted": true})),
             object("obj_changes", "changes", json!({"root": "src", "paths": ["/r/main.rs", "lib.rs"], "viewed": {"../test.rs": true, "lib.rs": true}})),
             object("obj_diagram", "diagram", json!({"path": "../../side.rs", "line": 3})),
         ]}));
         let plan = external(&raw, None);
-        assert_eq!(plan.skipped.unsupported, 5);
+        assert_eq!(plan.skipped.notice("Pasted objects."),
+            "Pasted objects. Omitted 5 kinds of settings. Skipped 11 objects.");
         let [html, browser, code, video, changes] = plan.objects.as_slice() else { panic!("unexpected objects: {:?}", plan.objects) };
         assert_eq!(Value::Object(html.props.clone()), json!({"html": "<p>Test</p>", "state": {"draft": "$0"}}));
         assert_eq!(Value::Object(browser.props.clone()), json!({"url": "about:blank", "title": "Tab"}));
         assert_eq!(Value::Object(code.props.clone()), json!({"path": "src/main.rs", "range": {"start": 2, "end": 3}}));
         assert_eq!(Value::Object(video.props.clone()), json!({"path": "assets/clip.mp4", "muted": true}));
         assert_eq!(Value::Object(changes.props.clone()), json!({"root": "src", "paths": ["lib.rs"], "viewed": {"lib.rs": true}}));
+    }
+
+    #[test]
+    fn clipboard_notice_bounds_untrusted_skip_counts() {
+        let raw = format!("{FORMAT}{}", json!({"terminals": usize::MAX, "questions": usize::MAX, "objects": [
+            object("obj_term", "terminal", json!({})),
+            object("obj_file_url", "browser", json!({"url": "file:///notes.html"})),
+            object("obj_note", "note", json!({"futureSetting": true})),
+        ]}));
+        let plan = external(&raw, None);
+        assert_eq!(plan.skipped.notice("Pasted objects."),
+            "Pasted objects. Omitted 1 kind of setting. Skipped over 9999 objects.");
     }
 
     #[test]
@@ -1133,10 +1422,9 @@ mod tests {
         })).unwrap();
         let mut line = ClipboardLine::new();
         line.push(&object).unwrap();
-        let text = crate::answering::Pasted::for_canvas(line.finish("brd_source", Skipped::default()).unwrap()).into_text();
+        let text = crate::answering::Pasted::for_canvas(line.finish(Skipped::default()).unwrap()).into_text();
         let plan = external(&text, None);
         assert_eq!(plan.objects[0].props["html"], html);
         assert_eq!(plan.objects[0].props["state"], json!({"draft": "$0"}));
-        assert_eq!(decode(&text).unwrap().0.source_board.as_deref(), Some("brd_source"));
     }
 }

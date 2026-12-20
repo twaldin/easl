@@ -18,6 +18,10 @@ pub(super) struct BoardKey {
 }
 
 impl BoardKey {
+    pub(super) fn new(link: Link, board: String) -> Self {
+        Self { link, board }
+    }
+
     // A stable filename, not Rust's version-dependent Hash. Never serialize relay arguments:
     // a custom relay can carry credentials in its command line.
     fn viewport_id(&self) -> u64 {
@@ -212,6 +216,20 @@ struct Parked {
     editor: Option<NoteEditor>,
 }
 
+const ZOOM_PREFERENCE: &str = "allow-zoom-past-100";
+
+pub(super) fn read_zoom_preference(dir: &Path) -> bool {
+    let mut value = [0; 2];
+    fs::File::open(dir.join(ZOOM_PREFERENCE))
+        .and_then(|mut file| file.read(&mut value))
+        .is_ok_and(|n| n == 1 && value[0] == b'1')
+}
+
+pub(super) fn write_zoom_preference(dir: &Path, enabled: bool) -> std::io::Result<()> {
+    fs::create_dir_all(dir)?;
+    connect::atomic_private_write(&dir.join(ZOOM_PREFERENCE), dir, if enabled { b"1" } else { b"0" })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 struct SavedViewport {
     zoom: f64,
@@ -230,7 +248,6 @@ impl SavedViewport {
 
     fn restore(self, camera: &mut Camera, [x, y]: [f64; 2]) {
         camera.zoom_to(self.zoom, [0., 0.]);
-        // The zoom limit is a window preference (off by default), not a file preference.
         let ratio = camera.zoom() / self.zoom;
         camera.offset = if ratio == 1. {
             self.offset
@@ -849,7 +866,7 @@ impl Viewer {
         let mut cached = None;
         let mut viewport_id = None;
         if let Some(live) = &self.live {
-            let key = BoardKey { link: live.link().clone(), board: scene.board.clone() };
+            let key = BoardKey::new(live.link().clone(), scene.board.clone());
             let title = if let BoardTarget::Listed(board) = &self.target {
                 board.title.clone()
             } else {
@@ -899,6 +916,9 @@ impl Viewer {
     }
 
     pub(super) fn load_board_viewport(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.zoom_preference_loading {
+            return;
+        }
         let (Some(store), Some(viewport)) = (&self.board_tabs.store, &self.board_tabs.viewport) else { return };
         if !viewport.loading || self.board_tabs.read.is_some() {
             return;
@@ -976,6 +996,26 @@ mod tests {
         assert_eq!(read_viewport(&viewport_path(&dir, b)), Some(second));
         assert_eq!(read_viewport(&viewport_path(&dir, c)), None);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn zoom_preference_defaults_off_and_restores_the_chosen_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let read_camera = || {
+            let mut camera = Camera::default();
+            camera.set_expanded_zoom(read_zoom_preference(dir), [0., 0.]);
+            camera.zoom_to(2., [0., 0.]);
+            camera
+        };
+        assert_eq!(read_camera().zoom(), 1.);
+        write_zoom_preference(dir, true).unwrap();
+        let mut camera = read_camera();
+        assert_eq!(camera.zoom(), 2.);
+        write_zoom_preference(dir, false).unwrap();
+        camera.set_expanded_zoom(read_zoom_preference(dir), [0., 0.]);
+        assert_eq!(camera.zoom(), 1.);
+        assert_eq!(read_camera().zoom(), 1.);
     }
 
     #[test]

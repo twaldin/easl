@@ -10,7 +10,7 @@ publish = false
 
 [features]
 default = ["viewer"]
-viewer = ["dep:base64", "dep:gpui", "dep:gpui_platform", "dep:image", "dep:oxideav-h264", "dep:unicode-segmentation", "dep:x11rb", "dep:xkbcommon", "dep:raw-window-handle", "dep:rustix", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:portable-pty", "dep:vt100"]
+viewer = ["dep:base64", "dep:gpui", "dep:gpui_platform", "dep:image", "dep:oxideav-h264", "dep:sha2", "dep:unicode-segmentation", "dep:x11rb", "dep:xkbcommon", "dep:raw-window-handle", "dep:rustix", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:portable-pty", "dep:vt100"]
 
 [[bin]]
 name = "easl-desktop"
@@ -31,11 +31,15 @@ gpui_platform = { git = "https://github.com/twaldin/zed", rev = "83270e68e730cae
 base64 = { version = "0.23.1", optional = true }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"], optional = true }
 oxideav-h264 = { version = "=0.2.1", optional = true }
+sha2 = { version = "0.10", optional = true }
 # Where a character as a reader sees it, an extended grapheme cluster, starts and ends, which the
 # caret steps over, and Backspace and Delete erase, whole; gpui's.
 unicode-segmentation = { version = "1.13", optional = true }
 portable-pty = { version = "0.9", optional = true }
 vt100 = { version = "0.16.2", optional = true }
+
+[dev-dependencies]
+tempfile = "3"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

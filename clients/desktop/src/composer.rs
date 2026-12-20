@@ -15,7 +15,7 @@ use crate::text_input::{
     To, Waiting,
 };
 use easl_desktop::{BoardObject, Host, Kind, Link, Scene, TransportError};
-use gpui::{Context, Div, Keystroke, MouseButton, Window, div, prelude::*, px, rgb};
+use gpui::{Context, Div, Keystroke, MouseButton, UniformListScrollHandle, Window, div, prelude::*, px, rgb, uniform_list};
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -1057,6 +1057,8 @@ pub(super) struct Composer {
     waiting: Waiting<Draft>,
     composition: Composition,
     tokens: Vec<Staged>,
+    chip_overflow: bool,
+    chip_scroll: UniformListScrollHandle,
     returned: HashSet<String>,
     restored: Vec<Restored>,
     anchors: Vec<Anchor>,
@@ -1129,6 +1131,8 @@ impl Composer {
     fn with_clock(clock: Option<i64>) -> Self {
         Self {
             dock_height: 0.,
+            chip_overflow: false,
+            chip_scroll: UniformListScrollHandle::new(),
             input: TextInput::new(String::new(), LINES),
             waiting: Waiting::default(),
             composition: Composition::default(),
@@ -1296,6 +1300,7 @@ impl Composer {
         self.items.clear();
         self.notice = None;
         self.target_menu = false;
+        self.chip_overflow = false;
     }
 
     #[cfg(test)]
@@ -2022,60 +2027,128 @@ impl Composer {
         row
     }
 
-    fn chips(&self, cx: &Context<super::Viewer>) -> Div {
-        let mut row = div().flex().flex_wrap().gap_1();
-        for (index, token) in self.tokens.iter().take(VISIBLE_CHIPS).enumerate() {
-            let detail = if token.excerpt.is_empty() {
-                token.location.clone()
-            } else {
-                format!("{} · {}", token.location, token.excerpt)
-            };
-            row = row.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .px_2()
-                    .py(px(2.))
-                    .rounded(px(6.))
-                    .bg(rgb(TILE))
-                    .border_1()
-                    .border_color(rgb(HAIRLINE))
-                    .text_size(px(11.))
-                    .child(token.label.clone())
-                    .child(
-                        div()
-                            .text_color(rgb(MUTED))
-                            .child(clip(&detail, 48)),
-                    )
-                    .child(
-                        div()
-                            .id(("composer-chip", index))
-                            .cursor_pointer()
-                            .text_color(rgb(MUTED))
-                            .child("×")
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |viewer, _: &gpui::MouseDownEvent, _, cx| {
-                                    cx.stop_propagation();
-                                    viewer.composer.remove_mention(index);
-                                    cx.notify();
-                                }),
-                            ),
-                    ),
-            );
+    fn overflowing_chips(&self) -> bool {
+        self.chip_overflow && self.tokens.len() > VISIBLE_CHIPS
+    }
+
+    fn shown_chips(&self) -> &[Staged] {
+        let split = self.tokens.len().min(VISIBLE_CHIPS);
+        if self.overflowing_chips() { &self.tokens[split..] } else { &self.tokens[..split] }
+    }
+
+    fn toggle_chip_overflow(&mut self) {
+        self.chip_overflow = !self.overflowing_chips() && self.tokens.len() > VISIBLE_CHIPS;
+        if self.chip_overflow {
+            self.chip_scroll = UniformListScrollHandle::new();
         }
-        if self.tokens.len() > VISIBLE_CHIPS {
-            row = row.child(
+    }
+
+    fn remove_shown_chip(&mut self, order: u64) {
+        if let Some(index) = self.tokens.iter().position(|token| token.order == order) {
+            self.remove_mention(index);
+        }
+    }
+
+    fn chip(token: &Staged, index: usize, expanded: bool, cx: &Context<super::Viewer>) -> Div {
+        let order = token.order;
+        let detail = if token.excerpt.is_empty() {
+            token.location.clone()
+        } else {
+            format!("{} · {}", token.location, token.excerpt)
+        };
+        div()
+            .flex()
+            .flex_none()
+            .max_w_full()
+            .items_center()
+            .gap_1()
+            .h(px(20.))
+            .px_2()
+            .rounded(px(6.))
+            .bg(rgb(TILE))
+            .border_1()
+            .border_color(rgb(HAIRLINE))
+            .text_size(px(11.))
+            .child(div().min_w_0().truncate().child(token.label.clone()))
+            .child(
                 div()
-                    .px_2()
-                    .py(px(2.))
-                    .text_size(px(11.))
+                    .min_w_0()
+                    .truncate()
+                    .when(expanded, |detail| detail.flex_1())
                     .text_color(rgb(MUTED))
-                    .child(format!("+{} more", self.tokens.len() - VISIBLE_CHIPS)),
-            );
-        }
-        row
+                    .child(clip(&detail, 48)),
+            )
+            .child(
+                div()
+                    .id(("composer-chip", index))
+                    .flex_none()
+                    .px_1()
+                    .cursor_pointer()
+                    .text_color(rgb(MUTED))
+                    .hover(|style| style.text_color(rgb(INK)))
+                    .child("×")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |viewer, event: &gpui::MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            if event.click_count == 1 {
+                                viewer.composer.remove_shown_chip(order);
+                            }
+                            cx.notify();
+                        }),
+                    ),
+            )
+    }
+
+    fn chips(&self, cx: &Context<super::Viewer>) -> Div {
+        let expanded = self.overflowing_chips();
+        let row = div().flex().gap_1().items_start().min_w_0();
+        let shown = self.shown_chips();
+        let strip = div().min_w_0().flex_1();
+        let row = if expanded {
+            let list = uniform_list("composer-chip-overflow", shown.len(),
+                cx.processor(|viewer: &mut super::Viewer, range: Range<usize>, _, cx| {
+                    let chips = viewer.composer.shown_chips().get(range.clone()).unwrap_or_default();
+                    chips.iter().enumerate().map(|(offset, token)| {
+                        div().h(px(22.)).pb(px(2.)).child(Self::chip(token, range.start + offset, true, cx))
+                    }).collect()
+                }),
+            ).w_full().h(px(shown.len().min(VISIBLE_CHIPS) as f32 * 22.))
+                .track_scroll(&self.chip_scroll)
+                .when(shown.len() > VISIBLE_CHIPS, |list| list.pr(px(7.)));
+            row.child(strip.relative()
+                .on_scroll(|_, _, cx| cx.stop_propagation())
+                .child(list)
+                .children((shown.len() > VISIBLE_CHIPS).then(|| {
+                    let scroll = self.chip_scroll.0.borrow().base_handle.clone();
+                    gpui::canvas(|_, _, _| (), move |track, (), window, _| {
+                        let max = scroll.max_offset().y;
+                        if max > px(0.) {
+                            let h = track.size.height;
+                            let thumb = (h * (h / (h + max))).max(px(8.));
+                            let top = track.top() + (h - thumb) * (-scroll.offset().y / max).clamp(0., 1.);
+                            let bounds = gpui::Bounds::new(gpui::point(track.left(), top), gpui::size(track.size.width, thumb));
+                            window.paint_quad(gpui::fill(track, rgb(HAIRLINE)));
+                            window.paint_quad(gpui::fill(bounds, rgb(MUTED)));
+                        }
+                    }).absolute().right_0().top_0().bottom_0().w(px(3.))
+                })))
+        } else {
+            row.child(strip.flex().flex_wrap().gap_1().children(shown.iter().enumerate().map(
+                |(index, token)| Self::chip(token, index, false, cx),
+            )))
+        };
+        row.when(self.tokens.len() > VISIBLE_CHIPS, |row| {
+            let label: gpui::SharedString = if expanded {
+                "Collapse".into()
+            } else {
+                format!("+{} more", self.tokens.len() - VISIBLE_CHIPS).into()
+            };
+            row.child(action_button(label, cx, |viewer, cx| {
+                viewer.composer.toggle_chip_overflow();
+                cx.notify();
+            }))
+        })
     }
 
     fn picker_rows(&self, cx: &Context<super::Viewer>) -> Div {
@@ -2235,6 +2308,9 @@ impl Composer {
         self.returned = draft.returned;
         self.restored = draft.restored;
         self.anchors = draft.anchors;
+        if self.tokens.len() <= VISIBLE_CHIPS {
+            self.chip_overflow = false;
+        }
     }
 
     fn sync_picker(&mut self) {
@@ -3384,7 +3460,7 @@ fn unix_now() -> i64 {
 }
 
 fn action_button(
-    label: &'static str,
+    label: impl Into<gpui::SharedString>,
     cx: &Context<super::Viewer>,
     on: impl Fn(&mut super::Viewer, &mut Context<super::Viewer>) + 'static,
 ) -> Div {
@@ -3398,7 +3474,7 @@ fn action_button(
         .text_size(px(11.))
         .text_color(rgb(INK))
         .cursor_pointer()
-        .child(label)
+        .child(label.into())
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |viewer, event: &gpui::MouseDownEvent, _, cx| {
@@ -3482,15 +3558,18 @@ impl super::Viewer {
             .filter(|scene| !scene.closed && matches!(self.availability, super::Availability::Live))
             .ok_or(NO_LIVE_TERMINAL)?;
         let target = self.terminals.typing().filter(|id| scene.terminal(id).is_some())
-            .or(self.composer.targets.first().map(String::as_str))
             .or_else(|| {
-                if self.composer.targets_chosen { return None; }
-                choose_target(
-                    || scene.drawn_terminals().map(|tile| (tile.id.as_str(), tile.model().is_some())),
-                    self.selection.single(),
-                    self.composer.last_agent.as_deref(),
-                    self.composer.last_terminal.as_deref(),
-                )
+                if self.composer.targets_chosen {
+                    return self.composer.targets.first().map(String::as_str);
+                }
+                self.composer.targets.first().map(String::as_str).filter(|id| scene.terminal(id).is_some())
+                    .or_else(|| self.selection.single().filter(|id| scene.terminal(id).is_some()))
+                    .or_else(|| choose_target(
+                        || scene.drawn_terminals().map(|tile| (tile.id.as_str(), tile.model().is_some())),
+                        None,
+                        self.composer.last_agent.as_deref(),
+                        self.composer.last_terminal.as_deref(),
+                    ))
             })
             .ok_or("No terminal to paste into. Focus a terminal or choose a prompt target.")?
             .to_owned();
@@ -3518,15 +3597,18 @@ impl super::Viewer {
                 // The write and its receipt get their own deadline once the text is ready.
                 let deadline = Instant::now() + MENTION_PASTE_TIMEOUT;
                 smol::future::or(async {
-                    let receipt = this.update(cx, |viewer, _| {
+                    let receipt = this.update(cx, |viewer, cx| {
                         if viewer.link != link
                             || !matches!(viewer.availability, super::Availability::Live)
-                            || viewer.scene.as_ref().is_none_or(|scene| scene.closed || scene.epoch != epoch || scene.terminal(&target).is_none())
+                            || viewer.scene.as_ref().is_none_or(|scene| {
+                                scene.closed || scene.epoch != epoch
+                                    || scene.board != viewer.composer.board.1 || scene.terminal(&target).is_none()
+                            })
                             || !viewer.composer.mention_paste.as_ref().is_some_and(|paste| paste.board == viewer.composer.board)
                         {
                             return Err(NO_LIVE_TERMINAL);
                         }
-                        viewer.terminals.paste_mentions(&target, paste, deadline)
+                        viewer.deliver_paste_mentions(target, paste, deadline, cx)
                     }).map_err(|_| NO_LIVE_TERMINAL)??;
                     receipt.received().await
                 }, async {

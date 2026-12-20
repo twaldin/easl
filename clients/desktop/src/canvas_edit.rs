@@ -13,6 +13,7 @@ const DRAG_DISTANCE: f64 = 4.;
 const HANDLE_HIT: f64 = 5.;
 const HANDLE_ROOM: f64 = 28.;
 const HISTORY_LIMIT: usize = 200;
+const REPLAY_LIMIT: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Handle(i8, i8);
@@ -294,17 +295,22 @@ fn contained_members<'a>(mut pending: Vec<&'a str>, groups: &HashMap<&str, &'a [
 }
 
 fn arrange_count(selection: &Selection, scene: &Scene) -> usize {
-    let mut count = 0;
+    // Movable groups are drawn, and the scene orders drawn groups before other objects.
+    let mut selected = selection.objects(scene).take(selection.len()).filter(|o| movable(o)).peekable();
+    let mut groups = 0;
     let mut pending = Vec::new();
-    for object in selection.objects(scene).take(selection.len()).filter(|o| movable(o)) {
-        count += 1;
-        pending.extend(object.members().iter().map(String::as_str));
+    while selected.peek().is_some_and(|o| o.kind == Kind::Group) {
+        groups += 1;
+        pending.extend(selected.next().unwrap().members().iter().map(String::as_str));
     }
-    if !pending.is_empty() {
-        let contained = contained_members(pending, &group_members(scene));
-        count = selection.objects(scene).filter(|o| movable(o) && !contained.contains(o.id.as_str())).take(3).count();
+    if pending.is_empty() {
+        return groups.min(3) + selected.take(3usize.saturating_sub(groups)).count();
     }
-    count.min(3)
+    let contained = contained_members(pending, &group_members(scene));
+    selection.objects(scene)
+        .filter(|o| movable(o) && !contained.contains(o.id.as_str()))
+        .take(3)
+        .count()
 }
 
 impl Arrange {
@@ -937,6 +943,7 @@ pub(super) struct Edits {
     /// Keep the confirmed part of an interrupted restack until the next snapshot names its opening.
     resume_restack: Option<(String, String)>,
     pending: Option<Pending>,
+    queued_replays: VecDeque<Replay>,
     pub notice: Option<SharedString>,
 }
 
@@ -1025,6 +1032,7 @@ impl Edits {
         if self.pending.take().is_some() {
             self.notice = Some(format!("{reason}. Pending edit outcome unknown.").into());
         }
+        self.queued_replays.clear();
         if self.resume_restack.is_some() {
             return;
         }
@@ -1159,6 +1167,11 @@ impl Edits {
 
     pub fn replay(&mut self, epoch: u64, direction: Replay) -> Option<Edit> {
         if self.busy() {
+            if self.queued_replays.len() == REPLAY_LIMIT {
+                self.notice = Some("Undo and redo queue is full.".into());
+            } else {
+                self.queued_replays.push_back(direction);
+            }
             return None;
         }
         let (step, action, empty) = match direction {
@@ -1170,6 +1183,10 @@ impl Edits {
             return None;
         };
         Some(self.request(epoch, step, action, PendingAction::Replay(direction)))
+    }
+
+    pub(super) fn take_queued_replay(&mut self) -> Option<Replay> {
+        self.queued_replays.pop_front()
     }
 
     fn push_undo(&mut self, step: u64) {
@@ -1188,6 +1205,9 @@ impl Edits {
         let Some(pending) = self.pending.take() else {
             return Finished::Edit;
         };
+        if result.is_err() {
+            self.queued_replays.clear();
+        }
         let note = matches!(pending.action, PendingAction::Note(_));
         if matches!(pending.action, PendingAction::Code { go_to: true }) {
             return match result {
@@ -1427,24 +1447,33 @@ mod tests {
     }
 
     #[test]
-    fn arrange_count_excludes_nested_members_of_selected_groups() {
+    fn arrange_count_stops_at_three_independent_objects_without_counting_nested_members() {
         let frame = json!({"x": 10, "y": 10, "w": 80, "h": 50});
-        let objects = json!([
-            {"id": "obj_outer", "type": "group", "z": 1, "rev": 1, "frame": frame, "props": {"members": ["obj_inner"]}},
-            {"id": "obj_inner", "type": "group", "z": 2, "rev": 1, "frame": frame, "props": {"members": ["obj_child"]}},
-            {"id": "obj_child", "type": "note", "z": 3, "rev": 1, "frame": frame, "props": {}},
-            {"id": "obj_outside", "type": "note", "z": 4, "rev": 1, "frame": frame, "props": {}},
-        ]);
+        let children: Vec<_> = (0..1200).map(|i| format!("obj_child_{i}")).collect();
+        let mut objects = vec![
+            json!({"id": "obj_outer", "type": "group", "z": 1, "rev": 1, "frame": frame, "props": {"members": ["obj_inner"]}}),
+            json!({"id": "obj_inner", "type": "group", "z": 2, "rev": 1, "frame": frame, "props": {"members": children}}),
+        ];
+        objects.extend(children.iter().map(|id| json!({
+            "id": id, "type": "note", "z": 3, "rev": 1, "frame": frame, "props": {},
+        })));
+        for id in ["obj_left", "obj_right"] {
+            objects.push(json!({"id": id, "type": "note", "z": 4, "rev": 1, "frame": frame, "props": {}}));
+        }
         let scene = Scene::from_snapshot(serde_json::from_str(&json!({
             "board": "brd_edit", "root": "/edit", "revision": 1, "objects": objects,
         }).to_string()).unwrap());
         let mut selection = Selection::default();
-        selection.replace(["obj_outer", "obj_child"].into_iter());
+        selection.replace(children.iter().map(String::as_str));
+        assert_eq!(arrange_count(&selection, &scene), 3);
+        selection.toggle("obj_outer");
         assert_eq!(arrange_count(&selection, &scene), 1);
         selection.toggle("obj_inner");
         assert_eq!(arrange_count(&selection, &scene), 1);
-        selection.toggle("obj_outside");
+        selection.toggle("obj_left");
         assert_eq!(arrange_count(&selection, &scene), 2);
+        selection.toggle("obj_right");
+        assert_eq!(arrange_count(&selection, &scene), 3);
     }
 
     #[test]
@@ -1618,6 +1647,39 @@ mod tests {
         selected.select("missing");
         assert!(edits.restack(&board, &selected, true).unwrap().is_none());
         assert!(edits.replay(board.epoch, Replay::Undo).is_none());
+    }
+
+    #[test]
+    fn replay_uses_the_edit_step_that_lands_after_the_keypress() {
+        let mut edits = Edits::default();
+        let edit = edits.author(3, EditAction::Note {
+            id: "obj_note".into(), rev: 1, title: Some("New title".into()), markdown: None,
+        });
+        assert!(edits.replay(3, Replay::Undo).is_none());
+        edits.finish(Ok(EditOutcome::Updated));
+        let queued = edits.take_queued_replay().unwrap();
+        let undo = edits.replay(3, queued).unwrap();
+        assert_eq!((undo.action, undo.step), (EditAction::Undo, edit.step));
+
+        assert!(edits.replay(3, Replay::Redo).is_none());
+        assert!(edits.replay(3, Replay::Undo).is_none());
+        edits.finish(Ok(EditOutcome::Replayed {
+            step: Some(edit.step), pushed: true, retired: false, kept: false,
+        }));
+        let queued = edits.take_queued_replay().unwrap();
+        let redo = edits.replay(3, queued).unwrap();
+        assert_eq!((redo.action, redo.step), (EditAction::Redo, edit.step));
+
+        edits.finish(Ok(EditOutcome::Replayed {
+            step: Some(edit.step), pushed: true, retired: false, kept: false,
+        }));
+        let queued = edits.take_queued_replay().unwrap();
+        let undo_again = edits.replay(3, queued).unwrap();
+        assert_eq!((undo_again.action, undo_again.step), (EditAction::Undo, edit.step));
+
+        assert!(edits.replay(3, Replay::Redo).is_none());
+        edits.reset("Board switched");
+        assert!(edits.take_queued_replay().is_none());
     }
 
     #[cfg(target_os = "linux")]

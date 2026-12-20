@@ -1,7 +1,10 @@
 use std::{io::Cursor, sync::Arc};
 
 use gpui::RenderImage;
-use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, RgbaImage};
+use image::{
+    DynamicImage, ImageDecoder, ImageFormat, Limits, RgbaImage,
+    codecs::{jpeg::JpegDecoder, png::PngDecoder},
+};
 use oxideav_h264::{
     CODEC_ID_STR, h264_decoder::H264CodecDecoder, nal::parse_nal_unit,
     oxideav_core::{
@@ -137,24 +140,37 @@ fn still(data: &[u8], [w, h]: [u32; 2], format: ImageFormat) -> Result<RgbaImage
     if data.is_empty() || data.len() > MAX_STILL_BYTES {
         return Err(BAD_STILL);
     }
-    let mut reader = ImageReader::with_format(Cursor::new(data), format);
     let mut limits = Limits::default();
     limits.max_image_width = Some(w);
     limits.max_image_height = Some(h);
     limits.max_alloc = Some(u64::from(MAX_PIXELS) * 8);
-    reader.limits(limits);
-    let decoder = reader.into_decoder().map_err(|_| BAD_STILL)?;
-    if decoder.dimensions() != (w, h) {
-        return Err(BAD_SIZE);
-    }
-    let mut pixels = DynamicImage::from_decoder(decoder)
-        .map_err(|_| BAD_STILL)?
-        .into_rgba8();
+    let source = Cursor::new(data);
+    let mut pixels = match format {
+        ImageFormat::Png => {
+            let decoder = PngDecoder::with_limits(source, limits).map_err(|_| BAD_STILL)?;
+            still_rgba(decoder, (w, h))?
+        }
+        ImageFormat::Jpeg => {
+            let mut decoder = JpegDecoder::new(source).map_err(|_| BAD_STILL)?;
+            decoder.set_limits(limits).map_err(|_| BAD_STILL)?;
+            still_rgba(decoder, (w, h))?
+        }
+        _ => return Err(BAD_STILL),
+    };
     // GPUI reads straight-alpha BGRA from its RGBA-typed buffer.
     for pixel in pixels.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
     Ok(pixels)
+}
+
+fn still_rgba(decoder: impl ImageDecoder, size: (u32, u32)) -> Result<RgbaImage, TransportError> {
+    if decoder.dimensions() != size {
+        return Err(BAD_SIZE);
+    }
+    Ok(DynamicImage::from_decoder(decoder)
+        .map_err(|_| BAD_STILL)?
+        .into_rgba8())
 }
 
 fn bgra(
