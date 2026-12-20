@@ -6118,7 +6118,8 @@ class PerfBoard:
                     fill.rectangle((first, row, last, row), fill=255)
             samples = [((x + w - 4, y + h - 4), "body")]
             if titled:
-                samples.append(((x + w - 4, y + 12), "header"))
+                # Terminal controls can reach the right edge. Sample above the header text and buttons.
+                samples.append(((x + w - 6, y + 3), "header"))
             for point, color in samples:
                 point = tuple(map(math.floor, point))
                 if 0 <= point[0] < width and 0 <= point[1] < height:
@@ -6186,7 +6187,7 @@ class TestPerfCheckpoint(unittest.TestCase):
         camera = (1., 0., 0.)
         layout = PerfBoard([
             card("left", "note", (14, 22, 72, 144), 1, 1),
-            card("right", "note", (108, 30, 70, 60), 2, 1),
+            card("right", "terminal", (108, 30, 70, 60), 2, 1),
             card("arrow", "arrow", (86, 60, 22, 0), 3, 1,
                  **{"from": {"point": [86, 60]}, "to": {"point": [108, 60]}}),
         ])
@@ -6194,8 +6195,9 @@ class TestPerfCheckpoint(unittest.TestCase):
         draw = ImageDraw.Draw(image)
         for x, y, w, h in [(14, 22, 72, 144), (108, 30, 70, 60)]:
             draw.rounded_rectangle((x, y, x + w - 1, y + h - 1), 8, fill=COLORS["body"])
-            draw.rectangle((x + 1, y + 8, x + w - 2, y + 24), fill=COLORS["header"])
+            draw.rectangle((x + 5, y + 3, x + w - 6, y + 24), fill=COLORS["header"])
         draw.line((86, 60, 107, 60), fill=COLORS["outline"])
+        image.putpixel((174, 42), (154, 154, 154))  # The Restart label can reach the old header probe.
         for row, inset in enumerate((6, 4, 3, 2, 1, 1)):
             for y in (120 + row, 191 - row):
                 draw.line((12 + inset, y, 187 - inset, y), fill=COLORS["edge" if row == 0 else "panel"])
@@ -6211,7 +6213,7 @@ class TestPerfCheckpoint(unittest.TestCase):
             ((12, 120), "outline", "1 backdrop pixels show paint"),
             ((100, 192), "outline", "1 backdrop pixels show paint"),
             ((174, 86), "header", "first body"),
-            ((174, 42), "body", "first header"),
+            ((172, 33), "body", "first header"),
         ]:
             with self.subTest(point=point), self.assertRaisesRegex(AssertionError, error):
                 image = original.copy()

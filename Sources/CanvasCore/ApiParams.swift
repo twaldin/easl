@@ -5,7 +5,7 @@
 enum ApiParams {
     /// The schema's `version` and the hash of the file this was generated from (`client.attach`).
     static let schemaVersion = 2
-    static let schemaHash = "fe6fd86180d3b58e"
+    static let schemaHash = "75db7f16df7c64bb"
 
     static let methods: [String: (accepted: [String], required: [String])] = [
         "image.preview": (["id", "maxPixels", "board", "opening", "rev"], ["id", "maxPixels"]),
@@ -39,7 +39,7 @@ enum ApiParams {
         "object.delete": (["id", "board", "opening", "viewer", "step", "caller"], ["id"]),
         "object.measure": (["board", "type", "props", "width", "caller"], ["type", "props"]),
         "object.reload": (["id", "timeoutMs", "caller"], ["id"]),
-        "object.batch": (["board", "opening", "viewer", "step", "rev", "ops", "caller"], ["ops"]),
+        "object.batch": (["board", "opening", "viewer", "step", "rev", "objectRefs", "ops", "caller"], ["ops"]),
         "layout.place": (["id", "near", "side", "gap", "align", "caller"], ["id", "near"]),
         "layout.stack": (["ids", "direction", "gap", "wrapAt", "align", "origin", "caller"], ["ids"]),
         "layout.translate": (["ids", "dx", "dy", "caller"], ["ids", "dx", "dy"]),
