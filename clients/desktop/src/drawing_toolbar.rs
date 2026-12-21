@@ -1,7 +1,8 @@
 use super::{Action, ChromeTextSize, Frame, Viewer, app_menu, message, pixels};
 use crate::palette::{HAIRLINE, HIGHLIGHT, INK, MUTED, PANEL, drawing_color};
 use easl_desktop::{DrawingChange, DrawingColor, Fill};
-use gpui::{AnyElement, AvailableSpace, Bounds, Canvas, Context, Div, MouseButton, MouseDownEvent, Pixels, Render, SharedString, TransformationMatrix, Window, canvas, div, point, prelude::*, px, quad, rgb, size, transparent_black};
+use gpui::{AnyElement, AvailableSpace, Bounds, Canvas, Context, Div, MouseButton, MouseDownEvent, Pixels, Render, RenderImage, SharedString, Window, canvas, div, point, prelude::*, px, quad, rgb, size, transparent_black};
+use std::sync::{Arc, LazyLock};
 
 const TOOLS: [(Action, Icon); 7] = [
     (Action::Select, Icon::Select), (Action::Move, Icon::Move), (Action::Rectangle, Icon::Rect),
@@ -21,18 +22,25 @@ enum Icon {
     Select, Move, Rect, Ellipse, Arrow, Text, Draw, Color(DrawingColor, bool), Fill(Fill),
 }
 
-macro_rules! mask {
-    ($shape:literal) => {
-        concat!(
-            "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none' ",
-            "stroke='black' stroke-width='1.93' stroke-linecap='round' stroke-linejoin='round'>",
-            $shape, "</svg>"
-        ).as_bytes()
-    };
-}
+const ICON_SIDE: u32 = 28;
+const ICON_PIXELS: usize = ICON_SIDE as usize * ICON_SIDE as usize;
+// Nine row-major alpha masks in the order used by glyph().
+const ICON_MASKS: &[u8; 9 * ICON_PIXELS] = include_bytes!("drawing_icons.a8");
 
-fn glyph(icon: Icon, color: u32, diameter: Pixels) -> Canvas<()> {
-    canvas(|_, _, _| {}, move |bounds, (), window, cx| {
+static ICON_IMAGES: LazyLock<Arc<RenderImage>> = LazyLock::new(|| {
+    let frames = ICON_MASKS.chunks_exact(ICON_PIXELS).flat_map(|mask| {
+        [MUTED, INK].into_iter().map(move |grey| image::Frame::new(
+            image::RgbaImage::from_fn(ICON_SIDE, ICON_SIDE, |x, y| {
+                let grey = grey as u8;
+                image::Rgba([grey, grey, grey, mask[(y * ICON_SIDE + x) as usize]])
+            }),
+        ))
+    });
+    Arc::new(RenderImage::new(frames.collect::<Vec<_>>()))
+});
+
+fn glyph(icon: Icon, active: bool, diameter: Pixels) -> Canvas<()> {
+    canvas(|_, _, _| {}, move |bounds, (), window, _| {
         let center = bounds.center();
         if let Icon::Color(swatch, active) = icon {
             let circle = |radius: Pixels| Bounds::centered_at(center, size(radius * 2., radius * 2.));
@@ -45,22 +53,22 @@ fn glyph(icon: Icon, color: u32, diameter: Pixels) -> Canvas<()> {
             window.paint_quad(quad(circle(radius), radius, rgb(fill), px(0.), transparent_black(), Default::default()));
             return;
         }
-        let (name, data) = match icon {
-            Icon::Select => ("easl-draw-select", mask!("<path d='M4 1.3 16.4 10.8 10.2 11.4 8.6 18 4 13.8Z' fill='black' stroke='none'/>")),
-            Icon::Move => ("easl-draw-move", mask!("<path d='M1.8 10H18.2 M10 1.8V18.2 M5.2 6.8 1.8 10 5.2 13.2 M14.8 6.8 18.2 10 14.8 13.2 M6.8 5.2 10 1.8 13.2 5.2 M6.8 14.8 10 18.2 13.2 14.8'/>")),
-            Icon::Rect | Icon::Fill(Fill::None) => ("easl-draw-rect", mask!("<rect x='3.2' y='3.2' width='13.6' height='13.6'/>")),
-            Icon::Fill(Fill::Semi) => ("easl-draw-tint", mask!("<rect x='3.2' y='3.2' width='13.6' height='13.6'/><path d='M3.2 3.2H10V16.8H3.2Z' fill='black' stroke='none'/>")),
-            Icon::Fill(Fill::Solid) => ("easl-draw-solid", mask!("<rect x='3.2' y='3.2' width='13.6' height='13.6' fill='black'/>")),
-            Icon::Ellipse => ("easl-draw-ellipse", mask!("<circle cx='10' cy='10' r='7.4'/>")),
-            Icon::Arrow => ("easl-draw-arrow", mask!("<path d='M2.9 17 17 2.9 M9.1 2.9H17V10.8'/>")),
-            Icon::Text => ("easl-draw-text", mask!("<path d='M2.7 3.4H17.3 M10 3.4V17.2'/>")),
-            Icon::Draw => ("easl-draw-pen", mask!("<path d='M3.7 16.3 5.5 9.9 14.4 1.2 18.8 5.6 10 14.5Z M12.1 3.5 16.5 7.9'/>")),
+        let row = match icon {
+            Icon::Select => 0,
+            Icon::Move => 1,
+            Icon::Rect | Icon::Fill(Fill::None) => 2,
+            Icon::Fill(Fill::Semi) => 3,
+            Icon::Fill(Fill::Solid) => 4,
+            Icon::Ellipse => 5,
+            Icon::Arrow => 6,
+            Icon::Text => 7,
+            Icon::Draw => 8,
             Icon::Color(..) => unreachable!(),
         };
         let bounds = Bounds::centered_at(center, size(diameter, diameter));
-        // GPUI rasterizes a mask only on an atlas miss, not on every camera frame.
-        if let Err(error) = window.paint_svg(bounds, name.into(), Some(data), TransformationMatrix::unit(), rgb(color).into(), cx) {
-            eprintln!("drawing toolbar icon {name}: {error}");
+        let frame = row * 2 + usize::from(active);
+        if let Err(error) = window.paint_image(bounds, bounds, Default::default(), Arc::clone(&ICON_IMAGES), frame, false) {
+            eprintln!("drawing toolbar icon {row}: {error}");
         }
     }).size_full()
 }
@@ -184,7 +192,7 @@ impl Viewer {
                     let label = key.map_or_else(|| label.into(), |key| format!("{label} ({key})").into());
                     cx.new(|_| Tip(label, chrome)).into()
                 })
-                .child(glyph(icon, if active { INK } else { MUTED }, chrome.px(14.)))
+                .child(glyph(icon, active, chrome.px(14.)))
         };
         let row = div().flex().children(TOOLS.into_iter().take(count).enumerate().map(|(i, (action, icon))| {
             let tool = app_menu::tool(action, writable).unwrap();
