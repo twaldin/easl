@@ -46,19 +46,24 @@ class ReplyDelay(LiveWire):
         self.release_preview = threading.Event()
         self.creates = set()
         self.timings = []
-        self.refuse_next_stroke = False
+        self.refuse_stroke_in = 0
+        self.refuse_reads = False
+        self.reads = set()
 
     def relay(self, client, upstream):
         refused = None
 
         def request(payload):
             nonlocal refused
+            if self.refuse_reads and payload["method"] == "board.get":
+                self.reads.add(payload["id"])
             if payload["method"] == "object.create":
                 self.creates.add(payload["id"])
-                if self.refuse_next_stroke:
+                if self.refuse_stroke_in:
                     require(payload["params"]["props"]["kind"] == "ink", "fixture can only refuse a stroke")
-                    self.refuse_next_stroke = False
-                    refused = dict(payload, params=dict(payload["params"], type="invalid-proof-shape"))
+                    self.refuse_stroke_in -= 1
+                    if not self.refuse_stroke_in:
+                        refused = dict(payload, params=dict(payload["params"], type="invalid-proof-shape"))
 
         class Sender:
             fileno, recv = upstream.fileno, upstream.recv
@@ -73,6 +78,10 @@ class ReplyDelay(LiveWire):
         super().relay(client, Sender(), before_request=request)
 
     def deliver(self, client, line, kind, payload):
+        if kind == "reply" and payload["id"] in self.reads:
+            self.reads.remove(payload["id"])
+            payload = dict(id=payload["id"], ok=False, error=dict(code="conflict", message=REFUSED_SNAPSHOT))
+            line = json.dumps(payload).encode() + b"\n"
         if kind != "reply" or payload["id"] not in self.creates:
             super().deliver(client, line, kind, payload)
             return
@@ -84,8 +93,9 @@ class ReplyDelay(LiveWire):
             require(self.release_preview.wait(10), "proof did not release the stored stroke's reply")
         elif delay:
             time.sleep(delay)
+        forwarded = time.monotonic()
         super().deliver(client, line, kind, payload)
-        self.timings.append((payload["id"], (time.monotonic() - arrived) * 1000))
+        self.timings.append((payload["id"], (forwarded - arrived) * 1000, forwarded))
 
 
 class Replay(m11.Replay):
@@ -517,7 +527,7 @@ def prove_delayed_ink(proof, wire):
             replies = [p for _, k, p in trace if k == "reply" and p["id"] in requests]
             require(len(requests) == 5 and [p["id"] for p in replies] == requests and all(p["ok"] for p in replies),
                     f"create/reply order differs: {requests}, {replies}")
-            durations = [duration for _, duration in wire.timings[timing_offset:]]
+            durations = [duration for _, duration, _ in wire.timings[timing_offset:]]
             require(len(durations) == 5, f"wrong count of held replies: {durations}")
             require(all(duration >= ms - 1 for duration in durations), f"host replies were not delayed {ms}ms: {durations}")
             require([p["result"]["object"]["id"] for p in replies] == ids, "reply order differs from board order")
@@ -565,7 +575,7 @@ def prove_stroke_notice(proof, wire, note):
     area = (1018, 541, 1133, 593)
     blank = win.capture().crop(area)
     footer = (277, win.canvas_height + 24, win.width - 8, win.height)
-    wire.refuse_next_stroke = True
+    wire.refuse_stroke_in = 1
     proof.drag_path(points)
 
     def failure(im):
@@ -597,6 +607,92 @@ def prove_stroke_notice(proof, wire, note):
     proof.shot("sf3-undo-hint-after-refusal", lambda im: outcome(im, "Move Esc Undone"))
 
 
+def prove_stroke_notice_order(proof, wire, note, rect):
+    win = proof.window
+    footer = (277, win.canvas_height + 24, win.width - 8, win.height)
+    status = (12, win.canvas_height + 3, win.width - 12, win.canvas_height + 25)
+    x, y, w, h = proof.rect(rect)
+    edge = round(x + 2), round(y + h / 2)
+    center = round(x + w / 2), round(y + h / 2)
+    move = ("mousemove", "--window", win.id)
+
+    for delay in (.6, 1.0):
+        proof.press("v", "Escape")
+        proof.toolbar("Draw")
+        before, offset = proof.objects(), len(wire.records())
+        timing_offset = len(wire.timings)
+        wire.delay, wire.refuse_stroke_in = delay, 2
+        args, starts = wave_args(win, (60, round(635 + delay * 70)), 2, .04)
+        win.xdo(*args, "key", "v", "sleep", .05, *move, *edge, "click", "--delay", 10, 1, "sleep", .05,
+                *move, *proof.toolbar_point("blue"), "sleep", .05, "click", "--delay", 10, 1, *move, 8, 300)
+        acted = time.monotonic()
+
+        def rested(im):
+            pending, replies = {}, []
+            for connection, kind, payload in wire.records()[offset:]:
+                if kind == "request":
+                    pending[connection, payload["id"]] = payload["method"]
+                elif kind == "reply":
+                    method = pending.pop((connection, payload["id"]), None)
+                    if method in ("object.create", "object.batch"):
+                        replies.append((method, payload["ok"]))
+            require(replies == [("object.create", True), ("object.create", False), ("object.batch", True)],
+                    f"unexpected write results: {replies}")
+            held = wire.timings[timing_offset:]
+            require(len(held) == 2 and all(ms >= delay * 1000 - 1 for _, ms, _ in held),
+                    f"expected two replies held for {delay}s: {held}")
+            lead_ms = (held[0][2] - acted) * 1000
+            require(lead_ms > 0, f"restyle was not queued before the first reply: lead {lead_ms:.1f}ms")
+            saved, = proof.ink_after(before, 1)
+            assert_order(proof, [saved], starts[:1])
+            require(proof.objects()[rect]["props"].get("color") == "blue", "queued restyle did not turn rectangle blue")
+            cx, cy = center
+            r, g, b = im.getpixel((cx, cy))
+            require(r < 70 and g > 95 and b > 170,
+                    "rectangle is blue on the host but not yet painted blue")
+            return dict(saved=1, wanted=2, color="blue", ordered_replies=replies, lead_ms=lead_ms,
+                        reply_hold_ms=[duration for _, duration, _ in held],
+                        notice=m11.words(im, footer, STROKE_FAILURE))
+
+        proof.shot(f"fix2-sf1-refused-then-queued-restyle-{int(delay * 1000)}ms", rested)
+        wire.delay = 0
+        proof.press("ctrl+z")
+        proof.wait("undo restores default rectangle color", lambda: require(
+            proof.objects()[rect]["props"].get("color") is None, "rectangle is still blue"))
+
+    for label, id, click in (("note", note, lambda: proof.click_tile(note, header=True)),
+                             ("rectangle", rect, lambda: proof.click(*edge))):
+        proof.press("v", "Escape")
+        proof.toolbar("Draw")
+        wire.refuse_stroke_in = 1
+        proof.drag_path(((1030, 635), (1070, 657), (1120, 631)))
+        proof.shot(f"fix2-sf2-{label}-refused", lambda im: dict(notice=m11.words(im, footer, STROKE_FAILURE)))
+        proof.press("v")
+        proof.shot(f"fix2-sf2-{label}-tool-key", lambda im: dict(notice=m11.words(im, footer, STROKE_FAILURE)))
+        proof.press("Escape")
+        proof.shot(f"fix2-sf2-{label}-escape", lambda im: dict(notice=m11.words(im, footer, STROKE_FAILURE)))
+        click()
+
+        def selected(im):
+            lines = list(m10.text_lines(im, footer))
+            require(all(m11.normalized(STROKE_FAILURE) not in m11.normalized(text) for text, _ in lines),
+                    f"a plain {label} click left the old stroke failure: {lines}")
+            return dict(selection=m11.words(im, status, "Selected:"), notice=None)
+
+        proof.shot(f"fix2-sf2-single-click-{label}", selected)
+        proof.copy_ids({id})
+
+    proof.toolbar("Draw")
+    (_, tab_right), = proof.tab_ready(1, 0)
+    before = proof.objects()
+    wire.gate_next_reply("object.create")
+    win.xdo(*wave_args(win, (60, 629), 4, .04)[0])
+    proof.ink_after(before, 1)
+    proof.click(tab_right - 8, win.canvas_height + 16)
+    proof.shot("fix2-sf2-real-queued-drop", lambda im: dict(
+        saved=len(proof.ink_after(before, 1)), notice=m11.words(im, footer, "Queued strokes not saved.")))
+
+
 def prove_lasso(proof, launch):
     left = proof.create("note", (0, 110, 110, 85), title="Sweep left")
     right = proof.create("note", (185, 110, 110, 85), title="Sweep right")
@@ -621,10 +717,15 @@ def prove_lasso(proof, launch):
         proof.shot("n6-two-pixel-wide-lasso")
         proof.evidence("N6 slender lasso", height_px=2, points=points, actual_ids=got,
                        excluded=other, vertical=vertical, empty_sweep_kept_selection=True)
-        for label, end in (("jitter", (37, 141)), ("six-px", (41, 140))):
+        for label, points in (
+            ("jitter", ((35, 140), (37, 141))),
+            ("six-px", ((35, 140), (41, 140))),
+            ("out-and-back", ((35, 140), (39, 140), (35, 140))),
+            ("wobble", ((35, 140), (36, 141), (34, 141), (34, 139), (37, 139), (35, 140))),
+        ):
             proof.click_tile(left, header=True)
             proof.wait("lasso clear starts with a selected note", lambda: proof.selected(proof.window.capture()))
-            proof.drag_path(((35, 140), end))
+            proof.drag_path(points)
             proof.shot(f"sf4-lasso-{label}-clears-selection", lambda im: no_selection(
                 im, (round(x - 4), round(y - 4), round(x + w + 4), round(y + h + 4))))
 
@@ -810,6 +911,60 @@ def prove_chrome(proof, launch, config):
             proof.quiet()
 
 
+def footer_status_pixels(im, scale, state):
+    prefix = {"never-loaded": "board", "stale": "sta", "reconnecting": "rec"}[state]
+    strip = im.crop((0, im.height - round(64 * scale / 100), im.width, im.height))
+    red, _, blue = strip.split()
+    amber_box = ImageChops.subtract(red, blue).point(lambda v: 255 if v >= 55 else 0).getbbox()
+    require(amber_box is not None, f"no amber status text for {state}")
+    left, top, right, bottom = amber_box
+    row = strip.crop((0, top - 3, im.width, bottom + 3))
+    control_left = im.width // 2
+    control = row.crop((control_left, 0, im.width, row.height))
+    grey = Image.new("L", control.size)
+    grey.putdata([255 if min(p) >= 112 and max(p) - min(p) <= 6 else 0 for p in control.getdata()])
+    zoom = grey.getbbox()
+    require(zoom is not None, "no Zoom >100% text on the status row")
+    zoom_left = control_left + zoom[0]
+    pixels = max(0, right - zoom_left)
+    require(pixels == 0, f"{state} status overlaps Zoom >100% by {pixels}px")
+    text = m11.normalized(m11.read_ink(row.crop((0, 0, right + 2, row.height)), page=7))
+    require(text.startswith(prefix) and len(re.findall(rf"\b{prefix}", text)) == 1,
+            f"missing or duplicate {state} label: {text!r}")
+    if state == "never-loaded":
+        notice = surface_box(im, (0, 0, im.width, 250), "error")
+        require(notice is not None, "the never-loaded board has no red notice")
+        if im.width == 480:
+            require(text == "board unavailable r retry", f"expected one complete label, saw {text!r}")
+    control_text = m11.normalized(m11.read_ink(row.crop((zoom_left - 2, 0, im.width, row.height)), page=7))
+    require(control_text == "zoom 100", f"Zoom >100% is not whole: {control_text!r}")
+    return dict(state=state, width=im.width, scale=scale, status_x=(left, right), zoom_x=zoom_left,
+                overlap_px=pixels, duplicates=0, text=text)
+
+
+def prove_non_live_chrome(proof, launch, config):
+    def cells(scale, state):
+        for width in (360, 480):
+            proof.resize(width)
+            proof.move((5, 300))
+            proof.shot(f"fix2-n8-{state}-{scale}-{width}", lambda im: footer_status_pixels(im, scale, state))
+
+    for scale in (115, 130, 150):
+        (config / "chrome-text-size").write_text(str(scale), encoding="utf-8")
+        with ExitStack() as stack:
+            wire = ReplyDelay(proof.box.home / f"footer-{scale}.sock", proof.host).start(proof.box, stack)
+            with launch(f"m12-live-footer-{scale}", socket=wire.path):
+                wire.refuse_reads = True
+                wire.hold_downstream()
+                wire.disconnect()
+                cells(scale, "reconnecting")
+                proof.wait("the retry link has replied", lambda: require(wire.downstream_held(), "retry has not connected"))
+                wire.release_downstream()
+                cells(scale, "stale")
+            with launch(f"m12-never-loaded-{scale}", socket=wire.path, wait_for_board=False):
+                cells(scale, "never-loaded")
+
+
 def journey(box, viewer, easld, receipt, save, *, zmx):
     receipt["executables"] = {key: sha256(path) for key, path in (("viewer", viewer), ("easld", easld), ("zmx", zmx))}
     for key in ("PATH", "LD_LIBRARY_PATH", "TESSDATA_PREFIX", "EASL_CAPTURE_VIEWER_LIB_DIR"):
@@ -833,11 +988,11 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
             proof.board = rpc(endpoint, "board.open", root=str(root))["board"]
 
         @contextmanager
-        def launch(name, *, socket=endpoint, snapshot=None):
+        def launch(name, *, socket=endpoint, snapshot=None, wait_for_board=True):
             source = ("--reply", snapshot) if snapshot else ("--socket", socket)
             with box.child(name, viewer, *source, "--board", proof.board, "--no-recent", env=env) as (proc, proof.log):
                 proof.window = Window(box, x11, proc)
-                if snapshot is None:
+                if snapshot is None and wait_for_board:
                     until("live board ready", proc, lambda: require("board.get loaded " in proof.log.read_text(),
                                                                      "viewer has not loaded the board"))
                 proof.quiet()
@@ -873,10 +1028,13 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
 
         new_board("Delayed ink")
         anchor = proof.create("note", (0, 0, 230, 140), title="Camera anchor")
+        rect = proof.call("object.create", type="shape", overlap="allow", frame=dict(x=0, y=190, w=120, h=80),
+                          props=dict(kind="rect", fill="solid"))["object"]["id"]
         wire = ReplyDelay(box.home / "delay.sock", endpoint).start(box, stack)
         with launch("m12-delayed-ink", socket=wire.path):
             prove_delayed_ink(proof, wire)
             prove_stroke_notice(proof, wire, anchor)
+            prove_stroke_notice_order(proof, wire, anchor, rect)
 
         new_board("Slender lasso")
         prove_lasso(proof, launch)
@@ -886,6 +1044,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         proof.create("note", (0, 0, 185, 125), title="Private board")
         proof.create_question(proof.board, "Review the compact footer")
         prove_chrome(proof, launch, config)
+        prove_non_live_chrome(proof, launch, config)
         new_board("Short Prompt")
         proof.create("note", (0, 0, 200, 130), title="Ledger note")
         proof.create("terminal", (218, 0, 295, 160), title="Private shell")

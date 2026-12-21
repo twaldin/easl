@@ -4376,12 +4376,15 @@ impl Viewer {
                     position,
                     zoom,
                 )),
-                None => Drag::Click(Pointer::new(position), object.id.clone()),
+                None => Drag::Click(Pointer::new(position), object.id.clone(), self.edits.stroke_failure),
             });
         }
         let drag =
             writable.map(|scene| Drag::Object(Gesture::new(scene, object, position, zoom, None)));
         self.selection.select(&object.id);
+        if clicks == 1 {
+            self.edits.stroke_notice = None;
+        }
         drag
     }
 
@@ -4510,7 +4513,7 @@ impl Viewer {
                     self.edits.queue_ink(path.stroke(self.camera, self.drawing_style));
                     self.drain_edits();
                 } else {
-                    self.edits.stroke_notice = Some("Stroke not saved.");
+                    self.edits.warn_stroke("Stroke not saved.");
                 }
             }
             Some(Drag::Lasso(mut lasso)) => {
@@ -4545,11 +4548,13 @@ impl Viewer {
                     self.acknowledge_selection(false, cx);
                 }
             }
-            Some(Drag::Click(mut pointer, id)) => {
+            Some(Drag::Click(mut pointer, id, stroke_failure)) => {
                 pointer.motion(at);
                 if pointer.clicked() && self.selection.contains(&id) {
                     self.selection.select(&id);
-                    self.edits.stroke_notice = None;
+                    if self.edits.stroke_failure == stroke_failure {
+                        self.edits.stroke_notice = None;
+                    }
                 }
             }
             Some(Drag::Marquee(mut pointer)) => {
@@ -4624,7 +4629,7 @@ impl Viewer {
                     return;
                 }
             }
-            Some(Drag::Click(pointer, _)) => {
+            Some(Drag::Click(pointer, ..)) => {
                 pointer.motion(end);
                 return;
             }
@@ -4756,7 +4761,7 @@ impl Viewer {
     }
 
     /// The board, with the layers of `ink` among its objects, and the footer's status.
-    fn draw_board(&mut self, viewport: Frame, label: &str, ink: InkLayers, window: &mut Window, cx: &mut Context<Self>) -> (Div, String) {
+    fn draw_board(&mut self, viewport: Frame, ink: InkLayers, window: &mut Window, cx: &mut Context<Self>) -> (Div, String) {
         let chrome = self.chrome_text();
         let notice_width = chrome.px(560.).min((window.viewport_size().width - px(48.)).max(px(0.)));
         let message = |title: &'static str, detail: &str, failed| {
@@ -4794,7 +4799,7 @@ impl Viewer {
                 }
                 _ => message("Opening board…", "Reading its snapshot", false),
             };
-            return (scene.child(notice), label.to_owned());
+            return (scene.child(notice), String::new());
         };
         let zoom = self.camera.zoom();
         let card_text = CardText::new(chrome, zoom);
@@ -5057,15 +5062,10 @@ impl Viewer {
             ("", 0)
         };
         let percent = percent.max(0.1);
-        let details = format!(
+        let mut status = format!(
             "Rev {}   ·   {limit}{percent:.decimals$}%   ·   {} of {} in view",
             board.revision, in_view, board.objects.len(),
         );
-        let mut status = if self.compact_footer(window.viewport_size().width) && self.live.is_some() {
-            details
-        } else {
-            format!("{label}   ·   {details}")
-        };
         if let Some(group) = group {
             status.push_str("   ·   ");
             status.push_str(group.title());
@@ -5234,6 +5234,16 @@ fn message(title: &'static str, detail: &str, failed: bool, width: Pixels, chrom
         )
 }
 
+fn footer_text(label: &'static str, details: String, compact_tabs: bool) -> (Option<&'static str>, SharedString) {
+    if compact_tabs && label == "Live" {
+        (Some(label), details.into())
+    } else if details.is_empty() {
+        (None, label.into())
+    } else {
+        (None, format!("{label}   ·   {details}").into())
+    }
+}
+
 impl Render for Viewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Whatever ended a stretch of typing, whose pastes went at once, asked for this frame: a
@@ -5301,7 +5311,7 @@ impl Render for Viewer {
             }
             None => Vec::new(),
         };
-        let (mut board, status) = self.draw_board(viewport, label, ink, window, cx);
+        let (mut board, details) = self.draw_board(viewport, ink, window, cx);
         self.refresh_snapshots(window, cx);
         let window_width = window.viewport_size().width;
         let footer_height = self.footer_height(window_width);
@@ -5314,8 +5324,10 @@ impl Render for Viewer {
         };
         let chrome = self.chrome_text();
         let status = (!self.hide_board_chrome).then(|| {
+            let compact = self.compact_footer(window_width);
+            let (badge, status) = footer_text(label, details, compact && self.live.is_some());
             let status = if self.live.is_none() {
-                format!("{}   ·   {status}", short_line(self.board_title()))
+                format!("{}   ·   {status}", short_line(self.board_title())).into()
             } else {
                 status
             };
@@ -5324,7 +5336,6 @@ impl Render for Viewer {
                 .text_size(chrome.px(13.))
                 .text_color(rgb(status_color))
                 .child(status);
-            let compact = self.compact_footer(window_width);
             let tabs = self.live.is_some().then(|| {
                 div().flex().items_center().gap_2().child(self.tab_strip(compact, window_width, cx))
             });
@@ -5354,7 +5365,7 @@ impl Render for Viewer {
                 Some(tabs) if compact => {
                     let top = tabs.children(host);
                     let row = div().flex().gap_2().items_center()
-                        .child(div().flex_none().text_size(chrome.px(13.)).text_color(rgb(status_color)).child(label.to_owned()))
+                        .children(badge.map(|badge| div().flex_none().text_size(chrome.px(13.)).text_color(rgb(status_color)).child(badge)))
                         .child(status.flex_1().min_w_0()).children(needs);
                     (Some(top), row, asks)
                 }
@@ -6175,7 +6186,9 @@ mod tests {
                     (&[][..], [30.0001, 64.], false, None),
                     (&[][..], [30.02, 64.], false, Some("obj_kept")),
                     (&[[25., 64.]][..], [25., 66.], true, Some("obj_kept")),
-                    (&[[28., 64.]][..], [24., 64.], false, Some("obj_kept")),
+                    (&[[28., 64.]][..], [24., 64.], false, None),
+                    (&[[25., 65.], [23., 65.], [23., 63.], [26., 63.]][..], [24., 64.], false, None),
+                    (&[[31., 64.]][..], [24., 64.], false, Some("obj_kept")),
                     (&[[24., 63.], [110., 63.]][..], [240., 63.], false, Some("obj_crossed")),
                     (&[[24., 20.], [110., 20.]][..], [240., 20.], false, Some("obj_kept")),
                 ] {
@@ -6201,6 +6214,67 @@ mod tests {
                 }
             }).unwrap();
         });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn selecting_a_note_or_shape_clears_only_the_stroke_failure_present_at_press() {
+        with_keyboard_board(json!([
+            {"id":"obj_note", "type":"note", "rev":1, "z":0,
+             "frame":{"x":40, "y":45, "w":100, "h":80}, "props":{}},
+            {"id":"obj_rect", "type":"shape", "rev":1, "z":1,
+             "frame":{"x":180, "y":45, "w":100, "h":80}, "props":{"kind":"rect"}},
+        ]), |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                for (id, at) in [("obj_note", [90., 55.]), ("obj_rect", [181., 85.])] {
+                    viewer.edits.warn_stroke("Stroke not saved.");
+                    let position = gpui::point(pixels(at[0]), pixels(at[1]));
+                    let button = MouseButton::Left;
+                    let modifiers = gpui::Modifiers::default();
+                    viewer.press_board(&MouseDownEvent { button, position, modifiers, click_count: 1, first_mouse: false },
+                                       at, window, cx);
+                    assert_eq!(viewer.selection.single(), Some(id));
+                    assert_eq!(viewer.edits.stroke_notice, None);
+                    viewer.edits.warn_stroke("Stroke not saved.");
+                    viewer.release_drag(&MouseUpEvent { button, position, modifiers, click_count: 1 }, window, cx);
+                    assert_eq!(viewer.edits.stroke_notice, Some("Stroke not saved."));
+                }
+
+                viewer.selection.replace(["obj_note", "obj_rect"].into_iter());
+                let at = [90., 55.];
+                let position = gpui::point(pixels(at[0]), pixels(at[1]));
+                let button = MouseButton::Left;
+                let modifiers = gpui::Modifiers::default();
+                viewer.edits.queue_ink(Freehand::new(at).stroke(viewer.camera, DrawingStyle::default()));
+                viewer.edits.next_queued_edit(viewer.scene.as_ref().unwrap()).unwrap();
+                viewer.press_board(&MouseDownEvent { button, position, modifiers, click_count: 1, first_mouse: false },
+                                   at, window, cx);
+                viewer.edits.finish(Err(TransportError::Unsent));
+                viewer.release_drag(&MouseUpEvent { button, position, modifiers, click_count: 1 }, window, cx);
+                assert_eq!(viewer.selection.single(), Some("obj_note"));
+                assert_eq!(viewer.edits.stroke_notice, Some("Stroke not saved."));
+            }).unwrap();
+        });
+    }
+
+    #[test]
+    fn compact_footer_keeps_live_whole_but_uses_one_truncating_status_for_retry_labels() {
+        for (availability, label) in [
+            (Availability::Unavailable("refused".into()), "Board unavailable · R: Retry"),
+            (Availability::Disconnected("offline".into()), "Disconnected · R: Retry"),
+        ] {
+            let (badge, text) = footer_text(availability.badge(None).0, String::new(), true);
+            assert_eq!(badge, None);
+            assert_eq!(text.as_ref(), label);
+        }
+        for label in ["Stale: board unavailable · R: Retry", "Reconnecting… · R: Retry now"] {
+            let (badge, text) = footer_text(label, "Rev 2".into(), true);
+            assert_eq!(badge, None);
+            assert_eq!(text.as_ref(), format!("{label}   ·   Rev 2"));
+        }
+        let (badge, text) = footer_text(Availability::Live.badge(None).0, "Rev 2".into(), true);
+        assert_eq!(badge, Some("Live"));
+        assert_eq!(text.as_ref(), "Rev 2");
     }
 
     #[cfg(target_os = "linux")]
@@ -7214,10 +7288,10 @@ mod tests {
             handle.update(cx, |viewer, window, cx| {
                 let viewport = at([0., 0., 200., 150.]);
                 viewer.selection.select("obj_note");
-                let (_, status) = viewer.draw_board(viewport, "Live", vec![], window, cx);
+                let (_, status) = viewer.draw_board(viewport, vec![], window, cx);
                 assert!(status.contains("0 of 1 in view") && status.contains("Selected:"));
                 viewer.install(keyboard_scene("brd_keyboard", Some("open_keyboard"), json!(tiles(30.))), viewport);
-                let (_, status) = viewer.draw_board(viewport, "Live", vec![], window, cx);
+                let (_, status) = viewer.draw_board(viewport, vec![], window, cx);
                 assert!(status.contains("1 of 1 in view") && status.contains("Selected:"));
             }).unwrap();
         });

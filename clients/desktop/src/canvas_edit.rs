@@ -814,25 +814,24 @@ fn point_bounds(mut points: impl Iterator<Item = [f64; 2]>) -> Option<[[f64; 2];
 pub(super) struct Lasso {
     pub path: Freehand,
     pub toggle: bool,
-    last: [f64; 2],
-    travel: f64,
+    press: [f64; 2],
+    clicked: bool,
 }
 
 impl Lasso {
     pub fn new(at: [f64; 2], toggle: bool) -> Self {
-        Self { path: Freehand::new(at), toggle, last: at, travel: 0. }
+        Self { path: Freehand::new(at), toggle, press: at, clicked: true }
     }
 
     pub fn motion(&mut self, at: [f64; 2], viewport: Frame) -> bool {
-        if self.clicked() {
-            self.travel += (at[0] - self.last[0]).hypot(at[1] - self.last[1]);
-            self.last = at;
+        if self.clicked {
+            self.clicked = (at[0] - self.press[0]).hypot(at[1] - self.press[1]) <= LASSO_CLICK_DISTANCE;
         }
         self.path.motion(super::clip_point(viewport, at))
     }
 
     pub fn clicked(&self) -> bool {
-        self.travel <= LASSO_CLICK_DISTANCE
+        self.clicked
     }
 }
 
@@ -946,7 +945,7 @@ pub(super) enum Drag {
     Pan([f64; 2]),
     Object(Gesture),
     Draw(DrawGesture),
-    Click(Pointer, String),
+    Click(Pointer, String, u64),
     Marquee(Pointer),
     Ink(Freehand),
     Lasso(Lasso),
@@ -966,7 +965,7 @@ impl Drag {
             match drag.take().unwrap() {
                 Self::Object(gesture) => Some(gesture.pointer.at),
                 Self::Draw(gesture) => Some(gesture.pointer.at),
-                Self::Click(pointer, _) | Self::Marquee(pointer) => Some(pointer.at),
+                Self::Click(pointer, ..) | Self::Marquee(pointer) => Some(pointer.at),
                 Self::Ink(path) | Self::Lasso(Lasso { path, .. }) => path.points.last().copied(),
                 Self::Pan(_) => unreachable!(),
             }
@@ -1205,15 +1204,17 @@ pub(super) struct Edits {
     /// Keep the confirmed part of an interrupted restack until the next snapshot names its opening.
     resume_restack: Option<(String, String)>,
     pending: Option<Pending>,
-    queued: VecDeque<QueuedEdit>,
+    queued: VecDeque<(QueuedEdit, u64)>,
     // API v2 accepts prop updates only in ordinary batches, not viewer-scoped history.
     styles: HashMap<u64, Vec<StyleTarget>>,
+    pub(super) stroke_failure: u64,
     pub stroke_notice: Option<&'static str>,
     pub notice: Option<SharedString>,
 }
 
 struct Pending {
     step: u64,
+    stroke_failure: u64,
     action: PendingAction,
 }
 
@@ -1318,12 +1319,17 @@ impl Edits {
         )
     }
 
+    pub fn warn_stroke(&mut self, notice: &'static str) {
+        self.stroke_failure += 1;
+        self.stroke_notice = Some(notice);
+    }
+
     pub fn reset(&mut self, reason: &str) {
         let pending = self.pending.take();
-        if self.queued.iter().any(|edit| matches!(edit, QueuedEdit::Ink(_))) {
-            self.stroke_notice = Some("Queued strokes not saved.");
+        if self.queued.iter().any(|(edit, _)| matches!(edit, QueuedEdit::Ink(_))) {
+            self.warn_stroke("Queued strokes not saved.");
         } else if matches!(pending, Some(Pending { action: PendingAction::Ink(_), .. })) {
-            self.stroke_notice = Some("Stroke save unconfirmed.");
+            self.warn_stroke("Stroke save unconfirmed.");
         } else if pending.is_some() {
             self.notice = Some(format!("{reason}. Pending edit outcome unknown.").into());
         }
@@ -1375,6 +1381,7 @@ impl Edits {
         self.pending = Some(Pending {
             step,
             action: pending,
+            stroke_failure: self.stroke_failure,
         });
         self.notice = None;
         Edit {
@@ -1462,7 +1469,7 @@ impl Edits {
     }
 
     pub fn begin_ink(&mut self) {
-        if !self.queued.iter().any(|edit| matches!(edit, QueuedEdit::Ink(_)))
+        if !self.queued.iter().any(|(edit, _)| matches!(edit, QueuedEdit::Ink(_)))
             && !matches!(self.pending, Some(Pending { action: PendingAction::Ink(_), .. }))
         {
             self.stroke_notice = None;
@@ -1470,7 +1477,7 @@ impl Edits {
     }
 
     pub fn queue_ink(&mut self, stroke: SavedStroke) {
-        self.queued.push_back(QueuedEdit::Ink(stroke));
+        self.queued.push_back((QueuedEdit::Ink(stroke), self.stroke_failure));
     }
 
     pub fn ink_previews(&self) -> impl Iterator<Item = &SavedStroke> {
@@ -1478,7 +1485,7 @@ impl Edits {
                 PendingAction::Ink(stroke) => Some(stroke),
                 _ => None,
             })
-            .chain(self.queued.iter().filter_map(|edit| match edit {
+            .chain(self.queued.iter().filter_map(|(edit, _)| match edit {
                 QueuedEdit::Ink(stroke) => Some(stroke),
                 _ => None,
             }))
@@ -1486,21 +1493,22 @@ impl Edits {
 
     pub fn queue_style(&mut self, selection: &Selection, change: DrawingChange) {
         if selection.len() != 0 {
-            self.queued.push_back(QueuedEdit::Style(selection.clone(), change));
+            self.queued.push_back((QueuedEdit::Style(selection.clone(), change), self.stroke_failure));
         }
     }
 
     pub fn queue_replay(&mut self, direction: Replay) {
-        if self.queued.iter().filter(|edit| matches!(edit, QueuedEdit::Replay(_))).count() >= REPLAY_LIMIT {
+        if self.queued.iter().filter(|(edit, _)| matches!(edit, QueuedEdit::Replay(_))).count() >= REPLAY_LIMIT {
             self.notice = Some("Undo and redo queue is full.".into());
         } else {
-            self.queued.push_back(QueuedEdit::Replay(direction));
+            self.queued.push_back((QueuedEdit::Replay(direction), self.stroke_failure));
         }
     }
 
     pub fn next_queued_edit(&mut self, scene: &Scene) -> Option<Edit> {
         while !self.busy() {
-            let next = match self.queued.pop_front()? {
+            let (queued, stroke_failure) = self.queued.pop_front()?;
+            let next = match queued {
                 QueuedEdit::Replay(direction) => self.replay(scene.epoch, direction, Some(scene)),
                 QueuedEdit::Ink(stroke) => {
                     self.next += 1;
@@ -1519,7 +1527,8 @@ impl Edits {
                     Some(self.request(scene.epoch, self.next, action, PendingAction::Style(targets)))
                 }
             };
-            if next.is_some() {
+            if let Some(pending) = &mut self.pending {
+                pending.stroke_failure = stroke_failure;
                 return next;
             }
         }
@@ -1589,8 +1598,10 @@ impl Edits {
             return Finished::Edit;
         };
         if result.is_err() {
-            self.queued.retain(|edit| !matches!(edit, QueuedEdit::Replay(_)));
-        } else if !matches!(pending.action, PendingAction::Ink(_)) {
+            self.queued.retain(|(edit, _)| !matches!(edit, QueuedEdit::Replay(_)));
+        } else if pending.stroke_failure == self.stroke_failure
+            && !matches!(pending.action, PendingAction::Ink(_))
+        {
             self.stroke_notice = None;
         }
         let note = matches!(pending.action, PendingAction::Note(_));
@@ -1656,7 +1667,7 @@ impl Edits {
                 "Drawing created."
             }
             (PendingAction::Ink(_), Err(error)) => {
-                self.stroke_notice = Some(if matches!(error, TransportError::Unconfirmed) {
+                self.warn_stroke(if matches!(error, TransportError::Unconfirmed) {
                     "Stroke save unconfirmed."
                 } else {
                     "Stroke not saved."
@@ -1846,8 +1857,9 @@ mod tests {
         let start = [10., 10.];
         let viewport = Frame { x: 0., y: 0., w: 100., h: 100. };
         let mut lasso = Lasso::new(start, false);
+        lasso.motion([17., 10.], viewport);
         for _ in 0..=2 * INK_POINTS {
-            lasso.motion([10.5, 10.], viewport);
+            lasso.motion([15., 10.], viewport);
             lasso.motion(start, viewport);
         }
         assert!(!lasso.clicked());
@@ -2168,6 +2180,38 @@ mod tests {
         assert_eq!(edits.finish(Ok(EditOutcome::Created("obj_stroke".into()))), Finished::Edit);
         assert_eq!(edits.stroke_notice, Some("Stroke not saved."));
         assert_eq!(edits.ink_previews().count(), 0);
+    }
+
+    #[test]
+    fn a_restyle_queued_before_a_stroke_refusal_does_not_dismiss_it() {
+        let snapshot = json!({
+            "board": "brd_edit", "root": "/edit", "revision": 1, "opening": "open_edit", "objects": [{
+                "id": "obj_rect", "type": "shape", "z": 1, "rev": 1,
+                "frame": {"x": 100, "y": 50, "w": 80, "h": 60}, "props": {"kind": "rect"},
+            }],
+        });
+        let board = Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap());
+        let mut selected = Selection::default();
+        selected.select("obj_rect");
+        let mut edits = Edits::default();
+        for x in [10., 30.] {
+            edits.queue_ink(Freehand::new([x, 20.]).stroke(Camera::default(), DrawingStyle::default()));
+        }
+        edits.next_queued_edit(&board).unwrap();
+        let color = DrawingChange::Color(easl_desktop::DrawingColor::Blue);
+        edits.queue_style(&selected, color);
+        edits.finish(Ok(EditOutcome::Created("obj_stroke".into())));
+        edits.next_queued_edit(&board).unwrap();
+        edits.finish(Err(TransportError::Unsent));
+        edits.queue_style(&selected, DrawingChange::Color(easl_desktop::DrawingColor::Green));
+
+        for expected_notice in [Some("Stroke not saved."), None] {
+            let edit = edits.next_queued_edit(&board).unwrap();
+            assert!(matches!(edit.action, EditAction::Batch { edit: BatchEdit::Restyle { .. }, .. }));
+            edits.finish(Ok(EditOutcome::Updated));
+            assert_eq!(edits.notice.as_deref(), Some("Drawing style updated."));
+            assert_eq!(edits.stroke_notice, expected_notice);
+        }
     }
 
     #[test]
