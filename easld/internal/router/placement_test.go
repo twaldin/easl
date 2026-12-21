@@ -521,7 +521,7 @@ func TestBatchSnapshotsOverlapsOnlyForPlacement(t *testing.T) {
 	batch := f.result("object.batch", map[string]any{"ops": []any{
 		update("mixed"),
 		map[string]any{"method": "object.upsert", "params": map[string]any{
-			"key": "edited", "type": "note", "props": map[string]any{}, "frame": want.JSON(),
+			"key": "edited", "type": "note", "props": map[string]any{"markdown": "mixed"}, "frame": want.JSON(),
 		}},
 	}})
 	moved := batch["results"].([]any)[1].(map[string]any)

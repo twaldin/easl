@@ -28,7 +28,11 @@ func TestBoardStaleMineListsOnlyTheCallingTilesCreations(t *testing.T) {
 	board := api.call(t, "board.open", map[string]any{"root": root})["board"].(string)
 	create := func(typ, caller string) string {
 		t.Helper()
-		params := map[string]any{"board": board, "type": typ, "props": map[string]any{}}
+		props := map[string]any{}
+		if typ == "note" {
+			props["markdown"] = "note"
+		}
+		params := map[string]any{"board": board, "type": typ, "props": props}
 		if caller != "" {
 			params["caller"] = caller
 		}

@@ -20,7 +20,7 @@ from prove_m6_x11 import screen_rect, selection_at
 from prove_x11 import (
     COLORS, PerfBoard, SIGNALS, TERMINAL_PROMPT, TILE_HEADER, Window, bright_pixels, canvas_outline,
     changes_git, frame, identical, interrupts, isolate, lengthen, match, owned_terminal_board,
-    owned_terminal_pid, quiet, record, require, rpc, sha256, software_display, switcher_state, tab_chips,
+    owned_terminal_pid, quiet, record, require, rpc, setup_scope, sha256, software_display, switcher_state, tab_chips,
     terminal_glyphs, until, walkthrough_dock_top, walkthrough_stop_pixels,
 )
 
@@ -105,7 +105,9 @@ class Replay:
         return {o["id"]: o for o in self.call("board.get")["objects"]}
 
     def create(self, kind, rect, **props):
-        return self.call("object.create", type=kind, overlap="allow", frame=dict(zip("xywh", rect)), props=props)["object"]["id"]
+        props, scope = setup_scope(kind, props)
+        return self.call("object.create", type=kind, overlap="allow", frame=dict(zip("xywh", rect)), props=props,
+                         **scope)["object"]["id"]
 
     def seed_canvas(self):
         self.west = self.create("note", (80, 65, 185, 105), title="West ledger", markdown=MARKDOWN)

@@ -27,7 +27,7 @@
     { "call": "object.upsert", "params": { "board": "{{board}}", "type": "note", "key": "cleanup-cancel", "props": { "title": "Cancel expiry", "markdown": "Must survive" }, "expiresIn": "2s", "frame": { "x": 400, "y": 0, "w": 300, "h": 180 } }, "save": "cancel", "expect": { "response.result.created": true } },
     { "call": "object.update", "params": { "id": "{{cancel.object.id}}", "expires": null }, "settleMs": 2300 },
     { "call": "object.get", "params": { "id": "{{cancel.object.id}}" }, "expect": { "response.ok": true, "response.result.object.props.markdown": "Must survive" } },
-    { "call": "object.upsert", "params": { "board": "{{board}}", "type": "note", "key": "cleanup-cancel", "props": {}, "expiresIn": "1s" }, "save": "renew", "expect": { "response.result.created": false, "response.result.object.id": "{{cancel.object.id}}" }, "settleMs": 1500 },
+    { "call": "object.upsert", "params": { "board": "{{board}}", "type": "note", "key": "cleanup-cancel", "props": { "markdown": "Must survive" }, "expiresIn": "1s" }, "save": "renew", "expect": { "response.result.created": false, "response.result.object.id": "{{cancel.object.id}}" }, "settleMs": 1500 },
     { "call": "object.get", "params": { "id": "{{cancel.object.id}}" }, "expect": { "response.error.code": "not_found" } },
     { "call": "object.create", "params": { "board": "{{board}}", "type": "note", "props": { "title": "Absolute expiry", "markdown": "Already due" }, "expires": "2021-01-01T00:00:00Z", "frame": { "x": 400, "y": 0, "w": 300, "h": 180 } }, "save": "absolute", "settleMs": 300 },
     { "call": "object.get", "params": { "id": "{{absolute.object.id}}" }, "expect": { "response.error.code": "not_found" } },

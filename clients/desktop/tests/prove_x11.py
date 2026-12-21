@@ -70,6 +70,20 @@ def card(id, object_type, frame, z, rev, **props):
     return dict(id=id, type=object_type, frame=dict(zip("xywh", frame)), z=z, rev=rev, props=props)
 
 
+# easld takes a note with empty Markdown, as the viewer saves one with only a title, only as a remote window's edit, and
+# refuses it from scripts and agents. A proof's setup note left blank on purpose goes as this window's edit.
+SETUP_VIEWER = "vw_proof_setup"
+SETUP_STEPS = count(1)
+
+
+def setup_scope(kind, props):
+    """`props` for a setup `object.create` of `kind`, and the params that scope it: a note given no Markdown is blank on
+    purpose, so it goes with empty Markdown as a remote window's edit, which places it as the request says."""
+    if kind != "note" or "markdown" in props:
+        return props, {}
+    return dict(props, markdown=""), dict(viewer=SETUP_VIEWER, step=next(SETUP_STEPS))
+
+
 CARDS = [
     card("obj_front", "question", (344, 248, 360, 220), 40, 8,
          title="Top", question="Does the top tile win?", status="open", archived=False),
@@ -1467,7 +1481,7 @@ def ink_stack(x, strokes, z):
     cards = []
     for index in range(strokes):
         if index:
-            cards.append(card(f"obj_note_{x}_{index}", "note", (x, 0, 200, 100), z, 1, title="Note"))
+            cards.append(card(f"obj_note_{x}_{index}", "note", (x, 0, 200, 100), z, 1, title="Note", markdown=""))
             z += 1
         cards.append(card(f"obj_ink_{x}_{index}", "shape", (x, 0, 200, 100), z, 1, kind="ink",
                           points=[[10, 70], [190, 70]]))
@@ -2509,11 +2523,12 @@ DEVICE_BODY = "\n".join(["first line of the body", "second line", "a third line 
                          "fifteenth line", "sixteenth"])
 DEVICE_BODY_ROWS = 10
 DEVICE_CARDS = [
-    *(card(f"obj_edge{n}", "note", (221 * n, n, 200 + n, 100 + n), n + 1, 1, title=f"Edge {n}") for n in range(4)),
+    *(card(f"obj_edge{n}", "note", (221 * n, n, 200 + n, 100 + n), n + 1, 1, title=f"Edge {n}", markdown="")
+      for n in range(4)),
     card("obj_rect", "shape", (0, 160, 200, 100), 5, 1, kind="rect"),
     card("obj_arrow", "arrow", (240, 160, 203, 103), 6, 1,
          **{"from": dict(point=[240, 160]), "to": dict(point=[443, 263])}),
-    card("obj_short", "note", (480, 160, 200, 50), 7, 1, title="Short"),
+    card("obj_short", "note", (480, 160, 200, 50), 7, 1, title="Short", markdown=""),
     ask("obj_ring", (0, 300, 300, 200), "Ring?", [("a", "A", None)],
         context=[{"object": "obj_edge1"}, {"object": "obj_rect"}, {"object": "obj_arrow"}]),
     *(card(f"obj_corner{n}", "note", (520 + 180 * n, 240, 160, PAINTED_HEIGHT - 1 + n), 8 + n, 1, title="Corner")
@@ -6000,6 +6015,9 @@ def perf_cards():
                               f"{'rs' if kind == 'code' else 'png'}")
         else:
             props = dict(title=words(1, 12))
+        if kind == "html":
+            # A page, as an HTML tile needs, drawn from no random choice so that the layout stays the same.
+            props["html"] = "<p>Perf fixture</p>"
         tiles.append(card(f"obj_perf{index:03d}", kind, frame, index + 1, 1, **props))
     arrows = []
     # Point ends keep the host from rerouting the arrows when it loads the board.
@@ -6631,10 +6649,11 @@ def prove_switcher(box, viewer, easld, receipt, save):
         n = 0
         while board_id(root := box.scratch / f"{name}-{n}") >= min(alpha, beta):
             n += 1
-        board_at(name, root, [card(f"obj_{name}", "note", (0, 0, 300, 200), 1, 1, title=name)])
+        board_at(name, root, [card(f"obj_{name}", "note", (0, 0, 300, 200), 1, 1, title=name, markdown="")])
     fillers = [f"filler-{n}" for n in range(SWITCHER_FILLERS)]
     for name in fillers:
-        board_at(name, box.scratch / name, [card("obj_filler", "note", (0, 0, 300, 200), 1, 1, title="Filler")])
+        board_at(name, box.scratch / name,
+                 [card("obj_filler", "note", (0, 0, 300, 200), 1, 1, title="Filler", markdown="")])
 
     def catalog():
         return [(row["board"], row["open"], row["archived"], row["objects"])
@@ -7249,7 +7268,7 @@ CONVOY_TITLE = "W" * (128 * 1024) + " convoy"
 CONVOY_MEMBERS = [f"obj_m{n:03d}" for n in range(599)]
 CONVOY_CARDS = [
     card("obj_convoy", "group", (-40, -40, 12_000, 6_000), 0, 1, title=CONVOY_TITLE, members=CONVOY_MEMBERS),
-    *(card(id, "note", (n % 30 * 400, n // 30 * 300, 300, 200), n + 1, 1, title=f"member {n}")
+    *(card(id, "note", (n % 30 * 400, n // 30 * 300, 300, 200), n + 1, 1, title=f"member {n}", markdown="")
       for n, id in enumerate(CONVOY_MEMBERS)),
 ]
 FIND_RSS_KIB = 4 * 1024
@@ -7280,9 +7299,9 @@ TICKET_COPY = f"{TIMETABLE_HEAD}Use the main route"
 # them, took 147 to 165 ms of the window thread's CPU.
 OVERLAP_BOARD = "brd_60600000000000000000"
 OVERLAP_CARDS = [
-    card("obj_tango", "note", (0, 0, 300, 200), 1, 1, title="1 tango go"),
-    card("obj_mango", "note", (0, 300, 320, 180), 2, 1, title="2 mango go go"),
-    card("obj_marks", "note", (400, 0, 300, 200), 3, 1, title="a" + "\u0301" * 8192),
+    card("obj_tango", "note", (0, 0, 300, 200), 1, 1, title="1 tango go", markdown=""),
+    card("obj_mango", "note", (0, 300, 320, 180), 2, 1, title="2 mango go go", markdown=""),
+    card("obj_marks", "note", (400, 0, 300, 200), 3, 1, title="a" + "\u0301" * 8192, markdown=""),
     card("obj_plain", "note", (400, 300, 300, 200), 4, 1, title="Plain note", markdown="nothing here"),
     card("obj_still", "note", (800, 0, 300, 200), 5, 1, title="Other note", markdown="still nothing"),
 ]
@@ -11767,12 +11786,12 @@ DRAW_LEFT_FRAME, DRAW_RIGHT_FRAME, DRAW_TILE_FRAME = (90, 80, 120, 96), (270, 96
 DRAW_CARDS = [
     card("obj_fit_origin", "note", (0, 0, 40, 40), 2, 1, title="Fit origin"),
     card("obj_fit_extent", "note", (760, 480, 40, 40), 2, 1, title="Fit extent"),
-    *(card(id, "note", rect, 3, 1, title=title)
+    *(card(id, "note", rect, 3, 1, title=title, markdown="")
       for id, rect, title in ((DRAW_LEFT, DRAW_LEFT_FRAME, "Keep selected"),
                               (DRAW_RIGHT, DRAW_RIGHT_FRAME, "Attach here"),
                               (DRAW_TILE, DRAW_TILE_FRAME, "Move me"))),
     card(MULTI_GROUP, "group", MULTI_GROUP_FRAME, 0, 1, title="Move together", members=list(MULTI_INNER), padding=24),
-    *(card(id, "note", rect, 2, 1, title=f"Inner {id[-1].upper()}")
+    *(card(id, "note", rect, 2, 1, title=f"Inner {id[-1].upper()}", markdown="")
       for id, rect in zip(MULTI_INNER, MULTI_INNER_FRAMES)),
     ask("obj_draw_ask", (660, 80, 128, 120), "Keep the drawing?", [("keep", "Keep it", None)], "keep"),
 ]
@@ -13270,27 +13289,45 @@ def image_tile_pixels(image, rect):
 
 
 IMAGE_HINTS = {"No image preview": (15, 36, 46), "Image file not found": (36, 17, 19, 33)}
+# A failure is a diagnostic in the body's first row: error ink on the error surface, in the hint's 12 px medium face, so
+# its words keep their widths. ERROR text reaches a red of 143 on its surface at the coverage where INK reaches 125 on a
+# tile: 43 + (125 - 25) / (237 - 25) * (255 - 43).
+IMAGE_FAILURES = {"Image file not found"}
+DIAGNOSTIC_RED = 143
 
 
-def image_caption_pixels(image, rect, *, hint):
+def image_caption_pixels(image, rect, *, hint, dock_top):
     x, y, w, h = map(round, rect)
     title = bright_pixels(image, (x + 8, y + 4, x + w - 8, y + TILE_HEADER - 2))
     require(title >= 8, f"missing image tile title at {rect}")
-    crop = image.crop((x + 4, y + TILE_HEADER + 2, x + w - 4, y + h - 4))
-    red, green, blue = crop.split()
+    crop = image.crop((x + 4, y + TILE_HEADER + 2, x + w - 4, min(y + h - 4, dock_top)))
+    band = None
+    if hint in IMAGE_FAILURES:
+        surface = [j for j in range(crop.height) if any(
+            max(abs(a - b) for a, b in zip(crop.getpixel((i, j)), COLORS["error"])) <= 2 for i in range(crop.width))]
+        require(surface and surface[-1] - surface[0] < 17, f"missing {hint!r} diagnostic row at {rect}: {surface}")
+        band = (0, surface[0], crop.width, surface[-1] + 1)
+    plain = crop.copy()
+    if band:
+        plain.paste(COLORS["body"], band)
+    red, green, blue = plain.split()
     require(not ImageChops.difference(red, green).getbbox() and not ImageChops.difference(green, blue).getbbox(),
             f"unexpected picture in text-only image tile at {rect}")
-    ink = bright_pixels(crop, (0, 0, *crop.size))
+    ink = bright_pixels(plain, (0, 0, *plain.size))
     if hint is None:
         require(ink == 0, f"unexpected image body text ({ink} bright pixels) at {rect}")
         return dict(title_ink=title, body_ink=ink)
 
-    mask = red.point(lambda value: 255 if value >= 125 else 0)
-    require(mask.getbbox(), f"missing image body text at {rect}")
-    _, rows = mask.getprojection()
-    bottom = mask.getbbox()[3]
-    top = max((y + 1 for y in range(bottom) if not rows[y]), default=0)
-    line = mask.crop((0, top, mask.width, bottom))
+    if band:
+        line = crop.crop(band).getchannel("R").point(lambda value: 255 if value >= DIAGNOSTIC_RED else 0)
+        require(line.getbbox(), f"missing {hint!r} diagnostic text at {rect}")
+    else:
+        mask = red.point(lambda value: 255 if value >= 125 else 0)
+        require(mask.getbbox(), f"missing image body text at {rect}")
+        _, rows = mask.getprojection()
+        bottom = mask.getbbox()[3]
+        top = max((y + 1 for y in range(bottom) if not rows[y]), default=0)
+        line = mask.crop((0, top, mask.width, bottom))
     left, _, right, _ = line.getbbox()
     columns, _ = line.getprojection()
     # Compare the hint's word widths, not its caption, path, antialiasing, or absolute position.
@@ -13305,7 +13342,7 @@ def image_caption_pixels(image, rect, *, hint):
     expected = IMAGE_HINTS[hint]
     require(len(widths) == len(expected) and all(abs(a - b) <= 2 for a, b in zip(widths, expected)),
             f"expected {hint!r} at {rect}, got word widths {widths} (expected {expected})")
-    return dict(title_ink=title, body_ink=ink, hint=hint, hint_word_widths=widths)
+    return dict(title_ink=title, body_ink=ink, hint=hint, hint_word_widths=widths, diagnostic=band is not None)
 
 
 def prove_large_images(box, stack, viewer, endpoint, reads, receipt):
@@ -13433,10 +13470,12 @@ def prove_images(box, viewer, easld, receipt, save):
 
                     def check(image):
                         observations = {}
+                        dock_top = prompt_dock_top(image, window.canvas_height)
                         for name, state in states.items():
                             target = rect if name == "main" else project(tiles[name][0], zoom, pan)
                             observations[name] = (image_tile_pixels(image, target) if state == "pixels"
-                                                  else image_caption_pixels(image, target, hint=None if state == "title" else state))
+                                                  else image_caption_pixels(image, target, dock_top=dock_top,
+                                                                            hint=None if state == "title" else state))
                         if selected:
                             x, y, w, h = rect
                             ring = canvas_outline(image, window.width, window.canvas_height)
@@ -13511,11 +13550,11 @@ def prove_images(box, viewer, easld, receipt, save):
                 checkpoint("zoom-100", expected)
 
                 started = time.monotonic()
-                window.drag((940, 580), (716, 592))
+                window.drag((940, 470), (716, 482))
                 look("pan-reveals-offscreen-tile", 1, dict(zoomed, outside="pixels"), pan=(-224, 12))
                 expected = dict(expected, outside=[256])
                 checkpoint("pan", expected)
-                window.drag((716, 592), (940, 580))
+                window.drag((716, 482), (940, 470))
                 act("key", "3")
                 look("zoom-out-keeps-tier", .5, fitted)
                 checkpoint("zoom-out", expected)
@@ -14605,8 +14644,9 @@ def prove_changes_tiles(box, viewer, easld, receipt, save):
             box.identities[board] = f"<changes-{mode}-board>"
 
             def create(kind, frame, **props):
+                props, scope = setup_scope(kind, props)
                 created = rpc(endpoint, "object.create", board=board, type=kind, frame=dict(zip("xywh", frame)),
-                              overlap="allow", props=props)
+                              overlap="allow", props=props, **scope)
                 return created["object"]
 
             create("note", (0, 0, 32, 40))
@@ -15227,8 +15267,9 @@ def prove_browser_tiles(box, viewer, easld, receipt, save):
         return board
 
     def create(board, kind, rect, **props):
+        props, scope = setup_scope(kind, props)
         return rpc(endpoint, "object.create", board=board, type=kind, frame=dict(zip("xywh", rect)),
-                   overlap="allow", props=props)["object"]["id"]
+                   overlap="allow", props=props, **scope)["object"]["id"]
 
     def anchors(board):
         create(board, "note", (0, 0, 32, 40))
@@ -15601,7 +15642,7 @@ def prove_browser_tiles(box, viewer, easld, receipt, save):
             rpc(endpoint, "board.close", board=board)
 
 
-def walkthrough_dock_top(image, canvas_height):
+def prompt_dock_top(image, canvas_height):
     x = PERF_DOCK_X + PERF_DOCK_RADIUS
     bottom = canvas_height - PERF_DOCK_Y
     pixels = image.load()
@@ -15653,7 +15694,7 @@ def prove_walkthrough(box, viewer, easld, receipt, save):
 
     cards = [card(tile_id(entry), "browser", rects[entry], 1, 1, title="Walkthrough entry",
                   url="https://example.test/walkthrough", drawingMachine=BROWSER_DRAWER)]
-    cards += [card(tile_id(tile), "note", rect, 2, 1, title=tile.replace("_", " ").title())
+    cards += [card(tile_id(tile), "note", rect, 2, 1, title=tile.replace("_", " ").title(), markdown="")
               for tile, rect in rects.items() if tile != entry]
     cards += [
         card("obj_walk_authored", "arrow", (-626, 84, 626, 46), 3, 1,
@@ -15703,7 +15744,7 @@ def prove_walkthrough(box, viewer, easld, receipt, save):
         def look(label, tile, *, rect=None, ready=False, notice_after=None, selected=True, typing=False):
             def check(image):
                 require(not scrimmed(window, image), "a dialog covers the board")
-                dock_top = walkthrough_dock_top(image, window.canvas_height) if selected else None
+                dock_top = prompt_dock_top(image, window.canvas_height) if selected else None
                 expected = rect if rect is not None else centered(tile, dock_top)
                 focused = False
                 if typing is not False:
@@ -15789,7 +15830,7 @@ def prove_walkthrough(box, viewer, easld, receipt, save):
                 return image
 
             first_jump = until("first changed frame after the offscreen step", proc, changed, interval=.002)
-            dock_top = walkthrough_dock_top(first_jump, window.canvas_height)
+            dock_top = prompt_dock_top(first_jump, window.canvas_height)
             stop = centered(last, dock_top)
             receipt["walkthrough"]["first_offscreen_frame"] = {
                 **selection(first_jump, stop), **walkthrough_stop_pixels(first_jump, stop, dock_top),
@@ -15830,7 +15871,7 @@ def prove_walkthrough(box, viewer, easld, receipt, save):
 
         # Before the browser gets the mouse-up, the arrow still belongs to the page.
         entry_frame = look("ready-before-page-drag", entry, ready=True, typing=None)
-        dock_top = walkthrough_dock_top(entry_frame, window.canvas_height)
+        dock_top = prompt_dock_top(entry_frame, window.canvas_height)
         x, y, w, h = centered(entry, dock_top)
         act(*move, round(x + w / 2), round(y + h / 2), "mousedown", 1,
             "key", "--delay", 20, "ctrl+alt+Right")
@@ -15929,7 +15970,7 @@ def prove_go_to(box, viewer, easld, receipt, save, *, zmx):
         def landed(label, w, h, *, original=None, typing=False):
             def check(image):
                 require(not scrimmed(window, image), "a dialog still covers the board")
-                dock_top = walkthrough_dock_top(image, window.canvas_height)
+                dock_top = prompt_dock_top(image, window.canvas_height)
                 rect = original or ((window.width - w) / 2, (dock_top - h) / 2, w, h)
                 return walkthrough_stop_pixels(image, rect, dock_top, "ring" if typing else "selected")
             return shot(label, check)
@@ -16002,8 +16043,9 @@ def prove_go_to(box, viewer, easld, receipt, save, *, zmx):
             image, crop, TERMINAL_PROMPT).histogram()[255]))
         click(x + w / 2, y + h / 2)
         # The note starts offscreen, but the terminal stays visible when the note is centered.
+        props, scope = setup_scope("note", dict(title="Landing note"))
         rpc(endpoint, "object.create", board=board, type="note", overlap="allow",
-            frame=dict(x=980, y=180, w=280, h=140), props=dict(title="Landing note"))
+            frame=dict(x=980, y=180, w=280, h=140), props=props, **scope)
 
         press("ctrl+p")
         picker("escape-restored-opened", 2)

@@ -103,7 +103,9 @@ func TestAutomaticPlacementReusesArchivedQuestionSpace(t *testing.T) {
 
 func TestUnknownArchiveAndHiddenPropsDoNotHideNotes(t *testing.T) {
 	f := newFixture(t)
-	f.result("object.create", note(0, map[string]any{"markdown": "one", "archived": true, "hidden": true}))
+	legacy := note(0, map[string]any{"markdown": "one", "archived": true, "hidden": true})
+	legacy["viewer"], legacy["step"] = testViewer, 1.0
+	f.result("object.create", legacy)
 	overlapping := note(50, map[string]any{"markdown": "two"})
 	overlapping["overlap"] = "allow"
 	f.result("object.create", overlapping)

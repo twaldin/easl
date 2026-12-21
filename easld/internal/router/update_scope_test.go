@@ -263,7 +263,7 @@ func TestAnUpdateThatWouldOutgrowItsBoardsReadChangesNothing(t *testing.T) {
 	if q := f.questionOn(f.board.ID(), second); q.Props["status"] != "open" {
 		t.Fatalf("the refused update answered %s", second)
 	}
-	f.result("object.update", map[string]any{"id": second, "props": map[string]any{"title": "Still small"}})
+	f.result("object.update", map[string]any{"id": second, "props": map[string]any{"question": "Still small"}})
 	if got := f.result("board.get", map[string]any{}); len(got["objects"].([]any)) != 2 {
 		t.Fatalf("board.get after the refusal: %v objects", len(got["objects"].([]any)))
 	}
@@ -300,16 +300,16 @@ func TestNoWriteGrowsAnObjectOrItsBoardPastWhatEasldSends(t *testing.T) {
 		}
 	}
 	tooLarge("a create past the limit once its quotes are escaped", "object.create",
-		note(0, map[string]any{"title": strings.Repeat(`"`, limit/2+1)}))
+		note(0, map[string]any{"markdown": "x", "title": strings.Repeat(`"`, limit/2+1)}))
 	tooLarge("a create past the limit in bytes of UTF-8, not in characters", "object.create",
-		note(0, map[string]any{"title": strings.Repeat("😀", limit/4+1)}))
+		note(0, map[string]any{"markdown": "x", "title": strings.Repeat("😀", limit/4+1)}))
 	tooLarge("an upsert's create past the limit once its slashes are escaped", "object.upsert",
-		map[string]any{"key": "big", "type": "note", "props": map[string]any{"title": strings.Repeat("/", limit/2+1)}})
+		map[string]any{"key": "big", "type": "note", "props": map[string]any{"markdown": "x", "title": strings.Repeat("/", limit/2+1)}})
 	tooLarge("a batch's create past the limit", "object.batch", map[string]any{"ops": []any{
-		map[string]any{"method": "object.create", "params": note(0, map[string]any{"title": "small"})},
-		map[string]any{"method": "object.create", "params": note(0, map[string]any{"title": strings.Repeat("é", limit/2+1)})},
+		map[string]any{"method": "object.create", "params": note(0, map[string]any{"markdown": "small"})},
+		map[string]any{"method": "object.create", "params": note(0, map[string]any{"markdown": "x", "title": strings.Repeat("é", limit/2+1)})},
 	}})
-	half := note(0, map[string]any{"title": strings.Repeat("h", limit/2)})
+	half := note(0, map[string]any{"markdown": "x", "title": strings.Repeat("h", limit/2)})
 	tooLarge("a batch of creates that fit alone but not in one board.get", "object.batch", map[string]any{"ops": []any{
 		map[string]any{"method": "object.create", "params": half},
 		map[string]any{"method": "object.create", "params": half},
@@ -322,10 +322,16 @@ func TestNoWriteGrowsAnObjectOrItsBoardPastWhatEasldSends(t *testing.T) {
 		prop, limit string
 		short       int
 	}{{"markdown", "object.get", 600}, {"title", "board.get", 2100}} {
-		id := idOf(f.result("object.create", note(0, map[string]any{fill.prop: strings.Repeat("f", limit-fill.short)})))
-		tag, refused := "", ""
+		props := map[string]any{fill.prop: strings.Repeat("f", limit-fill.short)}
+		field, value := "title", ""
+		if fill.prop == "title" {
+			field, value = "markdown", "x"
+			props[field] = value
+		}
+		id := idOf(f.result("object.create", note(0, props)))
+		refused := ""
 		for range 60 {
-			code, message := errorOf(f.call("object.update", map[string]any{"id": id, "props": map[string]any{"tag": tag + strings.Repeat("é", 10)}}))
+			code, message := errorOf(f.call("object.update", map[string]any{"id": id, "props": map[string]any{field: value + strings.Repeat("é", 10)}}))
 			if code == "too_large" {
 				refused = message
 				break
@@ -333,13 +339,13 @@ func TestNoWriteGrowsAnObjectOrItsBoardPastWhatEasldSends(t *testing.T) {
 			if code != "" {
 				t.Fatalf("a small update answered %s: %s", code, message)
 			}
-			tag += strings.Repeat("é", 10)
+			value += strings.Repeat("é", 10)
 		}
 		if !strings.Contains(refused, fill.limit) {
-			t.Fatalf("60 small updates of a note's tag beside its %s: %q, not past the limit of %s", fill.prop, refused, fill.limit)
+			t.Fatalf("60 small updates of a note's %s beside its %s: %q, not past the limit of %s", field, fill.prop, refused, fill.limit)
 		}
 		n, reply := f.line("object.get", map[string]any{"id": id})
-		if propsOf(reply["result"].(map[string]any)["object"].(map[string]any))["tag"] != tag {
+		if propsOf(reply["result"].(map[string]any)["object"].(map[string]any))[field] != value {
 			t.Fatal("the refused update changed the object")
 		}
 		if n > limit {
@@ -349,7 +355,7 @@ func TestNoWriteGrowsAnObjectOrItsBoardPastWhatEasldSends(t *testing.T) {
 			t.Fatalf("board.get sends a %d-byte line, past %d", n, limit)
 		}
 	}
-	code, _ := errorOf(f.call("object.create", note(0, map[string]any{"title": "one more"})))
+	code, _ := errorOf(f.call("object.create", note(0, map[string]any{"markdown": "one more"})))
 	if code != "too_large" || len(f.board.Objects()) != 2 {
 		t.Fatalf("a create on the full board answered %q, leaving %d objects", code, len(f.board.Objects()))
 	}

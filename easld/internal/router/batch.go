@@ -212,6 +212,7 @@ func (r *Router) batch(rid any, p map[string]any, from Conn, work *requestWork) 
 	var held *fitGuard
 	var sizes []*fit
 	plan := keyPlan{given: map[string]plannedHolder{}}
+	propsPlan := batchPropPlan{ids: map[int]string{}, objects: map[string]model.Object{}}
 	upserts := map[int]upsertPlan{}
 	updating := map[int]string{}
 	createOnly, hasNonGroup := scoped, false
@@ -334,6 +335,11 @@ func (r *Router) batch(rid any, p map[string]any, from Conn, work *requestWork) 
 				upserts[index] = upsertPlan{key, holder}
 				if method == "object.update" {
 					updating[index] = holder
+				}
+			}
+			if !scoped {
+				if err := propsPlan.check(b, index, method, raw, names[index] == "object.upsert"); err != nil {
+					return err
 				}
 			}
 			var prior, original model.Object
@@ -699,6 +705,62 @@ func (r *Router) batchReply(b *board.Board, scope map[string]any, results []map[
 		r.reanchorCode(scope, asMap(res["object"])["id"])
 	}
 	return map[string]any{"results": list, "revision": revision}
+}
+
+// A validated prefix needs only the object's kind and the prop map containing
+// its current required content. Other fields do not affect prop validation.
+// Missing targets and other non-prop errors are handled by the usual batch
+// execution and rollback paths.
+type batchPropPlan struct {
+	ids     map[int]string
+	objects map[string]model.Object
+}
+
+func (s *batchPropPlan) check(b *board.Board, index int, method string, p map[string]any, upsert bool) error {
+	var id string
+	var obj model.Object
+	switch method {
+	case "object.create":
+		var ok bool
+		obj.Type, ok = model.ParseObjectType(stringOf(p["type"]))
+		if !ok {
+			return nil
+		}
+		id = "$" + itoa(index)
+	case "object.update", "object.delete":
+		id = stringOf(p["id"])
+		if n, isRef := reference(id); isRef {
+			target, ok := s.ids[n]
+			if !ok {
+				return nil
+			}
+			id = target
+		}
+		var planned bool
+		if obj, planned = s.objects[id]; !planned {
+			obj = b.Objects()[id]
+		}
+		if obj.Type == "" {
+			return nil
+		}
+		if method == "object.delete" {
+			s.objects[id] = model.Object{}
+			return nil
+		}
+	default:
+		return nil
+	}
+
+	if err := checkAgentProps(obj.Type, p, obj.Props, upsert || method == "object.create"); err != nil {
+		return err
+	}
+	if patch := asMap(p["props"]); patch != nil {
+		if _, given := patch[obj.Type.RequiredWriteContent()]; given {
+			obj.Props = patch
+		}
+	}
+	s.ids[index], s.objects[id] = id, obj
+	return nil
 }
 
 func checkBatchTerminalExpiry(b *board.Board, ops []map[string]any, names []string) error {

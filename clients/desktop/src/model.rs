@@ -124,6 +124,9 @@ pub struct BoardObject {
     pub key: Option<String>,
     #[cfg(feature = "viewer")]
     pub image_path: Option<String>,
+    /// What it lacks of what its kind shows, which its tile names in its place.
+    #[cfg(feature = "viewer")]
+    problem: Option<Problem>,
     #[cfg(feature = "viewer")]
     pub code_source: Option<u64>,
     #[cfg(feature = "viewer")]
@@ -329,6 +332,12 @@ impl BoardObject {
         self.arrow.as_deref()
     }
 
+    /// What it lacks of what its kind shows, as its props have it: its tile says so instead.
+    #[cfg(feature = "viewer")]
+    pub fn problem(&self) -> Option<Problem> {
+        self.problem
+    }
+
     #[cfg(feature = "viewer")]
     pub fn followed_terminal(&self) -> Option<&str> {
         self.rows.as_ref()?.follow_of.as_deref()
@@ -429,6 +438,10 @@ impl<'de> Deserialize<'de> for BoardObject {
         let (title, preview, archived, ink) = props
             .display(&kind)
             .map_err(<D::Error as de::Error>::custom)?;
+        #[cfg(feature = "viewer")]
+        let problem = props.problem(&kind, preview.as_deref(), || {
+            matches!(parse(created_by), Some(Creator::Agent { .. }))
+        });
         let (ask, agent) = props.needs_you(&kind, archived);
         let knowledge = (kind == Kind::Diagram
             && parse::<String>(props.kind).as_deref() == Some("graph"))
@@ -485,7 +498,7 @@ impl<'de> Deserialize<'de> for BoardObject {
         #[cfg(feature = "viewer")]
         let terminal_cwd = (kind == Kind::Terminal).then(|| text(props.cwd)).flatten();
         #[cfg(feature = "viewer")]
-        let image_path = (kind == Kind::Image).then(|| text(props.path)).flatten();
+        let image_path = (kind == Kind::Image && problem.is_none()).then(|| text(props.path)).flatten();
         #[cfg(feature = "viewer")]
         let drawing_machine = (kind == Kind::Browser)
             .then(|| parse::<DrawingMachine>(props.drawing_machine).map(|machine| machine.id))
@@ -533,6 +546,8 @@ impl<'de> Deserialize<'de> for BoardObject {
             key: text(props.key).filter(|key| !key.is_empty()),
             #[cfg(feature = "viewer")]
             image_path,
+            #[cfg(feature = "viewer")]
+            problem,
             body: body.map(Box::new),
             whole,
             #[cfg(feature = "viewer")]
@@ -598,6 +613,9 @@ struct Props<'a> {
     ref_sha: Option<&'a RawValue>,
     #[serde(borrow)]
     markdown: Option<&'a RawValue>,
+    #[cfg(feature = "viewer")]
+    #[serde(borrow)]
+    html: Option<&'a RawValue>,
     #[serde(borrow)]
     question: Option<&'a RawValue>,
     #[serde(borrow)]
@@ -738,6 +756,25 @@ impl Props<'_> {
         .hash(&mut key);
         Some(key.finish())
     }
+
+    /// What the tile lacks of what its kind shows. `preview` is a note's Markdown as `display` read
+    /// it, which leaves out an empty one as it does a missing one. Empty Markdown is a problem only
+    /// in a note an agent made, as the viewer saves a note with just a title.
+    #[cfg(feature = "viewer")]
+    fn problem(&self, kind: &Kind, preview: Option<&str>, by_agent: impl FnOnce() -> bool) -> Option<Problem> {
+        match kind {
+            Kind::Note => match preview {
+                Some(markdown) if !markdown.trim().is_empty() => None,
+                None if parse::<String>(self.markdown).is_none() => Some(Problem::NoMarkdown),
+                _ => by_agent().then_some(Problem::EmptyMarkdown),
+            },
+            Kind::Image => (!filled(self.path)).then_some(Problem::NoImagePath),
+            Kind::Video => (!filled(self.path)).then_some(Problem::NoVideoPath),
+            Kind::Html => (!filled(self.html)).then_some(Problem::NoHtml),
+            _ => None,
+        }
+    }
+
     fn display(
         &self,
         kind: &Kind,
@@ -892,6 +929,30 @@ fn parse<T: DeserializeOwned>(value: Option<&RawValue>) -> Option<T> {
 
 fn text(value: Option<&RawValue>) -> Option<String> {
     parse(value)
+}
+
+/// Whether a prop is a string of more than white space, read where it lies, as a page can be long.
+#[cfg(feature = "viewer")]
+fn filled(value: Option<&RawValue>) -> bool {
+    struct Filled;
+
+    impl Visitor<'_> for Filled {
+        type Value = bool;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+            formatter.write_str("a string")
+        }
+
+        fn visit_str<E: de::Error>(self, text: &str) -> Result<bool, E> {
+            Ok(!text.trim().is_empty())
+        }
+    }
+
+    value.is_some_and(|raw| {
+        serde_json::Deserializer::from_str(raw.get())
+            .deserialize_str(Filled)
+            .unwrap_or(false)
+    })
 }
 
 fn clip(line: &str) -> Box<str> {
@@ -1519,6 +1580,36 @@ pub struct Body {
     pub lines: Box<[Box<str>]>,
     /// A question's state: how many options it offers, or how it closed.
     pub hint: Option<Box<str>>,
+}
+
+/// What a tile lacks of what its kind shows, as its props have it, so that it would show nothing:
+/// its body names what is missing instead.
+#[cfg(feature = "viewer")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Problem {
+    /// A note without `markdown`, as a legacy note that kept its text in another prop is.
+    NoMarkdown,
+    /// A note an agent made whose `markdown` is empty or only white space.
+    EmptyMarkdown,
+    /// An image without a `path` that names its file.
+    NoImagePath,
+    /// A video without a `path` that names its file.
+    NoVideoPath,
+    /// An HTML tile without the `html` of its page.
+    NoHtml,
+}
+
+#[cfg(feature = "viewer")]
+impl Problem {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NoMarkdown => "Missing markdown",
+            Self::EmptyMarkdown => "Empty markdown",
+            Self::NoImagePath => "Missing image path",
+            Self::NoVideoPath => "Missing video path",
+            Self::NoHtml => "Missing html",
+        }
+    }
 }
 
 /// The first and last line of a code tile's range, as the wire has them.

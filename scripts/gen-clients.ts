@@ -429,6 +429,36 @@ function genGo(): string {
   return out.join("\n");
 }
 
+// ---------- Go (easld's prop names: each object type's props) ----------
+
+/** easld's model package's prop tables: each ObjectType's `<Type>Props` names (ObjectType.KnownProps) and its required ones (ObjectType.RequiredWriteContent). */
+function genGoProps(): string {
+  const types = catalog.definitions.ObjectType?.enum ?? [];
+  if (types.length === 0 || !types.every((t): t is string => typeof t === "string")) throw new Error("ObjectType must be an enum of strings");
+  const propsOf = (t: string): Schema => {
+    const name = `${t[0].toUpperCase()}${t.slice(1)}Props`;
+    const def = catalog.definitions[name];
+    if (!def?.properties) throw new Error(`object type ${t} has no ${name} with properties`);
+    return def;
+  };
+  const list = (keys: string[]) => (keys.length === 0 ? "nil" : `{${keys.map((k) => JSON.stringify(k)).join(", ")}}`);
+  const table = (doc: string, name: string, keysOf: (def: Schema) => string[]) => [
+    ...goComment(doc),
+    `var ${name} = map[ObjectType][]string{`,
+    ...goAlign(types.map((t) => [`${goName(t)}:`, `${list(keysOf(propsOf(t)))},`])),
+    "}",
+    "",
+  ];
+  return [
+    `// ${HEADER}`,
+    "",
+    "package model",
+    "",
+    ...table("propNames is each object type's props (schema TerminalProps … GroupProps), `key` among them, sorted.", "propNames", (def) => Object.keys(def.properties ?? {}).sort()),
+    ...table("requiredProps is each object type's required props (its props' schema `required`), in schema order.", "requiredProps", (def) => def.required ?? []),
+  ].join("\n");
+}
+
 // ---------- Package versions (from VERSION, which scripts/bundle.sh also reads) ----------
 
 const version = readFileSync(join(root, "VERSION"), "utf8").trim();
@@ -446,6 +476,7 @@ const targets: Array<[string, string]> = [
   ["clients/python/easl_sdk/_generated.py", genPy()],
   ["Sources/CanvasCore/ApiParams.swift", genSwift()],
   ["easld/internal/api/api_gen.go", genGo()],
+  ["easld/internal/model/props_gen.go", genGoProps()],
   ["clients/python/pyproject.toml", withVersion("clients/python/pyproject.toml", /^version = "([^"]+)"$/m)],
   ["clients/ts/package.json", withVersion("clients/ts/package.json", /^  "version": "([^"]+)",$/m)],
   ["extensions/claude/.claude-plugin/plugin.json", withVersion("extensions/claude/.claude-plugin/plugin.json", /^  "version": "([^"]+)",$/m)],

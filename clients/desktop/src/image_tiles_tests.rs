@@ -110,7 +110,7 @@ fn a_failed_large_tier_does_not_block_a_smaller_preview() {
     );
     assert!(matches!(
         cache.observe(object, 2048),
-        (Art::Fallback("Image preview unavailable"), false)
+        (Art::Failed("Image preview unavailable"), false)
     ));
     assert!(matches!(cache.observe(object, 1024), (Art::Static, true)));
     assert!(cache.admit(object, 0, 1024 * 1024 * 4, drop));
@@ -213,7 +213,7 @@ fn negative_cache_is_quiet_until_path_revision_deletion_or_opening_changes() {
         cache.sync(scope, frame, Some(&first), discard);
         assert!(matches!(
             cache.observe(object, 2048),
-            (Art::Fallback("Image file not found"), false)
+            (Art::Failed("Image file not found"), false)
         ));
     }
     let path = scene(vec![tile("image", "b.png", 1)]);
@@ -311,15 +311,53 @@ fn a_closed_outcome_releases_its_slot_but_only_marks_a_current_job_unavailable()
         if invalidate {
             assert!(matches!(art, Art::Static) && wanted);
         } else {
-            assert!(matches!(art, Art::Fallback("Image preview unavailable")) && !wanted);
+            assert!(matches!(art, Art::Failed("Image preview unavailable")) && !wanted);
         }
+    }
+}
+
+#[test]
+fn a_failed_preview_names_what_the_host_found_wrong_for_that_size_only() {
+    let board = scene(vec![tile("image", "a.png", 1)]);
+    let object = board.object("image").unwrap();
+    for (code, label) in [
+        ("unreadable", "Image file unreadable"),
+        ("too_large", "Image file too large"),
+        ("refused", "Image path refused"),
+        ("unavailable", "Image preview unavailable"),
+    ] {
+        let mut cache = Cache::default();
+        assert!(cache.admit(object, 0, 256 * 256 * 4, drop));
+        let error = TransportError::Server { code: code.into(), message: "fixture".into() };
+        cache.finish("image", 256, Err(error.into()), drop);
+        assert!(matches!(cache.observe(object, 256), (Art::Failed(shown), false) if shown == label), "{code}");
+        // Another size can still load, and shows the static body while it is read.
+        assert!(matches!(cache.observe(object, 512), (Art::Static, true)), "{code}");
     }
 }
 
 fn render_tile(id: &str, kind: &str) -> Value {
     let mut object = tile(id, "fixture", 1);
     object["type"] = json!(kind);
+    if kind == "html" {
+        object["props"] = json!({"html": "<p>fixture</p>"});
+    }
     object
+}
+
+#[test]
+fn snapshots_skip_tiles_without_what_the_app_renders() {
+    let mut no_page = render_tile("no_page", "html");
+    no_page["props"] = json!({"title": "No page"});
+    let mut no_path = render_tile("no_path", "video");
+    no_path["props"] = json!({"src": "clip.mp4"});
+    let board = scene(vec![no_page, no_path, render_tile("page", "html")]);
+    let [no_page, no_path, page] = ["no_page", "no_path", "page"].map(|id| board.object(id).unwrap());
+    let mut images = Images::default();
+    images.sync(Some((1, 1)), 1, Some(&board), drop);
+    assert!(images.next_snapshot([(no_page, SNAPSHOT_SIDE), (no_path, SNAPSHOT_SIDE)].into_iter()).is_none());
+    let visible = [(no_page, SNAPSHOT_SIDE), (page, SNAPSHOT_SIDE), (no_path, SNAPSHOT_SIDE)];
+    assert_eq!(images.next_snapshot(visible.into_iter()).unwrap().0.id, "page");
 }
 
 fn start_snapshot(images: &mut Images, object: &BoardObject) -> channel::Sender<()> {

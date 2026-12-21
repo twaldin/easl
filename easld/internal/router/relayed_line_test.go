@@ -147,7 +147,11 @@ func TestAnOwnedRestartRecordsARefusedPostKillWrite(t *testing.T) {
 
 func TestADelegatedPromptRemainsPendingWhenItsNotificationWriteIsRefused(t *testing.T) {
 	f := newFixture(t)
-	term := f.agentTerminal("", map[string]any{"name": "worker", "extra": strings.Repeat("x", 1800)})
+	legacy, err := f.board.Create(model.Terminal, map[string]any{"name": "worker", "extra": strings.Repeat("x", 1800)}, nil, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	term := legacy.ID
 	f.result("agent.report", map[string]any{"tile": term, "kind": "omp", "state": "working"})
 	f.result("agent.report", map[string]any{"tile": term, "kind": "omp", "state": "idle", "message": "previous answer", "final": "previous answer"})
 	f.result("object.update", map[string]any{"id": term, "props": map[string]any{"lifecycle": map[string]any{"state": "done", "via": "notifications"}}})

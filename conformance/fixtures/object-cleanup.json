@@ -1312,7 +1312,9 @@
         "board": "<board>",
         "expiresIn": "1s",
         "key": "cleanup-cancel",
-        "props": {},
+        "props": {
+          "markdown": "Must survive"
+        },
         "type": "note"
       },
       "response": {

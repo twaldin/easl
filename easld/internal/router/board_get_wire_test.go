@@ -153,22 +153,22 @@ func TestBoardGetFailsOnANonFiniteNumber(t *testing.T) {
 func TestBoardGetReplyDoesNotShareTheBoardsProps(t *testing.T) {
 	f := newFixture(t)
 	id := idOf(f.result("object.create", map[string]any{"type": "shape", "props": map[string]any{
-		"kind": "rect", "nested": map[string]any{"points": []any{1.0, 2.0}},
+		"kind": "rect", "points": []any{[]any{1.0, 2.0}},
 	}}))
 	reply := f.router.HandleConn(map[string]any{"id": "r", "method": "board.get", "params": map[string]any{}}, f.conn)
 	before, err := swiftjson.Encode(reply, false, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	nested := f.board.Objects()[id].Props["nested"].(map[string]any)
-	nested["points"].([]any)[0] = 1000.0
-	nested["added"] = true
-	f.result("object.update", map[string]any{"id": id, "props": map[string]any{"nested": map[string]any{"points": []any{9.0}}}})
+	props := f.board.Objects()[id].Props
+	props["points"].([]any)[0].([]any)[0] = 1000.0
+	props["color"] = "red"
+	f.result("object.update", map[string]any{"id": id, "props": map[string]any{"points": []any{[]any{9.0, 2.0}}}})
 	after, err := swiftjson.Encode(reply, false, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(before) != string(after) || !strings.Contains(string(after), `"points":[1,2]`) {
+	if string(before) != string(after) || !strings.Contains(string(after), `"points":[[1,2]]`) {
 		t.Fatalf("the reply followed the board:\nbefore %s\nafter  %s", before, after)
 	}
 }
@@ -178,7 +178,7 @@ func TestBoardGetRacesWritesWithoutSharing(t *testing.T) {
 	var ids []string
 	for i := range 6 {
 		ids = append(ids, idOf(f.result("object.create", map[string]any{"type": "shape", "props": map[string]any{
-			"kind": "rect", "nested": map[string]any{"n": float64(i), "list": []any{1.0, 2.0}},
+			"kind": "rect", "points": []any{[]any{1.0, float64(i)}},
 		}})))
 	}
 	var wg sync.WaitGroup
@@ -201,7 +201,7 @@ func TestBoardGetRacesWritesWithoutSharing(t *testing.T) {
 			defer wg.Done()
 			for i := range 40 {
 				reply := f.router.HandleConn(map[string]any{"id": "w", "method": "object.update", "params": map[string]any{
-					"id": id, "props": map[string]any{"nested": map[string]any{"n": float64(i), "list": []any{float64(writer), float64(i)}}},
+					"id": id, "props": map[string]any{"points": []any{[]any{float64(writer), float64(i)}}},
 				}}, &conn{}).(map[string]any)
 				if reply["ok"] != true {
 					t.Errorf("writer %d: %v", writer, reply["error"])
@@ -215,10 +215,10 @@ func TestBoardGetRacesWritesWithoutSharing(t *testing.T) {
 	last := map[string]any{}
 	for _, raw := range got {
 		o := raw.(map[string]any)
-		last[o["id"].(string)] = o["props"].(map[string]any)["nested"]
+		last[o["id"].(string)] = o["props"].(map[string]any)["points"]
 	}
 	for writer, id := range ids[:3] {
-		want := map[string]any{"n": 39.0, "list": []any{float64(writer), 39.0}}
+		want := []any{[]any{float64(writer), 39.0}}
 		if !reflect.DeepEqual(last[id], want) {
 			t.Errorf("%s: %v, want %v", id, last[id], want)
 		}
