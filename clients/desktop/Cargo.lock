@@ -2010,7 +2010,7 @@ dependencies = [
 [[package]]
 name = "gpui_web"
 version = "0.1.0"
-source = "git+https://github.com/twaldin/zed?rev=83270e68e730cae00d0951c71e6b23e5cde99014#83270e68e730cae00d0951c71e6b23e5cde99014"
+source = "git+https://github.com/twaldin/zed?rev=1c2b6d469de47d84f4a20c9c5899daa0bfaf24bf#1c2b6d469de47d84f4a20c9c5899daa0bfaf24bf"
 dependencies = [
  "anyhow",
  "async-channel",
