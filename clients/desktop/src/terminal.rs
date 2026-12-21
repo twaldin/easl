@@ -1850,7 +1850,8 @@ mod tests {
             printf '\r\nEASL-OWNED\r\n\033[2J\033[H\033[?2004h'
             i=0
             while [ "$i" -lt 48 ]; do
-                head -c 16384 || exit 1
+                # Do not read ahead on the PTY between paced blocks.
+                dd bs=16384 count=1 iflag=fullblock status=none || exit 1
                 i=$((i + 1))
                 sleep 0.05
             done > "$CAPTURE.partial"
@@ -1914,16 +1915,19 @@ mod tests {
             worker.output(b"\x1b[?2004h", true);
             let size = chunks * 16384;
             let text = "a".repeat(size - 12);
-            let deadline = Instant::now() + Duration::from_millis(1500);
+            let start = Instant::now();
+            let deadline = start + Duration::from_millis(1500);
             let receipt = session.paste_confirmed(BracketedPaste::new(&text), deadline).unwrap();
             let (drained, done) = channel::bounded::<()>(1);
             let reader = thread::spawn(move || {
                 let mut bytes = Vec::with_capacity(size);
-                for _ in 0..chunks {
+                for chunk in 0..chunks {
+                    // Keep scheduler delays from accumulating across chunks.
+                    let read_at = start + Duration::from_millis(50 * chunk as u64);
+                    thread::sleep(read_at.saturating_duration_since(Instant::now()));
                     if (&mut peer).take(16384).read_to_end(&mut bytes).unwrap() < 16384 {
                         break;
                     }
-                    thread::sleep(Duration::from_millis(50));
                 }
                 drained.close();
                 bytes
@@ -1948,7 +1952,7 @@ mod tests {
                 assert_eq!(bytes.strip_prefix(b"\x1b[200~").and_then(|bytes| bytes.strip_suffix(b"\x1b[201~")), Some(text.as_bytes()));
             } else {
                 assert_eq!(result, Err(INPUT_TIMED_OUT.into()));
-                assert!(bytes.len() >= 32 * 16384, "the write timed out before the finish grace");
+                assert!(bytes.len() >= 40 * 16384, "the write timed out before the finish grace");
                 assert!(bytes.len() < size && bytes.starts_with(b"\x1b[200~"));
                 assert!(matches!(session.paste_hold(Instant::now()), PasteHold::None));
             }
