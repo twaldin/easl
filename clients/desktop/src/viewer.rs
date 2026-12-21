@@ -1115,7 +1115,7 @@ fn surface(
     ];
     let rects = [
         // The header band and the body, inside the edge if any and clear of the corners' arcs.
-        ([arc_l, t + line, arc_r, band], Header),
+        ([arc_l, t + line, arc_r, arc_t], Header),
         ([l + line, arc_t, r - line, band], Header),
         ([l + line, band, r - line, arc_b], Body),
         ([arc_l, arc_b, arc_r, b - line], Body),
@@ -1192,6 +1192,30 @@ fn drawing(kind: &Kind) -> bool {
     matches!(kind, Kind::Shape | Kind::Arrow)
 }
 
+struct CardText {
+    title: Pixels,
+    group_title: Pixels,
+    detail: Pixels,
+    compact_line: Option<gpui::DefiniteLength>,
+    terminal_agent: Pixels,
+    restart: Pixels,
+}
+
+impl CardText {
+    fn new(chrome: ChromeTextSize, zoom: f64) -> Self {
+        Self {
+            title: chrome.px(13.),
+            group_title: chrome.px((15. * zoom).clamp(13., 15.) as f32)
+                .min(pixels(GROUP_HEADER * zoom / 1.2)),
+            detail: chrome.px(11.),
+            // Keep the default line box unless enlarged text needs to fit the fixed header.
+            compact_line: (chrome != ChromeTextSize::default()).then_some(gpui::relative(1.2)),
+            terminal_agent: chrome.px(120.),
+            restart: chrome.px(terminal_view::RESTART_WIDTH),
+        }
+    }
+}
+
 struct CardContent<'a> {
     terminal: Option<terminal_view::Card<'a>>,
     image: ImageArt,
@@ -1204,7 +1228,7 @@ fn card(
     zoom: f64,
     selected: bool,
     browser_typing: bool,
-    chrome: ChromeTextSize,
+    text: &CardText,
     CardContent { terminal, image, preview }: CardContent<'_>,
 ) -> Div {
     let group = object.kind == Kind::Group;
@@ -1263,37 +1287,33 @@ fn card(
                 .items_center()
                 .child(
                     title
-                        .text_size(chrome.px((15. * zoom).clamp(13., 15.) as f32)
-                            .min(pixels(GROUP_HEADER * zoom / 1.2)))
+                        .text_size(text.group_title)
                         .line_height(gpui::relative(1.2))
                         .font_weight(gpui::FontWeight::SEMIBOLD),
                 )
         } else {
+            let mut title = title.text_size(text.title).font_weight(gpui::FontWeight::MEDIUM);
+            title.style().text.line_height = text.compact_line;
             div()
                 .h(pixels(TILE_HEADER))
                 .px_2()
                 .flex()
                 .items_center()
-                .child(
-                    title
-                        .text_size(chrome.px(13.))
-                        .line_height(gpui::relative(1.2))
-                        .font_weight(gpui::FontWeight::MEDIUM),
-                )
+                .child(title)
                 .children(
                     terminal
                         .as_ref()
                         .and_then(terminal_view::Card::label)
-                        .map(|label| terminal_label(label, typing, chrome)),
+                        .map(|label| terminal_label(label, typing, text.detail)),
                 )
                 .when(object.kind == Kind::Terminal, |header| {
-                    header.child(terminal_view::header(object, terminal.as_ref(), chrome))
+                    header.child(terminal_view::header(object, terminal.as_ref(), text))
                 })
                 .when(image_tiles::rendered(&object.kind), |header| {
                     header.child(terminal_label(
                         if matches!(image, ImageArt::Preview(_)) { "Snapshot" } else { "Snapshot unavailable" }.into(),
                         false,
-                        chrome,
+                        text.detail,
                     ))
                 })
         });
@@ -1331,12 +1351,12 @@ fn card(
 
 /// A terminal's status beside its title. Both ellipsize, so a long one on a narrow tile, such as
 /// `↑ 10000 · Typing`, leaves the title room.
-fn terminal_label(label: gpui::SharedString, typing: bool, chrome: ChromeTextSize) -> Div {
+fn terminal_label(label: gpui::SharedString, typing: bool, size: Pixels) -> Div {
     div()
         .ml_auto()
         .pl_2()
         .truncate()
-        .text_size(chrome.px(11.))
+        .text_size(size)
         .text_color(rgb(if typing { FOCUS_RING } else { MUTED }))
         .child(label)
 }
@@ -4571,6 +4591,7 @@ impl Viewer {
             return (scene.child(notice), label.to_owned());
         };
         let zoom = self.camera.zoom();
+        let card_text = CardText::new(chrome, zoom);
         let view = PaintBounds::viewport(self.camera, viewport);
         let paints = paints_in(view);
         let index = self.board_view.get_or_init(|| BoardView::new(&board.objects));
@@ -4737,7 +4758,7 @@ impl Viewer {
             let tile = if drawing(&object.kind) {
                 drawn(object, frame, zoom, is_selected, live_path.as_deref())
             } else {
-                card(object, frame, zoom, is_selected, browser_typing && is_selected, chrome, CardContent {
+                card(object, frame, zoom, is_selected, browser_typing && is_selected, &card_text, CardContent {
                     terminal, image: art, preview: content,
                 })
                     .children(self.browser_chrome_tile(object, frame, zoom, cx))
@@ -6498,7 +6519,7 @@ mod tests {
 
     #[test]
     fn a_terminal_status_label_ellipsizes_beside_the_title() {
-        let mut label = terminal_label("↑ 10000 · Typing".into(), false, ChromeTextSize::default());
+        let mut label = terminal_label("↑ 10000 · Typing".into(), false, px(11.));
         let style = label.style();
         assert_eq!(style.text.white_space, Some(gpui::WhiteSpace::Nowrap));
         assert!(matches!(style.text.text_overflow, Some(gpui::TextOverflow::Truncate(_))));

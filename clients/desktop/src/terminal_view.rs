@@ -1,4 +1,4 @@
-use super::{Availability, Browsers, CanvasHit, ChromeTextSize, MONO, PREVIEW_HEIGHT, RestartButton, RestartConfirmation, TILE_HEADER, Viewer, center, graph_body, in_card, pixels, titled, xy};
+use super::{Availability, Browsers, CanvasHit, CardText, MONO, PREVIEW_HEIGHT, RestartButton, RestartConfirmation, TILE_HEADER, Viewer, center, graph_body, in_card, pixels, titled, xy};
 use super::code_tiles::{CodeTiles, Layout as CodeLayout};
 use super::note_tiles::{Layout as NoteLayout, Scroll as NoteScroll};
 use crate::answering::{NOTE_BYTES, typed_key};
@@ -30,7 +30,7 @@ const TOP: f64 = 5.;
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 const SCROLL_GAP: Duration = Duration::from_millis(250);
 const RETRY_DELAY: Duration = Duration::from_secs(2);
-const RESTART_WIDTH: f32 = 57.;
+pub(super) const RESTART_WIDTH: f32 = 57.;
 const HEADER_INSET: f64 = 8.;
 
 #[derive(Default)]
@@ -1477,7 +1477,7 @@ enum CardPhase<'a> {
     Unavailable(&'a str),
 }
 
-pub(super) fn header(object: &BoardObject, terminal: Option<&Card<'_>>, chrome: ChromeTextSize) -> Div {
+pub(super) fn header(object: &BoardObject, terminal: Option<&Card<'_>>, text: &CardText) -> Div {
     let status = object.terminal_lifecycle();
     let dot = match status {
         Some("working") => ACCENT,
@@ -1496,15 +1496,17 @@ pub(super) fn header(object: &BoardObject, terminal: Option<&Card<'_>>, chrome: 
         None => None,
     };
     let restarting = terminal.is_some_and(|card| card.restarting);
+    let mut restart = div().w(text.restart).h(pixels(TILE_HEADER - 6.)).flex_none()
+        .flex().justify_center().items_center().rounded_sm()
+        .text_size(text.detail).text_color(rgb(MUTED));
+    restart.style().text.line_height = text.compact_line;
     div().flex().items_center().ml_auto().pl_2().gap_2().min_w_0()
         .child(div().size(px(6.)).flex_none().rounded_full().bg(rgb(dot)))
         .children(agent.map(|label| {
-            div().truncate().max_w(chrome.px(120.)).text_color(rgb(MUTED)).text_size(chrome.px(11.))
+            div().truncate().max_w(text.terminal_agent).text_color(rgb(MUTED)).text_size(text.detail)
                 .child(object.model().map_or_else(|| label.to_owned(), |model| format!("{label} · {model}")))
         }))
-        .child(div().w(chrome.px(RESTART_WIDTH)).h(pixels(TILE_HEADER - 6.)).flex_none()
-            .flex().justify_center().items_center().rounded_sm()
-            .text_size(chrome.px(11.)).line_height(gpui::relative(1.2)).text_color(rgb(MUTED))
+        .child(restart
             .when(!restarting, |button| button.cursor_pointer().hover(|style| style.bg(rgb(crate::palette::HIGHLIGHT))))
             .child(if restarting { "Restarting" } else { "Restart" }))
 }
