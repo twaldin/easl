@@ -2,7 +2,7 @@
 //! and its text, which a tile on the board cuts to the rows it has room for, or hides when zoomed
 //! out. It writes nothing: an open ask's answer goes through the Needs-you drawer.
 
-use super::{Action, MONO, Viewer, ask_index, heading, modal, short_line, shortcut};
+use super::{Action, ChromeTextSize, MONO, Viewer, ask_index, chrome_heading, modal, short_line, shortcut};
 use crate::answering::byte_size;
 use crate::clipboard;
 use crate::palette::{HAIRLINE, INK, MUTED, RAISED, STALE, TILE};
@@ -34,7 +34,8 @@ const OVERLAP: f32 = LINE * 2.;
 const TITLE_SIZE: f32 = 16.;
 /// How much narrower the heading's title is than the window: the dialog's 12 px margins and the
 /// panel's 13 px insets each side, 8 px of gap, and how to close it.
-const TITLE_INSET: f32 = 24. + 26. + 8. + 72.;
+const PANEL_INSET: f32 = 24. + 26. + 8.;
+const TITLE_INSET: f32 = PANEL_INSET + 72.;
 const PANEL_WIDTH: f32 = 640.;
 
 /// What the inspector shows of an object, as a snapshot has it.
@@ -422,17 +423,18 @@ impl Inspection {
         }
     }
 
-    pub fn render(&self, count: usize, can_answer: bool, width: f32, cx: &Context<Viewer>) -> Div {
+    pub(super) fn render(&self, count: usize, can_answer: bool, width: f32, chrome: ChromeTextSize, cx: &Context<Viewer>) -> Div {
         match self {
-            Self::Object(inspector) => inspector.render(can_answer, width, cx),
+            Self::Object(inspector) => inspector.render(can_answer, width, chrome, cx),
             Self::Selection => {
-                let panel = div().max_w(px(PANEL_WIDTH)).child(heading(
+                let panel = div().max_w(px(PANEL_WIDTH)).child(chrome_heading(
                     div()
                         .flex_1()
-                        .text_size(px(TITLE_SIZE))
+                        .text_size(chrome.px(TITLE_SIZE))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .child(format!("{count} selected")),
                     "Esc to close",
+                    chrome,
                 ));
                 modal(panel, 40., cx, |viewer| viewer.inspector = None)
             }
@@ -530,13 +532,15 @@ impl Inspector {
     }
 
     /// The sheet, in a window `width` px wide.
-    pub(super) fn render(&self, can_answer: bool, width: f32, cx: &Context<Viewer>) -> Div {
+    pub(super) fn render(&self, can_answer: bool, width: f32, chrome: ChromeTextSize, cx: &Context<Viewer>) -> Div {
+        let width = PANEL_INSET
+            + (width.min(PANEL_WIDTH + 24.) - PANEL_INSET) * 100. / f32::from(chrome.percent());
         let shown = &self.shown;
         let line = |text: String, color: u32| {
             div()
                 .flex_none()
                 .truncate()
-                .text_size(px(12.))
+                .text_size(chrome.px(12.))
                 .text_color(rgb(color))
                 .child(text)
         };
@@ -570,7 +574,7 @@ impl Inspector {
         } else {
             div()
                 .when(shown.font == BodyFont::Mono, |text| {
-                    text.font_family(MONO).text_size(px(12.))
+                    text.font_family(MONO).text_size(chrome.px(12.))
                 })
                 .child(text_box.text.clone())
         };
@@ -612,16 +616,17 @@ impl Inspector {
         });
         let panel = div()
             .max_w(px(PANEL_WIDTH))
-            .child(heading(
+            .child(chrome_heading(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .text_size(px(TITLE_SIZE))
+                    .text_size(chrome.px(TITLE_SIZE))
                     .line_clamp(2)
                     .text_ellipsis()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .child(shown.heading.clone()),
                 "Esc to close",
+                chrome,
             ))
             .child(
                 div()
@@ -643,8 +648,8 @@ impl Inspector {
                     .border_1()
                     .border_color(rgb(HAIRLINE))
                     .bg(rgb(TILE))
-                    .text_size(px(13.))
-                    .line_height(px(LINE))
+                    .text_size(chrome.px(13.))
+                    .line_height(chrome.px(LINE))
                     .text_color(rgb(INK))
                     .children(whole_title)
                     .child(text)
@@ -660,9 +665,10 @@ impl Inspector {
                 div()
                     .flex_none()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap_2()
-                    .text_size(px(12.))
+                    .text_size(chrome.px(12.))
                     .child(button("Copy", "C").on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|viewer, event: &MouseDownEvent, _, cx| {
@@ -680,7 +686,7 @@ impl Inspector {
                             .min_w_0()
                             .truncate()
                             .text_right()
-                            .text_size(px(11.))
+                            .text_size(chrome.px(11.))
                             .text_color(rgb(MUTED))
                             .child(match self.copied {
                                 Copied::Not => SharedString::from("↑/↓ or Page Up/Down: Scroll"),

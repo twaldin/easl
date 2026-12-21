@@ -290,10 +290,14 @@ class Replay(m9.Replay):
             crop = (win.width // 2 - half + 9, win.height // 4,
                     win.width // 2 + half - 9, 3 * win.height // 4)
             lines = list(text_lines(image, crop))
-            text = " ".join(line for line, _ in lines)
             title = next((box for line, box in lines if line == "Restart terminal?"), None)
-            require(RESTART in text and title and re.search(r"\bCancel\s+Restart\b", text),
-                    f"wrong restart sheet: {text!r}")
+            detail = next((box for line, box in lines if line == RESTART), None)
+            require(title and detail, f"wrong restart sheet: {lines!r}")
+            buttons = image.crop((crop[2] - round(150 * scale / 100), round(detail[3] + 3),
+                                  crop[2], round(detail[3] + 52)))
+            # Keep the Cancel focus outline from being recognized as part of its label.
+            labels = m9.read_ink(buttons.convert("L").point(lambda value: 255 if value >= 180 else 0))
+            require(labels == "Cancel Restart", f"wrong restart controls: {labels!r}")
             return dict(chrome_percent=scale, detail=RESTART, title_height=title[3] - title[1])
 
         label = f"restart-sheet-{scale}"

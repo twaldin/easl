@@ -1,7 +1,7 @@
 //! Find: a palette over the board that lists the objects whose title, kind, ID, group, agent, or
 //! text holds what is typed, best first, and jumps to the one chosen.
 
-use super::{LIST_ROW, SavedInput, Selection, Viewer, center, editable, field, focus, heading, list_row, modal, nav_history, no_rows, short_line};
+use super::{ChromeTextSize, LIST_ROW, SavedInput, Selection, Viewer, center, chrome_heading, editable, field, focus, list_row, modal, nav_history, no_rows, short_line};
 use super::canvas_edit::CodeCreation;
 use super::content_links::{explicit_file_line, resolved};
 use crate::answering::Pasted;
@@ -13,7 +13,7 @@ use easl_desktop::{
 };
 use gpui::{
     AnyElement, Context, Div, Keystroke, MouseButton, MouseDownEvent, ScrollStrategy,
-    UniformListScrollHandle, Window, div, prelude::*, px, rgb, uniform_list,
+    UniformListScrollHandle, Window, div, prelude::*, rgb, uniform_list,
 };
 use std::collections::HashMap;
 use std::ops::{Range, RangeInclusive};
@@ -817,7 +817,7 @@ impl Find {
 
     /// Find's rows `range`, of its matches and, past them, how many more match: only those that
     /// show, so that what it lays out and draws stays the same however many match.
-    fn rows(&self, scene: &Scene, range: Range<usize>, cx: &Context<Viewer>) -> Vec<AnyElement> {
+    fn rows(&self, scene: &Scene, range: Range<usize>, chrome: ChromeTextSize, cx: &Context<Viewer>) -> Vec<AnyElement> {
         range
             .map(|row| {
                 let destination = self.destination(scene, row);
@@ -837,14 +837,15 @@ impl Find {
                         format!("+{more}")
                     } else {
                         format!("{more} more: type to narrow")
-                    }).into_any_element();
+                    }).text_size(chrome.px(13.)).into_any_element();
                 };
                 let destination = destination.expect("a result row has a destination");
                 let session = self.session;
                 div()
-                    .pb(px(ROW_GAP))
+                    .pb(chrome.px(ROW_GAP))
                     .child(
                         list_row(row == self.cursor)
+                            .h(chrome.px(LIST_ROW))
                             .child(
                                 div()
                                     .flex_1()
@@ -852,13 +853,13 @@ impl Find {
                                     .child(
                                         div()
                                             .truncate()
-                                            .text_size(px(13.))
+                                            .text_size(chrome.px(13.))
                                             .child(title),
                                     )
                                     .child(
                                         div()
                                             .truncate()
-                                            .text_size(px(11.))
+                                            .text_size(chrome.px(11.))
                                             .text_color(rgb(MUTED))
                                             .child(detail),
                                     ),
@@ -881,7 +882,7 @@ impl Find {
             .collect()
     }
 
-    pub(super) fn render(&self, scene: &Scene, cx: &Context<Viewer>) -> Div {
+    pub(super) fn render(&self, scene: &Scene, chrome: ChromeTextSize, cx: &Context<Viewer>) -> Div {
         let objects = &scene.objects;
         let picker = self.code_picker();
         let rows = if self.found == 0 {
@@ -892,6 +893,7 @@ impl Find {
             } else {
                 "No matching objects".into()
             })
+            .text_size(chrome.px(13.))
             .into_any_element()
         } else {
             let count = self.matches.len()
@@ -901,32 +903,34 @@ impl Find {
                 count,
                 cx.processor(|viewer: &mut Viewer, range: Range<usize>, _, cx| {
                     match (&viewer.find, &viewer.scene) {
-                        (Some(find), Some(scene)) => find.rows(scene, range, cx),
+                        (Some(find), Some(scene)) => find.rows(scene, range, viewer.chrome_text(), cx),
                         _ => Vec::new(),
                     }
                 }),
             )
             // As tall as its rows, each with the gap under it, up to seven and a bit of them.
-            .h(px((count as f32 * (LIST_ROW + ROW_GAP)).min(LIST_HEIGHT)))
+            .h(chrome.px((count as f32 * (LIST_ROW + ROW_GAP)).min(LIST_HEIGHT)))
             .min_h_0()
             .track_scroll(&self.scroll)
             .into_any_element()
         };
         let count = div()
             .flex_none()
-            .text_size(px(11.))
+            .text_size(chrome.px(11.))
             .text_color(rgb(MUTED))
             .child(if self.is_go_to() { self.found.to_string() } else { format!("{} of {}", self.found, objects.len()) });
         let panel = div()
-            .max_w(px(480.))
+            .max_w(chrome.px(480.))
+            .text_size(chrome.px(16.))
             .child(if picker {
                 div().font_weight(gpui::FontWeight::SEMIBOLD).child("Open File as Code Tile")
             } else if self.is_go_to() {
                 div().font_weight(gpui::FontWeight::SEMIBOLD).child("Go to")
             } else {
-                heading(
+                chrome_heading(
                     div().font_weight(gpui::FontWeight::SEMIBOLD).child("Find on board"),
                     "Esc to dismiss",
+                    chrome,
                 )
             })
             .child(
@@ -939,6 +943,7 @@ impl Find {
                         Some(_) => "Tile or group",
                         None => "Title, kind, group, agent or text",
                     },
+                    chrome,
                     cx,
                 )
                 .justify_between()

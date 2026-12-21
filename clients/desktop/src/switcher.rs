@@ -1,5 +1,5 @@
 use super::lifecycle::{self, Folder};
-use super::{Availability, Viewer, field, heading, list_row, modal, no_rows, short_line};
+use super::{Availability, LIST_ROW, Viewer, chrome_heading, field, list_row, modal, no_rows, short_line};
 use crate::answering::Pasted;
 use crate::clipboard;
 use crate::palette::MUTED;
@@ -304,6 +304,8 @@ impl Switcher {
     }
 
     pub(super) fn render(&self, viewer: &Viewer, cx: &Context<Viewer>) -> Div {
+        let chrome = viewer.chrome_text();
+        let empty = |message| no_rows(message).text_size(chrome.px(13.));
         let active = viewer.active_board();
         let title = div()
             .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -315,13 +317,14 @@ impl Switcher {
                     &self.composition,
                     self.cursor,
                     &self.scroll,
+                    chrome,
                     cx,
                 );
             }
-            List::Loading => vec![no_rows("Listing boards…".into())],
-            List::Failed(error) => vec![no_rows(format!("Could not list boards: {error}"))],
-            List::Ready(boards) if boards.is_empty() => vec![no_rows("No open boards".into())],
-            List::Ready(_) if self.matches.is_empty() => vec![no_rows("No matching boards".into())],
+            List::Loading => vec![empty("Listing boards…".into())],
+            List::Failed(error) => vec![empty(format!("Could not list boards: {error}"))],
+            List::Ready(boards) if boards.is_empty() => vec![empty("No open boards".into())],
+            List::Ready(_) if self.matches.is_empty() => vec![empty("No matching boards".into())],
             List::Ready(boards) => self
                 .matches
                 .iter()
@@ -330,6 +333,7 @@ impl Switcher {
                     let board = &boards[index];
                     let current = active == Some(board.id.as_str());
                     list_row(row == self.cursor)
+                        .h(chrome.px(LIST_ROW))
                         .child(
                             div()
                                 .flex_1()
@@ -337,13 +341,13 @@ impl Switcher {
                                 .child(
                                     div()
                                         .truncate()
-                                        .text_size(px(13.))
+                                        .text_size(chrome.px(13.))
                                         .child(short_line(&board.title)),
                                 )
                                 .child(
                                     div()
                                         .truncate()
-                                        .text_size(px(11.))
+                                        .text_size(chrome.px(11.))
                                         .text_color(rgb(MUTED))
                                         .child(short_line(&board.id)),
                                 ),
@@ -351,12 +355,12 @@ impl Switcher {
                         .children(board.objects.map(|count| {
                             div()
                                 .flex_none()
-                                .text_size(px(11.))
+                                .text_size(chrome.px(11.))
                                 .text_color(rgb(MUTED))
                                 .child(format!("{count} objects"))
                         }))
                         .children(
-                            current.then(|| div().flex_none().text_size(px(11.)).child("Active")),
+                            current.then(|| div().flex_none().text_size(chrome.px(11.)).child("Active")),
                         )
                         .on_mouse_down(
                             MouseButton::Left,
@@ -373,12 +377,14 @@ impl Switcher {
                 .collect::<Vec<_>>(),
         };
         let panel = div()
-            .max_w(px(480.))
-            .child(heading(title, "Esc to dismiss"))
+            .max_w(chrome.px(480.))
+            .text_size(chrome.px(16.))
+            .child(chrome_heading(title, "Esc to dismiss", chrome))
             .child(field(
                 &self.filter,
                 self.composition.composing(),
                 "Filter by title or ID",
+                chrome,
                 cx,
             ))
             .child(
@@ -397,10 +403,12 @@ impl Switcher {
                 viewer
                     .connection
                     .local()
-                    .then(|| lifecycle::actions(viewer.can_close(), cx)),
+                    .then(|| lifecycle::actions(viewer.can_close(), chrome, cx)),
             )
             .children(viewer.connection.enabled.then(|| {
                 super::connect::button("Another host…", false, false)
+                    .h(chrome.px(32.))
+                    .text_size(chrome.px(13.))
                     .on_mouse_down(MouseButton::Left, cx.listener(|viewer, event: &MouseDownEvent, window, cx| {
                         cx.stop_propagation();
                         if event.click_count == 1 {

@@ -241,6 +241,31 @@ fn lifecycle_defaults_do_not_invalidate_existing_custom_chords() {
     assert_eq!(fs::read(config.path()).unwrap(), original);
 }
 
+#[test]
+fn chrome_defaults_keep_all_saved_chords_including_their_conflicts() {
+    let config = Config::new();
+    let original = serde_json::to_vec(&serde_json::json!({
+        "overrides": {
+            "zoomIn": binding("=", PRIMARY_ALT),
+            "zoomOut": binding("-", PRIMARY_ALT),
+            "zoomToFit": binding("0", PRIMARY_ALT),
+            "newNote": binding("f9", PRIMARY),
+        }
+    })).unwrap();
+    fs::write(config.path(), &original).unwrap();
+    let loaded = config.open();
+    for (key, saved, new) in [
+        ("=", Action::ZoomIn, Action::IncreaseChromeTextSize),
+        ("-", Action::ZoomOut, Action::DecreaseChromeTextSize),
+        ("0", Action::ZoomFit, Action::ResetChromeTextSize),
+    ] {
+        assert_eq!(loaded.lookup(&stroke(key, PRIMARY_ALT)), Some(saved));
+        assert_eq!(loaded.display(new), None);
+    }
+    assert_eq!(loaded.lookup(&stroke("f9", PRIMARY)), Some(Action::NewNote));
+    assert_eq!(fs::read(config.path()).unwrap(), original);
+}
+
 #[cfg(not(target_os = "macos"))]
 #[test]
 fn existing_alt_arrow_binding_stays_with_its_command() {

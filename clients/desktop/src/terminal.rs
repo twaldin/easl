@@ -41,6 +41,8 @@ const MAX_QUEUED_REPLIES: usize = 64;
 const PASTE_FORWARDING_GRACE: Duration = Duration::from_secs(2);
 const INPUT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const PASTE_FINISH_GRACE: Duration = Duration::from_secs(2);
+#[cfg(any(windows, test))]
+const CONPTY_WRITE_CHUNK: usize = 4096;
 const INPUT_TIMED_OUT: &str = "Terminal input timed out";
 pub(crate) const MENTION_PASTE_TIMED_OUT: &str = "Terminal paste timed out. Mentions were kept.";
 pub(crate) const MENTION_PASTE_NOT_READY: &str = "Terminal is not ready. Mentions were kept.";
@@ -565,8 +567,13 @@ impl Drop for InputReceiver {
 
 enum WriteState {
     Idle,
-    Active { until: Instant, receipt: Option<Sender<Result<(), &'static str>>> },
+    Active { stall_at: Instant, paste: Option<PasteLimit> },
     Stopped,
+}
+
+struct PasteLimit {
+    finish_by: Instant,
+    receipt: Sender<Result<(), &'static str>>,
 }
 
 struct WriteWatch<'a> {
@@ -586,14 +593,23 @@ impl<'a> WriteWatch<'a> {
         if matches!(*state, WriteState::Stopped) {
             return false;
         }
-        let limit = Instant::now() + self.timeout;
-        // Honor the receipt deadline before starting, but allow time to finish a partial frame.
-        let (until, receipt) = item.paste.as_ref().map_or((limit, None), |paste| {
-            (limit.min(paste.deadline + PASTE_FINISH_GRACE), Some(paste.written.clone()))
-        });
-        *state = WriteState::Active { until, receipt };
+        // A partial paste can finish after its receipt deadline, but only within the grace.
+        *state = WriteState::Active {
+            stall_at: Instant::now() + self.timeout,
+            paste: item.paste.as_ref().map(|paste| PasteLimit {
+                finish_by: paste.deadline + PASTE_FINISH_GRACE,
+                receipt: paste.written.clone(),
+            }),
+        };
         let _ = self.changed.0.try_send(());
         true
+    }
+
+    fn progress(&self) {
+        if let WriteState::Active { stall_at, .. } = &mut *self.state.lock().unwrap() {
+            // The existing timer will wake no later than the new deadline.
+            *stall_at = Instant::now() + self.timeout;
+        }
     }
 
     fn finish(&self) -> bool {
@@ -615,10 +631,11 @@ impl<'a> WriteWatch<'a> {
         loop {
             let until = {
                 let mut state = self.state.lock().unwrap();
-                match &*state {
-                    WriteState::Active { until, receipt } if Instant::now() >= *until => {
-                        if let Some(receipt) = receipt {
-                            let _ = receipt.try_send(Err(MENTION_PASTE_TIMED_OUT));
+                if let WriteState::Active { stall_at, paste } = &*state {
+                    let until = paste.as_ref().map_or(*stall_at, |paste| (*stall_at).min(paste.finish_by));
+                    if Instant::now() >= until {
+                        if let Some(paste) = paste {
+                            let _ = paste.receipt.try_send(Err(MENTION_PASTE_TIMED_OUT));
                         }
                         for item in &self.writes.queue.lock().unwrap().fifo {
                             if let Some(paste) = &item.paste {
@@ -628,8 +645,9 @@ impl<'a> WriteWatch<'a> {
                         *state = WriteState::Stopped;
                         return Err(INPUT_TIMED_OUT.into());
                     }
-                    WriteState::Active { until, .. } => Some(*until),
-                    _ => None,
+                    Some(until)
+                } else {
+                    None
                 }
             };
             future::or(async { let _ = self.changed.1.recv().await; }, async {
@@ -1310,6 +1328,7 @@ fn run_pty(
                     Err(err) => return Err(format!("Write terminal PTY: {err}").into()),
                 }
                 if !remaining.is_empty() {
+                    watch.progress();
                     future::yield_now().await;
                 }
             }
@@ -1442,9 +1461,15 @@ fn with_conpty_io(
                     let result = (|| {
                         let mut remaining = item.bytes.as_slice();
                         while !remaining.is_empty() && !watch.is_stopped() {
-                            match writer.write(remaining) {
+                            // Synchronous pipe writes may wait for the entire requested chunk.
+                            match writer.write(&remaining[..remaining.len().min(CONPTY_WRITE_CHUNK)]) {
                                 Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
-                                Ok(n) => remaining = &remaining[n..],
+                                Ok(n) => {
+                                    remaining = &remaining[n..];
+                                    if !remaining.is_empty() {
+                                        watch.progress();
+                                    }
+                                }
                                 Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                                 Err(err) => return Err(err),
                             }
@@ -1802,6 +1827,135 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn wait_for_pty_to_be_ready(session: &TerminalSession, events: &Receiver<()>) {
+        smol::block_on(future::or(async {
+            while !session.ready() && !session.is_finished() {
+                events.recv().await.unwrap();
+            }
+            assert!(session.ready(), "attach did not become ready: {:?}", session.snapshot().status);
+        }, async {
+            Timer::after(Duration::from_secs(3)).await;
+            panic!("attach did not become ready");
+        }));
+    }
+
+    #[cfg(unix)]
+    fn slow_pty_reader_receives_input(framed: bool) {
+        let temp = tempfile::tempdir().unwrap();
+        let capture = temp.path().join("capture");
+        let mut command = CommandBuilder::new("/bin/sh");
+        command.env("CAPTURE", &capture);
+        command.args(["-c", r#"
+            stty raw -echo || exit 1
+            printf '\r\nEASL-OWNED\r\n\033[2J\033[H\033[?2004h'
+            i=0
+            while [ "$i" -lt 48 ]; do
+                head -c 16384 || exit 1
+                i=$((i + 1))
+                sleep 0.05
+            done > "$CAPTURE.partial"
+            mv "$CAPTURE.partial" "$CAPTURE" || exit 1
+            exec sleep 30
+        "#]);
+        let (wake, events) = channel::bounded(1);
+        let session = TerminalSession::start_with_command(
+            PtySize::default(), wake, true, Duration::from_secs(1), |_| Ok(command),
+        ).unwrap();
+        wait_for_pty_to_be_ready(&session, &events);
+        let text = "a".repeat(48 * 16384 - if framed { 12 } else { 0 });
+        let receipt = if framed {
+            Some(session.paste_confirmed(BracketedPaste::new(&text), Instant::now() + Duration::from_secs(10)).unwrap())
+        } else {
+            session.write(text.as_bytes().to_vec());
+            None
+        };
+        smol::block_on(future::or(async {
+            while !capture.is_file() {
+                assert!(!session.is_finished(), "attach ended while input was flowing: {:?}", session.snapshot().status);
+                Timer::after(Duration::from_millis(25)).await;
+            }
+            if let Some(receipt) = receipt {
+                assert_eq!(receipt.received().await, Ok(()));
+            }
+        }, async {
+            Timer::after(Duration::from_secs(7)).await;
+            panic!("reader did not receive the input");
+        }));
+        let bytes = std::fs::read(capture).unwrap();
+        if framed {
+            assert_eq!(bytes.strip_prefix(b"\x1b[200~").and_then(|bytes| bytes.strip_suffix(b"\x1b[201~")), Some(text.as_bytes()));
+        } else {
+            assert_eq!(bytes, text.as_bytes());
+        }
+        assert!(session.ready());
+        session.stop();
+        session.join();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn slow_pty_reader_receives_plain_input() {
+        slow_pty_reader_receives_input(false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn slow_pty_reader_receives_the_complete_paste_frame() {
+        slow_pty_reader_receives_input(true);
+    }
+
+    #[test]
+    fn slow_conpty_pastes_respect_the_receipt_deadline_and_finish_cap() {
+        for (chunks, completes) in [(48, true), (96, false)] {
+            let (mut peer, pipe) = std::io::pipe().unwrap();
+            let (session, writes, _stopped) = record_input(Arc::clone(&BLANK));
+            let mut worker = output_worker(&session.shared, session.input.clone());
+            worker.write_timeout = Duration::from_secs(1);
+            worker.output(b"\x1b[?2004h", true);
+            let size = chunks * 16384;
+            let text = "a".repeat(size - 12);
+            let deadline = Instant::now() + Duration::from_millis(1500);
+            let receipt = session.paste_confirmed(BracketedPaste::new(&text), deadline).unwrap();
+            let (drained, done) = channel::bounded::<()>(1);
+            let reader = thread::spawn(move || {
+                let mut bytes = Vec::with_capacity(size);
+                for _ in 0..chunks {
+                    if (&mut peer).take(16384).read_to_end(&mut bytes).unwrap() < 16384 {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+                drained.close();
+                bytes
+            });
+            let result = with_conpty_io(&b""[..], pipe, &worker, writes, |_, _, watch, cancel| {
+                let result = smol::block_on(future::or(watch.expired(), future::or(async {
+                    let _ = done.recv().await;
+                    Ok(())
+                }, async {
+                    Timer::after(Duration::from_secs(7)).await;
+                    Err("Paced ConPTY write did not end".into())
+                })));
+                if result.is_err() {
+                    cancel();
+                }
+                result
+            });
+            let bytes = reader.join().unwrap();
+            assert_eq!(smol::block_on(receipt.received()), Err(MENTION_PASTE_TIMED_OUT));
+            if completes {
+                assert_eq!(result, Ok(()));
+                assert_eq!(bytes.strip_prefix(b"\x1b[200~").and_then(|bytes| bytes.strip_suffix(b"\x1b[201~")), Some(text.as_bytes()));
+            } else {
+                assert_eq!(result, Err(INPUT_TIMED_OUT.into()));
+                assert!(bytes.len() >= 32 * 16384, "the write timed out before the finish grace");
+                assert!(bytes.len() < size && bytes.starts_with(b"\x1b[200~"));
+                assert!(matches!(session.paste_hold(Instant::now()), PasteHold::None));
+            }
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     fn stalled_paste_times_out_and_reaps_the_attach_before_releasing_its_slot() {
         let temp = tempfile::tempdir().unwrap();
@@ -1818,15 +1972,7 @@ mod tests {
         let session = TerminalSession::start_with_command(
             PtySize::default(), wake, false, Duration::from_millis(100), |_| Ok(command),
         ).unwrap();
-        smol::block_on(future::or(async {
-            while !session.ready() && !session.is_finished() {
-                events.recv().await.unwrap();
-            }
-            assert!(session.ready(), "attach did not become ready");
-        }, async {
-            Timer::after(Duration::from_secs(3)).await;
-            panic!("attach did not become ready");
-        }));
+        wait_for_pty_to_be_ready(&session, &events);
         let pid: libc::pid_t = std::fs::read_to_string(pid_file).unwrap().trim().parse().unwrap();
         let receipt = session.paste_confirmed(
             BracketedPaste::new(&"a".repeat(1024 * 1024)), Instant::now() + Duration::from_secs(5),

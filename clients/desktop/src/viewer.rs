@@ -221,7 +221,7 @@ pub(crate) struct Viewer {
     #[cfg(target_os = "linux")]
     space_key: Option<u8>,
     prior_input: Option<SavedInput>,
-    restart_confirmation: Option<smol::channel::Sender<()>>,
+    restart_confirmation: Option<RestartConfirmation>,
 }
 
 const ZOOM_PREFERENCE: &str = "allow-zoom-past-100";
@@ -814,7 +814,18 @@ fn focus(camera: &mut Camera, frame: Frame, viewport: Frame) {
     }
 }
 
-fn restart_sheet(chrome: ChromeTextSize, cx: &Context<Viewer>) -> Div {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RestartButton {
+    Cancel,
+    Restart,
+}
+
+struct RestartConfirmation {
+    response: smol::channel::Sender<()>,
+    focused: RestartButton,
+}
+
+fn restart_sheet(chrome: ChromeTextSize, focused: RestartButton, cx: &Context<Viewer>) -> Div {
     div().absolute().inset_0().occlude()
         .flex().items_center().justify_center().px_3().bg(rgba(0x00000088))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -825,20 +836,19 @@ fn restart_sheet(chrome: ChromeTextSize, cx: &Context<Viewer>) -> Div {
             .child(div().min_w_0().text_color(rgb(MUTED))
                 .child("This stops the running process and starts a fresh shell."))
             .child(div().flex().justify_end().gap_2().children(
-                [("Cancel", false), ("Restart", true)].into_iter().map(|(label, confirm)| {
-                    connect::button(label, false, confirm).text_size(chrome.px(13.))
-                        .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event: &MouseDownEvent, _, cx| {
-                            cx.stop_propagation();
-                            if event.click_count == 1 {
-                                let response = viewer.restart_confirmation.take();
-                                if confirm && let Some(response) = response {
-                                    let _ = response.try_send(());
+                [("Cancel", RestartButton::Cancel), ("Restart", RestartButton::Restart)]
+                    .into_iter().map(|(label, button)| {
+                        connect::button(label, focused == button, button == RestartButton::Restart)
+                            .text_size(chrome.px(13.))
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                if event.click_count == 1 {
+                                    viewer.finish_restart_confirmation(button);
+                                    viewer.overlay_click = true;
+                                    cx.notify();
                                 }
-                                viewer.overlay_click = true;
-                                cx.notify();
-                            }
-                        }))
-                }),
+                            }))
+                    }),
             )))
 }
 
@@ -910,9 +920,12 @@ fn field(
     input: &TextInput,
     composing: Option<Composing>,
     placeholder: &'static str,
+    chrome: ChromeTextSize,
     cx: &Context<Viewer>,
 ) -> Div {
     field_frame(true)
+        .h(chrome.px(32.))
+        .text_size(chrome.px(13.))
         .child(text_input::render(input, composing, true, placeholder))
         .child(input_handler(cx))
 }
@@ -1191,6 +1204,7 @@ fn card(
     zoom: f64,
     selected: bool,
     browser_typing: bool,
+    chrome: ChromeTextSize,
     CardContent { terminal, image, preview }: CardContent<'_>,
 ) -> Div {
     let group = object.kind == Kind::Group;
@@ -1249,7 +1263,8 @@ fn card(
                 .items_center()
                 .child(
                     title
-                        .text_size(pixels((15. * zoom).clamp(13., 15.)))
+                        .text_size(chrome.px((15. * zoom).clamp(13., 15.) as f32)
+                            .min(pixels(GROUP_HEADER * zoom / 1.2)))
                         .line_height(gpui::relative(1.2))
                         .font_weight(gpui::FontWeight::SEMIBOLD),
                 )
@@ -1261,22 +1276,24 @@ fn card(
                 .items_center()
                 .child(
                     title
-                        .text_size(px(13.))
+                        .text_size(chrome.px(13.))
+                        .line_height(gpui::relative(1.2))
                         .font_weight(gpui::FontWeight::MEDIUM),
                 )
                 .children(
                     terminal
                         .as_ref()
                         .and_then(terminal_view::Card::label)
-                        .map(|label| terminal_label(label, typing)),
+                        .map(|label| terminal_label(label, typing, chrome)),
                 )
                 .when(object.kind == Kind::Terminal, |header| {
-                    header.child(terminal_view::header(object, terminal.as_ref()))
+                    header.child(terminal_view::header(object, terminal.as_ref(), chrome))
                 })
                 .when(image_tiles::rendered(&object.kind), |header| {
                     header.child(terminal_label(
                         if matches!(image, ImageArt::Preview(_)) { "Snapshot" } else { "Snapshot unavailable" }.into(),
                         false,
+                        chrome,
                     ))
                 })
         });
@@ -1314,12 +1331,12 @@ fn card(
 
 /// A terminal's status beside its title. Both ellipsize, so a long one on a narrow tile, such as
 /// `↑ 10000 · Typing`, leaves the title room.
-fn terminal_label(label: gpui::SharedString, typing: bool) -> Div {
+fn terminal_label(label: gpui::SharedString, typing: bool, chrome: ChromeTextSize) -> Div {
     div()
         .ml_auto()
         .pl_2()
         .truncate()
-        .text_size(px(11.))
+        .text_size(chrome.px(11.))
         .text_color(rgb(if typing { FOCUS_RING } else { MUTED }))
         .child(label)
 }
@@ -3163,6 +3180,14 @@ impl Viewer {
         .detach();
     }
 
+    fn finish_restart_confirmation(&mut self, button: RestartButton) {
+        if let Some(sheet) = self.restart_confirmation.take()
+            && button == RestartButton::Restart
+        {
+            let _ = sheet.response.try_send(());
+        }
+    }
+
     /// A key that opened or closed a dialog does nothing more until it comes up, though X11
     /// reports its repeats as presses of their own: a held `i`, `/`, `b`, or Enter opens once,
     /// and neither closes what it opened nor types into it.
@@ -3185,12 +3210,29 @@ impl Viewer {
             }
             return;
         };
-        if self.restart_confirmation.is_some() {
+        if let Some(sheet) = &mut self.restart_confirmation {
             cx.stop_propagation();
-            if !held && shortcut(&event.keystroke) == Some("escape") {
-                self.restart_confirmation = None;
-                self.latch_key();
-                cx.notify();
+            let key = &event.keystroke;
+            let mods = key.modifiers;
+            if !held && !mods.control && !mods.alt && !mods.platform {
+                let pressed = match (key.key.as_str(), mods.shift) {
+                    ("tab", _) | ("left" | "right", false) => {
+                        sheet.focused = match sheet.focused {
+                            RestartButton::Cancel => RestartButton::Restart,
+                            RestartButton::Restart => RestartButton::Cancel,
+                        };
+                        cx.notify();
+                        None
+                    }
+                    ("escape", false) => Some(RestartButton::Cancel),
+                    ("enter" | "space", false) => Some(sheet.focused),
+                    _ => None,
+                };
+                if let Some(button) = pressed {
+                    self.finish_restart_confirmation(button);
+                    self.latch_key();
+                    cx.notify();
+                }
             }
             return;
         }
@@ -4493,6 +4535,7 @@ impl Viewer {
 
     /// The board, with the layers of `ink` among its objects, and the footer's status.
     fn draw_board(&mut self, viewport: Frame, label: &str, ink: InkLayers, window: &mut Window, cx: &mut Context<Self>) -> (Div, String) {
+        let chrome = self.chrome_text();
         let scene = div().relative().flex_1().overflow_hidden().bg(rgb(BOARD));
         let Some(board) = &self.scene else {
             self.board_view.take();
@@ -4505,7 +4548,7 @@ impl Viewer {
                 Availability::EmptyHost => {
                     let notice = message("No open boards", "B: Browse boards   ·   R: Retry", false);
                     if self.connection.local() {
-                        notice.child(lifecycle::actions(false, cx))
+                        notice.child(lifecycle::actions(false, chrome, cx))
                     } else {
                         notice
                     }
@@ -4694,7 +4737,7 @@ impl Viewer {
             let tile = if drawing(&object.kind) {
                 drawn(object, frame, zoom, is_selected, live_path.as_deref())
             } else {
-                card(object, frame, zoom, is_selected, browser_typing && is_selected, CardContent {
+                card(object, frame, zoom, is_selected, browser_typing && is_selected, chrome, CardContent {
                     terminal, image: art, preview: content,
                 })
                     .children(self.browser_chrome_tile(object, frame, zoom, cx))
@@ -5256,17 +5299,17 @@ impl Render for Viewer {
                     .bg(rgb(PANEL)).text_size(chrome.px(12.)).text_color(rgb(STALE)).child(label)
             }))
             .children(self.composer_visible().then(|| self.composer.render(self.footer_height(), drawer_width, chrome, cx)))
-            .children(self.inspector.as_ref().map(|inspector| inspector.render(self.selection.len(), self.can_answer(), f32::from(window.viewport_size().width), cx)))
-            .children(self.find.as_ref().zip(self.scene.as_ref()).map(|(find, scene)| find.render(scene, cx)))
+            .children(self.inspector.as_ref().map(|inspector| inspector.render(self.selection.len(), self.can_answer(), f32::from(window.viewport_size().width), chrome, cx)))
+            .children(self.find.as_ref().zip(self.scene.as_ref()).map(|(find, scene)| find.render(scene, chrome, cx)))
             .children(self.switcher.as_ref().map(|switcher| switcher.render(self, cx)))
             .children(self.note_editor(cx))
-            .children(self.lifecycle.render(cx))
-            .children(self.connection.sheet.as_ref().map(|sheet| sheet.render(cx)))
+            .children(self.lifecycle.render(chrome, cx))
+            .children(self.connection.sheet.as_ref().map(|sheet| sheet.render(chrome, cx)))
             .children(self.menu_popup(window, cx))
             .children(self.browser_chrome_overlay(cx))
             .children(self.shortcuts.is_open().then(|| self.shortcuts.render(chrome, cx)))
             .children(self.browsers.dialog().map(|dialog| dialog.render(cx)))
-            .children(self.restart_confirmation.is_some().then(|| restart_sheet(chrome, cx)));
+            .children(self.restart_confirmation.as_ref().map(|sheet| restart_sheet(chrome, sheet.focused, cx)));
         #[cfg(target_os = "linux")]
         let root = root.child(Self::follow_clicks(cx));
         root
@@ -5401,6 +5444,38 @@ mod tests {
             cx,
         );
         viewer.key_up(&gpui::KeyUpEvent { keystroke, native_key_code: None }, window, cx);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn restart_confirmation_keys_cancel_safely_or_send_one_confirmation() {
+        with_composer_keyboard(|viewer, window, cx| {
+            for (keys, confirmed) in [
+                (&["escape"][..], false),
+                (&["enter"][..], false),
+                (&["tab", "enter"][..], true),
+                (&["shift-tab", "space"][..], true),
+                (&["left", "right", "enter"][..], false),
+                (&["right", "escape"][..], false),
+            ] {
+                let (response, answer) = smol::channel::bounded(1);
+                viewer.restart_confirmation = Some(RestartConfirmation {
+                    response, focused: RestartButton::Cancel,
+                });
+                let before = viewer.camera.offset;
+                press_viewer_key(viewer, window, cx, "home");
+                press_viewer_key(viewer, window, cx, "ctrl-alt-=");
+                assert_eq!(viewer.camera.offset, before);
+                assert_eq!(viewer.chrome_text(), ChromeTextSize::default());
+                assert!(!answer.is_closed());
+                for key in keys {
+                    press_viewer_key(viewer, window, cx, key);
+                }
+                assert_eq!(answer.try_recv().is_ok(), confirmed, "{keys:?}");
+                assert!(answer.is_closed());
+                assert!(viewer.restart_confirmation.is_none());
+            }
+        });
     }
 
     #[cfg(target_os = "linux")]
@@ -6423,7 +6498,7 @@ mod tests {
 
     #[test]
     fn a_terminal_status_label_ellipsizes_beside_the_title() {
-        let mut label = terminal_label("↑ 10000 · Typing".into(), false);
+        let mut label = terminal_label("↑ 10000 · Typing".into(), false, ChromeTextSize::default());
         let style = label.style();
         assert_eq!(style.text.white_space, Some(gpui::WhiteSpace::Nowrap));
         assert!(matches!(style.text.text_overflow, Some(gpui::TextOverflow::Truncate(_))));

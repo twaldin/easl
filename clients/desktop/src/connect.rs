@@ -1,4 +1,4 @@
-use super::{Viewer, heading, input_handler, list_row, modal, short_line};
+use super::{ChromeTextSize, LIST_ROW, Viewer, chrome_heading, input_handler, list_row, modal, short_line};
 use crate::answering::Pasted;
 use crate::clipboard;
 use crate::palette::{BOARD, ERROR, FOCUS_RING, HAIRLINE, HIGHLIGHT, INK, MUTED, RAISED, TILE};
@@ -619,14 +619,14 @@ impl Connect {
         Ok(Some((recent, link)))
     }
 
-    fn render_field(&self, name: FieldName, cx: &Context<Viewer>) -> Div {
+    fn render_field(&self, name: FieldName, chrome: ChromeTextSize, cx: &Context<Viewer>) -> Div {
         let field = &self.fields[name as usize];
         let focused = self.focused() == Some(name);
         div()
             .flex_none()
             .child(
                 div()
-                    .text_size(px(12.))
+                    .text_size(chrome.px(12.))
                     .text_color(rgb(MUTED))
                     .child(name.label()),
             )
@@ -634,7 +634,7 @@ impl Connect {
                 div()
                     .relative()
                     .w_full()
-                    .h(px(32.))
+                    .h(chrome.px(32.))
                     .px_2()
                     .flex()
                     .items_center()
@@ -642,7 +642,7 @@ impl Connect {
                     .border_1()
                     .border_color(rgb(if focused { FOCUS_RING } else { HAIRLINE }))
                     .bg(rgb(TILE))
-                    .text_size(px(13.))
+                    .text_size(chrome.px(13.))
                     .child(text_input::render(
                         &field.input,
                         field.composition.composing(),
@@ -665,7 +665,7 @@ impl Connect {
             )
     }
 
-    pub(super) fn render(&self, cx: &Context<Viewer>) -> Div {
+    pub(super) fn render(&self, chrome: ChromeTextSize, cx: &Context<Viewer>) -> Div {
         let linked = self.switching;
         let title = if linked {
             "Switch Host"
@@ -683,6 +683,8 @@ impl Connect {
                 self.focus == Focus::Method(method),
                 self.method == method,
             )
+            .h(chrome.px(32.))
+            .text_size(chrome.px(13.))
             .flex_1()
             .on_mouse_down(
                 MouseButton::Left,
@@ -710,7 +712,7 @@ impl Connect {
                 .flex()
                 .gap_2()
                 .items_center()
-                .text_size(px(12.))
+                .text_size(chrome.px(12.))
                 .child(div().flex_none().child(status))
                 .children(self.local.path.as_ref().map(|path| {
                     div()
@@ -724,15 +726,18 @@ impl Connect {
         } else {
             "Connect"
         };
-        let connect = button(label, self.focus == Focus::Submit, true).on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|viewer, e: &MouseDownEvent, window, cx| {
-                cx.stop_propagation();
-                if e.click_count == 1 {
-                    viewer.submit_host(None, window, cx);
-                }
-            }),
-        );
+        let connect = button(label, self.focus == Focus::Submit, true)
+            .h(chrome.px(32.))
+            .text_size(chrome.px(13.))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|viewer, e: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    if e.click_count == 1 {
+                        viewer.submit_host(None, window, cx);
+                    }
+                }),
+            );
         let recent = (!self.recents.is_empty()).then(|| {
             let (session, revision) = (self.session, self.recent_revision);
             div()
@@ -742,7 +747,7 @@ impl Connect {
                 .gap_1()
                 .child(
                     div()
-                        .text_size(px(12.))
+                        .text_size(chrome.px(12.))
                         .text_color(rgb(MUTED))
                         .child("Recent Hosts"),
                 )
@@ -765,6 +770,7 @@ impl Connect {
                                 HostKey::Relay => "Enter a command to reconnect".into(),
                             };
                             list_row(self.focus == Focus::Recent(row))
+                                .h(chrome.px(LIST_ROW))
                                 .child(
                                     div()
                                         .min_w_0()
@@ -772,13 +778,13 @@ impl Connect {
                                         .child(
                                             div()
                                                 .truncate()
-                                                .text_size(px(13.))
+                                                .text_size(chrome.px(13.))
                                                 .child(short_line(entry.host.label())),
                                         )
                                         .child(
                                             div()
                                                 .truncate()
-                                                .text_size(px(11.))
+                                                .text_size(chrome.px(11.))
                                                 .text_color(rgb(MUTED))
                                                 .child(short_line(&detail)),
                                         ),
@@ -800,18 +806,19 @@ impl Connect {
                 )
         });
         let panel = div()
-            .max_w(px(480.))
+            .max_w(chrome.px(480.))
             .min_h_0()
-            .child(heading(
+            .child(chrome_heading(
                 div()
-                    .text_size(px(16.))
+                    .text_size(chrome.px(16.))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .child(title),
                 hint,
+                chrome,
             ))
             .child(
                 div()
-                    .text_size(px(13.))
+                    .text_size(chrome.px(13.))
                     .text_color(rgb(MUTED))
                     .child("Choose where your Easl boards are running."),
             )
@@ -821,15 +828,15 @@ impl Connect {
                 self.method
                     .fields()
                     .iter()
-                    .map(|&name| self.render_field(name, cx)),
+                    .map(|&name| self.render_field(name, chrome, cx)),
             )
             .child(
                 div().flex().items_center().gap_2().child(connect).child(
                     div()
                         .min_w_0()
                         .flex_1()
-                        .min_h(px(20.))
-                        .text_size(px(12.))
+                        .min_h(chrome.px(20.))
+                        .text_size(chrome.px(12.))
                         .text_color(rgb(if self.error.is_some() { ERROR } else { MUTED }))
                         .child(self.error.clone().unwrap_or_else(|| {
                             if self.pending {

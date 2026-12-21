@@ -1,4 +1,4 @@
-use super::{Availability, Browsers, CanvasHit, MONO, PREVIEW_HEIGHT, TILE_HEADER, Viewer, center, graph_body, in_card, pixels, titled, xy};
+use super::{Availability, Browsers, CanvasHit, ChromeTextSize, MONO, PREVIEW_HEIGHT, RestartButton, RestartConfirmation, TILE_HEADER, Viewer, center, graph_body, in_card, pixels, titled, xy};
 use super::code_tiles::{CodeTiles, Layout as CodeLayout};
 use super::note_tiles::{Layout as NoteLayout, Scroll as NoteScroll};
 use crate::answering::{NOTE_BYTES, typed_key};
@@ -30,7 +30,7 @@ const TOP: f64 = 5.;
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 const SCROLL_GAP: Duration = Duration::from_millis(250);
 const RETRY_DELAY: Duration = Duration::from_secs(2);
-const RESTART_WIDTH: f64 = 57.;
+const RESTART_WIDTH: f32 = 57.;
 const HEADER_INSET: f64 = 8.;
 
 #[derive(Default)]
@@ -388,7 +388,9 @@ impl Terminals {
     fn refuse_blocked_mention_retry(&mut self, now: Instant) {
         if let Some(paste) = &self.mention_paste
             && !self.attached.contains_key(&paste.id)
-            && self.failed.get(&paste.id).is_some_and(|failure| !failure.retry.ready(now))
+            && self.failed.get(&paste.id).is_some_and(|failure| {
+                failure.retry != Retry::Hidden && !failure.retry.ready(now)
+            })
         {
             self.refuse_mention_paste(MENTION_PASTE_NOT_READY);
         }
@@ -907,7 +909,8 @@ impl Viewer {
         if selectable && left && !event.modifiers.modified()
             && let Some((object, frame)) = self.terminal_object_at(position, true)
             && titled(frame, self.camera.zoom())
-            && position[0] >= frame.x + frame.w - 1. - HEADER_INSET - RESTART_WIDTH
+            && position[0] >= frame.x + frame.w - 1. - HEADER_INSET
+                - f64::from(f32::from(self.chrome_text().px(RESTART_WIDTH)))
             && position[0] <= frame.x + frame.w - 1. - HEADER_INSET
             && position[1] >= frame.y + 1. + 3.
             && position[1] <= frame.y + 1. + TILE_HEADER - 3.
@@ -1066,7 +1069,9 @@ impl Viewer {
         let ticket = self.terminals.stamp();
         self.terminals.restarting.insert(id.clone(), ticket);
         let (respond, answer) = smol::channel::bounded(1);
-        self.restart_confirmation = Some(respond);
+        self.restart_confirmation = Some(RestartConfirmation {
+            response: respond, focused: RestartButton::Cancel,
+        });
         self.keyboard.focus(window, cx);
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -1472,7 +1477,7 @@ enum CardPhase<'a> {
     Unavailable(&'a str),
 }
 
-pub(super) fn header(object: &BoardObject, terminal: Option<&Card<'_>>) -> Div {
+pub(super) fn header(object: &BoardObject, terminal: Option<&Card<'_>>, chrome: ChromeTextSize) -> Div {
     let status = object.terminal_lifecycle();
     let dot = match status {
         Some("working") => ACCENT,
@@ -1494,11 +1499,12 @@ pub(super) fn header(object: &BoardObject, terminal: Option<&Card<'_>>) -> Div {
     div().flex().items_center().ml_auto().pl_2().gap_2().min_w_0()
         .child(div().size(px(6.)).flex_none().rounded_full().bg(rgb(dot)))
         .children(agent.map(|label| {
-            div().truncate().max_w(px(120.)).text_color(rgb(MUTED)).text_size(px(11.))
+            div().truncate().max_w(chrome.px(120.)).text_color(rgb(MUTED)).text_size(chrome.px(11.))
                 .child(object.model().map_or_else(|| label.to_owned(), |model| format!("{label} · {model}")))
         }))
-        .child(div().w(pixels(RESTART_WIDTH)).h(pixels(TILE_HEADER - 6.)).flex_none()
-            .flex().justify_center().items_center().rounded_sm().text_size(px(11.)).text_color(rgb(MUTED))
+        .child(div().w(chrome.px(RESTART_WIDTH)).h(pixels(TILE_HEADER - 6.)).flex_none()
+            .flex().justify_center().items_center().rounded_sm()
+            .text_size(chrome.px(11.)).line_height(gpui::relative(1.2)).text_color(rgb(MUTED))
             .when(!restarting, |button| button.cursor_pointer().hover(|style| style.bg(rgb(crate::palette::HIGHLIGHT))))
             .child(if restarting { "Restarting" } else { "Restart" }))
 }
@@ -2394,9 +2400,42 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_new_mention_paste_can_retry_a_hidden_terminal_after_timeout() {
+        let mut terms = Terminals::default();
+        let id = "obj_hidden";
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(10);
+        Terminals::fail(&mut terms.failed, id.into(), "Terminal input timed out".into(), now);
+        terms.failed.get_mut(id).unwrap().retry.observe(false);
+        let (pending, _receipt) = terminal::PendingPaste::new(terminal::BracketedPaste::new("retry"), deadline);
+        terms.mention_paste = Some(MentionPaste {
+            id: id.into(), board: "brd_test".into(), epoch: 1, link: 1, deadline, pending,
+        });
+
+        terms.refuse_blocked_mention_retry(now);
+        let board = Scene::from_snapshot(serde_json::from_str(&serde_json::json!({
+            "board": "brd_test", "root": "/repo", "revision": 1,
+            "objects": [{
+                "id": id, "type": "terminal", "rev": 1, "z": 0,
+                "frame": {"x": 10000, "y": 10000, "w": 320, "h": 180}, "props": {},
+            }],
+        }).to_string()).unwrap());
+        let mut parser = vt100::Parser::new(3, 24, 0);
+        parser.process(b"\x1b[?2004h");
+        let (session, writes, _stopped) = terminal::record_input(Arc::new(VisibleScreen::new(parser.screen())));
+        terms.attached.insert(id.into(), Attached {
+            session, size: PtySize::default(), picture: None, selection: None,
+        });
+        terms.drive_mention_paste(&board, None);
+        assert_eq!(writes.try_recv().unwrap(), b"\x1b[200~retry\x1b[201~");
+        assert!(!terms.failed.contains_key(id));
+    }
+
+    #[test]
     fn detached_mention_paste_cannot_bypass_manual_retry() {
         let mut terms = Terminals::default();
         let id = "obj_terminal";
+
         let now = Instant::now();
         let deadline = now + Duration::from_secs(10);
         Terminals::fail(&mut terms.failed, id.into(), AttachFailure::Permanent("Refused".into()), now);

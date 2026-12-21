@@ -482,6 +482,9 @@ fn read_config(path: &Path) -> io::Result<Option<Overrides>> {
         Action::PasteMentions,
         Action::MentionCurrent,
         Action::RemoveLastMention,
+        Action::IncreaseChromeTextSize,
+        Action::DecreaseChromeTextSize,
+        Action::ResetChromeTextSize,
     ] {
         if !overrides.contains_key(&action)
             && overrides.values().any(|custom| {
@@ -893,7 +896,7 @@ impl Shortcuts {
                 .child(hint(match pending {
                     Pending::Load => "Loading shortcuts…",
                     Pending::Save => "Saving shortcuts…",
-                }))
+                }, chrome))
                 .child(control("Done", true, Command::Done, cx));
             return modal(panel, 48., cx, |_| {});
         }
@@ -941,8 +944,9 @@ impl Shortcuts {
                     .child(hint(
                         assigned(self.overrides(), action)
                             .map_or_else(|| "None".into(), Binding::display),
-                    ).text_size(chrome.px(12.)))
-                    .when(action == Action::Address, |row| row.child(hint("Fixed")))
+                        chrome,
+                    ))
+                    .when(action == Action::Address, |row| row.child(hint("Fixed", chrome)))
                     .when(
                         action != Action::Address && conflict.is_none() && self.load_error.is_none(),
                         |row| {
@@ -977,7 +981,7 @@ impl Shortcuts {
                     "Swap the shortcuts for {} and {}?",
                     conflict.action.label(),
                     conflict.other.label()
-                )))
+                ), chrome))
                 .child(
                     div()
                         .flex()
@@ -989,12 +993,13 @@ impl Shortcuts {
             hint(format!(
                 "Press a shortcut for {}. Escape cancels recording.",
                 action.label()
-            ))
+            ), chrome)
         } else if self.load_error.is_some() {
-            hint("Using default shortcuts.")
+            hint("Using default shortcuts.", chrome)
         } else {
             hint(
                 "Choose Record, then press a shortcut. Plain and Shift-only keys are for drawing tools.",
+                chrome,
             )
         };
         let panel = div()
@@ -1013,12 +1018,12 @@ impl Shortcuts {
             .children(
                 self.load_error
                     .as_ref()
-                    .map(|error| hint(error.clone()).text_color(rgb(ERROR))),
+                    .map(|error| hint(error.clone(), chrome).text_color(rgb(ERROR))),
             )
             .children(
                 self.error
                     .as_ref()
-                    .map(|error| hint(error.clone()).text_color(rgb(ERROR))),
+                    .map(|error| hint(error.clone(), chrome).text_color(rgb(ERROR))),
             )
             .child(list)
             .when(conflict.is_none(), |panel| {
@@ -1065,10 +1070,10 @@ impl Viewer {
     }
 }
 
-fn hint(text: impl IntoElement) -> Div {
+fn hint(text: impl IntoElement, chrome: super::ChromeTextSize) -> Div {
     div()
         .flex_none()
-        .text_size(px(12.))
+        .text_size(chrome.px(12.))
         .text_color(rgb(MUTED))
         .child(text)
 }
