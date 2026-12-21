@@ -1852,15 +1852,20 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn wait_for_pty_to_be_ready(session: &TerminalSession, events: &Receiver<()>) {
+    fn wait_for_pty_to_be_ready(session: &TerminalSession, events: &Receiver<()>, bracketed_paste: bool) {
         smol::block_on(future::or(async {
-            while !session.ready() && !session.is_finished() {
+            loop {
+                let snapshot = session.snapshot();
+                // The owner marker and the escape sequence enabling paste can arrive in separate reads.
+                if snapshot.status == Status::Ready && (!bracketed_paste || snapshot.screen.bracketed_paste) {
+                    break;
+                }
+                assert!(!session.is_finished(), "attach did not become ready: {:?}", snapshot.status);
                 events.recv().await.unwrap();
             }
-            assert!(session.ready(), "attach did not become ready: {:?}", session.snapshot().status);
         }, async {
             Timer::after(Duration::from_secs(3)).await;
-            panic!("attach did not become ready");
+            panic!("attach did not reach ready state with bracketed paste required={bracketed_paste}");
         }));
     }
 
@@ -1887,7 +1892,7 @@ mod tests {
         let session = TerminalSession::start_with_command(
             PtySize::default(), wake, true, Duration::from_secs(1), |_| Ok(command),
         ).unwrap();
-        wait_for_pty_to_be_ready(&session, &events);
+        wait_for_pty_to_be_ready(&session, &events, framed);
         let text = "a".repeat(48 * 16384 - if framed { 12 } else { 0 });
         let receipt = if framed {
             Some(session.paste_confirmed(BracketedPaste::new(&text), Instant::now() + Duration::from_secs(10)).unwrap())
@@ -1896,12 +1901,12 @@ mod tests {
             None
         };
         smol::block_on(future::or(async {
+            if let Some(receipt) = receipt {
+                assert_eq!(receipt.received().await, Ok(()));
+            }
             while !capture.is_file() {
                 assert!(!session.is_finished(), "attach ended while input was flowing: {:?}", session.snapshot().status);
                 Timer::after(Duration::from_millis(25)).await;
-            }
-            if let Some(receipt) = receipt {
-                assert_eq!(receipt.received().await, Ok(()));
             }
         }, async {
             Timer::after(Duration::from_secs(7)).await;
@@ -2001,7 +2006,7 @@ mod tests {
         let session = TerminalSession::start_with_command(
             PtySize::default(), wake, false, Duration::from_millis(100), |_| Ok(command),
         ).unwrap();
-        wait_for_pty_to_be_ready(&session, &events);
+        wait_for_pty_to_be_ready(&session, &events, false);
         let pid: libc::pid_t = std::fs::read_to_string(pid_file).unwrap().trim().parse().unwrap();
         let receipt = session.paste_confirmed(
             BracketedPaste::new(&"a".repeat(1024 * 1024)), Instant::now() + Duration::from_secs(5),
