@@ -10,6 +10,7 @@ import re
 import shutil
 import signal
 import socket
+from statistics import median
 import sys
 import time
 
@@ -212,10 +213,23 @@ def prove_group(proof, group, members, other):
     proof.shot("group-escape-undims", compare)
 
 
+def idle_window(win, damage):
+    pid = win.process.pid
+    schedstat = Path(f"/proc/{pid}/schedstat")
+
+    def sample():
+        cpu, _, slices = map(int, schedstat.read_text().split())
+        return cpu, slices, cpu_ms(pid)
+
+    before = sample()
+    time.sleep(1.25)
+    cpu_ns, slices, ticks_ms = (b - a for a, b in zip(before, sample()))
+    return dict(main_cpu_ns=cpu_ns, scheduler_slices=slices, process_cpu_ms=ticks_ms, damage_events=damage())
+
+
 def prove_flash(proof, kind, target, rect, jump):
     win = proof.window
     area = crop_at(rect, 9)
-    interval = 1.25
     pulses = []
     with terminal_damage(win, crop=area) as (damage, capture):
         damage()
@@ -238,12 +252,9 @@ def prove_flash(proof, kind, target, rect, jump):
             win.capture().save(proof.box.out / f"{kind}-highlight-{phase}.png")
         active_redraws = damage()
         require(active_redraws > 0, "XDamage saw no redraw for the visible jump")
-        start_cpu, start_time = cpu_ms(win.process.pid), time.monotonic()
-        time.sleep(interval)
-        idle_damage = damage()
-        cpu_delta = cpu_ms(win.process.pid) - start_cpu
-        span = time.monotonic() - start_time
-        require((idle_damage, cpu_delta) == (0, 0), f"{kind} stayed active after fade: damage={idle_damage}, CPU={cpu_delta} ms")
+        after_fade = [idle_window(win, damage) for _ in range(3)]
+        require(not any(sample["damage_events"] for sample in after_fade),
+                f"{kind} continued to draw after its reveal faded: {after_fade}")
         require(identical(pulses[-1][1], capture()), f"{kind}: post-fade pixels moved while idle")
 
         proof.press("Escape")
@@ -253,6 +264,15 @@ def prove_flash(proof, kind, target, rect, jump):
         proof.quiet()
         settled = capture()
         require(identical(settled, pulses[-1][1]), f"{kind} left a highlight beyond the ordinary selection")
+        # GPUI polls for X11 events at the display rate even without a pending frame.
+        damage()
+        control = [idle_window(win, damage) for _ in range(3)]
+        require(not any(sample["damage_events"] for sample in control), "ordinary selection did not settle")
+        extra_cpu = median(a["main_cpu_ns"] - b["main_cpu_ns"] for a, b in zip(after_fade, control))
+        extra_slices = median(a["scheduler_slices"] - b["scheduler_slices"] for a, b in zip(after_fade, control))
+        extra_ms = round(extra_cpu / 1e6)
+        require(extra_ms <= 0 and extra_slices <= 1,
+                f"{kind} added idle work vs ordinary selection: {extra_cpu} ns and {extra_slices} scheduler slices")
         bright, fading, gone = [diff_count(im, settled) for _, im in pulses]
         deltas = [sum(sum(channels) for channels in ImageChops.difference(im, settled).getdata()) for _, im in pulses]
         require(bright > 30 and fading > 0 and gone == 0 and 0 < deltas[1] < deltas[0],
@@ -260,7 +280,8 @@ def prove_flash(proof, kind, target, rect, jump):
     proof.evidence(kind, target=target, area=area, highlight_pixels=pulse_pixels, active_damage_events=active_redraws,
                    frames=[dict(seconds=when, changed_px=changed, rgb_delta=delta) for (when, _), changed, delta
                            in zip(pulses, (bright, fading, gone), deltas)],
-                   idle=dict(seconds=round(span, 3), damage_events=idle_damage, process_cpu_ms=cpu_delta,
+                   idle=dict(window_seconds=1.25, after_fade=after_fade, ordinary_selection=control,
+                             extra_main_cpu_ms=extra_ms, extra_scheduler_slices=extra_slices,
                              process_cpu_clock_hz=os.sysconf("SC_CLK_TCK")))
 
 
