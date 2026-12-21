@@ -1371,7 +1371,7 @@ fn card(
                 .child(label);
             Some(if width < natural || shortened {
                 let name: SharedString = name.to_owned().into();
-                mark.id(("author-mark", SharedString::from(object.id.clone())))
+                mark.id(SharedString::from(format!("author-mark:{}", object.id)))
                     .tooltip(move |_, cx| cx.new(|_| drawing_toolbar::Tip(name.clone(), size)).into())
                     .into_any_element()
             } else {

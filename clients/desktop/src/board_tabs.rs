@@ -922,6 +922,9 @@ impl Viewer {
 
     fn finish_draining_board(&mut self, link: u64) {
         let board = self.board_tabs.draining.remove(&link).unwrap();
+        if let Some(notice) = board.edits.unknown_outcome() {
+            self.edits.notice = Some(notice.clone());
+        }
         if let Some(notice) = board.edits.stroke_notice {
             let origin = self.board_tabs.tabs.iter().find(|tab| tab.key == board.key);
             let notice = if let Some(origin) = origin
@@ -933,9 +936,6 @@ impl Viewer {
                 notice
             };
             self.edits.warn_stroke(notice);
-        }
-        if let Some(notice) = board.edits.unknown_outcome() {
-            self.edits.notice = Some(notice.clone());
         }
         drop(board.updates);
         if let Some(live) = &mut self.live {
