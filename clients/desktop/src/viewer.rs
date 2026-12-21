@@ -1247,6 +1247,25 @@ impl CardText {
     }
 }
 
+// Unselected square cards have no children. Paint their edge and face with two
+// opaque rectangles instead of GPUI's interior and four border strips.
+fn overview_tile(frame: Frame) -> Canvas<()> {
+    gpui::canvas(|_, _, _| {}, |bounds, (), window, _| {
+        window.paint_quad(gpui::fill(bounds, rgb(OUTLINE)));
+        let scale = window.scale_factor();
+        let line = device_pixel(1., scale).max(1.);
+        let [left, top, right, bottom] = [bounds.left(), bounds.top(), bounds.right(), bounds.bottom()]
+            .map(|value| device_pixel(value.into(), scale));
+        if right - left > 2. * line && bottom - top > 2. * line {
+            let inner = Bounds::from_corners(
+                point(px((left + line) / scale), px((top + line) / scale)),
+                point(px((right - line) / scale), px((bottom - line) / scale)),
+            );
+            window.paint_quad(gpui::fill(inner, rgb(TILE)));
+        }
+    }).absolute().left(pixels(frame.x)).top(pixels(frame.y)).w(pixels(frame.w)).h(pixels(frame.h))
+}
+
 struct CardContent<'a> {
     terminal: Option<terminal_view::Card<'a>>,
     image: ImageArt,
@@ -5011,7 +5030,11 @@ impl Viewer {
             }
             let tile = if drawing(&object.kind) {
                 let moving = object.is_ink() && preview.is_some_and(|drag| drag.moves(&object.id));
-                drawn(object, frame, zoom, is_selected, live_path.as_deref(), moving)
+                drawn(object, frame, zoom, is_selected, live_path.as_deref(), moving).into_any_element()
+            } else if !is_selected && object.kind != Kind::Group && notice.is_none()
+                && !titled(frame, zoom) && frame.w >= 2. && frame.h >= 2.
+            {
+                overview_tile(frame).into_any_element()
             } else {
                 let author = (!self.hide_board_chrome && zoom >= 0.5).then(|| {
                     object.author_name(board).filter(|_| {
@@ -5028,8 +5051,9 @@ impl Viewer {
                 })
                     .children(self.browser_chrome_tile(object, frame, zoom, cx))
                     .children(notice)
+                    .into_any_element()
             };
-            children.push(tile.into_any_element());
+            children.push(tile);
             if has_attention
                 && let Some(reason) = attention::reason(board, object)
                 && (!matches!(reason, attention::Reason::Blocked | attention::Reason::Done) || !titled(frame, zoom))
