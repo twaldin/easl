@@ -1,8 +1,7 @@
-use super::{Action, ChromeTextSize, Frame, Viewer, app_menu, message, pixels};
+use super::{Action, ChromeTextSize, Frame, Viewer, app_menu, ellipse, message, paint, pixels, stroke};
 use crate::palette::{HAIRLINE, HIGHLIGHT, INK, MUTED, PANEL, drawing_color};
 use easl_desktop::{DrawingChange, DrawingColor, Fill};
-use gpui::{AnyElement, AvailableSpace, Bounds, Canvas, Context, Div, MouseButton, MouseDownEvent, Pixels, Render, RenderImage, SharedString, Window, canvas, div, point, prelude::*, px, quad, rgb, size, transparent_black};
-use std::sync::{Arc, LazyLock};
+use gpui::{AnyElement, AvailableSpace, Bounds, Canvas, Context, Div, MouseButton, MouseDownEvent, PathBuilder, Pixels, Render, SharedString, Window, canvas, div, fill, point, prelude::*, px, quad, rgb, size, transparent_black};
 
 const TOOLS: [(Action, Icon); 7] = [
     (Action::Select, Icon::Select), (Action::Move, Icon::Move), (Action::Rectangle, Icon::Rect),
@@ -22,22 +21,7 @@ enum Icon {
     Select, Move, Rect, Ellipse, Arrow, Text, Draw, Color(DrawingColor, bool), Fill(Fill),
 }
 
-const ICON_SIDE: u32 = 28;
-const ICON_PIXELS: usize = ICON_SIDE as usize * ICON_SIDE as usize;
-// Nine row-major alpha masks in the order used by glyph().
-const ICON_MASKS: &[u8; 9 * ICON_PIXELS] = include_bytes!("drawing_icons.a8");
-
-static ICON_IMAGES: LazyLock<Arc<RenderImage>> = LazyLock::new(|| {
-    let frames = ICON_MASKS.as_chunks::<ICON_PIXELS>().0.iter().flat_map(|mask| {
-        [MUTED, INK].into_iter().map(move |grey| image::Frame::new(
-            image::RgbaImage::from_fn(ICON_SIDE, ICON_SIDE, |x, y| {
-                let grey = grey as u8;
-                image::Rgba([grey, grey, grey, mask[(y * ICON_SIDE + x) as usize]])
-            }),
-        ))
-    });
-    Arc::new(RenderImage::new(frames.collect::<Vec<_>>()))
-});
+const ICON_STROKE: f32 = 1.35;
 
 fn glyph(icon: Icon, active: bool, diameter: Pixels) -> Canvas<()> {
     canvas(|_, _, _| {}, move |bounds, (), window, _| {
@@ -53,23 +37,52 @@ fn glyph(icon: Icon, active: bool, diameter: Pixels) -> Canvas<()> {
             window.paint_quad(quad(circle(radius), radius, rgb(fill), px(0.), transparent_black(), Default::default()));
             return;
         }
-        let row = match icon {
-            Icon::Select => 0,
-            Icon::Move => 1,
-            Icon::Rect | Icon::Fill(Fill::None) => 2,
-            Icon::Fill(Fill::Semi) => 3,
-            Icon::Fill(Fill::Solid) => 4,
-            Icon::Ellipse => 5,
-            Icon::Arrow => 6,
-            Icon::Text => 7,
-            Icon::Draw => 8,
-            Icon::Color(..) => unreachable!(),
-        };
-        let bounds = Bounds::centered_at(center, size(diameter, diameter));
-        let frame = row * 2 + usize::from(active);
-        if let Err(error) = window.paint_image(bounds, bounds, Default::default(), Arc::clone(&ICON_IMAGES), frame, false) {
-            eprintln!("drawing toolbar icon {row}: {error}");
+        let color = if active { INK } else { MUTED };
+        if matches!(icon, Icon::Rect | Icon::Fill(_)) {
+            let side = diameter * 0.68 + px(ICON_STROKE);
+            let bounds = Bounds::centered_at(center, size(side, side));
+            if matches!(icon, Icon::Fill(Fill::Semi)) {
+                window.paint_quad(fill(Bounds::new(bounds.origin, size(side / 2., side)), rgb(color)));
+            }
+            let background = if matches!(icon, Icon::Fill(Fill::Solid)) { rgb(color).into() } else { transparent_black() };
+            window.paint_quad(quad(bounds, px(0.), background, px(ICON_STROKE), rgb(color), Default::default()));
+            return;
         }
+        let half = diameter / 2.;
+        let origin = center - point(half, half);
+        let at = |[x, y]: [f32; 2]| origin + point(half * x, half * y);
+        let lines: &[&[[f32; 2]]] = match icon {
+            Icon::Select => {
+                let points = [[0.4, 0.13], [1.64, 1.08], [1.02, 1.14], [0.86, 1.8], [0.4, 1.38]];
+                let mut path = PathBuilder::fill();
+                path.add_polygon(&points.map(at), true);
+                return paint(window, path.build(), color);
+            }
+            Icon::Ellipse => {
+                let path = ellipse(stroke(ICON_STROKE), at([0.26, 0.26]), [f32::from(diameter) * 0.74; 2], 0.);
+                return paint(window, path.build(), color);
+            }
+            Icon::Move => &[
+                &[[0.18, 1.], [1.82, 1.]], &[[1., 0.18], [1., 1.82]],
+                &[[0.52, 0.68], [0.18, 1.], [0.52, 1.32]], &[[1.48, 0.68], [1.82, 1.], [1.48, 1.32]],
+                &[[0.68, 0.52], [1., 0.18], [1.32, 0.52]], &[[0.68, 1.48], [1., 1.82], [1.32, 1.48]],
+            ],
+            Icon::Arrow => &[&[[0.29, 1.7], [1.7, 0.29]], &[[0.91, 0.29], [1.7, 0.29], [1.7, 1.08]]],
+            Icon::Text => &[&[[0.27, 0.34], [1.73, 0.34]], &[[1., 0.34], [1., 1.72]]],
+            Icon::Draw => &[
+                &[[0.37, 1.63], [0.55, 0.99], [1.44, 0.12], [1.88, 0.56], [1., 1.45], [0.37, 1.63]],
+                &[[1.21, 0.35], [1.65, 0.79]],
+            ],
+            Icon::Color(..) | Icon::Rect | Icon::Fill(_) => unreachable!(),
+        };
+        let mut path = stroke(ICON_STROKE);
+        for line in lines {
+            path.move_to(at(line[0]));
+            for &p in &line[1..] {
+                path.line_to(at(p));
+            }
+        }
+        paint(window, path.build(), color);
     }).size_full()
 }
 
