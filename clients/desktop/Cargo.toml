@@ -25,9 +25,9 @@ harness = false
 serde_json = { version = "1", features = ["raw_value"] }
 serde = { version = "1", features = ["derive"] }
 smol = "2.0.2"
-# Pinned GPUI with native key codes on keyboard events for Step capture.
-gpui = { git = "https://github.com/twaldin/zed", rev = "83270e68e730cae00d0951c71e6b23e5cde99014", default-features = false, optional = true }
-gpui_platform = { git = "https://github.com/twaldin/zed", rev = "83270e68e730cae00d0951c71e6b23e5cde99014", default-features = false, optional = true }
+# Pinned GPUI with native key codes for Step capture and the opaque board lattice.
+gpui = { git = "https://github.com/twaldin/zed", rev = "1c2b6d469de47d84f4a20c9c5899daa0bfaf24bf", default-features = false, optional = true }
+gpui_platform = { git = "https://github.com/twaldin/zed", rev = "1c2b6d469de47d84f4a20c9c5899daa0bfaf24bf", default-features = false, optional = true }
 base64 = { version = "0.23.1", optional = true }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"], optional = true }
 oxideav-h264 = { version = "=0.2.1", optional = true }
@@ -51,7 +51,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-gpui_platform = { git = "https://github.com/twaldin/zed", rev = "83270e68e730cae00d0951c71e6b23e5cde99014", default-features = false, optional = true, features = ["wayland", "x11"] }
+gpui_platform = { git = "https://github.com/twaldin/zed", rev = "1c2b6d469de47d84f4a20c9c5899daa0bfaf24bf", default-features = false, optional = true, features = ["wayland", "x11"] }
 # A paste's own X11 connection, which waits for the clipboard's owner off the UI thread; the
 # window's own record of its keys and clicks, on a connection of its own; and detectable auto-repeat
 # on GPUI's connection, which the window's display handle gives; gpui's.
@@ -63,7 +63,7 @@ raw-window-handle = { version = "0.6", optional = true }
 rustix = { version = "1", default-features = false, features = ["std", "event", "net"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-gpui_platform = { git = "https://github.com/twaldin/zed", rev = "83270e68e730cae00d0951c71e6b23e5cde99014", default-features = false, optional = true, features = ["font-kit", "runtime_shaders"] }
+gpui_platform = { git = "https://github.com/twaldin/zed", rev = "1c2b6d469de47d84f4a20c9c5899daa0bfaf24bf", default-features = false, optional = true, features = ["font-kit", "runtime_shaders"] }
 # Copy's and Cut's text on the pasteboard as plain text alone, which `pbcopy` would publish as RTF
 # or EPS when it starts as either does; gpui's.
 objc2 = { version = "0.6", default-features = false, features = ["std"], optional = true }

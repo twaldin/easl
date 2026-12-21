@@ -19,7 +19,7 @@ use crate::text_input::{
     To, Waiting,
 };
 use easl_desktop::{BoardObject, Host, Kind, Link, Scene, TransportError};
-use gpui::{Context, Div, Keystroke, MouseButton, UniformListScrollHandle, Window, div, prelude::*, px, rgb, uniform_list};
+use gpui::{Context, Div, Keystroke, MouseButton, Pixels, UniformListScrollHandle, Window, div, prelude::*, px, rgb, uniform_list};
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -1909,11 +1909,12 @@ impl Composer {
     }
 
     pub(super) fn render(
-        &self, footer: f64, drawer_width: f32, chrome: ChromeTextSize, cx: &Context<super::Viewer>,
+        &self, footer: f64, drawer_width: f32, canvas_height: Pixels, chrome: ChromeTextSize, cx: &Context<super::Viewer>,
     ) -> Div {
         let title = self.target_label();
         let mut panel = div()
             .w_full()
+            .when(self.focused, |panel| panel.max_h((canvas_height - px(20.)).max(px(0.))))
             .flex()
             .flex_col()
             .text_size(chrome.px(16.))
@@ -1927,7 +1928,7 @@ impl Composer {
             panel = panel.child(self.banner_row(banner, chrome, cx));
         }
         panel = panel.child(
-            div().flex().items_center().justify_between().gap_2()
+            div().flex().flex_none().items_center().justify_between().gap_2()
                 .child(div()
                     .text_size(chrome.px(13.))
                     .flex_none()
@@ -1969,6 +1970,7 @@ impl Composer {
         } else if self.focused && self.targets.is_empty() && self.items.iter().all(|item| !item.terminal) {
             panel = panel.child(
                 no_rows("No terminal on this board.".into())
+                    .flex_none()
                     .text_size(chrome.px(13.)),
             );
         }
@@ -1977,6 +1979,7 @@ impl Composer {
         }
         let field = field_frame(self.focused)
             .h(chrome.px(if self.focused { 120. } else { 32. }))
+            .when(self.focused, |field| field.flex_shrink(1.).min_h(chrome.px(32.)))
             .text_size(chrome.px(13.))
             .items_start()
             .overflow_hidden()

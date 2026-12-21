@@ -182,7 +182,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
             save()
             return image
 
-        def landed(label, target, *, typing=True, original=None, count=2):
+        def landed(label, target, *, typing=True, original=None, count=2, flash=False):
             def check(image):
                 require(not scrimmed(window, image), "a dialog covers the board")
                 dock = walkthrough_dock_top(image, window.canvas_height)
@@ -194,13 +194,20 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
                     except AssertionError:
                         observed = walkthrough_stop_pixels(image, rect, dock)
                 else:
-                    observed = walkthrough_stop_pixels(image, rect, dock, "ring" if typing else "selected")
+                    color = "reveal" if flash else "ring" if typing else "selected"
+                    observed = walkthrough_stop_pixels(image, rect, dock, color)
                 if target["type"] == "terminal":
                     x, y, w, h = rect
                     crop = tuple(map(round, (x + 2, y + TILE_HEADER, x + w - 2, y + h - 2)))
                     observed["pty_prompt_pixels"] = terminal_glyphs(image, crop, TERMINAL_PROMPT).histogram()[255]
                 if target["type"] == "browser":
                     observed.update(browser_tile_pixels(image, tuple(map(round, rect)), 1))
+                if flash:
+                    x, y, w, h = rect
+                    edge = image.crop(tuple(map(round, (x - 5, y - 5, x + w + 5, y + h + 5))))
+                    violet = sum(r >= 171 and abs(g - 90) <= 22 and b >= 222 for r, g, b in edge.getdata())
+                    require(violet >= 30, "Go to Next Needs-You did not flash around the selected tile")
+                    observed["reveal_pixels"] = violet
                 return dict(tile=target["id"], **tab(image, 0, count=count), **observed)
             shot(label, check)
             return receipt["frames"][label]["stop_rect"]
@@ -386,7 +393,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
 
         start = len(wire.records())
         press("ctrl+j")
-        landed("14-j-visits-first-marker-before-done", review_note, typing=False)
+        landed("14-j-visits-first-marker-before-done", review_note, typing=False, flash=True)
         ack(review_note["id"], "cleared", dict(marker=marker_identity(raised[review_note["id"]])), start)
         require(set(markers()) == {note["id"] for note in clear_notes}, "visiting one marker cleared other markers")
         rows = view_menu("15-view-menu-clear-attention-markers", at_bottom=True)

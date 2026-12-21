@@ -54,6 +54,8 @@ COLORS = {
     "panel": (0x10, 0x10, 0x10),
     "focus": (0x2e, 0x2e, 0x2e),
     "ring": (0x8a, 0x8a, 0x8a),
+    "reveal": (191, 90, 242),
+    "reveal_header": (83, 52, 98),
     "diff_added": (0x18, 0x34, 0x27),
     "diff_removed": (0x38, 0x23, 0x26),
 }
@@ -6034,6 +6036,30 @@ def quiet(proc, still=.25, timeout=10):
             last, since = now, time.monotonic()
 
 
+def perf_grid_mask(width, height, camera):
+    zoom, dx, dy = camera
+    period = 40 * zoom
+    while period < 16:
+        period *= 2
+    if period > 40 * zoom and period > 16:
+        period /= 2
+
+    def bars(horizontal, extent, origin):
+        mask = Image.new("L", (width, height))
+        draw = ImageDraw.Draw(mask)
+        center = origin % period - period
+        while center < extent + 1.5:
+            # The antialiased horizontal kernel can cover a third pixel at fractional phase.
+            radius = 2.25 if horizontal else 1.5
+            lo = math.ceil(center - radius - .5)
+            hi = math.floor(center + radius - .5)
+            draw.rectangle((lo, 0, hi, height - 1) if horizontal else (0, lo, width - 1, hi), fill=255)
+            center += period
+        return mask
+
+    return ImageChops.multiply(bars(True, width, dx), bars(False, height, dy))
+
+
 class PerfBoard:
     """Where the viewer must draw the perf board under each camera, as `Camera` in src/model.rs places it.
 
@@ -6157,7 +6183,7 @@ class PerfBoard:
         bare = ImageChops.invert(drawn)
         counts = painted.histogram()[255], bare.histogram()[255]
         require(min(counts) >= 1000, f"camera {camera} shows too few tile or backdrop pixels to check: {counts}")
-        return painted, bare, colors, arrows
+        return painted, bare, colors, arrows, perf_grid_mask(width, height, camera)
 
     def check(self, window, camera):
         """A capture of `window` that shows the board under `camera`."""
@@ -6176,11 +6202,16 @@ class PerfBoard:
             pixels[center + dx, 29] for dx in (48, 72, 96)
         ] == [(10, 132, 255), (50, 215, 75), (255, 159, 10)]:
             toolbar = (center - 191, 12, center + 191, 45)
-        painted, bare, colors, arrows = self.view(window, camera, top, toolbar)
+        painted, bare, colors, arrows, grid = self.view(window, camera, top, toolbar)
         canvas = image.crop((0, 0, window.width, window.canvas_height))
         red, green, blue = ImageChops.difference(canvas, Image.new("RGB", canvas.size, COLORS["background"])).split()
         backdrop = ImageChops.lighter(ImageChops.lighter(red, green), blue).point(lambda v: 255 if v <= 4 else 0)
         hidden = ImageChops.multiply(painted, backdrop)
+        gray = canvas.getchannel("R").point(lambda v: 255 if v <= 0x30 else 0)
+        for channel in ("G", "B"):
+            unequal = ImageChops.difference(canvas.getchannel("R"), canvas.getchannel(channel))
+            gray = ImageChops.multiply(gray, unequal.point(lambda v: 0 if v else 255))
+        backdrop = ImageChops.lighter(backdrop, ImageChops.multiply(grid, gray))
         stray = ImageChops.multiply(bare, ImageChops.invert(backdrop))
         hidden, stray = hidden.histogram()[255], stray.histogram()[255]
         wrong = [f"{color} at {point} is {pixels[point]}" for point, color in colors
@@ -15598,7 +15629,8 @@ def walkthrough_stop_pixels(image, rect, dock_top, color="selected"):
         require(any(match(pixels[px, mid], color)
                     for px in range(max(0, edge - 2), min(edge + 3, image.width))),
                 f"missing {color} stop edge at {(edge, mid)}")
-    require(match(pixels[right - 8, top + 10], "header")
+    header = "reveal_header" if color == "reveal" else "header"
+    require(match(pixels[right - 8, top + 10], header)
             and bright_pixels(image, (left + 8, top + 4, min(left + 88, right - 8), top + 20)) >= 3,
             f"no stop title at {rect}")
     return dict(dock_top=dock_top, stop_rect=rect)

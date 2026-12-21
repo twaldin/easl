@@ -1,5 +1,6 @@
 use super::{Availability, ChromeTextSize, Viewer, center, connect::{self, HostKey}, note_editor::NoteEditor, short_line};
 use super::attention::{self, Item, Landing};
+use super::canvas_edit::Edits;
 use crate::answering::{Answering, Draft, PasteTarget, Pasted};
 use crate::clipboard;
 use crate::palette::{ACCENT, HIGHLIGHT, INK, MUTED, RAISED};
@@ -216,6 +217,46 @@ struct Parked {
     editor: Option<NoteEditor>,
 }
 
+struct DrainingBoard {
+    key: BoardKey,
+    scene: Scene,
+    edits: Edits,
+    host: Host,
+    follower: Follower,
+    updates: Task<()>,
+}
+
+impl DrainingBoard {
+    fn update(&mut self, update: BoardUpdate) -> bool {
+        let reason = match update {
+            BoardUpdate::Sample(scene) if !scene.closed && scene.epoch == self.scene.epoch => {
+                self.edits.install(&scene);
+                self.scene = scene;
+                return true;
+            }
+            BoardUpdate::Sample(_) | BoardUpdate::Closed => "Board closed or reopened",
+            BoardUpdate::Unavailable(_) => "Board unavailable",
+            BoardUpdate::Ended(_) => "Disconnected",
+            BoardUpdate::Edited { epoch, result } if epoch == self.scene.epoch => {
+                let disconnected = matches!(result, Err(TransportError::Unconfirmed | TransportError::Unsent));
+                self.edits.finish(result);
+                if !disconnected {
+                    let Some(edit) = self.edits.next_queued_edit(&self.scene) else { return false };
+                    if let Err(error) = self.host.edit(edit) {
+                        self.edits.finish(Err(error));
+                    } else {
+                        return true;
+                    }
+                }
+                "Disconnected"
+            }
+            _ => return true,
+        };
+        self.edits.reset(reason);
+        false
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 struct SavedViewport {
     zoom: f64,
@@ -319,6 +360,8 @@ pub(super) struct BoardTabs {
     scroll: ScrollHandle,
     compact_layout: Cell<Option<(Pixels, ChromeTextSize)>>,
     parked: HashMap<BoardKey, Parked>,
+    draining: HashMap<u64, DrainingBoard>,
+    pub(super) connect_switch: bool,
     viewport: Option<Viewport>,
     read: Option<Task<()>>,
     store: Option<ViewportStore>,
@@ -335,6 +378,8 @@ impl BoardTabs {
             scroll: ScrollHandle::new(),
             compact_layout: Cell::default(),
             parked: HashMap::new(),
+            draining: HashMap::new(),
+            connect_switch: false,
             viewport: None,
             read: None,
             store: dir.map(|dir| ViewportStore::new(dir.join("viewports"))),
@@ -482,8 +527,20 @@ impl BoardTabs {
             tab.watch = None;
         }
         self.read = None;
+        let draining = std::mem::take(&mut self.draining);
+        let stopped: Vec<_> = draining.into_values().map(|mut board| {
+            board.edits.reset("Window closed");
+            if let Some(notice) = board.edits.footer_notice() {
+                eprintln!("{notice}");
+            }
+            drop(board.updates);
+            board.follower.stopped()
+        }).collect();
         let store = self.store.take();
         async move {
+            for link in stopped {
+                link.await;
+            }
             if let Some(store) = store {
                 store.stop().await;
             }
@@ -675,7 +732,9 @@ impl Viewer {
         let visit = visit.map(|(item, camera)| (item, camera, self.attention_origin()));
         let navigation = std::mem::take(&mut self.navigation);
         self.leave_tile(window, cx);
-        self.park_board();
+        if !self.park_stroke_queue() {
+            self.park_board();
+        }
         self.clear_active_tab();
         drop(scope);
         self.navigation = navigation;
@@ -770,13 +829,16 @@ impl Viewer {
         let board = OpenBoard { id: tab.key.board.clone(), title: tab.title.clone(), objects: None };
         let explicit = tab.explicit;
         self.leave_tile(window, cx);
-        if !explicit && !matches!(self.availability, Availability::Connecting)
+        let draining = self.park_stroke_queue();
+        if !draining && !explicit && !matches!(self.availability, Availability::Connecting)
             && self.live.as_ref().is_some_and(|live| live.link() == &link)
             && let Some(answers) = self.host.as_ref().and_then(|host| host.switch(board.clone()).ok())
         {
             self.switch_board(board, answers);
         } else {
-            self.park_board();
+            if !draining {
+                self.park_board();
+            }
             self.clear_active_tab();
             self.board_tabs.retry_succeeded();
             self.connection.host = host;
@@ -794,6 +856,11 @@ impl Viewer {
         if current {
             self.leave_tile(window, cx);
             self.park_board();
+        }
+        let closing = &self.board_tabs.tabs[index].key;
+        if let Some((&link, board)) = self.board_tabs.draining.iter_mut().find(|(_, board)| &board.key == closing) {
+            board.edits.reset("Tab closed");
+            self.finish_draining_board(link);
         }
         if let Some(next) = self.board_tabs.remove(index) {
             self.availability = Availability::EmptyHost;
@@ -818,7 +885,69 @@ impl Viewer {
         }
     }
 
+    // Leave the old connection and its in-flight verdict with the queue, not with the new tab.
+    pub(super) fn park_stroke_queue(&mut self) -> bool {
+        if self.edits.ink_previews().next().is_none() || super::editable(&self.availability, &self.scene).is_none() {
+            return false;
+        }
+        let (Some(key), Some(follower), Some(_), Some(_)) = (
+            self.board_tabs.active_key().cloned(), &self.live, &self.host, &self.updates,
+        ) else { return false };
+        let follower = self.live.replace(Follower::new(follower.link().clone())).unwrap();
+        let host = self.host.take().unwrap();
+        let updates = self.updates.take().unwrap();
+        let edits = std::mem::take(&mut self.edits);
+        let scene = self.park_board_state().unwrap();
+        self.board_tabs.draining.insert(self.link, DrainingBoard { key, scene, edits, host, follower, updates });
+        true
+    }
+
+    pub(super) fn draining_current_board(&self) -> bool {
+        !self.board_tabs.draining.is_empty() && self.board_tabs.active_key().is_some_and(|key| {
+            self.board_tabs.draining.values().any(|board| &board.key == key)
+        })
+    }
+
+    pub(super) fn draining_link(&self, link: u64) -> bool {
+        self.board_tabs.draining.contains_key(&link)
+    }
+
+    pub(super) fn update_draining_board(&mut self, link: u64, update: BoardUpdate) -> bool {
+        if self.board_tabs.draining.get_mut(&link).is_some_and(|board| !board.update(update)) {
+            self.finish_draining_board(link);
+            return true;
+        }
+        false
+    }
+
+    fn finish_draining_board(&mut self, link: u64) {
+        let board = self.board_tabs.draining.remove(&link).unwrap();
+        if let Some(notice) = board.edits.unknown_outcome() {
+            self.edits.notice = Some(notice.clone());
+        }
+        if let Some(notice) = board.edits.stroke_notice {
+            let origin = self.board_tabs.tabs.iter().find(|tab| tab.key == board.key);
+            let notice = if let Some(origin) = origin
+                && self.board_tabs.active_key() != Some(&board.key)
+            {
+                let message = notice.trim_end_matches('.');
+                format!("{message} on {}.", short_line(&origin.title)).into()
+            } else {
+                notice
+            };
+            self.edits.warn_stroke(notice);
+        }
+        drop(board.updates);
+        if let Some(live) = &mut self.live {
+            live.retire(&board.follower);
+        }
+    }
+
     pub(super) fn park_board(&mut self) {
+        drop(self.park_board_state());
+    }
+
+    fn park_board_state(&mut self) -> Option<Scene> {
         self.save_board_viewport();
         let editor = self.editor.take().map(|mut editor| {
             editor.park();
@@ -832,7 +961,9 @@ impl Viewer {
         self.board_tabs.landing = None;
         self.attention.reset();
         self.navigation = super::nav_history::History::default();
-        self.edits.notice = None;
+        if self.edits.unknown_outcome().is_none() {
+            self.edits.notice = None;
+        }
         let scene = self.scene.take();
         if let Some(key) = self.board_tabs.active_key().cloned() {
             let load_interrupted = self.board_tabs.viewport.as_ref().is_some_and(|viewport| {
@@ -861,6 +992,7 @@ impl Viewer {
         for session in self.answering.abandoned() {
             clipboard::abandon(session);
         }
+        scene
     }
 
     pub(super) fn arrive_board(&mut self, scene: &Scene, viewport: Frame) {

@@ -838,25 +838,24 @@ def prove_short_prompt(proof, launch, config):
             plain = win.capture()
             toolbar = surface_box(plain, (0, 0, win.width, 12 + round(24 * scale / 100) + 10), "panel")
             require(toolbar, "unfocused short window has no toolbar for the control capture")
-            left, top, right, _ = toolbar
-            strip = (left + 10, top, right - 10, top + 5)
             proof.press("ctrl+i")
             proof.type("Focus proof")
 
             def focused(im):
                 dock_top = proof.view(im)
                 dock = (12, dock_top, im.width - 12, win.canvas_height - 8)
-                visible = identical(im.crop(strip), plain.crop(strip))
-                pixels = overlap(toolbar if visible else None, dock)
-                require(pixels == 0 and (scale != 115 or not visible),
-                        f"undocked toolbar {toolbar} overlaps focused Prompt {dock}")
-                require(visible or not any(im.getpixel(proof.toolbar_point(color, scale)) == rgb
-                                           for color, rgb in zip(PALETTE[1:], SWATCH_RGB[1:])),
-                        "part of the drawing toolbar is still visible with Prompt focused")
+                bar = surface_box(im, (0, 0, im.width, dock_top), "panel")
+                require(bar in (None, toolbar), f"only part of the drawing toolbar is visible: {bar}")
+                swatches = [im.getpixel(proof.toolbar_point(color, scale)) == rgb
+                            for color, rgb in zip(PALETTE[1:], SWATCH_RGB[1:])]
+                require(all(swatches) if bar else not any(swatches), "drawing toolbar is partly covered")
+                pixels = overlap(bar, dock)
+                require(pixels == 0 and (scale != 115 or bar is None),
+                        f"drawing toolbar {bar} overlaps focused Prompt {dock}")
                 lines = list(m10.text_lines(im, dock))
                 for expected in ("Prompt", "Private shell", "Focus proof"):
                     m11.words(im, dock, expected, lines=lines)
-                return dict(undocked_toolbar=toolbar, toolbar=toolbar if visible else None,
+                return dict(undocked_toolbar=toolbar, toolbar=bar,
                             prompt=dock, overlap_px=pixels, text=lines)
 
             proof.shot(f"sf6-prompt-{scale}-960x{height}", focused)

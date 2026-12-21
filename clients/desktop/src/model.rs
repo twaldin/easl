@@ -109,6 +109,10 @@ pub struct BoardObject {
     preview: Option<String>,
     archived: bool,
     ink: bool,
+    #[cfg(feature = "viewer")]
+    author_tile: Option<Box<str>>,
+    #[cfg(feature = "viewer")]
+    author_label: Option<Box<str>>,
     /// A question's asker, options and expiry: an open one's until `Scene` takes them for its ask.
     ask: Option<Waiting>,
     agent: Option<Box<TerminalAgent>>,
@@ -181,6 +185,12 @@ struct Waiting {
 }
 
 impl BoardObject {
+    #[cfg(feature = "viewer")]
+    pub fn author_name<'a>(&self, scene: &'a Scene) -> Option<&'a str> {
+        let terminal = scene.terminal(self.author_tile.as_deref()?)?;
+        Some(terminal.author_label.as_deref().unwrap_or("Terminal"))
+    }
+
     #[cfg(feature = "viewer")]
     pub fn terminal_cwd(&self) -> Option<&str> {
         self.terminal_cwd.as_deref()
@@ -386,10 +396,16 @@ impl<'de> Deserialize<'de> for BoardObject {
             z: f64,
             rev: u64,
             parent: Option<String>,
+            #[cfg(feature = "viewer")]
+            #[serde(borrow, rename = "createdBy")]
+            created_by: Option<&'a RawValue>,
             #[serde(borrow)]
             props: &'a RawValue,
         }
 
+        let object: Object<'_> = deserialize_object(deserializer)?;
+        #[cfg(feature = "viewer")]
+        let created_by = object.created_by;
         let Object {
             id,
             kind,
@@ -398,7 +414,8 @@ impl<'de> Deserialize<'de> for BoardObject {
             rev,
             parent,
             props,
-        } = deserialize_object(deserializer)?;
+            ..
+        } = object;
         if !frame.valid() {
             return Err(de::Error::custom(format_args!("invalid frame for {id:?}")));
         }
@@ -422,6 +439,17 @@ impl<'de> Deserialize<'de> for BoardObject {
         } else {
             None
         };
+        #[cfg(feature = "viewer")]
+        let author_tile = if kind != Kind::Terminal && props.follow_of.is_none() {
+            match parse(created_by) {
+                Some(Creator::Agent { tile }) => Some(tile),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        #[cfg(feature = "viewer")]
+        let author_label = (kind == Kind::Terminal).then(|| props.terminal_author()).flatten();
         #[cfg(feature = "viewer")]
         let code_source = (kind == Kind::Code).then(|| props.code_source()).flatten();
         #[cfg(feature = "viewer")]
@@ -492,6 +520,10 @@ impl<'de> Deserialize<'de> for BoardObject {
             preview,
             archived,
             ink,
+            #[cfg(feature = "viewer")]
+            author_tile,
+            #[cfg(feature = "viewer")]
+            author_label,
             ask,
             agent,
             terminal_host,
@@ -525,6 +557,14 @@ impl<'de> Deserialize<'de> for BoardObject {
             knowledge,
         })
     }
+}
+
+#[cfg(feature = "viewer")]
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum Creator {
+    User,
+    Agent { tile: Box<str> },
 }
 
 #[cfg(feature = "viewer")]
@@ -646,6 +686,24 @@ fn terminal_host_present<'de, D: Deserializer<'de>>(
 }
 
 impl Props<'_> {
+    #[cfg(feature = "viewer")]
+    fn terminal_author(&self) -> Option<Box<str>> {
+        #[derive(Deserialize)]
+        struct Agent {
+            kind: String,
+        }
+
+        fn nonblank(value: String) -> Option<Box<str>> {
+            let trimmed = value.trim();
+            (!trimmed.is_empty()).then(|| trimmed.into())
+        }
+
+        text(self.name).and_then(nonblank)
+            .or_else(|| terminal_program(parse::<Vec<String>>(self.command)?))
+            .or_else(|| text(self.title).and_then(nonblank))
+            .or_else(|| nonblank(parse::<Agent>(self.agent)?.kind))
+    }
+
     #[cfg(feature = "viewer")]
     fn review_base(&self) -> Option<Box<str>> {
         let specified = |raw| text(raw).is_some_and(|value| !value.is_empty());
@@ -786,6 +844,32 @@ impl Props<'_> {
             _ => (None, None),
         }
     }
+}
+
+#[cfg(feature = "viewer")]
+fn terminal_program(argv: Vec<String>) -> Option<Box<str>> {
+    fn basename(word: &str) -> &str {
+        word.rsplit('/').find(|part| !part.is_empty()).unwrap_or(word)
+    }
+
+    let mut words = argv.iter().map(String::as_str).peekable();
+    let mut name = basename(words.next()?.trim());
+    if name.is_empty() { return None; }
+    if matches!(
+        name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.').to_ascii_lowercase().as_str(),
+        "node" | "bun" | "deno" | "python" | "ruby" | "perl" | "php" | "sh" | "bash" | "zsh" | "dash" | "fish"
+    ) {
+        while words.next_if(|word| word.starts_with('-')).is_some() {}
+        if let Some(script) = words.next_if(|word| word.contains(['/', '.'])) {
+            name = basename(script);
+        }
+    }
+    let mut label = name.to_owned();
+    for word in words.take_while(|word| !word.starts_with('-') && !word.is_empty()).take(2) {
+        label.push(' ');
+        label.push_str(basename(word));
+    }
+    Some(label.into_boxed_str())
 }
 
 /// The most lines of a tile's body that a snapshot keeps, and the most characters of each, so
@@ -3557,6 +3641,42 @@ mod tests {
     fn object(id: &str, kind: &str, frame: [f64; 4], props: Value) -> Value {
         let [x, y, w, h] = frame;
         json!({"id": id, "type": kind, "frame": {"x": x, "y": y, "w": w, "h": h}, "props": props})
+    }
+
+    #[cfg(feature = "viewer")]
+    #[test]
+    fn author_marks_follow_the_terminal_name_but_not_terminal_or_follow_tiles() {
+        let frame = [0., 0., 300., 200.];
+        let authored = |id, kind, props| {
+            let mut tile = object(id, kind, frame, props);
+            tile["createdBy"] = json!({"kind": "agent", "tile": "obj_terminal"});
+            tile
+        };
+        let snapshot = |terminal| {
+            let mut objects = vec![
+                authored("obj_note", "note", json!({})),
+                authored("obj_group", "group", json!({"members": ["obj_note"]})),
+                authored("obj_follow", "code", json!({"path": "src/lib.rs", "followOf": "obj_terminal"})),
+                object("obj_user", "note", frame, json!({})),
+            ];
+            objects.extend(terminal);
+            scene(objects)
+        };
+        let named = snapshot(Some(authored("obj_terminal", "terminal", json!({
+            "name": "  Reviewer ", "command": ["cargo", "test"], "title": "Host title"
+        }))));
+        for id in ["obj_note", "obj_group"] {
+            assert_eq!(named.object(id).unwrap().author_name(&named), Some("Reviewer"));
+        }
+        for id in ["obj_terminal", "obj_follow", "obj_user"] {
+            assert_eq!(named.object(id).unwrap().author_name(&named), None);
+        }
+        let unnamed = snapshot(Some(authored("obj_terminal", "terminal", json!({
+            "name": " ", "command": ["/usr/bin/node", "--no-warnings", "/opt/bin/gemini"], "title": "Host title"
+        }))));
+        assert_eq!(unnamed.object("obj_note").unwrap().author_name(&unnamed), Some("gemini"));
+        let removed = snapshot(None);
+        assert_eq!(removed.object("obj_note").unwrap().author_name(&removed), None);
     }
 
     fn find<'a>(scene: &'a Scene, id: &str) -> &'a BoardObject {

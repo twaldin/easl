@@ -11,6 +11,7 @@ const fn gray(value: u8) -> u32 {
 
 /// The canvas behind everything on the board.
 pub(crate) const BOARD: u32 = gray(0x08);
+pub(crate) const GRID_DOT: u32 = gray(0x30);
 /// Groups, the Needs-you drawer, the footer, the wells that hold an ask's options, and the
 /// interior of a semi-filled shape.
 pub(crate) const PANEL: u32 = gray(0x10);
@@ -56,6 +57,7 @@ pub(crate) const MUTED: u32 = gray(0xa3);
 
 /// Selection, the recommended option, context that leads to a tile, and the Needs-you count.
 pub(crate) const ACCENT: u32 = 0xa4c9ff;
+pub(crate) const REVEAL: u32 = 0xbf5af2;
 /// Behind selected text in a field: the selection's accent, dimmed for its ink to read on it.
 pub(crate) const SELECTED_TEXT: u32 = 0x434e5e;
 /// What no longer matches the host: a view that no longer follows it, and an answer or a note
@@ -97,8 +99,9 @@ pub(crate) fn contrast(a: u32, b: u32) -> f64 {
 mod tests {
     use super::*;
 
-    const NEUTRALS: [(&str, u32); 10] = [
+    const NEUTRALS: [(&str, u32); 11] = [
         ("BOARD", BOARD),
+        ("GRID_DOT", GRID_DOT),
         ("PANEL", PANEL),
         ("TILE", TILE),
         ("RAISED", RAISED),

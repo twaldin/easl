@@ -699,7 +699,14 @@ impl Draft<'_> {
 }
 
 pub(super) struct Freehand {
-    points: Vec<[f64; 2]>,
+    points: Vec<Sample>,
+}
+
+struct Sample {
+    at: [f64; 2],
+    order: usize,
+    // Upper bound in screen pixels on the error of the segment ending here.
+    incoming_error: f64,
 }
 
 pub(super) struct SavedStroke {
@@ -726,27 +733,29 @@ impl SavedStroke {
 
 impl Freehand {
     pub fn new(at: [f64; 2]) -> Self {
-        Self { points: vec![at] }
+        Self { points: vec![Sample { at, order: 0, incoming_error: 0. }] }
     }
 
     pub fn motion(&mut self, at: [f64; 2]) -> bool {
-        if self.points.last() == Some(&at) {
+        let last = self.points.last().unwrap();
+        if last.at == at {
             return false;
         }
+        let order = last.order + 1;
         if self.points.len() == 4 * INK_POINTS {
             simplify(&mut self.points, 2 * INK_POINTS);
         }
-        self.points.push(at);
+        self.points.push(Sample { at, order, incoming_error: 0. });
         true
     }
 
     pub fn points(&self) -> impl Iterator<Item = [f64; 2]> + '_ {
-        self.points.iter().copied()
+        self.points.iter().map(|sample| sample.at)
     }
 
     pub fn stroke(mut self, camera: Camera, style: DrawingStyle) -> SavedStroke {
         simplify(&mut self.points, INK_POINTS);
-        let [lo, hi] = point_bounds(self.points.iter().copied().map(|at| camera.world(at))).unwrap();
+        let [lo, hi] = point_bounds(self.points().map(|at| camera.world(at))).unwrap();
         let pad = 1.5 / camera.zoom();
         let frame = Frame {
             x: lo[0] - pad,
@@ -754,54 +763,73 @@ impl Freehand {
             w: hi[0] - lo[0] + 2. * pad,
             h: hi[1] - lo[1] + 2. * pad,
         };
-        for point in &mut self.points {
-            let [x, y] = camera.world(*point);
-            *point = [x - frame.x, y - frame.y];
-        }
-        SavedStroke { frame, points: self.points.into(), style }
+        let points = self.points.into_iter().map(|sample| {
+            let [x, y] = camera.world(sample.at);
+            [x - frame.x, y - frame.y]
+        }).collect();
+        SavedStroke { frame, points, style }
     }
 }
 
-fn deviation2([x, y]: [f64; 2], [ax, ay]: [f64; 2], [bx, by]: [f64; 2]) -> f64 {
+fn deviation([x, y]: [f64; 2], [ax, ay]: [f64; 2], [bx, by]: [f64; 2]) -> f64 {
     let (dx, dy) = (bx - ax, by - ay);
     let (x, y) = (x - ax, y - ay);
     let length2 = dx * dx + dy * dy;
     let t = if length2 == 0. { 0. } else { ((x * dx + y * dy) / length2).clamp(0., 1.) };
-    (x - t * dx).powi(2) + (y - t * dy).powi(2)
+    ((x - t * dx).powi(2) + (y - t * dy).powi(2)).sqrt()
 }
 
-// Split the worst shortcut first, so even a stroke that exceeds the point budget keeps its turns.
-fn simplify(points: &mut Vec<[f64; 2]>, limit: usize) {
+// Remove the cheapest shortcut first and only recompute its neighbours: O(n log n) per batch.
+fn simplify(points: &mut Vec<Sample>, limit: usize) {
+    use std::cmp::Reverse;
+
     if points.len() <= 2 {
         return;
     }
-    const TOLERANCE2: f64 = 0.75 * 0.75;
-    let worst = |start: usize, end: usize| {
-        let mut split = start;
-        let mut error = TOLERANCE2;
-        for i in start + 1..end {
-            let d = deviation2(points[i], points[start], points[end]);
-            if d > error {
-                (error, split) = (d, i);
+    const TOLERANCE: f64 = 0.75;
+    let last = points.len() - 1;
+    let mut links: Vec<_> = (0..=last).map(|i| [i.saturating_sub(1), i + 1]).collect();
+    let shortcut = |points: &[Sample], links: &[[usize; 2]], i: usize| {
+        let [left, right] = links[i];
+        let (a, p, b) = (&points[left], &points[i], &points[right]);
+        // Every point on the old segments is at most this bend away from the new segment.
+        // Carry the bound through compaction, so old losses don't become cheap to enlarge.
+        let error = p.incoming_error.max(b.incoming_error) + deviation(p.at, a.at, b.at);
+        // Forced removals with similar errors should compete across the stroke,
+        // not exhaust one end or one phase of a regular pattern first.
+        let rank = if error <= TOLERANCE { error } else { error.round() };
+        let order = (p.order as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        Reverse((rank.to_bits(), b.order - a.order, order, i, [left, right], error.to_bits()))
+    };
+    let mut pending =
+        BinaryHeap::from((1..last).map(|i| shortcut(points, &links, i)).collect::<Vec<_>>());
+    let mut kept = points.len();
+    while let Some(Reverse((rank, _, _, i, [left, right], error))) = pending.pop() {
+        if kept <= limit && f64::from_bits(rank) > TOLERANCE {
+            break;
+        }
+        if links[i] != [left, right] {
+            continue;
+        }
+        links[i] = [usize::MAX; 2];
+        links[left][1] = right;
+        links[right][0] = left;
+        points[right].incoming_error = f64::from_bits(error);
+        kept -= 1;
+        for neighbour in [left, right] {
+            if neighbour != 0 && neighbour != last {
+                pending.push(shortcut(points, &links, neighbour));
             }
         }
-        // Nonnegative finite distances sort the same by their bits.
-        (split != start).then(|| (error.to_bits(), split, start, end))
-    };
-    let last = points.len() - 1;
-    let mut keep = vec![false; points.len()];
-    keep[0] = true;
-    keep[last] = true;
-    let mut pending = BinaryHeap::new();
-    pending.extend(worst(0, last));
-    for _ in 2..limit {
-        let Some((_, split, start, end)) = pending.pop() else { break };
-        keep[split] = true;
-        pending.extend(worst(start, split));
-        pending.extend(worst(split, end));
     }
-    let mut keep = keep.into_iter();
-    points.retain(|_| keep.next().unwrap());
+    let mut links = links.into_iter();
+    points.retain(|_| links.next().unwrap()[0] != usize::MAX);
+    points.dedup_by(|later, earlier| {
+        if later.at != earlier.at { return false; }
+        earlier.incoming_error = earlier.incoming_error.max(later.incoming_error);
+        earlier.order = later.order;
+        true
+    });
 }
 
 fn point_bounds(mut points: impl Iterator<Item = [f64; 2]>) -> Option<[[f64; 2]; 2]> {
@@ -966,7 +994,7 @@ impl Drag {
                 Self::Object(gesture) => Some(gesture.pointer.at),
                 Self::Draw(gesture) => Some(gesture.pointer.at),
                 Self::Click(pointer, ..) | Self::Marquee(pointer) => Some(pointer.at),
-                Self::Ink(path) | Self::Lasso(Lasso { path, .. }) => path.points.last().copied(),
+                Self::Ink(path) | Self::Lasso(Lasso { path, .. }) => path.points.last().map(|sample| sample.at),
                 Self::Pan(_) => unreachable!(),
             }
         } else {
@@ -1208,9 +1236,11 @@ pub(super) struct Edits {
     // API v2 accepts prop updates only in ordinary batches, not viewer-scoped history.
     styles: HashMap<u64, Vec<StyleTarget>>,
     pub(super) stroke_failure: u64,
-    pub stroke_notice: Option<&'static str>,
+    pub stroke_notice: Option<SharedString>,
     pub notice: Option<SharedString>,
 }
+
+const UNKNOWN_EDIT: &str = "Pending edit outcome unknown.";
 
 struct Pending {
     step: u64,
@@ -1253,7 +1283,7 @@ enum PendingAction {
     Drawing,
     Ink(SavedStroke),
     Style(Vec<StyleTarget>),
-    StyleReplay(Replay),
+    StyleReplay { direction: Replay, skipped: Vec<usize> },
     Delete,
     Group,
     Paste { notice: String, group: Option<String> },
@@ -1319,9 +1349,21 @@ impl Edits {
         )
     }
 
-    pub fn warn_stroke(&mut self, notice: &'static str) {
+    pub fn warn_stroke(&mut self, notice: impl Into<SharedString>) {
         self.stroke_failure += 1;
-        self.stroke_notice = Some(notice);
+        self.stroke_notice = Some(notice.into());
+    }
+
+    pub fn unknown_outcome(&self) -> Option<&SharedString> {
+        self.notice.as_ref().filter(|notice| notice.ends_with(UNKNOWN_EDIT))
+    }
+
+    pub fn footer_notice(&self) -> Option<SharedString> {
+        let stroke = self.stroke_notice.as_ref()?;
+        Some(match self.unknown_outcome() {
+            Some(_) => format!("{UNKNOWN_EDIT} · {stroke}").into(),
+            None => stroke.clone(),
+        })
     }
 
     pub fn reset(&mut self, reason: &str) {
@@ -1330,8 +1372,9 @@ impl Edits {
             self.warn_stroke("Queued strokes not saved.");
         } else if matches!(pending, Some(Pending { action: PendingAction::Ink(_), .. })) {
             self.warn_stroke("Stroke save unconfirmed.");
-        } else if pending.is_some() {
-            self.notice = Some(format!("{reason}. Pending edit outcome unknown.").into());
+        }
+        if pending.is_some_and(|pending| !matches!(pending.action, PendingAction::Ink(_))) {
+            self.notice = Some(format!("{reason}. {UNKNOWN_EDIT}").into());
         }
         self.queued.clear();
         if self.resume_restack.is_some() {
@@ -1522,7 +1565,7 @@ impl Edits {
                     if targets.is_empty() {
                         continue;
                     }
-                    let action = Self::style_action(scene, &targets, Replay::Redo).unwrap();
+                    let action = Self::style_action(scene, &targets, Replay::Redo).0.unwrap();
                     self.next += 1;
                     Some(self.request(scene.epoch, self.next, action, PendingAction::Style(targets)))
                 }
@@ -1535,16 +1578,29 @@ impl Edits {
         None
     }
 
-    fn style_action(scene: &Scene, targets: &[StyleTarget], direction: Replay) -> Option<EditAction> {
-        let changes = targets.iter().map(|target| {
-            let object = scene.object(&target.id).filter(|object| !object.archived())?;
+    fn style_action(
+        scene: &Scene, targets: &[StyleTarget], direction: Replay,
+    ) -> (Option<EditAction>, Vec<usize>) {
+        let mut skipped = Vec::new();
+        let changes: Vec<_> = targets.iter().enumerate().filter_map(|(index, target)| {
             let (old, new) = match direction {
                 Replay::Undo => (target.after, target.before),
                 Replay::Redo => (target.before, target.after),
             };
-            (current_style(object, old) == Some(old)).then(|| (target.id.clone(), object.rev, new))
-        }).collect::<Option<Vec<_>>>()?;
-        Some(EditAction::Batch { rev: scene.revision, edit: BatchEdit::Restyle { changes } })
+            if let Some(object) = scene.object(&target.id).filter(|object| {
+                !object.archived() && current_style(object, old) == Some(old)
+            }) {
+                Some((target.id.clone(), object.rev, new))
+            } else {
+                skipped.push(index);
+                None
+            }
+        }).collect();
+        let action = (!changes.is_empty()).then_some(EditAction::Batch {
+            rev: scene.revision,
+            edit: BatchEdit::Restyle { changes },
+        });
+        (action, skipped)
     }
 
     fn replay(&mut self, epoch: u64, direction: Replay, scene: Option<&Scene>) -> Option<Edit> {
@@ -1561,9 +1617,9 @@ impl Edits {
             return None;
         };
         if let Some(targets) = self.styles.get(&step) {
-            let action = Self::style_action(scene?, targets, direction);
+            let (action, skipped) = Self::style_action(scene?, targets, direction);
             if let Some(action) = action {
-                return Some(self.request(epoch, step, action, PendingAction::StyleReplay(direction)));
+                return Some(self.request(epoch, step, action, PendingAction::StyleReplay { direction, skipped }));
             }
             self.styles.remove(&step);
             match direction {
@@ -1679,18 +1735,35 @@ impl Edits {
                 self.styles.insert(pending.step, targets);
                 "Drawing style updated."
             }
-            (PendingAction::StyleReplay(direction), Ok(EditOutcome::Updated)) => match direction {
-                Replay::Undo => {
-                    self.undo.pop_back();
-                    self.redo.push(pending.step);
-                    "Undone."
+            (PendingAction::StyleReplay { direction, skipped }, Ok(EditOutcome::Updated)) => {
+                let skipped_count = skipped.len();
+                if !skipped.is_empty() {
+                    let mut skipped = skipped.into_iter().peekable();
+                    let mut index = 0;
+                    self.styles.get_mut(&pending.step).unwrap().retain(|_| {
+                        let keep = skipped.next_if_eq(&index).is_none();
+                        index += 1;
+                        keep
+                    });
                 }
-                Replay::Redo => {
-                    self.redo.pop();
-                    self.push_undo(pending.step);
-                    "Redone."
+                let done = match direction {
+                    Replay::Undo => {
+                        self.undo.pop_back();
+                        self.redo.push(pending.step);
+                        "Undone."
+                    }
+                    Replay::Redo => {
+                        self.redo.pop();
+                        self.push_undo(pending.step);
+                        "Redone."
+                    }
+                };
+                if skipped_count != 0 {
+                    self.notice = Some(format!("{done} Skipped {skipped_count} changed on the host.").into());
+                    return Finished::Edit;
                 }
-            },
+                done
+            }
             (PendingAction::Delete, Ok(EditOutcome::Deleted)) => {
                 self.landed(pending.step);
                 "Deleted."
@@ -1786,7 +1859,10 @@ impl Edits {
             (_, Err(TransportError::Unscoped)) => {
                 "Board editing requires a host that reports its opening."
             }
-            (_, Err(TransportError::Unconfirmed)) => "Connection lost. Host edit outcome unknown.",
+            (_, Err(TransportError::Unconfirmed)) => {
+                self.notice = Some(format!("Disconnected. {UNKNOWN_EDIT}").into());
+                return if note { Finished::Unsaved } else { Finished::Edit };
+            }
             (_, Err(error)) => {
                 self.notice = Some(format!("Host refused edit: {error}").into());
                 return if note {
@@ -1830,6 +1906,82 @@ mod tests {
         assert_eq!(world(*points.last().unwrap()), camera.world(at));
         assert!(points.len() <= INK_POINTS);
         assert!(points.iter().all(|&[x, y]| x > 0. && y > 0. && x < frame.w && y < frame.h));
+    }
+
+    #[test]
+    fn every_representable_tooth_survives_a_long_freehand_stroke() {
+        let at = |i: usize| {
+            let rise = (i % 32).min(32 - i % 32);
+            [i as f64, rise as f64]
+        };
+        let mut path = Freehand::new(at(0));
+        for i in 1..=6400 {
+            path.motion(at(i));
+        }
+        let camera = Camera::default();
+        let stroke = path.stroke(camera, DrawingStyle::default());
+        let saved: Vec<_> = stroke.screen_points(camera).collect();
+        assert!(saved.len() <= INK_POINTS);
+        for i in (0..=6400).step_by(16) {
+            assert!(saved.contains(&at(i)), "missing tooth at {i}");
+        }
+    }
+
+    #[test]
+    fn over_budget_freehand_keeps_teeth_on_both_sides_across_every_lane() {
+        for (rows, turns, oversampled) in [(8, 180, false), (12, 217, true)] {
+            let at = |row: usize, tooth: usize| {
+                let x = if row.is_multiple_of(2) { tooth } else { turns - 1 - tooth };
+                [(6 * x) as f64, (60 * row + 16 * (x % 2)) as f64]
+            };
+            let mut path = Freehand::new(at(0, 0));
+            for row in 0..rows {
+                for tooth in 0..turns {
+                    let [x, y] = at(row, tooth);
+                    if oversampled && tooth > 0 {
+                        let [px, py] = at(row, tooth - 1);
+                        path.motion([(px + x) / 2., (py + y) / 2.]);
+                    }
+                    path.motion([x, y]);
+                }
+            }
+            let key = |point: [f64; 2]| point.map(f64::to_bits);
+            let keeps_teeth = |kept: HashSet<_>| {
+                for row in 0..rows {
+                    for start in 0..=turns - 32 {
+                        for side in 0..2 {
+                            assert!(
+                                (start + side..start + 32).step_by(2)
+                                    .any(|tooth| kept.contains(&key(at(row, tooth)))),
+                                "{rows} lanes: no teeth on side {side} of lane {row} near {start}"
+                            );
+                        }
+                    }
+                }
+            };
+            keeps_teeth(path.points().map(key).collect());
+            let camera = Camera::default();
+            let stroke = path.stroke(camera, DrawingStyle::default());
+            assert!(stroke.points.len() <= INK_POINTS);
+            keeps_teeth(stroke.screen_points(camera).map(key).collect());
+        }
+    }
+
+    #[test]
+    fn exact_backtracking_saves_no_zero_length_segments() {
+        let start = [0., 200.];
+        let turn = [400., 200.];
+        let mut path = Freehand::new(start);
+        for i in 1..9000 {
+            path.motion(if i % 2 == 0 { start } else { turn });
+        }
+        let camera = Camera::default();
+        let stroke = path.stroke(camera, DrawingStyle::default());
+        let saved: Vec<_> = stroke.screen_points(camera).collect();
+        assert_eq!(saved.first(), Some(&start));
+        assert_eq!(saved.last(), Some(&turn));
+        assert!((2..=INK_POINTS).contains(&saved.len()));
+        assert!(saved.windows(2).all(|segment| segment[0] != segment[1]));
     }
 
     #[test]
@@ -2178,8 +2330,78 @@ mod tests {
         assert_eq!(edits.finish(Err(TransportError::Unsent)), Finished::Edit);
         assert_eq!(edits.next_queued_edit(&board).unwrap().action, stroke(30.).action());
         assert_eq!(edits.finish(Ok(EditOutcome::Created("obj_stroke".into()))), Finished::Edit);
-        assert_eq!(edits.stroke_notice, Some("Stroke not saved."));
+        assert_eq!(edits.stroke_notice.as_deref(), Some("Stroke not saved."));
         assert_eq!(edits.ink_previews().count(), 0);
+    }
+
+    #[test]
+    fn link_loss_reports_both_an_unknown_delete_and_the_unsent_stroke() {
+        let board = scene(1, true);
+        for received_verdict in [false, true] {
+            let mut edits = Edits::default();
+            edits.author(board.epoch, EditAction::Delete { id: "obj_note".into() });
+            edits.queue_ink(Freehand::new([10., 20.]).stroke(Camera::default(), DrawingStyle::default()));
+            if received_verdict {
+                edits.finish(Err(TransportError::Unconfirmed));
+            }
+            edits.reset("Disconnected");
+            assert_eq!(edits.footer_notice().as_deref(), Some(
+                "Pending edit outcome unknown. · Queued strokes not saved."
+            ));
+            assert!(edits.next_queued_edit(&board).is_none());
+        }
+    }
+
+    #[test]
+    fn replay_restyles_only_objects_with_the_expected_value() {
+        let rects = |changed, untouched, revision| {
+            let objects = [("obj_changed", changed), ("obj_untouched", untouched)].map(|(id, props)| json!({
+                "id": id, "type": "shape", "z": 1, "rev": revision,
+                "frame": {"x": 0, "y": 0, "w": 80, "h": 60}, "props": props,
+            }));
+            Scene::from_snapshot(serde_json::from_str(&json!({
+                "board": "brd_restyle", "opening": "open_restyle", "root": "/edit",
+                "revision": revision, "objects": objects,
+            }).to_string()).unwrap())
+        };
+        let initial = || json!({"kind": "rect"});
+        for (change, applied, outside, original) in [
+            (
+                DrawingChange::Color(easl_desktop::DrawingColor::Blue),
+                json!({"kind": "rect", "color": "blue"}),
+                json!({"kind": "rect", "color": "green"}),
+                DrawingChange::Color(easl_desktop::DrawingColor::Default),
+            ),
+            (
+                DrawingChange::Fill(easl_desktop::Fill::Solid),
+                json!({"kind": "rect", "fill": "solid"}),
+                json!({"kind": "rect", "fill": "semi"}),
+                DrawingChange::Fill(easl_desktop::Fill::None),
+            ),
+        ] {
+            let mut edits = Edits::default();
+            let mut selection = Selection::default();
+            selection.toggle("obj_changed");
+            selection.toggle("obj_untouched");
+            let first = rects(initial(), initial(), 1);
+            edits.queue_style(&selection, change);
+            edits.next_queued_edit(&first).unwrap();
+            edits.finish(Ok(EditOutcome::Updated));
+
+            let conflict = rects(outside, applied, 2);
+            let undo = edits.replay(conflict.epoch, Replay::Undo, Some(&conflict)).unwrap();
+            assert_eq!(undo.action, EditAction::Batch { rev: 2, edit: BatchEdit::Restyle {
+                changes: vec![("obj_untouched".into(), 2, original)],
+            } });
+            edits.finish(Ok(EditOutcome::Updated));
+            assert_eq!(edits.notice.as_deref(), Some("Undone. Skipped 1 changed on the host."));
+
+            let backed_out = rects(initial(), initial(), 3);
+            let redo = edits.replay(backed_out.epoch, Replay::Redo, Some(&backed_out)).unwrap();
+            assert_eq!(redo.action, EditAction::Batch { rev: 3, edit: BatchEdit::Restyle {
+                changes: vec![("obj_untouched".into(), 3, change)],
+            } });
+        }
     }
 
     #[test]
@@ -2210,7 +2432,7 @@ mod tests {
             assert!(matches!(edit.action, EditAction::Batch { edit: BatchEdit::Restyle { .. }, .. }));
             edits.finish(Ok(EditOutcome::Updated));
             assert_eq!(edits.notice.as_deref(), Some("Drawing style updated."));
-            assert_eq!(edits.stroke_notice, expected_notice);
+            assert_eq!(edits.stroke_notice.as_deref(), expected_notice);
         }
     }
 
@@ -2233,7 +2455,7 @@ mod tests {
         refuse_stroke(&mut edits);
         move_note(&mut edits);
         edits.finish(Err(TransportError::Unsent));
-        assert_eq!(edits.stroke_notice, Some("Stroke not saved."));
+        assert_eq!(edits.stroke_notice.as_deref(), Some("Stroke not saved."));
 
         let moved = move_note(&mut edits);
         edits.finish(Ok(EditOutcome::Updated));

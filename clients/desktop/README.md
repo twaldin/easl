@@ -4,6 +4,8 @@ This standalone Rust workspace opens API v2 boards in a native GPUI window. On U
 
 The board uses neutral grays on near-black. Groups and tiles have a title and a quiet border. Tiles too small to show a title have a square outline with at least 3:1 contrast. A selected tile, group, shape, or arrow has a 2 px accent ring. Tile bodies show up to 40 whole rows at once. Text is antialiased in grayscale on every platform. `src/palette.rs` holds the colors; its tests check contrast and keep the grays untinted.
 
+The crisp 2×2-pixel dots stay anchored to the board as you pan and fade between spacings as you zoom. Agent-created tiles and groups show a muted `by …` label when the title bar has room. It uses the space the title leaves, and hovering over a truncated mark shows the full name. The label follows the author terminal's name and disappears if the terminal is removed.
+
 A question shows its text and how many options it offers, or how it closed. Other static previews use the object's properties, such as a command, path, range, or URL. Static text previews keep up to 24 lines of 160 characters.
 
 Live image tiles show a centered, aspect-fit preview in the tile body. They require an `easld` that reports the board's `opening` in `board.get` and honors `board`, `opening`, and `rev` on `image.preview`. The viewer shows static text on `easld` 0.3.14 and older instead of sending an unguarded read.
@@ -126,7 +128,7 @@ The viewer splits `COMMAND` into words itself and never runs a shell. Whitespace
 
 A relay lives as long as its link. The viewer drains stderr and keeps the end of it for diagnostics. If the link fails, the error includes the relay's exit status if it failed on its own, and the last line it wrote to stderr. The first reply over a relay may take up to 20 s to allow for SSH connection and login.
 
-When a link ends, the viewer stops its relay and waits for cleanup before switching hosts, retrying, or quitting. On Unix, relay processes must stay in the viewer-owned process group. Detached helpers are not supported. On Windows, the viewer owns the relay and its descendants in a Job Object that does not allow breakaway, and no relay console opens. The viewer leaves pre-existing SSH multiplexers alone.
+When a link ends, the viewer stops its relay and waits for cleanup. An outgoing board's relay can stay open long enough to finish queued strokes while another tab loads. On Unix, relay processes must stay in the viewer-owned process group. Detached helpers are not supported. On Windows, the viewer owns the relay and its descendants in a Job Object that does not allow breakaway, and no relay console opens. The viewer leaves pre-existing SSH multiplexers alone.
 
 To view a saved snapshot, capture a host's `board.get` response as one newline-terminated API v2 reply to request ID `easl-viewer-board`. Pass `--reply FILE --board BOARD_ID`. This mode opens no connection launcher and does not read or save recent hosts.
 
@@ -181,13 +183,13 @@ Open **Easl ▸ Settings…** to record, clear, or reset a binding. If two actio
 
 Primary is Cmd on macOS and Ctrl on Linux and Windows. **Open Board Folder…** keeps Primary+O.
 
-The **Bring to Front** and **Send to Back** menu items move the selection as one undo step, even while you type in a tile. Their keyboard shortcuts do not intercept tile input. With **Hide Board Chrome**, the canvas extends into the tab bar, footer, and Prompt dock without moving the camera. Press the same shortcut or Esc on the canvas to restore them.
+The **Bring to Front** and **Send to Back** menu items move the selection as one undo step, even while you type in a tile. Their keyboard shortcuts do not intercept tile input. **Hide Board Chrome** hides the author marks and extends the canvas into the tab bar, footer, and Prompt dock without moving the camera. The dot grid stays visible. Press the same shortcut or Esc on the canvas to restore the chrome.
 
 Choose **Board ▸ Draw** or press `P` on the canvas. Drag to draw a freehand stroke. In Select, click or drag the ink itself to select or move it. Strokes support copy, paste, delete, undo, and redo.
 
 **View ▸ Lasso Selection** is off by default and carries across launches. Turn it on to drag a freehand loop from empty canvas in Select mode. Release to select the objects the loop encloses or touches. Hold Shift when starting the loop to toggle those objects without clearing the rest. Esc cancels the loop. Turn the setting off to use a rectangular marquee again.
 
-**Board ▸ Enter Group** limits clicks, marquee selection, and **Select All** to the group's members. Use **View ▸ Exit Group** or Esc to return to the board. **Paste** and **Duplicate Selection** each take one undo step and skip terminals and questions. Duplicate does not change the clipboard. Use **Board ▸ Copy Object ID** for IDs, or **Edit ▸ Copy Note as Markdown** for a note's source.
+**Board ▸ Enter Group** dims the canvas outside the group's padded frame. The title band and gaps between members stay bright. Clicks, marquee selection, and **Select All** are still limited to members. Use **View ▸ Exit Group** or Esc to return to the board. **Paste** and **Duplicate Selection** each take one undo step and skip terminals and questions. Duplicate does not change the clipboard. Use **Board ▸ Copy Object ID** for IDs, or **Edit ▸ Copy Note as Markdown** for a note's source.
 
 When you copy and paste in the same window on the same board, **Paste** keeps the same tile settings as **Duplicate Selection**. The viewer remembers the source board without writing it to the clipboard. For other clipboard content, **Paste** limits paths and leaves out settings such as HTML network access, browser profiles, and Git refs. The footer reports what Paste left out or skipped, using counts when the list is long. If Paste or Duplicate moves the camera, use **View ▸ Back** to return to the previous view.
 
@@ -202,6 +204,8 @@ Live updates and retry keep your pan and zoom. Retry uses the host's current rev
 **View ▸ Go to Next Needs-You** (Ctrl+J, or Cmd+J on macOS) visits blocked terminals, open asks, marked tiles, and unseen finished terminals, in that order. It continues through open tabs and wraps. The tab title counts items waiting for you. When the shortcut lands on an ask, press a number to pick an option and Enter to send it.
 
 Selecting a marked tile, typing in it, or keeping it in view at a readable zoom acknowledges the marker on the host. **View ▸ Clear Attention Markers** clears markers on the current board. It does not answer asks or change an agent's status. **Back** retraces a jump, including across tabs.
+
+Find, **Go to Next Needs-You**, and links to board objects give the destination a brief highlight.
 
 ### Use a live terminal
 
@@ -249,7 +253,7 @@ Board picker shortcuts don't take keys away from the ask composer. An answer dra
 
 Use the drawing toolbar at the top center, or press `V`, `M`, `R`, `O`, `A`, `T`, or `P` for Select, Move, Rectangle, Ellipse, Arrow, Text, or Draw.
 
-Choose a color from the palette: Default/Black, Grey, Blue, Green, Orange, Red, or Violet. **Fill** cycles through **None**, **Tint**, and **Solid** for rectangles and ellipses. Select a drawing and choose a color to change it. Select a rectangle or ellipse and use **Fill** to change its fill. Undo and redo those changes in the same viewer session.
+Choose a color from the palette: Default/Black, Grey, Blue, Green, Orange, Red, or Violet. **Fill** cycles through **None**, **Tint**, and **Solid** for rectangles and ellipses. Select a drawing and choose a color to change it. Select a rectangle or ellipse and use **Fill** to change its fill. If another client changes that color or fill on one object in a batch, Undo reverts the other objects and reports the number it skipped.
 
 Choose Rectangle or Ellipse and drag on the canvas. The preview starts after 4 px of pointer motion. Each side must span at least 8 board units to create the shape on release.
 
@@ -258,6 +262,8 @@ Press `t` for Text. Drag to size the text box, or click to use its default size.
 Press `a` for Arrow. Drag from one end to the other to draw a straight arrow. An end on an object attaches to it. An end on empty canvas stays at the point where you placed it.
 
 Press Esc before release to discard a drawing without writing. Press `v` to return to Select. A finished drawing is one undoable edit. When the connection stops, `r` still retries when offered. In the Needs you drawer, `a` still starts an answer.
+
+Freehand strokes save to the board where you drew them, even if you switch tabs before the host replies. Closing the tab or losing the connection can leave queued strokes unsaved. The footer reports that separately from any edit whose outcome is unknown. Long strokes preserve the shape along the full path within the 512-point limit.
 
 ### Notes and deletion
 
@@ -371,6 +377,8 @@ python3 tests/prove_x11.py \
   --easld /absolute/path/to/easld \
   --out /absolute/path/to/new-evidence
 ```
+
+Run `tests/prove_m13_x11.py` with the same viewer and daemon, plus `--zmx /absolute/path/to/zmx` and `--scratch-parent /absolute/path/to/private/tmp`. The replay also needs `tesseract` and `xinput`. It checks dot placement on wide windows, author marks, the undimmed group frame, and reveal fade, then checks saved strokes and partial Undo against the private daemon.
 
 Add `--code` to check live code-tile pixels, range highlights, wheel ownership, window boundaries, and idle work against a private `easld`.
 
@@ -521,7 +529,7 @@ The command seeds a fixed board of 600 objects: 560 tiles with titles and previe
 3. `zoom-25`, `zoom-50`, `zoom-100`: Press `2`, `3`, or `4`, then pan five laps of 20 drags at that zoom. Tile text appears from 50%.
 4. `presets`: Press Home, `2`, `3`, and `4` in turn, five times over. Each run makes five laps of these 20 zoom changes.
 
-Each launch, key, and drag waits for a capture at the expected camera position, computed from the fixture the way `Camera` in `src/model.rs` places it. The check excludes only the Prompt dock's rounded outline and interior. Every visible canvas pixel whose center is 1 px or more inside a tile, and 1.5 px or more inside its rounded corners, must be painted. Every pixel whose center is 1 px or more from all tiles and 9 px or more from all arrows must show the backdrop. This leaves room for the arrowhead. The check samples each visible tile's body color near its lower-right corner and, from 50%, its header color near its upper-right corner. It also checks for arrow ink where the route is visible and clear of tiles. GPUI puts each tile edge on a whole pixel, so a camera 1 px off can pass. A camera 2 px or 2% off fails the check, and so does a frame that changes only the footer. The three runs take turns at every launch and lap, so a change in the host's load affects all of them alike. An earlier, uncounted run fills the private shader cache.
+Each launch, key, and drag waits for a capture at the expected camera position. The check skips the Prompt dock and drawing toolbar. The tile interiors must be painted, and the areas outside the tiles and arrow routes must be clear except for the dot grid. The check samples each tile's body and header colors and checks for ink on visible arrow routes. A camera 2 px or 2% off fails the check, as does a frame that only changes the footer. The three runs take turns at each launch and lap. An earlier, uncounted run fills the private shader cache.
 
 `manifest.json` records each launch, zoom key, and lap. For each run, it also records:
 

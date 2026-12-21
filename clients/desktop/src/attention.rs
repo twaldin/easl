@@ -276,6 +276,7 @@ impl Viewer {
         self.camera = camera;
         self.selection.select(&item.id);
         self.reconcile_group_selection();
+        self.reveal_selected();
         self.clear_walk();
         self.edits.notice = None;
         self.link_notice = None;

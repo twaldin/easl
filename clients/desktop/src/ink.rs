@@ -170,13 +170,19 @@ fn union(a: Frame, b: Frame) -> Frame {
     }
 }
 
-/// A stroke as a zoom and a display scale draw it: its index among the board's objects, its mark,
-/// its frame's top left corner in the board's display pixels, and the tiles that the box it
-/// paints in them reaches, from its first column and row to before its last.
+#[derive(Clone, Copy)]
+struct ColorRun {
+    first: usize,
+    color: u32,
+}
+
+/// A stroke as a zoom and a display scale draw it: its index among the board's objects, its mark
+/// and layer-wide color run, its frame's top left corner in the board's display pixels, and its
+/// tile bounds, from its first column and row to before its last.
 struct Placed {
     index: usize,
     mark: InkMark,
-    color: u32,
+    run: ColorRun,
     origin: [f64; 2],
     tiles: [i64; 4],
 }
@@ -189,6 +195,7 @@ fn place(
     zoom: f64,
     scale: f64,
     ratio: f64,
+    previous: Option<&Placed>,
 ) -> Option<Placed> {
     let object = &objects[index];
     let frame = object.drawable_frame()?;
@@ -213,10 +220,15 @@ fn place(
         origin[1] + f64::from(high[1]) * ratio + reach,
     ];
     let tile = TILE as f64;
+    let color = drawing_color(shape.color);
+    let run = match previous {
+        Some(stroke) if stroke.run.color == color => stroke.run,
+        _ => ColorRun { first: index, color },
+    };
     Some(Placed {
         index,
         mark,
-        color: drawing_color(shape.color),
+        run,
         origin,
         tiles: [
             (bounds[0] / tile).floor(),
@@ -322,33 +334,33 @@ enum Tile<I> {
 /// The list for a retained tile is unchanged by a pan: it covers the whole tile.
 struct Progress {
     alpha: Vec<u8>,
-    color: u32,
+    run: ColorRun,
     mixed: Option<Mixed>,
     stroke: usize,
     segment: usize,
 }
 
 impl Progress {
-    fn new(color: u32) -> Self {
+    fn new(run: ColorRun) -> Self {
         Self {
             alpha: vec![0; TILE * TILE],
-            color,
+            run,
             mixed: None,
             stroke: 0,
             segment: 0,
         }
     }
 
-    fn select_color(&mut self, color: u32, work: &mut usize) {
+    fn select_run(&mut self, run: ColorRun, work: &mut usize) {
         if let Some(mixed) = &mut self.mixed {
-            *work += mixed.flush(&mut self.alpha, self.color);
+            *work += mixed.flush(&mut self.alpha, self.run.color);
         } else {
-            let image = pixels(&self.alpha, self.color).unwrap_or_else(|| vec![0; TILE * TILE * 4]);
+            let image = pixels(&self.alpha, self.run.color).unwrap_or_else(|| vec![0; TILE * TILE * 4]);
             self.alpha.fill(0);
             *work += 3 * TILE * TILE;
             self.mixed = Some(Mixed { image, touched: Vec::new() });
         }
-        self.color = color;
+        self.run = run;
     }
 
     fn paint(&mut self, a: [f32; 2], b: [f32; 2], half: f32) -> usize {
@@ -369,13 +381,13 @@ impl Progress {
     fn image(&mut self) -> Option<Vec<u8>> {
         match self.mixed.take() {
             Some(mixed) => mixed.image.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0).then_some(mixed.image),
-            None => pixels(&self.alpha, self.color),
+            None => pixels(&self.alpha, self.run.color),
         }
     }
 }
 
-/// A run of one color shares its coverage mask. Only a change of color composites it onto
-/// the earlier runs, so a repeated path of the same color never darkens its own edge.
+/// Consecutive strokes of one color in the layer share a coverage mask. A change of run
+/// composites it even where the intervening strokes do not reach this tile.
 struct Mixed {
     image: Vec<u8>,
     touched: Vec<usize>,
@@ -477,20 +489,22 @@ impl<I: Clone> InkTiles<I> {
                     free(image);
                 }
             }
-            let place = |&index: &usize| {
-                if self.excluded.contains(&objects[index].id) {
-                    None
-                } else {
-                    place(objects, index, zoom, scale, ratio)
-                }
-            };
             self.layers = layers(objects, zoom)
                 .into_iter()
                 .filter_map(|layer| {
-                    let strokes: Vec<_> = layer.strokes.iter().filter_map(place).collect();
+                    let mut strokes = Vec::new();
+                    let mut around = None;
+                    for index in layer.strokes {
+                        if !self.excluded.contains(&objects[index].id)
+                            && let Some(stroke) = place(objects, index, zoom, scale, ratio, strokes.last())
+                        {
+                            around = Some(around.map_or(stroke.tiles, |bounds| join(bounds, stroke.tiles)));
+                            strokes.push(stroke);
+                        }
+                    }
                     Some(Placing {
                         at: layer.at,
-                        around: strokes.iter().map(|placed| placed.tiles).reduce(join)?,
+                        around: around?,
                         strokes,
                         view: None,
                         visible: Vec::new(),
@@ -531,8 +545,8 @@ impl<I: Clone> InkTiles<I> {
                     Entry::Occupied(entry) => entry.into_mut(),
                     Entry::Vacant(entry) if work < FRAME_WORK => {
                         work += TILE * TILE;
-                        let color = layer.strokes[candidates.indices[0]].color;
-                        entry.insert((Tile::Drawing(Progress::new(color)), frame))
+                        let run = layer.strokes[candidates.indices[0]].run;
+                        entry.insert((Tile::Drawing(Progress::new(run)), frame))
                     }
                     Entry::Vacant(_) => {
                         pending = true;
@@ -617,8 +631,8 @@ fn draw(
         if *work >= FRAME_WORK {
             return false;
         }
-        if placed.color != progress.color {
-            progress.select_color(placed.color, work);
+        if placed.run.first != progress.run.first {
+            progress.select_run(placed.run, work);
             if *work >= FRAME_WORK {
                 return false;
             }
@@ -654,7 +668,7 @@ fn draw(
         if *work >= FRAME_WORK {
             return false;
         }
-        *work += mixed.flush(&mut progress.alpha, progress.color);
+        *work += mixed.flush(&mut progress.alpha, progress.run.color);
     }
     true
 }
@@ -858,6 +872,35 @@ mod tests {
         };
         assert_eq!(paint(&["#ff0000", "#ff0000", "#0000ff"]), [[255, 0, 0, 255], [146, 0, 109, 112]]);
         assert_eq!(paint(&["#0000ff", "#ff0000"]), [[0, 0, 255, 255], [109, 0, 146, 112]]);
+    }
+
+    #[test]
+    fn ink_color_runs_do_not_change_at_tile_edges() {
+        let red = || ("shape", [0., 0., 256., 32.], json!({
+            "kind": "ink", "color": "#ff0000", "points": [[8., 8.5], [248., 8.5]]
+        }));
+        let blue = ("shape", [0., 0., 256., 32.], json!({
+            "kind": "ink", "color": "#0000ff", "points": [[104., 8.5], [112., 8.5]]
+        }));
+        let board = scene(vec![red(), blue, red()]);
+        let shown = InkTiles::default().show(
+            InkScene { objects: &board.objects, generation: 1 },
+            camera(1., [0., 0.]),
+            Frame { x: 0., y: 0., w: 2. * TILE as f64, h: TILE as f64 },
+            1.,
+            std::sync::Arc::<[u8]>::from,
+            |_| {},
+        );
+        assert!(!shown.pending);
+        let pixel = |x: usize, y: usize| -> [u8; 4] {
+            let corner = [(x / TILE * TILE) as i64, 0];
+            let (image, _) = shown.layers[0].1.iter().find(|(_, at)| *at == corner).unwrap();
+            let i = (y * TILE + x % TILE) * 4;
+            image[i..i + 4].try_into().unwrap()
+        };
+        assert_eq!(pixel(108, 7), [83, 0, 172, 148]);
+        assert_eq!(pixel(TILE - 1, 7), [0, 0, 255, 112]);
+        assert_eq!(pixel(TILE, 7), [0, 0, 255, 112]);
     }
 
     #[test]
