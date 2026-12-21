@@ -54,6 +54,8 @@ COLORS = {
     "panel": (0x10, 0x10, 0x10),
     "focus": (0x2e, 0x2e, 0x2e),
     "ring": (0x8a, 0x8a, 0x8a),
+    "reveal": (191, 90, 242),
+    "reveal_header": (83, 52, 98),
     "diff_added": (0x18, 0x34, 0x27),
     "diff_removed": (0x38, 0x23, 0x26),
 }
@@ -15627,7 +15629,8 @@ def walkthrough_stop_pixels(image, rect, dock_top, color="selected"):
         require(any(match(pixels[px, mid], color)
                     for px in range(max(0, edge - 2), min(edge + 3, image.width))),
                 f"missing {color} stop edge at {(edge, mid)}")
-    require(match(pixels[right - 8, top + 10], "header")
+    header = "reveal_header" if color == "reveal" else "header"
+    require(match(pixels[right - 8, top + 10], header)
             and bright_pixels(image, (left + 8, top + 4, min(left + 88, right - 8), top + 20)) >= 3,
             f"no stop title at {rect}")
     return dict(dock_top=dock_top, stop_rect=rect)

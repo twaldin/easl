@@ -194,7 +194,8 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
                     except AssertionError:
                         observed = walkthrough_stop_pixels(image, rect, dock)
                 else:
-                    observed = walkthrough_stop_pixels(image, rect, dock, "ring" if typing else "selected")
+                    color = "reveal" if flash else "ring" if typing else "selected"
+                    observed = walkthrough_stop_pixels(image, rect, dock, color)
                 if target["type"] == "terminal":
                     x, y, w, h = rect
                     crop = tuple(map(round, (x + 2, y + TILE_HEADER, x + w - 2, y + h - 2)))
