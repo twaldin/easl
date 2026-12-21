@@ -15,11 +15,13 @@ import time
 
 sys.dont_write_bytecode = True
 
+from PIL import Image, ImageChops, ImageFilter
+
 import prove_m10_x11 as m10
 import prove_m11_x11 as m11
 from prove_m8_x11 import visible_state
 from prove_x11 import (
-    SIGNALS, LiveWire, Window, identical, interrupts, isolate, match, owned_terminal_board,
+    COLORS, SIGNALS, LiveWire, Window, identical, interrupts, isolate, match, owned_terminal_board,
     quiet, record, require, rpc, scrimmed, sha256, software_display, until,
 )
 
@@ -29,10 +31,13 @@ SWATCH_RGB = ((237, 237, 237), (152, 152, 157), (10, 132, 255), (50, 215, 75),
               (255, 159, 10), (255, 69, 58), (191, 90, 242))
 FILL = "Fill"
 EMPTY_LINES = ("no terminal on this board", "no terminals")
+NOTICE_WIDTHS = (360, 480, 660, 960)
+REFUSED_SNAPSHOT = "Private host refused this snapshot."
+STROKE_FAILURE = "Stroke not saved."
 
 
 class ReplyDelay(LiveWire):
-    """Leave the request untouched; hold the real create reply before any later host lines."""
+    """Hold real create replies in order, or make the private host refuse one requested stroke."""
 
     def __init__(self, path, upstream):
         super().__init__(path, upstream)
@@ -41,13 +46,31 @@ class ReplyDelay(LiveWire):
         self.release_preview = threading.Event()
         self.creates = set()
         self.timings = []
+        self.refuse_next_stroke = False
 
     def relay(self, client, upstream):
+        refused = None
+
         def request(payload):
+            nonlocal refused
             if payload["method"] == "object.create":
                 self.creates.add(payload["id"])
+                if self.refuse_next_stroke:
+                    require(payload["params"]["props"]["kind"] == "ink", "fixture can only refuse a stroke")
+                    self.refuse_next_stroke = False
+                    refused = dict(payload, params=dict(payload["params"], type="invalid-proof-shape"))
 
-        super().relay(client, upstream, before_request=request)
+        class Sender:
+            fileno, recv = upstream.fileno, upstream.recv
+
+            def sendall(self, line):
+                nonlocal refused
+                if refused is not None:
+                    line = json.dumps(refused).encode() + b"\n"
+                    refused = None
+                upstream.sendall(line)
+
+        super().relay(client, Sender(), before_request=request)
 
     def deliver(self, client, line, kind, payload):
         if kind != "reply" or payload["id"] not in self.creates:
@@ -184,6 +207,23 @@ def fill_pixels(proof, image, fill):
     return dict(fill=fill, fill_icon_pixels=cells)
 
 
+def prove_fast_fill(proof):
+    win = proof.window
+    for delay in (80, 250):
+        for clicks, fill in ((2, "solid"), (3, None)):
+            proof.wait("Fill starts at None", lambda: fill_pixels(proof, win.capture(), None))
+            x, y = proof.toolbar_point(FILL)
+            win.xdo("mousemove", "--window", win.id, x, y, "sleep", ".6",
+                    "click", "--repeat", clicks, "--delay", delay, 1)
+            proof.move((6, 125))
+            proof.quiet()
+            proof.shot(f"sf1-fill-{clicks}-clicks-{delay}ms",
+                       lambda im: dict(fill_pixels(proof, im, fill), clicks=clicks, gap_ms=delay))
+            if fill == "solid":
+                win.xdo("sleep", ".6")
+                proof.toolbar(FILL)
+
+
 def prove_styles(proof, launch):
     note = proof.create("note", (0, 0, 210, 118), title="Unstyled note", markdown="Keep this note unchanged.")
     created = {}
@@ -191,6 +231,7 @@ def prove_styles(proof, launch):
     with launch("m12-styles"):
         proof.home()
         proof.shot("toolbar-fresh-default", lambda im: dict(palette_pixels(proof, im), **fill_pixels(proof, im, None)))
+        prove_fast_fill(proof)
         proof.toolbar("Move")
         original = proof.objects()[note]["frame"]
         x, y, w, h = proof.rect(note)
@@ -516,6 +557,46 @@ def prove_delayed_ink(proof, wire):
     proof.evidence("pending-ink-reconciled-in-order", strokes=assert_order(proof, both, [first[0], second[0]]))
 
 
+def prove_stroke_notice(proof, wire, note):
+    win = proof.window
+    before = proof.objects()
+    offset = len(wire.records())
+    points = ((1030, 552), (1070, 581), (1120, 551))
+    area = (1018, 541, 1133, 593)
+    blank = win.capture().crop(area)
+    footer = (277, win.canvas_height + 24, win.width - 8, win.height)
+    wire.refuse_next_stroke = True
+    proof.drag_path(points)
+
+    def failure(im):
+        bounds = m11.words(im, footer, STROKE_FAILURE)
+        require(proof.objects() == before and identical(im.crop(area), blank),
+                "the refused stroke survived on the board or in the preview")
+        require(any(kind == "reply" and p["ok"] is False for _, kind, p in wire.records()[offset:]),
+                "the private host did not refuse the stroke")
+        return dict(notice=STROKE_FAILURE, bounds=bounds)
+
+    proof.shot("sf3-refused-stroke-notice", failure)
+    proof.toolbar("Move")
+    x, y, w, h = proof.rect(note)
+    a = round(x + w / 2), round(y + h / 2)
+    proof.drag_path((a, (a[0] + 25, a[1] + 17)))
+    proof.wait("move succeeds after stroke refusal", lambda: require(
+        proof.objects()[note]["frame"] != before[note]["frame"], "note did not move"))
+
+    def outcome(im, expected):
+        lines = list(m10.text_lines(im, footer))
+        text = m11.normalized(" ".join(line for line, _ in lines))
+        require(m11.normalized(STROKE_FAILURE) not in text, f"stale stroke failure hid the footer: {lines!r}")
+        return dict(hint=m11.words(im, footer, expected, lines=lines), text=text)
+
+    proof.shot("sf3-move-hint-after-refusal", lambda im: outcome(im, "Move Esc Moved"))
+    proof.press("ctrl+z")
+    proof.wait("undo succeeds after stroke refusal", lambda: require(
+        proof.objects()[note]["frame"] == before[note]["frame"], "undo did not restore note position"))
+    proof.shot("sf3-undo-hint-after-refusal", lambda im: outcome(im, "Move Esc Undone"))
+
+
 def prove_lasso(proof, launch):
     left = proof.create("note", (0, 110, 110, 85), title="Sweep left")
     right = proof.create("note", (185, 110, 110, 85), title="Sweep right")
@@ -540,6 +621,12 @@ def prove_lasso(proof, launch):
         proof.shot("n6-two-pixel-wide-lasso")
         proof.evidence("N6 slender lasso", height_px=2, points=points, actual_ids=got,
                        excluded=other, vertical=vertical, empty_sweep_kept_selection=True)
+        for label, end in (("jitter", (37, 141)), ("six-px", (41, 140))):
+            proof.click_tile(left, header=True)
+            proof.wait("lasso clear starts with a selected note", lambda: proof.selected(proof.window.capture()))
+            proof.drag_path(((35, 140), end))
+            proof.shot(f"sf4-lasso-{label}-clears-selection", lambda im: no_selection(
+                im, (round(x - 4), round(y - 4), round(x + w + 4), round(y + h + 4))))
 
 
 def prove_scroll_cue(proof):
@@ -572,6 +659,107 @@ def prove_scroll_cue(proof):
 
     proof.shot("n7-view-scroll-cue-bottom", at_bottom)
     proof.press("Escape")
+
+
+def surface_box(image, crop, color):
+    """Measure the flat surface without matching the same color in antialiased glyphs."""
+    area = image.crop(crop)
+    red, green, blue = ImageChops.difference(area, Image.new("RGB", area.size, COLORS[color])).split()
+    mask = ImageChops.lighter(ImageChops.lighter(red, green), blue).point(lambda v: 255 if v == 0 else 0)
+    bounds = mask.filter(ImageFilter.MinFilter(3)).getbbox()
+    if bounds:
+        return tuple(bounds[i] + crop[i % 2] + (-2 if i < 2 else 2) for i in range(4))
+    return None
+
+
+def overlap(a, b):
+    if not a or not b:
+        return 0
+    return math.prod(max(0, min(a[i + 2], b[i + 2]) - max(a[i], b[i])) for i in (0, 1))
+
+
+def prove_notices(proof, launch, config):
+    capture = proof.box.scratch / "refused-board.ndjson"
+    capture.write_text(json.dumps(dict(id="easl-viewer-board", ok=False,
+                                      error=dict(code="unavailable", message=REFUSED_SNAPSHOT))) + "\n", encoding="utf-8")
+    for failed, label, title, detail, color, levels in (
+        (False, "empty", "Board is empty", "No objects to preview", "body", m10.LEVELS),
+        (True, "red", "Could not read board", f"host rejected request (unavailable): {REFUSED_SNAPSHOT}",
+         "error", m10.LEVELS[::-1]),
+    ):
+        with launch(f"m12-{label}-notice", snapshot=capture if failed else None):
+            win = proof.window
+            cells = {}
+            for index, scale in enumerate(levels):
+                if index:
+                    proof.press("ctrl+alt+minus" if failed else "ctrl+alt+equal")
+                    proof.preference(config, "chrome-text-size", str(scale))
+                for width in NOTICE_WIDTHS:
+                    proof.resize(width)
+                    proof.move((5, 300))
+
+                    def check(im):
+                        crop = (0, 0, im.width, 250)
+                        toolbar = surface_box(im, crop, "panel")
+                        notice = surface_box(im, crop, color)
+                        require((toolbar is None) == failed, f"{label}: wrong toolbar visibility: {toolbar}")
+                        require(notice is not None and 12 <= notice[0] < notice[2] <= im.width - 12
+                                and 12 <= notice[1] < notice[3] < crop[3],
+                                f"{label}: notice does not fit on the canvas: {notice}")
+                        pixels = overlap(toolbar, notice)
+                        require(pixels == 0, f"{label}: toolbar {toolbar} covers {pixels} px² of notice {notice}")
+                        lines = sorted(m10.text_lines(im, notice), key=lambda line: (line[1][1], line[1][0]))
+                        text = " ".join(line for line, _ in lines)
+                        require(m11.normalized(text) == m11.normalized(f"{title} {detail}"),
+                                f"{label}: incomplete notice at {scale}% and {width}px: {lines!r}")
+                        return dict(toolbar=toolbar, notice=notice, overlap_px=pixels, text=text, text_lines=lines)
+
+                    key = f"{scale}-{width}"
+                    name = f"m2-{label}-notice-{key}"
+                    proof.shot(name, check)
+                    cells[key] = proof.receipt["frames"][name]
+            proof.evidence(f"m2-{label}-notice-layout", **cells)
+
+
+def prove_short_prompt(proof, launch, config):
+    with launch("m12-short-prompt"):
+        win = proof.window
+        proof.change_chrome(config, m10.RESET, 150, 100, key="ctrl+alt+0")
+        for index, scale in enumerate(m10.LEVELS):
+            if index:
+                proof.change_chrome(config, m10.INCREASE, m10.LEVELS[index - 1], scale, key="ctrl+alt+equal")
+            height = 340 if scale == 150 else 300
+            win.xdo("windowsize", "--sync", win.id, 960, height)
+            win.height, win.canvas_height = height, height - round(44 * scale / 100)
+            proof.press("Home")
+            proof.move((5, 200))
+            proof.quiet()
+            plain = win.capture()
+            toolbar = surface_box(plain, (0, 0, win.width, 12 + round(24 * scale / 100) + 10), "panel")
+            require(toolbar, "unfocused short window has no toolbar for the control capture")
+            left, top, right, _ = toolbar
+            strip = (left + 10, top, right - 10, top + 5)
+            proof.press("ctrl+i")
+            proof.type("Focus proof")
+
+            def focused(im):
+                dock_top = proof.view(im)
+                dock = (12, dock_top, im.width - 12, win.canvas_height - 8)
+                visible = identical(im.crop(strip), plain.crop(strip))
+                pixels = overlap(toolbar if visible else None, dock)
+                require(pixels == 0 and (scale != 115 or not visible),
+                        f"undocked toolbar {toolbar} overlaps focused Prompt {dock}")
+                require(visible or not any(im.getpixel(proof.toolbar_point(color, scale)) == rgb
+                                           for color, rgb in zip(PALETTE[1:], SWATCH_RGB[1:])),
+                        "part of the drawing toolbar is still visible with Prompt focused")
+                lines = list(m10.text_lines(im, dock))
+                for expected in ("Prompt", "Private shell", "Focus proof"):
+                    m11.words(im, dock, expected, lines=lines)
+                return dict(undocked_toolbar=toolbar, toolbar=toolbar if visible else None,
+                            prompt=dock, overlap_px=pixels, text=lines)
+
+            proof.shot(f"sf6-prompt-{scale}-960x{height}", focused)
+            proof.press("ctrl+a", "BackSpace", "Escape", "Escape")
 
 
 def prove_chrome(proof, launch, config):
@@ -684,17 +872,25 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
             prove_direct_ink(proof)
 
         new_board("Delayed ink")
-        proof.create("note", (0, 0, 230, 140), title="Camera anchor")
+        anchor = proof.create("note", (0, 0, 230, 140), title="Camera anchor")
         wire = ReplyDelay(box.home / "delay.sock", endpoint).start(box, stack)
         with launch("m12-delayed-ink", socket=wire.path):
             prove_delayed_ink(proof, wire)
+            prove_stroke_notice(proof, wire, anchor)
 
         new_board("Slender lasso")
         prove_lasso(proof, launch)
+        new_board("Empty notice")
+        prove_notices(proof, launch, config)
         new_board("Compact chrome")
         proof.create("note", (0, 0, 185, 125), title="Private board")
         proof.create_question(proof.board, "Review the compact footer")
         prove_chrome(proof, launch, config)
+        new_board("Short Prompt")
+        proof.create("note", (0, 0, 200, 130), title="Ledger note")
+        proof.create("terminal", (218, 0, 295, 160), title="Private shell")
+        proof.create_question(proof.board, "Review the item")
+        prove_short_prompt(proof, launch, config)
         require(daemon.poll() is None, "private host exited before cleanup")
 
 

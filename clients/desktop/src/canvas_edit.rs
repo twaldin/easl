@@ -11,6 +11,8 @@ use std::{
 };
 
 const DRAG_DISTANCE: f64 = 4.;
+// Leave room for the fractional error in GPUI's X11 pointer coordinates.
+const LASSO_CLICK_DISTANCE: f64 = 6. + 1. / 256.;
 const HANDLE_HIT: f64 = 5.;
 const HANDLE_ROOM: f64 = 28.;
 const HISTORY_LIMIT: usize = 200;
@@ -812,6 +814,26 @@ fn point_bounds(mut points: impl Iterator<Item = [f64; 2]>) -> Option<[[f64; 2];
 pub(super) struct Lasso {
     pub path: Freehand,
     pub toggle: bool,
+    last: [f64; 2],
+    travel: f64,
+}
+
+impl Lasso {
+    pub fn new(at: [f64; 2], toggle: bool) -> Self {
+        Self { path: Freehand::new(at), toggle, last: at, travel: 0. }
+    }
+
+    pub fn motion(&mut self, at: [f64; 2], viewport: Frame) -> bool {
+        if self.clicked() {
+            self.travel += (at[0] - self.last[0]).hypot(at[1] - self.last[1]);
+            self.last = at;
+        }
+        self.path.motion(super::clip_point(viewport, at))
+    }
+
+    pub fn clicked(&self) -> bool {
+        self.travel <= LASSO_CLICK_DISTANCE
+    }
 }
 
 pub(super) struct Polygon {
@@ -1568,6 +1590,8 @@ impl Edits {
         };
         if result.is_err() {
             self.queued.retain(|edit| !matches!(edit, QueuedEdit::Replay(_)));
+        } else if !matches!(pending.action, PendingAction::Ink(_)) {
+            self.stroke_notice = None;
         }
         let note = matches!(pending.action, PendingAction::Note(_));
         if matches!(pending.action, PendingAction::Code { go_to: true }) {
@@ -1815,6 +1839,18 @@ mod tests {
             assert!(!sweep.touches(Frame { x: 35., y: 35., w: 10., h: 10. }));
             assert!(sweep.touches_stroke(&[[0., 10.], [10., 0.]], Frame { x: 15., y: 15., w: 10., h: 10. }, 1.));
         }
+    }
+
+    #[test]
+    fn simplifying_a_long_lasso_path_does_not_turn_it_into_a_click() {
+        let start = [10., 10.];
+        let viewport = Frame { x: 0., y: 0., w: 100., h: 100. };
+        let mut lasso = Lasso::new(start, false);
+        for _ in 0..=2 * INK_POINTS {
+            lasso.motion([10.5, 10.], viewport);
+            lasso.motion(start, viewport);
+        }
+        assert!(!lasso.clicked());
     }
 
     fn scene(rev: u64, on_board: bool) -> Scene {
@@ -2132,6 +2168,41 @@ mod tests {
         assert_eq!(edits.finish(Ok(EditOutcome::Created("obj_stroke".into()))), Finished::Edit);
         assert_eq!(edits.stroke_notice, Some("Stroke not saved."));
         assert_eq!(edits.ink_previews().count(), 0);
+    }
+
+    #[test]
+    fn stroke_failure_expires_on_a_successful_move_or_undo() {
+        let board = scene(1, true);
+        let mut edits = Edits::default();
+        let refuse_stroke = |edits: &mut Edits| {
+            let stroke = Freehand::new([10., 20.]).stroke(Camera::default(), DrawingStyle::default());
+            edits.queue_ink(stroke);
+            edits.next_queued_edit(&board).unwrap();
+            edits.finish(Err(TransportError::Unsent));
+        };
+        let move_note = |edits: &mut Edits| {
+            let mut gesture = start(&board, None);
+            gesture.motion([120., 65.]);
+            edits.frame(board.epoch, gesture).unwrap()
+        };
+
+        refuse_stroke(&mut edits);
+        move_note(&mut edits);
+        edits.finish(Err(TransportError::Unsent));
+        assert_eq!(edits.stroke_notice, Some("Stroke not saved."));
+
+        let moved = move_note(&mut edits);
+        edits.finish(Ok(EditOutcome::Updated));
+        assert_eq!(edits.stroke_notice, None);
+        assert_eq!(edits.notice.as_deref(), Some("Moved."));
+
+        refuse_stroke(&mut edits);
+        edits.replay(board.epoch, Replay::Undo, Some(&board)).unwrap();
+        edits.finish(Ok(EditOutcome::Replayed {
+            step: Some(moved.step), pushed: true, retired: false, kept: false,
+        }));
+        assert_eq!(edits.stroke_notice, None);
+        assert_eq!(edits.notice.as_deref(), Some("Undone."));
     }
 
     #[cfg(target_os = "linux")]

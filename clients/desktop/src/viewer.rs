@@ -205,6 +205,7 @@ pub(crate) struct Viewer {
     space_down: bool,
     tool: Tool,
     drawing_style: DrawingStyle,
+    drawing_toolbar: Option<gpui::Entity<drawing_toolbar::Toolbar>>,
     drag: Option<Drag>,
     edits: Edits,
     zoom_scroll: f64,
@@ -480,6 +481,7 @@ fn open_with_config(
             space_down: false,
             tool: Tool::default(),
             drawing_style: DrawingStyle::default(),
+            drawing_toolbar: None,
             drag: None,
             edits: Edits::default(),
             zoom_scroll: 0.,
@@ -4011,7 +4013,10 @@ impl Viewer {
                 self.delete_selection();
             }
             "escape" if self.entered_group.is_some() && !repeats => self.entered_group = None,
-            "escape" if !repeats => self.selection.clear(),
+            "escape" if !repeats && self.selection.len() > 0 => {
+                self.selection.clear();
+                self.edits.stroke_notice = None;
+            }
             "h" if !repeats => self.set_drawer(!self.drawer),
             "q" => window.remove_window(),
             _ => return,
@@ -4087,6 +4092,7 @@ impl Viewer {
             object.kind != Kind::Group && object.drawable_frame().is_some()
                 && in_group_scope(members, &object.id)
         }).map(|object| object.id.as_str()));
+        self.edits.stroke_notice = None;
     }
 
     /// The object at `point` where the viewer draws it: moved by `preview`, a move commit's
@@ -4350,7 +4356,7 @@ impl Viewer {
         }
         let Some(object) = hit else {
             if browse && self.lasso_selection() {
-                return Some(Drag::Lasso(Lasso { path: Freehand::new(position), toggle: shift }));
+                return Some(Drag::Lasso(Lasso::new(position, shift)));
             }
             if browse {
                 return Some(Drag::Marquee(Pointer::new(position)));
@@ -4401,6 +4407,7 @@ impl Viewer {
             self.clear_walk();
         }
         if self.code_press(event, window, cx) {
+            self.edits.stroke_notice = None;
             self.acknowledge_selection(false, cx);
             return;
         }
@@ -4408,11 +4415,15 @@ impl Viewer {
         if self.tool != Tool::Move {
             if self.browser_press(event) {
                 self.terminals.blur();
+                self.edits.stroke_notice = None;
                 self.acknowledge_selection(false, cx);
                 cx.notify();
                 return;
             }
             if self.terminal_press(event, window, cx) {
+                if self.terminals.typing().is_some() {
+                    self.edits.stroke_notice = None;
+                }
                 cx.notify();
                 return;
             }
@@ -4428,6 +4439,9 @@ impl Viewer {
         if !pan {
             cx.notify();
             if self.tool == Tool::Select {
+                if self.drag.is_none() && self.scene.is_some() {
+                    self.edits.stroke_notice = None;
+                }
                 self.acknowledge_selection(false, cx);
             }
         }
@@ -4462,6 +4476,7 @@ impl Viewer {
                 if let Some(id) = gesture.clicked() {
                     if self.tool == Tool::Select {
                         self.selection.select(id);
+                        self.edits.stroke_notice = None;
                     }
                 } else if let Some(scene) = self.edit_scene() {
                     if gesture.changed(scene) {
@@ -4501,9 +4516,13 @@ impl Viewer {
                 }
             }
             Some(Drag::Lasso(mut lasso)) => {
-                let viewport = self.viewport(window);
-                lasso.path.motion(clip_point(viewport, at));
-                if let Some(area) = Polygon::new(lasso.path.points())
+                lasso.motion(at, self.viewport(window));
+                self.edits.stroke_notice = None;
+                if lasso.clicked() {
+                    if !lasso.toggle {
+                        self.selection.clear();
+                    }
+                } else if let Some(area) = Polygon::new(lasso.path.points())
                     && let Some(scene) = &self.scene
                 {
                     let camera = self.camera;
@@ -4526,18 +4545,18 @@ impl Viewer {
                         self.selection.clear();
                     }
                     self.acknowledge_selection(false, cx);
-                } else if !lasso.toggle && lasso.path.points().count() == 1 {
-                    self.selection.clear();
                 }
             }
             Some(Drag::Click(mut pointer, id)) => {
                 pointer.motion(at);
                 if pointer.clicked() && self.selection.contains(&id) {
                     self.selection.select(&id);
+                    self.edits.stroke_notice = None;
                 }
             }
             Some(Drag::Marquee(mut pointer)) => {
                 pointer.motion(at);
+                self.edits.stroke_notice = None;
                 if let Some(area) = pointer.bounds(self.viewport(window))
                     && let Some(scene) = &self.scene
                 {
@@ -4575,8 +4594,8 @@ impl Viewer {
             return;
         }
         let end = xy(event.position);
-        let freehand_end = matches!(self.drag, Some(Drag::Ink(_) | Drag::Lasso(_)))
-            .then(|| clip_point(self.viewport(window), end));
+        let freehand_viewport = matches!(self.drag, Some(Drag::Ink(_) | Drag::Lasso(_)))
+            .then(|| self.viewport(window));
         match &mut self.drag {
             Some(Drag::Pan(start)) if *start != end => {
                 self.camera.pan([end[0] - start[0], end[1] - start[1]]);
@@ -4597,8 +4616,13 @@ impl Viewer {
                     return;
                 }
             }
-            Some(Drag::Ink(path) | Drag::Lasso(Lasso { path, .. })) => {
-                if !path.motion(freehand_end.unwrap()) {
+            Some(Drag::Ink(path)) => {
+                if !path.motion(clip_point(freehand_viewport.unwrap(), end)) {
+                    return;
+                }
+            }
+            Some(Drag::Lasso(lasso)) => {
+                if !lasso.motion(end, freehand_viewport.unwrap()) {
                     return;
                 }
             }
@@ -4738,7 +4762,7 @@ impl Viewer {
         let chrome = self.chrome_text();
         let notice_width = chrome.px(560.).min((window.viewport_size().width - px(48.)).max(px(0.)));
         let message = |title: &'static str, detail: &str, failed| {
-            message(title, detail, failed, notice_width, chrome)
+            message(title, detail, failed, notice_width, chrome, drawing_toolbar::NOTICE_TOP)
         };
         let scene = div().relative().flex_1().overflow_hidden().bg(rgb(BOARD));
         let Some(board) = &self.scene else {
@@ -5013,9 +5037,6 @@ impl Viewer {
                     .bg(rgba((MUTED << 8) | 0x20)),
             );
         }
-        if board.objects.is_empty() {
-            scene = scene.child(message("Board is empty", "No objects to preview", false));
-        }
         if let Some(Drag::Draw(gesture)) = &self.drag
             && let Some(draft) = self.drawing_draft(gesture, board, viewport)
         {
@@ -5029,8 +5050,6 @@ impl Viewer {
             Some(Drag::Lasso(lasso)) => scene = scene.child(freehand_preview(lasso.path.points(), ACCENT, true)),
             _ => {}
         }
-        let chrome_space = Frame { h: (viewport.h - self.composer_dock_height()).max(0.), ..viewport };
-        scene = scene.children(self.drawing_toolbar(chrome_space, cx));
         let percent = zoom * 100.;
         let (limit, decimals) = if percent < 0.1 {
             ("<", 1)
@@ -5183,7 +5202,7 @@ impl Viewer {
 }
 
 /// A notice on the empty canvas: neutral, or red for a board that could not be read.
-fn message(title: &'static str, detail: &str, failed: bool, width: Pixels, chrome: ChromeTextSize) -> Div {
+fn message(title: &'static str, detail: &str, failed: bool, width: Pixels, chrome: ChromeTextSize, top: f64) -> Div {
     let (surface, edge, heading) = if failed {
         (ERROR_SURFACE, ERROR, ERROR)
     } else {
@@ -5191,7 +5210,7 @@ fn message(title: &'static str, detail: &str, failed: bool, width: Pixels, chrom
     };
     div()
         .absolute()
-        .top(px(24.))
+        .top(pixels(top))
         .left(px(24.))
         .max_w(width)
         .bg(rgb(surface))
@@ -5547,6 +5566,7 @@ impl Render for Viewer {
                     .bg(rgb(PANEL)).text_size(chrome.px(12.)).text_color(rgb(STALE)).child(label)
             }))
             .children(self.composer_visible().then(|| self.composer.render(footer_height, drawer_width, chrome, cx)))
+            .children(self.drawing_overlay(viewport, cx))
             .children(self.inspector.as_ref().map(|inspector| inspector.render(self.selection.len(), self.can_answer(), f32::from(window.viewport_size().width), chrome, cx)))
             .children(self.find.as_ref().zip(self.scene.as_ref()).map(|(find, scene)| find.render(scene, chrome, cx)))
             .children(self.switcher.as_ref().map(|switcher| switcher.render(self, cx)))
@@ -6133,6 +6153,77 @@ mod tests {
             }).unwrap();
             test(cx, handle);
             cx.spawn(async |cx| cx.update(|cx| cx.quit())).detach();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn lasso_empty_clicks_clear_selection_but_empty_slender_sweeps_do_not() {
+        use gpui::{Modifiers, MouseMoveEvent, point};
+
+        with_keyboard_board(json!([
+            {"id":"obj_kept", "type":"note", "rev":1, "z":0,
+             "frame":{"x":220, "y":100, "w":80, "h":80}, "props":{}},
+            {"id":"obj_crossed", "type":"note", "rev":1, "z":1,
+             "frame":{"x":120, "y":40, "w":80, "h":50}, "props":{}},
+        ]), |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                viewer.lasso_selection = Some(true);
+                let position = |[x, y]: [f64; 2]| point(pixels(x), pixels(y));
+                for (motions, end, shift, expected) in [
+                    (&[][..], [24., 64.], false, None),
+                    (&[[25., 64.], [25., 66.]][..], [24., 65.], false, None),
+                    (&[][..], [30., 64.], false, None),
+                    (&[][..], [30.0001, 64.], false, None),
+                    (&[][..], [30.02, 64.], false, Some("obj_kept")),
+                    (&[[25., 64.]][..], [25., 66.], true, Some("obj_kept")),
+                    (&[[28., 64.]][..], [24., 64.], false, Some("obj_kept")),
+                    (&[[24., 63.], [110., 63.]][..], [240., 63.], false, Some("obj_crossed")),
+                    (&[[24., 20.], [110., 20.]][..], [240., 20.], false, Some("obj_kept")),
+                ] {
+                    let start = if end[1] == 20. { [24., 20.] } else { [24., 64.] };
+                    viewer.selection.select("obj_kept");
+                    viewer.edits.stroke_notice = Some("Stroke not saved.");
+                    let modifiers = Modifiers { shift, ..Modifiers::default() };
+                    viewer.press_board(&MouseDownEvent {
+                        button: MouseButton::Left, position: position(start),
+                        modifiers, click_count: 1, first_mouse: false,
+                    }, start, window, cx);
+                    assert_eq!(viewer.edits.stroke_notice, Some("Stroke not saved."));
+                    for &at in motions {
+                        viewer.move_drag(&MouseMoveEvent {
+                            position: position(at), modifiers, pressed_button: Some(MouseButton::Left),
+                        }, window, cx);
+                    }
+                    viewer.release_drag(&MouseUpEvent {
+                        button: MouseButton::Left, position: position(end), modifiers, click_count: 1,
+                    }, window, cx);
+                    assert_eq!(viewer.selection.single(), expected, "{motions:?} -> {end:?}, shift={shift}");
+                    assert_eq!(viewer.edits.stroke_notice, None);
+                }
+            }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn switching_tabs_expires_an_old_stroke_error_without_hiding_a_new_drop() {
+        with_keyboard_board(json!([]), |cx, handle| {
+            handle.update(cx, |viewer, window, _| {
+                viewer.edits.stroke_notice = Some("Stroke not saved.");
+                viewer.park_board();
+                assert_eq!(viewer.edits.stroke_notice, None);
+
+                viewer.install(keyboard_scene("brd_second", Some("open_second"), json!([])), viewer.viewport(window));
+                for x in [10., 40.] {
+                    viewer.edits.queue_ink(Freehand::new([x, 25.]).stroke(viewer.camera, DrawingStyle::default()));
+                }
+                viewer.edits.next_queued_edit(viewer.scene.as_ref().unwrap()).unwrap();
+                viewer.park_board();
+                assert_eq!(viewer.edits.stroke_notice, Some("Queued strokes not saved."));
+                viewer.park_board();
+                assert_eq!(viewer.edits.stroke_notice, Some("Queued strokes not saved."));
+            }).unwrap();
         });
     }
 
