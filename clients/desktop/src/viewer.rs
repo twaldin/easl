@@ -1258,8 +1258,8 @@ fn overview_tile(frame: Frame) -> Canvas<()> {
             .map(|value| device_pixel(value.into(), scale));
         if right - left > 2. * line && bottom - top > 2. * line {
             let inner = Bounds::from_corners(
-                point(px((left + line) / scale), px((top + line) / scale)),
-                point(px((right - line) / scale), px((bottom - line) / scale)),
+                gpui::point(px((left + line) / scale), px((top + line) / scale)),
+                gpui::point(px((right - line) / scale), px((bottom - line) / scale)),
             );
             window.paint_quad(gpui::fill(inner, rgb(TILE)));
         }
