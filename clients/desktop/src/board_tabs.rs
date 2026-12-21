@@ -1,15 +1,15 @@
-use super::{Availability, Viewer, center, connect::{self, HostKey}, note_editor::NoteEditor, short_line};
+use super::{Availability, ChromeTextSize, Viewer, center, connect::{self, HostKey}, note_editor::NoteEditor, short_line};
 use super::attention::{self, Item, Landing};
 use crate::answering::{Answering, Draft, PasteTarget, Pasted};
 use crate::clipboard;
 use crate::palette::{ACCENT, HIGHLIGHT, INK, MUTED, RAISED};
 use easl_desktop::{Answers, AttentionLifecycle, BoardTarget, BoardUpdate, Camera, Follower, Frame, Host, Link, OpenBoard, Scene, TransportError, follow_board_attention};
 use gpui::{
-    Context, Div, Keystroke, MouseButton, MouseDownEvent, ScrollHandle, Task, Window, div,
+    Context, Div, Keystroke, MouseButton, MouseDownEvent, Pixels, ScrollHandle, Task, Window, div,
     prelude::*, px, rgb,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, fs, io::Read, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::Duration};
+use std::{cell::Cell, collections::HashMap, fs, io::Read, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::Duration};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct BoardKey {
@@ -317,6 +317,7 @@ pub(super) struct BoardTabs {
     tabs: Vec<Tab>,
     active: Option<usize>,
     scroll: ScrollHandle,
+    compact_layout: Cell<Option<(Pixels, ChromeTextSize)>>,
     parked: HashMap<BoardKey, Parked>,
     viewport: Option<Viewport>,
     read: Option<Task<()>>,
@@ -332,6 +333,7 @@ impl BoardTabs {
             tabs: Vec::new(),
             active: None,
             scroll: ScrollHandle::new(),
+            compact_layout: Cell::default(),
             parked: HashMap::new(),
             viewport: None,
             read: None,
@@ -505,14 +507,23 @@ fn tab_shortcut(key: &Keystroke) -> Option<usize> {
 }
 
 impl Viewer {
-    pub(super) fn tab_strip(&self, cx: &Context<Self>) -> Div {
+    pub(super) fn tab_strip(&self, compact: bool, width: Pixels, cx: &Context<Self>) -> Div {
         let chrome = self.chrome_text();
+        let layout = compact.then_some((width, chrome));
+        if self.board_tabs.compact_layout.replace(layout) != layout
+            && compact
+            && let Some(index) = self.board_tabs.active
+        {
+            self.board_tabs.scroll.scroll_to_item(index);
+        }
         div().flex().min_w_0().max_w(gpui::relative(0.64)).items_center().gap_1()
+            .when(compact, |strip| strip.flex_1().max_w_full())
             .child(div().id("board-tabs").flex().min_w_0().items_center().gap_1().overflow_x_scroll()
                 .track_scroll(&self.board_tabs.scroll)
                 .children(self.board_tabs.tabs.iter().enumerate().map(|(index, tab)| {
                     let active = self.board_tabs.active == Some(index);
                     div().flex_none().max_w(chrome.px(150.)).h(chrome.px(20.)).px_1().gap_1().rounded(px(4.))
+                        .when(compact, |tab| tab.max_w_full())
                         .flex().items_center().bg(rgb(if active { HIGHLIGHT } else { RAISED }))
                         .hover(|tab| tab.bg(rgb(HIGHLIGHT))).cursor_pointer().text_size(chrome.px(11.))
                         .text_color(rgb(if active { ACCENT } else { INK }))
@@ -902,9 +913,6 @@ impl Viewer {
     }
 
     pub(super) fn load_board_viewport(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.zoom_preference_loading {
-            return;
-        }
         let (Some(store), Some(viewport)) = (&self.board_tabs.store, &self.board_tabs.viewport) else { return };
         if !viewport.loading || self.board_tabs.read.is_some() {
             return;

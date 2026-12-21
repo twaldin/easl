@@ -30,7 +30,7 @@ INCREASE = "Increase Chrome Text Size"
 DECREASE = "Decrease Chrome Text Size"
 RESET = "Reset Chrome Text Size"
 DIAGONAL = "Allow Diagonal Board Scrolling"
-RESTART = "This stops the running process and starts a fresh shell."
+RESTART = "Stops the current session and starts a fresh one."
 LEVELS = (100, 115, 130, 150)
 GRID = [(270 * col, 224 * row, 256, 210) for row in range(3) for col in range(4)]
 SCREEN = (1280, 880)
@@ -446,10 +446,14 @@ class Pointer:
         self.entered = True
 
     def scroll(self, dx, dy):
+        return self.scroll_burst((dx, dy))[0]
+
+    def scroll_burst(self, *deltas):
         offset = self.log.stat().st_size
         millis = int(time.monotonic() * 1000) & 0xFFFFFFFF
-        self.send(self.message(6, 3, millis, 1, dx * 256), self.message(6, 5, 1),
-                  self.message(6, 3, millis, 0, dy * 256), self.message(6, 5, 1), self.message(6, 4))
+        self.send(*(message for dx, dy in deltas for message in (
+            self.message(6, 3, millis, 1, dx * 256), self.message(6, 5, 1),
+            self.message(6, 3, millis, 0, dy * 256), self.message(6, 5, 1), self.message(6, 4))))
         self.sync(self.callback)
         self.callback += 1
         deadline = time.monotonic() + 2
@@ -457,16 +461,21 @@ class Pointer:
             with self.log.open() as log:
                 log.seek(offset)
                 blocks = re.split(r"^EVENT type \d+ ", log.read(), flags=re.M)
+            samples = []
             for block in blocks:
                 if block.startswith("(RawMotion)"):
                     values = {int(axis): abs(float(raw)) for axis, raw in re.findall(
                         r"^\s*([23]): [^\n(]+\(([-\d.]+)\)", block, re.M)}
-                    if 2 in values and values[2] and 3 in values and values[3]:
-                        require(abs(values[2] / values[3] - dx / dy) < .08,
-                                f"wrong horizontal-to-vertical XI2 ratio: {values} for {dx}, {dy}")
-                        return dict(horizontal=values[2], vertical=values[3])
+                    if values.get(2) and values.get(3):
+                        samples.append(values)
+            if len(samples) >= len(deltas):
+                require(len(samples) == len(deltas), f"extra dual-axis XI2 events: {samples}")
+                for (dx, dy), values in zip(deltas, samples):
+                    require(abs(values[2] / values[3] - dx / dy) < .08,
+                            f"wrong horizontal-to-vertical XI2 ratio: {values} for {dx}, {dy}")
+                return [dict(horizontal=values[2], vertical=values[3]) for values in samples]
             time.sleep(.02)
-        raise AssertionError("no single XI2 RawMotion with both smooth-scroll valuators; see m10-xi2.log")
+        raise AssertionError(f"missing dual-axis XI2 RawMotion for {deltas}; see m10-xi2.log")
 
 
 def diagonal_display(box, stack, base):

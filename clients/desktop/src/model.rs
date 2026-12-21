@@ -228,6 +228,10 @@ impl BoardObject {
         self.archived
     }
 
+    pub fn is_ink(&self) -> bool {
+        self.ink
+    }
+
     pub fn drawable_frame(&self) -> Option<Frame> {
         if self.frame.w > 0.0 && self.frame.h > 0.0 {
             return Some(self.frame);
@@ -2348,6 +2352,20 @@ impl Stroke {
 
     pub fn points(&self) -> &[[f32; 2]] {
         &self.points
+    }
+
+    pub fn hits(&self, [x, y]: [f64; 2], radius: f64) -> bool {
+        let [[left, top], [right, bottom]] = self.bounds.map(|p| p.map(f64::from));
+        if x < left - radius || x > right + radius || y < top - radius || y > bottom + radius {
+            return false;
+        }
+        match &*self.points {
+            [] => false,
+            [[px, py]] => (x - f64::from(*px)).hypot(y - f64::from(*py)) <= radius,
+            points => points.windows(2).any(|segment| {
+                off(segment[0], [x as f32, y as f32], segment[1]) <= radius
+            }),
+        }
     }
 
     /// The corners of the box round its points, the least first: all at 0 for no points.

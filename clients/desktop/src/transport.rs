@@ -217,6 +217,7 @@ pub enum Drawing {
     Rect,
     Ellipse,
     Text(String),
+    Stroke(Vec<[f64; 2]>),
     Arrow {
         from: ArrowEndpoint,
         to: ArrowEndpoint,
@@ -945,6 +946,11 @@ fn edit_request(
             color: &'static str,
             text: &'a str,
         },
+        Stroke {
+            kind: &'static str,
+            color: &'static str,
+            points: &'a [[f64; 2]],
+        },
         Arrow {
             from: &'a ArrowEndpoint,
             to: &'a ArrowEndpoint,
@@ -1160,6 +1166,14 @@ fn edit_request(
                         kind: "text",
                         color,
                         text,
+                    },
+                ),
+                Drawing::Stroke(points) => (
+                    "shape",
+                    DrawingProps::Stroke {
+                        kind: "ink",
+                        color,
+                        points,
                     },
                 ),
                 Drawing::Arrow { from, to } => (

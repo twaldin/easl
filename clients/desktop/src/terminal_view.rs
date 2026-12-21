@@ -1062,12 +1062,8 @@ impl Viewer {
         }
         let Some(epoch) = self.edit_scene().map(|scene| scene.epoch) else { return };
         let Some(link) = self.live.as_ref().map(|live| live.link().clone()) else { return };
+        let link_id = self.link;
         self.terminals.blur();
-        if self.terminals.mention_paste.as_ref().is_some_and(|paste| paste.id == id) {
-            self.terminals.refuse_mention_paste(MENTION_PASTE_NOT_READY);
-        }
-        let ticket = self.terminals.stamp();
-        self.terminals.restarting.insert(id.clone(), ticket);
         let (respond, answer) = smol::channel::bounded(1);
         self.restart_confirmation = Some(RestartConfirmation {
             response: respond, focused: RestartButton::Cancel,
@@ -1075,19 +1071,24 @@ impl Viewer {
         self.keyboard.focus(window, cx);
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let confirmed = answer.recv().await.is_ok();
-            let Ok(current) = this.update(cx, |viewer, cx| {
-                if viewer.terminals.restarting.get(&id) != Some(&ticket) {
-                    return false;
+            if answer.recv().await.is_err() {
+                return;
+            }
+            let Ok(Some(ticket)) = this.update(cx, |viewer, cx| {
+                if viewer.link != link_id || viewer.terminals.restarting.contains_key(&id)
+                    || !viewer.edit_scene().is_some_and(|scene| scene.epoch == epoch && scene.terminal(&id).is_some())
+                {
+                    return None;
                 }
-                if confirmed && viewer.edit_scene().is_some_and(|scene| scene.epoch == epoch && scene.object(&id).is_some()) {
-                    return true;
+                let terms = &mut viewer.terminals;
+                if terms.mention_paste.as_ref().is_some_and(|paste| paste.id == id) {
+                    terms.refuse_mention_paste(MENTION_PASTE_NOT_READY);
                 }
-                viewer.terminals.restarting.remove(&id);
+                let ticket = terms.stamp();
+                terms.restarting.insert(id.clone(), ticket);
                 cx.notify();
-                false
+                Some(ticket)
             }) else { return };
-            if !current { return; }
             let (prompt, worker) = easl_desktop::spawn_prompt(link);
             cx.background_executor().spawn(worker).detach();
             let result = prompt.call(
@@ -1211,7 +1212,6 @@ impl Viewer {
         } else {
             let mut axis = None;
             let axis = self.terminals.scroll.as_mut()
-                .filter(|gesture| gesture.wheel_tick.is_none() || gesture.device.1)
                 .map_or(&mut axis, |gesture| &mut gesture.board_axis);
             BoardAxis::constrain(axis, delta)
         };
@@ -1897,6 +1897,34 @@ pub(super) mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn opening_restart_blocks_attention_without_restarting_the_terminal() {
+        use super::super::tests::with_keyboard_board;
+        use easl_desktop::Follower;
+        use serde_json::json;
+
+        with_keyboard_board(json!([
+            {"id": "obj_term", "type": "terminal", "rev": 1, "z": 0,
+             "frame": {"x": 0, "y": 0, "w": 320, "h": 180}, "props": {}},
+        ]), |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                viewer.live = Some(Follower::new(Link::Socket("/fixture/restart.sock".into())));
+                let (_input, stopped) = record_terminal(viewer, "obj_term");
+                assert!(viewer.can_land_attention());
+
+                viewer.restart_terminal("obj_term".into(), window, cx);
+                assert!(viewer.restart_confirmation.is_some());
+                assert!(!viewer.can_land_attention());
+                assert!(!viewer.terminals.card("obj_term").unwrap().restarting);
+
+                viewer.finish_restart_confirmation(RestartButton::Cancel);
+                assert!(viewer.can_land_attention());
+                assert!(!stopped.is_closed());
+            }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn walkthrough_selects_a_restarting_terminal_and_rebound_steps_cross_its_replacement() {
         use super::super::{shortcuts_config::Action, tests::{press_viewer_key, with_keyboard_board}};
         use gpui::Keystroke;
@@ -2318,6 +2346,34 @@ pub(super) mod tests {
         assert!(matches!(gesture.as_ref().unwrap().route, Some(ScrollRoute::Terminal { ref id, .. }) if id == "obj_original"));
         assert!(ScrollGesture::observe(&mut gesture, device, None, outside + SCROLL_GAP, &browsers));
         assert!(gesture.unwrap().route.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn phaseless_board_scroll_keeps_the_first_axis_until_the_250ms_gap() {
+        use super::super::tests::with_keyboard_board;
+
+        with_keyboard_board(serde_json::json!([]), |cx, handle| {
+            handle.update(cx, |viewer, _, cx| {
+                viewer.diagonal_scroll = Some(false);
+                for pixels in [false, true] {
+                    viewer.terminals.scroll = None;
+                    viewer.camera.offset = [0., 0.];
+                    let device = (ScrollSource::Pointer, pixels);
+                    let start = Instant::now();
+                    for (ms, delta, offset) in [
+                        (0, [20., 7.], [20., 0.]),
+                        (249, [7., 20.], [27., 0.]),
+                        (499, [7., 20.], [27., 20.]),
+                    ] {
+                        ScrollGesture::observe(&mut viewer.terminals.scroll, device, None,
+                            start + Duration::from_millis(ms), &viewer.browsers);
+                        viewer.pan_board_scroll(delta, cx);
+                        assert_eq!(viewer.camera.offset, offset);
+                    }
+                }
+            }).unwrap();
+        });
     }
 
     #[test]

@@ -2473,7 +2473,7 @@ def canvas_outline(image, width, height):
 
 
 def view_menu_rows(window, image):
-    left = min(144, max(12, window.width - 287))
+    left = min(144, window.width - min(384, window.width - 24) - 12)
     bottom = window.canvas_height - 5
     top = bottom - 4
     require(match(image.getpixel((left + 3, top)), "panel"), "the View menu is closed")

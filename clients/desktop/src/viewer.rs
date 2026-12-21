@@ -78,8 +78,8 @@ mod terminal_view;
 use board_view::{BoardView, Bounds as PaintBounds, Paint, paint_order};
 use browser_tiles::Browsers;
 use canvas_edit::{
-    Draft as DrawingDraft, Drag, DrawGesture, Edits, Finished, Gesture, GroupCommand, Handle, Pointer,
-    Replay, Selection, ShapeTool, Tool, movable, resizable,
+    Draft as DrawingDraft, Drag, DrawGesture, Edits, Finished, Freehand, Gesture, GroupCommand,
+    Handle, Lasso, Pointer, Polygon, Replay, Selection, ShapeTool, Tool, movable, resizable,
 };
 use changes_tiles::ChangesTiles;
 use code_tiles::{CodeInput, CodeTiles, Layout as CodeLayout};
@@ -206,8 +206,9 @@ pub(crate) struct Viewer {
     zoom_clamp: Option<(Instant, f64)>,
     chrome_text: Option<ChromeTextSize>,
     diagonal_scroll: Option<bool>,
+    lasso_selection: Option<bool>,
     zoom_preference_changed: bool,
-    zoom_preference_loading: bool,
+    preferences_pending: Option<smol::channel::Receiver<()>>,
     preference_write: Option<smol::Task<()>>,
     ink: InkTiles<Arc<RenderImage>>,
     /// How many scenes the viewer has shown: the ink's tiles are each scene's own.
@@ -227,6 +228,7 @@ pub(crate) struct Viewer {
 const ZOOM_PREFERENCE: &str = "allow-zoom-past-100";
 const CHROME_TEXT_PREFERENCE: &str = "chrome-text-size";
 const DIAGONAL_PREFERENCE: &str = "allow-diagonal-board-scrolling";
+const LASSO_PREFERENCE: &str = "lasso-selection";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct ChromeTextSize(usize);
@@ -477,8 +479,9 @@ fn open_with_config(
             zoom_clamp: None,
             chrome_text: None,
             diagonal_scroll: None,
+            lasso_selection: None,
             zoom_preference_changed: false,
-            zoom_preference_loading: config_dir.is_some(),
+            preferences_pending: None,
             preference_write: None,
             config_dir,
             ink: InkTiles::default(),
@@ -493,27 +496,31 @@ fn open_with_config(
         };
         viewer.refresh_shortcut_menu(cx);
         if let Some(dir) = viewer.config_dir.clone() {
+            let (ready, pending) = smol::channel::bounded(1);
+            viewer.preferences_pending = Some(pending);
             cx.spawn_in(window, async move |this, cx| {
-                let (expanded, chrome, diagonal) = smol::unblock(move || {
+                let (expanded, chrome, diagonal, lasso) = smol::unblock(move || {
                     let read = |name| connect::read_preference(&dir, name);
                     (read(ZOOM_PREFERENCE) == Some(1),
                         read(CHROME_TEXT_PREFERENCE).and_then(ChromeTextSize::from_percent).unwrap_or_default(),
-                        read(DIAGONAL_PREFERENCE) == Some(1))
+                        read(DIAGONAL_PREFERENCE) == Some(1),
+                        read(LASSO_PREFERENCE) == Some(1))
                 }).await;
-                let _ = this.update_in(cx, |viewer, window, cx| {
-                    viewer.zoom_preference_loading = false;
+                let _ = this.update_in(cx, |viewer, _, cx| {
+                    viewer.preferences_pending = None;
                     viewer.chrome_text.get_or_insert(chrome);
                     viewer.diagonal_scroll.get_or_insert(diagonal);
+                    viewer.lasso_selection.get_or_insert(lasso);
                     if expanded && !viewer.zoom_preference_changed {
                         viewer.set_expanded_zoom(true, [0., 0.], cx);
-                    } else if diagonal {
+                    } else if diagonal || lasso {
                         viewer.refresh_shortcut_menu(cx);
                     }
-                    if expanded || chrome != ChromeTextSize::default() || diagonal {
+                    if expanded || chrome != ChromeTextSize::default() || diagonal || lasso {
                         cx.notify();
                     }
-                    viewer.load_board_viewport(window, cx);
                 });
+                drop(ready);
             }).detach();
         }
         #[cfg(unix)]
@@ -535,7 +542,7 @@ fn open_with_config(
             }
             Source::Reply(path) => {
                 let id = launch.board.expect("--reply requires --board");
-                viewer.updates = Some(Viewer::load_capture(path, id, window, cx));
+                viewer.updates = Some(viewer.load_capture(path, id, window, cx));
             }
             source @ (Source::Auto | Source::Connect) => {
                 viewer.availability = Availability::Unlinked;
@@ -631,6 +638,23 @@ fn marquee_hits(area: Frame, object: &BoardObject, frame: Frame, camera: Camera)
     area.intersects(frame)
         || chip_bounds(object, camera.zoom())
             .is_some_and(|chip| area.intersects(camera.screen_frame(chip)))
+}
+
+fn lasso_hits(area: &Polygon, object: &BoardObject, frame: Frame, camera: Camera) -> bool {
+    let zoom = camera.zoom();
+    if let Some(shape) = object.shape().filter(|_| object.is_ink()) {
+        return area.touches_stroke(shape.ink.points(), frame, zoom);
+    }
+    if object.kind == Kind::Group {
+        return area.touches(Frame { h: frame.h.min(GROUP_HEADER * zoom), ..frame })
+            || area.encloses(frame);
+    }
+    area.touches(frame)
+        || chip_bounds(object, zoom).is_some_and(|chip| area.touches(camera.screen_frame(chip)))
+}
+
+fn clip_point(frame: Frame, [x, y]: [f64; 2]) -> [f64; 2] {
+    [x.clamp(frame.x, frame.x + frame.w), y.clamp(frame.y, frame.y + frame.h)]
 }
 
 fn in_group_scope(members: Option<&[String]>, id: &str) -> bool {
@@ -834,7 +858,7 @@ fn restart_sheet(chrome: ChromeTextSize, focused: RestartButton, cx: &Context<Vi
             .text_size(chrome.px(14.))
             .child(div().font_weight(gpui::FontWeight::MEDIUM).child("Restart terminal?"))
             .child(div().min_w_0().text_color(rgb(MUTED))
-                .child("This stops the running process and starts a fresh shell."))
+                .child("Stops the current session and starts a fresh one."))
             .child(div().flex().justify_end().gap_2().children(
                 [("Cancel", RestartButton::Cancel), ("Restart", RestartButton::Restart)]
                     .into_iter().map(|(label, button)| {
@@ -894,10 +918,6 @@ fn modal(panel: Div, top: f32, cx: &Context<Viewer>, dismiss: fn(&mut Viewer)) -
 }
 
 /// A dialog's first line: its `title`, and how to dismiss it.
-fn heading(title: impl IntoElement, hint: &'static str) -> Div {
-    chrome_heading(title, hint, ChromeTextSize::default())
-}
-
 fn chrome_heading(title: impl IntoElement, hint: &'static str, chrome: ChromeTextSize) -> Div {
     div()
         .flex()
@@ -1783,9 +1803,34 @@ fn drawing_preview(draft: DrawingDraft<'_>, camera: Camera) -> Div {
     }
 }
 
+fn freehand_preview(points: impl Iterator<Item = [f64; 2]>, lasso: bool) -> Canvas<()> {
+    let mut points = points.map(|[x, y]| [x as f32, y as f32]).peekable();
+    let first = points.next().unwrap();
+    let origin = gpui::point(px(0.), px(0.));
+    let path = if points.peek().is_none() && !lasso {
+        ink_dot(point_in(origin, first))
+    } else {
+        let mut path = polyline(origin, std::iter::once(first).chain(points), if lasso { 1. } else { ARROW_STROKE });
+        if lasso {
+            path.close();
+        }
+        path.build().ok()
+    };
+    gpui::canvas(|_, _, _| {}, move |_, (), window, _| {
+        if let Some(path) = path {
+            window.paint_path(path, rgb(if lasso { ACCENT } else { OUTLINE }));
+        }
+    }).absolute().size_full()
+}
+
+fn ink_dot(at: gpui::Point<Pixels>) -> Option<gpui::Path> {
+    let r = px(ARROW_STROKE);
+    ellipse(PathBuilder::fill(), gpui::point(at.x - r, at.y - r), [ARROW_STROKE * 2.; 2], 0.).build().ok()
+}
+
 /// A shape or arrow on its frame. Selection adds the same 2 px accent ring as on a tile.
 /// Ink strokes are drawn with the rest of their layer in `ink`.
-fn drawn(object: &BoardObject, frame: Frame, zoom: f64, selected: bool, live_path: Option<&[[f64; 2]]>) -> Div {
+fn drawn(object: &BoardObject, frame: Frame, zoom: f64, selected: bool, live_path: Option<&[[f64; 2]]>, moving: bool) -> Div {
     let mut bounds = drawing_bounds(frame);
     let outline = div()
         .absolute()
@@ -1830,6 +1875,23 @@ fn drawn(object: &BoardObject, frame: Frame, zoom: f64, selected: bool, live_pat
             }
             ShapeKind::Text => {
                 bounds = bounds.children(text_block(&shape.text, shape.text_size, frame, zoom));
+            }
+            ShapeKind::Ink if moving => {
+                let points = shape.ink.drawn(zoom);
+                bounds = bounds.child(artwork(frame, ARROW_REACH, move |origin, window| {
+                    let scale = |[x, y]: [f32; 2]| [x * zoom as f32, y * zoom as f32];
+                    let path = match mark {
+                        Some(ink::InkMark::Dot(point)) => ink_dot(point_in(origin, scale(point))),
+                        Some(ink::InkMark::Line) => {
+                            let width = if zoom < 0.5 { 1. } else { ARROW_STROKE };
+                            polyline(origin, points.iter().copied().map(scale), width).build().ok()
+                        }
+                        None => None,
+                    };
+                    if let Some(path) = path {
+                        window.paint_path(path, rgb(OUTLINE));
+                    }
+                }));
             }
             ShapeKind::Ink => {}
         }
@@ -1969,13 +2031,14 @@ impl Viewer {
             return None;
         }
         let scene = self.scene.as_ref()?;
+        let chrome = self.chrome_text();
         let field = can_answer.then(|| self.note_field(ask, draft, cx));
         let panel = draft.map(|draft| self.draft_panel(ask, draft, cx));
         let choosing = self.answering.composing(&ask.id) && !self.answering.typing(&ask.id);
         let note = |text: String| {
             div()
                 .truncate()
-                .text_size(px(11.))
+                .text_size(chrome.px(11.))
                 .text_color(rgb(MUTED))
                 .child(text)
         };
@@ -2009,12 +2072,12 @@ impl Viewer {
                                     .child((index + 1).to_string()),
                             )
                         })
-                        .child(div().truncate().child(short_line(&option.label)))
+                        .child(div().min_w_0().truncate().child(short_line(&option.label)))
                         .when(option.recommended, |line| {
                             line.child(
                                 div()
                                     .flex_none()
-                                    .text_size(px(11.))
+                                    .text_size(chrome.px(11.))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(rgb(ACCENT))
                                     .child("Recommended"),
@@ -2040,7 +2103,7 @@ impl Viewer {
                 .rounded(px(4.))
                 .px_2()
                 .bg(rgb(RAISED))
-                .text_size(px(11.))
+                .text_size(chrome.px(11.))
                 .text_color(rgb(if target.is_some() { ACCENT } else { MUTED }))
                 .when(target.is_some(), |chip| chip.cursor_pointer())
                 .when(target.is_none(), |chip| {
@@ -2074,7 +2137,7 @@ impl Viewer {
                 .flex()
                 .flex_col()
                 .gap_1()
-                .text_size(px(12.))
+                .text_size(chrome.px(12.))
                 .children(options)
                 .children(field)
                 .children(panel)
@@ -2109,7 +2172,7 @@ impl Viewer {
             .px_2()
             .py_1()
             // A box to write in once it is written in, a line until then.
-            .when(typing || note.len() != 0, |field| field.min_h(px(44.)))
+            .when(typing || note.len() != 0, |field| field.min_h(self.chrome_text().px(44.)))
             .rounded(px(6.))
             .border_1()
             .border_color(rgb(if typing { FOCUS_RING } else { HAIRLINE }))
@@ -2139,17 +2202,19 @@ impl Viewer {
     /// double click lands where the first did.
     fn draft_panel(&self, ask: &Ask, draft: &Draft, cx: &Context<Self>) -> Div {
         let busy = draft.busy();
+        let chrome = self.chrome_text();
         let review = self.answering.review(ask);
         // Clipped like the drawer's other lines, so that a glyph's edge never leaves the row's padding.
         let line = |text: String, color: u32| {
             div()
                 .overflow_hidden()
-                .text_size(px(11.))
+                .text_size(chrome.px(11.))
                 .text_color(rgb(color))
                 .child(text)
         };
         let button = |label: &'static str, enabled: bool| {
             div()
+                .flex_none()
                 .px_2()
                 .py_1()
                 .rounded(px(6.))
@@ -2181,6 +2246,7 @@ impl Viewer {
             .children((!matches!(draft.phase, Phase::Sent)).then(|| {
                 div()
                     .flex()
+                    .flex_wrap()
                     .gap_2()
                     .child(
                         button(
@@ -2194,7 +2260,7 @@ impl Viewer {
                         // As wide for either label, so that Cancel stays where it is.
                         .flex()
                         .justify_center()
-                        .min_w(px(100.))
+                        .min_w(chrome.px(100.))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |viewer, event: &gpui::MouseDownEvent, window, cx| {
@@ -2227,11 +2293,13 @@ impl Viewer {
     }
 
     fn load_capture(
+        &self,
         path: PathBuf,
         board: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<()> {
+        let preferences = self.preferences_pending.clone();
         let load = cx.background_executor().spawn(async move {
             read_reply(&path, &board)
                 .map(Scene::from_snapshot)
@@ -2239,6 +2307,9 @@ impl Viewer {
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = load.await;
+            if let Some(preferences) = preferences {
+                let _ = preferences.recv().await;
+            }
             let _ = this.update_in(cx, |viewer, window, cx| {
                 viewer.availability = match result {
                     Ok(scene) => {
@@ -2299,7 +2370,12 @@ impl Viewer {
     fn receive_board_updates(
         &mut self, receive: smol::channel::Receiver<BoardUpdate>, window: &mut Window, cx: &mut Context<Self>,
     ) {
+        let preferences = self.preferences_pending.clone();
         self.updates = Some(cx.spawn_in(window, async move |this, cx| {
+            // The connection can open in parallel, but the first fit needs the saved footer height.
+            if let Some(preferences) = preferences {
+                let _ = preferences.recv().await;
+            }
             while let Ok(update) = receive.recv().await {
                 if this
                     .update_in(cx, |viewer, window, cx| {
@@ -2515,13 +2591,22 @@ impl Viewer {
         self.canvas_for(window, self.drawer)
     }
 
-    fn footer_height(&self) -> f64 {
-        if self.hide_board_chrome { 0. } else { FOOTER * f64::from(self.chrome_text().percent()) / 100. }
+    fn compact_footer(&self, width: Pixels) -> bool {
+        let chrome = self.chrome_text();
+        chrome != ChromeTextSize::default() && width <= chrome.px(360.)
+    }
+
+    fn footer_height(&self, width: Pixels) -> f64 {
+        if self.hide_board_chrome {
+            return 0.;
+        }
+        let base = if self.live.is_some() && self.compact_footer(width) { FOOTER + 20. } else { FOOTER };
+        base * f64::from(self.chrome_text().percent()) / 100.
     }
 
     fn canvas_for(&self, window: &Window, drawer: bool) -> Frame {
         let size = window.viewport_size();
-        canvas(size.width.into(), size.height.into(), drawer, self.footer_height())
+        canvas(size.width.into(), size.height.into(), drawer, self.footer_height(size.width))
     }
 
     fn composer_dock_height(&self) -> f64 {
@@ -3295,7 +3380,7 @@ impl Viewer {
         }
         if let Some(action @ (Action::HideBoardChrome | Action::IncreaseChromeTextSize
             | Action::DecreaseChromeTextSize | Action::ResetChromeTextSize
-            | Action::AllowDiagonalBoardScrolling)) = action
+            | Action::AllowDiagonalBoardScrolling | Action::LassoSelection)) = action
             && self.keyboard.is_focused(window)
             && matches!(typed_key(event), std::borrow::Cow::Borrowed(_))
             && !self.tile_editing_shortcut(key, window)
@@ -4028,11 +4113,18 @@ impl Viewer {
                     return None;
                 }
                 scene.objects.iter().rev().find(|object| {
-                    if object.kind != Kind::Shape || !movable(object) {
+                    if object.kind != Kind::Shape || !in_group_scope(members, &object.id) {
                         return false;
                     }
                     let frame = camera.screen_frame(shown(object, object.frame));
-                    if !frame.contains(point) || !in_group_scope(members, &object.id) {
+                    if let Some(shape) = object.shape().filter(|_| object.is_ink()) {
+                        if hit == CanvasHit::Bind {
+                            return false;
+                        }
+                        let local = [(point[0] - frame.x) / camera.zoom(), (point[1] - frame.y) / camera.zoom()];
+                        return shape.ink.hits(local, 5. / camera.zoom());
+                    }
+                    if !frame.contains(point) {
                         return false;
                     }
                     if !matches!(hit, CanvasHit::Select { .. })
@@ -4198,6 +4290,10 @@ impl Viewer {
                 let object = Self::object_at(scene?, self.camera, CanvasHit::Bind, None, position, members);
                 return Some(Drag::Draw(DrawGesture::arrow(position, object)));
             }
+            Tool::Draw => {
+                scene?;
+                return Some(Drag::Ink(Freehand::new(position)));
+            }
         }
         if !shift
             && let Some(scene) = scene
@@ -4225,13 +4321,16 @@ impl Viewer {
             position,
             members,
         );
-        if shift {
+        if shift && (hit.is_some() || !self.lasso_selection()) {
             if let Some(object) = hit {
                 self.selection.toggle(&object.id);
             }
             return None;
         }
         let Some(object) = hit else {
+            if browse && self.lasso_selection() {
+                return Some(Drag::Lasso(Lasso { path: Freehand::new(position), toggle: shift }));
+            }
             if browse {
                 return Some(Drag::Marquee(Pointer::new(position)));
             }
@@ -4371,6 +4470,41 @@ impl Viewer {
                     }
                 }
             }
+            Some(Drag::Ink(mut path)) => {
+                if !self.edits.busy() && let Some(scene) = self.edit_scene() {
+                    path.motion(clip_point(self.viewport(window), at));
+                    let edit = self.edits.author(scene.epoch, path.stroke(self.camera));
+                    self.send_edit(edit);
+                }
+            }
+            Some(Drag::Lasso(mut lasso)) => {
+                let viewport = self.viewport(window);
+                lasso.path.motion(clip_point(viewport, at));
+                if let Some(area) = Polygon::new(lasso.path.points().map(|p| clip_point(viewport, p)))
+                    && let Some(scene) = &self.scene
+                {
+                    let camera = self.camera;
+                    let preview = self.edits.preview();
+                    let members = self.active_group(scene).map(BoardObject::members);
+                    let hits = scene.objects.iter().filter_map(|object| {
+                        let frame = object.drawable_frame()?;
+                        let frame = preview.map_or(frame, |gesture| gesture.shown(object, frame));
+                        (in_group_scope(members, &object.id)
+                            && lasso_hits(&area, object, camera.screen_frame(frame), camera))
+                            .then_some(object.id.as_str())
+                    });
+                    if lasso.toggle {
+                        for id in hits {
+                            self.selection.toggle(id);
+                        }
+                    } else {
+                        self.selection.replace(hits);
+                    }
+                    self.acknowledge_selection(false, cx);
+                } else if !lasso.toggle {
+                    self.selection.clear();
+                }
+            }
             Some(Drag::Click(mut pointer, id)) => {
                 pointer.motion(at);
                 if pointer.clicked() && self.selection.contains(&id) {
@@ -4416,6 +4550,8 @@ impl Viewer {
             return;
         }
         let end = xy(event.position);
+        let freehand_end = matches!(self.drag, Some(Drag::Ink(_) | Drag::Lasso(_)))
+            .then(|| clip_point(self.viewport(window), end));
         match &mut self.drag {
             Some(Drag::Pan(start)) if *start != end => {
                 self.camera.pan([end[0] - start[0], end[1] - start[1]]);
@@ -4433,6 +4569,11 @@ impl Viewer {
             }
             Some(Drag::Marquee(pointer)) => {
                 if !pointer.motion(end) {
+                    return;
+                }
+            }
+            Some(Drag::Ink(path) | Drag::Lasso(Lasso { path, .. })) => {
+                if !path.motion(freehand_end.unwrap()) {
                     return;
                 }
             }
@@ -4490,6 +4631,20 @@ impl Viewer {
         let enabled = !self.diagonal_scrolling();
         self.diagonal_scroll = Some(enabled);
         self.save_preference(DIAGONAL_PREFERENCE, u16::from(enabled));
+        self.refresh_shortcut_menu(cx);
+    }
+
+    fn lasso_selection(&self) -> bool {
+        self.lasso_selection.unwrap_or(false)
+    }
+
+    fn toggle_lasso_selection(&mut self, cx: &App) {
+        let enabled = !self.lasso_selection();
+        self.lasso_selection = Some(enabled);
+        if matches!(self.drag, Some(Drag::Lasso(_) | Drag::Marquee(_))) {
+            Drag::cancel_canvas(&mut self.drag);
+        }
+        self.save_preference(LASSO_PREFERENCE, u16::from(enabled));
         self.refresh_shortcut_menu(cx);
     }
 
@@ -4556,6 +4711,10 @@ impl Viewer {
     /// The board, with the layers of `ink` among its objects, and the footer's status.
     fn draw_board(&mut self, viewport: Frame, label: &str, ink: InkLayers, window: &mut Window, cx: &mut Context<Self>) -> (Div, String) {
         let chrome = self.chrome_text();
+        let notice_width = chrome.px(560.).min((window.viewport_size().width - px(48.)).max(px(0.)));
+        let message = |title: &'static str, detail: &str, failed| {
+            message(title, detail, failed, notice_width, chrome)
+        };
         let scene = div().relative().flex_1().overflow_hidden().bg(rgb(BOARD));
         let Some(board) = &self.scene else {
             self.board_view.take();
@@ -4756,7 +4915,8 @@ impl Viewer {
                     .truncate().child(*message));
             }
             let tile = if drawing(&object.kind) {
-                drawn(object, frame, zoom, is_selected, live_path.as_deref())
+                let moving = object.is_ink() && preview.is_some_and(|drag| drag.moves(&object.id));
+                drawn(object, frame, zoom, is_selected, live_path.as_deref(), moving)
             } else {
                 card(object, frame, zoom, is_selected, browser_typing && is_selected, &card_text, CardContent {
                     terminal, image: art, preview: content,
@@ -4836,6 +4996,11 @@ impl Viewer {
         {
             scene = scene.child(drawing_preview(draft, self.camera));
         }
+        match &self.drag {
+            Some(Drag::Ink(path)) => scene = scene.child(freehand_preview(path.ink_points(), false)),
+            Some(Drag::Lasso(lasso)) => scene = scene.child(freehand_preview(lasso.path.points(), true)),
+            _ => {}
+        }
         let percent = zoom * 100.;
         let (limit, decimals) = if percent < 0.1 {
             ("<", 1)
@@ -4874,6 +5039,7 @@ impl Viewer {
 
     fn needs_you(&self, width: f64, cx: &mut Context<Self>) -> impl IntoElement {
         let asks = self.open_asks();
+        let chrome = self.chrome_text();
         let rows = asks.iter().map(|ask| {
             let id = ask.id.clone();
             let focused = self.drawer_cursor.as_ref() == Some(&ask.id);
@@ -4894,23 +5060,24 @@ impl Viewer {
                 .child(
                     div()
                         .truncate()
-                        .text_size(px(13.))
+                        .text_size(chrome.px(13.))
                         .child(short_line(&ask.question)),
                 )
                 .child(
                     div()
                         .flex()
                         .gap_2()
-                        .text_size(px(11.))
+                        .text_size(chrome.px(11.))
                         .text_color(rgb(MUTED))
                         .children(
                             ask.asker
                                 .as_deref()
-                                .map(|asker| div().truncate().child(short_line(asker))),
+                                .map(|asker| div().min_w_0().truncate().child(short_line(asker))),
                         )
                         .children(ask.model.as_deref().map(|model| {
                             div()
-                                .flex_none()
+                                .min_w_0()
+                                .truncate()
                                 .px_1()
                                 .rounded(px(4.))
                                 .bg(rgb(RAISED))
@@ -4956,13 +5123,14 @@ impl Viewer {
             .bg(rgb(PANEL))
             .child(
                 div()
+                    .text_size(chrome.px(16.))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .child(format!("Needs you ({})", asks.len())),
             )
             .when(asks.is_empty(), |panel| {
                 panel.child(
                     div()
-                        .text_size(px(13.))
+                        .text_size(chrome.px(13.))
                         .text_color(rgb(MUTED))
                         .child("Nothing needs you"),
                 )
@@ -4982,7 +5150,7 @@ impl Viewer {
 }
 
 /// A notice on the empty canvas: neutral, or red for a board that could not be read.
-fn message(title: &'static str, detail: &str, failed: bool) -> Div {
+fn message(title: &'static str, detail: &str, failed: bool, width: Pixels, chrome: ChromeTextSize) -> Div {
     let (surface, edge, heading) = if failed {
         (ERROR_SURFACE, ERROR, ERROR)
     } else {
@@ -4992,7 +5160,7 @@ fn message(title: &'static str, detail: &str, failed: bool) -> Div {
         .absolute()
         .top(px(24.))
         .left(px(24.))
-        .max_w(px(560.))
+        .max_w(width)
         .bg(rgb(surface))
         .border_1()
         .border_color(rgb(edge))
@@ -5003,13 +5171,14 @@ fn message(title: &'static str, detail: &str, failed: bool) -> Div {
         .gap_1()
         .child(
             div()
+                .text_size(chrome.px(16.))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(rgb(heading))
                 .child(title),
         )
         .child(
             div()
-                .text_size(px(13.))
+                .text_size(chrome.px(13.))
                 .text_color(rgb(MUTED))
                 .child(detail.to_owned()),
         )
@@ -5050,6 +5219,11 @@ impl Render for Viewer {
         self.sync_browser_streams(window, cx);
         let ink = match &self.scene {
             Some(scene) => {
+                let preview = match &self.drag {
+                    Some(Drag::Object(gesture)) => gesture.preview(),
+                    _ => self.edits.preview(),
+                };
+                self.ink.exclude(preview.into_iter().flat_map(Gesture::moving_ink));
                 let shown = self.ink.show(
                     ink::InkScene {
                         objects: &scene.objects,
@@ -5079,8 +5253,10 @@ impl Render for Viewer {
         };
         let (mut board, status) = self.draw_board(viewport, label, ink, window, cx);
         self.refresh_snapshots(window, cx);
+        let window_width = window.viewport_size().width;
+        let footer_height = self.footer_height(window_width);
         let drawer_width = if self.drawer {
-            let width = drawer_width(window.viewport_size().width.into());
+            let width = drawer_width(window_width.into());
             board = board.child(self.needs_you(width, cx));
             width as f32
         } else {
@@ -5093,42 +5269,55 @@ impl Render for Viewer {
             } else {
                 status
             };
-            let mut status = div()
+            let status = div()
                 .truncate()
                 .text_size(chrome.px(13.))
                 .text_color(rgb(status_color))
                 .child(status);
-            if self.live.is_some() {
-                status = div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(self.tab_strip(cx))
-                    .child(status.flex_1().min_w_0())
-                    .children(self.connection.enabled.then(|| self.host_pill(cx)));
-            }
+            let compact = self.compact_footer(window_width);
+            let tabs = self.live.is_some().then(|| {
+                div().flex().items_center().gap_2().child(self.tab_strip(compact, window_width, cx))
+            });
+            let host = (tabs.is_some() && self.connection.enabled).then(|| {
+                self.host_pill(cx).when(compact, |pill| pill.max_w(chrome.px(96.)))
+            });
             let asks = self.open_asks().len();
-            if asks > 0 || self.drawer {
-                status = div().flex().gap_3().child(status.flex_1().min_w_0()).child(
-                    div()
-                        .flex_none()
-                        .text_size(chrome.px(13.))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(rgb(ACCENT))
-                        .cursor_pointer()
-                        .child(format!("Needs you ({asks})   ·   H"))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|viewer, event: &MouseDownEvent, _, cx| {
-                                if event.click_count == 1 {
-                                    viewer.set_drawer(!viewer.drawer);
-                                    cx.notify();
-                                }
-                            }),
-                        ),
-                );
+            let needs = (asks > 0 || self.drawer).then(|| {
+                div()
+                    .flex_none()
+                    .text_size(chrome.px(13.))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(rgb(ACCENT))
+                    .cursor_pointer()
+                    .child(format!("Needs you ({asks})   ·   H"))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|viewer, event: &MouseDownEvent, _, cx| {
+                            if event.click_count == 1 {
+                                viewer.set_drawer(!viewer.drawer);
+                                cx.notify();
+                            }
+                        }),
+                    )
+            });
+            match tabs {
+                Some(tabs) if compact => {
+                    let top = div().flex().gap_3().items_center()
+                        .child(tabs.children(host).flex_1().min_w_0()).children(needs);
+                    (Some(top), status, asks)
+                }
+                tabs => {
+                    let status = match tabs {
+                        Some(tabs) => tabs.child(status.flex_1().min_w_0()).children(host),
+                        None => status,
+                    };
+                    let status = match needs {
+                        Some(needs) => div().flex().gap_3().child(status.flex_1().min_w_0()).child(needs),
+                        None => status,
+                    };
+                    (None, status, asks)
+                }
             }
-            (status, asks)
         });
         let native_arrange = if cfg!(target_os = "macos") { self.arrange_count() } else { 0 };
         let root = div()
@@ -5263,15 +5452,16 @@ impl Render for Viewer {
                 }),
             )
             .child(board)
-            .children(status.map(|(status, asks)| {
+            .children(status.map(|(tabs, status, asks)| {
                 div()
                     .flex_none()
-                    .h(pixels(self.footer_height()))
+                    .h(pixels(footer_height))
                     .bg(rgb(PANEL))
                     .border_t_1()
                     .border_color(rgb(HAIRLINE))
                     .px_3()
                     .pt_1()
+                    .children(tabs)
                     .child(
                         div().flex().items_center().gap_3()
                             .child(status.flex_1().min_w_0())
@@ -5302,7 +5492,7 @@ impl Render for Viewer {
                     )
                     .child(
                         div().flex().items_center().gap_2().text_size(chrome.px(11.))
-                            .children(self.menu_strip(cx))
+                            .children(self.menu_strip(window_width, cx))
                             .child(div().min_w_0().truncate().text_color(rgb(MUTED))
                                 .child(if let Some(hint) = self.edits.notice.as_ref().and_then(|notice| edit_hint(Some(notice), self.tool)) {
                                     hint
@@ -5319,7 +5509,7 @@ impl Render for Viewer {
                 div().absolute().left(px(12.)).top(px(12.)).px_2().py_1().rounded(px(4.))
                     .bg(rgb(PANEL)).text_size(chrome.px(12.)).text_color(rgb(STALE)).child(label)
             }))
-            .children(self.composer_visible().then(|| self.composer.render(self.footer_height(), drawer_width, chrome, cx)))
+            .children(self.composer_visible().then(|| self.composer.render(footer_height, drawer_width, chrome, cx)))
             .children(self.inspector.as_ref().map(|inspector| inspector.render(self.selection.len(), self.can_answer(), f32::from(window.viewport_size().width), chrome, cx)))
             .children(self.find.as_ref().zip(self.scene.as_ref()).map(|(find, scene)| find.render(scene, chrome, cx)))
             .children(self.switcher.as_ref().map(|switcher| switcher.render(self, cx)))
@@ -5329,7 +5519,7 @@ impl Render for Viewer {
             .children(self.menu_popup(window, cx))
             .children(self.browser_chrome_overlay(cx))
             .children(self.shortcuts.is_open().then(|| self.shortcuts.render(chrome, cx)))
-            .children(self.browsers.dialog().map(|dialog| dialog.render(cx)))
+            .children(self.browsers.dialog().map(|dialog| dialog.render(chrome, cx)))
             .children(self.restart_confirmation.as_ref().map(|sheet| restart_sheet(chrome, sheet.focused, cx)));
         #[cfg(target_os = "linux")]
         let root = root.child(Self::follow_clicks(cx));
@@ -6346,7 +6536,7 @@ mod tests {
             }).unwrap();
             let write = handle.update(cx, |viewer, window, cx| {
                 let before = viewer.viewport(window);
-                assert_eq!(viewer.footer_height(), FOOTER);
+                assert_eq!(viewer.footer_height(window.viewport_size().width), FOOTER);
                 assert!(!viewer.diagonal_scrolling());
                 let offset = viewer.camera.offset;
                 viewer.pan_board_scroll([5., 12.], cx);

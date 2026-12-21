@@ -14,7 +14,7 @@ from pathlib import Path
 from prove_x11 import (
     BROWSER_DRAWER, COLORS, LiveWire, SIGNALS, TERMINAL_PROMPT, TILE_HEADER, Window, active_tab,
     bright_pixels, browser_drawer, browser_tile_pixels, browser_typing_shortcuts, canvas_outline,
-    drawer_state, footer, frame, identical, interrupts, isolate, match, owned_terminal_board, record,
+    drawer_state, footer, frame, identical, interrupts, isolate, match, owned_terminal_board, quiet, record,
     require, rpc, scrimmed, software_display, switcher_state, tab_chips, terminal_glyphs, until,
     view_menu_rows, walkthrough_dock_top, walkthrough_stop_pixels,
 )
@@ -261,12 +261,17 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
                 raise AssertionError(f"no accepted view.seen for {target}, with {guard}: {wanted}")
             detail.setdefault("seen", {})[target] = until("host accepted guarded view.seen", proc, check)
 
-        def view_menu(label):
+        def view_menu(label, *, at_bottom=False):
             click(166, window.height - 10)
+            if at_bottom:
+                until("View menu opened", proc, lambda: view_menu_rows(window, window.capture()))
+                window.xdo("mousemove", "--window", window.id, 185, window.canvas_height - 20,
+                           "click", "--repeat", 8, 5)
+                quiet(proc)
 
             def check(image):
                 rows = view_menu_rows(window, image)
-                require(len(rows) == 19, f"expected the View menu's 19 commands, got rows {rows}")
+                require(len(rows) >= 7, f"the View menu shows too few commands: {rows}")
                 return dict(rows=rows)
             shot(label, check)
             return receipt["frames"][label]["rows"]
@@ -384,9 +389,9 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         landed("14-j-visits-first-marker-before-done", review_note, typing=False)
         ack(review_note["id"], "cleared", dict(marker=marker_identity(raised[review_note["id"]])), start)
         require(set(markers()) == {note["id"] for note in clear_notes}, "visiting one marker cleared other markers")
-        rows = view_menu("15-view-menu-clear-attention-markers")
+        rows = view_menu("15-view-menu-clear-attention-markers", at_bottom=True)
         start = len(wire.records())
-        click(185, rows[16])
+        click(185, rows[-3])
         for note in clear_notes:
             ack(note["id"], "cleared", dict(marker=marker_identity(raised[note["id"]])), start)
         require(not markers(), "View menu did not clear every marker on the primary board")

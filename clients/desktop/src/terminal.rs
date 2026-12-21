@@ -1303,47 +1303,72 @@ fn run_pty(
         end.classify(exit)
     };
     let watch = WriteWatch::new(&writes, worker.write_timeout);
-    let writer = async {
-        while let Some(item) = writes.recv().await {
-            if !item.may_start(worker) {
-                continue;
+    let writer = write_nonblocking_pty(worker, &watch, async |item, remaining| {
+        io.write_with(|mut file| {
+            if remaining.len() == item.bytes.len() && !item.may_start(worker) {
+                return Ok(None);
             }
-            if !watch.begin(&item) {
-                break;
-            }
-            let mut remaining = item.bytes.as_slice();
-            while !remaining.is_empty() {
-                let first_paste_bytes = remaining.len() == item.bytes.len() && item.paste.is_some();
-                let result = io.write_with(|mut file| {
-                    if first_paste_bytes && !item.may_start(worker) {
-                        return Ok(None);
-                    }
-                    file.write(remaining).map(Some)
-                }).await;
-                match result {
-                    Ok(None) => break,
-                    Ok(Some(0)) => return Err("Terminal PTY stopped taking input".into()),
-                    Ok(Some(n)) => remaining = &remaining[n..],
-                    Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-                    Err(err) => return Err(format!("Write terminal PTY: {err}").into()),
-                }
-                if !remaining.is_empty() {
-                    watch.progress();
-                    future::yield_now().await;
-                }
-            }
-            let finished = Instant::now();
-            if watch.finish() && remaining.is_empty() {
-                item.confirm(finished);
-            }
-            future::yield_now().await;
-        }
-        Ok(())
-    };
+            file.write(remaining).map(Some)
+        }).await
+    }, Timer::at);
     smol::block_on(future::or(stopped(stop), future::or(
         future::or(deadline(connected), worker.publish(frames)),
         future::or(watch.expired(), future::or(reader, future::or(controls(worker, &*master, events), writer))),
     )))
+}
+
+#[cfg(any(unix, test))]
+async fn write_nonblocking_pty<T: Future>(
+    worker: &Worker<'_>,
+    watch: &WriteWatch<'_>,
+    write: impl AsyncFn(&QueuedInput, &[u8]) -> std::io::Result<Option<usize>>,
+    at: impl Fn(Instant) -> T,
+) -> Result<(), AttachFailure> {
+    'input: while let Some(item) = watch.writes.recv().await {
+        if !item.may_start(worker) {
+            continue;
+        }
+        if item.paste.is_none() && !watch.begin(&item) {
+            break;
+        }
+        let mut remaining = item.bytes.as_slice();
+        while !remaining.is_empty() {
+            let first_paste = item.paste.as_ref().filter(|_| remaining.len() == item.bytes.len());
+            let result = if let Some(paste) = first_paste {
+                // Waiting for the first nonblocking write is safe to cancel without closing the PTY.
+                future::or(async {
+                    at(paste.deadline + PASTE_FINISH_GRACE).await;
+                    let _ = paste.written.try_send(Err(MENTION_PASTE_TIMED_OUT));
+                    Ok(None)
+                }, write(&item, remaining)).await
+            } else {
+                write(&item, remaining).await
+            };
+            match result {
+                Ok(None) => continue 'input,
+                Ok(Some(0)) => return Err("Terminal PTY stopped taking input".into()),
+                Ok(Some(n)) => remaining = &remaining[n..],
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(format!("Write terminal PTY: {err}").into()),
+            }
+            if !remaining.is_empty() {
+                if first_paste.is_some() {
+                    if !watch.begin(&item) {
+                        break 'input;
+                    }
+                } else {
+                    watch.progress();
+                }
+                future::yield_now().await;
+            }
+        }
+        let finished = Instant::now();
+        if watch.finish() {
+            item.confirm(finished);
+        }
+        future::yield_now().await;
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -2052,6 +2077,41 @@ mod tests {
         with_conpty_io(&b""[..], &mut bytes, &worker, writes, |_, _, _, _| Ok(())).unwrap();
         assert_eq!(smol::block_on(expired.received()), Err(MENTION_PASTE_TIMED_OUT));
         assert_eq!(bytes, b"earlier keylater key");
+    }
+
+    #[test]
+    fn abandoned_paste_waiting_for_its_first_byte_releases_the_attach_at_the_finish_cap() {
+        let (session, writes, _stopped) = record_input(Arc::clone(&BLANK));
+        let worker = output_worker(&session.shared, session.input.clone());
+        worker.output(b"\x1b[?2004h", true);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let receipt = session.paste_confirmed(BracketedPaste::new("abandoned"), deadline).unwrap();
+        let watch = WriteWatch::new(&writes, Duration::ZERO);
+        let (advance, cap) = channel::bounded::<()>(1);
+        let (wrote, written) = channel::bounded(1);
+        let mut writer = std::pin::pin!(write_nonblocking_pty(&worker, &watch, async |item, bytes| {
+            if item.paste.is_some() {
+                future::pending().await
+            } else {
+                wrote.try_send(bytes.to_vec()).unwrap();
+                Ok(Some(bytes.len()))
+            }
+        }, |at| {
+            assert_eq!(at, deadline + Duration::from_secs(2));
+            async { cap.recv().await.unwrap() }
+        }));
+        assert!(smol::block_on(future::poll_once(writer.as_mut())).is_none());
+        assert!(smol::block_on(future::poll_once(watch.expired::<()>())).is_none());
+        drop(receipt);
+        session.write(b"next key".to_vec());
+        assert!(matches!(session.paste_hold(deadline), PasteHold::Writing));
+        assert!(written.try_recv().is_err());
+
+        advance.try_send(()).unwrap();
+        assert!(smol::block_on(future::poll_once(writer.as_mut())).is_none());
+        assert_eq!(written.try_recv().unwrap(), b"next key");
+        assert!(matches!(session.paste_hold(deadline + Duration::from_secs(2)), PasteHold::None));
+        assert!(session.ready());
     }
 
     #[test]
