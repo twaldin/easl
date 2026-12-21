@@ -5289,7 +5289,7 @@ impl Render for Viewer {
                     .font_weight(gpui::FontWeight::MEDIUM)
                     .text_color(rgb(ACCENT))
                     .cursor_pointer()
-                    .child(format!("Needs you ({asks})   ·   H"))
+                    .child(if compact { format!("Needs you ({asks})") } else { format!("Needs you ({asks})   ·   H") })
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|viewer, event: &MouseDownEvent, _, cx| {
@@ -5302,9 +5302,10 @@ impl Render for Viewer {
             });
             match tabs {
                 Some(tabs) if compact => {
-                    let top = div().flex().gap_3().items_center()
-                        .child(tabs.children(host).flex_1().min_w_0()).children(needs);
-                    (Some(top), status, asks)
+                    let top = tabs.children(host);
+                    let row = div().flex().gap_3().items_center()
+                        .child(status.flex_1().min_w_0()).children(needs);
+                    (Some(top), row, asks)
                 }
                 tabs => {
                     let status = match tabs {

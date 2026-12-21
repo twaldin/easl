@@ -519,16 +519,17 @@ impl Viewer {
         div().flex().min_w_0().max_w(gpui::relative(0.64)).items_center().gap_1()
             .when(compact, |strip| strip.flex_1().max_w_full())
             .child(div().id("board-tabs").flex().min_w_0().items_center().gap_1().overflow_x_scroll()
+                .when(compact && !self.board_tabs.tabs.is_empty(), |strip| strip.flex_1())
                 .track_scroll(&self.board_tabs.scroll)
                 .children(self.board_tabs.tabs.iter().enumerate().map(|(index, tab)| {
                     let active = self.board_tabs.active == Some(index);
                     div().flex_none().max_w(chrome.px(150.)).h(chrome.px(20.)).px_1().gap_1().rounded(px(4.))
-                        .when(compact, |tab| tab.max_w_full())
+                        .when(compact, |tab| tab.flex_1().min_w(chrome.px(54.)))
                         .flex().items_center().bg(rgb(if active { HIGHLIGHT } else { RAISED }))
                         .hover(|tab| tab.bg(rgb(HIGHLIGHT))).cursor_pointer().text_size(chrome.px(11.))
                         .text_color(rgb(if active { ACCENT } else { INK }))
                         .children(tab.attention.needs().and_then(|items| items.first()).map(|item| attention::dot(item.reason)))
-                        .child(div().min_w_0().truncate().child(match tab.attention.needs().map(<[Item]>::len) {
+                        .child(div().min_w_0().truncate().when(compact, |title| title.flex_1()).child(match tab.attention.needs().map(<[Item]>::len) {
                             Some(count) if count > 0 => format!("{} ({count})", short_line(&tab.title)),
                             _ => short_line(&tab.title),
                         }))

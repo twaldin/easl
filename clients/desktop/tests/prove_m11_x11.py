@@ -175,7 +175,7 @@ class Replay(m10.Replay):
         self.type(title)
         self.press("Return")
 
-    def chrome_surfaces(self, config, note, tile, browser, seen, dialog):
+    def chrome_surfaces(self, config, note, tile, code, browser, seen, dialog):
         win = self.window
         surfaces, bodies = {}, {}
         for scale in (100, 150):
@@ -185,7 +185,7 @@ class Replay(m10.Replay):
             self.home()
             self.move((6, 140))
             local = {}
-            for id, name in ((note, "note"), (tile, "terminal"), (browser, "page")):
+            for id, name in ((note, "note"), (tile, "terminal"), (code, "code"), (browser, "page")):
                 x, y, w, h = self.rect(id)
                 top = y + TILE_HEADER + (36 if name == "page" else 3)
                 local[name] = tuple(map(round, (x + 4, top, x + w - 12, y + h - 15)))
@@ -193,6 +193,7 @@ class Replay(m10.Replay):
             def body_pixels(image):
                 terminal_glyphs(image, local["terminal"], TERMINAL_PROMPT)
                 words(image, local["note"], "Ledger body")
+                words(image, local["code"], "ledger")
                 crops = {name: image.crop(crop) for name, crop in local.items()}
                 page_colors = set(crops["page"].getdata())
                 require(all(color in page_colors for color in BROWSER_SWATCHES), "browser surface has not painted")
@@ -205,7 +206,7 @@ class Replay(m10.Replay):
             if not bodies:
                 bodies = {name: image.crop(crop) for name, crop in local.items()}
             self.press("ctrl+shift+n")
-            modal = (150, 40, win.width - 150, 420)
+            modal = (48, 40, win.width - 48, 420)
             sizes = dict(note=self.surface(f"chrome-{scale}-note-editor", modal, "New note", modal=True))
             self.press("Escape", "ctrl+j")
             drawer = (win.width - 390, 8, win.width - 6, 460)
@@ -293,19 +294,22 @@ class Replay(m10.Replay):
         self.tab_ready(2, 1)
 
         def check(image):
-            left, right = self.tab_bounds(image, count=2, active=1)[1]
-            title = words(image, (left, win.canvas_height + 5, right - 10, win.canvas_height + 36), "Tab title")
+            (first, first_right), (left, right) = self.tab_bounds(image, count=2, active=1)
+            title = words(image, (left, win.canvas_height + 5, right - 20, win.canvas_height + 36), "Tab title")
+            inactive = words(image, (first, win.canvas_height + 5, first_right - 20, win.canvas_height + 36), "Chrome")
             menu = menu_buttons(image, (10, win.height - 36, win.width - 8, win.height - 3), "View", "Board", "Window")
             y = win.canvas_height
             require(match(image.getpixel((4, y + 3)), "panel") and not match(image.getpixel((4, y - 3)), "panel"),
                     "480 px footer did not reserve its three rows")
-            x = right - 13
-            mark = image.crop((x - 6, y + 12, x + 7, y + 28))
-            require(sum(min(p) >= 105 for p in mark.getdata()) >= 5, "tab close glyph did not paint")
+            x = right - 15
+            for close in (x, first_right - 15):
+                mark = image.crop((close - 5, y + 12, close + 6, y + 28))
+                require(sum(min(p) >= 105 for p in mark.getdata()) >= 5, "tab close glyph did not paint")
             footer = reading(image, (win.width - 165, y + 28, win.width - 7, win.height - 26), "Zoom")
             status = reading(image, (8, y + 28, win.width - 166, win.height - 26), "Live")
             require(title[2] < x - 4, "tab title overlaps the close control")
-            return dict(board=second, title=title, close=[x, y + 20], footer=footer, status=status, menu_buttons=menu)
+            return dict(board=second, title=title, inactive_title=inactive, close=[x, y + 20], footer=footer,
+                        status=status, menu_buttons=menu)
 
         self.shot("narrow-480-title-close-footer", check)
         self.click(*self.receipt["frames"]["narrow-480-title-close-footer"]["close"])
@@ -341,7 +345,7 @@ class Replay(m10.Replay):
     def restart(self, tile, sessions, received):
         win = self.window
         x, y, w, h = self.rect(tile)
-        header = tuple(map(round, (x + w - 88, y + 2, x + w - 2, y + TILE_HEADER - 2)))
+        header = tuple(map(round, (x + w - 66, y + 2, x + w - 2, y + TILE_HEADER - 2)))
         pid = lambda: owned_terminal_pid(sessions(), self.box.home, self.board, tile, 1)
         before = self.wait("live private terminal before restart", pid)
         self.wait("private terminal is ready", lambda: require((received / tile).exists(), "raw PTY not ready"))
@@ -512,10 +516,16 @@ class Replay(m10.Replay):
         self.press("Delete")
         self.wait("Delete removes pasted selection only", lambda: require(
             self.objects().keys() == baseline.keys() | {id}, "wrong stroke deleted"))
-        self.click(x + dx, y + dy)
+        self.home()
+        zoom, sx, sy = self.camera
+        frame = moved_ink["frame"]
+        px, py = props["points"][len(props["points"]) // 2][:2]
+        self.click(sx + (frame["x"] + px) * zoom, sy + (frame["y"] + py) * zoom)
+        self.ids({id})
         self.press("Delete")
         self.wait("click and Delete remove the original ink", lambda: require(
             self.objects().keys() == baseline.keys(), "original ink still exists"))
+        self.home()
         self.press("p")
         before = self.call("board.get")
         self.drag_path(STROKE, finish=False)
@@ -639,6 +649,8 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         proof.board = new_board("Chrome fixture")
         note = proof.create("note", (0, 0, 200, 130), title="Ledger note", markdown="Ledger body\n\nCanvas text stays put.")
         terminal = proof.create("terminal", (218, 0, 295, 160), title="Private shell")
+        (box.scratch / "Chrome fixture" / "ledger.rs").write_text("fn ledger() -> u32 {\n    42\n}\n")
+        code = proof.create("code", (0, 155, 200, 145), path="ledger.rs")
         page = proof.create("browser", (530, 0, 340, 160), title="Private page", url="https://example.test",
                             drawingMachine=BROWSER_DRAWER)
         proof.create_question(proof.board, "Review the item")
@@ -646,7 +658,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         with browser_drawer(endpoint, proof.board, (page,)) as (seen, dialog):
             launch("m11-chrome", scale=150)
             proof.change_chrome(config, m10.RESET, 150, 100, key="ctrl+alt+0")
-            proof.chrome_surfaces(config, note, terminal, page, seen, dialog)
+            proof.chrome_surfaces(config, note, terminal, code, page, seen, dialog)
             proof.narrow(tab)
             proof.window.quit()
 
@@ -693,6 +705,9 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         viewer_env = dict(env, DISPLAY=xwayland["DISPLAY"])
         viewer_env.pop("XAUTHORITY", None)
         launch("m11-scroll-burst", display=xwayland, viewer_env=viewer_env)
+        pointer.move(proof.window, (840, 120))
+        pointer.scroll(10, 10)
+        quiet(proof.window.process)
         proof.scroll_burst(pointer, anchor, enabled=False)
         proof.menu_command("View", m10.DIAGONAL, 100)
         proof.preference(config, "allow-diagonal-board-scrolling", "1")
