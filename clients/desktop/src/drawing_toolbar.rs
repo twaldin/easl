@@ -1,7 +1,7 @@
-use super::{Action, ChromeTextSize, Frame, Tool, Viewer, app_menu, ellipse, message, paint, pixels, point_in, polyline, stroke};
+use super::{Action, ChromeTextSize, Frame, Viewer, app_menu, message, pixels};
 use crate::palette::{HAIRLINE, HIGHLIGHT, INK, MUTED, PANEL, drawing_color};
-use easl_desktop::{DrawingChange, DrawingColor, DrawingStyle, Fill};
-use gpui::{AnyElement, AvailableSpace, Canvas, Context, MouseButton, MouseDownEvent, PathBuilder, Render, SharedString, StyleRefinement, WeakEntity, Window, canvas, div, point, prelude::*, px, rgb, size};
+use easl_desktop::{DrawingChange, DrawingColor, Fill};
+use gpui::{AnyElement, AvailableSpace, Bounds, Canvas, Context, Div, MouseButton, MouseDownEvent, Pixels, Render, SharedString, TransformationMatrix, Window, canvas, div, point, prelude::*, px, quad, rgb, size, transparent_black};
 
 const TOOLS: [(Action, Icon); 7] = [
     (Action::Select, Icon::Select), (Action::Move, Icon::Move), (Action::Rectangle, Icon::Rect),
@@ -21,58 +21,46 @@ enum Icon {
     Select, Move, Rect, Ellipse, Arrow, Text, Draw, Color(DrawingColor, bool), Fill(Fill),
 }
 
-fn glyph(icon: Icon, color: u32, size: f32) -> Canvas<()> {
-    canvas(|_, _, _| {}, move |bounds, (), window, _| {
-        let origin = bounds.center() - gpui::point(px(size), px(size));
-        let point = |x, y| point_in(origin, [x * size, y * size]);
-        let line = |window: &mut Window, points: &[[f32; 2]]| {
-            paint(window, polyline(origin, points.iter().map(|[x, y]| [x * size, y * size]), 1.35).build(), color);
+macro_rules! mask {
+    ($shape:literal) => {
+        concat!(
+            "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none' ",
+            "stroke='black' stroke-width='1.93' stroke-linecap='round' stroke-linejoin='round'>",
+            $shape, "</svg>"
+        ).as_bytes()
+    };
+}
+
+fn glyph(icon: Icon, color: u32, diameter: Pixels) -> Canvas<()> {
+    canvas(|_, _, _| {}, move |bounds, (), window, cx| {
+        let center = bounds.center();
+        if let Icon::Color(swatch, active) = icon {
+            let circle = |radius: Pixels| Bounds::centered_at(center, size(radius * 2., radius * 2.));
+            if active {
+                let radius = diameter * 0.48 + px(0.5);
+                window.paint_quad(quad(circle(radius), radius, transparent_black(), px(1.), rgb(INK), Default::default()));
+            }
+            let radius = diameter * 0.34;
+            let fill = if swatch == DrawingColor::Default { INK } else { drawing_color(swatch) };
+            window.paint_quad(quad(circle(radius), radius, rgb(fill), px(0.), transparent_black(), Default::default()));
+            return;
+        }
+        let (name, data) = match icon {
+            Icon::Select => ("easl-draw-select", mask!("<path d='M4 1.3 16.4 10.8 10.2 11.4 8.6 18 4 13.8Z' fill='black' stroke='none'/>")),
+            Icon::Move => ("easl-draw-move", mask!("<path d='M1.8 10H18.2 M10 1.8V18.2 M5.2 6.8 1.8 10 5.2 13.2 M14.8 6.8 18.2 10 14.8 13.2 M6.8 5.2 10 1.8 13.2 5.2 M6.8 14.8 10 18.2 13.2 14.8'/>")),
+            Icon::Rect | Icon::Fill(Fill::None) => ("easl-draw-rect", mask!("<rect x='3.2' y='3.2' width='13.6' height='13.6'/>")),
+            Icon::Fill(Fill::Semi) => ("easl-draw-tint", mask!("<rect x='3.2' y='3.2' width='13.6' height='13.6'/><path d='M3.2 3.2H10V16.8H3.2Z' fill='black' stroke='none'/>")),
+            Icon::Fill(Fill::Solid) => ("easl-draw-solid", mask!("<rect x='3.2' y='3.2' width='13.6' height='13.6' fill='black'/>")),
+            Icon::Ellipse => ("easl-draw-ellipse", mask!("<circle cx='10' cy='10' r='7.4'/>")),
+            Icon::Arrow => ("easl-draw-arrow", mask!("<path d='M2.9 17 17 2.9 M9.1 2.9H17V10.8'/>")),
+            Icon::Text => ("easl-draw-text", mask!("<path d='M2.7 3.4H17.3 M10 3.4V17.2'/>")),
+            Icon::Draw => ("easl-draw-pen", mask!("<path d='M3.7 16.3 5.5 9.9 14.4 1.2 18.8 5.6 10 14.5Z M12.1 3.5 16.5 7.9'/>")),
+            Icon::Color(..) => unreachable!(),
         };
-        let filled = |window: &mut Window, points: &[[f32; 2]]| {
-            let mut path = PathBuilder::fill();
-            path.add_polygon(&points.iter().map(|&[x, y]| point(x, y)).collect::<Vec<_>>(), true);
-            paint(window, path.build(), color);
-        };
-        let circle = |window: &mut Window, builder, radius: f32, color| {
-            paint(window, ellipse(builder, point(1. - radius, 1. - radius), [2. * radius * size; 2], 0.).build(), color);
-        };
-        match icon {
-            Icon::Select => filled(window, &[[0.4, 0.13], [1.64, 1.08], [1.02, 1.14], [0.86, 1.8], [0.4, 1.38]]),
-            Icon::Move => {
-                line(window, &[[0.18, 1.], [1.82, 1.]]);
-                line(window, &[[1., 0.18], [1., 1.82]]);
-                for points in [
-                    [[0.52, 0.68], [0.18, 1.], [0.52, 1.32]], [[1.48, 0.68], [1.82, 1.], [1.48, 1.32]],
-                    [[0.68, 0.52], [1., 0.18], [1.32, 0.52]], [[0.68, 1.48], [1., 1.82], [1.32, 1.48]],
-                ] { line(window, &points); }
-            }
-            Icon::Rect | Icon::Fill(_) => {
-                let right = [1.68, 1.68];
-                line(window, &[[0.32, 0.32], [1.68, 0.32], right, [0.32, 1.68], [0.32, 0.32]]);
-                let edge = match icon {
-                    Icon::Fill(Fill::Semi) => 1.,
-                    Icon::Fill(Fill::Solid) => 1.68,
-                    _ => return,
-                };
-                filled(window, &[[0.32, 0.32], [edge, 0.32], [edge, 1.68], [0.32, 1.68]]);
-            }
-            Icon::Ellipse => circle(window, stroke(1.35), 0.74, color),
-            Icon::Arrow => {
-                line(window, &[[0.29, 1.7], [1.7, 0.29]]);
-                line(window, &[[0.91, 0.29], [1.7, 0.29], [1.7, 1.08]]);
-            }
-            Icon::Text => {
-                line(window, &[[0.27, 0.34], [1.73, 0.34]]);
-                line(window, &[[1., 0.34], [1., 1.72]]);
-            }
-            Icon::Draw => {
-                line(window, &[[0.37, 1.63], [0.55, 0.99], [1.44, 0.12], [1.88, 0.56], [1., 1.45], [0.37, 1.63]]);
-                line(window, &[[1.21, 0.35], [1.65, 0.79]]);
-            }
-            Icon::Color(swatch, active) => {
-                if active { circle(window, stroke(1.), 0.96, INK); }
-                circle(window, PathBuilder::fill(), 0.68, if swatch == DrawingColor::Default { INK } else { drawing_color(swatch) });
-            }
+        let bounds = Bounds::centered_at(center, size(diameter, diameter));
+        // GPUI rasterizes a mask only on an atlas miss, not on every camera frame.
+        if let Err(error) = window.paint_svg(bounds, name.into(), Some(data), TransformationMatrix::unit(), rgb(color).into(), cx) {
+            eprintln!("drawing toolbar icon {name}: {error}");
         }
     }).size_full()
 }
@@ -140,7 +128,7 @@ impl Viewer {
         Some(Frame { y: top, h: viewport.h - top, ..viewport })
     }
 
-    pub(super) fn drawing_overlay(&mut self, viewport: Frame, cx: &mut Context<Self>) -> Option<Canvas<[Option<AnyElement>; 2]>> {
+    pub(super) fn drawing_overlay(&self, viewport: Frame, cx: &Context<Self>) -> Option<Canvas<[Option<AnyElement>; 2]>> {
         let empty = self.scene.as_ref()?.objects.is_empty();
         let chrome = self.chrome_text();
         let layout = self.drawing_toolbar_layout(viewport).filter(|bar| bar.fits(viewport));
@@ -148,18 +136,7 @@ impl Viewer {
             return None;
         }
         let viewer = cx.entity().downgrade();
-        let toolbar = layout.map(|layout| {
-            let state = State { writable: layout.writable, wrap: layout.wrap, chrome, tool: self.tool, style: self.drawing_style };
-            if self.drawing_toolbar.as_ref().is_none_or(|bar| bar.read(cx).state != state) {
-                let viewer = viewer.clone();
-                self.drawing_toolbar = Some(cx.new(|_| Toolbar { viewer, state }));
-            }
-            let bounds = layout.bounds;
-            let mut style = StyleRefinement::default();
-            style.size.width = Some(pixels(bounds.w).into());
-            style.size.height = Some(pixels(bounds.h).into());
-            self.drawing_toolbar.as_ref().unwrap().clone().cached(style).into_any_element()
-        });
+        let toolbar = layout.map(|layout| self.toolbar(layout, chrome, cx).into_any_element());
         Some(canvas(move |_, window, cx| {
             // The Prompt measures itself in prepaint, before this sibling.
             let dock = viewer.upgrade().map_or(0., |viewer| viewer.read(cx).composer_dock_height());
@@ -191,43 +168,28 @@ impl Viewer {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct State {
-    writable: bool,
-    wrap: bool,
-    chrome: ChromeTextSize,
-    tool: Tool,
-    style: DrawingStyle,
-}
-
-pub(super) struct Toolbar {
-    viewer: WeakEntity<Viewer>,
-    state: State,
-}
-
-impl Render for Toolbar {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(viewer) = self.viewer.upgrade() else { return div() };
-        let State { writable, wrap, chrome, tool: active_tool, style } = self.state;
+impl Viewer {
+    fn toolbar(&self, layout: Layout, chrome: ChromeTextSize, cx: &Context<Self>) -> Div {
+        let Layout { writable, wrap, .. } = layout;
+        let viewer = cx.entity().downgrade();
         let unit = chrome.px(24.);
         let count = if writable { TOOLS.len() } else { 1 };
         let button = |id: usize, label: &'static str, action: Option<Action>, icon, active| {
-            let viewer = self.viewer.clone();
+            let viewer = viewer.clone();
             div().id(("drawing-tool", id)).size(unit).flex_none().rounded(px(5.))
                 .cursor_pointer().when(active, |button| button.bg(rgb(HIGHLIGHT)))
                 .hover(|button| button.bg(rgb(HIGHLIGHT)))
-                .on_hover(cx.listener(|_, _, _, cx| cx.notify()))
                 .tooltip(move |_, cx| {
                     let key = action.and_then(|action| viewer.upgrade()?.read(cx).shortcuts.display(action));
                     let label = key.map_or_else(|| label.into(), |key| format!("{label} ({key})").into());
                     cx.new(|_| Tip(label, chrome)).into()
                 })
-                .child(glyph(icon, if active { INK } else { MUTED }, f32::from(chrome.px(7.))))
+                .child(glyph(icon, if active { INK } else { MUTED }, chrome.px(14.)))
         };
         let row = div().flex().children(TOOLS.into_iter().take(count).enumerate().map(|(i, (action, icon))| {
             let tool = app_menu::tool(action, writable).unwrap();
-            button(i, action.label(), Some(action), icon, active_tool == tool)
-                .on_mouse_down(MouseButton::Left, window.listener_for(&viewer, move |viewer, _: &MouseDownEvent, window, cx| {
+            button(i, action.label(), Some(action), icon, self.tool == tool)
+                .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, _: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
                     viewer.leave_tile(window, cx);
                     viewer.set_tool(tool);
@@ -245,16 +207,16 @@ impl Render for Toolbar {
         }
         let divider = || div().w(px(GAP)).h(chrome.px(13.)).flex().justify_center()
             .child(div().w(px(1.)).h_full().bg(rgb(HAIRLINE)));
-        let fill = style.fill;
+        let fill = self.drawing_style.fill;
         let fill_label = match fill { Fill::None => "Fill: None", Fill::Semi => "Fill: Tint", Fill::Solid => "Fill: Solid" };
         let styles = div().flex().items_center().children(SWATCHES.into_iter().enumerate().map(|(i, (color, label))| {
-            button(TOOLS.len() + i, label, None, Icon::Color(color, style.color == color), false)
-                .on_mouse_down(MouseButton::Left, window.listener_for(&viewer, move |viewer, _: &MouseDownEvent, window, cx| {
+            button(TOOLS.len() + i, label, None, Icon::Color(color, self.drawing_style.color == color), false)
+                .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, _: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
                     viewer.choose_drawing_style(DrawingChange::Color(color), window, cx);
                 }))
         })).child(divider()).child(button(TOOLS.len() + SWATCHES.len(), fill_label, None, Icon::Fill(fill), false)
-            .on_mouse_down(MouseButton::Left, window.listener_for(&viewer, |viewer, _: &MouseDownEvent, window, cx| {
+            .on_mouse_down(MouseButton::Left, cx.listener(|viewer, _: &MouseDownEvent, window, cx| {
                 cx.stop_propagation();
                 viewer.choose_drawing_style(DrawingChange::Fill(viewer.drawing_style.fill.next()), window, cx);
             })));
@@ -263,9 +225,7 @@ impl Render for Toolbar {
         }
         bar.child(row).when(!wrap, |bar| bar.child(divider())).child(styles)
     }
-}
 
-impl Viewer {
     fn choose_drawing_style(&mut self, change: DrawingChange, window: &mut Window, cx: &mut Context<Self>) {
         if self.edit_scene().is_none() {
             return;
