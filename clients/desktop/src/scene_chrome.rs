@@ -1,8 +1,8 @@
 use super::{Viewer, pixels, xy};
-use crate::palette::{BOARD, GRID_DOT, REVEAL};
+use crate::palette::{GRID_DOT, REVEAL};
 use easl_desktop::{Camera, Frame, Scene};
-use gpui::{Bounds, Canvas, Context, Corners, RenderImage, Task, Window, canvas, fill, hsla, point, prelude::*, quad, rgb};
-use std::{sync::Arc, time::{Duration, Instant}};
+use gpui::{App, Bounds, Canvas, ContentMask, Context, SharedString, Task, TransformationMatrix, Window, canvas, fill, hsla, point, prelude::*, quad, rgb, size};
+use std::{fmt::Write, sync::LazyLock, time::{Duration, Instant}};
 
 fn grid_level(zoom: f64) -> (f64, f64) {
     let base = 40. * zoom;
@@ -14,90 +14,108 @@ fn grid_level(zoom: f64) -> (f64, f64) {
     (period, t * t * (3. - 2. * t))
 }
 
-#[derive(Default)]
-pub(super) struct Grid(Option<GridStamp>);
-
-struct GridStamp {
-    period: f64,
-    fade: f64,
-    scale: f32,
-    columns: u32,
-    image: Arc<RenderImage>,
+pub(super) fn dot_grid(camera: Camera) -> Canvas<()> {
+    let (period, fade) = grid_level(camera.zoom());
+    canvas(|_, _, _| {}, move |bounds, (), window, cx| {
+        let [left, top] = xy(bounds.origin);
+        let [width, height] = xy(point(bounds.size.width, bounds.size.height));
+        let [x, y] = camera.offset;
+        let color = gpui::Hsla::from(rgb(GRID_DOT));
+        let mut row = y.rem_euclid(period) - period;
+        let coarse = GridRow::new(period, left, width, window.scale_factor());
+        let midpoint = (fade > 0.).then(|| GridRow::new(period / 2., left, width, window.scale_factor()));
+        while row - 1. < height {
+            if row + 1. > 0. {
+                coarse.paint(x, top + row, color, window, cx);
+                if midpoint.is_some() {
+                    coarse.paint(x + period / 2., top + row, color.opacity(fade as f32), window, cx);
+                }
+            }
+            let mid = row + period / 2.;
+            if let Some(midpoint) = &midpoint
+                && mid + 1. > 0. && mid - 1. < height
+            {
+                midpoint.paint(x, top + mid, color.opacity(fade as f32), window, cx);
+            }
+            row += period;
+        }
+    }).absolute().inset_0()
 }
 
-impl Grid {
-    pub(super) fn draw(&mut self, camera: Camera, width: f64, window: &mut Window) -> Canvas<()> {
-        let (period, fade) = grid_level(camera.zoom());
-        let scale = window.scale_factor();
-        let wanted = (width / period).ceil() as u32 + 1;
-        let cap = (1024. / (period * f64::from(scale))) as u32;
-        let columns = wanted.min(cap).max(1);
-        let span = period * f64::from(columns);
-        if self.0.as_ref().is_none_or(|stamp| (stamp.period, stamp.fade, stamp.scale, stamp.columns) != (period, fade, scale, columns)) {
-            if let Some(old) = self.0.take() {
-                let _ = window.drop_image(old.image);
-            }
-            self.0 = Some(GridStamp { period, fade, scale, columns, image: grid_stamp(span, columns, fade, scale) });
+// Monochrome strips share the text atlas. Stretch them to the exact period,
+// independently of pixel rounding, without creating a new texture entry for each zoom step.
+const GRID_PITCHES: [u32; 18] = [8, 10, 12, 14, 16, 20, 24, 28, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160];
+static GRID_STRIPS: LazyLock<[GridStrip; GRID_PITCHES.len()]> = LazyLock::new(|| GRID_PITCHES.map(GridStrip::new));
+
+struct GridStrip {
+    key: SharedString,
+    svg: String,
+    columns: u32,
+}
+
+impl GridStrip {
+    fn new(pitch: u32) -> Self {
+        let columns = 256 / pitch;
+        let width = columns * pitch;
+        let mut svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="4"><path d=""#);
+        for column in 0..columns {
+            let left = column * pitch + pitch / 2 - 1;
+            write!(svg, "M{left} 1h2v2h-2z").unwrap();
         }
-        let image = Arc::clone(&self.0.as_ref().unwrap().image);
-        // One thin sprite per row, not one primitive per dot or a blended quad over the canvas.
-        // Leave a quarter period before the first coarse dot so neither level straddles a stamp edge.
-        let [x, y] = camera.offset;
-        let x = (x - period / 4.).rem_euclid(period) - period;
-        let y = y.rem_euclid(period) - period;
-        canvas(|_, _, _| {}, move |bounds, (), window, _| {
-            let [left, top] = xy(bounds.origin);
-            let [width, height] = xy(point(bounds.size.width, bounds.size.height));
-            let mut row = y;
-            while row - 1. < height {
-                for (midpoint, frame) in [(0., 0), (period / 2., 1)].into_iter().take(image.frame_count()) {
-                    let row = row + midpoint;
-                    if row + 1. <= 0. || row - 1. >= height { continue; }
-                    let mut column = x;
-                    while column < width {
-                        let target = Bounds::from_corners(
-                            point(pixels(left + column), pixels(top + row - 1.)),
-                            point(pixels(left + column + span), pixels(top + row + 1.)),
-                        );
-                        let _ = window.paint_image(target, target, Corners::default(), Arc::clone(&image), frame, false);
-                        column += span;
-                    }
-                }
-                row += period;
-            }
-        }).absolute().inset_0()
+        svg.push_str("\"/></svg>");
+        Self { key: format!("easl-grid-{pitch}").into(), svg, columns }
     }
 }
 
-fn grid_stamp(span: f64, columns: u32, fade: f64, scale: f32) -> Arc<RenderImage> {
-    let width = (span * f64::from(scale)).round() as u32;
-    let height = (2. * scale).round().max(1.) as u32;
-    let period = f64::from(width) / f64::from(columns);
-    let background = (BOARD & 0xff) as u8;
-    let contrast = f64::from((GRID_DOT & 0xff) as u8 - background);
-    let stamp = |row| {
-        let mut image = image::RgbaImage::from_pixel(width, height, image::Rgba([background, background, background, 255]));
-        for column in 0..columns {
-            for (phase, strength) in [(0.25, if row == 0 { 1. } else { fade }), (0.75, fade)] {
-                if (contrast * strength).round() == 0. { continue; }
-                let center = (f64::from(column) + phase) * period;
-                let (left, right) = (center - f64::from(scale), center + f64::from(scale));
-                for x in left.floor() as u32..(right.ceil() as u32).min(width) {
-                    let amount = right.min(f64::from(x + 1)) - left.max(f64::from(x));
-                    let gray = background + (contrast * strength * amount).round() as u8;
-                    for y in 0..height {
-                        image.put_pixel(x, y, image::Rgba([gray, gray, gray, 255]));
-                    }
-                }
-            }
+struct GridRow {
+    strip: &'static GridStrip,
+    period: f64,
+    span: f64,
+    left: f64,
+    width: f64,
+    scale: f64,
+    mask: Bounds<gpui::Pixels>,
+    transform: TransformationMatrix,
+}
+
+impl GridRow {
+    fn new(period: f64, left: f64, width: f64, scale: f32) -> Self {
+        let (index, &pitch) = GRID_PITCHES.iter().enumerate().min_by(|(_, a), (_, b)| {
+            (f64::from(**a) - period).abs().total_cmp(&(f64::from(**b) - period).abs())
+        }).unwrap();
+        let strip = &GRID_STRIPS[index];
+        let raster = scale.ceil();
+        let mask = Bounds::new(point(pixels(0.), pixels(0.)), size(
+            pixels(f64::from(pitch * strip.columns) * f64::from(raster / scale)),
+            pixels(4. * f64::from(raster / scale)),
+        ));
+        let transform = TransformationMatrix::unit().scale(size(
+            (period as f32 / pitch as f32) * (scale / raster), scale / raster,
+        ));
+        Self { strip, period, span: period * f64::from(strip.columns), left, width, scale: f64::from(scale), mask, transform }
+    }
+
+    fn paint(&self, x: f64, y: f64, color: gpui::Hsla, window: &mut Window, cx: &App) {
+        let mut column = (x + 1.25).rem_euclid(self.period) - 1.25 - self.period / 2.;
+        // Keep linear filtering away from neighboring atlas entries at the strip edges.
+        let top = pixels((((y - 1.25) * self.scale).round() + 0.25) / self.scale);
+        let bottom = pixels((((y + 1.25) * self.scale).round() - 0.25) / self.scale);
+        let y = ((y - 2.) * self.scale) as f32;
+        let margin = self.period / 4.;
+        while column < self.width {
+            let x = self.left + column;
+            let mut transform = self.transform;
+            transform.translation = [(x * self.scale) as f32, y];
+            let clip = Bounds::from_corners(
+                point(pixels(x + margin), top),
+                point(pixels(x + self.span - margin), bottom),
+            );
+            window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
+                let _ = window.paint_svg(self.mask, self.strip.key.clone(), Some(self.strip.svg.as_bytes()), transform, color, cx);
+            });
+            column += self.span;
         }
-        image::Frame::new(image)
-    };
-    Arc::new(if (contrast * fade).round() > 0. {
-        RenderImage::new(vec![stamp(0), stamp(1)])
-    } else {
-        RenderImage::new([stamp(0)])
-    })
+    }
 }
 
 pub(super) struct Reveal {

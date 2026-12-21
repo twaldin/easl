@@ -191,7 +191,6 @@ pub(crate) struct Viewer {
     walk: walkthrough::Walk,
     link_notice: Option<(String, &'static str)>,
     reveal: Option<scene_chrome::Reveal>,
-    grid: scene_chrome::Grid,
     selection: Selection,
     entered_group: Option<String>,
     canvas_paste: canvas_clipboard::CanvasPaste,
@@ -469,7 +468,6 @@ fn open_with_config(
             walk: walkthrough::Walk::default(),
             link_notice: None,
             reveal: None,
-            grid: scene_chrome::Grid::default(),
             selection: Selection::default(),
             entered_group: None,
             canvas_paste: Default::default(),
@@ -4844,7 +4842,7 @@ impl Viewer {
             return (scene.child(notice), String::new());
         };
         let scene = scene.when(!self.hide_board_chrome, |scene| {
-            scene.child(self.grid.draw(self.camera, viewport.w, window))
+            scene.child(scene_chrome::dot_grid(self.camera))
         });
         let zoom = self.camera.zoom();
         let card_text = CardText::new(chrome, zoom);
