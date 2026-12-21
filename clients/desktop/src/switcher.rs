@@ -682,6 +682,14 @@ impl Viewer {
     }
 
     pub(super) fn select_board(&mut self, board: OpenBoard, cx: &mut Context<Self>) {
+        if self.park_stroke_queue() {
+            self.clear_active_tab();
+            self.target = BoardTarget::Listed(board);
+            self.availability = Availability::Switching;
+            self.board_tabs.connect_switch = true;
+            cx.notify();
+            return;
+        }
         let Some(answers) = self
             .host
             .as_ref()

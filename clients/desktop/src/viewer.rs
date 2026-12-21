@@ -74,6 +74,8 @@ mod note_math;
 mod note_mermaid;
 #[path = "note_tiles.rs"]
 mod note_tiles;
+#[path = "scene_chrome.rs"]
+mod scene_chrome;
 #[path = "switcher.rs"]
 mod switcher;
 #[path = "terminal_view.rs"]
@@ -188,6 +190,8 @@ pub(crate) struct Viewer {
     attention: attention::Attention,
     walk: walkthrough::Walk,
     link_notice: Option<(String, &'static str)>,
+    reveal: Option<scene_chrome::Reveal>,
+    grid: scene_chrome::Grid,
     selection: Selection,
     entered_group: Option<String>,
     canvas_paste: canvas_clipboard::CanvasPaste,
@@ -464,6 +468,8 @@ fn open_with_config(
             attention: attention::Attention::default(),
             walk: walkthrough::Walk::default(),
             link_notice: None,
+            reveal: None,
+            grid: scene_chrome::Grid::default(),
             selection: Selection::default(),
             entered_group: None,
             canvas_paste: Default::default(),
@@ -1246,6 +1252,7 @@ impl CardText {
 struct CardContent<'a> {
     terminal: Option<terminal_view::Card<'a>>,
     image: ImageArt,
+    author: Option<&'a str>,
     preview: Option<Div>,
 }
 
@@ -1256,7 +1263,7 @@ fn card(
     selected: bool,
     browser_typing: bool,
     text: &CardText,
-    CardContent { terminal, image, preview }: CardContent<'_>,
+    CardContent { terminal, image, preview, author }: CardContent<'_>,
 ) -> Div {
     let group = object.kind == Kind::Group;
     let positioned = div().absolute().left(pixels(frame.x)).top(pixels(frame.y));
@@ -1303,7 +1310,14 @@ fn card(
         }
     };
     if titled {
-        let title = div().truncate().child(short_line(object.title()));
+        let author = author.map(|name| {
+            div().ml_auto().max_w(gpui::relative(0.35)).flex_none().truncate()
+                .text_size(if group { text.detail.min(text.group_title) } else { text.detail })
+                .line_height(gpui::relative(1.2)).text_color(rgb(MUTED))
+                .child(format!("by {}", short_line(name)))
+        });
+        let title = div().truncate().child(short_line(object.title()))
+            .when(author.is_some(), |title| title.min_w_0().mr_2());
         card = card.child(if group {
             // As on macOS, the title band scales with the board. Its text scales too, but never
             // below a tile title's size.
@@ -1318,6 +1332,7 @@ fn card(
                         .line_height(gpui::relative(1.2))
                         .font_weight(gpui::FontWeight::SEMIBOLD),
                 )
+                .children(author)
         } else {
             let mut title = title.text_size(text.title).font_weight(gpui::FontWeight::MEDIUM);
             title.style().text.line_height = text.compact_line;
@@ -1343,6 +1358,7 @@ fn card(
                         text.detail,
                     ))
                 })
+                .children(author)
         });
         if !group && frame.h >= PREVIEW_HEIGHT {
             card = if let Some(content) = terminal.as_ref().and_then(terminal_view::Card::content) {
@@ -2382,6 +2398,7 @@ impl Viewer {
         &mut self, receive: smol::channel::Receiver<BoardUpdate>, window: &mut Window, cx: &mut Context<Self>,
     ) {
         let preferences = self.preferences_pending.clone();
+        let link = self.link;
         self.updates = Some(cx.spawn_in(window, async move |this, cx| {
             // The connection can open in parallel, but the first fit needs the saved footer height.
             if let Some(preferences) = preferences {
@@ -2390,6 +2407,12 @@ impl Viewer {
             while let Ok(update) = receive.recv().await {
                 if this
                     .update_in(cx, |viewer, window, cx| {
+                        if viewer.link != link || viewer.draining_link(link) {
+                            if viewer.update_draining_board(link, update) {
+                                cx.notify();
+                            }
+                            return;
+                        }
                         if matches!(viewer.availability, Availability::Switching)
                             && !matches!(
                                 &update,
@@ -2500,6 +2523,7 @@ impl Viewer {
                                     .as_ref()
                                     .is_some_and(|scene| scene.epoch == epoch);
                                 if current && viewer.edits.busy() {
+                                    let disconnected = matches!(result, Err(TransportError::Unconfirmed | TransportError::Unsent));
                                     let finished = viewer.edits.finish(result);
                                     viewer.reveal_canvas_paste(&finished, window);
                                     if let Finished::Changes(id) = &finished
@@ -2511,7 +2535,11 @@ impl Viewer {
                                     } else {
                                         viewer.finish_edit(finished);
                                     }
-                                    viewer.drain_edits();
+                                    if disconnected {
+                                        viewer.edits.reset("Disconnected");
+                                    } else {
+                                        viewer.drain_edits();
+                                    }
                                     cx.notify();
                                 } else if viewer.late_save(epoch, &result) {
                                     cx.notify();
@@ -2562,6 +2590,10 @@ impl Viewer {
             self.keys = None;
         }
         self.updates = None;
+        self.edits.reset("Window closed");
+        if let Some(notice) = self.edits.footer_notice() {
+            eprintln!("{notice}");
+        }
         self.answers = None;
         self.browser_chrome.reset();
         let images = self.images.stop();
@@ -2808,6 +2840,7 @@ impl Viewer {
     fn activate_ask(&mut self, index: usize, viewport: Frame) {
         let ask = &self.scene.as_ref().unwrap().asks[index];
         select_ask(ask, &mut self.selection, &mut self.camera, viewport);
+        self.reveal_selected();
         self.reconcile_group_selection();
         if self.drawer {
             self.focus_drawer(Some(index));
@@ -2836,9 +2869,16 @@ impl Viewer {
             self.availability.records_navigation(),
         );
         self.reconcile_group_selection();
+        self.reveal_selected();
         self.terminals.blur();
         self.browsers.blur();
         self.link_notice = None;
+    }
+
+    fn reveal_selected(&mut self) {
+        self.reveal = self.scene.as_ref().zip(self.selection.single())
+            .filter(|_| self.availability.records_navigation())
+            .map(|(scene, id)| scene_chrome::Reveal::new(self.link, scene, id));
     }
 
     fn open_note_link(&mut self, source: &str, url: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -4173,7 +4213,7 @@ impl Viewer {
     }
 
     fn edit_scene(&self) -> Option<&Scene> {
-        if self.drawer || self.dialogs().into_iter().any(|open| open) {
+        if self.drawer || self.draining_current_board() || self.dialogs().into_iter().any(|open| open) {
             return None;
         }
         editable(&self.availability, &self.scene)
@@ -4243,6 +4283,7 @@ impl Viewer {
             .and_then(|host| host.edit(edit));
         if let Err(error) = result {
             let finished = self.edits.finish(Err(error));
+            self.edits.reset("Disconnected");
             self.finish_edit(finished);
         }
     }
@@ -4770,6 +4811,7 @@ impl Viewer {
         let scene = div().relative().flex_1().overflow_hidden().bg(rgb(BOARD));
         let Some(board) = &self.scene else {
             self.board_view.take();
+            self.reveal = None;
             let notice = match &self.availability {
                 Availability::Unlinked => message("Connecting…", "Looking for local easld", false),
                 _ if self.board_tabs.reconnecting() => message("Reconnecting…", "R: Retry now", false),
@@ -4801,6 +4843,9 @@ impl Viewer {
             };
             return (scene.child(notice), String::new());
         };
+        let scene = scene.when(!self.hide_board_chrome, |scene| {
+            scene.child(self.grid.draw(self.camera, viewport.w, window))
+        });
         let zoom = self.camera.zoom();
         let card_text = CardText::new(chrome, zoom);
         let view = PaintBounds::viewport(self.camera, viewport);
@@ -4970,8 +5015,18 @@ impl Viewer {
                 let moving = object.is_ink() && preview.is_some_and(|drag| drag.moves(&object.id));
                 drawn(object, frame, zoom, is_selected, live_path.as_deref(), moving)
             } else {
+                let author = (!self.hide_board_chrome && zoom >= 0.5).then(|| {
+                    object.author_name(board).filter(|_| {
+                        let (header, sides) = if object.kind == Kind::Group {
+                            (GROUP_HEADER * zoom, 28. * zoom)
+                        } else {
+                            (TILE_HEADER, 16.)
+                        };
+                        frame.w >= 160. + sides + 2. && frame.h >= header + 2.
+                    })
+                }).flatten();
                 card(object, frame, zoom, is_selected, browser_typing && is_selected, &card_text, CardContent {
-                    terminal, image: art, preview: content,
+                    terminal, image: art, preview: content, author,
                 })
                     .children(self.browser_chrome_tile(object, frame, zoom, cx))
                     .children(notice)
@@ -5015,6 +5070,34 @@ impl Viewer {
             }
         }
         let mut scene = scene.children(children);
+        if let Some(members) = members {
+            let pad = 12. * zoom;
+            let visible_members = Frame { x: viewport.x - pad, y: viewport.y - pad,
+                w: viewport.w + 2. * pad, h: viewport.h + 2. * pad };
+            let members = members.iter().filter_map(|id| {
+                let object = index.object(&board.objects, id)?;
+                let frame = object.drawable_frame()?;
+                let frame = preview.map_or(frame, |gesture| gesture.shown(object, frame));
+                let frame = self.camera.screen_frame(frame);
+                visible_members.intersects(frame).then_some(frame)
+            }).collect();
+            scene = scene.child(scene_chrome::dim(members, zoom));
+        }
+        let flash = self.reveal.as_ref().filter(|_| self.availability.records_navigation()).and_then(|reveal| {
+            let strength = reveal.strength(self.link, board, self.selection.single(), Instant::now());
+            if strength <= 0. { return None; }
+            let object = index.object(&board.objects, &reveal.id)?;
+            let frame = object.drawable_frame()?;
+            let frame = preview.map_or(frame, |gesture| gesture.shown(object, frame));
+            let frame = self.camera.screen_frame(frame);
+            viewport.intersects(frame).then_some((frame, strength))
+        });
+        if let Some((frame, strength)) = flash {
+            scene = scene.child(scene_chrome::flash(frame, zoom, strength));
+            self.reveal.as_mut().unwrap().schedule(cx);
+        } else {
+            self.reveal = None;
+        }
         if let Some(frame) = handles {
             scene = scene.children(Handle::points(frame).map(|(_, [x, y])| {
                 div()
@@ -5201,15 +5284,16 @@ impl Viewer {
 
 /// A notice on the empty canvas: neutral, or red for a board that could not be read.
 fn message(title: &'static str, detail: &str, failed: bool, width: Pixels, chrome: ChromeTextSize, top: f64) -> Div {
+    message_body(title, detail, failed, width, chrome).absolute().top(pixels(top)).left(px(24.))
+}
+
+fn message_body(title: &'static str, detail: &str, failed: bool, width: Pixels, chrome: ChromeTextSize) -> Div {
     let (surface, edge, heading) = if failed {
         (ERROR_SURFACE, ERROR, ERROR)
     } else {
         (TILE, HAIRLINE, INK)
     };
     div()
-        .absolute()
-        .top(pixels(top))
-        .left(px(24.))
         .max_w(width)
         .bg(rgb(surface))
         .border_1()
@@ -5246,6 +5330,9 @@ fn footer_text(label: &'static str, details: String, compact_tabs: bool) -> (Opt
 
 impl Render for Viewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.board_tabs.connect_switch) {
+            self.connect(window, cx);
+        }
         // Whatever ended a stretch of typing, whose pastes went at once, asked for this frame: a
         // read of the clipboard for those pastes, which can never land now, stops.
         for session in self.answering.abandoned() {
@@ -5557,8 +5644,8 @@ impl Render for Viewer {
                         div().flex().items_center().gap_2().text_size(chrome.px(11.))
                             .children(self.menu_strip(window_width, cx))
                             .child(div().min_w_0().truncate().text_color(rgb(MUTED))
-                                .child(if let Some(notice) = self.edits.stroke_notice {
-                                    SharedString::from(notice)
+                                .child(if let Some(notice) = self.edits.footer_notice() {
+                                    notice
                                 } else if let Some(hint) = self.edits.notice.as_ref().and_then(|notice| edit_hint(Some(notice), self.tool)) {
                                     hint
                                 } else if let Some(hint) = drawer_hint(self.drawer, asks > 0, self.answer_mode()) {
@@ -5574,7 +5661,7 @@ impl Render for Viewer {
                 div().absolute().left(px(12.)).top(px(12.)).px_2().py_1().rounded(px(4.))
                     .bg(rgb(PANEL)).text_size(chrome.px(12.)).text_color(rgb(STALE)).child(label)
             }))
-            .children(self.composer_visible().then(|| self.composer.render(footer_height, drawer_width, chrome, cx)))
+            .children(self.composer_visible().then(|| self.composer.render(footer_height, drawer_width, pixels(viewport.h), chrome, cx)))
             .children(self.drawing_overlay(viewport, cx))
             .children(self.inspector.as_ref().map(|inspector| inspector.render(self.selection.len(), self.can_answer(), f32::from(window.viewport_size().width), chrome, cx)))
             .children(self.find.as_ref().zip(self.scene.as_ref()).map(|(find, scene)| find.render(scene, chrome, cx)))
@@ -6279,7 +6366,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn switching_tabs_expires_an_old_stroke_error_without_hiding_a_new_drop() {
+    fn parking_a_closed_tab_expires_an_old_stroke_error_without_hiding_a_new_drop() {
         with_keyboard_board(json!([]), |cx, handle| {
             handle.update(cx, |viewer, window, _| {
                 viewer.edits.stroke_notice = Some("Stroke not saved.");

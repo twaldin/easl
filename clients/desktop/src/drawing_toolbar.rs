@@ -1,4 +1,4 @@
-use super::{Action, ChromeTextSize, Frame, Viewer, app_menu, ellipse, message, paint, pixels, stroke};
+use super::{Action, ChromeTextSize, Frame, Viewer, app_menu, ellipse, message_body, paint, pixels, stroke};
 use crate::palette::{HAIRLINE, HIGHLIGHT, INK, MUTED, PANEL, drawing_color};
 use easl_desktop::{DrawingChange, DrawingColor, Fill};
 use gpui::{AnyElement, AvailableSpace, Bounds, Canvas, Context, Div, MouseButton, MouseDownEvent, PathBuilder, Pixels, Render, SharedString, Window, canvas, div, fill, point, prelude::*, px, quad, rgb, size, transparent_black};
@@ -171,15 +171,18 @@ impl Viewer {
                 bar
             });
             let notice = empty.then(|| {
-                let width = chrome.px(560.).min((window.viewport_size().width - px(48.)).max(px(0.)));
-                let mut notice = div().size_full().overflow_hidden().child(message(
-                    "Board is empty", "No objects to preview", false, width, chrome, Layout::notice_top(shown),
-                )).into_any_element();
-                notice.prepaint_as_root(point(px(0.), px(0.)), size(
-                    AvailableSpace::Definite(pixels(space.w)), AvailableSpace::Definite(pixels(space.h)),
-                ), window, cx);
-                notice
-            });
+                let width = chrome.px(560.).min((pixels(space.w) - px(48.)).max(px(0.)));
+                let mut notice = message_body(
+                    "Board is empty", "No objects to preview", false, width, chrome,
+                ).into_any_element();
+                let measured = notice.layout_as_root(size(AvailableSpace::MaxContent, AvailableSpace::MaxContent), window, cx);
+                let top = Layout::notice_top(shown);
+                if top + f64::from(measured.height) > space.h {
+                    return None;
+                }
+                notice.prepaint_at(point(px(24.), pixels(top)), window, cx);
+                Some(notice)
+            }).flatten();
             [notice, toolbar]
         }, |_, elements, window, cx| {
             for mut element in elements.into_iter().flatten() {

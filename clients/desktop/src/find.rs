@@ -1216,6 +1216,7 @@ impl Viewer {
             self.terminals.focus_ready(&object.id, destination.zoom());
         }
         self.reconcile_group_selection();
+        self.reveal_selected();
         self.clear_walk();
         self.link_notice = None;
         self.find = None;
@@ -1359,6 +1360,7 @@ impl Viewer {
         let after = nav_history::reveal(camera, frame, viewport);
         self.navigation.jump(&mut self.camera, &mut self.selection, after, &id, true);
         self.reconcile_group_selection();
+        self.reveal_selected();
     }
 }
 

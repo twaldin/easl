@@ -1174,7 +1174,9 @@ impl Viewer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.park_board();
+        if !self.park_stroke_queue() {
+            self.park_board();
+        }
         self.clear_active_tab();
         self.board_tabs.retry_succeeded();
         self.connection.host = Some(host);
