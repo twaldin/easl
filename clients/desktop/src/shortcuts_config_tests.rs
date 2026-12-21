@@ -1,4 +1,5 @@
 use super::*;
+use std::env;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 struct Config(PathBuf);
@@ -137,6 +138,24 @@ fn board_lifecycle_defaults_do_not_shadow_note_window_or_switcher_commands() {
 }
 
 #[test]
+fn chrome_size_defaults_and_unbound_diagonal_action_round_trip() {
+    let config = Config::new();
+    let mut shortcuts = config.open();
+    for (key, action) in [
+        ("=", Action::IncreaseChromeTextSize),
+        ("-", Action::DecreaseChromeTextSize),
+        ("0", Action::ResetChromeTextSize),
+    ] {
+        assert_eq!(shortcuts.lookup(&stroke(key, PRIMARY_ALT)), Some(action));
+    }
+    let diagonal = Action::AllowDiagonalBoardScrolling;
+    assert_eq!(shortcuts.display(diagonal), None);
+    let key = stroke("f8", PRIMARY);
+    assert!(record(&mut shortcuts, diagonal, &key));
+    assert_eq!(config.open().lookup(&key), Some(diagonal));
+}
+
+#[test]
 fn milestone_shortcuts_keep_open_folder_and_round_trip_a_stacking_swap() {
     let config = Config::new();
     let mut shortcuts = config.open();
@@ -219,6 +238,31 @@ fn lifecycle_defaults_do_not_invalidate_existing_custom_chords() {
     assert_eq!(shortcuts.lookup(&stroke("n", PRIMARY_SHIFT)), Some(Action::Find));
     assert_eq!(shortcuts.display(Action::OpenBoardFolder), None);
     assert_eq!(shortcuts.display(Action::NewNote), None);
+    assert_eq!(fs::read(config.path()).unwrap(), original);
+}
+
+#[test]
+fn chrome_defaults_keep_all_saved_chords_including_their_conflicts() {
+    let config = Config::new();
+    let original = serde_json::to_vec(&serde_json::json!({
+        "overrides": {
+            "zoomIn": binding("=", PRIMARY_ALT),
+            "zoomOut": binding("-", PRIMARY_ALT),
+            "zoomToFit": binding("0", PRIMARY_ALT),
+            "newNote": binding("f9", PRIMARY),
+        }
+    })).unwrap();
+    fs::write(config.path(), &original).unwrap();
+    let loaded = config.open();
+    for (key, saved, new) in [
+        ("=", Action::ZoomIn, Action::IncreaseChromeTextSize),
+        ("-", Action::ZoomOut, Action::DecreaseChromeTextSize),
+        ("0", Action::ZoomFit, Action::ResetChromeTextSize),
+    ] {
+        assert_eq!(loaded.lookup(&stroke(key, PRIMARY_ALT)), Some(saved));
+        assert_eq!(loaded.display(new), None);
+    }
+    assert_eq!(loaded.lookup(&stroke("f9", PRIMARY)), Some(Action::NewNote));
     assert_eq!(fs::read(config.path()).unwrap(), original);
 }
 

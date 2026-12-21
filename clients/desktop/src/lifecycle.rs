@@ -1,4 +1,4 @@
-use super::{Availability, Viewer, connect::button, field, heading, list_row, modal, short_line};
+use super::{Availability, ChromeTextSize, LIST_ROW, Viewer, chrome_heading, connect::button, field, list_row, modal, short_line};
 use super::shortcuts_config;
 use crate::clipboard;
 use crate::palette::{ERROR, MUTED};
@@ -20,10 +20,11 @@ pub(super) enum Action {
 fn click(
     label: &'static str,
     primary: bool,
+    chrome: ChromeTextSize,
     cx: &Context<Viewer>,
     run: impl Fn(&mut Viewer, &mut Window, &mut Context<Viewer>) + 'static,
 ) -> Div {
-    button(label, false, primary).on_mouse_down(
+    button(label, false, primary).h(chrome.px(32.)).text_size(chrome.px(13.)).on_mouse_down(
         MouseButton::Left,
         cx.listener(move |viewer, e: &MouseDownEvent, window, cx| {
             cx.stop_propagation();
@@ -35,11 +36,12 @@ fn click(
     )
 }
 
-pub(super) fn actions(close: bool, cx: &Context<Viewer>) -> Div {
+pub(super) fn actions(close: bool, chrome: ChromeTextSize, cx: &Context<Viewer>) -> Div {
     let action = |label, action| {
         click(
             label,
             action == Action::New,
+            chrome,
             cx,
             move |viewer, window, cx| {
                 viewer.board_action(action, window, cx);
@@ -75,6 +77,7 @@ impl Folder {
         composition: &Composition,
         cursor: usize,
         scroll: &ScrollHandle,
+        chrome: ChromeTextSize,
         cx: &Context<Viewer>,
     ) -> Div {
         let (title, detail, placeholder, submit) = match self {
@@ -92,17 +95,19 @@ impl Folder {
             ),
         };
         let mut panel = div()
-            .max_w(px(500.))
-            .child(heading(title, "Esc to cancel"))
-            .child(detail_line(detail))
-            .child(field(input, composition.composing(), placeholder, cx));
+            .max_w(chrome.px(500.))
+            .text_size(chrome.px(16.))
+            .child(chrome_heading(title, "Esc to cancel", chrome))
+            .child(detail_line(detail, chrome))
+            .child(field(input, composition.composing(), placeholder, chrome, cx));
         if let Self::Open(roots) = self
             && !roots.is_empty()
             && input.text().is_empty()
         {
             let rows = roots.iter().enumerate().map(|(i, root)| {
                 list_row(i == cursor)
-                    .child(div().truncate().text_size(px(13.)).child(short_line(root)))
+                    .h(chrome.px(LIST_ROW))
+                    .child(div().truncate().text_size(chrome.px(13.)).child(short_line(root)))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |viewer, event: &MouseDownEvent, _, cx| {
@@ -113,7 +118,7 @@ impl Folder {
                         }),
                     )
             });
-            panel = panel.child(detail_line("Recent Boards")).child(
+            panel = panel.child(detail_line("Recent Boards", chrome)).child(
                 div()
                     .id("recent-boards")
                     .min_h_0()
@@ -128,12 +133,13 @@ impl Folder {
         }
         let buttons = div()
             .flex()
+            .flex_wrap()
             .gap_2()
             .children(
                 matches!(self, Self::Open(_))
-                    .then(|| click("Browse…", false, cx, Viewer::pick_folder)),
+                    .then(|| click("Browse…", false, chrome, cx, Viewer::pick_folder)),
             )
-            .child(click(submit, true, cx, |viewer, _, cx| {
+            .child(click(submit, true, chrome, cx, |viewer, _, cx| {
                 viewer.submit_folder(None, cx);
             }));
         modal(panel.child(buttons), 56., cx, |viewer| {
@@ -142,8 +148,8 @@ impl Folder {
     }
 }
 
-fn detail_line(text: &'static str) -> Div {
-    div().text_size(px(13.)).text_color(rgb(MUTED)).child(text)
+fn detail_line(text: &'static str, chrome: ChromeTextSize) -> Div {
+    div().text_size(chrome.px(13.)).text_color(rgb(MUTED)).child(text)
 }
 
 // A new board gets a new directory, never an existing file or folder. Only easld writes boards.
@@ -207,35 +213,40 @@ impl Lifecycle {
         self.0.push_back(Dialog::Refused { root, message });
     }
 
-    pub(super) fn render(&self, cx: &Context<Viewer>) -> Option<Div> {
+    pub(super) fn render(&self, chrome: ChromeTextSize, cx: &Context<Viewer>) -> Option<Div> {
         let (title, message) = match self.0.front()? {
             Dialog::Pending(title) => {
-                return Some(modal(div().max_w(px(380.)).child(*title), 80., cx, |_| {}));
+                return Some(modal(
+                    div().max_w(chrome.px(380.)).text_size(chrome.px(16.)).child(*title), 80., cx, |_| {},
+                ));
             }
             Dialog::Error(title, message) => (*title, message),
             Dialog::Refused { message, .. } => ("Could not read the saved board", message),
         };
         let mut panel = div()
-            .max_w(px(560.))
-            .child(heading(
+            .max_w(chrome.px(560.))
+            .text_size(chrome.px(16.))
+            .child(chrome_heading(
                 div().text_color(rgb(ERROR)).child(title),
                 "Esc to dismiss",
+                chrome,
             ))
             .child(
                 div()
                     .id("board-error")
                     .min_h_0()
                     .overflow_scroll()
-                    .text_size(px(13.))
+                    .text_size(chrome.px(13.))
                     .child(message.clone()),
             );
         let mut buttons = div().flex().flex_wrap().gap_2();
         if let Some(Dialog::Refused { .. }) = self.0.front() {
             panel = panel.child(detail_line(
                 "The original was not replaced. Restore a known-good backup at the board file path above or update easld, then retry.",
+                chrome,
             ));
             if recovery_path(message).is_some() {
-                buttons = buttons.child(click("Copy recovery path", false, cx, |viewer, _, cx| {
+                buttons = buttons.child(click("Copy recovery path", false, chrome, cx, |viewer, _, cx| {
                     if let Some(Dialog::Refused { message, .. }) = viewer.lifecycle.0.front()
                         && let Some(path) = recovery_path(message)
                     {
@@ -243,16 +254,16 @@ impl Lifecycle {
                     }
                 }));
             }
-            buttons = buttons.child(click("Retry after restore", true, cx, |viewer, _, cx| {
+            buttons = buttons.child(click("Retry after restore", true, chrome, cx, |viewer, _, cx| {
                 viewer.retry_board(cx);
             }));
         }
         buttons = buttons
-            .child(click("Open another…", false, cx, |viewer, window, cx| {
+            .child(click("Open another…", false, chrome, cx, |viewer, window, cx| {
                 viewer.lifecycle.0.clear();
                 viewer.board_action(Action::Open, window, cx);
             }))
-            .child(click("Dismiss", false, cx, |viewer, _, cx| {
+            .child(click("Dismiss", false, chrome, cx, |viewer, _, cx| {
                 viewer.dismiss_board();
                 cx.notify();
             }));

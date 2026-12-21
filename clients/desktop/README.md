@@ -156,6 +156,10 @@ The window fits the snapshot on open. Press Home to fit it again. Fit can zoom b
 
 Zoom is capped at 100% by default. Click **Zoom >100%** in the footer or choose **View ▸ Allow Board Zoom Past 100%** to raise the limit to 400%. The choice carries across launches. Pinch, modifier-scroll, or use `+` and `-` to zoom. Turning the option off returns the board to at most 100% without moving the point at the center of the viewport.
 
+**View ▸ Allow Diagonal Board Scrolling** is off by default. Board scrolling follows the dominant axis unless you turn it on. Scrollable tiles get the gesture first and keep its momentum. Space-drag always pans freely in both directions. This choice carries across launches.
+
+**View ▸ Increase Chrome Text Size** steps through 100%, 115%, 130%, and 150%. **Decrease Chrome Text Size** steps back; **Reset Chrome Text Size** returns to 100%. The size carries across launches and does not change board zoom or tile content size.
+
 Open **Easl ▸ Settings…** to record, clear, or reset a binding. If two actions want the same chord, swap the bindings or cancel. The menus show your current shortcuts. On Linux and Windows the menu strip is in the footer.
 
 | Menu | Action | Default |
@@ -166,6 +170,8 @@ Open **Easl ▸ Settings…** to record, clear, or reset a binding. If two actio
 | File | Review Changes | Shift+Primary+R |
 | File | Review Branch | Ctrl+Alt+Cmd+R on macOS, Ctrl+Alt+Super+R on Linux, Ctrl+Alt+Win+R on Windows |
 | View | Hide Board Chrome | Ctrl+Alt+Y on Linux, Alt+Primary+T on macOS and Windows |
+| View | Increase, Decrease, Reset Chrome Text Size | Alt+Primary+=, Alt+Primary+−, Alt+Primary+0 |
+| View | Allow Diagonal Board Scrolling | Unbound |
 | Edit | Select All, Copy, Paste | Primary+A, Primary+C, Primary+V |
 | Edit | Duplicate Selection | Primary+D |
 | Edit | Write Prompt | Primary+I |

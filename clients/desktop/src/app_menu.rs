@@ -47,15 +47,16 @@ fn actions(menu: &str) -> impl Iterator<Item = Action> + '_ {
         .filter(move |action| action.group() == menu)
 }
 
-fn checked(action: Action, expanded: bool, hidden: bool) -> bool {
+fn checked(action: Action, expanded: bool, hidden: bool, diagonal: bool) -> bool {
     match action {
         Action::AllowExpandedZoom => expanded,
+        Action::AllowDiagonalBoardScrolling => diagonal,
         Action::HideBoardChrome => hidden,
         _ => false,
     }
 }
 
-pub(super) fn install(shortcuts: &Shortcuts, expanded: bool, hidden: bool, cx: &App) {
+fn install(shortcuts: &Shortcuts, expanded: bool, hidden: bool, diagonal: bool, cx: &App) {
     cx.set_menus(MENUS.iter().map(|&name| {
         let items = actions(name).map(|action| {
             // Display the chord without AppKit taking it away from a typing tile or recorder.
@@ -66,7 +67,7 @@ pub(super) fn install(shortcuts: &Shortcuts, expanded: bool, hidden: bool, cx: &
             match arrangement(action) {
                 Some(Arrange::Align { .. }) => MenuItem::action(label, InvokeAlign(action)),
                 Some(Arrange::Distribute { .. }) => MenuItem::action(label, InvokeDistribute(action)),
-                None => MenuItem::action(label, Invoke(action)).checked(checked(action, expanded, hidden)),
+                None => MenuItem::action(label, Invoke(action)).checked(checked(action, expanded, hidden, diagonal)),
             }
         });
         Menu::new(name).items(
@@ -95,7 +96,7 @@ pub(super) fn tool(action: Action, writable: bool) -> Option<Tool> {
 
 impl Viewer {
     pub(super) fn refresh_shortcut_menu(&self, cx: &App) {
-        install(&self.shortcuts, self.expanded_zoom(), self.hide_board_chrome, cx);
+        install(&self.shortcuts, self.expanded_zoom(), self.hide_board_chrome, self.diagonal_scrolling(), cx);
     }
 
     pub(super) fn expanded_zoom(&self) -> bool {
@@ -147,7 +148,6 @@ impl Viewer {
         let browse = matches!(self.answering.keys(), Keys::Browse);
         let canvas = !typing
             && !self.navigation_takes_text()
-            && !window.has_active_prompt()
             && self.drag.is_none()
             && !self.drawer;
         match action {
@@ -171,7 +171,7 @@ impl Viewer {
             Action::Find if browse && !typing && self.in_code_find(window, cx, true) => {}
             Action::Find if browse => self.open_find(window, cx),
             Action::GoToNextNeedsYou => self.next_needs_you(window, cx),
-            Action::ClearAttention if browse && !window.has_active_prompt() => self.clear_attention(cx),
+            Action::ClearAttention if browse => self.clear_attention(cx),
             Action::NavigateBack => self.navigate(super::nav_history::Step::Back, window, cx),
             Action::NavigateForward => self.navigate(super::nav_history::Step::Forward, window, cx),
             Action::OpenFileAsCode if browse && self.drag.is_none() => {
@@ -234,7 +234,6 @@ impl Viewer {
             Action::BringToFront | Action::SendToBack
                 if !self.navigation_takes_text()
                     && (from_menu || !typing)
-                    && !window.has_active_prompt()
                     && self.drag.is_none()
                     && !self.drawer =>
             {
@@ -248,6 +247,10 @@ impl Viewer {
                 self.refresh_shortcut_menu(cx);
             }
             Action::AllowExpandedZoom => self.toggle_zoom_limit(window, cx),
+            Action::AllowDiagonalBoardScrolling => self.toggle_diagonal_scrolling(cx),
+            Action::IncreaseChromeTextSize | Action::DecreaseChromeTextSize | Action::ResetChromeTextSize => {
+                self.adjust_chrome_text(action);
+            }
             Action::ActualSize
                 if self.zoom_clamp.is_none() && !self.drag.as_ref().is_some_and(Drag::canvas) =>
             {
@@ -323,7 +326,7 @@ impl Viewer {
                 .flex_none()
                 .children(MENUS.iter().enumerate().map(|(index, &name)| {
                     div()
-                        .w(px(44.))
+                        .w(self.chrome_text().px(44.))
                         .text_center()
                         .rounded(px(3.))
                         .cursor_pointer()
@@ -361,47 +364,58 @@ impl Viewer {
         let size = window.viewport_size();
         let available = size.width;
         let margin = px(12.).min(available / 2.);
-        let width = px(384.).min(available - margin * 2.);
-        let left = px(12. + 44. * index as f32).min(available - width - margin);
+        let chrome = self.chrome_text();
+        let footer = pixels(self.footer_height());
+        let width = chrome.px(384.).min(available - margin * 2.);
+        let left = (px(12.) + chrome.px(44.) * index as f32).min(available - width - margin);
+        let mut height = (size.height - footer).max(px(0.));
+        let row_height = chrome.px(26.);
+        let whole_rows = width == chrome.px(384.) && height >= row_height + px(10.);
+        if whole_rows {
+            // Match the panel's 4 px padding and 1 px border at each end.
+            height = row_height * ((height - px(10.)) / row_height).floor() + px(10.);
+        }
         Some(
             div()
                 .id(("app-menu", index))
                 .absolute()
-                .bottom(pixels(super::FOOTER))
+                .bottom(footer)
                 .left(left)
                 .w(width)
-                .max_h((size.height - pixels(super::FOOTER)).max(px(0.)))
+                .max_h(height)
                 .overflow_y_scroll()
                 .p_1()
                 .rounded(px(5.))
                 .border_1()
                 .border_color(rgb(super::HAIRLINE))
                 .bg(rgb(PANEL))
-                .text_size(px(12.))
+                .text_size(chrome.px(12.))
                 .children(actions(MENUS[index]).map(|action| {
                     let enabled = arrangement(action).is_none_or(|command| movable >= command.minimum());
                     div()
+                        .flex_none()
                         .px_2()
-                        .py_1()
+                        .when(whole_rows, |row| row.h(row_height).items_center())
+                        .when(!whole_rows, |row| row.py_1())
                         .flex()
                         .justify_between()
                         .gap_2()
                         .when(enabled, |row| row.cursor_pointer().hover(|row| row.bg(rgb(HIGHLIGHT))))
                         .when(!enabled, |row| row.text_color(rgb(MUTED)))
                         .rounded(px(3.))
-                        .child(format!(
+                        .child(div().min_w_0().child(format!(
                             "{}{}",
-                            if checked(action, self.expanded_zoom(), self.hide_board_chrome) {
+                            if checked(action, self.expanded_zoom(), self.hide_board_chrome, self.diagonal_scrolling()) {
                                 "✓ "
                             } else {
                                 ""
                             },
                             action.label()
-                        ))
+                        )))
                         .children(
                             self.shortcuts
                                 .display(action)
-                                .map(|key| div().text_color(rgb(MUTED)).child(key)),
+                                .map(|key| div().flex_none().text_color(rgb(MUTED)).child(key)),
                         )
                         .on_mouse_down(
                             MouseButton::Left,
@@ -428,17 +442,17 @@ mod tests {
         let mut camera = Camera::default();
         let anchor = [320., 240.];
         let world = camera.world(anchor);
-        assert!(!checked(Action::AllowExpandedZoom, camera.expanded_zoom(), false));
+        assert!(!checked(Action::AllowExpandedZoom, camera.expanded_zoom(), false, false));
         camera.zoom_to(4., anchor);
         assert_eq!(Action::AllowExpandedZoom.label(), "Allow Board Zoom Past 100%");
         assert_eq!(camera.zoom(), 1.);
         camera.set_expanded_zoom(true, anchor);
-        assert!(checked(Action::AllowExpandedZoom, camera.expanded_zoom(), false));
+        assert!(checked(Action::AllowExpandedZoom, camera.expanded_zoom(), false, false));
         camera.zoom_to(6., anchor);
         assert_eq!(camera.zoom(), 4.);
         camera.set_expanded_zoom(false, anchor);
         assert_eq!(camera.zoom(), 1.);
         assert_eq!(camera.world(anchor), world);
-        assert!(!checked(Action::AllowExpandedZoom, camera.expanded_zoom(), false));
+        assert!(!checked(Action::AllowExpandedZoom, camera.expanded_zoom(), false, false));
     }
 }

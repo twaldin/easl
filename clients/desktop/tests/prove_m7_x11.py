@@ -33,7 +33,7 @@ MENU = {
     "Edit": (2, 22, {"Write Prompt": 0, "Copy": 3, "Copy Note as Markdown": 4, "Paste": 5,
                      "Select All": 6, "Paste Mentions into Terminal": 9, "Mention": 10,
                      "Remove Last Mention": 11, "Clear Mentions": 12}),
-    "View": (3, 19, {"Exit Group": 18}),
+    "View": (3, 23, {"Exit Group": 22}),
     "Board": (4, 14, {"Bring to Front": 4, "Enter Group": 6, "Copy Object ID": 7}),
 }
 

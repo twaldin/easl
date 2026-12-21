@@ -19,6 +19,7 @@ from PIL import ImageOps
 sys.dont_write_bytecode = True
 
 import prove_m8_x11 as m8
+from prove_m7_x11 import MENU
 from prove_attention_x11 import AttentionWire
 from prove_x11 import (
     LiveWire, SIGNALS, TERMINAL_PROMPT, TILE_HEADER, Window, active_tab, identical, interrupts, isolate,
@@ -86,7 +87,7 @@ class Replay(m8.Replay):
                         bands.append([y, y])
                     else:
                         bands[-1][1] = y
-            require(len(bands) == (22 if name == "Edit" else 19), f"{name} rows: {bands}")
+            require(len(bands) == MENU[name][1], f"{name} rows: {bands}")
             first, last = bands[row]
             y = (first + last) // 2
             text = read_ink(image.crop((left + 7, y - 9, right, y + 10)))

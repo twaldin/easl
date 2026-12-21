@@ -6,7 +6,7 @@
 
 use super::canvas_edit::Selection;
 use super::find::rank_query;
-use super::{field_frame, heading, input_handler, list_row, no_rows};
+use super::{ChromeTextSize, chrome_heading, field_frame, input_handler, list_row, no_rows};
 use crate::answering::{NOTE_BYTES, Pasted};
 use crate::palette::{ACCENT, ERROR, HAIRLINE, INK, MUTED, PANEL, TILE};
 use crate::terminal::{BracketedPaste, MENTION_PASTE_TIMED_OUT};
@@ -1374,6 +1374,26 @@ impl Composer {
         self.remember_targets();
     }
 
+    fn mention_target<'a>(
+        &'a self, scene: &'a Scene, typing: Option<&'a str>, selected: Option<&'a str>,
+    ) -> Option<&'a str> {
+        let terminal = |id: &&str| scene.terminal(id).is_some();
+        let dock = self.targets.first().map(String::as_str);
+        typing.filter(terminal).or_else(|| {
+            if self.targets_chosen {
+                return dock;
+            }
+            dock.filter(terminal)
+                .or_else(|| selected.filter(terminal))
+                .or_else(|| choose_target(
+                    || scene.drawn_terminals().map(|tile| (tile.id.as_str(), tile.model().is_some())),
+                    None,
+                    self.last_agent.as_deref(),
+                    self.last_terminal.as_deref(),
+                ))
+        })
+    }
+
     fn edit_targets(&mut self) {
         if self.recall.is_some() {
             self.composition.unmark();
@@ -1870,12 +1890,15 @@ impl Composer {
         self.notice = None;
     }
 
-    pub(super) fn render(&self, footer: f64, drawer_width: f32, cx: &Context<super::Viewer>) -> Div {
+    pub(super) fn render(
+        &self, footer: f64, drawer_width: f32, chrome: ChromeTextSize, cx: &Context<super::Viewer>,
+    ) -> Div {
         let title = self.target_label();
         let mut panel = div()
             .w_full()
             .flex()
             .flex_col()
+            .text_size(chrome.px(16.))
             .gap_2()
             .p_3()
             .rounded(px(10.))
@@ -1883,12 +1906,12 @@ impl Composer {
             .border_color(rgb(HAIRLINE))
             .bg(rgb(PANEL));
         if let Some(banner) = self.banner() {
-            panel = panel.child(self.banner_row(banner, cx));
+            panel = panel.child(self.banner_row(banner, chrome, cx));
         }
         panel = panel.child(
-            heading(
+            chrome_heading(
                 div()
-                    .text_size(px(13.))
+                    .text_size(chrome.px(13.))
                     .font_weight(gpui::FontWeight::MEDIUM)
                     .child("Prompt"),
                 if cfg!(target_os = "macos") {
@@ -1896,20 +1919,21 @@ impl Composer {
                 } else {
                     "Ctrl+Enter sends · Esc keeps the draft"
                 },
+                chrome,
             )
             .child(
                 div()
                     .id("composer-targets")
-                    .flex_none()
+                    .min_w_0()
                     .px_2()
                     .py_1()
                     .rounded(px(6.))
                     .border_1()
                     .border_color(rgb(if self.targets.is_empty() { ERROR } else { HAIRLINE }))
-                    .text_size(px(12.))
+                    .text_size(chrome.px(12.))
                     .text_color(rgb(if self.targets.is_empty() { ERROR } else { INK }))
                     .cursor_pointer()
-                    .child(title)
+                    .child(div().truncate().child(title))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|viewer, event: &gpui::MouseDownEvent, window, cx| {
@@ -1927,7 +1951,7 @@ impl Composer {
             ),
         );
         if self.target_menu {
-            panel = panel.child(self.target_rows(cx));
+            panel = panel.child(self.target_rows(chrome, cx));
         }
         if self.focused && self.targets.is_empty() && self.items.iter().all(|item| !item.terminal) {
             panel = panel.child(no_rows(
@@ -1935,10 +1959,11 @@ impl Composer {
             ));
         }
         if !self.tokens.is_empty() {
-            panel = panel.child(self.chips(cx));
+            panel = panel.child(self.chips(chrome, cx));
         }
         let field = field_frame(self.focused)
-            .h(px(if self.focused { 120. } else { 32. }))
+            .h(chrome.px(if self.focused { 120. } else { 32. }))
+            .text_size(chrome.px(13.))
             .items_start()
             .py_1()
             .child(text_input::render(
@@ -1950,7 +1975,7 @@ impl Composer {
             .when(self.focused, |field| field.child(input_handler(cx)));
         panel = panel.child(field);
         if self.focused && self.picker_open() {
-            panel = panel.child(self.picker_rows(cx));
+            panel = panel.child(self.picker_rows(chrome, cx));
         }
         let measure = cx.listener(|viewer: &mut super::Viewer, bounds: &gpui::Bounds<gpui::Pixels>, _, _| {
             viewer.composer.dock_height = bounds.size.height.into();
@@ -1995,12 +2020,12 @@ impl Composer {
         }
     }
 
-    fn banner_row(&self, text: String, cx: &Context<super::Viewer>) -> Div {
+    fn banner_row(&self, text: String, chrome: ChromeTextSize, cx: &Context<super::Viewer>) -> Div {
         let mut row = div()
             .flex()
             .items_center()
             .gap_2()
-            .text_size(px(12.))
+            .text_size(chrome.px(12.))
             .text_color(rgb(if self.notice.is_none() && matches!(self.phase(), Some(Phase::Delivered { .. })) {
                 ACCENT
             } else {
@@ -2009,7 +2034,7 @@ impl Composer {
             .child(div().flex_1().child(text));
         if self.phase().is_some() && self.can_retry() {
             let board = self.board.clone();
-            row = row.child(action_button("Retry", cx, move |viewer, cx| {
+            row = row.child(action_button("Retry", chrome, cx, move |viewer, cx| {
                 if viewer.composer.board == board && viewer.inspector.is_none()
                     && let Ok((ticket, calls)) = viewer.composer.retry()
                 {
@@ -2019,7 +2044,7 @@ impl Composer {
             }));
         }
         if self.phase().is_some() || self.notice.is_some() {
-            row = row.child(action_button("Clear", cx, |viewer, cx| {
+            row = row.child(action_button("Clear", chrome, cx, |viewer, cx| {
                 viewer.composer.clear_status();
                 cx.notify();
             }));
@@ -2049,7 +2074,7 @@ impl Composer {
         }
     }
 
-    fn chip(token: &Staged, index: usize, expanded: bool, cx: &Context<super::Viewer>) -> Div {
+    fn chip(token: &Staged, index: usize, expanded: bool, chrome: ChromeTextSize, cx: &Context<super::Viewer>) -> Div {
         let order = token.order;
         let detail = if token.excerpt.is_empty() {
             token.location.clone()
@@ -2062,13 +2087,13 @@ impl Composer {
             .max_w_full()
             .items_center()
             .gap_1()
-            .h(px(20.))
+            .h(chrome.px(20.))
             .px_2()
             .rounded(px(6.))
             .bg(rgb(TILE))
             .border_1()
             .border_color(rgb(HAIRLINE))
-            .text_size(px(11.))
+            .text_size(chrome.px(11.))
             .child(div().min_w_0().truncate().child(token.label.clone()))
             .child(
                 div()
@@ -2100,24 +2125,24 @@ impl Composer {
             )
     }
 
-    fn chips(&self, cx: &Context<super::Viewer>) -> Div {
+    fn chips(&self, chrome: ChromeTextSize, cx: &Context<super::Viewer>) -> Div {
         let expanded = self.overflowing_chips();
         let row = div().flex().gap_1().items_start().min_w_0();
         let shown = self.shown_chips();
         let strip = div().min_w_0().flex_1();
         let row = if expanded {
             let list = uniform_list("composer-chip-overflow", shown.len(),
-                cx.processor(|viewer: &mut super::Viewer, range: Range<usize>, _, cx| {
+                cx.processor(move |viewer: &mut super::Viewer, range: Range<usize>, _, cx| {
                     let chips = viewer.composer.shown_chips().get(range.clone()).unwrap_or_default();
                     chips.iter().enumerate().map(|(offset, token)| {
-                        div().h(px(22.)).pb(px(2.)).child(Self::chip(token, range.start + offset, true, cx))
+                        div().h(chrome.px(22.)).pb(chrome.px(2.))
+                            .child(Self::chip(token, range.start + offset, true, chrome, cx))
                     }).collect()
                 }),
-            ).w_full().h(px(shown.len().min(VISIBLE_CHIPS) as f32 * 22.))
+            ).w_full().h(chrome.px(shown.len().min(VISIBLE_CHIPS) as f32 * 22.))
                 .track_scroll(&self.chip_scroll)
                 .when(shown.len() > VISIBLE_CHIPS, |list| list.pr(px(7.)));
-            row.child(strip.relative()
-                .on_scroll(|_, _, cx| cx.stop_propagation())
+            row.on_scroll(|_, _, cx| cx.stop_propagation()).child(strip.relative()
                 .child(list)
                 .children((shown.len() > VISIBLE_CHIPS).then(|| {
                     let scroll = self.chip_scroll.0.borrow().base_handle.clone();
@@ -2135,7 +2160,7 @@ impl Composer {
                 })))
         } else {
             row.child(strip.flex().flex_wrap().gap_1().children(shown.iter().enumerate().map(
-                |(index, token)| Self::chip(token, index, false, cx),
+                |(index, token)| Self::chip(token, index, false, chrome, cx),
             )))
         };
         row.when(self.tokens.len() > VISIBLE_CHIPS, |row| {
@@ -2144,14 +2169,14 @@ impl Composer {
             } else {
                 format!("+{} more", self.tokens.len() - VISIBLE_CHIPS).into()
             };
-            row.child(action_button(label, cx, |viewer, cx| {
+            row.child(action_button(label, chrome, cx, |viewer, cx| {
                 viewer.composer.toggle_chip_overflow();
                 cx.notify();
             }))
         })
     }
 
-    fn picker_rows(&self, cx: &Context<super::Viewer>) -> Div {
+    fn picker_rows(&self, chrome: ChromeTextSize, cx: &Context<super::Viewer>) -> Div {
         if self.matches.is_empty() {
             return no_rows("No matching tile.".into());
         }
@@ -2161,6 +2186,7 @@ impl Composer {
             let cursor = row == self.cursor;
             col = col.child(
                 list_row(cursor)
+                    .h(chrome.px(super::LIST_ROW))
                     .id(("composer-mention", row))
                     .on_mouse_down(
                         MouseButton::Left,
@@ -2180,7 +2206,7 @@ impl Composer {
                             .overflow_hidden()
                             .child(
                                 div()
-                                    .text_size(px(13.))
+                                    .text_size(chrome.px(13.))
                                     .child(if item.title.is_empty() {
                                         item.id.clone()
                                     } else {
@@ -2189,7 +2215,7 @@ impl Composer {
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_size(chrome.px(11.))
                                     .text_color(rgb(MUTED))
                                     .child(format!(
                                         "{} · {}{}",
@@ -2208,7 +2234,7 @@ impl Composer {
         col
     }
 
-    fn target_rows(&self, cx: &Context<super::Viewer>) -> Div {
+    fn target_rows(&self, chrome: ChromeTextSize, cx: &Context<super::Viewer>) -> Div {
         let terminals: Vec<_> = self.items.iter().filter(|item| item.terminal).collect();
         if terminals.is_empty() {
             return no_rows("No terminal on this board.".into());
@@ -2219,6 +2245,7 @@ impl Composer {
             let id = item.id.clone();
             col = col.child(
                 list_row(row == self.menu_cursor)
+                    .h(chrome.px(super::LIST_ROW))
                     .id(("composer-target", row))
                     .on_mouse_down(
                         MouseButton::Left,
@@ -2235,7 +2262,7 @@ impl Composer {
                     .child(item.label())
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(chrome.px(11.))
                             .text_color(rgb(MUTED))
                             .child(item.id.clone()),
                     ),
@@ -3461,6 +3488,7 @@ fn unix_now() -> i64 {
 
 fn action_button(
     label: impl Into<gpui::SharedString>,
+    chrome: ChromeTextSize,
     cx: &Context<super::Viewer>,
     on: impl Fn(&mut super::Viewer, &mut Context<super::Viewer>) + 'static,
 ) -> Div {
@@ -3471,7 +3499,7 @@ fn action_button(
         .rounded(px(6.))
         .border_1()
         .border_color(rgb(HAIRLINE))
-        .text_size(px(11.))
+        .text_size(chrome.px(11.))
         .text_color(rgb(INK))
         .cursor_pointer()
         .child(label.into())
@@ -3557,20 +3585,7 @@ impl super::Viewer {
         let scene = self.scene.as_ref()
             .filter(|scene| !scene.closed && matches!(self.availability, super::Availability::Live))
             .ok_or(NO_LIVE_TERMINAL)?;
-        let target = self.terminals.typing().filter(|id| scene.terminal(id).is_some())
-            .or_else(|| {
-                if self.composer.targets_chosen {
-                    return self.composer.targets.first().map(String::as_str);
-                }
-                self.composer.targets.first().map(String::as_str).filter(|id| scene.terminal(id).is_some())
-                    .or_else(|| self.selection.single().filter(|id| scene.terminal(id).is_some()))
-                    .or_else(|| choose_target(
-                        || scene.drawn_terminals().map(|tile| (tile.id.as_str(), tile.model().is_some())),
-                        None,
-                        self.composer.last_agent.as_deref(),
-                        self.composer.last_terminal.as_deref(),
-                    ))
-            })
+        let target = self.composer.mention_target(scene, self.terminals.typing(), self.selection.single())
             .ok_or("No terminal to paste into. Focus a terminal or choose a prompt target.")?
             .to_owned();
         let block = MentionBlock::snapshot(

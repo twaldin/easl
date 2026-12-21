@@ -216,20 +216,6 @@ struct Parked {
     editor: Option<NoteEditor>,
 }
 
-const ZOOM_PREFERENCE: &str = "allow-zoom-past-100";
-
-pub(super) fn read_zoom_preference(dir: &Path) -> bool {
-    let mut value = [0; 2];
-    fs::File::open(dir.join(ZOOM_PREFERENCE))
-        .and_then(|mut file| file.read(&mut value))
-        .is_ok_and(|n| n == 1 && value[0] == b'1')
-}
-
-pub(super) fn write_zoom_preference(dir: &Path, enabled: bool) -> std::io::Result<()> {
-    fs::create_dir_all(dir)?;
-    connect::atomic_private_write(&dir.join(ZOOM_PREFERENCE), dir, if enabled { b"1" } else { b"0" })
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 struct SavedViewport {
     zoom: f64,
@@ -341,7 +327,7 @@ pub(super) struct BoardTabs {
 }
 
 impl BoardTabs {
-    pub(super) fn new(persist: bool) -> Self {
+    pub(super) fn new(dir: Option<&Path>) -> Self {
         Self {
             tabs: Vec::new(),
             active: None,
@@ -349,8 +335,7 @@ impl BoardTabs {
             parked: HashMap::new(),
             viewport: None,
             read: None,
-            store: persist.then(connect::config_dir).flatten()
-                .map(|dir| ViewportStore::new(dir.join("viewports"))),
+            store: dir.map(|dir| ViewportStore::new(dir.join("viewports"))),
             failures: 0,
             retry: None,
             landing: None,
@@ -521,14 +506,15 @@ fn tab_shortcut(key: &Keystroke) -> Option<usize> {
 
 impl Viewer {
     pub(super) fn tab_strip(&self, cx: &Context<Self>) -> Div {
+        let chrome = self.chrome_text();
         div().flex().min_w_0().max_w(gpui::relative(0.64)).items_center().gap_1()
             .child(div().id("board-tabs").flex().min_w_0().items_center().gap_1().overflow_x_scroll()
                 .track_scroll(&self.board_tabs.scroll)
                 .children(self.board_tabs.tabs.iter().enumerate().map(|(index, tab)| {
                     let active = self.board_tabs.active == Some(index);
-                    div().flex_none().max_w(px(150.)).h(px(20.)).px_1().gap_1().rounded(px(4.))
+                    div().flex_none().max_w(chrome.px(150.)).h(chrome.px(20.)).px_1().gap_1().rounded(px(4.))
                         .flex().items_center().bg(rgb(if active { HIGHLIGHT } else { RAISED }))
-                        .hover(|tab| tab.bg(rgb(HIGHLIGHT))).cursor_pointer().text_size(px(11.))
+                        .hover(|tab| tab.bg(rgb(HIGHLIGHT))).cursor_pointer().text_size(chrome.px(11.))
                         .text_color(rgb(if active { ACCENT } else { INK }))
                         .children(tab.attention.needs().and_then(|items| items.first()).map(|item| attention::dot(item.reason)))
                         .child(div().min_w_0().truncate().child(match tab.attention.needs().map(<[Item]>::len) {
@@ -550,7 +536,7 @@ impl Viewer {
                             }
                         }))
                 })))
-            .child(div().flex_none().px_2().rounded(px(4.)).text_size(px(14.)).cursor_pointer()
+            .child(div().flex_none().px_2().rounded(px(4.)).text_size(chrome.px(14.)).cursor_pointer()
                 .hover(|plus| plus.bg(rgb(HIGHLIGHT))).child("+")
                 .on_mouse_down(MouseButton::Left, cx.listener(|viewer, event: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
@@ -578,7 +564,7 @@ impl Viewer {
     }
 
     pub(super) fn land_on_tab(&mut self, key: BoardKey, landing: Landing, window: &mut Window, cx: &mut Context<Self>) {
-        if self.board_tabs.landing.is_some() || !self.can_land_attention(window) {
+        if self.board_tabs.landing.is_some() || !self.can_land_attention() {
             return;
         }
         let Some(tab) = self.board_tabs.tabs.iter().find(|tab| tab.key == key) else { return };
@@ -617,7 +603,7 @@ impl Viewer {
     ) {
         let PendingLanding { from, key, generation, intent, target, mut live, receive, host, answers } = pending;
         self.board_tabs.landing = None;
-        if self.board_tabs.active_key() != Some(&from) || !self.can_land_attention(window) {
+        if self.board_tabs.active_key() != Some(&from) || !self.can_land_attention() {
             return;
         }
         let history = if let Landing::History(step) = intent {
@@ -1002,25 +988,26 @@ mod tests {
     fn zoom_preference_defaults_off_and_restores_the_chosen_limit() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
+        let preference = super::super::ZOOM_PREFERENCE;
         let read_camera = || {
             let mut camera = Camera::default();
-            camera.set_expanded_zoom(read_zoom_preference(dir), [0., 0.]);
+            camera.set_expanded_zoom(connect::read_preference(dir, preference) == Some(1), [0., 0.]);
             camera.zoom_to(2., [0., 0.]);
             camera
         };
         assert_eq!(read_camera().zoom(), 1.);
-        write_zoom_preference(dir, true).unwrap();
+        connect::write_preference(dir, preference, 1).unwrap();
         let mut camera = read_camera();
         assert_eq!(camera.zoom(), 2.);
-        write_zoom_preference(dir, false).unwrap();
-        camera.set_expanded_zoom(read_zoom_preference(dir), [0., 0.]);
+        connect::write_preference(dir, preference, 0).unwrap();
+        camera.set_expanded_zoom(connect::read_preference(dir, preference) == Some(1), [0., 0.]);
         assert_eq!(camera.zoom(), 1.);
         assert_eq!(read_camera().zoom(), 1.);
     }
 
     #[test]
     fn closing_background_tabs_does_not_switch_boards_and_closing_active_picks_neighbor() {
-        let mut tabs = BoardTabs::new(false);
+        let mut tabs = BoardTabs::new(None);
         let a = key("relay a", "brd_same");
         let b = key("relay b", "brd_same");
         let c = key("relay b", "brd_other");
@@ -1060,7 +1047,7 @@ mod tests {
             });
             Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap())
         };
-        let mut tabs = BoardTabs::new(false);
+        let mut tabs = BoardTabs::new(None);
         let a = key("relay a", "brd_same");
         let b = key("relay b", "brd_same");
         for board in [&b, &a] {
@@ -1091,7 +1078,7 @@ mod tests {
 
     #[test]
     fn background_revalidation_restores_the_tour_stop_and_projection_matches_the_scene() {
-        let mut tabs = BoardTabs::new(false);
+        let mut tabs = BoardTabs::new(None);
         let a = key("relay a", "brd_a");
         let b = key("relay a", "brd_b");
         for board in [&b, &a] {
@@ -1127,7 +1114,7 @@ mod tests {
         use super::super::Selection;
 
         let [a, b, c] = ["brd_a", "brd_b", "brd_c"].map(|board| key("relay", board));
-        let mut tabs = BoardTabs::new(false);
+        let mut tabs = BoardTabs::new(None);
         for board in [&a, &b, &c] {
             tabs.activate(board.clone(), None, board.board.clone(), false);
         }
@@ -1206,7 +1193,7 @@ mod tests {
     fn landing_fixture(viewer: &mut Viewer, window: &Window, a: &BoardKey, b: &BoardKey, opening: Option<&str>) {
         viewer.scene = None;
         viewer.navigation = Default::default();
-        viewer.board_tabs = BoardTabs::new(false);
+        viewer.board_tabs = BoardTabs::new(None);
         viewer.live = Some(Follower::new(a.link.clone()));
         viewer.board_tabs.activate(b.clone(), None, "B".into(), true);
         viewer.board_tabs.install_attention(&Scene::from_snapshot(landing_snapshot(b, opening, &["obj_b"])));
@@ -1417,7 +1404,7 @@ mod tests {
 
     #[test]
     fn same_board_id_on_another_transport_does_not_inherit_the_parked_camera() {
-        let mut tabs = BoardTabs::new(false);
+        let mut tabs = BoardTabs::new(None);
         let a = key("relay a", "brd_same");
         let b = key("relay b", "brd_same");
         let mut camera = Camera::default();
@@ -1449,7 +1436,7 @@ mod tests {
         let asks = std::slice::from_ref(&ask);
 
         for (refused, expected) in [(false, "AB!"), (true, "AXB!")] {
-            let mut tabs = BoardTabs::new(false);
+            let mut tabs = BoardTabs::new(None);
             let mut answering = Answering::default();
             tabs.activate(a.clone(), None, "A".into(), false);
             answering.install(asks, (1, 0));

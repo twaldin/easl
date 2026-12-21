@@ -1,4 +1,4 @@
-use super::{RETRY_KEY, Viewer, connect::button, heading, list_row, modal};
+use super::{RETRY_KEY, Viewer, chrome_heading, connect::button, list_row, modal};
 use crate::palette::{ERROR, HAIRLINE, MUTED};
 use gpui::{
     Context, Div, Keystroke, Modifiers, MouseButton, MouseDownEvent, ScrollHandle, div, prelude::*,
@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
     collections::BTreeMap,
-    env, fs,
+    fs,
     io::{self, Write},
     path::{Path, PathBuf},
     sync::Arc,
@@ -204,6 +204,10 @@ actions! {
     ZoomOut => ("zoomOut", "Zoom Out", "View", Some(binding("-", PRIMARY)));
     ZoomFit => ("zoomToFit", "Zoom to Fit", "View", Some(binding("9", PRIMARY)));
     AllowExpandedZoom => ("toggleBoardZoomPast100", "Allow Board Zoom Past 100%", "View", None);
+    AllowDiagonalBoardScrolling => ("toggleDiagonalBoardScrolling", "Allow Diagonal Board Scrolling", "View", None);
+    IncreaseChromeTextSize => ("increaseChromeText", "Increase Chrome Text Size", "View", Some(binding("=", PRIMARY_ALT)));
+    DecreaseChromeTextSize => ("decreaseChromeText", "Decrease Chrome Text Size", "View", Some(binding("-", PRIMARY_ALT)));
+    ResetChromeTextSize => ("resetChromeText", "Reset Chrome Text Size", "View", Some(binding("0", PRIMARY_ALT)));
     Address => ("focusBrowserAddress", "Focus Browser Address", "View", Some(binding("l", PRIMARY)));
     ReloadPage => ("reloadPage", "Reload Page", "View", Some(binding("r", PRIMARY)));
     NavigateBack => ("navigateBack", "Back", "View", Some(binding("[", PRIMARY)));
@@ -389,26 +393,6 @@ fn key_name(key: &str) -> Cow<'_, str> {
     })
 }
 
-fn config_path() -> Option<PathBuf> {
-    fn absolute(var: &str) -> Option<PathBuf> {
-        env::var_os(var)
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-    }
-    if let Some(dir) = env::var_os("EASL_DESKTOP_CONFIG_DIR") {
-        let dir = PathBuf::from(dir);
-        return dir.is_absolute().then(|| dir.join("shortcuts.json"));
-    }
-    #[cfg(target_os = "windows")]
-    let dir = absolute("APPDATA")?;
-    #[cfg(target_os = "macos")]
-    let dir = absolute("HOME")?.join("Library/Application Support");
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    let dir =
-        absolute("XDG_CONFIG_HOME").or_else(|| absolute("HOME").map(|p| p.join(".config")))?;
-    Some(dir.join("easl/shortcuts.json"))
-}
-
 type Overrides = BTreeMap<Action, Option<Binding<String>>>;
 
 #[derive(Clone, Default)]
@@ -498,6 +482,9 @@ fn read_config(path: &Path) -> io::Result<Option<Overrides>> {
         Action::PasteMentions,
         Action::MentionCurrent,
         Action::RemoveLastMention,
+        Action::IncreaseChromeTextSize,
+        Action::DecreaseChromeTextSize,
+        Action::ResetChromeTextSize,
     ] {
         if !overrides.contains_key(&action)
             && overrides.values().any(|custom| {
@@ -665,8 +652,7 @@ pub(crate) struct Shortcuts {
 }
 
 impl Shortcuts {
-    pub(super) fn load(cx: &mut Context<Viewer>) -> Self {
-        let path = config_path();
+    pub(super) fn load(path: Option<PathBuf>, cx: &mut Context<Viewer>) -> Self {
         let pending = path.clone().map(|path| {
             let read = cx
                 .background_executor()
@@ -899,14 +885,18 @@ impl Shortcuts {
         }
     }
 
-    pub(super) fn render(&self, cx: &Context<Viewer>) -> Div {
+    pub(super) fn render(&self, chrome: super::ChromeTextSize, cx: &Context<Viewer>) -> Div {
+        let control = |label, highlighted, command, cx: &Context<Viewer>| {
+            control(label, highlighted, command, cx).text_size(chrome.px(13.)).h(chrome.px(32.))
+        };
         if let Some(pending) = self.pending {
             let panel = div()
-                .child(heading("Keyboard Shortcuts", "Esc to dismiss"))
+                .text_size(chrome.px(16.))
+                .child(chrome_heading("Keyboard Shortcuts", "Esc to dismiss", chrome))
                 .child(hint(match pending {
                     Pending::Load => "Loading shortcuts…",
                     Pending::Save => "Saving shortcuts…",
-                }))
+                }, chrome))
                 .child(control("Done", true, Command::Done, cx));
             return modal(panel, 48., cx, |_| {});
         }
@@ -934,25 +924,29 @@ impl Shortcuts {
                         .flex_none()
                         .px_2()
                         .pt_2()
-                        .text_size(px(12.))
+                        .text_size(chrome.px(12.))
                         .text_color(rgb(MUTED))
                         .child(group)
                 });
                 let selected = recording == Some(action);
                 let row = list_row(selected)
+                    .when(chrome != super::ChromeTextSize::default(), |row| {
+                        row.h_auto().min_h(chrome.px(super::LIST_ROW)).py_1().flex_wrap()
+                    })
                     .flex_none()
                     .child(
                         div()
                             .min_w_0()
                             .flex_1()
-                            .text_size(px(13.))
+                            .text_size(chrome.px(13.))
                             .child(action.label()),
                     )
                     .child(hint(
                         assigned(self.overrides(), action)
                             .map_or_else(|| "None".into(), Binding::display),
+                        chrome,
                     ))
-                    .when(action == Action::Address, |row| row.child(hint("Fixed")))
+                    .when(action == Action::Address, |row| row.child(hint("Fixed", chrome)))
                     .when(
                         action != Action::Address && conflict.is_none() && self.load_error.is_none(),
                         |row| {
@@ -987,7 +981,7 @@ impl Shortcuts {
                     "Swap the shortcuts for {} and {}?",
                     conflict.action.label(),
                     conflict.other.label()
-                )))
+                ), chrome))
                 .child(
                     div()
                         .flex()
@@ -999,34 +993,37 @@ impl Shortcuts {
             hint(format!(
                 "Press a shortcut for {}. Escape cancels recording.",
                 action.label()
-            ))
+            ), chrome)
         } else if self.load_error.is_some() {
-            hint("Using default shortcuts.")
+            hint("Using default shortcuts.", chrome)
         } else {
             hint(
                 "Choose Record, then press a shortcut. Plain and Shift-only keys are for drawing tools.",
+                chrome,
             )
         };
         let panel = div()
-            .max_w(px(560.))
-            .child(heading(
+            .max_w(chrome.px(560.))
+            .text_size(chrome.px(16.))
+            .child(chrome_heading(
                 "Keyboard Shortcuts",
                 if recording.is_some() || conflict.is_some() {
                     "Esc to cancel"
                 } else {
                     "Esc to dismiss"
                 },
+                chrome,
             ))
             .child(status)
             .children(
                 self.load_error
                     .as_ref()
-                    .map(|error| hint(error.clone()).text_color(rgb(ERROR))),
+                    .map(|error| hint(error.clone(), chrome).text_color(rgb(ERROR))),
             )
             .children(
                 self.error
                     .as_ref()
-                    .map(|error| hint(error.clone()).text_color(rgb(ERROR))),
+                    .map(|error| hint(error.clone(), chrome).text_color(rgb(ERROR))),
             )
             .child(list)
             .when(conflict.is_none(), |panel| {
@@ -1073,10 +1070,10 @@ impl Viewer {
     }
 }
 
-fn hint(text: impl IntoElement) -> Div {
+fn hint(text: impl IntoElement, chrome: super::ChromeTextSize) -> Div {
     div()
         .flex_none()
-        .text_size(px(12.))
+        .text_size(chrome.px(12.))
         .text_color(rgb(MUTED))
         .child(text)
 }

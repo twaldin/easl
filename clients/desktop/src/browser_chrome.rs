@@ -1,5 +1,5 @@
 use super::{
-    Availability, CanvasHit, Tool, Viewer, center, focus, heading, modal, pixels, shortcut, titled,
+    Availability, CanvasHit, Tool, Viewer, center, chrome_heading, focus, modal, pixels, shortcut, titled,
     xy,
 };
 use crate::answering::Pasted;
@@ -700,6 +700,7 @@ impl Viewer {
         if object.kind != Kind::Browser || !visible(frame, zoom) {
             return None;
         }
+        let chrome = self.chrome_text();
         let id = &object.id;
         let field = self.browser_chrome.field.as_ref().filter(|field| matches!(&field.target, Destination::Tile { id: current, popup: false } if current == id));
         let busy = self.browser_chrome.pending(id);
@@ -733,7 +734,7 @@ impl Viewer {
                     .rounded(px(4.))
                     .text_center()
                     .line_height(px(22.))
-                    .text_size(px(14.))
+                    .text_size(chrome.px(14.))
                     .text_color(rgb(if live && !busy { INK } else { MUTED }))
                     .child(glyph)
                     .when(live && !busy, |button| {
@@ -755,7 +756,7 @@ impl Viewer {
             );
         }
         let field_frame = div()
-            .h(px(22.))
+            .h(chrome.px(22.).min(px(26.)))
             .flex_1()
             .min_w_0()
             .px_1()
@@ -767,7 +768,7 @@ impl Viewer {
                 HAIRLINE
             }))
             .bg(rgb(TILE))
-            .text_size(px(11.))
+            .text_size(chrome.px(11.))
             .flex()
             .items_center()
             .overflow_hidden();
@@ -813,13 +814,14 @@ impl Viewer {
                 .px_2()
                 .py_1()
                 .text_color(rgb(ERROR))
-                .text_size(px(11.))
+                .text_size(chrome.px(11.))
                 .child(text)
         })))
     }
 
     pub(super) fn browser_chrome_overlay(&self, cx: &Context<Self>) -> Option<Div> {
         let field = self.browser_chrome.field.as_ref()?;
+        let chrome = self.chrome_text();
         let (title, submit, placeholder) = match field.target {
             Destination::New(..) => (
                 "New Browser Tile",
@@ -834,23 +836,28 @@ impl Viewer {
         };
         Some(modal(
             div()
-                .max_w(px(460.))
-                .child(heading(title, "Esc to cancel"))
-                .child(super::field_frame(true).child(render_address(field, &self.keyboard, cx)))
+                .max_w(chrome.px(460.))
+                .text_size(chrome.px(16.))
+                .child(chrome_heading(title, "Esc to cancel", chrome))
+                .child(super::field_frame(true).h(chrome.px(32.)).text_size(chrome.px(13.))
+                    .child(render_address(field, &self.keyboard, cx)))
                 .children(field.error.or((!placeholder.is_empty()).then_some(placeholder)).map(|message| {
                     div()
-                        .text_size(px(12.))
+                        .text_size(chrome.px(12.))
                         .text_color(rgb(if field.error.is_some() { ERROR } else { MUTED }))
                         .child(message)
                 }))
-                .child(super::connect::button(submit, false, true).on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|viewer, _: &MouseDownEvent, window, cx| {
-                        cx.stop_propagation();
-                        viewer.submit_browser_field(window, cx);
-                        viewer.overlay_click = true;
-                    }),
-                )),
+                .child(super::connect::button(submit, false, true)
+                    .h(chrome.px(32.))
+                    .text_size(chrome.px(13.))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|viewer, _: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            viewer.submit_browser_field(window, cx);
+                            viewer.overlay_click = true;
+                        }),
+                    )),
             64.,
             cx,
             |viewer| viewer.browser_chrome.field = None,

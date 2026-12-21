@@ -1,4 +1,4 @@
-use super::{Viewer, heading, input_handler, list_row, modal, short_line};
+use super::{ChromeTextSize, LIST_ROW, Viewer, chrome_heading, input_handler, list_row, modal, short_line};
 use crate::answering::Pasted;
 use crate::clipboard;
 use crate::palette::{BOARD, ERROR, FOCUS_RING, HAIRLINE, HIGHLIGHT, INK, MUTED, RAISED, TILE};
@@ -96,6 +96,29 @@ pub(super) fn config_dir() -> Option<PathBuf> {
         .or_else(|| absolute("HOME").map(|p| p.join(".config")))?
         .join("easl-desktop");
     Some(dir)
+}
+
+// Keep the original default shortcut path; a custom config directory owns every preference.
+pub(super) fn shortcuts_path(dir: &Path) -> PathBuf {
+    if env::var_os("EASL_DESKTOP_CONFIG_DIR").is_some() {
+        dir.join("shortcuts.json")
+    } else {
+        dir.with_file_name("easl").join("shortcuts.json")
+    }
+}
+
+pub(super) fn read_preference(dir: &Path, name: &str) -> Option<u16> {
+    let mut value = [0; 4];
+    let n = fs::File::open(dir.join(name)).ok()?.read(&mut value).ok()?;
+    if n == value.len() || !value[..n].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(&value[..n]).ok()?.parse().ok()
+}
+
+pub(super) fn write_preference(dir: &Path, name: &str, value: u16) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    atomic_private_write(&dir.join(name), dir, value.to_string().as_bytes())
 }
 
 fn load_recents(path: &Path) -> io::Result<Vec<Recent>> {
@@ -596,14 +619,14 @@ impl Connect {
         Ok(Some((recent, link)))
     }
 
-    fn render_field(&self, name: FieldName, cx: &Context<Viewer>) -> Div {
+    fn render_field(&self, name: FieldName, chrome: ChromeTextSize, cx: &Context<Viewer>) -> Div {
         let field = &self.fields[name as usize];
         let focused = self.focused() == Some(name);
         div()
             .flex_none()
             .child(
                 div()
-                    .text_size(px(12.))
+                    .text_size(chrome.px(12.))
                     .text_color(rgb(MUTED))
                     .child(name.label()),
             )
@@ -611,7 +634,7 @@ impl Connect {
                 div()
                     .relative()
                     .w_full()
-                    .h(px(32.))
+                    .h(chrome.px(32.))
                     .px_2()
                     .flex()
                     .items_center()
@@ -619,7 +642,7 @@ impl Connect {
                     .border_1()
                     .border_color(rgb(if focused { FOCUS_RING } else { HAIRLINE }))
                     .bg(rgb(TILE))
-                    .text_size(px(13.))
+                    .text_size(chrome.px(13.))
                     .child(text_input::render(
                         &field.input,
                         field.composition.composing(),
@@ -642,7 +665,7 @@ impl Connect {
             )
     }
 
-    pub(super) fn render(&self, cx: &Context<Viewer>) -> Div {
+    pub(super) fn render(&self, chrome: ChromeTextSize, cx: &Context<Viewer>) -> Div {
         let linked = self.switching;
         let title = if linked {
             "Switch Host"
@@ -660,6 +683,8 @@ impl Connect {
                 self.focus == Focus::Method(method),
                 self.method == method,
             )
+            .h(chrome.px(32.))
+            .text_size(chrome.px(13.))
             .flex_1()
             .on_mouse_down(
                 MouseButton::Left,
@@ -687,7 +712,7 @@ impl Connect {
                 .flex()
                 .gap_2()
                 .items_center()
-                .text_size(px(12.))
+                .text_size(chrome.px(12.))
                 .child(div().flex_none().child(status))
                 .children(self.local.path.as_ref().map(|path| {
                     div()
@@ -701,15 +726,18 @@ impl Connect {
         } else {
             "Connect"
         };
-        let connect = button(label, self.focus == Focus::Submit, true).on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|viewer, e: &MouseDownEvent, window, cx| {
-                cx.stop_propagation();
-                if e.click_count == 1 {
-                    viewer.submit_host(None, window, cx);
-                }
-            }),
-        );
+        let connect = button(label, self.focus == Focus::Submit, true)
+            .h(chrome.px(32.))
+            .text_size(chrome.px(13.))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|viewer, e: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    if e.click_count == 1 {
+                        viewer.submit_host(None, window, cx);
+                    }
+                }),
+            );
         let recent = (!self.recents.is_empty()).then(|| {
             let (session, revision) = (self.session, self.recent_revision);
             div()
@@ -719,7 +747,7 @@ impl Connect {
                 .gap_1()
                 .child(
                     div()
-                        .text_size(px(12.))
+                        .text_size(chrome.px(12.))
                         .text_color(rgb(MUTED))
                         .child("Recent Hosts"),
                 )
@@ -742,6 +770,7 @@ impl Connect {
                                 HostKey::Relay => "Enter a command to reconnect".into(),
                             };
                             list_row(self.focus == Focus::Recent(row))
+                                .h(chrome.px(LIST_ROW))
                                 .child(
                                     div()
                                         .min_w_0()
@@ -749,13 +778,13 @@ impl Connect {
                                         .child(
                                             div()
                                                 .truncate()
-                                                .text_size(px(13.))
+                                                .text_size(chrome.px(13.))
                                                 .child(short_line(entry.host.label())),
                                         )
                                         .child(
                                             div()
                                                 .truncate()
-                                                .text_size(px(11.))
+                                                .text_size(chrome.px(11.))
                                                 .text_color(rgb(MUTED))
                                                 .child(short_line(&detail)),
                                         ),
@@ -777,18 +806,19 @@ impl Connect {
                 )
         });
         let panel = div()
-            .max_w(px(480.))
+            .max_w(chrome.px(480.))
             .min_h_0()
-            .child(heading(
+            .child(chrome_heading(
                 div()
-                    .text_size(px(16.))
+                    .text_size(chrome.px(16.))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .child(title),
                 hint,
+                chrome,
             ))
             .child(
                 div()
-                    .text_size(px(13.))
+                    .text_size(chrome.px(13.))
                     .text_color(rgb(MUTED))
                     .child("Choose where your Easl boards are running."),
             )
@@ -798,15 +828,15 @@ impl Connect {
                 self.method
                     .fields()
                     .iter()
-                    .map(|&name| self.render_field(name, cx)),
+                    .map(|&name| self.render_field(name, chrome, cx)),
             )
             .child(
                 div().flex().items_center().gap_2().child(connect).child(
                     div()
                         .min_w_0()
                         .flex_1()
-                        .min_h(px(20.))
-                        .text_size(px(12.))
+                        .min_h(chrome.px(20.))
+                        .text_size(chrome.px(12.))
                         .text_color(rgb(if self.error.is_some() { ERROR } else { MUTED }))
                         .child(self.error.clone().unwrap_or_else(|| {
                             if self.pending {
@@ -862,13 +892,10 @@ pub(super) struct Connection {
 }
 
 impl Connection {
-    pub(super) fn new(enabled: bool, no_recent: bool) -> Self {
+    pub(super) fn new(enabled: bool, recent_dir: Option<&Path>) -> Self {
         Self {
             enabled,
-            recents: (enabled && !no_recent)
-                .then(config_dir)
-                .flatten()
-                .map(|dir| Recents::new(dir.join("recent.json"))),
+            recents: recent_dir.map(|dir| Recents::new(dir.join("recent.json"))),
             sheet: None,
             requested_board: None,
             host: None,
@@ -1087,9 +1114,9 @@ impl Viewer {
         let label = self.connection.host.as_ref().map_or("Host", HostKey::label);
         div()
             .flex_none()
-            .max_w(px(132.))
+            .max_w(self.chrome_text().px(132.))
             .px_2()
-            .h(px(19.))
+            .h(self.chrome_text().px(19.))
             .rounded(px(9.))
             .flex()
             .gap_1()
@@ -1097,7 +1124,7 @@ impl Viewer {
             .bg(rgb(RAISED))
             .hover(|pill| pill.bg(rgb(HIGHLIGHT)))
             .cursor_pointer()
-            .text_size(px(11.))
+            .text_size(self.chrome_text().px(11.))
             .child(div().truncate().child(short_line(label)))
             .child(div().flex_none().text_color(rgb(MUTED)).child("⌄"))
             .on_mouse_down(
@@ -1332,7 +1359,7 @@ mod tests {
 
     #[test]
     fn cli_and_launcher_share_a_recent_host_except_for_distinct_sockets() {
-        let mut connection = Connection::new(true, true);
+        let mut connection = Connection::new(true, None);
         let target = "tim@host";
         let default = HostKey::ssh(target, "");
         connection.explicit(&Link::Relay(Relay::ssh("ssh", target, None).unwrap()));
@@ -1426,7 +1453,7 @@ mod tests {
             std::thread::spawn(move || {
                 let mut connection = Connection {
                     recents: Some(Recents::new(path)),
-                    ..Connection::new(true, true)
+                    ..Connection::new(true, None)
                 };
                 let replies = [1, 2].map(|index| {
                     let Recent { host, board, .. } = ssh(index);
@@ -1461,7 +1488,7 @@ mod tests {
 
     #[test]
     fn refresh_cannot_change_the_focused_recent_or_update_a_reopened_sheet() {
-        let mut connection = Connection::new(true, true);
+        let mut connection = Connection::new(true, None);
         connection.sheet = Some(Connect::new(Local::default(), 1, true));
         assert!(connection.install_recents(1, vec![ssh(1)]));
         let sheet = connection.sheet.as_mut().unwrap();
