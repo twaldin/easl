@@ -1,4 +1,4 @@
-use crate::model::{BoardSnapshot, Frame, Scene, parse_object};
+use crate::model::{BoardSnapshot, DrawingColor, DrawingStyle, Fill, Frame, Scene, parse_object};
 use serde::{Deserialize, Serialize, de::IgnoredAny};
 use serde_json::{Map, Value, value::RawValue};
 use smol::channel::{Receiver, Sender};
@@ -12,6 +12,7 @@ use std::{
     ops::RangeInclusive,
     path::Path,
     process::ExitStatus,
+    sync::Arc,
 };
 
 const REQUEST_ID: &str = "easl-viewer-board";
@@ -183,6 +184,7 @@ pub enum EditAction {
     CreateDrawing {
         frame: Frame,
         drawing: Drawing,
+        style: DrawingStyle,
     },
     /// A note's title and text, each only if it changed: an empty title removes it.
     Note {
@@ -217,7 +219,7 @@ pub enum Drawing {
     Rect,
     Ellipse,
     Text(String),
-    Stroke(Vec<[f64; 2]>),
+    Stroke(Arc<[[f64; 2]]>),
     Arrow {
         from: ArrowEndpoint,
         to: ArrowEndpoint,
@@ -239,6 +241,13 @@ pub enum BatchEdit {
     Delete { ids: Vec<String> },
     Group { members: Vec<String> },
     Paste { objects: Vec<PasteObject>, notice: String, group: Option<String> },
+    Restyle { changes: Vec<(String, u64, DrawingChange)> },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DrawingChange {
+    Color(DrawingColor),
+    Fill(Fill),
 }
 
 #[derive(Debug, PartialEq)]
@@ -938,25 +947,30 @@ fn edit_request(
     enum DrawingProps<'a> {
         Filled {
             kind: &'static str,
-            color: &'static str,
-            fill: &'static str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            fill: Option<Fill>,
         },
         Text {
             kind: &'static str,
-            color: &'static str,
             text: &'a str,
         },
         Stroke {
             kind: &'static str,
-            color: &'static str,
             points: &'a [[f64; 2]],
         },
         Arrow {
             from: &'a ArrowEndpoint,
             to: &'a ArrowEndpoint,
             route: &'static str,
-            color: &'static str,
         },
+    }
+
+    #[derive(Serialize)]
+    struct StyledDrawing<'a> {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        color: Option<Cow<'a, str>>,
+        #[serde(flatten)]
+        drawing: DrawingProps<'a>,
     }
 
     #[derive(Serialize)]
@@ -996,6 +1010,19 @@ fn edit_request(
     }
 
     #[derive(Serialize)]
+    struct RestyleBatch<'a> {
+        board: &'a str,
+        ops: &'a [BatchOp<'a>],
+    }
+
+    #[derive(Serialize)]
+    #[serde(untagged)]
+    enum StyleProp<'a> {
+        Color { color: Option<Cow<'a, str>> },
+        Fill { fill: Option<Fill> },
+    }
+
+    #[derive(Serialize)]
     #[serde(tag = "method", content = "params")]
     enum BatchOp<'a> {
         #[serde(rename = "layout.translate")]
@@ -1010,6 +1037,8 @@ fn edit_request(
         },
         #[serde(rename = "object.create")]
         Paste(&'a PasteObject),
+        #[serde(rename = "object.update")]
+        Restyle { id: &'a str, opening: &'a str, rev: u64, props: StyleProp<'a> },
     }
 
     #[derive(Serialize)]
@@ -1023,6 +1052,13 @@ fn edit_request(
             method,
             params,
         })
+    }
+
+    fn color_value(color: DrawingColor) -> Option<Cow<'static, str>> {
+        match color {
+            DrawingColor::Hex(rgb) => Some(Cow::Owned(format!("#{:06x}", rgb & 0xffffff))),
+            _ => color.name().map(Cow::Borrowed),
+        }
     }
 
     fn titled(title: &str) -> Option<&str> {
@@ -1145,26 +1181,19 @@ fn edit_request(
                 require_location: None,
             },
         ),
-        EditAction::CreateDrawing { frame, drawing } => {
-            let color = "grey";
-            let filled = |kind| {
-                (
+        EditAction::CreateDrawing { frame, drawing, style } => {
+            let (kind, props) = match drawing {
+                Drawing::Rect | Drawing::Ellipse => (
                     "shape",
                     DrawingProps::Filled {
-                        kind,
-                        color,
-                        fill: "semi",
+                        kind: if matches!(drawing, Drawing::Rect) { "rect" } else { "ellipse" },
+                        fill: (style.fill != Fill::None).then_some(style.fill),
                     },
-                )
-            };
-            let (kind, props) = match drawing {
-                Drawing::Rect => filled("rect"),
-                Drawing::Ellipse => filled("ellipse"),
+                ),
                 Drawing::Text(text) => (
                     "shape",
                     DrawingProps::Text {
                         kind: "text",
-                        color,
                         text,
                     },
                 ),
@@ -1172,7 +1201,6 @@ fn edit_request(
                     "shape",
                     DrawingProps::Stroke {
                         kind: "ink",
-                        color,
                         points,
                     },
                 ),
@@ -1182,7 +1210,6 @@ fn edit_request(
                         from,
                         to,
                         route: "straight",
-                        color,
                     },
                 ),
             };
@@ -1192,7 +1219,10 @@ fn edit_request(
                     replay: params,
                     opening,
                     kind,
-                    props,
+                    props: StyledDrawing {
+                        color: color_value(style.color),
+                        drawing: props,
+                    },
                     frame,
                     require_location: None,
                 },
@@ -1280,6 +1310,23 @@ fn edit_request(
                     // Old hosts infer object-reference mode and reject the explicit option.
                     let ops: Vec<_> = objects.iter().map(BatchOp::Paste).collect();
                     send(&ops)
+                }
+                BatchEdit::Restyle { changes } => {
+                    // The host's viewer-scoped batch accepts no object.update ops.
+                    let ops: Vec<_> = changes.iter().map(|(id, rev, change)| {
+                        BatchOp::Restyle {
+                            id,
+                            opening,
+                            rev: *rev,
+                            props: match *change {
+                                DrawingChange::Color(color) => StyleProp::Color { color: color_value(color) },
+                                DrawingChange::Fill(fill) => StyleProp::Fill {
+                                    fill: (fill != Fill::None).then_some(fill),
+                                },
+                            },
+                        }
+                    }).collect();
+                    encode(method, RestyleBatch { board, ops: &ops })
                 }
             }
         }
@@ -1438,6 +1485,7 @@ fn decode_edit(reply: Reply<'_>, edit: &Edit) -> Result<EditOutcome, TransportEr
                 BatchEdit::Delete { ids } => ids.len(),
                 BatchEdit::Arrange { moves } => moves.len(),
                 BatchEdit::Paste { objects, .. } => objects.len(),
+                BatchEdit::Restyle { changes } => changes.len(),
                 _ => 1,
             };
             if applied.revision < *rev || applied.results.len() != expected {
@@ -1463,6 +1511,17 @@ fn decode_edit(reply: Reply<'_>, edit: &Edit) -> Result<EditOutcome, TransportEr
                         if translated.frames.len() != 1 || !translated.frames.contains_key(id) {
                             return Err(TransportError::InvalidReply(
                                 "layout.translate acknowledged the wrong objects",
+                            ));
+                        }
+                    }
+                    Ok(EditOutcome::Updated)
+                }
+                BatchEdit::Restyle { changes } => {
+                    for ((id, rev, _), result) in changes.iter().zip(applied.results) {
+                        let object = written(result.get().as_bytes())?;
+                        if object.id.0 != id.as_str() || object.rev.get() < *rev {
+                            return Err(TransportError::InvalidReply(
+                                "object.update acknowledged the wrong object or revision",
                             ));
                         }
                     }
@@ -1677,5 +1736,60 @@ mod paste_tests {
             decode_edit(parse_object(raw.as_bytes()).unwrap(), &paste()).unwrap(),
             EditOutcome::Pasted { ids: vec!["obj_group_new".into()], bounds: Frame { x: 4., y: 8., w: 95., h: 80. } },
         );
+    }
+}
+
+#[cfg(test)]
+mod drawing_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn restyle_batches_guard_every_object_and_only_patch_the_edited_prop() {
+        let edit = Edit {
+            epoch: 2,
+            viewer: "v_drawing".into(),
+            step: 3,
+            action: EditAction::Batch {
+                rev: 20,
+                edit: BatchEdit::Restyle {
+                    changes: vec![
+                        ("obj_a".into(), 4, DrawingChange::Color(DrawingColor::Hex(0x00feaa))),
+                        ("obj_b".into(), 5, DrawingChange::Color(DrawingColor::Default)),
+                        ("obj_c".into(), 6, DrawingChange::Fill(Fill::Solid)),
+                        ("obj_d".into(), 7, DrawingChange::Fill(Fill::None)),
+                    ],
+                },
+            },
+        };
+        let (_, line) = edit_request(&edit, "brd_drawing", "open_current").unwrap();
+        let request: Value = serde_json::from_slice(&line).unwrap();
+        let op = |id, rev, props| json!({
+            "method": "object.update",
+            "params": {"id": id, "rev": rev, "opening": "open_current", "props": props}
+        });
+        assert_eq!(request, json!({
+            "id": EDIT_ID, "method": "object.batch", "params": {
+                "board": "brd_drawing",
+                "ops": [
+                    op("obj_a", 4, json!({"color": "#00feaa"})),
+                    op("obj_b", 5, json!({"color": null})),
+                    op("obj_c", 6, json!({"fill": "solid"})),
+                    op("obj_d", 7, json!({"fill": null})),
+                ]
+            }
+        }));
+        let written = |id, rev| json!({
+            "object": {"id": id, "rev": rev, "frame": {"x": 0, "y": 0, "w": 20, "h": 20}}
+        });
+        let mut reply = json!({"id": EDIT_ID, "ok": true, "result": {"revision": 21, "results": [
+            written("obj_a", 5), written("obj_b", 6), written("obj_c", 7), written("obj_d", 8),
+        ]}});
+        let decode = |value: &Value| {
+            decode_edit(parse_object(value.to_string().as_bytes()).unwrap(), &edit)
+        };
+        assert_eq!(decode(&reply).unwrap(), EditOutcome::Updated);
+        reply["result"]["results"][2]["object"]["id"] = json!("obj_other");
+        assert!(matches!(decode(&reply), Err(TransportError::InvalidReply(_))));
     }
 }

@@ -8,6 +8,7 @@ use crate::keyboard::X11Keys;
 use crate::palette::{
     ACCENT, BOARD, ERROR, ERROR_SURFACE, FOCUS_RING, HAIRLINE, HIGHLIGHT, INK, MUTED, OUTLINE,
     PANEL, RAISED, STALE, TILE,
+    drawing_color,
 };
 use crate::text_input::{self, Composing, LINES, TextInput};
 use crate::{Launch, Source};
@@ -43,6 +44,8 @@ mod code_tiles;
 mod code_syntax;
 #[path = "content_links.rs"]
 mod content_links;
+#[path = "drawing_toolbar.rs"]
+mod drawing_toolbar;
 #[path = "composer.rs"]
 mod composer;
 #[path = "connect.rs"]
@@ -85,8 +88,8 @@ use changes_tiles::ChangesTiles;
 use code_tiles::{CodeInput, CodeTiles, Layout as CodeLayout};
 use connect::Connection;
 use easl_desktop::{
-    Answers, Ask, AskContext, BoardObject, BoardTarget, BoardUpdate, BodyFont, Camera, Edit, Fill,
-    Follower, Frame, Host, Kind, Link, Scene, ShapeKind, TransportError, read_reply,
+    Answers, Ask, AskContext, BoardObject, BoardTarget, BoardUpdate, BodyFont, Camera, DrawingStyle, Edit,
+    Fill, Follower, Frame, Host, Kind, Link, Scene, ShapeKind, TransportError, read_reply,
 };
 use find::Find;
 use graph_tiles::GraphTiles;
@@ -197,9 +200,11 @@ pub(crate) struct Viewer {
     shortcuts: Shortcuts,
     step_keys: StepKeys,
     open_menu: Option<usize>,
+    menu_scroll: ScrollHandle,
     hide_board_chrome: bool,
     space_down: bool,
     tool: Tool,
+    drawing_style: DrawingStyle,
     drag: Option<Drag>,
     edits: Edits,
     zoom_scroll: f64,
@@ -470,9 +475,11 @@ fn open_with_config(
             shortcuts: Shortcuts::load(config_dir.as_deref().map(connect::shortcuts_path), cx),
             step_keys: Default::default(),
             open_menu: None,
+            menu_scroll: ScrollHandle::new(),
             hide_board_chrome: false,
             space_down: false,
             tool: Tool::default(),
+            drawing_style: DrawingStyle::default(),
             drag: None,
             edits: Edits::default(),
             zoom_scroll: 0.,
@@ -1716,11 +1723,13 @@ fn ellipse(
     path
 }
 
-fn interior(fill: Fill) -> Option<u32> {
-    match fill {
-        Fill::None => None,
-        Fill::Semi => Some(PANEL),
-        Fill::Solid => Some(TILE),
+fn interior(fill: Fill, color: u32) -> Option<gpui::Rgba> {
+    match (fill, color) {
+        (Fill::None, _) => None,
+        (Fill::Semi, OUTLINE) => Some(rgb(PANEL)),
+        (Fill::Solid, OUTLINE) => Some(rgb(TILE)),
+        (Fill::Semi, color) => Some(rgba((color << 8) | 0x24)),
+        (Fill::Solid, color) => Some(rgba((color << 8) | 0xd9)),
     }
 }
 
@@ -1769,41 +1778,41 @@ fn drawing_bounds(frame: Frame) -> Div {
         .h(pixels(frame.h.max(1.)))
 }
 
-fn ellipse_art(frame: Frame, fill: Option<u32>) -> Canvas<()> {
+fn ellipse_art(frame: Frame, fill: Option<gpui::Rgba>, color: u32) -> Canvas<()> {
     let size = [frame.w.max(1.) as f32, frame.h.max(1.) as f32];
     artwork(frame, 0., move |origin, window| {
-        if let Some(fill) = fill {
-            paint(
-                window,
-                ellipse(PathBuilder::fill(), origin, size, 0.).build(),
-                fill,
-            );
+        if let Some(fill) = fill
+            && let Ok(path) = ellipse(PathBuilder::fill(), origin, size, 0.).build()
+        {
+            window.paint_path(path, fill);
         }
         paint(
             window,
             ellipse(stroke(1.), origin, size, 0.5).build(),
-            OUTLINE,
+            color,
         );
     })
 }
 
-fn drawing_preview(draft: DrawingDraft<'_>, camera: Camera) -> Div {
+fn drawing_preview(draft: DrawingDraft<'_>, camera: Camera, style: DrawingStyle) -> Div {
     let world = draft.frame();
     let frame = camera.screen_frame(world);
     let bounds = drawing_bounds(frame);
+    let color = drawing_color(style.color);
+    let fill = interior(style.fill, color);
     match draft {
-        DrawingDraft::Shape(ShapeTool::Rect, _) => {
-            bounds.bg(rgb(PANEL)).border_1().border_color(rgb(OUTLINE))
-        }
-        DrawingDraft::Shape(ShapeTool::Ellipse, _) => bounds.child(ellipse_art(frame, Some(PANEL))),
-        DrawingDraft::Shape(ShapeTool::Text, _) => bounds.border_1().border_color(rgb(OUTLINE)),
+        DrawingDraft::Shape(ShapeTool::Rect, _) => bounds
+            .when_some(fill, |rect, fill| rect.bg(fill))
+            .border_1().border_color(rgb(color)),
+        DrawingDraft::Shape(ShapeTool::Ellipse, _) => bounds.child(ellipse_art(frame, fill, color)),
+        DrawingDraft::Shape(ShapeTool::Text, _) => bounds.border_1().border_color(rgb(color)),
         DrawingDraft::Arrow { path, .. } => bounds.children(
-            arrow_art(world, &path, camera.zoom(), None).map(|art| arrow_line(&art, frame)),
+            arrow_art(world, &path, camera.zoom(), None).map(|art| arrow_line(&art, frame, color)),
         ),
     }
 }
 
-fn freehand_preview(points: impl Iterator<Item = [f64; 2]>, lasso: bool) -> Canvas<()> {
+fn freehand_preview(points: impl Iterator<Item = [f64; 2]>, color: u32, lasso: bool) -> Canvas<()> {
     let mut points = points.map(|[x, y]| [x as f32, y as f32]).peekable();
     let first = points.next().unwrap();
     let origin = gpui::point(px(0.), px(0.));
@@ -1818,7 +1827,7 @@ fn freehand_preview(points: impl Iterator<Item = [f64; 2]>, lasso: bool) -> Canv
     };
     gpui::canvas(|_, _, _| {}, move |_, (), window, _| {
         if let Some(path) = path {
-            window.paint_path(path, rgb(if lasso { ACCENT } else { OUTLINE }));
+            window.paint_path(path, rgb(color));
         }
     }).absolute().size_full()
 }
@@ -1832,13 +1841,15 @@ fn ink_dot(at: gpui::Point<Pixels>) -> Option<gpui::Path> {
 /// Ink strokes are drawn with the rest of their layer in `ink`.
 fn drawn(object: &BoardObject, frame: Frame, zoom: f64, selected: bool, live_path: Option<&[[f64; 2]]>, moving: bool) -> Div {
     let mut bounds = drawing_bounds(frame);
+    let color = object.shape().map(|shape| shape.color).or_else(|| object.arrow().map(|arrow| arrow.color))
+        .map_or(OUTLINE, drawing_color);
     let outline = div()
         .absolute()
         .top_0()
         .left_0()
         .size_full()
         .border_1()
-        .border_color(rgb(OUTLINE));
+        .border_color(rgb(color));
     // Too small to draw a route or a curve in: its bounds stay as the outline of a square. A
     // stroke of one point is still a dot.
     let tiny = tiny(frame);
@@ -1849,7 +1860,7 @@ fn drawn(object: &BoardObject, frame: Frame, zoom: f64, selected: bool, live_pat
     if let Some(arrow) = object.arrow().filter(|_| !tiny) {
         let caption = arrow.caption();
         if let Some(art) = arrow_art(object.frame, live_path.unwrap_or_else(|| arrow.path()), zoom, caption.map(chip_width)) {
-            bounds = bounds.child(arrow_line(&art, frame));
+            bounds = bounds.child(arrow_line(&art, frame, color));
             if let (Some(chip), Some(caption)) = (art.chip, caption) {
                 bounds = bounds.child(caption_chip(caption, chip));
             }
@@ -1857,8 +1868,8 @@ fn drawn(object: &BoardObject, frame: Frame, zoom: f64, selected: bool, live_pat
     } else if let Some(shape) = object.shape().filter(|_| !tiny || mark.is_some()) {
         match shape.kind {
             ShapeKind::Rect | ShapeKind::Unknown => {
-                if let Some(fill) = interior(shape.fill) {
-                    bounds = bounds.bg(rgb(fill));
+                if let Some(fill) = interior(shape.fill, color) {
+                    bounds = bounds.bg(fill);
                 }
                 if !selected {
                     bounds = bounds.child(outline);
@@ -1868,13 +1879,14 @@ fn drawn(object: &BoardObject, frame: Frame, zoom: f64, selected: bool, live_pat
                 }
             }
             ShapeKind::Ellipse => {
-                bounds = bounds.child(ellipse_art(frame, interior(shape.fill)));
+                bounds = bounds.child(ellipse_art(frame, interior(shape.fill, color), color));
                 if zoom >= CAPTION_ZOOM {
                     bounds = bounds.children(shape_label(&shape.text, frame, true));
                 }
             }
             ShapeKind::Text => {
-                bounds = bounds.children(text_block(&shape.text, shape.text_size, frame, zoom));
+                let color = if shape.color == easl_desktop::DrawingColor::Default { INK } else { color };
+                bounds = bounds.children(text_block(&shape.text, shape.text_size, frame, zoom, color));
             }
             ShapeKind::Ink if moving => {
                 let points = shape.ink.drawn(zoom);
@@ -1883,13 +1895,12 @@ fn drawn(object: &BoardObject, frame: Frame, zoom: f64, selected: bool, live_pat
                     let path = match mark {
                         Some(ink::InkMark::Dot(point)) => ink_dot(point_in(origin, scale(point))),
                         Some(ink::InkMark::Line) => {
-                            let width = if zoom < 0.5 { 1. } else { ARROW_STROKE };
-                            polyline(origin, points.iter().copied().map(scale), width).build().ok()
+                            polyline(origin, points.iter().copied().map(scale), ARROW_STROKE).build().ok()
                         }
                         None => None,
                     };
                     if let Some(path) = path {
-                        window.paint_path(path, rgb(OUTLINE));
+                        window.paint_path(path, rgb(color));
                     }
                 }));
             }
@@ -1912,16 +1923,16 @@ fn drawn(object: &BoardObject, frame: Frame, zoom: f64, selected: bool, live_pat
     bounds
 }
 
-fn arrow_line(art: &ArrowArt, frame: Frame) -> Canvas<()> {
+fn arrow_line(art: &ArrowArt, frame: Frame, color: u32) -> Canvas<()> {
     let (line, head) = (art.line.clone(), art.head);
     // The line is thinner below 50% so that a board of many arrows stays light.
     let width = if head.is_some() { ARROW_STROKE } else { 1. };
     artwork(frame, ARROW_REACH, move |origin, window| {
-        paint(window, polyline(origin, line, width).build(), OUTLINE);
+        paint(window, polyline(origin, line, width).build(), color);
         if let Some(head) = head {
             let mut fill = PathBuilder::fill();
             fill.add_polygon(&head.map(|point| point_in(origin, point)), true);
-            paint(window, fill.build(), OUTLINE);
+            paint(window, fill.build(), color);
         }
     })
 }
@@ -1959,7 +1970,7 @@ fn ink_layer(tiles: Vec<(Arc<RenderImage>, [i64; 2])>) -> Canvas<()> {
 /// A text shape's own `lines`, at its `size` times 20 px times the zoom, wrapped at the width of
 /// its `frame` on screen, as on the host. It shows the whole lines that fit the frame's height and
 /// nothing where not one does, or where its font is under 8 px.
-fn text_block(lines: &[Box<str>], size: f64, frame: Frame, zoom: f64) -> Option<Div> {
+fn text_block(lines: &[Box<str>], size: f64, frame: Frame, zoom: f64, color: u32) -> Option<Div> {
     let size = (20. * size * zoom).min(400.);
     let line = size * 1.2;
     let rows = (frame.h / line).floor();
@@ -1973,7 +1984,7 @@ fn text_block(lines: &[Box<str>], size: f64, frame: Frame, zoom: f64) -> Option<
             .overflow_hidden()
             .text_size(pixels(size))
             .line_height(pixels(line))
-            .text_color(rgb(INK))
+            .text_color(rgb(color))
             .children(lines.iter().map(|line| div().child(line.to_string())))
     })
 }
@@ -2500,11 +2511,7 @@ impl Viewer {
                                     } else {
                                         viewer.finish_edit(finished);
                                     }
-                                    while !viewer.edits.busy()
-                                        && let Some(replay) = viewer.edits.take_queued_replay()
-                                    {
-                                        viewer.replay_board_edit(replay);
-                                    }
+                                    viewer.drain_edits();
                                     cx.notify();
                                 } else if viewer.late_save(epoch, &result) {
                                     cx.notify();
@@ -2593,7 +2600,7 @@ impl Viewer {
 
     fn compact_footer(&self, width: Pixels) -> bool {
         let chrome = self.chrome_text();
-        chrome != ChromeTextSize::default() && width <= chrome.px(360.)
+        chrome != ChromeTextSize::default() && width <= chrome.px(440.)
     }
 
     fn footer_height(&self, width: Pixels) -> f64 {
@@ -2817,7 +2824,10 @@ impl Viewer {
 
     fn show_link_target_in(&mut self, id: &str, frame: Frame, viewport: Frame) {
         self.clear_walk();
-        let destination = nav_history::reveal(self.camera, frame, viewport);
+        let mut destination = nav_history::reveal(self.camera, frame, viewport);
+        if let Some(clear) = self.view_below_toolbar(viewport, destination.screen_frame(frame)) {
+            destination = nav_history::reveal(self.camera, frame, clear);
+        }
         self.navigation.jump(
             &mut self.camera,
             &mut self.selection,
@@ -4024,6 +4034,9 @@ impl Viewer {
         if self.tool != tool {
             self.release_composer();
             self.terminals.cancel_scroll(&self.browsers);
+            if matches!(tool, Tool::Draw | Tool::Shape(_) | Tool::Arrow) {
+                self.selection.clear();
+            }
         }
         self.tool = tool;
         if tool != Tool::Select {
@@ -4202,12 +4215,19 @@ impl Viewer {
     }
 
     fn replay_board_edit(&mut self, replay: Replay) {
-        if let Some(epoch) = self.edit_scene().map(|scene| scene.epoch) {
-            if let Some(edit) = self.edits.replay(epoch, replay) {
-                self.send_edit(edit);
-            }
+        if self.edit_scene().is_some() {
+            self.edits.queue_replay(replay);
+            self.drain_edits();
         } else {
             self.edits.notice = Some("Board editing is unavailable.".into());
+        }
+    }
+
+    fn drain_edits(&mut self) {
+        while let Some(edit) = editable(&self.availability, &self.scene)
+            .and_then(|scene| self.edits.next_queued_edit(scene))
+        {
+            self.send_edit(edit);
         }
     }
 
@@ -4291,7 +4311,8 @@ impl Viewer {
                 return Some(Drag::Draw(DrawGesture::arrow(position, object)));
             }
             Tool::Draw => {
-                scene?;
+                editable?;
+                self.edits.begin_ink();
                 return Some(Drag::Ink(Freehand::new(position)));
             }
         }
@@ -4463,7 +4484,7 @@ impl Viewer {
                     if let DrawingDraft::Shape(ShapeTool::Text, frame) = draft {
                         self.tool = Tool::Select;
                         self.new_shape_text(frame, (self.link, epoch), window, cx);
-                    } else if let Some(action) = draft.action() {
+                    } else if let Some(action) = draft.action(self.drawing_style) {
                         self.tool = Tool::Select;
                         let edit = self.edits.author(epoch, action);
                         self.send_edit(edit);
@@ -4471,22 +4492,24 @@ impl Viewer {
                 }
             }
             Some(Drag::Ink(mut path)) => {
-                if !self.edits.busy() && let Some(scene) = self.edit_scene() {
+                if self.edit_scene().is_some() {
                     path.motion(clip_point(self.viewport(window), at));
-                    let edit = self.edits.author(scene.epoch, path.stroke(self.camera));
-                    self.send_edit(edit);
+                    self.edits.queue_ink(path.stroke(self.camera, self.drawing_style));
+                    self.drain_edits();
+                } else {
+                    self.edits.stroke_notice = Some("Stroke not saved.");
                 }
             }
             Some(Drag::Lasso(mut lasso)) => {
                 let viewport = self.viewport(window);
                 lasso.path.motion(clip_point(viewport, at));
-                if let Some(area) = Polygon::new(lasso.path.points().map(|p| clip_point(viewport, p)))
+                if let Some(area) = Polygon::new(lasso.path.points())
                     && let Some(scene) = &self.scene
                 {
                     let camera = self.camera;
                     let preview = self.edits.preview();
                     let members = self.active_group(scene).map(BoardObject::members);
-                    let hits = scene.objects.iter().filter_map(|object| {
+                    let mut hits = scene.objects.iter().filter_map(|object| {
                         let frame = object.drawable_frame()?;
                         let frame = preview.map_or(frame, |gesture| gesture.shown(object, frame));
                         (in_group_scope(members, &object.id)
@@ -4497,11 +4520,13 @@ impl Viewer {
                         for id in hits {
                             self.selection.toggle(id);
                         }
-                    } else {
-                        self.selection.replace(hits);
+                    } else if let Some(first) = hits.next() {
+                        self.selection.replace(std::iter::once(first).chain(hits));
+                    } else if !area.slender() {
+                        self.selection.clear();
                     }
                     self.acknowledge_selection(false, cx);
-                } else if !lasso.toggle {
+                } else if !lasso.toggle && lasso.path.points().count() == 1 {
                     self.selection.clear();
                 }
             }
@@ -4994,13 +5019,18 @@ impl Viewer {
         if let Some(Drag::Draw(gesture)) = &self.drag
             && let Some(draft) = self.drawing_draft(gesture, board, viewport)
         {
-            scene = scene.child(drawing_preview(draft, self.camera));
+            scene = scene.child(drawing_preview(draft, self.camera, self.drawing_style));
+        }
+        for stroke in self.edits.ink_previews() {
+            scene = scene.child(freehand_preview(stroke.screen_points(self.camera), drawing_color(stroke.style.color), false));
         }
         match &self.drag {
-            Some(Drag::Ink(path)) => scene = scene.child(freehand_preview(path.ink_points(), false)),
-            Some(Drag::Lasso(lasso)) => scene = scene.child(freehand_preview(lasso.path.points(), true)),
+            Some(Drag::Ink(path)) => scene = scene.child(freehand_preview(path.points(), drawing_color(self.drawing_style.color), false)),
+            Some(Drag::Lasso(lasso)) => scene = scene.child(freehand_preview(lasso.path.points(), ACCENT, true)),
             _ => {}
         }
+        let chrome_space = Frame { h: (viewport.h - self.composer_dock_height()).max(0.), ..viewport };
+        scene = scene.children(self.drawing_toolbar(chrome_space, cx));
         let percent = zoom * 100.;
         let (limit, decimals) = if percent < 0.1 {
             ("<", 1)
@@ -5010,12 +5040,15 @@ impl Viewer {
             ("", 0)
         };
         let percent = percent.max(0.1);
-        let mut status = format!(
-            "{label}   ·   Rev {}   ·   {limit}{percent:.decimals$}%   ·   {} of {} in view",
-            board.revision,
-            in_view,
-            board.objects.len()
+        let details = format!(
+            "Rev {}   ·   {limit}{percent:.decimals$}%   ·   {} of {} in view",
+            board.revision, in_view, board.objects.len(),
         );
+        let mut status = if self.compact_footer(window.viewport_size().width) && self.live.is_some() {
+            details
+        } else {
+            format!("{label}   ·   {details}")
+        };
         if let Some(group) = group {
             status.push_str("   ·   ");
             status.push_str(group.title());
@@ -5303,7 +5336,8 @@ impl Render for Viewer {
             match tabs {
                 Some(tabs) if compact => {
                     let top = tabs.children(host);
-                    let row = div().flex().gap_3().items_center()
+                    let row = div().flex().gap_2().items_center()
+                        .child(div().flex_none().text_size(chrome.px(13.)).text_color(rgb(status_color)).child(label.to_owned()))
                         .child(status.flex_1().min_w_0()).children(needs);
                     (Some(top), row, asks)
                 }
@@ -5466,7 +5500,7 @@ impl Render for Viewer {
                     .child(
                         div().flex().items_center().gap_3()
                             .child(status.flex_1().min_w_0())
-                            .children(self.edit_scene().is_some().then(|| {
+                            .children((!self.compact_footer(window_width) && self.edit_scene().is_some()).then(|| {
                                 div().flex_none().px_1().rounded(px(4.)).text_size(chrome.px(11.))
                                     .text_color(rgb(if self.tool == Tool::Move { ACCENT } else { MUTED }))
                                     .hover(|label| label.bg(rgb(HIGHLIGHT))).cursor_pointer().child("Move")
@@ -5495,7 +5529,9 @@ impl Render for Viewer {
                         div().flex().items_center().gap_2().text_size(chrome.px(11.))
                             .children(self.menu_strip(window_width, cx))
                             .child(div().min_w_0().truncate().text_color(rgb(MUTED))
-                                .child(if let Some(hint) = self.edits.notice.as_ref().and_then(|notice| edit_hint(Some(notice), self.tool)) {
+                                .child(if let Some(notice) = self.edits.stroke_notice {
+                                    SharedString::from(notice)
+                                } else if let Some(hint) = self.edits.notice.as_ref().and_then(|notice| edit_hint(Some(notice), self.tool)) {
                                     hint
                                 } else if let Some(hint) = drawer_hint(self.drawer, asks > 0, self.answer_mode()) {
                                     SharedString::from(hint)
@@ -7758,14 +7794,14 @@ mod tests {
     fn a_text_shape_shows_only_the_whole_lines_its_frame_holds() {
         let text: Vec<Box<str>> = ["HIDDEN"].map(Box::from).into();
         // At 100%, a line of the 20 px font is 24 px tall, so a 5 px frame shows no text.
-        assert!(text_block(&text, 1., at([0., 0., 120., 5.]), 1.).is_none());
-        assert!(text_block(&text, 1., at([0., 0., 120., 23.9]), 1.).is_none());
-        assert!(text_block(&text, 1., at([0., 0., 120., 24.]), 1.).is_some());
-        assert!(text_block(&text, 0.5, at([0., 0., 120., 11.9]), 1.).is_none());
-        assert!(text_block(&text, 0.5, at([0., 0., 120., 12.]), 1.).is_some());
+        assert!(text_block(&text, 1., at([0., 0., 120., 5.]), 1., INK).is_none());
+        assert!(text_block(&text, 1., at([0., 0., 120., 23.9]), 1., INK).is_none());
+        assert!(text_block(&text, 1., at([0., 0., 120., 24.]), 1., INK).is_some());
+        assert!(text_block(&text, 0.5, at([0., 0., 120., 11.9]), 1., INK).is_none());
+        assert!(text_block(&text, 0.5, at([0., 0., 120., 12.]), 1., INK).is_some());
         // Nor does any frame below an 8 px font.
-        assert!(text_block(&text, 1., at([0., 0., 120., 100.]), 0.39).is_none());
-        assert!(text_block(&text, 1., at([0., 0., 120., 100.]), 0.4).is_some());
+        assert!(text_block(&text, 1., at([0., 0., 120., 100.]), 0.39, INK).is_none());
+        assert!(text_block(&text, 1., at([0., 0., 120., 100.]), 0.4, INK).is_some());
     }
 
     #[test]

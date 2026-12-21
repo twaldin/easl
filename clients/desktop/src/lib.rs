@@ -5,8 +5,8 @@ mod transport;
 pub use graph_model::{GraphEdge, GraphNode, GraphSource, GraphStatus, KnowledgeGraph};
 pub use model::{
     Arrow, Ask, AskContext, AskOption, Asked, AttentionMarker, BODY_COLUMNS, BODY_LINES, BoardObject,
-    BoardSnapshot, Body, BodyFont, Camera, Fill, Frame, Kind, RouteStyle, Scene, Shape, ShapeKind,
-    Stroke,
+    BoardSnapshot, Body, BodyFont, Camera, DrawingColor, DrawingStyle, Fill, Frame, INK_POINTS, Kind,
+    RouteStyle, Scene, Shape, ShapeKind, Stroke,
 };
 #[cfg(feature = "viewer")]
 pub use model::{MermaidLine, NoteKind, note_lines};
@@ -24,7 +24,7 @@ pub use transport::{LinuxProcessGroup, LinuxSshProbe, spawn_group_leader};
 pub use transport::{ClipboardObject, PasteObject};
 pub use transport::{
     Answer, AnswerRequests, Answered, Answers, ArrowEndpoint, BatchEdit, BoardTarget, BoardUpdate,
-    CodeLocation, CodeRef, ComposerReceipt, Drawing, Edit, EditAction, EditOutcome, Follower, Host,
-    Link, NoteText, OpenBoard, PromptLink, Relay, Seen, SeenReport, TransportError, answer_channel, decode_reply,
-    encode_rpc, follow_board, read_reply, spawn_prompt,
+    CodeLocation, CodeRef, ComposerReceipt, Drawing, DrawingChange, Edit, EditAction, EditOutcome,
+    Follower, Host, Link, NoteText, OpenBoard, PromptLink, Relay, Seen, SeenReport, TransportError,
+    answer_channel, decode_reply, encode_rpc, follow_board, read_reply, spawn_prompt,
 };

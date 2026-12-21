@@ -2562,11 +2562,21 @@ pub(crate) fn render(
     focused: bool,
     placeholder: &str,
 ) -> Div {
-    render_field(input, composing, focused, placeholder, false)
+    render_colored(input, composing, focused, placeholder, INK)
+}
+
+pub(crate) fn render_colored(
+    input: &TextInput,
+    composing: Option<Composing>,
+    focused: bool,
+    placeholder: &str,
+    ink: u32,
+) -> Div {
+    render_field(input, composing, focused, placeholder, false, ink)
 }
 
 pub(crate) fn render_masked(input: &TextInput, composing: Option<Composing>, focused: bool, placeholder: &str) -> Div {
-    render_field(input, composing, focused, placeholder, true)
+    render_field(input, composing, focused, placeholder, true, INK)
 }
 
 pub(crate) fn bullets(count: usize) -> String {
@@ -2579,6 +2589,7 @@ fn render_field(
     focused: bool,
     placeholder: &str,
     masked: bool,
+    ink: u32,
 ) -> Div {
     let display_len = |text: &str| if masked { text.chars().count() * '•'.len_utf8() } else { text.len() };
     let shown = input.shown();
@@ -2616,7 +2627,7 @@ fn render_field(
                 let underline = HighlightStyle {
                     underline: Some(UnderlineStyle {
                         thickness: px(1.),
-                        color: Some(rgb(INK).into()),
+                        color: Some(rgb(ink).into()),
                         wavy: false,
                     }),
                     ..Default::default()
@@ -2645,7 +2656,7 @@ fn render_field(
             }
         }
     };
-    let color = rgb(if placeholding { MUTED } else { INK });
+    let color = rgb(if placeholding { MUTED } else { ink });
     if input.shape.lines == 1 {
         return div().w_full().min_w_0().child(Line {
             text: display.into(),

@@ -183,7 +183,7 @@ Primary is Cmd on macOS and Ctrl on Linux and Windows. **Open Board Folder…** 
 
 The **Bring to Front** and **Send to Back** menu items move the selection as one undo step, even while you type in a tile. Their keyboard shortcuts do not intercept tile input. With **Hide Board Chrome**, the canvas extends into the tab bar, footer, and Prompt dock without moving the camera. Press the same shortcut or Esc on the canvas to restore them.
 
-Choose **Board ▸ Draw** or press `P` on the canvas. Drag to draw a freehand stroke. Use `V` or Esc to return to Select; switching tools or pressing Esc during a stroke cancels it. In Select, click or drag the ink itself to select or move it. Strokes support copy, paste, delete, undo, and redo.
+Choose **Board ▸ Draw** or press `P` on the canvas. Drag to draw a freehand stroke. In Select, click or drag the ink itself to select or move it. Strokes support copy, paste, delete, undo, and redo.
 
 **View ▸ Lasso Selection** is off by default and carries across launches. Turn it on to drag a freehand loop from empty canvas in Select mode. Release to select the objects the loop encloses or touches. Hold Shift when starting the loop to toggle those objects without clearing the rest. Esc cancels the loop. Turn the setting off to use a rectangular marquee again.
 
@@ -213,6 +213,8 @@ The separate SSH connections for terminal attachments and home lookups use stric
 
 Click the terminal body to type. Only the typing tile receives keys. Drag to select text, double-click a word, or triple-click a line. Copy with Ctrl+Shift+C (Cmd+C on macOS), and paste with Ctrl+Shift+V (Cmd+V). Use Ctrl-click or Cmd-click to open a URL in your browser or a `path:line` link in a Code tile. When a terminal app has enabled mouse reporting, it receives the mouse; hold Shift to select text instead. Click the header or press Ctrl+Shift+Escape (Cmd+Shift+Escape) to leave the tile. The header shows agent status and a **Restart** control. Drag the header to move the tile or use its handles to resize it.
 
+Opening the **Restart** confirmation cancels pending mention paste to that terminal and keeps the mentions in Prompt. The terminal keeps running unless you confirm.
+
 Scroll over the body to read scrollback. A wheel burst stays with its first owner until a 250 ms gap. Ctrl+scroll (Cmd+scroll on macOS) starts a canvas zoom when the canvas owns the scroll. The viewer detaches terminals outside the viewport or below 50% zoom and leaves the host session running. If attachment fails, the tile shows why. Select it and press `r` to retry. A failed connection also retries once after two seconds while the tile is visible, or once when it comes back into view. Configuration errors and ownership refusals require a manual retry.
 
 Scrollback defaults to 10,000 lines. Set `EASL_TERMINAL_SCROLLBACK` before launch to change it (0 disables it; the maximum is 100,000).
@@ -227,9 +229,9 @@ Select two or more objects other than groups and press Ctrl+G or Cmd+G to group 
 
 ### Move and resize
 
-Drag a tile, a group by its header, or an exposed rectangle, ellipse, or text shape to move it. Dragging a selected object moves all selected movable objects together, including a selected arrow whose ends are both free points. An arrow bound to an object stays attached and follows that object instead. If both a group and its member are selected, the member moves only once. Shapes leave clicks on tiles underneath them alone. Arrows and ink strokes do not intercept clicks. Space-drag always pans instead.
+Drag a tile, a group by its header, or an exposed rectangle, ellipse, or text shape to move it. Dragging a selected object moves all selected movable objects together, including a selected arrow whose ends are both free points. An arrow bound to an object stays attached and follows that object instead. If both a group and its member are selected, the member moves only once. Shapes leave clicks on tiles underneath them alone. Arrows do not intercept clicks. Space-drag always pans instead.
 
-Click **Move** in the footer or press `m` with canvas focus. Drag a tile, an exposed shape, or a group's body or header without changing selection or sending input to a typing tile. Dragging a selected tile moves the selection together. Scrolling in Move pans the board. Press Esc or `v` before release to cancel the drag without saving it.
+Click **Move** in the drawing toolbar or press `h` with canvas focus. Drag a tile, an exposed shape, or a group's body or header without changing selection or sending input to a typing tile. Dragging a selected tile moves the selection together. Scrolling in Move pans the board. Press Esc or `v` before release to cancel the drag without saving it.
 
 With one object selected, drag its corner or edge handle to resize it. Handles appear when the object has enough room on screen. Groups fit their members and move those members together. They do not have resize handles. A resize stops at 32×24 board units or the object's starting size on an axis that was already smaller.
 
@@ -245,13 +247,17 @@ Board picker shortcuts don't take keys away from the ask composer. An answer dra
 
 ### Draw on the canvas
 
-Press `r` for Rectangle or `o` for Ellipse, then drag on the canvas. Both use a neutral gray outline and a semi-filled interior. The preview starts after 4 px of pointer motion. Each side must span at least 8 board units to create the shape on release.
+Use the drawing toolbar at the top center, or press `V`, `H`, `R`, `O`, `A`, `T`, or `P` for Select, Move, Rectangle, Ellipse, Arrow, Text, or Draw.
+
+Choose a color from the palette: Default/Black, Grey, Blue, Green, Orange, Red, or Violet. **Fill** cycles through **None**, **Tint**, and **Solid** for rectangles and ellipses. Select a drawing and choose a color to change it. Select a rectangle or ellipse and use **Fill** to change its fill. Undo and redo those changes in the same viewer session.
+
+Choose Rectangle or Ellipse and drag on the canvas. The preview starts after 4 px of pointer motion. Each side must span at least 8 board units to create the shape on release.
 
 Press `t` for Text. Drag to size the text box, or click to use its default size. Type in the editor and press Ctrl+Enter (Cmd+Enter on macOS) or Save to create one text shape. Until then, the text stays local. Esc, a board closure, or a lost connection discards the draft without creating a shape.
 
-Press `a` for Arrow. Drag from one end to the other to create a straight gray arrow. An end on an object attaches to it. An end on empty canvas stays at the point where you placed it.
+Press `a` for Arrow. Drag from one end to the other to draw a straight arrow. An end on an object attaches to it. An end on empty canvas stays at the point where you placed it.
 
-Press Esc before release to discard a drawing without writing. A finished drawing is one undoable edit. When the connection stops, `r` still retries when offered. In the Needs you drawer, `a` still starts an answer.
+Press Esc before release to discard a drawing without writing. Press `v` to return to Select. A finished drawing is one undoable edit. When the connection stops, `r` still retries when offered. In the Needs you drawer, `a` still starts an answer.
 
 ### Notes and deletion
 

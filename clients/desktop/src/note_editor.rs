@@ -8,14 +8,14 @@ use super::canvas_edit::{Finished, saved};
 use super::{Availability, ChromeTextSize, Viewer, center, chrome_heading, editable, modal};
 use crate::answering::{NOTE_BYTES, Pasted, View, byte_size};
 use crate::clipboard;
-use crate::palette::{ERROR, FOCUS_RING, HAIRLINE, INK, MUTED, RAISED, STALE, TILE};
+use crate::palette::{ERROR, FOCUS_RING, HAIRLINE, INK, MUTED, RAISED, STALE, TILE, drawing_color};
 use crate::text_input::{
     self, Commit, Composing, Composition, Edit, Heard, Kept, Key, LINE, LINES, TextInput, Waiting,
     utf16_bytes,
 };
 use easl_desktop::{
-    BoardObject, Drawing, EditAction, EditOutcome, Frame, Kind, NoteText, Scene, ShapeKind,
-    TransportError,
+    BoardObject, Drawing, DrawingColor, DrawingStyle, EditAction, EditOutcome, Frame, Kind,
+    NoteText, Scene, ShapeKind, TransportError,
 };
 use gpui::{
     Bounds, ClipboardItem, Context, CursorStyle, Div, ElementInputHandler, EntityInputHandler,
@@ -181,6 +181,7 @@ pub(super) struct NoteEditor {
     opened: (String, String),
     /// Where a new note or text shape goes.
     frame: Frame,
+    drawing_style: DrawingStyle,
     title: TextInput,
     text: TextInput,
     /// The pastes that wait for the clipboard to land in the title, and its Cuts that wait to hear
@@ -231,6 +232,7 @@ impl NoteEditor {
             text_waiting: Waiting::default(),
             base,
             frame,
+            drawing_style: DrawingStyle::default(),
             draft_version: 0,
             composition: Composition::default(),
             notice: None,
@@ -935,6 +937,7 @@ impl NoteEditor {
                     Save::Write(EditAction::CreateDrawing {
                         frame: self.frame,
                         drawing: Drawing::Text(text.to_owned()),
+                        style: self.drawing_style,
                     })
                 };
             }
@@ -1375,6 +1378,11 @@ fn text_box(editor: &NoteEditor, field: Field, chrome: ChromeTextSize, cx: &Cont
     };
     let focused = editor.field == field;
     let composing = focused.then(|| editor.composing()).flatten();
+    let color = if editor.drawing_style.color == DrawingColor::Default {
+        INK
+    } else {
+        drawing_color(editor.drawing_style.color)
+    };
     div()
         .px_2()
         .py_1()
@@ -1384,11 +1392,12 @@ fn text_box(editor: &NoteEditor, field: Field, chrome: ChromeTextSize, cx: &Cont
         .bg(rgb(TILE))
         .text_size(chrome.px(13.))
         .cursor(CursorStyle::IBeam)
-        .child(text_input::render(
+        .child(text_input::render_colored(
             editor.input(field),
             composing,
             focused,
             placeholder,
+            color,
         ))
         .when(focused, |field| field.relative().child(input_handler(cx)))
 }
@@ -1425,6 +1434,7 @@ impl Viewer {
     ) {
         let mut editor = NoteEditor::new(Subject::Shape, None, frame);
         editor.view = view;
+        editor.drawing_style = self.drawing_style;
         self.open_editor(editor, window, cx);
         self.latch_key();
         window.notify_text_input_changed(&self.keyboard);
@@ -1650,8 +1660,9 @@ impl Viewer {
     /// created, and keeps its text, saying why, if the write did not land.
     pub(super) fn finish_edit(&mut self, finished: Finished) {
         match finished {
-            Finished::Grouped(id) | Finished::Drawn(id) | Finished::Browser(id)
-            | Finished::Code(id) | Finished::Changes(id) => self.selection.select(&id),
+            Finished::Grouped(id) | Finished::Browser(id) | Finished::Code(id) | Finished::Changes(id) => self.selection.select(&id),
+            Finished::Drawn(id) if self.tool == super::Tool::Select => self.selection.select(&id),
+            Finished::Drawn(_) => {}
             Finished::GoToCode(outcome) => self.finish_go_to_code(outcome),
             Finished::Pasted { ids, group, .. } => {
                 if self.entered_group == group {
@@ -2009,7 +2020,8 @@ mod tests {
             action,
             EditAction::CreateDrawing {
                 frame,
-                drawing: Drawing::Text("vmorat".into())
+                drawing: Drawing::Text("vmorat".into()),
+                style: DrawingStyle::default(),
             }
         );
         editor.submit(&action);

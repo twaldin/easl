@@ -4,12 +4,16 @@
 //! Return and Shift+Return insert a newline. Command+Return or Ctrl+Return sends. Escape leaves
 //! the dock and keeps the draft. Up and Down in an empty dock walk that target's sent prompts.
 
+use super::app_menu::scroll_cue;
 use super::canvas_edit::Selection;
 use super::find::rank_query;
-use super::{ChromeTextSize, chrome_heading, field_frame, input_handler, list_row, no_rows};
+use super::{ChromeTextSize, field_frame, input_handler, list_row, no_rows};
 use crate::answering::{NOTE_BYTES, Pasted};
 use crate::palette::{ACCENT, ERROR, HAIRLINE, INK, MUTED, PANEL, TILE};
-use crate::terminal::{BracketedPaste, MENTION_PASTE_TIMED_OUT};
+use crate::terminal::{
+    BracketedPaste, MENTION_PASTE_NOT_READY, MENTION_PASTE_TIMED_OUT, PastePermit, PasteReceipt,
+    PendingPaste,
+};
 use crate::text_input::{
     self, Commit, Composition, Did, Doc, Edit, EditIntent, Heard, Kept, Key, LINES, Paste, TextInput,
     To, Waiting,
@@ -1046,6 +1050,8 @@ impl PastePicker {
 
 struct MentionPaste {
     board: BoardScope,
+    target: String,
+    permit: PastePermit,
     chips: HashSet<u64>,
     recalled: Option<u64>,
     confirmed: bool,
@@ -1593,13 +1599,25 @@ impl Composer {
         numbered(self.input.text())
     }
 
-    fn track_mention_paste(&mut self) {
+    pub(super) fn track_mention_paste(&mut self, target: &str) -> (PastePermit, PasteReceipt) {
+        let (permit, receipt) = PastePermit::new();
         self.mention_paste = Some(MentionPaste {
             board: self.board.clone(),
+            target: target.to_owned(),
+            permit: permit.clone(),
             chips: self.tokens.iter().map(|token| token.order).collect(),
             recalled: self.recall.as_ref().map(|entry| entry.id),
             confirmed: false,
         });
+        (permit, receipt)
+    }
+
+    pub(super) fn refuse_mention_paste_to(&self, target: &str) {
+        if let Some(paste) = &self.mention_paste
+            && paste.board == self.board && paste.target == target
+        {
+            paste.permit.refuse(MENTION_PASTE_NOT_READY);
+        }
     }
 
     fn land_mention_paste(&mut self, result: Result<(), &'static str>) -> Option<&'static str> {
@@ -1909,29 +1927,25 @@ impl Composer {
             panel = panel.child(self.banner_row(banner, chrome, cx));
         }
         panel = panel.child(
-            chrome_heading(
-                div()
+            div().flex().items_center().justify_between().gap_2()
+                .child(div()
                     .text_size(chrome.px(13.))
+                    .flex_none()
                     .font_weight(gpui::FontWeight::MEDIUM)
-                    .child("Prompt"),
-                if cfg!(target_os = "macos") {
-                    "⌘↩ sends · Esc keeps the draft"
-                } else {
-                    "Ctrl+Enter sends · Esc keeps the draft"
-                },
-                chrome,
-            )
+                    .child("Prompt"))
             .child(
                 div()
                     .id("composer-targets")
                     .min_w_0()
+                    .flex_none()
+                    .max_w(gpui::relative(0.5))
                     .px_2()
                     .py_1()
                     .rounded(px(6.))
                     .border_1()
                     .border_color(rgb(if self.targets.is_empty() { ERROR } else { HAIRLINE }))
                     .text_size(chrome.px(12.))
-                    .text_color(rgb(if self.targets.is_empty() { ERROR } else { INK }))
+                    .text_color(rgb(INK))
                     .cursor_pointer()
                     .child(div().truncate().child(title))
                     .on_mouse_down(
@@ -1952,8 +1966,7 @@ impl Composer {
         );
         if self.target_menu {
             panel = panel.child(self.target_rows(chrome, cx));
-        }
-        if self.focused && self.targets.is_empty() && self.items.iter().all(|item| !item.terminal) {
+        } else if self.focused && self.targets.is_empty() && self.items.iter().all(|item| !item.terminal) {
             panel = panel.child(
                 no_rows("No terminal on this board.".into())
                     .text_size(chrome.px(13.)),
@@ -1966,12 +1979,13 @@ impl Composer {
             .h(chrome.px(if self.focused { 120. } else { 32. }))
             .text_size(chrome.px(13.))
             .items_start()
+            .overflow_hidden()
             .py_1()
             .child(text_input::render(
                 &self.input,
                 self.composition.composing(),
                 self.focused,
-                "Write a prompt. @ mentions a tile.",
+                "Write a prompt",
             ))
             .when(self.focused, |field| field.child(input_handler(cx)));
         panel = panel.child(field);
@@ -2146,18 +2160,7 @@ impl Composer {
             row.on_scroll(|_, _, cx| cx.stop_propagation()).child(strip.relative()
                 .child(list)
                 .children((shown.len() > VISIBLE_CHIPS).then(|| {
-                    let scroll = self.chip_scroll.0.borrow().base_handle.clone();
-                    gpui::canvas(|_, _, _| (), move |track, (), window, _| {
-                        let max = scroll.max_offset().y;
-                        if max > px(0.) {
-                            let h = track.size.height;
-                            let thumb = (h * (h / (h + max))).max(px(8.));
-                            let top = track.top() + (h - thumb) * (-scroll.offset().y / max).clamp(0., 1.);
-                            let bounds = gpui::Bounds::new(gpui::point(track.left(), top), gpui::size(track.size.width, thumb));
-                            window.paint_quad(gpui::fill(track, rgb(HAIRLINE)));
-                            window.paint_quad(gpui::fill(bounds, rgb(MUTED)));
-                        }
-                    }).absolute().right_0().top_0().bottom_0().w(px(3.))
+                    scroll_cue(self.chip_scroll.0.borrow().base_handle.clone())
                 })))
         } else {
             row.child(strip.flex().flex_wrap().gap_1().children(shown.iter().enumerate().map(
@@ -3594,7 +3597,7 @@ impl super::Viewer {
         )?;
         let (link, epoch) = (self.link, scene.epoch);
         let host = self.host.clone();
-        self.composer.track_mention_paste();
+        let (permit, receipt) = self.composer.track_mention_paste(&target);
         let prepared = cx.background_executor().spawn(async move {
             const NOTE_UNAVAILABLE: &str = "Couldn't read a mentioned note. Mentions were kept.";
             let host = host.as_ref();
@@ -3604,7 +3607,7 @@ impl super::Viewer {
             }).await.map(|text| BracketedPaste::new(&text))
         });
         cx.spawn(async move |this, cx| {
-            let result = async {
+            let result = smol::future::or(receipt.received(), async {
                 // Dropping the reads on their deadline sends no window of notes not yet asked for.
                 let paste = smol::future::or(prepared, async {
                     smol::Timer::after(MENTION_READ_TIMEOUT).await;
@@ -3612,26 +3615,22 @@ impl super::Viewer {
                 }).await?;
                 // The write and its receipt get their own deadline once the text is ready.
                 let deadline = Instant::now() + MENTION_PASTE_TIMEOUT;
-                smol::future::or(async {
-                    let receipt = this.update(cx, |viewer, cx| {
-                        if viewer.link != link
-                            || !matches!(viewer.availability, super::Availability::Live)
-                            || viewer.scene.as_ref().is_none_or(|scene| {
-                                scene.closed || scene.epoch != epoch
-                                    || scene.board != viewer.composer.board.1 || scene.terminal(&target).is_none()
-                            })
-                            || !viewer.composer.mention_paste.as_ref().is_some_and(|paste| paste.board == viewer.composer.board)
-                        {
-                            return Err(NO_LIVE_TERMINAL);
-                        }
-                        viewer.deliver_paste_mentions(target, paste, deadline, cx)
-                    }).map_err(|_| NO_LIVE_TERMINAL)??;
-                    receipt.received().await
-                }, async {
-                    smol::Timer::at(deadline).await;
-                    Err(MENTION_PASTE_TIMED_OUT)
-                }).await
-            }.await;
+                this.update(cx, |viewer, cx| {
+                    if viewer.link != link
+                        || !matches!(viewer.availability, super::Availability::Live)
+                        || viewer.scene.as_ref().is_none_or(|scene| {
+                            scene.closed || scene.epoch != epoch
+                                || scene.board != viewer.composer.board.1 || scene.terminal(&target).is_none()
+                        })
+                        || !viewer.composer.mention_paste.as_ref().is_some_and(|paste| paste.board == viewer.composer.board)
+                    {
+                        return Err(NO_LIVE_TERMINAL);
+                    }
+                    viewer.deliver_paste_mentions(target, PendingPaste::new(paste, deadline, permit), deadline, cx)
+                }).map_err(|_| NO_LIVE_TERMINAL)??;
+                smol::Timer::at(deadline).await;
+                Err(MENTION_PASTE_TIMED_OUT)
+            }).await;
             let _ = this.update(cx, |viewer, cx| {
                 if let Some(notice) = viewer.composer.land_mention_paste(result) {
                     viewer.edits.notice = Some(notice.into());
