@@ -1705,7 +1705,7 @@ fn wheel(lines: i32, row: u16, col: u16, m: Modifiers, screen: &VisibleScreen) -
         })
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 pub(crate) use tests::record_input;
 
 #[cfg(test)]
