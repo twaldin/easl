@@ -13,7 +13,7 @@
     { "call": "image.preview", "params": { "id": "{{image.object.id}}", "maxPixels": 128 }, "expect": { "response.error.code": "not_found", "eventCount": 0 } },
     { "call": "object.update", "params": { "id": "{{image.object.id}}", "props": { "path": "../outside.png" } }, "expect": { "response.ok": true } },
     { "call": "image.preview", "params": { "id": "{{image.object.id}}", "maxPixels": 128 }, "expect": { "response.error.code": "refused", "eventCount": 0 } },
-    { "call": "object.create", "params": { "board": "{{board}}", "type": "note", "props": { "text": "not an image" }, "frame": { "x": 500, "y": 0, "w": 200, "h": 100 } }, "save": "note", "expect": { "response.ok": true } },
+    { "call": "object.create", "params": { "board": "{{board}}", "type": "note", "props": { "markdown": "not an image" }, "frame": { "x": 500, "y": 0, "w": 200, "h": 100 } }, "save": "note", "expect": { "response.ok": true } },
     { "call": "image.preview", "params": { "id": "{{note.object.id}}", "maxPixels": 128 }, "expect": { "response.error.code": "invalid_params", "eventCount": 0 } }
   ]
 }

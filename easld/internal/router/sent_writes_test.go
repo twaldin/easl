@@ -95,9 +95,9 @@ func TestATrayRemovalIsMeasuredByTheTrayItLeaves(t *testing.T) {
 		return staged["mention"].(map[string]any)["id"].(string)
 	}
 	big := func(c string) string { return strings.Repeat(c, 420) }
-	noteA := idOf(f.result("object.create", note(0, map[string]any{"title": "a"})))
-	noteZ := idOf(f.result("object.create", note(600, map[string]any{"title": "z"})))
-	noteS := idOf(f.result("object.create", note(1200, map[string]any{"title": "s"})))
+	noteA := idOf(f.result("object.create", note(0, map[string]any{"markdown": "x", "title": "a"})))
+	noteZ := idOf(f.result("object.create", note(600, map[string]any{"markdown": "x", "title": "z"})))
+	noteS := idOf(f.result("object.create", note(1200, map[string]any{"markdown": "x", "title": "s"})))
 	a, z, s := stage(noteA, big("a")), stage(noteZ, big("z")), stage(noteS, "s")
 	trayLine := func(ids ...string) int {
 		mentions := []any{}
@@ -466,8 +466,8 @@ func TestABoardCloseWhoseDeleteIsPastTheLineIsRefused(t *testing.T) {
 		staged := f.result("tray.stage", map[string]any{"target": map[string]any{"kind": "group", "objects": []any{id}, "name": name}})
 		return staged["mention"].(map[string]any)["id"].(string)
 	}
-	noteA := idOf(f.result("object.create", note(0, map[string]any{"title": "a"})))
-	noteZ := idOf(f.result("object.create", note(600, map[string]any{"title": "z"})))
+	noteA := idOf(f.result("object.create", note(0, map[string]any{"markdown": "x", "title": "a"})))
+	noteZ := idOf(f.result("object.create", note(600, map[string]any{"markdown": "x", "title": "z"})))
 	a := stage(noteA, strings.Repeat("a", 420))
 	stage(noteZ, strings.Repeat("z", 420))
 	stage(term, "t")

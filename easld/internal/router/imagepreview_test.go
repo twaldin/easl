@@ -180,7 +180,7 @@ func TestImagePreviewAuthorizationAndRequestErrors(t *testing.T) {
 	if code, _ := errorOf(f.call("image.preview", map[string]any{"id": missing, "maxPixels": 128.0})); code != "not_found" {
 		t.Fatal(code)
 	}
-	wrong := idOf(f.result("object.create", note(0, map[string]any{"text": "not an image"})))
+	wrong := idOf(f.result("object.create", note(0, map[string]any{"markdown": "not an image"})))
 	if code, _ := errorOf(f.call("image.preview", map[string]any{"id": wrong, "maxPixels": 128.0})); code != "invalid_params" {
 		t.Fatal(code)
 	}

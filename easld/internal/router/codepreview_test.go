@@ -253,6 +253,7 @@ func TestCodeLocationMatchesOnlyAuthorizedSavedSources(t *testing.T) {
 			create := func(props map[string]any) string {
 				return idOf(f.result("object.create", map[string]any{
 					"board": id, "type": "code", "props": props, "overlap": "allow",
+					"viewer": testViewer, "step": 1.0,
 					"frame": map[string]any{"x": 0.0, "y": 0.0, "w": 300.0, "h": 200.0},
 				}))
 			}
@@ -732,7 +733,7 @@ func TestCodePreviewRefusesUnauthorizedPathsAndMalformedRequests(t *testing.T) {
 			t.Errorf("path %q: %s", path, code)
 		}
 	}
-	wrong := idOf(f.result("object.create", note(0, map[string]any{"text": "not code"})))
+	wrong := idOf(f.result("object.create", note(0, map[string]any{"markdown": "not code"})))
 	if code, _ := errorOf(f.call("code.preview", map[string]any{"id": wrong})); code != "invalid_params" {
 		t.Fatal(code)
 	}

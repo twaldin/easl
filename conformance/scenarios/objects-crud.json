@@ -1,5 +1,5 @@
 {
-  "description": "Create, read, update and delete objects of the types that need no live surface; props merge, null deletes a prop, revisions, conflicts, warnings, and the errors of each.",
+  "description": "Create, read, update and delete objects of the types that need no live surface; props merge, null deletes a prop, revisions, conflicts, and the errors of each.",
   "steps": [
     {
       "call": "object.create",
@@ -125,8 +125,8 @@
       "params": {
         "id": "{{r.object.id}}",
         "props": {
-          "bogus": 1,
-          "another": "x"
+          "text": "x",
+          "textSize": 14
         }
       }
     },
@@ -203,8 +203,8 @@
         "board": "{{board}}",
         "type": "shape",
         "props": {
-          "kind": "rect",
-          "mystery": true
+          "color": "green",
+          "kind": "rect"
         },
         "frame": {
           "x": 0,

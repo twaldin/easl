@@ -88,7 +88,7 @@ func requireTooLarge(t *testing.T, reply map[string]any, within string) string {
 func TestTheReviewsAnswerPastBoardGetWithAttentionIsRefused(t *testing.T) {
 	f := newFixture(t)
 	ask := f.ask(nil)["id"].(string)
-	id := idOf(f.result("object.create", note(0, map[string]any{"title": strings.Repeat("t", server.MaxPendingOutput-200<<10)})))
+	id := idOf(f.result("object.create", note(0, map[string]any{"markdown": "x", "title": strings.Repeat("t", server.MaxPendingOutput-200<<10)})))
 	f.result("view.attention", map[string]any{"id": id, "message": strings.Repeat("m", 128<<10)})
 	before, _ := f.line("board.get", map[string]any{})
 	message := requireTooLarge(t, f.call("object.update", map[string]any{"id": ask, "rev": 1.0, "props": answering(strings.Repeat("a", 100<<10))}), "board.get")
@@ -106,7 +106,7 @@ func TestBoardGetIsMeasuredToTheByteWithAttention(t *testing.T) {
 	board := f.board.ID()
 	f.stamped(board)
 	ask := f.ask(nil)["id"].(string)
-	id := idOf(f.result("object.create", note(0, map[string]any{"title": "t"})))
+	id := idOf(f.result("object.create", note(0, map[string]any{"markdown": "x", "title": "t"})))
 	message := strings.Repeat("look/", 200)
 	f.result("view.attention", map[string]any{"id": id, "message": message})
 	f.result("object.update", map[string]any{"id": id, "props": map[string]any{"title": "t"}})
@@ -347,7 +347,7 @@ func TestARefusedBatchPutsBackItsAttentionAndRevisions(t *testing.T) {
 	heard := len(events.messages())
 	requireTooLarge(t, f.call("object.batch", map[string]any{"ops": []any{
 		map[string]any{"method": "object.delete", "params": map[string]any{"id": tile}},
-		map[string]any{"method": "object.create", "params": note(0, map[string]any{"title": strings.Repeat("x", server.MaxPendingOutput)})},
+		map[string]any{"method": "object.create", "params": note(0, map[string]any{"markdown": "x", "title": strings.Repeat("x", server.MaxPendingOutput)})},
 	}}), "object.get")
 	got := f.result("board.get", map[string]any{})
 	if !model.Equal(got["attention"], marked) || got["revision"] != 1.0 || f.questionOn(f.board.ID(), tile).Rev != 1 {
@@ -481,12 +481,12 @@ func TestBoardGetsLongestLineIsMeasuredExactlyAtTheLine(t *testing.T) {
 	board := f.board.ID()
 	f.stamped(board)
 	terminal := idOf(f.result("object.create", map[string]any{"type": "terminal", "props": map[string]any{}, "frame": map[string]any{"x": 0.0, "y": 400.0, "w": 300.0, "h": 200.0}}))
-	a := idOf(f.result("object.create", note(0, map[string]any{"title": "t"})))
-	c := idOf(f.result("object.create", note(600, map[string]any{"title": "t"})))
+	a := idOf(f.result("object.create", note(0, map[string]any{"markdown": "x", "title": "t"})))
+	c := idOf(f.result("object.create", note(600, map[string]any{"markdown": "x", "title": "t"})))
 	f.result("object.create", map[string]any{"type": "arrow", "props": map[string]any{"from": map[string]any{"object": a}, "to": map[string]any{"object": c}}, "frame": map[string]any{"x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0}})
 	// Two viewers' composer prompts mention a note, whose delete returns them: a receipt each,
 	// the first viewer's longer.
-	gone := idOf(f.result("object.create", note(1200, map[string]any{"title": "gone"})))
+	gone := idOf(f.result("object.create", note(1200, map[string]any{"markdown": "x", "title": "gone"})))
 	for viewer, n := range map[string]int{"vw_viewer01": 8, "vw_viewer02": 2} {
 		var mentions []model.Mention
 		for i := range n {
@@ -699,8 +699,8 @@ func TestAnUndoIsMeasuredBeforeTheViewersHistoryMoves(t *testing.T) {
 	f := newFixture(t)
 	board := f.board.ID()
 	f.stamped(board)
-	a := idOf(f.result("object.create", note(0, map[string]any{"title": strings.Repeat("a", 1024)})))
-	z := idOf(f.result("object.create", note(500, map[string]any{"title": "b"})))
+	a := idOf(f.result("object.create", note(0, map[string]any{"markdown": "x", "title": strings.Repeat("a", 1024)})))
+	z := idOf(f.result("object.create", note(500, map[string]any{"markdown": "x", "title": "b"})))
 	limit := f.boardLine(board) + 100
 	f.limited(board, limit)
 	f.result("object.update", map[string]any{"id": a, "viewer": testViewer, "step": 1.0, "props": map[string]any{"title": "a"}})
@@ -729,7 +729,7 @@ func TestARefusedWriteSavesNothing(t *testing.T) {
 		t.Fatalf("the board's file is there before any write: %v", err)
 	}
 	f.limited(f.board.ID(), 1024)
-	requireTooLarge(t, f.call("object.create", note(0, map[string]any{"title": strings.Repeat("a", 2048)})), "object.get")
+	requireTooLarge(t, f.call("object.create", note(0, map[string]any{"markdown": "x", "title": strings.Repeat("a", 2048)})), "object.get")
 	f.router.reg.Flush()
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("the refused create saved the board: %v", err)
@@ -789,7 +789,7 @@ func TestBoardGetOfABranchIsMeasuredAtTheLine(t *testing.T) {
 	f := newFixture(t)
 	board := f.board.ID()
 	f.stamped(board)
-	id := idOf(f.result("object.create", note(0, map[string]any{"title": "t"})))
+	id := idOf(f.result("object.create", note(0, map[string]any{"markdown": "x", "title": "t"})))
 	f.result("object.create", map[string]any{"type": "group", "props": map[string]any{"members": []any{id}, "key": "branch:topic", "title": "topic"}})
 	branchLine := func() int {
 		n, _ := f.line("board.get", map[string]any{"since": -1.0, "branch": "topic"})
@@ -820,8 +820,8 @@ func TestAnArrowsGrowthIsMeasuredAgainstItsRoutedLineBefore(t *testing.T) {
 	f := newFixture(t)
 	board := f.board.ID()
 	f.stamped(board)
-	a := idOf(f.result("object.create", note(0, map[string]any{"title": "a"})))
-	c := idOf(f.result("object.create", note(600, map[string]any{"title": "c"})))
+	a := idOf(f.result("object.create", note(0, map[string]any{"markdown": "x", "title": "a"})))
+	c := idOf(f.result("object.create", note(600, map[string]any{"markdown": "x", "title": "c"})))
 	arrow := idOf(f.result("object.create", map[string]any{"type": "arrow", "props": map[string]any{"from": map[string]any{"object": a}, "to": map[string]any{"object": c}, "label": "x"}, "frame": map[string]any{"x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0}}))
 	spare := idOf(f.result("object.create", note(1200, map[string]any{"markdown": strings.Repeat("s", 300)})))
 	f.result("object.update", map[string]any{"id": arrow, "props": map[string]any{"label": "x"}})
@@ -864,7 +864,7 @@ func TestAFailedBatchWhoseEventsArePastTheLineIsPutBackUnheard(t *testing.T) {
 	f := newFixture(t)
 	board := f.board.ID()
 	f.stamped(board)
-	id := idOf(f.result("object.create", note(0, map[string]any{"title": "t"})))
+	id := idOf(f.result("object.create", note(0, map[string]any{"markdown": "x", "title": "t"})))
 	before := f.boardLine(board)
 	limit := before + 200
 	f.limited(board, limit)
@@ -905,8 +905,8 @@ func TestABranchsChainedArrowsAreOneLineEveryRead(t *testing.T) {
 	f := newFixture(t)
 	board := f.board.ID()
 	f.stamped(board)
-	id := idOf(f.result("object.create", note(0, map[string]any{"title": "t"})))
-	end := idOf(f.result("object.create", note(600, map[string]any{"title": "e"})))
+	id := idOf(f.result("object.create", note(0, map[string]any{"markdown": "x", "title": "t"})))
+	end := idOf(f.result("object.create", note(600, map[string]any{"markdown": "x", "title": "e"})))
 	f.result("object.create", map[string]any{"type": "group", "props": map[string]any{"members": []any{id, end}, "key": "branch:topic", "title": "topic"}})
 	var arrows []string
 	for range 8 {
@@ -963,8 +963,8 @@ func TestAnUndoWhoseTrayChangedIsPastTheLineIsRefused(t *testing.T) {
 	staged := func(id, name string) map[string]any {
 		return map[string]any{"target": map[string]any{"kind": "group", "objects": []any{id}, "name": strings.Repeat(name, 1000)}}
 	}
-	a := idOf(f.result("object.create", note(0, map[string]any{"title": "a"})))
-	z := idOf(f.result("object.create", note(600, map[string]any{"title": "z"})))
+	a := idOf(f.result("object.create", note(0, map[string]any{"markdown": "x", "title": "a"})))
+	z := idOf(f.result("object.create", note(600, map[string]any{"markdown": "x", "title": "z"})))
 	f.result("tray.stage", staged(a, "a"))
 	events := &conn{}
 	f.on(events, "events.subscribe", map[string]any{"board": board})

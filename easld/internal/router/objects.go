@@ -42,6 +42,14 @@ func (r *Router) write(rid any, method string, p map[string]any, from Conn, work
 			return nil, err
 		}
 	}
+	_, viewer := p["viewer"]
+	if !viewer && (upsert || method == "object.create") {
+		if typ, ok := model.ParseObjectType(stringOf(p["type"])); ok {
+			if err := checkAgentProps(typ, params, nil, true); err != nil {
+				return nil, err
+			}
+		}
+	}
 	authored := params
 	params, err = r.inCallersCheckout(method, params, nil)
 	if err != nil {
@@ -54,6 +62,11 @@ func (r *Router) write(rid any, method string, p map[string]any, from Conn, work
 		b, lookup := r.writeBoard(method, params)
 		if lookup == nil {
 			was := b.Objects()[stringOf(params["id"])]
+			if !viewer && !upsert && method == "object.update" && was.Type != "" {
+				if err := checkAgentProps(was.Type, authored, was.Props, false); err != nil {
+					return nil, err
+				}
+			}
 			code = codeWrite{work: work, from: from}
 			checkout := params
 			params, snapshot, handled, err = r.prepareCodeWrite(&code, b, method, params, was, was, nil, func() error {
@@ -724,6 +737,23 @@ func parseFrame(value any, base *model.Frame) (model.Frame, error) {
 func checkProps(p map[string]any) error {
 	if _, ok := asMap(p["props"])["scale"]; ok {
 		return invalid("props.scale is gone: a tile's content zoom is props.zoom (the frame keeps its size; 1.5 is 150%%), a text shape's font size props.textSize")
+	}
+	return nil
+}
+
+func checkAgentProps(typ model.ObjectType, p, base map[string]any, createOrUpsert bool) error {
+	if err := checkProps(p); err != nil {
+		return err
+	}
+	props, ok := p["props"].(map[string]any)
+	if createOrUpsert {
+		if !ok {
+			return invalid("props must be an object")
+		}
+		base = nil
+	}
+	if problem := typ.PropWriteProblem(props, base); problem != "" {
+		return invalid("%s", problem)
 	}
 	return nil
 }

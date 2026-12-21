@@ -15,7 +15,7 @@ from prove_x11 import (
     BROWSER_DRAWER, COLORS, LiveWire, SIGNALS, TERMINAL_PROMPT, TILE_HEADER, Window, active_tab,
     bright_pixels, browser_drawer, browser_tile_pixels, browser_typing_shortcuts, canvas_outline,
     drawer_state, footer, frame, identical, interrupts, isolate, match, owned_terminal_board, quiet, record,
-    require, rpc, scrimmed, software_display, switcher_state, tab_chips, terminal_glyphs, until,
+    require, rpc, scrimmed, setup_scope, software_display, switcher_state, tab_chips, terminal_glyphs, until,
     view_menu_rows, walkthrough_dock_top, walkthrough_stop_pixels,
 )
 
@@ -142,8 +142,9 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
             return next(obj for obj in snapshot(board)["objects"] if obj["id"] == id)
 
         def create(kind, rect, *, board=primary, **props):
+            props, scope = setup_scope(kind, props)
             return host_call("object.create", board=board, type=kind, overlap="allow",
-                             frame=dict(zip("xywh", rect)), props=props)["object"]
+                             frame=dict(zip("xywh", rect)), props=props, **scope)["object"]
 
         def report(tile, state, **extra):
             host_call("agent.report", tile=tile["id"], kind="fixture", state=state, **extra)

@@ -390,7 +390,7 @@
           "y": 0
         },
         "props": {
-          "text": "not an image"
+          "markdown": "not an image"
         },
         "type": "note"
       },
@@ -411,16 +411,13 @@
             },
             "id": "<obj:2>",
             "props": {
-              "text": "not an image"
+              "markdown": "not an image"
             },
             "rev": "<rev:1>",
             "type": "note",
             "updatedAt": "<time:number>",
             "z": 2
-          },
-          "warnings": [
-            "unknown prop \"text\" for note (kept, but nothing reads it; note props: key, markdown, ref, refSha, root, title, zoom)"
-          ]
+          }
         }
       },
       "events": [
@@ -439,7 +436,7 @@
             },
             "id": "<obj:2>",
             "props": {
-              "text": "not an image"
+              "markdown": "not an image"
             },
             "rev": "<rev:1>",
             "type": "note",

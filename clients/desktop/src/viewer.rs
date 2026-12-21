@@ -90,7 +90,7 @@ use changes_tiles::ChangesTiles;
 use code_tiles::{CodeInput, CodeTiles, Layout as CodeLayout};
 use connect::Connection;
 use easl_desktop::{
-    Answers, Ask, AskContext, BoardObject, BoardTarget, BoardUpdate, BodyFont, Camera, DrawingStyle, Edit,
+    Answers, Ask, AskContext, BoardObject, BoardTarget, BoardUpdate, Body, BodyFont, Camera, DrawingStyle, Edit,
     Fill, Follower, Frame, Host, Kind, Link, Scene, ShapeKind, TransportError, read_reply,
 };
 use find::Find;
@@ -1429,8 +1429,7 @@ fn card(
             } else if let Some(preview) = preview {
                 card.child(preview)
             } else {
-                let hint = if let ImageArt::Fallback(hint) = image { Some(hint) } else { None };
-                card.child(body(object, frame, hint))
+                card.child(body(object, frame, notice(object, &image)))
             };
         }
     }
@@ -1499,9 +1498,32 @@ fn placeholder(object: &BoardObject) -> Option<&str> {
     (object.kind != Kind::Note).then(|| object.kind.as_str())
 }
 
+/// What a tile's body says in place of what it cannot show.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Notice {
+    /// Why it shows no picture, though nothing is wrong: a quiet line after what its props give.
+    Hint(&'static str),
+    /// What is wrong with it: what its kind shows is missing or unreadable.
+    Broken(&'static str),
+}
+
+/// What a tile's body says in place of what it cannot show, if anything: what its props lack, else
+/// why its image does not show.
+fn notice(object: &BoardObject, image: &ImageArt) -> Option<Notice> {
+    if let Some(problem) = object.problem() {
+        return Some(Notice::Broken(problem.label()));
+    }
+    match *image {
+        ImageArt::Failed(label) => Some(Notice::Broken(label)),
+        ImageArt::Fallback(label) => Some(Notice::Hint(label)),
+        _ => None,
+    }
+}
+
 /// A tile's lines under its header. They stay inside its edge, 8 px in from each side, so that
-/// they never reach a rounded corner, and end on a whole row so that none is cut in half.
-fn body(object: &BoardObject, frame: Frame, image_hint: Option<&str>) -> Div {
+/// they never reach a rounded corner, and end on a whole row so that none is cut in half. A broken
+/// tile's diagnostic takes the first row.
+fn body(object: &BoardObject, frame: Frame, notice: Option<Notice>) -> Div {
     let rows = body_rows(frame.h);
     let text = div()
         .px_2()
@@ -1509,39 +1531,25 @@ fn body(object: &BoardObject, frame: Frame, image_hint: Option<&str>) -> Div {
         .text_size(px(12.))
         .line_height(pixels(PREVIEW_LINE))
         .text_color(rgb(MUTED));
+    let hint: Option<&str> = match notice {
+        Some(Notice::Broken(label)) => {
+            let text = text.child(diagnostic(label));
+            return match object.body().filter(|_| rows > 1) {
+                Some(body) => text.child(lines(body, rows - 1)),
+                None => text,
+            };
+        }
+        Some(Notice::Hint(label)) => Some(label),
+        None => None,
+    };
     let Some(body) = object.body() else {
         return text
             .truncate()
-            .children(image_hint.or_else(|| placeholder(object)).map(str::to_owned));
+            .children(hint.or_else(|| placeholder(object)).map(str::to_owned));
     };
-    let hint = image_hint.or(body.hint.as_deref()).filter(|_| rows > 1);
+    let hint = hint.or(body.hint.as_deref()).filter(|_| rows > 1);
     let budget = rows - usize::from(hint.is_some());
-    let lines =
-        match body.font {
-            BodyFont::Mono => div().font_family(MONO).text_size(px(11.)).children(
-                body.lines.iter().take(budget).map(|line| {
-                    div()
-                        .h(pixels(PREVIEW_LINE))
-                        .truncate()
-                        .child(line.to_string())
-                }),
-            ),
-            BodyFont::Prose => {
-                // Paragraphs wrap, and the block ends on a whole row, as each paragraph is whole
-                // rows tall. Each takes a row at least, a blank line of fenced code too, so no
-                // more than `budget` of them show.
-                div()
-                    .max_h(pixels(budget as f64 * PREVIEW_LINE))
-                    .overflow_hidden()
-                    .children(
-                        body.lines
-                            .iter()
-                            .take(budget)
-                            .map(|line| div().min_h(pixels(PREVIEW_LINE)).child(line.to_string())),
-                    )
-            }
-        };
-    text.child(lines).children(hint.map(|hint| {
+    text.child(lines(body, budget)).children(hint.map(|hint| {
         div()
             .h(pixels(PREVIEW_LINE))
             .truncate()
@@ -1549,6 +1557,51 @@ fn body(object: &BoardObject, frame: Frame, image_hint: Option<&str>) -> Div {
             .text_color(rgb(INK))
             .child(hint.to_owned())
     }))
+}
+
+/// Up to `budget` rows of a body's lines, as its font sets them.
+fn lines(body: &Body, budget: usize) -> Div {
+    match body.font {
+        BodyFont::Mono => div().font_family(MONO).text_size(px(11.)).children(
+            body.lines.iter().take(budget).map(|line| {
+                div()
+                    .h(pixels(PREVIEW_LINE))
+                    .truncate()
+                    .child(line.to_string())
+            }),
+        ),
+        BodyFont::Prose => {
+            // Paragraphs wrap, and the block ends on a whole row, as each paragraph is whole
+            // rows tall. Each takes a row at least, a blank line of fenced code too, so no
+            // more than `budget` of them show.
+            div()
+                .max_h(pixels(budget as f64 * PREVIEW_LINE))
+                .overflow_hidden()
+                .children(
+                    body.lines
+                        .iter()
+                        .take(budget)
+                        .map(|line| div().min_h(pixels(PREVIEW_LINE)).child(line.to_string())),
+                )
+        }
+    }
+}
+
+/// A broken tile's diagnostic, a row high: what is wrong, in the error ink on its own surface, so
+/// that it reads as a fault and not as what the tile holds. The surface reaches 4 px into the side
+/// padding, so its text has the room of a body line and starts where the lines below it do.
+fn diagnostic(label: &'static str) -> Div {
+    div().h(pixels(PREVIEW_LINE)).mx(px(-4.)).flex().child(
+        div()
+            .min_w_0()
+            .px_1()
+            .rounded(px(3.))
+            .bg(rgb(ERROR_SURFACE))
+            .truncate()
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .text_color(rgb(ERROR))
+            .child(label),
+    )
 }
 
 /// What an arrow draws, in screen pixels from the top left of its frame.
@@ -5051,6 +5104,7 @@ impl Viewer {
                 }
             }
             if object.kind == Kind::Note
+                && object.problem().is_none()
                 && let Some(layout) = NoteLayout::new(frame, zoom)
                 && viewport.intersects(layout.rows)
             {
@@ -8164,35 +8218,81 @@ mod tests {
     }
 
     #[test]
-    fn a_note_with_nothing_to_show_draws_no_body_text_not_even_its_kind() {
-        let tile = |id, kind, props| {
+    fn a_tile_without_its_content_names_it_but_a_users_blank_note_draws_nothing() {
+        let tile = |id, kind, props: serde_json::Value, by: &str| {
             json!({
                 "id": id, "type": kind, "z": 1, "rev": 1,
                 "frame": {"x": 0, "y": 0, "w": 200, "h": 120}, "props": props,
+                "createdBy": if by == "agent" { json!({"kind": "agent", "tile": "obj_term"}) } else { json!({"kind": by}) },
             })
         };
         let snapshot = json!({
             "board": "brd_fixture", "root": "/fixture", "revision": 1,
             "objects": [
-                tile("obj_blank", "note", json!({"markdown": "```\n\n\n```"})),
-                tile("obj_word", "note", json!({"markdown": "note"})),
-                tile("obj_none", "note", json!({})),
-                tile("obj_term", "terminal", json!({})),
+                tile("obj_blank", "note", json!({"markdown": "```\n\n\n```"}), "user"),
+                tile("obj_agent_fence", "note", json!({"markdown": "```\n\n\n```"}), "agent"),
+                tile("obj_word", "note", json!({"markdown": "note"}), "agent"),
+                tile("obj_empty", "note", json!({"markdown": ""}), "user"),
+                tile("obj_spaces", "note", json!({"markdown": " \n\t"}), "user"),
+                tile("obj_none", "note", json!({}), "user"),
+                tile("obj_legacy", "note", json!({"title": "Legacy", "text": "kept in text"}), "agent"),
+                tile("obj_null", "note", json!({"markdown": null}), "user"),
+                tile("obj_agent_empty", "note", json!({"markdown": ""}), "agent"),
+                tile("obj_agent_spaces", "note", json!({"markdown": " \n\u{3000}"}), "agent"),
+                tile("obj_term", "terminal", json!({}), "user"),
+                tile("obj_src", "image", json!({"src": "chart.png", "caption": "Chart"}), "agent"),
+                tile("obj_blank_path", "image", json!({"path": " \t"}), "agent"),
+                tile("obj_number_path", "image", json!({"title": "Numbered", "path": 7}), "agent"),
+                tile("obj_image", "image", json!({"path": "chart.png"}), "agent"),
+                tile("obj_video", "video", json!({"src": "clip.mp4"}), "agent"),
+                tile("obj_clip", "video", json!({"path": "clip.mp4"}), "agent"),
+                tile("obj_html", "html", json!({"title": "Page"}), "agent"),
+                tile("obj_blank_html", "html", json!({"html": "\n "}), "agent"),
+                tile("obj_page", "html", json!({"html": "<p>Page</p>"}), "agent"),
             ],
         });
         let scene = Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap());
-        // What the body draws: its lines, else the placeholder.
-        let drawn = |id: &str| -> Vec<String> {
-            let object = scene.objects.iter().find(|object| object.id == id).unwrap();
-            match object.body() {
-                Some(body) => body.lines.iter().map(|line| line.to_string()).collect(),
-                None => placeholder(object).map(str::to_owned).into_iter().collect(),
-            }
-        };
-        assert_eq!(drawn("obj_blank"), Vec::<String>::new());
-        assert_eq!(drawn("obj_none"), Vec::<String>::new());
-        assert_eq!(drawn("obj_word"), ["note"]);
-        assert_eq!(drawn("obj_term"), ["terminal"]);
+        let find = |id: &str| scene.objects.iter().find(|object| object.id == id).unwrap();
+        let says = |id: &str| notice(find(id), &ImageArt::Static);
+        // A note shows its Markdown, and so nothing where that shows nothing: a fence left blank on
+        // purpose, or a note the viewer saved with just a title.
+        for id in ["obj_blank", "obj_agent_fence", "obj_empty", "obj_spaces"] {
+            let object = find(id);
+            assert_eq!((says(id), object.body(), placeholder(object)), (None, None, None), "{id}");
+        }
+        assert_eq!(find("obj_word").body().unwrap().lines[..], [Box::<str>::from("note")]);
+        assert_eq!(placeholder(find("obj_term")), Some("terminal"));
+        // Without Markdown, or with none to show from an agent, which easld no longer takes, it
+        // says so instead.
+        for (id, label) in [
+            ("obj_none", "Missing markdown"),
+            ("obj_legacy", "Missing markdown"),
+            ("obj_null", "Missing markdown"),
+            ("obj_agent_empty", "Empty markdown"),
+            ("obj_agent_spaces", "Empty markdown"),
+            ("obj_src", "Missing image path"),
+            ("obj_blank_path", "Missing image path"),
+            ("obj_number_path", "Missing image path"),
+            ("obj_video", "Missing video path"),
+            ("obj_html", "Missing html"),
+            ("obj_blank_html", "Missing html"),
+        ] {
+            assert_eq!(says(id), Some(Notice::Broken(label)), "{id}");
+        }
+        for id in ["obj_image", "obj_clip", "obj_page"] {
+            assert_eq!(says(id), None, "{id}");
+        }
+        // An image without a path reads nothing, and keeps its caption under the diagnostic.
+        let broken = find("obj_src");
+        assert_eq!((broken.image_path.as_deref(), &broken.body().unwrap().lines[..]), (None, &[Box::<str>::from("Chart")][..]));
+        assert_eq!(find("obj_blank_path").image_path, None);
+        // What the props lack comes first; else the image's own failure is a diagnostic, and a
+        // preview the host chose not to send only a hint.
+        assert_eq!(notice(broken, &ImageArt::Fallback("No image preview")), Some(Notice::Broken("Missing image path")));
+        let image = find("obj_image");
+        assert_eq!(notice(image, &ImageArt::Failed("Image file unreadable")),
+                   Some(Notice::Broken("Image file unreadable")));
+        assert_eq!(notice(image, &ImageArt::Fallback("No image preview")), Some(Notice::Hint("No image preview")));
     }
 
     #[test]

@@ -111,7 +111,7 @@ func TestUnrelatedBoardWriteIsNotHeldUpByBoardGetEncoding(t *testing.T) {
 	var waits []time.Duration
 	for i := range 400 {
 		start := time.Now()
-		callOK(t, r, "object.update", map[string]any{"id": shape, "props": map[string]any{"n": float64(i)}})
+		callOK(t, r, "object.update", map[string]any{"id": shape, "props": map[string]any{"textSize": float64(i)}})
 		waits = append(waits, time.Since(start))
 	}
 	close(stop)
@@ -171,7 +171,7 @@ func BenchmarkUnrelatedWriteDuringBoardGet(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; b.Loop(); i++ {
 		start := time.Now()
-		callOK(b, r, "object.update", map[string]any{"id": shape, "props": map[string]any{"n": float64(i)}})
+		callOK(b, r, "object.update", map[string]any{"id": shape, "props": map[string]any{"textSize": float64(i)}})
 		waits = append(waits, time.Since(start))
 	}
 	b.StopTimer()

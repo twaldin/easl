@@ -83,7 +83,7 @@ func TestAQuestionIsCreatedOpenAskedByItsCallerAndSizedByItsProps(t *testing.T) 
 	if got := sizeOf(framed); got != [2]float64{500, 400} {
 		t.Errorf("framed %v", got)
 	}
-	odd := f.result("object.create", map[string]any{"type": "question", "props": questionProps(map[string]any{"volume": 11.0})})
+	odd := f.result("object.create", map[string]any{"type": "question", "viewer": testViewer, "step": 1.0, "props": questionProps(map[string]any{"volume": 11.0})})
 	if w, _ := odd["warnings"].([]any); len(w) != 1 || !strings.Contains(w[0].(string), `unknown prop "volume" for question`) || !strings.Contains(w[0].(string), "question props: answer, archiveAfter, archived, askConfidence, asker, context, correct, expiresAt, keep, key, options, question, recommended, status, zoom") {
 		t.Errorf("warnings %v", odd["warnings"])
 	}
@@ -233,9 +233,9 @@ func TestUpdatingAQuestionAnswersItStampedAndShrunk(t *testing.T) {
 			t.Errorf("props %v: %s", bad, got)
 		}
 	}
-	// Other objects are not judged.
+	// A legacy prop on a different type isn't subject to question rules on viewer writes.
 	note := f.result("object.create", note(0, map[string]any{"markdown": "x"}))
-	f.result("object.update", map[string]any{"id": idOf(note), "props": map[string]any{"status": "bogus"}})
+	f.result("object.update", map[string]any{"id": idOf(note), "viewer": testViewer, "step": 1.0, "props": map[string]any{"status": "bogus"}})
 }
 
 func TestQuestionRulesApplyToUpsertAndBatchToo(t *testing.T) {
@@ -289,7 +289,9 @@ func TestFindByTypeAndStatusListsOldestFirst(t *testing.T) {
 	first := f.ask(map[string]any{"question": "first"})
 	second := f.ask(map[string]any{"question": "second"})
 	third := f.ask(map[string]any{"question": "third"})
-	f.result("object.create", note(0, map[string]any{"markdown": "x", "status": "open"}))
+	legacy := note(0, map[string]any{"markdown": "x", "status": "open"})
+	legacy["viewer"], legacy["step"] = testViewer, 1.0
+	f.result("object.create", legacy)
 	f.result("object.update", map[string]any{"id": second["id"], "props": map[string]any{"status": "cancelled"}})
 
 	listed := func(params map[string]any) []string {

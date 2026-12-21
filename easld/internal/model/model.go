@@ -11,6 +11,7 @@ import (
 	"math"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/twaldin/easl/easld/internal/swiftjson"
@@ -134,56 +135,162 @@ func (t ObjectType) IsTile() bool {
 	return t != Shape && t != Arrow && t != Group
 }
 
-// KnownProps are the props the type defines (schema TerminalProps … GroupProps), `key` included.
-func (t ObjectType) KnownProps() []string {
-	own := map[ObjectType][]string{
-		Terminal: {"cwd", "command", "zmxSession", "host", "title", "name", "agent", "lifecycle", "follow", "zoom", "worktree", "branch"},
-		Browser:  {"url", "urlIntent", "title", "pageTitle", "drawingMachine", "zoom", "profile", "reloadOnChange"},
-		Code:     {"path", "range", "anchor", "symbol", "caption", "diffBase", "followOf", "lastAction", "lastChanges", "history", "pinnedCommit", "ref", "refSha", "zoom"},
-		Note:     {"markdown", "title", "root", "ref", "refSha", "zoom"},
-		HTML:     {"html", "title", "root", "ref", "refSha", "allowNetwork", "state", "zoom"},
-		Changes:  {"root", "base", "head", "ref", "refSha", "paths", "title", "reviewed", "viewed", "zoom"},
-		Image:    {"path", "caption", "title"},
-		Video:    {"path", "poster", "loop", "muted", "autoplay", "startTime", "title"},
-		Diagram:  {"kind", "path", "symbol", "line", "direction", "depth", "expanded", "title", "graph", "knowledge", "zoom"},
-		Question: {"question", "options", "recommended", "correct", "askConfidence", "context", "asker", "status", "expiresAt", "answer", "archived", "keep", "archiveAfter", "zoom"},
-		Shape:    {"kind", "text", "points", "color", "fill", "textSize"},
-		Arrow:    {"from", "to", "relation", "label", "color", "route"},
-		Group:    {"members", "title", "color", "padding", "flow"},
-	}[t]
-	out := append(append([]string{}, own...), "key")
-	sort.Strings(out)
-	return out
+// KnownProps are the props the type defines (schema TerminalProps … GroupProps), `key` included,
+// sorted. The slice is shared: don't change it.
+func (t ObjectType) KnownProps() []string { return propNames[t] }
+
+// knows: the type defines prop key.
+func (t ObjectType) knows(key string) bool {
+	_, found := slices.BinarySearch(propNames[t], key)
+	return found
 }
 
 // UnknownPropWarnings: one warning per prop the type doesn't define, in key order
 // (ObjectType.unknownPropWarnings).
 func (t ObjectType) UnknownPropWarnings(props any) []string {
 	m, _ := props.(map[string]any)
-	known := t.KnownProps()
-	isKnown := map[string]bool{}
-	for _, k := range known {
-		isKnown[k] = true
-	}
 	var keys []string
 	for k := range m {
-		if !isKnown[k] {
+		if !t.knows(k) {
 			keys = append(keys, k)
 		}
 	}
+	if len(keys) == 0 {
+		return nil
+	}
 	sort.Strings(keys)
-	var out []string
-	for _, k := range keys {
-		list := ""
-		for i, p := range known {
-			if i > 0 {
-				list += ", "
-			}
-			list += p
-		}
-		out = append(out, fmt.Sprintf("unknown prop %q for %s (kept, but nothing reads it; %s props: %s)", k, t, t, list))
+	list := strings.Join(t.KnownProps(), ", ")
+	out := make([]string, len(keys))
+	for i, k := range keys {
+		out[i] = fmt.Sprintf("unknown prop %q for %s (kept, but nothing reads it; %s props: %s)", k, t, t, list)
 	}
 	return out
+}
+
+// RequiredWriteContent is the prop holding a note's, an html tile's, an image's or a video's
+// content (its schema `required` prop: markdown, html, path, path), which an easld write keeps a
+// nonblank string (PropWriteProblem); "" for every other type.
+func (t ObjectType) RequiredWriteContent() string {
+	switch t {
+	case Note, HTML, Image, Video:
+		return requiredProps[t][0]
+	}
+	return ""
+}
+
+// propHints are the props a key some writers reach for by habit means, by type, ahead of the
+// nearest name.
+var propHints = map[ObjectType]map[string]string{
+	Note:  {"text": "markdown"},
+	Image: {"src": "path"},
+	Video: {"src": "path"},
+}
+
+// PropWriteProblem is the first problem with props patch written to an object of this type by
+// easld's object.create, object.update or object.upsert, or "" when it has none. Checked in
+// order:
+//
+//   - Every key of patch, a null one too, is a prop the type defines (KnownProps); the first
+//     that isn't, in key order, is the problem, with the prop it likely means. Keys only base
+//     holds (props stored before) aren't checked.
+//   - The type's RequiredWriteContent, when it has one, is a nonblank string: patch's when patch
+//     has the key (so null, which would delete it, fails), else base's. Create and upsert pass a
+//     nil base, so they must give it; an update passes the object's props.
+func (t ObjectType) PropWriteProblem(patch, base map[string]any) string {
+	unknown, found := "", false
+	for k := range patch {
+		if !t.knows(k) && (!found || k < unknown) {
+			unknown, found = k, true
+		}
+	}
+	if found {
+		return t.unknownPropProblem(unknown)
+	}
+	content := t.RequiredWriteContent()
+	if content == "" {
+		return ""
+	}
+	value, given := patch[content]
+	if !given {
+		if s, ok := base[content].(string); ok && strings.TrimSpace(s) != "" {
+			return ""
+		}
+		if base == nil {
+			return fmt.Sprintf("props.%s is required for %s: a nonblank string", content, t)
+		}
+		return fmt.Sprintf("props.%s is required for %s: a nonblank string (the object's own is missing or blank)", content, t)
+	}
+	var got string
+	switch v := value.(type) {
+	case string:
+		if strings.TrimSpace(v) != "" {
+			return ""
+		}
+		got = "blank"
+	case nil:
+		got = "null"
+	case bool:
+		got = "a boolean"
+	case []any:
+		got = "an array"
+	case map[string]any:
+		got = "an object"
+	default:
+		got = "a number"
+	}
+	return fmt.Sprintf("props.%s must be a nonblank string for %s, not %s", content, t, got)
+}
+
+// unknownPropProblem is PropWriteProblem's problem with key, a prop the type doesn't define.
+func (t ObjectType) unknownPropProblem(key string) string {
+	if key == "expiresIn" {
+		return fmt.Sprintf("props.expiresIn is unknown for %s; did you mean top-level `expiresIn`? Pass it beside props, not inside them.", t)
+	}
+	hint := propHints[t][key]
+	if hint == "" {
+		hint = t.nearestProp(key)
+	}
+	if hint != "" {
+		hint = "; did you mean `" + hint + "`?"
+	}
+	return fmt.Sprintf("props.%s is unknown for %s%s (%s props: %s)", key, t, hint, t, strings.Join(t.KnownProps(), ", "))
+}
+
+// nearestProp is the type's prop fewest single-character edits from key (the first in key order
+// of the nearest), when that's close enough to be a typo of it (at most max(2, len/3) edits, as
+// `easl` suggests methods, and fewer than key has characters); else "".
+func (t ObjectType) nearestProp(key string) string {
+	limit := min(max(2, len(key)/3), len(key)-1)
+	best, bestDistance := "", limit+1
+	for _, name := range t.KnownProps() {
+		if len(key)-len(name) >= bestDistance || len(name)-len(key) >= bestDistance {
+			continue
+		}
+		if d := editDistance(key, name); d < bestDistance {
+			best, bestDistance = name, d
+		}
+	}
+	return best
+}
+
+// editDistance is the Levenshtein distance between a and b, in bytes.
+func editDistance(a, b string) int {
+	row := make([]int, len(b)+1)
+	for j := range row {
+		row[j] = j
+	}
+	for i := 1; i <= len(a); i++ {
+		diagonal := row[0]
+		row[0] = i
+		for j := 1; j <= len(b); j++ {
+			cost := 1
+			if a[i-1] == b[j-1] {
+				cost = 0
+			}
+			diagonal, row[j] = row[j], min(row[j]+1, row[j-1]+1, diagonal+cost)
+		}
+	}
+	return row[len(b)]
 }
 
 // DefaultSize is the frame size a new object gets without one (Board.defaultSize).

@@ -581,7 +581,7 @@ func TestBoardClosePausesExpiryUntilItsFailedKillReturns(t *testing.T) {
 	f, state := owning(t)
 	f.agentTerminal("", nil)
 	expires := time.Now().Add(time.Second)
-	params := note(0, map[string]any{"title": "expiring"})
+	params := note(0, map[string]any{"markdown": "expiring", "title": "expiring"})
 	params["expires"] = expires.UTC().Format(time.RFC3339Nano)
 	expiring := idOf(f.result("object.create", params))
 	wrapper := filepath.Join(t.TempDir(), "zmx")

@@ -45,7 +45,25 @@ pub(super) enum Art {
     #[default]
     Static,
     Preview(Arc<RenderImage>),
+    /// Why the host sent no preview of a file it could read.
     Fallback(&'static str),
+    /// Why the image cannot show: its file is missing or unreadable, or its preview failed.
+    Failed(&'static str),
+}
+
+const UNAVAILABLE: &str = "Image preview unavailable";
+
+/// What an image tile says of a failed preview: the host's reason where it names one of the file.
+fn failure(error: &PreviewError) -> &'static str {
+    match error {
+        PreviewError::Transport(TransportError::Server { code, .. }) => match code.as_str() {
+            "unreadable" => "Image file unreadable",
+            "too_large" => "Image file too large",
+            "refused" => "Image path refused",
+            _ => UNAVAILABLE,
+        },
+        _ => UNAVAILABLE,
+    }
 }
 
 pub(super) fn paint(image: Arc<RenderImage>, body: Frame) -> Canvas<()> {
@@ -103,6 +121,8 @@ struct Entry {
     // The tier sizes are powers of two, so each size is also its own flag.
     original_tiers: u32,
     unavailable_tiers: u32,
+    /// What the last failed tier says.
+    failure: &'static str,
 }
 
 impl Entry {
@@ -185,10 +205,8 @@ impl Cache {
         let art = match &entry.image {
             Some((_, image)) => Art::Preview(Arc::clone(image)),
             None if rendered(&object.kind) => Art::Static,
-            None if entry.missing => Art::Fallback("Image file not found"),
-            None if (entry.unavailable_tiers & tier) != 0 => {
-                Art::Fallback("Image preview unavailable")
-            }
+            None if entry.missing => Art::Failed("Image file not found"),
+            None if (entry.unavailable_tiers & tier) != 0 => Art::Failed(entry.failure),
             None if entry.original_tiers != 0 => Art::Fallback("No image preview"),
             None => Art::Static,
         };
@@ -263,6 +281,7 @@ impl Cache {
                     missing: false,
                     original_tiers: 0,
                     unavailable_tiers: 0,
+                    failure: UNAVAILABLE,
                 },
             );
         } else {
@@ -299,7 +318,10 @@ impl Cache {
             {
                 entry.missing = true;
             }
-            Err(_) => entry.unavailable_tiers |= tier,
+            Err(error) => {
+                entry.unavailable_tiers |= tier;
+                entry.failure = failure(&error);
+            }
         }
         entry.snapshot.is_none()
     }
@@ -394,8 +416,11 @@ impl Images {
         }
         visible
             .filter(|(object, tier)| {
-                self.cache.entries.get(&object.id)
-                    .is_none_or(|entry| entry.unavailable_tiers & tier == 0)
+                // A tile without what its kind renders, such as an HTML tile without its page, has
+                // nothing for the app to draw.
+                object.problem().is_none()
+                    && self.cache.entries.get(&object.id)
+                        .is_none_or(|entry| entry.unavailable_tiers & tier == 0)
             })
             .min_by_key(|(object, _)| {
                 self.cache.entries.get(&object.id)

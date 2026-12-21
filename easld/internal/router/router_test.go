@@ -290,11 +290,11 @@ func TestHTMLStateMergesAcrossUpdateUpsertAndBatch(t *testing.T) {
 	}
 	f.result("object.update", map[string]any{"id": id, "props": map[string]any{"state": map[string]any{"cards": "new"}}})
 	assertState(map[string]any{"draft": "saved", "cards": "new"})
-	f.result("object.upsert", map[string]any{"key": "kanban", "type": "html", "props": map[string]any{"state": map[string]any{"cards": nil, "applied": "sub_1"}}})
+	f.result("object.upsert", map[string]any{"key": "kanban", "type": "html", "props": map[string]any{"html": "<p>x</p>", "state": map[string]any{"cards": nil, "applied": "sub_1"}}})
 	assertState(map[string]any{"draft": "saved", "applied": "sub_1"})
 	f.result("object.batch", map[string]any{"ops": []any{
 		map[string]any{"method": "object.update", "params": map[string]any{"id": id, "props": map[string]any{"state": map[string]any{"cards": "batch"}}}},
-		upsertOp("kanban", "html", map[string]any{"state": map[string]any{"applied": nil}}),
+		upsertOp("kanban", "html", map[string]any{"html": "<p>x</p>", "state": map[string]any{"applied": nil}}),
 	}})
 	assertState(map[string]any{"draft": "saved", "cards": "batch"})
 	f.result("object.update", map[string]any{"id": id, "props": map[string]any{"state": nil}})

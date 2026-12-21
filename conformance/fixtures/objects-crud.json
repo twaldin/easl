@@ -590,8 +590,8 @@
       "request": {
         "id": "<obj:2>",
         "props": {
-          "another": "x",
-          "bogus": 1
+          "text": "x",
+          "textSize": 14
         }
       },
       "response": {
@@ -611,11 +611,11 @@
             },
             "id": "<obj:2>",
             "props": {
-              "another": "x",
-              "bogus": 1,
               "color": "blue",
               "fill": "semi",
-              "kind": "rect"
+              "kind": "rect",
+              "text": "x",
+              "textSize": 14
             },
             "rev": "<rev:2>",
             "type": "shape",
@@ -624,11 +624,7 @@
               "kind": "user"
             },
             "z": 2
-          },
-          "warnings": [
-            "unknown prop \"another\" for shape (kept, but nothing reads it; shape props: color, fill, key, kind, points, text, textSize)",
-            "unknown prop \"bogus\" for shape (kept, but nothing reads it; shape props: color, fill, key, kind, points, text, textSize)"
-          ]
+          }
         }
       },
       "events": [
@@ -647,11 +643,11 @@
             },
             "id": "<obj:2>",
             "props": {
-              "another": "x",
-              "bogus": 1,
               "color": "blue",
               "fill": "semi",
-              "kind": "rect"
+              "kind": "rect",
+              "text": "x",
+              "textSize": 14
             },
             "rev": "<rev:2>",
             "type": "shape",
@@ -743,11 +739,11 @@
             },
             "id": "<obj:2>",
             "props": {
-              "another": "x",
-              "bogus": 1,
               "color": "blue",
               "fill": "semi",
-              "kind": "rect"
+              "kind": "rect",
+              "text": "x",
+              "textSize": 14
             },
             "rev": "<rev:3>",
             "type": "shape",
@@ -775,11 +771,11 @@
             },
             "id": "<obj:2>",
             "props": {
-              "another": "x",
-              "bogus": 1,
               "color": "blue",
               "fill": "semi",
-              "kind": "rect"
+              "kind": "rect",
+              "text": "x",
+              "textSize": 14
             },
             "rev": "<rev:3>",
             "type": "shape",
@@ -865,8 +861,8 @@
           "y": 500
         },
         "props": {
-          "kind": "rect",
-          "mystery": true
+          "color": "green",
+          "kind": "rect"
         },
         "type": "shape"
       },
@@ -887,17 +883,14 @@
             },
             "id": "<obj:5>",
             "props": {
-              "kind": "rect",
-              "mystery": true
+              "color": "green",
+              "kind": "rect"
             },
             "rev": "<rev:1>",
             "type": "shape",
             "updatedAt": "<time:number>",
             "z": 5
-          },
-          "warnings": [
-            "unknown prop \"mystery\" for shape (kept, but nothing reads it; shape props: color, fill, key, kind, points, text, textSize)"
-          ]
+          }
         }
       },
       "events": [
@@ -916,8 +909,8 @@
             },
             "id": "<obj:5>",
             "props": {
-              "kind": "rect",
-              "mystery": true
+              "color": "green",
+              "kind": "rect"
             },
             "rev": "<rev:1>",
             "type": "shape",
@@ -1313,11 +1306,11 @@
               },
               "id": "<obj:2>",
               "props": {
-                "another": "x",
-                "bogus": 1,
                 "color": "blue",
                 "fill": "semi",
-                "kind": "rect"
+                "kind": "rect",
+                "text": "x",
+                "textSize": 14
               },
               "rev": "<rev:3>",
               "type": "shape",
@@ -1362,8 +1355,8 @@
               },
               "id": "<obj:5>",
               "props": {
-                "kind": "rect",
-                "mystery": true
+                "color": "green",
+                "kind": "rect"
               },
               "rev": "<rev:1>",
               "type": "shape",

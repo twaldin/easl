@@ -2,6 +2,11 @@
 
 Each version's section is its GitHub release's notes.
 
+## Unreleased
+
+- `easld` rejects unknown props from agents and scripts without changing the board. Use `props.markdown` for notes, `props.path` for images and videos, and `props.html` for HTML tiles. Create and upsert require that content; update can leave existing content alone. If one batch op fails, none are applied. Viewer edits and saved boards still accept legacy props.
+- Easl Desktop labels tiles that are missing content and images it cannot read, instead of leaving them blank.
+
 ## 0.3.14
 
 - `view.open_file` on an open board, called by a terminal whose own board has since closed, opens files as code, the way a terminal on an SSH host does, and refuses `rendered: true`. A request naming the closed board is still `not_found`. `view.open_file` answers a `rendered` value that isn't true or false with `invalid_params`.
