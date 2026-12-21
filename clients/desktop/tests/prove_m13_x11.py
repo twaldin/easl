@@ -292,20 +292,37 @@ def prove_group(proof, group, members, other):
     proof.shot("group-escape-undims", restored)
 
 
+IDLE_WINDOW_S = 1.24
+
+
 def idle_window(win, damage):
     pid = win.process.pid
     schedstat = Path(f"/proc/{pid}/schedstat")
+    status = schedstat.with_name("status")
+
+    def voluntary():
+        return int(re.search(r"^voluntary_ctxt_switches:\s+(\d+)$", status.read_text(), re.M)[1])
 
     def sample():
         cpu, _, slices = map(int, schedstat.read_text().split())
         return cpu, slices, cpu_ms(pid)
 
+    # Xvfb's mode has no dot clock: GPUI polls every 16 ms. Start just after a
+    # poll and end midway between polls so an endpoint cannot add a whole slice.
+    initial = voluntary()
+    def next_yield():
+        current = voluntary()
+        require(current > initial, "viewer has not reached the next X11 poll")
+        return current
+
+    before_yields = until("idle X11 poll", win.process, next_yield, timeout=.5, interval=.001)
     began = time.monotonic_ns()
     before = sample()
-    time.sleep(1.25)
+    time.sleep(IDLE_WINDOW_S)
+    after_yields = voluntary()
     cpu_ns, slices, ticks_ms = (b - a for a, b in zip(before, sample()))
     return dict(elapsed_ns=time.monotonic_ns() - began, main_cpu_ns=cpu_ns, scheduler_slices=slices,
-                process_cpu_ms=ticks_ms, damage_events=damage())
+                voluntary_slices=after_yields - before_yields, process_cpu_ms=ticks_ms, damage_events=damage())
 
 
 def prove_flash(proof, kind, target, rect, jump):
@@ -347,7 +364,8 @@ def prove_flash(proof, kind, target, rect, jump):
         damage()
         control = [idle_window(win, damage) for _ in range(3)]
     extra_cpu = median(a["main_cpu_ns"] - b["main_cpu_ns"] for a, b in zip(after_fade, control))
-    extra_slices = median(a["scheduler_slices"] - b["scheduler_slices"] for a, b in zip(after_fade, control))
+    # Host preemptions inflate raw schedstat slices without the viewer waking again.
+    extra_slices = median(a["voluntary_slices"] - b["voluntary_slices"] for a, b in zip(after_fade, control))
     # The ordinary-selection control varies below two of the old 1 ms reporting units.
     cpu_noise_ns_exclusive = 2_000_000
     bright, fading, gone = [diff_count(im, settled) for _, im in pulses]
@@ -366,9 +384,10 @@ def prove_flash(proof, kind, target, rect, jump):
                    interior=dict(crop_relative_to_area=inner, opacity=fill_opacity, max_channel_error=fill_error),
                    frames=[dict(seconds=when, changed_px=changed, rgb_delta=delta) for (when, _), changed, delta
                            in zip(pulses, (bright, fading, gone), deltas)],
-                   idle=dict(window_seconds=1.25, after_fade=after_fade, ordinary_selection=control,
+                   idle=dict(window_seconds=IDLE_WINDOW_S, after_fade=after_fade, ordinary_selection=control,
                              median_extra_main_cpu_ns=extra_cpu, cpu_noise_ns_exclusive=cpu_noise_ns_exclusive,
-                             median_extra_scheduler_slices=extra_slices, process_cpu_clock_hz=os.sysconf("SC_CLK_TCK")))
+                             median_extra_voluntary_scheduler_slices=extra_slices,
+                             process_cpu_clock_hz=os.sysconf("SC_CLK_TCK")))
     require(not any(sample["damage_events"] for sample in (*after_fade, *control)),
             f"{kind} did not settle to zero idle damage: {after_fade}, control: {control}")
     require(extra_cpu < cpu_noise_ns_exclusive and extra_slices <= 0,

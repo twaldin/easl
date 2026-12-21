@@ -6356,13 +6356,13 @@ mod tests {
                 ] {
                     let start = if end[1] == 20. { [24., 20.] } else { [24., 64.] };
                     viewer.selection.select("obj_kept");
-                    viewer.edits.stroke_notice = Some("Stroke not saved.");
+                    viewer.edits.stroke_notice = Some("Stroke not saved.".into());
                     let modifiers = Modifiers { shift, ..Modifiers::default() };
                     viewer.press_board(&MouseDownEvent {
                         button: MouseButton::Left, position: position(start),
                         modifiers, click_count: 1, first_mouse: false,
                     }, start, window, cx);
-                    assert_eq!(viewer.edits.stroke_notice, Some("Stroke not saved."));
+                    assert_eq!(viewer.edits.stroke_notice.as_deref(), Some("Stroke not saved."));
                     for &at in motions {
                         viewer.move_drag(&MouseMoveEvent {
                             position: position(at), modifiers, pressed_button: Some(MouseButton::Left),
@@ -6414,7 +6414,7 @@ mod tests {
                 viewer.edits.finish(Err(TransportError::Unsent));
                 viewer.release_drag(&MouseUpEvent { button, position, modifiers, click_count: 1 }, window, cx);
                 assert_eq!(viewer.selection.single(), Some("obj_note"));
-                assert_eq!(viewer.edits.stroke_notice, Some("Stroke not saved."));
+                assert_eq!(viewer.edits.stroke_notice.as_deref(), Some("Stroke not saved."));
             }).unwrap();
         });
     }
@@ -6444,7 +6444,7 @@ mod tests {
     fn parking_a_closed_tab_expires_an_old_stroke_error_without_hiding_a_new_drop() {
         with_keyboard_board(json!([]), |cx, handle| {
             handle.update(cx, |viewer, window, _| {
-                viewer.edits.stroke_notice = Some("Stroke not saved.");
+                viewer.edits.stroke_notice = Some("Stroke not saved.".into());
                 viewer.park_board();
                 assert_eq!(viewer.edits.stroke_notice, None);
 
@@ -6454,9 +6454,9 @@ mod tests {
                 }
                 viewer.edits.next_queued_edit(viewer.scene.as_ref().unwrap()).unwrap();
                 viewer.park_board();
-                assert_eq!(viewer.edits.stroke_notice, Some("Queued strokes not saved."));
+                assert_eq!(viewer.edits.stroke_notice.as_deref(), Some("Queued strokes not saved."));
                 viewer.park_board();
-                assert_eq!(viewer.edits.stroke_notice, Some("Queued strokes not saved."));
+                assert_eq!(viewer.edits.stroke_notice.as_deref(), Some("Queued strokes not saved."));
             }).unwrap();
         });
     }
