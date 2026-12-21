@@ -28,7 +28,7 @@ const ICON_PIXELS: usize = ICON_SIDE as usize * ICON_SIDE as usize;
 const ICON_MASKS: &[u8; 9 * ICON_PIXELS] = include_bytes!("drawing_icons.a8");
 
 static ICON_IMAGES: LazyLock<Arc<RenderImage>> = LazyLock::new(|| {
-    let frames = ICON_MASKS.chunks_exact(ICON_PIXELS).flat_map(|mask| {
+    let frames = ICON_MASKS.as_chunks::<ICON_PIXELS>().0.iter().flat_map(|mask| {
         [MUTED, INK].into_iter().map(move |grey| image::Frame::new(
             image::RgbaImage::from_fn(ICON_SIDE, ICON_SIDE, |x, y| {
                 let grey = grey as u8;
