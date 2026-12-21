@@ -166,12 +166,14 @@ Open **Easl ▸ Settings…** to record, clear, or reset a binding. If two actio
 | --- | --- | --- |
 | Board | Bring to Front | Shift+Primary+] |
 | Board | Send to Back | Shift+Primary+[ |
+| Board | Draw | P |
 | File | Open File as Code Tile… | Alt+Primary+O |
 | File | Review Changes | Shift+Primary+R |
 | File | Review Branch | Ctrl+Alt+Cmd+R on macOS, Ctrl+Alt+Super+R on Linux, Ctrl+Alt+Win+R on Windows |
 | View | Hide Board Chrome | Ctrl+Alt+Y on Linux, Alt+Primary+T on macOS and Windows |
 | View | Increase, Decrease, Reset Chrome Text Size | Alt+Primary+=, Alt+Primary+−, Alt+Primary+0 |
 | View | Allow Diagonal Board Scrolling | Unbound |
+| View | Lasso Selection | Unbound |
 | Edit | Select All, Copy, Paste | Primary+A, Primary+C, Primary+V |
 | Edit | Duplicate Selection | Primary+D |
 | Edit | Write Prompt | Primary+I |
@@ -180,6 +182,10 @@ Open **Easl ▸ Settings…** to record, clear, or reset a binding. If two actio
 Primary is Cmd on macOS and Ctrl on Linux and Windows. **Open Board Folder…** keeps Primary+O.
 
 The **Bring to Front** and **Send to Back** menu items move the selection as one undo step, even while you type in a tile. Their keyboard shortcuts do not intercept tile input. With **Hide Board Chrome**, the canvas extends into the tab bar, footer, and Prompt dock without moving the camera. Press the same shortcut or Esc on the canvas to restore them.
+
+Choose **Board ▸ Draw** or press `P` on the canvas. Drag to draw a freehand stroke. Use `V` or Esc to return to Select; switching tools or pressing Esc during a stroke cancels it. In Select, click or drag the ink itself to select or move it. Strokes support copy, paste, delete, undo, and redo.
+
+**View ▸ Lasso Selection** is off by default and carries across launches. Turn it on to drag a freehand loop from empty canvas in Select mode. Release to select the objects the loop encloses or touches. Hold Shift when starting the loop to toggle those objects without clearing the rest. Esc cancels the loop. Turn the setting off to use a rectangular marquee again.
 
 **Board ▸ Enter Group** limits clicks, marquee selection, and **Select All** to the group's members. Use **View ▸ Exit Group** or Esc to return to the board. **Paste** and **Duplicate Selection** each take one undo step and skip terminals and questions. Duplicate does not change the clipboard. Use **Board ▸ Copy Object ID** for IDs, or **Edit ▸ Copy Note as Markdown** for a note's source.
 

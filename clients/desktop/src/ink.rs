@@ -348,6 +348,7 @@ pub(crate) struct InkTiles<I> {
     /// The display scale the tiles are for.
     scale: u32,
     layers: Vec<Placing>,
+    excluded: Vec<String>,
     /// Each tile, by its layer's first stroke and its column and row in the board's display
     /// pixels, and the last frame that showed it.
     tiles: HashMap<(usize, i64, i64), (Tile<I>, u64)>,
@@ -359,6 +360,7 @@ impl<I> Default for InkTiles<I> {
         Self {
             board: None,
             scale: 0,
+            excluded: Vec::new(),
             layers: Vec::new(),
             tiles: HashMap::new(),
             frame: 0,
@@ -367,6 +369,14 @@ impl<I> Default for InkTiles<I> {
 }
 
 impl<I: Clone> InkTiles<I> {
+    pub(crate) fn exclude<'a>(&mut self, ids: impl Iterator<Item = &'a str> + Clone) {
+        if !self.excluded.iter().map(String::as_str).eq(ids.clone()) {
+            self.excluded.clear();
+            self.excluded.extend(ids.map(str::to_owned));
+            self.board = None;
+        }
+    }
+
     /// The ink of `objects`, the scene of `generation`, that shows in `viewport` through `camera`
     /// on a display of `scale`. Tiles are drawn up to `FRAME_WORK`, and each one drawn whole
     /// becomes an image through `make`; every tile this frame does not show goes, its image to
@@ -395,7 +405,13 @@ impl<I: Clone> InkTiles<I> {
                     free(image);
                 }
             }
-            let place = |&index: &usize| place(objects, index, zoom, scale, ratio);
+            let place = |&index: &usize| {
+                if self.excluded.contains(&objects[index].id) {
+                    None
+                } else {
+                    place(objects, index, zoom, scale, ratio)
+                }
+            };
             self.layers = layers(objects, zoom)
                 .into_iter()
                 .filter_map(|layer| {

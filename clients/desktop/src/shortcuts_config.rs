@@ -205,6 +205,7 @@ actions! {
     ZoomFit => ("zoomToFit", "Zoom to Fit", "View", Some(binding("9", PRIMARY)));
     AllowExpandedZoom => ("toggleBoardZoomPast100", "Allow Board Zoom Past 100%", "View", None);
     AllowDiagonalBoardScrolling => ("toggleDiagonalBoardScrolling", "Allow Diagonal Board Scrolling", "View", None);
+    LassoSelection => ("toggleLassoSelection", "Lasso Selection", "View", None);
     IncreaseChromeTextSize => ("increaseChromeText", "Increase Chrome Text Size", "View", Some(binding("=", PRIMARY_ALT)));
     DecreaseChromeTextSize => ("decreaseChromeText", "Decrease Chrome Text Size", "View", Some(binding("-", PRIMARY_ALT)));
     ResetChromeTextSize => ("resetChromeText", "Reset Chrome Text Size", "View", Some(binding("0", PRIMARY_ALT)));
@@ -233,6 +234,7 @@ actions! {
     Ellipse => ("ellipseTool", "Ellipse", "Board", Some(binding("o", PLAIN)));
     Arrow => ("arrowTool", "Arrow", "Board", Some(binding("a", PLAIN)));
     Text => ("textTool", "Text", "Board", Some(binding("t", PLAIN)));
+    Draw => ("drawTool", "Draw", "Board", Some(binding("p", PLAIN)));
     Minimize => ("performMiniaturize", "Minimize", "Window", Some(binding("m", PRIMARY)));
 }
 
@@ -251,7 +253,7 @@ impl Action {
     pub(crate) fn is_drawing(self) -> bool {
         matches!(
             self,
-            Self::Select | Self::Move | Self::Rectangle | Self::Ellipse | Self::Arrow | Self::Text
+            Self::Select | Self::Move | Self::Rectangle | Self::Ellipse | Self::Arrow | Self::Text | Self::Draw
         )
     }
 
@@ -485,6 +487,7 @@ fn read_config(path: &Path) -> io::Result<Option<Overrides>> {
         Action::IncreaseChromeTextSize,
         Action::DecreaseChromeTextSize,
         Action::ResetChromeTextSize,
+        Action::Draw,
     ] {
         if !overrides.contains_key(&action)
             && overrides.values().any(|custom| {

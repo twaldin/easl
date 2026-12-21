@@ -1,7 +1,7 @@
 use super::*;
 use crate::viewer::browser_tiles::tests::with_page;
 use easl_desktop::browser_surface::Output;
-use gpui::{EntityInputHandler, KeyUpEvent, Modifiers, PlatformInput, point};
+use gpui::{EntityInputHandler, KeyUpEvent, Modifiers, PlatformInput, point, px};
 
 fn open(viewer: &mut Viewer, kind: DialogKind, window: &mut Window, cx: &mut Context<Viewer>) {
     viewer.browser_output(0, Output::Dialog(Dialog {

@@ -5,7 +5,7 @@
 //! once the host changes it, before Save goes over it.
 
 use super::canvas_edit::{Finished, saved};
-use super::{Availability, Viewer, center, editable, heading, modal};
+use super::{Availability, ChromeTextSize, Viewer, center, chrome_heading, editable, modal};
 use crate::answering::{NOTE_BYTES, Pasted, View, byte_size};
 use crate::clipboard;
 use crate::palette::{ERROR, FOCUS_RING, HAIRLINE, INK, MUTED, RAISED, STALE, TILE};
@@ -1367,7 +1367,7 @@ pub(super) fn input_handler(cx: &Context<Viewer>) -> impl IntoElement {
 }
 
 /// A field: what shows of its text around its caret, which shows while it has the keys.
-fn text_box(editor: &NoteEditor, field: Field, cx: &Context<Viewer>) -> Div {
+fn text_box(editor: &NoteEditor, field: Field, chrome: ChromeTextSize, cx: &Context<Viewer>) -> Div {
     let placeholder = match (field, editor.subject) {
         (Field::Title, Subject::Group) => "Group title",
         (Field::Title, _) => "Title",
@@ -1382,7 +1382,7 @@ fn text_box(editor: &NoteEditor, field: Field, cx: &Context<Viewer>) -> Div {
         .border_1()
         .border_color(rgb(if focused { FOCUS_RING } else { HAIRLINE }))
         .bg(rgb(TILE))
-        .text_size(px(13.))
+        .text_size(chrome.px(13.))
         .cursor(CursorStyle::IBeam)
         .child(text_input::render(
             editor.input(field),
@@ -1726,6 +1726,7 @@ impl Viewer {
 
     pub(super) fn note_editor(&self, cx: &Context<Self>) -> Option<Div> {
         let editor = self.editor.as_ref()?;
+        let chrome = self.chrome_text();
         let saving = self.edits.saving();
         let (status, color) = editor.status(saving, &self.availability, &self.scene);
         let field = |field: Field| {
@@ -1767,21 +1768,22 @@ impl Viewer {
             _ => "⌘↩",
         };
         let panel = div()
-            .max_w(px(560.))
-            .child(heading(
-                div().font_weight(gpui::FontWeight::SEMIBOLD).child(title),
+            .max_w(chrome.px(560.))
+            .child(chrome_heading(
+                div().text_size(chrome.px(16.)).font_weight(gpui::FontWeight::SEMIBOLD).child(title),
                 "Esc to cancel",
+                chrome,
             ))
             .children(editor.subject.fields().iter().map(|&input| {
-                text_box(editor, input, cx)
-                    .when(input == Field::Text, |text| text.min_h(px(128.)))
+                text_box(editor, input, chrome, cx)
+                    .when(input == Field::Text, |text| text.min_h(chrome.px(128.)))
                     .on_mouse_down(MouseButton::Left, field(input))
             }))
             .child(
                 div()
                     .flex_none()
                     .truncate()
-                    .text_size(px(12.))
+                    .text_size(chrome.px(12.))
                     .text_color(rgb(color))
                     .child(status),
             )
@@ -1789,8 +1791,9 @@ impl Viewer {
                 div()
                     .flex_none()
                     .flex()
+                    .flex_wrap()
                     .gap_2()
-                    .text_size(px(12.))
+                    .text_size(chrome.px(12.))
                     .child(
                         button(
                             "Save",

@@ -33,8 +33,8 @@ MENU = {
     "Edit": (2, 22, {"Write Prompt": 0, "Copy": 3, "Copy Note as Markdown": 4, "Paste": 5,
                      "Select All": 6, "Paste Mentions into Terminal": 9, "Mention": 10,
                      "Remove Last Mention": 11, "Clear Mentions": 12}),
-    "View": (3, 23, {"Exit Group": 22}),
-    "Board": (4, 14, {"Bring to Front": 4, "Enter Group": 6, "Copy Object ID": 7}),
+    "View": (3, 23, {"Exit Group": -1}),
+    "Board": (4, 15, {"Bring to Front": 4, "Enter Group": 6, "Copy Object ID": 7}),
 }
 
 
@@ -192,6 +192,12 @@ class Replay:
             found = [(a + b) // 2 for a, b in bands]
             require(len(found) == count, f"expected {count} commands in {name}, found {found}")
             return dict(rows=found, command=action)
+
+        if name == "View":
+            self.wait("View menu opened", lambda: rows(win.capture()))
+            win.xdo("mousemove", "--window", win.id, left + 50, win.canvas_height - 20,
+                    "click", "--repeat", 8, 5)
+            quiet(win.process)
 
         if label:
             self.shot(label, rows)

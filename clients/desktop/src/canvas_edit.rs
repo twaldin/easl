@@ -1,7 +1,7 @@
 use super::Viewer;
 use easl_desktop::{
     Arrow, ArrowEndpoint, BatchEdit, BoardObject, Camera, Drawing, Edit, EditAction, EditOutcome,
-    Frame, Kind, Scene, ShapeKind, TransportError,
+    Frame, Kind, Scene, TransportError,
 };
 use gpui::{Keystroke, SharedString};
 use std::{
@@ -73,20 +73,17 @@ impl Handle {
     }
 }
 
-/// Whether a drag moves it: a tile, a group, a shape other than an ink stroke, or an arrow with
-/// both ends free, which the host carries whole. An arrow bound to an object follows its object.
+/// A drag translates the object whole. An arrow bound to an object follows its object.
 pub(super) fn movable(object: &BoardObject) -> bool {
     object.drawable_frame().is_some()
         && match object.kind {
             Kind::Arrow => object.arrow().is_some_and(Arrow::free),
-            _ => object
-                .shape()
-                .is_none_or(|shape| shape.kind != ShapeKind::Ink),
+            _ => true,
         }
 }
 
 pub(super) fn resizable(object: &BoardObject) -> bool {
-    !matches!(object.kind, Kind::Group | Kind::Arrow) && movable(object)
+    !matches!(object.kind, Kind::Group | Kind::Arrow) && !object.is_ink() && movable(object)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -558,6 +555,7 @@ pub(super) enum Tool {
     Move,
     Shape(ShapeTool),
     Arrow,
+    Draw,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -576,6 +574,7 @@ impl Tool {
             Self::Shape(ShapeTool::Ellipse) => "Ellipse · Esc",
             Self::Shape(ShapeTool::Text) => "Text · Esc",
             Self::Arrow => "Arrow · Esc",
+            Self::Draw => "Draw · Esc",
         })
     }
 }
@@ -696,12 +695,194 @@ impl Draft<'_> {
     }
 }
 
+pub(super) struct Freehand {
+    points: Vec<[f64; 2]>,
+    at: [f64; 2],
+    spacing: f64,
+}
+
+impl Freehand {
+    pub fn new(at: [f64; 2]) -> Self {
+        Self { points: vec![at], at, spacing: 2. }
+    }
+
+    pub fn motion(&mut self, at: [f64; 2]) -> bool {
+        if at == self.at {
+            return false;
+        }
+        self.at = at;
+        let [x, y] = *self.points.last().unwrap();
+        if (at[0] - x).hypot(at[1] - y) >= self.spacing {
+            // Keep long gestures bounded without losing their start or current endpoint.
+            if self.points.len() == 512 {
+                let mut keep = false;
+                self.points.retain(|_| { keep = !keep; keep });
+                self.spacing *= 2.;
+            }
+            self.points.push(at);
+        }
+        true
+    }
+
+    pub fn points(&self) -> impl Iterator<Item = [f64; 2]> + '_ {
+        self.points.iter().copied().chain((self.points.last() != Some(&self.at)).then_some(self.at))
+    }
+
+    pub fn ink_points(&self) -> impl Iterator<Item = [f64; 2]> + '_ {
+        let mut points = self.points().peekable();
+        let first = points.next().unwrap();
+        let mut a = first;
+        std::iter::once(first).chain(std::iter::from_fn(move || {
+            let b = points.next()?;
+            let smooth = points.peek().map_or(b, |c| {
+                std::array::from_fn(|i| b[i] + ((a[i] + c[i]) * 0.25 - b[i] * 0.5).clamp(-1., 1.))
+            });
+            a = b;
+            Some(smooth)
+        }))
+    }
+
+    pub fn stroke(&self, camera: Camera) -> EditAction {
+        let mut points: Vec<_> = self.ink_points().map(|at| camera.world(at)).collect();
+        let [lo, hi] = point_bounds(points.iter().copied()).unwrap();
+        let pad = 1.5 / camera.zoom();
+        let frame = Frame {
+            x: lo[0] - pad,
+            y: lo[1] - pad,
+            w: hi[0] - lo[0] + 2. * pad,
+            h: hi[1] - lo[1] + 2. * pad,
+        };
+        for [x, y] in &mut points {
+            *x -= frame.x;
+            *y -= frame.y;
+        }
+        EditAction::CreateDrawing { frame, drawing: Drawing::Stroke(points) }
+    }
+}
+
+fn point_bounds(mut points: impl Iterator<Item = [f64; 2]>) -> Option<[[f64; 2]; 2]> {
+    let first = points.next()?;
+    Some(points.fold([first; 2], |[lo, hi], [x, y]| {
+        [[lo[0].min(x), lo[1].min(y)], [hi[0].max(x), hi[1].max(y)]]
+    }))
+}
+
+pub(super) struct Lasso {
+    pub path: Freehand,
+    pub toggle: bool,
+}
+
+pub(super) struct Polygon {
+    points: Vec<[f64; 2]>,
+    bounds: Frame,
+}
+
+impl Polygon {
+    pub fn new(points: impl Iterator<Item = [f64; 2]>) -> Option<Self> {
+        let mut points: Vec<_> = points.collect();
+        points.dedup();
+        let bounds = span(point_bounds(points.iter().copied())?);
+        (bounds.w >= DRAG_DISTANCE && bounds.h >= DRAG_DISTANCE
+            && points.windows(3).any(|p| orient(p[0], p[1], p[2]) != 0.))
+            .then_some(Self { points, bounds })
+    }
+
+    fn edges(&self) -> impl Iterator<Item = ([f64; 2], [f64; 2])> + '_ {
+        self.points.iter().copied().zip(self.points.iter().copied().cycle().skip(1))
+    }
+
+    pub fn contains(&self, p: [f64; 2]) -> bool {
+        let mut inside = false;
+        for (a, b) in self.edges() {
+            if orient(a, b, p) == 0. && between(a, p, b) {
+                return true;
+            }
+            if (a[1] > p[1]) != (b[1] > p[1])
+                && p[0] < a[0] + (p[1] - a[1]) * (b[0] - a[0]) / (b[1] - a[1])
+            {
+                inside = !inside;
+            }
+        }
+        inside
+    }
+
+    pub fn touches(&self, frame: Frame) -> bool {
+        if !frames_touch(self.bounds, frame) {
+            return false;
+        }
+        let corners = corners(frame);
+        self.points.iter().any(|&p| between(corners[0], p, corners[2]))
+            || self.contains(corners[0])
+            || self.edges().any(|(a, b)| {
+                corners.into_iter().zip(corners.into_iter().cycle().skip(1))
+                    .any(|(c, d)| segments_touch(a, b, c, d))
+            })
+    }
+
+    pub fn encloses(&self, frame: Frame) -> bool {
+        corners(frame).into_iter().all(|p| self.contains(p))
+    }
+
+    pub fn touches_stroke(&self, points: &[[f32; 2]], frame: Frame, zoom: f64) -> bool {
+        if !frames_touch(self.bounds, frame) {
+            return false;
+        }
+        let mut points = points.iter().map(|&[x, y]| {
+            [frame.x + f64::from(x) * zoom, frame.y + f64::from(y) * zoom]
+        });
+        let Some(mut a) = points.next() else { return false };
+        if self.contains(a) {
+            return true;
+        }
+        for b in points {
+            if frames_touch(self.bounds, span([a, b]))
+                && self.edges().any(|(c, d)| segments_touch(a, b, c, d))
+            {
+                return true;
+            }
+            a = b;
+        }
+        false
+    }
+}
+
+fn corners(frame: Frame) -> [[f64; 2]; 4] {
+    let Frame { x, y, w, h } = frame;
+    [[x, y], [x + w, y], [x + w, y + h], [x, y + h]]
+}
+
+fn frames_touch(a: Frame, b: Frame) -> bool {
+    a.x <= b.x + b.w && b.x <= a.x + a.w && a.y <= b.y + b.h && b.y <= a.y + a.h
+}
+
+fn between(a: [f64; 2], p: [f64; 2], b: [f64; 2]) -> bool {
+    (0..2).all(|i| p[i] >= a[i].min(b[i]) && p[i] <= a[i].max(b[i]))
+}
+
+fn orient([ax, ay]: [f64; 2], [bx, by]: [f64; 2], [cx, cy]: [f64; 2]) -> f64 {
+    (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+}
+
+fn segments_touch(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> bool {
+    if !frames_touch(span([a, b]), span([c, d])) {
+        return false;
+    }
+    let (ab_c, ab_d, cd_a, cd_b) = (orient(a, b, c), orient(a, b, d), orient(c, d, a), orient(c, d, b));
+    ab_c * ab_d < 0. && cd_a * cd_b < 0.
+        || ab_c == 0. && between(a, c, b)
+        || ab_d == 0. && between(a, d, b)
+        || cd_a == 0. && between(c, a, d)
+        || cd_b == 0. && between(c, b, d)
+}
+
 pub(super) enum Drag {
     Pan([f64; 2]),
     Object(Gesture),
     Draw(DrawGesture),
     Click(Pointer, String),
     Marquee(Pointer),
+    Ink(Freehand),
+    Lasso(Lasso),
 }
 
 impl Drag {
@@ -719,6 +900,7 @@ impl Drag {
                 Self::Object(gesture) => Some(gesture.pointer.at),
                 Self::Draw(gesture) => Some(gesture.pointer.at),
                 Self::Click(pointer, _) | Self::Marquee(pointer) => Some(pointer.at),
+                Self::Ink(path) | Self::Lasso(Lasso { path, .. }) => Some(path.at),
                 Self::Pan(_) => unreachable!(),
             }
         } else {
@@ -738,6 +920,7 @@ pub(super) struct Gesture {
     batch: Option<(u64, Vec<String>)>,
     // Shared descendants of nested groups translate once, as on the host.
     members: HashMap<String, u64>,
+    moves_ink: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -775,6 +958,7 @@ impl Gesture {
         handle: Option<Handle>,
         selection: Option<&Selection>,
     ) -> Self {
+        let mut moves_ink = object.is_ink();
         let mut members = HashMap::new();
         let roots = selection
             .into_iter()
@@ -784,6 +968,7 @@ impl Gesture {
         let batch = if selection.is_some() {
             let ids = roots
                 .map(|root| {
+                    moves_ink |= root.is_ink();
                     if !root.members().is_empty() {
                         groups.push(root);
                     }
@@ -809,6 +994,7 @@ impl Gesture {
                         && let Some(member) = by_id.get(id.as_str())
                     {
                         members.insert(id.clone(), member.rev);
+                        moves_ink |= member.is_ink();
                         if !member.members().is_empty() {
                             groups.push(member);
                         }
@@ -826,6 +1012,7 @@ impl Gesture {
             preview: None,
             members,
             batch,
+            moves_ink,
         }
     }
 
@@ -875,8 +1062,16 @@ impl Gesture {
         unchanged != self.members.len()
     }
 
-    pub(super) fn affected(&self) -> impl Iterator<Item = &str> {
+    pub(super) fn affected(&self) -> impl Iterator<Item = &str> + Clone {
         std::iter::once(self.id.as_str()).chain(self.members.keys().map(String::as_str))
+    }
+
+    pub(super) fn moving_ink(&self) -> impl Iterator<Item = &str> + Clone {
+        self.moves_ink.then(|| self.affected()).into_iter().flatten()
+    }
+
+    pub(super) fn moves(&self, id: &str) -> bool {
+        self.id == id || self.members.contains_key(id)
     }
 
     /// Where `object` shows on its board `frame` while the gesture previews: moved with it, as
@@ -886,7 +1081,7 @@ impl Gesture {
         let Some(preview) = self.preview else {
             return frame;
         };
-        if (self.id != object.id && !self.members.contains_key(&object.id))
+        if !self.moves(&object.id)
             || object.arrow().is_some_and(|arrow| !arrow.free())
         {
             return frame;
@@ -1123,7 +1318,7 @@ impl Edits {
             } => PendingAction::Delete,
             EditAction::CreateTerminal { .. } => PendingAction::Terminal,
             EditAction::CreateDrawing {
-                drawing: Drawing::Rect | Drawing::Ellipse | Drawing::Arrow { .. },
+                drawing: Drawing::Rect | Drawing::Ellipse | Drawing::Arrow { .. } | Drawing::Stroke(_),
                 ..
             } => PendingAction::Drawing,
             EditAction::CreateBrowser { .. } => PendingAction::Browser,
@@ -1384,6 +1579,41 @@ impl Edits {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn long_freehand_strokes_keep_endpoints_in_board_coordinates() {
+        let mut camera = Camera::default();
+        camera.zoom_to(0.5, [0., 0.]);
+        camera.pan([30., -10.]);
+        let mut path = Freehand::new([70., 45.]);
+        for step in 1..=2000 {
+            path.motion([70. + f64::from(step), 45. + f64::from(step % 30)]);
+        }
+        let at = [2071., 65.];
+        path.motion(at);
+        let EditAction::CreateDrawing { frame, drawing: Drawing::Stroke(points) } = path.stroke(camera) else {
+            panic!("freehand gesture must create ink");
+        };
+        let world = |p: [f64; 2]| [frame.x + p[0], frame.y + p[1]];
+        assert_eq!(world(points[0]), camera.world([70., 45.]));
+        assert_eq!(world(*points.last().unwrap()), camera.world(at));
+        assert!(points.len() <= 513);
+        assert!(points.iter().all(|&[x, y]| x > 0. && y > 0. && x < frame.w && y < frame.h));
+    }
+
+    #[test]
+    fn lasso_selects_frame_intersections_and_stroke_paths_but_not_a_corner_of_its_bounds() {
+        let triangle = Polygon::new([[0., 0.], [100., 0.], [0., 100.]].into_iter()).unwrap();
+        assert!(triangle.touches(Frame { x: 38., y: 40., w: 20., h: 20. }));
+        assert!(!triangle.touches(Frame { x: 60., y: 60., w: 10., h: 10. }));
+        assert!(triangle.touches(Frame { x: -5., y: -5., w: 110., h: 110. }));
+        let frame = Frame { x: 40., y: 40., w: 45., h: 45. };
+        assert!(triangle.touches_stroke(&[[0., 40.], [5., 5.], [40., 0.]], frame, 1.));
+        assert!(!triangle.touches_stroke(&[[0., 40.], [40., 0.]], frame, 1.));
+        assert!(triangle.touches_stroke(&[[20., 0.]], frame, 1.));
+        assert!(Polygon::new([[10., 10.], [10., 11.]].into_iter()).is_none());
+        assert!(Polygon::new([[0., 0.], [10., 10.], [20., 20.]].into_iter()).is_none());
+    }
 
     fn scene(rev: u64, on_board: bool) -> Scene {
         let objects = if on_board {

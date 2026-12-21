@@ -1,10 +1,10 @@
-use super::{LIST_ROW, Viewer, browser_tiles::PROMPT_BYTES, browser_upload, connect::button, field_frame, input_handler, list_row, modal, short_line, shortcut};
+use super::{ChromeTextSize, LIST_ROW, Viewer, browser_tiles::PROMPT_BYTES, browser_upload, connect::button, field_frame, input_handler, list_row, modal, short_line, shortcut};
 use crate::answering::Pasted;
 use crate::clipboard;
 use crate::palette::MUTED;
 use crate::text_input::{self, Composition, Edit, Key, LINE, TextInput, Waiting, clipboard_request_id};
 use easl_desktop::browser_surface::{Answer, AnswerOutcome, AnswerValue, Dialog, DialogKind, Input, Secret, SurfaceFile};
-use gpui::{AnyElement, Context, CursorStyle, Div, Keystroke, MouseButton, MouseDownEvent, ScrollStrategy, UniformListScrollHandle, Window, div, prelude::*, px, rgb, uniform_list};
+use gpui::{AnyElement, Context, CursorStyle, Div, Keystroke, MouseButton, MouseDownEvent, ScrollStrategy, UniformListScrollHandle, Window, div, prelude::*, rgb, uniform_list};
 use std::ops::Range;
 
 const SELECT_PAGE: usize = 5;
@@ -175,9 +175,11 @@ impl Prompt {
         drop(self.input.take_secret());
     }
 
-    fn render(&self, focused: bool, placeholder: &'static str, cx: &Context<Viewer>) -> Div {
+    fn render(&self, focused: bool, placeholder: &'static str, chrome: ChromeTextSize, cx: &Context<Viewer>) -> Div {
         let composing = focused.then(|| self.composition.composing()).flatten();
         field_frame(focused)
+            .h(chrome.px(32.))
+            .text_size(chrome.px(13.))
             .cursor(CursorStyle::IBeam)
             .child(if self.secret {
                 text_input::render_masked(&self.input, composing, focused, placeholder)
@@ -280,11 +282,13 @@ impl PageDialog {
         }
     }
 
-    fn select_rows(&self, range: Range<usize>, cx: &Context<Viewer>) -> Vec<AnyElement> {
+    fn select_rows(&self, range: Range<usize>, chrome: ChromeTextSize, cx: &Context<Viewer>) -> Vec<AnyElement> {
         let PageKind::Select(select) = &self.kind else { return Vec::new() };
         range.filter_map(|index| {
             let text = select.choices.get(index)?;
             Some(list_row(index == select.chosen).w_full()
+                .h(chrome.px(LIST_ROW))
+                .text_size(chrome.px(16.))
                 .child(div().flex_1().min_w_0().truncate().child(short_line(&text[..text.floor_char_boundary(800)])))
                 .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
@@ -302,18 +306,19 @@ impl PageDialog {
         }
     }
 
-    pub(super) fn render(&self, cx: &Context<Viewer>) -> Div {
+    pub(super) fn render(&self, chrome: ChromeTextSize, cx: &Context<Viewer>) -> Div {
+        let feedback = |text| div().text_size(chrome.px(12.)).text_color(rgb(MUTED)).child(text);
         let actions = div().flex().flex_none().justify_end().gap_2()
             .when(!matches!(self.kind, PageKind::Alert), |row| {
-                row.child(dialog_button("Cancel", false, !self.submitting, cx))
+                row.child(dialog_button("Cancel", false, !self.submitting, chrome, cx))
             })
             .when(!matches!(&self.kind, PageKind::Select(select) if select.choices.is_empty()) && !matches!(self.kind, PageKind::File { .. }), |row| {
                 let label = if matches!(self.kind, PageKind::Login(_)) { "Log In" } else { "OK" };
-                row.child(dialog_button(label, true, self.ready(), cx))
+                row.child(dialog_button(label, true, self.ready(), chrome, cx))
             });
-        let panel = div().max_w(px(440.))
-            .child(div().truncate().child(self.origin.clone()))
-            .child(div().id("browser-dialog-message").min_h_0().max_h(px(180.)).overflow_y_scroll().text_size(px(13.)).child(self.message.clone()))
+        let panel = div().max_w(chrome.px(440.))
+            .child(div().truncate().text_size(chrome.px(16.)).child(self.origin.clone()))
+            .child(div().id("browser-dialog-message").min_h_0().max_h(chrome.px(180.)).overflow_y_scroll().text_size(chrome.px(13.)).child(self.message.clone()))
             .when(self.submitting, |panel| panel.child(feedback("Sending…")))
             .when(self.rejected, |panel| panel.child(feedback(match self.kind {
                 PageKind::Login(_) => "The page rejected the login response. Check both fields (16 KiB each).",
@@ -321,11 +326,11 @@ impl PageDialog {
                 _ => "The page rejected the selection. Choose an option and try again.",
             })));
         let panel = match &self.kind {
-            PageKind::Prompt(prompt) => panel.child(prompt.render(!self.submitting, "", cx)),
+            PageKind::Prompt(prompt) => panel.child(prompt.render(!self.submitting, "", chrome, cx)),
             PageKind::Login(login) => [(&login.user, "User name", false), (&login.password, "Password", true)]
                 .into_iter().fold(panel, |panel, (prompt, label, password)| {
                     panel.child(div().flex_none().child(feedback(label)).child(
-                        prompt.render(!self.submitting && password == login.password_focused, label, cx)
+                        prompt.render(!self.submitting && password == login.password_focused, label, chrome, cx)
                             .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, _, window, cx| {
                                 cx.stop_propagation();
                                 viewer.focus_login(password, window, cx);
@@ -334,11 +339,11 @@ impl PageDialog {
                 }),
             PageKind::Select(select) if !select.choices.is_empty() => panel.child(
                 uniform_list("browser-dialog-choices", select.choices.len(),
-                    cx.processor(|viewer: &mut Viewer, range: Range<usize>, _, cx| {
-                        viewer.browsers.dialog().map_or_else(Vec::new, |dialog| dialog.select_rows(range, cx))
+                    cx.processor(move |viewer: &mut Viewer, range: Range<usize>, _, cx| {
+                        viewer.browsers.dialog().map_or_else(Vec::new, |dialog| dialog.select_rows(range, chrome, cx))
                     }))
                     .w_full()
-                    .h(px(select.choices.len().min(SELECT_PAGE) as f32 * LIST_ROW))
+                    .h(chrome.px(select.choices.len().min(SELECT_PAGE) as f32 * LIST_ROW))
                     .min_h_0()
                     .track_scroll(&select.scroll),
             ),
@@ -360,12 +365,10 @@ impl PageDialog {
     }
 }
 
-fn feedback(text: &'static str) -> Div {
-    div().text_size(px(12.)).text_color(rgb(MUTED)).child(text)
-}
-
-fn dialog_button(label: &'static str, accept: bool, enabled: bool, cx: &Context<Viewer>) -> Div {
+fn dialog_button(label: &'static str, accept: bool, enabled: bool, chrome: ChromeTextSize, cx: &Context<Viewer>) -> Div {
     button(label, accept && enabled, accept && enabled)
+        .h(chrome.px(32.))
+        .text_size(chrome.px(13.))
         .when(!enabled, |b| b.opacity(0.5).cursor(CursorStyle::Arrow))
         .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event: &MouseDownEvent, window, cx| {
             cx.stop_propagation();

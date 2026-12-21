@@ -5,7 +5,7 @@ use super::{
     center, lifecycle, pixels, shortcut,
 };
 use gpui::{
-    App, Context, Div, Menu, MenuItem, MouseButton, MouseDownEvent, Window, div, prelude::*, px,
+    App, Context, Div, Menu, MenuItem, MouseButton, MouseDownEvent, Pixels, Window, div, prelude::*, px,
     rgb,
 };
 
@@ -47,16 +47,17 @@ fn actions(menu: &str) -> impl Iterator<Item = Action> + '_ {
         .filter(move |action| action.group() == menu)
 }
 
-fn checked(action: Action, expanded: bool, hidden: bool, diagonal: bool) -> bool {
+fn checked(action: Action, expanded: bool, hidden: bool, diagonal: bool, lasso: bool) -> bool {
     match action {
         Action::AllowExpandedZoom => expanded,
         Action::AllowDiagonalBoardScrolling => diagonal,
+        Action::LassoSelection => lasso,
         Action::HideBoardChrome => hidden,
         _ => false,
     }
 }
 
-fn install(shortcuts: &Shortcuts, expanded: bool, hidden: bool, diagonal: bool, cx: &App) {
+fn install(shortcuts: &Shortcuts, expanded: bool, hidden: bool, diagonal: bool, lasso: bool, cx: &App) {
     cx.set_menus(MENUS.iter().map(|&name| {
         let items = actions(name).map(|action| {
             // Display the chord without AppKit taking it away from a typing tile or recorder.
@@ -67,7 +68,7 @@ fn install(shortcuts: &Shortcuts, expanded: bool, hidden: bool, diagonal: bool, 
             match arrangement(action) {
                 Some(Arrange::Align { .. }) => MenuItem::action(label, InvokeAlign(action)),
                 Some(Arrange::Distribute { .. }) => MenuItem::action(label, InvokeDistribute(action)),
-                None => MenuItem::action(label, Invoke(action)).checked(checked(action, expanded, hidden, diagonal)),
+                None => MenuItem::action(label, Invoke(action)).checked(checked(action, expanded, hidden, diagonal, lasso)),
             }
         });
         Menu::new(name).items(
@@ -90,13 +91,14 @@ pub(super) fn tool(action: Action, writable: bool) -> Option<Tool> {
         Action::Ellipse => Tool::Shape(ShapeTool::Ellipse),
         Action::Arrow => Tool::Arrow,
         Action::Text => Tool::Shape(ShapeTool::Text),
+        Action::Draw => Tool::Draw,
         _ => return None,
     })
 }
 
 impl Viewer {
     pub(super) fn refresh_shortcut_menu(&self, cx: &App) {
-        install(&self.shortcuts, self.expanded_zoom(), self.hide_board_chrome, self.diagonal_scrolling(), cx);
+        install(&self.shortcuts, self.expanded_zoom(), self.hide_board_chrome, self.diagonal_scrolling(), self.lasso_selection(), cx);
     }
 
     pub(super) fn expanded_zoom(&self) -> bool {
@@ -248,6 +250,7 @@ impl Viewer {
             }
             Action::AllowExpandedZoom => self.toggle_zoom_limit(window, cx),
             Action::AllowDiagonalBoardScrolling => self.toggle_diagonal_scrolling(cx),
+            Action::LassoSelection => self.toggle_lasso_selection(cx),
             Action::IncreaseChromeTextSize | Action::DecreaseChromeTextSize | Action::ResetChromeTextSize => {
                 self.adjust_chrome_text(action);
             }
@@ -316,17 +319,20 @@ impl Viewer {
     }
 
     // GPUI publishes menus but does not display a system menu bar on Linux or Windows.
-    pub(super) fn menu_strip(&self, cx: &Context<Self>) -> Option<Div> {
+    pub(super) fn menu_strip(&self, width: Pixels, cx: &Context<Self>) -> Option<Div> {
         if cfg!(target_os = "macos") {
             return None;
         }
+        let item = self.chrome_text().px(44.);
+        let compact = self.compact_footer(width) || item * MENUS.len() as f32 > width - px(24.);
         Some(
             div()
                 .flex()
                 .flex_none()
                 .children(MENUS.iter().enumerate().map(|(index, &name)| {
                     div()
-                        .w(self.chrome_text().px(44.))
+                        .when(compact, |button| button.flex_none().px_1().whitespace_nowrap())
+                        .when(!compact, |button| button.w(item))
                         .text_center()
                         .rounded(px(3.))
                         .cursor_pointer()
@@ -365,7 +371,7 @@ impl Viewer {
         let available = size.width;
         let margin = px(12.).min(available / 2.);
         let chrome = self.chrome_text();
-        let footer = pixels(self.footer_height());
+        let footer = pixels(self.footer_height(available));
         let width = chrome.px(384.).min(available - margin * 2.);
         let left = (px(12.) + chrome.px(44.) * index as f32).min(available - width - margin);
         let mut height = (size.height - footer).max(px(0.));
@@ -405,7 +411,7 @@ impl Viewer {
                         .rounded(px(3.))
                         .child(div().min_w_0().child(format!(
                             "{}{}",
-                            if checked(action, self.expanded_zoom(), self.hide_board_chrome, self.diagonal_scrolling()) {
+                            if checked(action, self.expanded_zoom(), self.hide_board_chrome, self.diagonal_scrolling(), self.lasso_selection()) {
                                 "✓ "
                             } else {
                                 ""
@@ -442,17 +448,17 @@ mod tests {
         let mut camera = Camera::default();
         let anchor = [320., 240.];
         let world = camera.world(anchor);
-        assert!(!checked(Action::AllowExpandedZoom, camera.expanded_zoom(), false, false));
+        assert!(!checked(Action::AllowExpandedZoom, camera.expanded_zoom(), false, false, false));
         camera.zoom_to(4., anchor);
         assert_eq!(Action::AllowExpandedZoom.label(), "Allow Board Zoom Past 100%");
         assert_eq!(camera.zoom(), 1.);
         camera.set_expanded_zoom(true, anchor);
-        assert!(checked(Action::AllowExpandedZoom, camera.expanded_zoom(), false, false));
+        assert!(checked(Action::AllowExpandedZoom, camera.expanded_zoom(), false, false, false));
         camera.zoom_to(6., anchor);
         assert_eq!(camera.zoom(), 4.);
         camera.set_expanded_zoom(false, anchor);
         assert_eq!(camera.zoom(), 1.);
         assert_eq!(camera.world(anchor), world);
-        assert!(!checked(Action::AllowExpandedZoom, camera.expanded_zoom(), false, false));
+        assert!(!checked(Action::AllowExpandedZoom, camera.expanded_zoom(), false, false, false));
     }
 }

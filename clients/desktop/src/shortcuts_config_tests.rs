@@ -76,6 +76,7 @@ fn uses_the_documented_drawing_keys_and_os_primary_terminal_chord() {
         ("v", Action::Select),
         ("m", Action::Move),
         ("t", Action::Text),
+        ("p", Action::Draw),
     ] {
         assert_eq!(shortcuts.lookup(&stroke(key, PLAIN)), Some(action));
     }
@@ -153,6 +154,24 @@ fn chrome_size_defaults_and_unbound_diagonal_action_round_trip() {
     let key = stroke("f8", PRIMARY);
     assert!(record(&mut shortcuts, diagonal, &key));
     assert_eq!(config.open().lookup(&key), Some(diagonal));
+}
+
+#[test]
+fn lasso_can_be_bound_and_draw_does_not_take_a_saved_plain_p() {
+    let config = Config::new();
+    let original = serde_json::to_vec(&serde_json::json!({
+        "overrides": { "moveTool": binding("p", PLAIN) }
+    })).unwrap();
+    fs::write(config.path(), &original).unwrap();
+    let mut loaded = config.open();
+    assert_eq!(loaded.lookup(&stroke("p", PLAIN)), Some(Action::Move));
+    assert_eq!(loaded.display(Action::Draw), None);
+    assert_eq!(loaded.display(Action::LassoSelection), None);
+    assert_eq!(fs::read(config.path()).unwrap(), original);
+    let key = stroke("f8", PRIMARY);
+    assert!(record(&mut loaded, Action::LassoSelection, &key));
+    assert_eq!(config.open().lookup(&key), Some(Action::LassoSelection));
+    assert_eq!(config.open().lookup(&stroke("p", PLAIN)), Some(Action::Move));
 }
 
 #[test]

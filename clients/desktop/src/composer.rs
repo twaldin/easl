@@ -1954,9 +1954,10 @@ impl Composer {
             panel = panel.child(self.target_rows(chrome, cx));
         }
         if self.focused && self.targets.is_empty() && self.items.iter().all(|item| !item.terminal) {
-            panel = panel.child(no_rows(
-                "No terminal on this board. The draft stays here until one is open.".into(),
-            ));
+            panel = panel.child(
+                no_rows("No terminal on this board.".into())
+                    .text_size(chrome.px(13.)),
+            );
         }
         if !self.tokens.is_empty() {
             panel = panel.child(self.chips(chrome, cx));
@@ -2178,7 +2179,7 @@ impl Composer {
 
     fn picker_rows(&self, chrome: ChromeTextSize, cx: &Context<super::Viewer>) -> Div {
         if self.matches.is_empty() {
-            return no_rows("No matching tile.".into());
+            return no_rows("No matching tile.".into()).text_size(chrome.px(13.));
         }
         let mut col = div().flex().flex_col().gap_1();
         for (row, &index) in self.matches.iter().enumerate().take(PICKER_ROWS) {
@@ -2237,7 +2238,7 @@ impl Composer {
     fn target_rows(&self, chrome: ChromeTextSize, cx: &Context<super::Viewer>) -> Div {
         let terminals: Vec<_> = self.items.iter().filter(|item| item.terminal).collect();
         if terminals.is_empty() {
-            return no_rows("No terminal on this board.".into());
+            return no_rows("No terminals.".into()).text_size(chrome.px(13.));
         }
         let mut col = div().flex().flex_col().gap_1();
         for (row, item) in terminals.iter().enumerate() {
