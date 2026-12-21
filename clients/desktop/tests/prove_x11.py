@@ -6047,8 +6047,10 @@ def perf_grid_mask(width, height, camera):
         draw = ImageDraw.Draw(mask)
         center = origin % period - period
         while center < extent + 1.5:
-            lo = math.ceil(center - 2)
-            hi = math.floor(center + 1)
+            # The antialiased horizontal kernel can cover a third pixel at fractional phase.
+            radius = 2.25 if horizontal else 1.5
+            lo = math.ceil(center - radius - .5)
+            hi = math.floor(center + radius - .5)
             draw.rectangle((lo, 0, hi, height - 1) if horizontal else (0, lo, width - 1, hi), fill=255)
             center += period
         return mask

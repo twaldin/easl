@@ -62,31 +62,42 @@ def grid_pixels(image, crop, camera, *, hidden=False):
         zoom_period *= 2
     period = zoom_period * zoom
     fraction = min(1, max(0, (period / 2 - 8) / 8)) if zoom_period > 40 else 0
-    fade = round(32 * fraction**2 * (3 - 2 * fraction)) / 32
+    fade = fraction**2 * (3 - 2 * fraction)
     left, top, right, bottom = crop
-    expected = Image.new("RGB", (right - left, bottom - top), BOARD)
+    actual = image.crop(crop)
+    pixels = actual.load()
+    support = set()
     counts = {"coarse": 0, "fine": 0}
+    errors = [0., 0.]
     if not hidden:
         phase = period / 2
-        for row in range(math.floor((top - oy) / phase) - 1, math.ceil((bottom - oy) / phase) + 1):
-            for col in range(math.floor((left - ox) / phase) - 1, math.ceil((right - ox) / phase) + 1):
+        for row in range(math.floor((top - oy) / phase), math.ceil((bottom - oy) / phase) + 1):
+            for col in range(math.floor((left - ox) / phase), math.ceil((right - ox) / phase) + 1):
                 coarse = not (row % 2 or col % 2)
                 if not coarse and not fade:
                     continue
-                x, y = round(ox + col * phase) - left, round(oy + row * phase) - top
-                intensity = 48 if coarse else round(8 + 40 * fade)
-                for py in (y - 1, y):
-                    for px in (x - 1, x):
-                        if 0 <= px < expected.width and 0 <= py < expected.height:
-                            expected.putpixel((px, py), (intensity,) * 3)
-                            counts["coarse" if coarse else "fine"] += 1
-    actual = image.crop(crop)
-    delta = ImageChops.difference(actual, expected)
-    require(max(hi for _, hi in delta.getextrema()) <= 1,
-            f"Mac dot lattice disagrees at {camera}, hidden={hidden}: {delta.getbbox()}")
-    return dict(camera=camera, period_px=period, fine_opacity=fade, expected_lit_pixels=counts,
-                observed_rgb_counts=sorted(actual.getcolors()), max_channel_error=max(hi for _, hi in delta.getextrema()),
-                crop=crop)
+                x, y = ox + col * phase - left, oy + row * phase - top
+                cells = [(px, py)
+                         for py in range(max(0, math.ceil(y - 2)), min(actual.height, math.floor(y + 1) + 1))
+                         for px in range(max(0, math.ceil(x - 2.75)), min(actual.width, math.floor(x + 1.75) + 1))]
+                support.update(cells)
+                if not (3 <= x <= actual.width - 3 and 2 <= y <= actual.height - 2):
+                    continue
+                signal = [max(0, pixels[px, py][0] - BOARD[0]) for px, py in cells]
+                energy = sum(signal)
+                expected = 4 * 40 * (1 if coarse else fade)
+                require(energy > 0 and abs(energy - expected) <= max(4, expected * .18),
+                        f"Dot intensity off at {camera}, lattice {(row, col)}: {energy} vs {expected:.1f}")
+                for axis, center in enumerate((x, y)):
+                    centroid = sum((cell[axis] + .5) * value for cell, value in zip(cells, signal)) / energy
+                    errors[axis] = max(errors[axis], abs(centroid - center))
+                counts["coarse" if coarse else "fine"] += 1
+    require(errors[0] <= .85 and errors[1] <= .51, f"Grid drift at {camera}: {errors}")
+    require(all(r == g == b and BOARD[0] <= r <= 48 and (r == BOARD[0] or (x, y) in support)
+                for y in range(actual.height) for x in range(actual.width) for r, g, b in [pixels[x, y]]),
+            f"Non-grid pixels in the clear board at {camera}, hidden={hidden}")
+    return dict(camera=camera, period_px=period, fine_opacity=fade, verified_dots=counts,
+                max_centroid_error_px=errors, crop=crop)
 
 
 def prove_grid(proof):
